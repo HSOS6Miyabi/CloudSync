@@ -687,32 +687,30 @@ mod tests {
             let workspace = security::new_path(&base.join("workspace"))?;
             security::create_private(&workspace)?;
             let repo = security::new_path(&base.join("repository"))?;
-            let id = random_id()?;
-            let public = PublicProfile {
-                schema: 1,
-                mode: "managed_local_v1".into(),
-                binding: Binding::new("managed-local", &id, &id).map_err(|_| anyhow::anyhow!("fixture binding"))?,
-                repo_id: id,
-                parameters: PublicParameters::generate(1)?,
-                compression: Compression::Zstd,
-                content_crypt: true,
-            };
-            let k = keys(&public, MASTER)?;
-            let authority = profile_authority(workspace.clone(), repo.clone(), &public, None, true)?;
-            LocalManagedRepository::initialize(&repo, public.binding.clone(), &public.repo_id, &authority)?
-                .initialize_catalog(&k.catalog)?;
-            write_new(&public_path(&repo), &public)?;
-            let session = Self::session(&base.join("state"), &workspace, &repo, &public)?;
+            let state=base.join("state");
+            let preflight=Self::plan(&state,&workspace,&repo,true,true)?;
+            run_registered(preflight,Action::Init{workspace:workspace.clone(),repository:repo.clone(),compression:Compression::Zstd,content_crypt:true})?;
+            let session=Self::open(&state,&workspace,&repo)?;
+            let public=session.profile.public.clone();
             for folder in ["Projects", "Projects/A", "Projects/B"] {
                 session.execute(Action::MakeDirectory { path: folder.into(), expected: Self::generation(&session)? })?;
                 security::create_private(&workspace.join(folder.replace('/', "\\")))?;
             }
             Ok(Self { _root: root, base, workspace, repo, public, session })
         }
-        fn session(state: &Path, workspace: &Path, repo: &Path, public: &PublicProfile) -> Result<ManagedSession> {
-            let state = security::new_path(state)?;
-            new_profile_state(&state, workspace.to_owned(), repo.to_owned(), public.clone())?;
-            ManagedSession::open_owned_master(&state, Zeroizing::new(MASTER.into()))
+        fn plan(state:&Path,workspace:&Path,repo:&Path,fresh:bool,new_repo:bool)->Result<ManagedFamilyPreflight>{
+            let id=if state.file_name().and_then(|n|n.to_str())==Some("state"){"preview-main"}else{"preview-reader"};
+            let cfg:crate::remote_store::Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync","options":{"root":repo},"credentials":{}}))?;
+            let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight(id,workspace,state,"managed-local",false,crate::processor_family::ProcessorFamily::CloudSync,&cfg,fresh)?;
+            ManagedFamilyPreflight::new(route,cfg,workspace,state,fresh.then_some(repo),"managed-local",fresh,new_repo,fresh)
+        }
+        fn open(state:&Path,workspace:&Path,repo:&Path)->Result<ManagedSession>{
+            ManagedSession::open_registered_master(std::sync::Arc::new(Self::plan(state,workspace,repo,false,false)?.open_existing()?),Zeroizing::new(MASTER.into()))
+        }
+        fn session(state: &Path, workspace: &Path, repo: &Path, _public: &PublicProfile) -> Result<ManagedSession> {
+            std::env::set_var(MASTER_ENV,MASTER);
+            run_registered(Self::plan(state,workspace,repo,true,false)?,Action::Attach{workspace:workspace.to_owned(),repository:repo.to_owned()})?;
+            Self::open(state,workspace,repo)
         }
         fn generation(session: &ManagedSession) -> Result<u64> {
             session.execute(Action::List)?["profile"]["generation"].as_u64().context("fixture generation")
@@ -758,8 +756,23 @@ mod tests {
         Ok(out.into_inner())
     }
 
+    // Each test owns an isolated real registration directory; never mutate
+    // process-global LOCALAPPDATA or the user's registered profiles.
+    fn fixture_child(name:&str)->Result<bool>{
+        if std::env::var("CS_REGISTERED_PREVIEW_PASS_CHILD").ok().as_deref()==Some(name){return Ok(true);}
+        let root=tempfile::tempdir()?;
+        let module=module_path!().split_once("::").context("fixture module path")?.1;
+        let full=format!("{module}::{name}");
+        let output=std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact",&full,"--nocapture"]).env("LOCALAPPDATA",root.path())
+            .env("CS_REGISTERED_PREVIEW_PASS_CHILD",name).env(MASTER_ENV,MASTER).output()?;
+        ensure!(output.status.success()&&String::from_utf8_lossy(&output.stdout).contains("1 passed"),"registered preview fixture failed: {} {}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        Ok(false)
+    }
+
     #[test]
     fn one_pass_batches_previews_reuses_moved_ones_and_drops_deleted_ones() -> Result<()> {
+        if !fixture_child("one_pass_batches_previews_reuses_moved_ones_and_drops_deleted_ones")? {return Ok(());}
         let f = Fixture::new()?;
         for i in 0..12u8 {
             f.put(&format!("Projects/{}/{i:02}.png", if i < 9 { "A" } else { "B" }), i * 10)?;
@@ -807,6 +820,7 @@ mod tests {
 
     #[test]
     fn repeated_edits_keep_the_pack_count_bounded() -> Result<()> {
+        if !fixture_child("repeated_edits_keep_the_pack_count_bounded")? {return Ok(());}
         let f = Fixture::new()?;
         for i in 0..10u8 {
             f.put(&format!("Projects/A/{i:02}.png"), i)?;
@@ -830,6 +844,7 @@ mod tests {
 
     #[test]
     fn changed_sources_are_refused_and_damaged_packs_are_rendered_again() -> Result<()> {
+        if !fixture_child("changed_sources_are_refused_and_damaged_packs_are_rendered_again")? {return Ok(());}
         let f = Fixture::new()?;
         let path = "Projects/A/photo.png";
         f.put(path, 40)?;
@@ -856,6 +871,7 @@ mod tests {
     /// continues on the new one; a removed pack is never reported as damage.
     #[test]
     fn readers_follow_a_head_that_moves_while_they_read() -> Result<()> {
+        if !fixture_child("readers_follow_a_head_that_moves_while_they_read")? {return Ok(());}
         let f = Fixture::new()?;
         let path = "Projects/A/photo.png";
         f.put(path, 40)?;
@@ -933,6 +949,7 @@ mod tests {
 
     #[test]
     fn unused_packs_are_removed_only_after_a_week_and_later_generations() -> Result<()> {
+        if !fixture_child("unused_packs_are_removed_only_after_a_week_and_later_generations")? {return Ok(());}
         let (f, old) = Fixture::replaced()?;
         // Without a newer generation no wait is long enough.
         for day in [1002.0, 1004.0, 1006.0, 1008.0, 1010.0] {
@@ -958,6 +975,7 @@ mod tests {
     /// of one that is waiting for removal.
     #[test]
     fn a_pack_name_never_returns() -> Result<()> {
+        if !fixture_child("a_pack_name_never_returns")? {return Ok(());}
         let f = Fixture::new()?;
         for i in 0..3u8 {
             f.put(&format!("Projects/A/{i}.png"), i)?;
@@ -1002,6 +1020,7 @@ mod tests {
 
     #[test]
     fn moving_the_clock_never_shortens_the_wait_to_one_jump() -> Result<()> {
+        if !fixture_child("moving_the_clock_never_shortens_the_wait_to_one_jump")? {return Ok(());}
         let (f, old) = Fixture::replaced()?;
         // A plausible jump counts three days, a longer one starts over.
         f.day(1029.0, 20)?;
@@ -1028,6 +1047,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_generation_or_a_busy_or_changed_pack_is_kept() -> Result<()> {
+        if !fixture_child("an_unreadable_generation_or_a_busy_or_changed_pack_is_kept")? {return Ok(());}
         use std::os::windows::fs::OpenOptionsExt;
         let (f, old) = Fixture::replaced()?;
         for day in [1003.0, 1006.0] {
@@ -1062,6 +1082,7 @@ mod tests {
 
     #[test]
     fn a_reader_on_another_device_never_sees_damage_while_packs_are_removed() -> Result<()> {
+        if !fixture_child("a_reader_on_another_device_never_sees_damage_while_packs_are_removed")? {return Ok(());}
         let f = Fixture::new()?;
         f.put("Projects/B/kept.png", 7)?;
         f.day(1000.0, 1)?;

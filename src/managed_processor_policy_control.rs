@@ -872,7 +872,7 @@ impl<'a> ActiveSessionGrant<'a> {
     }
     fn requalify(&self) -> Result<()> {
         self.lease.verify()?;
-        let (state,profile)=existing_profile(&self.session.state)?;
+        let (state,profile)=self.session.read_current_profile()?;
         ensure!(state==self.session.state && profile==self.session.profile,
             "managed processor profile/owner changed");
         let named=self.session.control_dir();
@@ -1154,7 +1154,7 @@ impl ManagedSession {
         next_v2: LargeFileSplitPolicyV2,
         target: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let (state, current_profile) = existing_profile(&self.state)?;
+        let (state, current_profile) = self.read_current_profile()?;
         ensure!(state == self.state && current_profile == self.profile, "managed profile changed; reopen session");
         let p = &self.profile;
         let object = LocalManagedRepository::open(&p.repository, p.public.binding.clone(), &p.public.repo_id, &self.authority)?;
@@ -1252,7 +1252,7 @@ impl ManagedSession {
     }
 
     pub fn processor_policy_get(&self, target: Option<&str>) -> Result<serde_json::Value> {
-        let (state, current_profile) = existing_profile(&self.state)?;
+        let (state, current_profile) = self.read_current_profile()?;
         ensure!(state == self.state && current_profile == self.profile, "managed profile changed; reopen session");
         let p = &self.profile;
         let object = LocalManagedRepository::open(&p.repository, p.public.binding.clone(), &p.public.repo_id, &self.authority)?;

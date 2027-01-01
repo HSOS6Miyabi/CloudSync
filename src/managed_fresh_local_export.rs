@@ -328,7 +328,7 @@ impl<'a> FreshAuthority<'a> {
         Ok(value)
     }
     fn live(&self) -> Result<()> {
-        let (state, profile) = existing_profile(&self.session.state)?;
+        let (state, profile) = self.session.read_current_profile()?;
         ensure!(
             state == self.session.state
                 && profile == self.session.profile
@@ -555,10 +555,24 @@ pub(super) fn run_owned(
     part_profile: FreshLocalPartProfileV2,
     max_bytes: u64,
 ) -> Result<FreshLocalOutcomeV2> {
-    let (canonical, profile) = existing_profile(state)?;
+    anyhow::bail!("registered CloudSync family route required")
+}
+pub(super) fn run_registered_owned(
+    lease: Arc<ManagedFamilyLease>,
+    master: Zeroizing<String>,
+    path: &str,
+    expected: u64,
+    root: &Path,
+    journal: &Path,
+    part_profile: FreshLocalPartProfileV2,
+    max_bytes: u64,
+) -> Result<FreshLocalOutcomeV2> {
+    lease.require_existing()?;
+    let (canonical, profile) = existing_profile_registered(&lease)?;
+    lease.verify_profile_paths(&profile.workspace,&canonical,&profile.repository)?;
     let p = &profile.public;
     let codec = ChunkManifestCodecV2::new(&master, &p.parameters, &p.binding, &p.repo_id)?;
-    let session = ManagedSession::open_owned_master(&canonical, master)?;
+    let session = ManagedSession::open_registered_master(lease, master)?;
     ensure!(
         session.profile == profile && session.state == canonical,
         "fresh export profile changed during key derivation"

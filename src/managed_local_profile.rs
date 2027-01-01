@@ -8,6 +8,9 @@
  use crate::{allow_roots::Binding,local_managed_repository::{Authority,LocalManagedRepository,CatalogKey,PutOutcome},repository_key_codec::{PublicParameters,KeySuite},streaming_object::{self,Limits,VerifiedObject},logical_object::{PlainNaming,StreamMode},model::valid_path};
  use wps365_sdk::transform::{ExpectedLogical,RcloneCrypt};
  use crate::managed_local_security as security;
+ #[path="managed_family_lease.rs"] mod managed_family_lease;
+ pub use managed_family_lease::{ManagedFamilyLease,ManagedFamilyPreflight};
+ use std::sync::Arc;
  #[path="managed_selection_tree.rs"] mod managed_selection_tree;
  #[path="managed_fresh_local_export.rs"] mod managed_fresh_local_export;
  #[path="managed_workspace_tree.rs"] mod managed_workspace_tree;
@@ -87,9 +90,9 @@ impl Keys{
  fn read_content(&self)->Option<&RcloneCrypt>{Some(&self.content)}
 }
  fn keys(p:&PublicProfile,master:&str)->Result<Keys>{public_valid(p)?;Ok(Keys{catalog:CatalogKey::new(master,&p.parameters,&p.binding,&p.repo_id)?,manifest:KeySuite::new(master,&p.parameters,&p.binding)?,content:RcloneCrypt::new(master,None)?,binding:p.binding.clone(),parameters:p.parameters.clone()})}
- struct ProfileAuthority{workspace:PathBuf,workspace_id:String,repo:PathBuf,repo_id:String,binding:Binding,state:Option<(PathBuf,String)>,allow_init:bool}
+ struct ProfileAuthority{family:Option<Arc<ManagedFamilyLease>>,workspace:PathBuf,workspace_id:String,repo:PathBuf,repo_id:String,binding:Binding,state:Option<(PathBuf,String)>,allow_init:bool}
  impl ProfileAuthority{
-  fn work_ok(&self)->Result<()>{ensure!(security::identity(&self.workspace,true)?==self.workspace_id,"workspace identity changed");if let Some((path,id))=&self.state{security::private_dir(path)?;ensure!(security::identity(path,true)?==*id,"state identity changed");}Ok(())}
+  fn work_ok(&self)->Result<()>{if let Some(family)=&self.family{family.verify_owner()?;}ensure!(security::identity(&self.workspace,true)?==self.workspace_id,"workspace identity changed");if let Some((path,id))=&self.state{security::private_dir(path)?;ensure!(security::identity(path,true)?==*id,"state identity changed");}Ok(())}
   fn scope(&self,b:&Binding,id:&str,path:&str)->bool{b==&self.binding&&opaque(id)&&valid_path(path)&&!crate::local_apply_contract::reserved(path)&&self.work_ok().is_ok()}
  }
  impl Authority for ProfileAuthority{
@@ -103,9 +106,16 @@ impl Keys{
   fn all_packs(&self,b:&Binding)->bool{self.catalog(b)}
   fn preview_root(&self,b:&Binding,repo_id:&str)->bool{!self.allow_init&&self.state.is_some()&&self.root(b,repo_id,&self.repo)&&self.catalog(b)&&self.all_packs(b)}
  }
- fn profile_authority(workspace:PathBuf,repo:PathBuf,p:&PublicProfile,state:Option<(PathBuf,String)>,allow_init:bool)->Result<ProfileAuthority>{
-  let id=security::identity(&workspace,true)?;Ok(ProfileAuthority{workspace,workspace_id:id,repo,repo_id:p.repo_id.clone(),binding:p.binding.clone(),state,allow_init})
+ fn profile_authority_impl(family:Option<Arc<ManagedFamilyLease>>,workspace:PathBuf,repo:PathBuf,p:&PublicProfile,state:Option<(PathBuf,String)>,allow_init:bool)->Result<ProfileAuthority>{
+  if let Some(family)=&family {
+   family.verify_owner()?;
+   ensure!(family.workspace().root==workspace && family.repository()==repo,"managed authority scope differs from family binding");
+   if let Some((path,_))=&state {ensure!(family.workspace().state==*path,"managed state differs from family owner");}
+  } else {ensure!(cfg!(test),"missing registered family authority");}
+  let id=security::identity(&workspace,true)?;Ok(ProfileAuthority{family,workspace,workspace_id:id,repo,repo_id:p.repo_id.clone(),binding:p.binding.clone(),state,allow_init})
  }
+ #[cfg(test)]
+ fn profile_authority(workspace:PathBuf,repo:PathBuf,p:&PublicProfile,state:Option<(PathBuf,String)>,allow_init:bool)->Result<ProfileAuthority>{profile_authority_impl(None,workspace,repo,p,state,allow_init)}
  fn validate_locations(workspace:&Path,repo:&Path,state:&Path)->Result<()>{
   ensure!(disjoint(workspace,repo)&&disjoint(workspace,state)&&disjoint(repo,state),"workspace, repository and state must be separate");
   let parent=state.parent().context("state parent")?;let workspace_id=security::identity(workspace,true)?;let parent_id=security::identity(parent,true)?;
@@ -113,6 +123,15 @@ impl Keys{
  }
  fn new_profile_state(state:&Path,workspace:PathBuf,repo:PathBuf,p:PublicProfile)->Result<Profile>{
   security::create_private(state)?;security::create_private(&state.join("stage"))?;let config=Profile{schema:1,mode:"managed_local_v1".into(),workspace_id:security::identity(&workspace,true)?,repository_id:security::identity(&repo,true)?,state_id:security::identity(state,true)?,workspace,repository:repo,public:p};write_new(&state_path(state),&config)?;Ok(config)
+ }
+ fn new_registered_profile_state(lease:&ManagedFamilyLease,p:PublicProfile)->Result<Profile>{
+  lease.verify_owner()?;
+  let state=&lease.workspace().state;let workspace=&lease.workspace().root;let repo=lease.repository();
+  security::private_dir(state)?;
+  security::create_private(&state.join("stage"))?;
+  let config=Profile{schema:1,mode:"managed_local_v1".into(),workspace_id:security::identity(workspace,true)?,repository_id:security::identity(repo,true)?,state_id:security::identity(state,true)?,workspace:workspace.clone(),repository:repo.to_path_buf(),public:p};
+  lease.verify_profile_paths(workspace,state,repo)?;
+  write_new(&state_path(state),&config)?;Ok(config)
  }
  fn profile_info(p:&Profile,g:u64)->serde_json::Value{serde_json::json!({"mode":p.mode,"repository_id":p.public.repo_id,"generation":g,"compression":p.public.compression,"content_crypt":p.public.content_crypt,"workspace":p.workspace,"repository":p.repository})}
  // Retain the existing unique TempDir cleanup, but never use its default-owner
@@ -132,30 +151,69 @@ impl Keys{
   security::private_dir(&path)?;
   Ok(ManagedStage{path,_leaf:leaf_lease,_outer:outer_lease,_container:container,_parent:parent_lease})
  }
- fn existing_profile(state:&Path)->Result<(PathBuf,Profile)>{
+ fn existing_profile_registered(lease:&ManagedFamilyLease)->Result<(PathBuf,Profile)>{
+  lease.verify_owner()?;let state=&lease.workspace().state;
   let state=security::existing_dir(state)?;security::private_dir(&state)?;let p:Profile=read_json(&state_path(&state))?;
   ensure!(p.schema==1&&p.mode=="managed_local_v1"&&security::identity(&state,true)?==p.state_id,"managed profile identity mismatch");public_valid(&p.public)?;
   let workspace=security::existing_dir(&p.workspace)?;let repo=security::existing_dir(&p.repository)?;ensure!(workspace==p.workspace&&repo==p.repository,"managed profile root path changed");
   ensure!(security::identity(&workspace,true)?==p.workspace_id&&security::identity(&repo,true)?==p.repository_id,"managed profile root replaced");
-  security::private_dir(&repo)?;validate_locations(&workspace,&repo,&state)?;let pub_disk:PublicProfile=read_json(&public_path(&repo))?;ensure!(pub_disk==p.public,"repository public descriptor changed");Ok((state,p))
+  lease.verify_profile_paths(&workspace,&state,&repo)?;security::private_dir(&repo)?;validate_locations(&workspace,&repo,&state)?;let pub_disk:PublicProfile=read_json(&public_path(&repo))?;ensure!(pub_disk==p.public,"repository public descriptor changed");Ok((state,p))
  }
- pub fn run(state:&Path,action:Action)->Result<serde_json::Value>{
+ /// State-only public legacy entry is not a processor admission.
+ pub fn run(_state:&Path,_action:Action)->Result<serde_json::Value>{anyhow::bail!("registered CloudSync family route required")}
+ pub fn run_registered(preflight:ManagedFamilyPreflight,action:Action)->Result<serde_json::Value>{
   match action{
-   Action::Init{workspace,repository,compression,content_crypt}=>{let master=secret()?;
-    let workspace=security::existing_dir(&workspace)?;empty(&workspace)?;let repo=security::new_path(&repository)?;let state=security::new_path(state)?;validate_locations(&workspace,&repo,&state)?;
-    let id=random_id()?;let public=PublicProfile{schema:1,mode:"managed_local_v1".into(),binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("invalid repository ID"))?,repo_id:id,parameters:PublicParameters::generate(1)?,compression,content_crypt};
-    let k=keys(&public,&master)?;drop(master);let a=profile_authority(workspace.clone(),repo.clone(),&public,None,true)?;let object=LocalManagedRepository::initialize(&repo,public.binding.clone(),&public.repo_id,&a)?;
+   Action::Init{workspace,repository,compression,content_crypt}=>{
+    preflight.require_ordinary_creation(true)?;
+    let workspace=security::existing_dir(&workspace)?;let repo=security::new_path(&repository)?;
+    ensure!(workspace==preflight.root()&&repo==preflight.repository(),"managed initialization differs from registered destination");
+    let master=secret()?;let id=random_id()?;let public=PublicProfile{schema:1,mode:"managed_local_v1".into(),binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("invalid repository ID"))?,repo_id:id,parameters:PublicParameters::generate(1)?,compression,content_crypt};
+    let k=keys(&public,&master)?;drop(master);
+    let lease=Arc::new(preflight.open()?);lease.require_creation(true)?;
+    let state=lease.workspace().state.clone();
+    ensure!(fs::symlink_metadata(state_path(&state)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"managed profile already exists or inaccessible");
+    let a=profile_authority_impl(Some(lease.clone()),workspace,repo.clone(),&public,Some((state.clone(),security::identity(&state,true)?)),true)?;
+    let object=LocalManagedRepository::initialize(&repo,public.binding.clone(),&public.repo_id,&a)?;
     let genesis=object.initialize_catalog(&k.catalog)?;write_new(&public_path(&repo),&public)?;
-    let p=new_profile_state(&state,workspace,repo,public)?;Ok(profile_info(&p,genesis.generation()))
+    let p=new_registered_profile_state(&lease,public)?;Ok(profile_info(&p,genesis.generation()))
    },
-   Action::Attach{workspace,repository}=>{let master=secret()?;
-    let workspace=security::existing_dir(&workspace)?;empty(&workspace)?;let repo=security::existing_dir(&repository)?;security::private_dir(&repo)?;let state=security::new_path(state)?;validate_locations(&workspace,&repo,&state)?;
-    let public:PublicProfile=read_json(&public_path(&repo))?;let k=keys(&public,&master)?;drop(master);let a=profile_authority(workspace.clone(),repo.clone(),&public,None,false)?;let object=LocalManagedRepository::open(&repo,public.binding.clone(),&public.repo_id,&a)?;
+   Action::Attach{workspace,repository}=>{
+    preflight.require_ordinary_creation(false)?;
+    let workspace=security::existing_dir(&workspace)?;let repo=security::existing_dir(&repository)?;
+    ensure!(workspace==preflight.root()&&repo==preflight.repository(),"managed attach differs from registered destination");
+    security::private_dir(&repo)?;
+    let master=secret()?;let public:PublicProfile=read_json(&public_path(&repo))?;let k=keys(&public,&master)?;drop(master);
+    // Read-only scoped qualification of the authenticated catalog, before
+    // creating the family owner. No repository/catalog handle escapes it.
+    qualify_attach_catalog(&repo,&public,&k.catalog)?;
+    let native_repo=security::identity(&repo,true)?;
+    let lease=Arc::new(preflight.open()?);lease.require_creation(false)?;
+    let state=lease.workspace().state.clone();lease.verify_profile_paths(&workspace,&state,&repo)?;
+    ensure!(security::identity(&repo,true)?==native_repo&&read_json::<PublicProfile>(&public_path(&repo))?==public,"managed attach descriptor changed after preflight");
+    ensure!(fs::symlink_metadata(state_path(&state)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"managed profile already exists or inaccessible");
+    let a=profile_authority_impl(Some(lease.clone()),workspace,repo.clone(),&public,Some((state.clone(),security::identity(&state,true)?)),false)?;
+    let object=LocalManagedRepository::open(&repo,public.binding.clone(),&public.repo_id,&a)?;
     let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");object.read_catalog(g,&k.catalog)?;
-    let p=new_profile_state(&state,workspace,repo,public)?;Ok(profile_info(&p,g))
+    let p=new_registered_profile_state(&lease,public)?;Ok(profile_info(&p,g))
    },
-   other=>ManagedSession::open(state)?.execute(other),
+   other=>ManagedSession::open_registered(preflight.open_existing()?)?.execute(other),
   }
+ }
+ // This narrowly scoped observation neither grants a family capability nor
+ // exposes a repository handle. It exists only to authenticate the existing
+ // destination before any fresh registration or state creation occurs.
+ fn qualify_attach_catalog(repo:&Path,p:&PublicProfile,key:&CatalogKey)->Result<()>{
+  struct Probe<'p>{repo:&'p Path, id:String, p:&'p PublicProfile}
+  impl Authority for Probe<'_>{
+   fn root(&self,b:&Binding,id:&str,path:&Path)->bool{b==&self.p.binding&&id==self.p.repo_id&&path==self.repo&&security::private_dir(path).is_ok()&&security::identity(path,true).is_ok_and(|v|v==self.id)}
+   fn local_atomic(&self,path:&Path)->bool{path==self.repo&&security::local_ntfs(path).is_ok()}
+   fn create_repository_root(&self,_:&Path)->Result<()>{anyhow::bail!("attach qualification is read only")}
+   fn catalog(&self,b:&Binding)->bool{b==&self.p.binding&&self.root(b,&self.p.repo_id,self.repo)}
+  }
+  let scope=Probe{repo,id:security::identity(repo,true)?,p};
+  let object=LocalManagedRepository::open(repo,p.binding.clone(),&p.repo_id,&scope)?;
+  let generation=object.catalog_latest(key)?;ensure!(generation>0,"repository has no authenticated genesis");
+  object.read_catalog(generation,key)?;Ok(())
  }
  /// Explicit detached standard raw export profiles. Neither changes the
  /// existing Managed profile schema nor activates a sync processor.
@@ -207,13 +265,18 @@ impl Keys{
   profile:FreshRawExportPartProfile,max_operation_bytes:u64,execute:bool)->Result<FreshRawExportReport>{
   ensure!(execute&&expected>0&&max_operation_bytes>0&&valid_path(path)&&!path.contains('/')&&path.is_ascii()&&!reserved_index(path),
    "fresh raw export requires explicit execute, valid scope, generation and quota");
+  anyhow::bail!("registered CloudSync family route required")
+ }
+ pub fn run_fresh_raw_export_registered(lease:ManagedFamilyLease,path:&str,expected:u64,root:&Path,journal:&Path,profile:FreshRawExportPartProfile,max_operation_bytes:u64,execute:bool)->Result<FreshRawExportReport>{
+  ensure!(execute&&expected>0&&max_operation_bytes>0&&valid_path(path)&&!path.contains('/')&&path.is_ascii()&&!reserved_index(path),"fresh raw export requires explicit execute, valid scope, generation and quota");
+  lease.require_existing()?;
   let (root,root_lease)=canonical_fresh_export_dir(root)?;
   let (journal,journal_lease)=canonical_fresh_export_dir(journal)?;
   use crate::large_file_chunk_external_root_v2::FreshLocalPartProfileV2 as P;
   let part_profile=match profile {FreshRawExportPartProfile::Legacy64KiB=>P::Legacy64KiB,
    FreshRawExportPartProfile::Standard4MiB=>P::Standard4MiB};
   let master=secret()?;
-  let outcome=managed_fresh_local_export::run_owned(state,master,path,expected,&root,&journal,part_profile,max_operation_bytes)?;
+  let outcome=managed_fresh_local_export::run_registered_owned(Arc::new(lease),master,path,expected,&root,&journal,part_profile,max_operation_bytes)?;
   // These external explicit root leases bridge source canonicalization and
   // the real helper. A late failure must never invite replay of an attempt.
   let outcome=if root_lease.verify().is_ok()&&journal_lease.verify().is_ok(){outcome}else{
@@ -248,16 +311,21 @@ impl Keys{
   preview_gate:Option<(resident_owner::RevocationGate,crate::immutable_pack::ObservedPreviewAuthority)>,
   preview_session_id:String,state:PathBuf,profile:Profile,keys:Keys,authority:ProfileAuthority}
  impl ManagedSession{
-  pub fn open(state:&Path)->Result<Self>{
-   let master=secret()?;
-   Self::open_owned_master(state,master)
+  pub fn open(_state:&Path)->Result<Self>{anyhow::bail!("registered CloudSync family route required")}
+  fn read_current_profile(&self)->Result<(PathBuf,Profile)>{
+   existing_profile_registered(self.authority.family.as_deref().context("registered CloudSync family route required")?)
   }
-  // Internal typed path for an already-owned in-process master. This does
-  // not add a config/env/CLI source, or grant a thumbnail owner.
-  fn open_owned_master(state:&Path,master:Zeroizing<String>)->Result<Self>{
+  pub fn open_registered(lease:ManagedFamilyLease)->Result<Self>{Self::open_registered_arc(Arc::new(lease))}
+  fn open_registered_arc(lease:Arc<ManagedFamilyLease>)->Result<Self>{let master=secret()?;Self::open_registered_master(lease,master)}
+  // Old internal state-only callers remain fail closed until converted.
+  fn open_owned_master(_state:&Path,_master:Zeroizing<String>)->Result<Self>{anyhow::bail!("registered CloudSync family route required")}
+  fn open_registered_master(lease:Arc<ManagedFamilyLease>,master:Zeroizing<String>)->Result<Self>{
    ensure!(!master.is_empty()&&master.len()<=1024,"invalid shared master");
-   let(state,p)=existing_profile(state)?;let k=keys(&p.public,&master)?;drop(master);
-   let a=profile_authority(p.workspace.clone(),p.repository.clone(),&p.public,Some((state.clone(),p.state_id.clone())),false)?;
+   lease.require_existing()?;
+   let(state,p)=existing_profile_registered(&lease)?;
+   lease.verify_profile_paths(&p.workspace,&state,&p.repository)?;
+   let k=keys(&p.public,&master)?;drop(master);
+   let a=profile_authority_impl(Some(lease.clone()),p.workspace.clone(),p.repository.clone(),&p.public,Some((state.clone(),p.state_id.clone())),false)?;
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&a)?;
    let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");object.read_catalog(g,&k.catalog)?;drop(object);
    Ok(Self{
@@ -282,14 +350,14 @@ impl Keys{
  /// Read authenticated logical names only; never enumerate physical objects or hydrate.
  /// The returned generation is a read observation, not a write grant.
  pub fn selection_tree_json(&self,parent:&str,expected:Option<u64>,offset:usize,page_size:usize)->Result<serde_json::Value>{
-   let(state,profile)=existing_profile(&self.state)?;
+   let(state,profile)=self.read_current_profile()?;
    ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
    let(p,k,a)=(&self.profile,&self.keys,&self.authority);
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
    let g=object.catalog_latest(&k.catalog)?;
    let current=object.read_catalog(g,&k.catalog)?;
    let page=managed_selection_tree::project(g,parent,expected,offset,page_size,&current.files(),&current.directories(),p.public.compression,p.public.content_crypt)?;
-   let(final_state,final_profile)=existing_profile(&self.state)?;
+   let(final_state,final_profile)=self.read_current_profile()?;
    ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
    a.work_ok()?;
    ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
@@ -305,7 +373,7 @@ impl Keys{
     managed_workspace_tree::page_proof(self.workspace_selection_tree_page(parent,expected,offset,page_size)?,offset)
  }
  fn workspace_selection_tree_page(&self,parent:&str,expected:Option<&ManagedWorkspaceContext>,offset:usize,page_size:usize)->Result<managed_workspace_tree::Page>{
-    let(state,profile)=existing_profile(&self.state)?;
+    let(state,profile)=self.read_current_profile()?;
     ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
     let(p,k,a)=(&self.profile,&self.keys,&self.authority);
     let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
@@ -317,7 +385,7 @@ impl Keys{
     // A second bounded metadata scan detects changed name/kind inventories.
     // This is an observation; no atomic snapshot of filesystem activity is claimed.
     ensure!(managed_sync::scan_workspace(a)?==local,"managed workspace inventory changed");
-    let(final_state,final_profile)=existing_profile(&self.state)?;
+    let(final_state,final_profile)=self.read_current_profile()?;
     ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
     a.work_ok()?;
     ensure!(object.catalog_latest(&k.catalog)?==g,"managed workspace catalog changed");
@@ -326,7 +394,7 @@ impl Keys{
  /// Pure dry-run of recursive choices against an exact workspace/catalog
  /// observation. Local-only choices remain inactive; no persisted policy is changed.
  pub fn preview_workspace_selection(&self,draft:ManagedWorkspaceSelectionDraft)->Result<ManagedWorkspaceSelectionPreview>{
-    let(state,profile)=existing_profile(&self.state)?;
+    let(state,profile)=self.read_current_profile()?;
     ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
     let(p,k,a)=(&self.profile,&self.keys,&self.authority);
     let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
@@ -336,7 +404,7 @@ impl Keys{
     let context=managed_workspace_tree::context(self.selection_context_for(g)?,&local)?;
     let preview=managed_workspace_tree::preview(context,draft,&local,&current.files(),&current.directories())?;
     ensure!(managed_sync::scan_workspace(a)?==local,"managed workspace inventory changed");
-    let(final_state,final_profile)=existing_profile(&self.state)?;
+    let(final_state,final_profile)=self.read_current_profile()?;
     ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
     a.work_ok()?;
     ensure!(object.catalog_latest(&k.catalog)?==g,"managed workspace catalog changed");
@@ -360,13 +428,13 @@ impl Keys{
  /// Observe the exact authenticated catalog generation and local profile scope.
  /// This comparison context is not a grant or durable selection setting.
  pub fn selection_preview_context(&self)->Result<ManagedSelectionContext>{
-   let(state,profile)=existing_profile(&self.state)?;
+   let(state,profile)=self.read_current_profile()?;
    ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
    let(p,k,a)=(&self.profile,&self.keys,&self.authority);
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
    let g=object.catalog_latest(&k.catalog)?;object.read_catalog(g,&k.catalog)?;
    let result=self.selection_context_for(g)?;
-   let(final_state,final_profile)=existing_profile(&self.state)?;
+   let(final_state,final_profile)=self.read_current_profile()?;
    ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
    a.work_ok()?;ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
    Ok(result)
@@ -374,7 +442,7 @@ impl Keys{
  /// Dry-run recursive choices against the current authenticated catalog.
  /// No persistence, engine integration, removal, transfer, or auto-rebase.
  pub fn preview_selection(&self,draft:ManagedSelectionDraft)->Result<ManagedSelectionPreview>{
-   let(state,profile)=existing_profile(&self.state)?;
+   let(state,profile)=self.read_current_profile()?;
    ensure!(state==self.state&&profile==self.profile,"managed profile changed; reopen session");
    let(p,k,a)=(&self.profile,&self.keys,&self.authority);
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
@@ -383,7 +451,7 @@ impl Keys{
    ensure!(draft.context==context,"managed selection draft profile or generation changed");
    let current=object.read_catalog(g,&k.catalog)?;
    let result=managed_selection_preview::preview(context,draft,&current.files(),&current.directories())?;
-   let(final_state,final_profile)=existing_profile(&self.state)?;
+   let(final_state,final_profile)=self.read_current_profile()?;
    ensure!(final_state==self.state&&final_profile==self.profile,"managed profile changed; reopen session");
    a.work_ok()?;ensure!(object.catalog_latest(&k.catalog)?==g,"managed selection catalog changed");
    Ok(result)
@@ -410,7 +478,7 @@ impl Keys{
    ManagedSelectionDraftStatus::new(Some(record),after)
  }
  pub fn execute(&self,other:Action)->Result<serde_json::Value>{
-   let(state,current_profile)=existing_profile(&self.state)?;ensure!(state==self.state&&current_profile==self.profile,"managed profile changed; reopen session");
+   let(state,current_profile)=self.read_current_profile()?;ensure!(state==self.state&&current_profile==self.profile,"managed profile changed; reopen session");
    let(p,k,a)=(&self.profile,&self.keys,&self.authority);let state=&self.state;
    if matches!(&other,Action::Put{..}|Action::MakeDirectory{..}|Action::Rename{..}|Action::Delete{..}){self.ensure_processor_pair_ready()?;}
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
@@ -594,7 +662,7 @@ pub use managed_sync::SyncReport;
  #[test]
  fn managed_direct_materialization_uses_one_private_final_stage_and_never_overwrites()->Result<()>{
   let fixture=tempfile::tempdir()?;let base=fixture.path().canonicalize()?;let workspace=base.join("workspace");security::fixture_inherited_workspace(&workspace)?;let repo=base.join("repo");security::create_private(&repo)?;
-  let id="a".repeat(64);let a=ProfileAuthority{workspace:workspace.clone(),workspace_id:security::identity(&workspace,true)?,repo,repo_id:id.clone(),binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))?,state:None,allow_init:false};
+  let id="a".repeat(64);let a=ProfileAuthority{family:None,workspace:workspace.clone(),workspace_id:security::identity(&workspace,true)?,repo,repo_id:id.clone(),binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))?,state:None,allow_init:false};
   let path="data.bin";let target=workspace.join(path);let stage=workspace.join(format!(".cloudsync-managed-stage-{}.tmp",blake3::hash(path.as_bytes()).to_hex()));let bytes=b"synthetic single final stage";let wanted=||ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
   let mut receipt=None;let got=materialize_from(&a,path,true,&||Ok(()),Some(&mut receipt),|out|{ensure!(stage.exists()&&!target.exists(),"fresh stage not sole candidate");out.write_all(bytes)?;Ok(wanted())})?;assert_eq!(got.blake3,wanted().blake3);assert_eq!(security::identity(&target,false)?,receipt.context("held id missing")?);assert_eq!(fs::read(&target)?,bytes);assert!(!stage.exists());security::private_file(&target)?;
   let before=security::identity(&target,false)?;materialize_from(&a,path,false,&||Ok(()),None,|out|{ensure!(!stage.exists(),"matching destination needlessly staged");out.write_all(bytes)?;Ok(wanted())})?;assert_eq!(security::identity(&target,false)?,before);
@@ -864,7 +932,7 @@ pub(crate) struct ManagedPreviewSessionBoundary<'a>{
 }
 impl ManagedSession {
  fn current_preview_session_facts(&self)->Result<ManagedPreviewSessionFacts>{
-  let (state,current)=existing_profile(&self.state)?;
+  let (state,current)=self.read_current_profile()?;
   ensure!(state==self.state&&current==self.profile,"managed preview session profile changed");
   let p=&self.profile;
   ensure!(self.keys.binding==p.public.binding&&self.keys.parameters==p.public.parameters,
@@ -874,7 +942,7 @@ impl ManagedSession {
   ensure!(g>0,"managed preview authenticated catalog unavailable");
   let c=r.read_catalog(g,&self.keys.catalog)?;
   ensure!(c.generation()==g,"managed preview authenticated catalog generation changed");
-  let (state_after,current_after)=existing_profile(&self.state)?;
+  let (state_after,current_after)=self.read_current_profile()?;
   ensure!(state_after==state&&current_after==current&&r.catalog_latest(&self.keys.catalog)?==g,
     "managed preview session observation changed");
   Ok(ManagedPreviewSessionFacts{session_id:self.preview_session_id.clone(),binding:p.public.binding.clone(),repo_id:p.public.repo_id.clone(),
@@ -960,6 +1028,7 @@ pub(crate) trait ManagedPreviewHttpSessionAuthority:
 }
 struct SessionBoundHttpWitness<W:ManagedPreviewHttpSessionAuthority>{
  state:PathBuf,profile:Profile,facts:ManagedPreviewSessionFacts,
+ family:Arc<ManagedFamilyLease>,
  scope:crate::local_managed_repository::ManagedPreviewScope,owner:W,retired:std::cell::Cell<bool>,
 }
 fn matching_preview_scope(facts:&ManagedPreviewSessionFacts,scope:&crate::local_managed_repository::ManagedPreviewScope)->bool{
@@ -971,7 +1040,7 @@ impl<W:ManagedPreviewHttpSessionAuthority> SessionBoundHttpWitness<W>{
   // Once a logout or scope change has been observed, restoring the old
   // profile or owner record must not resurrect this attachment.
   if self.retired.get(){return false}
-  let live=existing_profile(&self.state).is_ok_and(|(state,profile)|
+  let live=existing_profile_registered(&self.family).is_ok_and(|(state,profile)|
    state==self.state&&profile==self.profile&&matching_preview_scope(&self.facts,&self.scope)&&
    self.owner.current_scope(&self.facts).as_ref()==Some(&self.scope));
   if !live{self.retired.set(true)}
@@ -1027,8 +1096,10 @@ impl ManagedSession{
   ensure!(matching_preview_scope(&facts,&scope)&&server.w.root==self.profile.workspace,
     "managed thumbnail authenticated scope or server workspace mismatch");
   server.w.verify()?;
+  // Keep the same registered owner lease for subsequent HTTP scope checks.
+  let family=self.authority.family.as_ref().context("registered CloudSync family route required")?.clone();
   let witness=SessionBoundHttpWitness{state:self.state,profile:self.profile,
-    facts,scope:scope.clone(),owner,retired:std::cell::Cell::new(false)};
+    family,facts,scope:scope.clone(),owner,retired:std::cell::Cell::new(false)};
   ensure!(witness.current(),"managed thumbnail owner scope revoked");
   let Keys{catalog,manifest,content,binding,parameters}=self.keys;
   ensure!(binding==witness.profile.public.binding&&parameters==witness.profile.public.parameters,
@@ -1234,3 +1305,56 @@ mod managed_preview_http_host_boundary_tests{
   Ok(())
  }
 }
+ #[cfg(all(test,windows))]
+ #[test]
+ fn registered_family_managed_local_actual_roundtrip() -> Result<()> {
+    // A child test process isolates Registry::user and all env-based master
+    // inputs. It exercises actual registration/authority DB, not a mock token.
+    const CHILD:&str="CLOUDSYNC_REGISTERED_MANAGED_FIXTURE_CHILD";
+    if std::env::var_os(CHILD).is_none(){
+      let root=tempfile::Builder::new().prefix("cs-mf-").tempdir()?;
+      let local=root.path().join("app");security::create_private(&local)?;
+      let out=std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact","managed_local_profile::registered_family_managed_local_actual_roundtrip","--nocapture"])
+        .env(CHILD,root.path()).env("LOCALAPPDATA",&local).output()?;
+      ensure!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("REGISTERED_MANAGED_ACTUAL_OK"),
+        "registered managed child failed: {} {}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+      return Ok(())
+    }
+    use crate::{processor_family::ProcessorFamily,processor_family_gate::RegisteredWorkspaceRoute,remote_store::Config};
+    let root=security::existing_dir(&std::env::var_os(CHILD).map(PathBuf::from).context("fixture root")?)?;
+    let a=root.join("a");let b=root.join("b");let sa=root.join("sa");let sb=root.join("sb");let repo=root.join("repo");
+    for dir in [&a,&b]{security::create_private(dir)?;}
+    let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync","options":{"root":repo},"credentials":{}}))?;
+    let plan=|id:&str,w:&Path,s:&Path,fresh:bool,new_repo:bool,cfg:&Config|->Result<ManagedFamilyPreflight>{
+      let route=RegisteredWorkspaceRoute::preflight(id,w,s,"managed-local",false,ProcessorFamily::CloudSync,cfg,fresh)?;
+      ManagedFamilyPreflight::new(route,cfg.clone(),w,s,fresh.then_some(repo.as_path()),"managed-local",fresh,new_repo,fresh)
+    };
+    let master="synthetic registered managed roundtrip";
+    // Wrong family does not create state or a repository.
+    let mut wrong=cfg.clone();wrong.processor_family=ProcessorFamily::Restic;
+    assert!(plan("fixture-a",&a,&sa,true,true,&wrong).is_err());
+    assert!(!sa.exists()&&!repo.exists());
+    std::env::set_var(MASTER_ENV,master);
+    let init=run_registered(plan("fixture-a",&a,&sa,true,true,&cfg)?,Action::Init{workspace:a.clone(),repository:repo.clone(),compression:Compression::Raw,content_crypt:false})?;
+    assert_eq!(init["generation"],1);assert!(sa.join("state.db").is_file());
+    assert!(run(&sa,Action::List).is_err());
+    let original=b"real registered CloudSync local content";
+    let source=a.join("file.bin");let mut f=security::open_move_locked(&source,true)?;f.write_all(original)?;f.sync_all()?;drop(f);
+    std::env::set_var(MASTER_ENV,master);
+    let put=run_registered(plan("fixture-a",&a,&sa,false,false,&cfg)?,Action::Put{path:"file.bin".into(),expected:1})?;
+    assert_eq!(put["status"],"committed");assert_eq!(put["generation"],2);
+    std::env::set_var(MASTER_ENV,"wrong synthetic master");
+    assert!(run_registered(plan("fixture-b",&b,&sb,true,false,&cfg)?,Action::Attach{workspace:b.clone(),repository:repo.clone()}).is_err());
+    assert!(!sb.exists(), "unauthenticated attach created common owner");
+    std::env::set_var(MASTER_ENV,master);
+    let attach=run_registered(plan("fixture-b",&b,&sb,true,false,&cfg)?,Action::Attach{workspace:b.clone(),repository:repo.clone()})?;
+    assert_eq!(attach["generation"],2);assert!(sb.join("state.db").is_file());
+    std::env::set_var(MASTER_ENV,master);
+    let get=run_registered(plan("fixture-b",&b,&sb,false,false,&cfg)?,Action::Get{path:"file.bin".into()})?;
+    assert_eq!(get["status"],"materialized");assert_eq!(fs::read(b.join("file.bin"))?,original);
+    assert!(plan("fixture-b",&b,&sb,false,false,&wrong).is_err());
+    assert_eq!(fs::read(&source)?,original);
+    println!("REGISTERED_MANAGED_ACTUAL_OK");
+    Ok(())
+ }

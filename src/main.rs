@@ -206,7 +206,7 @@ enum Command{
     OrdinaryLocal{#[arg(long)]root:PathBuf,#[arg(long)]peer:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]initialize:bool,#[arg(long)]delete_local:bool,#[arg(long)]delete_remote:bool,#[arg(long)]once:bool,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=1)]policy_revision:u64,#[arg(long)]include:Vec<String>,#[arg(long,default_value_t=1099511627776_u64)]max_file_bytes:u64},
     /// Explicit new private managed Local repository (manual operations; no automatic migration).
     #[cfg(windows)]
-    ManagedLocal{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedLocalCommand},
+    ManagedLocal{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ManagedLocalCommand},
     /// Explicit internal split catalog V3 (new private profile only; first selected file, no legacy migration).
     #[cfg(windows)]
     ManagedSplitV3{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedSplitV3Command},
@@ -1104,6 +1104,32 @@ fn preflight_od_gd_workspace(a:&Args)->Result<Option<(cloudsync::processor_famil
     let route=RegisteredWorkspaceRoute::preflight(profile,root,state,mode,false,ProcessorFamily::CloudSync,&config,a.enroll_processor_family)?;
     Ok(Some((route,config)))
 }
+#[cfg(windows)]
+fn preflight_managed_workspace(a:&Args)->Result<Option<cloudsync::managed_local_profile::ManagedFamilyPreflight>>{
+    use cloudsync::{managed_local_profile::ManagedFamilyPreflight,processor_family_gate::RegisteredWorkspaceRoute};
+    let (root,state,storage,creation)=match &a.command{
+        Command::ManagedLocal{root,state,storage,command}=>{
+            let c=match command{
+                ManagedLocalCommand::Init{workspace,repository,..}=>Some((workspace,repository,true,true)),
+                ManagedLocalCommand::Attach{workspace,repository,..}=>Some((workspace,repository,false,true)),
+                _=>None,
+            };(root,state,storage,c)
+        },
+        _=>return Ok(None),
+    };
+    ensure!(!a.transition_cloud_mode,"Managed local has no CF online-only mode transition");
+    ensure!(creation.is_some()==a.enroll_processor_family,"Managed creation requires explicit enrollment; existing operations require an existing owner");
+    if a.enroll_processor_family{ensure!(a.processor_family.as_deref()==Some("cloudsync"),"explicit CloudSync processor family required");}
+    let (repo,fresh_repository,empty)=if let Some((workspace,repo,fresh,empty))=creation{
+        ensure!(workspace.canonicalize()?==root.canonicalize()?,"Managed creation workspace differs from registered root");
+        (Some(repo.as_path()),fresh,empty)
+    }else{(None,false,false)};
+    let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered Managed workspace profile required"))?;
+    let config=cloudsync::remote_store::Config::read(storage)?;
+    config.require_processor_family(ProcessorFamily::CloudSync)?;
+    let route=RegisteredWorkspaceRoute::preflight(profile,root,state,"managed-local",false,ProcessorFamily::CloudSync,&config,a.enroll_processor_family)?;
+    Ok(Some(ManagedFamilyPreflight::new(route,config,root,state,repo,"managed-local",a.enroll_processor_family,fresh_repository,empty)?))
+}
 fn preflight_restic_workspace(a:&Args,config:&cloudsync::remote_store::Config,password:&str)->Result<Option<cloudsync::restic::RegisteredWorkspaceRoute>>{
     use cloudsync::restic::RegisteredWorkspaceRoute;
     let Command::Restic{command,..}=&a.command else{return Ok(None)};
@@ -1174,6 +1200,11 @@ fn run()->Result<()>{
         }else if native{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
+        }else if {
+            #[cfg(windows)] {matches!(&a.command,Command::ManagedLocal{..})}
+            #[cfg(not(windows))] {false}
+        }{
+            ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Managed workspace requires CloudSync family");
         }else if matches!(&a.command,Command::OneDrive{..}|Command::GoogleDrive{..}){
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Drive workspace requires CloudSync family");
         }else if matches!(&a.command,Command::Wps{..}|Command::WpsDetach{..}|Command::WpsSeedOnlyReconcile{..}|
@@ -1201,6 +1232,8 @@ fn run()->Result<()>{
     let native_workspace_route=preflight_native_workspace(&a)?;
     let mut wps_workspace_route=preflight_wps_workspace(&a)?;
     let od_gd_workspace_route=preflight_od_gd_workspace(&a)?;
+    #[cfg(windows)]
+    let mut managed_workspace_route=preflight_managed_workspace(&a)?;
     let direct_workspace_route=preflight_direct_workspace(&a)?;
     if matches!(&a.command,Command::DirectS3Route(_)){
         let Command::DirectS3Route(args)=a.command else{unreachable!()};
@@ -1596,24 +1629,27 @@ fn run()->Result<()>{
         println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_before_attempt","marker2 ordinary owner/control changed before submission; stage may remain, inspect");ensure!(out["status"]!="held_control_receipt_unknown","marker2 ordinary control receipt unknown; inspect current status");ensure!(out["status"]!="held_wake_receipt_unknown","marker2 ordinary wake receipt unknown; inspect, do not replay");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
     }
     #[cfg(windows)]
-    if let Command::ManagedLocal{state,command}=&a.command{
+    if let Command::ManagedLocal{command,..}=&a.command{
+        let mut take=||managed_workspace_route.take().ok_or_else(||anyhow::anyhow!("Managed workspace family route unavailable"));
+        // Owner is acquired only by the actual registered action after its
+        // complete input preflight; no second Workspace open by pathname.
         let out=match command{
-            ManagedLocalCommand::SelectionTree{parent,generation,offset,page_size}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.selection_tree_json(parent,*generation,*offset,*page_size)?,
+            ManagedLocalCommand::SelectionTree{parent,generation,offset,page_size}=>cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.selection_tree_json(parent,*generation,*offset,*page_size)?,
             ManagedLocalCommand::WorkspaceSelectionTree{parent,generation,profile_scope,local_inventory,offset,page_size}=>{
                 let context=managed_workspace_context(generation.as_deref(),profile_scope.as_deref(),local_inventory.as_deref())?;
                 let(offset,page_size)=managed_workspace_page(offset,page_size)?;
                 ensure!(offset==0||context.is_some(),"managed workspace continuation needs exact context");
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.workspace_selection_tree_json(parent,context.as_ref(),offset,page_size)?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.workspace_selection_tree_json(parent,context.as_ref(),offset,page_size)?
             },
             ManagedLocalCommand::WorkspaceSelectionPreview=>{
                 let draft=managed_workspace_draft_read(std::io::stdin().lock())?;
-                serde_json::to_value(cloudsync::managed_local_profile::ManagedSession::open(state)?.preview_workspace_selection(draft)?)?
+                serde_json::to_value(cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.preview_workspace_selection(draft)?)?
             },
             ManagedLocalCommand::WorkspaceSelectionTreeProof{parent,generation,profile_scope,local_inventory,offset,page_size}=>{
                 let context=managed_workspace_context(generation.as_deref(),profile_scope.as_deref(),local_inventory.as_deref())?;
                 let(offset,page_size)=managed_workspace_page(offset,page_size)?;
                 ensure!(offset==0||context.is_some(),"managed workspace continuation needs exact context");
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.workspace_selection_tree_proof_json(parent,context.as_ref(),offset,page_size)?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.workspace_selection_tree_proof_json(parent,context.as_ref(),offset,page_size)?
             },
             ManagedLocalCommand::WorkspaceSelectionPreviewProof=>{
                 let bytes=managed_workspace_draft_bytes(std::io::stdin().lock())?;
@@ -1621,34 +1657,34 @@ fn run()->Result<()>{
                 // opening any profile/session. The backend proof independently
                 // parses the same exact bytes and hashes those bytes itself.
                 managed_workspace_draft_read(bytes.as_slice())?;
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.preview_workspace_selection_proof(&bytes)?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.preview_workspace_selection_proof(&bytes)?
             },
-            ManagedLocalCommand::WorkspaceSelectionActiveStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.active_selection_status()?,
+            ManagedLocalCommand::WorkspaceSelectionActiveStatus=>cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.active_selection_status()?,
             ManagedLocalCommand::WorkspaceSelectionActiveReview=>{
                 let raw=managed_workspace_draft_bytes(std::io::stdin().lock())?;managed_workspace_draft_read(raw.as_slice())?;
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.review_active_selection(&raw)?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.review_active_selection(&raw)?
             },
             ManagedLocalCommand::WorkspaceSelectionActiveConfirm{expected_revision,submitted_blake3,review_blake3,restore_all,execute}=>{
                 ensure!(*execute&&managed_workspace_digest(submitted_blake3)&&managed_workspace_digest(review_blake3),"explicit active selection confirmation hashes and execution required");
                 let raw=managed_workspace_draft_bytes(std::io::stdin().lock())?;let draft=managed_workspace_draft_read(raw.as_slice())?;
                 ensure!(matches!(&draft.selection,cloudsync::allow_roots::Selection::All)==*restore_all,"explicit restore-all confirmation must match draft");
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.confirm_active_selection(&raw,*expected_revision,submitted_blake3,review_blake3,*restore_all)?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.confirm_active_selection(&raw,*expected_revision,submitted_blake3,review_blake3,*restore_all)?
             },
             ManagedLocalCommand::SelectedSyncFreshOnce{path,expected_revision,expected_generation,execute}=>{
                 ensure!(*execute&&*expected_revision>0,"explicit selected fresh sync execution and revision required");
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.selected_sync_fresh_once(path,*expected_revision,*expected_generation)?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.selected_sync_fresh_once(path,*expected_revision,*expected_generation)?
             },
             ManagedLocalCommand::SelectedSyncFreshBatch{expected_revision,expected_generation,execute}=>{
                 ensure!(*execute&&*expected_revision>0,"explicit selected fresh batch execution and revision required");
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.selected_sync_fresh_batch(*expected_revision,*expected_generation)?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.selected_sync_fresh_batch(*expected_revision,*expected_generation)?
             },
-            ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.read_packed_preview_json(path)?,
-            ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
-            ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
-            ManagedLocalCommand::ProcessorPolicyGet{target}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_get(target.as_deref())?,
+            ManagedLocalCommand::Preview{path}=>cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.read_packed_preview_json(path)?,
+            ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.packed_preview_capabilities()?,
+            ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.native_preview_deployment_status()?,
+            ManagedLocalCommand::ProcessorPolicyGet{target}=>cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.processor_policy_get(target.as_deref())?,
             ManagedLocalCommand::ProcessorPolicySetRule{expected_revision,expected_split_revision,kind,path,compression,compression_level,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_rule_with_pack(ppc::ProcessorRuleEditInput{
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.processor_policy_set_rule_with_pack(ppc::ProcessorRuleEditInput{
                     compression_level:*compression_level,
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
@@ -1662,7 +1698,7 @@ fn run()->Result<()>{
             },
             ManagedLocalCommand::ProcessorPolicyRemoveRule{expected_revision,expected_split_revision,kind,path,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_remove_rule(*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.processor_policy_remove_rule(*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
             },
             ManagedLocalCommand::ProcessorPolicySetDefault{expected_revision,expected_split_revision,compression,compression_level,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
@@ -1670,7 +1706,7 @@ fn run()->Result<()>{
                 let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
                 let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
                 let sp=match ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_default_with_pack(ppc::ProcessorDefaultEditInput{
+                cloudsync::managed_local_profile::ManagedSession::open_registered(take()?.open_existing()?)?.processor_policy_set_default_with_pack(ppc::ProcessorDefaultEditInput{
                     compression_level:*compression_level,
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
@@ -1686,13 +1722,13 @@ fn run()->Result<()>{
                     ManagedFreshRawPartProfile::Legacy64KiB=>P::Legacy64KiB,
                     ManagedFreshRawPartProfile::Standard4MiB=>P::Standard4MiB,
                 };
-                let report=cloudsync::managed_local_profile::run_fresh_raw_export(
-                    state,path,*expected,root,journal,selected,*max_operation_bytes,*execute)?;
+                let report=cloudsync::managed_local_profile::run_fresh_raw_export_registered(
+                    take()?.open_existing()?,path,*expected,root,journal,selected,*max_operation_bytes,*execute)?;
                 println!("{}",serde_json::to_string(&report)?);
                 ensure!(report.committed(),"fresh raw export uncertain after attempt; retain journal and do not replay");
                 return Ok(());
             },
-            other=>cloudsync::managed_local_profile::run(state,other.action())?,
+            other=>cloudsync::managed_local_profile::run_registered(take()?,other.action())?,
         };
         println!("{}",serde_json::to_string(&out)?);
         if matches!(command,ManagedLocalCommand::SelectedSyncFreshBatch{..}){
@@ -2435,13 +2471,13 @@ fn on_cli_stack(f:impl FnOnce()+Send+'static){
 #[test]
 fn managed_active_selection_cli_explicit_confirmation_and_restore(){
  on_cli_stack(||{
- let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-status"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveStatus,..}));
- let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-review"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveReview,..}));
+ let a=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-active-status"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveStatus,..}));
+ let a=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-active-review"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveReview,..}));
  let raw="a".repeat(64);let proof="b".repeat(64);
- let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-blake3",&raw,"--review-blake3",&proof,"--restore-all","--execute"]).unwrap();
+ let a=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-blake3",&raw,"--review-blake3",&proof,"--restore-all","--execute"]).unwrap();
  assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveConfirm{expected_revision:1,restore_all:true,execute:true,..},..}));
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-blake3",&raw,"--execute"]).is_err());
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-review","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-blake3",&raw,"--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-active-review","--execute"]).is_err());
  });
 }
 
@@ -2449,14 +2485,14 @@ fn managed_active_selection_cli_explicit_confirmation_and_restore(){
 #[test]
 fn managed_selected_fresh_cli_requires_exact_revision_generation_and_no_full_fallback(){
  on_cli_stack(||{
- let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-revision","1","--expected-generation","2","--execute"]).unwrap();
+ let a=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-revision","1","--expected-generation","2","--execute"]).unwrap();
  assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectedSyncFreshOnce{path,expected_revision:1,expected_generation:2,execute:true},..}if path=="Included/file.txt"));
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-generation","2","--execute"]).is_err());
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-revision","1","--expected-generation","2","--publish-previews"]).is_err());
- let batch=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--expected-generation","2","--execute"]).unwrap();
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-generation","2","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selected-sync-fresh-once","--path","Included/file.txt","--expected-revision","1","--expected-generation","2","--publish-previews"]).is_err());
+ let batch=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--expected-generation","2","--execute"]).unwrap();
  assert!(matches!(batch.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectedSyncFreshBatch{expected_revision:1,expected_generation:2,execute:true},..}));
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--execute"]).is_err());
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--expected-generation","2","--path","Excluded/file"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selected-sync-fresh-batch","--expected-revision","1","--expected-generation","2","--path","Excluded/file"]).is_err());
  });
 }
 
@@ -2464,11 +2500,11 @@ fn managed_selected_fresh_cli_requires_exact_revision_generation_and_no_full_fal
 #[test]
 fn managed_local_cold_preview_commands_parse_without_changing_sync_contract(){
  on_cli_stack(||{
- let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","preview","--path","Projects/Docs/file.pdf"]).unwrap();
+ let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","preview","--path","Projects/Docs/file.pdf"]).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::Preview{path},..} if path=="Projects/Docs/file.pdf"));
- let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","preview-capabilities"]).unwrap();
+ let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","preview-capabilities"]).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::PreviewCapabilities,..}));
- let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","sync-once"]).unwrap();
+ let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","sync-once"]).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SyncOnce{publish_previews:false},..}));
  });
 }
@@ -2477,20 +2513,20 @@ fn managed_local_cold_preview_commands_parse_without_changing_sync_contract(){
 #[test]
 fn native_preview_deployment_inspection_is_explicit_and_has_no_grant_flags() {
  on_cli_stack(||{
-    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status"]).unwrap();
+    let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","native-preview-deployment-status"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::NativePreviewDeploymentStatus,..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","native-preview-deployment-status","--package-digest","fixture"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","native-preview-deployment-status","--package-digest","fixture"]).is_err());
  });
 }
 #[cfg(all(test,windows))]
 #[test]
 fn managed_local_logical_tree_is_explicit_read_only_cli(){
  on_cli_stack(||{
-    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree"]).unwrap();
+    let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selection-tree"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectionTree{parent,generation:None,offset:0,page_size:128},..} if parent.is_empty()));
-    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree","--parent","资料","--generation","7","--offset","128","--page-size","256"]).unwrap();
+    let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selection-tree","--parent","资料","--generation","7","--offset","128","--page-size","256"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::SelectionTree{parent,generation:Some(7),offset:128,page_size:256},..} if parent=="资料"));
-    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","selection-tree","--commit"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","selection-tree","--commit"]).is_err());
  });
 }
 
@@ -2498,7 +2534,7 @@ fn managed_local_logical_tree_is_explicit_read_only_cli(){
 #[test]
 fn managed_workspace_tree_cli_context_and_page_are_bounded_read_only(){
  on_cli_stack(||{
-    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-tree"]).unwrap();
+    let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-tree"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionTree{parent,generation:None,profile_scope:None,local_inventory:None,offset,page_size},..}if parent.is_empty()&&offset=="0"&&page_size=="128"));
     assert!(managed_workspace_context(None,None,None).unwrap().is_none());
     let hash="a".repeat(64);let inventory="b".repeat(64);
@@ -2509,8 +2545,8 @@ fn managed_workspace_tree_cli_context_and_page_are_bounded_read_only(){
     assert_eq!(managed_workspace_context(Some("private-value"),Some(&hash),Some(&inventory)).unwrap_err().to_string(),"invalid managed workspace observation context");
     assert_eq!(managed_workspace_page("10","256").unwrap(),(10,256));
     assert!(managed_workspace_page("16385","256").is_err());assert!(managed_workspace_page("0","257").is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-tree","--commit"]).is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-preview","--save"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-tree","--commit"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-preview","--save"]).is_err());
  });
 }
 #[cfg(all(test,windows))]
@@ -2518,7 +2554,7 @@ fn managed_workspace_tree_cli_context_and_page_are_bounded_read_only(){
 fn managed_workspace_draft_cli_stdin_is_bounded_strict_and_redacted(){
  on_cli_stack(||{
     use std::io::Read;
-    let args=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-preview"]).unwrap();
+    let args=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-preview"]).unwrap();
     assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionPreview,..}));
     let scope="a".repeat(64);let inventory="b".repeat(64);
     let bytes=serde_json::to_vec(&serde_json::json!({"context":{"schema":1,"catalog":{"schema":1,"profile_scope":scope,"generation":7},"local_inventory":inventory},"selection":{"mode":"only","value":["Local"]}})).unwrap();
@@ -2537,11 +2573,11 @@ fn managed_workspace_draft_cli_stdin_is_bounded_strict_and_redacted(){
 #[test]
 fn managed_workspace_proof_cli_is_additive_read_only_and_preserves_exact_input_bytes(){
  on_cli_stack(||{
-    let tree=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-tree-proof"]).unwrap();
+    let tree=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-tree-proof"]).unwrap();
     assert!(matches!(tree.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionTreeProof{..},..}));
-    let preview=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-preview-proof"]).unwrap();
+    let preview=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-preview-proof"]).unwrap();
     assert!(matches!(preview.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionPreviewProof,..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-preview-proof","--commit"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","workspace-selection-preview-proof","--commit"]).is_err());
     let raw=b" { \"selection\": \"synthetic\" } \r\n";
     assert_eq!(managed_workspace_draft_bytes(raw.as_slice()).unwrap(),raw);
     assert_eq!(managed_workspace_draft_read(raw.as_slice()).unwrap_err().to_string(),"invalid managed workspace draft JSON");
@@ -2554,7 +2590,7 @@ fn managed_workspace_proof_cli_is_additive_read_only_and_preserves_exact_input_b
 #[test]
 fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profile(){
  on_cli_stack(||{
- let base=["cloudsync","managed-local","--state","fixture","fresh-raw-export","--path","fresh.bin",
+ let base=["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","fresh-raw-export","--path","fresh.bin",
   "--expected","1","--root","D:\\fixture\\wire","--journal","D:\\fixture\\journal",
   "--part-profile","legacy-64-kib","--max-operation-bytes","2097152"];
  assert!(Args::try_parse_from(base).is_err());
@@ -2568,7 +2604,7 @@ fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profil
   part_profile:ManagedFreshRawPartProfile::Standard4MiB,execute:true,..},..}));
  exact[14]="16-mib";
  assert!(Args::try_parse_from(exact).is_err());
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","sync-once","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","sync-once","--execute"]).is_err());
  });
 }
 
@@ -2629,7 +2665,7 @@ fn managed_split_v3_explicit_cli_is_distinct_and_requires_execute(){
  assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin","--part-profile","standard-16-mib","--execute"]).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin"]).is_err());
  assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::SyncFirst{path,execute:true},..} if path=="fresh.bin"));
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","state","sync-first","--path","fresh.bin","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-first","--path","fresh.bin","--execute"]).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
  assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::ReadFirst{path,execute:true,..},..} if path=="fresh.bin"));
  });
@@ -2659,11 +2695,11 @@ fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
  assert!(matches!(cap.command,Command::ProcessorPolicyCapabilities));
  let old=Args::try_parse_from(["cloudsync","transport-capabilities"]).unwrap();
  assert!(matches!(old.command,Command::TransportCapabilities));
- let get=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","processor-policy-get","--target","Docs/item.bin"]).unwrap();
+ let get=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","processor-policy-get","--target","Docs/item.bin"]).unwrap();
  assert!(matches!(get.command,Command::ManagedLocal{command:ManagedLocalCommand::ProcessorPolicyGet{target:Some(path)},..}if path=="Docs/item.bin"));
- let set=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","processor-policy-set-rule","--expected-revision","3","--expected-split-revision","1","--kind","file","--path","Docs/item.bin","--compression","zstd","--content-crypt","on","--split","inherit"]).unwrap();
+ let set=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","processor-policy-set-rule","--expected-revision","3","--expected-split-revision","1","--kind","file","--path","Docs/item.bin","--compression","zstd","--content-crypt","on","--split","inherit"]).unwrap();
  assert!(matches!(set.command,Command::ManagedLocal{command:ManagedLocalCommand::ProcessorPolicySetRule{expected_revision:3,expected_split_revision:1,kind,path,compression,content_crypt,split,..},..} if kind=="file"&&path=="Docs/item.bin"&&compression=="zstd"&&content_crypt=="on"&&split=="inherit"));
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","processor-policy-set-rule","--kind","file","--path","Docs/item.bin"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","processor-policy-set-rule","--kind","file","--path","Docs/item.bin"]).is_err());
  assert!(Args::try_parse_from(["cloudsync","processor-policy-capabilities","--root","fixture"]).is_err());
  let ordinary=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","get"]).unwrap();
  assert!(matches!(ordinary.command,Command::ProcessorPolicy{storage:None,command:WorkspaceProcessorPolicyCommand::Get{target:None},..}));
@@ -2912,4 +2948,12 @@ fn restic_family_init_requires_explicit_selection_and_rejects_workspace_enroll()
     let args=Args::try_parse_from(["cloudsync","--processor-family","restic","--enroll-processor-family","restic","--storage","missing.json","init"])?;
     assert!(preflight_restic_workspace(&args,&cfg,"synthetic-native-password").is_err());
     Ok(())
+}
+
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_cli_requires_explicit_root_and_storage(){
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","list"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-local","--root","r","--state","s","--storage","config.json","list"]).is_ok());
 }

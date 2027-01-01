@@ -1,4 +1,4 @@
-use super::{run,Action,Compression,MASTER_ENV,ManagedSession};
+use super::{run_registered,Action,Compression,MASTER_ENV,ManagedSession,ManagedFamilyPreflight,ManagedFamilyLease};
 use crate::managed_local_security;
 use std::{fs,path::{Path,PathBuf},process::Command};
 const MASTER:&str="synthetic auto managed sync master";
@@ -14,6 +14,25 @@ fn fixture_root(match_stage_acl:bool)->PathBuf{
 }
 fn bytes(label:&str,n:usize)->Vec<u8>{format!("synthetic sync actual {label}\r\n").as_bytes().iter().cycle().copied().take(n).collect()}
 fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{managed_local_security::fixture_write_owned_file(p.as_ref(),b.as_ref())}
+fn fixture_plan(state:&Path,fresh:bool,new_repo:bool)->anyhow::Result<ManagedFamilyPreflight>{
+ let root=state.parent().unwrap();
+ let (id,workspace)=match state.file_name().and_then(|n|n.to_str()){
+  Some("state-a")=>("fixture-a",root.join("workspace-a")),
+  Some("state-b")=>("fixture-b",root.join("workspace-b")),
+  _=>anyhow::bail!("fixture state scope"),
+ };
+ let repo=root.join("repo");
+ let cfg:crate::remote_store::Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync","options":{"root":repo},"credentials":{}}))?;
+ let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight(id,&workspace,state,"managed-local",false,crate::processor_family::ProcessorFamily::CloudSync,&cfg,fresh)?;
+ ManagedFamilyPreflight::new(route,cfg,&workspace,state,fresh.then_some(repo.as_path()),"managed-local",fresh,new_repo,fresh)
+}
+fn run(state:&Path,action:Action)->anyhow::Result<serde_json::Value>{
+ let fresh=matches!(&action,Action::Init{..}|Action::Attach{..});
+ let new_repo=matches!(&action,Action::Init{..});
+ run_registered(fixture_plan(state,fresh,new_repo)?,action)
+}
+fn fixture_lease(state:&Path)->anyhow::Result<ManagedFamilyLease>{fixture_plan(state,false,false)?.open_existing()}
+fn fixture_open(state:&Path)->anyhow::Result<ManagedSession>{ManagedSession::open_registered(fixture_lease(state)?)}
 #[test]fn sync_worker(){
  let Some(p)=std::env::var_os("CS_OWN_SYNC_ROOT")else{return};let r=PathBuf::from(p).canonicalize().unwrap();assert_eq!(r.parent(),Some(std::env::temp_dir().canonicalize().unwrap().as_path()));assert!(r.file_name().and_then(|x|x.to_str()).is_some_and(|x|x.starts_with("dot-cs-managed-sync-")));
  let mode=std::env::var("CS_OWN_SYNC_MODE").unwrap();let a=r.join("state-a");let b=r.join("state-b");
@@ -21,24 +40,24 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
- "selected-explicit-missing-anchor-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_missing_anchor_hold().unwrap(),
- "selected-ack-rollback-a"=>ManagedSession::open(&a).unwrap().fixture_selected_ack_rollback().unwrap(),
- "active-user-confirm-roundtrip-a"=>ManagedSession::open(&a).unwrap().fixture_active_user_confirmation_roundtrip().unwrap(),
- "selected-explicit-upload-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_route("Included/local.txt").unwrap(),
- "selected-batch-a"=>ManagedSession::open(&a).unwrap().fixture_selected_batch().unwrap(),
- "selected-explicit-download-a"=>ManagedSession::open(&a).unwrap().fixture_selected_explicit_route("Included/remote.txt").unwrap(),
- "selected-fresh-download-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_remote_download().unwrap(),
- "selected-fresh-upload-a"=>ManagedSession::open(&a).unwrap().fixture_selected_fresh_local_upload().unwrap(),
+ "selected-explicit-missing-anchor-a"=>fixture_open(&a).unwrap().fixture_selected_explicit_missing_anchor_hold().unwrap(),
+ "selected-ack-rollback-a"=>fixture_open(&a).unwrap().fixture_selected_ack_rollback().unwrap(),
+ "active-user-confirm-roundtrip-a"=>fixture_open(&a).unwrap().fixture_active_user_confirmation_roundtrip().unwrap(),
+ "selected-explicit-upload-a"=>fixture_open(&a).unwrap().fixture_selected_explicit_route("Included/local.txt").unwrap(),
+ "selected-batch-a"=>fixture_open(&a).unwrap().fixture_selected_batch().unwrap(),
+ "selected-explicit-download-a"=>fixture_open(&a).unwrap().fixture_selected_explicit_route("Included/remote.txt").unwrap(),
+ "selected-fresh-download-a"=>fixture_open(&a).unwrap().fixture_selected_fresh_remote_download().unwrap(),
+ "selected-fresh-upload-a"=>fixture_open(&a).unwrap().fixture_selected_fresh_local_upload().unwrap(),
  "selected-fresh-upload-read-b"=>run(&b,Action::Get{path:"Included/local.txt".into()}).unwrap(),
- "selected-pass-witness-a"=>ManagedSession::open(&a).unwrap().fixture_selected_pass_witness_short_borrows().unwrap(),
- "active-scope-store-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_store_review_and_reopen().unwrap(),
- "active-scope-preflight-hold-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_preflight_hold().unwrap(),
+ "selected-pass-witness-a"=>fixture_open(&a).unwrap().fixture_selected_pass_witness_short_borrows().unwrap(),
+ "active-scope-store-a"=>fixture_open(&a).unwrap().fixture_active_selection_store_review_and_reopen().unwrap(),
+ "active-scope-preflight-hold-a"=>fixture_open(&a).unwrap().fixture_active_selection_preflight_hold().unwrap(),
  "catalog-stale-put-a"=>{
   let w:serde_json::Value=serde_json::from_slice(&fs::read(r.join("catalog-actions-fixture.json")).unwrap()).unwrap();
   run(&a,Action::Put{path:"course/file.txt".into(),expected:w["generation"].as_u64().unwrap()}).unwrap()
  },
  "catalog-final-actions-b"=>{
-  let w:serde_json::Value=serde_json::from_slice(&fs::read(r.join("catalog-actions-fixture.json")).unwrap()).unwrap();let session=ManagedSession::open(&b).unwrap();
+  let w:serde_json::Value=serde_json::from_slice(&fs::read(r.join("catalog-actions-fixture.json")).unwrap()).unwrap();let session=fixture_open(&b).unwrap();
   let generation=w["generation"].as_u64().unwrap();let logical=w["logical"].as_str().unwrap().to_owned();let proposal=w["proposal"].as_str().unwrap().to_owned();
   let get=session.execute(Action::Get{path:"course/file.txt".into()}).unwrap();
   let history=session.execute(Action::History{generation,id:logical.clone(),output:"history.bin".into()}).unwrap();
@@ -50,7 +69,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
   serde_json::json!({"get":get,"history":history,"proposal":proposal_result,"conflicts_preserved":conflict&&proposal_conflict})
  },
  "workspace-selection-union-b"=>{
-  let s=ManagedSession::open(&b).unwrap();
+  let s=fixture_open(&b).unwrap();
   let first=s.workspace_selection_tree_json("",None,0,2).unwrap();
   let context:super::ManagedWorkspaceContext=serde_json::from_value(first["context"].clone()).unwrap();
   let second=s.workspace_selection_tree_json("",Some(&context),2,2).unwrap();
@@ -63,7 +82,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
    selection:crate::allow_roots::Selection::All}).err().is_some_and(|e|e.to_string()=="managed workspace draft context changed; review again");
   serde_json::json!({"first":first,"second":second,"shared":shared,"local":local,"preview":preview,"drift":drift})
  },
- "native-deployment-status-a"=>ManagedSession::open(&a).unwrap().native_preview_deployment_status().unwrap(),
+ "native-deployment-status-a"=>fixture_open(&a).unwrap().native_preview_deployment_status().unwrap(),
  "gated-preview-session-revocation-a"=>{
   use super::resident_owner::{ItemRequest,ItemApproval,ResidentPreviewHost,RevocationGate};
   struct NoApproval;
@@ -71,7 +90,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
    fn current_approval(&self,_:&ItemRequest)->Option<ItemApproval>{panic!("status-only fixture reached a renderer")}
   }
   let gate=RevocationGate::new();
-  let session=ManagedSession::open_with_preview_host_and_gate(&a,Box::new(NoApproval),gate.clone()).unwrap();
+  let session=ManagedSession::open_registered_with_preview_host_and_gate(fixture_lease(&a).unwrap(),Box::new(NoApproval),gate.clone()).unwrap();
   let before=session.execute(Action::List).unwrap();
   assert_eq!(session.packed_preview_capabilities().unwrap()["native_worker_status"],"item_authorization_required");
   assert_eq!(session.native_preview_deployment_status().unwrap()["image_previews_available"],true);
@@ -81,20 +100,20 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
    session.read_packed_preview_json("never-read.png")].into_iter().all(|r|r.err().is_some_and(|e|e.to_string()=="managed preview session authority revoked"));
   // The profile master is consumed by the first open. Check this session's
   // ordinary List independently, and use a separate worker for a fresh open.
-  let ordinary_list=session.execute(Action::List).unwrap()==before;
-  let already_revoked_denied=ManagedSession::open_with_preview_host_and_gate(&a,Box::new(NoApproval),gate)
+  let ordinary_list=session.execute(Action::List).unwrap()==before;drop(session);
+  let already_revoked_denied=ManagedSession::open_registered_with_preview_host_and_gate(fixture_lease(&a).unwrap(),Box::new(NoApproval),gate)
    .err().is_some_and(|e|e.to_string()=="managed preview session gate already revoked");
   serde_json::json!({"all_preview_routes_denied":denied,"ordinary_list_unchanged":ordinary_list,
    "already_revoked_denied":already_revoked_denied})
  },
  "fresh-ungated-preview-session-a"=>{
-  let ordinary=ManagedSession::open(&a).unwrap();
+  let ordinary=fixture_open(&a).unwrap();
   serde_json::json!({"capabilities":ordinary.packed_preview_capabilities().unwrap(),"list":ordinary.execute(Action::List).unwrap()})
  },
  #[cfg(feature="resident-preview-worker")]
  "native-activation-mismatched-repository-a"=>{
   use super::resident_owner::{SharedNativePublicationGrant,RevocationGate,WorkerResourceBudgets};
-  let s=ManagedSession::open(&a).unwrap();
+  let s=fixture_open(&a).unwrap();
   let grant=SharedNativePublicationGrant{repository:"0".repeat(64),shared_scope:"1".repeat(64),
    generation:1,shared_policy_digest:"2".repeat(64),package_digest:"3".repeat(64)};
   let install_parent=r.join("must-not-be-created");
@@ -103,11 +122,11 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
   serde_json::json!({"denied":err.to_string()=="native preview owner grant belongs to a different repository","installation_absent":!install_parent.exists()})
  },
  "scoped-previews-a"=>{
-   let s=ManagedSession::open(&a).unwrap();
+   let s=fixture_open(&a).unwrap();
    s.fixture_sync_scoped_with_previews(crate::allow_roots::Selection::Only(vec!["Included".into()])).unwrap()
  },
  "scoped-preview-cold-b"=>{
-   let s=ManagedSession::open(&b).unwrap();
+   let s=fixture_open(&b).unwrap();
    crate::local_managed_repository::fixture_reset_preview_access_counts();
    let summary=s.inspect_preview_pack_summary().unwrap();
    let admitted=s.read_packed_preview_json("Included/photo.png").unwrap();
@@ -142,19 +161,19 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
    }
   }
   let calls=Arc::new(AtomicUsize::new(0));
-  let session=ManagedSession::open_with_preview_host(&a,Box::new(Deny(calls.clone()))).unwrap();
+  let session=ManagedSession::open_registered_with_preview_host(fixture_lease(&a).unwrap(),Box::new(Deny(calls.clone()))).unwrap();
   let result=session.execute(Action::SyncOnceWithPreviews).unwrap();
   assert_eq!(calls.load(Ordering::SeqCst),2);
   result
  },
  "root-shallow-preview-cold-b"=>{
-   let s=ManagedSession::open(&b).unwrap();crate::local_managed_repository::fixture_reset_preview_access_counts();
+   let s=fixture_open(&b).unwrap();crate::local_managed_repository::fixture_reset_preview_access_counts();
    let summary=s.inspect_preview_pack_summary().unwrap();let top=s.read_packed_preview_json("top.png").unwrap();let leaf=s.read_packed_preview_json("Photos/leaf.png").unwrap();
    let (original,ranges)=crate::local_managed_repository::fixture_preview_access_counts();
    serde_json::json!({"summary":summary,"top":top,"leaf":leaf,"original":original,"ranges":ranges})
  },
  "cold-preview-b"=>{
-  let s=ManagedSession::open(&b).unwrap();
+  let s=fixture_open(&b).unwrap();
   crate::local_managed_repository::fixture_reset_preview_access_counts();
   let got=s.read_packed_preview("Projects/Docs/photo.png");
   let (original,ranges)=crate::local_managed_repository::fixture_preview_access_counts();
@@ -166,7 +185,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
   serde_json::json!({"pixel":pixel,"original":original,"ranges":ranges})
  },
  "cold-preview-wire-b"=>{
-  let s=ManagedSession::open(&b).unwrap();
+  let s=fixture_open(&b).unwrap();
   let caps=s.packed_preview_capabilities().unwrap();
   crate::local_managed_repository::fixture_reset_preview_access_counts();
   let received=s.read_packed_preview_json("Projects/Docs/photo.png").unwrap();
@@ -177,11 +196,11 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "profiled-sync-a"=>{let (report,counts)=super::managed_sync::with_sync_counts(||run(&a,Action::SyncOnce)).unwrap();serde_json::json!({"report":report,"counts":counts})},
  "sync-b"=>run(&b,Action::SyncOnce).unwrap(),
  "scoped-files-b"=>{
-   let s=ManagedSession::open(&b).unwrap();
+   let s=fixture_open(&b).unwrap();
    serde_json::to_value(s.fixture_sync_once_scoped_files(crate::allow_roots::Selection::Only(vec!["Included".into()])).unwrap()).unwrap()
  },
  "scoped-dirs-b"|"scope-pending-dir-b"|"scope-moved-dir-b"=>{
-   let s=ManagedSession::open(&b).unwrap();
+   let s=fixture_open(&b).unwrap();
    let selection=crate::allow_roots::Selection::Only(vec!["Included".into(),"LocalTransit/Included".into(),"RemoteTransit/Included".into()]);
    let result=s.fixture_sync_once_scoped_directories(selection);
    if mode=="scope-pending-dir-b"{serde_json::json!({"held":result.err().is_some_and(|e|e.to_string()=="managed scope affects unresolved upload")})}
@@ -189,11 +208,11 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
    else{serde_json::to_value(result.unwrap()).unwrap()}
  },
  "put-legacy-implicit-a"=>{
-   let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
+   let s=fixture_open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
    s.execute(Action::Put{path:"LegacyImplicit/Child/legacy.txt".into(),expected:g}).unwrap()
  },
  "put-legacy-transit-a"=>{
-   let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
+   let s=fixture_open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
    let omitted=s.execute(Action::Put{path:"LegacyTransit/Omitted/hidden.txt".into(),expected:g}).unwrap();
    assert_eq!(omitted["status"],"committed");
    let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();
@@ -201,14 +220,14 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
    s.execute(Action::Put{path:"LegacyTransit/Included/admitted.txt".into(),expected:dir["generation"].as_u64().unwrap()}).unwrap()
  },
  "scoped-implicit-hold-b"|"scoped-implicit-transit-b"=>{
-   let s=ManagedSession::open(&b).unwrap();let selection=crate::allow_roots::Selection::Only(vec![if mode=="scoped-implicit-hold-b"{"LegacyImplicit".into()}else{"LegacyTransit/Included".into()}]);
+   let s=fixture_open(&b).unwrap();let selection=crate::allow_roots::Selection::Only(vec![if mode=="scoped-implicit-hold-b"{"LegacyImplicit".into()}else{"LegacyTransit/Included".into()}]);
    let result=s.fixture_sync_once_scoped_directories(selection);
    if mode=="scoped-implicit-hold-b"{serde_json::json!({"held":result.err().is_some_and(|e|e.to_string()=="scoped directory fixture admitted remote directory lacks explicit proof")})}
    else{serde_json::to_value(result.unwrap()).unwrap()}
  },
 
  "scope-dir-fail-remote-b"|"scope-dir-fail-local-b"=>{
-   let s=ManagedSession::open(&b).unwrap();
+   let s=fixture_open(&b).unwrap();
    let selection=crate::allow_roots::Selection::Only(vec!["LocalTransit/Included".into(),"RemoteTransit/Included".into()]);
    let remote=mode=="scope-dir-fail-remote-b";
    let path=if remote{"LocalTransit/Included"}else{"RemoteTransit/Included"};
@@ -216,43 +235,43 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  },
 
  "stage-scoped-excluded-b"=>{
-   let s=ManagedSession::open(&b).unwrap();s.fixture_stage_new_upload_before_candidate("Excluded/file.txt").unwrap();serde_json::json!({"staged":true})
+   let s=fixture_open(&b).unwrap();s.fixture_stage_new_upload_before_candidate("Excluded/file.txt").unwrap();serde_json::json!({"staged":true})
  },
 
  "scope-pending-a"=>{
-   let s=ManagedSession::open(&a).unwrap();
+   let s=fixture_open(&a).unwrap();
    let err=s.fixture_sync_once_scoped_files(crate::allow_roots::Selection::Only(vec!["Included".into()])).err().unwrap();
    serde_json::json!({"held":err.to_string()=="managed scope affects unresolved upload"})
  },
  "stage-scoped-excluded-a"=>{
-   let s=ManagedSession::open(&a).unwrap();
+   let s=fixture_open(&a).unwrap();
    s.fixture_stage_new_upload_before_candidate("Excluded/file.txt").unwrap();
    serde_json::json!({"staged":true})
  },
- "interrupt-first-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("first-new.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
- "interrupt-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("course/file.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
- "stage-before-candidate-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_stage_new_upload_before_candidate("course/file.txt").unwrap();serde_json::json!({"staged":true})},
- "hold-unknown-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","unknown").unwrap()},
- "hold-excluded-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","excluded").unwrap()},
- "hold-identity-upload-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","identity").unwrap()},
- "reserved-put"=>{let s=ManagedSession::open(&a).unwrap();let current=s.execute(Action::List).unwrap();serde_json::json!({"rejected":s.execute(Action::Put{path:".cloudsync-managed-state/index.sqlite".into(),expected:current["profile"]["generation"].as_u64().unwrap()}).is_err()})},
- "interrupt-legacy-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_interrupt_legacy_update("course/file.txt").unwrap();serde_json::json!({"interrupted":true})},
- "unknown-recovery-restore-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_sync_recovery_rename_unknown("course/file.txt").unwrap()},
- "unknown-old-moved-b"|"unknown-new-published-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_sync_post_rename_unknown("course/file.txt",mode=="unknown-new-published-b").unwrap()},
- "interrupt-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_interrupt_managed_update("course/file.txt").unwrap();serde_json::json!({"interrupted":true})},
- "reserved-alias"=>{use std::os::windows::ffi::OsStrExt;let folder=r.join("workspace-a/.cloudsync-managed-state");let w:Vec<u16>=folder.as_os_str().encode_wide().chain(Some(0)).collect();let mut out=vec![0u16;32768];let n=unsafe{windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(w.as_ptr(),out.as_mut_ptr(),out.len() as u32)} as usize;if n==0||n>=out.len(){serde_json::json!({"alias_available":false})}else{let short=String::from_utf16(&out[..n]).unwrap();let alias=Path::new(&short).file_name().unwrap().to_str().unwrap();if alias.eq_ignore_ascii_case(".cloudsync-managed-state"){serde_json::json!({"alias_available":false})}else{let s=ManagedSession::open(&a).unwrap();let current=s.execute(Action::List).unwrap();let g=current["profile"]["generation"].as_u64().unwrap();let rejected=s.execute(Action::Put{path:format!("{alias}/index.sqlite"),expected:g}).is_err();serde_json::json!({"alias_available":true,"rejected":rejected})}}},
- "history-late-writer-b"=>ManagedSession::open(&b).unwrap().fixture_history_late_writer("course/file.txt").unwrap(),
- "history-before-old-b"|"history-after-acl-b"|"history-after-archive-b"=>{let s=ManagedSession::open(&b).unwrap();let phase=match mode.as_str(){"history-before-old-b"=>"before-old","history-after-acl-b"=>"after-acl",_=>"after-archive"};s.fixture_sync_history_move_phase("course/file.txt",phase).unwrap()},
- "interrupt-inherited-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_inherited_update("ordinary.txt").unwrap();serde_json::json!({"interrupted":true})},
- "recover-a-only"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
- "recover-b-only"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
- "held-ack-race-before-b"|"held-ack-race-after-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_recover_held_ack_race(mode=="held-ack-race-before-b").unwrap()},
- "delete-empty"=>{let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();s.execute(Action::Delete{path:"empty".into(),expected:g}).unwrap()},
- "rename-folder"=>{let s=ManagedSession::open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();s.execute(Action::Rename{from:"folder".into(),to:"moved".into(),expected:g}).unwrap()},
+ "interrupt-first-upload-a"=>{let s=fixture_open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("first-new.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
+ "interrupt-upload-a"=>{let s=fixture_open(&a).unwrap();s.fixture_interrupt_upload_after_candidate("course/file.txt").unwrap();serde_json::json!({"interrupted_upload":true})},
+ "stage-before-candidate-a"=>{let s=fixture_open(&a).unwrap();s.fixture_stage_new_upload_before_candidate("course/file.txt").unwrap();serde_json::json!({"staged":true})},
+ "hold-unknown-upload-a"=>{let s=fixture_open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","unknown").unwrap()},
+ "hold-excluded-upload-a"=>{let s=fixture_open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","excluded").unwrap()},
+ "hold-identity-upload-a"=>{let s=fixture_open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","identity").unwrap()},
+ "reserved-put"=>{let s=fixture_open(&a).unwrap();let current=s.execute(Action::List).unwrap();serde_json::json!({"rejected":s.execute(Action::Put{path:".cloudsync-managed-state/index.sqlite".into(),expected:current["profile"]["generation"].as_u64().unwrap()}).is_err()})},
+ "interrupt-legacy-b"=>{let s=fixture_open(&b).unwrap();s.fixture_interrupt_legacy_update("course/file.txt").unwrap();serde_json::json!({"interrupted":true})},
+ "unknown-recovery-restore-b"=>{let s=fixture_open(&b).unwrap();s.fixture_sync_recovery_rename_unknown("course/file.txt").unwrap()},
+ "unknown-old-moved-b"|"unknown-new-published-b"=>{let s=fixture_open(&b).unwrap();s.fixture_sync_post_rename_unknown("course/file.txt",mode=="unknown-new-published-b").unwrap()},
+ "interrupt-b"=>{let s=fixture_open(&b).unwrap();s.fixture_interrupt_managed_update("course/file.txt").unwrap();serde_json::json!({"interrupted":true})},
+ "reserved-alias"=>{use std::os::windows::ffi::OsStrExt;let folder=r.join("workspace-a/.cloudsync-managed-state");let w:Vec<u16>=folder.as_os_str().encode_wide().chain(Some(0)).collect();let mut out=vec![0u16;32768];let n=unsafe{windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(w.as_ptr(),out.as_mut_ptr(),out.len() as u32)} as usize;if n==0||n>=out.len(){serde_json::json!({"alias_available":false})}else{let short=String::from_utf16(&out[..n]).unwrap();let alias=Path::new(&short).file_name().unwrap().to_str().unwrap();if alias.eq_ignore_ascii_case(".cloudsync-managed-state"){serde_json::json!({"alias_available":false})}else{let s=fixture_open(&a).unwrap();let current=s.execute(Action::List).unwrap();let g=current["profile"]["generation"].as_u64().unwrap();let rejected=s.execute(Action::Put{path:format!("{alias}/index.sqlite"),expected:g}).is_err();serde_json::json!({"alias_available":true,"rejected":rejected})}}},
+ "history-late-writer-b"=>fixture_open(&b).unwrap().fixture_history_late_writer("course/file.txt").unwrap(),
+ "history-before-old-b"|"history-after-acl-b"|"history-after-archive-b"=>{let s=fixture_open(&b).unwrap();let phase=match mode.as_str(){"history-before-old-b"=>"before-old","history-after-acl-b"=>"after-acl",_=>"after-archive"};s.fixture_sync_history_move_phase("course/file.txt",phase).unwrap()},
+ "interrupt-inherited-a"=>{let s=fixture_open(&a).unwrap();s.fixture_interrupt_inherited_update("ordinary.txt").unwrap();serde_json::json!({"interrupted":true})},
+ "recover-a-only"=>{let s=fixture_open(&a).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
+ "recover-b-only"=>{let s=fixture_open(&b).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
+ "held-ack-race-before-b"|"held-ack-race-after-b"=>{let s=fixture_open(&b).unwrap();s.fixture_recover_held_ack_race(mode=="held-ack-race-before-b").unwrap()},
+ "delete-empty"=>{let s=fixture_open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();s.execute(Action::Delete{path:"empty".into(),expected:g}).unwrap()},
+ "rename-folder"=>{let s=fixture_open(&a).unwrap();let g=s.execute(Action::List).unwrap()["profile"]["generation"].as_u64().unwrap();s.execute(Action::Rename{from:"folder".into(),to:"moved".into(),expected:g}).unwrap()},
  "list-a"=>run(&a,Action::List).unwrap(),_=>panic!("invalid mode")};
  println!("SYNC_RESULT={val}");
 }
-fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::current_exe().unwrap()).args(["--exact","managed_local_profile::managed_sync_tests::sync_worker","--nocapture"]).env("CS_OWN_SYNC_ROOT",r).env("CS_OWN_SYNC_MODE",mode).env(MASTER_ENV,MASTER).output().unwrap();assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));let out=String::from_utf8_lossy(&o.stdout);assert!(!out.contains(MASTER));let line=out.lines().find_map(|l|l.strip_prefix("SYNC_RESULT=")).expect("missing result");serde_json::from_str(line).unwrap()}
+fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::current_exe().unwrap()).args(["--exact","managed_local_profile::managed_sync_tests::sync_worker","--nocapture"]).env("CS_OWN_SYNC_ROOT",r).env("CS_OWN_SYNC_MODE",mode).env("LOCALAPPDATA",r.join("family-fixture-appdata")).env(MASTER_ENV,MASTER).output().unwrap();assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));let out=String::from_utf8_lossy(&o.stdout);assert!(!out.contains(MASTER));let line=out.lines().find_map(|l|l.strip_prefix("SYNC_RESULT=")).expect("missing result");serde_json::from_str(line).unwrap()}
 #[test]fn managed_workspace_tree_actual_local_and_encrypted_catalog_remain_read_only(){
  let r=fixture_root(true);worker(&r,"init-a");
  let wa=r.join("workspace-a");let wb=r.join("workspace-b");
@@ -855,7 +874,7 @@ fn managed_sync_legacy_recipe_absent_without_candidate_holds(){check_legacy_reci
  let t=tempfile::Builder::new().prefix("dot-cs-localapply-scope-guard-").tempdir()?;
  let work=t.path().join("work");fs::create_dir(&work)?;let work=managed_local_security::existing_dir(&work)?;
  let id="b".repeat(64);let binding=super::Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))?;
- let auth=super::ProfileAuthority{workspace:work.clone(),workspace_id:managed_local_security::identity(&work,true)?,repo:t.path().join("repo"),repo_id:id.clone(),binding:binding.clone(),state:None,allow_init:false};
+ let auth=super::ProfileAuthority{family:None,workspace:work.clone(),workspace_id:managed_local_security::identity(&work,true)?,repo:t.path().join("repo"),repo_id:id.clone(),binding:binding.clone(),state:None,allow_init:false};
  let ordinary=format!(".cloudsync-localapply-stage-{}.tmp","a".repeat(63));write_owned(work.join(&ordinary),b"ordinary user bytes")?;
  let (files,_)=super::managed_sync::scan_workspace(&auth)?;assert!(files.values().any(|p|p==&ordinary));assert!(auth.scope(&binding,&id,&ordinary));assert_eq!(super::workspace_target(&auth,&ordinary,false)?,work.join(&ordinary));
  fs::create_dir(work.join("nested"))?;

@@ -300,7 +300,12 @@ fn scoped_fixture_ids(s:&ManagedSession,files:&BTreeMap<String,String>,dirs:&BTr
  pub(super) fn scan_workspace(a:&ProfileAuthority)->Result<(BTreeMap<String,String>,BTreeMap<String,String>)>{#[cfg(test)] note_count(|c|c.workspace_scan_attempts+=1);
   a.work_ok()?;let mut stack=vec![(a.workspace.clone(),String::new())];let(mut files,mut dirs)=(BTreeMap::new(),BTreeMap::new());
   while let Some((folder,prefix))=stack.pop(){security::ordinary(&folder,true)?;ensure!(folder.canonicalize()?.starts_with(&a.workspace),"workspace scan escaped");
-   for e in fs::read_dir(&folder)?{let e=e?;let leaf=e.file_name().into_string().map_err(|_|anyhow::anyhow!("unsupported local path"))?;let path=if prefix.is_empty(){leaf}else{format!("{prefix}/{leaf}")};ensure!(!crate::local_apply_contract::reserved(&path),"workspace contains a reserved local application transaction name; file retained, resolve the conflict before sync");if reserved(&path){continue}
+   for e in fs::read_dir(&folder)?{let e=e?;let leaf=e.file_name().into_string().map_err(|_|anyhow::anyhow!("unsupported local path"))?;let path=if prefix.is_empty(){leaf}else{format!("{prefix}/{leaf}")};
+    if path.split('/').any(|p|p.eq_ignore_ascii_case(".cloudsync-work")){
+     if let Some(family)=&a.family{ensure!(prefix.is_empty()&&e.path()==family.workspace().work,"unexpected .cloudsync-work directory; retain and inspect");family.verify_owner()?;continue;}
+     ensure!(cfg!(test),"unqualified workspace work metadata");
+    }
+    ensure!(!crate::local_apply_contract::reserved(&path),"workspace contains a reserved local application transaction name; file retained, resolve the conflict before sync");if reserved(&path){continue}
     ensure!(valid_path(&path),"invalid local path in managed scan");let p=e.path();let m=fs::symlink_metadata(&p)?;let norm=key(&path);ensure!(!files.contains_key(&norm)&&!dirs.contains_key(&norm),"case-colliding workspace names");
     if m.is_dir(){security::ordinary(&p,true)?;dirs.insert(norm,path.clone());stack.push((p,path));}else{security::ordinary(&p,false)?;files.insert(norm,path);}
     ensure!(files.len()+dirs.len()<=ENTRY_LIMIT,"managed scan entry limit");
@@ -335,7 +340,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
  }
  impl ManagedSession{
   fn sync_catalog(&self)->Result<crate::local_managed_repository::Catalog>{#[cfg(test)] note_count(|c|c.catalog_read_attempts+=1);
-   let(state,p)=existing_profile(&self.state)?;ensure!(state==self.state&&p==self.profile,"managed profile changed; reopen session");
+   let(state,p)=self.read_current_profile()?;ensure!(state==self.state&&p==self.profile,"managed profile changed; reopen session");
    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let g=object.catalog_latest(&self.keys.catalog)?;object.read_catalog(g,&self.keys.catalog)
   }
   fn finish_sync(&self,db:&mut IndexDb,path:&str)->Result<bool>{

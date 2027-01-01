@@ -266,6 +266,24 @@ impl ManagedSession {
         session.bind_gated_preview_host(host, &gate)?;
         Ok(session)
     }
+    pub fn open_registered_with_preview_host(
+        lease: ManagedFamilyLease,
+        host: Box<dyn resident_owner::ResidentPreviewHost>,
+    ) -> Result<Self> {
+        let mut session = Self::open_registered(lease)?;
+        session.preview_worker = Some(host);
+        Ok(session)
+    }
+    pub fn open_registered_with_preview_host_and_gate(
+        lease: ManagedFamilyLease,
+        host: Box<dyn resident_owner::ResidentPreviewHost>,
+        gate: resident_owner::RevocationGate,
+    ) -> Result<Self> {
+        ensure!(gate.is_active(), "managed preview session gate already revoked");
+        let mut session=Self::open_registered(lease)?;
+        session.bind_gated_preview_host(host,&gate)?;
+        Ok(session)
+    }
     /// Both explicit host entrypoints must share the same observed gate for
     /// renderer publication and the session's preview read/status routes.
     /// Ordinary ungated content synchronization remains independent.

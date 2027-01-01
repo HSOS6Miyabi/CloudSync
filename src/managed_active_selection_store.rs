@@ -170,7 +170,7 @@ impl ActiveRevisionLease<'_,'_>{
 // and unreadable/unknown histories fail closed instead of becoming All.
 pub(super) fn active_namespace(session:&ManagedSession)->Result<(bool,bool)>{
  let mut records=false;let mut stages=false;
- let (state,profile)=existing_profile(&session.state)?;ensure!(state==session.state&&profile==session.profile,"managed active state binding changed");
+ let (state,profile)=session.read_current_profile()?;ensure!(state==session.state&&profile==session.profile,"managed active state binding changed");
  security::private_dir(&session.state)?;ensure!(security::identity(&session.state,true)?==session.profile.state_id,"managed active state identity changed");
  for entry in fs::read_dir(&session.state)?{
    let name=entry?.file_name();
@@ -210,7 +210,7 @@ impl<'a> ActiveStore<'a>{
    ensure!(security::locked_id(&i._lock)?==self.lock_id,"managed active sync lock identity changed");
    let marker:IndexMarker=read_json(&i.root.join("index-marker.json"))?;
    ensure!(marker==IndexMarker{schema:1,repo_id:s.profile.public.repo_id.clone(),workspace_id:s.profile.workspace_id.clone()},"managed active index marker changed");
-   let (state,profile)=existing_profile(&s.state)?;
+   let (state,profile)=s.read_current_profile()?;
    ensure!(state==self.root&&profile==s.profile,"managed active profile changed");
    security::private_dir(&self.root)?;
    ensure!(security::identity(&self.root,true)?==self.identity,"managed active state identity changed");
