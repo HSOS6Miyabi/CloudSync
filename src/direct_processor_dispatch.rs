@@ -307,7 +307,7 @@ impl CurrentV2PublicationProof<'_>{
             CurrentV2Transport::Pack{session,receipt,sources}=>{
                 for s in sources{s.verify()?;}
                 let(head,wire)=session.observe_remote_head_readonly()?.context("v2 Pack current head missing")?;
-                ensure!(head==receipt.head&&wire.pack_etags==receipt.pack_etags&&self.retained.baseline()?.digest()==receipt.baseline_digest,
+                ensure!(head==receipt.head&&wire.reference_schema==receipt.reference_schema&&wire.pack_etags==receipt.pack_etags&&self.retained.baseline()?.digest()==receipt.baseline_digest,
                     "v2 Pack current head/baseline changed; HOLD");
                 for s in sources{s.verify()?;}serde_json::to_vec(receipt)?
             }

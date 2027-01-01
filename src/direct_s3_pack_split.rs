@@ -1434,6 +1434,10 @@ pub struct RemoteDataPackHeadWire {
     pub predecessor_head_etag: Option<String>,
     pub predecessor_manifest_digest: Option<String>,
     pub pack_etags: BTreeMap<String, String>,
+    /// Dispatch discriminator only. The sealed/authenticated envelope must
+    /// independently verify this exact schema; never fall back to legacy.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub reference_schema:Option<u32>,
 }
 
 #[derive(Debug)]
@@ -1478,6 +1482,7 @@ impl RemoteDataPackHeadWire {
         ensure!(
             self.schema == 1
                 && self.domain == "data-pack-v1"
+                && self.reference_schema.is_none_or(|v|v==2)
                 && self.binding_id == binding_id
                 && self.repo_id == repo_id
                 && self.generation == self.manifest.generation
@@ -2759,6 +2764,7 @@ impl DirectS3DataPackSession {
                     Some(&h.manifest.digest),
                 )
                 .map_err(|e| anyhow::anyhow!("read prior Data pack manifest failed: {e}"))?;
+                ensure!(h_wire.reference_schema.is_none(),"reference Pack requires explicit successor");
                 let m=s3_data_pack_scope::verify_manifest(&s,&h.manifest,&m_bytes,codec)?;
                 h_wire.require_manifest_pack_closure(&m)?;
                 (Some(h.clone()), m, h_wire.pack_etags.clone())
@@ -2830,6 +2836,7 @@ impl DirectS3DataPackSession {
             predecessor_head_etag: prior_head.as_ref().map(|h| h.etag.clone()),
             predecessor_manifest_digest: prior_head.as_ref().map(|h| h.manifest.digest.clone()),
             pack_etags: all_pack_etags.clone(),
+            reference_schema:mutation.reference_schema,
         };
         for st in &qualified_stages {
             head_wire.pack_etags.insert(st.info().id.clone(), max_json_etag());
@@ -3166,6 +3173,7 @@ impl DirectS3DataPackSession {
     /// seal are the existing provider authority, including all member packs.
     pub(crate) fn observe_reference_head_readonly(&self,codec:&impl RecordCodec)->Result<(Head,immutable_pack::reference_lifecycle::ReferenceManifest)>{
         let (head,wire)=self.observe_remote_head_readonly()?.context("Data reference head absent")?;
+        ensure!(wire.reference_schema==Some(2),"Data Pack reference head discriminator absent");
         let (op,runtime)=self.s3_parts()?;
         let scope=self.build_scope(Some(head.clone()))?;
         let key=scope.historical_key(&head.manifest)?;
@@ -3205,6 +3213,7 @@ impl DirectS3DataPackSession {
         let (head, wire) = self
             .observe_remote_head_readonly()?
             .context("remote Data pack head absent")?;
+        ensure!(wire.reference_schema.is_none(),"reference Pack requires explicit authenticated reader");
         self.cold_read_with_observed_head(&head, &head.manifest, &wire.pack_etags, logical_id, codec)
     }
 
@@ -3212,6 +3221,7 @@ impl DirectS3DataPackSession {
     /// whole-pack reconstruction. Explicitly called for V2 only.
     pub(crate) fn cold_read_reference_current_record(&self,logical_id:&str,codec:&impl RecordCodec)->Result<ColdRecordReadReceipt>{
         let(head,wire)=self.observe_remote_head_readonly()?.context("Data Pack reference head absent")?;
+        ensure!(wire.reference_schema==Some(2),"Data Pack reference head discriminator absent");
         let(op,runtime)=self.s3_parts()?;
         let scope=self.build_scope(Some(head.clone()))?;
         let key=scope.historical_key(&head.manifest)?;

@@ -128,7 +128,7 @@ pub(crate) fn verify_v2_current_group_on_store(
                 && receipt.pack_etags.len()==1 && receipt.held_singleton_paths.is_empty(),"v2 cold Pack receipt");
             let p=pack_session(store,session)?;
             let (head,wire)=p.observe_remote_head_readonly()?.context("v2 cold Pack head absent")?;
-            ensure!(head==receipt.head && wire.generation==1 && wire.pack_etags==receipt.pack_etags
+            ensure!(head==receipt.head && wire.reference_schema==receipt.reference_schema && wire.generation==1 && wire.pack_etags==receipt.pack_etags
                 && wire.predecessor_head_etag.is_none() && wire.predecessor_manifest_digest.is_none(),
                 "v2 cold Pack current head drift");
             let scope=p.build_scope(Some(head.clone()))?;
