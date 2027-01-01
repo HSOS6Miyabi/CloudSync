@@ -5,7 +5,7 @@
 // config, NOT evidence any real file was compressed/encrypted/packed. No ID7,
 // no restart, provider account, transport, actual content transform or fake PKEY.
 use anyhow::{ensure,Context,Result};
-use cloudsync::{allow_roots::Binding,cloud,processor_policy::{Compression,Effective,Kind,NameMode,Patch,Rule}};
+use cloudsync::{managed_local_profile::processor_policy_control::workspace_explorer_policy_binding,cloud,processor_policy::{Compression,Effective,Kind,NameMode,Patch,Rule}};
 use std::{fs,io::{self,BufRead,Write},path::Path,sync::mpsc,time::Duration};
 const REL:&str="vault/sample.txt";
 const CONTENT:&[u8]=b"CloudSync visual policy-only synthetic file\n";
@@ -43,7 +43,7 @@ fn registered_joint_same_file_wide_policy_visual()->Result<()> {
     identity(&root,&file,&root_id,&file_id)?;
     ensure!(!cloud::owned_root(&root)?&&!cloud::explorer_registered(&root)?,"fixture registration already present");
     cloud::write_verified_explorer_processor_policy(&state,
-        Binding::new("native","wide-policy-visual","isolated").map_err(|_|anyhow::anyhow!("visual fixture binding"))?,1,Effective::default(),
+        workspace_explorer_policy_binding(&root,&state)?,1,Effective::default(),
         vec![Rule{kind:Kind::Directory,path:"vault".into(),patch:Patch{content_crypt:Some(true),name:Some(NameMode::Plain),
             compress:Some(Compression::Zstd),pack:Some(true),self_preview:Some(true)},}],1,true)?;
     let (tx,rx)=mpsc::channel();

@@ -310,6 +310,25 @@ fn notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_up
     assert!(items_end >= 1);
     assert_eq!(dirs_end, 1);
 
+    // A completed phase is remembered only for notification de-duplication;
+    // it does not alter volatile property writes or inhibit the next transfer.
+    cloud::shell_transfer_progress(&target, 1_048_576, 1_048_576, false).unwrap();
+    assert_eq!(cloud::shell_notification_stats(true).unwrap().1, 0);
+    cloud::shell_transfer_progress(&target, 0, 1_048_576, true).unwrap();
+    assert_eq!(cloud::shell_notification_stats(true).unwrap().1, 1);
+    cloud::shell_transfer_progress(&target, 131_072, 1_048_576, true).unwrap();
+    assert_eq!(cloud::shell_notification_stats(true).unwrap().1, 0);
+    // Replacing the synthetic file gives the same pathname a different native
+    // file identity. The first non-zero sample must not inherit old activity.
+    fs::remove_file(&target).unwrap();
+    fs::write(&target, vec![0xCDu8; 4096]).unwrap();
+    cloud::shell_transfer_progress(&target, 131_072, 1_048_576, true).unwrap();
+    assert_eq!(cloud::shell_notification_stats(true).unwrap().1, 1);
+    cloud::shell_transfer_progress(&target, 262_144, 1_048_576, true).unwrap();
+    assert_eq!(cloud::shell_notification_stats(true).unwrap().1, 0);
+    cloud::shell_transfer_progress(&target, 1_048_576, 1_048_576, false).unwrap();
+    assert_eq!(cloud::shell_notification_stats(true).unwrap().1, 1);
+
     drop(provider);
     cloud::unregister(&root).unwrap();
     temp.disable_cleanup(false);
@@ -323,7 +342,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         return;
     }
     use cloudsync::{
-        allow_roots::Binding,
+        managed_local_profile::processor_policy_control::workspace_explorer_policy_binding,
         client::Client,
         processor_policy::{Compression, Effective, Kind, NameMode, Patch, Rule},
         server::Server,
@@ -403,7 +422,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     let endpoint = addr_rx.recv().unwrap();
 
     // Configure verified processor policy for ID 1..6 joint publication
-    let binding = Binding::new("native", "explorer-acceptance", "workspace").unwrap();
+    let binding = workspace_explorer_policy_binding(&client_root,&client_state).unwrap();
     cloud::write_verified_explorer_processor_policy(
         &client_state,
         binding,
@@ -707,7 +726,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         fs::create_dir_all(&neg_root).unwrap();
         fs::create_dir_all(&neg_state).unwrap();
         let neg_root = neg_root.canonicalize().unwrap();
-        let neg_binding = Binding::new("native", "explorer-neg", "neg-workspace").unwrap();
+        let neg_binding = workspace_explorer_policy_binding(&neg_root,&neg_state).unwrap();
         cloud::write_verified_explorer_processor_policy(
             &neg_state,
             neg_binding,
@@ -979,7 +998,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
 
             cloud::write_verified_explorer_processor_policy(
                 &state_a,
-                Binding::new("native", "a2-rereg", "root-a").unwrap(),
+                workspace_explorer_policy_binding(&root_a,&state_a).unwrap(),
                 1,
                 Effective::default(),
                 vec![Rule {

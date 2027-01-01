@@ -1704,14 +1704,26 @@ fn save_storage_transforms(
     atomic_write_json(storage_path, &doc)
 }
 
-/// Sync startup already holds the actual Workspace owner. Import only its
-/// qualified legacy policy; do not turn a lost/corrupt state into policy off.
-pub(crate) fn load_workspace_policy_for_bound_owner(root:&Path,state:&Path)->Result<Option<crate::workspace_policy_state::ExplorerProcessorPolicyConfig>>{
+/// Read-only physical policy scope, with the exact same native qualification
+/// as sync startup. A Binding is an identity projection, not write authority.
+fn qualified_workspace_policy_binding(root:&Path,state:&Path)->Result<(PathBuf,Binding)>{
     let (root,id)=validate_ordinary_workspace_root(root)?;
     let (state,state_id,exists)=validate_ordinary_state_dir(&root,state,false)?;
     ensure!(exists,"workspace state missing during policy owner load");
     let binding=Binding::new("cloudsync-workspace",&state_id,&id)
         .map_err(|_|anyhow::anyhow!("invalid workspace policy binding"))?;
+    Ok((state,binding))
+}
+/// Obtain the current existing physical workspace policy binding without
+/// creating state or changing a policy. Useful for exact local fixtures and
+/// consumers validating a proposed policy, never as a mutation permit.
+pub fn workspace_explorer_policy_binding(root:&Path,state:&Path)->Result<Binding>{
+    qualified_workspace_policy_binding(root,state).map(|(_,binding)|binding)
+}
+/// Sync startup already holds the actual Workspace owner. Import only its
+/// qualified legacy policy; do not turn a lost/corrupt state into policy off.
+pub(crate) fn load_workspace_policy_for_bound_owner(root:&Path,state:&Path)->Result<Option<crate::workspace_policy_state::ExplorerProcessorPolicyConfig>>{
+    let (state,binding)=qualified_workspace_policy_binding(root,state)?;
     Ok(crate::workspace_policy_state::load_pair_for_owner(&state,&binding)?.0)
 }
 fn load_workspace_explorer_state_with_storage(

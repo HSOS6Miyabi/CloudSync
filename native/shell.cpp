@@ -34,6 +34,8 @@
 #include <string_view>
 #include <map>
 #include <set>
+#include <cstring>
+#include "shell_progress_notify.h"
 
 extern "C" int32_t cs_root_owned(const wchar_t*);
 extern "C" int32_t cs_sync_root_definitely_absent(const wchar_t*);
@@ -1279,9 +1281,38 @@ void report_progress_commit_failure(HRESULT value) noexcept {
     }
 }
 }
+namespace {
+std::mutex progress_notify_mutex;
+cs_shell_progress_notify::Tracker progress_notify;
+std::mutex& progress_notify_fence(std::wstring_view path){
+    static std::mutex stripes[64];return stripes[std::hash<std::wstring_view>{}(path)%64];
+}
+std::optional<cs_shell_progress_notify::Identity> progress_notify_identity(const wchar_t* path) noexcept {
+    // Metadata only, no data access or recall; full sharing does not interfere
+    // with readers/writers. Identity is only a notification-generation hint.
+    HANDLE file=CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr);
+    if(file==INVALID_HANDLE_VALUE)return {};
+    FILE_ID_INFO data{};const bool ok=GetFileInformationByHandleEx(file,FileIdInfo,&data,sizeof(data));CloseHandle(file);
+    if(!ok)return {};
+    cs_shell_progress_notify::Identity id;id.volume=data.VolumeSerialNumber;std::memcpy(id.id.data(),data.FileId.Identifier,id.id.size());return id;
+}
+bool progress_notify_committed(std::wstring const& key,std::optional<cs_shell_progress_notify::Identity> identity,
+        bool active,uint64_t completed,uint64_t total,UINT32 before,UINT32 after){
+    std::lock_guard guard(progress_notify_mutex);
+    return progress_notify.committed(key,{identity,active,completed,total,before,after},STS_TRANSFERRING);
+}
+}
+extern "C" void cs_shell_progress_reset_root(const wchar_t* root) noexcept {
+    if(!root||!*root)return;
+    try{std::lock_guard guard(progress_notify_mutex);progress_notify.clear_root(shell_path(root));}catch(...){}
+}
 extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t completed,uint64_t total,int active){
     try{
         if(!path||!*path||!valid_progress_request(completed,total,active!=0))return E_INVALIDARG;
+        auto notificationKey=shell_path(path);
+        std::lock_guard notificationFence(progress_notify_fence(notificationKey));
+        auto notificationIdentity=progress_notify_identity(path);
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
@@ -1305,7 +1336,12 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         }
         // Match CloudMirror's path invalidation for byte updates. Keep
         // the existing long-name PIDL route and initial parent refresh.
-        const bool transition=parent_refresh_for_status(before,after);
+        // Windows may keep a derived (e.g. 0x201) status despite successful
+        // volatile Commit. The provider phase and observed/proposed severity
+        // pair, not that repeated mismatch, govern parent invalidation.
+        // No cached flags participate in GetValue/SetValue above.
+        const bool transition=progress_notify_committed(notificationKey,notificationIdentity,
+            active!=0&&!(after&STS_EXCLUDED),completed,total,before,after);
         const bool milestone=paint_milestone(path,wire);
         if(active&&!transition&&!milestone){
             auto display=shell_path(path);
@@ -2014,6 +2050,8 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
     try{
         if(!path||!*path)return E_INVALIDARG;
         if(state<0||state>15)return E_INVALIDARG;
+        auto notificationKey=shell_path(path);
+        std::lock_guard notificationFence(progress_notify_fence(notificationKey));
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
@@ -2044,6 +2082,12 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
+        // An authoritative terminal status closes the byte-progress phase.
+        // Preserve the existing status notification below; only the phase
+        // bookkeeper is synchronized here, after successful Commit.
+        if(!(after&STS_TRANSFERRING)){
+            (void)progress_notify_committed(notificationKey,progress_notify_identity(path),false,0,0,before,after);
+        }
         if(state==10||state==0||state==12)
             upload_meter(item.get(),path,0,after,{},state==10||state==12);
         if(state==10||state==12)
@@ -2599,7 +2643,9 @@ static int32_t shell_register_with_outcome_impl(const wchar_t* root,const uint8_
     catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration,int32_t* fallback_safe,int32_t* retry_safe){
-    return shell_register_with_outcome_impl(root,identity,len,new_scope_registration,fallback_safe,retry_safe,true);
+    auto result=shell_register_with_outcome_impl(root,identity,len,new_scope_registration,fallback_safe,retry_safe,true);
+    if(result==S_OK)cs_shell_progress_reset_root(root);
+    return result;
 }
 static int32_t verify_and_repair_sync_root_impl(const wchar_t* root,int32_t scope_capability,int32_t allow_elevated_repair,bool force_reregister,int32_t* repaired_out){
     if(!root||!*root||!repaired_out)return E_INVALIDARG;
@@ -2712,6 +2758,7 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
             catch(...){result=shell_exception_code();}
         });
         worker.join();
+        if(result==S_OK)cs_shell_progress_reset_root(root);
         return result;
     }catch(...){return shell_exception_code();}
 }

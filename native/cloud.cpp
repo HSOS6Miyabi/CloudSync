@@ -26,6 +26,7 @@
 extern "C" int32_t cs_shell_register_with_outcome(const wchar_t*,const uint8_t*,uint32_t,int32_t,int32_t*,int32_t*);
 extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
+extern "C" void cs_shell_progress_reset_root(const wchar_t*) noexcept;
 extern "C" int32_t cs_shell_verify_and_repair_sync_root(const wchar_t*,int32_t,int32_t,int32_t*);
 extern "C" void cs_shell_notify_sync_root_tree(const wchar_t*);
 extern "C" int32_t cs_root_owned(const wchar_t*);
@@ -1467,6 +1468,7 @@ int32_t cs_disconnect(void* ptr,int32_t terminal){
         std::unique_lock<std::mutex> lock(c->mutex);
         c->drained.wait(lock,[&]{return c->active==0;});
     }
+    cs_shell_progress_reset_root(c->root_path.c_str());
     delete c;
     return S_OK;
 }

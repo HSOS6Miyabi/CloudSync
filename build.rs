@@ -211,6 +211,7 @@ fn main() {
                 "native/joint_registration.h",
                 "native/joint_readback_shape.h",
                 "native/workspace_retirement_idle.h",
+                "native/shell_progress_notify.h",
                 "native/shell_search_scope.inc",
                 "native/search_scope_readiness.h",
                 "native/shell_selection_scope.inc",

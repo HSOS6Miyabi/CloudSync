@@ -2,7 +2,7 @@
 
 use anyhow::{ensure, Context, Result};
 use cloudsync::{
-    allow_roots::Binding,
+    managed_local_profile::processor_policy_control::workspace_explorer_policy_binding,
     cloud,
     processor_policy::{Compression, Effective, Kind, NameMode, Patch, Rule},
 };
@@ -171,7 +171,7 @@ fn registered_joint_queue_survives_provider_process_restart() -> Result<()> {
     fs::write(root.join("vault/sample.txt"), b"retained contents")?;
     cloud::write_verified_explorer_processor_policy(
         &state,
-        Binding::new("native", "restart-acceptance", "workspace").expect("valid test binding"),
+        workspace_explorer_policy_binding(&root,&state)?,
         1,
         Effective::default(),
         vec![Rule {
