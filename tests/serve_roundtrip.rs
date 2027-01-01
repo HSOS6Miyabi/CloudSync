@@ -136,3 +136,38 @@ fn a_service_in_front_of_s3_finds_what_it_stored() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(std::fs::read_dir(storage.path().join("share")).unwrap().next().is_none(), "a second copy was left behind");
 }
+
+/// Two stored files can have the same name for a client, for example after an
+/// upload by an older version or by another program. The listing, the size and
+/// the content then always belong to the same one of them, and nothing is
+/// removed: after it is deleted the other one appears.
+#[test]
+fn of_two_stored_files_with_one_name_always_the_same_is_shown() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_service, clients) = serve(folder.path());
+    let share = folder.path().join("share");
+    let pairs = [(".env", "_csdot_.env", ".env"), ("a.clsy", "a.clsy.clsy", "a.clsy"), ("setup.exe", "setup.exe", "setup.exe.clsy")];
+    for (_, shown, hidden) in pairs {
+        std::fs::write(share.join(shown), b"shown").unwrap();
+        std::fs::write(share.join(hidden), b"another one").unwrap();
+    }
+    for (protocol, config) in &clients {
+        let store = Config::read(config).unwrap().open().unwrap();
+        let listed = store.list_with_stat("").unwrap();
+        for (name, _, _) in pairs {
+            let sizes: Vec<_> = listed.iter().filter(|(listed, _)| listed == name).map(|(_, stat)| stat.size).collect();
+            assert_eq!(sizes, [5], "{protocol} lists {name}");
+            assert_eq!(store.stat(name).unwrap().unwrap().size, 5, "{protocol} {name}");
+            assert_eq!(store.read_all(name).unwrap(), b"shown", "{protocol} {name}");
+        }
+    }
+    let store = Config::read(&clients[0].1).unwrap().open().unwrap();
+    for (name, shown, hidden) in pairs {
+        store.put_bytes(name, b"new version").unwrap();
+        assert_eq!(std::fs::read(share.join(shown)).unwrap(), b"new version");
+        store.delete_file(name).unwrap();
+        assert!(!share.join(shown).exists());
+        assert_eq!(std::fs::read(share.join(hidden)).unwrap(), b"another one");
+        assert_eq!(store.read_all(name).unwrap(), b"another one", "{name}");
+    }
+}

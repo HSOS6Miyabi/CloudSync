@@ -1223,6 +1223,7 @@ impl Preprocessor {
         }
 
         // Pass 6: Remaining entries (decrypt filenames & adjust encrypted `.bin` sizes).
+        let mut single = BTreeSet::new();
         for (leaf, (full_p, mut st)) in by_leaf {
             if consumed.contains(&leaf) {
                 continue;
@@ -1293,14 +1294,20 @@ impl Preprocessor {
                     logical_leaf = mapped.to_owned();
                 }
             }
+            // `.env` and `_csdot_.env` are the same file to a client. Show the one
+            // that is read, which is the one with the name this service stores.
+            let read_first = self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain)
+                .is_ok_and(|stored| stored == leaf.as_str());
             let logical_rel = if rel_dir.is_empty() {
                 logical_leaf
             } else {
                 format!("{rel_dir}/{logical_leaf}")
             };
-            logical_map
-                .entry(self.join_full(&logical_rel))
-                .or_insert(st);
+            let full = self.join_full(&logical_rel);
+            if read_first && single.contains(&full) || !logical_map.contains_key(&full) {
+                logical_map.insert(full.clone(), st);
+                single.insert(full);
+            }
         }
 
         // Pass 7: Expose read-only catalog entries under this directory.
