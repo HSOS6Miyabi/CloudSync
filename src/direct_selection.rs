@@ -162,7 +162,7 @@ pub fn serve(profile:&str)->Result<()> {
             for i in 0..520{fs::create_dir(root.join(format!("folder-{i:03}"))).unwrap();}fs::write(root.join("folder-000").join("untouched.txt"),b"preserved").unwrap();
             let db=Connection::open(state.join("direct.db")).unwrap();db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);").unwrap();
             let id=identity(&root).unwrap();for (k,v) in [("root",root.to_string_lossy().to_string()),("root_identity",id.clone()),("epoch","direct-test-epoch".to_string()),("direct_storage",model::digest(b"storage")),("direct_destination",model::digest(b"destination"))]{db.execute("INSERT INTO meta VALUES(?1,?2)",params![k,v]).unwrap();}drop(db);
-            fs::write(registry.join("test-profile.json"),serde_json::to_vec(&json!({"profile":"test-profile","root":root,"state":state,"mode":"direct","cloud":false,"root_id":id,"state_id":identity(&state).unwrap()})).unwrap()).unwrap();
+            fs::write(registry.join("test-profile.json"),serde_json::to_vec(&json!({"profile":"test-profile","root":root,"state":state,"mode":"direct","processor_family":"cloudsync","cloud":false,"root_id":id,"state_id":identity(&state).unwrap()})).unwrap()).unwrap();
             fs::write(state.join("exclusions.manual.txt"),b"path:manual\n").unwrap();
             Self{_temp:temp,root,state,registry}
         }
@@ -292,7 +292,7 @@ mod immutable_longpath_fixtures{
         }
         drop(db);
         fs::write(registry.join("test-profile.json"),serde_json::to_vec(&json!({"profile":"test-profile","root":root,
-            "state":state,"mode":"direct","cloud":false,"root_id":root_id,"state_id":identity(&state)?}))?)?;
+            "state":state,"mode":"direct","processor_family":"cloudsync","cloud":false,"root_id":root_id,"state_id":identity(&state)?}))?)?;
         let before=fs::read(&path)?;
         // Sidecar refusal must remain before the URI opener, even on a deep path.
         for suffix in ["direct.db-wal","direct.db-shm","direct.db-journal"]{

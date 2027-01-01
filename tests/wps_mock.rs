@@ -8729,6 +8729,34 @@ fn a_foreign_hard_link_never_deletes_the_cloud_copy() {
 }
 
 #[test]
+fn a_newer_version_of_an_own_upload_waits_alone_and_says_why() {
+    let h=Harness::empty();
+    let mut sync=h.open_upload();
+    h.write_local("Root/m-shared.txt",b"uploaded from here");
+    sync_ok(&h,&mut sync);
+    let id=baseline_rows(&h.state)["Root/m-shared.txt"]["remote_id"].as_i64().unwrap();
+    // Another client saves a newer version. Actions run in name order.
+    {
+        let mut st=state_lock(&h.server.state);
+        st.clock+=1;let now=st.clock;
+        let node=st.nodes.get_mut(&id).unwrap();
+        node.content=b"newer version from another client".to_vec();node.fver+=1;node.mtime=now;
+    }
+    for name in ["a-before.txt","z-after.txt"]{h.server.fixture_add_file(ROOT_ID,name,name.as_bytes());}
+    h.write_local("Root/b-local.txt",b"local before");h.write_local("Root/y-local.txt",b"local after");
+    for _ in 0..2{
+        let error=format!("{:#}",sync.sync(false).unwrap_err());
+        assert!(error.contains("Root/m-shared.txt")&&error.contains("the local file is kept"),"{error}");
+    }
+    assert_eq!(h.read_local("Root/m-shared.txt"),b"uploaded from here");
+    for name in ["a-before.txt","z-after.txt"]{assert_eq!(h.read_local(&format!("Root/{name}")),name.as_bytes());}
+    let cloud=h.server.remote_tree(ROOT_ID,"Root");
+    assert_eq!(cloud["Root/b-local.txt"],b"local before");assert_eq!(cloud["Root/y-local.txt"],b"local after");
+    assert_eq!(cloud["Root/m-shared.txt"],b"newer version from another client");
+    assert!(h.server.delete_requests().is_empty());
+}
+
+#[test]
 fn a_confirmed_upload_leaves_no_evidence_of_an_unfinished_one() {
     let h=Harness::empty();
     let mut sync=h.open_upload();

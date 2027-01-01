@@ -5318,7 +5318,10 @@ impl WpsSync {
         // to remain until their own atomic publication. Moving that source here
         // breaks that contract; never create an extra whole-file backup instead.
         // A qualified existing visible conflict copy was already accepted above.
-        ensure!(!metadata_only_upload_revision(&self.db,&r.id)?,"Prior metadata-only upload must be preserved by a qualified atomic conflict move before replacement; HOLD without overwriting local source");
+        if metadata_only_upload_revision(&self.db,&r.id)?{
+            return Err(anyhow!("Prior metadata-only upload must be preserved by a qualified atomic conflict move before replacement; HOLD without overwriting local source")
+                .context(OwnUploadKept{path:path.into()}));
+        }
         let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;
         self.read_upload_revision(r,&mut t)?;
         t.as_file().sync_all()?;
@@ -7537,6 +7540,7 @@ impl WpsSync {
                 }
                 Err(error) => {
                     let is_permanent = super::explorer_progress::failure_state(&error)=="permanent-error";
+                    let own_upload_kept = error.is::<OwnUploadKept>();
                     if self.provider.is_some(){
                         if held_upload || is_permanent {
                             report.blocking_paths.insert(action_path.clone());
@@ -7553,9 +7557,9 @@ impl WpsSync {
                     let isolatable_item_error=is_file_transfer_action && self.seed_only_scope.is_none()
                         && !held_upload
                         && !wps365_sdk::client::is_auth_error(&error)
-                        && (is_permanent || is_transient_local_race(&error))
-                        && isolated_file_errors < MAX_ISOLATED_FILE_ERRORS;
-                    if isolatable_item_error {
+                        && (own_upload_kept || (is_permanent || is_transient_local_race(&error))
+                            && isolated_file_errors < MAX_ISOLATED_FILE_ERRORS);
+                    if isolatable_item_error && !own_upload_kept {
                         isolated_file_errors += 1;
                     }
                     if held_upload || (!file_failure && !isolatable_item_error) || failed.is_none() {
@@ -7924,7 +7928,8 @@ impl WpsSync {
                         }
                         let state = super::explorer_progress::failure_state(&error);
                         let msg = if !startup_succeeded {
-                            super::startup::retry_failure(&error).to_string()
+                            let fault=super::startup::retry_failure(&error);
+                            if error.is::<OwnUploadKept>(){super::startup::public_watch_failure(fault.stage,&error)}else{fault.to_string()}
                         } else {
                             super::startup::public_watch_failure(super::startup::Stage::Synchronization, &error)
                         };
@@ -8072,6 +8077,18 @@ fn wps_retry_wait(interval: Duration, consecutive_errors: u32) -> Duration {
         }
     }
 }
+
+/// The cloud has a newer version of a file this client uploaded. Uploads keep
+/// no second copy, so replacing the local file would lose the earlier version
+/// until it can be set aside as a conflict copy. Concerns this file only.
+#[derive(Debug)]
+pub(super) struct OwnUploadKept{path:String}
+impl std::fmt::Display for OwnUploadKept{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        write!(f,"{}: the cloud has a newer version of this file, but the version uploaded from this device cannot be set aside yet; the local file is kept and the newer version is not downloaded",self.path)
+    }
+}
+impl std::error::Error for OwnUploadKept{}
 
 fn is_transient_local_race(error: &anyhow::Error) -> bool {
     for cause in error.chain() {

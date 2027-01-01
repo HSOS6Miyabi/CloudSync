@@ -134,6 +134,8 @@ pub fn retry_failure(error:&Error)->Fault{
 /// arbitrary error/source chain (it may contain a provider body or signed URL).
 pub(crate) fn public_watch_failure(stage:Stage,error:&Error)->String{
     let fault=classify(stage,error);
+    // Names a workspace file and contains no provider text.
+    if let Some(kept)=error.downcast_ref::<super::sync::OwnUploadKept>(){return kept.to_string();}
     if let Some(diag)=wps365_sdk::client::upload_ticket_fault_diagnostic(error){
         return format!("WPS watch stage {} ({}): {diag}",fault.stage.key(),fault.code.key());
     }
