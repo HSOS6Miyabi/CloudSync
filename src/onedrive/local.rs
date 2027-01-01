@@ -167,6 +167,9 @@ fn read_file(path: &Path) -> Result<File> {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     let file = options.open(path)?;
+    if crate::model::history_handle_key(&file)?.1 > 1 {
+        return Err(crate::upload_source::UploadSourceError::Linked.into());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -792,6 +795,21 @@ mod tests {
         local.verify_file(name, &entries[name])?;
         let stage = local.stage(name, &entries[name])?;
         assert_eq!(stage.projection().unwrap(), format!("{}\n", target.display()).as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_with_a_foreign_hard_link_is_deferred_not_absent() -> Result<()> {
+        let (dir, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let local = Local::open(dir.path())?;
+        fs::write(dir.path().join("healthy.bin"), b"healthy")?;
+        fs::write(dir.path().join("linked.bin"), b"linked")?;
+        fs::hard_link(dir.path().join("linked.bin"), outside.path().join("link"))?;
+        let (entries, deferred) = local.scan_included_deferred(&crate::exclusions::Rules::default())?;
+        assert!(entries.contains_key("healthy.bin") && !entries.contains_key("linked.bin"));
+        assert!(matches!(deferred.get("linked.bin"), Some(crate::upload_source::UploadSourceError::Linked)));
+        fs::remove_file(outside.path().join("link"))?;
+        assert!(local.scan()?.contains_key("linked.bin"));
         Ok(())
     }
 

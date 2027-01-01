@@ -83,8 +83,28 @@ fn resolve_waiting(path:&Path,observed:Option<u64>)->bool{
 /// The scanner can encounter an actual sharing conflict before source admission.
 pub fn scan_deferred(path:&Path,error:&(dyn std::error::Error+'static))->Option<UploadSourceError>{
     let result=deferred_error(error);
-    if matches!(result,Some(UploadSourceError::Busy)){mark_waiting(path);}
+    match result{
+        Some(UploadSourceError::Busy)=>mark_waiting(path),
+        Some(UploadSourceError::Linked)=>{
+            let mut held=HELD_LINKS.lock().unwrap_or_else(|e|e.into_inner());
+            if held.len()<MAX_HELD_LINKS{held.insert(path.to_path_buf());}
+        }
+        _=>{}
+    }
     result
+}
+const MAX_HELD_LINKS:usize=32;
+/// Seen since the last report. Every pass looks at held files again.
+static HELD_LINKS:std::sync::Mutex<std::collections::BTreeSet<PathBuf>>=std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Report a pass that left files waiting, naming those a user can release.
+pub(crate) fn emit_sync_deferred(){
+    let held=std::mem::take(&mut *HELD_LINKS.lock().unwrap_or_else(|e|e.into_inner()));
+    crate::sync_protocol::emit_sync_deferred(&held.iter().map(|p|p.to_string_lossy().into_owned()).collect::<Vec<_>>());
+}
+/// The file has a hard link CloudSync did not create. Unlike the other
+/// reasons this one lasts, and the scan still saw the file.
+pub(crate) fn is_foreign_link(error:&(dyn std::error::Error+'static))->bool{
+    matches!(deferred_error(error),Some(UploadSourceError::Linked))
 }
 /// Capabilities of the owning workspace, never inferred from backend name.
 #[derive(Clone,Copy,Debug)]

@@ -439,8 +439,15 @@ impl EventSink {
     }
     /// This pass made progress, but one or more local sources were not
     /// safely uploadable. It is neither a terminal error nor full sync OK.
-    pub fn emit_sync_deferred(&self) {
-        self.emit(EventKind::SyncLifecycle,&json!({"event":"sync_deferred"}),&["SYNC DEFERRED".to_owned()]);
+    /// `held_links` names files that wait for the removal of a foreign hard link.
+    pub fn emit_sync_deferred(&self,held_links:&[String]) {
+        let mut event=json!({"event":"sync_deferred"});
+        let mut lines=vec!["SYNC DEFERRED".to_owned()];
+        if !held_links.is_empty(){
+            event["held_links"]=json!(held_links);
+            lines.extend(held_links.iter().map(|path|format!("FILE ON HOLD {}",json!({"path":path,"reason":"foreign_hard_link"}))));
+        }
+        self.emit(EventKind::SyncLifecycle,&event,&lines);
     }
 
     pub fn emit_sync_paused(&self, paused: bool) {
@@ -754,7 +761,7 @@ pub fn emit_sync_start() {
 pub fn emit_sync_ok() {
     global_sink().emit_sync_ok();
 }
-pub fn emit_sync_deferred(){global_sink().emit_sync_deferred();}
+pub fn emit_sync_deferred(held_links:&[String]){global_sink().emit_sync_deferred(held_links);}
 
 pub fn emit_sync_paused(paused: bool) {
     global_sink().emit_sync_paused(paused);
@@ -938,10 +945,16 @@ mod tests {
 
     #[test]
     fn source_deferred_is_distinct_from_completion_and_error(){
-        let binary=SharedBuf::default();EventSink::binary_writer(binary.clone()).emit_sync_deferred();
+        let binary=SharedBuf::default();EventSink::binary_writer(binary.clone()).emit_sync_deferred(&[]);
         assert_eq!(parse_all_frames(&binary.snapshot()),vec![(EventKind::SyncLifecycle,json!({"event":"sync_deferred"}))]);
-        let text=SharedBuf::default();EventSink::text_writer(text.clone()).emit_sync_deferred();
+        let text=SharedBuf::default();EventSink::text_writer(text.clone()).emit_sync_deferred(&[]);
         assert_eq!(String::from_utf8(text.snapshot()).unwrap(),"SYNC DEFERRED\n");
+        let held=["/sync/a.txt".to_owned()];
+        let binary=SharedBuf::default();EventSink::binary_writer(binary.clone()).emit_sync_deferred(&held);
+        assert_eq!(parse_all_frames(&binary.snapshot()),vec![(EventKind::SyncLifecycle,json!({"event":"sync_deferred","held_links":["/sync/a.txt"]}))]);
+        let text=SharedBuf::default();EventSink::text_writer(text.clone()).emit_sync_deferred(&held);
+        assert_eq!(String::from_utf8(text.snapshot()).unwrap(),
+            "SYNC DEFERRED\nFILE ON HOLD {\"path\":\"/sync/a.txt\",\"reason\":\"foreign_hard_link\"}\n");
     }
     #[test]
     fn binary_sink_emits_all_event_kinds_with_expected_json() {

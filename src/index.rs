@@ -2,7 +2,7 @@ use crate::model::*;
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,Connection,OptionalExtension,Transaction};
 use serde::{Deserialize,Serialize};
-use std::{collections::BTreeMap,path::Path};
+use std::{collections::{BTreeMap,BTreeSet},path::Path};
 
 pub const RETENTION:u64=65536;
 const ADMISSION_COLLISION_SQL:&str="SELECT EXISTS(SELECT 1 FROM entries WHERE cloudsync_fold(path)=?1 AND path<>?2)";
@@ -145,6 +145,56 @@ fn number(c:&Connection,k:&str)->Result<u64>{Ok(meta(c,k)?.unwrap_or_default().p
 fn get_entry(c:&Connection,p:&str)->Result<Entry>{
     let v:Option<String>=c.prepare_cached("SELECT entry FROM entries WHERE path=?1")?.query_row([p],|r|r.get(0)).optional()?;
     Ok(v.map(|x|serde_json::from_str(&x)).transpose()?.unwrap_or_default())
+}
+const HELD_FILES:&str="server_held_files";
+fn held_files(c:&Connection)->Result<BTreeSet<String>>{
+    let raw:Option<String>=c.query_row("SELECT value FROM meta WHERE key=?1",[HELD_FILES],|r|r.get(0)).optional()?;
+    Ok(raw.map(|v|serde_json::from_str(&v)).transpose()?.unwrap_or_default())
+}
+/// A file with a foreign hard link is on hold: not published, and never taken
+/// for deleted. Stage again what the index knows about it, under its own name
+/// or the name it was moved from. Returns every name to look at again.
+fn keep_held(c:&Connection,w:&Workspace,held:&BTreeSet<String>,visit:&mut dyn FnMut(String,Entry,Option<Manifest>)->Result<()>)->Result<BTreeSet<String>>{
+    if held.is_empty(){return Ok(BTreeSet::new());}
+    c.execute_batch("CREATE INDEX IF NOT EXISTS entries_file_key ON entries(json_extract(entry,'$.file_key'));")?;
+    let rows=|sql:&str,args:&[&str]|->Result<Vec<(String,Entry)>>{
+        let mut q=c.prepare_cached(sql)?;
+        let rows=q.query_map(rusqlite::params_from_iter(args),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+        rows.map(|r|{let(p,e)=r?;Ok((p,serde_json::from_str(&e)?))}).collect()
+    };
+    let gone=|p:&str|->Result<bool>{Ok(matches!(std::fs::symlink_metadata(w.path(p)?),
+        Err(e) if matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::NotADirectory)))};
+    let mut keep=Entries::new();let mut again=held.clone();
+    for p in held{
+        let old=get_entry(c,p)?;
+        if old.exists(){
+            if old.kind=="dir"{keep.extend(rows("SELECT path,entry FROM entries WHERE path>?1||'/' AND path<?1||'0'",&[p])?);}
+            keep.insert(p.clone(),old);continue;
+        }
+        let path=w.path(p)?;let key=file_key(&path,&std::fs::symlink_metadata(&path)?);
+        if key.is_empty(){continue;}
+        for (q,e) in rows("SELECT path,entry FROM entries WHERE json_extract(entry,'$.file_key')=?1",&[&key])?{
+            if q.to_lowercase()!=p.to_lowercase()&&!gone(&q)?{continue;}
+            // The folders above a kept name stay as well.
+            for (i,_) in q.match_indices('/'){
+                let parent=get_entry(c,&q[..i])?;
+                if parent.exists(){again.insert(q[..i].into());keep.insert(q[..i].into(),parent);}
+            }
+            again.insert(q.clone());keep.insert(q,e);
+        }
+    }
+    for (p,e) in keep{
+        let seen:bool=c.prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.scan_stage WHERE folded=?1)")?.query_row([p.to_lowercase()],|r|r.get(0))?;
+        if !seen{visit(p,e,None)?;}
+    }
+    Ok(again)
+}
+fn save_held(c:&Connection,held:&BTreeSet<String>)->Result<()>{
+    let before=held_files(c)?;
+    if *held==before{return Ok(());}
+    for p in held.difference(&before){eprintln!("FILE ON HOLD {p}: {}",crate::upload_source::UploadSourceError::Linked);}
+    for p in before.difference(held){eprintln!("FILE NO LONGER ON HOLD {p}");}
+    c.execute("INSERT INTO meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![HELD_FILES,json(held)?])?;Ok(())
 }
 fn entries(c:&Connection)->Result<Entries>{
     let mut stmt=c.prepare("SELECT path, entry FROM entries ORDER BY path")?;
@@ -525,13 +575,15 @@ impl Index{
         if !partial{eprintln!("INDEX SCAN committed_ms={}",started.elapsed().as_millis());}
         Ok(self.seq()?>before)
     }
+    /// Files on hold because of a foreign hard link, see `keep_held`.
+    pub fn held_files(&self)->Result<BTreeSet<String>>{held_files(&self.db)}
     pub fn observe_filesystem(&mut self,w:&Workspace,force:bool)->Result<bool>{
         self.observe_stream(|db,visit|w.scan_each(force,|p|{
             let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
         },|p,e,m|visit(p,e,m)))
     }
     /// Server's retained committed publish aliases are not ordinary shared
-    /// user hardlinks. Classify only actual Changed source observations via
+    /// user hardlinks. Classify only actual Linked source observations via
     /// the server's durable exact-receipt qualifier; any unknown/path-race
     /// remains a failed census, never a missing row or a successful receipt.
     pub(crate) fn observe_filesystem_receipt_aliases(&mut self,w:&Workspace,force:bool,
@@ -540,16 +592,14 @@ impl Index{
             let deferred=w.scan_each_filtered_deferred(force,|p|{
                 let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
             },|p,e,m|visit(p,e,m),|_,_|true)?;
+            let mut held=BTreeSet::new();
             for (p,error) in deferred{
+                // Every other reason passes by itself and leaves the scan incomplete.
+                if !matches!(error,crate::upload_source::UploadSourceError::Linked){return Err(error.into());}
                 let old=get_entry(db,&p)?;
-                if matches!(error,crate::upload_source::UploadSourceError::Changed){
-                    if let Some((entry,manifest))=qualify(db,&p,&old)?{
-                        visit(p,entry,Some(manifest))?;
-                        continue;
-                    }
-                }
-                return Err(error.into());
+                if let Some((entry,manifest))=qualify(db,&p,&old)?{visit(p,entry,Some(manifest))?;}else{held.insert(p);}
             }
+            let held=keep_held(db,w,&held,visit)?;save_held(db,&held)?;
             w.verify()
         })
     }
@@ -562,11 +612,17 @@ impl Index{
             let mut paths:Vec<_>=paths.into_iter().collect();
             paths.sort_by_key(|(p,_)|(p.matches('/').count(),p.clone()));
             let mut covered=std::collections::BTreeSet::new();
+            let mut held=BTreeSet::new();
+            let prior=held_files(db)?;let mut seen=BTreeSet::new();
             for(p,structural)in paths{
                 ensure!(valid_path(&p),"invalid changed path");
                 if p.match_indices('/').any(|(i,_)|covered.contains(&p[..i])){continue;}
                 let old=get_entry(db,&p)?;
-                let (e,m)=w.inspect_content(&p,Some(&old),true,true,false)?;
+                seen.insert(p.clone());
+                let (e,m)=match w.inspect_content(&p,Some(&old),true,true,false){
+                    Err(error) if crate::upload_source::is_foreign_link(error.as_ref())=>{if old.kind=="dir"{covered.insert(p.clone());}held.insert(p);continue;}
+                    observed=>observed?,
+                };
                 let subtree=!e.exists()||old.kind=="dir"&&e.kind!="dir"||e.kind=="dir"&&(structural||old.kind!="dir");
                 if subtree{
                     let lo=format!("{p}/");let hi=format!("{p}0");
@@ -582,11 +638,18 @@ impl Index{
                         .filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
                         let d=d?;let name=d.path().strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
                         let old=get_entry(db,&name)?;
-                        let (e,m)=w.inspect_content(&name,Some(&old),true,true,false)?;
+                        let (e,m)=match w.inspect_content(&name,Some(&old),true,true,false){
+                            Err(error) if crate::upload_source::is_foreign_link(error.as_ref())=>{held.insert(name);continue;}
+                            observed=>observed?,
+                        };
                         ensure!(e.exists(),"entry changed during observation");visit(name,e,m)?;
                     }
                 }
             }
+            // A name that was not looked at in this pass stays on hold.
+            let unseen=prior.into_iter().filter(|p|!seen.contains(p)&&!p.match_indices('/').any(|(i,_)|covered.contains(&p[..i])));
+            held.extend(unseen);
+            let held=keep_held(db,w,&held,visit)?;save_held(db,&held)?;
             w.verify()
         })
     }

@@ -7749,7 +7749,7 @@ impl WpsSync {
                     Err(error) if wps_upload_is_deferred(&error)&&!error.downcast_ref::<super::startup::Fault>().is_some_and(|f|f.code==super::startup::Code::ReconciliationRequired)=>{
                         // Not a repair fault, not a successful/clean whole pass.
                         event_cursor=None;consecutive_errors=0;
-                        crate::sync_protocol::emit_sync_deferred();
+                        crate::upload_source::emit_sync_deferred();
                     }
                     Err(error) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);

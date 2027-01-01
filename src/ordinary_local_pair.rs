@@ -687,7 +687,7 @@ impl LocalPair{
     let extra=serde_json::json!({"ordinary_mode":"visible-local","files_applied":report.files_applied,"directories_created":report.dirs_created,"directories_removed":report.dirs_removed,"ordinary_conflicts":report.conflicts,"ordinary_deferred":report.deferred});
     self.review.summary(files,bytes,Some(&extra));
     ensure!(report.conflicts==0,"ordinary synchronization has unresolved conflicts; both versions preserved");
-    if self.source_deferred.get(){crate::sync_protocol::emit_sync_deferred();}
+    if self.source_deferred.get(){crate::upload_source::emit_sync_deferred();}
     else{crate::sync_protocol::emit_sync_ok();}
     Ok(())
  }

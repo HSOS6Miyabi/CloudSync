@@ -538,6 +538,23 @@ pub(super) fn sync_with_review_and_transforms(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_file_with_a_foreign_hard_link_is_deferred_not_absent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("root");
+    fs::create_dir(&root)?;
+    let w = Workspace::open(&root, &temp.path().join("state"))?;
+    fs::write(root.join("healthy.bin"), b"healthy")?;
+    fs::write(root.join("linked.bin"), b"linked")?;
+    fs::hard_link(root.join("linked.bin"), temp.path().join("outside"))?;
+    let (entries, deferred) = scan(&w)?;
+    assert!(entries.contains_key("healthy.bin") && !entries.contains_key("linked.bin"));
+    assert!(matches!(deferred.get("linked.bin"), Some(crate::upload_source::UploadSourceError::Linked)));
+    fs::remove_file(temp.path().join("outside"))?;
+    assert!(scan(&w)?.0.contains_key("linked.bin"));
+    Ok(())
+}
 #[cfg(all(test,windows))]
 #[test]
 fn occupied_scan_leaf_is_explicitly_deferred_not_absent() -> Result<()> {

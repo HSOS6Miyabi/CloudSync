@@ -22,6 +22,7 @@
         {L"Syncing files",L"正在同步文件"},
         {L"Waiting for files",L"正在等待文件"},
         {L"Some files are in use or changing. Sync will retry automatically.",L"部分文件正在使用或发生变化。同步将自动重试。"},
+        {L"This file has another hard link that CloudSync did not create. Remove that link to sync the file again. Nothing is deleted.",L"此文件还有一个不是由 CloudSync 创建的硬链接。删除该链接后会继续同步。不会删除任何内容。"},
         {L"Applying local and remote changes.",L"正在应用本地和远程更改。"},
         {L"Your files are synced",L"文件已同步"},{L"Synchronization complete",L"同步完成"},{L"The selected sync scope is up to date.",L"已选同步范围内的更改均为最新。"},
         {L"Syncing is paused",L"同步已暂停"},

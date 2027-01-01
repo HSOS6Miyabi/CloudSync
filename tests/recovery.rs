@@ -323,3 +323,104 @@ fn file_only_restore_starts_new_history_and_recovers_client_data(){
     }
     running.finish();
 }
+
+/// A hard link CloudSync did not create puts one file on hold. It must never
+/// look like a deletion, and everything beside it goes on.
+#[tokio::test]
+async fn a_foreign_hard_link_holds_only_its_own_file(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("index");fs::create_dir(&root).unwrap();
+    let (synced,new,beside)=(root.join("synced.txt"),root.join("new.txt"),root.join("beside.txt"));
+    fs::write(&synced,b"first").unwrap();fs::write(&beside,b"beside").unwrap();
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    let entry=|s:&Server,p:&str|s.db.lock().unwrap().entry(p).unwrap();
+    let held=|s:&Server|s.db.lock().unwrap().held_files().unwrap().into_iter().collect::<Vec<_>>();
+    let before=entry(&s,"synced.txt");
+    drop(s);
+
+    // The links appear while the server is stopped; one file is also edited.
+    fs::hard_link(&synced,t.path().join("link-a")).unwrap();fs::write(&synced,b"edited while linked").unwrap();
+    fs::write(&new,b"new").unwrap();fs::hard_link(&new,t.path().join("link-b")).unwrap();
+    for force in [false,true]{
+        let s=Server::open(&root,&state,TOKEN.into()).unwrap();let app=s.router();
+        s.refresh(force).unwrap();
+        assert_eq!(entry(&s,"synced.txt"),before);assert!(!entry(&s,"new.txt").exists());
+        assert_eq!(held(&s),["new.txt","synced.txt"]);
+        fs::write(&beside,format!("beside {force}")).unwrap();
+        s.refresh_paths([("beside.txt".into(),false),("synced.txt".into(),false),("new.txt".into(),false)].into()).unwrap();
+        assert_eq!(entry(&s,"beside.txt").hash,digest(format!("beside {force}").as_bytes()));
+        assert_eq!(entry(&s,"synced.txt"),before);
+        // No client ever learns of a deletion, and none can replace or delete it.
+        let epoch=s.db.lock().unwrap().epoch().unwrap();
+        let changes=s.db.lock().unwrap().page(&epoch,0).unwrap().changes;
+        assert!(changes.iter().all(|c|c.entry.exists()&&c.path!="new.txt"),"{changes:?}");
+        let m=Mutation{id:digest(format!("delete {force}").as_bytes()),path:"synced.txt".into(),epoch,basis:before.revision,entry:Entry::default()};
+        let (status,body)=commit(&app,&m).await;
+        assert_eq!(status,StatusCode::CONFLICT);assert!(String::from_utf8(body).unwrap().contains("another hard link"));
+        assert_eq!(fs::read(&synced).unwrap(),b"edited while linked");assert_eq!(entry(&s,"synced.txt"),before);
+    }
+    // Both resume by themselves: no notification names them.
+    let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+    fs::remove_file(t.path().join("link-a")).unwrap();fs::remove_file(t.path().join("link-b")).unwrap();
+    s.refresh_paths(Default::default()).unwrap();
+    let after=entry(&s,"synced.txt");
+    assert_eq!((after.hash,after.object_id),(digest(b"edited while linked"),before.object_id));
+    assert_eq!(entry(&s,"new.txt").hash,digest(b"new"));assert!(held(&s).is_empty());
+}
+#[test]
+fn a_held_file_that_was_moved_keeps_its_old_name_until_it_is_released(){
+    for incremental in [false,true]{
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("files");fs::create_dir_all(root.join("old/deep")).unwrap();
+        fs::write(root.join("old/deep/a.txt"),b"content").unwrap();fs::write(root.join("old/b.txt"),b"really deleted").unwrap();
+        let s=Server::open(&root,&t.path().join("index"),TOKEN.into()).unwrap();
+        let before=s.db.lock().unwrap().local_entries().unwrap();
+        fs::create_dir(root.join("new")).unwrap();fs::rename(root.join("old/deep/a.txt"),root.join("new/a.txt")).unwrap();
+        fs::remove_dir_all(root.join("old")).unwrap();
+        // The second link lies inside the workspace: neither name is published.
+        fs::hard_link(root.join("new/a.txt"),root.join("copy.txt")).unwrap();
+        let refresh=|paths:&[&str]|if incremental{s.refresh_paths(paths.iter().map(|p|(p.to_string(),true)).collect()).unwrap()}else{s.refresh(true).unwrap()};
+        for _ in 0..2{
+            refresh(&["old","new","copy.txt"]);
+            let now=s.db.lock().unwrap().local_entries().unwrap();
+            assert_eq!(now.keys().collect::<Vec<_>>(),["new","old","old/deep","old/deep/a.txt"],"{incremental}");
+            assert_eq!(now["old/deep/a.txt"],before["old/deep/a.txt"]);
+        }
+        fs::remove_file(root.join("copy.txt")).unwrap();
+        refresh(&["copy.txt"]);
+        let now=s.db.lock().unwrap().local_entries().unwrap();
+        assert_eq!(now.keys().collect::<Vec<_>>(),["new","new/a.txt"],"{incremental}");
+        assert_eq!(now["new/a.txt"].object_id,before["old/deep/a.txt"].object_id,"the move keeps the file's identity");
+        assert!(s.db.lock().unwrap().held_files().unwrap().is_empty());
+    }
+}
+/// The client's side: the held file is neither deleted nor overwritten anywhere,
+/// and its neighbour goes on. Deletions wait for a complete view of the folder.
+#[test]
+fn a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link(){
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
+    fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
+    for name in ["linked","beside","gone"]{fs::write(root.join(name),b"first").unwrap();}
+    let s=Server::open(&root,&t.path().join("server-index"),TOKEN.into()).unwrap();
+    let running=serve_router(s.router(),"127.0.0.1:0".into());
+    let mut c=Client::open(&local,&t.path().join("client-index"),running.url.clone(),TOKEN.into(),false).unwrap();
+    c.sync_once(true).unwrap();
+    let link=t.path().join("foreign-link");fs::hard_link(local.join("linked"),&link).unwrap();
+    fs::write(local.join("linked"),b"edited").unwrap();
+    fs::write(local.join("beside"),b"second").unwrap();fs::remove_file(local.join("gone")).unwrap();
+    for _ in 0..2{
+        let error=c.sync_once(false).unwrap_err();
+        assert!(error.to_string().contains("linked: file has another hard link"),"{error}");
+        assert_eq!(fs::read(root.join("beside")).unwrap(),b"second");
+        assert_eq!(fs::read(root.join("linked")).unwrap(),b"first");assert!(root.join("gone").exists());
+    }
+    // A change or a deletion on the server does not reach through the link.
+    fs::write(root.join("linked"),b"changed on the server").unwrap();s.refresh(true).unwrap();
+    c.sync_once(false).unwrap_err();assert_eq!(fs::read(local.join("linked")).unwrap(),b"edited");
+    fs::remove_file(root.join("linked")).unwrap();s.refresh(true).unwrap();
+    c.sync_once(false).unwrap_err();assert_eq!(fs::read(&link).unwrap(),b"edited");assert!(local.join("linked").exists());
+    fs::remove_file(&link).unwrap();
+    c.sync_once(false).unwrap();
+    // Edited here, deleted there: the usual conflict copy keeps the edit.
+    assert!(fs::read_dir(&root).unwrap().any(|e|fs::read(e.unwrap().path()).is_ok_and(|b|b==b"edited")));
+    assert!(!root.join("gone").exists());
+    drop(c);running.finish();
+}
