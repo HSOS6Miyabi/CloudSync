@@ -426,12 +426,56 @@ pub(crate) struct UploadWire {
     position: u64,
     last_start: u64,
     last: Vec<u8>,
+    retain_retry_window: bool,
     finished: bool,
     drive_hashes: Option<(protocol_digest::Sha256, protocol_digest::Md5)>,
     expected_blake3: Option<blake3::Hash>,
     actual_blake3: blake3::Hasher,
 }
+/// Sequential adapter for providers that own their protocol buffer/retry
+/// (S3 multipart, FTP/SFTP/WebDAV and Serve). Never emit a successful final
+/// read until exact byte count, producer EOF and predeclared BLAKE3 are
+/// verified. A reader failure poisons this consuming producer.
+pub(crate) struct SequentialUploadWire {
+    wire: UploadWire,
+    offset: u64,
+    failed: bool,
+}
+impl SequentialUploadWire {
+    pub(crate) fn len(&self)->u64 {self.wire.len()}
+    pub(crate) fn verify_complete(&self)->Result<blake3::Hash>{
+        ensure!(!self.failed&&self.offset==self.wire.len(),"wire stream not completed");
+        self.wire.verified_blake3()
+    }
+}
+impl std::io::Read for SequentialUploadWire {
+    fn read(&mut self,out:&mut [u8])->std::io::Result<usize>{
+        if self.failed{return Err(std::io::Error::other("wire stream failed"))}
+        if out.is_empty()&&self.offset!=self.wire.len(){return Ok(0)}
+        let count=(self.wire.len()-self.offset).min(out.len() as u64).min(1024*1024) as usize;
+        let result=self.wire.read_at(self.offset,&mut out[..count])
+            .and_then(|()|if self.offset+count as u64==self.wire.len(){
+                self.wire.verify_complete()
+            }else{Ok(())});
+        if let Err(e)=result{self.failed=true;return Err(std::io::Error::other(e))}
+        self.offset+=count as u64;
+        Ok(count)
+    }
+}
 impl UploadWire {
+    /// Adopt an already planned consuming wire producer. Caller retains
+    /// source verification / prepared proof authorization; this adapter
+    /// independently verifies actual sent bytes, never guesses their digest.
+    pub(crate) fn from_predeclared_reader(reader:Box<dyn std::io::Read+Send>,len:u64,planned:blake3::Hash)->Self{
+        Self::new(reader,len).with_expected_blake3(planned)
+    }
+    pub(crate) fn into_sequential_reader(mut self)->SequentialUploadWire{
+        let failed=self.position!=0||self.finished;
+        self.retain_retry_window=false;
+        self.last.clear();
+        self.last_start=self.position;
+        SequentialUploadWire{offset:self.position,wire:self,failed}
+    }
     pub(crate) fn from_parts(parts: &[bytes::Bytes]) -> Result<Self> {
         struct Parts { chunks: Vec<bytes::Bytes>, index: usize, offset: usize }
         impl std::io::Read for Parts {
@@ -454,7 +498,7 @@ impl UploadWire {
         Ok(Self::new(Box::new(Parts { chunks: parts.to_vec(), index: 0, offset: 0 }), len).with_expected_blake3(planned.finalize()))
     }
     fn new(reader: Box<dyn std::io::Read + Send>, len: u64) -> Self {
-        Self { reader, len, position: 0, last_start: 0, last: Vec::new(), finished: false,
+        Self { reader, len, position: 0, last_start: 0, last: Vec::new(), retain_retry_window:true, finished: false,
             drive_hashes: None, expected_blake3: None, actual_blake3: blake3::Hasher::new() }
     }
     fn with_expected_blake3(mut self, expected: blake3::Hash) -> Self {
@@ -497,8 +541,14 @@ impl UploadWire {
         // Keep only the most recent request, including exact bytes reused on
         // a partial acknowledgement. No disk spool or unbounded replay log.
         self.last.clear();
-        self.last.extend_from_slice(out);
-        self.last_start = offset;
+        if self.retain_retry_window {
+            self.last.extend_from_slice(out);
+            self.last_start=offset;
+        } else {
+            // Sequential protocol adapters own a retry buffer themselves.
+            // Keep no duplicate memory copy of the just-consumed payload.
+            self.last_start=end;
+        }
         Ok(())
     }
     pub(crate) fn verify_complete(&self) -> Result<()> {
@@ -526,6 +576,32 @@ impl UploadWire {
 #[cfg(test)]
 mod upload_wire_tests {
     use super::*;
+    #[test]
+    fn predeclared_sequential_wire_final_eof_digest_and_poison()->Result<()> {
+        use std::io::Read;
+        let data=vec![7u8;2*1024*1024+3];let hash=blake3::hash(&data);
+        let mut wire=UploadWire::from_predeclared_reader(Box::new(std::io::Cursor::new(data.clone())),
+            data.len() as u64,hash).into_sequential_reader();
+        assert_eq!(wire.len(),data.len() as u64);
+        let mut output=vec![0;3*1024*1024];let n=wire.read(&mut output)?;
+        assert_eq!(n,1024*1024);assert!(wire.verify_complete().is_err());
+        assert!(wire.wire.last.is_empty());
+        let mut rest=Vec::new();wire.read_to_end(&mut rest)?;
+        assert_eq!(wire.verify_complete()?,hash);assert!(wire.wire.last.is_empty());
+        assert_eq!([output[..n].to_vec(),rest].concat(),data);
+        for (source,len,expected) in [(b"abcx".as_slice(),3,blake3::hash(b"abc")),
+            (b"ab".as_slice(),3,blake3::hash(b"abc")),
+            (b"axc".as_slice(),3,blake3::hash(b"abc"))]{
+            let mut r=UploadWire::from_predeclared_reader(Box::new(std::io::Cursor::new(source)),
+                len,expected).into_sequential_reader();
+            let mut all=[0u8;4];assert!(r.read(&mut all).is_err());
+            assert!(r.read(&mut all).is_err());assert!(r.verify_complete().is_err());
+        }
+        let mut empty=UploadWire::from_predeclared_reader(Box::new(std::io::empty()),0,blake3::hash(b"")).into_sequential_reader();
+        assert_eq!(empty.read(&mut [0u8;1])?,0);assert_eq!(empty.verify_complete()?,blake3::hash(b""));
+        Ok(())
+    }
+
     #[test]
     fn bounded_wire_parts_replay_partial_ack_and_exact_eof() -> Result<()> {
         let parts = [bytes::Bytes::from_static(b"abc"), bytes::Bytes::new(), bytes::Bytes::from_static(b"defghi")];
