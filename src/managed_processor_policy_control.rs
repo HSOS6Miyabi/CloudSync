@@ -1902,6 +1902,26 @@ fn validate_desktop_edit(
     Ok(())
 }
 
+/// Current owner configuration and policy correlation for an explicit
+/// readiness probe. It deliberately creates neither policy nor journal rows.
+/// Gate must independently prove actual scoped local roots and transport and
+/// bind these bytes to its opaque native readiness before a probe is armed.
+#[cfg(windows)]
+pub(crate) fn qualification_current_owner_seal(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,command:&crate::owner_control_ipc::PolicyEditCommand)->Result<[u8;32]>{
+    command.validate_wire()?;
+    ensure!(matches!(&command.edit,crate::owner_control_ipc::PolicyEditWire::Qualification{..}),"explicit qualification command required");
+    verified.verify_workspace(w,config)?;
+    ensure!(crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
+    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"qualification state differs");
+    let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
+    let policy=policy.context("qualification requires existing positive owner policy")?;
+    ensure!((policy.control_generation,policy.policy.revision(),split.as_ref().map_or(0,|p|p.revision()))==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"current owner generation changed; preview held");
+    let config_seal=crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config)?;
+    let raw=serde_json::to_vec(&(authenticated_scope,policy.policy_digest,policy.control_generation,policy.policy.revision(),command.expected_split_revision,config_seal))?;
+    let mut h=blake3::Hasher::new_derive_key("CloudSync qualification current owner seal v1");h.update(&raw);Ok(*h.finalize().as_bytes())
+}
+
 /// Actual owner only, current provider advertisement is not qualification.
 #[cfg(windows)]
 pub(crate) fn observe_owned_remote_management_unqualified(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,

@@ -249,6 +249,7 @@ const POLICY_REPLY_CAP:usize=1024*1024;
 pub(crate) enum PolicyEditWire{
  History{request:HistoryEditWire},
  Recycle{request:RecycleEditWire},
+ Qualification{request:QualificationEditWire},
  InitializeOwnerPolicy,
 }
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
@@ -257,6 +258,35 @@ pub(crate) enum HistoryEditWire{Observe}
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
 pub(crate) enum RecycleEditWire{Observe}
+/// Explicit qualification is separate from observation and policy activation.
+/// A successful synthetic probe cannot enable a processor or delete history.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(tag="purpose",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum QualificationPurpose{
+ HistoryMoveAndArchive{max_versions:u32},
+ ManagedRecycle{retention:cloudsync_base::remote_recycle::RecycleRetention},
+}
+impl QualificationPurpose{
+ fn validate(self)->Result<()>{match self{
+  Self::HistoryMoveAndArchive{max_versions}=>ensure!(max_versions>0,"history qualification requires a positive retention limit"),
+  Self::ManagedRecycle{retention}=>retention.validate()?,
+ }Ok(())}
+}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum QualificationEditWire{
+ Preview{purpose:QualificationPurpose},
+ Confirm{purpose:QualificationPurpose,preview_token:String,confirm_synthetic_probe:bool},
+}
+impl QualificationEditWire{
+ fn validate(&self)->Result<()>{match self{
+  Self::Preview{purpose}=>purpose.validate(),
+  Self::Confirm{purpose,preview_token,confirm_synthetic_probe}=>{
+   purpose.validate()?;ensure!(*confirm_synthetic_probe,"explicit synthetic capability probe confirmation required");
+   ensure!(crate::model::valid_hash(preview_token)&&preview_token.bytes().any(|b|b!=b'0'),"invalid qualification preview token");Ok(())
+  }
+ }}
+}
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PolicyEditCommand{
@@ -270,7 +300,59 @@ impl PolicyEditCommand{
  pub(crate) fn validate_wire(&self)->Result<()>{
   ensure!(self.target.is_none(),"ordinary management is a workspace-wide request");
   if matches!(self.edit,PolicyEditWire::InitializeOwnerPolicy){ensure!((self.expected_control_generation,self.expected_revision,self.expected_split_revision)==(0,0,0),"initial seed requires exact absent generation")}
+  if let PolicyEditWire::Qualification{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"qualification requires current positive policy generation");request.validate()?;}
   Ok(())
+ }
+}
+/// One in-process preview per actual live owner. This is correlation only:
+/// the Gate must re-observe readiness and arm its durable synthetic probe
+/// intent before any native I/O. Dropped/restarted owners lose the preview.
+#[derive(Default)]
+pub(crate) struct QualificationPreviewSlot{pending:Option<QualificationPreview>}
+struct QualificationPreview{
+ nonce:[u8;32],binding:[u8;32],purpose:QualificationPurpose,revisions:(u64,u64,u64),expires:Instant,
+}
+/// Only a confirmed matching preview yields this receipt; still not a Gate
+/// capability proof or authorization for any policy/group mutation.
+pub(crate) struct ConfirmedQualification{nonce:[u8;32],purpose:QualificationPurpose,binding:[u8;32]}
+impl ConfirmedQualification{
+ pub(crate) fn nonce(&self)->[u8;32]{self.nonce}
+ pub(crate) fn purpose(&self)->QualificationPurpose{self.purpose}
+ pub(crate) fn binding(&self)->[u8;32]{self.binding}
+}
+impl QualificationPreviewSlot{
+ pub(crate) fn invalidate(&mut self){self.pending=None;}
+ /// Match the live preview token/shape before acquiring a remote writer.
+ /// This is only an early rejection fence; consume still requires actual
+ /// newly observed native scope and config/readiness seal under that writer.
+ pub(crate) fn precheck_confirmation(&mut self,command:&PolicyEditCommand)->Result<()>{
+  let matched=(||->Result<()>{command.validate_wire()?;
+   let pending=self.pending.as_ref().context("qualification preview absent")?;
+   let PolicyEditWire::Qualification{request:QualificationEditWire::Confirm{purpose,preview_token,..}}=&command.edit else{anyhow::bail!("qualification confirmation required")};
+   ensure!(Instant::now()<pending.expires&&pending.purpose==*purpose&&pending.revisions==(command.expected_control_generation,command.expected_revision,command.expected_split_revision)&&hex::encode(pending.nonce)==*preview_token,"qualification confirmation stale");Ok(())})();
+  if matched.is_err(){self.invalidate();}matched
+ }
+
+ /// `binding` is the actual owner's current deterministic readiness seal,
+ /// including exact storage/config/owner identity. It is never from UI JSON.
+ pub(crate) fn issue(&mut self,command:&PolicyEditCommand,binding:[u8;32])->Result<serde_json::Value>{
+  command.validate_wire()?;
+  let PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose}}=&command.edit else{anyhow::bail!("qualification preview required")};
+  ensure!(binding!=[0;32],"qualified owner readiness unavailable");
+  let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|anyhow::anyhow!("qualification confirmation token unavailable"))?;
+  ensure!(nonce!=[0;32],"qualification token unavailable");
+  let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+  self.pending=Some(QualificationPreview{nonce,binding,purpose:*purpose,revisions,expires:Instant::now()+Duration::from_secs(120)});
+  Ok(serde_json::json!({"purpose":purpose,"preview_token":hex::encode(nonce),"confirmation_required":true,"synthetic_probe_only":true,"changes_policy":false,"expected_control_generation":revisions.0,"expected_revision":revisions.1,"expected_split_revision":revisions.2,"expires_seconds":120}))
+ }
+ /// Consume exactly once, including a stale or malformed confirmation. The
+ /// caller supplies a freshly re-observed Gate seal; a token alone is useless.
+ pub(crate) fn consume(&mut self,command:&PolicyEditCommand,binding:[u8;32])->Result<ConfirmedQualification>{
+  let pending=self.pending.take().context("qualification preview absent or already used")?;
+  command.validate_wire()?;
+  let PolicyEditWire::Qualification{request:QualificationEditWire::Confirm{purpose,preview_token,..}}=&command.edit else{anyhow::bail!("qualification confirmation required")};
+  ensure!(Instant::now()<pending.expires&&pending.binding==binding&&binding!=[0;32]&&pending.purpose==*purpose&&pending.revisions==(command.expected_control_generation,command.expected_revision,command.expected_split_revision)&&hex::encode(pending.nonce)==*preview_token,"qualification preview stale; request a new observation");
+  Ok(ConfirmedQualification{nonce:pending.nonce,purpose:*purpose,binding})
  }
 }
 #[derive(serde::Serialize,serde::Deserialize)]
@@ -278,7 +360,7 @@ impl PolicyEditCommand{
 struct PolicyRequest{endpoint:[u8;32],id:[u8;16],command:PolicyEditCommand}
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
+pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyReply{endpoint:[u8;32],id:[u8;16],result:PolicyResult}
@@ -340,6 +422,22 @@ pub(crate) fn call_policy(observation:&OwnerControlObservation,command:PolicyEdi
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn explicit_qualification_preview_is_bound_one_use_not_policy_activation()->Result<()>{
+  let purpose=QualificationPurpose::ManagedRecycle{retention:cloudsync_base::remote_recycle::RecycleRetention{days:Some(7),max_bytes:None}};
+  let mut cmd=PolicyEditCommand{expected_control_generation:2,expected_revision:5,expected_split_revision:0,target:None,edit:PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose}}};
+  let mut pending=QualificationPreviewSlot::default();
+  let proof=pending.issue(&cmd,[1;32])?;assert_eq!(proof["changes_policy"],false);
+  let token=proof["preview_token"].as_str().context("preview token")?.to_owned();
+  cmd.edit=PolicyEditWire::Qualification{request:QualificationEditWire::Confirm{purpose,preview_token:token,confirm_synthetic_probe:true}};
+  assert!(pending.consume(&cmd,[2;32]).is_err());assert!(pending.consume(&cmd,[1;32]).is_err());
+  cmd.edit=PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose}};
+  let token=pending.issue(&cmd,[1;32])?["preview_token"].as_str().unwrap().to_owned();
+  cmd.edit=PolicyEditWire::Qualification{request:QualificationEditWire::Confirm{purpose,preview_token:token,confirm_synthetic_probe:true}};
+  let receipt=pending.consume(&cmd,[1;32])?;assert_eq!(receipt.binding(),[1;32]);assert_eq!(receipt.purpose(),purpose);assert_ne!(receipt.nonce(),[0;32]);assert!(pending.consume(&cmd,[1;32]).is_err());
+  cmd.expected_control_generation=0;assert!(cmd.validate_wire().is_err());Ok(())
+ }
+
  #[test]
  fn bounded_owner_control_wire_rejects_stale_or_unproven_reply(){
   let previous=Stamp{epoch:1,sequence:4,claim:[3;32],proof:[4;32],phase:Phase::Running};

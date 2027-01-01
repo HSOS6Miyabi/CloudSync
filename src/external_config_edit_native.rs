@@ -1,0 +1,217 @@
+//! Windows ordinary external configuration publication. The shared journal
+//! reserves before create-new stage; no-clobber handle-relative rename retires
+//! old bytes then publishes new bytes. Any unknown object or crash is HOLD.
+//! This is only for an explicit actual workspace owner, never upload payload.
+use anyhow::{ensure,Context,Result};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
+use std::os::windows::{fs::{OpenOptionsExt,MetadataExt},io::AsRawHandle};
+use windows_sys::Win32::Storage::FileSystem::*;
+use crate::{external_config_edit::{self as journal,FileSeal,Reservation,Prepared,CONFIG_CAP},model,remote_store::Config,processor_family_gate::VerifiedProcessorFamily};
+
+/// Actual app-owned repair publication; base only plans an uncommitted candidate.
+pub(crate) fn auto_repair_storage_config_owned(storage_path:&Path,workspace:&model::Workspace,
+    verified:&VerifiedProcessorFamily,config:&mut Config,authenticated_scope:&str)->Result<Vec<cloudsync_base::sync_autorepair::ConfigRepair>>{
+    verified.verify_workspace(workspace,config)?;
+    let (candidate,repairs)=cloudsync_base::sync_autorepair::plan_storage_config_repair(storage_path,&workspace.state,config)?;
+    if repairs.is_empty(){return Ok(repairs)}
+    publish_owned(storage_path,workspace,verified,config,&candidate,authenticated_scope)?;
+    *config=candidate;
+    let fields=repairs.iter().map(|r|format!("{}={}",r.field,r.action)).collect::<Vec<_>>().join(",");
+    crate::sync_protocol::emit_auto_repair("config-options","repaired",true,&fields);
+    Ok(repairs)
+}
+
+fn b3(bytes:&[u8])->String{blake3::hash(bytes).to_hex().to_string()}
+fn present(path:&Path)->Result<bool>{match fs::symlink_metadata(path){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
+fn physical(file:&File,directory:bool)->Result<String>{
+    model::ordinary_handle_identity(file,directory)?;
+    let mut id:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+    ensure!(unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileIdInfo,
+        (&mut id as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0
+        &&id.VolumeSerialNumber!=0&&id.FileId.Identifier!=[0;16],"external configuration physical identity unavailable");
+    Ok(format!("{:016x}:{}",id.VolumeSerialNumber,hex::encode(id.FileId.Identifier)))
+}
+fn parent(path:&Path)->Result<File>{
+    let f=crate::managed_local_security::wps_replace_directory_lease(path)?;
+    crate::managed_local_security::locked_path_matches(&f,path)?;
+    ensure!(f.metadata()?.file_attributes()&0x400==0,"external config parent is not ordinary");
+    Ok(f)
+}
+fn parent_acl(file:&File)->Result<String>{crate::managed_local_security::wps_replace_directory_acl(file)}
+fn acl(file:&File)->Result<String>{crate::managed_local_security::acl_fingerprint_handle(file)}
+fn read_handle(path:&Path,delete:bool)->Result<File>{
+    let m=fs::symlink_metadata(path)?;
+    ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=CONFIG_CAP,"external config not bounded");
+    let access=FILE_READ_DATA|FILE_READ_ATTRIBUTES|READ_CONTROL|if delete{DELETE}else{0};
+    let f=OpenOptions::new().access_mode(access).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
+    ensure!(f.metadata()?.file_attributes()&(0x400|0x40|0x1000|0x40000|0x100000|0x400000)==0,
+        "external config is not an ordinary resident single-link file");
+    physical(&f,false)?;crate::managed_local_security::locked_path_matches(&f,path)?;Ok(f)
+}
+fn capture(path:&Path,delete:bool)->Result<(File,FileSeal,zeroize::Zeroizing<Vec<u8>>)>{
+    let mut f=read_handle(path,delete)?;let native_id=physical(&f,false)?;let acl=acl(&f)?;
+    let before=f.metadata()?;
+    let mut bytes=zeroize::Zeroizing::new(Vec::new());(&mut f).take(CONFIG_CAP+1).read_to_end(&mut *bytes)?;
+    let after=f.metadata()?;let current=read_handle(path,false)?;
+    ensure!(!bytes.is_empty()&&bytes.len() as u64==before.len()&&before.len()<=CONFIG_CAP&&before.len()==after.len()
+        &&before.modified()?==after.modified()?&&physical(&f,false)?==native_id&&physical(&current,false)?==native_id
+        &&crate::managed_local_security::acl_fingerprint_handle(&f)?==acl
+        &&crate::managed_local_security::acl_fingerprint_handle(&current)?==acl,"external config changed during capture");
+    let seal=FileSeal{native_id,bytes:bytes.len() as u64,b3:b3(&bytes),acl};
+    Ok((f,seal,bytes))
+}
+fn same(a:&Config,b:&Config)->bool{
+    a.backend==b.backend&&a.processor_family==b.processor_family&&a.restic_native_compression==b.restic_native_compression
+        &&a.options==b.options&&a.credentials==b.credentials
+}
+fn parse(raw:&[u8])->Result<Config>{Ok(serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))?)}
+/// A bounded configuration identity correlation seal. No raw config or
+/// credential is returned or persisted. The existing owner must reobserve
+/// this seal at confirmation; it is not external mutation authorization.
+pub(crate) fn observe_qualification_config_seal(path:&Path,w:&model::Workspace,verified:&VerifiedProcessorFamily,before:&Config)->Result<[u8;32]>{
+    verified.verify_workspace(w,before)?;
+    let path=canonical_target(path)?;ensure!(!path.starts_with(&w.root),"qualification config cannot be workspace payload");
+    let folder=path.parent().context("qualification config parent unavailable")?;
+    let dir=parent(folder)?;let parent_id=physical(&dir,true)?;let parent_acl_digest=parent_acl(&dir)?;
+    let (_,seal,raw)=capture(&path,false)?;ensure!(same(&parse(&raw)?,before),"qualification config differs from admitted value");
+    let again=parent(folder)?;ensure!(physical(&again,true)?==parent_id&&parent_acl(&again)?==parent_acl_digest,"qualification config parent changed");
+    verified.verify_workspace(w,before)?;
+    let mut h=blake3::Hasher::new_derive_key("CloudSync qualification configuration seal v1");
+    let encoded=serde_json::to_vec(&(seal,parent_id,parent_acl_digest))?;h.update(&encoded);Ok(*h.finalize().as_bytes())
+}
+fn canonical_target(path:&Path)->Result<PathBuf>{
+    let parent=path.parent().context("external config parent missing")?.canonicalize()?;
+    let expected=parent.join(path.file_name().context("external config leaf missing")?);
+    ensure!(path.canonicalize()?==expected,"external config aliases another object");Ok(expected)
+}
+fn exact_parent(path:&Path,parent_handle:&File,r:&Reservation)->Result<()>{
+    crate::managed_local_security::locked_path_matches(parent_handle,path)?;
+    let now=parent(path)?;
+    ensure!(physical(parent_handle,true)?==r.parent_native&&physical(&now,true)?==r.parent_native
+        &&parent_acl(parent_handle)?==r.parent_acl&&parent_acl(&now)?==r.parent_acl,"external config parent changed");
+    Ok(())
+}
+fn names(target:&Path,r:&Reservation)->Result<(PathBuf,PathBuf)>{
+    let dir=target.parent().context("external config parent missing")?;
+    Ok((dir.join(format!(".cs-config-edit-{}.pending",r.operation)),dir.join(format!(".cs-config-edit-{}.retired",r.operation))))
+}
+fn stage(target:&Path,parent_handle:&File,r:&Reservation,next:&[u8])->Result<Prepared>{
+    let folder=target.parent().context("external config parent missing")?;exact_parent(folder,parent_handle,r)?;
+    let (_old,observed,_)=capture(target,false)?;ensure!(observed==r.old,"external config changed before staging");
+    let (pending,retired)=names(target,r)?;
+    ensure!(!present(&pending)?&&!present(&retired)?,"external configuration generation names occupied");
+    let mut candidate=OpenOptions::new().read(true).write(true).access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|READ_CONTROL)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).create_new(true).open(&pending)?;
+    ensure!(candidate.metadata()?.len()==0&&candidate.metadata()?.file_attributes()&(0x400|0x40|0x1000|0x40000|0x100000|0x400000)==0
+        &&acl(&candidate)?==r.old.acl,"external stage inherited security differs; empty evidence retained");
+    let id=physical(&candidate,false)?;crate::managed_local_security::locked_path_matches(&candidate,&pending)?;
+    candidate.write_all(next)?;candidate.flush()?;candidate.sync_all()?;
+    let (_,actual,raw)=capture(&pending,false)?;
+    ensure!(actual.native_id==id&&actual.acl==r.old.acl&&raw.as_slice()==next,"external stage readback differs");
+    exact_parent(folder,parent_handle,r)?;model::sync_dir(folder)?;
+    Ok(Prepared{expected:r.clone(),next:actual})
+}
+fn rename_exact(from:&Path,to:&Path,expected:&FileSeal,lease:&File,r:&Reservation)->Result<()>{
+    let folder=from.parent().context("external source parent missing")?;
+    ensure!(from.parent()==to.parent()&&!present(to)?,"external config target occupied; retained");
+    exact_parent(folder,lease,r)?;
+    let (file,actual,_)=capture(from,true)?;ensure!(&actual==expected,"external config file changed; retained");
+    let f_id=crate::managed_local_security::locked_id(&file)?;
+    let p_id=model::ordinary_handle_identity(lease,true)?;
+    crate::managed_local_security::rename_into_verified_directory(&file,lease,to.file_name().context("external target missing")?,
+        &f_id,&expected.acl,&p_id,Some(&r.parent_acl))?;
+    ensure!(!present(from)?&&physical(&file,false)?==expected.native_id&&capture(to,false)?.1==*expected,"external config rename not confirmed");
+    exact_parent(folder,lease,r)?;model::sync_dir(folder)?;Ok(())
+}
+/// Initial owned repair only. Prior pending/unknown evidence never implicitly
+/// resumes or authorizes mutation. Native provider adapter must supply actual
+/// authenticated scope digest (not a user option or generic alias).
+pub(crate) fn publish_owned(path:&Path,w:&model::Workspace,verified:&VerifiedProcessorFamily,
+    before:&Config,after:&Config,authenticated_scope:&str)->Result<()>{
+    verified.verify_workspace(w,before)?;verified.require_config(after)?;
+    ensure!(before.processor_family==after.processor_family&&before.backend==after.backend
+        &&before.credentials==after.credentials&&before.restic_native_compression==after.restic_native_compression,
+        "external repair cannot change immutable processor or credentials");
+    ensure!(authenticated_scope.len()==64&&authenticated_scope.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x)),
+        "actual authenticated configuration scope unavailable");
+    // Only a finite, nonpolicy tuning subset is admitted in this first shared
+    // writer. Any key/route/transform/account/policy change must wait for the
+    // corresponding bundle intent rather than bypassing it.
+    const TUNING:[&str;4]=["check_seconds","multipart_part_mib","multipart_concurrency","check_remote_seconds"];
+    ensure!(before.options.keys().chain(after.options.keys()).all(|k|before.options.get(k)==after.options.get(k)||TUNING.contains(&k.as_str())),
+        "external repair requires policy-aware writer; retained");
+    let target=canonical_target(path)?;
+    ensure!(!target.starts_with(&w.root),"external repair cannot operate on workspace payload tree");
+    let folder=target.parent().context("external config parent missing")?;
+    let lease=parent(folder)?;let parent_native=physical(&lease,true)?;let parent_acl=parent_acl(&lease)?;
+    let (_old,old,raw)=capture(&target,false)?;
+    ensure!(same(&parse(&raw)?,before),"external config changed since owner admission");
+    let next=zeroize::Zeroizing::new(serde_json::to_vec_pretty(after)?);
+    ensure!(same(&parse(&next)?,after),"external config candidate readback invalid");
+    let digest=after.destination_fingerprint()?;
+    let owner_digest=b3(&serde_json::to_vec(&("external-config-edit-v1",model::ordinary_directory_full_identity(&w.root)?,
+        model::ordinary_directory_full_identity(&w.state)?,after.processor_family,&digest,authenticated_scope))?);
+    let r=Reservation{operation:model::new_id(),owner_digest,path_digest:b3(target.as_os_str().as_encoded_bytes()),
+        parent_native,parent_acl,old,new_len:next.len() as u64,new_b3:b3(&next)};
+    let mut c=crate::workspace_policy_state::open_owned_workspace_state(w,false)?.context("external config owner state authority absent")?;
+    // After reserving, generic owner loading intentionally HOLDs. Continue
+    // only within this already verified exclusive owner and exact receipt.
+    w.require_exclusive_owner()?;journal::reserve(&mut c,&r)?;
+    let prepared=stage(&target,&lease,&r,&next)?;journal::prepare(&mut c,&prepared)?;
+    let (pending,retired)=names(&target,&r)?;
+    w.require_exclusive_owner()?;
+    rename_exact(&target,&retired,&r.old,&lease,&r)?;
+    rename_exact(&pending,&target,&prepared.next,&lease,&r)?;
+    let (_,new_seal,new_raw)=capture(&target,false)?;
+    let (_,retired_seal,_)=capture(&retired,false)?;
+    ensure!(same(&parse(&new_raw)?,after)&&!present(&pending)?,"external configuration final readback differs");
+    exact_parent(folder,&lease,&r)?;w.require_exclusive_owner()?;
+    journal::settle(&mut c,&prepared,&new_seal,&retired_seal)?;
+    // Retained original is the configuration backup, not a second copied file.
+    // No path-only cleanup: its durable receipt supports later explicit recovery.
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{processor_family::ProcessorFamily,processor_family_gate::RegisteredWorkspaceRoute,workspaces::Registry};
+    #[test]
+    fn actual_owned_config_repair_retains_exact_old_inode_and_settles_receipt()->Result<()>{
+        let t=tempfile::tempdir()?;let temp=t.path().canonicalize()?;
+        let root=temp.join("root");let remote=temp.join("remote");let config_dir=temp.join("config");
+        for p in [&root,&remote,&config_dir]{fs::create_dir(p)?;}
+        let state=temp.join("state");let registry=Registry::owned_fixture(&t)?;
+        let cfg_json=serde_json::json!({"backend":"local","processor_family":"cloudsync",
+            "options":{"root":remote.to_string_lossy(),"check_seconds":"1"}});
+        let mut cfg:Config=serde_json::from_value(cfg_json)?;
+        let route=RegisteredWorkspaceRoute::preflight_in(registry,"metadata-repair",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,true)?;
+        let (w,verified)=route.open(&cfg)?;
+        let config_path=config_dir.join("storage.json");
+        let raw=serde_json::to_vec_pretty(&cfg)?;fs::write(&config_path,&raw)?;
+        let (_,old,_) = capture(&config_path,false)?;
+        // A genuine local fixture destination supplies an independently
+        // observed native scope, never credentials or remote network.
+        let scope=b3(&serde_json::to_vec(&("owned-local-fixture",model::ordinary_directory_full_identity(&remote)?))?);
+        let repairs=auto_repair_storage_config_owned(&config_path,&w,&verified,&mut cfg,&scope)?;
+        ensure!(repairs.iter().any(|r|r.field=="check_seconds"),"expected interval repair");
+        assert_eq!(cfg.options["check_seconds"],"10");
+        assert!(same(&Config::read(&config_path)?,&cfg));
+        let retired=fs::read_dir(&config_dir)?.filter_map(|entry|entry.ok()).filter(|entry|entry.file_name().to_string_lossy().ends_with(".retired")).collect::<Vec<_>>();
+        assert_eq!(retired.len(),1);assert_eq!(capture(&retired[0].path(),false)?.1,old);
+        assert_eq!(fs::read(retired[0].path())?,raw);
+        assert_eq!(fs::read_dir(&config_dir)?.count(),2);
+        let (_,current,_) = capture(&config_path,false)?;
+        assert_ne!(current.native_id,old.native_id);
+        let c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.context("actual state unavailable")?;
+        journal::require_settled(&c)?;
+        let n:i64=c.query_row("SELECT COUNT(*) FROM external_config_edit_receipt",[],|r|r.get(0))?;
+        assert_eq!(n,1);
+        let mut stale=cfg.clone();stale.options.insert("check_seconds".into(),"2".into());
+        assert!(auto_repair_storage_config_owned(&config_path,&w,&verified,&mut stale,&scope).is_err());
+        assert!(same(&Config::read(&config_path)?,&cfg));assert_eq!(fs::read_dir(&config_dir)?.count(),2);
+        Ok(())
+    }
+}

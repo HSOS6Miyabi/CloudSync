@@ -400,6 +400,17 @@ pub fn auto_repair_storage_config_inner(
     caller_config: &mut Config,
     persist: bool,
 ) -> Result<Vec<ConfigRepair>> {
+    auto_repair_storage_config_impl(storage_path,state_dir,caller_config,persist,true)
+}
+/// Derive an uncommitted, unreported candidate. Only the actual application
+/// owner may authorize external native publication of these metadata changes.
+#[doc(hidden)]
+pub fn plan_storage_config_repair(storage_path:&Path,state_dir:&Path,config:&Config)->Result<(Config,Vec<ConfigRepair>)>{
+    let mut candidate=config.clone();
+    let repairs=auto_repair_storage_config_impl(storage_path,Some(state_dir),&mut candidate,false,false)?;
+    Ok((candidate,repairs))
+}
+fn auto_repair_storage_config_impl(storage_path:&Path,state_dir:Option<&Path>,caller_config:&mut Config,persist:bool,report:bool)->Result<Vec<ConfigRepair>>{
     caller_config.validate_processor_family()?;
     // Work on an isolated candidate clone so a failed backup, write, or
     // strict readback never leaves the caller with mutated in-memory state.
@@ -1103,6 +1114,7 @@ pub fn auto_repair_storage_config_inner(
             }
         }
         *caller_config = candidate;
+        if report {
         let fields = repairs
             .iter()
             .map(|r| format!("{}={}", r.field, r.action))
@@ -1115,6 +1127,7 @@ pub fn auto_repair_storage_config_inner(
             fields
         );
         sync_protocol::emit_auto_repair("config-options", "repaired", true, &fields);
+        }
     }
 
     Ok(repairs)

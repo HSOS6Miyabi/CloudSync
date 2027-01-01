@@ -45,6 +45,7 @@ pub mod processor_family_gate;
 compile_error!("owned-workspace-family-fixture is debug-test-only");
 pub(crate) mod workspace_policy_state;
 pub(crate) mod external_config_edit;
+#[cfg(windows)] pub(crate) mod external_config_edit_native;
 pub use cloudsync_base::extension_rules;
 pub use cloudsync_base::links;
 pub(crate) use cloudsync_base::storage_transforms;
