@@ -1813,6 +1813,9 @@ pub fn wait_for_pipe(pipe_name: &str, timeout: Duration) -> Result<()> {
 }
 
 #[cfg(test)]
+mod golden_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

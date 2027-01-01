@@ -12,6 +12,7 @@
 *.bat text=auto eol=crlf
 
 # Never guess from content: certificates, models and fixtures are hashed.
+*.bin binary
 *.der binary
 *.dll binary
 *.exe binary
