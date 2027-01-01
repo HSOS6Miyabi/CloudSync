@@ -341,8 +341,31 @@
             Ignored = $true
             Tests = @('boundary_tests::owned_registered_cfapi_work_name_icon_metadata_survives_local_exclusion')
         }
+        # The caller names the desktop program: CLOUDSYNC_DESKTOP_TEST_EXE and
+        # CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE.
+        @{
+            Name = 'desktop-wps'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
+            Skip = $false
+            Ignored = $true
+            Tests = @(
+                'desktop_first_use_wps_loopback_uploads_real_bytes'
+                'desktop_wps_diagnostic_preserves_invalid_pending_scope_and_local_bytes'
+            )
+        }
         # The caller names the desktop program whose icons Explorer shows:
-        # CLOUDSYNC_DESKTOP_ICON_EXE.
+        # CLOUDSYNC_DESKTOP_ICON_EXE. explorer_sync_root_blue_resource_* also needs an
+        # older desktop program, which no job has.
+        @{
+            Name = 'explorer-icons'
+            Platform = 'windows-client'
+            Select = @('--test', 'shell_lifetime')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_EXPLORER_TEST = '1'; CLOUDSYNC_WAITING_UPLOAD_TEST = '1' }
+            Skip = $false
+            Ignored = $true
+            Tests = @('explorer_waiting_upload_from_actual_shared_read_conflict')
+        }
         @{
             Name = 'explorer-joint'
             Platform = 'windows-client'

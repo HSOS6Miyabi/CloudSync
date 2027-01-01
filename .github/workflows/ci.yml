@@ -303,8 +303,9 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-recycle
+      # Four of these need the client system, which only the ARM64 image has.
       - name: Verify WPS files on demand
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && (matrix.part == 'wps-extra' || (matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'ARM64')) }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-cloud-files
       - name: Upload 512 MiB to the WPS loopback service without a copy
@@ -912,6 +913,19 @@ jobs:
         run: |
           $env:CLOUDSYNC_DESKTOP_ICON_EXE = (Resolve-Path windows/build/Release/CloudSyncDesktop.exe).Path
           ./tests/gated-fixtures.ps1 -Suite explorer-joint
+      - name: Show a waiting upload in Explorer
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.arch == 'arm64' }}
+        shell: pwsh
+        run: |
+          $env:CLOUDSYNC_DESKTOP_ICON_EXE = (Resolve-Path windows/build/Release/CloudSyncDesktop.exe).Path
+          ./tests/gated-fixtures.ps1 -Suite explorer-icons
+      - name: Set up WPS synchronization in the desktop program
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.arch == 'arm64' }}
+        shell: pwsh
+        run: |
+          $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/Release/CloudSyncDesktop.exe).Path
+          $env:CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE = $env:CLOUDSYNC_DESKTOP_TEST_EXE
+          ./tests/gated-fixtures.ps1 -Suite desktop-wps
       - name: Upload rendered Windows screenshots
         if: ${{ !cancelled() && steps.screenshots.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
