@@ -24,7 +24,7 @@ MANUAL = {
         direct_s3_processor_v2_cold_observation.py direct_s3_processor_v2_crypt_split_moto_acceptance.py
         direct_s3_processor_v2_explorer_moto_acceptance.py direct_s3_processor_v2_fresh_moto_acceptance.py
         direct_s3_processor_v2_zstd_oracle.py direct_s3_processor_v2_zstd_split_moto_acceptance.py
-        p6_direct_pack_split_live_driver.py s3_preview_loopback.py w29_s3_moto_acceptance.py
+        s3_preview_loopback.py w29_s3_moto_acceptance.py
         w29_sftp_controlled_server.py w29_sftp_quarantine_owned.py webdav_final_digest_quoted_tag_owned.py
         webdav_move_condition_qualification_owned.py webdav_move_guard_owned.py webdav_move_uncertain_owned.py""",
     "drives a desktop build by hand; no job has been set up for it": """

@@ -470,6 +470,37 @@ fn a_same_size_change_that_failed_locally_is_not_taken_as_received(){
     }
 }
 
+/// The file system clock moves in steps. An edit right after a scan can leave
+/// size and time as they were. A remote change must not replace it.
+#[test]
+fn an_edit_with_the_same_time_as_the_last_scan_is_kept(){
+    let (t,_server,url,_stop)=fixture();
+    let mut other=client(t.path(),"other",&url);
+    let mut c=client(t.path(),"mine",&url);let root=t.path().join("mine");
+    put(&t.path().join("other"),"note.txt",b"old!");
+    for client in [&mut other,&mut c]{client.sync_once(true).unwrap();}
+    let path=root.join("note.txt");
+    let now=std::time::SystemTime::now();
+    let at=|bytes:&[u8]|{
+        fs::write(&path,bytes).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(now).unwrap();
+    };
+    at(b"old!");c.sync_once(false).unwrap();
+    at(b"mine");
+    put(&t.path().join("other"),"note.txt",b"new!");other.sync_once(true).unwrap();
+    let result=(c.sync_once(false),c.sync_once(false));
+    let mut kept=Vec::new();
+    for folder in [root.clone(),t.path().join("server")]{
+        for entry in fs::read_dir(folder).unwrap(){
+            let path=entry.unwrap().path();
+            if path.is_file(){kept.push(fs::read(path).unwrap());}
+        }
+    }
+    for version in [b"new!",b"mine"]{
+        assert!(kept.iter().any(|bytes|bytes==version),"lost {version:?}: {result:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn download_stage_left_linked_after_publish_preserves_renamed_file(){

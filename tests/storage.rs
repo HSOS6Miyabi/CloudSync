@@ -466,11 +466,14 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
     assert_eq!(staged.0,StatusCode::OK);
     let still_complete:Missing=serde_json::from_slice(&staged.1).unwrap();
     assert!(still_complete.missing.is_empty() && still_complete.committed.is_none());
-    // Publishing a new file needs a second allocation while its stage is held,
-    // unless Windows can publish the staged file itself.
+    // Windows publishes the staged file itself. Elsewhere a new file needs a
+    // second allocation while its stage is held.
     let commit_body=serde_json::to_vec(&reserve).unwrap();
     let (status,error)=request(&app,Method::POST,"/v1/commit",commit_body).await;
-    let (s,app)=if cfg!(windows)&&status==StatusCode::OK{(s,app)}else{
+    let (s,app)=if cfg!(windows){
+        assert_eq!(status,StatusCode::OK,"{}",String::from_utf8_lossy(&error));
+        (s,app)
+    }else{
         assert_eq!(status,StatusCode::CONFLICT);
         assert!(String::from_utf8(error).unwrap().contains("staging storage quota exceeded"));
         assert_eq!(work_bytes(&s),expected_artifacts);

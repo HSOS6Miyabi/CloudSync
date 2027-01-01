@@ -165,6 +165,19 @@ fn get_entry(c:&Connection,p:&str)->Result<Entry>{
     Ok(v.map(|x|serde_json::from_str(&x)).transpose()?.unwrap_or_default())
 }
 const HELD_FILES:&str="server_held_files";
+/// See `Workspace::begin_scan`.
+const LAST_SCAN:&str="last_scan";
+pub(crate) fn last_scan(c:&Connection)->Result<Option<u64>>{Ok(meta(c,LAST_SCAN)?.and_then(|v|v.parse().ok()))}
+const SCAN_UNPROVEN:&str="scan_unproven";
+pub(crate) fn scan_unproven(c:&Connection)->Result<BTreeSet<String>>{
+    Ok(meta(c,SCAN_UNPROVEN)?.map(|v|serde_json::from_str(&v)).transpose()?.unwrap_or_default())
+}
+pub(crate) fn set_scan_unproven(c:&Connection,names:&BTreeSet<String>)->Result<()>{set(c,SCAN_UNPROVEN,&json(names)?)}
+pub(crate) fn store_scan(c:&Connection,w:&Workspace)->Result<Option<u64>>{
+    let started=w.finished_scan();
+    if let Some(started)=started{set(c,LAST_SCAN,&started.to_string())?;}
+    Ok(started)
+}
 fn held_files(c:&Connection)->Result<BTreeSet<String>>{
     let raw:Option<String>=c.query_row("SELECT value FROM meta WHERE key=?1",[HELD_FILES],|r|r.get(0)).optional()?;
     Ok(raw.map(|v|serde_json::from_str(&v)).transpose()?.unwrap_or_default())
@@ -596,9 +609,15 @@ impl Index{
     /// Files on hold because of a foreign hard link, see `keep_held`.
     pub fn held_files(&self)->Result<BTreeSet<String>>{held_files(&self.db)}
     pub fn observe_filesystem(&mut self,w:&Workspace,force:bool)->Result<bool>{
-        self.observe_stream(|db,visit|w.scan_each(force,|p|{
-            let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
-        },|p,e,m|visit(p,e,m)))
+        w.begin_scan(last_scan(&self.db)?);let mut proven=None;
+        let changed=self.observe_stream(|db,visit|{
+            w.scan_each(force,|p|{
+                let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
+            },|p,e,m|visit(p,e,m))?;
+            proven=store_scan(db,w)?;Ok(())
+        })?;
+        if let Some(started)=proven{w.scan_stored(started);}
+        Ok(changed)
     }
     /// Server's retained committed publish aliases are not ordinary shared
     /// user hardlinks. Classify only actual Linked source observations via
@@ -611,9 +630,14 @@ impl Index{
     pub(crate) fn observe_filesystem_owned_receipt_aliases(&mut self,w:&Workspace,force:bool,
         mut qualify:impl FnMut(&Connection,&str,&Entry)->Result<Option<(Entry,Manifest)>>,
         mut owned:impl FnMut(&str,&Path)->Result<bool>)->Result<bool>{
-        self.observe_stream(|db,visit|{
+        w.begin_scan(last_scan(&self.db)?);let mut proven=None;
+        let changed=self.observe_stream(|db,visit|{
+            let prior=held_files(db)?;
             let deferred=w.scan_each_filtered_deferred_with_owned(force,|p|{
-                let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
+                let mut e=get_entry(db,p)?;
+                // No scan read a file while it was on hold.
+                if prior.contains(p)||p.match_indices('/').any(|(i,_)|prior.contains(&p[..i])){e.modified=0;}
+                Ok(e.exists().then_some(e))
             },|p,e,m|visit(p,e,m),|_,_|true,|p,path|owned(p,path))?;
             let mut held=BTreeSet::new();
             for (p,error) in deferred{
@@ -623,8 +647,11 @@ impl Index{
                 if let Some((entry,manifest))=qualify(db,&p,&old)?{visit(p,entry,Some(manifest))?;}else{held.insert(p);}
             }
             let held=keep_held(db,w,&held,visit)?;save_held(db,&held)?;
+            proven=store_scan(db,w)?;
             w.verify()
-        })
+        })?;
+        if let Some(started)=proven{w.scan_stored(started);}
+        Ok(changed)
     }
     /// Reconcile only affected paths, staging complete affected subtrees before
     /// committing. Unrelated rows are neither enumerated nor deserialized.
@@ -1361,6 +1388,90 @@ impl Index{
     }
 }
 
+#[cfg(test)]
+pub(crate) mod scan_clock_tests{
+    use super::*;
+    pub(crate) const SECOND:u64=1_000_000_000;
+    fn write(w:&Workspace,bytes:&[u8],time:u64){write_to(w,"a.txt",bytes,time);}
+    pub(crate) fn write_to(w:&Workspace,name:&str,bytes:&[u8],time:u64){
+        std::fs::write(w.root.join(name),bytes).unwrap();
+        std::fs::File::options().write(true).open(w.root.join(name)).unwrap()
+            .set_modified(std::time::UNIX_EPOCH+std::time::Duration::from_nanos(time)).unwrap();
+    }
+    /// Runs every scenario with the scan of the server or the one of the client.
+    pub(crate) fn scenarios(scan:fn(&Workspace,&mut Index)->Result<()>,known:fn(&Index)->Entry){
+        let start=1_700_000_000*SECOND;
+        let open=||{
+            let t=tempfile::tempdir().unwrap();let root=t.path().join("root");std::fs::create_dir(&root).unwrap();
+            let w=Workspace::open(&root,&t.path().join("state")).unwrap();
+            let mut db=Index::open(&w.state.join("index.db"),&w.root).unwrap();
+            w.set_disk_time(start);write(&w,b"one",start);scan(&w,&mut db).unwrap();
+            (t,w,db)
+        };
+        // How many files the scan at this time read. It must know this content.
+        let reads=|w:&Workspace,db:&mut Index,time:u64,content:&[u8]|{
+            w.take_files_read();w.set_disk_time(time);scan(w,db).unwrap();
+            assert_eq!(known(db).hash,digest(content),"{}",String::from_utf8_lossy(content));
+            w.take_files_read()
+        };
+        {
+            // Two edits in one step of the clock with a scan in between.
+            let (_t,w,mut db)=open();
+            write(&w,b"two",start);
+            assert_eq!(reads(&w,&mut db,start+3*SECOND,b"two"),1);
+            assert_eq!(reads(&w,&mut db,start+4*SECOND,b"two"),0,"read once more, then known");
+            // Also after a restart.
+            drop(db);let root=w.root.clone();let state=w.state.clone();drop(w);
+            let w=Workspace::open(&root,&state).unwrap();
+            let mut db=Index::open(&w.state.join("index.db"),&w.root).unwrap();
+            assert_eq!(reads(&w,&mut db,start+5*SECOND,b"two"),0);
+        }
+        {
+            // A clock that was set back gives an edit the old time again.
+            let (_t,w,mut db)=open();
+            assert_eq!(reads(&w,&mut db,start+100*SECOND,b"one"),1);
+            write(&w,b"two",start);
+            assert_eq!(reads(&w,&mut db,start,b"two"),1);
+        }
+        {
+            // A wrong date far in the future does not cost a read each time.
+            let (_t,w,mut db)=open();
+            write(&w,b"two",start+3600*SECOND);
+            assert_eq!(reads(&w,&mut db,start+10*SECOND,b"two"),1);
+            for i in 11..14{assert_eq!(reads(&w,&mut db,start+i*SECOND,b"two"),0);}
+        }
+        {
+            // A program from before this value updates the entries only.
+            let (_t,w,mut db)=open();
+            assert_eq!(reads(&w,&mut db,start+10*SECOND,b"one"),1);
+            let stored=last_scan(&db.db).unwrap();
+            write(&w,b"two",start+20*SECOND);
+            assert_eq!(reads(&w,&mut db,start+20*SECOND,b"two"),1);
+            set(&db.db,LAST_SCAN,&stored.unwrap().to_string()).unwrap();
+            write(&w,b"six",start+20*SECOND);
+            assert_eq!(reads(&w,&mut db,start+30*SECOND,b"six"),1);
+            assert_eq!(reads(&w,&mut db,start+40*SECOND,b"six"),0);
+            // Its own index is trusted once more. Nothing tells when it was written.
+            db.db.execute("DELETE FROM meta WHERE key=?1",[LAST_SCAN]).unwrap();
+            assert_eq!(reads(&w,&mut db,start+50*SECOND,b"six"),0);
+            assert_eq!(last_scan(&db.db).unwrap(),Some(start+50*SECOND));
+        }
+        {
+            // A scan whose result is lost proves nothing.
+            let (_t,w,mut db)=open();
+            db.db.execute_batch("CREATE TEMP TRIGGER lost BEFORE UPDATE ON main.meta WHEN NEW.key='last_scan' BEGIN SELECT RAISE(ABORT,'lost'); END;").unwrap();
+            w.set_disk_time(start+3*SECOND);
+            assert!(scan(&w,&mut db).is_err());
+            db.db.execute_batch("DROP TRIGGER temp.lost").unwrap();
+            write(&w,b"two",start);
+            assert_eq!(reads(&w,&mut db,start+4*SECOND,b"two"),1);
+        }
+    }
+    #[test]
+    fn the_server_scan_reads_a_fresh_file_again(){
+        scenarios(|w,db|db.observe_filesystem(w,false).map(|_|()),|db|db.entry("a.txt").unwrap());
+    }
+}
 #[cfg(test)]
 mod indexed_observation_tests{
     use super::*;

@@ -66,6 +66,12 @@ fn physical_file_tree(){
     db.observe_filesystem(&w,true).unwrap();
     let n:u64=db.db.query_row("SELECT COUNT(*) FROM content_paths",[],|r|r.get(0)).unwrap();assert_eq!(n,count as u64);
     println!("METRIC physical_files={} scan_ms={}",n,begin.elapsed().as_millis());
+    // The first of these scans reads the files again that were just written.
+    for pass in 1..=4{
+        let begin=Instant::now();
+        db.observe_filesystem(&w,false).unwrap();
+        println!("METRIC physical_files={n} unchanged_pass={pass} scan_ms={}",begin.elapsed().as_millis());
+    }
     let before=db.entry("d000000/f0000000").unwrap();
     fs::write(root.join("d000000/f0000000"),b"updated").unwrap();
     let begin=Instant::now();

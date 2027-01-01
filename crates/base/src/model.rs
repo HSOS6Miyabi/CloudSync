@@ -30,12 +30,30 @@ impl Drop for ExclusiveLock {
     fn drop(&mut self) { let _ = fs2::FileExt::unlock(&self.0); }
 }
 #[derive(Clone)]
-pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, internal_state_identity: Option<String>, _locks: Option<std::sync::Arc<(ExclusiveLock,ExclusiveLock)>> }
+pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, internal_state_identity: Option<String>, _locks: Option<std::sync::Arc<(ExclusiveLock,ExclusiveLock)>>, clock: std::sync::Arc<ScanClock> }
 
 pub const INTERNAL_INDEX: &str="index";
 #[doc(hidden)]
 pub const INTERNAL_MARKER: &str=".cloudsync-index-v1";
 const INTERNAL_MARKER_CONTENT:&[u8]=b"CloudSync internal index v1\n";
+
+/// Two edits within one step of the file system clock leave the same time, so a
+/// time proves a known digest only if the file was read at least this long after
+/// it. FAT, the coarsest, counts in steps of 2 s. A program that changes a file
+/// and then restores its time is not noticed, unless the size changes as well.
+const TIME_STEP:u64=2_000_000_000;
+
+/// Which known digests are proven, in the time of the file system.
+#[derive(Default)]
+struct ScanClock{
+    last_scan:std::sync::atomic::AtomicU64,
+    started:std::sync::Mutex<Option<(std::time::Instant,u64)>>,
+    /// Files the last scan does not vouch for.
+    unproven:std::sync::Mutex<std::collections::BTreeSet<String>>,
+    store:std::sync::atomic::AtomicBool,
+    #[cfg(any(test,feature="test-fixtures"))] fixed:std::sync::atomic::AtomicU64,
+    #[cfg(any(test,feature="test-fixtures"))] read:std::sync::atomic::AtomicU64,
+}
 
 fn ordinary_directory(p:&Path)->Result<fs::Metadata>{
     let m=fs::symlink_metadata(p)?;
@@ -298,7 +316,7 @@ impl Workspace {
             &&ordinary_handle_identity(&work_lease,true)?==crate::managed_local_security::identity(&work,true)?
             &&!identity.is_empty()&&!work_identity.is_empty(),"processor draft workspace changed");
         let workspace=Self{root:root.to_owned(),state:state.to_owned(),work,identity,work_identity,
-            internal_state_identity:None,_locks:Some(std::sync::Arc::new(locks))};
+            internal_state_identity:None,_locks:Some(std::sync::Arc::new(locks)),clock:Default::default()};
         workspace.decorate_index_folder();
         Ok(workspace)
     }
@@ -366,7 +384,7 @@ impl Workspace {
                 eprintln!("{}: others can write to this folder, so CloudSync leaves its finished temporary files there; to change that: chmod go-w",dir.display());
             }
         }}
-        let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks};
+        let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks,clock:Default::default()};
         #[cfg(windows)]
         if !shared{workspace.decorate_index_folder();}
         Ok(workspace)
@@ -519,10 +537,71 @@ impl Workspace {
         let (listed,_,entry)=crate::links::inspect_symlink_as_strm(&p,name,&self.root)?.context("workspace link changed during inspection")?;
         Ok(Some((listed,entry)))
     }
+    /// Call before a scan that may keep known digests. `last_scan` is the value of
+    /// `finished_scan` that was last stored with an index, `None` if there is none.
+    /// A file whose time is not older than that is read again. An index from before
+    /// this value existed is trusted once more: nothing tells when it was written.
+    /// A program that does not know the value leaves an older one behind, which
+    /// only means that more files are read again.
+    pub fn begin_scan(&self,last_scan:Option<u64>){
+        use std::sync::atomic::Ordering::Relaxed;
+        let now=self.disk_time();
+        *self.clock.started.lock().unwrap_or_else(|e|e.into_inner())=Some((std::time::Instant::now(),now));
+        // A clock that was set back must not prove what is written from now on.
+        self.clock.last_scan.store(last_scan.unwrap_or(u64::MAX).min(now),Relaxed);
+        self.clock.store.store(last_scan.is_none(),Relaxed);
+    }
+    /// What to store in the same transaction as the result of the scan. `None` if
+    /// it proved nothing new. Call `scan_stored` once it is stored.
+    pub fn finished_scan(&self)->Option<u64>{
+        if !self.clock.store.load(std::sync::atomic::Ordering::Relaxed){return None;}
+        self.clock.started.lock().unwrap_or_else(|e|e.into_inner()).map(|(_,now)|now)
+    }
+    pub fn scan_stored(&self,started:u64){self.clock.last_scan.store(started,std::sync::atomic::Ordering::Relaxed);}
+    /// Files the last complete scan did not see. Their digests are older than it.
+    pub fn set_unproven(&self,names:std::collections::BTreeSet<String>){*self.clock.unproven.lock().unwrap_or_else(|e|e.into_inner())=names;}
+    fn proven(&self,name:&str,modified:u64)->bool{
+        use std::sync::atomic::Ordering::Relaxed;
+        let listed=self.clock.unproven.lock().unwrap_or_else(|e|e.into_inner()).contains(name);
+        if !listed&&modified.saturating_add(TIME_STEP)<=self.clock.last_scan.load(Relaxed){return true;}
+        // An edit leaves the current time. A wrong date in the far future is no
+        // edit, and must not have a large file read in every scan.
+        let started=*self.clock.started.lock().unwrap_or_else(|e|e.into_inner());
+        if !listed&&started.is_some_and(|(at,now)|modified>now.saturating_add(at.elapsed().as_nanos() as u64).saturating_add(TIME_STEP)){return true;}
+        self.clock.store.store(true,Relaxed);
+        false
+    }
+    /// The time a file gets that is written now. A server can have another clock
+    /// than this computer, which is only asked if nothing can be written here.
+    /// The file has no name or is removed by the system with its handle, so that
+    /// a stopped process leaves nothing among the files of the workspace.
+    fn disk_time(&self)->u64{
+        #[cfg(any(test,feature="test-fixtures"))]{
+            let fixed=self.clock.fixed.load(std::sync::atomic::Ordering::Relaxed);
+            if fixed!=0{return fixed;}
+        }
+        tempfile::tempfile_in(&self.work).and_then(|f|f.metadata()).map(|m|mtime(&m))
+            .unwrap_or_else(|_|std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0,|d|d.as_nanos() as u64))
+    }
+    /// The next scans start at this time of the file system.
+    #[cfg(any(test,feature="test-fixtures"))]
+    #[doc(hidden)] pub fn set_disk_time(&self,nanoseconds:u64){self.clock.fixed.store(nanoseconds,std::sync::atomic::Ordering::Relaxed);}
+    /// How many files were read for their digest since the last call.
+    #[cfg(any(test,feature="test-fixtures"))]
+    #[doc(hidden)] pub fn take_files_read(&self)->u64{self.clock.read.swap(0,std::sync::atomic::Ordering::Relaxed)}
     pub fn inspect(&self,name:&str,old:Option<&Entry>,force:bool)->Result<Entry>{
         Ok(self.inspect_content(name,old,force,false,true)?.0)
     }
+    /// Reads the file only if its time, size or identity changed. For a place whose
+    /// mistake the next scan corrects, such as a notification or a file that was
+    /// just written. Never decide with it whether a file may be replaced.
+    pub fn inspect_by_time(&self,name:&str,old:&Entry)->Result<Entry>{
+        Ok(self.inspect_known(name,Some(old),false,false,true,true)?.0)
+    }
     pub fn inspect_content(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool)->Result<(Entry,Option<Manifest>)>{
+        self.inspect_known(name,old,force,catalog,verify_root,false)
+    }
+    fn inspect_known(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool,trust_time:bool)->Result<(Entry,Option<Manifest>)>{
         let Some(p)=self.checked_path(name,verify_root,true)? else{return Ok((Entry::default(),None));};
         let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if let Some((_,_,entry))=crate::links::read_symlink_strm_for_rel(&self.root,name)?{let mf=catalog.then(||Manifest::for_link(&entry));return Ok((entry,mf));}return Ok((Entry::default(),None));},Err(e)=>return Err(e.into())};
         if m.file_type().is_symlink() {
@@ -545,7 +624,8 @@ impl Workspace {
         // placeholders always fall through to hash the real bytes on disk.
         if !force {
             if let Some(e)=old {
-                if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{
+                // Windows itself reports a change to a synchronized placeholder.
+                if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key&&(cloud||trust_time||self.proven(name,modified)){
                     if !cloud || crate::cloud_native::resident_placeholder_clean_hash(&p,m.len()).ok().flatten().as_deref()==Some(e.hash.as_str()){
                         return Ok((e.clone(),None));
                     }
@@ -579,6 +659,7 @@ impl Workspace {
             return Err(UploadSourceError::Changed.into());
         }
         let file=source.open_reader().map_err(changed_if_missing)?;
+        #[cfg(any(test,feature="test-fixtures"))] self.clock.read.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let mut input=cloudsync_transfer_io::file::input(&file)?;
         let (n,hash,content)=if catalog{
             let mf=manifest(&mut input)?;

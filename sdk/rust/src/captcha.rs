@@ -575,6 +575,7 @@ mod tests {
         assert!(positions.iter().all(|p| *p >= 0.0 && *p <= m));
         assert!(payload.tracks.iter().all(|p| (-1..=1).contains(&p.b)));
         // A slow start, a quick drag, a slow approach and a pause before release.
+        // With at most 22 points this also limits the total to 1836 ms.
         let pauses: Vec<u64> = payload.tracks.iter().map(|p| p.c).collect();
         let (start, rest) = pauses.split_at(2);
         let (drag, end) = rest.split_at(rest.len() - 3);

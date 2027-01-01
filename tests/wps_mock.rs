@@ -521,6 +521,7 @@ struct MockState {
     block_max_parts: u64,
     range_not_supported: bool,
     reject_dotfile_names: bool,
+    refuse_uploads: bool,
     userid: i64,
     companyid: i64,
     userid_after_grant: Option<i64>,
@@ -646,6 +647,7 @@ impl MockState {
             block_max_parts: BLOCK_TEST_MAX_PARTS,
             range_not_supported: false,
             reject_dotfile_names: false,
+            refuse_uploads: false,
             userid: USER_ID,
             companyid: COMPANY_ID,
             userid_after_grant: None,
@@ -788,6 +790,10 @@ impl MockWps {
 
     fn children(&self, parent_id: i64) -> Vec<Node> {
         state_lock(&self.state).nodes.values().filter(|n| n.parent_id == parent_id).cloned().collect()
+    }
+
+    fn refuse_uploads(&self, refuse: bool) {
+        state_lock(&self.state).refuse_uploads = refuse;
     }
 
     fn remote_tree(&self, root_id: i64, root_name: &str) -> BTreeMap<String, Vec<u8>> {
@@ -1691,7 +1697,7 @@ fn handle_create_update(st: &mut MockState, req: &HttpRequest) -> Result<HttpRes
     let body = json_object(req)?;
     st.create_update_bodies.push(body.clone());
     let ticket = validate_create_update(st, &body)?;
-    if st.reject_dotfile_names && ticket.name.starts_with('.') {
+    if st.refuse_uploads || st.reject_dotfile_names && ticket.name.starts_with('.') {
         return Ok(HttpResponse::json(403, json!({"result":"permissionDenied","msg":"leading-dot name rejected"})));
     }
     st.next_token += 1;
@@ -3567,6 +3573,78 @@ fn same_size_change_fails(fail: impl Fn(&Harness) -> Box<dyn FnOnce()>) {
         kept.extend(h.server.remote_tree(ROOT_ID, "Root").into_values());
         assert!(kept.contains(&new), "the remote change was lost: {results:?}");
         assert!(kept.contains(&mine), "the local edit was lost: {results:?}");
+    }
+}
+
+/// The file system clock moves in steps. An edit right after a scan can leave
+/// size and time as they were. It must be uploaded, and a remote change must
+/// not replace it, also if the upload fails until the time is long past.
+#[test]
+fn an_edit_with_the_same_time_as_the_last_scan_is_kept() {
+    for (remote, refused) in [(false, false), (false, true), (true, false)] {
+        let h = Harness::new();
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        let old = h.read_local("Root/hello.txt");
+        let (first, mine, new) = (vec![b'1'; old.len()], vec![b'2'; old.len()], vec![b'n'; old.len()]);
+        let time = std::time::SystemTime::now() - Duration::from_millis(1500);
+        let edit = |bytes: &[u8]| {
+            h.write_local("Root/hello.txt", bytes);
+            fs::File::options().write(true).open(h.root.join("Root/hello.txt")).unwrap().set_modified(time).unwrap();
+        };
+        edit(&first);
+        sync_ok(&h, &mut sync);
+        assert_eq!(h.server.remote_tree(ROOT_ID, "Root")["Root/hello.txt"], first);
+        edit(&mine);
+        if remote { h.server.fixture_update(201, &new); }
+        let mut results = Vec::new();
+        if refused {
+            // Later scans start more than 2 s after the time of the edit.
+            std::thread::sleep(Duration::from_millis(700));
+            h.server.refuse_uploads(true);
+            for _ in 0..2 { results.push(sync.sync(false)); }
+            assert!(results.iter().all(Result::is_err), "the refused upload must be reported: {results:?}");
+            h.server.refuse_uploads(false);
+        }
+        for _ in 0..2 { results.push(sync.sync(false)); }
+        let mut kept: Vec<_> = local_files(&h.root).into_values().collect();
+        let uploaded: Vec<_> = h.server.remote_tree(ROOT_ID, "Root").into_values().collect();
+        if !remote { assert!(uploaded.contains(&mine), "the edit was not uploaded: {results:?}"); }
+        kept.extend(uploaded);
+        assert!(kept.contains(&mine), "the edit was lost: {results:?}");
+        assert!(!remote || kept.contains(&new), "the remote change was lost: {results:?}");
+    }
+}
+
+/// The same, but the scans that come too late for the time do not see the file:
+/// another name outside the folder puts it on hold, or it is excluded.
+#[test]
+fn an_edit_during_a_hold_or_an_exclusion_is_found_afterwards() {
+    for excluded in [false, true] {
+        let h = Harness::new();
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        let path = h.root.join("Root/hello.txt");
+        let size = h.read_local("Root/hello.txt").len();
+        let (first, mine) = (vec![b'1'; size], vec![b'2'; size]);
+        let time = std::time::SystemTime::now() - Duration::from_millis(1500);
+        let edit = |bytes: &[u8]| {
+            h.write_local("Root/hello.txt", bytes);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        edit(&first);
+        sync_ok(&h, &mut sync);
+        edit(&mine);
+        let other = h.temp.path().join("other-name");
+        let exclude = |on| cloudsync::exclusions::set_manual(&h.state, "Root/hello.txt", on).unwrap();
+        if excluded { exclude(true) } else { fs::hard_link(&path, &other).unwrap() }
+        std::thread::sleep(Duration::from_millis(700));
+        let mut results = vec![sync.sync(false), sync.sync(false)];
+        assert_eq!(h.server.remote_tree(ROOT_ID, "Root")["Root/hello.txt"], first, "{results:?}");
+        if excluded { exclude(false) } else { fs::remove_file(&other).unwrap() }
+        results.extend([sync.sync(false), sync.sync(false)]);
+        let uploaded: Vec<_> = h.server.remote_tree(ROOT_ID, "Root").into_values().collect();
+        assert!(uploaded.contains(&mine), "excluded={excluded}: the edit was not uploaded: {results:?}");
     }
 }
 

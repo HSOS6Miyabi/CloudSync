@@ -742,7 +742,7 @@ fn drive_has_local_change(
                             return true;
                         }
                         if !is_dir {
-                            match w.inspect(&path, Some(&record.local), false) {
+                            match w.inspect_by_time(&path, &record.local) {
                                 Ok(entry) if record.local.same(&entry) => {}
                                 _ => return true,
                             }

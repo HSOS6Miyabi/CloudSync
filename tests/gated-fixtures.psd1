@@ -332,6 +332,15 @@
                 'real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'
             )
         }
+        @{
+            Name = 'shell-lifetime'
+            Platform = 'windows-client'
+            Select = @('--lib')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_EXPLORER_TEST = '1'; CLOUDSYNC_INDEX_FOLDER_TEST = '1' }
+            Skip = $false
+            Ignored = $true
+            Tests = @('boundary_tests::owned_registered_cfapi_work_name_icon_metadata_survives_local_exclusion')
+        }
         # The caller names the desktop program whose icons Explorer shows:
         # CLOUDSYNC_DESKTOP_ICON_EXE.
         @{
@@ -398,16 +407,28 @@
                 'windows_cloud::wps_fod_restart_clears_stale_queue_after_dirty_placeholder_write_and_retrofits_legacy'
                 'windows_cloud::wps_fod_restart_repairs_old_exe_keys_and_same_version_legacy_receipt_before_peer_failure'
                 'windows_cloud::wps_fod_restart_repairs_unsynced_directory_chain_without_reupload'
-                'windows_cloud::wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move'
                 'windows_cloud::wps_fod_failure_severity_restart_and_recovery_clear_transfer'
-                'windows_cloud::wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png'
                 'windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans'
                 'windows_cloud::wps_fod_ask_for_missing_item_and_restore_without_downloading'
                 'windows_cloud::wps_fod_live_observer_deletes_witnessed_items_but_reviews_offline_deletion'
                 'windows_cloud::wps_fod_internal_index_is_hidden_and_never_synchronized'
-                'windows_cloud::wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes'
                 'windows_cloud::wps_desktop_reconnect_existing_placeholders'
                 'windows_cloud::wps_fod_scope_shortcut_created_during_watch'
+            )
+        }
+        # These need the Explorer registration of the sync folder.
+        @{
+            Name = 'wps-cloud-files'
+            Platform = 'windows-client'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_cloud_files')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_USN_ACCESS = 'off' }
+            Skip = $false
+            Ignored = $true
+            Batch = $true
+            Tests = @(
+                'windows_cloud::wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move'
+                'windows_cloud::wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png'
+                'windows_cloud::wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes'
                 'windows_cloud::wps_shell_register_overlap_preflight_returns_access_denied_without_crash'
             )
         }

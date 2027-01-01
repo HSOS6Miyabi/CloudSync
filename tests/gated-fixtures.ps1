@@ -157,7 +157,7 @@ function Get-TestCount([string[]]$Output) {
 # cargo succeeds when a filter matches nothing, for example after a rename.
 function Invoke-FilteredTests([hashtable]$Entry) {
     $ignored = @(if ($Entry.Ignored) { '--ignored' })
-    $output = @(& cargo @options @($Entry.Select) $Entry.Filter -- @ignored --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(& cargo @options --no-fail-fast @($Entry.Select) $Entry.Filter -- @ignored --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $count = Get-TestCount $output
@@ -191,7 +191,8 @@ function Invoke-TestBatch([hashtable]$Entry) {
     $names = @($Entry.Tests)
     $total = $names.Count
     $ignored = @(if ($Entry.Ignored) { '--ignored' })
-    $output = @(& cargo @options @($Entry.Select) -- @ignored --exact "--test-threads=$($Entry.Threads ?? 1)" --color never @names 2>&1 | ForEach-Object { $_.ToString() })
+    # An entry can select several programs. Run them all.
+    $output = @(& cargo @options --no-fail-fast @($Entry.Select) -- @ignored --exact "--test-threads=$($Entry.Threads ?? 1)" --color never @names 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $started = @($output | ForEach-Object { if ($_ -cmatch '^test (\S+) \.\.\. ') { $Matches[1] } })

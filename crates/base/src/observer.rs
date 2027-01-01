@@ -487,6 +487,31 @@ mod tests{
         }
     }
 
+    /// Asking for the time of the file system must not look like a change, or an
+    /// idle workspace would be scanned without end.
+    #[test]
+    fn a_scan_does_not_start_the_next_one(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("data");fs::create_dir(&root).unwrap();
+        let w=Workspace::open(&root,&t.path().join("state")).unwrap();
+        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).unwrap();
+        while rx.recv_timeout(Duration::from_millis(500)).is_ok(){}
+        let _=observer.take(false);
+        let names=||fs::read_dir(&w.work).unwrap().map(|e|e.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let before=names();
+        let scan=||{w.begin_scan(Some(0));w.scan(&Entries::new(),false).unwrap();};
+        fs::write(w.root.join("note.txt"),b"edit").unwrap();
+        let mut passes=0;let begin=Instant::now();let mut last=begin;
+        while begin.elapsed()<Duration::from_secs(4){
+            if rx.recv_timeout(Duration::from_millis(100)).is_ok()&&!matches!(observer.take(false),Scan::Unchanged){
+                passes+=1;last=Instant::now();scan();
+            }
+        }
+        assert!(passes>=1,"the edit was not noticed");
+        assert!(last.duration_since(begin)<Duration::from_secs(2),"still busy after {passes} passes");
+        assert_eq!(names(),before);
+    }
+
     #[test]
     fn directory_event_alone_finds_files_created_before_it_was_watched(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("data");fs::create_dir(&root).unwrap();

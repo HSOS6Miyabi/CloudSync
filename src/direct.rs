@@ -1745,7 +1745,7 @@ impl Direct{
                             let is_dir=meta.is_dir();
                             if is_dir!=(base.kind=="dir"){return true;}
                             if !is_dir{
-                                match self.w.inspect(&path,Some(&base),false){
+                                match self.w.inspect_by_time(&path,&base){
                                     Ok(cur) if base.same(&cur)=>{}
                                     _=>return true,
                                 }
@@ -2845,6 +2845,8 @@ mod tests{
         assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"),"run this fixture with isolated child CLOUDSYNC_USN_ACCESS=off");
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
         fs::create_dir(&root).unwrap();let path=root.join("a");fs::write(&path,b"aaa").unwrap();
+        // A recent time alone would have the file read again.
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now()-Duration::from_secs(3600)).unwrap();
         let cfg=local_config(&remote);let mut d=Direct::open(&root,&state,&cfg,true,false,false).unwrap();d.sync(true).unwrap();
         let initial=fs::metadata(&path).unwrap();let stamp=initial.modified().unwrap();let identity=model::file_key(&path,&initial);
         let rewrite=|bytes:&[u8]|{
@@ -2864,6 +2866,19 @@ mod tests{
         rewrite(b"ccc");d.sync_with_journal_boundary(false,false).unwrap();assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"bbb");
         d.sync_with_journal_boundary(false,true).unwrap();assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"ccc");
         d.sync_with_journal_boundary(false,false).unwrap();assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"ccc");assert_eq!(pending_count(&d),0);
+    }
+    /// The file system clock moves in steps, so an edit right after a pass can
+    /// leave size and time as they were.
+    #[test]
+    fn an_edit_with_the_same_time_as_the_last_scan_is_uploaded(){
+        let t=tempfile::tempdir().unwrap();let (root,remote)=(t.path().join("root"),t.path().join("remote"));
+        fs::create_dir(&root).unwrap();let path=root.join("a");fs::write(&path,b"aaa").unwrap();
+        let mut d=Direct::open(&root,&t.path().join("state"),&local_config(&remote),true,false,false).unwrap();d.sync(true).unwrap();
+        let stamp=fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path,b"bbb").unwrap();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        d.sync_with_journal_boundary(false,false).unwrap();
+        assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"bbb");
     }
     // Ordinary Local regression: verified source must precede destructive type replacement.
     #[test]

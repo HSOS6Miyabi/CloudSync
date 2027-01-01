@@ -4249,6 +4249,10 @@ impl WpsSync {
         let scan_provenance_error=std::cell::RefCell::new(None);
         #[cfg(windows)]
         let scope:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+        let stored=|key:&str|self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[key],|r|r.get::<_,String>(0)).optional();
+        let unproven:BTreeSet<String>=stored("scan_unproven")?.and_then(|v|serde_json::from_str(&v).ok()).unwrap_or_default();
+        self.w.set_unproven(unproven.clone());
+        self.w.begin_scan(stored("last_scan")?.and_then(|v|v.parse().ok()));
         let deferred=self.w.scan_each_filtered_deferred(
             false,
             |name| Ok(old_lookup.get(name).cloned()),
@@ -4275,6 +4279,22 @@ impl WpsSync {
         #[cfg(windows)]
         if let Some(provider)=self.provider.as_ref(){
             if deferred.is_empty(){provider.finish_scope_moves(&self.w,&out);}
+        }
+        // A baseline keeps its digest until the change is transferred. Its time
+        // proves nothing if the edit left the same one, or if this scan did not
+        // see the file: it is on hold, excluded or missing.
+        let still:BTreeSet<String>=self.baseline.iter().filter(|(path,base)|base.kind=="file"
+            &&out.get(*path).is_none_or(|e|e.modified==base.local_mtime&&!base.local_matches(e)))
+            .map(|(path,_)|path.clone()).collect();
+        let proven=self.w.finished_scan();
+        if proven.is_some()||still!=unproven{
+            let t=self.db.unchecked_transaction()?;
+            let mut put=t.prepare_cached("INSERT INTO wps_meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?;
+            if let Some(started)=proven{put.execute(params!["last_scan",started.to_string()])?;}
+            if still!=unproven{put.execute(params!["scan_unproven",serde_json::to_string(&still)?])?;}
+            drop(put);t.commit()?;
+            if let Some(started)=proven{self.w.scan_stored(started);}
+            self.w.set_unproven(still);
         }
         Ok((out,deferred))
     }
@@ -8201,7 +8221,7 @@ impl WpsSync {
                                 if base.kind != "file" {
                                     return true;
                                 }
-                                match self.w.inspect(&path, Some(&base.local_entry()), false) {
+                                match self.w.inspect_by_time(&path, &base.local_entry()) {
                                     Ok(entry) if base.local_matches(&entry) => {}
                                     _ => return true,
                                 }
