@@ -357,6 +357,30 @@ pub trait PackStore{
  fn read_manifest(&self,generation:u64)->Result<Vec<u8>>;
 }
 fn record_key(id:&str,domain:Domain)->String{format!("{}:{id}",match domain{Domain::Data=>"data",Domain::Preview=>"preview"})}
+/// Common identity/range selector over an already authenticated manifest.
+/// Caller still owns exact backend authority, current head and physical receipt.
+pub fn select_manifest_member<'a>(m:&'a Manifest,id:&str,domain:Domain)->Result<(&'a Entry,&'a PackInfo)>{
+ ensure!(opaque(id),"invalid logical member ID");
+ let key=record_key(id,domain);
+ ensure!(!m.tombstones.contains_key(&key),"logical member is tombstoned");
+ let e=m.entries.get(&key).context("no live record")?;
+ let p=m.packs.get(&e.pack_id).context("no immutable pack")?;
+ ensure!(m.binding_id==e.identity.binding_id&&e.identity.logical_id==id&&e.identity.domain==domain
+   &&opaque(&e.pack_id)&&p.id==e.pack_id&&p.domain==domain&&p.class.matches(&e.identity,&e.placement)
+   &&e.stored_len>0&&e.stored_len<=MAX_RECORD as u64+MIB as u64
+   &&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=p.payload_len&&p.payload_len<p.len),
+   "logical member/pack range identity mismatch");
+ Ok((e,p))
+}
+/// Common directory-membership projection only; path-to-opaque-ID mapping and
+/// directory access authority are required independently by the adapter.
+pub fn manifest_directory_members<'a>(m:&'a Manifest,binding:&str,directory:&str,domain:Domain)
+ ->Result<Vec<(&'a Entry,&'a PackInfo)>>{
+ ensure!(m.binding_id==binding&&opaque(directory),"manifest directory scope mismatch");
+ validate_manifest(m)?;
+ m.entries.values().filter(|e|e.identity.directory_id==directory&&e.identity.domain==domain)
+  .map(|e|select_manifest_member(m,&e.identity.logical_id,domain)).collect()
+}
 /// Decode and authenticate a single Data pack record from its verified raw range slice
 /// without reading other records or the pack footer.
 pub fn decode_verified_data_record_range(entry:&Entry,pack:&PackInfo,stored_range:&[u8],codec:&impl RecordCodec)->Result<Vec<u8>>{
@@ -366,39 +390,27 @@ pub fn decode_verified_data_record_range(entry:&Entry,pack:&PackInfo,stored_rang
 /// Only for the actual range and its matching verified HTTP receipt. Never
 /// substitute a digest from the manifest for an observation of the bytes.
 pub(crate) fn decode_data_record_with_range_digest(entry:&Entry,pack:&PackInfo,stored_range:&[u8],observed_digest:&str,codec:&impl RecordCodec)->Result<Vec<u8>>{
- ensure!(opaque(&entry.pack_id)&&pack.id==entry.pack_id&&pack.domain==Domain::Data&&entry.identity.domain==Domain::Data&&pack.class.matches(&entry.identity,&entry.placement),"record/pack identity mismatch");
+ decode_member_with_range_digest(entry,pack,Domain::Data,stored_range,observed_digest,codec)
+}
+fn decode_member_with_range_digest(entry:&Entry,pack:&PackInfo,domain:Domain,stored_range:&[u8],observed_digest:&str,codec:&impl RecordCodec)->Result<Vec<u8>>{
+ ensure!(opaque(&entry.pack_id)&&pack.id==entry.pack_id&&pack.domain==domain&&entry.identity.domain==domain&&pack.class.matches(&entry.identity,&entry.placement),"record/pack identity mismatch");
  ensure!(entry.stored_len>0&&entry.stored_len<=MAX_RECORD as u64+MIB as u64&&entry.offset.checked_add(entry.stored_len).is_some_and(|end|end<=pack.payload_len&&pack.payload_len<pack.len),"invalid range");
- ensure!(entry.identity.plain_len<=MAX_RECORD as u64,"invalid recorded logical size");
- ensure!(!entry.identity.encrypted||entry.identity.key_version.is_some_and(|v|v!=0&&codec.authenticated(Domain::Data,v)),"missing record key");
+ ensure!(entry.identity.plain_len<=MAX_RECORD as u64&&(domain!=Domain::Preview||entry.identity.encrypted),"invalid recorded logical size/key mode");
+ ensure!(!entry.identity.encrypted||entry.identity.key_version.is_some_and(|v|v!=0&&codec.authenticated(domain,v)),"missing record key");
  ensure!(stored_range.len() as u64==entry.stored_len&&observed_digest==entry.stored_digest,"stored range integrity failed");
  ensure!(stored_range.first()==Some(&1),"unsupported pack record envelope");
  let compressed=codec.open(&entry.identity,&stored_range[1..])?;
  if entry.identity.format==Format::Raw{
   if compressed.len()>entry.identity.plain_len as usize{return Err(std::io::Error::other("output limit")).context("copy untransformed content")}
-  ensure!(compressed.len() as u64==entry.identity.plain_len&&hash(&compressed)==entry.identity.plain_digest,"logical integrity failed");
-  return Ok(compressed);
+  ensure!(compressed.len() as u64==entry.identity.plain_len&&hash(&compressed)==entry.identity.plain_digest,"logical integrity failed");return Ok(compressed);
  }
- let plain=decompress_record(&entry.identity,&compressed)?;
- ensure!(plain.len() as u64==entry.identity.plain_len&&hash(&plain)==entry.identity.plain_digest,"logical integrity failed");
- Ok(plain)
+ let plain=decompress_record(&entry.identity,&compressed)?;ensure!(plain.len() as u64==entry.identity.plain_len&&hash(&plain)==entry.identity.plain_digest,"logical integrity failed");Ok(plain)
 }
 fn read_entry(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Vec<u8>>{
- let e=m.entries.get(&record_key(id,domain)).context("no record")?;ensure!(m.binding_id==e.identity.binding_id,"unauthorized record");let p=m.packs.get(&e.pack_id).context("no immutable pack")?;
- ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
- ensure!(opaque(&e.pack_id)&&p.id==e.pack_id&&p.domain==domain&&e.identity.logical_id==id&&e.identity.domain==domain&&p.class.matches(&e.identity,&e.placement),"record/pack identity mismatch");
- ensure!(e.stored_len<=MAX_RECORD as u64+MIB as u64&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=p.payload_len),"invalid range");
+ let(e,p)=select_manifest_member(m,id,domain)?;ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
  ensure!(e.identity.plain_len<=MAX_RECORD as u64&&(domain!=Domain::Preview||e.identity.encrypted),"invalid recorded logical size/key mode");
  ensure!(!e.identity.encrypted||e.identity.key_version.is_some_and(|v|v!=0&&codec.authenticated(domain,v)),"missing record key");
- let b=store.read_range(p,e.offset,e.stored_len)?;ensure!(b.len() as u64==e.stored_len&&hash(&b)==e.stored_digest,"stored range integrity failed");
- ensure!(b.first()==Some(&1),"unsupported pack record envelope");let compressed=codec.open(&e.identity,&b[1..])?;
- if e.identity.format==Format::Raw{
-  // No transform: the decoded Vec is already owned. Keep the old Limited
-  // writer's overflow error classification and exact logical validation.
-  if compressed.len()>e.identity.plain_len as usize{return Err(std::io::Error::other("output limit")).context("copy untransformed content")}
-  ensure!(compressed.len() as u64==e.identity.plain_len&&hash(&compressed)==e.identity.plain_digest,"logical integrity failed");return Ok(compressed)
- }
- let plain=decompress_record(&e.identity,&compressed)?;
- ensure!(plain.len() as u64==e.identity.plain_len&&hash(&plain)==e.identity.plain_digest,"logical integrity failed");Ok(plain)
+ let bytes=store.read_range(p,e.offset,e.stored_len)?;decode_member_with_range_digest(e,p,domain,&bytes,&hash(&bytes),codec)
 }
 struct Limited{bytes:Vec<u8>,limit:usize}
 impl Write for Limited{fn write(&mut self,b:&[u8])->std::io::Result<usize>{if self.bytes.len().checked_add(b.len()).is_none_or(|n|n>self.limit){return Err(std::io::Error::other("output limit"))}self.bytes.extend_from_slice(b);Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
@@ -427,6 +439,45 @@ pub(crate) fn validate_manifest(m:&Manifest)->Result<()>{
  for (key,t) in &m.tombstones{let Some((domain,id))=key.split_once(':')else{anyhow::bail!("invalid tombstone")};ensure!(matches!(domain,"data"|"preview")&&opaque(id)&&opaque(&t.source_version)&&t.logical_revision>0,"invalid tombstone identity");}
  for r in ranges.values_mut(){r.sort_unstable();let mut end=0;for(offset,len)in r{ensure!(*offset>=end,"overlapping manifest records");end=offset.checked_add(*len).context("offset overflow")?;}}
  Ok(())
+}
+/// Shared backend-independent transition of an authenticated immutable-pack
+/// metadata generation. No source admission, native/remote IO, journal, GC,
+/// authorization or commit occurs here. A caller MUST prove the exact prior
+/// authenticated seal and scope and publish with its backend-specific CAS.
+/// `Put` changes logical revision, `Relocate` only physical membership,
+/// `Delete` keeps a tombstone. Existing serialized Manifest stays unchanged.
+pub enum PackManifestEdit<'a>{
+ Put(&'a Entry),
+ Relocate(&'a Entry),
+ Delete{logical_id:&'a str,domain:Domain,expected_revision:u64},
+}
+pub fn plan_manifest_transition<'a>(old:&Manifest,new_packs:impl IntoIterator<Item=&'a PackInfo>,edits:impl IntoIterator<Item=PackManifestEdit<'a>>)->Result<Manifest>{
+ validate_manifest(old)?;
+ if old.generation==0{ensure!(old.entries.is_empty()&&old.packs.is_empty()&&old.tombstones.is_empty(),"nonempty generation zero");}
+ let mut next=old.clone();next.generation=old.generation.checked_add(1).context("generation overflow")?;
+ let mut new_ids=BTreeSet::new();let mut used=BTreeSet::new();let mut touched=BTreeSet::new();
+ for p in new_packs{ensure!(p.class.binding_id==old.binding_id&&!next.packs.contains_key(&p.id)&&new_ids.insert(p.id.as_str()),"pack ID or binding mismatch");next.packs.insert(p.id.clone(),p.clone());}
+ for edit in edits{
+  match edit{
+   PackManifestEdit::Put(e)=>{
+    let k=record_key(&e.identity.logical_id,e.identity.domain);ensure!(touched.insert(k.clone()),"duplicate logical record");
+    ensure!(!old.tombstones.contains_key(&k),"tombstoned logical identity cannot be reused by offline update");
+    let expected=match old.entries.get(&k){Some(prev)=>prev.identity.logical_revision.checked_add(1).context("logical revision overflow")?,None=>1};
+    ensure!(e.identity.logical_revision==expected,"stale logical revision");ensure!(new_ids.contains(e.pack_id.as_str()),"new record must reference a new immutable pack");used.insert(e.pack_id.as_str());
+    next.entries.insert(k,e.clone());
+   }
+   PackManifestEdit::Relocate(e)=>{
+    let k=record_key(&e.identity.logical_id,e.identity.domain);ensure!(touched.insert(k.clone()),"duplicate logical record");let prior=old.entries.get(&k).context("cannot relocate absent record")?;
+    ensure!(new_ids.contains(e.pack_id.as_str()),"relocation must reference a new immutable pack");used.insert(e.pack_id.as_str());
+    ensure!(prior.identity==e.identity&&prior.stored_len==e.stored_len&&prior.stored_digest==e.stored_digest,"relocation must retain exact logical revision and bytes");next.entries.insert(k,e.clone());
+   }
+   PackManifestEdit::Delete{logical_id,domain,expected_revision}=>{
+    let k=record_key(logical_id,domain);ensure!(touched.insert(k.clone()),"duplicate logical record");let prior=old.entries.get(&k).context("no live record")?;ensure!(prior.identity.logical_revision==expected_revision,"stale delete");
+    next.entries.remove(&k);next.tombstones.insert(k,Tombstone{logical_revision:expected_revision.checked_add(1).context("logical revision overflow")?,source_version:prior.identity.source_version.clone()});
+   }
+  }
+ }
+ ensure!(new_ids==used,"unreferenced new immutable pack");validate_manifest(&next)?;Ok(next)
 }
 /// The caller supplies an authenticated manifest codec. The backend only sees sealed bytes.
 fn verify_prior(store:&impl PackStore,old:&Manifest,codec:&impl RecordCodec)->Result<()>{
@@ -472,10 +523,8 @@ pub fn copy_committed_live_record(store:&impl PackStore,binding_id:&str,generati
 }
 pub fn append_generation(store:&impl PackStore,old:&Manifest,new_packs:&[Stage],new_entries:Vec<Entry>,codec:&impl RecordCodec)->Result<Manifest>{
  verify_prior(store,old,codec)?;
- let mut next=old.clone();next.generation=old.generation.checked_add(1).context("generation overflow")?;
- for p in new_packs{ensure!(p.info.class.binding_id==old.binding_id&&!next.packs.contains_key(&p.info.id),"pack ID or binding mismatch");next.packs.insert(p.info.id.clone(),p.info.clone());}
- let mut touched=BTreeSet::new();let new_ids:BTreeSet<&str>=new_packs.iter().map(|p|p.info.id.as_str()).collect();
- for e in new_entries{ensure!(old.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");let tuple=(e.identity.logical_id.clone(),e.identity.domain);let k=record_key(&tuple.0,tuple.1);ensure!(touched.insert(tuple),"duplicate logical record");ensure!(!old.tombstones.contains_key(&k),"tombstoned logical identity cannot be reused by offline update");let expected=old.entries.get(&k).map_or(1,|prev|prev.identity.logical_revision.checked_add(1).unwrap_or(0));ensure!(expected>0&&e.identity.logical_revision==expected,"stale logical revision");ensure!(new_ids.contains(e.pack_id.as_str()),"new record must reference a new immutable pack");let info=next.packs.get(&e.pack_id).context("missing pack")?;ensure!(info.domain==e.identity.domain&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=info.payload_len),"invalid packed record");next.entries.insert(k,e);}
+ let mut touched=BTreeSet::new();for e in &new_entries{ensure!(old.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");touched.insert((e.identity.logical_id.clone(),e.identity.domain));}
+ let next=plan_manifest_transition(old,new_packs.iter().map(|stage|stage.info()),new_entries.iter().map(PackManifestEdit::Put))?;
  for p in new_packs{store.create_immutable_stage(p)?;let recovered=rebuild_index(store,&p.info,codec)?;for e in recovered{ensure!(next.entries.get(&record_key(&e.identity.logical_id,e.identity.domain))==Some(&e),"published manifest disagrees with authenticated pack footer");}}
  for (id,domain) in touched{read_entry(store,&next,&id,domain,codec)?;}
  commit(store,old.generation,&next,codec)?;Ok(next)
@@ -491,7 +540,7 @@ pub(crate) fn replace_with_relocated_sibling(store:&impl PackStore,old:&Manifest
  ensure!(a.identity.domain==Domain::Data&&b.identity.domain==Domain::Data&&ap.class==bp.class&&ap.class==stage.info.class&&stage.info.class.binding_id==old.binding_id&&ci.binding_id==old.binding_id&&si.binding_id==old.binding_id&&ci.directory_id==si.directory_id&&ci.directory_id==a.identity.directory_id&&ci.policy_revision==a.identity.policy_revision&&ci.encrypted==a.identity.encrypted&&ci.key_version==a.identity.key_version&&changed.placement==a.placement&&ci.logical_revision==a.identity.logical_revision.checked_add(1).context("replacement revision overflow")?&&ci.plain_digest!=a.identity.plain_digest&&ci.source_version==ci.plain_digest,"replacement changed identity/class differs");
  ensure!(sibling.identity==b.identity&&sibling.placement==b.placement&&sibling.stored_len==b.stored_len&&sibling.stored_digest==b.stored_digest,"replacement sibling must retain exact logical revision and wire bytes");
  ensure!(store.permits_selected_record_v1(a,ap)&&store.permits_selected_record_v1(b,bp)&&store.permits(&ci.binding_id,&ci.directory_id)&&store.permits(&si.binding_id,&si.directory_id),"replacement record scope denied");
- let mut next=old.clone();next.generation=old.generation.checked_add(1).context("replacement generation overflow")?;next.packs.insert(stage.info.id.clone(),stage.info.clone());next.entries.insert(ck,changed.clone());next.entries.insert(sk,sibling.clone());validate_manifest(&next)?;
+ let next=plan_manifest_transition(old,[stage.info()],[PackManifestEdit::Put(changed),PackManifestEdit::Relocate(sibling)])?;
  store.create_immutable_stage(stage)?;let recovered=rebuild_index(store,&stage.info,codec)?;
  ensure!(recovered.len()==2&&recovered.iter().any(|e|e==changed)&&recovered.iter().any(|e|e==sibling),"replacement exact footer census differs");
  read_entry(store,&next,&ci.logical_id,Domain::Data,codec)?;read_entry(store,&next,&si.logical_id,Domain::Data,codec)?;
@@ -501,22 +550,14 @@ pub(crate) fn replace_with_relocated_sibling(store:&impl PackStore,old:&Manifest
 // must never delete from this function. Unknown pins/capability mean no GC.
 // Read/copy the authenticated-manifest stored bytes unchanged. No decrypt/re-encode.
 fn copy_live_record(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain)->Result<Encoded>{
- let e=m.entries.get(&record_key(id,domain)).context("missing live record")?;ensure!(m.binding_id==e.identity.binding_id,"unauthorized record");
- let p=m.packs.get(&e.pack_id).context("missing live pack")?;
- ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
- ensure!(p.domain==domain&&e.identity.domain==domain&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=p.payload_len)&&e.stored_len<=MAX_RECORD as u64+MIB as u64,"invalid source range");
+ let(e,p)=select_manifest_member(m,id,domain)?;ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
  let bytes=store.read_range(p,e.offset,e.stored_len)?;ensure!(bytes.len() as u64==e.stored_len&&hash(&bytes)==e.stored_digest,"corrupt live stored record");
  Ok(Encoded{identity:e.identity.clone(),placement:e.placement.clone(),bytes})
 }
 pub fn relocate_generation(store:&impl PackStore,old:&Manifest,packs:&[Stage],entries:Vec<Entry>,codec:&impl RecordCodec)->Result<Manifest>{
  verify_prior(store,old,codec)?;
- let mut next=old.clone();next.generation=old.generation.checked_add(1).context("generation overflow")?;
- for p in packs{ensure!(p.info.class.binding_id==old.binding_id&&!next.packs.contains_key(&p.info.id),"pack ID or binding mismatch");next.packs.insert(p.info.id.clone(),p.info.clone());}
- let mut moved=BTreeSet::new();let new_ids:BTreeSet<&str>=packs.iter().map(|p|p.info.id.as_str()).collect();
- for e in entries{ensure!(old.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");let k=record_key(&e.identity.logical_id,e.identity.domain);let prior=old.entries.get(&k).context("cannot relocate absent record")?;ensure!(new_ids.contains(e.pack_id.as_str()),"relocation must reference a new immutable pack");
-  ensure!(moved.insert(k.clone())&&prior.identity==e.identity&&prior.stored_len==e.stored_len&&prior.stored_digest==e.stored_digest,"relocation must retain exact logical revision and bytes");
-  next.entries.insert(k,e);
- }
+ let mut moved=BTreeSet::new();for e in &entries{ensure!(old.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");moved.insert(record_key(&e.identity.logical_id,e.identity.domain));}
+ let next=plan_manifest_transition(old,packs.iter().map(|stage|stage.info()),entries.iter().map(PackManifestEdit::Relocate))?;
  for p in packs{store.create_immutable_stage(p)?;let recovered=rebuild_index(store,&p.info,codec)?;
   for e in recovered{let k=record_key(&e.identity.logical_id,e.identity.domain);ensure!(moved.contains(&k)&&next.entries.get(&k)==Some(&e),"footer mismatch");let b=store.read_range(&p.info,e.offset,e.stored_len)?;ensure!(b.len() as u64==e.stored_len&&hash(&b)==e.stored_digest,"relocated bytes mismatch");}
  }
@@ -526,8 +567,7 @@ pub fn delete_entry(store:&impl PackStore,old:&Manifest,id:&str,domain:Domain,ex
  verify_prior(store,old,codec)?;
  let key=record_key(id,domain);let prior=old.entries.get(&key).context("no live record")?;ensure!(old.binding_id==prior.identity.binding_id&&store.permits(&prior.identity.binding_id,&prior.identity.directory_id),"unauthorized record");
  ensure!(prior.identity.logical_revision==expected_revision,"stale delete");
- let mut next=old.clone();next.generation=old.generation.checked_add(1).context("generation overflow")?;
- next.entries.remove(&key);next.tombstones.insert(key,Tombstone{logical_revision:expected_revision.checked_add(1).context("logical revision overflow")?,source_version:prior.identity.source_version.clone()});
+ let next=plan_manifest_transition(old,std::iter::empty::<&PackInfo>(),[PackManifestEdit::Delete{logical_id:id,domain,expected_revision}])?;
  commit(store,old.generation,&next,codec)?;Ok(next)
 }
 /// Publish a smaller CURRENT descriptor map only. Never deletes an immutable
@@ -1475,3 +1515,25 @@ fn managed_data_pack_fault_and_legacy_catalog_fence_fixture() -> Result<()> {
 #[path="wps_preview_read_bridge.rs"] pub(crate) mod wps_preview_read_bridge;
 
 #[path="full_preview_fallback.rs"] pub(crate) mod full_preview_fallback;
+
+#[cfg(test)]
+mod common_manifest_transition_tests {
+ use super::*;
+ fn pack(binding:&str,dir:&str,label:&[u8])->PackInfo{PackInfo{domain:Domain::Data,class:PackClass{domain:Domain::Data,binding_id:binding.into(),parent_id:hash(b"parent"),directory_id:Some(dir.into()),policy_revision:1,key_version:None,encrypted:false,temperature:1},id:hash(label),len:200,payload_len:100}}
+ fn entry(p:&PackInfo,id:&str,rev:u64,offset:u64,bytes:&[u8])->Entry{Entry{identity:Identity{logical_id:id.into(),source_version:hash(bytes),logical_revision:rev,binding_id:p.class.binding_id.clone(),directory_id:p.class.directory_id.clone().unwrap(),policy_revision:1,domain:Domain::Data,format:Format::Raw,encrypted:false,key_version:None,plain_len:bytes.len() as u64,plain_digest:hash(bytes)},placement:Placement{parent_id:p.class.parent_id.clone(),temperature:1},pack_id:p.id.clone(),offset,stored_len:20,stored_digest:hash(bytes)}}
+ #[test]fn common_pack_manifest_transition_directory_member_crud_and_negative_guards()->Result<()>{
+  let binding=hash(b"common binding");let dir=hash(b"stable directory");let id=hash(b"id1");let sibling=hash(b"id2");let a=pack(&binding,&dir,b"p1");let b=pack(&binding,&dir,b"p2");let c=pack(&binding,&dir,b"p3");
+  let zero=Manifest{generation:0,binding_id:binding.clone(),entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};let x=entry(&a,&id,1,0,b"old");let y=entry(&a,&sibling,1,20,b"untouched");
+  let first=plan_manifest_transition(&zero,[&a],[PackManifestEdit::Put(&x),PackManifestEdit::Put(&y)])?;assert_eq!(first.generation,1);assert!(zero.entries.is_empty());assert_eq!(manifest_directory_members(&first,&binding,&dir,Domain::Data)?.len(),2);assert!(manifest_directory_members(&first,&hash(b"wrong"),&dir,Domain::Data).is_err());assert_eq!(select_manifest_member(&first,&id,Domain::Data)?.0,&x);
+  let updated=entry(&b,&id,2,0,b"new");let mut relocated=y.clone();relocated.pack_id=b.id.clone();relocated.offset=20;
+  let second=plan_manifest_transition(&first,[&b],[PackManifestEdit::Put(&updated),PackManifestEdit::Relocate(&relocated)])?;assert_eq!(second.generation,2);assert_eq!(second.packs.len(),2);assert_eq!(select_manifest_member(&first,&id,Domain::Data)?.0,&x);assert_eq!(select_manifest_member(&second,&sibling,Domain::Data)?.0.identity,y.identity);
+  let third=plan_manifest_transition(&second,std::iter::empty::<&PackInfo>(),[PackManifestEdit::Delete{logical_id:&id,domain:Domain::Data,expected_revision:2}])?;assert_eq!(third.generation,3);assert!(select_manifest_member(&third,&id,Domain::Data).is_err());assert_eq!(third.tombstones[&record_key(&id,Domain::Data)].logical_revision,3);assert_eq!(manifest_directory_members(&third,&binding,&dir,Domain::Data)?.len(),1);assert_eq!(third.packs.len(),2);
+  let revived=entry(&c,&id,4,0,b"revive");assert!(plan_manifest_transition(&third,[&c],[PackManifestEdit::Put(&revived)]).is_err());
+  assert!(plan_manifest_transition(&first,[&b],[PackManifestEdit::Put(&updated),PackManifestEdit::Put(&updated)]).is_err());assert!(plan_manifest_transition(&first,std::iter::empty::<&PackInfo>(),[PackManifestEdit::Put(&updated)]).is_err());assert!(plan_manifest_transition(&first,[&b,&c],[PackManifestEdit::Put(&updated)]).is_err());
+  let mut changed_relocation=relocated.clone();changed_relocation.stored_digest=hash(b"foreign");assert!(plan_manifest_transition(&first,[&b],[PackManifestEdit::Relocate(&changed_relocation)]).is_err());
+  assert!(plan_manifest_transition(&second,std::iter::empty::<&PackInfo>(),[PackManifestEdit::Delete{logical_id:&id,domain:Domain::Data,expected_revision:1}]).is_err());
+  let mut bad=first.clone();bad.generation=u64::MAX;assert!(plan_manifest_transition(&bad,std::iter::empty::<&PackInfo>(),std::iter::empty::<PackManifestEdit>()).is_err());
+  let mut wrong=updated.clone();wrong.identity.binding_id=hash(b"foreign");assert!(plan_manifest_transition(&first,[&b],[PackManifestEdit::Put(&wrong)]).is_err());
+  assert_eq!(plan_manifest_transition(&third,std::iter::empty::<&PackInfo>(),std::iter::empty::<PackManifestEdit>())?.generation,4);println!("COMMON_PACK_TRANSITION_REAL metadata generations=4 history=retained negative=9");Ok(())
+ }
+}
