@@ -67,6 +67,11 @@ mod selected;
 #[path="platform/unavailable.rs"]
 mod selected;
 
+// Exact Windows-only native function aliases. No thunk or extra path
+// conversion/metadata query. Non-Windows callers keep their existing
+// filesystem-native metadata contracts instead of a fake identity.
+#[cfg(windows)]
+pub(crate) use selected::{native_file_identity,hide_qualified_internal_directory};
 #[inline]
 pub(crate) const fn compiled_capabilities()->CompiledCapabilities{selected::CAPABILITIES}
 #[inline]

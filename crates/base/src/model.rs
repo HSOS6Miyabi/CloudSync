@@ -158,8 +158,8 @@ fn internal_marker(state:&Path,allow_create:bool)->Result<()>{
         internal_marker(&expected,allow_create)?;
         #[cfg(windows)]
         if allow_create{
-            crate::cloud_native::hide_local_directory(&work)?;
-            crate::cloud_native::hide_local_directory(&expected)?;
+            crate::platform::hide_qualified_internal_directory(&work)?;
+            crate::platform::hide_qualified_internal_directory(&expected)?;
         }
         return Ok((expected,true));
     }
@@ -740,7 +740,7 @@ fn mtime(m:&fs::Metadata)->u64 {m.modified().ok().and_then(|x|x.duration_since(U
 #[cfg(unix)]
 #[doc(hidden)] pub fn file_key(_: &Path,m:&fs::Metadata)->String{use std::os::unix::fs::MetadataExt;format!("{}:{}",m.dev(),m.ino())}
 #[cfg(windows)]
-#[doc(hidden)] pub fn file_key(p:&Path,_:&fs::Metadata)->String{crate::cloud_native::file_id(p).unwrap_or_default()}
+#[doc(hidden)] pub fn file_key(p:&Path,_:&fs::Metadata)->String{crate::platform::native_file_identity(p).unwrap_or_default()}
 #[cfg(not(any(unix,windows)))]
 pub(crate) fn file_key(_: &Path,_:&fs::Metadata)->String{String::new()}
 

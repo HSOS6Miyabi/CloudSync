@@ -3,6 +3,10 @@
 use super::{CompiledCapabilities,FeedbackDispatch,FileFeedback,NativeSupport,PlatformKind,PresentationReceipt};
 use anyhow::Result;
 use std::path::Path;
+// Existing native path operations, exported as the exact same function item.
+// The caller retains its own identity/ownership/creation policy.
+pub use crate::cloud_native::file_id as native_file_identity;
+pub use crate::cloud_native::hide_local_directory as hide_qualified_internal_directory;
 pub(super) const CAPABILITIES:CompiledCapabilities=CompiledCapabilities{
     kind:PlatformKind::WindowsCfApi,
     presentation:NativeSupport::RequiresRuntimeQualification,
