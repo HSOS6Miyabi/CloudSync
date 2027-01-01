@@ -7,7 +7,7 @@ use serde::{Serialize,de::DeserializeOwned};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(i64)]
-pub(crate) enum Phase{
+pub enum Phase{
     Prepared=0,OldMoveArmed=1,OldQuarantined=2,NewMoveArmed=3,
     NewVerified=4,ArchiveArmed=5,Archived=6,Committed=7,Projected=8,
 }
@@ -17,11 +17,11 @@ impl Phase{
         4=>Self::NewVerified,5=>Self::ArchiveArmed,6=>Self::Archived,7=>Self::Committed,
         8=>Self::Projected,_=>anyhow::bail!("invalid native replacement phase")})}
 }
-#[derive(Debug)] pub(crate) struct PendingReplacementOverlap;
+#[derive(Debug)] pub struct PendingReplacementOverlap;
 impl std::fmt::Display for PendingReplacementOverlap{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("native replacement pending overlaps this action; retained")}}
 impl std::error::Error for PendingReplacementOverlap{}
-pub(crate) struct ReplacementJournal {conn:Connection,scope:String}
-pub(crate) struct Record<T,R>{pub intent:T,pub phase:Phase,pub receipt:Option<R>,pub projection:Option<String>}
+pub struct ReplacementJournal {conn:Connection,scope:String}
+pub struct Record<T,R>{pub intent:T,pub phase:Phase,pub receipt:Option<R>,pub projection:Option<String>}
 const MAX_META:usize=1024*1024;
 fn known_hex(s:&str,len:usize)->bool{s.len()==len&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
 fn identity(s:&str)->bool{known_hex(s,32)||known_hex(s,64)}
@@ -37,7 +37,7 @@ fn decode<T:DeserializeOwned+Serialize>(raw:&[u8],hash:&str)->Result<T>{
 impl ReplacementJournal{
     /// Use the existing application-scoped state.db connection, not a new
     /// per-feature DB or an unqualified alternate opener.
-    pub(crate) fn open(mut conn:Connection,scope:&str)->Result<Self>{
+    pub fn open(mut conn:Connection,scope:&str)->Result<Self>{
         ensure!(known_hex(scope,64),"native replacement scope invalid");
         cloudsync_workspace_state::ensure_schema(&mut conn,"native_replacement",2,|tx|{
             tx.execute_batch("CREATE TABLE native_replacement_intent(
@@ -60,7 +60,7 @@ impl ReplacementJournal{
     }
     /// Existing-only scanner admission. No module/table creation and no
     /// attempt to adopt an unknown schema or damaged authority.
-    pub(crate) fn open_existing_module(conn:Connection,scope:&str)->Result<Option<Self>>{
+    pub fn open_existing_module(conn:Connection,scope:&str)->Result<Option<Self>>{
         ensure!(known_hex(scope,64),"native replacement scan scope invalid");
         let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module='native_replacement'",[],|r|r.get(0)).optional()?;
         let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='native_replacement_intent')",[],|r|r.get(0))?;
@@ -68,7 +68,7 @@ impl ReplacementJournal{
         ensure!(version==Some(2)&&exists,"native replacement scan schema unavailable");
         Ok(Some(Self{conn,scope:scope.into()}))
     }
-    pub(crate) fn reserve<T:Serialize>(&mut self,op:&str,target:&str,intent:&T)->Result<()>{
+    pub fn reserve<T:Serialize>(&mut self,op:&str,target:&str,intent:&T)->Result<()>{
         ensure!(identity(op)&&!target.is_empty()&&target.len()<=32768&&!target.contains('\0'),"native replacement operation/target invalid");
         // Caller supplies the canonical relative target under its owner root.
         // Case-insensitive active reservation is conservative for native NTFS.
@@ -87,7 +87,7 @@ impl ReplacementJournal{
     }
     /// Check only overlapping relative paths in existing shared authority.
     /// Missing module is not a new journal; malformed/foreign schema holds.
-    pub(crate) fn require_path_clear_existing(conn:&Connection,scope:&str,path:&str)->Result<()>{
+    pub fn require_path_clear_existing(conn:&Connection,scope:&str,path:&str)->Result<()>{
         ensure!(known_hex(scope,64)&&!path.is_empty()&&!path.contains('\0'),"replacement path admission invalid");
         let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module='native_replacement'",[],|r|r.get(0)).optional()?;
         if version.is_none(){
@@ -109,14 +109,14 @@ impl ReplacementJournal{
     /// parent/name/native file identity to a durable active operation.
     /// Bounded ordered active-owner census for quota accounting. Negative
     /// unbound/prepared phases are included; terminal projection is not.
-    pub(crate) fn active_target_page(&self,after:&str)->Result<Vec<(String,String)>>{
+    pub fn active_target_page(&self,after:&str)->Result<Vec<(String,String)>>{
         let mut stmt=self.conn.prepare("SELECT op,target FROM native_replacement_intent WHERE scope=?1 AND phase>=-2 AND phase<8 AND op>?2 COLLATE BINARY ORDER BY op COLLATE BINARY LIMIT 128")?;
         let rows=stmt.query_map(params![self.scope,after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
         let page=rows.collect::<rusqlite::Result<Vec<_>>>()?;
         ensure!(page.iter().all(|(op,target)|identity(op)&&!target.is_empty()),"replacement active census invalid");
         Ok(page)
     }
-    pub(crate) fn lookup_active_target(&self,op:&str)->Result<Option<String>>{
+    pub fn lookup_active_target(&self,op:&str)->Result<Option<String>>{
         ensure!(identity(op),"native replacement operation identity invalid");
         Ok(self.conn.query_row("SELECT target FROM native_replacement_intent WHERE scope=?1 AND op=?2 AND phase>=-2 AND phase<8",
             params![self.scope,op],|r|r.get(0)).optional()?)
@@ -124,7 +124,7 @@ impl ReplacementJournal{
     /// Write the exact owner-selected old generation, parent/ACL, physical
     /// candidate name and expected remote revision BEFORE CreateNew. A
     /// competing case alias shares the same active reservation index.
-    pub(crate) fn reserve_name<N:Serialize>(&mut self,op:&str,target:&str,name:&N)->Result<()>{
+    pub fn reserve_name<N:Serialize>(&mut self,op:&str,target:&str,name:&N)->Result<()>{
         ensure!(identity(op)&&!target.is_empty()&&target.len()<=32768&&!target.contains('\0'),"native replacement reservation invalid");
         let raw=canonical(name)?;let b3=blake3::hash(&raw).to_hex().to_string();
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -135,7 +135,7 @@ impl ReplacementJournal{
     }
     /// Bind actual held physical candidate ID/ACL/parent after CreateNew and
     /// before the remote GET. Same-name different-generation cannot bind.
-    pub(crate) fn bind_candidate<N:Serialize,C:Serialize>(&mut self,op:&str,target:&str,name:&N,candidate:&C)->Result<()>{
+    pub fn bind_candidate<N:Serialize,C:Serialize>(&mut self,op:&str,target:&str,name:&N,candidate:&C)->Result<()>{
         let n=canonical(name)?;let nh=blake3::hash(&n).to_hex().to_string();
         let c=canonical(candidate)?;let ch=blake3::hash(&c).to_hex().to_string();
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -147,7 +147,7 @@ impl ReplacementJournal{
     /// The caller verifies exact actual held content and unchanged owner
     /// witnesses, and supplies the ordinary Prepared intent. Retain name
     /// and native reservation evidence byte-for-byte across all phases.
-    pub(crate) fn seal_candidate<N:Serialize,C:Serialize,I:Serialize>(&mut self,op:&str,target:&str,name:&N,candidate:&C,intent:&I)->Result<()>{
+    pub fn seal_candidate<N:Serialize,C:Serialize,I:Serialize>(&mut self,op:&str,target:&str,name:&N,candidate:&C,intent:&I)->Result<()>{
         let n=canonical(name)?;let nh=blake3::hash(&n).to_hex().to_string();
         let c=canonical(candidate)?;let ch=blake3::hash(&c).to_hex().to_string();
         let i=canonical(intent)?;let ih=blake3::hash(&i).to_hex().to_string();
@@ -162,7 +162,7 @@ impl ReplacementJournal{
     /// positively disposed that same object before any publication dispatch.
     /// Caller supplies actual discard witness + readback of absent stage at
     /// bound parent. Unknown/missing witness cannot reach this API.
-    pub(crate) fn abandon_bound_unpublished<N:Serialize,C:Serialize,A:Serialize>(&mut self,op:&str,target:&str,name:&N,candidate:&C,discard:&A)->Result<()>{
+    pub fn abandon_bound_unpublished<N:Serialize,C:Serialize,A:Serialize>(&mut self,op:&str,target:&str,name:&N,candidate:&C,discard:&A)->Result<()>{
         let n=canonical(name)?;let nh=blake3::hash(&n).to_hex().to_string();
         let c=canonical(candidate)?;let ch=blake3::hash(&c).to_hex().to_string();
         let proof=canonical(discard)?;let ph=blake3::hash(&proof).to_hex().to_string();
@@ -175,7 +175,7 @@ impl ReplacementJournal{
     }
     /// Only a successful exact DB absence may start a fresh reservation.
     /// An existing operation with different target is evidence, never absent.
-    pub(crate) fn operation_present(&self,op:&str,target:&str)->Result<bool>{
+    pub fn operation_present(&self,op:&str,target:&str)->Result<bool>{
         ensure!(identity(op)&&!target.is_empty()&&!target.contains('\0'),"replacement operation lookup invalid");
         let old:Option<String>=self.conn.query_row(
             "SELECT target FROM native_replacement_intent WHERE scope=?1 AND op=?2",
@@ -186,7 +186,7 @@ impl ReplacementJournal{
     /// Read only, for actual native recovery decisions. Neither a name-only
     /// reservation nor a bound unsealed candidate authorizes publication,
     /// path cleanup, recreation, or release of the target reservation.
-    pub(crate) fn inspect_candidate<N:DeserializeOwned+Serialize,C:DeserializeOwned+Serialize>(&self,op:&str,target:&str)
+    pub fn inspect_candidate<N:DeserializeOwned+Serialize,C:DeserializeOwned+Serialize>(&self,op:&str,target:&str)
         ->Result<(N,Option<C>,i64)>{
         let (path,n,nh,c,ch,phase):(String,Vec<u8>,String,Option<Vec<u8>>,Option<String>,i64)=self.conn.query_row(
             "SELECT target,reserved,reserved_b3,bound,bound_b3,phase FROM native_replacement_intent WHERE scope=?1 AND op=?2",
@@ -195,7 +195,7 @@ impl ReplacementJournal{
             (phase==-2)==c.is_none(),"native candidate receipt inconsistent");
         Ok((decode(&n,&nh)?,c.zip(ch).map(|(b,h)|decode(&b,&h)).transpose()?,phase))
     }
-    pub(crate) fn load<T:DeserializeOwned+Serialize,R:DeserializeOwned+Serialize>(&self,op:&str,target:&str)->Result<Record<T,R>>{
+    pub fn load<T:DeserializeOwned+Serialize,R:DeserializeOwned+Serialize>(&self,op:&str,target:&str)->Result<Record<T,R>>{
         ensure!(identity(op),"native replacement op invalid");
         let (actual_target,raw,b3,phase,receipt,receipt_b3,projection):
             (String,Vec<u8>,String,i64,Option<Vec<u8>>,Option<String>,Option<String>)=self.conn.query_row(
@@ -210,7 +210,7 @@ impl ReplacementJournal{
         let receipt=receipt.zip(receipt_b3).map(|(b,h)|decode(&b,&h)).transpose()?;
         Ok(Record{intent:decode(&raw,&b3)?,phase,receipt,projection})
     }
-    pub(crate) fn advance<T:Serialize>(&mut self,op:&str,intent:&T,from:Phase,to:Phase)->Result<()>{
+    pub fn advance<T:Serialize>(&mut self,op:&str,intent:&T,from:Phase,to:Phase)->Result<()>{
         ensure!((to as i64)==(from as i64)+1&&(to as i64)<=Phase::Archived as i64,"native replacement phase transition invalid");
         let raw=canonical(intent)?;let hash=blake3::hash(&raw).to_hex().to_string();
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -220,7 +220,7 @@ impl ReplacementJournal{
     }
     /// Caller already acquired actual same-generation B3/ACL/readback proof.
     /// This metadata receipt is durable before a derived Index projection.
-    pub(crate) fn commit<T:Serialize,R:Serialize>(&mut self,op:&str,intent:&T,receipt:&R)->Result<()>{
+    pub fn commit<T:Serialize,R:Serialize>(&mut self,op:&str,intent:&T,receipt:&R)->Result<()>{
         let raw=canonical(intent)?;let hash=blake3::hash(&raw).to_hex().to_string();
         let receipt=canonical(receipt)?;let receipt_b3=blake3::hash(&receipt).to_hex().to_string();
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -231,7 +231,7 @@ impl ReplacementJournal{
     /// No phase may release the target reservation before the owner verifies
     /// the actual derived Index projection/receipt. Caller supplies its exact
     /// already verified digest, never a guessed revision or generated ack.
-    pub(crate) fn projected<R:Serialize>(&mut self,op:&str,receipt:&R,projection:&str)->Result<()>{
+    pub fn projected<R:Serialize>(&mut self,op:&str,receipt:&R,projection:&str)->Result<()>{
         ensure!(known_hex(projection,64),"native replacement projection proof invalid");
         let raw=canonical(receipt)?;let hash=blake3::hash(&raw).to_hex().to_string();
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

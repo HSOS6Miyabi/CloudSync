@@ -9,21 +9,21 @@ use crate::managed_local_security as security;
 /// on-close stage, positively verify its parent/operation reservation, and
 /// retain the pending journal on any uncertainty. Binding it here never
 /// grants namespace mutation or allows opening a different path.
-pub(crate) struct NativeOwnedFinalStage<P>{
+pub struct NativeOwnedFinalStage<P>{
     file:Exclusive,path:PathBuf,id:String,acl:String,cap:u64,owner:P,discarded:Arc<AtomicBool>,
 }
 /// Opaque live-owner discard receipt. Only exact successful native
 /// disposition and an absent name readback can set this bit.
-pub(crate) struct NativeDiscardWitness{path:PathBuf,id:String,done:Arc<AtomicBool>}
+pub struct NativeDiscardWitness{path:PathBuf,id:String,done:Arc<AtomicBool>}
 impl NativeDiscardWitness{
-    pub(crate) fn prove(&self,path:&Path,id:&str)->Result<()>{
+    pub fn prove(&self,path:&Path,id:&str)->Result<()>{
         ensure!(self.done.load(Ordering::Acquire)&&self.path==path&&self.id==id
             &&fs::symlink_metadata(path).is_err_and(|e|e.kind()==io::ErrorKind::NotFound),
             "native unpublished discard unproved");Ok(())
     }
 }
 impl<P:Fn(&Path,&File)->Result<()>> NativeOwnedFinalStage<P>{
-    pub(crate) fn bind_created(file:Exclusive,path:PathBuf,cap:u64,owner:P)->Result<Self>{
+    pub fn bind_created(file:Exclusive,path:PathBuf,cap:u64,owner:P)->Result<Self>{
         ensure!(path.is_absolute()&&cap!=u64::MAX,"invalid native final stage path/capacity");
         owner(&path,&file)?;
         security::locked_path_matches(&file,&path)?;
@@ -32,7 +32,7 @@ impl<P:Fn(&Path,&File)->Result<()>> NativeOwnedFinalStage<P>{
         let acl=security::acl_fingerprint_handle(&file)?;
         let stage=Self{file,path,id,acl,cap,owner,discarded:Arc::new(AtomicBool::new(false))};stage.check()?;Ok(stage)
     }
-    pub(crate) fn discard_witness(&self)->NativeDiscardWitness{NativeDiscardWitness{path:self.path.clone(),id:self.id.clone(),done:self.discarded.clone()}}
+    pub fn discard_witness(&self)->NativeDiscardWitness{NativeDiscardWitness{path:self.path.clone(),id:self.id.clone(),done:self.discarded.clone()}}
     fn check(&self)->Result<()>{
         (self.owner)(&self.path,&self.file)?;
         security::locked_path_matches(&self.file,&self.path)?;
@@ -43,7 +43,7 @@ impl<P:Fn(&Path,&File)->Result<()>> NativeOwnedFinalStage<P>{
     }
     /// Actual held output handed to the journal publisher; never reopen or
     /// rename by filename here. On error no automatic path removal occurs.
-    pub(crate) fn into_held(self)->Result<(Exclusive,PathBuf,String)>{
+    pub fn into_held(self)->Result<(Exclusive,PathBuf,String)>{
         self.check()?;Ok((self.file,self.path,self.id))
     }
 }

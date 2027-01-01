@@ -702,6 +702,7 @@ dependencies = [
  "cc",
  "clap",
  "cloudsync-transfer-io",
+ "cloudsync-workspace-state",
  "fs2",
  "futures-util",
  "getrandom 0.4.3",

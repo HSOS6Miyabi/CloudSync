@@ -20,6 +20,7 @@ blake3 = { version = "1.8", features = ["rayon"] }
 cloudsync-base = { path = "crates/base" }
 cloudsync-drives = { path = "crates/drives" }
 cloudsync-transfer-io = { path = "sdk/transfer-io" }
+cloudsync-workspace-state = { path = "sdk/workspace-state" }
 hex = "0.4"
 libc = "0.2"
 protocol-digest = { path = "sdk/protocol-digest" }
@@ -114,7 +115,7 @@ wps365-sdk.workspace = true
 cloudsync-base.workspace = true
 cloudsync-drives.workspace = true
 cloudsync-transfer-io.workspace = true
-cloudsync-workspace-state = { path = "sdk/workspace-state" }
+cloudsync-workspace-state.workspace = true
 s3s = "0.17"
 reqsign-core = "3.3.4"
 reqsign-aws-v4 = "3.5.0"

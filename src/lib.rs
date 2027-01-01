@@ -82,10 +82,10 @@ pub mod local_managed_repository;
 #[cfg(windows)]
 pub(crate) use cloudsync_base::managed_local_security;
 #[cfg(windows)]
-pub(crate) mod native_replacement;
-pub(crate) mod native_replacement_journal;
+pub(crate) use cloudsync_base::native_replacement;
+pub(crate) use cloudsync_base::native_replacement_journal;
 #[cfg(windows)]
-pub(crate) mod owned_native_final_stage;
+pub(crate) use cloudsync_base::owned_native_final_stage;
 #[cfg(windows)] pub use managed_local_security::own_created_objects;
 #[cfg(windows)] mod managed_scope_gate;
 #[cfg(all(feature="owned-wps-recycle-fixture",not(all(windows,debug_assertions))))]

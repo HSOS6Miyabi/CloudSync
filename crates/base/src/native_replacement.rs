@@ -14,14 +14,14 @@ use cloudsync_transfer_io::source::{StableSource,ContentDigest};
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DirectoryWitness{path:String,id:String,acl:String}
+pub struct DirectoryWitness{path:String,id:String,acl:String}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FileWitness{
+pub struct FileWitness{
     id:String,full_id:String,legacy_key:String,acl:String,bytes:u64,b3:String,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
-pub(crate) enum StageLocation{#[default] Work,TargetParent}
+pub enum StageLocation{#[default] Work,TargetParent}
 impl StageLocation{
     fn is_work(&self)->bool{*self==Self::Work}
     fn leaf(self,op:&str)->String{match self{
@@ -39,7 +39,7 @@ impl StageLocation{
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeReplacementIntent{
+pub struct NativeReplacementIntent{
     version:u32,scope:String,op:String,target:String,
     #[serde(default,skip_serializing_if="StageLocation::is_work")] stage_location:StageLocation,
     root:DirectoryWitness,work:DirectoryWitness,parents:Vec<DirectoryWitness>,
@@ -48,7 +48,7 @@ pub(crate) struct NativeReplacementIntent{
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeReplacementReceipt{
+pub struct NativeReplacementReceipt{
     intent_b3:String,target:String,old_history_leaf:String,old_archived:FileWitness,new_visible:FileWitness,
 }
 fn present(p:&Path)->Result<bool>{
@@ -113,13 +113,13 @@ impl FileWitness{
     }
     fn with_acl(&self,acl:&str)->Self{let mut out=self.clone();out.acl=acl.to_owned();out}
 }
-pub(crate) struct ReplacementPaths{target:PathBuf,stage:PathBuf,quarantine:PathBuf,archive:PathBuf}
+pub struct ReplacementPaths{target:PathBuf,stage:PathBuf,quarantine:PathBuf,archive:PathBuf}
 /// Backend-neutral reservation. Remote/representation evidence is supplied
 /// by the authoritative driver as its concrete serializable exact revision;
 /// no provider API or credential is stored by this native layer.
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeReplacementReservation<R>{
+pub struct NativeReplacementReservation<R>{
     scope:String,op:String,target:String,
     root:DirectoryWitness,work:DirectoryWitness,parents:Vec<DirectoryWitness>,
     stage_leaf:String,quarantine_leaf:String,history_leaf:String,
@@ -127,16 +127,16 @@ pub(crate) struct NativeReplacementReservation<R>{
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NativeBoundCandidate{
+pub struct NativeBoundCandidate{
     reservation_b3:String,physical:String,private_acl:String,parent:DirectoryWitness,
 }
 impl NativeBoundCandidate{
-    pub(crate) fn matches_bound_identity(&self,id:&str,acl:&str)->bool{
+    pub fn matches_bound_identity(&self,id:&str,acl:&str)->bool{
         self.physical==id&&self.private_acl==acl
     }
 }
 impl<R:Serialize> NativeReplacementReservation<R>{
-    pub(crate) fn capture(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
+    pub fn capture(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
         old:&model::Entry,remote:R,owner:&dyn Fn()->Result<()>)->Result<Self>{
         owner()?;
         ensure!(old.kind=="file"&&old.valid()&&!old.file_key.is_empty()&&hex(history_id,32)
@@ -156,8 +156,8 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         ensure!(!present(&paths.stage)?&&!present(&paths.quarantine)?&&!present(&paths.archive)?,"reserved replacement name already occupied");
         Ok(reservation)
     }
-    pub(crate) fn reserve_name(&self,journal:&mut ReplacementJournal)->Result<()>{journal.reserve_name(&self.op,&self.target,self)}
-    pub(crate) fn op(&self)->&str{&self.op}
+    pub fn reserve_name(&self,journal:&mut ReplacementJournal)->Result<()>{journal.reserve_name(&self.op,&self.target,self)}
+    pub fn op(&self)->&str{&self.op}
     fn digest(&self)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(self)?).to_hex().to_string())}
     fn qualified_paths(&self,owner:&dyn Fn()->Result<()>)->Result<ReplacementPaths>{
         owner()?;self.root.open()?;self.work.open()?;
@@ -178,7 +178,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     }
     /// Only after metadata-only reserve_name committed. Old source is held
     /// shared for this short create; no lock is retained across the GET.
-    pub(crate) fn create_candidate(&self,journal:&mut ReplacementJournal,owner:&dyn Fn()->Result<()>)
+    pub fn create_candidate(&self,journal:&mut ReplacementJournal,owner:&dyn Fn()->Result<()>)
         ->Result<(cloudsync_transfer_io::file::Exclusive,NativeBoundCandidate,PathBuf)>
         where R:DeserializeOwned+PartialEq{
         let (saved,bound,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
@@ -198,7 +198,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     /// Reopen the exact durable CandidateBound object between independent
     /// requests (e.g. Server chunk upload). No ownership from path spelling,
     /// no replay after sealing or unknown physical creation.
-    pub(crate) fn open_bound_candidate(&self,journal:&ReplacementJournal,owner:&dyn Fn()->Result<()>)
+    pub fn open_bound_candidate(&self,journal:&ReplacementJournal,owner:&dyn Fn()->Result<()>)
         ->Result<(cloudsync_transfer_io::file::Exclusive,NativeBoundCandidate,PathBuf)>
         where R:DeserializeOwned+PartialEq{
         let(saved,bound,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
@@ -214,7 +214,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     /// bound candidate may be disposed, never the old user generation.
     /// Crash after disposition but before journal settlement remains HOLD;
     /// pathname absence alone cannot fabricate the terminal receipt.
-    pub(crate) fn discard_bound_unpublished(&self,journal:&mut ReplacementJournal,
+    pub fn discard_bound_unpublished(&self,journal:&mut ReplacementJournal,
         expected_id:&str,expected_acl:&str,owner:&dyn Fn()->Result<()>)->Result<()>
         where R:DeserializeOwned+PartialEq{
         let (file,bound,path)=self.open_bound_candidate(journal,owner)?;
@@ -238,17 +238,17 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         });
         journal.abandon_bound_unpublished(&self.op,&self.target,self,&bound,&discard)
     }
-    pub(crate) fn require_remote(&self,remote:&R)->Result<()> where R:PartialEq{
+    pub fn require_remote(&self,remote:&R)->Result<()> where R:PartialEq{
         ensure!(&self.remote==remote,"replacement remote descriptor changed");
         Ok(())
     }
-    pub(crate) fn history_leaf(&self)->&str{&self.history_leaf}
+    pub fn history_leaf(&self)->&str{&self.history_leaf}
     /// The actual old native object was captured with full B3, and the
     /// already-durable bound operation must archive that SAME inode. This
     /// can avoid a redundant payload copy of an independently confirmed
     /// prior revision. No namespace mutation occurs here; seal still
     /// rechecks the old actual content before the short final rename fence.
-    pub(crate) fn prove_bound_old_retention(&self,journal:&ReplacementJournal,bound:&NativeBoundCandidate,
+    pub fn prove_bound_old_retention(&self,journal:&ReplacementJournal,bound:&NativeBoundCandidate,
         bytes:u64,b3:&str,legacy_key:&str,owner:&dyn Fn()->Result<()>)->Result<()>
         where R:DeserializeOwned+PartialEq{
         ensure!(self.old.bytes==bytes&&self.old.b3==b3&&self.old.legacy_key==legacy_key,"retained prior revision differs from captured old native content");
@@ -262,11 +262,11 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         security::locked_path_matches(&file,&paths.target)?;stable.verify_unchanged()?;
         Ok(())
     }
-    pub(crate) fn remote_basis(&self)->&R{&self.remote}
+    pub fn remote_basis(&self)->&R{&self.remote}
     /// Return the physical candidate extent only if this exact journal
     /// operation owns the actual native file. A missing candidate is legal
     /// only before creation or after publication was armed.
-    pub(crate) fn candidate_extent(&self,journal:&ReplacementJournal,w:&model::Workspace,phase:i64,
+    pub fn candidate_extent(&self,journal:&ReplacementJournal,w:&model::Workspace,phase:i64,
         owner:&dyn Fn()->Result<()>)->Result<Option<u64>>{
         let paths=self.qualified_paths(owner)?;
         match fs::symlink_metadata(&paths.stage){
@@ -288,7 +288,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
             Err(error)=>Err(error.into()),
         }
     }
-    pub(crate) fn verify_private_candidate(&self,candidate:&NativeBoundCandidate,path:&Path,file:&File,owner:&dyn Fn()->Result<()>)->Result<()>{
+    pub fn verify_private_candidate(&self,candidate:&NativeBoundCandidate,path:&Path,file:&File,owner:&dyn Fn()->Result<()>)->Result<()>{
         let paths=self.qualified_paths(owner)?;
         ensure!(paths.stage==path&&candidate.reservation_b3==self.digest()?
             &&candidate.parent==DirectoryWitness::capture(path.parent().context("candidate parent unavailable")?)?
@@ -298,7 +298,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     }
     /// Only an opaque live exact native discard receipt can release a
     /// Bound candidate before sealing. Verify parent and absence again.
-    pub(crate) fn abandon_bound_unpublished(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+    pub fn abandon_bound_unpublished(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
         discard:&crate::owned_native_final_stage::NativeDiscardWitness,owner:&dyn Fn()->Result<()>)->Result<()>
         where R:DeserializeOwned+PartialEq{
         let(saved,actual,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
@@ -313,14 +313,14 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     /// SDK consumed stream and independently verified physical readback.
     /// Verify actual held full B3 again, then exact old generation in a short
     /// exclusive final fence. No data writes or reproduction of payload.
-    pub(crate) fn seal_candidate(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+    pub fn seal_candidate(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
         candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
         self.seal_candidate_content(journal,bound,candidate,digest,len,None,owner)
     }
     /// Multi-request upload already carries a canonical chunk manifest.
     /// One held-stage pass proves *both* each chunk and the whole BLAKE3.
-    pub(crate) fn seal_candidate_manifest(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+    pub fn seal_candidate_manifest(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
         candidate:&cloudsync_transfer_io::file::Exclusive,manifest:&model::Manifest,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
         ensure!(manifest.valid(),"invalid replacement manifest");
@@ -370,23 +370,23 @@ impl<R:Serialize> NativeReplacementReservation<R>{
 /// recovery policy. The caller may skip a proved owned internal object;
 /// a same-name stranger or unbound CREATE_NEW gap remains HOLD/retain.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum NativeCandidateProvenance{NotTransactionName,OwnedActive,UnqualifiedRetain}
-pub(crate) fn is_target_parent_candidate_name(path:&Path)->bool{
+pub enum NativeCandidateProvenance{NotTransactionName,OwnedActive,UnqualifiedRetain}
+pub fn is_target_parent_candidate_name(path:&Path)->bool{
     let Some(leaf)=path.file_name().and_then(|s|s.to_str()) else{return false};
     let leaf=leaf.to_ascii_lowercase();
     [".cloudsync-localapply-stage-",".cloudsync-localapply-quarantine-"].iter().any(|prefix|
         leaf.strip_prefix(prefix).and_then(|x|x.strip_suffix(".tmp")).is_some_and(|op|hex(op,64)))
 }
-pub(crate) fn inspect_existing_target_parent_candidate(w:&model::Workspace,scope:&str,path:&Path)
+pub fn inspect_existing_target_parent_candidate(w:&model::Workspace,scope:&str,path:&Path)
     ->Result<NativeCandidateProvenance>{
     if !is_target_parent_candidate_name(path){return Ok(NativeCandidateProvenance::NotTransactionName)}
-    let Some(conn)=crate::workspace_policy_state::open_owned_workspace_state(w,false)?
+    let Some(conn)=crate::owned_workspace_state::open_owned_workspace_state(w,false)?
         else{return Ok(NativeCandidateProvenance::UnqualifiedRetain)};
     let Some(journal)=ReplacementJournal::open_existing_module(conn,scope)?
         else{return Ok(NativeCandidateProvenance::UnqualifiedRetain)};
     recognize_target_parent_candidate(&journal,w,path,&||w.verify())
 }
-pub(crate) fn recognize_target_parent_candidate(journal:&ReplacementJournal,w:&model::Workspace,path:&Path,
+pub fn recognize_target_parent_candidate(journal:&ReplacementJournal,w:&model::Workspace,path:&Path,
     owner:&dyn Fn()->Result<()>)->Result<NativeCandidateProvenance>{
     use NativeCandidateProvenance::*;
     owner()?;w.verify()?;
@@ -455,7 +455,7 @@ impl NativeReplacementIntent{
         Ok(paths)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
+    pub fn prepare(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
         old:&model::Entry,new:&model::Entry,expected_stage_full_id:&str,expected_stage_acl:&str,
         owner:&dyn Fn()->Result<()>)->Result<Self>{
         owner()?;
@@ -490,15 +490,15 @@ impl NativeReplacementIntent{
     }
     /// Match the adapter's typed persisted operation, prior Index generation
     /// and replacement target. The marker is metadata, never a stage path.
-    pub(crate) fn validate_projection(&self,op:&str,target:&str,history:&str,old:&model::Entry,new:&model::Entry)->Result<()>{
+    pub fn validate_projection(&self,op:&str,target:&str,history:&str,old:&model::Entry,new:&model::Entry)->Result<()>{
         ensure!(self.stage_location==StageLocation::TargetParent&&self.op==op&&self.target==target
             &&self.history_leaf==history&&old.kind=="file"&&new.kind=="file"&&!old.same(new)
             &&self.old.legacy_key==old.file_key&&self.old.bytes==old.size&&self.old.b3==old.hash
             &&self.new.bytes==new.size&&self.new.b3==new.hash,"replacement Index basis differs");
         Ok(())
     }
-    pub(crate) fn history_leaf_for_projection(&self)->&str{&self.history_leaf}
-    pub(crate) fn validate_receipt_entry(&self,op:&str,target:&str,new:&model::Entry)->Result<()>{
+    pub fn history_leaf_for_projection(&self)->&str{&self.history_leaf}
+    pub fn validate_receipt_entry(&self,op:&str,target:&str,new:&model::Entry)->Result<()>{
         ensure!(self.stage_location==StageLocation::TargetParent&&self.op==op&&self.target==target
             &&new.kind=="file"&&self.new.bytes==new.size&&self.new.b3==new.hash,
             "replacement Index receipt differs");
@@ -507,7 +507,7 @@ impl NativeReplacementIntent{
     /// Hold exact last-good archive and exact visible new inode during only
     /// the derived Index transaction. Native shared journal already owns
     /// publication. No independent history copy or generic path recovery.
-    pub(crate) fn hold_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+    pub fn hold_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
         old:&model::Entry,new:&model::Entry,observed:&model::Entry,owner:&dyn Fn()->Result<()>)->Result<(File,File)>{
         ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
             &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
@@ -529,7 +529,7 @@ impl NativeReplacementIntent{
     /// After native receipt commit, qualify actual final bytes/identity for
     /// the caller's derived index projection. A later user edit is never
     /// silently adopted as the previous replacement receipt.
-    pub(crate) fn verify_visible_entry(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+    pub fn verify_visible_entry(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
         owner:&dyn Fn()->Result<()>)->Result<model::Entry>{
         ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target&&receipt.new_visible==self.new,
             "replacement projection receipt differs");
@@ -546,7 +546,7 @@ impl NativeReplacementIntent{
     /// rollback onto a potentially user-created replacement. Each destructive
     /// edge is armed durably before dispatch; exact occupancy/identity
     /// classification on restart may continue only the same generation.
-    pub(crate) fn recover(&self,journal:&mut ReplacementJournal,owner:&dyn Fn()->Result<()>,
+    pub fn recover(&self,journal:&mut ReplacementJournal,owner:&dyn Fn()->Result<()>,
         after_phase:&mut dyn FnMut(Phase)->Result<()>)->Result<NativeReplacementReceipt>{
         loop{
             let record=journal.load::<Self,NativeReplacementReceipt>(&self.op,&self.target)?;
@@ -689,7 +689,7 @@ mod same_parent_replacement_tests{
         let old_id=security::full_file_identity_handle(&old_handle)?;
         let old_acl=security::acl_fingerprint_handle(&old_handle)?;drop(old_handle);
         let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);
-        let conn=crate::workspace_policy_state::open_owned_workspace_state(&w,true)?.context("fixture shared state missing")?;
+        let conn=crate::owned_workspace_state::open_owned_workspace_state(&w,true)?.context("fixture shared state missing")?;
         let mut journal=ReplacementJournal::open(conn,&scope)?;
         let owner=||w.verify();
         let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,"file.bin",&history,
@@ -726,7 +726,7 @@ mod scan_provenance_tests{
         fs::create_dir(&root)?;fs::create_dir(&state)?;let w=model::Workspace::open(&root,&state)?;
         fs::write(w.root.join("file.bin"),b"old")?;
         let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);let owner=||w.verify();
-        let conn=crate::workspace_policy_state::open_owned_workspace_state(&w,true)?.context("fixture state missing")?;
+        let conn=crate::owned_workspace_state::open_owned_workspace_state(&w,true)?.context("fixture state missing")?;
         let mut journal=ReplacementJournal::open(conn,&scope)?;
         let old=w.inspect("file.bin",None,true)?;
         let r=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,"file.bin",&history,&old,
