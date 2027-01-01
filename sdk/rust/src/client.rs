@@ -1432,6 +1432,17 @@ pub struct CommitMetadataObservation{
     pub name:Option<String>,pub size:Option<u64>,pub sha1:Option<String>,pub mtime:Option<i64>,
     pub kind:Option<String>,pub deleted:Option<bool>,
 }
+/// The authenticated metadata endpoint returned a positive but different
+/// version than the upload receipt. This is a contradiction, not missing
+/// listing evidence or permission to retry the write.
+#[derive(Debug)]
+pub struct CommitMetadataVersionMismatch;
+impl std::fmt::Display for CommitMetadataVersionMismatch{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("WPS committed metadata version differs from upload receipt")
+    }
+}
+impl std::error::Error for CommitMetadataVersionMismatch{}
 #[derive(Debug)]
 pub struct CommitReadback{
     pub metadata:CommitMetadataObservation,pub download:Download,
@@ -4414,13 +4425,19 @@ impl WpsClient {
         Ok(value)
     }
     fn observe_commit_metadata_with_timeout(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration)->Result<CommitMetadataObservation>{
-        self.observe_commit_metadata_and_listing(group_id,file_id,scope_parent,timeout,false).map(|(meta,_)|meta)
+        self.observe_commit_metadata_and_listing(group_id,file_id,scope_parent,timeout,false,None).map(|(meta,_)|meta)
     }
-    fn observe_commit_metadata_and_listing(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration,require_listing:bool)->Result<(CommitMetadataObservation,Option<String>)>{
+    fn observe_commit_metadata_and_listing(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration,require_listing:bool,expected_version:Option<i64>)->Result<(CommitMetadataObservation,Option<String>)>{
         ensure!(group_id>0&&file_id>0&&scope_parent.is_none_or(|p|p>=0)&&!timeout.is_zero(),"WPS stable identity unavailable");
         let deadline=Instant::now().checked_add(timeout).context("WPS metadata deadline unavailable")?;
         let raw=self.commit_readonly_json(&format!("/api/v5/files/{file_id}/metadata"),&[("include".into(),"group".into())],timeout)?;
         let mut meta=decode_commit_metadata_exact(&raw,group_id,file_id)?;
+        // A positive metadata version contradicting the receipt cannot be
+        // rescued by listing evidence. Preserve the typed contradiction and
+        // avoid requesting a directory listing for an already wrong revision.
+        if expected_version.is_some_and(|version|meta.version!=version){
+            return Err(CommitMetadataVersionMismatch.into());
+        }
         let mut listing_sha=None;
         if require_listing || needs_commit_listing(&meta) {
             // The requested parent selects a GET only. A missing parent must
@@ -4474,7 +4491,13 @@ impl WpsClient {
     /// terminal selected parent listing in the same deadline. The returned
     /// optional SHA is solely the listing's evidence, never metadata fill-in.
     pub fn observe_upload_metadata_with_parent_checksum_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<(CommitMetadataObservation,Option<String>)>{
-        self.observe_commit_metadata_and_listing(group_id,file_id,Some(parent_id),timeout,true)
+        self.observe_commit_metadata_and_listing(group_id,file_id,Some(parent_id),timeout,true,None)
+    }
+    /// Same terminal-listing proof, but bind an already positive commit
+    /// receipt version before issuing the corroborating listing requests.
+    pub fn observe_upload_metadata_at_version_with_parent_checksum_exact(&self,group_id:i64,parent_id:i64,file_id:i64,version:i64,timeout:Duration)->Result<(CommitMetadataObservation,Option<String>)>{
+        ensure!(version>0,"WPS positive upload receipt version unavailable");
+        self.observe_commit_metadata_and_listing(group_id,file_id,Some(parent_id),timeout,true,Some(version))
     }
     /// Verify WPS SHA-1 and the local BLAKE3 identity during the same bounded read.
     pub fn readback_commit_exact(&self,expected:&CommitMetadataObservation,work:&Path,expected_sha1:&str,expected_blake3:&str,budget:CommitReadbackBudget)->Result<CommitReadback>{

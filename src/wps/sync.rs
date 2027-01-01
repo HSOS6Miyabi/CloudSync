@@ -5479,7 +5479,11 @@ impl WpsSync {
         let deadline=Instant::now()+Duration::from_secs(30);
         let (current,needs_readback)=loop{
             let remaining=deadline.saturating_duration_since(Instant::now());
-            let observed=self.client.observe_upload_metadata_with_parent_checksum_exact(group,parent,hint.file_id,remaining);
+            let observed=self.client.observe_upload_metadata_at_version_with_parent_checksum_exact(
+                group,parent,hint.file_id,hint.version,remaining)
+                .map_err(|error|if error.is::<wps365_sdk::client::CommitMetadataVersionMismatch>(){
+                    MetadataMismatch("version").into()
+                }else{error});
             match observed.and_then(|(meta,listing_sha)|{
                 let rb=current_upload_metadata_matches(hint,&meta,group,parent,name,stored_size,stored_sha1,expected)?;
                 if let Some(sha)=listing_sha.as_deref(){
