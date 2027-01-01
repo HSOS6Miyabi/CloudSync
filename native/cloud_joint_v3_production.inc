@@ -63,6 +63,8 @@ extern "C" int32_t cs_connect_joint_v3(const wchar_t* root,const uint8_t* expect
         auto context=std::make_unique<Context>();
         context->read=read;
         context->user=user;
+        // Shared DeferredFetch qualifies ancestors against the actual root.
+        context->root_path=root;
         context->hydration_admission.set_pause_reject(reject_initial!=0);
         (void)cs_shell_search_scope_capture(root,&context->search_ticket);
         static const CF_CALLBACK_REGISTRATION callbacks[]={
@@ -70,7 +72,7 @@ extern "C" int32_t cs_connect_joint_v3(const wchar_t* root,const uint8_t* expect
             {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,notify_dehydrate},
             {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,notify_dehydrate_completion},
             CF_CALLBACK_REGISTRATION_END};
-        const auto hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
+        const auto hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,&context->key);
         if(FAILED(hr))return hr;
 
         auto close_retained=[&](HRESULT fallback_hr) noexcept -> int32_t {

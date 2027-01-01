@@ -554,14 +554,34 @@ struct DeferredFetch {
         info.RequestKey=ci.RequestKey;
         info.FileSize=ci.FileSize;
         folder_file_id=uint64_t(ci.FileId.QuadPart);folder_root_id=uint64_t(ci.SyncRootFileId.QuadPart);
-        if(ci.NormalizedPath&&ci.VolumeDosName){
-            const auto n=wcsnlen_s(ci.NormalizedPath,32767),v=wcsnlen_s(ci.VolumeDosName,32767);
-            if(n&&v&&n+v<32767){folder_path.assign(ci.NormalizedPath,n);
-                if(folder_path.size()<2||(folder_path[1]!=L':'&&folder_path.rfind(L"\\\\",0)!=0)){
-                    std::wstring volume(ci.VolumeDosName,v);if(!volume.empty()&&volume.back()==L'\\'&&!folder_path.empty()&&folder_path.front()==L'\\')volume.pop_back();folder_path=volume+folder_path;}
-
-                folder_path=folder_meter_path(std::move(folder_path));}
+        // A full path is requested at connection time. VolumeDosName can
+        // be absent (e.g. a volume without a drive letter); do not discard
+        // an already absolute path merely because that optional alias is empty.
+        auto bounded=[](PCWSTR value)->std::wstring{
+            if(!value)return {};
+            const auto n=wcsnlen_s(value,32767);
+            return n&&n<32767?std::wstring(value,n):std::wstring{};
+        };
+        auto path=bounded(ci.NormalizedPath),dos=bounded(ci.VolumeDosName),guid=bounded(ci.VolumeGuidName);
+        if(path.size()>=3&&path[1]==L':'&&path[2]==L'\\'){
+            folder_path=std::move(path);
+        }else if(path.rfind(L"\\\\",0)==0){
+            folder_path=std::move(path);
+        }else if(path.rfind(L"\\Device\\",0)==0){
+            // Documented normalized NT device names are accessed through
+            // GLOBALROOT; physical volume/file/root proof below is mandatory.
+            folder_path=L"\\\\?\\GLOBALROOT"+path;
+        }else if(!path.empty()&&path.front()==L'\\'){
+            std::wstring volume;
+            if(dos.size()==2&&dos[1]==L':')volume=std::move(dos);
+            else if(guid.rfind(L"\\\\?\\Volume{",0)==0)volume=std::move(guid);
+            if(!volume.empty()){
+                if(volume.back()==L'\\')volume.pop_back();
+                if(volume.size()+path.size()<32767)folder_path=volume+path;
+            }
         }
+        // Preserve extended volume/device prefixes until the held handle
+        // produces the canonical DOS name. Do not use an unqualified path.
         info.CallbackContext=&ctx;
         if(ci.CorrelationVector){correlation=*ci.CorrelationVector;info.CorrelationVector=&correlation;}
         if(ci.FileIdentityLength){
@@ -600,7 +620,9 @@ struct DeferredFetch {
     void begin_folder_meter() noexcept{
         try{
             auto& ctx=lease.context;auto root=folder_meter_path(ctx.root_path);
-            if(!folder_file_id||!folder_root_id||folder_path.empty()||info.FileSize.QuadPart<=0){trace("folder-admission",1,0,E_INVALIDARG);return;}
+            const unsigned missing=(!folder_file_id?1u:0u)|(!folder_root_id?2u:0u)|
+                (folder_path.empty()?4u:0u)|(info.FileSize.QuadPart<=0?8u:0u);
+            if(missing){trace("folder-admission",1,missing,E_INVALIDARG);return;}
             uint64_t volume=0,file=0,rootVolume=0,rootId=0;
             std::wstring actualPath,actualRoot;
             if(!folder_meter_physical(folder_path,volume,file,false,&actualPath)||file!=folder_file_id){trace("folder-admission",2,0,E_ACCESSDENIED);return;}
@@ -1548,7 +1570,9 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,SubmitFetch submit,CachePr
     context->shell_registered=(shell==S_OK);
     if(shell==S_OK)(void)cs_shell_search_scope_capture(root,&context->search_ticket);
     checkpoint(3); // last operation before callbacks can run
-    hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,&context->key);
+    // CFAPI only guarantees the full placeholder path when requested.
+    hr=CfConnectSyncRoot(root,callbacks,context.get(),
+        CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO|CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,&context->key);
     if(FAILED(hr))return hr;
     (void)CfUpdateSyncProviderStatus(context->key,CF_PROVIDER_STATUS_IDLE);
     if(shell==S_OK)cs_shell_notify_sync_root_tree(root);
