@@ -5,7 +5,7 @@ use crate::remote_store::direct_s3_pack_split::RemoteDataPackHeadWire;
 use axum::{body::{to_bytes, Body}, extract::Request, http::{Method, Response}, Router};
 
 #[derive(Default)]
-struct Oracle {
+pub(crate) struct Oracle {
     objects: BTreeMap<String, (Vec<u8>, String)>,
     puts: usize,
     pack_puts: usize,
@@ -91,7 +91,7 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     res.body(Body::from(data.clone())).unwrap()
 }
 
-fn fixture(dir: &Path) -> Result<(P6SessionCatalogAdapter, Arc<Mutex<Oracle>>)> {
+pub(crate) fn fixture(dir: &Path) -> Result<(P6SessionCatalogAdapter, Arc<Mutex<Oracle>>)> {
     crate::remote_store::initialize_tls();
     let oracle = Arc::new(Mutex::new(Oracle::default()));
     let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?);
@@ -253,10 +253,18 @@ fn pack_output_failure_preserves_previous_destination() -> Result<()> {
 }
 
 fn pass(adapter: &Arc<P6SessionCatalogAdapter>, root: &Path, files: &[String]) -> Result<DirectS3RoutePassReport> {
+    Ok(pass_and_find_missing(adapter, root, files, &Rules::default())?.1)
+}
+pub(crate) fn pass_and_find_missing(
+    adapter: &Arc<P6SessionCatalogAdapter>,
+    root: &Path,
+    files: &[String],
+    rules: &Rules,
+) -> Result<(DirectS3RouteAttachment, DirectS3RoutePassReport, Vec<CommittedRouteRecord>)> {
     let mut route = DirectS3RouteAttachment::with_custom_adapter(
         adapter.config.clone(), adapter.master_key.clone(), adapter.clone(),
     )?;
-    execute_opted_in_direct_s3_pass(&mut route, &DirectPassInputs {
+    let inputs = DirectPassInputs {
         workspace_root: root,
         state_dir: adapter.state_root.parent().unwrap(),
         store: &adapter.store,
@@ -264,9 +272,12 @@ fn pass(adapter: &Arc<P6SessionCatalogAdapter>, root: &Path, files: &[String]) -
         index_epoch: "epoch",
         destination_fingerprint: "fixture",
         owner_bytes: b"test-owner",
-        rules: &Rules::default(),
+        rules,
         observed_files: files,
-    })
+    };
+    let report = execute_opted_in_direct_s3_pass(&mut route, &inputs)?;
+    let missing = missing_records(&route, &inputs, &report)?;
+    Ok((route, report, missing))
 }
 
 #[cfg(unix)]

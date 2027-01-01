@@ -1729,6 +1729,9 @@ struct GenerationChange {
     entries: Vec<Entry>,
     /// Unchanged records that only move into one of `stages`.
     moved: Vec<Entry>,
+    /// Logical IDs that leave the manifest without a tombstone: the ID follows
+    /// from the path, and a tombstone would refuse a file restored there.
+    dropped: BTreeSet<String>,
     held_singleton_paths: Vec<String>,
 }
 
@@ -2458,8 +2461,54 @@ impl DirectS3DataPackSession {
             }
         }
         self.commit_generation(observed_prior, GenerationChange {
-            stages: qualified_stages, entries: qualified_entries, moved: Vec::new(), held_singleton_paths,
-        }, codec, fault, mutation, committed_entries, source_fence)
+            stages: qualified_stages, entries: qualified_entries, moved: Vec::new(),
+            dropped: BTreeSet::new(), held_singleton_paths,
+        }, codec, fault, mutation, committed_entries, source_fence, &mut || Ok(()))
+    }
+
+    /// Publishes a generation without these records, given as logical ID to
+    /// revision and content. A record that another device changed stays, and so
+    /// does the last one, because a head always lists a pack. Stored objects and
+    /// older generations are not touched. `settle` learns which records the
+    /// head no longer has, before the journal of this publication is cleared.
+    pub(crate) fn drop_records(
+        &self,
+        wanted: &BTreeMap<String, (u64, String)>,
+        codec: &impl RecordCodec,
+        fault: PackFaultBoundary,
+        source_fence: &dyn Fn() -> Result<()>,
+        settle: &mut dyn FnMut(&BTreeSet<String>) -> Result<()>,
+    ) -> Result<Option<PackPublishOutcome>> {
+        ensure!(!self.v2_only, "v2 Pack requires the typed SQL dispatch path");
+        self.verify_active()?;
+        ensure!(
+            !self.active_intent_path().exists(),
+            "unresolved Data pack journal exists; run reopen_inspect_and_confirm (no blind replay)"
+        );
+        let prior = self.observe_remote_head_readonly()?.context("remote Data pack head absent")?;
+        let manifest = self.observe_manifest_readonly(&prior.0.manifest, codec)?;
+        let (mut gone, mut dropped) = (BTreeSet::new(), BTreeSet::new());
+        for (id, (revision, content)) in wanted {
+            match manifest.entries.get(&format!("data:{id}")) {
+                None => { gone.insert(id.clone()); }
+                Some(e) if e.identity.logical_revision == *revision && e.identity.plain_digest == *content => {
+                    dropped.insert(id.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        if dropped.len() == manifest.entries.len() {
+            dropped.pop_last();
+        }
+        gone.extend(dropped.iter().cloned());
+        if dropped.is_empty() {
+            source_fence()?;
+            settle(&gone)?;
+            return Ok(None);
+        }
+        Ok(Some(self.commit_generation(Some(prior), GenerationChange {
+            stages: Vec::new(), entries: Vec::new(), moved: Vec::new(), dropped, held_singleton_paths: Vec::new(),
+        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), Some(source_fence), &mut || settle(&gone))?))
     }
 
     /// Merges small packs of one directory, so that fewer packs stay listed in
@@ -2503,8 +2552,8 @@ impl DirectS3DataPackSession {
             moved.append(&mut e);
         }
         Ok(Some(self.commit_generation(Some(prior.clone()), GenerationChange {
-            stages, entries: Vec::new(), moved, held_singleton_paths: Vec::new(),
-        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence)?))
+            stages, entries: Vec::new(), moved, dropped: BTreeSet::new(), held_singleton_paths: Vec::new(),
+        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence, &mut || Ok(()))?))
     }
 
     /// Stored records of one pack, in offset order, with one range per run.
@@ -2538,6 +2587,8 @@ impl DirectS3DataPackSession {
     }
 
     /// Publishes one generation: immutable packs, sealed manifest, head CAS.
+    /// `settle` runs once the head is proven, before the journal is cleared.
+    #[allow(clippy::too_many_arguments)]
     fn commit_generation(
         &self,
         observed_prior: Option<(Head, RemoteDataPackHeadWire)>,
@@ -2547,9 +2598,10 @@ impl DirectS3DataPackSession {
         mutation: &mut P6Mutation<'_, '_, '_>,
         committed_entries: &mut BTreeMap<String, Entry>,
         source_fence: Option<&dyn Fn() -> Result<()>>,
+        settle: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PackPublishOutcome> {
         let GenerationChange {
-            stages: qualified_stages, entries: qualified_entries, moved, held_singleton_paths,
+            stages: qualified_stages, entries: qualified_entries, moved, dropped, held_singleton_paths,
         } = change;
         let (op, runtime) = self.s3_parts()?;
         let (prior_head, prior_manifest, mut all_pack_etags) = match &observed_prior {
@@ -2597,6 +2649,9 @@ impl DirectS3DataPackSession {
             qualified_stages.iter().map(|p|p.info()),
             qualified_entries.iter().map(immutable_pack::PackManifestEdit::Put)
                 .chain(moved.iter().map(immutable_pack::PackManifestEdit::Relocate)))?;
+        for id in &dropped {
+            ensure!(manifest.entries.remove(&format!("data:{id}")).is_some(), "a dropped record is not listed");
+        }
         // Compact only this generation's manifest/head metadata. Prior sealed
         // manifests keep their immutable objects; no physical object is deleted.
         let listed:BTreeSet<String>=manifest.entries.values().map(|e|e.pack_id.clone()).collect();
@@ -2934,6 +2989,7 @@ impl DirectS3DataPackSession {
         baseline.head = confirmed_head.clone();
         baseline.pack_etags = all_pack_etags.clone();
         baseline.check_size()?;
+        settle()?;
         let baseline_digest = if mutation.is_v2() {
             mutation.write(&self.latest_baseline_path(), &baseline)?
         } else {
