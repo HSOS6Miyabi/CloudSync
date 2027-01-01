@@ -1,5 +1,7 @@
 //! Retention of retired ordinary files and bounded staging storage.
 use crate::{index::{Index,Pending},model::*};
+pub(crate) use crate::history_id::independent_history_id;
+use crate::history_id::{backup_id,valid_id};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde::{Deserialize,Serialize};
@@ -107,13 +109,6 @@ fn usage_object(db:&Connection,name:&str,kind:&str,table:&str,expected:&str)->Re
         "storage usage schema differs; retain existing entries");
     ensure!(rows.next()?.is_none(),"storage usage schema ambiguous; retain existing entries");
     Ok(true)
-}
-fn valid_id(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
-fn backup_id(name:&str)->Option<&str>{name.strip_prefix("retired-").filter(|s|valid_id(s))}
-pub(crate) fn independent_history_id(backup:&str)->Option<String>{
-    let id=backup_id(backup)?;
-    let hashed=blake3::hash(format!("cloudsync-independent-history-v1:{id}").as_bytes()).to_hex();
-    Some(hashed.as_str()[..32].to_string())
 }
 pub fn record(db:&Connection,p:&Pending,w:&Workspace)->Result<()>{
     if p.apply.old.kind!="file"||p.apply.old.same(&p.apply.new){return Ok(());}

@@ -1,6 +1,13 @@
-use crate::model::{Entries,Entry};
+use crate::model::{valid_path,Entries,Entry};
+use anyhow::{ensure,Result};
 use std::collections::{BTreeMap,BTreeSet};
 
+pub fn validate_paths(source:&str,destination:&str)->Result<()>{
+    ensure!(valid_path(source)&&valid_path(destination),"invalid move path");
+    let a=source.to_lowercase();let b=destination.to_lowercase();
+    ensure!(!under(&a,&b)&&!under(&b,&a),"overlapping move paths");
+    Ok(())
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Side{Local,Remote}
 #[derive(Clone,Debug)]

@@ -17,6 +17,8 @@ pub mod catalog;
 pub mod sketch;
 pub mod journal;
 pub mod moves;
+pub(crate) mod history_id;
+pub(crate) mod rename;
 pub mod storage;
 pub mod update;
 pub mod clientdb;
