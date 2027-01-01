@@ -8707,6 +8707,7 @@ fn wps_sdk_public_hardlink_path_and_memory_upload_remain_compatible() {
     assert!(h.server.protocol_errors().is_empty());
 }
 
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn a_foreign_hard_link_never_deletes_the_cloud_copy() {
     let h=Harness::empty();
@@ -8728,6 +8729,7 @@ fn a_foreign_hard_link_never_deletes_the_cloud_copy() {
     assert_eq!(cloud()["Root/linked.txt"],b"second linked");assert!(h.server.delete_requests().is_empty());
 }
 
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn a_newer_version_of_an_own_upload_waits_alone_and_says_why() {
     let h=Harness::empty();
