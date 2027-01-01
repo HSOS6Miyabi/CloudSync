@@ -69,7 +69,7 @@
 
 ## 驱动范围和待办
 
-公共层位于 [sync_decision.rs](../src/sync_decision.rs)。桌面常驻工作区共享批次、延迟通知、清单、按钮和选择信号。每个驱动负责识别自身的冲突和未观察到的本地缺失，重新核对身份及执行读写。桌面端只传递动作和已显示的序号。普通错误分类、处理入口和通知去重由 [Windows 桌面](../windows/sync_recovery_guidance.h)统一提供。
+公共层位于 [sync_decision.rs](../crates/base/src/sync_decision.rs)。桌面常驻工作区共享批次、延迟通知、清单、按钮和选择信号。每个驱动负责识别自身的冲突和未观察到的本地缺失，重新核对身份及执行读写。桌面端只传递动作和已显示的序号。普通错误分类、处理入口和通知去重由 [Windows 桌面](../windows/sync_recovery_guidance.h)统一提供。
 
 | 驱动与模式 | 已接入的范围 | 验收状态 |
 |---|---|---|
@@ -158,7 +158,7 @@ windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans
 
 云端已删除某目录但本地仍残留内容（如已排除项、未确认子项、隐藏/重解析点或删除失败项）时，不再触发全局 `local-directory-delete-hold` 中断整个工作区，也不会再设置导致 Explorer 全盘隐藏状态图标的 `CF_PROVIDER_STATUS_ERROR`（`native/cloud.cpp` 已改为 `CF_PROVIDER_STATUS_IDLE`，逐项使用 `PKEY_LastSyncWarning = 0x80070179` 黄色警告三角并向上传播至父目录）。
 
-- **公共协议（`src/sync_decision.rs`）**：通过分页通知 `local-retained-items-v1` / `local-retained-v1` 与一次性 Win32 共享内存/事件（`Local\CloudSync-LocalRetained-Selection-<id>`、`Local\CloudSync-LocalRetained-Apply-<id>`）传递受限清单，支持 `count_local_dir_children`（标记符号链接/重解析点/隐藏/系统项为 `reparse-or-symlink`）、`move_dir_to_recycle_bin`（Windows `SHFileOperationW` `FOF_ALLOWUNDO`，拒绝受保护项）与 `exclude_local_dir`（复用 `exclusions::set_manual` 原子写入）。
+- **公共协议（`crates/base/src/sync_decision.rs`）**：通过分页通知 `local-retained-items-v1` / `local-retained-v1` 与一次性 Win32 共享内存/事件（`Local\CloudSync-LocalRetained-Selection-<id>`、`Local\CloudSync-LocalRetained-Apply-<id>`）传递受限清单，支持 `count_local_dir_children`（标记符号链接/重解析点/隐藏/系统项为 `reparse-or-symlink`）、`move_dir_to_recycle_bin`（Windows `SHFileOperationW` `FOF_ALLOWUNDO`，拒绝受保护项）与 `exclude_local_dir`（复用 `exclusions::set_manual` 原子写入）。
 - **三个一键选项（WinUI `ContentDialog` & Explorer 右键）**：
   1. **保留本地并重新上传**（掩码 `1`）：重建远端目录并重新上传保留内容；
   2. **仅保留本地（加入排除）**（掩码 `3`）：原子写入手工排除规则并保留本地内容；

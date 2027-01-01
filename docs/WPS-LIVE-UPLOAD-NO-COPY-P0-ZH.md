@@ -4,7 +4,7 @@
 旧普通 WPS 上传先将用户源文件写入 work 临时文件，再全量复制到 `index/wps-upload-history-v1/<32hex UUID>.revision`；成功只确认 SQLite row，不删除归档。归档通常是明文原始逻辑字节，不是可随意清空的下载缓存。在未确认上传、远端版本争用、基线落盘中断时它可能是唯一恢复证据。旧文件和旧索引记录不迁移、不清理。
 
 ## 新普通上传
-- `src/upload_source.rs` 共享非干扰源资格：允许共享读写删除、不干扰外部程序；已知实际分享冲突/身份变化延迟，不将只读、目录句柄或占用探测不确定本身当成绝对拒绝；同一真实文件身份与元数据重新检查。批准硬链接、真实本产品完全驻留 CFAPI placeholder 使用专门资格；任意重解析点不可放行。
+- `crates/base/src/upload_source.rs` 共享非干扰源资格：允许共享读写删除、不干扰外部程序；已知实际分享冲突/身份变化延迟，不将只读、目录句柄或占用探测不确定本身当成绝对拒绝；同一真实文件身份与元数据重新检查。批准硬链接、真实本产品完全驻留 CFAPI placeholder 使用专门资格；任意重解析点不可放行。
 - `src/wps/sync/transfers.rs` 普通源从该句柄按流预计算 BLAKE3/SHA-1，不写全文件快照。虚拟 .strm/.strma 内容是生成表示，不是用户文件复制；现直接有界内存（16KiB本地投影上限）走原自适应 codec，SDK实际提交前再检查投影bytes及file_key，不再写投影临时文件。已存在的同字节远端对象仍按原身份规则采纳。SDK 输入真实源，提交前及返回后再检查。
 - `sdk/rust/src/client.rs` additive live-source API 保持老方法签名。普通 direct 实际发送流的 BLAKE3 与长度必须匹配；rapid、direct、block 在最终可见提交前调用源验证。串行 block 每段预读和实际传输都比较 BLAKE3、MD5及长度；并行段窗口持有不可变字节。
 - 变换时先以 `StreamingUploadPlan::prepare_replay` 完整校验逻辑输入、产生确定的 wire digest/长度与有界 proof 元数据，再以一次 consuming 第二遍流传输，无 plaintext/wire 文件副本。加密重演只有逐组压缩后明文字节证明相等才允许同 nonce 加密，变化即拒绝；不借 nonce 重新编码不同明文。direct 最终 chunk 前强制验证 EOF；block 窗口限定 64MiB，wire BLAKE3/完整 EOF 后才 merge/commit；提供者需要超出窗口的单段则 HOLD。Rapid hit 以已完整预飞证据及最终源资格为准。

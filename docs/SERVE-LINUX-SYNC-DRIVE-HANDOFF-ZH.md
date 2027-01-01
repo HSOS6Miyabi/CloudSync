@@ -25,7 +25,7 @@
 | [backend.rs](../src/serve/backend.rs)、[stream.rs](../src/serve/stream.rs)、[native.rs](../src/serve/native.rs) | 后端、流式缓冲、重定向和上游 S3 分片 | `native.rs` 是 S3 直传控制，原生同步服务入口另在 [src/server.rs](../src/server.rs)。不能把原生同步服务和 Serve 当成同一服务 |
 | [preprocess.rs](../src/serve/preprocess.rs) | `list_logical`、`write_logical_file`、`write_split_file` 等逻辑视图及部分读写 | 逐能力暴露读、写、改规则、预览、分块和打包。不能从能读取旧格式推断可安全改写 |
 | [share.rs](../src/serve/share.rs)、[dav.rs](../src/serve/dav.rs)、[s3.rs](../src/serve/s3.rs) | 分享链接和兼容协议 | 保留现有契约。对已启用同步的命名空间，所有写入口必须走同一套版本检查与互斥 |
-| [src/transfer](../src/transfer)、[src/sync_decision.rs](../src/sync_decision.rs)、[src/exclusions.rs](../src/exclusions.rs) | 动态传输上限、独立任务窗口、区间读取、冲突、缺失决策和排除规则 | 抽取与 IPC、窗口和系统通知无关的类型及事件接收接口。Rust 同一份判定供网页、CLI、桌面复用 |
+| [src/transfer](../src/transfer)、[crates/base/src/sync_decision.rs](../crates/base/src/sync_decision.rs)、[crates/base/src/exclusions.rs](../crates/base/src/exclusions.rs) | 动态传输上限、独立任务窗口、区间读取、冲突、缺失决策和排除规则 | 抽取与 IPC、窗口和系统通知无关的类型及事件接收接口。Rust 同一份判定供网页、CLI、桌面复用 |
 
 ### 现状与兼容要求
 
@@ -48,7 +48,7 @@
 
 ### P0-B　公共模型与管理接口
 
-- [ ] 从 `crates/base/src/sync_protocol.rs`、`src/sync_decision.rs` 和当前协调线程提取共享的事件、动作和状态。当前 ProviderNotice 只是讲给桌面端的消息，不能让网页解析人类可读日志，也不能把 IPC 中的路径或命令直接暴露给网页执行。
+- [ ] 从 `crates/base/src/sync_protocol.rs`、`crates/base/src/sync_decision.rs` 和当前协调线程提取共享的事件、动作和状态。当前 ProviderNotice 只是讲给桌面端的消息，不能让网页解析人类可读日志，也不能把 IPC 中的路径或命令直接暴露给网页执行。
 - [ ] 建立工作区能力查询。分开报告多文件、单文件上传、单文件下载、跨版本增量、断点续传、可选同步、前处理器、历史、按需缓存、回收站、删除和冲突动作。每项返回支持与否、限制条件与原因码。服务端按实际对象和工作区再缩小操作集。未知能力保留明确提示。
 - [ ] 快照带 `workspace_id`、`generation`、`sequence`、`observed_at` 和 `stale`。增量事件只携带变更，客户端按代次和序号合并。断线重连、代次变化或序号缺口先取新快照。允许丢弃中间进度，终态和待决定批次须能从快照恢复。不要用保持打开的 HTTP 订阅占满传输槽。
 - [ ] 统一授权管理、会话过期、跨站请求防护、日志脱敏和审计。普通匿名访问、分享令牌与兼容协议凭证不自动获得管理权。事件、查询、动作都检查当前用户可访问的工作区。前端收到的能力和旧页面按钮不能替代服务端授权。

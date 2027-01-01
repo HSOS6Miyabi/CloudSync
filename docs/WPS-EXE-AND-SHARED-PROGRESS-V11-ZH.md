@@ -27,8 +27,8 @@ SDK 的串行分块读取持有的文件句柄并校验发送的实际内容。�
 
 [查看 Windows 实际状态列截图与测试条件](windows-explorer-status-acceptance-zh.md#上传中的真实状态列)。
 
-- `src/transfer/explorer.rs` 负责文件及目录的进度、实际对象身份、传输结束和残留状态刷新。公共发布入口接受清除、普通传输和文件上传三种状态。独立文件没有完整目录总数时，只更新该文件。已知一批传输才汇总父目录。单个文件不能用其分母覆盖其他文件的目录进度。
-- `src/transfer/file_progress.rs` 为普通存储驱动提供同一入口。在支持的 Windows 同步根发布 Shell 属性，在其他目录保留桌面传输事件。仅缓存短暂的未注册结果。禁止为显示进度注册用户目录或假造系统取数请求。未注册路径可能出现写入和提交均为 `S_OK`、新属性存储仍为空的结果。
+- `crates/base/src/transfer/explorer.rs` 负责文件及目录的进度、实际对象身份、传输结束和残留状态刷新。公共发布入口接受清除、普通传输和文件上传三种状态。独立文件没有完整目录总数时，只更新该文件。已知一批传输才汇总父目录。单个文件不能用其分母覆盖其他文件的目录进度。
+- `crates/base/src/transfer/file_progress.rs` 为普通存储驱动提供同一入口。在支持的 Windows 同步根发布 Shell 属性，在其他目录保留桌面传输事件。仅缓存短暂的未注册结果。禁止为显示进度注册用户目录或假造系统取数请求。未注册路径可能出现写入和提交均为 `S_OK`、新属性存储仍为空的结果。
 - 传输进程按微软 [CloudMirror 示例](https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/CloudMirror/CloudMirror/Utilities.cpp)写入易失属性 `PKEY_StorageProviderTransferProgress`、`PKEY_SyncTransferStatus` 并通知视图更新。在本机用 `VT_VECTOR | VT_UI8` 写入 `[已完成, 总量]`，超过 32 位的计数按比例缩放。读回应容许系统规范化后的向量。活动时置 `STS_TRANSFERRING`，清除竞争的排队状态，保留独立错误、排除和暂停。[微软列出的传输状态位](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/ne-shobjidl_core-sync_transfer_status)与 Cloud Files 文件是否已同步是两个不同信号。
 - 有的视图在原生数值有效时仍只画蓝箭头。已注册根的普通文件上传可以在额外状态位显示上箭头和水平进度条。自定义属性 ID 为 `9002`，图标是与核心同目录的 `CloudSyncDesktop.exe` 资源 250 至 260。附加显示仅在有中间进度样本时创建，每跨 10% 更新一次，原生字节向量不受这个间隔限制。保留暂停、排除、警告、错误及前处理器标记。云端提交后仍需核对内容及身份。传输结束或重启核实后仅撤下能识别的本程序上传标记。同步目录之外、缺少同目录资源或自定义属性归属不清时不强行补写。
 - [CfReportProviderProgress](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfreportproviderprogress)仍用于按需取数。普通上传没有相应的取数回调和传输键。不要构造虚假的下载来驱动上传进度。

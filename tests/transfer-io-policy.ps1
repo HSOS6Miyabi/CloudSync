@@ -89,7 +89,7 @@ $general = @{
 # Whole-file helpers are legitimate elsewhere for settings, ACLs, journals
 # and metadata. File::open conveys identity and can precede IOCP binding.
 $payload = '^(?:sdk/transfer-io/src/|sdk/rust/src/(?:client|parallel_\w+|strict_raw_range)\.rs$|' +
-    'src/(?:transfer/|(?:transfer|client_transfers|cloud_async_io|direct_transfer_window|direct_s3_member_upload|' +
+    'crates/base/src/transfer(?:/|\.rs$)|src/(?:(?:client_transfers|cloud_async_io|direct_transfer_window|direct_s3_member_upload|' +
     'direct_s3_split_stream|remote_store|ftp_tokio|ssh_io|sftp_native|wps/sync/transfers|onedrive/(?:upload|download)|' +
     'google_drive/(?:media|writes)|serve/(?:parts|stream))\.rs$))'
 $dataRules = @{
@@ -103,8 +103,8 @@ $dataRules = @{
 }
 $required = @{
     'sdk/transfer-io/src/windows_file.rs' = @('\bFILE_FLAG_OVERLAPPED\b','\bCreateThreadpoolIo\s*\(','\bStartThreadpoolIo\s*\(','\bCancelThreadpoolIo\s*\(', '\bReadFile\s*\(', '\bWriteFile\s*\(')
-    'src/transfer/file_window.rs' = @('jobs\s*\.\s*len\(\)\s*<=\s*limit\b','active\s*\.\s*len\(\)\s*<\s*self\.limit\b')
-    'src/transfer/ranges.rs' = @('\.min\(\s*width\s+as\s+u64\s*\)')
+    'crates/base/src/transfer/file_window.rs' = @('jobs\s*\.\s*len\(\)\s*<=\s*limit\b','active\s*\.\s*len\(\)\s*<\s*self\.limit\b')
+    'crates/base/src/transfer/ranges.rs' = @('\.min\(\s*width\s+as\s+u64\s*\)')
     'sdk/transfer-io/src/coop.rs' = @('jobs\s*\.\s*len\(\)\s*<=\s*32\b')
 }
 
@@ -129,7 +129,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
         if ($path -eq 'src/onedrive/upload.rs') {
             $rules['raw upload verification'] = '\bio::copy\s*\(\s*file\s*,|\bverify_reader\s*\([^,]+,\s*&mut\s*\*file\s*\)'
         }
-        if ($path -eq 'src/model.rs') {
+        if ($path -eq 'crates/base/src/model.rs') {
             $rules['unreviewed hash pool work'] = '\bhash_pool\s*\(\s*\)\s*\.\s*install\s*\('
         }
         if (!$required.ContainsKey($path) -and $source -cnotmatch ($rules.Values -join '|') -and !$source.Contains('/*')) { continue }
@@ -162,7 +162,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
             $code -cmatch '\bstatic PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new\(1\);') {
             $code = $shareKernel.Replace($code,$blank,1)
         }
-        if ($path -eq 'src/model.rs') {
+        if ($path -eq 'crates/base/src/model.rs') {
             foreach ($kernel in $cpuKernels) { $code = $kernel.Replace($code,$blank,1) }
             $code = [regex]::Replace($code,'rayon::(?:ThreadPoolBuilder\b|ThreadPool\b|prelude::\*)',$blank)
         }
@@ -219,7 +219,7 @@ foreach ($header in 'main.cpp','binary_event_pipe.h') {
 }
 # FileWindow must keep siblings running during the owner's network confirmation.
 # The TCP regression separately checks progress without a second receive().
-$window = Get-Content -LiteralPath (Join-Path $root 'src/transfer/file_window.rs') -Raw
+$window = Get-Content -LiteralPath (Join-Path $root 'crates/base/src/transfer/file_window.rs') -Raw
 if ($literal.Replace($window,$blank) -cnotmatch '\bdispatch\s*::\s*service\s*\(') {
     $failures.Add('FileWindow lacks an independently scheduled transport visitor.')
 }

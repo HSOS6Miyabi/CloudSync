@@ -49,7 +49,7 @@ impl Limits {
     }
     // Windows-portable wire leaves. Unsupported POSIX-only names remain
     // explicit HOLD rather than being lossy-normalized or mapped to devices.
-    pub fn leaf(self, name: &str) -> Result<()> {
+    #[doc(hidden)] pub fn leaf(self, name: &str) -> Result<()> {
         ensure!(
             (1..=4096).contains(&self.max_name_bytes)
                 && !name.is_empty()
@@ -115,7 +115,7 @@ impl WireHashes {
     fn any(&self) -> bool {
         self.md5.is_some() || self.sha1.is_some() || self.sha256.is_some()
     }
-    pub fn matches(&self, actual: &Self) -> bool {
+    #[doc(hidden)] pub fn matches(&self, actual: &Self) -> bool {
         [
             (&self.md5, &actual.md5),
             (&self.sha1, &actual.sha1),
@@ -133,7 +133,7 @@ impl WireHashes {
 /// (BLAKE3) is always verified separately. Select before the first byte, since
 /// late requests would otherwise require reopening a possibly changed source.
 #[derive(Default)]
-pub struct WireHashers {
+#[doc(hidden)] pub struct WireHashers {
     md5: Option<Md5>,
     sha1: Option<Sha1>,
     sha256: Option<Sha256>,
@@ -432,7 +432,7 @@ impl Plan {
     /// Requalify an already prepared plan under the current caller's limits.
     /// A plain object is not a chunk, so its single part need not fit the
     /// chunk-part cap; the logical object cap still applies.
-    pub fn validate_under(&self, l: Limits) -> Result<()> {
+    #[doc(hidden)] pub fn validate_under(&self, l: Limits) -> Result<()> {
         ensure!(
             l.max_part_bytes > 0
                 && l.max_part_bytes <= i64::MAX as u64
@@ -507,7 +507,7 @@ impl Plan {
         &self.hashes
     }
     /// A marker declaration is not an independent trusted digest.
-    pub fn declared_blake3(&self) -> Option<[u8; 32]> {
+    #[doc(hidden)] pub fn declared_blake3(&self) -> Option<[u8; 32]> {
         self.declared_blake3
     }
     /// Map a previously qualified logical wire range to exact component ranges.
@@ -579,7 +579,7 @@ impl Plan {
     /// Private verification only. Always require the pinned BLAKE3 in addition
     /// to every advertised digest.
     #[cfg(any(windows, test))]
-    pub fn verify_into<R: Read, W: Write, F: FnMut(&str) -> Result<R>>(
+    #[doc(hidden)] pub fn verify_into<R: Read, W: Write, F: FnMut(&str) -> Result<R>>(
         &self,
         open: F,
         sink: &mut W,

@@ -5,12 +5,19 @@ edition = "2021"
 license-file = "../../LICENSE"
 publish = false
 
+[features]
+resident-preview-worker = []
+owned-wps-recycle-fixture = []
+# Fixtures that the tests of the crates above share. Only dev-dependencies may enable it.
+test-fixtures = []
+
 # The lowest layer of the sync engine. It depends on SDK crates only.
 # scripts/check_crate_layers.py holds the allowed direction of every crate.
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
 blake3.workspace = true
+cloudsync-transfer-io.workspace = true
 hex.workspace = true
 protocol-digest.workspace = true
 rusqlite.workspace = true
@@ -20,13 +27,35 @@ serde_json.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 wps365-sdk.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+memchr.workspace = true
+rayon.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+fs2.workspace = true
+globset.workspace = true
+opendal.workspace = true
+reqwest013.workspace = true
+bytes.workspace = true
+notify.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+tokio-util.workspace = true
+walkdir.workspace = true
+zstd.workspace = true
+time.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-cloudsync-transfer-io.workspace = true
-windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[build-dependencies]
+cc = "1"
+blake3 = "1.8"

@@ -6,7 +6,7 @@
 
 `src/wps/sync.rs::apply_download_with_progress` 已把新建下载改为 no-clobber，并对存在目标检查普通类型和扫描 file_key；但是 `NamedTempFile::persist(dest)` 的替换仍没有目标文件 ID 条件。Windows 的 ReplaceFileW、MoveFileExW(REPLACE_EXISTING)、FILE_RENAME_INFO_EX 的替换标志均不是目标 ID CAS。目标独占 no-delete handle 又会阻止替换；释放它再替换有竞争窗口。不能以额外一次 metadata 比较冒充原子条件。
 
-`src/local_apply_contract.rs` 的 LocalExact、ApplyRecord(epoch)、Step(QuarantineOriginal / PublishStage / CommitNew / RemoveVerifiedQuarantine) 和 `src/local_apply_executor.rs::execute_one` 提供已审查的确切顺序：先保留独立历史、锁旧对象和阶段对象、禁止覆盖改名、原子 journal receipt、验证后清理。`src/local_apply_journal.rs::FreshJournal` 是已有独立 managed/fresh 域（commit_actual 显式要求 fresh create），不能直接用来结算 WPS 的旧基线。`src/managed_local_security.rs` 提供 create_private / open_move_locked / locked_id / acl_fingerprint_handle / rename_locked(ReplaceIfExists=0) / delete_locked。WPS 已有 seed_only_source_identity、ordinary_directory_lease 与 Workspace::verify 可复用。不能复用本地回收站的 fixture-only 权限为普通下载授权。
+`crates/base/src/local_apply_contract.rs` 的 LocalExact、ApplyRecord(epoch)、Step(QuarantineOriginal / PublishStage / CommitNew / RemoveVerifiedQuarantine) 和 `crates/base/src/local_apply_executor.rs::execute_one` 提供已审查的确切顺序：先保留独立历史、锁旧对象和阶段对象、禁止覆盖改名、原子 journal receipt、验证后清理。`crates/base/src/local_apply_journal.rs::FreshJournal` 是已有独立 managed/fresh 域（commit_actual 显式要求 fresh create），不能直接用来结算 WPS 的旧基线。`crates/base/src/managed_local_security.rs` 提供 create_private / open_move_locked / locked_id / acl_fingerprint_handle / rename_locked(ReplaceIfExists=0) / delete_locked。WPS 已有 seed_only_source_identity、ordinary_directory_lease 与 Workspace::verify 可复用。不能复用本地回收站的 fixture-only 权限为普通下载授权。
 
 ## 需要完整实现的独立 Host 事务（不提交部分安全宣称）
 

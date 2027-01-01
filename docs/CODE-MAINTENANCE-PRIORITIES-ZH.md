@@ -118,7 +118,7 @@ Windows 已原地补充小范围生命周期说明，仅修改注释，不改变
 
 本次x64 Rust构建2m59s，退出0，`owned-wps-loopback-fixture+webdav-http3`；固定产物 CDA04E608F6409A944D3EEC7E5FB82FA1AD49EBB3A2148DC50FF8CA391E088D6/140165632B。1714项源指纹编译期漂移0（CORE-REGRESSION-0623-POST-SOURCE-DRIFT.json SHA92F59420B1758D18409C81B3C06E525C818612215AF0095288F5C2DAA205BD10）。原51/51，注册表6+分页/冲突3合计9/9，Serve7/7全部自然退出0。回执：CORE-REGRESSION-0623-prior51.log SHA45DD5F328BBC0EE551B0530783EA892B6B4D444D907F0B63DC8F1A3A38F9DC55；CORE-REGRESSION-0623-registry6-paging3.log SHA4A2864685A220C519FCDA1E08D76A9142AB554004F5BEB9EAC1E3C9140B7861C；CORE-REGRESSION-0623-serve7.log SHAF86F3538C94E0A3E0383DFD12D430714F6E85E2D7B3D0E222C411D2E2F285E94。仍有113编译警告；不能把固定定向回归替代全量crate、实机Explorer/WinUI或线上多驱动、断电恢复验证。
 
-数据库专项仍1/2，新的真实失败是 `src/db_recovery.rs:578` 的 `repair_live_index(&rec.conn,"wps")` 返回false，而不是旧quick_check断言；日志 CORE-REGRESSION-0623-db-owner2.log SHA398C4DDEB7D518A260315235EFD53B58DB1ED147D6BB3998D32D4924DF523AC0。一般Stage2/3夹具通过，不说明实际损坏索引恢复100%；健康Stage0只做schema探测；Stage2/3 UDF注册与完整DDL/约束/行证明仍待owner，不自动重建或删暂存，也不通过改变测试预期掩盖失败。配置恢复两候选亦仍未验收。保留用户数据与公共契约不变。
+数据库专项仍1/2，新的真实失败是 `crates/base/src/db_recovery.rs:578` 的 `repair_live_index(&rec.conn,"wps")` 返回false，而不是旧quick_check断言；日志 CORE-REGRESSION-0623-db-owner2.log SHA398C4DDEB7D518A260315235EFD53B58DB1ED147D6BB3998D32D4924DF523AC0。一般Stage2/3夹具通过，不说明实际损坏索引恢复100%；健康Stage0只做schema探测；Stage2/3 UDF注册与完整DDL/约束/行证明仍待owner，不自动重建或删暂存，也不通过改变测试预期掩盖失败。配置恢复两候选亦仍未验收。保留用户数据与公共契约不变。
  
 独立生成的临时 SQLite 3.51.0 夹具复现相同结构性损坏：schema 快速探测成功，实际二级索引叶页单元越界，普通 REINDEX 和指定该二级索引的 REINDEX 都返回 SQLITE_CORRUPT，而表读取仍有 200 条记录。另一个物理结构完整但表达式索引语义不一致的夹具，quick_check 可返回 ok，完整 integrity_check 检出缺失索引行，命名 REINDEX 后 integrity_check 及精确查询恢复。此证据说明恢复方式必须区分索引结构损坏与语义不一致；REINDEX 不保证修复前者，quick_check 也不是应用级完整性证明。真实生产调用尚无 repair_live_index 的自动调用入口，共享只读连接不能自动修复。针对确认的结构损坏，应独立证明所有者、租约、待提交状态、归档、原始行值与完整 schema，再决定恢复，不得直接删除、盲重建或重放未确认写入。
 
@@ -142,7 +142,7 @@ Windows 现有经典消息框防回归扫描自测 28 项、全源扫描、安�
 
 ### 后续优先处置（均未应用）
 
-1. **共享文件应用契约（高维护成本）**：`src/local_apply_contract.rs:84–89`，审查源 SHA `A91E4CE74E4ECDA881537198D72DF5BD28D546DD9BC19AA767928D609215FD89`。`LocalMoveIntent`、`valid`、`decide_scoped_move` 没有发现生产调用，实际 executor 引用现行 `decide`；`decide_move` 已有测试引用。只展开这一小段过密生命周期判断，注明 scoped move 目前未接入真实执行器，并为纯判断补同父路径授权、单边授权失败、代次改变、目的地冲突的测试。不将未接入契约直接接入真实移动，也不删现有证据结构。保持各判断顺序、结果及可见性。
+1. **共享文件应用契约（高维护成本）**：`crates/base/src/local_apply_contract.rs:84–89`，审查源 SHA `A91E4CE74E4ECDA881537198D72DF5BD28D546DD9BC19AA767928D609215FD89`。`LocalMoveIntent`、`valid`、`decide_scoped_move` 没有发现生产调用，实际 executor 引用现行 `decide`；`decide_move` 已有测试引用。只展开这一小段过密生命周期判断，注明 scoped move 目前未接入真实执行器，并为纯判断补同父路径授权、单边授权失败、代次改变、目的地冲突的测试。不将未接入契约直接接入真实移动，也不删现有证据结构。保持各判断顺序、结果及可见性。
 2. **共享预处理策略入口（较低风险）**：`src/managed_processor_policy_control.rs:15,377–384`，审查源 SHA `4F1004C96DD6890058561839E24BEB976E38A9D515167181AC93732D43449437`。`resolve_preview_route` 别名及默认 `false` 的私有 `canonical_relative_rule_path` 包装仅见定义，生产调用直接使用带 `allow_cloud_reparse` 的版本。复核所有 feature/cfg/include 与当前所有者改动后，可删除旧包装和导入；不改变显式普通/托管路径差异、路径验证顺序或公共契约。回归至少包含 `desktop_bound_plain_wps_refuses_inert_rules_and_strength`、`direct_s3_route_processor_policy_updates_in_place_preserving_owner_identity`、`managed_session_per_subfolder_and_file_processor_rules_execute_mixed_sync_and_put`。
 3. **Serve 公共启动分派（低风险）**：`src/serve/mod.rs:193,199–236,388`，审查源 SHA `664F01148CFC258A01BC6F2CD1837E4ADE05A83D73B86AFC003DC3D054456293`。`source_kind` 的默认 `local` 值没有读者，每个正常执行分支均确定赋值 `root`、`storage` 或 `profile:<mode>`，非Windows profile 路径直接返回错误；最终字段由 `serve/browser.rs:353` 使用。可仅变更为 `let source_kind: String;`，保留每个分支原赋值，避免伪默认。验证 x64/非Windows CLI 类型检查及 `serve::tests`、`serve::parts::tests`（只使用合成 fixture）；本项绝不顺带更改配置、容量、修复逻辑及错误文案。
 
@@ -156,7 +156,7 @@ Windows 现有经典消息框防回归扫描自测 28 项、全源扫描、安�
 
 - 07:18 启动的 x64 `cargo test --lib --no-run -j64` 实际完成，耗时 20m33s（原生 OpenSSL 编译占主要时间，随后 Rust 编译与链接完成）。前后 1714 个源文件固定指纹无漂移；113 条 `lib test` 编译警告仍在，不能等同于业务故障数。
 - 对同一生成二进制的固定副本执行精确 73 个测试：既有 51/51、工作区注册 6/6、分页/决策 3/3、Serve multipart 7/7、新增配对与 Explorer 诊断 4/4；数据库恢复专项 1/2。合计 **72/73**，完整回执 `F9572977E3A2F39FA89B07287C14BC7BDCFEF3004AC1D24891C057B507EF90B2`，二进制 `454C00E5429C800011D74A84E21F5635CED37920D0A99373DD752DFB2A064EE6`。固定副本测试结束后已删，原始构建文件保留。
-- 唯一失败 `db_recovery::tests::open_or_recover_sqlite_recovers_corrupt_index_page_and_preserves_rows`，本次在 `src/db_recovery.rs:590` 的 `!quick_check_ok(&rec.conn)` **破坏前置条件断言**失败；没有进入所期望的真正索引损坏恢复验证。不得把未破坏的测试页、不触发错误或另一个通过的 `REINDEX` 用例视为结构性损坏恢复已经成功。保留严格断言，需独立构造能证实损坏类型的合成夹具，并分别验证逻辑索引重建与物理结构损坏的保护/恢复语义。不能降低数据完整性门槛，也无需假定真实用户已经发生数据丢失。
+- 唯一失败 `db_recovery::tests::open_or_recover_sqlite_recovers_corrupt_index_page_and_preserves_rows`，本次在 `crates/base/src/db_recovery.rs:590` 的 `!quick_check_ok(&rec.conn)` **破坏前置条件断言**失败；没有进入所期望的真正索引损坏恢复验证。不得把未破坏的测试页、不触发错误或另一个通过的 `REINDEX` 用例视为结构性损坏恢复已经成功。保留严格断言，需独立构造能证实损坏类型的合成夹具，并分别验证逻辑索引重建与物理结构损坏的保护/恢复语义。不能降低数据完整性门槛，也无需假定真实用户已经发生数据丢失。
 - 尚未应用的纯注释候选：`sync_runtime.rs` 的请求消耗不等于操作完成、共享等待函数未全面接线；`local_apply_contract.rs` 的保留名称辅助函数已实际生产使用，但 scoped move 尚未接执行器；`local_apply_executor.rs` 的单分支执行可能有多个持久化步骤而不是一次原子写入。避免将生命周期标记描述为最终成功或强行统一后端各自合法的准入条件。
 
 07:41 上述三处纯注释候选已在当前工作树应用；逐文件原非注释字节保持一致，原有 CRLF 格式保留，未调整执行行为或公共接口。72/73 是应用这三处新注释前的实际结果；下轮构建再验证最新源码。
@@ -182,7 +182,7 @@ Windows 现有经典消息框防回归扫描自测 28 项、全源扫描、安�
 
 ## 08:18 单模块整理完成后的回归（2027-01-01）
 
-- 最终仅对 `src/local_apply_contract.rs` 这一原本高度压缩的模块运行项目 Rust 工具链的格式化（非全仓），展开结构、枚举、匹配及各分支。其 3923 个非格式标记序列（包括标识符、字面量和注释）与整理前一致，Rustfmt 增删的标记仅限括号/逗号/分号等格式标记；保持原 CRLF，差异检查通过。没有更改接口、选择策略、执行顺序的设计意图，也没有把未接线的 move 接口启用。
+- 最终仅对 `crates/base/src/local_apply_contract.rs` 这一原本高度压缩的模块运行项目 Rust 工具链的格式化（非全仓），展开结构、枚举、匹配及各分支。其 3923 个非格式标记序列（包括标识符、字面量和注释）与整理前一致，Rustfmt 增删的标记仅限括号/逗号/分号等格式标记；保持原 CRLF，差异检查通过。没有更改接口、选择策略、执行顺序的设计意图，也没有把未接线的 move 接口启用。
 - 当前产物 x64 编译成功（1m26s、110条混合测试警告），LocalApply 契约实际 3/3。对同一固定产物重跑 85 项，**83/85 通过**，前批结果完全一致，源指纹 1714 项无漂移。回执 `58D72CFF2D0D7FEABC6FA071DBF1A59FDDCADB1B61B9FA1FC76A7C77D24DFB0C`，产物 `E89BFE2847AE9517AE96BD7A209C5CF4ABAAB6222A62D054C5695872FE7EF25D`；临时副本已清理，原始构建保留。
 - 剩余两项已知失败（既有 WPS 功能断言、结构损坏测试前置条件）保留原样，单模块格式整理并没有使它们通过，也未出现新失败。后续代码重构应以小范围变更、正确性先行、必要的自动化验证及同一公共抽象为基础；不能以减少警告或行数代替质量目标。
 

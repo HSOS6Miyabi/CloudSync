@@ -29,6 +29,17 @@ def dependencies(manifest):
                 yield spec.get("package", name) if isinstance(spec, dict) else name
 
 
+def fixtures(manifest):
+    """Dependencies whose test fixtures a product build would contain."""
+    for table in [manifest, *manifest.get("target", {}).values()]:
+        for kind in ("dependencies", "build-dependencies"):
+            for name, spec in table.get(kind, {}).items():
+                if isinstance(spec, dict) and "test-fixtures" in spec.get("features", []):
+                    yield name
+    for enabled in manifest.get("features", {}).values():
+        yield from (name.split("/")[0].rstrip("?") for name in enabled if name.endswith("/test-fixtures"))
+
+
 def check_layers(manifests):
     """`manifests` maps a path to its parsed Cargo.toml. Returns the violations."""
     local = {m["package"]["name"]: path for path, m in manifests.items() if "package" in m}
@@ -44,6 +55,8 @@ def check_layers(manifests):
             continue
         for used in sorted(set(dependencies(manifest)) & set(local) - allowed):
             errors.append((path, f"{name} must not depend on {used}"))
+        for used in sorted(set(fixtures(manifest))):
+            errors.append((path, f"only dev-dependencies may enable the test fixtures of {used}"))
     return errors
 
 

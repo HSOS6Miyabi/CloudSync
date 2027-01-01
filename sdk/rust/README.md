@@ -528,7 +528,7 @@ cargo test --test wps_mock
 | `src/cloudpush.rs` | Native TCP cloudpush Auth probe |
 | `src/ops.rs` | Setup-wizard inspection and connection test |
 | `src/config.rs` | `WpsConfig` trait and standalone `Config` |
-| `src/model.rs` | `Entry`, BLAKE3/path helpers shared with the client |
+| `crates/base/src/model.rs` | `Entry`, BLAKE3/path helpers shared with the client |
 | `src/sync.rs` | Standalone baseline-backed two-way `Syncer` |
 | `src/strict_raw_range.rs` | Strict DNS-pinned HTTPS HTTP `206 Partial Content` byte-range reader, `Content-Range` verifier, and range digest checks |
 | `src/transform.rs`, `src/transform_streaming_large.rs`, `src/transform_name_crypt.rs` | Transparent compression (`sgzip` / seekable Zstd), `RCLONE\0\0` content encryption, `>1 GiB` streaming transforms, and `RcloneNameCipher` directory/filename decryption |

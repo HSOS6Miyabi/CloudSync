@@ -274,7 +274,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | S3 路由：正在运行的 Direct 代理不读取已保存的处理器策略变更 | `src/direct_s3_route_runtime.rs:1959-1987` | 仅静态 |
 | HIGH | S3 路由：对已有数据的路由重新执行 enable，会替换路由标识并报告空目录 | `src/direct_s3_route_cli.rs:608-689` | 仅静态 |
 | HIGH（MEDIUM） | 普通 WebDAV / S3 HTTP 客户端跟随重定向，且没有超时 | `src/webdav_transport.rs`（`make_client`） | 已核对。reqwest 在主机或端口变化时会去掉 `Authorization`，利用需要端点本身恶意或被攻破，所以我降为加固项。建议只允许同源重定向并加上超时；注意 S3 的区域重定向兼容性 |
-| HIGH（存疑） | Windows 目录联结绕过 `Workspace::checked_path` | `src/model.rs:368-390`；`src/davfs.rs:33-51` | 我判断很可能是误报：Rust 标准库的 `is_symlink()` 对 name-surrogate 重解析点（包括联结）返回 true。需要在 Windows 上写一个测试确认 |
+| HIGH（存疑） | Windows 目录联结绕过 `Workspace::checked_path` | `crates/base/src/model.rs:368-390`；`src/davfs.rs:33-51` | 我判断很可能是误报：Rust 标准库的 `is_symlink()` 对 name-surrogate 重解析点（包括联结）返回 true。需要在 Windows 上写一个测试确认 |
 | HIGH | 挂载的 `localBackend` 跟随符号链接和联结，可以读写挂载根之外的文件 | `mount-helper/local_backend.go:57-316` | 已核对。`Store::Local` 拒绝符号链接，挂载的本地后端没有。加固项 |
 | HIGH | 前台 `Ctrl+C` 卸载时，Rust 桥先于 Go helper 退出，脏的写回会话来不及刷出 | `src/vfs_mount/mod.rs`；`mount-helper/main.go:296-312` | 仅静态，需要在 Windows 上验证 |
 | HIGH | 大小写不敏感的后端（`wps_bridge`、Windows `localBackend`）绕过 VFS 路径规范化，写会话被拆开，缓存块最长 24 小时不失效 | `mount-helper/vfs.go` | 仅静态 |
@@ -285,18 +285,18 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 
 | 问题 | 位置 | 状态 |
 |---|---|---|
-| `Rules::intersects` 忽略通配符规则。远端删除目录时，如果本地有被排除的子文件（默认排除 `*.tmp`），每一轮都以 `DirectoryNotEmpty` 失败 | `src/exclusions.rs:102-112` | 已核对 |
+| `Rules::intersects` 忽略通配符规则。远端删除目录时，如果本地有被排除的子文件（默认排除 `*.tmp`），每一轮都以 `DirectoryNotEmpty` 失败 | `crates/base/src/exclusions.rs:102-112` | 已核对 |
 | 非 PUT 的 WebDAV 变更绕过待定日志的 HOLD 保护，并吞掉变更后的索引刷新错误 | `src/server.rs:1666-1779` | 仅静态 |
 | Web 门户的 `?path=` 检查会对整个文件做哈希，并强制水合 Cloud Filter 占位符 | `src/web_portal.rs:64-70` | 仅静态 |
 | 失败的 WebDAV PUT 暂存文件永不过期，一直占用共享配额 | `src/server_dav_put_stage.rs` | 仅静态 |
-| 成功替换后保留的 `retired-<id>` 旧文件没有上限（服务端和客户端各一处） | `src/model.rs:849-1025`；`src/storage.rs` | 已核对，保留策略见 7.2 |
+| 成功替换后保留的 `retired-<id>` 旧文件没有上限（服务端和客户端各一处） | `crates/base/src/model.rs:849-1025`；`src/storage.rs` | 已核对，保留策略见 7.2 |
 | 重复冲突时，报告里引用的冲突副本可能已经不存在 | `src/client.rs:829-851,1121-1169` | 仅静态 |
 | SFTP 列表用 `Path::file_name()` 取名字，含 `\`（Windows 上）或 `/` 的 POSIX 文件名被截断，不同对象被混为一个 | `src/remote_store.rs`（`list`、`list_with_stat`、`list_typed`） | 已核对 |
 | `direct-select` 在连接和发送凭据之前不检查工作区固定的 TLS CA（`direct_ca_trust`） | `src/direct_remote_selection.rs:149-195` | 已核对 |
 | `Ftp::stat_native` 每次 stat 都重新解析父目录的整个 `LIST`：前导空格的文件名、无法解析的兄弟条目会让同步失败；超过 6 个月的 mtime 会误判 | `src/remote_store.rs:3136-3157` | 仅静态 |
 | 直连存储桥 `/vfs/rename` 没有检查「移入自身或子目录」，会造成 64 层递归复制（Go 侧已在 f05 拒绝，Rust 桥侧没改） | `src/vfs_mount/bridge.rs:560-665` | 已核对 |
 | `wps_bridge` 把整个读取范围缓存在内存里，没有上限，并且在全部网络 I/O 期间持有全局锁 | `src/vfs_mount/wps_bridge.rs:781-900` | 仅静态 |
-| Google Drive：不支持硬链接的卷上，原文件被移走后每一轮都失败 | `src/google_drive/sync.rs`；`src/model.rs:972-1025` | 仅静态 |
+| Google Drive：不支持硬链接的卷上，原文件被移走后每一轮都失败 | `src/google_drive/sync.rs`；`crates/base/src/model.rs:972-1025` | 仅静态 |
 | Google Drive：续传偏移倒退时，一次上传可以无限期进行 | `src/google_drive/writes.rs:162-506` | 仅静态 |
 | OneDrive：成功发布的检查点可以超过自己的重开上限 | `src/onedrive/state.rs` | 仅静态 |
 | OneDrive：部分合法的多字节文件名无法生成冲突副本名 | `src/onedrive/sync.rs:381-559`；`src/onedrive/local.rs` | 仅静态 |

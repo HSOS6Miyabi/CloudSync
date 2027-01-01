@@ -15,7 +15,7 @@
 
 | 路径 | 实际用途与处理 |
 |---|---|
-| [扫描与清单](../src/model.rs)、[索引](../src/index.rs)、[对象打包](../src/immutable_pack.rs) | 未变化条目按原身份规则复用，避免为读取摘要触发按需文件下载。内容、清单及对象 ID 用 BLAKE3。单块在确认 EOF 后直接复用块摘要。打包时成员与包体分别验证。 |
+| [扫描与清单](../crates/base/src/model.rs)、[索引](../src/index.rs)、[对象打包](../src/immutable_pack.rs) | 未变化条目按原身份规则复用，避免为读取摘要触发按需文件下载。内容、清单及对象 ID 用 BLAKE3。单块在确认 EOF 后直接复用块摘要。打包时成员与包体分别验证。 |
 | [OneDrive](../src/onedrive/hashes.rs) | Graph 提供的 QuickXorHash 按流更新，只核算服务端实际声明的摘要。强身份仍由独立的 BLAKE3 或受信版本证据提供。 |
 | [Compress 编解码](../sdk/rust/src/transform.rs)、[流式编码](../sdk/rust/src/transform_streaming_large.rs) | 新元数据保存明文 `blake3`。读旧 `MD5` 时沿用其约束，缺失、歧义和不匹配拒绝。无预先内容身份的新锁定源可边压缩边生成 BLAKE3，已知身份入口始终对照调用方提供的值。压缩无收益需重新生成原始暂存文件时，复核第二次读取。Crypt 的密钥派生、加密与分块认证未改。 |
 | [Chunker](../crates/base/src/large_file_chunk.rs)、[流式导入导出](../src/large_file_streaming_chunk.rs) | 默认关闭额外的 MD5/SHA-1。受管对象用清单记录 BLAKE3，独立 CloudSync 分块可用元数据 `blake3`。重组器同时检查外部声明与可信预期，外部自报摘要不会提升为可信凭据。兼容模式显式请求的 rclone 或 OpenList 标记按需计算。物理成员、组和逻辑回执不再都附带 SHA-256。 |

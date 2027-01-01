@@ -1,6 +1,6 @@
 # 共享 native archive 内容缓存与验收（2027-01-01）
 
-本专题对应 build.rs::compile_cached。现有开发工作区与隔离输出可能共用 Cargo build-dir，旧逻辑以 archive mtime 大于所列输入 mtime 作为复用依据；这不是版本身份证据。在旧工作树和不同 feature 的共享缓存互相存在时，尤其会造成源码新、链接原生代码旧，测试断言错误归因业务路径。
+本专题对应 crates/base/build.rs::compile_cached。现有开发工作区与隔离输出可能共用 Cargo build-dir，旧逻辑以 archive mtime 大于所列输入 mtime 作为复用依据；这不是版本身份证据。在旧工作树和不同 feature 的共享缓存互相存在时，尤其会造成源码新、链接原生代码旧，测试断言错误归因业务路径。
 
 ## 已确认的实际案例
 

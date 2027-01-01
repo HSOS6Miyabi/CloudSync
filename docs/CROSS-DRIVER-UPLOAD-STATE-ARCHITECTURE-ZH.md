@@ -18,7 +18,7 @@
 | Direct | src/direct.rs:878–910 真实源可选预哈希，核验 file_key/modified/len/B3，无整文件源副本；remote_store.rs:2401+ 传输及发布检查。 | Local/SFTP/FTP/WebDAV/S3 的 staged/conditional publish 各异；src/remote_store_parts.rs 管理变换读流与相关发布，S3 journal 等需保留恢复语义。 | 普通预读/实际校验可共用证明；协议支持 CAS 与否不得混同。链接投影目前仍有小型生成 tmp（direct.rs:883–891），应改有界内存，非用户源快照。 |
 | WPS | src/wps/sync/transfers.rs:284+ 已读真实源 B3+SHA1；SDK client.rs:5865 再 hash_held_reader_exact，随后实际发送；:6233+ 在块提交前比 B3、再核实源。 | rapid/ticket、声明 SHA1、条件 SHA256/MD5、block session、fver、commit 及不明结果恢复为协议边界。SDK prepared transformed stream 已有分组证明。 | 普通预读应合并；特殊 saved-seed transfers.rs:272 → sync.rs:4885 snapshot_local 仍整文件落盘，不能宣称所有路径已无副本，需单独重审且保旧兼容。 |
 | Restic | src/restic.rs:91 将 immutable BytesList 交 Store::publish_parts，remote_store_parts.rs:160–164 在不可变内存部分上计算计划 B3。 | 复用各后端发布协议，不能合并整 pack 为新 Vec 或做全文件 spool。 | OD/GD from_parts 还可重复预哈希（CPU 不是磁盘复制）；由不可变所有权提供公共 proof，后端适配器保留协议确认。 |
-| CS Server 客户端与服务端 | src/client_transfers.rs:218–224 复用/创建 content Manifest，:81 发送前 read_chunk 校验每块；src/model.rs:802 按块 B3 先验证。 | 可并行上传缺失内容块，:277 commit 前再查源；服务端 upload stage 是目的对象，保留恢复与提交事务。 | 已有每块内容证明雏形；可复用 catalog manifest，普通 chunk changed 应由明确来源映射为 typed Changed，而非泛化所有 I/O。 |
+| CS Server 客户端与服务端 | src/client_transfers.rs:218–224 复用/创建 content Manifest，:81 发送前 read_chunk 校验每块；crates/base/src/model.rs:802 按块 B3 先验证。 | 可并行上传缺失内容块，:277 commit 前再查源；服务端 upload stage 是目的对象，保留恢复与提交事务。 | 已有每块内容证明雏形；可复用 catalog manifest，普通 chunk changed 应由明确来源映射为 typed Changed，而非泛化所有 I/O。 |
 
 表中结论依据当前源码路径，版本迭代后须重查，不将旧构建产物或单测结果当新版本全路径验收。
 

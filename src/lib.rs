@@ -1,48 +1,50 @@
-pub mod model;
+pub use cloudsync_base::model;
+#[cfg(test)]
+mod boundary_tests;
 pub mod index;
 pub mod server;
 pub mod client;
 pub mod pause_hydration;
 pub mod cloud;
-pub(crate) mod cloud_native;
-pub(crate) mod platform;
-pub(crate) mod repository_reference;
+pub(crate) use cloudsync_base::cloud_native;
+pub(crate) use cloudsync_base::platform;
+pub(crate) use cloudsync_base::repository_reference;
 pub mod listener;
-pub mod observer;
-pub mod transfer;
-pub mod upload_source;
+pub use cloudsync_base::observer;
+pub use cloudsync_base::transfer;
+pub use cloudsync_base::upload_source;
 pub(crate) use cloudsync_base::deferred_scan_paths;
 pub mod davfs;
-pub mod reconcile;
+pub use cloudsync_base::reconcile;
 pub mod catalog;
 pub mod sketch;
 pub mod journal;
 pub mod moves;
-pub(crate) mod history_id;
-pub(crate) mod rename;
+pub(crate) use cloudsync_base::history_id;
+pub(crate) use cloudsync_base::rename;
 pub mod storage;
 pub mod update;
 pub mod clientdb;
-pub mod exclusions;
-pub mod allow_roots;
+pub use cloudsync_base::exclusions;
+pub use cloudsync_base::allow_roots;
 pub mod selection_tree;
 #[cfg(windows)]
 pub mod direct_selection;
 pub mod direct_remote_selection;
-pub mod processor_policy;
-pub mod processor_family;
+pub use cloudsync_base::processor_policy;
+pub use cloudsync_base::processor_family;
 pub mod processor_family_gate;
 #[cfg(all(feature="owned-workspace-family-fixture",not(debug_assertions)))]
 compile_error!("owned-workspace-family-fixture is debug-test-only");
 pub(crate) mod workspace_policy_state;
-pub mod extension_rules;
-pub mod links;
-pub(crate) mod storage_transforms;
+pub use cloudsync_base::extension_rules;
+pub use cloudsync_base::links;
+pub(crate) use cloudsync_base::storage_transforms;
 #[cfg(windows)]
 pub(crate) mod local_ingress;
 #[cfg(windows)]
 pub(crate) mod local_ingress_journal;
-pub(crate) mod store_stream_decode;
+pub(crate) use cloudsync_base::store_stream_decode;
 pub(crate) mod explorer_processor_policy_vector;
 pub(crate) mod explorer_joint_policy_owner;
 #[cfg(test)]
@@ -53,7 +55,7 @@ mod explorer_joint_registration_version_model;
 mod explorer_processor_menu_route_model;
 #[cfg(test)]
 mod explorer_native_selection_admission_model;
-pub mod logical_object;
+pub use cloudsync_base::logical_object;
 pub mod streaming_object;
 pub use cloudsync_base::large_file_chunk;
 pub mod large_file_chunk_policy;
@@ -71,7 +73,7 @@ pub mod large_file_chunk_manifest_v2;
 #[cfg(windows)] pub mod explorer_joint_v3_cli;
 pub mod local_managed_repository;
 #[cfg(windows)]
-mod managed_local_security;
+pub(crate) use cloudsync_base::managed_local_security;
 #[cfg(windows)]
 pub(crate) mod native_replacement;
 pub(crate) mod native_replacement_journal;
@@ -87,11 +89,7 @@ mod wps_shell_recycle_leaf_fixture;
 mod wps_local_recycle_host_adapter;
 #[cfg(windows)]
 pub(crate) mod os_recycle_lookup;
-mod local_apply_contract;
-#[cfg(windows)]
-mod local_apply_executor;
-#[cfg(windows)]
-mod local_apply_journal;
+pub(crate) use cloudsync_base::local_apply_contract;
 #[cfg(windows)]
 pub mod managed_local_profile;
 #[cfg(windows)]
@@ -110,8 +108,8 @@ mod key_backup;
 pub mod range_tree;
 
 pub mod remote_store;
-pub(crate) mod storage_config;
-pub mod db_recovery;
+pub(crate) use cloudsync_base::storage_config;
+pub use cloudsync_base::db_recovery;
 mod ssh_io;
 pub mod onedrive;
 pub mod google_drive;
@@ -135,8 +133,8 @@ mod indexer_pipe;
 mod indexer_shared_memory;
 #[cfg(unix)]
 mod owned_removal;
-pub mod ordinary_file;
-pub mod ordinary_reconcile;
+pub use cloudsync_base::ordinary_file;
+pub use cloudsync_base::ordinary_reconcile;
 #[cfg(test)] mod managed_packed_sync_admission;
 pub(crate) mod ordinary_local_pair;
 pub use ordinary_local_pair::{run_ordinary_local,OrdinaryLocalOptions};
@@ -184,9 +182,9 @@ pub mod direct_s3_catalog_enrollment;
 #[cfg(all(test, windows))]
 mod direct_s3_qualification_model;
 
-pub mod workspace_paths;
-pub mod sync_autorepair;
+pub use cloudsync_base::workspace_paths;
+pub use cloudsync_base::sync_autorepair;
 pub use cloudsync_base::sync_protocol;
-mod sync_decision;
-pub mod sync_runtime;
+pub(crate) use cloudsync_base::sync_decision;
+pub use cloudsync_base::sync_runtime;
 pub mod serve;
