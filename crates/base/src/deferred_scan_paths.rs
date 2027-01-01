@@ -4,19 +4,19 @@
 use std::collections::BTreeSet;
 
 #[derive(Default)]
-pub(crate) struct DeferredScanPaths(BTreeSet<String>);
+pub struct DeferredScanPaths(BTreeSet<String>);
 
 impl DeferredScanPaths {
-    pub(crate) fn from_paths<'a>(paths: impl IntoIterator<Item = &'a String>) -> Self {
+    pub fn from_paths<'a>(paths: impl IntoIterator<Item = &'a String>) -> Self {
         Self(paths.into_iter().map(|p| p.to_lowercase()).collect())
     }
 
-    pub(crate) fn insert(&mut self, path: &str) {
+    pub fn insert(&mut self, path: &str) {
         self.0.insert(path.to_lowercase());
     }
 
     /// O(depth * log(number of held paths)), plus one ordered range lookup.
-    pub(crate) fn related(&self, path: &str) -> bool {
+    pub fn related(&self, path: &str) -> bool {
         if self.0.is_empty() { return false; }
         let path = path.to_lowercase();
         if path.is_empty() || self.0.contains(&path) { return true; }

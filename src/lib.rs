@@ -8,7 +8,7 @@ pub mod listener;
 pub mod observer;
 pub mod transfer;
 pub mod upload_source;
-pub(crate) mod deferred_scan_paths;
+pub(crate) use cloudsync_base::deferred_scan_paths;
 pub mod davfs;
 pub mod reconcile;
 pub mod catalog;
@@ -46,7 +46,7 @@ mod explorer_processor_menu_route_model;
 mod explorer_native_selection_admission_model;
 pub mod logical_object;
 pub mod streaming_object;
-pub mod large_file_chunk;
+pub use cloudsync_base::large_file_chunk;
 pub mod large_file_chunk_policy;
 pub mod large_file_chunk_manifest_v2;
 #[cfg(windows)] pub(crate) mod large_file_chunk_read_v2;
@@ -79,10 +79,10 @@ mod local_apply_journal;
 pub mod managed_local_profile;
 #[cfg(windows)]
 mod managed_active_selection_contract;
-pub mod storage_capability;
+pub use cloudsync_base::storage_capability;
 pub mod immutable_pack;
 pub mod repository_key_codec;
-pub mod sync_coordinator;
+pub use cloudsync_base::sync_coordinator;
 pub mod workspaces;
 pub mod desktop_ipc;
 #[cfg(any(windows, test))]
@@ -99,7 +99,7 @@ pub mod direct;
 pub mod wps;
 
 pub mod restic;
-pub mod snapshot_policy;
+pub use cloudsync_base::snapshot_policy;
 
 #[cfg(windows)]
 pub mod restic_workspace;
@@ -110,7 +110,7 @@ pub mod desktop_preview;
 pub mod preview_pack;
 pub mod vfs_mount;
 #[cfg(windows)]
-mod windows_pipe;
+pub(crate) use cloudsync_base::windows_pipe;
 mod indexer_pipe;
 mod indexer_shared_memory;
 pub mod ordinary_file;
@@ -127,7 +127,7 @@ pub(crate) mod managed_tree_executor;
 
 #[cfg(windows)]
 pub(crate) mod sftp_native;
-pub(crate) mod trust_binding;
+pub(crate) use cloudsync_base::trust_binding;
 
 // Reverse sync has no default dispatcher. Native moves remain fixture-only.
 #[allow(dead_code)]
@@ -164,7 +164,7 @@ mod direct_s3_qualification_model;
 
 pub mod workspace_paths;
 pub mod sync_autorepair;
-pub mod sync_protocol;
+pub use cloudsync_base::sync_protocol;
 mod sync_decision;
 pub mod sync_runtime;
 pub mod serve;

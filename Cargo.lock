@@ -639,6 +639,7 @@ dependencies = [
  "bytes",
  "cc",
  "clap",
+ "cloudsync-base",
  "cloudsync-transfer-io",
  "cloudsync-workspace-state",
  "crc32fast",
@@ -688,6 +689,28 @@ dependencies = [
  "xml-rs",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "cloudsync-base"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "cloudsync-transfer-io",
+ "hex",
+ "libc",
+ "protocol-digest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.59.0",
+ "wps365-sdk",
 ]
 
 [[package]]

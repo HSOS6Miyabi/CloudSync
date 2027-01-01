@@ -772,7 +772,7 @@ pub fn emit_sync_status_error(state: &str, reason: Option<&str>, msg: &str) {
     global_sink().emit_sync_status_error(state, reason, msg);
 }
 
-pub(crate) fn emit_classified_sync_error(state: &str, category: &'static str, msg: &str) {
+pub fn emit_classified_sync_error(state: &str, category: &'static str, msg: &str) {
     global_sink().emit_classified_status_error(state, None, msg, Some(category));
 }
 
@@ -782,8 +782,8 @@ pub fn emit_sync_summary(files: u64, bytes: u64, extra: Option<&Value>) {
 
 /// Activity for a catalog/placeholder change. The logical size does not
 /// establish a content transfer. Actual cache reads report their own events.
-pub(crate) const CLOUD_ENTRY_SYNCED: &str = "cloud-entry-synced";
-pub(crate) const ENTRY_MOVED: &str = "entry-moved";
+pub const CLOUD_ENTRY_SYNCED: &str = "cloud-entry-synced";
+pub const ENTRY_MOVED: &str = "entry-moved";
 
 pub fn emit_activity(path: &str, action: &str, kind: ItemKind, size: u64, time: u64) {
     global_sink().emit_activity(path, action, kind, size, time);
@@ -803,7 +803,7 @@ pub fn emit_transfer(
 /// Cloud Files operations have an independent lifetime from the sync pass.
 /// A range request can overlap another range or an upload of the same path.
 #[cfg(windows)]
-pub(crate) fn emit_cache_transfer(path:&str,id:u64,phase:&str,direction:&str,done:u64,total:Option<u64>) {
+pub fn emit_cache_transfer(path:&str,id:u64,phase:&str,direction:&str,done:u64,total:Option<u64>) {
     let payload=serde_json::json!({"path":path,"operation_id":id,"phase":phase,
         "direction":direction,"completed_bytes":done,"total_bytes":total});
     global_sink().emit(EventKind::Transfer,&payload,&[]);

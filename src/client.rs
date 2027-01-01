@@ -188,7 +188,9 @@ pub fn qualify_desktop_advisory_v2(raw:usize,generation_hex:&str)->Result<Deskto
         let mut flags=0u32;
         ensure!(unsafe{GetHandleInformation(handle,&mut flags)}!=0&&flags&HANDLE_FLAG_INHERIT!=0,
             "native desktop advisory channel is not an inherited pipe");
-        let overlapped=crate::windows_pipe::is_overlapped(handle,true)?;
+        // SAFETY: GetHandleInformation above proved it open, and only this function uses it.
+        let endpoint=unsafe{std::os::windows::io::BorrowedHandle::borrow_raw(handle)};
+        let overlapped=crate::windows_pipe::is_overlapped(endpoint,true)?;
         ensure!(unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)}!=0,"cannot disarm advisory inheritance");
         let file=unsafe{File::from_raw_handle(handle as std::os::windows::io::RawHandle)};
         Ok(DesktopAdvisoryPipe{generation,file,overlapped})

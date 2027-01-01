@@ -4,10 +4,10 @@ use base64::Engine;
 const MAX_CA_BYTES:usize=1024*1024;
 const MAX_CA_CERTIFICATES:usize=64;
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(crate) struct TrustSnapshot{der:Vec<Vec<u8>>, digest:String}
+pub struct TrustSnapshot{der:Vec<Vec<u8>>, digest:String}
 impl TrustSnapshot{
- pub(crate) fn system_only()->Self{Self::from_der_set(Vec::new()).expect("empty system trust marker")}
- pub(crate) fn load(path:Option<&str>)->Result<Self>{
+ pub fn system_only()->Self{Self::from_der_set(Vec::new()).expect("empty system trust marker")}
+ pub fn load(path:Option<&str>)->Result<Self>{
    let Some(path)=path.filter(|s|!s.trim().is_empty()) else{return Ok(Self::system_only())};
    use std::io::Read;
    let path=std::path::Path::new(path);
@@ -29,8 +29,8 @@ impl TrustSnapshot{
    let mut bytes=Vec::new();f.take((MAX_CA_BYTES+1) as u64).read_to_end(&mut bytes).context("read CA certificate file")?;
    Self::from_bytes(&bytes)
  }
- pub(crate) fn has_explicit_roots(&self)->bool{!self.der.is_empty()}
- pub(crate) fn from_bytes(bytes:&[u8])->Result<Self>{
+ pub fn has_explicit_roots(&self)->bool{!self.der.is_empty()}
+ pub fn from_bytes(bytes:&[u8])->Result<Self>{
   ensure!(!bytes.is_empty()&&bytes.len()<=MAX_CA_BYTES,"certificate file is empty or too large");
   let mut certs=Vec::new();
   if bytes.iter().copied().find(|b|!b.is_ascii_whitespace())==Some(b'-')||bytes.windows(10).any(|w|w==b"-----BEGIN"){
@@ -50,20 +50,20 @@ impl TrustSnapshot{
   for der in &certs{h.update(&(der.len() as u64).to_be_bytes());h.update(der);}
   Ok(Self{der:certs,digest:h.finalize().to_hex().to_string()})
  }
- pub(crate) fn identity(&self)->String{format!("cs-trust-v1:{}",self.digest)}
- pub(crate) fn certificates(&self)->&[Vec<u8>]{&self.der}
+ pub fn identity(&self)->String{format!("cs-trust-v1:{}",self.digest)}
+ pub fn certificates(&self)->&[Vec<u8>]{&self.der}
 }
 #[derive(PartialEq,Eq,Debug)]
-pub(crate) enum BindingMatch{Fresh,Exact,LegacyNeedsRevalidation,Changed}
+pub enum BindingMatch{Fresh,Exact,LegacyNeedsRevalidation,Changed}
 /// Pure gate: does not write or migrate; caller must enforce before remote mutation.
 /// Legacy records can be inspected, but no new trust is silently accepted.
-pub(crate) fn binding_match(existing_workspace:bool,marker:Option<&str>,trust:&TrustSnapshot)->BindingMatch{
+pub fn binding_match(existing_workspace:bool,marker:Option<&str>,trust:&TrustSnapshot)->BindingMatch{
  match marker{None if !existing_workspace=>BindingMatch::Fresh,None=>BindingMatch::LegacyNeedsRevalidation,Some(m) if m==trust.identity()=>BindingMatch::Exact,Some(_)=>BindingMatch::Changed}
 }
 #[cfg(test)]
 mod tests{
  use super::*;
- const A:&[u8]=include_bytes!("../tests/fixtures/trust-binding-a.der");const B:&[u8]=include_bytes!("../tests/fixtures/trust-binding-b.der");
+ const A:&[u8]=include_bytes!("../../../tests/fixtures/trust-binding-a.der");const B:&[u8]=include_bytes!("../../../tests/fixtures/trust-binding-b.der");
  fn pem(d:&[u8])->String{format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",base64::engine::general_purpose::STANDARD.encode(d))}
  #[test]fn same_cert_different_order_representation_and_duplicates(){
     let one=TrustSnapshot::from_bytes(A).unwrap();assert_eq!(one,TrustSnapshot::from_bytes(pem(A).as_bytes()).unwrap());assert_eq!(one,TrustSnapshot::from_bytes(format!("{}{}",pem(A),pem(A)).as_bytes()).unwrap());
