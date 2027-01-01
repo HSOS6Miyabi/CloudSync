@@ -58,6 +58,15 @@ pub(crate) trait GroupMutationTransport{
  fn root_id(&self)->&str;
  fn mutate_group_member(&self,journal:&HistoryJournal,ticket:ArmedHistoryGroupMember,qualification:&QualifiedHistoryGroup)->Result<HistoryGroupReceipt>;
 }
+/// Exact physical current destination from an actual owner preflight.
+ /// The user chooses only the logical restore name. No raw IPC physical
+ /// locator is accepted; the transport derives it from durable membership.
+ #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub(crate) struct RestoreStoredLayout{
+  pub(crate) scope:[u8;32],pub(crate) owner:[u8;32],pub(crate) root_id:String,pub(crate) group_op:String,
+  pub(crate) logical:String,pub(crate) stored:String,pub(crate) parent_id:String,pub(crate) content_b3:[u8;32],
+ }
 pub(crate) trait RecycleTransport:GroupMutationTransport{
  fn origin(&self)->RecycledGroupOrigin;
  fn history_proof(&self)->Option<&ScopeProof>;
@@ -67,6 +76,9 @@ pub(crate) trait RecycleTransport:GroupMutationTransport{
  /// identify that provenance; they do not claim a provider list response.
  fn census(&self,journal:&HistoryJournal)->Result<RecycleGroupInventory>;
  fn restore_preflight(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<[u8;32]>;
+ fn restore_preflight_bound(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<([u8;32],Option<RestoreStoredLayout>)>{
+  Ok((self.restore_preflight(journal,record,plan)?,None))
+ }
  fn reactivate_preflight(&self,journal:&HistoryJournal,authority:&RecentHistoryAuthority,record:&RecycledGroupRecord,plan:&ReactivateHistoryPlan)->Result<[u8;32]>;
  /// Bounded readback of an actual recorded native/owned recycle object.
  /// No unqualified locator redirect and no whole-file temporary copy.

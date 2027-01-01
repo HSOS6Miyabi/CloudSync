@@ -104,9 +104,9 @@ pub(crate) fn restore_group_from_observed<T:RecycleTransport>(
  let record=inventory.select_group(group_op)?.clone();
  let authority=journal.resume_group_history_authority(group_op,transport.root_id(),transport.history_proof())?;
  let plan=record.plan.restore_plan(choice)?;
- let preflight=transport.restore_preflight(journal,&record,&plan)?;
+ let(preflight,layout)=transport.restore_preflight_bound(journal,&record,&plan)?;
  ensure!(preflight!=[0;32]&&preflight==expected_preflight,"restore preflight changed from confirmed exact absent target/parent proof");
- journal.begin_group_restore(&authority,cap,group_op,&record.plan,&plan,preflight)?;
+ journal.begin_group_restore_bound(&authority,cap,group_op,&record.plan,&plan,preflight,layout)?;
  execute_members(journal,transport,&authority,cap,group_op,&record.plan)?;
  journal.finish_group_phase(&authority,group_op,&record.plan,confirmed_now_ms()?,window_seconds,None)?;
  journal.settled_group_action_receipt(group_op,HistoryGroupAction::Restore)
