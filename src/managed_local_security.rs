@@ -1443,6 +1443,111 @@
     Ok((sddl,descriptor,hash))
    }
   }
+  /// Same-parent replacement candidate, protected until all payload bytes
+  /// have been independently read back. Only current-user original owner
+  /// and exact group/DACL are accepted. No owner/group privilege changes.
+  /// The caller's durable journal must already have reserved this name.
+  pub(crate) fn create_private_final_replacement_stage_io(original:&File,target:&Path,p:&Path,
+      expected_old_id:&str,expected_old_acl:&str)->Result<cloudsync_transfer_io::file::Exclusive>{
+   use std::os::windows::io::FromRawHandle;
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_FLAG_OVERLAPPED,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE,WRITE_DAC}};
+   ensure!(target.parent()==p.parent()&&target!=p,"private replacement candidate is not a distinct same-parent path");
+   ordinary(p.parent().context("private replacement candidate parent missing")?,true)?;
+   locked_path_matches(original,target)?;
+   ensure!(full_file_identity_handle(original)?==expected_old_id&&acl_fingerprint_handle(original)?==expected_old_acl,
+       "replacement original generation or ACL changed");
+   let owner_group=history_owner_group(original)?;
+   let(_,descriptor,_)=history_private_descriptor(&owner_group)?;
+   let file=unsafe{
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:descriptor.0,bInheritHandle:0};
+    let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE|WRITE_DAC,0,&attrs,CREATE_NEW,
+      FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OVERLAPPED,null_mut());
+    if h==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}
+    File::from_raw_handle(h as _)
+   };
+   locked_path_matches(&file,p)?;
+   ensure!(history_owner_group(&file)?==owner_group&&file.metadata()?.len()==0,"private candidate owner/group or initial extent differs");
+   private_acl_handle(&file,true)?;
+   // Safety: fresh CREATE_NEW overlapped handle, never previously associated.
+   Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
+  }
+
+  /// Restore ONLY the current held original DACL to the complete, privately
+  /// decoded same-generation candidate before no-replace publication. No
+  /// SDDL from a journal or a caller is applied. The old source's actual
+  /// digest and parent identity must be requalified by the shared owner
+  /// immediately before calling this short final fence.
+  pub(crate) fn finalize_private_replacement_acl(original:&File,target:&Path,candidate:&File,stage:&Path,
+      expected_old_id:&str,expected_old_acl:&str,expected_new_id:&str,expected_private_acl:&str)->Result<()>{
+   use windows_sys::Win32::Security::{GROUP_SECURITY_INFORMATION,SetKernelObjectSecurity};
+   ensure!(target.parent()==stage.parent()&&target!=stage,"replacement final ACL scope differs");
+   locked_path_matches(original,target)?;locked_path_matches(candidate,stage)?;
+   ensure!(full_file_identity_handle(original)?==expected_old_id&&acl_fingerprint_handle(original)?==expected_old_acl
+       &&full_file_identity_handle(candidate)?==expected_new_id&&acl_fingerprint_handle(candidate)?==expected_private_acl,
+       "replacement final ACL generation differs");
+   private_acl_handle(candidate,true)?;
+   let owner_group=history_owner_group(original)?;
+   ensure!(history_owner_group(candidate)?==owner_group,"replacement owner/group differs");
+   let (_,private,_)=history_private_descriptor(&owner_group)?;
+   let result=(||->Result<()>{
+    let original_protected=acl_is_protected(original)?;
+    unsafe{
+     let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
+     let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
+     let err=GetSecurityInfo(original.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);
+     let _original=Local(sd);
+     ensure!(err==0&&!sd.is_null()&&!acl.is_null()&&!owner.is_null()&&!group.is_null(),"held original DACL unavailable");
+     // DACL only; inherited/unprotected semantics must reproduce exactly,
+     // otherwise no publication. Source and candidate remain held.
+     let restore=DACL_SECURITY_INFORMATION|if original_protected{0x80000000}else{0x20000000};
+     ensure!(SetKernelObjectSecurity(candidate.as_raw_handle() as _,restore,sd)!=0,"replacement exact DACL restore failed");
+    }
+    locked_path_matches(original,target)?;locked_path_matches(candidate,stage)?;
+    ensure!(full_file_identity_handle(original)?==expected_old_id&&acl_fingerprint_handle(original)?==expected_old_acl
+        &&full_file_identity_handle(candidate)?==expected_new_id&&acl_fingerprint_handle(candidate)?==expected_old_acl
+        &&history_owner_group(candidate)?==owner_group,"replacement DACL readback is not the exact original");
+    Ok(())
+   })();
+   if let Err(error)=result{
+    // Candidate is still exclusively held and never published. Try to
+    // restore its private DACL under the bound native handle only; failure
+    // retains an unknown completed candidate and forbids publication/retry.
+    unsafe{ensure!(SetKernelObjectSecurity(candidate.as_raw_handle() as _,DACL_SECURITY_INFORMATION|0x80000000,private.0)!=0,
+        "replacement DACL restoration uncertain; retain candidate, no publication");}
+    ensure!(full_file_identity_handle(candidate)?==expected_new_id&&acl_fingerprint_handle(candidate)?==expected_private_acl
+        &&private_acl_handle(candidate,true).is_ok(),"replacement protected rollback unverified; retain candidate");
+    return Err(error)
+   }
+   Ok(())
+  }
+
+  #[cfg(test)]
+  #[test]
+  fn native_private_replacement_candidate_restores_same_target_parent_acl()->Result<()>{
+   use std::io::{Read,Write};
+   let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;
+   let target=root.join("original");let stage=root.join("candidate");let retired=root.join("old");
+   fs::write(&target,b"old payload")?;
+   let old=open_move_locked(&target,false)?;
+   let old_id=full_file_identity_handle(&old)?;let old_acl=acl_fingerprint_handle(&old)?;
+   let candidate=create_private_final_replacement_stage_io(&old,&target,&stage,&old_id,&old_acl)?;
+   let new_id=full_file_identity_handle(&candidate)?;let private=acl_fingerprint_handle(&candidate)?;
+   private_acl_handle(&candidate,true)?;
+   candidate.writer().write_all(b"new complete payload")?;candidate.sync_all()?;
+   let mut bytes=Vec::new();candidate.reader().read_to_end(&mut bytes)?;assert_eq!(bytes,b"new complete payload");
+   assert!(finalize_private_replacement_acl(&old,&target,&candidate,&stage,&old_id,&"0".repeat(64),&new_id,&private).is_err());
+   assert_eq!(acl_fingerprint_handle(&candidate)?,private);
+   finalize_private_replacement_acl(&old,&target,&candidate,&stage,&old_id,&old_acl,&new_id,&private)?;
+   assert_eq!(acl_fingerprint_handle(&candidate)?,old_acl);
+   rename_locked(&old,&retired)?;rename_locked(&candidate,&target)?;
+   locked_path_matches(&candidate,&target)?;
+   assert_eq!(full_file_identity_handle(&candidate)?,new_id);
+   assert_eq!(acl_fingerprint_handle(&candidate)?,old_acl);
+   assert_eq!(full_file_identity_handle(&old)?,old_id);drop(candidate);drop(old);
+   assert_eq!(fs::read(&target)?,b"new complete payload");assert_eq!(fs::read(&retired)?,b"old payload");
+   Ok(())
+  }
+
   pub(crate) fn history_acl_plan(f:&File)->Result<HistoryAclTransition>{
    let original_acl=acl_fingerprint_handle(f)?;
    let owner_group=history_owner_group(f)?;
