@@ -18,6 +18,16 @@ impl ProcessorFamily{
         match self{Self::CloudSync=>"cloudsync",Self::Restic=>"restic"}
     }
 }
+/// Proof from the workspace registry that one acquired workspace has an immutable
+/// processor family. Only `processor_family_gate::VerifiedProcessorFamily`
+/// implements it. The drives take the proof this way because they belong to a
+/// lower layer than the registry.
+#[doc(hidden)]
+pub trait VerifiedWorkspaceFamily{
+    fn require_cloudsync(&self)->anyhow::Result<()>;
+    fn verify_workspace(&self,workspace:&crate::model::Workspace,config:&crate::storage_config::Config)->anyhow::Result<()>;
+    fn was_fresh_enrollment(&self)->bool;
+}
 #[cfg(test)]
 mod tests{
     use super::*;

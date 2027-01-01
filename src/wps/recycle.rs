@@ -875,6 +875,8 @@ mod tests {
         let srv_holder: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
         let srv_holder_cb = Arc::clone(&srv_holder);
 
+        // One clock for all answers: a new time would look like a new version.
+        let started = now_unix_secs().unwrap();
         let srv = LoopbackServer::spawn(move |req_line, body| {
             let parts: Vec<&str> = req_line.split_whitespace().take(2).collect();
             match parts.as_slice() {
@@ -893,7 +895,7 @@ mod tests {
                             r#"{{"result":"ok","files":[{{"id":999,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":1,"fsize":12,"fsha":"0123456789abcdef0123456789abcdef01234567","mtime":{m_conflict},"deleted":false}}],"next_offset":-1}}"#,
                         ))
                     } else if restored_srv.load(Ordering::SeqCst) {
-                        let m_restored = now_unix_secs().unwrap_or(1700000050) - 50;
+                        let m_restored = started - 50;
                         http_json(&format!(
                             r#"{{"result":"ok","files":[{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{m_restored},"deleted":false}}],"next_offset":-1}}"#
                         ))
@@ -928,7 +930,7 @@ mod tests {
                     http_json(r#"{"result":"ok","groupid":100,"parentid":300,"dest":"probe"}"#)
                 }
                 ["GET", p] if p.starts_with("/api/v5/files/601/metadata") => {
-                    let m_restored = now_unix_secs().unwrap_or(1700000050) - 50;
+                    let m_restored = started - 50;
                     http_json(&format!(
                         r#"{{"result":"ok","fileinfo":{{"id":601,"groupid":100,"parentid":300,"fname":"doc.txt","ftype":"file","fver":2,"fsize":{size_gen1},"fsha":"{sha1_g1_srv}","mtime":{m_restored},"deleted":false}}}}"#
                     ))

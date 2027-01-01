@@ -2705,9 +2705,16 @@ mod pin_reconcile_tests{
             let d = details(p)?.expect("placeholder details missing");
             assert_eq!(d.pin, PIN_EXCLUDED, "expected PIN_EXCLUDED on {}", p.display());
             assert!(!probe_pending_status(p, false).is_pending(), "expected non-pending on {}", p.display());
-            let props = shell_read_item_properties(p)?;
+            let mut props = shell_read_item_properties(p)?;
             assert_eq!(props.sync_transfer_status.unwrap_or(0) & 0x127, 0x100, "expected STS_EXCLUDED on {}", p.display());
-            assert!(props.custom_states.iter().any(|cs| cs.id == 9001), "expected custom state 9001 on {}", p.display());
+            // Explorer may return a state it accepted only after a while.
+            let started = std::time::Instant::now();
+            while !props.custom_states.iter().any(|cs| cs.id == 9001) {
+                assert!(started.elapsed().as_secs() < 5, "expected custom state 9001 on {} within 5 s", p.display());
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                props = shell_read_item_properties(p)?;
+            }
+            println!("custom state 9001 after {} ms on {}", started.elapsed().as_millis(), p.display());
         }
         assert!(!is_placeholder(&transient_tmp), "transient .tmp must remain plain file");
         assert!(!is_placeholder(&transient_stage), "transient publish-* stage must remain plain file");
