@@ -158,23 +158,23 @@ impl WpsMediaService {
     pub fn open(storage_config: &Path, state: &Path) -> Result<Self> {
         let config = StorageConfig::read(storage_config)
             .with_context(|| format!("read WPS storage config {}", storage_config.display()))?;
+        Self::open_qualified_config(storage_config,&config,state,false)
+    }
+    fn open_qualified_config(storage_config:&Path,config:&StorageConfig,state:&Path,readonly_cache:bool)->Result<Self>{
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         ensure!(config.backend == "wps", "cloud thumbnail service requires a WPS storage configuration (backend 'wps')");
-        let policy = ThumbnailPolicy::from_config(&config).context("resolve WPS thumbnail_policy")?;
-        let options = CloudMediaOptions::from_config(&config).context("resolve WPS cloud thumbnail media options")?;
-        let client = wps365_sdk::WpsClient::from_config_with_secret_resolver(
-            &config,
-            Some(state),
-            |cred_key, env_name| {
-                crate::storage_transforms::resolve_storage_secret(
-                    Some(storage_config),
-                    &config.backend,
-                    &config.credentials,
-                    cred_key,
-                    env_name,
-                )
-            },
-        )
-        .context("initialize WPS client for cloud thumbnails and properties")?;
+        let policy = ThumbnailPolicy::from_config(config).context("resolve WPS thumbnail_policy")?;
+        let options = CloudMediaOptions::from_config(config).context("resolve WPS cloud thumbnail media options")?;
+        let resolve=|cred_key:&str,env_name:&str|crate::storage_transforms::resolve_storage_secret(
+            Some(storage_config),&config.backend,&config.credentials,cred_key,env_name);
+        let client=if readonly_cache{
+            // Shared companion may read a positively qualified cached session,
+            // but cannot persist refresh/login state or SDK journals into the
+            // workspace owned by the active sync agent.
+            wps365_sdk::WpsClient::from_config_with_readonly_session_cache_and_secret_resolver(config,state,resolve)
+        }else{
+            wps365_sdk::WpsClient::from_config_with_secret_resolver(config,Some(state),resolve)
+        }.context("initialize WPS client for cloud thumbnails and properties")?;
         // Per-file untransformed verification happens in `lookup_baseline` using
         // each row's persisted `stored_codec` (with legacy `transform_fingerprint`
         // fallback for older rows). When workspace transforms are active, plain
@@ -284,6 +284,16 @@ impl Server {
         );
         self.wps_media = Some(Arc::new(service));
         Ok(self)
+    }
+
+    /// Attach the same immutable Config accepted by the shared owner gate.
+    /// Do not reopen a mutable JSON path after its route was authenticated.
+    pub(crate) fn with_wps_cloud_media_qualified(mut self,storage_config:&Path,config:&StorageConfig)->Result<Self>{
+        crate::server::check_thumbnail_source_attachment(self.managed_preview_source().is_some(),self.wps_media.is_some(),false)?;
+        self.w.verify()?;
+        let service=WpsMediaService::open_qualified_config(storage_config,config,&self.w.state,true)?;
+        self.w.verify()?;
+        self.wps_media=Some(Arc::new(service));Ok(self)
     }
 
     /// Enable WPS cloud media when `CLOUDSYNC_WPS_STORAGE` is set. Unset keeps

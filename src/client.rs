@@ -633,6 +633,7 @@ fn source_deferred_batch_does_not_hide_real_failure(){
 pub struct Client{
     review:crate::sync_decision::Review,
     pub w:Workspace,
+    registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,
     pub db:Index,
     http:Http,
     endpoint:String,
@@ -694,8 +695,67 @@ impl Client{
     }
     pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
         Self::validate_connection_options(&endpoint,&token)?;
+        Self::open_with_owned_workspace(Workspace::open(root,state)?,endpoint,token,cloud,pause_hydration)
+    }
+    /// Qualified production startup retains the actual family owner and exact
+    /// canonical transport route. The bearer token is never part of its seal.
+    pub fn open_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        Self::validate_connection_options(&endpoint,&token)?;
+        let (w,verified)=route.open_native_client(&endpoint)?;
+        verified.verify_native_client_workspace(&w,&endpoint)?;
+        // The protocol/index endpoint must be the same canonical address
+        // verified by the family route. Preserve the server's base subpath.
+        let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
+        let mut c=Self::open_with_owned_workspace(w,endpoint,token,cloud,pause_hydration)?;
+        c.registered_family=Some(verified);Ok(c)
+    }
+    /// Explicit existing Native online-only mode change, never an automatic
+    /// reconnect. Keep the exact exclusive owner through provider transition,
+    /// final physical readback and the registry CAS.
+    pub fn open_registered_cloud_mode_transition(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,target_cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        Self::validate_connection_options(&endpoint,&token)?;
+        let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
+        let (w,verified,transition)=route.open_native_client_for_runtime_transition(&endpoint,target_cloud)?;
+        verified.verify_native_client_workspace(&w,&endpoint)?;
+        if target_cloud{
+            let mut client=Self::open_with_owned_workspace(w,endpoint.clone(),token,true,pause_hydration)?;
+            ensure!(client.cloud.is_some(),"Native cloud provider attachment unavailable");
+            transition.commit_native_client(&client.w,&verified,&endpoint)?;
+            client.registered_family=Some(verified);Ok(client)
+        }else{
+            // Hydration/reversion remains under the same held Workspace.
+            // The existing cloud operation refuses dehydrated data if it
+            // cannot actually fetch it. CAS only after positive plain readback.
+            crate::cloud::detach(&w.root,Some(endpoint.clone()),Some(token.clone()))?;
+            transition.commit_native_client(&w,&verified,&endpoint)?;
+            let mut c=Self::open_with_owned_workspace(w,endpoint,token,false,pause_hydration)?;
+            c.registered_family=Some(verified);Ok(c)
+        }
+    }
+    /// Explicit detach command, authenticated endpoint identity supplied even
+    /// for local-only reversion. Existing plain mode is idempotent; cloud
+    /// mode requires same-owner transition and real absence before CAS.
+    pub fn detach_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:Option<String>,transition_needed:bool)->Result<()>{
+        let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
+        if let Some(token)=token.as_deref(){Self::validate_connection_options(&endpoint,token)?;}
+        if transition_needed{
+            let (w,verified,transition)=route.open_native_client_for_runtime_transition(&endpoint,false)?;
+            verified.verify_native_client_workspace(&w,&endpoint)?;
+            crate::cloud::detach(&w.root,token.as_ref().map(|_|endpoint.clone()),token)?;
+            transition.commit_native_client(&w,&verified,&endpoint)?;
+        }else{
+            let (w,verified)=route.open_native_client(&endpoint)?;
+            verified.verify_native_client_workspace(&w,&endpoint)?;
+            #[cfg(windows)] crate::cloud::ensure_retirement_unregistered_root(&w.root)?;
+            crate::cloud::detach(&w.root,None,None)?;
+        }
+        Ok(())
+    }
+    fn open_with_owned_workspace(w:Workspace,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        w.require_exclusive_owner()?;w.verify()?;
+        Self::validate_connection_options(&endpoint,&token)?;
         let endpoint=endpoint.trim_end_matches('/').to_string();
-        let w=Workspace::open(root,state)?;let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
         let old:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='endpoint'",[],|r|r.get(0)).optional_value()?;
         if let Some(v)=old{ensure!(v==endpoint,"state belongs to another server");}else{db.db.execute("INSERT INTO meta VALUES ('endpoint',?1)",[&endpoint])?;}
         let id=db.epoch()?;
@@ -720,7 +780,7 @@ impl Client{
         #[allow(unused_mut)]
         let mut client=Self{
             review:Default::default(),
-            w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
+            w,registered_family:None,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
             idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,advisory:None,
             cloud_progress:std::sync::Arc::new(std::sync::Mutex::new(None)),
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
@@ -1777,12 +1837,27 @@ impl Client{
             let observation=hydration.refresh(&self.w.state,self.cloud.is_some(),|reject|match &self.cloud{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
             if controls.take_detach()?{
                 if self.cloud.is_some(){
+                    // The live control request is explicit user intent. Freeze
+                    // current registered owner/mode before any hydration or
+                    // provider reversion, while this Workspace is still held.
+                    let transition=match self.registered_family.as_ref(){
+                        Some(v)=>v.begin_native_client_detach(&self.w,&self.endpoint)?,
+                        None=>None, // genuine isolated native fixtures
+                    };
                     crate::sync_protocol::emit_detach_start();
                     match crate::cloud::hydrate_tree(&self.w.root).map_err(|e|if observation.reject_new_fetch{e.context("Could not download files while pause hydration is rejected; resume syncing before detaching")}else{e}).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
                         Ok(())=>{
                             drop(self.cloud.take());
                             match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::ensure_plain_tree(&self.w.root)).and_then(|_|crate::cloud::unregister(&self.w.root)){
-                                Ok(())=>{crate::sync_protocol::emit_detach_ok();return Ok(());}
+                                Ok(())=>{
+                                    if let Some(pending)=transition{
+                                        let verified=self.registered_family.as_ref().context("Native detach owner vanished")?;
+                                        if let Err(e)=pending.commit_native_client(&self.w,verified,&self.endpoint){
+                                            crate::sync_protocol::emit_detach_error(&format!("{e:#}"));return Err(e);
+                                        }
+                                    }
+                                    crate::sync_protocol::emit_detach_ok();return Ok(());
+                                }
                                 Err(e)=>{crate::sync_protocol::emit_detach_error(&format!("{e:#}"));return Err(e);}
                             }
                         }

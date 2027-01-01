@@ -1095,6 +1095,29 @@ impl Server{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let startup=std::time::Instant::now();
         let w=if shared_workspace{Workspace::open_shared(root,state).context(crate::index::SharedIndexUnavailable)?}else{Workspace::open(root,state)?};
+        Self::open_with_owned_workspace(w,token,storage,shared_workspace,wps_memory_mode,retry,startup)
+    }
+    pub fn open_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,token:String,storage:crate::storage::Policy)->Result<Self>{
+        storage.validate()?;ensure!(token.len()>=16,"token must contain at least 16 characters");
+        let startup=std::time::Instant::now();
+        let (w,verified)=route.open_native_server()?;
+        verified.verify_native_server_workspace(&w)?;
+        Self::open_with_owned_workspace(w,token,storage,false,false,true,startup)
+    }
+    /// Existing WPS media companion: the common gate returns read-only
+    /// shared Workspace admission, not an exclusive writer/family token.
+    pub fn open_shared_registered_wps(route:crate::processor_family_gate::RegisteredWorkspaceRoute,storage_config:&Path,config:&crate::remote_store::Config,token:String,storage:crate::storage::Policy)->Result<Self>{
+        storage.validate()?;ensure!(token.len()>=16&&config.backend=="wps","qualified WPS media companion required");
+        let startup=std::time::Instant::now();
+        let w=route.open_shared_existing(config).context(crate::index::SharedIndexUnavailable)?;
+        Self::open_with_owned_workspace(w,token,storage,true,true,true,startup).and_then(|s|s.with_wps_cloud_media_qualified(storage_config,config)).map_err(|e|{
+            if e.is::<crate::index::SharedIndexUnavailable>(){let reason=WpsMediaHold::classify(&e);e.context(reason)}else{e}
+        })
+    }
+    fn open_with_owned_workspace(w:Workspace,token:String,storage:crate::storage::Policy,shared_workspace:bool,wps_memory_mode:bool,retry:bool,startup:std::time::Instant)->Result<Self>{
+        ensure!(!wps_memory_mode||shared_workspace,"WPS memory companion must be shared");
+        storage.validate()?;ensure!(token.len()>=16,"token must contain at least 16 characters");w.verify()?;
+        if !shared_workspace{w.require_exclusive_owner()?;}
         let upload_state=if shared_workspace{None}else{Some(Arc::new(server_upload_state::UploadState::open(&w)?))};
         let path=w.state.join("index.db");
         let (db,shared_index,shared_sidecars,wps_memory,startup_observer)=if wps_memory_mode{

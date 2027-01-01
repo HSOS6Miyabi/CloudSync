@@ -192,7 +192,7 @@ enum Command{
     #[cfg(windows)]
     WorkspaceFinishRetiredKeepLocal{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf},
     /// Restore CloudSync placeholders to ordinary files and remove the sync root.
-    Detach{#[arg(long)]root:PathBuf,#[arg(long)]server:Option<String>},
+    Detach{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String},
     /// Begin a new history after restoring server files; stop the server first.
     RecoverHistory{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long)]pipe:Option<String>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
@@ -978,6 +978,61 @@ fn retirement_ignores_dormant_key_references_but_rejects_active_transforms()->Re
     }
     Ok(())
 }
+enum NativeWorkspaceRoute{
+    Client(cloudsync::processor_family_gate::RegisteredWorkspaceRoute),
+    Server(cloudsync::processor_family_gate::RegisteredWorkspaceRoute),
+    Detach(cloudsync::processor_family_gate::RegisteredWorkspaceRoute,bool),
+    WpsShared(cloudsync::processor_family_gate::RegisteredWorkspaceRoute,PathBuf,cloudsync::remote_store::Config),
+}
+fn preflight_native_workspace(a:&Args)->Result<Option<NativeWorkspaceRoute>>{
+    use cloudsync::processor_family_gate::RegisteredWorkspaceRoute;
+    let profile=||a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered Native workspace profile required"));
+    let token=||a.token.as_deref().ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"));
+    match &a.command{
+        Command::Client{root,state,server,cloud_files,..}=>{
+            Client::validate_connection_options(server,token()?)?;
+            Client::validate_startup_layout(root,state)?;
+            ensure!(!a.enroll_processor_family||a.processor_family.as_deref()==Some("cloudsync"),"native workspace enrollment requires explicit CloudSync family");
+            let route=if a.transition_cloud_mode{
+                ensure!(!a.enroll_processor_family,"Native transition cannot enroll");
+                RegisteredWorkspaceRoute::preflight_native_client_transition(profile()?,root,state,server,*cloud_files)?
+            }else{
+                RegisteredWorkspaceRoute::preflight_native_client(profile()?,root,state,server,*cloud_files,a.enroll_processor_family)?
+            };
+            Ok(Some(NativeWorkspaceRoute::Client(route)))
+        }
+        Command::Detach{root,state,server}=>{
+            ensure!(!a.enroll_processor_family,"Native detach cannot enroll");
+            let profile=profile()?;
+            if let Some(token)=a.token.as_deref(){Client::validate_connection_options(server,token)?;}
+            let current=RegisteredWorkspaceRoute::preflight_native_client_registered_mode(profile,root,state,server)?;
+            let cloud=current.registered_cloud()?;
+            let route=if cloud{RegisteredWorkspaceRoute::preflight_native_client_transition(profile,root,state,server,false)?}else{current};
+            Ok(Some(NativeWorkspaceRoute::Detach(route,cloud)))
+        },
+        Command::Server{root,state,shared_workspace,..}=>{
+            ensure!(token()?.len()>=16,"token must contain at least 16 characters");
+            ensure!(!a.enroll_processor_family||(!*shared_workspace&&a.processor_family.as_deref()==Some("cloudsync")),
+                "shared companions cannot enroll; native server creation requires explicit CloudSync family");
+            if *shared_workspace{
+                let path=std::env::var_os("CLOUDSYNC_WPS_STORAGE").filter(|v|!v.is_empty())
+                    .ok_or_else(||anyhow::anyhow!("shared server requires qualified existing WPS media storage"))?;
+                let path=PathBuf::from(path);
+                let config=cloudsync::remote_store::Config::read(&path)?;
+                ensure!(config.backend=="wps","shared server requires exact WPS storage");
+                let p=profile()?;
+                // Actual WPS desktop media helper is attached to its existing
+                // cloud owner, never a new server-owned index.
+                let route=RegisteredWorkspaceRoute::preflight_shared_existing(p,root,state,"wps",ProcessorFamily::CloudSync,&config)?;
+                Ok(Some(NativeWorkspaceRoute::WpsShared(route,path,config)))
+            }else{
+                Ok(Some(NativeWorkspaceRoute::Server(RegisteredWorkspaceRoute::preflight_native_server(
+                    profile()?,root,state,a.enroll_processor_family)?)))
+            }
+        }
+        _=>Ok(None),
+    }
+}
 fn preflight_restic_workspace(a:&Args,config:&cloudsync::remote_store::Config,password:&str)->Result<Option<cloudsync::restic::RegisteredWorkspaceRoute>>{
     use cloudsync::restic::RegisteredWorkspaceRoute;
     let Command::Restic{command,..}=&a.command else{return Ok(None)};
@@ -1033,10 +1088,17 @@ fn run()->Result<()>{
         let route=preflight_restic_workspace(&a,&config,&password)?;
         (Some(config),Some(password),route)
     }else{
-        ensure!(a.processor_family.is_none()&&!a.enroll_processor_family&&!a.transition_cloud_mode,
-            "this runtime has not yet adopted explicit registered processor-family arguments");
+        let native=matches!(&a.command,Command::Client{..}|Command::Server{..}|Command::Detach{..});
+        if native{
+            ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
+            ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
+        }else{
+            ensure!(a.processor_family.is_none()&&!a.enroll_processor_family&&!a.transition_cloud_mode,
+                "this runtime has not yet adopted explicit registered processor-family arguments");
+        }
         (None,None,None)
     };
+    let native_workspace_route=preflight_native_workspace(&a)?;
     if let Some(raw) = &a.extension_map {
         ensure!(matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}
             |Command::GoogleDrive{..}|Command::OneDrive{..}),
@@ -1543,6 +1605,7 @@ fn run()->Result<()>{
     let _desktop_lease=if let Some(profile)=&a.desktop_profile{
         let primary=matches!(&a.command,Command::Client{..}|Command::Direct{..}|Command::OneDrive{..}|Command::GoogleDrive{..}|Command::Wps{seed_only_ephemeral:false,..}
             |Command::Detach{..}|Command::WpsDetach{..}
+            |Command::Server{shared_workspace:false,..}
             |Command::Restic{command:ResticCommand::Mount{..}|ResticCommand::DetachWorkspace{..}|ResticCommand::Backup{..}|ResticCommand::Watch{..}|ResticCommand::BindBackupProfile{..},..});
         let auxiliary=matches!(&a.command,Command::Mount(_)|Command::Server{shared_workspace:true,..});
         if primary{Some(cloudsync::workspaces::Registry::user()?.admit_desktop_profile(profile)?)}
@@ -1753,7 +1816,11 @@ fn run()->Result<()>{
             cloudsync::workspaces::Registry::user()?.prepare_uninstall()?;
             cloudsync::cloud::prepare_uninstall()
         },
-        Command::Detach{root,server}=>{cloudsync::cloud::detach(&root,server,a.token)?;detached()?;cloudsync::sync_protocol::emit_detach_ok();Ok(())},
+        Command::Detach{server,..}=>{
+            let Some(NativeWorkspaceRoute::Detach(route,transition))=native_workspace_route else{anyhow::bail!("Native detach family route unavailable")};
+            Client::detach_registered(route,server,a.token,transition)?;
+            cloudsync::sync_protocol::emit_detach_ok();Ok(())
+        },
         Command::RecoverHistory{root,state}=>{
             ensure!(state.join("index.db").is_file(),"existing server index is required");
             let workspace=cloudsync::model::Workspace::open(&root,&state)?;
@@ -1761,7 +1828,11 @@ fn run()->Result<()>{
             let epoch=index.start_recovery_history(&workspace)?;
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
-        Command::Server{root,state,listen,unix_socket,pipe,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none()&&pipe.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode,pipe};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy_mode(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy,shared_workspace)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,s.run(options,Duration::from_secs(interval)))},
+        Command::Server{root,state,listen,unix_socket,pipe,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none()&&pipe.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode,pipe};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;let s=match native_workspace_route{
+            Some(NativeWorkspaceRoute::Server(route)) if !shared_workspace=>Server::open_registered(route,token,policy)?,
+            Some(NativeWorkspaceRoute::WpsShared(route,path,cfg)) if shared_workspace=>Server::open_shared_registered_wps(route,&path,&cfg,token,policy)?,
+            _=>anyhow::bail!("Native server family route unavailable"),
+        }.with_document_indexer_from_env()?;cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,s.run(options,Duration::from_secs(interval)))},
         Command::Restic{command,..}=>{
             use cloudsync::restic as r;
             let config=restic_config.ok_or_else(||anyhow::anyhow!("native Restic configuration admission absent"))?;
@@ -2176,14 +2247,28 @@ fn run()->Result<()>{
         Command::Serve(args)=>cloudsync::serve::run(args),
   Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,..}=>{
             let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
-            register(&root,&state,"native",cloud_files)?;
-            let mut c=cloudsync::sync_autorepair::open_with_repair_retry(
+            let Some(NativeWorkspaceRoute::Client(route))=native_workspace_route else{anyhow::bail!("Native client family route unavailable")};
+            let mut first=Some(route);
+            let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered Native client profile required"))?;
+            let mut c=if a.transition_cloud_mode{
+                let route=first.take().ok_or_else(||anyhow::anyhow!("Native cloud transition route unavailable"))?;
+                Client::open_registered_cloud_mode_transition(route,server.clone(),token.clone(),cloud_files,pause_hydration)?
+            }else{cloudsync::sync_autorepair::open_with_repair_retry(
                 "native",
                 Some(&state),
                 3,
                 ||false,
-                |_|Client::open_with_pause_hydration(&root,&state,server.clone(),token.clone(),cloud_files,pause_hydration),
-                |kind,_err,_attempt|matches!(
+                |_|{
+                    let route=match first.take(){
+                        Some(v)=>v,
+                        None=>{
+                            ensure!(!a.enroll_processor_family,"fresh Native enrollment interrupted; inspect retained authority");
+                            cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight_native_client(profile,&root,&state,&server,cloud_files,false)?
+                        }
+                    };
+                    Client::open_registered(route,server.clone(),token.clone(),cloud_files,pause_hydration)
+                },
+                |kind,_err,_attempt|!a.enroll_processor_family&&matches!(
                     kind,
                     cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
                     |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
@@ -2191,14 +2276,14 @@ fn run()->Result<()>{
                     |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
                     |cloudsync::sync_autorepair::ErrorKind::CloudProviderOrShellDrift
                 ),
-            )?;
+            )?};
             if let Some(pipe)=prequalified_desktop_advisory.take(){let _=c.install_desktop_advisory_v2(pipe);}
             c.set_parallelism(a.file_threads.unwrap_or(parallelism) as usize)?;
             use cloudsync::transfer::{Capabilities,Method};
             Capabilities{files:true,upload:Method::Chunks,download:Method::Chunks}.publish();
             if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}
-            #[cfg(windows)]
-            if cloud_files&&!cloudsync::cloud::owned_root(&root)?{detached()?;}
+            // The live qualified Client already committed any explicit detach
+            // under its same owner; never rewrite the legacy registry here.
             Ok(())
         }
         #[cfg(windows)]
