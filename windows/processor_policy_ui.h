@@ -1,5 +1,6 @@
 #pragma once
 #include "incompressible_extensions.h"
+#include "processor_history_ui.h"
 // Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
 // shared by:
 //   1. Top-level Settings tab ("Preprocessors" / "前处理器") via build_embedded_page(...)
@@ -1389,6 +1390,7 @@ inline StackPanel make_toggle_tile(
 }
 
 #include "processor_key_ui.h"
+#include "processor_history_panel.h"
 
 struct EditorState : std::enable_shared_from_this<EditorState> {
     bool embedded = false;
@@ -1453,6 +1455,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     TextBlock defaultSplitDetail{nullptr};
     TextBlock extraScopeHint{nullptr};
     Button saveDefaultBtn{nullptr};
+    std::shared_ptr<HistoryProcessorPanel> historyPanel;
 
     // Card 2: Per-folder & per-file rules
     ComboBox ruleKind{nullptr};
@@ -1497,6 +1500,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     }
 
     void clear_controls() noexcept {
+        historyPanel.reset();
         themeRoot = nullptr;
         dialog = nullptr;
         emptyStateCard = nullptr;
@@ -1990,6 +1994,89 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             tr_text(L"Thumbnail route: ", L"缩略图路由：") + format_preview_route(e.previewRoute)));
         previewGlyphsText.Text(hstring(
             tr_text(L"Expected Explorer badges: ", L"资源管理器预期角标：") + format_expected_explorer_glyphs(e)));
+    }
+
+    winrt::fire_and_forget observe_history_owner(){
+        auto self=shared_from_this();winrt::apartment_context uiThread;
+        auto panel=historyPanel;
+        if(!panel||panel->busy||closed||surface!=Surface::OrdinaryWorkspace||!isConnected||
+           workspace.empty()||stateDir.empty()||storageConfig.empty())co_return;
+        auto root=workspace.wstring(),state=stateDir.wstring(),storage=storageConfig;
+        auto epoch=requestEpoch;panel->busy=true;panel->qualificationAvailable=false;panel->refresh();
+        processor_history_ui::State current;processor_history_ui::Capability facts;
+        bool accepted=false,nativeDocumented=false,effective=false,inventory=false,probeSupported=false;
+        std::optional<uint64_t> seconds;std::wstring recent;
+        auto exactInt=[](JsonObj const& j,wchar_t const* key)->std::optional<uint64_t>{
+            if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=JsonType::Number)return {};
+            auto n=j.GetNamedNumber(key);if(!std::isfinite(n)||n<0||n>9007199254740991.0||std::floor(n)!=n)return {};
+            return static_cast<uint64_t>(n);
+        };
+        co_await winrt::resume_background();
+        try{
+            auto invoke=[&](JsonObj const& j){
+                std::string response;std::wstring error;
+                if(!desktop_ipc::processor_policy_json(to_string(j.Stringify()),response,error,60000)||response.empty())throw std::runtime_error("history observe held");
+                return JsonObj::Parse(to_hstring(response));
+            };
+            JsonObj q;q.Insert(L"action",JsonVal::CreateStringValue(L"get"));
+            q.Insert(L"root",JsonVal::CreateStringValue(hstring(root)));q.Insert(L"state",JsonVal::CreateStringValue(hstring(state)));q.Insert(L"storage",JsonVal::CreateStringValue(hstring(storage)));
+            auto prior=invoke(q);
+            auto cg=exactInt(prior,L"control_generation"),rev=exactInt(prior,L"policy_revision"),split=exactInt(prior,L"split_revision");
+            if(!cg||!rev||!split)throw std::runtime_error("owner revision missing");
+            q.Insert(L"action",JsonVal::CreateStringValue(L"history-observe"));
+            q.Insert(L"expected_control_generation",JsonVal::CreateNumberValue(static_cast<double>(*cg)));
+            q.Insert(L"expected_revision",JsonVal::CreateNumberValue(static_cast<double>(*rev)));
+            q.Insert(L"expected_split_revision",JsonVal::CreateNumberValue(static_cast<double>(*split)));
+            auto result=invoke(q);
+            if(exactInt(result,L"expected_control_generation")!=cg||exactInt(result,L"expected_revision")!=rev||exactInt(result,L"expected_split_revision")!=split)throw std::runtime_error("history revision drift");
+            auto saved=result.GetNamedObject(L"current"),status=result.GetNamedObject(L"status");
+            current.enabled=saved.GetNamedBoolean(L"history_enabled");
+            auto max=exactInt(saved,L"history_max_versions");
+            if(max){if(!*max||*max>UINT32_MAX)throw std::runtime_error("bad history limit");current.maxVersions=static_cast<uint32_t>(*max);}
+            else if(saved.HasKey(L"history_max_versions")&&saved.GetNamedValue(L"history_max_versions").ValueType()!=JsonType::Null)throw std::runtime_error("invalid max");
+            current.strategy=processor_history_ui::parse_strategy(std::wstring(saved.GetNamedString(L"history_strategy")));
+            if(!current.strategy||status.GetNamedBoolean(L"requested")!=current.enabled||
+               status.GetNamedString(L"history_strategy")!=saved.GetNamedString(L"history_strategy"))throw std::runtime_error("history policy mismatch");
+            auto native=status.GetNamedString(L"native_history"),availability=status.GetNamedString(L"availability");
+            if(native==L"native")facts.native=processor_history_ui::NativeHistory::Native;
+            else if(native==L"unsupported")facts.native=processor_history_ui::NativeHistory::Unsupported;
+            else if(native!=L"unknown")throw std::runtime_error("unknown history capability");
+            facts.restic=availability==L"restic_snapshots";
+            facts.reliableMove=status.GetNamedString(L"native_move")==L"qualified";
+            facts.observed=true;
+            effective=status.GetNamedBoolean(L"enabled");
+            inventory=result.GetNamedBoolean(L"history_inventory_qualified");
+            nativeDocumented=result.GetNamedString(L"native_history_protocol",L"unknown")==L"documented";
+            seconds=exactInt(saved,L"history_recent_delete_seconds");if(!seconds||!*seconds||*seconds>604800)throw std::runtime_error("history recent range");
+            recent=std::wstring(result.GetNamedString(L"recent_reactivation_status"));
+            if(result.GetNamedBoolean(L"qualification_preview_supported",false)&&result.HasKey(L"qualification_purposes"))
+                for(auto const& item:result.GetNamedArray(L"qualification_purposes"))
+                    if(item.ValueType()==JsonType::String&&item.GetString()==L"history_move_and_archive")probeSupported=true;
+            accepted=true;
+        }catch(...){}
+        co_await uiThread;
+        if(closed||historyPanel!=panel||requestEpoch!=epoch||workspace.wstring()!=root||stateDir.wstring()!=state||storageConfig!=storage||!isConnected){
+            panel->busy=false;panel->qualificationAvailable=false;panel->refresh();co_return;
+        }
+        panel->busy=false;
+        // Actual Observe is not an owner mutation/retention authorization.
+        // Keep all controls disabled until explicit live preview/apply routes.
+        panel->load(accepted?current:processor_history_ui::State{},accepted?facts:processor_history_ui::Capability{},false);
+        panel->qualificationAvailable=accepted&&probeSupported;
+        if(accepted){
+            panel->recentWindow.Text(hstring(std::to_wstring(*seconds)));
+            std::wstring note=tr_text(L"Saved history policy: ",L"已保存历史策略：")+(current.enabled?tr_text(L"On",L"开启"):tr_text(L"Off",L"关闭"));
+            note+=effective?tr_text(L". Active according to owner.",L"；Owner 报告已生效。"):tr_text(L". Not active according to owner.",L"；Owner 报告未生效。");
+            if(facts.native==processor_history_ui::NativeHistory::Native)note+=tr_text(L" Native history exists; additional CloudSync history has duplicate storage costs and requires a separate confirmation.",L" 已有供应商原生历史；启用 CloudSync 历史会产生额外存储成本，须单独确认。");
+            else if(nativeDocumented)note+=tr_text(L" Provider history API documented; actual account support unknown.",L" 供应商历史 API 已有文档；当前账户实际支持未知。");
+            if(!inventory)note+=tr_text(L" No verified history inventory; not proof of zero archives.",L" 尚无已核验历史清单，不表示归档为零。");
+            note+=tr_text(L" Changes and permanent cleanup are held until actual owner preview/confirmation is available.",L" 修改与永久清理等待真实 Owner 预览及确认能力。");
+            panel->capabilities.Text(hstring(note));
+            if(recent==L"active")panel->recentHint.Text(hstring(tr_text(L"Qualified combination active; window observed. Editing requires a qualified policy owner.",L"已核验组合生效，已读取近期窗口；编辑须经过合资格策略 Owner。")));
+            else if(recent==L"not_applicable_native")panel->recentHint.Text(hstring(tr_text(L"Provider-native recycle does not use the recent window.",L"供应商原生回收不使用近期窗口。")));
+        }
+        panel->observe.IsEnabled(panel->observationAvailable&&bool(panel->requestObserve));
+        panel->qualify.IsEnabled(panel->qualificationAvailable&&bool(panel->requestQualification));
     }
 
     void apply_snapshot(PolicySnapshot const& snap, bool syncFormToTarget) {
@@ -2659,7 +2746,12 @@ inline void populate_editor_cards(
         defaultsGrid.Children().Append(cryptTile);
         defaultsGrid.Children().Append(packTile);
         defaultsGrid.Children().Append(previewTile);
-        bind_responsive_two_column(defaultsGrid, {compTile, splitTile, cryptTile, packTile, previewTile}, 380.0);
+        state->historyPanel=HistoryProcessorPanel::create();
+        state->historyPanel->observationAvailable=state->surface==Surface::OrdinaryWorkspace&&state->isConnected&&!state->storageConfig.empty();
+        state->historyPanel->requestObserve=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->observe_history_owner();};
+        state->historyPanel->refresh();
+        defaultsGrid.Children().Append(state->historyPanel->root);
+        bind_responsive_two_column(defaultsGrid, {compTile, splitTile, cryptTile, packTile, previewTile,state->historyPanel->root}, 380.0);
         defaultSection.Children().Append(defaultsGrid);
 
         state->extraScopeHint = raw_text(hstring(tr_text(
@@ -3224,6 +3316,11 @@ struct EmbeddedPageHost {
         state->storageConfig = std::move(storageConfig);
         state->modeLabel = std::move(modeLabel);
         state->isConnected = isConnected;
+        if(state->historyPanel){
+            state->historyPanel->observationAvailable=isConnected&&!state->storageConfig.empty();
+            if(bindingChanged||!isConnected){state->historyPanel->qualificationAvailable=false;state->historyPanel->load({}, {},false);}
+            state->historyPanel->refresh();
+        }
         if (bindingChanged && state->keyPanel) {
             state->keyPanel->dismiss();
             state->keyPanel->update(processor_keys::State::Unsupported);
