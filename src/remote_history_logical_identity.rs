@@ -189,7 +189,7 @@ mod tests{
   PublishedMember{logical_relative:path.into(),logical_len:9,logical_b3:[b;32],committed_membership_proof:[b+1;32],stored:StoredMember::Ordinary{stored_relative:format!("files/{path}"),object_id:id.into(),object_version:version.into(),stored_bytes:9}}
  }
  #[test]fn stable_logical_identity_cas_and_reappearance()->Result<()>{
-  let mut conn=Connection::open_in_memory()?;ensure_schema(&mut conn)?;
+  let state=tempfile::tempdir()?;let mut conn=cloudsync_workspace_state::open(state.path())?;ensure_schema(&mut conn)?;
   let(scope,owner)=([1;32],[2;32]);let a=member("a.txt","obj-1","v1",3);
   let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   let old=enroll(&tx,scope,owner,a.clone(),NewIdentityAdmission::FirstKnownCommitted{absence_proof:[5;32]})?;
