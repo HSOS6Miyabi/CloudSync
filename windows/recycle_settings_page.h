@@ -21,7 +21,14 @@ void recycle_page_update_access(){
     p.strategy.IsEnabled(a.policy&&bool(p.savePolicy)&&(p.snapshot.canSelectNative||p.snapshot.canSelectManaged));
     for(int i=0;i<3&&i<static_cast<int>(p.strategy.Items().Size());++i){
         auto item=p.strategy.Items().GetAt(i).try_as<ComboBoxItem>();
-        if(item)item.IsEnabled(strategy_selectable(p.snapshot,static_cast<Strategy>(i)));
+        if(item){
+            // Keep the displayed persisted/default value selectable internally
+            // while its whole ComboBox is disabled. WinUI may otherwise clear
+            // its selection as soon as the selected ComboBoxItem is disabled.
+            const bool displayOnly=!p.strategy.IsEnabled()&&p.snapshot.policy.strategyKnown&&
+                i==static_cast<int>(p.snapshot.policy.strategy);
+            item.IsEnabled(displayOnly||strategy_selectable(p.snapshot,static_cast<Strategy>(i)));
+        }
     }
     for(auto b:{p.days,p.maxBytes,p.deleteDelay})b.IsEnabled(a.policy&&bool(p.savePolicy));
     p.historyWindow.IsEnabled(a.historyWindow&&bool(p.savePolicy));
@@ -313,7 +320,7 @@ StackPanel build_recycle_settings_page(){
     };
     recyclePage.enabled=toggle(label(L"Use recycle bin",L"启用回收站"),false);
     Automation::AutomationProperties::SetAutomationId(recyclePage.enabled,L"RecycleEnabled");options.Children().Append(recyclePage.enabled);
-    recyclePage.strategy=ComboBox();recyclePage.strategy.Header(box_value(label(L"Deletion strategy",L"删除策略")));
+    recyclePage.strategy=ComboBox();recyclePage.strategy.HorizontalAlignment(HorizontalAlignment::Stretch);recyclePage.strategy.Header(box_value(label(L"Deletion strategy",L"删除策略")));
     Automation::AutomationProperties::SetAutomationId(recyclePage.strategy,L"RecycleStrategy");options.Children().Append(recyclePage.strategy);
     field(recyclePage.days,L"RecycleRetentionDays",L"Retention days (optional)",L"保留天数（可选）",ui::chinese()?L"留空：不自动清理":L"Blank: no automatic cleanup");
     field(recyclePage.maxBytes,L"RecycleRetentionMaxBytes",L"Maximum stored bytes (optional)",L"最大存储字节数（可选）",ui::chinese()?L"留空：不自动清理":L"Blank: no automatic cleanup");

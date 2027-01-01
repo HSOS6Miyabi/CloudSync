@@ -22,9 +22,9 @@ try{
     $entry=Get-Item -LiteralPath $result -Force
     if($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.Length -gt 128){throw 'Invalid result leaf'}
     $text=[IO.File]::ReadAllText($result,[Text.UTF8Encoding]::new($false,$true)).Trim()
-    if($text -notmatch '^(PASS|FAIL): family_ui cases=(d+) stage=(d+) dpi=(d+)$'){throw 'Malformed fixed result'}
+    if($text -notmatch '^(PASS|FAIL): family_ui cases=([0-9]+) stage=([0-9]+) dpi=([0-9]+)(?: predicate=([0-9]+) last=([0-9]+))?$'){throw 'Malformed fixed result'}
     $classification=$Matches[1];$cases=[int]$Matches[2];$stage=[int]$Matches[3];$dpi=[int]$Matches[4]
-    Write-Host "FAMILY_UI classification=$classification actual_cases=$cases stage=$stage actual_dpi=$dpi exit=$($p.ExitCode)"
+    Write-Host "FAMILY_UI classification=$classification actual_cases=$cases stage=$stage actual_dpi=$dpi predicate=$($Matches[5]) last=$($Matches[6]) exit=$($p.ExitCode)"
     if($p.ExitCode -ne 0 -or $classification -ne 'PASS' -or $cases -ne 20 -or $stage -ne 7){throw 'Family wizard fixture failed'}
     if($ExpectedDpi -gt 0 -and $dpi -ne $ExpectedDpi){throw 'Actual monitor DPI does not match requested acceptance; no DPI changed'}
 }finally{

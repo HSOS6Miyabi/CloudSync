@@ -5,7 +5,8 @@ winrt::fire_and_forget smoke_family_wizard_only(){
     using S=setup_ui::Step;
     auto lifetime=get_strong();winrt::apartment_context uiThread;
     bool passed=false;unsigned cases=0,step=0;UINT dpi=0;
-    auto require=[](bool value){if(!value)throw std::runtime_error("family fixture assertion");};
+    unsigned predicate=0,failedPredicate=0;
+    auto require=[&](bool value){++predicate;if(!value){failedPredicate=predicate;throw std::runtime_error("family fixture assertion");}};
     std::shared_ptr<setup_ui::WizardUi> wizard;
     try{
         require(smoke&&smokeFamilyWizardOnly&&!smokeDirectory.empty()&&profileId.starts_with(L"smoke-")&&!child);
@@ -24,7 +25,7 @@ winrt::fire_and_forget smoke_family_wizard_only(){
             if(!in)throw std::runtime_error("fixture read failed");
             return std::string((std::istreambuf_iterator<char>(in)),{});};
         auto before=readBytes(cloudPath),beforeRestic=readBytes(resticPath);
-        step=1;
+        step=1;predicate=0;
         require(storage_configuration_can_update(cloudPath,cloud)&&!storage_configuration_can_update(cloudPath,restic));
         bool rejected=false;try{(void)save_storage_configuration(restic,secrets,cloudPath);}catch(...){rejected=true;}
         require(rejected&&readBytes(cloudPath)==before);
@@ -44,7 +45,7 @@ winrt::fire_and_forget smoke_family_wizard_only(){
             return nullptr;
         };
         auto checked=[](RadioButton const& b){return b&&b.IsChecked()&&b.IsChecked().Value();};
-        auto lookup=[&](wchar_t const* id){return find(wizard->root(),id);};
+        auto lookup=[&](wchar_t const* id){wizard->root().as<FrameworkElement>().UpdateLayout();return find(wizard->root(),id);};
         unsigned detachedCalls=0;
         auto open=[&](bool existing,std::optional<F> family,std::wstring config){
             if(wizard)wizard->abandon();parent.Children().Clear();
@@ -68,7 +69,7 @@ winrt::fire_and_forget smoke_family_wizard_only(){
             ui::set_language(language);
             for(auto width:{940,640}){
                 fit_settings(settings,width,width==940?740:540);
-                step=2;open(false,F::CloudSync,L"");co_await winrt::resume_after(std::chrono::milliseconds(120));co_await uiThread;
+                step=2;predicate=0;open(false,F::CloudSync,L"");co_await winrt::resume_after(std::chrono::milliseconds(120));co_await uiThread;
                 auto defaultRadio=lookup(L"WizardFamilyCloudSync").try_as<RadioButton>();
                 auto resticRadio=lookup(L"WizardFamilyRestic").try_as<RadioButton>();
                 require(checked(defaultRadio)&&resticRadio&&resticRadio.IsEnabled()&&wizard->family()==F::CloudSync);
@@ -76,37 +77,43 @@ winrt::fire_and_forget smoke_family_wizard_only(){
                 enterEncryption(cloudPath,true);auto toggle=lookup(L"WizardContentEncryption").try_as<ToggleSwitch>();
                 require(toggle&&toggle.IsEnabled()&&!toggle.IsOn()&&!lookup(L"WizardContentPassword"));
                 wizard->next();require(wizard->step()==S::Folder);++cases;
-                step=3;open(false,F::CloudSync,L"");enterEncryption(cloudPath,true);
-                toggle=lookup(L"WizardContentEncryption").try_as<ToggleSwitch>();require(bool(toggle));toggle.IsOn(true);
+                step=3;predicate=0;open(false,F::CloudSync,L"");enterEncryption(cloudPath,true);
+                toggle=lookup(L"WizardContentEncryption").try_as<ToggleSwitch>();require(bool(toggle)&&toggle.IsEnabled()&&!toggle.IsOn());toggle.IsOn(true);
+                // Toggled may be delivered on the next UI turn; password fields
+                // are real template descendants of the newly rendered card.
+                for(int i=0;i<50&&!lookup(L"WizardContentPassword");++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(bool(lookup(L"WizardContentPassword"))&&bool(lookup(L"WizardContentPasswordConfirm")));
                 setPassword(L"WizardContentPassword",L"synthetic-content-pass");setPassword(L"WizardContentPasswordConfirm",L"mismatch");
                 wizard->next();require(wizard->step()==S::Encryption&&!wizard->error().empty());
                 setPassword(L"WizardContentPasswordConfirm",L"synthetic-content-pass");
                 wizard->next();require(wizard->step()==S::Folder);++cases;
-                step=4;open(false,F::CloudSync,L"");
+                step=4;predicate=0;open(false,F::CloudSync,L"");
                 resticRadio=lookup(L"WizardFamilyRestic").try_as<RadioButton>();require(bool(resticRadio));resticRadio.IsChecked(true);
+                for(int i=0;i<50&&wizard->family()!=F::Restic;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
                 require(wizard->family()==F::Restic&&wizard->mode()==setup_ui::Mode::Direct&&wizard->runtime_mode_index()==2);
                 enterEncryption(resticPath,true);auto init=lookup(L"WizardResticInitialize").try_as<ToggleSwitch>();
                 require(init&&init.IsEnabled()&&!init.IsOn()&&!lookup(L"WizardResticPasswordConfirm")&&!lookup(L"WizardContentEncryption"));
                 wizard->next();require(wizard->step()==S::Encryption&&!wizard->error().empty());
                 init=lookup(L"WizardResticInitialize").try_as<ToggleSwitch>();require(bool(init));init.IsOn(true);
+                for(int i=0;i<50&&!lookup(L"WizardResticCompression");++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
                 require(bool(lookup(L"WizardResticCompression")));
                 setPassword(L"WizardResticPassword",L"synthetic-native-pass");setPassword(L"WizardResticPasswordConfirm",L"wrong");
                 wizard->next();require(wizard->step()==S::Encryption&&!wizard->error().empty());
                 setPassword(L"WizardResticPasswordConfirm",L"synthetic-native-pass");
                 wizard->next();require(wizard->step()==S::Folder);++cases;
-                step=5;open(true,F::Restic,resticPath);
+                step=5;predicate=0;open(true,F::Restic,resticPath);
                 require(!lookup(L"WizardFamilyCloudSync").as<RadioButton>().IsEnabled()&&checked(lookup(L"WizardFamilyRestic").as<RadioButton>()));
                 enterEncryption(resticPath,false);init=lookup(L"WizardResticInitialize").try_as<ToggleSwitch>();
                 require(init&&!init.IsEnabled()&&!init.IsOn()&&!lookup(L"WizardResticPasswordConfirm")&&!lookup(L"WizardResticCompression"));
                 wizard->next();require(wizard->step()==S::Encryption);
                 setPassword(L"WizardResticPassword",L"synthetic-native-unlock");wizard->next();require(wizard->step()==S::Folder);++cases;
-                step=6;open(true,std::nullopt,legacy.wstring());wizard->next();
+                step=6;predicate=0;open(true,std::nullopt,legacy.wstring());wizard->next();
                 require(wizard->step()==S::Family&&!wizard->error().empty()&&!wizard->family());++cases;
                 require(detachedCalls==0&&readBytes(cloudPath)==before&&readBytes(resticPath)==beforeRestic&&readBytes(legacy)==legacyBefore);
             }
         }
         // Exercise actual one-shot mode admission without running the agent.
-        step=7;
+        step=7;predicate=0;
         const auto priorConfigured=savedWorkspaceConfigured;const auto priorFamily=processorFamily;
         savedWorkspaceConfigured=true;processorFamily=F::CloudSync;
         auto index=(smokeDirectory/L"family-index").wstring(),rootPath=local.wstring();
@@ -130,7 +137,7 @@ winrt::fire_and_forget smoke_family_wizard_only(){
     if(n&&n<32768){
         auto file=CreateFileW(resultPath,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(file!=INVALID_HANDLE_VALUE){
-            auto data=std::string(passed?"PASS:":"FAIL:")+" family_ui cases="+std::to_string(cases)+" stage="+std::to_string(step)+" dpi="+std::to_string(dpi)+"\n";
+            auto data=std::string(passed?"PASS:":"FAIL:")+" family_ui cases="+std::to_string(cases)+" stage="+std::to_string(step)+" dpi="+std::to_string(dpi)+" predicate="+std::to_string(failedPredicate)+" last="+std::to_string(predicate)+"\n";
             DWORD written=0;const bool ok=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
             CloseHandle(file);passed=passed&&ok;
         }else passed=false;

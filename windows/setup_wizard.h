@@ -2030,7 +2030,7 @@ private:
             panel.Children().Append(raw_text(hstring(ui::chinese()?L"Restic 原生加密（必需）":L"Native Restic encryption (required)"),16,true));
             resticInitializeToggle_=make_toggle(ui::chinese()?L"初始化新的空仓库":L"Initialize a new empty repository",restic_initialize_);resticInitializeToggle_.IsEnabled(editable&&!initial_.configured);
             Automation::AutomationProperties::SetAutomationId(resticInitializeToggle_,L"WizardResticInitialize");panel.Children().Append(resticInitializeToggle_);
-            resticInitializeToggle_.Toggled([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock();self&&self->resticInitializeToggle_){self->capture_controls();self->render();}});
+            resticInitializeToggle_.Toggled([weak=weak_from_this(),generation=render_generation_](auto const& sender,auto&&){if(auto self=weak.lock();self&&self->active_&&self->render_generation_==generation&&self->resticInitializeToggle_&&sender==self->resticInitializeToggle_&&self->resticInitializeToggle_.IsOn()!=self->restic_initialize_){self->capture_controls();self->render();}});
             resticPasswordBox_=password_box(L"WizardResticPassword",ui::chinese()?L"仓库密码":L"Repository password",restic_password_);
             if(restic_initialize_){
                 resticConfirmBox_=password_box(L"WizardResticPasswordConfirm",ui::chinese()?L"确认仓库密码":L"Confirm repository password",restic_confirm_);
@@ -2046,7 +2046,7 @@ private:
             cryptEnable_=make_toggle(ui::chinese()?L"启用文件内容加密":L"Encrypt file contents",cloudsync_encrypt_);cryptEnable_.IsEnabled(editable&&!cloudsync_existing_&&driver_mode_!=Mode::Server);
             if(driver_mode_==Mode::Server)panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"此服务器连接尚未开放内容加密配置。":L"This server connection does not expose content encryption configuration.")));panel.Children().Append(cryptEnable_);
             Automation::AutomationProperties::SetAutomationId(cryptEnable_,L"WizardContentEncryption");
-            cryptEnable_.Toggled([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock();self&&self->cryptEnable_){self->capture_controls();self->render();}});
+            cryptEnable_.Toggled([weak=weak_from_this(),generation=render_generation_](auto const& sender,auto&&){if(auto self=weak.lock();self&&self->active_&&self->render_generation_==generation&&self->cryptEnable_&&sender==self->cryptEnable_&&self->cryptEnable_.IsOn()!=self->cloudsync_encrypt_){self->capture_controls();self->render();}});
             if(cloudsync_existing_){panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"已有配置的加密设置和密钥引用保持不变。":L"The existing configuration's encryption setting and key references are preserved.")));}
             else if(cloudsync_encrypt_){cloudsyncPasswordBox_=password_box(L"WizardContentPassword",ui::chinese()?L"内容加密密码":L"Content encryption password",cloudsync_password_);cloudsyncConfirmBox_=password_box(L"WizardContentPasswordConfirm",ui::chinese()?L"确认内容加密密码":L"Confirm content encryption password",cloudsync_confirm_);}
         }

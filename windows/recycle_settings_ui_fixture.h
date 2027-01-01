@@ -5,7 +5,8 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
     using namespace recycle_settings_ui;
     auto lifetime=get_strong();winrt::apartment_context uiThread;
     unsigned cases=0,stage=0;UINT dpi=0;bool passed=false;
-    auto require=[](bool ok){if(!ok)throw std::runtime_error("recycle UI fixture assertion");};
+    unsigned predicate=0,failedPredicate=0;
+    auto require=[&](bool ok){++predicate;if(!ok){failedPredicate=predicate;throw std::runtime_error("recycle UI fixture assertion");}};
     try{
         require(smoke&&smokeRecycleOnly&&!smokeDirectory.empty()&&profileId.starts_with(L"smoke-")&&!child&&fs::equivalent(fs::path(local_app_data()),smokeDirectory));
         auto host=settings.Content().as<Grid>();
@@ -16,8 +17,13 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 auto actual=build_recycle_settings_page();host.Children().Append(make_vertical_scroll(actual));
                 co_await winrt::resume_after(std::chrono::milliseconds(150));co_await uiThread;
                 auto& v=recyclePage;
-                stage=1;require(v.enabled.ActualWidth()>0&&v.strategy.ActualWidth()>0&&!v.enabled.IsEnabled()&&!v.save.IsEnabled()&&!v.purge.IsEnabled()&&!v.originPicker.IsEnabled());
-                require(v.strategy.SelectedIndex()==0&&v.deleteDelay.Text()==L"4"&&v.historyWindow.Text()==L"3600");++cases;
+                stage=1;predicate=0;
+                // ScrollViewer may finish its first measure on the next UI turn.
+                v.enabled.StartBringIntoView();
+                for(int i=0;i<50&&(v.enabled.ActualWidth()<=0||v.strategy.ActualWidth()<=0);++i){host.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(v.enabled.ActualWidth()>0);require(v.strategy.ActualWidth()>0);
+                require(!v.enabled.IsEnabled());require(!v.save.IsEnabled());require(!v.purge.IsEnabled());require(!v.originPicker.IsEnabled());
+                require(v.strategy.SelectedIndex()==0);require(v.deleteDelay.Text()==L"4");require(v.historyWindow.Text()==L"3600");++cases;
                 // Synthetic scoped state mocked only at the presentation
                 // boundary, not a real provider or actual owner capability.
                 unsigned sent=0;v.savePolicy=[&]{++sent;};
@@ -25,23 +31,23 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 native.native=Presence::Present;native.route=Route::NativeRequired;native.effectiveEnabled=true;native.selectedStrategy=Strategy::NativeProvider;
                 native.canToggleOff=true;native.canSelectNative=true;native.canSelectManaged=true;
                 native.recentReactivation=RecentReactivation::NotApplicableNative;
-                stage=2;recycle_page_load(native);
+                stage=2;predicate=0;recycle_page_load(native);
                 require(v.strategy.Items().Size()==3&&v.strategy.SelectedIndex()==0&&v.strategy.IsEnabled()&&v.deleteDelay.IsEnabled()&&!v.historyWindow.IsEnabled());
                 require(v.strategy.Items().GetAt(2).as<ComboBoxItem>().IsEnabled());
                 v.strategy.SelectedIndex(2);v.deleteDelay.Text(L"7");auto draft=recycle_page_draft();
                 require(draft&&draft->strategy==Strategy::MoveToOwnedTrash&&draft->deleteDelaySeconds==7&&draft->historyRecentSeconds==3600&&sent==0);++cases;
-                stage=3;auto own=native;own.route=Route::ManagedEnabled;own.selectedStrategy=Strategy::MoveToOwnedTrash;own.policy.strategy=Strategy::MoveToOwnedTrash;
+                stage=3;predicate=0;auto own=native;own.route=Route::ManagedEnabled;own.selectedStrategy=Strategy::MoveToOwnedTrash;own.policy.strategy=Strategy::MoveToOwnedTrash;
                 own.operations.send=own.operations.restore=Evidence::Qualified;own.recentReactivation=RecentReactivation::Active;
                 recycle_page_load(own);require(v.strategy.SelectedIndex()==2&&v.historyWindow.IsEnabled()&&v.deleteDelay.IsEnabled());
                 v.historyWindow.Text(L"7200");draft=recycle_page_draft();require(draft&&draft->historyRecentSeconds==7200);++cases;
-                stage=4;own.route=Route::ManagedOff;own.effectiveEnabled=false;own.policy.requested=false;own.recentReactivation=RecentReactivation::NotApplicableDisabled;
+                stage=4;predicate=0;own.route=Route::ManagedOff;own.effectiveEnabled=false;own.policy.requested=false;own.recentReactivation=RecentReactivation::NotApplicableDisabled;
                 recycle_page_load(own);require(!v.enabled.IsOn()&&!v.historyWindow.IsEnabled()&&v.deleteDelay.IsEnabled()&&!v.purge.IsEnabled());
                 v.historyWindow.Text(L"9999");draft=recycle_page_draft();require(draft&&draft->historyRecentSeconds==3600);++cases;
-                stage=5;own.policy.strategyKnown=false;recycle_page_load(own);require(v.strategy.SelectedIndex()==-1&&!v.strategy.IsEnabled()&&!v.save.IsEnabled()&&!v.purge.IsEnabled());++cases;
+                stage=5;predicate=0;own.policy.strategyKnown=false;recycle_page_load(own);require(v.strategy.SelectedIndex()==-1&&!v.strategy.IsEnabled()&&!v.save.IsEnabled()&&!v.purge.IsEnabled());++cases;
                 // No production packing controls are altered by selecting
                 // recycle; check both origin selectors are separately visible
                 // but cannot dispatch to a fabricated inventory.
-                stage=6;require(v.originPicker.Items().Size()==2&&!v.originPicker.IsEnabled()&&sent==0);++cases;
+                stage=6;predicate=0;require(v.originPicker.Items().Size()==2&&!v.originPicker.IsEnabled()&&sent==0);++cases;
             }
         }
         dpi=GetDpiForWindow(hwnd(settings));require(cases==24&&dpi>0);passed=true;
@@ -51,7 +57,7 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
     if(n&&n<32768){
         auto file=CreateFileW(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(file!=INVALID_HANDLE_VALUE){
-            auto data=std::string(passed?"PASS:":"FAIL:")+" recycle_ui cases="+std::to_string(cases)+" stage="+std::to_string(stage)+" dpi="+std::to_string(dpi)+"\n";
+            auto data=std::string(passed?"PASS:":"FAIL:")+" recycle_ui cases="+std::to_string(cases)+" stage="+std::to_string(stage)+" dpi="+std::to_string(dpi)+" predicate="+std::to_string(failedPredicate)+" last="+std::to_string(predicate)+"\n";
             DWORD written=0;auto ok=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
             CloseHandle(file);passed=passed&&ok;
         }else passed=false;
