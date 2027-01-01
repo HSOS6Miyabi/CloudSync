@@ -219,6 +219,8 @@ english.DesktopShortcut=Create a desktop shortcut for all users
 chinesesimplified.DesktopShortcut=为所有用户创建桌面快捷方式
 english.LaunchAfterInstall=Launch CloudSync
 chinesesimplified.LaunchAfterInstall=启动 CloudSync
+english.RestartExplorerAfterInstall=Restart Windows Explorer to apply CloudSync context menu and icon changes
+chinesesimplified.RestartExplorerAfterInstall=重启 Windows 资源管理器以立即应用 CloudSync 右键菜单与图标更新
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; Flags: unchecked
@@ -269,6 +271,14 @@ Source: "selection-settings-package-guard.ps1"; DestDir: "{tmp}"; Flags: dontcop
 Source: "selection-settings-package-guard.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\unmount-drives.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Repair-UserShellShadow.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Repair-UserShellShadow.ps1"; DestDir: "{tmp}"; Flags: dontcopy
+Source: "Restart-Explorer.ps1"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef ModernMenuPackageAvailable
+Source: "{#StageDir}\CloudSync.ModernMenu.msix"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Register-ModernMenu-Unsigned.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Register-ModernMenu-Unsigned.ps1"; DestDir: "{tmp}"; Flags: dontcopy
+#endif
 #ifdef ShellPackage
 Source: "{#StageDir}\CloudSync.Shell.msix"; DestDir: "{app}"; Flags: ignoreversion
 #endif
@@ -283,6 +293,8 @@ Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: onlyifdoesntexist igno
 Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
 
 [Run]
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\Repair-UserShellShadow.ps1"" -Quiet"; Flags: runhidden waituntilterminated runasoriginaluser skipifsilent
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\Restart-Explorer.ps1"""; Description: "{cm:RestartExplorerAfterInstall}"; Flags: runhidden nowait postinstall runasoriginaluser skipifsilent unchecked
 Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--installer-launch"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 
 #include "CpuPreflight.iss.inc"
@@ -297,6 +309,8 @@ type
 var
   ShellRegistrationFailed: Boolean;
   MachineExisting: Boolean;
+  HkcuShadowCleaned: Boolean;
+  ModernMenuRegistered: Boolean;
   AdmissionHandle: THandle;
   AdmissionLocked: Boolean;
   MachineRemovalStarted: Boolean;
@@ -1657,6 +1671,119 @@ end;
 
 #include "AgentCrashDumps.iss.inc"
 
+procedure CleanUserShellShadow();
+var
+  Script, Args, Line: String;
+  ExitCode: Integer;
+  Output: TExecOutput;
+begin
+  Script := ExpandConstant('{tmp}\Repair-UserShellShadow.ps1');
+  if not FileExists(Script) then ExtractTemporaryFile('Repair-UserShellShadow.ps1');
+  if not FileExists(Script) then begin Log('CS_INSTALL hkcu_shadow_script_missing'); exit; end;
+  if CompareText(MachineBlake3(Script), '{#MachineShadowRepairHash}') <> 0 then
+  begin
+    Log('CS_INSTALL hkcu_shadow_script_mismatch');
+    exit;
+  end;
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '"';
+  ExitCode := -1;
+  try
+    if ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) and
+       (ExitCode = 0) and (not Output.Error) and (GetArrayLength(Output.StdOut) >= 1) then
+    begin
+      Line := Trim(Output.StdOut[GetArrayLength(Output.StdOut) - 1]);
+      Log('CS_INSTALL hkcu_shadow_result ' + Line);
+      if (Pos('HKCU_SHADOW_CLEANED removed=', Line) = 1) and
+         (Line <> 'HKCU_SHADOW_CLEANED removed=0') then
+        HkcuShadowCleaned := True;
+    end else
+      Log('CS_INSTALL hkcu_shadow_exit code=' + IntToStr(ExitCode));
+  except
+    Log('CS_INSTALL hkcu_shadow_exception');
+  end;
+end;
+
+#ifdef ModernMenuPackageAvailable
+function ConfigureModernMenu(Removing: Boolean): Boolean;
+var
+  Script, Args, Line, PkgPath: String;
+  ExitCode: Integer;
+  Output: TExecOutput;
+begin
+  Result := False;
+  if Removing then
+    Script := ExpandConstant('{app}\Register-ModernMenu-Unsigned.ps1')
+  else begin
+    Script := ExpandConstant('{tmp}\Register-ModernMenu-Unsigned.ps1');
+    if not FileExists(Script) then ExtractTemporaryFile('Register-ModernMenu-Unsigned.ps1');
+  end;
+  if not FileExists(Script) then begin Log('CS_MODERN_MENU script_missing'); exit; end;
+  if CompareText(MachineBlake3(Script), '{#MachineModernMenuScriptHash}') <> 0 then
+  begin
+    Log('CS_MODERN_MENU script_mismatch');
+    exit;
+  end;
+  if not Removing then
+  begin
+    PkgPath := ExpandConstant('{app}\CloudSync.ModernMenu.msix');
+    if not FileExists(PkgPath) or (CompareText(MachineBlake3(PkgPath), '{#MachineModernMenuPackageHash}') <> 0) then
+    begin
+      Log('CS_MODERN_MENU package_mismatch');
+      exit;
+    end;
+  end;
+  Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
+    '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Architecture "{#AppArch}"';
+  if Removing then
+    Args := Args + ' -Remove'
+  else begin
+    Args := Args + ' -ShellGeneration "{#ShellGeneration}"';
+#ifdef SignBuild
+    Args := Args + ' -SignedPackage';
+#endif
+  end;
+  ExitCode := -1;
+  try
+    if ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) then
+    begin
+      Line := '';
+      if (not Output.Error) and (GetArrayLength(Output.StdOut) >= 1) then
+        Line := Trim(Output.StdOut[GetArrayLength(Output.StdOut) - 1]);
+      Log('CS_MODERN_MENU exit=' + IntToStr(ExitCode) + ' status=' + Line);
+      if (ExitCode = 0) and (Pos('MODERN_MENU_REGISTERED', Line) = 1) then
+        Result := True
+      else if Removing and (ExitCode = 0) then
+        Result := True;
+    end else
+      Log('CS_MODERN_MENU start_failed');
+  except
+    Log('CS_MODERN_MENU exception');
+  end;
+end;
+#endif
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  I: Integer;
+  TargetLabel: String;
+begin
+  if (CurPageID = wpFinished) and (not WizardSilent) and
+     (MachineExisting or HkcuShadowCleaned or ModernMenuRegistered) then
+  begin
+    TargetLabel := CustomMessage('RestartExplorerAfterInstall');
+    for I := 0 to WizardForm.RunList.Items.Count - 1 do
+    begin
+      if WizardForm.RunList.ItemCaption[I] = TargetLabel then
+      begin
+        WizardForm.RunList.Checked[I] := True;
+        break;
+      end;
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   { Inno generates the uninstall log for this particular installation.
@@ -1692,6 +1819,10 @@ begin
       RaiseException(CustomMessage('AdmissionProvisionFailed'));
     end;
     ConfigureCloudSyncDumpPolicy();
+    CleanUserShellShadow();
+#ifdef ModernMenuPackageAvailable
+    ModernMenuRegistered := ConfigureModernMenu(False);
+#endif
     if (not WizardSilent) and FileExists(ExpandConstant('{tmp}\cs-witness-backup.txt')) then
       RestoreWitnessBackupInteractive();
   end;
@@ -1853,6 +1984,9 @@ begin
       Log('Confirmed machine removal could not proceed safely; file removal aborted.');
       Abort;
     end;
+#ifdef ModernMenuPackageAvailable
+    ConfigureModernMenu(True);
+#endif
   end;
   if (CurUninstallStep = usPostUninstall) and MachineRemovalStarted then
   begin

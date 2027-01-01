@@ -513,6 +513,21 @@ try {
                 if(@(Get-ChildItem -LiteralPath $manifestOut -Force).Count-ne1){throw 'Unexpected manifest generation entry'}
             }
             $installerScript="$PSScriptRoot/CloudSyncMachine.iss"
+            if(-not $residentWorker){
+                $modernArgs=@{
+                    StageDirectory=$stage
+                    Version=$version
+                    Architecture=$Architecture
+                }
+                if($cert){
+                    $modernArgs.Publisher=$cert.Subject
+                    $modernArgs.SignTool=$tool
+                    $modernArgs.SigningArguments=$signingArgs
+                }
+                $modernPkg=& "$PSScriptRoot/Build-UnsignedModernMenuPackage.ps1" @modernArgs
+                Write-Host "Built modern menu sparse MSIX: $($modernPkg.Path) (version=$($modernPkg.Version), signed=$($modernPkg.Signed))"
+                $args += '/DModernMenuPackageAvailable=1'
+            }
         }
         if($residentWorker){
             # Hold exact physical final stage and raw non-signed inputs through ISCC.
@@ -564,6 +579,12 @@ try {
                 MachineRegistrationHash=Join-Path $PSScriptRoot 'register-shell-machine.ps1'
                 MachineValidatorHash=Join-Path $PSScriptRoot 'Validate-ShellGeneration.ps1'
                 MachineAdapterHash=Join-Path $PSScriptRoot 'InstallerBlake3.ps1'
+                MachineShadowRepairHash=Join-Path $PSScriptRoot 'Repair-UserShellShadow.ps1'
+                MachineRestartExplorerHash=Join-Path $PSScriptRoot 'Restart-Explorer.ps1'
+            }
+            if(-not $residentWorker){
+                $machinePins.MachineModernMenuScriptHash=Join-Path $PSScriptRoot 'Register-ModernMenu-Unsigned.ps1'
+                $machinePins.MachineModernMenuPackageHash=Join-Path $stage 'CloudSync.ModernMenu.msix'
             }
             if($residentWorker){$machinePins.MachineRootHash6=Join-Path $stage 'CloudSyncResidentWorker.exe'}
             if($selectionReceipt){

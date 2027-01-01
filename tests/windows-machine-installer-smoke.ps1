@@ -384,7 +384,7 @@ if($SelfTest){
    }
   }
  }
- foreach($rel in @('../windows/installer/Initialize-MachineRegistration.ps1','../windows/installer/register-shell-machine.ps1','../windows/installer/Validate-ShellGeneration.ps1','../windows/installer/New-ShellGenerationManifest.ps1','windows-machine-b3-admission.ps1','windows-machine-b3-companion.ps1','windows-machine-b3-recovery-acceptance.ps1','windows-machine-installer-smoke.ps1')){
+ foreach($rel in @('../windows/installer/Initialize-MachineRegistration.ps1','../windows/installer/register-shell-machine.ps1','../windows/installer/Validate-ShellGeneration.ps1','../windows/installer/New-ShellGenerationManifest.ps1','../windows/installer/Build-UnsignedModernMenuPackage.ps1','../windows/installer/Register-ModernMenu-Unsigned.ps1','../windows/installer/Repair-UserShellShadow.ps1','../windows/installer/Restart-Explorer.ps1','windows-machine-b3-admission.ps1','windows-machine-b3-companion.ps1','windows-machine-b3-recovery-acceptance.ps1','windows-machine-installer-smoke.ps1')){
   $p=Join-Path $PSScriptRoot $rel
   if(Test-Path -LiteralPath $p){Assert-ScriptAstHygiene (Get-Content -LiteralPath $p -Raw -ErrorAction Stop) $rel;$passed++}
  }
