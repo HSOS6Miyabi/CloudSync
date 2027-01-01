@@ -18,7 +18,7 @@ if(@(Get-ChildItem -LiteralPath $Scope -Force).Count-ne0){throw 'Fresh empty syn
 $installer=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../windows/installer'))
 Assert-OrdinaryDir $installer
 $scripts=@(
- @{relative='register-shell-machine.ps1';bytes=17694;blake3='3208C384F5447EC875C7786CE3E5DA1E30D8E9C01DD1DD79698C47139D4B72D5'},
+ @{relative='register-shell-machine.ps1';bytes=17932;blake3='7C82AFB7B7F25576D6DE48F04FD545413BEB9FE53CBC537837F145E6EE085C83'},
  @{relative='Initialize-MachineRegistration.ps1';bytes=42827;blake3='26BC0F7FF0325681C4AB046DF6DEE8428962FD49C79C168ACE4DCC7BBFF24FCC'},
  @{relative='InstallerBlake3.ps1';bytes=3550;blake3='453AD556AC02924BB293D4CE1BFD67F1DE360EC77C43750DA4ADDCA7A6406EFF'}
 )

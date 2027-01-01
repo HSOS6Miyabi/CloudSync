@@ -249,6 +249,35 @@ fn checksum(data: &impl Serialize) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Historical legacy recovery regression primitive: replacement requires
+/// successful quarantine. The v2 owner never calls this automatically; damaged
+/// legacy migration and damaged SQLite authority both HOLD with originals intact.
+#[cfg(test)]
+fn restore_last_good<T>(
+    state: &Path,
+    primary: &Path,
+    damaged: anyhow::Error,
+    load: impl Fn(&Path) -> Result<T>,
+) -> Result<T> {
+    crate::db_recovery::quarantine_file(state, primary, false)
+        .with_context(|| format!("{damaged:#}; original kept, it could not be backed up"))?;
+    let backup = state.join("onedrive-v1.last-good.json");
+    if !backup.is_file() {
+        return Err(damaged);
+    }
+    let Ok(recovered) = load(&backup) else {
+        return Err(damaged);
+    };
+    fs::copy(&backup, primary).context("restore the last good OneDrive index")?;
+    crate::sync_protocol::emit_auto_repair(
+        "onedrive-index",
+        "restored-last-good-backup",
+        true,
+        "restored onedrive-v1.last-good.json",
+    );
+    Ok(recovered)
+}
+
 impl State {
     pub(super) fn open(root: &Path, state: &Path, drive: &Drive, initialize: bool) -> Result<Self> {
         Self::bind(root, state, &drive.drive_id, &drive.root_id, initialize)
@@ -335,6 +364,25 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_index_is_replaced_only_after_it_was_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("onedrive-v1.last-good.json"), b"good").unwrap();
+        let load = |p: &Path| Ok(fs::read(p)?);
+        let damaged = || anyhow::anyhow!("damaged");
+
+        let index = dir.path().join(INDEX);
+        fs::write(&index, b"bad").unwrap();
+        assert_eq!(restore_last_good(dir.path(), &index, damaged(), load).unwrap(), b"good");
+        assert_eq!(fs::read(&index).unwrap(), b"good");
+
+        // A directory can neither be quarantined nor be replaced.
+        let blocked = dir.path().join("blocked.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(restore_last_good(dir.path(), &blocked, damaged(), load).is_err());
+        assert!(blocked.is_dir());
+    }
 
     #[test]
     fn dynamic_transform_entry_equality_validate_and_layout() -> Result<()> {
@@ -552,4 +600,25 @@ mod tests {
         assert!(!root.join("state").exists());
         Ok(())
     }
+}
+
+// Separate legacy-v1 migration boundary: even a usable LKG must not silently
+// replace a damaged primary as part of an implicit format upgrade.
+#[cfg(test)]
+#[test]
+fn damaged_legacy_migration_holds_primary_and_last_good() -> Result<()> {
+    let t=tempfile::tempdir()?;
+    let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;fs::create_dir(&state)?;
+    let binding=Binding{root:root.canonicalize()?,local_id:directory_id(&root)?,
+        drive_id:"drive-1".into(),root_id:"root-1".into()};
+    let data=(binding,None::<Snapshot>,Baseline::new());
+    let lkg=serde_json::to_vec(&(checksum(&data)?,&data))?;
+    fs::write(state.join(INDEX),b"damaged legacy")?;
+    fs::write(state.join("onedrive-v1.last-good.json"),&lkg)?;
+    assert!(State::bind(&root,&state,"drive-1","root-1",false).is_err());
+    assert!(!state.join(sqlite::DB).exists());
+    assert_eq!(fs::read(state.join(INDEX))?,b"damaged legacy");
+    assert_eq!(fs::read(state.join("onedrive-v1.last-good.json"))?,lkg);
+    Ok(())
 }

@@ -1,0 +1,68 @@
+name: Warm caches
+# Builds every shared dependency layer that is missing. A push to ci.yml may be
+# cancelled by the next one. This run never is, so the layers always get saved.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - '**/Cargo.toml'
+      - .cargo/**
+      - sdk/vendor/**
+      - scripts/prewarm-deps.mjs
+      - .github/actions/**
+      - .github/workflows/warm-cache.yml
+      - windows/winapp.yaml
+  # A new stable toolchain changes every key without a push.
+  schedule:
+    - cron: '23 3,15 * * *'
+  workflow_dispatch:
+concurrency:
+  group: warm-cache
+  cancel-in-progress: false
+permissions:
+  contents: read
+# The same values as in the workflows that restore these layers.
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, windows-11-arm]
+        key: [dev, release-h3]
+        include:
+          - os: ubuntu-latest
+            key: check
+          - os: macos-latest
+            key: check
+          - os: windows-11-arm
+            key: check
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: ${{ matrix.key }}
+          warm: 'true'
+  windows-app-sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          - os: windows-11-arm
+            arch: ARM64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/configure-desktop
+        with:
+          arch: ${{ matrix.arch }}

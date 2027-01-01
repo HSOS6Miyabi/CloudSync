@@ -225,6 +225,28 @@ pub(super) fn transfer_logical(
     pp.rename_or_move_logical(s, a, b, moving)
 }
 
+/// Copy the file that was observed as `src`. A local move never gets here: it
+/// is one rename.
+fn copy_local(root: &std::path::Path, a: &str, b: &str, src: &Stat) -> Result<()> {
+    let source = crate::remote_store::local_path(root, a)?;
+    let target = crate::remote_store::local_path(root, b)?;
+    let parent = target.parent().context("missing parent")?;
+    // Copy once directly to an unpublished sibling. Going through a second
+    // temporary file would require twice the disk space and two full writes.
+    let tmp = tempfile::Builder::new()
+        .prefix(".cloudsync-serve-")
+        .tempfile_in(parent)?;
+    let mut input = cloudsync_transfer_io::file::input(&std::fs::File::open(source)?)?;
+    let bytes = std::io::copy(&mut input, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?)?;
+    drop(input);
+    tmp.as_file().sync_all()?;
+    let now = Store::Local(root.to_owned()).stat_dir_or_file(a)?;
+    ensure!(bytes == src.size && now.as_ref() == Some(src), "source changed");
+    // Not `?` alone: that error owns the temporary file and keeps it on disk.
+    tmp.persist(&target).map_err(|e| e.error)?;
+    crate::model::sync_dir(parent)
+}
+
 // Only use native operations advertised by the underlying storage driver.
 // An error after starting a native operation is never retried as a delete.
 pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> {
@@ -255,31 +277,8 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
         }
         return Ok(());
     }
-    // Copy once directly to an unpublished sibling. Going through a second
-    // temporary file would require twice the disk space and two full writes.
     if let Store::Local(root) = s {
-        let source = crate::remote_store::local_path(root, a)?;
-        let target = crate::remote_store::local_path(root, b)?;
-        let parent = target.parent().context("missing parent")?;
-        let tmp = tempfile::Builder::new()
-            .prefix(".cloudsync-serve-")
-            .tempfile_in(parent)?;
-        let mut input = cloudsync_transfer_io::file::input(&std::fs::File::open(source)?)?;
-        let bytes = std::io::copy(&mut input, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?)?;
-        drop(input);
-        tmp.as_file().sync_all()?;
-        ensure!(bytes == src.size && stat(s, a)?.as_ref() == Some(&src), "source changed");
-        tmp.persist(&target)?;
-        crate::model::sync_dir(parent)?;
-        if moving {
-            ensure!(
-                s.stat(b)?.is_some_and(|st| st.file && st.size == src.size)
-                    && s.stat(a)?.as_ref() == Some(&src),
-                "source or target changed"
-            );
-            s.delete_file(a)?;
-        }
-        return Ok(());
+        return copy_local(root, a, b, &src);
     }
     let mut copied = false;
     if let Store::Remote { op, runtime, .. } = s {
@@ -314,4 +313,207 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
         s.delete_file(a)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::preprocess::Preprocessor;
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    fn store(files: &[(&str, &str)]) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        (dir, Store::Local(root))
+    }
+    /// Every file and directory below `root`, with the files' contents.
+    fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        let mut dirs = vec![root.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+                if path.is_dir() {
+                    out.insert(name, None);
+                    dirs.push(path);
+                } else {
+                    out.insert(name, Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn refused_local_transfer_changes_nothing() {
+        let files = [("dir/a.txt", "a"), ("dir/sub/b.txt", "b"), ("file", "f"), ("other/c", "c")];
+        for moving in [false, true] {
+            for (from, to) in [
+                ("dir", "file"),
+                ("file", "dir"),
+                ("dir", "other"),
+                ("file", "file"),
+                ("file", "FILE"),
+                ("dir", "dir"),
+                ("dir", "dir/sub/dir"),
+                ("dir/sub", "dir"),
+                ("missing", "file"),
+                ("dir/a.txt", "file/a.txt"),
+                ("file", "../outside"),
+                ("file", ".cloudsync-work/file"),
+            ] {
+                let (dir, store) = store(&files);
+                let before = tree(dir.path());
+                assert!(transfer(&store, from, to, moving).is_err(), "{from} -> {to} moving={moving}");
+                assert_eq!(tree(dir.path()), before, "{from} -> {to} moving={moving}");
+            }
+        }
+    }
+
+    #[test]
+    fn local_transfer_publishes_every_byte_and_removes_only_a_moved_source() {
+        let files = [("dir/a.txt", "a"), ("dir/sub/b.txt", "bb"), ("old", "previous")];
+        for moving in [false, true] {
+            let (dir, store) = store(&files);
+            transfer(&store, "dir", "new/dir", moving).unwrap();
+            transfer(&store, "new/dir/sub/b.txt", "old", moving).unwrap();
+            let after = tree(dir.path());
+            assert_eq!(after["new/dir/a.txt"].as_deref(), Some(&b"a"[..]));
+            assert_eq!(after["old"].as_deref(), Some(&b"bb"[..]));
+            assert_eq!(after.contains_key("dir/a.txt"), !moving);
+            assert_eq!(after.contains_key("new/dir/sub/b.txt"), !moving);
+            assert!(!after.keys().any(|k| k.contains(".cloudsync-serve-")));
+        }
+    }
+
+    #[test]
+    fn source_that_changes_during_a_local_copy_is_not_published() {
+        for (name, next) in [("rewritten", Some("NEW")), ("grown", Some("old, longer")), ("removed", None)] {
+            let (dir, store) = store(&[("a", "old"), ("b", "previous")]);
+            let Store::Local(root) = &store else { unreachable!() };
+            let source = root.join("a");
+            let observed = stat(&store, "a").unwrap().unwrap();
+            match next {
+                Some(text) => {
+                    fs::write(&source, text).unwrap();
+                    let file = fs::File::options().write(true).open(&source).unwrap();
+                    file.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+                }
+                None => fs::remove_file(&source).unwrap(),
+            }
+            let before = tree(dir.path());
+            assert!(copy_local(root, "a", "b", &observed).is_err(), "{name}");
+            assert_eq!(tree(dir.path()), before, "{name}");
+        }
+    }
+
+    // One logical file may be stored as several objects. What the destination
+    // had before must not remain readable as part of the new file.
+    #[test]
+    fn logical_transfer_replaces_every_object_of_the_destination() {
+        let payload = |n: usize, seed: usize| (0..n).map(|i| ((i * 7 + seed) % 251) as u8).collect::<Vec<_>>();
+        let split_as = |mode| [
+            ("transform_split_mode", mode),
+            ("transform_split_threshold_bytes", "1024"),
+            ("transform_split_part_bytes", "1024"),
+        ];
+        let (split, folder) = (split_as("rclone"), split_as("openlist"));
+        let text = |n: usize, c: &str| c.repeat(n).into_bytes();
+        let cases = [
+            ("fewer parts", &split[..], payload(2500, 1), payload(5500, 2)),
+            ("whole over split", &split[..], payload(900, 1), payload(5500, 2)),
+            ("split over whole", &split[..], payload(2500, 1), payload(900, 2)),
+            ("folder of parts", &folder[..], payload(2500, 1), payload(5500, 2)),
+            ("whole over folder", &folder[..], payload(900, 1), payload(5500, 2)),
+            ("compressed over compressed", &[("transform_compress", "zstd")][..], text(5000, "a"), text(90_000, "b")),
+            ("plain over compressed", &[("transform_compress", "zstd")][..], payload(20, 1), text(90_000, "b")),
+            ("compressed over plain", &[("transform_compress", "zstd")][..], text(5000, "a"), payload(20, 2)),
+        ];
+        let mut wrong = Vec::new();
+        for (name, options, new, old) in cases {
+            for operation in ["put", "copy", "move"] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut config = crate::remote_store::Config {
+                    backend: "local".into(),
+                    options: BTreeMap::from([("root".into(), dir.path().to_str().unwrap().into())]),
+                    credentials: BTreeMap::new(),
+                };
+                let store = config.open().unwrap();
+                config.options.extend(options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+                let pp = Preprocessor::load(&config, &Default::default(), &store, "").unwrap();
+                let stage = tempfile::NamedTempFile::new().unwrap();
+                for (path, bytes) in [("new.txt", &new), ("old.txt", &old)] {
+                    fs::write(stage.path(), bytes).unwrap();
+                    pp.write_logical_file(&store, path, stage.path()).unwrap();
+                }
+                let moving = operation == "move";
+                let done = if operation == "put" {
+                    fs::write(stage.path(), &new).unwrap();
+                    pp.write_logical_file(&store, "old.txt", stage.path())
+                } else {
+                    transfer_logical(&store, &pp, "new.txt", "old.txt", moving)
+                };
+                let read = |path: &str| -> Option<Vec<u8>> {
+                    let size = pp.stat_logical(&store, path).ok()??.size;
+                    pp.read_logical_range(&store, path, 0, size).ok().map(|b| b.to_vec())
+                };
+                let (from, to) = (read("new.txt"), read("old.txt"));
+                let expected = match done {
+                    Ok(()) => to.as_ref() == Some(&new) && from.is_some() != moving,
+                    Err(_) => from.as_ref() == Some(&new) && to.as_ref() == Some(&old),
+                };
+                if !expected {
+                    wrong.push(format!("{name}, {operation}: {:?}", done.map_err(|e| e.to_string())));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn overwriting_repairs_a_file_whose_parts_no_longer_fit() {
+        // Older versions left this behind when a small file replaced a split one.
+        let (dir, store) = store(&[("a.txt", "whole file"), ("a.txt.rclone_chunk.001", "old part"), ("a.txt.rclone_chunk.002", "x")]);
+        let config = crate::remote_store::Config {
+            backend: "local".into(),
+            options: BTreeMap::from([
+                ("root".into(), dir.path().to_str().unwrap().into()),
+                ("transform_split_mode".into(), "rclone".into()),
+            ]),
+            credentials: BTreeMap::new(),
+        };
+        let pp = Preprocessor::load(&config, &Default::default(), &store, "").unwrap();
+        assert!(pp.stat_logical(&store, "a.txt").is_err());
+        let stage = tempfile::NamedTempFile::new().unwrap();
+        fs::write(stage.path(), "new").unwrap();
+        pp.write_logical_file(&store, "a.txt", stage.path()).unwrap();
+        assert_eq!(tree(dir.path()), BTreeMap::from([("a.txt".to_owned(), Some(b"new".to_vec()))]));
+    }
+
+    #[test]
+    fn half_finished_logical_move_restores_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::remote_store::Config {
+            backend: "local".into(),
+            options: BTreeMap::from([("root".into(), dir.path().to_str().unwrap().into())]),
+            credentials: BTreeMap::new(),
+        };
+        let store = config.open().unwrap();
+        config.options.insert("transform_compress".into(), "zstd".into());
+        let pp = Preprocessor::load(&config, &Default::default(), &store, "").unwrap();
+        let stage = tempfile::NamedTempFile::new().unwrap();
+        fs::write(stage.path(), "text ".repeat(4000)).unwrap();
+        pp.write_logical_file(&store, "a.txt", stage.path()).unwrap();
+        // The data object can move, its metadata object cannot.
+        fs::create_dir(dir.path().join("b.txt.json")).unwrap();
+        let before = tree(dir.path());
+        assert!(transfer_logical(&store, &pp, "a.txt", "b.txt", true).is_err());
+        assert_eq!(tree(dir.path()), before);
+    }
 }

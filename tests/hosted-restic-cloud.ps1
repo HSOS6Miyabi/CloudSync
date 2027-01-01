@@ -9,11 +9,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 & "$PSScriptRoot/hosted-core-temp.ps1"
 if ($env:TEMP -match '(^|[\\/])AppData([\\/]|$)') { throw 'Sync roots require TEMP outside AppData' }
-$target = switch ($env:RUNNER_ARCH) {
-    'ARM64' { 'aarch64-pc-windows-msvc' }
-    'X64' { 'x86_64-pc-windows-msvc' }
-    default { throw 'Unexpected Windows runner architecture' }
-}
+if ($env:RUNNER_ARCH -notin 'X64','ARM64') { throw 'Unexpected Windows runner architecture' }
 $env:CLOUDSYNC_CFAPI_TEST='1'
 $env:CLOUDSYNC_USN_ACCESS='off'
 # The desktop OS must also prove Explorer registration. Server runners may
@@ -26,9 +22,9 @@ if ($Case -eq 'Hydration') {
     $selector=@('--test','restic_pause_reconnect')
     $test='mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit'
 }
-Write-Host "Restic Windows Cloud Files $target $test"
+Write-Host "Restic Windows Cloud Files $env:RUNNER_ARCH $test"
 $log = Join-Path $env:TEMP 'restic-result.txt'
-cargo test --locked --target $target @selector -- $test --ignored --exact --nocapture --test-threads=1 --color never |
+cargo test --locked @selector -- $test --ignored --exact --nocapture --test-threads=1 --color never |
     Tee-Object -FilePath $log
 if ($LASTEXITCODE -ne 0) {
     $code=$LASTEXITCODE

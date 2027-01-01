@@ -1,6 +1,6 @@
 //! Structured, thread-local adapter for SDK callbacks with borrowed inputs.
 //! Pending yields a coroutine stack, never a worker thread.
-use corosensei::{Coroutine, CoroutineResult, ScopedCoroutine, Yielder};
+use crate::coroutine::{Coroutine, CoroutineResult, ScopedCoroutine, Yielder};
 use futures_util::future::{join_all, LocalBoxFuture};
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
@@ -91,13 +91,35 @@ fn drive<F: Future>(future: F, (y, mut wake): Frame) -> F::Output {
 /// A positional read/write has no visitor or progress callback. Avoid
 /// allocating another coroutine stack per buffer in sequential CLI copies.
 /// File operations inside a task always suspend their current stack.
+///
+/// Only for futures completed by the file backend. Its io_uring reactor and
+/// the Windows completion port run on their own threads and never need the
+/// caller, so parking is safe on any thread: a plain one, a worker of some
+/// other Tokio runtime, or a worker of the transfer reactor itself. Sockets
+/// and timers lack that property and must keep using `wait`, which refuses to
+/// block a thread that already drives a runtime.
 pub(super) fn wait_file<F: Future>(future: F) -> F::Output {
     if in_task() {
         return wait(future);
     }
-    super::runtime()
-        .expect("transfer reactor unavailable")
-        .block_on(future)
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    // Inside a Tokio task the channel operations would spend that task's
+    // cooperative budget. Once it is gone the wakeup is deferred until the
+    // task yields, which cannot happen while this frame is parked.
+    let mut future = std::pin::pin!(tokio::task::unconstrained(future));
+    loop {
+        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+        std::thread::park();
+    }
 }
 
 /// Poll a provider future on the owning reactor. It may in turn invoke a
@@ -263,6 +285,67 @@ mod tests {
         });
         assert_eq!(result, 17);
         assert!(!in_task());
+    }
+
+    // Synchronous public APIs (Server::open, workspace scans) read files and
+    // may be called by an embedder from its own async code.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn synchronous_file_io_completes_on_threads_that_already_drive_a_runtime() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+        // Far more operations than Tokio's 128 per-poll budget, in one poll.
+        const OPS: usize = 400;
+        fn round_trip(label: &str) {
+            let path = std::env::temp_dir()
+                .join(format!("transfer-io-nested-{label}-{}", std::process::id()));
+            let file = std::fs::File::options()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mut writer = crate::file::Writer::new(&file, 0).unwrap();
+            for i in 0..OPS {
+                writer.write_all(&(i as u32).to_le_bytes()).unwrap();
+            }
+            let mut reader = crate::file::Reader::new(&file, 0).unwrap();
+            for i in 0..OPS {
+                let mut word = [0; 4];
+                reader.read_exact(&mut word).unwrap();
+                assert_eq!(u32::from_le_bytes(word), i as u32);
+            }
+            drop((reader, writer, file));
+            std::fs::remove_file(path).unwrap();
+        }
+        // A lost wakeup would hang, so observe completion from outside.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async { round_trip("current") });
+            // Occupy every transfer worker at once: nobody is left to help.
+            let rt = crate::runtime().unwrap();
+            let workers = rt.metrics().num_workers();
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(workers));
+            let jobs: Vec<_> = (0..workers)
+                .map(|i| {
+                    let gate = gate.clone();
+                    rt.spawn(async move {
+                        gate.wait();
+                        round_trip(&format!("worker{i}"));
+                    })
+                })
+                .collect();
+            for job in jobs {
+                rt.block_on(job).unwrap();
+            }
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("nested file I/O stalled or panicked");
     }
 
     #[test]

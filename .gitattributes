@@ -1,0 +1,25 @@
+# Check out the same bytes on every system, whatever core.autocrlf says.
+# text=auto leaves the few blobs already committed with CR exactly as they are.
+* text=auto eol=lf
+
+# BLAKE3 and length pins of installer and Explorer scripts cover CRLF bytes:
+# tests/windows-{machine,generation}-stream-hash.ps1,
+# tests/windows-explorer-*-controller.ps1.
+*.ps1 text=auto eol=crlf
+*.psd1 text=auto eol=crlf
+*.psm1 text=auto eol=crlf
+*.cmd text=auto eol=crlf
+*.bat text=auto eol=crlf
+
+# Never guess from content: certificates, models and fixtures are hashed.
+*.der binary
+*.dll binary
+*.exe binary
+*.ico binary
+*.jar binary
+*.jpg binary
+*.onnx binary
+*.png binary
+*.pt binary
+*.ttf binary
+*.wasm binary

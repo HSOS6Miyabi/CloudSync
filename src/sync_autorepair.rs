@@ -18,8 +18,7 @@
 //!    Classifies errors across every driver into fixed [`ErrorKind`] buckets
 //!    and applies circuit-broken automatic recovery (transient lock retries,
 //!    token/session refreshes, stale delta cursor resets, SQLite busy waits,
-//!    orphaned `work/*.tmp` cleanup, concurrency pressure step-down, config
-//!    hot-reload, one-shot read-only upload verification, and Explorer badge
+//!    concurrency pressure step-down, config hot-reload, one-shot read-only upload verification, and Explorer badge
 //!    re-settlement). Non-recoverable or user-decision errors return
 //!    [`RepairDecision::Escalate`] with zero destructive mutation.
 //!
@@ -30,7 +29,6 @@
 use crate::remote_store::Config;
 use crate::sync_protocol;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -120,165 +118,122 @@ fn onedrive_json_crypt_marker(mut reader: impl std::io::Read) -> std::io::Result
     }
 }
 
-/// Read-only check across known workspace SQLite indexes in `state_dir` for
-/// evidence of encrypted files or active legacy encryption bindings.
-///
-/// Conservative on read error: returns `true` (fail-closed) only if an index
-/// file actually exists and either records encrypted rows or cannot be proven
-/// free of encrypted rows. If no index file exists yet, returns `false`.
+/// Read-only check of the known workspace indexes in `state_dir` for encrypted
+/// files. Config repair may strip encryption options when this is `false`, so
+/// only a readable index without such rows, or no index at all, gives `false`.
+/// A locked, corrupt or otherwise unqueryable index counts as encrypted.
 pub fn workspace_has_encrypted_files(state_dir: Option<&Path>) -> bool {
     let Some(dir) = state_dir else {
         return false;
     };
-    if !dir.is_dir() {
-        return false;
-    }
-    // Independent LKG encryption evidence is still a protective barrier.
-    // OneDrive v2 SQL is authoritative once present; legacy JSON is only
-    // inspected before migration, never as a fallback for a damaged DB.
-    if let Some(lkg) = crate::db_recovery::load_lkg_meta(dir) {
-        if lkg.has_encrypted_files {
-            return true;
-        }
+    encryption_evidence(dir).unwrap_or(true)
+}
+
+fn encryption_evidence(dir: &Path) -> Result<bool> {
+    // Independent LKG evidence outlives a damaged index. OneDrive's v2
+    // SQLite authority supersedes the old JSON, but never a damaged main DB.
+    if crate::db_recovery::lkg_encryption_evidence(dir) {
+        return Ok(true);
     }
     let od_db=dir.join(crate::onedrive::SQLITE_INDEX_NAME);
     let od_exists=match fs::symlink_metadata(&od_db){
-        Ok(m)=>{if !m.is_file()||m.file_type().is_symlink(){return true;}true},
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,Err(_)=>return true,
+        Ok(m)=>{anyhow::ensure!(m.is_file()&&!m.file_type().is_symlink(),"OneDrive index is not an ordinary file");true},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+        Err(e)=>return Err(e.into()),
     };
     if od_exists {
-        let Ok(db)=Connection::open_with_flags(&od_db,
-            OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX) else{return true};
-        let _=db.busy_timeout(Duration::from_millis(500));
-        let identity=db.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0));
-        if !matches!(identity,Ok(0x43534f44)){return true;}
-        // Unknown or malformed row is protected; stable field parsing, not
-        // substring matching arbitrary file text. No repair or file mutation.
+        let db=crate::db_recovery::open_read_only(&od_db)?;
+        db.busy_timeout(Duration::from_millis(500))?;
+        anyhow::ensure!(db.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0))?==0x43534f44
+            &&db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0))?==2,
+            "unexpected OneDrive SQLite authority");
+        // Missing/malformed authority or expected tables is protected. Query
+        // an actual row in singleton tables; never trust unknown schema as plain.
+        anyhow::ensure!(db.query_row("SELECT count(*) FROM authority WHERE singleton=1 AND generation>0",[],|r|r.get::<_,i64>(0))?==1
+            &&db.query_row("SELECT count(*) FROM snapshot WHERE singleton=1",[],|r|r.get::<_,i64>(0))?==1
+            &&db.query_row("SELECT count(*)>=0 FROM remote_item",[],|r|r.get::<_,bool>(0))?,
+            "incomplete OneDrive SQLite authority");
         let encrypted=db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM baseline WHERE CASE WHEN json_valid(entry)=0 THEN 1 ELSE instr(coalesce(json_extract(entry,'$.stored_codec'),''),'crypt')>0 END)",
-            [],|r|r.get::<_,bool>(0));
-        if encrypted.unwrap_or(true){return true;}
-    }
-    let od_state = dir.join("onedrive-v1.json");
-    if !od_exists && od_state.is_file() {
-        match fs::File::open(&od_state) {
-            Ok(file) => {
-                if onedrive_json_crypt_marker(file).unwrap_or(true) {
-                    return true;
-                }
+            "SELECT EXISTS(SELECT 1 FROM baseline WHERE CASE WHEN NOT ifnull(json_valid(entry),0) THEN 1
+             WHEN json_type(entry,'$.stored_codec') NOT IN ('text','null') THEN 1
+             ELSE instr(coalesce(json_extract(entry,'$.stored_codec'),''),'crypt')>0 END)",
+            [],|r|r.get::<_,bool>(0))?;
+        if encrypted{return Ok(true);}
+    } else {
+        // Sidecars without the main index are unknown state, never no evidence.
+        for suffix in ["-wal","-shm","-journal"] {
+            if dir.join(format!("{}{suffix}",crate::onedrive::SQLITE_INDEX_NAME)).try_exists()?{
+                return Ok(true);
             }
-            Err(_) => return true,
+        }
+        match fs::File::open(dir.join("onedrive-v1.json")) {
+            Ok(file)=>{if onedrive_json_crypt_marker(file)?{return Ok(true);}},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
         }
     }
-    let candidates = [
-        ("wps-sync.db", "wps_base", "wps_meta"),
-        ("onedrive.db", "baseline", "meta"),
-        ("google-drive.db", "baseline", "binding"),
-        ("direct.db", "direct_files", "meta"),
-    ];
-    for (file, base_table, meta_table) in candidates {
+    for (file, base_table, column, meta_table) in [
+        ("wps-sync.db", "wps_base", "data", Some("wps_meta")),
+        ("onedrive.db", "baseline", "record", Some("meta")),
+        ("google-drive.db", "baseline", "record", None),
+        ("direct.db", "direct_files", "entry", Some("meta")),
+    ] {
         let path = dir.join(file);
-        if !path.is_file() {
-            continue;
+        if path.try_exists()? && index_has_encrypted_files(&path, base_table, column, meta_table)? {
+            return Ok(true);
         }
-        let Ok(db) = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
-            // Index exists but unreadable right now -> assume protected.
-            return true;
-        };
-        let _ = db.busy_timeout(Duration::from_millis(500));
-        // Check metadata tables for active encryption fingerprints.
-        let has_meta: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [meta_table],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        // O(1) fast path: check maintained `has_encrypted_files_v1` flag first.
-        if has_meta && matches!(meta_table, "wps_meta" | "meta") {
-            let cached_flag: Option<String> = db
-                .query_row(
-                    &format!("SELECT value FROM {meta_table} WHERE key='has_encrypted_files_v1'"),
-                    [],
-                    |r| r.get(0),
-                )
-                .ok();
-            if let Some(flag) = cached_flag {
-                if flag == "1" {
-                    return true;
-                }
-                if flag == "0" {
-                    continue;
-                }
+    }
+    Ok(false)
+}
+
+fn index_has_encrypted_files(
+    path: &Path,
+    base_table: &str,
+    column: &str,
+    meta_table: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let db = crate::db_recovery::open_read_only(path)?;
+    db.busy_timeout(Duration::from_millis(500))?;
+    let exists = |sql: &str| db.query_row(&format!("SELECT EXISTS({sql})"), [], |r| r.get::<_, bool>(0));
+    let has_table = |name: &str| {
+        exists(&format!("SELECT 1 FROM sqlite_master WHERE type='table' AND name='{name}'"))
+    };
+    if let Some(meta) = meta_table {
+        if has_table(meta)? {
+            if exists(&format!(
+                "SELECT 1 FROM {meta} WHERE (key='has_encrypted_files_v1' AND value<>'0')
+                    OR (key='transform_fingerprint' AND value LIKE '%crypt%')"
+            ))? {
+                return Ok(true);
             }
-            let fp_hit: bool = db
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {meta_table} WHERE \
-                         key='transform_fingerprint' AND value!='off' AND value LIKE '%crypt%')"
-                    ),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if fp_hit {
-                return true;
-            }
-        }
-        // Check baseline table rows for stored_codec mentioning crypt.
-        let has_base: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [base_table],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if has_base {
-            let col = match base_table {
-                "wps_base" => "data",
-                "direct_files" => "entry",
-                _ => "record",
-            };
-            let found: bool = db
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {base_table} WHERE {col} LIKE '%\"stored_codec\":\"%crypt%\"%' OR {col} LIKE '%\"stored_codec\": \"%crypt%\"%')"
-                    ),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if found {
-                return true;
-            }
-        }
-        // Check Direct one-way AND bidirectional transform ledgers if present.
-        for tx_table in ["direct_oneway_transform_v1", "direct_bidirectional_transform_v1"] {
-            let has_tx: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [tx_table],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if has_tx {
-                let found: bool = db
-                    .query_row(
-                        &format!("SELECT EXISTS(SELECT 1 FROM {tx_table} WHERE codec LIKE '%crypt%')"),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                if found {
-                    return true;
-                }
+            // The flag is written when the index opens, so it can miss files
+            // encrypted since. Their key is recorded before the first of them:
+            // without a key the flag is proof, and large plain indexes stay O(1).
+            if exists(&format!("SELECT 1 FROM {meta} WHERE key='has_encrypted_files_v1'"))?
+                && !exists(&format!(
+                    "SELECT 1 FROM {meta} WHERE key IN ('crypt_key_fingerprint_v1','crypt_key_fingerprint')"
+                ))?
+            {
+                return Ok(false);
             }
         }
     }
-    false
+    // A row that is not JSON cannot be shown to be plain.
+    if has_table(base_table)?
+        && exists(&format!(
+            "SELECT 1 FROM {base_table} WHERE NOT ifnull(json_valid({column}),0)
+                OR {column} LIKE '%\"stored_codec\":\"%crypt%\"%' OR {column} LIKE '%\"stored_codec\": \"%crypt%\"%'"
+        ))?
+    {
+        return Ok(true);
+    }
+    // Direct records codecs in its one-way and bidirectional ledgers.
+    for ledger in ["direct_oneway_transform_v1", "direct_bidirectional_transform_v1"] {
+        if has_table(ledger)? && exists(&format!("SELECT 1 FROM {ledger} WHERE codec LIKE '%crypt%'"))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns true when a single-file sync error can safely be isolated (skipping
@@ -353,25 +308,29 @@ fn backup_storage_config(
     Ok(backup_path)
 }
 
-fn prune_old_backups(state_dir: &Path) {
-    let Ok(rd) = fs::read_dir(state_dir) else {
-        return;
-    };
-    let mut backups: Vec<PathBuf> = rd
+/// Config backups in `state_dir`, oldest first. Tags are `secs-pid-sequence`
+/// numbers: as text, sequence 10 would sort before 9.
+pub(crate) fn config_backups(state_dir: &Path) -> Vec<PathBuf> {
+    let mut backups: Vec<(Vec<u64>, PathBuf)> = fs::read_dir(state_dir)
+        .into_iter()
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("repaired-config-backup-") && n.ends_with(".json"))
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let tag = name.to_str()?.strip_prefix("repaired-config-backup-")?.strip_suffix(".json")?;
+            Some((tag.split('-').map(|n| n.parse().ok()).collect::<Option<_>>()?, e.path()))
         })
         .collect();
-    if backups.len() < MAX_STAGING_BACKUP_FILES {
-        return;
-    }
     backups.sort();
-    let remove_count = backups.len().saturating_sub(MAX_STAGING_BACKUP_FILES - 1);
-    for old in backups.into_iter().take(remove_count) {
+    backups.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Keep `newest` and the most recent others.
+fn prune_old_backups(state_dir: &Path, newest: &Path) {
+    let mut backups = config_backups(state_dir);
+    backups.retain(|path| path != newest);
+    let keep = MAX_STAGING_BACKUP_FILES - 1;
+    for old in &backups[..backups.len().saturating_sub(keep)] {
         let _ = fs::remove_file(old);
     }
 }
@@ -389,6 +348,15 @@ fn write_config_atomic(storage_path: &Path, config: &Config) -> Result<()> {
         .context("create temporary file for repaired storage config")?;
     tmp.as_file_mut().write_all(&data)?;
     tmp.as_file().sync_all()?;
+    // Check while the original is still in place: a rejected candidate must
+    // not already have replaced it.
+    let reread = Config::read(tmp.path()).context("verify repaired storage config")?;
+    anyhow::ensure!(
+        reread.backend == config.backend
+            && reread.options == config.options
+            && reread.credentials == config.credentials,
+        "repaired storage config readback differs from candidate"
+    );
     tmp.persist(storage_path)
         .map_err(|e| e.error)
         .context("atomically replace repaired storage config")?;
@@ -1102,18 +1070,10 @@ pub fn auto_repair_storage_config_inner(
                 raw_bytes.len() <= 1024 * 1024,
                 "original storage config exceeds 1 MiB backup limit"
             );
-            let _backup = backup_storage_config(storage_path, state_dir, &raw_bytes)?;
+            let backup = backup_storage_config(storage_path, state_dir, &raw_bytes)?;
             write_config_atomic(storage_path, &candidate)?;
-            let reread = Config::read(storage_path)
-                .with_context(|| format!("verify repaired config readback: {}", storage_path.display()))?;
-            anyhow::ensure!(
-                reread.backend == candidate.backend
-                    && reread.options == candidate.options
-                    && reread.credentials == candidate.credentials,
-                "repaired storage config readback differs from candidate"
-            );
             if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
-                prune_old_backups(dir);
+                prune_old_backups(dir, &backup);
             }
         }
         *caller_config = candidate;
@@ -1512,49 +1472,6 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
     }
 }
 
-/// Delete ONLY orphaned temporary staging files (`*.tmp`) inside
-/// `<state_dir>/work` older than `min_age`. Never touches SQLite databases,
-/// WAL/SHM files, upload journals, `wps-upload-history-v1`, or request files.
-pub fn prune_orphaned_staging_temps(state_dir: &Path, min_age: Duration) -> usize {
-    let work = state_dir.join("work");
-    if !work.is_dir() {
-        return 0;
-    }
-    let now = SystemTime::now();
-    let Ok(rd) = fs::read_dir(&work) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if !lower.ends_with(".tmp") && !lower.starts_with(".tmp") {
-            continue;
-        }
-        if lower.contains(".db") || lower.contains("lock") || lower.contains("journal") {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            continue;
-        }
-        let old_enough = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age >= min_age);
-        if old_enough && fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
 struct BudgetState {
     count: u32,
     window_start: Instant,
@@ -1563,15 +1480,13 @@ struct BudgetState {
 /// Per-daemon bounded auto-repair state machine with circuit breakers.
 pub struct AutoRepair {
     backend: String,
-    state_dir: PathBuf,
     budgets: HashMap<ErrorKind, BudgetState>,
 }
 
 impl AutoRepair {
-    pub fn new(backend: impl Into<String>, state_dir: PathBuf) -> Self {
+    pub fn new(backend: impl Into<String>, _state_dir: PathBuf) -> Self {
         Self {
             backend: backend.into(),
-            state_dir,
             budgets: HashMap::new(),
         }
     }
@@ -1657,17 +1572,12 @@ impl AutoRepair {
                 }
             }
             ErrorKind::IndexBusyOrDiskStaging => {
-                let pruned = prune_orphaned_staging_temps(&self.state_dir, Duration::from_secs(600));
                 if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(120)) {
                     sync_protocol::emit_auto_repair(
                         kind.key(),
-                        if pruned > 0 {
-                            "pruned-temp-and-retry"
-                        } else {
-                            "wait-sqlite-busy"
-                        },
+                        "wait-sqlite-busy",
                         true,
-                        &format!("{}: attempt {attempt}/2 pruned={pruned}", self.backend),
+                        &format!("{}: attempt {attempt}/2", self.backend),
                     );
                     RepairDecision::RetryAfter {
                         kind,
@@ -1835,7 +1745,7 @@ pub fn backup_and_remove_stale_file(path: &Path, state_dir: Option<&Path>, label
 /// `should_stop()` becomes true, or when `repair_fn` declines to retry.
 pub fn open_with_repair_retry<T, F, R, S>(
     backend: &str,
-    state_dir: Option<&Path>,
+    _state_dir: Option<&Path>,
     max_attempts: u32,
     mut should_stop: S,
     mut open_fn: F,
@@ -1855,11 +1765,6 @@ where
                 let kind = classify_error(&err);
                 if attempt >= total || kind == ErrorKind::HoldUserAction || should_stop() {
                     return Err(err);
-                }
-                if kind == ErrorKind::IndexBusyOrDiskStaging {
-                    if let Some(dir) = state_dir {
-                        let _ = prune_orphaned_staging_temps(dir, Duration::from_secs(300));
-                    }
                 }
                 if !repair_fn(kind, &err, attempt) {
                     return Err(err);
@@ -1889,6 +1794,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::collections::BTreeMap;
 
     #[test]
@@ -2044,17 +1950,6 @@ mod tests {
     #[test]
     fn classify_and_circuit_break_all_categories() {
         let dir = tempfile::tempdir().unwrap();
-        let work = dir.path().join("work");
-        fs::create_dir_all(&work).unwrap();
-        let stale_tmp = work.join("orphan.tmp");
-        let keep_db = work.join("keep.db.tmp");
-        fs::write(&stale_tmp, b"tmp").unwrap();
-        fs::write(&keep_db, b"db").unwrap();
-
-        assert_eq!(prune_orphaned_staging_temps(dir.path(), Duration::ZERO), 1);
-        assert!(!stale_tmp.exists());
-        assert!(keep_db.exists());
-
         let mut ar = AutoRepair::new("wps", dir.path().to_path_buf());
         let lock_err = anyhow::anyhow!("local file changed since scan");
         assert!(matches!(ar.plan(&lock_err), RepairDecision::RetryAfter { kind: ErrorKind::TransientLocalLockOrRace, .. }));
@@ -2291,4 +2186,187 @@ mod tests {
         assert_eq!(cfg2.options["check_seconds"], "10");
         assert_eq!(Config::read(&storage).unwrap().options["check_seconds"], "10");
     }
+
+    fn wps_index(dir: &Path, meta: &[(&str, &str)], row: &str) -> PathBuf {
+        let path = dir.join("wps-sync.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE wps_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE wps_base(path TEXT PRIMARY KEY, data TEXT NOT NULL) WITHOUT ROWID;",
+        )
+        .unwrap();
+        db.execute("INSERT INTO wps_base VALUES('a.bin',?1)", [row]).unwrap();
+        for (key, value) in meta {
+            db.execute("INSERT INTO wps_meta VALUES(?1,?2)", [key, value]).unwrap();
+        }
+        path
+    }
+
+    const PLAIN_ROW: &str = r#"{"kind":"file","stored_codec":"plain"}"#;
+    const CRYPT_ROW: &str = r#"{"kind":"file","stored_codec":"zstd+crypt"}"#;
+
+    #[test]
+    fn encryption_evidence_that_cannot_be_checked_counts_as_encrypted() {
+        let mut wrong = Vec::new();
+        for case in ["healthy", "garbage", "not a file", "broken table", "undecodable row", "unreadable last-known-good", "locked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let index = wps_index(dir.path(), &[], if case == "undecodable row" { "{\"stored" } else { PLAIN_ROW });
+            let lock = Connection::open(&index).unwrap();
+            match case {
+                "garbage" => fs::write(dir.path().join("google-drive.db"), vec![0xDE; 8192]).unwrap(),
+                "not a file" => fs::create_dir(dir.path().join("direct.db")).unwrap(),
+                "broken table" => crate::db_recovery::break_schema_entry(&index, "wps_base"),
+                "unreadable last-known-good" => {
+                    fs::write(dir.path().join(crate::db_recovery::LKG_META_FILE), b"{truncated").unwrap()
+                }
+                "locked" => lock.execute_batch("BEGIN EXCLUSIVE").unwrap(),
+                _ => {}
+            }
+            if workspace_has_encrypted_files(Some(dir.path())) != (case != "healthy") {
+                wrong.push(case);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn encryption_probe_leaves_the_state_directory_as_it_was() {
+        let parent = tempfile::tempdir().unwrap();
+        // The path holds characters that SQLite would decode in a file URI.
+        let state = parent.path().join("state %41#1 \u{6587}");
+        fs::create_dir(&state).unwrap();
+        let index = wps_index(&state, &[], PLAIN_ROW);
+        let writer = Connection::open(&index).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; UPDATE wps_base SET path='b.bin';").unwrap();
+        drop(writer);
+        let inventory = || {
+            let mut files: Vec<_> = fs::read_dir(&state)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| (p.clone(), fs::read(p).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let before = inventory();
+        assert_eq!(before.len(), 1, "the index was closed cleanly");
+        assert!(!workspace_has_encrypted_files(Some(&state)));
+        // An empty WAL makes the Direct preflight hold the workspace.
+        assert!(inventory() == before, "the probe changed the state directory");
+
+        // Rows that only a live WAL has still count.
+        let writer = Connection::open(&index).unwrap();
+        writer.execute("UPDATE wps_base SET data=?1", [CRYPT_ROW]).unwrap();
+        assert!(state.join("wps-sync.db-wal").metadata().unwrap().len() > 0);
+        assert!(workspace_has_encrypted_files(Some(&state)));
+    }
+
+    #[test]
+    fn cached_plain_flag_is_trusted_only_while_no_key_was_recorded() {
+        // The flag is written when the index opens. Files encrypted after that
+        // leave it at 0 until the next open, which runs after config repair.
+        let key = ("crypt_key_fingerprint_v1", "abc");
+        let plain = ("has_encrypted_files_v1", "0");
+        for (meta, row, encrypted) in [
+            (vec![plain], PLAIN_ROW, false),
+            (vec![plain, key], PLAIN_ROW, false),
+            (vec![plain, key], CRYPT_ROW, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            wps_index(dir.path(), &meta, row);
+            assert_eq!(workspace_has_encrypted_files(Some(dir.path())), encrypted, "{meta:?} {row}");
+        }
+    }
+
+    #[test]
+    fn backup_pruning_keeps_the_newest_of_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = [6, 7, 8, 9, 10].map(|n| dir.path().join(format!("repaired-config-backup-1700000000-42-{n}.json")));
+        for b in &backups {
+            fs::write(b, b"{}").unwrap();
+        }
+        prune_old_backups(dir.path(), &backups[4]);
+        assert!(backups[4].exists(), "the backup just written was deleted");
+    }
+
+    #[test]
+    fn corrupt_config_is_restored_from_the_newest_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [9, 10] {
+            let name = format!("repaired-config-backup-1700000000-42-{n}.json");
+            let config = cfg("s3", &[("bucket", &n.to_string())]);
+            fs::write(dir.path().join(name), serde_json::to_vec(&config).unwrap()).unwrap();
+        }
+        let storage = dir.path().join("storage.json");
+        fs::write(&storage, b"{").unwrap();
+        let restored = Config::read_or_recover(&storage, Some(dir.path())).unwrap();
+        assert_eq!(restored.options["bucket"], "10");
+    }
+
+    fn unchanged_after_failed_repair(storage: &Path, state: &Path, mut config: Config) {
+        config.options.insert("check_seconds".into(), "1".into());
+        fs::write(storage, serde_json::to_vec(&config).unwrap()).unwrap();
+        let original = fs::read(storage).unwrap();
+        let before = config.clone();
+        assert!(auto_repair_storage_config(storage, Some(state), &mut config).is_err());
+        assert!(fs::read(storage).unwrap() == original, "config file changed");
+        assert!(config.options == before.options, "in-memory config changed");
+        let parent = storage.parent().unwrap();
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1, "temporary file left behind");
+    }
+
+    #[test]
+    fn failed_backup_leaves_config_file_and_memory_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        // The name is valid, but adding a backup suffix exceeds the 255-unit limit.
+        let storage = dir.path().join(format!("{}.json", "s".repeat(240)));
+        unchanged_after_failed_repair(&storage, &dir.path().join("no-state"), cfg("s3", &[("bucket", "b")]));
+    }
+
+    #[test]
+    fn unreadable_replacement_leaves_config_file_and_memory_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        // Accepted as stored, but over the 1 MiB read limit once rewritten with indentation.
+        let mut config = cfg("s3", &[("bucket", "b")]);
+        config.options.extend((0..65_000).map(|n| (format!("k{n:05}"), "v".to_owned())));
+        unchanged_after_failed_repair(&dir.path().join("storage.json"), state.path(), config);
+    }
+
+    #[test]
+    fn blocked_replacement_reports_failure_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage.json");
+        fs::create_dir(&storage).unwrap();
+        fs::write(storage.join("kept"), b"x").unwrap();
+        assert!(write_config_atomic(&storage, &cfg("s3", &[])).is_err());
+        assert!(storage.join("kept").exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn onedrive_v2_encryption_evidence_protects_bad_or_unreadable_authority() -> Result<()> {
+    let d=tempfile::tempdir()?;
+    let path=d.path().join(crate::onedrive::SQLITE_INDEX_NAME);
+    let db=rusqlite::Connection::open(&path)?;
+    db.execute_batch("PRAGMA application_id=1129533252; PRAGMA user_version=2;
+       CREATE TABLE authority(singleton INTEGER,generation INTEGER);
+       INSERT INTO authority VALUES(1,1);
+       CREATE TABLE snapshot(singleton INTEGER);
+       INSERT INTO snapshot VALUES(1);
+       CREATE TABLE remote_item(id TEXT);
+       CREATE TABLE baseline(entry TEXT);
+       INSERT INTO baseline VALUES('{\"stored_codec\":\"plain\"}');")?;
+    drop(db);
+    assert!(!workspace_has_encrypted_files(Some(d.path())));
+    let db=rusqlite::Connection::open(&path)?;
+    db.execute("UPDATE baseline SET entry=?1",[r#"{"stored_codec":"zstd+crypt"}"#])?;
+    assert!(workspace_has_encrypted_files(Some(d.path())));
+    db.execute("UPDATE baseline SET entry='broken json'",[])?;
+    assert!(workspace_has_encrypted_files(Some(d.path())));
+    db.execute_batch("DROP TABLE authority;")?;drop(db);
+    assert!(workspace_has_encrypted_files(Some(d.path())));Ok(())
 }

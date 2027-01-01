@@ -374,8 +374,10 @@ fn canonical_or_absolute(path: PathBuf) -> PathBuf {
     fs::canonicalize(&path).unwrap_or(path)
 }
 
+/// `fs::canonicalize` adds `\\?\` on Windows. Neither cmd.exe nor Node.js, for
+/// its main module, accepts such a path.
 #[cfg(windows)]
-fn cmd_compatible_path(path: &Path) -> PathBuf {
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{rest}"))
@@ -387,7 +389,7 @@ fn cmd_compatible_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn cmd_compatible_path(path: &Path) -> PathBuf {
+fn without_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
@@ -397,14 +399,12 @@ fn helper_command(helper: &Path, cookie_path: &Path, request: &WpsEmailLoginRequ
         "mjs" | "js" | "cjs" => {
             let node = std::env::var_os("CLOUDSYNC_NODE").filter(|value| !value.is_empty()).unwrap_or_else(|| OsString::from("node"));
             let mut command = Command::new(node);
-            command.arg(helper);
+            command.arg(without_verbatim_prefix(helper));
             command
         }
         "cmd" | "bat" => {
             let mut command = Command::new(if cfg!(windows) { "cmd.exe" } else { "cmd" });
-            // cmd.exe does not understand the `\\?\` verbatim prefix that
-            // `fs::canonicalize` adds on Windows.
-            command.arg("/D").arg("/C").arg(cmd_compatible_path(helper));
+            command.arg("/D").arg("/C").arg(without_verbatim_prefix(helper));
             command
         }
         _ => Command::new(helper),
@@ -688,6 +688,19 @@ mod tests {
             let explicit_dir = resolve_helper(Some(dir.path())).unwrap();
             assert_eq!(explicit_dir, fs::canonicalize(&helper).unwrap());
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn script_hosts_receive_the_helper_without_a_verbatim_prefix() {
+        let request = WpsEmailLoginRequest::new("user@example.test", "pw");
+        for extension in ["mjs", "cmd"] {
+            for (canonical, plain) in [(r"\\?\C:\tools\helper", r"C:\tools\helper"), (r"\\?\UNC\host\share\helper", r"\\host\share\helper")] {
+                let command = helper_command(Path::new(&format!("{canonical}.{extension}")), Path::new("cookie"), &request).unwrap();
+                let args: Vec<_> = command.get_args().collect();
+                assert!(args.contains(&std::ffi::OsStr::new(&format!("{plain}.{extension}"))), "{args:?}");
+            }
+        }
     }
 
     #[test]

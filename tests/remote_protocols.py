@@ -16,7 +16,9 @@ import time
 import boto3
 from botocore.exceptions import ClientError
 
+# Usage: remote_protocols.py <cloudsync> <storage_mutex test binary> [backend ...]
 EXE = str(Path(sys.argv[1]).resolve())
+MUTEX_TEST = Path(sys.argv[2]).resolve()
 ENV = dict(os.environ, RESTIC_PASSWORD="cloudsync-integration-password",
            AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
            AWS_DEFAULT_REGION="us-east-1")
@@ -69,20 +71,7 @@ def serve(directory, args, p):
                 proc.kill()
                 proc.wait()
 
-def exercise(directory, backend, options, read, head=None):
-    def config(name):
-        path = directory / (name + ".json")
-        path.write_text(json.dumps({"backend": backend,
-            "options": dict(options, root="/" + name)}))
-        return path
-    source = directory / "source"
-    source.mkdir()
-    f = source / "sample"
-    f.write_bytes(b"version one")
-    (source / "skip.tmp").write_text("temporary")
-    args = (EXE, "direct", "--root", source, "--state", directory / "state",
-            "--storage", config("direct"), "--once")
-    run(EXE, "storage-test", "--storage", config("direct"), "--write")
+def exercise_direct(directory, backend, args, source, f, read, head):
     run(*args, "--initialize", "--delete-remote")
     assert read("direct/files/sample") == b"version one"
     assert read("direct/files/skip.tmp") is None
@@ -96,19 +85,9 @@ def exercise(directory, backend, options, read, head=None):
         run(*args, "--delete-remote")
         assert read("direct/files/large.bin") == payload
         assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
-    # The POSIX SFTP backend can create ordinary files but cannot authorize an
-    # existing-target replacement without a verified native extension. Keep
-    # its known v1 while testing delete; other backends retain positive v2.
-    sftp_posix_hold = backend == "sftp"
-    if sftp_posix_hold:
-        assert os.name == "posix", "SFTP native replacement needs a separate qualified fixture"
-    else:
-        f.write_bytes(b"version two")
-        run(*args, "--delete-remote")
-        assert read("direct/files/sample") == b"version two"
-    prior_bytes = b"version one" if sftp_posix_hold else b"version two"
-    # Keep multipart data present until the positive update completes; otherwise
-    # an unsupported POSIX deletion would hide the ordinary update coverage.
+    f.write_bytes(b"version two")
+    run(*args, "--delete-remote")
+    assert read("direct/files/sample") == b"version two"
     @contextlib.contextmanager
     def direct_snapshot():
         # Every caller follows a naturally exited CLI. A plain SQLite mode=ro
@@ -175,88 +154,63 @@ def exercise(directory, backend, options, read, head=None):
         large.unlink()
         removed.add("large.bin")
     # This exact matrix contains remote providers only, not Windows Local.
-    # remote_store::direct_prepare_delete qualifies only Windows Local today;
-    # all five remote backends must refuse on every OS. New providers need an
-    # explicit test contract rather than inheriting an assumed capability.
-    assert backend in {"ftp", "ftps", "sftp", "s3", "webdav"}
-    refusal = "Direct identity-bound delete unavailable for this backend; preserve object and pending baseline"
-    for _ in range(2):
+    # remote_store::direct_identity_delete_supported qualifies only Local today:
+    # these remote backends keep the object on every OS, say so once, and
+    # leave nothing pending, so later files still synchronize. New providers
+    # need an explicit test contract rather than inheriting a capability.
+    assert backend in {"ftp", "ftps", "s3", "webdav"}
+    def records(text, prefix):
+        return [json.loads(line.removeprefix(prefix)) for line in text.splitlines() if line.startswith(prefix)]
+    for attempt in range(2):
         result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
                                 env=ENV, capture_output=True, text=True, timeout=180)
-        assert result.returncode == 1
-        if ("Error: " + refusal) not in result.stderr.splitlines():
-            # Classify only known fixed text and bounded metadata for this owned
-            # fixture. Preserve the strict existing acceptance; do not print raw
-            # stdout/stderr, endpoint, token, provider body or filesystem path.
-            def stream_flags(text):
-                lines = text.splitlines()
-                return {"lines": min(len(lines), 255),
-                        "exact_error": ("Error: " + refusal) in lines,
-                        "exact_reason": refusal in lines,
-                        "reason_contains": refusal in text,
-                        "identity_hold_contains": "Direct identity-bound delete unavailable" in text,
-                        "has_error_prefix": any(line.startswith("Error: ") for line in lines),
-                        "has_ansi": "\x1b" in text}
-            print("REFUSAL_DIAGNOSTIC", json.dumps({"stdout": stream_flags(result.stdout),
-                                                    "stderr": stream_flags(result.stderr)}, sort_keys=True), flush=True)
-        assert ("Error: " + refusal) in result.stderr.splitlines()
-        assert read("direct/files/sample") == prior_bytes
+        assert result.returncode == 0, result.stderr
+        notices = [n for n in records(result.stdout, "PROVIDER NOTICE ") if n["code"] == "remote_delete_retained"]
+        expected = sorted(removed) if attempt == 0 else []
+        assert sorted(n["payload"]["path"] for n in notices) == expected
+        assert all(n["provider"] == "direct" and n["payload"]["reason"] == "identity-bound-delete-unavailable"
+                   for n in notices)
+        summary, = records(result.stdout, "SYNC SUMMARY ")
+        assert summary["protected_missing_selected_entries"] == len(removed)
+        assert read("direct/files/sample") == b"version two"
         if large is not None:
             assert read("direct/files/large.bin") == payload
             assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
-        after, pending = direct_state()
-        assert after == baseline
-        assert removed == {row[0] for row in pending}
-    print("EXPECTED HOLD: identity-bound remote deletion is not qualified for this remote provider", backend, flush=True)
-    if sftp_posix_hold:
-        # A known refused deletion never changed the remote v1. Re-observe
-        # the original bytes locally, clearing only that pending absence.
-        f.write_bytes(prior_bytes)
-        run(*args, "--delete-remote")
-        assert read("direct/files/sample") == prior_bytes
         assert direct_state() == (baseline, [])
-        # Now attempt a distinct intended replacement exactly once. It must
-        # not silently publish via ordinary rename on an unqualified backend.
-        f.write_bytes(b"version two")
-        result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
-                                env=ENV, capture_output=True, text=True, timeout=180)
-        lines = result.stderr.splitlines()
-        assert result.returncode == 1
-        assert "Error: owned replacement pending; existing and candidate bytes retained" in lines
-        assert "Caused by:" in lines
-        assert "    SFTP provider replacement requires verified native extension; old target and stage preserved" in lines
-        assert f.read_bytes() == b"version two"
-        assert read("direct/files/sample") == prior_bytes
-        assert direct_state() == (baseline, [("sample",)])
         with direct_snapshot() as db:
-            jobs = db.execute("SELECT id,target,archive,old_hash,old_size,new_hash,new_size,committed FROM direct_history_jobs WHERE target='files/sample' ORDER BY id").fetchall()
-            observed = db.execute("SELECT entry FROM client_entries WHERE scope=2 AND path='sample'").fetchone()
-        assert len(jobs) == 1 and observed is not None
-        job_id, target, archive, old_hash, old_size, new_hash, new_size, committed = jobs[0]
-        assert len(job_id) == 32 and all(c in "0123456789abcdef" for c in job_id)
-        assert target == "files/sample" and archive == f".cloudsync-direct/history/{job_id}.bin"
-        old_entry = json.loads(next(row[2] for row in baseline if row[0] == "sample"))
-        new_entry = json.loads(observed[0])
-        assert old_entry["kind"] == new_entry["kind"] == "file"
-        assert (old_hash, old_size) == (old_entry["hash"], len(prior_bytes))
-        assert (new_hash, new_size) == (new_entry["hash"], len(b"version two"))
-        assert old_hash != new_hash and committed == 0
-        assert all(len(h) == 64 and all(c in "0123456789abcdef" for c in h) for h in (old_hash, new_hash))
-        assert new_entry["size"] == new_size and old_entry["size"] == old_size
-        stage = directory / "remote" / "direct" / "files" / f".cloudsync-upload-{job_id}"
-        assert stage.is_file() and not stage.is_symlink()
-        assert read(f"direct/files/.cloudsync-upload-{job_id}") == b"version two"
-        assert not os.path.lexists(directory / "remote" / "direct" / archive)
-        print("EXPECTED HOLD: SFTP POSIX replacement unqualified; old, staged new and pending retained", flush=True)
-        # No Direct replay after the staged replacement. Restic below is a
-        # separate repository/state, still required to round-trip its bytes.
-    restic_source = source
-    if sftp_posix_hold:
-        # Keep the exact local v2 witness unchanged even during the separate
-        # Restic positive round-trip. Only the newly owned Restic root changes.
-        restic_source = directory / "restic-source"
-        restic_source.mkdir()
-    (restic_source / "sample").write_bytes(b"restic payload")
+            assert {row[0] for row in db.execute("SELECT path FROM direct_protected_missing")} == removed
+    print("RETAINED: identity-bound remote deletion is not qualified for this remote provider", backend, flush=True)
+
+def exercise(directory, backend, options, read, head=None):
+    def config(name):
+        path = directory / (name + ".json")
+        path.write_text(json.dumps({"backend": backend,
+            "options": dict(options, root="/" + name)}))
+        return path
+    source = directory / "source"
+    source.mkdir()
+    f = source / "sample"
+    f.write_bytes(b"version one")
+    (source / "skip.tmp").write_text("temporary")
+    args = (EXE, "direct", "--root", source, "--state", directory / "state",
+            "--storage", config("direct"), "--once")
+    run(EXE, "storage-test", "--storage", config("direct"), "--write")
+    if backend == "sftp":
+        # Held until a server can prove path confinement: refused before any
+        # workspace, credential or transfer work. See
+        # docs/DIRECT-SFTP-CONFINEMENT-HOLD-20261229-ZH.md.
+        result = subprocess.run([str(a) for a in (*args, "--initialize", "--delete-remote")],
+                                env=ENV, capture_output=True, text=True, timeout=180)
+        assert result.returncode == 1
+        assert any(line.startswith("Error: SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: ")
+                   for line in result.stderr.splitlines()), result.stderr
+        assert not os.path.lexists(directory / "state")
+        assert not (directory / "remote" / "direct" / "files").exists()
+        assert f.read_bytes() == b"version one"
+        print("EXPECTED HOLD: Direct over SFTP is refused without proven path confinement", flush=True)
+    else:
+        exercise_direct(directory, backend, args, source, f, read, head)
+    f.write_bytes(b"restic payload")
     base = (EXE, "restic", "--storage", config("repository"))
     run(*base, "init")
     restic_state = directory / "restic-state"
@@ -277,7 +231,7 @@ def exercise(directory, backend, options, read, head=None):
             assert isinstance(trust, str) and trust.startswith("cs-trust-v1:") and hex64(trust.removeprefix("cs-trust-v1:"))
             return value
         observed = profile("backup-profile-inspect")
-        bound = profile("bind-backup-profile", "--root", restic_source, "--state", restic_state,
+        bound = profile("bind-backup-profile", "--root", source, "--state", restic_state,
                         "--expected-repository", observed["repository"])
         assert bound == observed
         marker = restic_state / "restic-backup-trust.v1"
@@ -291,7 +245,7 @@ def exercise(directory, backend, options, read, head=None):
             assert marker.read_bytes() == expected_marker
         verify_marker()
         print("FTPS BACKUP PROFILE BOUND: exact authenticated repository and TLS trust", flush=True)
-    run(*base, "backup", "--root", restic_source, "--state", restic_state, "--label", "integration")
+    run(*base, "backup", "--root", source, "--state", restic_state, "--label", "integration")
     if backend == "ftps":
         verify_marker()
     for _ in range(3 if backend in ("ftp", "ftps") else 1):
@@ -304,72 +258,30 @@ def exercise(directory, backend, options, read, head=None):
     mutex_env = dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex")))
     mutex_env.pop("CLOUDSYNC_LOCK_PROCESS_MODE", None)
     if backend == "ftps":
-        # Cargo's own TLS certificate probe may populate SSL_CERT_FILE/DIR
-        # differently from the fixture CLI. Build the same single test target
-        # once, then run its exact compiler-reported executable directly.
+        # Only the test executable and its own child processes trust the fixture CA.
         ca_file = Path(options["tls_ca_file"])
         ca_meta = ca_file.lstat()
         assert ca_file.is_absolute() and ca_file == ca_file.resolve()
         assert ca_file.parent == directory.resolve() and ca_file.name == "ca.crt"
         assert stat.S_ISREG(ca_meta.st_mode) and ca_meta.st_nlink == 1
         assert 0 < ca_meta.st_size <= 1024 * 1024
-        ca_sha = hashlib.sha256(ca_file.read_bytes()).digest()
-        build = subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex",
-                                "--no-run", "--message-format=json-render-diagnostics"],
-                               env=mutex_env, check=True, timeout=600, stdout=subprocess.PIPE)
-        source = (Path.cwd() / "tests" / "storage_mutex.rs").resolve()
-        artifacts = []
-        for line in build.stdout.splitlines():
-            msg = json.loads(line)
-            if msg.get("reason") != "compiler-artifact":
-                continue
-            target = msg.get("target", {})
-            if (target.get("name") == "storage_mutex" and target.get("kind") == ["test"]
-                    and msg.get("profile", {}).get("test") is True and msg.get("executable")):
-                assert Path(target["src_path"]).resolve() == source
-                artifacts.append(Path(msg["executable"]))
-        assert len(artifacts) == 1
-        test_exe = artifacts[0]
-        exe_meta = test_exe.lstat()
-        assert test_exe.is_absolute() and test_exe == test_exe.resolve()
-        assert stat.S_ISREG(exe_meta.st_mode) and os.access(test_exe, os.X_OK)
-        def executable_pin():
-            with test_exe.open("rb") as f:
-                return hashlib.file_digest(f, "sha256").hexdigest()
-        exe_sha = executable_pin()
-        # Only the isolated test executable and its own child processes see
-        # these explicit values; do not change Cargo's build/network trust.
-        test_env = dict(mutex_env, SSL_CERT_FILE=str(ca_file), SSL_CERT_DIR="")
-        names = {
-            "concurrent_sftp_directory_creation", "concurrent_webdav_directory_creation",
-            "independent_remote_connections_exclude_competing_writers",
-            "writer_ownership_survives_process_boundaries",
-        }
-        listing = subprocess.run([str(test_exe), "--list"], env=test_env,
-                                 check=True, timeout=60, stdout=subprocess.PIPE, text=True)
-        actual = [line.removesuffix(": test") for line in listing.stdout.splitlines()
-                  if line.endswith(": test")]
-        assert len(actual) == len(names) and set(actual) == names
-        assert executable_pin() == exe_sha and hashlib.sha256(ca_file.read_bytes()).digest() == ca_sha
-        result = subprocess.run([str(test_exe), "--nocapture"], env=test_env,
-                                timeout=600, stdout=subprocess.PIPE, text=True)
-        print(result.stdout, end="", flush=True)
-        result.check_returncode()
-        assert any(line.startswith("test result: ok. 4 passed; 0 failed; 0 ignored;")
-                   for line in result.stdout.splitlines())
-        assert executable_pin() == exe_sha and hashlib.sha256(ca_file.read_bytes()).digest() == ca_sha
-        print("FTPS MUTEX EXACT TEST ARTIFACT PASSED", flush=True)
-    else:
-        subprocess.run(["cargo", "test", "--locked", "--release", "--test", "storage_mutex", "--", "--nocapture"],
-                       env=mutex_env, check=True, timeout=600)
-    if sftp_posix_hold:
-        assert f.read_bytes() == b"version two"
-        assert read("direct/files/sample") == prior_bytes
-        assert read(f"direct/files/.cloudsync-upload-{job_id}") == b"version two"
-        assert direct_state() == (baseline, [("sample",)])
-        print("SFTP FIXTURE COMPLETE: initial create/readback, deletion HOLD, replacement HOLD, separate Restic/mutex checks; native replacement not qualified", flush=True)
-    else:
-        print("PASS", backend, flush=True)
+        mutex_env.update(SSL_CERT_FILE=str(ca_file), SSL_CERT_DIR="")
+    names = {
+        "concurrent_sftp_directory_creation", "concurrent_webdav_directory_creation",
+        "independent_remote_connections_exclude_competing_writers",
+        "writer_ownership_survives_process_boundaries",
+    }
+    listing = subprocess.run([str(MUTEX_TEST), "--list"], env=mutex_env,
+                             check=True, timeout=60, stdout=subprocess.PIPE, text=True)
+    actual = [line.removesuffix(": test") for line in listing.stdout.splitlines() if line.endswith(": test")]
+    assert len(actual) == len(names) and set(actual) == names
+    result = subprocess.run([str(MUTEX_TEST), "--nocapture"], env=mutex_env,
+                            timeout=600, stdout=subprocess.PIPE, text=True)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    assert any(line.startswith("test result: ok. 4 passed; 0 failed; 0 ignored;")
+               for line in result.stdout.splitlines())
+    print("PASS", backend, flush=True)
 
 def test(directory, backend):
     p = port()
@@ -487,7 +399,7 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
 if __name__ == "__main__":
     # The exact allowed backend names become child directory components.
     # Reject arbitrary/absolute/traversal values before creating any fixture.
-    backends = selected_backends(sys.argv[2:])
+    backends = selected_backends(sys.argv[3:])
     t = tempfile.mkdtemp(prefix="cloudsync-protocols-")
     try:
         for backend in backends:

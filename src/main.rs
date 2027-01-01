@@ -1519,8 +1519,8 @@ fn run()->Result<()>{
         Command::DirectS3CatalogEnroll{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::DirectS3ProcessorV2Inspect{..}=>unreachable!("handled before machine/profile initialization"),
-        #[cfg(windows)]
         Command::WpsPendingInspect{..}|Command::WpsPendingClear{..}|Command::ShellClearWarning{..}=>unreachable!("handled before machine/profile initialization"),
+        #[cfg(windows)]
         Command::WpsPathPolicyInspect{..}|Command::WpsControlledP5{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsLocalReplaceInspect{..}=>unreachable!("handled before machine/profile initialization"),
@@ -1736,6 +1736,7 @@ fn run()->Result<()>{
             let preflight_us=cli_at.map(|start|start.elapsed().as_micros());
             let mut config=StartupIssue::report(cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state)),StartupIssue::ConfigUnreadable,desktop)?;
             if recover_local_update{return Direct::recover_local_update(&root,&state,&config,preflight)}
+            let mut preflight=Some(preflight);
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
             let config_us=cli_at.map(|start|start.elapsed().as_micros());
             let pending=if let Some(profile)=&a.desktop_profile{
@@ -1752,8 +1753,12 @@ fn run()->Result<()>{
                     ||false,
                     |_|{
                         let cfg=config_cell.borrow();
-                        let attempt_preflight=if let Some(profile)=&a.desktop_profile{Direct::preflight_desktop_index(&root,&state,initialize,profile)?}
-                        else{Direct::preflight_index(&root,&state,initialize)?};
+                        // `pending` holds the registry lock, so a retry must not take it again.
+                        let attempt_preflight=match preflight.take(){
+                            Some(first)=>first,
+                            None if desktop=>Direct::preflight_registered_index(&root,&state,initialize)?,
+                            None=>Direct::preflight_index(&root,&state,initialize)?,
+                        };
                         if sync_bidirectional{Direct::open_bidirectional(&root,&state,&cfg,initialize,BidirectionalOptions{delete_local,delete_remote,conflict_copy},attempt_preflight)}
                         else if sync_local_updates{Direct::open_local_updates(&root,&state,&cfg,initialize,attempt_preflight)}
                         else if sync_additions{Direct::open_additions(&root,&state,&cfg,initialize,attempt_preflight)}

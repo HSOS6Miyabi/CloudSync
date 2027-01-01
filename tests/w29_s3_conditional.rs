@@ -740,10 +740,10 @@ fn bidirectional_journal_fault(action: &str, fault: JournalFault) -> Result<()> 
             JournalFault::TargetRequest => (if delete { Method::DELETE } else { Method::PUT }, key.into(), 1),
         });
     }
-    assert!(sync(false).is_err());
+    let error = sync(false).unwrap_err();
     {
         let g = state.lock().unwrap();
-        assert!(g.fail_once.is_none());
+        assert!(g.fail_once.is_none(), "stopped before the injected fault: {error:#}");
         assert_eq!(g.objects[key].bytes, if published { b"new" } else { b"old" });
         let target = format!("/{bucket}/{key}");
         assert_eq!(g.events.iter().filter(|e| e.path == target

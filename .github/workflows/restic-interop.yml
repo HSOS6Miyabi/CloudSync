@@ -3,8 +3,15 @@ on:
   push:
     branches: [cloudsync/restic-interop]
   workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 permissions:
   contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 jobs:
   interoperability:
     runs-on: ubuntu-latest
@@ -12,7 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
       - run: sudo apt-get update -qq && sudo apt-get install -y restic
       - run: cargo test --lib restic::tests -- --nocapture
       - run: cargo build

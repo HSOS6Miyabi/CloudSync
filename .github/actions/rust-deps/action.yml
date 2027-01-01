@@ -1,0 +1,72 @@
+name: Rust dependencies
+description: >-
+  Restore the shared third-party layer, build what it lacks and save it at once,
+  before any project crate is compiled.
+inputs:
+  key:
+    description: >-
+      check (cargo check), dev (dev and test builds) or release-h3 (the shipping
+      agent). Each key stands for one set of build arguments, listed below.
+    required: true
+  warm:
+    description: "'true' only in warm-cache.yml: do nothing when the exact entry exists."
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # One entry per key, OS, CPU, toolchain, profile variables and vendored source,
+    # then per manifests and lockfile. Blob ids do not depend on line endings.
+    - id: key
+      shell: bash
+      run: |
+        case '${{ inputs.key }}' in
+          check) args='--check --tests --features=' ;;
+          dev) args='--tests --features=' ;;
+          release-h3) args='--profile release --features webdav-http3' ;;
+          *) echo 'Unknown dependency key: ${{ inputs.key }}' >&2; exit 1 ;;
+        esac
+        # windows/installer/build.ps1 expects the agent below an explicit target.
+        if [ '${{ inputs.key }}' = release-h3 ] && [ '${{ runner.os }}' = Windows ]; then
+          args="$args --target $(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
+        fi
+        # Test executables link a third faster this way. Nothing built here ships.
+        # The variable is part of the key and applies to the rest of the job.
+        if [ '${{ inputs.key }}-${{ runner.os }}-${{ runner.arch }}' = dev-Windows-X64 ]; then
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> "$GITHUB_ENV"
+        fi
+        digest() { tr -d '\r' | git hash-object --stdin | cut -c1-12; }
+        build=$({ rustc -vV; echo "$args"; env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL|CARGO_TARGET_|RUSTFLAGS)' | sort
+          git ls-files -s -- sdk/vendor .cargo; } | digest)
+        graph=$(git ls-files -s -- Cargo.lock ':(glob)**/Cargo.toml' scripts/prewarm-deps.mjs | digest)
+        prefix='deps-${{ inputs.key }}-${{ runner.os }}-${{ runner.arch }}'-$build-
+        { echo "args=$args"; echo "prefix=$prefix"; echo "key=$prefix$graph"; } >> "$GITHUB_OUTPUT"
+        # Cargo compares the vendored sources by time, and a checkout makes them
+        # newer than the entry. Their content is part of the prefix instead.
+        git ls-files -z -- sdk/vendor | xargs -0 touch -t 200001010000
+    - id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.key.outputs.key }}
+        # An older lockfile still supplies most crates. Warming starts clean, so
+        # that the saved entry holds no crates of earlier lockfiles.
+        restore-keys: ${{ inputs.warm != 'true' && steps.key.outputs.prefix || '' }}
+        lookup-only: ${{ inputs.warm == 'true' }}
+    # Not bash: on Windows it puts Git's Perl first, which cannot build OpenSSL.
+    - if: inputs.warm != 'true' || steps.restore.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: node scripts/prewarm-deps.mjs ${{ steps.key.outputs.args }}
+    # Save now, not in a post step: the job may be cancelled or fail later. Only
+    # main writes. Two jobs that miss together both build, and one of them saves.
+    - if: github.ref == 'refs/heads/main' && steps.restore.outputs.cache-matched-key == ''
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.key.outputs.key }}

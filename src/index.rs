@@ -244,14 +244,7 @@ impl Index{
             state_dir,
             "index",
             true,
-            ||{
-                let has_pending_work=state_dir.join("work").read_dir().ok().is_some_and(|mut d|d.next().is_some());
-                if has_pending_work{
-                    crate::db_recovery::RebuildSafety::HoldFailClosed("pending staged work exists in state/work")
-                }else{
-                    crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
-                }
-            },
+            ||crate::db_recovery::staged_work_safety(&root.join(WORK),state_dir),
         )?;
         Self::initialize(recovered.conn,root,false)
     }
@@ -265,8 +258,11 @@ impl Index{
         let initially_empty_schema:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",[],|r|r.get(0))?;
         crate::clientdb::register(&db)?;
         crate::range_tree::register(&db)?;
-        db.execute_batch(if memory{"PRAGMA temp_store=MEMORY;"}else{"PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;"})?;
-        db.execute_batch(" PRAGMA cache_size=-65536; PRAGMA temp.cache_size=-32768; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
+        db.execute_batch(if memory{"PRAGMA temp_store=MEMORY;"}else{"PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;"})?;
+        // A million-file client must stay within 256 MiB (tests/client_scale.rs).
+        // Temporary tables therefore spill to disk, and the file is not mapped:
+        // mapped pages count as resident memory.
+        db.execute_batch(" PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         let metadata=std::fs::metadata(root).context("read workspace root identity")?;
         ensure!(metadata.is_dir(),"workspace root is not a directory");
@@ -2266,6 +2262,37 @@ mod ordinary_pending_identity_memory_tests{
         assert!(!root.join("bad.bin").exists());
         assert_eq!(std::fs::read(&bad_staged)?,b"must-not-be-applied");
         assert_eq!(meta(&owner_db.db,"pending")?.as_deref(),Some(bad_raw.as_str()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod corrupt_index_tests{
+    use super::*;
+    // The internal index sits inside the staging directory it must not count.
+    fn damaged()->Result<(tempfile::TempDir,Workspace,std::path::PathBuf)>{
+        let t=tempfile::tempdir()?;
+        let w=Workspace::open(t.path(),&t.path().join(WORK).join(INTERNAL_INDEX))?;
+        let path=w.state.join("index.db");
+        set(&Index::open(&path,&w.root)?.db,"marker","kept")?;
+        crate::db_recovery::break_schema_entry(&path,"bucket_index");
+        Ok((t,w,path))
+    }
+    #[test]
+    fn idle_internal_index_is_recovered_with_its_rows()->Result<()>{
+        let (_t,w,path)=damaged()?;
+        assert_eq!(meta(&Index::open(&path,&w.root)?.db,"marker")?.as_deref(),Some("kept"));
+        Ok(())
+    }
+    #[test]
+    fn staged_file_holds_recovery_and_leaves_the_index_untouched()->Result<()>{
+        let (_t,w,path)=damaged()?;
+        std::fs::write(w.work.join(".tmpAbC123"),b"staged upload")?;
+        let original=std::fs::read(&path)?;
+        let error=Index::open(&path,&w.root).err().context("recovered over staged work")?;
+        assert!(format!("{error:#}").contains("staged"),"{error:#}");
+        assert_eq!(std::fs::read(&path)?,original);
+        assert!(w.work.join(".tmpAbC123").exists());
         Ok(())
     }
 }

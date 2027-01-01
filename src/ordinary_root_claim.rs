@@ -1,12 +1,12 @@
 // Process-only ordinary Local pair root guard, under crate::model.
 // Shares the existing reserved Workspace process lock path. No persistent
 // ownership migration: new profile admission remains separately disabled.
-use super::{ordinary_directory,file_key,history_handle_key,make_directory,WORK};
+use super::{ordinary_directory,file_key,history_handle_key,make_directory,ExclusiveLock,WORK};
 use anyhow::{Context,Result,ensure};
 use std::{fs::{self,File,OpenOptions},path::{Path,PathBuf}};
 #[derive(Clone)]
 pub(crate) struct RootClaimSpec{pub canonical:PathBuf,pub identity:String}
-struct HeldRoot{spec:RootClaimSpec,work:PathBuf,work_id:String,lock_path:PathBuf,lock_id:String,file:File}
+struct HeldRoot{spec:RootClaimSpec,work:PathBuf,work_id:String,lock_path:PathBuf,lock_id:String,file:ExclusiveLock}
 pub(crate) struct RootClaims{held:Vec<HeldRoot>}
 fn root_id(p:&Path)->Result<String>{
     let m=ordinary_directory(p)?;let id=file_key(p,&m);
@@ -41,7 +41,7 @@ impl HeldRoot{
         let lock_path=work.join("instance.lock");let file=open_existing_lock(&lock_path)?;let expected=lock_id(&lock_path)?;
         let(id,links)=history_handle_key(&file)?;
         ensure!(id==expected&&links==1,"workspace lock identity changed or multiply linked");
-        fs2::FileExt::try_lock_exclusive(&file).context("workspace already active")?;
+        let file=ExclusiveLock::try_new(file).context("workspace already active")?;
         let held=Self{spec,work,work_id,lock_path,lock_id:id,file};
         held.verify()?;Ok(held)
     }
@@ -86,6 +86,17 @@ fn fixture()->(tempfile::TempDir,[RootClaimSpec;2]){
  let first=open_existing_lock(&s[0].canonical.join(WORK).join("instance.lock")).unwrap();fs2::FileExt::try_lock_exclusive(&first).unwrap();drop(first);drop(busy);
  let both=RootClaims::acquire([s[1].clone(),s[0].clone()]).unwrap();both.verify().unwrap();assert!(RootClaims::acquire(s.clone()).is_err());drop(both);
  RootClaims::acquire(s).unwrap().verify().unwrap();
+}
+#[test]fn dropped_owner_releases_its_lock_while_a_copied_descriptor_survives(){
+ let(t,s)=fixture();let root=s[0].canonical.clone();let state=t.path().join("state");
+ // A process spawned elsewhere holds such copies between fork and exec.
+ let workspace=super::super::Workspace::open(&root,&state).unwrap();
+ let copies=workspace.copy_lock_descriptors();drop(workspace);
+ let workspace=super::super::Workspace::open(&root,&state).unwrap();
+ assert!(super::super::Workspace::open(&root,&state).is_err());drop(workspace);
+ let claims=RootClaims::acquire(s.clone()).unwrap();let held=claims.held.iter().map(|h|h.file.try_clone().unwrap()).collect::<Vec<_>>();drop(claims);
+ let claims=RootClaims::acquire(s.clone()).unwrap();assert!(RootClaims::acquire(s).is_err());
+ drop((claims,held,copies));
 }
 #[test]fn duplicate_or_stale_root_is_rejected_before_claim(){
  let(_t,s)=fixture();assert!(RootClaims::acquire([s[0].clone(),s[0].clone()]).is_err());

@@ -311,6 +311,16 @@ fn multiprocess_wps_memory_companion_no_durable_index_and_hold() -> Result<()> {
         "INSERT INTO wps_meta VALUES('binding',?1)",
         [digest(b"multiprocess-synthetic-wps-binding")],
     )?;
+    // The owner records which directory its baseline describes. Read that
+    // identity the way the product does, through a workspace around the root.
+    let outer = tempfile::tempdir()?;
+    let identity = Workspace::open(t.path(), &outer.path().join("state"))?
+        .inspect("root", None, false)?
+        .file_key;
+    wps.execute(
+        "INSERT INTO wps_meta VALUES('local_root_v1',?1)",
+        [serde_json::json!({"identity": identity, "path": &owner.root}).to_string()],
+    )?;
     wps.execute("INSERT INTO wps_base VALUES('media.txt',?1)", [&baseline])?;
 
     // Offline local synthetic WPS storage config (no real account, no network calls).

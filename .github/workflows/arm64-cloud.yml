@@ -3,11 +3,19 @@ on:
   push:
     branches: [cloudsync/restic-arm64]
   workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 permissions:
   contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 jobs:
   source:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Archive exact verification source
@@ -38,12 +46,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-deps
         with:
-          key: ${{ matrix.target }}-explorer
+          key: dev
+      - name: Compile the lifecycle tests
+        id: compile
+        run: cargo test --locked --test sync --test shell_lifetime --no-run
       - run: cargo test --test sync cloud_filter -- --nocapture --test-threads=1
       - name: Verify COM apartment and activation factory lifetimes
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         run: cargo test --test shell_lifetime -- --nocapture --test-threads=1
       - run: cargo build
       - name: Verify Explorer UI independently
@@ -51,11 +62,11 @@ jobs:
         shell: powershell
         run: ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe
       - name: Verify repository placeholder lifecycle
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
       - name: Verify paused repository reconnect and detach
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
       - name: Collect application crash reports

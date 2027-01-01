@@ -12,6 +12,43 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 
 - **本地编译提速**（2027-01-01）：`.cargo/config.toml` 统一固定 `--cfg reqwest_unstable`，避免切换 `--features webdav-http3` 时使依赖缓存失效；`Cargo.toml` 为 `dev`/`test` 启用 `line-tables-only` 并剥离依赖调试信息（不影响 `release` / `release-fast`）；切换 `CARGO_TARGET_DIR` 时可先 dot-source `. ./scripts/use-prebuilt-openssl.ps1` 复用已有静态 OpenSSL（跳过 Perl/`nmake` 全量重编）。WinUI 侧 `windows/CMakeLists.txt` 已启用 `/MP` 并为 `CloudSyncDesktop`、`CloudSyncRecoveryUiTest`、`CloudSyncDesktopFirstUseTest` 共享 `windows/pch.h`（已包含不可变 WinRT Automation 头）。
 
+## CI 结构与单独运行的用例
+
+测试分层、新测试放在哪里和本机命令见[测试分层与 CI](TESTING-ZH.md)。本节记录任务的实现约束。
+
+- `ci.yml` 分两档，由 `scripts/ci_scope.py` 根据触发方式和改动路径选择任务：
+
+| 档 | 触发 | 内容 |
+|---|---|---|
+| 推送 | main 推送、拉取请求 | 静态检查、脚本测试、Linux / macOS / ARM64 编译检查、Linux 与 Windows x64 的 `core`、`linux-release` 和存储协议。改动桌面输入时加 `desktop-build` |
+| 完整 | 每晚、手动、签名发布 | 全部平台的 `core`、`macos-release`、`desktop`（x64 与 ARM64）、安装器、Explorer、Restic 实机用例、规模测试和打包 |
+
+- 改动涉及 ARM64 或 macOS 专有代码（汇编、`build.rs`、`.cargo`、`fiber.rs`，或改动行附近有对应的 `cfg`）时，推送档也运行该平台的 `core`。只改文档时不编译。规则的测试是 `tests/test_ci_scope.py`。
+- 改动范围从上一个真正跑过平台任务的提交算起。被取消的运行不算，所以它包含的改动不会漏测。
+- 新推送会取消同一分支上尚未结束的推送运行。每晚、手动和签名运行各自分组，不会被取消。
+- `core` 每个平台拆成三个并行任务：`lib`（单元测试）、`integration`（其余目标）和 `wps`（带夹具特性的 WPS 用例）。三者编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
+- 各测试二进制按顺序运行。同时运行四个可以省一分钟左右，但部分用例对负载敏感，每轮都有不同的用例失败。
+- `tracked-sources` 运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
+- 各测试任务先编译（`compile` 步骤），编译失败时跳过后续用例，只留下编译错误。
+- 需要单独运行的用例只登记在 `tests/gated-fixtures.psd1`。`tests/gated-fixtures.ps1 -Core <lib|integration|all>` 据此跳过。`-Suite <名称>` 逐个运行，并要求恰好运行 1 项、通过 1 项、忽略 0 项。标有 `Batch` 的条目整组只启动一次进程，要求每个名称都已启动，且通过数等于名单长度。加 `-List` 只输出名单，不运行测试。
+
+### CI 缓存
+
+`.github/actions/rust-deps` 先恢复缓存，再用 `scripts/prewarm-deps.mjs` 补齐第三方依赖，并**立即保存**，之后才编译本仓库代码。这样任务后来失败或被取消都不影响缓存。`warm-cache.yml` 在依赖、工具链配置或该 action 变化时于 main 上补齐所有缺失的缓存，每天另外检查两次，且不会被后续推送取消。
+
+| 键 | 内容 |
+|---|---|
+| `check` | `cargo check` 依赖：Linux、macOS、Windows ARM64 |
+| `dev` | 开发和测试依赖，四个平台各一份。Windows x64 用 `rust-lld` 链接测试程序 |
+| `release-h3` | release 加 HTTP/3 依赖，四个平台各一份 |
+| `windows-app-sdk-*` | WinApp CLI 与 Windows App SDK |
+
+- 每个键对应的编译参数只写在 action 里，调用方只传 `key`。实际的键还包含系统、CPU、工具链、编译变量、`sdk/vendor`、锁文件和清单的摘要。本仓库的 crate 和测试结果从不缓存。
+- 只有 main 写入，拉取请求只恢复。新增任务优先复用已有的键。
+- 签名发布的 `linux-release`、`macos-release` 和 `desktop` 不恢复任何缓存，发布文件也不使用 `rust-lld`。
+- 预热和编译步骤在 Windows 上必须用 `pwsh`。`bash` 会优先找到 Git 自带的 Perl，它缺少模块，无法编译 OpenSSL。
+- 检出换行由 `.gitattributes` 固定，PowerShell 脚本为 CRLF，其余文本为 LF。安装器脚本的长度和 BLAKE3 固定值按 CRLF 计算，不受本机 `core.autocrlf` 影响。
+
 ## Rust 第三方依赖预编译
 
 在仓库根目录执行。日常直接用 `cargo fast` 即可，首次缺少的依赖由 Cargo 自动编译。希望在开始开发前先准备依赖时才需要 Node.js 预热脚本。
@@ -24,7 +61,7 @@ cargo fast --target-dir target/candidate-02
 
 `cargo fast` 使用 `--locked --profile release-fast --features webdav-http3 --bins`。可执行文件分别放在各输出目录的 `release-fast` 下。它和 `cargo cached-build`、`cargo cached-test` 都把中间产物留在本工作区的 `target`，由 Cargo 根据源码、工具链、目标、特性和编译选项判断能否复用。保留该目录，清理候选包时只清理对应的输出目录。相同配置的并发构建可能等待同一把 Cargo 锁。要求完全隔离的任务继续用原生 `cargo build` 或 `cargo test` 和独立目录。
 
-其他配置按需选择一对命令。显式使用 `--target` 时两条命令都要带上相同的目标。预热支持 `--offline`、`-j` 和 `--json`，不带 HTTP/3 时传 `--features=`。
+其他配置按需选择一对命令。显式使用 `--target` 时两条命令都要带上相同的目标。预热支持 `--offline`、`-j` 和 `--json`，`--check` 为 `cargo check` 准备依赖，不带 HTTP/3 时传 `--features=`。
 
 ```powershell
 node scripts/prewarm-deps.mjs --profile dev

@@ -15,6 +15,7 @@ const { values } = parseArgs({ options: {
   jobs: { type: 'string', short: 'j' },
   offline: { type: 'boolean' },
   tests: { type: 'boolean' },
+  check: { type: 'boolean' },
   json: { type: 'boolean' },
 } });
 
@@ -50,7 +51,7 @@ try {
   // Keep that relative path and the source mtimes without copying the vendor tree.
   const vendor = join(root, 'sdk', 'vendor');
   if (existsSync(vendor)) symlinkSync(vendor, join(temp, 'sdk', 'vendor'), 'junction');
-  const args = ['build', '--locked', '--manifest-path', join(temp, 'Cargo.toml'),
+  const args = [values.check ? 'check' : 'build', '--locked', '--manifest-path', join(temp, 'Cargo.toml'),
     '--target-dir', join(temp, 'artifacts'), '--config', 'build.build-dir=' + JSON.stringify(cache),
     '--profile', values.profile ?? (values.tests ? 'test' : 'release-fast'),
     values.tests ? '--tests' : '--lib'];

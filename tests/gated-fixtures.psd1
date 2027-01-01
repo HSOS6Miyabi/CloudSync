@@ -1,0 +1,181 @@
+# Every test that CI runs alone, and the only place its name is written.
+# tests/gated-fixtures.ps1 reads this table: -Core passes the names to --skip,
+# -Suite runs each name exactly once. Add, rename or retire a fixture only here.
+#
+# Platform  any, windows, hosted (any GitHub-hosted runner) or hosted-windows
+# Select    Cargo options that choose the test binary
+# Skip      $false when the core run must not filter the test out: it is either
+#           #[ignore]d there already or is meant to run in both places
+# Env       set for this suite only
+# Batch     $true runs all names of the entry in one process, for fixtures that
+#           only share the suite environment. Each name still has to pass
+# Evidence  a line the test must print, or the name of a check in the runner
+# Runner    script that prepares a private volume for the test
+@{
+    Suites = @(
+        @{
+            Name = 'usn-off'
+            Platform = 'any'
+            Select = @('--lib')
+            Env = @{ CLOUDSYNC_USN_ACCESS = 'off' }
+            Batch = $true
+            Tests = @(
+                'immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim'
+                'immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback'
+                'remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate'
+                'remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback'
+            )
+        }
+        @{
+            Name = 'usn-off'
+            Platform = 'windows'
+            Select = @('--lib')
+            Env = @{ CLOUDSYNC_USN_ACCESS = 'off' }
+            Batch = $true
+            Tests = @(
+                'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree'
+                'index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete'
+                'local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack'
+                'local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access'
+                'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access'
+                'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route'
+                'managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation'
+                'managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads'
+                'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body'
+                'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range'
+                'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin'
+                'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget'
+                'direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes'
+                'direct::tests::verified_source_eof_drift_rejected_without_publication'
+                'direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback'
+                'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation'
+                'server::committed_upload_cleanup_keeps_description_until_data_is_cleared'
+                'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history'
+                'server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk'
+                'server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry'
+                'server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description'
+                'server::ordinary_quota_accounting_mismatch_rejects_before_reservation'
+                'server::ordinary_server_fresh_restore_private_history_owner_and_receipt'
+                'server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original'
+                'server::ordinary_server_tagged_restore_restart_before_private_history'
+                'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry'
+                'server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original'
+                'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision'
+                'server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision'
+                'server::ordinary_pending_history_metadata_collision_prevents_acknowledgement'
+                'server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change'
+                'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write'
+                'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold'
+                'server::shared_full_refresh_does_not_prune_owner_history'
+                'server::shared_full_refresh_preserves_owner_expired_uploads'
+                'server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final'
+                'wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity'
+                'wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity'
+                'wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer'
+                'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused'
+                'wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes'
+                'wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change'
+                'wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states'
+                'wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history'
+                'wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown'
+                'wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal'
+                'wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold'
+            )
+        }
+        @{
+            Name = 'usn-off'
+            Platform = 'windows'
+            Select = @('--lib')
+            Env = @{ CLOUDSYNC_USN_ACCESS = 'off' }
+            NoCapture = $true
+            Evidence = 'fresh-owner'
+            Tests = @(
+                'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage'
+            )
+        }
+        @{
+            Name = 'storage-history'
+            Platform = 'windows'
+            Select = @('--test', 'storage')
+            Env = @{ CLOUDSYNC_USN_ACCESS = 'off' }
+            NoCapture = $true
+            Tests = @(
+                'original_history_pin_prune_preserves_physical_bytes_and_fails_closed'
+            )
+        }
+        @{
+            Name = 'storage-quota'
+            Platform = 'any'
+            Select = @('--test', 'storage')
+            Runner = 'hosted-storage-quota-fixture.ps1'
+            Tests = @(
+                'history_restore_stage_quota_failure_preserves_live_history_and_retry_identity'
+            )
+        }
+        @{
+            Name = 'native-transport'
+            Platform = 'windows'
+            Select = @('--test', 'native_transport_receipt_candidate')
+            Runner = 'hosted-storage-quota-fixture.ps1'
+            Tests = @(
+                'complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen'
+                'durable_commit_with_unreceived_loopback_reply_retries_without_second_publication'
+                'ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history'
+                'ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits'
+            )
+        }
+        @{
+            Name = 'wps-private'
+            Platform = 'hosted-windows'
+            Select = @('--lib')
+            Tests = @(
+                'managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing'
+                'wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages'
+                'wps::sync::retire_local_recovery::tests::exact_ordinary_recovery_moves_only_qualified_file_without_overwriting'
+            )
+        }
+        @{
+            Name = 'preview-archive'
+            Platform = 'hosted-windows'
+            Select = @('--lib')
+            Tests = @(
+                'preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes'
+                'preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement'
+                'preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention'
+                'managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber'
+            )
+        }
+        @{
+            Name = 'wps-namespace'
+            Platform = 'hosted'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
+            Skip = $false
+            Tests = @(
+                'renames_and_moves_keep_remote_id_and_do_not_reupload'
+            )
+        }
+        @{
+            Name = 'retirement-volume'
+            Platform = 'windows'
+            Select = @('--lib')
+            Env = @{ CS_RETIRE_CF_FIXTURE = '1' }
+            Skip = $false
+            Ignored = $true
+            NoCapture = $true
+            Evidence = 'RETIREMENT_CF_VOLUME_VERIFIED'
+            Tests = @(
+                'cloud::windows::hosted_retirement_cf_volume_lifecycle'
+            )
+        }
+        @{
+            Name = 'unstarted-retirement'
+            Platform = 'windows'
+            Select = @('--lib')
+            Skip = $false
+            NoCapture = $true
+            Tests = @(
+                'workspaces::unstarted_retirement_tests::unstarted_native_and_wps_pairs_retire_with_empty_or_marker_only_index'
+            )
+        }
+    )
+}

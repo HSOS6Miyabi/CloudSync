@@ -279,6 +279,13 @@ fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,
     drop(db);Ok(())
 }
 
+/// Admit a main file that holds every committed page by itself.
+fn admit_checkpointed(main:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<()>{
+    let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
+    let (db,_)=snapshot_view(&base.join(DB),root,root_id,false)?;
+    super::direct_webdav_move::gate(&db)?;super::direct_s3_publication::gate(&db)
+}
+
 pub struct DirectIndexPreflight {root:PathBuf,root_id:String,state:PathBuf,state_before:Option<(PathBuf,String)>,files:Vec<Held>,sidecars:Vec<&'static str>,fresh_neighbors:Option<model::DirectFreshNeighbors>}
 impl DirectIndexPreflight {
     pub(super) fn inspect(root:&Path,state:&Path,initialize:bool,allow_empty_lock_retry:bool)->Result<Self> {
@@ -304,7 +311,18 @@ impl DirectIndexPreflight {
                 let seen=sidecars(&state)?;
                 ensure!(!seen.contains(&JOURNAL)&&(!seen.contains(&SHM)||seen.contains(&WAL)),"unverified Direct index recovery sidecars; all retained");
                 let mut stage=PrivateStage::new()?;
-                if seen.contains(&WAL){
+                if seen.contains(&WAL)&&metadata_if_present(&state.join(WAL))?.is_some_and(|m|m.len()==0){
+                    // Zero bytes hold no frame, so the main file is complete and
+                    // SQLite drops both sidecars on its next open. They are
+                    // checked again under the workspace lock: a WAL that grew
+                    // meanwhile belongs to a live writer and is held.
+                    for &name in &seen{
+                        let held=Held::open(&state,name)?;
+                        ensure!(name!=WAL||held.original.len==0,"Direct recovery files changed; original retained");
+                        files.push(held);
+                    }
+                    admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.insert(0,main);
+                } else if seen.contains(&WAL){
                     // On non-Windows the original held read handles are not
                     // mandatory share-deny handles: keep the WAL recovery HOLD.
                     #[cfg(not(windows))] anyhow::bail!("Direct WAL recovery requires verified stable original handles; all retained");
@@ -316,8 +334,7 @@ impl DirectIndexPreflight {
                         files.push(main);files.push(wal);if let Some(shm)=shm{files.push(shm);}
                     }
                 } else {
-                    let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
-                    let (db,_)=snapshot_view(&base.join(DB),&root,&root_id,false)?;super::direct_webdav_move::gate(&db)?;super::direct_s3_publication::gate(&db)?;drop(db);files.push(main);
+                    admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.push(main);
                 }
                 ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
                 for f in &mut files{f.verify(&state)?;}
@@ -381,6 +398,58 @@ impl DirectIndexPreflight {
         else {for f in &mut self.files{f.verify(&w.state)?;}}
         no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");Ok(())
+    }
+}
+
+#[cfg(test)]
+mod empty_wal_tests {
+    use super::*;
+    // What an interrupted read-only probe leaves behind: no frame in the WAL.
+    fn indexed(wal:&[u8])->(tempfile::TempDir,PathBuf,PathBuf){
+        let t=tempfile::tempdir().unwrap();
+        let (root,state)=(t.path().join("root"),t.path().join("state"));
+        fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
+        let root=root.canonicalize().unwrap();
+        let index=crate::index::Index::open(&state.join(DB),&root).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('direct_destination','kept')",[]).unwrap();drop(index);
+        assert!(sidecars(&state).unwrap().is_empty());
+        fs::write(state.join(WAL),wal).unwrap();
+        (t,root,state)
+    }
+    #[test]
+    fn empty_wal_is_admitted_and_the_index_opens_with_its_rows(){
+        for shm in [false,true]{
+            let (_t,root,state)=indexed(b"");
+            if shm{fs::write(state.join(SHM),vec![0xffu8;32*1024]).unwrap();}
+            for _ in 0..2{
+                let checked=DirectIndexPreflight::inspect(&root,&state,false,false).unwrap();
+                let w=Workspace::open(&root,&state).unwrap();checked.verify_locked(&w).unwrap();
+                let index=crate::index::Index::open(&state.join(DB),&root).unwrap();
+                assert_eq!(query_meta(&index.db,"direct_destination").unwrap().as_deref(),Some("kept"));
+            }
+            assert!(sidecars(&state).unwrap().is_empty(),"SQLite did not clean up the empty WAL");
+        }
+    }
+    #[test]
+    fn wal_that_may_hold_frames_stays_held(){
+        let (_t,root,state)=indexed(b"x");
+        let before=fs::read(state.join(DB)).unwrap();
+        assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err());
+        assert_eq!(fs::read(state.join(WAL)).unwrap(),b"x");
+        assert_eq!(fs::read(state.join(DB)).unwrap(),before);
+
+        fs::remove_file(state.join(WAL)).unwrap();fs::create_dir(state.join(WAL)).unwrap();
+        assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err());
+    }
+    #[test]
+    fn wal_that_grows_before_the_lock_is_taken_stays_held(){
+        let (_t,root,state)=indexed(b"");
+        let checked=DirectIndexPreflight::inspect(&root,&state,false,false).unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        // Windows holds the file without write sharing until the check is done.
+        if let Err(e)=fs::write(state.join(WAL),b"frames"){assert!(cfg!(windows),"{e}");return;}
+        assert!(checked.verify_locked(&w).is_err());
+        assert_eq!(fs::read(state.join(WAL)).unwrap(),b"frames");
     }
 }
 

@@ -984,7 +984,9 @@ mod tests {
             })
             .is_err());
         assert!(!outside.path().join("a").exists());
-        assert!(local.scan().is_err());
+        // The link is listed as its `.strm` text; its target is never read.
+        fs::write(outside.path().join("private"), b"outside")?;
+        assert_eq!(local.scan()?.into_keys().collect::<Vec<_>>(), ["docs.strm"]);
         fs::remove_file(dir.path().join("docs"))?;
         fs::write(dir.path().join("a"), b"one")?;
         if !dir.path().join("A").exists() {

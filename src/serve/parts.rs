@@ -124,8 +124,7 @@ impl Journal {
         )?;
         ensure!(
             !recovered.rebuilt_from_scratch
-                && recovered.recovery_action != Some("row-salvage")
-                && recovered.skipped_corrupt_rows == 0,
+                && recovered.recovery_action != Some("row-salvage"),
             "multipart journal recovery requires preserving pending uploads"
         );
         let mut db = recovered.conn;

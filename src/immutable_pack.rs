@@ -5,7 +5,7 @@
 use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf}};
-use wps365_sdk::transform::{TransformV2,TransformConfigV2,CompressModeV2};
+use wps365_sdk::transform::{self,TransformV2,TransformConfigV2,CompressModeV2,CsCompHeader,CS_COMP_HEADER_SIZE};
 #[cfg(test)] use wps365_sdk::transform::RcloneCrypt;
 #[path="preview_authority_fence.rs"] mod preview_authority_fence;
 pub(crate) use preview_authority_fence::ObservedPreviewAuthority;
@@ -54,8 +54,31 @@ impl Encoded {pub fn with_placement(mut self,placement:Placement)->Result<Self>{
 fn hash(b:&[u8])->String{blake3::hash(b).to_hex().to_string()}
 fn opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}
 fn stream_mode(f:Format)->CompressModeV2{match f{Format::Raw=>CompressModeV2::Off,Format::Gzip=>CompressModeV2::Gzip,Format::Zstd=>CompressModeV2::Zstd}}
-fn processor(f:Format)->Result<TransformV2>{processor_at_level(f,6)}
-fn processor_at_level(f:Format,level:u32)->Result<TransformV2>{TransformV2::new(TransformConfigV2{encrypt:false,compress:stream_mode(f),crypt_password:String::new(),crypt_password2:None,gzip_level:level})}
+// A pack record names its codec in the authenticated identity, so its payload
+// is the bare frame. CSCOMP framing belongs to single remote objects only.
+fn compress_record(f:Format,level:u32,plain:&[u8])->Result<Option<Vec<u8>>>{
+ let mut out=Vec::new();
+ match f{
+  Format::Raw=>return Ok(None),
+  Format::Gzip=>{transform::gzip_compress(plain,&mut out,level)?;}
+  Format::Zstd=>{transform::zstd_compress(plain,&mut out,level)?;}
+ }
+ Ok(Some(out))
+}
+fn decompress_record(identity:&Identity,compressed:&[u8])->Result<Vec<u8>>{
+ let mut out=Limited{bytes:vec![],limit:identity.plain_len as usize};
+ if identity.format==Format::Zstd{
+  // Some v14 builds framed Zstd records with the single-object header.
+  let frame=match CsCompHeader::parse(compressed){
+   Some(h)=>{ensure!(h.codec==CompressModeV2::Zstd&&h.original_len==identity.plain_len,"pack record header mismatch");&compressed[CS_COMP_HEADER_SIZE..]}
+   None=>compressed,
+  };
+  let mut decoder=zstd::stream::read::Decoder::new(frame)?;decoder.window_log_max(23)?;std::io::copy(&mut decoder,&mut out)?;
+ }else{
+  TransformV2::new(TransformConfigV2{encrypt:false,compress:stream_mode(identity.format),crypt_password:String::new(),crypt_password2:None,gzip_level:6})?.decode_reader(compressed,&mut out)?;
+ }
+ Ok(out.bytes)
+}
 pub trait RecordCodec{
  // Must reject wrong/missing keys and authenticate the complete identity context.
  fn seal(&self,identity:&Identity,bytes:&[u8])->Result<Vec<u8>>;
@@ -113,9 +136,7 @@ pub(crate) fn prepare_scoped_at_level(id:String,source_version:Option<String>,lo
  // Previews arrive encoded by the renderer; no unnecessary recompression.
  let requested=if domain==Domain::Preview{Format::Raw}else{desired};
  ensure!(wps365_sdk::transform::valid_compression_level(stream_mode(desired),level),"invalid compression level for pack format");
- // Raw would only copy the already encoded bytes into an unused Vec.
- // Keep the original borrowed slice; the seal and all identity checks are unchanged.
- let compressed=if requested==Format::Raw{None}else{Some(processor_at_level(requested,level)?.encode_bytes(plain)?)};
+ let compressed=compress_record(requested,level,plain)?;
  let(format,actual)=match compressed.as_deref(){
   Some(data) if (data.len() as u128)*10<(plain.len() as u128)*9=>(requested,data),
   _=>(Format::Raw,plain),
@@ -136,7 +157,7 @@ fn prepare_scoped_before_raw_copy_reduction(id:String,source_version:String,logi
  ensure!(if encrypted{key_version.is_some_and(|v|v!=0&&codec.authenticated(domain,v))}else{key_version.is_none()},"missing domain key/version");
  // Previews arrive encoded by the renderer; no unnecessary recompression.
  let requested=if domain==Domain::Preview{Format::Raw}else{desired};
- let compressed=processor(requested)?.encode_bytes(plain)?;
+ let compressed=compress_record(requested,6,plain)?.unwrap_or_else(||plain.to_vec());
  let format=if requested!=Format::Raw&&(compressed.len() as u128)*10<(plain.len() as u128)*9{requested}else{Format::Raw};
  let actual=if format==Format::Raw{plain}else{&compressed};
  let identity=Identity{logical_id:id,source_version,logical_revision,binding_id,directory_id,policy_revision:revision,domain,format,encrypted,key_version,plain_len:plain.len() as u64,plain_digest:hash(plain)};
@@ -320,11 +341,9 @@ pub(crate) fn decode_data_record_with_range_digest(entry:&Entry,pack:&PackInfo,s
   ensure!(compressed.len() as u64==entry.identity.plain_len&&hash(&compressed)==entry.identity.plain_digest,"logical integrity failed");
   return Ok(compressed);
  }
- let mut out=Limited{bytes:vec![],limit:entry.identity.plain_len as usize};
- if entry.identity.format==Format::Zstd{let mut decoder=zstd::stream::read::Decoder::new(&compressed[..])?;decoder.window_log_max(23)?;std::io::copy(&mut decoder,&mut out)?;}
- else{processor(entry.identity.format)?.decode_reader(&compressed[..],&mut out)?;}
- ensure!(out.bytes.len() as u64==entry.identity.plain_len&&hash(&out.bytes)==entry.identity.plain_digest,"logical integrity failed");
- Ok(out.bytes)
+ let plain=decompress_record(&entry.identity,&compressed)?;
+ ensure!(plain.len() as u64==entry.identity.plain_len&&hash(&plain)==entry.identity.plain_digest,"logical integrity failed");
+ Ok(plain)
 }
 fn read_entry(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Vec<u8>>{
  let e=m.entries.get(&record_key(id,domain)).context("no record")?;ensure!(m.binding_id==e.identity.binding_id,"unauthorized record");let p=m.packs.get(&e.pack_id).context("no immutable pack")?;
@@ -341,9 +360,8 @@ fn read_entry(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain,codec:&imp
   if compressed.len()>e.identity.plain_len as usize{return Err(std::io::Error::other("output limit")).context("copy untransformed content")}
   ensure!(compressed.len() as u64==e.identity.plain_len&&hash(&compressed)==e.identity.plain_digest,"logical integrity failed");return Ok(compressed)
  }
- let mut out=Limited{bytes:vec![],limit:e.identity.plain_len as usize};
- if e.identity.format==Format::Zstd{let mut decoder=zstd::stream::read::Decoder::new(&compressed[..])?;decoder.window_log_max(23)?;std::io::copy(&mut decoder,&mut out)?;}else{processor(e.identity.format)?.decode_reader(&compressed[..],&mut out)?;}
- ensure!(out.bytes.len() as u64==e.identity.plain_len&&hash(&out.bytes)==e.identity.plain_digest,"logical integrity failed");Ok(out.bytes)
+ let plain=decompress_record(&e.identity,&compressed)?;
+ ensure!(plain.len() as u64==e.identity.plain_len&&hash(&plain)==e.identity.plain_digest,"logical integrity failed");Ok(plain)
 }
 struct Limited{bytes:Vec<u8>,limit:usize}
 impl Write for Limited{fn write(&mut self,b:&[u8])->std::io::Result<usize>{if self.bytes.len().checked_add(b.len()).is_none_or(|n|n>self.limit){return Err(std::io::Error::other("output limit"))}self.bytes.extend_from_slice(b);Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
@@ -626,6 +644,28 @@ impl PackStore for FaultStore<'_>{
  let data=prepare(id.clone(),version.clone(),1,1,Domain::Data,Format::Zstd,false,None,b"hello",&c).unwrap();assert!(!data.identity.encrypted);
  assert!(prepare(id.clone(),version.clone(),1,1,Domain::Preview,Format::Raw,false,None,b"preview",&c).is_err());
  let p=prepare(id,version,1,1,Domain::Preview,Format::Raw,true,Some(1),b"preview",&c).unwrap();assert!(p.bytes[1..].starts_with(b"RCLONE\0\0"));let mut wrong=p.identity.clone();wrong.source_version=hash(b"wrong");assert!(c.open(&wrong,&p.bytes[1..]).is_err());
+}
+#[test]fn records_store_bare_frames_and_read_single_object_headers(){
+ use transform::{CompressModeV2 as Mode,TransformConfigV2 as Config,TransformV2 as Transform};
+ let d=fixture("record-framing");let staging=d.join("stage");fs::create_dir(&staging).unwrap();let store=Local::open(d.join("remote")).unwrap();
+ let c=TestCodec::new(true).unwrap();let plain=b"pack record framing ".repeat(4096);
+ let builder=PackBuilder::new(staging,8*MIB).unwrap();let mut records=vec![];
+ for (n,format,mode,magic) in [(0u8,Format::Gzip,Mode::Gzip,&[0x1f,0x8b][..]),(1,Format::Zstd,Mode::Zstd,&[0x28,0xb5,0x2f,0xfd][..])]{
+  let bare=prepare(hash(&[n]),hash(b"v1"),1,1,Domain::Data,format,false,None,&plain,&c).unwrap();
+  assert_eq!(bare.identity.format,format);assert!(bare.bytes[1..].starts_with(magic));
+  let mut framed=prepare(hash(&[n+2]),hash(b"v1"),1,1,Domain::Data,format,false,None,&plain,&c).unwrap();
+  let object=Transform::new(Config{compress:mode,gzip_level:6,..Default::default()}).unwrap().encode_bytes(&plain).unwrap();
+  assert!(CsCompHeader::parse(&object).is_some());framed.bytes.truncate(1);framed.bytes.extend(object);
+  records.push(bare);records.push(framed);
+ }
+ let (packs,entries)=builder.build(Domain::Data,&records,GroupMode::Directory,&c).unwrap();
+ let empty=Manifest{generation:0,binding_id:hash(b"binding"),entries:BTreeMap::new(),packs:BTreeMap::new(),tombstones:BTreeMap::new()};
+ let m=append_generation(&store,&empty,&packs,entries.clone(),&c).unwrap();
+ for entry in &entries{
+  assert_eq!(read_entry(&store,&m,&entry.identity.logical_id,Domain::Data,&c).unwrap(),plain);
+  let pack=&m.packs[&entry.pack_id];let range=store.read_range(pack,entry.offset,entry.stored_len).unwrap();
+  assert_eq!(decode_data_record_with_range_digest(entry,pack,&range,&hash(&range),&c).unwrap(),plain);
+ }
 }
 #[test]fn physical_pack_range_update_and_conservative_gc(){
  let d=fixture("range");let staging=d.join("stage");fs::create_dir(&staging).unwrap();let remote=d.join("remote");let store=Local::open(remote.clone()).unwrap();let codec=TestCodec::new(true).unwrap();let b=PackBuilder::new(staging.clone(),8*MIB).unwrap();let preview_builder=PackBuilder::new(staging,768*1024).unwrap();

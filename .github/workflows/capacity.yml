@@ -3,6 +3,9 @@ on:
   push:
     branches: [cloudsync/scale-10m, cloudsync/scale-10m-fs]
   workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 permissions:
   contents: read
 jobs:

@@ -102,14 +102,7 @@ impl Index {
             &w.state,
             "google-drive",
             true,
-            || {
-                let has_work = w.state.join("work").read_dir().ok().is_some_and(|mut d| d.next().is_some());
-                if has_work {
-                    crate::db_recovery::RebuildSafety::HoldFailClosed("pending staged work exists in state/work")
-                } else {
-                    crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
-                }
-            },
+            || crate::db_recovery::staged_work_safety(&w.work, &w.state),
         )?;
         let mut db = recovered.conn;
         db.execute_batch("PRAGMA foreign_keys=ON;")?;
@@ -757,6 +750,34 @@ mod tests {
         db.0.execute_batch("CREATE VIEW rogue AS SELECT 1")?;
         drop(db);
         assert!(Index::open(&w, &scope, "account").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_index_recovers_only_when_nothing_is_staged_or_lost() -> Result<()> {
+        let mut replaced = Vec::new();
+        // `creates` maps a path to the ID reserved for it; losing a row repeats the create.
+        for (case, broken) in [
+            ("idle", "sqlite_autoindex_baseline_1"),
+            ("staged", "sqlite_autoindex_baseline_1"),
+            ("journal lost", "creates"),
+        ] {
+            let (_tmp, w, scope) = fixture()?;
+            let path = w.state.join(DB);
+            Index::open(&w, &scope, "account")?.put("Dir", &folder("d1", "Dir"))?;
+            crate::db_recovery::break_schema_entry(&path, broken);
+            if case == "staged" {
+                fs::write(w.work.join("google-drive-download-1"), b"partial")?;
+            }
+            let original = fs::read(&path)?;
+            let opened = Index::open(&w, &scope, "account");
+            if case == "idle" {
+                assert!(opened?.load()?.contains_key("Dir"));
+            } else if opened.is_ok() || fs::read(&path)? != original {
+                replaced.push(case);
+            }
+        }
+        assert!(replaced.is_empty(), "{replaced:?}");
         Ok(())
     }
 }

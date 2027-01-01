@@ -80,7 +80,7 @@ cloudsync onedrive --storage ./onedrive.json --root ./documents --state ./onedri
 
 CloudSync uses the [Graph delta feed](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0) to enumerate the drive initially and retrieve later changes. Selecting a subfolder limits the files synchronized, but Graph can return metadata from elsewhere in the drive. CloudSync uses item IDs to track moves and eTags to check remote versions. Files larger than 10 MiB use [Graph upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0).
 
-Each pass reads local files to check their contents. Allow time for a full local scan and enough space for staging files and retained versions. Avoid symlinks, junctions, online-only placeholders and names that differ only by case. These can stop synchronization.
+Each pass reads local files to check their contents. Allow time for a full local scan and enough space for staging files and retained versions. Symbolic links are stored as `.strm` files, and their targets are not read; see [links and `.strm`](LINKS-AND-STRM-ZH.md). Avoid junctions that CloudSync did not create, online-only placeholders and names that differ only by case. These can stop synchronization.
 
 This provider supports ordinary files and directories. A shortcut, package such as a OneNote notebook, or unsupported name in the selected tree stops the pass. Choose a narrower folder if needed. Files On-Demand is unavailable. Local shell settings and Office lock files are skipped. The normal CloudSync exclusion rules apply. The index keeps remote metadata for excluded items so later directory moves can be resolved.
 

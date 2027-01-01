@@ -236,6 +236,8 @@ enum PhysicalMatch {
         data_stat: Stat,
         meta_path: String,
         plain_size: u64,
+        /// Compressed data of earlier contents. `meta_path` does not describe it.
+        stale_data: Vec<String>,
     },
     /// rclone chunker or numeric split part sequence.
     SplitParts {
@@ -1005,21 +1007,29 @@ impl Preprocessor {
                 if !V4_MANIFEST_SUFFIXES.iter().any(|suf| leaf.ends_with(suf)) {
                     continue;
                 }
-                let Ok(bytes) = store.read_all(full_p) else {
+                // The manifest is bounded authenticated metadata, not an
+                // unbounded whole-object read. Preserve unrelated basename
+                // matches when a member lives in a nested directory.
+                if st.size == 0 || st.size > RcloneCrypt::encrypted_size(self.0.v4_limits.max_manifest_bytes as u64) {
                     continue;
-                };
+                }
+                let Ok(bytes) = store.read(full_p, 0, st.size) else { continue };
+                if bytes.len() as u64 != st.size || raw_stat(store, full_p)?.as_ref() != Some(st) {
+                    continue;
+                }
                 let Ok(manifest) = codec.open(&bytes, self.0.v4_limits) else {
                     continue;
                 };
                 consumed.insert(leaf.clone());
-                for m in &manifest.data_group.members {
-                    let m_leaf = m.relative_path.rsplit('/').next().unwrap_or(&m.relative_path);
-                    consumed.insert(m_leaf.to_owned());
-                }
-                if let Some(ref sg) = manifest.sidecar_group {
-                    for m in &sg.members {
-                        let m_leaf = m.relative_path.rsplit('/').next().unwrap_or(&m.relative_path);
-                        consumed.insert(m_leaf.to_owned());
+                let parent=full_p.rsplit_once('/').map_or("", |(p, _)| p);
+                let members=manifest.data_group.members.iter().chain(manifest.sidecar_group.iter().flat_map(|g| &g.members));
+                for m in members {
+                    if !m.relative_path.contains(['/', '\\']) {
+                        if let Some((member_path,_))=by_leaf.get(&m.relative_path) {
+                            if *member_path==join_child(parent,&m.relative_path) {
+                                consumed.insert(m.relative_path.clone());
+                            }
+                        }
                     }
                 }
                 let logical_rel = if rel_dir.is_empty() {
@@ -1088,7 +1098,7 @@ impl Preprocessor {
             if !meta_st.file || consumed.contains(&meta_leaf) {
                 continue;
             }
-            let plain_size = read_rclone_compress_plain_size(store, meta_full, leaf, mode);
+            let plain_size = compressed_plain_size(read_rclone_compress_meta(store, meta_full), leaf, mode);
             let Some(plain_size) = plain_size else {
                 continue;
             };
@@ -1324,9 +1334,24 @@ impl Preprocessor {
         store: &Store,
         full_path: &str,
     ) -> Result<Option<PhysicalMatch>> {
+        let mut found = self.stored_copies(store, full_path, false)?;
+        // An overwrite that stopped before it removed the old objects leaves
+        // two copies. Nothing tells which one is current, so read neither.
+        ensure!(
+            found.len() <= 1,
+            "two stored copies of this file exist, an overwrite did not finish; write the file again or delete it"
+        );
+        Ok(found.pop())
+    }
+
+    /// Everything in the store that stands for `full_path`. With `repair` an
+    /// incomplete split file is returned as well instead of being an error, so
+    /// that it can be replaced or deleted.
+    fn stored_copies(&self, store: &Store, full_path: &str, repair: bool) -> Result<Vec<PhysicalMatch>> {
+        let mut found = Vec::new();
         let rel = self.rel_path(full_path);
         if rel.is_empty() {
-            return Ok(None);
+            return Ok(found);
         }
         // Check read-only catalog first for virtual packed entries.
         let rel_lc = rel.to_lowercase();
@@ -1338,15 +1363,18 @@ impl Preprocessor {
             for suf in V4_MANIFEST_SUFFIXES {
                 let candidate_leaf = format!("{logical_leaf}{suf}");
                 let candidate = join_child(&phys_parent, &candidate_leaf);
-                if let Some(st)=raw_stat(store,&candidate)?{
+                if let Some(st)=raw_stat(store,&candidate)? {
                     ensure!(st.file&&st.size>0&&st.size<=RcloneCrypt::encrypted_size(self.0.v4_limits.max_manifest_bytes as u64),
                         "V4 manifest candidate extent invalid");
                     let raw=store.read(&candidate,0,st.size)?;
+                    ensure!(raw.len() as u64==st.size,"V4 manifest candidate truncated");
                     let manifest=codec.open(&raw,self.0.v4_limits)?;
                     ensure!(raw_stat(store,&candidate)?.as_ref()==Some(&st),"V4 manifest candidate changed");
-                    return Ok(Some(PhysicalMatch::V4Manifest{
+                    // Keep all representations for upstream's ambiguity check.
+                    // Do not break after a match or silently skip a corrupt seal.
+                    found.push(PhysicalMatch::V4Manifest{
                         manifest_path:candidate,manifest_stat:st,manifest_sealed_hash:blake3::hash(&raw),manifest,
-                    }));
+                    });
                 }
             }
         }
@@ -1357,63 +1385,87 @@ impl Preprocessor {
             if !st.file {
                 let parts = collect_openlist_parts(store, &ol_folder)?;
                 if !parts.is_empty() {
+                    // A folder has no list of its parts. Writers and deletions
+                    // leave a gap until they are done.
+                    ensure!(repair || folder_is_complete(&parts), "parts of this file are missing");
                     let total_size = parts.iter().map(|(_, s)| s.size).sum();
                     let latest = parts
                         .iter()
                         .filter_map(|(_, s)| s.modified.clone())
                         .max()
                         .or(st.modified);
-                    return Ok(Some(PhysicalMatch::OpenListFolder {
+                    found.push(PhysicalMatch::OpenListFolder {
                         folder_path: ol_folder,
                         part_paths: parts,
                         total_size,
                         latest_modified: latest,
-                    }));
+                    });
                 }
             }
         }
 
+        let raw_list = match raw_children(store, &phys_parent) {
+            Ok(list) => list,
+            // Before something is replaced, "cannot list" is not "empty".
+            Err(e) if repair && raw_stat(store, &phys_parent)?.is_some() => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        let listed: BTreeSet<&str> = raw_list.iter().map(|(path, _)| path.as_str()).collect();
+        // Is `child`, an object of the file `base`, an object of this file?
+        let owned = |base: &str, child: &str| -> Result<bool> {
+            if base == logical_leaf {
+                return Ok(true);
+            }
+            let suffix = &child.rsplit('/').next().unwrap_or(child)[base.len()..];
+            let typed = join_child(&phys_parent, &format!("{logical_leaf}{suffix}"));
+            // On Linux `a` and `A` are two files: `typed` does not exist, or is
+            // listed itself.
+            Ok(names_may_match(base, &logical_leaf) && !listed.contains(typed.as_str()) && same_object(store, child, &typed)?)
+        };
+
         // Check rclone compress pair (`<leaf>.json` + `<leaf>.<b64size>.gz`/`.zst` or `<leaf>.bin`).
-        let meta_leaf = format!("{logical_leaf}.json");
-        let meta_full = join_child(&phys_parent, &meta_leaf);
-        let raw_list = raw_children(store, &phys_parent).unwrap_or_default();
-        if raw_list
-            .iter()
-            .any(|(p, s)| s.file && p.rsplit('/').next() == Some(meta_leaf.as_str()))
-        {
-            for (child_full, child_st) in &raw_list {
-                if !child_st.file {
-                    continue;
+        let mut data_objects = Vec::new();
+        for (child_full, child_st) in &raw_list {
+            let child_leaf = child_full.rsplit('/').next().unwrap_or(child_full);
+            if let Some((base, mode)) = parse_rclone_compress_data_name(child_leaf).filter(|_| child_st.file) {
+                if owned(&base, child_full)? {
+                    data_objects.push((child_full, child_leaf, child_st, mode));
                 }
-                let child_leaf = child_full.rsplit('/').next().unwrap_or(child_full);
-                let Some((base, mode)) = parse_rclone_compress_data_name(child_leaf) else {
-                    continue;
-                };
-                if base == logical_leaf {
-                    if let Some(plain_size) =
-                        read_rclone_compress_plain_size(store, &meta_full, child_leaf, mode)
-                    {
-                        return Ok(Some(PhysicalMatch::CompressPair {
-                            data_path: child_full.clone(),
-                            data_name: child_leaf.to_owned(),
-                            data_stat: child_st.clone(),
-                            meta_path: meta_full,
-                            plain_size,
-                        }));
-                    }
-                }
+            }
+        }
+        let meta_full = join_child(&phys_parent, &format!("{logical_leaf}.json"));
+        if !data_objects.is_empty() && raw_stat(store, &meta_full)?.is_some_and(|st| st.file) {
+            let meta = read_rclone_compress_meta(store, &meta_full);
+            let size = |name: &str, mode: u8| compressed_plain_size(meta, name, mode);
+            let described = |name: &str, mode: u8| meta.is_some_and(|(size, meta_mode)| {
+                mode == meta_mode && (mode == RCLONE_COMPRESS_MODE_UNCOMPRESSED || rclone_compress_original_size(name) == Some(size))
+            });
+            data_objects.retain(|(_, name, _, mode)| size(name, *mode).is_some());
+            let current = data_objects.iter().position(|(_, name, _, mode)| described(name, *mode)).unwrap_or(0);
+            if !data_objects.is_empty() {
+                let (data_path, data_name, data_stat, mode) = data_objects.swap_remove(current);
+                found.push(PhysicalMatch::CompressPair {
+                    data_path: data_path.clone(),
+                    data_name: data_name.to_owned(),
+                    data_stat: data_stat.clone(),
+                    meta_path: meta_full,
+                    plain_size: size(data_name, mode).unwrap_or_default(),
+                    // `<leaf>.bin` can also be a file of its own.
+                    stale_data: data_objects
+                        .into_iter()
+                        .filter(|(_, _, _, mode)| *mode != RCLONE_COMPRESS_MODE_UNCOMPRESSED)
+                        .map(|(path, ..)| path.clone())
+                        .collect(),
+                });
             }
         }
 
         // Check rclone chunker parts.
         let mut rclone_parts: Vec<(u64, String, Stat)> = Vec::new();
         for (child_full, child_st) in &raw_list {
-            if !child_st.file {
-                continue;
-            }
             let child_leaf = child_full.rsplit('/').next().unwrap_or(child_full);
-            if let Some((base, idx)) = parse_rclone_chunker_part_name(child_leaf) {
-                if base == logical_leaf {
+            if let Some((base, idx)) = parse_rclone_chunker_part_name(child_leaf).filter(|_| child_st.file) {
+                if owned(&base, child_full)? {
                     rclone_parts.push((idx, child_full.clone(), child_st.clone()));
                 }
             }
@@ -1422,6 +1474,7 @@ impl Preprocessor {
             rclone_parts.sort_by_key(|(idx, _, _)| *idx);
             let meta_candidate = join_child(&phys_parent, &logical_leaf);
             let (meta_path, meta_size, marker) = match raw_stat(store, &meta_candidate)? {
+                Some(ms) if repair => (ms.file.then_some(meta_candidate), None, None),
                 Some(ms) if ms.file && ms.size > 0 && ms.size <= 1023 => {
                     // A corrupt marker must not silently become a metadata-free split.
                     let m = read_rclone_chunker_meta(store, &meta_candidate)?;
@@ -1435,7 +1488,11 @@ impl Preprocessor {
                     (Some(meta_candidate), Some(m.size), checked.then_some(m))
                 }
                 Some(_) => bail!("invalid split marker or conflicting base object"),
-                None => (None, None, None),
+                None => {
+                    ensure!(repair || rclone_parts[0].0 <= 1 && rclone_parts.windows(2).all(|w| w[0].0 + 1 == w[1].0),
+                        "parts of this file are missing");
+                    (None, None, None)
+                }
             };
             let total_size = meta_size
                 .unwrap_or_else(|| rclone_parts.iter().map(|(_, _, s)| s.size).sum());
@@ -1443,28 +1500,26 @@ impl Preprocessor {
                 .iter()
                 .filter_map(|(_, _, s)| s.modified.clone())
                 .max();
-            return Ok(Some(PhysicalMatch::SplitParts {
+            found.push(PhysicalMatch::SplitParts {
                 part_paths: rclone_parts.into_iter().map(|(_, p, s)| (p, s)).collect(),
                 meta_path,
                 marker,
                 total_size,
                 latest_modified: latest,
-            }));
+            });
         }
 
         // Check numeric split parts (`<leaf>.001`, `.002`, ...).
         let mut num_parts: Vec<(u64, String, Stat)> = Vec::new();
         for (child_full, child_st) in &raw_list {
-            if !child_st.file {
-                continue;
-            }
             let child_leaf = child_full.rsplit('/').next().unwrap_or(child_full);
-            if let Some((base, idx)) = parse_numeric_split_part(child_leaf) {
-                if base == logical_leaf {
+            if let Some((base, idx)) = parse_numeric_split_part(child_leaf).filter(|_| child_st.file) {
+                if owned(&base, child_full)? {
                     num_parts.push((idx, child_full.clone(), child_st.clone()));
                 }
             }
         }
+        let mut numbered = false;
         if num_parts.len() >= 2 {
             num_parts.sort_by_key(|(idx, _, _)| *idx);
             if num_parts
@@ -1477,113 +1532,111 @@ impl Preprocessor {
                     .iter()
                     .filter_map(|(_, _, s)| s.modified.clone())
                     .max();
-                return Ok(Some(PhysicalMatch::SplitParts {
+                numbered = true;
+                found.push(PhysicalMatch::SplitParts {
                     part_paths: num_parts.into_iter().map(|(_, p, s)| (p, s)).collect(),
                     meta_path: None,
                     marker: None,
                     total_size,
                     latest_modified: latest,
-                }));
+                });
             }
         }
 
-        // Check encrypted filename match (when name_mode != Off).
-        if self.0.name_mode != NameEncryptionMode::Off {
-            if self.0.name_mode == NameEncryptionMode::Auto {
-                if let Some((child_full, st)) = raw_list.iter().find(|(p, _)| {
-                    let leaf = p.rsplit('/').next().unwrap_or(p);
-                    self.decrypt_leaf(leaf) == logical_leaf
-                }) {
-                    return Ok(Some(PhysicalMatch::Single {
-                        phys_path: child_full.clone(),
-                        stat: st.clone(),
-                        is_rclone_crypt_bin: false,
-                    }));
-                }
-            }
-            let enc_leaf = self.encrypt_leaf(&logical_leaf)?;
-            let enc_full = join_child(&phys_parent, &enc_leaf);
-            if let Some(st) = raw_stat(store, &enc_full)? {
-                return Ok(Some(PhysicalMatch::Single {
-                    phys_path: enc_full,
-                    stat: st,
-                    is_rclone_crypt_bin: false,
-                }));
-            }
-        } else {
-            // Check `<leaf>.bin` (rclone crypt suffix-on-name-off convention) when encryption is active.
-            let eff = self.effective_for_rel(rel);
-            if eff.encrypt {
-                let bin_full = join_child(&phys_parent, &format!("{logical_leaf}.bin"));
-                if let Some(st) = raw_stat(store, &bin_full)? {
-                    if st.file {
-                        return Ok(Some(PhysicalMatch::Single {
-                            phys_path: bin_full,
-                            stat: st,
-                            is_rclone_crypt_bin: true,
-                        }));
-                    }
-                }
-            }
-            // Check extension-mapped / dotfile-compat stored filename
-            // (e.g. `app.exe` -> `app.exe.clsy`, `.config` -> `_csdot_.config`)
-            // before falling back to the literal path so pre-rule files remain readable.
-            if let Ok(mapped) = self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain) {
-                if mapped.as_ref() != logical_leaf.as_str() {
-                    let mapped_full = join_child(&phys_parent, mapped.as_ref());
-                    if let Some(st) = raw_stat(store, &mapped_full)? {
-                        if st.file {
-                            return Ok(Some(PhysicalMatch::Single {
-                                phys_path: mapped_full,
-                                stat: st,
-                                is_rclone_crypt_bin: false,
-                            }));
-                        }
-                    }
-                }
-            }
-            // Direct single-object path.
-            let direct_full = join_child(&phys_parent, &logical_leaf);
-            if let Some(st) = raw_stat(store, &direct_full)? {
-                return Ok(Some(PhysicalMatch::Single {
-                    phys_path: direct_full,
-                    stat: st,
-                    is_rclone_crypt_bin: false,
-                }));
-            }
-            // Unconditional `.clsy` / `_csdot_` fallback even when local `extension_rules` is empty.
-            let base_leaf = if crate::extension_rules::needs_dotfile_compat(&logical_leaf) {
-                format!("{}{logical_leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
-            } else {
-                logical_leaf.clone()
-            };
-            for cand in [
-                format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX),
-                base_leaf,
-            ] {
-                if cand == logical_leaf {
-                    continue;
-                }
-                let cand_full = join_child(&phys_parent, &cand);
-                if let Some(st) = raw_stat(store, &cand_full)? {
-                    if st.file {
-                        return Ok(Some(PhysicalMatch::Single {
-                            phys_path: cand_full,
-                            stat: st,
-                            is_rclone_crypt_bin: false,
-                        }));
-                    }
-                }
+        let whole = self.whole_objects(store, &phys_parent, &logical_leaf, rel, &raw_list, &found)?;
+        // Archive volumes may sit next to the complete archive. They look the
+        // same as an unfinished overwrite, so neither is removed.
+        ensure!(
+            !(repair && numbered && !whole.is_empty()),
+            "this file exists both whole and as numbered parts (.001, .002, ...); remove or rename one of them in the storage first"
+        );
+        if !repair && self.0.split_mode == SplitMode::Rclone {
+            if let [PhysicalMatch::Single { phys_path, stat, .. }] = &whole[..] {
+                ensure!(!found.is_empty() || !is_chunk_marker(store, phys_path, stat)?, "parts of this file are missing");
             }
         }
+        found.extend(whole);
 
         // Fall back to read-only catalog entry if present.
-        if let Some(cat) = self.0.catalog_entries.get(&rel_lc) {
-            return Ok(Some(PhysicalMatch::CatalogReadOnly(cat.clone())));
+        if let Some(cat) = self.0.catalog_entries.get(&rel_lc).filter(|_| found.is_empty()) {
+            found.push(PhysicalMatch::CatalogReadOnly(cat.clone()));
         }
-
-        Ok(None)
+        Ok(found)
     }
+
+    /// Single objects (or a directory) that store `leaf`. With plain names only
+    /// the first match counts: writers use the first name that applies, so an
+    /// older spelling behind it is never read.
+    fn whole_objects(
+        &self,
+        store: &Store,
+        phys_parent: &str,
+        leaf: &str,
+        rel: &str,
+        raw_list: &[(String, Stat)],
+        found: &[PhysicalMatch],
+    ) -> Result<Vec<PhysicalMatch>> {
+        let single = |phys_path: String, stat: Stat, is_rclone_crypt_bin: bool| PhysicalMatch::Single { phys_path, stat, is_rclone_crypt_bin };
+        if self.0.name_mode != NameEncryptionMode::Off {
+            let mut out = Vec::new();
+            if self.0.name_mode == NameEncryptionMode::Auto {
+                for (path, st) in raw_list {
+                    let part_of_other = found.iter().any(|m| matches!(m, PhysicalMatch::SplitParts { meta_path: Some(marker), .. } if marker == path));
+                    if !part_of_other && self.decrypt_leaf(path.rsplit('/').next().unwrap_or(path)) == leaf {
+                        out.push(single(path.clone(), st.clone(), false));
+                    }
+                }
+            }
+            if out.is_empty() {
+                let path = join_child(phys_parent, &self.encrypt_leaf(leaf)?);
+                out.extend(raw_stat(store, &path)?.map(|st| single(path, st, false)));
+            }
+            return Ok(out);
+        }
+        // `<leaf>.bin` is the rclone crypt name while encryption is active.
+        let mut names = Vec::new();
+        if self.effective_for_rel(rel).encrypt {
+            names.push((format!("{leaf}.bin"), true, true));
+        }
+        // Extension-mapped / dotfile-compat stored name (e.g. `app.exe` -> `app.exe.clsy`,
+        // `.config` -> `_csdot_.config`) before the literal path so pre-rule files remain readable.
+        if let Ok(mapped) = self.0.ext_rules.stored(leaf, crate::processor_policy::NameMode::Plain) {
+            if mapped.as_ref() != leaf {
+                names.push((mapped.into_owned(), true, false));
+            }
+        }
+        names.push((leaf.to_owned(), false, false));
+        if found.is_empty() {
+            // Unconditional `.clsy` / `_csdot_` fallback even when local `extension_rules` is empty.
+            let base_leaf = if crate::extension_rules::needs_dotfile_compat(leaf) {
+                format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+            } else {
+                leaf.to_owned()
+            };
+            names.push((format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX), true, false));
+            if base_leaf != leaf {
+                names.push((base_leaf, true, false));
+            }
+        }
+        for (name, file_only, crypt_bin) in names {
+            let path = join_child(phys_parent, &name);
+            let Some(st) = raw_stat(store, &path)?.filter(|st| st.file || !file_only) else { continue };
+            // A split marker and uncompressed pair data use such names too.
+            let mut part_of_other = false;
+            for other in found {
+                part_of_other |= match other {
+                    PhysicalMatch::SplitParts { meta_path: Some(marker), .. } => same_object(store, marker, &path)?,
+                    PhysicalMatch::CompressPair { data_path, .. } => same_object(store, data_path, &path)?,
+                    _ => false,
+                };
+            }
+            if !part_of_other {
+                return Ok(vec![single(path, st, crypt_bin)]);
+            }
+        }
+        Ok(Vec::new())
+    }
+
 
     pub fn stat_logical(&self, store: &Store, full_path: &str) -> Result<Option<Stat>> {
         let full_path_owned = self.resolve_strm_full(store, full_path);
@@ -1847,6 +1900,7 @@ impl Preprocessor {
                 data_stat,
                 meta_path,
                 plain_size,
+                ..
             } => {
                 ensure!(len<=crate::store_stream_decode::MAX_PRIVATE_RANGE,"rclone pair range exceeds bounded memory limit");
                 let end=pos.checked_add(len).context("range overflow")?;
@@ -1924,6 +1978,7 @@ impl Preprocessor {
         let encoder = self.0.policy.as_ref()
             .map(|policy| policy.transform_for_path(rel)).transpose()?.flatten();
         let level = encoder.map_or(self.0.compress_level, |t| t.config().gzip_level);
+        let previous = self.stored_destination(store, full_path, true)?;
         let (phys_parent, logical_leaf, _) = self.resolve_phys_parent_and_leaf(store, full_path)?;
         if !phys_parent.is_empty() {
             store.mkdir(&phys_parent)?;
@@ -1937,7 +1992,8 @@ impl Preprocessor {
 
         // Route 1: Split mode active and source exceeds split threshold.
         if self.0.split_mode != SplitMode::Off && plain_len > self.0.split_threshold_bytes {
-            return self.write_split_file(store, &phys_parent, &logical_leaf, src, plain_len);
+            let published = self.write_split_file(store, &phys_parent, &logical_leaf, src, plain_len)?;
+            return self.remove_stored(store, &previous, &published);
         }
 
         // Route 2: rclone two-object compress pair (`compress != Off && !encrypt && name_mode == Off`).
@@ -1958,25 +2014,22 @@ impl Preprocessor {
                 }
                 CompressModeV2::Off => unreachable!(),
             };
-            // Remove any prior pair data sibling with a different size suffix.
-            if let Ok(existing) = raw_children(store, &phys_parent) {
-                for (child_full, st) in existing {
-                    if !st.file {
-                        continue;
-                    }
-                    let leaf = child_full.rsplit('/').next().unwrap_or(&child_full);
-                    if let Some((base, _)) = parse_rclone_compress_data_name(leaf) {
-                        if base == logical_leaf && leaf != parts.data_name {
-                            let _ = store.delete_file(&child_full);
+            let data_path = join_child(&phys_parent, &parts.data_name);
+            let meta_path = join_child(&phys_parent, &parts.metadata_name);
+            // The name holds the size in base64. A store that ignores case may
+            // keep the old spelling, and with it the old size.
+            for old in &previous {
+                if let PhysicalMatch::CompressPair { data_path: current, stale_data, .. } = old {
+                    for old_data in stale_data.iter().chain([current]) {
+                        if *old_data != data_path && same_object(store, old_data, &data_path)? {
+                            store.delete_file(old_data)?;
                         }
                     }
                 }
             }
-            let data_path = join_child(&phys_parent, &parts.data_name);
-            let meta_path = join_child(&phys_parent, &parts.metadata_name);
             store.put_bytes(&data_path, &parts.data)?;
             store.put_bytes(&meta_path, &parts.metadata)?;
-            return Ok(());
+            return self.remove_stored(store, &previous, &[data_path, meta_path]);
         }
 
         // Route 3: Single object (TransformV2 compress+encrypt, or RcloneCrypt, or extension-mapped, or raw).
@@ -2030,7 +2083,7 @@ impl Preprocessor {
                     } else {
                         store.publish(&target_full, comp_spool.path())?;
                     }
-                    return Ok(());
+                    return self.remove_stored(store, &previous, &[target_full]);
                 }
             }
             if eff.encrypt {
@@ -2038,14 +2091,24 @@ impl Preprocessor {
                 let src_file = input(&std::fs::File::open(src)?)?;
                 crypt.encrypt(src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
                 store.publish(&target_full, tmp.path())?;
-                return Ok(());
+                return self.remove_stored(store, &previous, &[target_full]);
             }
         }
 
+        if self.0.split_mode == SplitMode::Rclone
+            && plain_len <= 1023
+            && crate::large_file_chunk::rclone_small_needs_wrapper(&std::fs::read(src)?)
+        {
+            // Stored as it is, this file would be taken for a split marker.
+            let published = self.write_split_file(store, &phys_parent, &logical_leaf, src, plain_len)?;
+            return self.remove_stored(store, &previous, &published);
+        }
         store.publish(&target_full, src)?;
-        Ok(())
+        self.remove_stored(store, &previous, &[target_full])
     }
 
+    /// Publish the parts so that no interrupted state can be read: the first
+    /// part goes last, and an old first part is removed before anything else.
     fn write_split_file(
         &self,
         store: &Store,
@@ -2053,11 +2116,17 @@ impl Preprocessor {
         logical_leaf: &str,
         src: &Path,
         plain_len: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let part_size = self.0.split_part_bytes;
+        let mut published = Vec::new();
+        let mut first = None;
         match self.0.split_mode {
             SplitMode::Off => unreachable!(),
             SplitMode::Rclone => {
+                let old_first = join_child(phys_parent, &format!("{logical_leaf}{RCLONE_CHUNK_INFIX}001"));
+                if raw_stat(store, &old_first)?.is_some() {
+                    store.delete_file(&old_first)?;
+                }
                 let mut f = input(&std::fs::File::open(src)?)?;
                 let mut digest = blake3::Hasher::new();
                 let mut buf = vec![0u8; 256 * 1024];
@@ -2080,7 +2149,12 @@ impl Preprocessor {
                     drop(output);
                     let part_name = format!("{logical_leaf}{RCLONE_CHUNK_INFIX}{idx:03}");
                     let part_full = join_child(phys_parent, &part_name);
-                    store.publish(&part_full, part_tmp.path())?;
+                    published.push(part_full.clone());
+                    if first.is_none() {
+                        first = Some((part_full, part_tmp));
+                    } else {
+                        store.publish(&part_full, part_tmp.path())?;
+                    }
                 }
                 let meta = RcloneMetadata {
                     ver: 1,
@@ -2094,11 +2168,14 @@ impl Preprocessor {
                 let meta_bytes = meta.encode()?;
                 let meta_full = join_child(phys_parent, logical_leaf);
                 store.put_bytes(&meta_full, &meta_bytes)?;
-                Ok(())
+                published.push(meta_full);
             }
             SplitMode::OpenList => {
                 let folder = join_child(phys_parent, &format!("{OPENLIST_PREFIX}{logical_leaf}"));
                 store.mkdir(&folder)?;
+                for (old, _) in collect_openlist_parts(store, &folder)? {
+                    store.delete_file(&old)?;
+                }
                 let mut f = input(&std::fs::File::open(src)?)?;
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut idx: u32 = 0;
@@ -2117,10 +2194,14 @@ impl Preprocessor {
                     }
                     drop(output);
                     let part_full = join_child(&folder, &idx.to_string());
-                    store.publish(&part_full, part_tmp.path())?;
+                    published.push(part_full.clone());
+                    if first.is_none() {
+                        first = Some((part_full, part_tmp));
+                    } else {
+                        store.publish(&part_full, part_tmp.path())?;
+                    }
                     idx += 1;
                 }
-                Ok(())
             }
             SplitMode::V4 => {
                 bail!(
@@ -2128,6 +2209,10 @@ impl Preprocessor {
                 );
             }
         }
+        if let Some((path, part)) = first {
+            store.publish(&path, part.path())?;
+        }
+        Ok(published)
     }
 
     pub fn delete_logical(&self, store: &Store, full_path: &str) -> Result<()> {
@@ -2138,45 +2223,75 @@ impl Preprocessor {
         if self.0.catalog_entries.contains_key(&rel) {
             bail!("packed catalog entry is read-only via serve; refusing delete");
         }
-        let Some(matched) = self.resolve_physical_entry(store, full_path)? else {
-            return Ok(());
-        };
-        match matched {
-            PhysicalMatch::CatalogReadOnly(_) => {
-                bail!("packed catalog entry is read-only via serve; refusing delete");
-            }
-            PhysicalMatch::CompressPair {
-                data_path,
-                meta_path,
-                ..
-            } => {
-                store.delete_file(&data_path)?;
-                store.delete_file(&meta_path)?;
-                Ok(())
-            }
-            PhysicalMatch::SplitParts {
-                part_paths,
-                meta_path,
-                ..
-            } => {
-                for (p, _) in part_paths {
-                    store.delete_file(&p)?;
+        let stored = self.stored_copies(store, full_path, true)?;
+        self.remove_stored(store, &stored, &[])
+    }
+
+    /// What stores `full_path` before it is replaced. The new content may use
+    /// fewer objects or other names, so these have to be removed.
+    fn stored_destination(&self, store: &Store, full_path: &str, source_is_file: bool) -> Result<Vec<PhysicalMatch>> {
+        let stored = self.stored_copies(store, full_path, true)?;
+        #[cfg(windows)]
+        ensure!(!stored.iter().any(|m| matches!(m, PhysicalMatch::V4Manifest { .. })),
+            "V4 overwrite held: exact member identity and qualified native publication required; original manifest and members preserved");
+        let directory = stored.iter().any(|m| matches!(m, PhysicalMatch::Single { stat, .. } if !stat.file));
+        ensure!(stored.is_empty() || source_is_file && !directory, "directory exists");
+        ensure!(
+            !stored.iter().any(|m| matches!(m, PhysicalMatch::CatalogReadOnly(_))),
+            "packed catalog entry is read-only via serve; refusing overwrite"
+        );
+        Ok(stored)
+    }
+
+    /// Delete stored copies, except objects that are or may be one of `keep`.
+    /// The order leaves every interrupted state unreadable.
+    fn remove_stored(&self, store: &Store, stored: &[PhysicalMatch], keep: &[String]) -> Result<()> {
+        // Preflight the entire set, not just a V4 arm after other copies were deleted.
+        #[cfg(windows)]
+        ensure!(!stored.iter().any(|m| matches!(m, PhysicalMatch::V4Manifest { .. })),
+            "V4 deletion held: exact member identity and qualified native deletion required; original manifest and members preserved");
+        for old in stored {
+            let objects = match old {
+                PhysicalMatch::CatalogReadOnly(_) => {
+                    bail!("packed catalog entry is read-only via serve; refusing delete");
                 }
-                if let Some(mp) = meta_path {
-                    store.delete_file(&mp)?;
+                PhysicalMatch::OpenListFolder { folder_path, part_paths, .. } => {
+                    let mut kept = false;
+                    for path in keep {
+                        kept |= same_object(store, folder_path, path)?
+                            || path.rsplit_once('/').is_some_and(|(dir, _)| dir == folder_path);
+                    }
+                    // A writer empties the folder itself before it fills it.
+                    if !kept {
+                        part_paths.iter().try_for_each(|(part, _)| store.delete_file(part))?;
+                        store.delete_dir(folder_path)?;
+                    }
+                    continue;
                 }
-                Ok(())
-            }
-            PhysicalMatch::OpenListFolder { folder_path, .. } => store.delete_dir(&folder_path),
-            #[cfg(windows)]
-            PhysicalMatch::V4Manifest { .. } => bail!(
-                "V4 deletion held: exact member identity and qualified native deletion required; original manifest and members preserved"
-            ),
-            PhysicalMatch::Single { phys_path, .. } => {
-                store.delete_file(&phys_path)?;
-                Ok(())
+                PhysicalMatch::CompressPair { data_path, meta_path, stale_data, .. } => {
+                    let mut all = vec![data_path.clone()];
+                    all.extend(stale_data.iter().cloned());
+                    all.push(meta_path.clone());
+                    all
+                }
+                PhysicalMatch::SplitParts { part_paths, meta_path, .. } => {
+                    // Without the marker the last part alone is incomplete.
+                    let mut all: Vec<String> = part_paths.iter().map(|(part, _)| part.clone()).collect();
+                    let at = if all.len() > 1 { all.len() - 1 } else { all.len() };
+                    all.splice(at..at, meta_path.clone());
+                    all
+                }
+                #[cfg(windows)]
+                PhysicalMatch::V4Manifest { .. } => bail!(
+                    "V4 deletion held: original manifest and members preserved"
+                ),
+                PhysicalMatch::Single { phys_path, .. } => vec![phys_path.clone()],
+            };
+            for path in without_kept(store, objects, keep)? {
+                store.delete_file(&path)?;
             }
         }
+        Ok(())
     }
 
     pub fn rename_or_move_logical(
@@ -2199,11 +2314,19 @@ impl Preprocessor {
         let matched = self
             .resolve_physical_entry(store, from_full)?
             .context("missing source")?;
+        #[cfg(windows)]
+        ensure!(!matches!(&matched, PhysicalMatch::V4Manifest { .. }),
+            "V4 sealed manifest binds logical_name; native rename unsupported");
+        let source_is_file = !matches!(&matched, PhysicalMatch::Single { stat, .. } if !stat.file);
+        let previous = self.stored_destination(store, to_full, source_is_file)?;
         let (to_parent, to_leaf, _) = self.resolve_phys_parent_and_leaf(store, to_full)?;
         if !to_parent.is_empty() {
             store.mkdir(&to_parent)?;
         }
 
+        let whole = matches!(matched, PhysicalMatch::Single { .. });
+        let mut sources = Vec::new();
+        let mut objects = Vec::new();
         match matched {
             PhysicalMatch::CatalogReadOnly(_) => {
                 bail!("packed catalog entry is read-only via serve; refusing rename/move");
@@ -2219,11 +2342,8 @@ impl Preprocessor {
                 let suffix = data_name
                     .strip_prefix(&old_base)
                     .context("invalid compress pair suffix")?;
-                let new_data = join_child(&to_parent, &format!("{to_leaf}{suffix}"));
-                let new_meta = join_child(&to_parent, &format!("{to_leaf}.json"));
-                raw_transfer(store, &data_path, &new_data, moving)?;
-                raw_transfer(store, &meta_path, &new_meta, moving)?;
-                Ok(())
+                objects.push((data_path, join_child(&to_parent, &format!("{to_leaf}{suffix}"))));
+                objects.push((meta_path, join_child(&to_parent, &format!("{to_leaf}.json"))));
             }
             PhysicalMatch::SplitParts {
                 part_paths,
@@ -2239,16 +2359,28 @@ impl Preprocessor {
                     } else {
                         bail!("cannot rewrite split part leaf: {old_leaf}");
                     };
-                    raw_transfer(store, &p, &join_child(&to_parent, &dest_leaf), moving)?;
+                    objects.push((p, join_child(&to_parent, &dest_leaf)));
                 }
-                if let Some(mp) = meta_path {
-                    raw_transfer(store, &mp, &join_child(&to_parent, &to_leaf), moving)?;
+                // With the marker first, neither side is complete until the
+                // last part. Without one, the first part decides that.
+                match meta_path {
+                    Some(marker) => objects.insert(0, (marker, join_child(&to_parent, &to_leaf))),
+                    None => objects.rotate_left(1),
                 }
-                Ok(())
             }
-            PhysicalMatch::OpenListFolder { folder_path, .. } => {
+            PhysicalMatch::OpenListFolder { folder_path, part_paths, .. } => {
                 let new_folder = join_child(&to_parent, &format!("{OPENLIST_PREFIX}{to_leaf}"));
-                raw_transfer(store, &folder_path, &new_folder, moving)
+                if moving {
+                    objects.push((folder_path, new_folder));
+                } else {
+                    sources.push(folder_path.clone());
+                    for (child, st) in raw_children(store, &folder_path)? {
+                        ensure!(st.file, "unexpected directory among the parts of a file");
+                        let target = join_child(&new_folder, child.rsplit('/').next().unwrap_or(&child));
+                        objects.push((child, target));
+                    }
+                    objects.sort_by_key(|(from, _)| *from == part_paths[0].0);
+                }
             }
             #[cfg(windows)]
             PhysicalMatch::V4Manifest { .. } => {
@@ -2266,11 +2398,27 @@ impl Preprocessor {
                 } else {
                     to_leaf
                 };
-                let dest_full = join_child(&to_parent, &dest_leaf);
-                raw_transfer(store, &phys_path, &dest_full, moving)?;
-                Ok(())
+                objects.push((phys_path, join_child(&to_parent, &dest_leaf)));
             }
         }
+        sources.extend(objects.iter().map(|(from, _)| from.clone()));
+        let mut keep = sources.clone();
+        if whole {
+            // One object replaces another in a single step.
+            keep.extend(objects.iter().map(|(_, to)| to.clone()));
+        }
+        // The source still holds the content, so the destination is cleared
+        // first: a failure then never leaves old and new objects together. A
+        // copy of one object can keep the old content until it has succeeded.
+        let publish_first = whole && !moving;
+        if !publish_first {
+            self.remove_stored(store, &previous, &keep)?;
+        }
+        transfer_objects(store, &objects, moving)?;
+        if publish_first {
+            self.remove_stored(store, &previous, &keep)?;
+        }
+        Ok(())
     }
 
     pub fn mkdir_logical(&self, store: &Store, full_path: &str) -> Result<()> {
@@ -2291,6 +2439,23 @@ impl Preprocessor {
     }
 
 
+}
+
+/// Transfer every object of one logical file. A source that lost only some of
+/// its objects can no longer be read, so a failed move puts them back.
+fn transfer_objects(store: &Store, objects: &[(String, String)], moving: bool) -> Result<()> {
+    for (done, (from, to)) in objects.iter().enumerate() {
+        if let Err(e) = raw_transfer(store, from, to, moving) {
+            if moving {
+                for (from, to) in objects[..done].iter().rev() {
+                    raw_transfer(store, to, from, true)
+                        .with_context(|| format!("{e:#}; restoring {from} after a failed move also failed"))?;
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 fn join_child(parent: &str, leaf: &str) -> String {
@@ -2334,32 +2499,135 @@ fn rclone_crypt_plaintext_size(cipher_len: u64) -> Option<u64> {
     }
 }
 
-fn read_rclone_compress_plain_size(
-    store: &Store,
-    meta_full: &str,
-    data_name: &str,
-    mode: u8,
-) -> Option<u64> {
-    if let Ok(bytes) = store.read_all(meta_full) {
-        if bytes.len() <= MAX_SIDECAR_BYTES {
-            if let Ok(meta) = serde_json::from_slice::<RcloneObjectMetadata>(&bytes) {
-                if meta.size >= 0
-                    && matches!(
-                        meta.mode,
-                        RCLONE_COMPRESS_MODE_UNCOMPRESSED
-                            | RCLONE_COMPRESS_MODE_GZIP
-                            | RCLONE_COMPRESS_MODE_ZSTD
-                    )
-                {
-                    return Some(meta.size as u64);
-                }
+/// `(size, mode)` from valid metadata of a compressed object.
+fn read_rclone_compress_meta(store: &Store, meta_full: &str) -> Option<(u64, u8)> {
+    let bytes = store.read_all(meta_full).ok().filter(|b| b.len() <= MAX_SIDECAR_BYTES)?;
+    let meta = serde_json::from_slice::<RcloneObjectMetadata>(&bytes).ok()?;
+    let known = matches!(
+        meta.mode,
+        RCLONE_COMPRESS_MODE_UNCOMPRESSED | RCLONE_COMPRESS_MODE_GZIP | RCLONE_COMPRESS_MODE_ZSTD
+    );
+    Some((u64::try_from(meta.size).ok()?, meta.mode)).filter(|_| known)
+}
+
+/// The plain size, from the data name if the metadata is unusable.
+fn compressed_plain_size(meta: Option<(u64, u8)>, data_name: &str, mode: u8) -> Option<u64> {
+    match meta {
+        Some((size, _)) => Some(size),
+        None if mode != RCLONE_COMPRESS_MODE_UNCOMPRESSED => rclone_compress_original_size(data_name),
+        None => None,
+    }
+}
+
+/// A split marker without its parts is not the content of the file.
+fn is_chunk_marker(store: &Store, path: &str, stat: &Stat) -> Result<bool> {
+    Ok(stat.file && (1..=1023).contains(&stat.size) && RcloneMetadata::parse(&store.read_all(path)?).is_ok())
+}
+
+/// Parts are numbered from 0, or from 1 when they have a name before the number.
+fn folder_is_complete(parts: &[(String, Stat)]) -> bool {
+    let number = |path: &str| {
+        let leaf = path.rsplit('/').next().unwrap_or(path);
+        let (name, digits) = leaf.rsplit_once('.').unwrap_or(("", leaf));
+        digits.parse::<u64>().ok().map(|n| (n, !name.is_empty()))
+    };
+    let numbers: Option<Vec<_>> = parts.iter().map(|(path, _)| number(path)).collect();
+    numbers.is_some_and(|n| {
+        n.first().is_some_and(|&(first, named)| first <= u64::from(named)) && n.windows(2).all(|w| w[0].0 + 1 == w[1].0)
+    })
+}
+
+/// Cheap filter before asking the store: names that no common file system
+/// treats as equal. Composed and decomposed Unicode may be equal.
+fn names_may_match(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase() || !a.is_ascii() && !b.is_ascii()
+}
+
+/// Identity of a local object, `None` if nothing is there.
+fn local_identity(root: &Path, object: &str) -> Result<Option<String>> {
+    let path = crate::remote_store::local_path(root, object)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let id = crate::model::file_key(&path, &metadata);
+    ensure!(!id.is_empty(), "cannot verify the identity of a stored object; nothing was removed");
+    Ok(Some(id))
+}
+
+/// Do a listed name and a name that the listing does not contain mean one
+/// existing object?
+fn same_object(store: &Store, listed: &str, typed: &str) -> Result<bool> {
+    if listed == typed {
+        return Ok(true);
+    }
+    if let Store::Local(root) = store {
+        let id = local_identity(root, typed)?;
+        return Ok(id.is_some() && id == local_identity(root, listed)?);
+    }
+    Ok(listed.to_lowercase() == typed.to_lowercase() && raw_stat(store, typed)?.is_some())
+}
+
+/// Which of the `old` objects are certainly not one of `keep`? A store may
+/// ignore case or Unicode form, so names alone do not prove it.
+fn without_kept(store: &Store, old: Vec<String>, keep: &[String]) -> Result<Vec<String>> {
+    let old: Vec<String> = old.into_iter().filter(|path| !keep.contains(path)).collect();
+    if old.is_empty() || keep.is_empty() {
+        return Ok(old);
+    }
+    if let Store::Local(root) = store {
+        let kept = keep.iter().map(|k| local_identity(root, k)).collect::<Result<BTreeSet<_>>>()?;
+        let mut out = Vec::new();
+        for path in old {
+            let id = local_identity(root, &path)?;
+            if id.is_some() && !kept.contains(&id) {
+                out.push(path);
             }
         }
+        return Ok(out);
     }
-    if mode != RCLONE_COMPRESS_MODE_UNCOMPRESSED {
-        return rclone_compress_original_size(data_name);
+    let parents: BTreeSet<&str> = old.iter().chain(keep).map(|p| p.rsplit_once('/').map_or("", |(dir, _)| dir)).collect();
+    let mut listed = BTreeSet::new();
+    for parent in parents {
+        listed.extend(store.list(parent)?);
     }
-    None
+    // A name can be usable without being listed, or be gone by now.
+    let existing = |paths: &[String]| -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for path in paths {
+            if listed.contains(path) || raw_stat(store, path)?.is_some() {
+                out.push(path.clone());
+            }
+        }
+        Ok(out)
+    };
+    certainly_other(&existing(&old)?, &listed, &existing(keep)?)
+}
+
+/// The listed names of `old` objects that are not one of `keep`. All of them
+/// exist. One that is not listed itself has to match exactly one listed name.
+fn certainly_other(old: &[String], listed: &BTreeSet<String>, keep: &[String]) -> Result<Vec<String>> {
+    let listed_name = |path: &String| -> Result<String> {
+        if listed.contains(path) {
+            return Ok(path.clone());
+        }
+        let folded = path.to_lowercase();
+        let mut same = listed.iter().filter(|name| name.to_lowercase() == folded);
+        match (same.next(), same.next()) {
+            (Some(name), None) => Ok(name.clone()),
+            _ => bail!("the store does not list {path} under that name; old objects were kept because one of them may be the new one"),
+        }
+    };
+    let keep = keep.iter().map(&listed_name).collect::<Result<BTreeSet<_>>>()?;
+    let mut out = Vec::new();
+    for path in old {
+        let name = listed_name(path)?;
+        if !keep.contains(&name) {
+            out.push(name);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_rclone_chunker_part_name(leaf: &str) -> Option<(String, u64)> {
@@ -3276,5 +3544,462 @@ mod tests {
         let read = pp.read_logical_range(&store, "sample.exe", 0, 17)?;
         assert_eq!(read.as_ref(), b"MZ-serve-ext-rule");
         Ok(())
+    }
+
+    // ---- overwriting a file that is stored as several objects ----
+
+    const LAYOUTS: [(&str, &[(&str, &str)], usize); 4] = [
+        ("whole", &[("transform_split_mode", "rclone")], 700),
+        ("pair", &[("transform_compress", "zstd")], 16_384),
+        ("parts", &[("transform_split_mode", "rclone"), ("transform_split_threshold_bytes", "1024"), ("transform_split_part_bytes", "1024")], 2500),
+        ("folder", &[("transform_split_mode", "openlist"), ("transform_split_threshold_bytes", "1024"), ("transform_split_part_bytes", "1024")], 2500),
+    ];
+    type Tree = std::collections::BTreeMap<String, Vec<u8>>;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        store: Store,
+        /// Does it ignore case?
+        server: Option<(bool, tokio::runtime::Runtime)>,
+    }
+    /// Key (folded if the server ignores case) -> stored name, content or directory.
+    type DavFiles = BTreeMap<String, (String, Option<Vec<u8>>)>;
+
+    /// A WebDAV server that, like most on Windows and macOS, can ignore case and
+    /// keeps the first spelling of a name when the file is replaced.
+    fn dav(files: &mut DavFiles, ignores_case: bool, head: &axum::http::request::Parts, body: &[u8]) -> axum::response::Response {
+        let reply = |status: u16, body: Vec<u8>| axum::response::Response::builder().status(status).body(axum::body::Body::from(body)).unwrap();
+        let name = |raw: &str| percent_encoding::percent_decode_str(raw).decode_utf8().unwrap().trim_matches('/').to_owned();
+        let key = |name: &str| if ignores_case { name.to_lowercase() } else { name.to_owned() };
+        let header = |name: &str| head.headers.get(name).and_then(|v| v.to_str().ok());
+        let path = name(head.uri.path());
+        let inside = |dir: &str, k: &str| dir.is_empty() && !k.is_empty() || k.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+        let found = files.get(&key(&path)).cloned();
+        match head.method.as_str() {
+            "PUT" => {
+                let stored = found.map_or(path.clone(), |(name, _)| name);
+                files.insert(key(&path), (stored, Some(body.to_vec())));
+                reply(201, vec![])
+            }
+            "MKCOL" if found.is_some() => reply(405, vec![]),
+            "MKCOL" => {
+                files.insert(key(&path), (path, None));
+                reply(201, vec![])
+            }
+            _ if found.is_none() => reply(404, vec![]),
+            "GET" => {
+                let data = found.unwrap().1.unwrap_or_default();
+                let Some((from, to)) = header("range").and_then(|r| r.strip_prefix("bytes=")?.split_once('-')) else { return reply(200, data) };
+                let from: usize = from.parse().unwrap();
+                let to = to.parse::<usize>().map_or(data.len(), |to| (to + 1).min(data.len()));
+                let mut response = reply(206, data[from..to].to_vec());
+                response.headers_mut().insert("content-range", format!("bytes {from}-{}/{}", to - 1, data.len()).parse().unwrap());
+                response
+            }
+            "DELETE" => {
+                files.retain(|k, _| *k != key(&path) && !inside(&key(&path), k));
+                reply(204, vec![])
+            }
+            method @ ("MOVE" | "COPY") => {
+                let uri: axum::http::Uri = header("destination").unwrap().parse().unwrap();
+                let target = name(uri.path());
+                let taken: Vec<_> = files.iter().filter(|(k, _)| **k == key(&path) || inside(&key(&path), k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                for (k, (stored, data)) in taken {
+                    if method == "MOVE" {
+                        files.remove(&k);
+                    }
+                    let to = format!("{target}{}", &stored[path.len()..]);
+                    let stored = files.get(&key(&to)).map_or(to.clone(), |(name, _)| name.clone());
+                    files.insert(key(&to), (stored, data));
+                }
+                reply(201, vec![])
+            }
+            "PROPFIND" => {
+                let dir = key(&path);
+                let mut xml = String::from("<D:multistatus xmlns:D=\"DAV:\">");
+                for (k, (stored, data)) in files.iter() {
+                    let child = inside(&dir, k) && !k[dir.len()..].trim_start_matches('/').contains('/');
+                    if *k != dir && !(child && header("depth") != Some("0")) {
+                        continue;
+                    }
+                    // Children are reported below the directory as requested.
+                    let shown = if *k == dir { path.clone() } else { join_child(&path, stored.rsplit('/').next().unwrap()) };
+                    let href = percent_encoding::utf8_percent_encode(&shown, percent_encoding::NON_ALPHANUMERIC).to_string().replace("%2F", "/");
+                    let (slash, kind) = match data {
+                        None => ("/", "<D:resourcetype><D:collection/></D:resourcetype>".to_owned()),
+                        Some(data) => ("", format!("<D:resourcetype/><D:getcontentlength>{}</D:getcontentlength>", data.len())),
+                    };
+                    let slash = if shown.is_empty() { "" } else { slash };
+                    xml += &format!("<D:response><D:href>/{href}{slash}</D:href><D:propstat><D:prop>{kind}<D:getlastmodified>Thu, 01 Jan 2026 00:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+                }
+                reply(207, (xml + "</D:multistatus>").into_bytes())
+            }
+            _ => reply(405, vec![]),
+        }
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let store = local_cfg(dir.path()).open().unwrap();
+            Self { dir, store, server: None }
+        }
+        fn webdav(ignores_case: bool) -> Self {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let files = Arc::new(Mutex::new(DavFiles::from([(String::new(), (String::new(), None))])));
+            let router = axum::Router::new().fallback(move |req: axum::extract::Request| {
+                let files = files.clone();
+                async move {
+                    let (head, body) = req.into_parts();
+                    let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                    dav(&mut files.lock().unwrap(), ignores_case, &head, &body)
+                }
+            });
+            runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let store = Config {
+                backend: "webdav".into(),
+                options: [("endpoint".to_owned(), endpoint)].into(),
+                credentials: Default::default(),
+            }
+            .open()
+            .unwrap();
+            Self { dir: tempfile::tempdir().unwrap(), store, server: Some((ignores_case, runtime)) }
+        }
+        fn pp(&self, options: &[(&str, &str)]) -> Preprocessor {
+            let mut cfg = local_cfg(self.dir.path());
+            cfg.options.extend(options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+            Preprocessor::load(&cfg, &PreprocessOptions::default(), &self.store, "").unwrap()
+        }
+        fn put(&self, pp: &Preprocessor, path: &str, data: &[u8]) -> Result<()> {
+            let src = tempfile::NamedTempFile::new()?;
+            std::fs::write(src.path(), data)?;
+            pp.write_logical_file(&self.store, path, src.path())
+        }
+        /// `Ok(None)`: missing.
+        fn get(&self, pp: &Preprocessor, path: &str) -> Result<Option<Vec<u8>>> {
+            let Some(st) = pp.stat_logical(&self.store, path)? else { return Ok(None) };
+            Ok(Some(pp.read_logical_range(&self.store, path, 0, st.size)?.to_vec()))
+        }
+        /// Two names, one file?
+        fn ignores_case(&self) -> bool {
+            if let Some((ignores_case, _)) = self.server {
+                return ignores_case;
+            }
+            std::fs::write(self.dir.path().join("probe"), b"").unwrap();
+            let same = self.dir.path().join("PROBE").exists();
+            std::fs::remove_file(self.dir.path().join("probe")).unwrap();
+            same
+        }
+        fn tree(&self) -> Tree {
+            let mut out = Tree::new();
+            for entry in std::fs::read_dir(self.dir.path()).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if entry.path().is_dir() {
+                    for child in std::fs::read_dir(entry.path()).unwrap() {
+                        let child = child.unwrap();
+                        out.insert(format!("{name}/{}", child.file_name().to_str().unwrap()), std::fs::read(child.path()).unwrap());
+                    }
+                } else {
+                    out.insert(name, std::fs::read(entry.path()).unwrap());
+                }
+            }
+            out
+        }
+        fn restore(&self, tree: &Tree) {
+            for entry in std::fs::read_dir(self.dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { std::fs::remove_dir_all(path).unwrap() } else { std::fs::remove_file(path).unwrap() }
+            }
+            for (name, data) in tree {
+                let path = self.dir.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, data).unwrap();
+            }
+        }
+    }
+    fn content(len: usize, seed: u8) -> Vec<u8> {
+        // Repetitive enough to compress, different for every seed.
+        (0..len).map(|i| seed.wrapping_add((i / 64 % 7) as u8)).collect()
+    }
+    /// Put `data` at `to`, either directly or from a source file.
+    fn replace(f: &Fixture, pp: &Preprocessor, operation: &str, to: &str, data: &[u8]) -> Result<()> {
+        if operation == "put" {
+            return f.put(pp, to, data);
+        }
+        f.put(pp, "source.dat", data)?;
+        pp.rename_or_move_logical(&f.store, "source.dat", to, operation == "move")
+    }
+
+    #[test]
+    fn overwriting_under_another_case_never_deletes_the_new_content() {
+        overwrite_under_another_case(Fixture::new, |_, _, _| true);
+    }
+
+    #[test]
+    fn overwriting_under_another_case_on_a_server_never_deletes_the_new_content() {
+        // Behind a system proxy every request can take a port of its own, so
+        // leave out what the local run covers.
+        overwrite_under_another_case(|| Fixture::webdav(true), |old, new, operation| old == new || operation == "put");
+        overwrite_under_another_case(|| Fixture::webdav(false), |old, new, _| old == new);
+    }
+
+    fn overwrite_under_another_case(open: fn() -> Fixture, wanted: fn(&str, &str, &str) -> bool) {
+        let mut wrong = Vec::new();
+        for (old_layout, old_options, old_len) in LAYOUTS {
+            for (new_layout, new_options, new_len) in LAYOUTS {
+                for operation in ["put", "copy", "move"] {
+                    if !wanted(old_layout, new_layout, operation) {
+                        continue;
+                    }
+                    let f = open();
+                    let one_file = f.ignores_case();
+                    let (old, new) = (content(old_len, 1), content(new_len + 40, 100));
+                    f.put(&f.pp(old_options), "a.txt", &old).unwrap();
+                    let pp = f.pp(new_options);
+                    let done = replace(&f, &pp, operation, "A.TXT", &new);
+                    let check = |name: &str, expected: &Vec<u8>| match f.get(&pp, name) {
+                        Ok(Some(data)) if data == *expected => "right".to_owned(),
+                        Ok(data) => format!("wrong: {:?} bytes", data.map(|d| d.len())),
+                        Err(e) => format!("error: {e:#}"),
+                    };
+                    let reads = [check("A.TXT", &new), check("a.txt", if one_file { &new } else { &old })];
+                    if done.is_err() || reads != ["right", "right"] {
+                        wrong.push(format!("{new_layout} over {old_layout}, {operation}: {done:?}, {reads:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // The size in a compressed object's name is base64. These two sizes differ
+    // only in the case of one letter, so on Windows they are the same object.
+    #[test]
+    fn size_tags_that_differ_only_by_case_never_delete_the_new_content() {
+        let (old, new) = (content(16_384, 1), content(16_488, 100));
+        let names = [&old, &new].map(|d| transform::rclone_compress_data_name("a.txt", d.len() as u64, 4).unwrap());
+        assert!(names[0] != names[1] && names[0].eq_ignore_ascii_case(&names[1]), "{names:?}");
+        for operation in ["put", "copy", "move"] {
+            let f = Fixture::new();
+            let pp = f.pp(&[("transform_compress", "zstd")]);
+            f.put(&pp, "a.txt", &old).unwrap();
+            replace(&f, &pp, operation, "a.txt", &new).unwrap();
+            assert!(f.get(&pp, "a.txt").ok().flatten().as_ref() == Some(&new), "{operation}");
+            for ignores_case in [true, false] {
+                let f = Fixture::webdav(ignores_case);
+                f.put(&pp, "a.txt", &old).unwrap();
+                replace(&f, &pp, operation, "a.txt", &new).unwrap();
+                let read = f.get(&pp, "a.txt").with_context(|| format!("{operation} ignores_case={ignores_case}"));
+                assert!(read.unwrap().as_ref() == Some(&new), "{operation} ignores_case={ignores_case}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_differing_only_by_case_are_not_copied_or_moved_onto_each_other() {
+        for (layout, options, len) in LAYOUTS {
+            for moving in [false, true] {
+                let f = Fixture::new();
+                let pp = f.pp(options);
+                f.put(&pp, "a.txt", &content(len, 1)).unwrap();
+                if !f.ignores_case() {
+                    f.put(&pp, "A.txt", &content(len, 100)).unwrap();
+                }
+                let before = f.tree();
+                assert!(super::super::backend::transfer_logical(&f.store, &pp, "a.txt", "A.txt", moving).is_err());
+                assert_eq!(f.tree(), before, "{layout} moving={moving}");
+            }
+        }
+    }
+
+    /// Every state in which some old objects are still there, because deleting
+    /// them failed or the process ended first.
+    #[test]
+    fn leftovers_of_the_old_content_are_never_read_as_the_file() {
+        let mut wrong = Vec::new();
+        for (old_layout, old_options, old_len) in LAYOUTS {
+            for (new_layout, new_options, new_len) in LAYOUTS {
+                // A folder is emptied before it is filled again, see below.
+                if old_layout == "folder" && new_layout == "folder" {
+                    continue;
+                }
+                let f = Fixture::new();
+                let (old, new) = (content(old_len + 1500, 1), content(new_len, 100));
+                f.put(&f.pp(old_options), "a.txt", &old).unwrap();
+                let before = f.tree();
+                let pp = f.pp(new_options);
+                f.put(&pp, "a.txt", &new).unwrap();
+                let after = f.tree();
+                let removed: Vec<_> = before.iter().filter(|(name, _)| !after.contains_key(*name)).collect();
+                for subset in 0..1u32 << removed.len() {
+                    let mut state = after.clone();
+                    state.extend(removed.iter().enumerate().filter(|(i, _)| subset >> i & 1 == 1).map(|(_, (n, d))| ((*n).clone(), (*d).clone())));
+                    f.restore(&state);
+                    let case = format!("{new_layout} over {old_layout}, leftovers {subset:b}");
+                    match f.get(&pp, "a.txt") {
+                        Ok(Some(read)) if read != new => wrong.push(format!("{case}: read {} bytes of something else", read.len())),
+                        Ok(None) => wrong.push(format!("{case}: new content missing")),
+                        _ => {}
+                    }
+                    // Writing the file again repairs it.
+                    if f.put(&pp, "a.txt", &new).is_err() || f.get(&pp, "a.txt").ok().flatten().as_ref() != Some(&new) {
+                        wrong.push(format!("{case}: not repaired"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn unfinished_split_files_are_not_read() {
+        for (layout, options, len) in &LAYOUTS[2..] {
+            let f = Fixture::new();
+            let pp = f.pp(options);
+            f.put(&pp, "a.txt", &content(*len, 1)).unwrap();
+            let whole = f.tree();
+            let first = whole.keys().find(|n| n.ends_with("/0") || n.ends_with(".001")).unwrap().clone();
+            let mut without_first = whole.clone();
+            without_first.remove(&first);
+            let mut states = vec![without_first];
+            if *layout == "parts" {
+                // Only the marker, and only a tail without the marker.
+                states.push(whole.iter().filter(|(n, _)| *n == "a.txt").map(|(n, d)| (n.clone(), d.clone())).collect());
+                states.push(whole.iter().filter(|(n, _)| n.ends_with(".003")).map(|(n, d)| (n.clone(), d.clone())).collect());
+            }
+            for state in states {
+                f.restore(&state);
+                assert!(f.get(&pp, "a.txt").is_err(), "{layout}: {:?}", state.keys());
+                f.put(&pp, "a.txt", b"repaired").unwrap();
+                assert_eq!(f.get(&pp, "a.txt").unwrap().as_deref(), Some(&b"repaired"[..]), "{layout}");
+                pp.delete_logical(&f.store, "a.txt").unwrap();
+                assert!(f.tree().is_empty(), "{layout}: {:?}", f.tree().keys());
+            }
+        }
+    }
+
+    #[test]
+    fn content_that_looks_like_a_split_marker_is_read_back() {
+        let f = Fixture::new();
+        let pp = f.pp(LAYOUTS[0].1);
+        let data = br#"{"ver":1,"size":5,"nchunks":1}"#;
+        f.put(&pp, "a.json", data).unwrap();
+        assert_eq!(f.get(&pp, "a.json").unwrap().as_deref(), Some(&data[..]));
+    }
+
+    #[test]
+    fn archive_volumes_next_to_the_whole_archive_are_kept() {
+        let f = Fixture::new();
+        let pp = f.pp(LAYOUTS[0].1);
+        for (name, data) in [("a.zip", "whole"), ("a.zip.001", "one"), ("a.zip.002", "two")] {
+            std::fs::write(f.dir.path().join(name), data).unwrap();
+        }
+        let before = f.tree();
+        assert!(f.get(&pp, "a.zip").is_err());
+        assert!(f.put(&pp, "a.zip", b"new").is_err());
+        assert!(pp.delete_logical(&f.store, "a.zip").is_err());
+        assert_eq!(f.tree(), before);
+        // Every one of them is still reachable by its own name.
+        pp.delete_logical(&f.store, "a.zip.001").unwrap();
+        pp.delete_logical(&f.store, "a.zip.002").unwrap();
+        assert_eq!(f.get(&pp, "a.zip").unwrap().as_deref(), Some(&b"whole"[..]));
+    }
+
+    #[test]
+    fn remote_names_that_may_be_the_new_object_are_never_deleted() {
+        let owned = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<String>>();
+        let check = |old: &str, listed: &[&str], keep: &[&str]| {
+            certainly_other(&owned(&[old]), &owned(listed).into_iter().collect(), &owned(keep))
+        };
+        // Both names are listed: two objects.
+        assert_eq!(check("d/a", &["d/a", "d/A"], &["d/A"]).unwrap(), ["d/a"]);
+        // Only one spelling is listed: one object, whichever it is.
+        assert!(check("d/a", &["d/a"], &["d/A"]).unwrap().is_empty());
+        assert!(check("d/a", &["d/A"], &["d/A"]).unwrap().is_empty());
+        // Every other object is then a different one.
+        assert_eq!(check("d/a.001", &["d/a", "d/a.001"], &["d/A"]).unwrap(), ["d/a.001"]);
+        assert_eq!(check("d/A.001", &["d/a", "d/a.001"], &["d/A"]).unwrap(), ["d/a.001"]);
+        // Two candidates, or a rule other than case.
+        assert!(check("d/\u{e5}", &["d/\u{212b}", "d/\u{c5}", "d/b"], &["d/b"]).is_err());
+        assert!(check("e\u{301}", &["e\u{301}"], &["\u{e9}"]).is_err());
+    }
+
+    // Another program has one object open, for every object and operation.
+    #[cfg(windows)]
+    #[test]
+    fn any_object_that_cannot_be_replaced_never_leads_to_wrong_content() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut wrong = Vec::new();
+        for (old_layout, old_options, old_len) in LAYOUTS {
+            for (new_layout, new_options, new_len) in LAYOUTS {
+                for operation in ["put", "copy", "move"] {
+                    let (old, new) = (content(old_len + 1500, 1), content(new_len, 100));
+                    for held in 0.. {
+                        let f = Fixture::new();
+                        f.put(&f.pp(old_options), "a.txt", &old).unwrap();
+                        let pp = f.pp(new_options);
+                        if operation != "put" {
+                            f.put(&pp, "source.dat", &new).unwrap();
+                        }
+                        let before = f.tree();
+                        let Some(name) = before.keys().nth(held) else { break };
+                        let handle = std::fs::OpenOptions::new().read(true).share_mode(1).open(f.dir.path().join(name)).unwrap();
+                        let done = match operation {
+                            "put" => f.put(&pp, "a.txt", &new),
+                            _ => pp.rename_or_move_logical(&f.store, "source.dat", "a.txt", operation == "move"),
+                        };
+                        let case = format!("{new_layout} over {old_layout}, {operation}, held {name}");
+                        let read = f.get(&pp, "a.txt");
+                        let fine = match (&done, &read) {
+                            (Ok(()), Ok(Some(data))) => *data == new,
+                            (Ok(()), _) => false,
+                            // Failed before anything was replaced.
+                            (Err(_), Ok(Some(data))) => *data == new || {
+                                let now = f.tree();
+                                before.iter().all(|(name, data)| now.get(name) == Some(data))
+                            },
+                            (Err(_), _) => true,
+                        };
+                        if !fine {
+                            wrong.push(format!("{case}: {done:?}, read {:?}", read.map(|d| d.map(|d| d.len()))));
+                        }
+                        if operation != "put" && done.is_err() && f.get(&pp, "source.dat").ok().flatten().as_ref() != Some(&new) {
+                            wrong.push(format!("{case}: source lost"));
+                        }
+                        drop(handle);
+                        f.put(&pp, "a.txt", &new).unwrap();
+                        if f.get(&pp, "a.txt").ok().flatten().as_ref() != Some(&new) {
+                            wrong.push(format!("{case}: not repaired"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // A real failed deletion: another program has the old object open.
+    #[cfg(windows)]
+    #[test]
+    fn failed_deletion_is_reported_and_keeps_the_new_content() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new();
+        let pp = f.pp(&[("transform_compress", "zstd")]);
+        let (old, new) = (content(16_384, 1), (0..40).collect::<Vec<u8>>());
+        f.put(&pp, "a.txt", &old).unwrap();
+        let data = f.tree().into_keys().find(|n| n.ends_with(".zst")).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(f.dir.path().join(data)).unwrap();
+        assert!(f.put(&pp, "a.txt", &new).is_err());
+        assert!(f.get(&pp, "a.txt").is_err(), "two stored copies must not be read");
+        // A move must not give up its source either.
+        f.put(&pp, "source.dat", &new).unwrap();
+        assert!(pp.rename_or_move_logical(&f.store, "source.dat", "a.txt", true).is_err());
+        assert_eq!(f.get(&pp, "source.dat").unwrap(), Some(new.clone()));
+        assert!(f.get(&pp, "a.txt").is_err());
+        drop(held);
+        f.put(&pp, "a.txt", &new).unwrap();
+        assert_eq!(f.get(&pp, "a.txt").unwrap(), Some(new));
     }
 }

@@ -3,7 +3,7 @@
 use std::{cell::Cell,io::Cursor};
 use wps365_sdk::transform::{
     CompressModeV2,TransformV2,TransformConfigV2,RcloneCrypt,RcloneObjectMetadata,
-    compress_rclone_parts,compress_rclone_zstd_parts,rclone_compress_data_name,
+    compress_rclone_parts,compress_rclone_zstd_parts,rclone_compress_data_name,gzip_compress,zstd_compress,CsCompHeader,CS_COMP_HEADER_SIZE,
     decompress_rclone_parts_bounded,decode_rclone_pair_to_private_stage,
     ExpectedLogical,DecodeStageLimits,RCLONE_COMPRESS_MODE_GZIP,
 };
@@ -79,7 +79,18 @@ fn compression_then_crypt_wrong_password_or_salt_has_no_plain_output(){
         let wire=good.encode_bytes(&plain).unwrap();assert!(wire.starts_with(b"RCLONE\0\0"));
         assert_eq!(good.decode_bytes(&wire).unwrap(),plain);
         let mut inner=Vec::new();RcloneCrypt::new(P,Some(S)).unwrap().decrypt(&wire[..],&mut inner).unwrap();
-        match mode{CompressModeV2::Gzip=>assert!(inner.starts_with(&[0x1f,0x8b])),CompressModeV2::Zstd=>assert!(inner.starts_with(&[0x28,0xb5,0x2f,0xfd])),_=>unreachable!()}
+        let header=CsCompHeader::parse(&inner).expect("self-describing frame inside the encrypted payload");
+        assert_eq!((header.codec,header.original_len),(mode,plain.len() as u64));
+        // Objects written before the frame existed hold the bare stream.
+        let mut bare=Vec::new();
+        match mode{
+            CompressModeV2::Gzip=>{gzip_compress(&plain[..],&mut bare,3).unwrap();assert!(bare.starts_with(&[0x1f,0x8b]));}
+            CompressModeV2::Zstd=>{zstd_compress(&plain[..],&mut bare,3).unwrap();assert!(bare.starts_with(&[0x28,0xb5,0x2f,0xfd]));}
+            _=>unreachable!()
+        }
+        assert_eq!(&inner[CS_COMP_HEADER_SIZE..],&bare[..]);
+        let mut legacy=Vec::new();RcloneCrypt::new(P,Some(S)).unwrap().encrypt(&bare[..],&mut legacy).unwrap();
+        assert_eq!(good.decode_bytes(&legacy).unwrap(),plain);
         for (password,salt) in [("wrong synthetic password",S),(P,"wrong synthetic salt")]{
             let mut bad=cfg.clone();bad.crypt_password=password.into();bad.crypt_password2=Some(salt.into());
             let bad=TransformV2::new(bad).unwrap();let mut output=Vec::new();

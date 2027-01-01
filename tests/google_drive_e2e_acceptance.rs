@@ -1113,7 +1113,7 @@ fn google_drive_workspace_registry_ordinary_non_cloud_and_overlap_guards() -> Re
 
     let tampered_err = reg.list().unwrap_err().to_string();
     assert!(
-        tampered_err.contains("invalid profile mode"),
+        tampered_err.contains("workspace registration gdrive-work is unreadable or invalid; retained"),
         "tampered cloud=true google-drive record must fail list(): {tampered_err}"
     );
     let tampered_cli = base_cmd(tmp.path(), &app)
@@ -1123,7 +1123,7 @@ fn google_drive_workspace_registry_ordinary_non_cloud_and_overlap_guards() -> Re
     assert!(!tampered_cli.status.success());
     let tampered_stderr = String::from_utf8_lossy(&tampered_cli.stderr);
     assert!(
-        tampered_stderr.contains("invalid profile mode"),
+        tampered_stderr.contains("workspace registration gdrive-work is unreadable or invalid; retained"),
         "tampered cloud=true google-drive record must fail shell-lookup:\n{tampered_stderr}"
     );
     Ok(())

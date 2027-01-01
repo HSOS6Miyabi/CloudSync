@@ -12,8 +12,25 @@ pub use wps365_sdk::model::{
 
 pub const MAX_CHUNK: usize = 1024 * 1024;
 pub type Entries = BTreeMap<String, Entry>;
+/// An exclusive file lock that ends with this value. On Unix a process being
+/// spawned holds copies of every descriptor until it calls exec, so closing the
+/// file alone can leave the lock held after its owner is gone.
+pub(crate) struct ExclusiveLock(File);
+impl ExclusiveLock {
+    pub(crate) fn try_new(file: File) -> std::io::Result<Self> {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+}
+impl std::ops::Deref for ExclusiveLock {
+    type Target = File;
+    fn deref(&self) -> &File { &self.0 }
+}
+impl Drop for ExclusiveLock {
+    fn drop(&mut self) { let _ = fs2::FileExt::unlock(&self.0); }
+}
 #[derive(Clone)]
-pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, internal_state_identity: Option<String>, _locks: Option<std::sync::Arc<(File,File)>> }
+pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, internal_state_identity: Option<String>, _locks: Option<std::sync::Arc<(ExclusiveLock,ExclusiveLock)>> }
 
 pub const INTERNAL_INDEX: &str="index";
 const INTERNAL_MARKER: &str=".cloudsync-index-v1";
@@ -216,14 +233,13 @@ impl Workspace {
         let work=root.join(WORK);
         fs::create_dir(&work).context("processor draft work directory occupied; retained")?;
         let work_lease=ordinary_directory_lease(&work)?;
-        let new_lock=|path:&Path|->Result<File>{
+        let new_lock=|path:&Path|->Result<ExclusiveLock>{
             let f=fs::OpenOptions::new().read(true).write(true).create_new(true)
                 .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
             ensure!(ordinary_handle_identity(&f,false)?==crate::managed_local_security::identity(path,false)?
                 &&f.metadata()?.len()==0,"processor draft lock identity changed");
-            fs2::FileExt::try_lock_exclusive(&f).context("processor draft workspace already in use")?;
-            Ok(f)
+            ExclusiveLock::try_new(f).context("processor draft workspace already in use")
         };
         let locks=(new_lock(&work.join("instance.lock"))?,new_lock(&state.join("instance.lock"))?);
         let identity=file_key(root,&ordinary_directory(root)?);
@@ -274,11 +290,10 @@ impl Workspace {
         let work_identity=file_key(&work,&m);
         #[cfg(any(unix,windows))]
         ensure!(!identity.is_empty()&&!work_identity.is_empty(),"cannot determine workspace identity");
-        fn lock(p:&Path)->Result<File>{
+        fn lock(p:&Path)->Result<ExclusiveLock>{
             if let Ok(m)=fs::symlink_metadata(p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid workspace lock");}
             let f=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p)?;
-            fs2::FileExt::try_lock_exclusive(&f).with_context(||format!("workspace or index already in use: {}",p.display()))?;
-            Ok(f)
+            ExclusiveLock::try_new(f).with_context(||format!("workspace or index already in use: {}",p.display()))
         }
         let locks=if shared{None}else{Some(std::sync::Arc::new((lock(&work.join("instance.lock"))?,lock(&state.join("instance.lock"))?)))};
         let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks};
@@ -376,6 +391,11 @@ impl Workspace {
         ensure!(self._locks.is_some(),"exclusive workspace owner required; shared reader cannot recover");
         self.verify()
     }
+    #[cfg(test)]
+    pub(crate) fn copy_lock_descriptors(&self)->Vec<File>{
+        let locks=self._locks.as_ref().expect("exclusive workspace");
+        [&locks.0,&locks.1].map(|f|f.try_clone().expect("copy lock descriptor")).into()
+    }
     pub fn verify(&self)->Result<()> {
         let m=fs::metadata(&self.root)?;
         ensure!(m.is_dir() && file_key(&self.root,&m)==self.identity,"workspace unavailable or replaced");
@@ -413,13 +433,35 @@ impl Workspace {
         }
         Ok(Some(p))
     }
+    /// The listed name and entry if `name` is a symbolic link. Links are
+    /// synchronized as `.strm` text and their targets are never read.
+    pub(crate) fn link_entry(&self,name:&str)->Result<Option<(String,Entry)>>{
+        // Validate the parents before touching even symlink metadata. A missing
+        // entry may be normal; access/sharing errors are not absence.
+        let Some(p)=self.checked_path(name,false,true)? else{return Ok(None);};
+        let meta=match fs::symlink_metadata(&p){
+            Ok(meta)=>meta,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+            Err(e)=>return Err(e.into()),
+        };
+        if !meta.file_type().is_symlink()||crate::links::is_approved_junction(&p,&self.root){return Ok(None);}
+        let (listed,_,entry)=crate::links::inspect_symlink_as_strm(&p,name,&self.root)?.context("workspace link changed during inspection")?;
+        Ok(Some((listed,entry)))
+    }
     pub fn inspect(&self,name:&str,old:Option<&Entry>,force:bool)->Result<Entry>{
         Ok(self.inspect_content(name,old,force,false,true)?.0)
     }
     pub fn inspect_content(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool)->Result<(Entry,Option<Manifest>)>{
         let Some(p)=self.checked_path(name,verify_root,true)? else{return Ok((Entry::default(),None));};
         let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if let Some((_,_,entry))=crate::links::read_symlink_strm_for_rel(&self.root,name)?{let mf=catalog.then(||Manifest::for_link(&entry));return Ok((entry,mf));}return Ok((Entry::default(),None));},Err(e)=>return Err(e.into())};
-        ensure!(!m.file_type().is_symlink(),"inspect symbolic link by its projected name");
+        if m.file_type().is_symlink() {
+            // Never open the link target as an upload source; preserve the
+            // projected logical name and catalog the actual .strm text.
+            let (listed,entry)=self.link_entry(name)?.context("workspace link changed during inspection")?;
+            ensure!(listed==name,"inspect symbolic link by its projected name");
+            let mf=catalog.then(||Manifest::for_link(&entry));
+            return Ok((entry,mf));
+        }
         let key=file_key(&p,&m);
         if m.is_dir(){return Ok((Entry{file_key:key,..Entry::directory()},None));}
         let cloud=crate::cloud::is_placeholder(&p);
@@ -603,13 +645,9 @@ impl Workspace {
             let d=d?;
             let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
             ensure!(valid_path(&name),"unsupported path: {name}");
-            let (name,e,m)=if d.file_type().is_symlink(){
-                let (logical,_,entry)=crate::links::inspect_symlink_as_strm(d.path(),&name,&self.root)?.context("link changed during scan")?;
-                let mf=catalog.then(||Manifest::for_link(&entry));
-                (logical,entry,mf)
-            }else{
-                let (e,m)=self.inspect_content(&name,old.get(&name),force,catalog,false)?;
-                (name,e,m)
+            let (name,e,m)=match self.link_entry(&name)?{
+                Some((listed,entry))=>{let mf=catalog.then(||Manifest::for_link(&entry));(listed,entry,mf)},
+                None=>{let (e,m)=self.inspect_content(&name,old.get(&name),force,catalog,false)?;(name,e,m)}
             };
             ensure!(folded.insert(name.to_lowercase()),"case collision: {name}");
             if let Some(m)=m{record(m)?;}

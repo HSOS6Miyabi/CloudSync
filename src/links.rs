@@ -1110,7 +1110,7 @@ pub fn materialize_strm_as_symlink(
     #[cfg(windows)]
     let res = win_ea::create_symlink_win(&link_path, &resolved_target, is_dir);
     #[cfg(not(windows))]
-    let res = std::os::unix::fs::symlink(&resolved_target, &link_path).map_err(Into::into);
+    let res = std::os::unix::fs::symlink(&resolved_target, &link_path);
     Ok(res.is_ok())
 }
 
@@ -1218,11 +1218,11 @@ mod tests {
 
     #[test]
     fn strm_format_and_parse_cover_all_three_examples_and_url() -> Result<()> {
-        let root = Path::new("/CloudSync");
+        let native_root = if cfg!(windows) { PathBuf::from(r"F:\CloudSync") } else { PathBuf::from("/CloudSync") }; let root = native_root.as_path();
         // 1. Inside sync root, outside link parent -> /kuake_open/Video
         let s1 = format_strm_target(
-            Path::new("/CloudSync/Links/Video.strm"),
-            Path::new("/CloudSync/kuake_open/Video"),
+            &root.join("Links/Video.strm"),
+            &root.join("kuake_open/Video"),
             root,
         )?;
         assert_eq!(s1, "/kuake_open/Video");
@@ -1234,14 +1234,14 @@ mod tests {
 
         // 2. Inside link parent -> Video (even when supplied as an absolute path!)
         let s2 = format_strm_target(
-            Path::new("/CloudSync/Media/Video.strm"),
+            &root.join("Media/Video.strm"),
             Path::new("Video"),
             root,
         )?;
         assert_eq!(s2, "Video");
         let s2_from_abs = format_strm_target(
-            Path::new("/CloudSync/Media/Video.strm"),
-            Path::new("/CloudSync/Media/Video"),
+            &root.join("Media/Video.strm"),
+            &root.join("Media/Video"),
             root,
         )?;
         assert_eq!(s2_from_abs, "Video");
@@ -1251,7 +1251,7 @@ mod tests {
             Some("Media/Video".into())
         );
 
-        for invalid in [r"F:\Videos", "F:/Videos", "//host/share/video", r"\\host\share\video", "other://host/video"] {
+        for invalid in [r"F:\Videos", "F:/Videos", "//host/share/video", r"\\host\share\video", "other://host/video", "file:///F:/Videos", "file://host/share/video"] {
             assert!(parse_strm_target(invalid).is_err());
         }
         assert_eq!(parse_strm_target("/")?, StrmTarget::SyncRootRelative(String::new()));
