@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <cwctype>
@@ -98,7 +99,17 @@ inline wchar_t const* app_registration_portal_url(int mode) noexcept {
     return L"";
 }
 
+// These are shared processor policy fields, not transport/authentication
+// fields. The connection editor neither interprets nor silently discards them.
+struct SharedProcessorFields {
+    std::map<std::wstring,std::wstring> options,credentials;
+};
+inline bool shared_processor_option(std::wstring_view key){
+    return key==L"transform_encrypt"||key==L"transform_compress"||key==L"transform_compress_level"||key==L"transform_rules"||key==L"transform_write_levels";
+}
+inline bool shared_processor_credential(std::wstring_view key){return key==L"transform_crypt_password"||key==L"transform_crypt_password2";}
 struct OneDriveConfigDraft {
+    SharedProcessorFields shared;
     std::wstring account_type = L"auto";
     std::wstring tenant = L"common";
     std::wstring client_id;
@@ -111,6 +122,7 @@ struct OneDriveConfigDraft {
 };
 
 struct GoogleDriveConfigDraft {
+    SharedProcessorFields shared;
     std::wstring root_id = L"root";
     std::wstring drive_id;
     bool use_access_token = false;
@@ -274,7 +286,7 @@ inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
 }
 
 struct ParsedConfigObject {
-    std::wstring backend;
+    std::wstring backend, processor_family;
     std::map<std::wstring, std::wstring> options;
     std::map<std::wstring, std::wstring> credentials;
 };
@@ -296,7 +308,7 @@ public:
             error = L"Configuration file must be a JSON object.";
             return false;
         }
-        bool seen_backend = false;
+        bool seen_backend = false, seen_family = false;
         bool seen_options = false;
         bool seen_credentials = false;
         skip_ws();
@@ -317,6 +329,10 @@ public:
                     }
                     seen_backend = true;
                     if (!parse_string(out.backend, error)) return false;
+                } else if (key == L"processor_family") {
+                    if(seen_family){error=L"Duplicate processor_family field.";return false;}
+                    seen_family=true;
+                    if(!parse_string(out.processor_family,error))return false;
                 } else if (key == L"options") {
                     if (seen_options) {
                         error = L"Duplicate 'options' key in JSON configuration.";
@@ -332,7 +348,7 @@ public:
                     seen_credentials = true;
                     if (!parse_string_map(out.credentials, error)) return false;
                 } else {
-                    error = L"Unexpected top-level key in JSON configuration (only backend, options, and credentials are allowed).";
+                    error = L"Unexpected top-level key in JSON configuration (only backend, processor_family, options, and credentials are allowed).";
                     return false;
                 }
                 skip_ws();
@@ -352,6 +368,7 @@ public:
             error = L"Unexpected trailing content after JSON object.";
             return false;
         }
+        if(!seen_family||out.processor_family!=L"cloudsync"){error=L"Cloud-drive configuration requires processor_family cloudsync.";return false;}
         if (!seen_backend || out.backend.empty()) {
             error = L"Missing 'backend' field in JSON configuration.";
             return false;
@@ -535,7 +552,7 @@ inline std::string serialize_config_object(
     out.reserve(512);
     out += "{\n  \"backend\": ";
     out += json_escape(backend);
-    out += ",\n  \"options\": ";
+    out += ",\n  \"processor_family\": \"cloudsync\",\n  \"options\": ";
     write_map(out, options);
     out += ",\n  \"credentials\": ";
     write_map(out, credentials);
@@ -842,6 +859,17 @@ inline std::wstring default_cloud_drive_config_path(
         .wstring();
 }
 
+inline std::wstring shared_processor_problem(SharedProcessorFields const& fields){
+    for(auto const& [key,value]:fields.options){
+        if(!shared_processor_option(key))return L"Unsupported shared processor option.";
+        if(key==L"transform_encrypt"&&value!=L"true"&&value!=L"false")return L"Invalid shared encryption setting.";
+    }
+    for(auto const& [key,value]:fields.credentials){
+        if(!shared_processor_credential(key)||!env_var_name_problem(value).empty())return L"Shared encryption credentials require a protected environment reference, not inline secrets.";
+    }
+    if(auto i=fields.options.find(L"transform_encrypt");i!=fields.options.end()&&i->second==L"true"&&!fields.credentials.contains(L"transform_crypt_password"))return L"Enabled shared encryption requires a protected primary key reference.";
+    return {};
+}
 // --- JSON serializer & parser -----------------------------------------------
 inline std::string build_onedrive_json(OneDriveConfigDraft const& draft) {
     if (auto problem = validate_onedrive_draft(draft); !problem.empty()) {
@@ -878,6 +906,9 @@ inline std::string build_onedrive_json(OneDriveConfigDraft const& draft) {
             credentials.emplace_back("client_secret", to_utf8(draft.client_secret_env));
         }
     }
+    if(auto problem=shared_processor_problem(draft.shared);!problem.empty())throw std::invalid_argument(to_utf8(problem));
+    for(auto const& [key,value]:draft.shared.options)options.emplace_back(to_utf8(key),to_utf8(value));
+    for(auto const& [key,value]:draft.shared.credentials)credentials.emplace_back(to_utf8(key),to_utf8(value));
     return detail::serialize_config_object("onedrive", options, credentials);
 }
 
@@ -907,6 +938,9 @@ inline std::string build_google_drive_json(GoogleDriveConfigDraft const& draft) 
         credentials.emplace_back("client_secret", to_utf8(draft.client_secret_env));
         credentials.emplace_back("refresh_token", to_utf8(draft.refresh_token_env));
     }
+    if(auto problem=shared_processor_problem(draft.shared);!problem.empty())throw std::invalid_argument(to_utf8(problem));
+    for(auto const& [key,value]:draft.shared.options)options.emplace_back(to_utf8(key),to_utf8(value));
+    for(auto const& [key,value]:draft.shared.credentials)credentials.emplace_back(to_utf8(key),to_utf8(value));
     return detail::serialize_config_object("google-drive", options, credentials);
 }
 
@@ -924,6 +958,10 @@ inline std::optional<OneDriveConfigDraft> parse_onedrive_json(
     if (parsed.backend != L"onedrive") {
         return fail(L"Expected a JSON configuration with backend 'onedrive'.");
     }
+    SharedProcessorFields shared;
+    for(auto i=parsed.options.begin();i!=parsed.options.end();){if(shared_processor_option(i->first)){shared.options.emplace(*i);i=parsed.options.erase(i);}else ++i;}
+    for(auto i=parsed.credentials.begin();i!=parsed.credentials.end();){if(shared_processor_credential(i->first)){shared.credentials.emplace(*i);i=parsed.credentials.erase(i);}else ++i;}
+    if(auto problem=shared_processor_problem(shared);!problem.empty())return fail(std::move(problem));
     for (auto const& [key, val] : parsed.options) {
         (void)val;
         if (key != L"account_type" && key != L"tenant" && key != L"client_id" &&
@@ -937,7 +975,7 @@ inline std::optional<OneDriveConfigDraft> parse_onedrive_json(
             return fail(L"Unsupported OneDrive credential key.");
         }
     }
-    OneDriveConfigDraft draft;
+    OneDriveConfigDraft draft;draft.shared=std::move(shared);
     if (auto it = parsed.options.find(L"account_type"); it != parsed.options.end()) draft.account_type = it->second;
     if (auto it = parsed.options.find(L"tenant"); it != parsed.options.end()) draft.tenant = it->second;
     if (auto it = parsed.options.find(L"client_id"); it != parsed.options.end()) draft.client_id = it->second;
@@ -988,6 +1026,10 @@ inline std::optional<GoogleDriveConfigDraft> parse_google_drive_json(
     if (parsed.backend != L"google-drive") {
         return fail(L"Expected a JSON configuration with backend 'google-drive'.");
     }
+    SharedProcessorFields shared;
+    for(auto i=parsed.options.begin();i!=parsed.options.end();){if(shared_processor_option(i->first)){shared.options.emplace(*i);i=parsed.options.erase(i);}else ++i;}
+    for(auto i=parsed.credentials.begin();i!=parsed.credentials.end();){if(shared_processor_credential(i->first)){shared.credentials.emplace(*i);i=parsed.credentials.erase(i);}else ++i;}
+    if(auto problem=shared_processor_problem(shared);!problem.empty())return fail(std::move(problem));
     for (auto const& [key, val] : parsed.options) {
         (void)val;
         if (key != L"root_id" && key != L"drive_id") {
@@ -997,7 +1039,7 @@ inline std::optional<GoogleDriveConfigDraft> parse_google_drive_json(
     if (!parsed.options.contains(L"root_id")) {
         return fail(L"Google Drive configuration requires options.root_id.");
     }
-    GoogleDriveConfigDraft draft;
+    GoogleDriveConfigDraft draft;draft.shared=std::move(shared);
     draft.root_id = parsed.options.at(L"root_id");
     if (auto it = parsed.options.find(L"drive_id"); it != parsed.options.end()) {
         draft.drive_id = it->second;
@@ -1055,37 +1097,50 @@ inline std::optional<std::string> read_json_file(
     return data;
 }
 
-inline bool save_json_file(
-    std::filesystem::path const& path,
-    std::string_view utf8_json,
-    std::wstring& error_out) {
+// Creation is no-clobber. An edit may replace only the precise prior
+// accepted CloudSync-family document, never a foreign/missing-family file.
+inline bool save_json_file(std::filesystem::path const& path,std::string_view utf8_json,std::wstring& error_out,
+    std::optional<std::string> const& expected_existing={}) {
     error_out.clear();
+    std::filesystem::path staged;
+    HANDLE output=INVALID_HANDLE_VALUE;bool ownedStaged=false;
     try {
-        auto parent = path.parent_path();
-        if (!parent.empty()) {
-            std::error_code ec;
-            std::filesystem::create_directories(parent, ec);
-            if (ec && !std::filesystem::is_directory(parent)) {
-                error_out = L"Could not create parent directory for the configuration file.";
-                return false;
-            }
+        detail::ParsedConfigObject next;detail::StrictConfigJsonParser nextParser(utf8_json);
+        if(!nextParser.parse(next,error_out))return false;
+        if(next.backend==L"onedrive"){if(!parse_onedrive_json(utf8_json,&error_out))return false;}
+        else if(next.backend==L"google-drive"){if(!parse_google_drive_json(utf8_json,&error_out))return false;}
+        else{error_out=L"Unsupported cloud drive configuration.";return false;}
+        auto matches_prior=[&](){
+            if(!expected_existing)return true;
+            std::wstring err;auto raw=read_json_file(path,err);if(!raw||*raw!=*expected_existing)return false;
+            detail::ParsedConfigObject prior;detail::StrictConfigJsonParser parser(*raw);
+            return parser.parse(prior,err)&&prior.backend==next.backend;
+        };
+        if(!matches_prior()){error_out=L"Existing configuration changed or has a different preprocessor family. No file was replaced.";return false;}
+        auto parent=path.parent_path();if(parent.empty())parent=L".";
+        std::error_code ec;std::filesystem::create_directories(parent,ec);
+        if(ec&&!std::filesystem::is_directory(parent)){error_out=L"Could not create parent directory for the configuration file.";return false;}
+        static std::atomic_uint64_t serial{0};
+        for(int attempt=0;attempt<16&&output==INVALID_HANDLE_VALUE;++attempt){
+            staged=parent/(L".cs-config-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(++serial)+L".tmp");
+            output=CreateFileW(staged.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,nullptr);
+            if(output==INVALID_HANDLE_VALUE&&GetLastError()!=ERROR_FILE_EXISTS&&GetLastError()!=ERROR_ALREADY_EXISTS){staged.clear();break;}
         }
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            error_out = L"Could not open the chosen path for writing.";
-            return false;
+        if(output==INVALID_HANDLE_VALUE){error_out=L"Could not create a private staged configuration.";return false;}
+        ownedStaged=true;
+        size_t offset=0;while(offset<utf8_json.size()){
+            DWORD written=0;auto chunk=static_cast<DWORD>((std::min)(utf8_json.size()-offset,static_cast<size_t>(65536)));
+            if(!WriteFile(output,utf8_json.data()+offset,chunk,&written,nullptr)||written!=chunk)throw std::runtime_error("Configuration write failed");
+            offset+=written;
         }
-        out.write(utf8_json.data(), static_cast<std::streamsize>(utf8_json.size()));
-        out.flush();
-        if (!out) {
-            error_out = L"Failed to write the JSON configuration file.";
-            return false;
+        if(!FlushFileBuffers(output))throw std::runtime_error("Configuration flush failed");
+        CloseHandle(output);output=INVALID_HANDLE_VALUE;
+        if(!matches_prior()){error_out=L"Existing configuration changed during the edit. No file was replaced.";DeleteFileW(staged.c_str());return false;}
+        if(!MoveFileExW(staged.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH|(expected_existing?MOVEFILE_REPLACE_EXISTING:0))){
+            error_out=L"Could not publish configuration; an existing unverified file will not be overwritten.";DeleteFileW(staged.c_str());return false;
         }
         return true;
-    } catch (...) {
-        error_out = L"Unexpected error while saving the JSON configuration file.";
-        return false;
-    }
+    }catch(...){if(output!=INVALID_HANDLE_VALUE)CloseHandle(output);if(ownedStaged&&!staged.empty())DeleteFileW(staged.c_str());error_out=L"Unexpected error while saving the JSON configuration file.";return false;}
 }
 
 // --- Live env-var presence checker (NEVER logs or exposes secrets) ----------
@@ -1550,7 +1605,9 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         HWND ownerHwnd = nullptr;
         std::wstring rootDirOwned;
         std::wstring stateDirOwned;
-        std::wstring savedPath;
+        std::wstring savedPath,priorPath;
+        std::optional<std::string> priorRaw;
+        SharedProcessorFields shared;
 
         ComboBox odAccountType{nullptr};
         TextBox odTenantBox{nullptr};
@@ -1571,7 +1628,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         ScrollViewer scroller{nullptr};
 
         OneDriveConfigDraft collect_od() const {
-            OneDriveConfigDraft d;
+            OneDriveConfigDraft d;d.shared=shared;
             int idx = odAccountType ? odAccountType.SelectedIndex() : 0;
             d.account_type = (idx == 1) ? L"personal" : (idx == 2) ? L"business" : L"auto";
             d.tenant = odTenantBox ? detail::trim_ws(std::wstring(odTenantBox.Text())) : L"";
@@ -1586,7 +1643,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         }
 
         GoogleDriveConfigDraft collect_gd() const {
-            GoogleDriveConfigDraft d;
+            GoogleDriveConfigDraft d;d.shared=shared;
             d.root_id = gdRootIdBox ? detail::trim_ws(std::wstring(gdRootIdBox.Text())) : L"";
             d.drive_id = gdDriveIdBox ? detail::trim_ws(std::wstring(gdDriveIdBox.Text())) : L"";
             d.use_access_token = authAccess && authAccess.IsChecked() && authAccess.IsChecked().Value();
@@ -1653,7 +1710,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
             std::wstring parseErr;
             if (state->isOneDrive) {
                 if (auto parsed = parse_onedrive_json(*raw, &parseErr)) {
-                    odDraft = std::move(*parsed);
+                    odDraft = std::move(*parsed);state->shared=odDraft.shared;state->priorPath=initialSavePath;state->priorRaw=*raw;
                 } else {
                     loadWarningMessage = parseErr.empty()
                         ? std::wstring(L"Could not parse the existing OneDrive JSON configuration.")
@@ -1661,7 +1718,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
                 }
             } else {
                 if (auto parsed = parse_google_drive_json(*raw, &parseErr)) {
-                    gdDraft = std::move(*parsed);
+                    gdDraft = std::move(*parsed);state->shared=gdDraft.shared;state->priorPath=initialSavePath;state->priorRaw=*raw;
                 } else {
                     loadWarningMessage = parseErr.empty()
                         ? std::wstring(L"Could not parse the existing Google Drive JSON configuration.")
@@ -2024,7 +2081,9 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
             return;
         }
         std::wstring ioErr;
-        if (!save_json_file(std::filesystem::path(outPath), jsonText, ioErr)) {
+        std::optional<std::string> expected;
+        if(state->priorRaw&&detail::normalize_path_key(outPath)==detail::normalize_path_key(state->priorPath))expected=state->priorRaw;
+        if (!save_json_file(std::filesystem::path(outPath), jsonText, ioErr,expected)) {
             showError(ioErr);
             return;
         }

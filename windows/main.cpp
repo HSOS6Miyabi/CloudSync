@@ -1172,10 +1172,17 @@ std::optional<int> read_checked_profile_mode(){
     wchar_t token[2]{};DWORD bytes=sizeof(token),type=0;
     result=RegQueryValueExW(key,L"Mode",nullptr,&type,reinterpret_cast<BYTE*>(token),&bytes);
     RegCloseKey(key);
-    if(result==ERROR_FILE_NOT_FOUND)return checked_persisted_mode(PersistedModeRead::Missing);
+    if(result==ERROR_FILE_NOT_FOUND){
+        if(!load_setting(L"Root").empty()||!load_setting(L"StorageConfig").empty()||!load_setting(L"RegisteredRoot").empty()||!load_setting(L"ProcessorFamily").empty())return {};
+        return checked_persisted_mode(PersistedModeRead::Missing);
+    }
     if(result!=ERROR_SUCCESS||type!=REG_SZ||bytes!=sizeof(token)||token[1]!=L'\0')
         return checked_persisted_mode(PersistedModeRead::Unreadable);
-    return checked_persisted_mode(PersistedModeRead::Present,std::wstring_view(token,1));
+    auto driver=checked_persisted_mode(PersistedModeRead::Present,std::wstring_view(token,1));
+    if(!driver)return {};
+    auto family=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
+    if(!family||!processor_family_ui::permitted(*family,*driver))return {};
+    return driver;
 }
 #include "managed_local_setup_dialog.h"
 #include "managed_local_manual.h"
@@ -1218,8 +1225,7 @@ std::vector<std::pair<std::wstring,std::wstring>> storage_environment(std::wstri
     }
     for(auto const& [key,name]:credentials){
         if(managed_storage_secret(name)){
-            bool scoped=configuration.GetNamedString(L"backend")==L"wps"&&
-                (key==processor_keys::primary||key==processor_keys::secondary)&&processor_keys::tagged(name);
+            bool scoped=(key==processor_keys::primary||key==processor_keys::secondary)&&processor_keys::tagged(name);
             auto value=scoped?load_secret(name.c_str(),processor_keys::purpose(path,credentials,key).c_str()):load_secret(name.c_str());
             if(value.empty())throw std::runtime_error("A saved storage credential is unavailable. Open Configure storage and enter it again.");
             result.emplace_back(name,std::move(value));
@@ -2280,6 +2286,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return storageMetaCache.insert_or_assign(rawPath,std::move(entry)).first->second;
     }
     ToggleSwitch initializeDirect{nullptr},checkMtime{nullptr},deleteRemote{nullptr};TextBlock directDeleteNote{nullptr},directS3RouteStatus{nullptr};Button directS3RouteCheck{nullptr};bool directS3RouteBusy=false;bool historyOpen=false,nativeCloudPreference=true;
+    bool nativeCloudToggleTouched=false;
+    struct ExplicitCloudTransition{int driver;bool target;std::wstring root,state,storage,endpoint;};
+    std::optional<ExplicitCloudTransition> pendingCloudTransition;
+    void request_cloud_transition(int driver,bool target,std::wstring rootPath,std::wstring statePath,std::wstring config,std::wstring endpoint){
+        if(!savedWorkspaceConfigured||(driver!=0&&driver!=3)||processorFamily!=processor_family_ui::Family::CloudSync)return;
+        pendingCloudTransition=ExplicitCloudTransition{driver,target,std::move(rootPath),std::move(statePath),std::move(config),std::move(endpoint)};
+    }
+    bool consume_cloud_transition(int driver,bool target,std::wstring const& folder,std::wstring const& index,std::wstring const& config,std::wstring const& endpoint,bool enroll){
+        if(!pendingCloudTransition)return false;
+        auto request=std::exchange(pendingCloudTransition,std::nullopt);
+        auto samePath=[](std::wstring const& a,std::wstring const& b){return setup_ui::normalized_path_key(a)==setup_ui::normalized_path_key(b);};
+        if(enroll||request->driver!=driver||request->target!=target||!samePath(request->root,folder)||!samePath(request->state,index)||
+           (driver==3&&!samePath(request->storage,config))||(driver==0&&request->endpoint!=endpoint))throw std::runtime_error("The explicit Files On-Demand change no longer matches this workspace. Nothing was changed by the agent.");
+        return true;
+    }
+    void confirm_native_cloud_change(){
+        if(!nativeCloudToggleTouched||mode()!=0||!savedWorkspaceConfigured)return;
+        nativeCloudToggleTouched=false;
+        auto before=load_setting(L"NativeCloud");if(before!=L"0"&&before!=L"1")throw std::runtime_error("Cannot verify previous Files On-Demand choice");
+        if((before==L"1")!=cloud.IsOn())request_cloud_transition(0,cloud.IsOn(),std::wstring(root.Text()),std::wstring(state.Text()),L"",std::wstring(server.Text()));
+    }
     ToggleSwitch cloud{nullptr},remember{nullptr},autostart{nullptr},notifyError{nullptr},notifyComplete{nullptr},automaticUpdates{nullptr};
     ComboBox transport{nullptr},pauseHydrationPicker{nullptr};
     StackPanel pauseHydrationRow{nullptr};Button pauseHydrationSave{nullptr};TextBlock pauseHydrationHint{nullptr},panelHydrationState{nullptr};
@@ -2290,6 +2317,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     UIElement syncWelcomeCard{nullptr},syncOverviewCard{nullptr};StackPanel syncConfiguredContent{nullptr};TextBlock syncPageState{nullptr},syncPageDetail{nullptr};Button syncPageNow{nullptr},syncPagePause{nullptr},syncPageFolder{nullptr};
     bool notificationSaving=false,notifyErrorSaved=true,notifyCompleteSaved=false;
     ListView workspaceList{nullptr};Expander workspaceAddExpander{nullptr},workspaceDetailsExpander{nullptr};TextBlock workspaceCurrentStatus{nullptr},workspaceCurrentMode{nullptr};
+    processor_family_ui::Family processorFamily=processor_family_ui::Family::CloudSync;
     int connectedWorkspaceMode=-1,savedWorkspaceMode=0;bool savedWorkspaceConfigured=false,workspaceConnectGuided=false,workspaceConnectReady=false;
     #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
     std::wstring testWorkspaceLaunchIntent;uint64_t testWorkspaceLaunchCount=0;
@@ -2330,6 +2358,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     sync_recovery::RestoreOffer restoreOffer;
     Expander rebuildRecoveryExpander{nullptr};
     std::shared_ptr<processor_policy_ui::EmbeddedPageHost> preprocessorsPageHost;
+    StackPanel resticProcessorInfo{nullptr};
     std::vector<ScrollViewer> pageScrollers;
     std::optional<std::chrono::steady_clock::time_point> quitStartedAt;
     TextBlock dangerZoneLabel{nullptr};
@@ -2582,6 +2611,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool is_connected_state() const noexcept{return child!=nullptr;}
     void refresh_preprocessors_page(std::wstring targetPath=L""){
         if(!preprocessorsPageHost||quitting||rebuilding)return;
+        const bool restic=processorFamily==processor_family_ui::Family::Restic;
+        preprocessorsPageHost->root.Visibility(restic?Visibility::Collapsed:Visibility::Visible);
+        if(resticProcessorInfo)resticProcessorInfo.Visibility(restic?Visibility::Visible:Visibility::Collapsed);
+        if(restic)return; // Never load or mutate CloudSync rules in a native Restic repository.
         refresh_extension_settings();
         preprocessorsPageHost->refresh(
             active_folder_path(),
@@ -2794,6 +2827,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void open_quick_preprocessor_window(std::wstring targetPath){
         if(quitting)return;
+        if(processorFamily==processor_family_ui::Family::Restic){open_preprocessors_tab();return;}
         try{
         if(quickPreprocWindow){try{quickPreprocWindow.Close();}catch(...){}quickPreprocWindow=nullptr;}
         auto itemName=fs::path(targetPath).filename().wstring();
@@ -4297,7 +4331,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     static constexpr int oneDriveMode=setup_ui::onedrive_mode;
     static constexpr bool is_drive_mode(int selected){return selected==driveMode||selected==oneDriveMode;}
     static constexpr wchar_t const* drive_url(int selected){return selected==oneDriveMode?L"https://www.microsoft365.com/launch/onedrive/":L"https://drive.google.com/";}
-    int mode() const{return storageMode?setup_ui::mode_for_combo(std::max(storageMode.SelectedIndex(),0)):0;}
+    int driver_mode() const{return storageMode?setup_ui::mode_for_combo(std::max(storageMode.SelectedIndex(),0)):0;}
+    int mode() const{return processor_family_ui::runtime_mode(processorFamily,driver_mode());}
     static void require_drive_config(std::wstring const& path,int selected){
         try{
             auto file=fs::path(path);
@@ -4452,8 +4487,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(rootPath.empty())return {};
             auto rawMode=other_profile_path_setting(id,L"Mode");
             auto parsed=setup_ui::checked_persisted_mode(rawMode.empty()?setup_ui::PersistedModeRead::Missing:setup_ui::PersistedModeRead::Present,rawMode);
-            if(!parsed)return {};
-            return ui::tr(workspace_mode_label_for(*parsed));
+            auto family=processor_family_ui::parse(other_profile_path_setting(id,L"ProcessorFamily"));
+            if(!parsed||!family||!processor_family_ui::permitted(*family,*parsed))return {};
+            return ui::tr(workspace_mode_label_for(processor_family_ui::runtime_mode(*family,*parsed)));
         }catch(...){return {};}
     }
     bool use_workspace_setup_action() const{
@@ -4468,7 +4504,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(open!=ERROR_SUCCESS&&open!=ERROR_FILE_NOT_FOUND)return false;
         bool fresh=true;
         if(open==ERROR_SUCCESS){
-            for(auto name:{L"Mode",L"Root",L"State",L"Server",L"StorageConfig",L"RepositoryLabel",
+            for(auto name:{L"Mode",L"ProcessorFamily",L"Root",L"State",L"Server",L"StorageConfig",L"RepositoryLabel",
                            L"GoogleDriveInterval",L"OneDriveInterval",
                            L"Token",L"RepositoryPassword",L"RegisteredRoot",L"RegisteredState",L"RegisteredEndpoint",L"RegisteredMode",L"ShellRoot",
                            L"SetupWizardCompleted",L"SetupWizardPendingWps",directPendingValueName,directCompletionValueName}){
@@ -4642,7 +4678,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // Applying unrelated settings must not rewrite another profile's global Windows startup command.
         const bool autostartChanged=profile_autostart(profileId)!=autostart.IsOn();
         const bool creatingWorkspace=!savedWorkspaceConfigured&&!wizardActive;
-        try{save_setting(L"Mode",std::to_wstring(selectedMode));save_setting(L"StorageConfig",std::wstring(storageConfig.Text()));save_setting(L"NativeCloud",nativeCloudPreference?L"1":L"0");
+        auto oldFamily=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
+        if(!load_setting(L"Mode").empty()&&(!oldFamily||*oldFamily!=processorFamily))throw std::runtime_error("The established preprocessor family cannot be changed");
+        if(selectedMode!=processor_family_ui::runtime_mode(processorFamily,driver_mode()))throw std::runtime_error("Invalid storage driver/family combination");
+        if(driver_mode()!=0&&required_storage_family(read_storage_json(fs::path(std::wstring(storageConfig.Text()))))!=processorFamily)throw std::runtime_error("Storage and workspace preprocessor families differ");
+        try{save_setting(L"Mode",std::to_wstring(driver_mode()));save_setting(L"ProcessorFamily",std::wstring(processor_family_ui::key(processorFamily)));save_setting(L"StorageConfig",std::wstring(storageConfig.Text()));save_setting(L"NativeCloud",nativeCloudPreference?L"1":L"0");
         save_setting(L"RepositoryLabel",std::wstring(repositoryLabel.Text()));save_setting(L"RemoteCheck",std::to_wstring(validatedRemoteCheck));
         save_setting(L"DirectInitialize",initializeDirect.IsOn()?L"1":L"0");save_setting(L"DirectMtime",checkMtime.IsOn()?L"1":L"0");save_setting(L"DirectDelete",deleteRemote.IsOn()?L"1":L"0");
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
@@ -5381,7 +5421,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             L"无法核实工作区与索引的绑定。请恢复原目录和索引，或为新工作区选择两个独立目录。":
             L"Cannot verify the workspace and index. Restore the original folders or choose two independent folders for a new workspace."))){}
     };
-    void launch(bool preserveFirstWizardHold=false){
+    void launch(bool preserveFirstWizardHold=false,bool enrollProcessorFamily=false){
         if(launchBusy)return;
         struct LaunchBusyGuard{bool& flag;~LaunchBusyGuard() noexcept{flag=false;}} launchGuard{launchBusy};
         launchBusy=true;
@@ -5398,6 +5438,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         directFirstUseFailure.clear();lastAgentErrorLine.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
         nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
         auto selectedMode=mode();
+        if(enrollProcessorFamily&&(!wizardActive||!load_setting(L"Mode").empty()||!registered_root().empty()))throw std::runtime_error("Processor enrollment requires a fresh explicit wizard");
+        if(!enrollProcessorFamily&&load_setting(L"Mode").empty())throw std::runtime_error("Complete the setup wizard and choose a preprocessor family before connecting");
         std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(is_drive_mode(selectedMode)?std::wstring{}:std::wstring(token.Password()));
         std::wstring config(storageConfig.Text()),password(selectedMode==2?std::wstring(repositoryPassword.Password()):L""),label(repositoryLabel.Text());
         // The GUI validates paths in its own CWD; the child starts beside the
@@ -5431,6 +5473,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 throw std::runtime_error("The paired WPS synchronization agent does not report original recovery support; no connection was started.");
         }
         bool wantsHydration=selectedMode==2||(selectedMode==0&&cloud.IsOn())||wpsCloud;
+        const bool explicitTransition=consume_cloud_transition(selectedMode,wantsHydration,folder,db,config,endpoint,enrollProcessorFamily);
         auto policy=pause_hydration_preference();savedPauseHydration=policy;bool sendHydration=false;
         if(wantsHydration){
             if(!valid_pause_hydration_policy(policy))throw std::runtime_error("The saved on-demand pause setting is invalid. Select a valid policy before connecting.");
@@ -5481,7 +5524,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // when it admits a sync pass, including after a paused reconnect.
         const wchar_t* modes[]={L"sse",L"websocket",L"poll"};
         int mode=std::clamp(transport.SelectedIndex(),0,2);
-        auto locations=L" --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring());std::wstring cmd=quote(exe.wstring());
+        auto locations=L" --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring());std::wstring cmd=quote(exe.wstring())+L" --processor-family "+std::wstring(processor_family_ui::key(processorFamily));
+        if(enrollProcessorFamily)cmd+=L" --enroll-processor-family";
+        if(explicitTransition)cmd+=L" --transition-cloud-mode";
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(validated.remoteCheck);}
@@ -5595,14 +5640,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             hold_automatic_connection();
             auto registeredMode=load_setting(L"RegisteredMode",L"0");
             if(registeredMode==L"2"){
-                cmd+=L" restic --storage "+quote(endpoint)+L" detach-workspace --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --label "+quote(load_setting(L"RegisteredLabel",load_setting(L"RepositoryLabel")));
+                cmd+=L" --processor-family restic restic --storage "+quote(endpoint)+L" detach-workspace --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --label "+quote(load_setting(L"RegisteredLabel",load_setting(L"RepositoryLabel")));
                 auto pass=std::wstring(repositoryPassword.Password());if(pass.empty())throw std::runtime_error("Enter the repository password to disconnect");
                 spawn_agent(exe,cmd,secret,std::move(pass),endpoint);
             }else if(registeredMode==L"3"){
-                cmd+=L" wps-detach --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --storage "+quote(endpoint);
+                cmd+=L" --processor-family cloudsync wps-detach --root "+quote(previous)+L" --state "+quote(load_setting(L"RegisteredState",load_setting(L"State")))+L" --storage "+quote(endpoint);
                 SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));secret.clear();
                 spawn_agent(exe,cmd,secret,L"",endpoint);wpsDiagnosticChild=child;
-            }else{cmd+=L" detach --root "+quote(previous);if(secret.size()>=16&&!endpoint.empty())cmd+=L" --server "+quote(endpoint);spawn_agent(exe,cmd,secret);}
+            }else{auto boundState=load_setting(L"RegisteredState");if(boundState.empty()||endpoint.empty())throw std::runtime_error("Cannot verify registered native workspace state and endpoint for detach");
+                cmd+=L" --processor-family cloudsync detach --root "+quote(previous)+L" --state "+quote(boundState)+L" --server "+quote(endpoint);spawn_agent(exe,cmd,secret); }
             detaching=true;detachOnly=true;detachSucceeded=false;activeCloud=false;
         }
         connect.IsEnabled(false);disconnect.IsEnabled(false);apply.IsEnabled(false);detachButton.IsEnabled(false);
@@ -7486,6 +7532,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 show_history(std::move(request.path));return;
             }
             if(activation::is_toggle(request.op)){
+                if(processorFamily==processor_family_ui::Family::Restic){open_preprocessors_tab();return;}
                 quick_processor_toggle_batch(request.all_paths(),static_cast<unsigned>(request.op&255));return;
             }
             if(request.op==activation::policy){
@@ -8112,7 +8159,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(cloudMediaToken.empty())cloudMediaToken=load_or_create_cloud_media_token();
         fs::remove(activeState/L"cloud-media.stop.request",ec);withdraw_cloud_media_endpoint();
         auto pipeName=make_cloud_media_pipe_name();
-        auto cmd=quote(exe.wstring())+L" server --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --listen 127.0.0.1:0 --pipe "+quote(pipeName)+L" --shared-workspace";
+        auto cmd=quote(exe.wstring())+L" --processor-family cloudsync server --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --listen 127.0.0.1:0 --pipe "+quote(pipeName)+L" --shared-workspace";
         auto launch=std::make_unique<process_runner::MergedChild>();
         auto state=activeState;
         auto env=child_environment(cloudMediaToken,L"",config,config);
@@ -9737,6 +9784,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         });
         s->cloudFiles.Toggled([this,s](auto&&,auto&&){
             if(!s||s->suppressCloud||s->closed)return;
+            if(s->cloudAvailable&&s->cloudPreferred!=s->cloudFiles.IsOn())s->cloudChangedByUser=true;
             s->cloudPreferred=s->cloudFiles.IsOn()&&s->cloudAvailable;refresh_wps_controls(s);update_wps_review(s);
         });
         s->cookie.PasswordChanged([this,s](auto&&,auto&&){update_wps_review(s);});
@@ -9766,7 +9814,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             WpsFormData data;auto problem=wps_form_problem(s,data,true);
             if(!problem.empty()){args.Cancel(true);set_wps_status(s,problem,2);return;}
             s->saving=true;refresh_wps_controls(s);
-            try{save_wps_setup(s,data);s->saved=true;}
+            try{const bool fresh=s->existingConfigPath.empty();save_wps_setup(s,data);s->savedFresh=fresh;s->saved=true;}
             catch(hresult_error const& e){s->saving=false;refresh_wps_controls(s);args.Cancel(true);auto full=std::wstring(e.message());add_log(L"WPS 365 save failed: "+full);set_wps_status(s,full,2);}
             catch(std::exception const& e){s->saving=false;refresh_wps_controls(s);args.Cancel(true);auto full=std::wstring(to_hstring(e.what()));add_log(L"WPS 365 save failed: "+full);set_wps_status(s,full,2);}
             wps_ui::zero_string(data.cookie);
@@ -9908,12 +9956,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                    storage_map(current,L"credentials")!=storage_map(existingDisk,L"credentials"))
                     throw std::runtime_error("Saved WPS configuration changed before publication; reopen it");
             }
+            if(existingDisk){auto priorMode=setup_ui::wps_cloud_config(storage_map(existingDisk,L"options"));
+                if(!priorMode||(*priorMode!=data.cloudFiles&&!s->cloudChangedByUser))throw std::runtime_error("Files On-Demand change requires an explicit user selection; existing configuration was retained");}
             // On existing WPS edits retain obsolete reference slots as well:
             // they may be shared by another configuration. Explicit cleanup
             // with a complete owner census is separate from this editor.
             path=save_storage_configuration(json,secrets,s->existingConfigPath,static_cast<bool>(existingDisk));
         }catch(...){for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));throw;}
         storageConfig.Text(hstring(path));root.Text(hstring(data.root));state.Text(hstring(data.state));wpsPolling=std::to_wstring(data.interval);s->interval.Text(hstring(wpsPolling));
+        if(existingDisk){auto previousCloud=setup_ui::wps_cloud_config(storage_map(existingDisk,L"options"));if(s->cloudChangedByUser&&previousCloud&&*previousCloud!=data.cloudFiles)request_cloud_transition(3,data.cloudFiles,data.root,data.state,path,L"");}
         s->existingConfigPath=path;s->existingManagedCookie=managed_storage_secret(managed)?managed:std::wstring{};
         wps_ui::zero_string(s->savedCookie);s->savedCookie=data.cookie;
         refresh_storage_summary();refresh_wps_card();update_mode_cards();
@@ -10426,6 +10477,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     // ---- General setup wizard: App glue. The UI lives in setup_wizard.h. ----
     bool workspace_configured(){
         auto savedMode=load_setting(L"Mode");if(savedMode.empty())return false;
+        auto family=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
+        if(!family)return false;
         auto savedRoot=load_setting(L"Root");if(savedRoot.empty()&&load_setting(L"RegisteredRoot").empty())return false;
         if(savedMode==L"0"){
             auto secret=load_secret();bool ok=!load_setting(L"Server").empty()&&secret.size()>=16;
@@ -10433,7 +10486,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         auto storage=load_setting(L"StorageConfig");std::error_code ec;
         if(storage.empty()||!fs::is_regular_file(fs::path(storage),ec)||ec)return false;
-        if(savedMode==L"2"){
+        try{if(required_storage_family(read_storage_json(fs::path(storage)))!=*family)return false;}catch(...){return false;}
+        if(*family==processor_family_ui::Family::Restic&&savedMode==L"1"){
             auto pass=load_secret(L"RepositoryPassword");bool ok=!pass.empty();
             if(!pass.empty()){SecureZeroMemory(pass.data(),pass.size()*sizeof(wchar_t));pass.clear();}return ok;
         }
@@ -10452,7 +10506,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     setup_ui::Initial wizard_snapshot(){
         setup_ui::Initial value;
         [&](auto& init){ if constexpr (requires { init.profile_id = profileId; }) init.profile_id = profileId; }(value);
-        value.mode_index=mode();value.connected=child!=nullptr;
+        value.mode_index=driver_mode();value.processor_family=processorFamily;value.connected=child!=nullptr;
         value.server_url=std::wstring(server.Text());value.token=std::wstring(token.Password());
         value.storage_config=std::wstring(storageConfig.Text());
         value.restic_password=std::wstring(repositoryPassword.Password());value.restic_label=std::wstring(repositoryLabel.Text());
@@ -10472,6 +10526,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return value;
     }
     void wizard_restore(setup_ui::Initial const& value){
+        if(!value.processor_family)throw std::runtime_error("Missing preprocessor family");
+        processorFamily=*value.processor_family;
         storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(value.mode_index),0,5));
         server.Text(hstring(value.server_url));token.Password(hstring(value.token));
         storageConfig.Text(hstring(value.storage_config));repositoryPassword.Password(hstring(value.restic_password));
@@ -10519,7 +10575,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!polling.empty()&&polling.size()<=4&&polling.find_first_not_of(L"0123456789")==std::wstring::npos){
                 auto seconds=std::stoul(polling);if(seconds>=10&&seconds<=3600)wpsPolling=polling;
             }
-            value.mode_index=3;value.resume_wps=true;value.storage_config=path.wstring();
+            if(required_storage_family(json)!=processor_family_ui::Family::CloudSync)return;
+            value.processor_family=processor_family_ui::Family::CloudSync;value.mode_index=3;value.resume_wps=true;value.storage_config=path.wstring();
             value.root=std::move(pendingRoot);value.state=std::move(pendingState);
             value.wps_conflict_keep_both=!(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest");
             value.wps_delete=wps_ui::LegacyDeletion::read(options).both();
@@ -10650,7 +10707,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(pending.state==DirectPendingState::Missing)return DirectPendingStartup::Legacy;
         if(pending.state!=DirectPendingState::Pending)return DirectPendingStartup::Review;
         auto savedMode=load_setting(L"Mode");
-        bool completedOtherMode=(savedMode==L"0"||savedMode==L"2"||savedMode==L"3"||savedMode==std::to_wstring(driveMode)||savedMode==std::to_wstring(oneDriveMode))&&load_setting(L"SetupWizardCompleted")==L"1";
+        bool completedOtherMode=(savedMode==L"0"||processor_family_ui::parse(load_setting(L"ProcessorFamily"))==processor_family_ui::Family::Restic||savedMode==L"3"||savedMode==std::to_wstring(driveMode)||savedMode==std::to_wstring(oneDriveMode))&&load_setting(L"SetupWizardCompleted")==L"1";
         if(completedOtherMode)return DirectPendingStartup::Legacy;
         if(!recorded_direct_first_pass(pending.id))return DirectPendingStartup::Review;
         // Re-flush and recheck proof for this exact first-use attempt in this profile.
@@ -10664,11 +10721,40 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{
             if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
             require_known_profile_mode();
-            const bool validWizardMode=(final.mode_index>=0&&final.mode_index<=3)||is_drive_mode(final.mode_index);
+            const bool validWizardMode=processor_family_ui::permitted(final.processor_family,final.mode_index)&&final.runtime_mode_index==processor_family_ui::runtime_mode(final.processor_family,final.mode_index);
             if(!validWizardMode||setup_ui::settings_mode_index(final.mode)!=final.mode_index)throw hresult_error(E_FAIL,hstring(unsupported_profile_mode_message()));
             trace("wizard_connect: begin");
+            const bool enrollProcessorFamily=!wizardOriginal.configured&&!wizardOriginal.connected&&load_setting(L"Mode").empty()&&registered_root().empty();
+            auto persisted=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
+            if(!load_setting(L"Mode").empty()&&(!persisted||*persisted!=final.processor_family))throw std::runtime_error("The established preprocessor family cannot be changed");
+            if(final.mode_index!=0){
+                auto json=read_storage_json(fs::path(final.storage_config));
+                if(required_storage_family(json)!=final.processor_family)throw std::runtime_error("Storage and workspace preprocessor families differ");
+                StorageMap secrets;
+                bool save=false;
+                if(final.processor_family==processor_family_ui::Family::CloudSync&&!final.cloudsync_existing){
+                    if(final.cloudsync_encrypt){
+                        if(final.cloudsync_password.empty())throw std::runtime_error("Content encryption password is required");
+                        auto options=storage_map(json,L"options"),refs=storage_map(json,L"credentials");
+                        options[L"transform_encrypt"]=L"true";
+                        auto ref=processor_keys::reference();refs[processor_keys::primary]=ref;
+                        json.Insert(L"options",storage_object(options));json.Insert(L"credentials",storage_object(refs));
+                        // Same owner/path/role-bound DPAPI contract as the existing key editor.
+                        save_secret(final.cloudsync_password,ref.c_str(),processor_keys::purpose(final.storage_config,refs,processor_keys::primary).c_str());
+                        try{save_storage_configuration(json,secrets,final.storage_config);}catch(...){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,ref.c_str());throw;}
+                    }
+                }else if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize){
+                    if(final.restic_compression_level){json.Insert(L"restic_native_compression",StorageValue::CreateNumberValue(*final.restic_compression_level));save=true;}
+                }
+                if(save)save_storage_configuration(json,secrets,final.storage_config);
+                if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize){
+                    // Explicitly selected by the user, not an automatic fallback after unlock failure.
+                    run_agent(L"--processor-family restic restic --storage "+quote(final.storage_config)+L" init",final.restic_password,final.storage_config);
+                }
+            }else if(final.cloudsync_encrypt)throw std::runtime_error("This server connection does not expose content encryption configuration");
+            processorFamily=final.processor_family;
             std::wstring trackedDirectId;
-            if(final.mode==setup_ui::Mode::Direct){
+            if(final.runtime_mode_index==1){
                 if(direct_setup_has_matching_completion_proof())
                     throw std::runtime_error("A previous Direct setup completed. Restart to review its remaining setup marker before changing Direct settings.");
                 auto pending=direct_setup_record(directPendingValueName);
@@ -10701,17 +10787,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             server.Text(hstring(final.server_url));token.Password(hstring(final.token));remember.IsOn(final.remember_token);
             storageConfig.Text(hstring(final.storage_config));repositoryPassword.Password(hstring(final.restic_password));repositoryLabel.Text(hstring(final.restic_label));
             root.Text(hstring(final.root));state.Text(hstring(final.state));
-            if(final.mode==setup_ui::Mode::Direct){
+            if(final.runtime_mode_index==1){
                 deleteRemote.IsOn(final.delete_propagation);
                 initializeDirect.IsOn(final.direct_initialize);
             }
             if(final.mode==setup_ui::Mode::Server){
+                if(wizardOriginal.configured&&wizardOriginal.native_cloud!=final.on_demand)request_cloud_transition(0,final.on_demand,final.root,final.state,L"",final.server_url);
                 nativeCloudPreference=final.on_demand;
                 cloud.IsOn(final.on_demand);
             }
             update_mode_cards();refresh_storage_summary();refresh_wps_card();
             if(child){stop_agent(true);return setup_ui::ConnectResult::Reconnecting;}
-            trace("wizard_connect: launching");launch(preserveFirstWizardHold);trace("wizard_connect: launch returned");
+            trace("wizard_connect: launching");launch(preserveFirstWizardHold,enrollProcessorFamily);trace("wizard_connect: launch returned");
             if(!trackedDirectId.empty()){
                 if(!child||connectedWorkspaceMode!=1)throw std::runtime_error("Could not start synchronization agent. Review the activity log.");
                 directPendingFirstUseId=std::move(trackedDirectId);directPendingFirstChild=child;
@@ -10808,7 +10895,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
         wizardActive=false;refresh_quit_instance();
         if(!connected){
-            try{wizard_restore(wizardOriginal);}catch(...){}
+            pendingCloudTransition.reset();nativeCloudToggleTouched=false;
+        try{wizard_restore(wizardOriginal);}catch(...){}
             if(skipped){
                 try{require_known_profile_mode();save_setting(L"SetupWizardSkipped",L"1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardCompleted");}catch(...){}
                 if(read_checked_profile_mode())settings_message(L"You can run the Setup wizard anytime from Help & settings.",0);else settings_message(unsupported_profile_mode_message(),2);
@@ -10901,7 +10989,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(fromWizard){
                     refresh_storage_summary();refresh_wps_card();update_mode_cards();
                     auto pendingSaved=remember_pending_wps_setup(std::wstring(storageConfig.Text()),std::wstring(root.Text()),std::wstring(state.Text()));
-                    if(setupWizard){setupWizard->after_wps_result(true,std::wstring(storageConfig.Text()),std::wstring(root.Text()),std::wstring(state.Text()));
+                    if(setupWizard){setupWizard->after_wps_result(true,std::wstring(storageConfig.Text()),std::wstring(root.Text()),std::wstring(state.Text()),s->savedFresh);
                         if(!pendingSaved)setupWizard->external_error(ui::chinese()?L"WPS 配置已保存，但无法保存向导进度。请保持向导打开，检查设置后重试连接；进度保存成功前不会开始同步。":
                             L"WPS configuration was saved, but setup progress could not be saved. Keep this wizard open and review settings before choosing Connect; sync will not start until progress is saved.");}
                 }else{
@@ -10976,6 +11064,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!read_checked_profile_mode()){settings_message(unsupported_profile_mode_message(),2);co_return;}
         if(storageEditorOpen||storageTestBusy||modalDialogOpen||quitting)co_return;
         auto lifetime=get_strong();storageEditorOpen=true;
+        bool wizardFreshStorage=false;
         try{
             if(child)throw std::runtime_error("Disconnect before editing storage configuration");
             std::wstring current(storageConfig.Text()),source=current;
@@ -11046,17 +11135,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(quitting){storageEditorOpen=false;co_return;}
             if(child||(import&&(settings!=owner||mode()!=selectedMode))||std::wstring(storageConfig.Text())!=current)
                 throw std::runtime_error("Storage selection changed. Reopen Configure storage.");
-            StorageEditor editor(settings,source,parse_transport_capabilities(capabilitiesRaw));
+            auto editorFamily=setupWizard&&setupWizard->active()?setupWizard->family():std::optional<processor_family_ui::Family>(processorFamily);
+            if(!editorFamily)throw std::runtime_error("Select the preprocessor family before creating storage");
+            StorageEditor editor(settings,source,parse_transport_capabilities(capabilitiesRaw),*editorFamily);
             TextBlock error;error.TextWrapping(TextWrapping::Wrap);error.Foreground(critical_brush(settings_theme()));
             Automation::AutomationProperties::SetLiveSetting(error,Automation::Peers::AutomationLiveSetting::Assertive);
             editor.dialog.ActualThemeChanged([error](FrameworkElement const& sender,auto&&){error.Foreground(critical_brush(sender.ActualTheme()));});
             editor.form.Children().Append(error);
-            editor.dialog.PrimaryButtonClick([this,&editor,&current,&error,import,owner,selectedMode](auto const&,ContentDialogButtonClickEventArgs const& args){
+            editor.dialog.PrimaryButtonClick([this,&editor,&current,&error,&wizardFreshStorage,import,owner,selectedMode](auto const&,ContentDialogButtonClickEventArgs const& args){
                 try{
                     require_known_profile_mode();
                     if(import&&(quitting||child||settings!=owner||mode()!=selectedMode||std::wstring(storageConfig.Text())!=current))
                         throw std::runtime_error("Storage selection changed. Reopen Configure storage.");
                     auto [json,secrets]=editor.configuration();
+                    auto expectedFamily=setupWizard&&setupWizard->active()?setupWizard->family():std::optional<processor_family_ui::Family>(processorFamily);
+                    if(!expectedFamily||required_storage_family(json)!=*expectedFamily){for(auto& [name,value]:secrets)SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));throw std::runtime_error("Selected storage uses a different preprocessor family");}
                     auto boundMode=load_setting(L"Mode"),boundConfig=load_setting(L"StorageConfig");
                     bool boundWorkspace=(boundMode==L"1"||boundMode==L"2")&&
                         (!load_setting(L"Root").empty()||!load_setting(L"RegisteredRoot").empty())&&
@@ -11071,7 +11164,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                             throw std::runtime_error("Keep files locally and disconnect the registered workspace before changing its storage destination.");
                         }
                         save_storage_configuration(json,secrets,current);
-                    }else storageConfig.Text(hstring(save_storage_configuration(json,secrets)));
+                    }else {storageConfig.Text(hstring(save_storage_configuration(json,secrets)));wizardFreshStorage=!import&&current.empty();}
                     storageMetaCache.clear();
                     refresh_storage_summary();refresh_wps_card();settings_message(L"Storage configuration saved. Apply settings or connect to use it.",1);
                 }catch(hresult_error const& e){args.Cancel(true);error.Text(ui::htr(std::wstring(e.message())));}
@@ -11082,7 +11175,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }catch(hresult_error const& e){if(!quitting){auto message=std::wstring(e.message());add_log(message);settings_message(message,2);}}
         catch(std::exception const& e){if(!quitting){auto message=to_hstring(e.what());add_log(message.c_str());settings_message(std::wstring(message),2);}}
         storageEditorOpen=false;
-        if(setupWizard&&setupWizard->active())setupWizard->on_external_storage_config(trim_copy(std::wstring(storageConfig.Text())));
+        if(setupWizard&&setupWizard->active())setupWizard->on_external_storage_config(trim_copy(std::wstring(storageConfig.Text())),wizardFreshStorage);
     }
     winrt::fire_and_forget test_storage(bool resumeSync=false){
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
@@ -11189,7 +11282,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(choice!=ContentDialogResult::Primary||quitting)co_return;
         settings_message(L"Initializing repository…",0);std::string error;
-        co_await winrt::resume_background();try{require_known_profile_mode();run_agent(L"restic --storage "+quote(config)+L" init",std::move(password),config);}catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}if(!password.empty()){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));password.clear();}
+        co_await winrt::resume_background();try{require_known_profile_mode();run_agent(L"--processor-family restic restic --storage "+quote(config)+L" init",std::move(password),config);}catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}if(!password.empty()){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));password.clear();}
         co_await ui;if(!quitting&&!rebuilding){if(error.empty())settings_message(L"Repository initialized",1);else settings_failure(L"",std::wstring(to_hstring(error)));}
     }
     static constexpr wchar_t historyBusyMessage[]=L"A file history operation is already open. Finish or close it before opening another file.";
@@ -11517,7 +11610,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto sel=lookup_shell_selection(selected);
                     if(sel.profile!=profile||sel.mode!=L"restic"||sel.excluded||sel.repositoryPath!=relVal)
                         throw std::runtime_error("Select a file in this repository workspace");
-                    return run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relVal)+L" --output "+quote(output),std::move(password),config);
+                    return run_agent(L"--processor-family restic restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relVal)+L" --output "+quote(output),std::move(password),config);
                 },[current,downloadError,downloading,downloadBtn,refreshBtn,footerStatus,noticeBar,savedOutputPath,revealBtn,output](std::string,std::wstring error){
                     if(!current())return;
                     if(!error.empty()){downloadError(error);return;}
@@ -11574,7 +11667,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         return run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" list",L"",config);
                     *rel=sel.repositoryPath;
                     if(repoPass.empty())throw std::runtime_error("Enter the repository password in Settings");
-                    return run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(*rel)+L" --label "+quote(repoLbl),std::move(repoPass),config);
+                    return run_agent(L"--processor-family restic restic --storage "+quote(config)+L" history --path "+quote(*rel)+L" --label "+quote(repoLbl),std::move(repoPass),config);
                 };
 #endif
                 history_work(std::move(work),[current,ready,loadError,rel,isWps,selected,binding,relativePath,items,rootTheme,
@@ -11786,7 +11879,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         } snap;
         if(settings&&storageMode&&server&&root&&state&&storageConfig){
             snap.valid=true;
-            snap.modeIndex=mode();
+            snap.modeIndex=driver_mode();
             snap.serverText=std::wstring(server.Text());
             snap.tokenText=token?std::wstring(token.Password()):std::wstring{};
             snap.rootText=std::wstring(root.Text());
@@ -12487,7 +12580,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         oneDriveInterval=TextBox();auto oneDriveIntervalLabel=hstring(ui::chinese()?L"OneDrive 增量同步间隔（秒）":L"OneDrive delta sync interval (seconds)");oneDriveInterval.Header(box_value(oneDriveIntervalLabel));Automation::AutomationProperties::SetAutomationId(oneDriveInterval,L"OneDriveInterval");Automation::AutomationProperties::SetName(oneDriveInterval,oneDriveIntervalLabel);oneDriveInterval.Text(hstring(load_setting(L"OneDriveInterval",L"60")));prefs.Children().Append(oneDriveInterval);
         auto backendPreferences=setting_section(L"Background behavior",L"Synchronization also responds to local file changes and server notifications.",prefs);
         nativeCloudPreference=load_setting(L"NativeCloud",load_setting(L"Mode",L"0")==L"0"?load_setting(L"Cloud",L"1"):L"1")==L"1";
-        auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0)nativeCloudPreference=cloud.IsOn();render_pause_hydration();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
+        auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0){const bool changed=nativeCloudPreference!=cloud.IsOn();if(changed&&!rebuilding&&!wizardActive&&savedWorkspaceConfigured)nativeCloudToggleTouched=true;nativeCloudPreference=cloud.IsOn();}render_pause_hydration();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
         auto iconRepairRow=Grid();iconRepairRow.ColumnSpacing(10);iconRepairRow.RowSpacing(4);
         col_def(iconRepairRow,GridUnitType::Auto);col_def(iconRepairRow,GridUnitType::Star);
         checkRepairExplorerIconsButton=button(hstring(ui::chinese()?L"检查并修复状态图标":L"Check & repair status icons"));
@@ -12574,9 +12667,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         accountPage.Children().Append(setting_card(L"Workspaces",L"Each workspace has its own connection and settings.",profiles));
         auto connection=StackPanel();connection.Spacing(12);
         storageMode=ComboBox();storageMode.Header(box_value(ui::htr(L"Synchronization mode")));storageMode.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(storageMode,L"SettingsStorageMode");Automation::AutomationProperties::SetName(storageMode,ui::htr(L"Synchronization mode"));
-        for(auto name:{L"CloudSync server",L"Standard storage (one-way)",L"Restic repository",L"WPS 365",L"Google Drive"})storageMode.Items().Append(box_value(ui::htr(name)));
+        for(auto name:{L"CloudSync server",L"Standard storage (one-way)",L"Restic repository",L"WPS 365",L"Google Drive"}){
+            ComboBoxItem item;item.Content(box_value(ui::htr(name)));
+            if(std::wstring_view(name)==L"Restic repository"){item.IsEnabled(false);item.Visibility(Visibility::Collapsed);}
+            storageMode.Items().Append(item);
+        }
         storageMode.Items().Append(box_value(hstring(ui::chinese()?L"Microsoft OneDrive（个人版和企业版）":L"Microsoft OneDrive (Personal and Business)")));
-        int configuredMode=require_known_profile_mode();savedWorkspaceMode=configuredMode;savedWorkspaceConfigured=!load_setting(L"Root").empty();storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(savedWorkspaceMode),0,5));connection.Children().Append(storageMode);render_workspace_overview();
+        int configuredMode=require_known_profile_mode();auto savedFamily=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
+        if(!load_setting(L"Mode").empty()&&!savedFamily)throw std::runtime_error("Missing preprocessor family");
+        processorFamily=savedFamily.value_or(processor_family_ui::Family::CloudSync);savedWorkspaceMode=processor_family_ui::runtime_mode(processorFamily,configuredMode);savedWorkspaceConfigured=!load_setting(L"Root").empty();storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(configuredMode),0,5));connection.Children().Append(storageMode);render_workspace_overview();
         server=TextBox();server.Header(box_value(ui::htr(L"Server URL")));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));Automation::AutomationProperties::SetAutomationId(server,L"SettingsServerUrl");Automation::AutomationProperties::SetName(server,ui::htr(L"Server URL"));connection.Children().Append(server);
         token=PasswordBox();token.Header(box_value(ui::htr(L"Access token")));token.PlaceholderText(ui::htr(L"Server access token"));Automation::AutomationProperties::SetAutomationId(token,L"SettingsAccessToken");Automation::AutomationProperties::SetName(token,ui::htr(L"Access token"));auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
@@ -12700,7 +12799,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             oneDriveInterval.Visibility(m==oneDriveMode?Visibility::Visible:Visibility::Collapsed);
             interval.Visibility((m==3||drive)?Visibility::Collapsed:Visibility::Visible);directRememberNote.Visibility(direct);directHistoryNote.Visibility(direct);
             initializeDirect.Visibility(direct);checkMtime.Visibility(direct);deleteRemote.Visibility(direct);directDeleteNote.Visibility(direct);if(directS3RouteSection)directS3RouteSection.Visibility(direct);if(directS3RouteStatus)directS3RouteStatus.Visibility(direct);if(directS3RouteCheck)directS3RouteCheck.Visibility(direct);refresh_direct_delete_control();
-            repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);remoteCheckNote.Visibility(restic);initRepo.Visibility(restic);historyButton.Visibility(restic);
+            repositoryLabel.Visibility(restic);repositoryPassword.Visibility(restic);remoteCheck.Visibility(restic);remoteCheckNote.Visibility(restic);initRepo.Visibility(Visibility::Collapsed);historyButton.Visibility(restic);
             auto wpsCloud=m==3&&wps_config_cloud_files();
             cloud.IsEnabled(m==0);cloud.IsOn(m==2||(m==0&&nativeCloudPreference)||wpsCloud);update_mode_cards();refresh_wps_card();update_mount_controls();update_cloud_preview_controls();refresh_provider_recycle_capability();
             if(m==oneDriveMode)storageTestNote.Text(ui::chinese()?L"导入同步目录和索引目录外的 onedrive JSON 配置，用环境变量名引用 OAuth 凭据。测试仅读取目录。连接后双向同步普通文件，不传播删除。":L"Import an onedrive JSON file outside both folders. Reference OAuth credentials by environment variable name. Testing is read-only. Connecting syncs ordinary files in both directions without propagating deletions.");
@@ -12800,7 +12899,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             [weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->show_settings(1);},
             [weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->safe([self]{self->open_setup_wizard();});});
         preprocessorsPageHost->root.as<StackPanel>().Children().InsertAt(2,build_extension_settings());
-        pages.push_back(preprocessorsPageHost->root);
+        auto processorPageContainer=StackPanel();processorPageContainer.Spacing(12);
+        resticProcessorInfo=StackPanel();resticProcessorInfo.Spacing(12);
+        auto nativeTitle=raw_text(hstring(ui::chinese()?L"Restic 原生前处理器":L"Native Restic preprocessor"),20,true);
+        resticProcessorInfo.Children().Append(nativeTitle);
+        auto nativeNote=raw_text(hstring(ui::chinese()?L"前处理器大类在创建存储时固定。Restic 使用原生仓库加密、压缩及快照；CloudSync 自有加密、压缩、数据包和路径规则不适用于此仓库。既有仓库的原生设置不会在此修改。":L"The preprocessor family is fixed at storage creation. Restic uses native repository encryption, compression and snapshots. CloudSync-specific encryption, compression, data packs and path rules do not apply. Existing native repository settings are not changed here."),14);nativeNote.TextWrapping(TextWrapping::Wrap);
+        resticProcessorInfo.Children().Append(nativeNote);
+        const bool resticProcessor=processorFamily==processor_family_ui::Family::Restic;
+        resticProcessorInfo.Visibility(resticProcessor?Visibility::Visible:Visibility::Collapsed);
+        preprocessorsPageHost->root.Visibility(resticProcessor?Visibility::Collapsed:Visibility::Visible);
+        processorPageContainer.Children().Append(resticProcessorInfo);processorPageContainer.Children().Append(preprocessorsPageHost->root);pages.push_back(processorPageContainer);
         pages.push_back(build_recycle_settings_page());
         trace("settings: notifications page");auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
         auto options=StackPanel();options.Spacing(12);notifyErrorSaved=load_setting(L"NotifyError",L"1")==L"1";notifyCompleteSaved=load_setting(L"NotifyComplete",L"0")==L"1";notifyError=toggle(L"Notify me when synchronization needs attention",notifyErrorSaved);notifyComplete=toggle(L"Notify me when synchronization completes",notifyCompleteSaved);notifyError.Toggled([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->save_notification_preference(self->notifyError,self->notifyErrorSaved,L"NotifyError");});notifyComplete.Toggled([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->save_notification_preference(self->notifyComplete,self->notifyCompleteSaved,L"NotifyComplete");});options.Children().Append(notifyError);options.Children().Append(notifyComplete);
@@ -12918,11 +13026,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             const auto shownGuided=self->workspaceConnectGuided;self->refresh_workspace_connect_action();
             if(shownGuided!=self->workspaceConnectGuided)return; // Never perform the other action from a stale label.
             if(shownGuided)self->safe([self]{self->open_setup_wizard(true);});
-            else self->safe([self]{self->launch();},true);
+            else self->safe([self]{self->confirm_native_cloud_change();self->launch();},true);
         });disconnect.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->safe([self]{if(self->child&&!self->connection_transition()){self->hold_automatic_connection();self->stop_agent(false);}});});settingsPauseButton.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->safe([self]{self->pause_or_resume();});});refresh_pause_actions();
         apply.Click([weak=get_weak()](auto&&,auto&&){
             auto self=weak.get();if(!self||self->quitting||self->rebuilding||self->connection_transition())return;
-            try{if(self->navigation.SelectedIndex()==1&&self->selected_workspace_id()!=profileId)throw std::runtime_error("Select the current workspace before saving its settings.");self->persist();if(self->child)self->stop_agent(true);else self->settings_message(L"Settings saved",1);}
+            try{if(self->navigation.SelectedIndex()==1&&self->selected_workspace_id()!=profileId)throw std::runtime_error("Select the current workspace before saving its settings.");self->confirm_native_cloud_change();self->persist();if(self->child)self->stop_agent(true);else self->settings_message(L"Settings saved",1);}
             catch(hresult_error const& e){auto message=std::wstring(e.message());self->add_log(message);self->settings_message(message,2);}
             catch(std::exception const& e){auto message=to_hstring(e.what());self->add_log(message.c_str());self->settings_message(std::wstring(message),2);}
         });close.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&self->settings){self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}});
@@ -13283,6 +13391,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #include "managed_packed_desktop_app.h"
     winrt::fire_and_forget refresh_processor_policy_capability(){
         if(processorPolicyProbeBusy||quitting||rebuilding)co_return;
+        if(processorFamily==processor_family_ui::Family::Restic){processorPolicySupported=false;if(processorPolicyButton)processorPolicyButton.IsEnabled(false);co_return;}
         processorPolicyProbeBusy=true;processorPolicySupported=false;
         if(processorPolicyButton)processorPolicyButton.IsEnabled(false);
         auto lifetime=get_strong();winrt::apartment_context ui;
@@ -13291,6 +13400,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(processorPolicyButton)processorPolicyButton.IsEnabled(supported&&!processorPolicyDialogBusy);
     }
     winrt::fire_and_forget open_workspace_processor_policy_editor(std::wstring initialTarget=L""){
+        if(processorFamily==processor_family_ui::Family::Restic){open_preprocessors_tab();co_return;}
         if(processorPolicyDialogBusy||modalDialogOpen||quitting||rebuilding)co_return;
         bool transferredToDialog=false;
         struct PolicyBusyGuard{
@@ -13585,7 +13695,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             setup_ui::Initial initial;initial.configured=true;initial.server_url=L"http://127.0.0.1:1";
             initial.token=L"0123456789abcdef";initial.root=rootPath.wstring();initial.state=statePath.wstring(); // fixed synthetic value, never sent
             failureCheck="open-and-advance-wizard";
-            wizard->open(initial);for(int i=0;i<5;++i)wizard->next();
+            wizard->open(initial);for(int i=0;i<7;++i)wizard->next();
             failureCheck="connecting-review-admission";
             if(!wizard->waiting_for_reconnect()||wizard->step()!=setup_ui::Step::Review||child)
                 throw std::runtime_error("retry notice fixture did not reach isolated connecting Review");
@@ -15309,10 +15419,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 fs::create_directories(serverRoot,tempEc);fs::create_directories(serverState,tempEc);
                 fs::create_directories(clientRoot,tempEc);fs::create_directories(clientState,tempEc);
                 auto directConfig=tempRoot/L"wizard-direct-s3.json";
-                {std::ofstream out(directConfig,std::ios::binary|std::ios::trunc);out<<R"({"backend":"s3","options":{"endpoint":"https://s3.example.com","bucket":"wizard-smoke","root":"/docs"}})";}
+                {std::ofstream out(directConfig,std::ios::binary|std::ios::trunc);out<<R"({"backend":"s3","processor_family":"cloudsync","options":{"endpoint":"https://s3.example.com","bucket":"wizard-smoke","root":"/docs"}})";}
                 auto removeValue=[&](wchar_t const* name){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name);};
-                for(auto name:{L"SetupWizardCompleted",L"SetupWizardSkipped",L"Mode",L"Root",L"Server",L"StorageConfig",L"Cloud",L"NativeCloud",L"RegisteredRoot",L"RegisteredEndpoint",L"RegisteredMode",L"RegisteredState",L"RegisteredLabel",L"Token",L"RepositoryPassword",L"ShellRoot",L"DirectDelete",L"DirectInitialize",L"DirectMtime",L"Interval",L"WpsInterval",L"Autostart",L"NotifyError",L"NotifyComplete",L"AutomaticUpdates",L"MountPoint"})removeValue(name);
-                storageMode.SelectedIndex(0);this->server.Text(L"");token.Password(L"");storageConfig.Text(L"");repositoryPassword.Password(L"");repositoryLabel.Text(L"");
+                for(auto name:{L"SetupWizardCompleted",L"SetupWizardSkipped",L"Mode",L"ProcessorFamily",L"Root",L"Server",L"StorageConfig",L"Cloud",L"NativeCloud",L"RegisteredRoot",L"RegisteredEndpoint",L"RegisteredMode",L"RegisteredState",L"RegisteredLabel",L"Token",L"RepositoryPassword",L"ShellRoot",L"DirectDelete",L"DirectInitialize",L"DirectMtime",L"Interval",L"WpsInterval",L"Autostart",L"NotifyError",L"NotifyComplete",L"AutomaticUpdates",L"MountPoint"})removeValue(name);
+                processorFamily=processor_family_ui::Family::CloudSync;storageMode.SelectedIndex(0);this->server.Text(L"");token.Password(L"");storageConfig.Text(L"");repositoryPassword.Password(L"");repositoryLabel.Text(L"");
                 root.Text(L"");state.Text(L"");remember.IsOn(false);cloud.IsOn(false);deleteRemote.IsOn(false);initializeDirect.IsOn(false);checkMtime.IsOn(false);
                 autostart.IsOn(false);notifyError.IsOn(true);notifyComplete.IsOn(false);automaticUpdates.IsOn(false);transport.SelectedIndex(0);interval.Text(L"5");nativeCloudPreference=false;update_mode_cards();
                 // Pure rules first.
@@ -15494,7 +15604,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto missing=tempRoot/L"wizard-browse-cancel-missing";
                     if(fs::exists(missing))throw std::runtime_error("folder Browse test missing-path fixture occupied");
                     auto cancelInitial=initial;cancelInitial.root=missing.wstring();
-                    layoutWizard->open(cancelInitial);layoutWizard->next();layoutWizard->next();
+                    layoutWizard->open(cancelInitial);for(int i=0;i<4;++i)layoutWizard->next();
                     if(layoutWizard->step()!=setup_ui::Step::Folder)throw std::runtime_error("folder Browse fixture did not reach Folder");
                     layoutWizard->next();fixture.UpdateLayout();
                     auto priorError=layoutWizard->error_block();auto priorRoot=layoutWizard->root_box();auto priorState=layoutWizard->state_box();
@@ -15527,9 +15637,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     // File Browse cancellation has an explicit false result
                     // even if the user typed an unconfirmed configuration.
                     for(auto selectedMode:{1,2}){
-                        auto invalidConfig=initial;invalidConfig.mode_index=selectedMode;invalidConfig.storage_config=missing.wstring();
+                        auto invalidConfig=initial;invalidConfig.mode_index=1;invalidConfig.processor_family=selectedMode==2?processor_family_ui::Family::Restic:processor_family_ui::Family::CloudSync;invalidConfig.storage_config=missing.wstring();
                         invalidConfig.restic_label=L"fixture";invalidConfig.restic_password=L"synthetic";
-                        layoutWizard->open(invalidConfig);layoutWizard->next();co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;layoutWizard->next();fixture.UpdateLayout();
+                        layoutWizard->open(invalidConfig);layoutWizard->next();layoutWizard->next();co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;layoutWizard->next();fixture.UpdateLayout();
                         auto error=layoutWizard->error_block();auto field=layoutWizard->storage_path_box();auto chooser=layoutWizard->choose_config_button();
                         if(layoutWizard->step()!=setup_ui::Step::Configure||!error||error.Text().empty()||!field||!chooser)
                             throw std::runtime_error("storage Browse Cancel fixture invalid configuration");
@@ -15542,9 +15652,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                     auto fakeWps=tempRoot/L"wizard-browse-unconfirmed-wps.json";
                     if(fs::exists(fakeWps))throw std::runtime_error("synthetic WPS config occupied");
-                    {std::ofstream out(fakeWps,std::ios::binary|std::ios::trunc);out<<R"({"backend":"wps","options":{}})";out.close();if(!out)throw std::runtime_error("synthetic WPS config write failed");}
+                    {std::ofstream out(fakeWps,std::ios::binary|std::ios::trunc);out<<R"({"backend":"wps","processor_family":"cloudsync","options":{}})";out.close();if(!out)throw std::runtime_error("synthetic WPS config write failed");}
                     auto wpsInitial=initial;wpsInitial.mode_index=3;wpsInitial.storage_config.clear();
-                    layoutWizard->open(wpsInitial);layoutWizard->next();
+                    layoutWizard->open(wpsInitial);layoutWizard->next();layoutWizard->next();
                     auto typed=layoutWizard->storage_path_box();if(!typed||layoutWizard->step()!=setup_ui::Step::Configure)throw std::runtime_error("WPS Browse fixture missing Configure");
                     typed.Text(hstring(fakeWps.wstring()));co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;layoutWizard->next();fixture.UpdateLayout();
                     auto warning=layoutWizard->error_block();auto choose=layoutWizard->choose_config_button();
@@ -15565,7 +15675,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         throw std::runtime_error("explicit selected WPS path did not confirm exactly once");
                     layoutWizard->abandon();
                     layoutWizard->open(initial);
-                    for(int i=0;i<5;++i)layoutWizard->next();
+                    for(int i=0;i<7;++i)layoutWizard->next();
                     if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
                         throw std::runtime_error("wizard notice layout fixture did not reach connecting Review");
                     // Local Host models only stop admission; production polls
@@ -15669,7 +15779,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     fixture.ClearValue(FrameworkElement::WidthProperty());
                     layoutWizard->abandon();fixture.MaxWidth(880);fixture.MaxHeight(720);
                     layoutWizard->open(initial);
-                    for(int i=0;i<5;++i)layoutWizard->next();
+                    for(int i=0;i<7;++i)layoutWizard->next();
                     if(!layoutWizard->waiting_for_reconnect()||layoutWizard->step()!=setup_ui::Step::Review)
                         throw std::runtime_error("wizard notice layout fixture did not reopen connecting Review");
                     fixture.UpdateLayout();auto body=findById(findById,fixture,L"WizardBodyScroll").try_as<ScrollViewer>();
@@ -15710,12 +15820,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     // retained (but unavailable) for a network configuration.
                     auto localConfig=tempRoot/L"wizard-local-deletion-layout.json";
                     auto localDestination=tempRoot/L"local-layout-destination";if(!fs::create_directory(localDestination))throw std::runtime_error("wizard local layout destination not fresh");
-                    {std::ofstream out(localConfig,std::ios::binary|std::ios::trunc);out<<R"({"backend":"local","options":{"root":")"<<json_escape_utf8(localDestination.wstring())<<R"("}})";out.close();if(!out)throw std::runtime_error("wizard local layout config write failed");}
+                    {std::ofstream out(localConfig,std::ios::binary|std::ios::trunc);out<<R"({"backend":"local","processor_family":"cloudsync","options":{"root":")"<<json_escape_utf8(localDestination.wstring())<<R"("}})";out.close();if(!out)throw std::runtime_error("wizard local layout config write failed");}
                     setup_ui::Initial directInitial;directInitial.configured=true;directInitial.mode_index=1;directInitial.direct_delete=true;
                     directInitial.root=directRoot.wstring();directInitial.state=directState.wstring();
                     for(auto const& config:{localConfig,directConfig}){
                         directInitial.storage_config=config.wstring();layoutWizard->open(directInitial);
-                        for(int i=0;i<3;++i)layoutWizard->next();
+                        for(int i=0;i<5;++i)layoutWizard->next();
                         if(layoutWizard->step()!=setup_ui::Step::Safety||!layoutWizard->delete_toggle()||
                             !layoutWizard->delete_toggle().IsOn()||!layoutWizard->delete_propagation()||
                             layoutWizard->delete_toggle().IsEnabled()!=(config==localConfig))
@@ -15727,28 +15837,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 for(int i=0;i<80&&(!setupWizard||!setupWizard->active()||setupWizard->title_block().ActualWidth()<=0);++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
                 if(!setupWizard||!setupWizard->active()||setupWizard->title_block().ActualWidth()<=0)throw std::runtime_error("wizard did not open from the Help & settings button");
                 if(setupWizard->step()!=setup_ui::Step::Welcome||setupWizard->mode_chosen())throw std::runtime_error("wizard did not start as a fresh Welcome step");
-                if(std::wstring(setupWizard->title_block().Text())!=ui::tr(L"Setup wizard")||std::wstring(setupWizard->step_block().Text())!=ui::tr(L"Step 1 of 5")||
+                if(std::wstring(setupWizard->title_block().Text())!=ui::tr(L"Setup wizard")||std::wstring(setupWizard->step_block().Text())!=ui::tr(L"Step 1 of 7")||
                     buttonText(setupWizard->next_button())!=ui::tr(L"Next")||buttonText(setupWizard->skip_button())!=ui::tr(L"Skip for now")||setupWizard->back_button().IsEnabled())
                     throw std::runtime_error("wizard Welcome labels, step indicator or navigation are incorrect");
-                for(int i=0;i<setup_ui::mode_count;++i){
+                for(int i:{0,1,3}){
                     auto radio=setupWizard->mode_button(i);auto card=setupWizard->mode_card(i);
                     if(!radio||!card||radio.ActualWidth()<=0||radio.ActualHeight()<=0||card.ActualWidth()<=0)throw std::runtime_error("wizard mode card is not laid out");
                     auto name=std::wstring(AutomationProperties::GetName(radio));
                     if(name.empty()||(ui::chinese()&&i==0&&name.find(L"CloudSync 服务器")==std::wstring::npos))throw std::runtime_error("wizard mode card has no localized accessible name");
                 }
                 auto origin=[&](int i){return setupWizard->mode_card(i).TransformToVisual(setupWizard->root()).TransformPoint({0,0});};
-                const auto p0=origin(0),p1=origin(1),p2=origin(2),p3=origin(3);
+                const auto p0=origin(0),p1=origin(1),p3=origin(3);
+                if(setupWizard->mode_button(2)||setupWizard->mode_card(2))throw std::runtime_error("Restic must not be a storage driver card");
                 const auto cardsGrid=setupWizard->mode_card(0).Parent().as<Grid>();
                 if(cardsGrid.ActualWidth()<560){
-                    for(int i=1;i<setup_ui::mode_count;++i)
-                        if(std::abs(origin(i).X-p0.X)>=1||origin(i).Y<origin(i-1).Y+setupWizard->mode_card(i-1).ActualHeight())
-                            throw std::runtime_error("wizard narrow mode cards overlap or use an incorrect row order");
-                }else if(!(p1.X>=p0.X+setupWizard->mode_card(0).ActualWidth()&&
-                    p2.Y>=p0.Y+setupWizard->mode_card(0).ActualHeight()&&
-                    p3.Y>=p1.Y+setupWizard->mode_card(1).ActualHeight()&&
-                    p3.X>=p2.X+setupWizard->mode_card(2).ActualWidth()&&
-                    std::abs(p0.Y-p1.Y)<1&&std::abs(p2.Y-p3.Y)<1))
-                    throw std::runtime_error("wizard Welcome mode cards overlap or use an incorrect row order");
+                    if(std::abs(p1.X-p0.X)>=1||std::abs(p3.X-p0.X)>=1||p1.Y<p0.Y+setupWizard->mode_card(0).ActualHeight()||p3.Y<p1.Y+setupWizard->mode_card(1).ActualHeight())throw std::runtime_error("wizard narrow mode cards overlap");
+                }else if(!(p1.X>=p0.X+setupWizard->mode_card(0).ActualWidth()&&p3.Y>=p0.Y+setupWizard->mode_card(0).ActualHeight()&&std::abs(p0.Y-p1.Y)<1))throw std::runtime_error("wizard wide mode cards overlap");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Welcome||setupWizard->error()!=ui::tr(L"Choose how CloudSync should sync your files.")||
                     !setupWizard->error_block()||setupWizard->error_block().Visibility()!=Visibility::Visible)
@@ -15756,16 +15860,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 setupWizard->mode_button(1).IsChecked(true);co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(!setupWizard->mode_chosen()||setupWizard->mode()!=setup_ui::Mode::Direct||!setupWizard->error().empty())throw std::runtime_error("wizard mode card selection did not apply Direct storage");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
+                if(setupWizard->step()!=setup_ui::Step::Family||setupWizard->family()!=processor_family_ui::Family::CloudSync)throw std::runtime_error("fresh default family step missing");
+                invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Configure||std::wstring(setupWizard->title_block().Text())!=ui::tr(L"Connect")||!setupWizard->choose_config_button()||!setupWizard->edit_config_button())
                     throw std::runtime_error("wizard Direct storage Connect step is missing its controls");
                 invoke(setupWizard->back_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
+                if(setupWizard->step()!=setup_ui::Step::Family)throw std::runtime_error("Back from Configure must reach Family");
+                invoke(setupWizard->back_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Welcome||!setupWizard->mode_chosen()||setupWizard->mode()!=setup_ui::Mode::Direct)throw std::runtime_error("wizard Back did not preserve the selected mode");
+                invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Configure||setupWizard->error()!=ui::tr(L"Choose an existing storage configuration, or select Configure storage to create one."))
                     throw std::runtime_error("wizard Direct storage validation did not block an empty configuration");
                 setupWizard->on_external_storage_config(directConfig.wstring());
                 co_await winrt::resume_after(std::chrono::milliseconds(60));co_await ui;
+                invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
+                if(setupWizard->step()!=setup_ui::Step::Encryption)throw std::runtime_error("independent encryption step missing");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Folder||!setupWizard->root_box()||!setupWizard->state_box())throw std::runtime_error("wizard did not reach the Folder step");
                 setupWizard->root_box().Text(hstring(directRoot.wstring()));setupWizard->state_box().Text(hstring((directRoot/L"inside-state").wstring()));
@@ -15845,6 +15956,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 setupWizard->mode_button(0).IsChecked(true);co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(!setupWizard->mode_chosen()||setupWizard->mode()!=setup_ui::Mode::Server)throw std::runtime_error("wizard Server card did not select CloudSync Server");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                if(setupWizard->step()!=setup_ui::Step::Family)throw std::runtime_error("Server family step missing");
+                invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Configure||!setupWizard->server_url_box()||!setupWizard->token_box())throw std::runtime_error("wizard Server Connect step is missing URL/token fields");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Configure||setupWizard->error()!=ui::tr(L"Enter the address of your CloudSync server, for example https://sync.example.com."))
@@ -15871,6 +15984,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("obsolete wizard fields invalidated the active connection test");
                 trace("wizard smoke: good-token test passed");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
+                if(setupWizard->step()!=setup_ui::Step::Encryption)throw std::runtime_error("Server encryption step missing");
+                invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Folder)throw std::runtime_error("wizard Server flow did not reach Folder");
                 setupWizard->root_box().Text(hstring(clientRoot.wstring()));setupWizard->state_box().Text(hstring(clientState.wstring()));
                 co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
@@ -17490,7 +17605,7 @@ struct SmokeIsolation {
               <<"\",\"mode\":\"wps\",\"cloud\":false,\"root_id\":\"fixture-root\",\"state_id\":\"fixture-index\",\"retired\":true}";
         record.close();if(!record)throw std::runtime_error("Cannot persist retired fixture");
         save_setting(L"WorkspaceRetiredV1",L"1");save_setting(L"Autostart",L"1");
-        save_setting(L"SetupWizardCompleted",L"1");save_setting(L"Mode",L"3");
+        save_setting(L"SetupWizardCompleted",L"1");save_setting(L"Mode",L"3");save_setting(L"ProcessorFamily",L"cloudsync");
         save_setting(L"Root",oldRoot.wstring());save_setting(L"State",oldState.wstring());
         save_setting(L"StorageConfig",(oldState/L"fixture.json").wstring());
         smokeRetiredName=profileId;

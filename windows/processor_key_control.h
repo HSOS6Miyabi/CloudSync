@@ -160,7 +160,7 @@ inline bool value(Text const& path,StorageJson const& json,StorageMap const& ref
     return true;
 }
 inline bool supports_transform_backend(std::wstring_view backend) noexcept {
-    return backend == L"wps" || backend == L"onedrive" || backend == L"google-drive" ||
+    return backend == L"local" || backend == L"wps" || backend == L"onedrive" || backend == L"google-drive" ||
            backend == L"s3" || backend == L"webdav" || backend == L"ftp" ||
            backend == L"ftps" || backend == L"sftp";
 }
@@ -381,14 +381,14 @@ inline int fixture(fs::path const& temp) noexcept try {
     auto cookie=Text(storage_secret_prefix)+storage_id();
     save_secret(L"synthetic-cookie",cookie.c_str());
     StorageJson doc;
-    doc.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
+    doc.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));doc.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));
     doc.Insert(L"options",storage_object({{L"scope",L"drive"}}));
     doc.Insert(L"credentials",storage_object({{L"cookie",cookie}}));
     auto raw=to_string(doc.Stringify());
     for(auto const& p:{first,second})publish(p,raw.data(),raw.size());
     if(!preparable(first))return 29;
     StorageJson probe;
-    probe.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
+    probe.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));probe.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));
     probe.Insert(L"options",storage_object({{L"transform_encrypt",L"false"},{L"transform_compress",L"zstd"},{L"transform_rules",L" [ ] "}}));
     if(!neutral(probe))return 30;
     probe.Insert(L"options",storage_object({{L"transform_encrypt",L"true"}}));

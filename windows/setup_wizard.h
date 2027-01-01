@@ -7,6 +7,7 @@
 // echo token or password contents.
 #pragma once
 #include "folder_path_input.h"
+#include "processor_family_ui.h"
 #include "wizard_footer_layout.h"
 #include "wizard_close_gate.h"
 #include "direct_deletion_notice.h"
@@ -104,12 +105,12 @@ static_assert(!checked_persisted_mode(PersistedModeRead::Present,L" 0"));
 static_assert(!checked_persisted_mode(PersistedModeRead::Present,L"00"));
 #endif
 enum class Mode { Server=0, Direct=1, Wps=2, Restic=3, GoogleDrive=4, OneDrive=5 };
-enum class Step { Welcome=0, Configure=1, Folder=2, Safety=3, Review=4, Result=5 };
+enum class Step { Welcome=0, Family=1, Configure=2, Encryption=3, Folder=4, Safety=5, Review=6, Result=7 };
 // Preserve mode_count = 4 for the primary 2x2 grid (mode_card(0..3), mode_button(0..3));
 // Google Drive & OneDrive live in the dedicated Cloud Drives section below them.
 constexpr int mode_count=4;
-constexpr int last_form_step=static_cast<int>(Step::Review); // 4
-constexpr int wizard_step_count=5;                            // Welcome..Review
+constexpr int last_form_step=static_cast<int>(Step::Review);
+constexpr int wizard_step_count=7; // Welcome..Review, family/encryption independent
 constexpr bool is_cloud_drive_mode(Mode mode) noexcept {
     return mode==Mode::GoogleDrive||mode==Mode::OneDrive;
 }
@@ -202,7 +203,9 @@ inline wchar_t const* mode_card_glyph(Mode mode){
 inline wchar_t const* step_title(Step step){
     switch(step){
         case Step::Welcome:return L"Setup wizard";
+        case Step::Family:return L"Preprocessor family";
         case Step::Configure:return L"Connect";
+        case Step::Encryption:return L"Encryption";
         case Step::Folder:return L"Local folder";
         case Step::Safety:return L"Safety";
         case Step::Review:return L"Review and connect";
@@ -392,8 +395,11 @@ inline bool safe_internal_index_directories(std::wstring const& folder){
 struct Values{
     bool mode_chosen=false;
     Mode mode=Mode::Server;
+    Mode driver_mode=Mode::Server;
+    std::optional<processor_family_ui::Family> processor_family=processor_family_ui::Family::CloudSync;
+    bool cloudsync_encrypt=false,restic_initialize=false,cloudsync_existing=false;
     std::wstring server_url,token;
-    std::wstring storage_config,restic_password,restic_label;
+    std::wstring storage_config,restic_password,restic_label,restic_confirm,cloudsync_password,cloudsync_confirm;
     std::wstring local_folder,state_folder;
 };
 inline std::wstring configure_problem(Values const& values){
@@ -413,8 +419,7 @@ inline std::wstring configure_problem(Values const& values){
         case Mode::Restic:{
             if(trim_copy(values.storage_config).empty())
                 return L"Choose an existing storage configuration for the Restic repository, or select Configure storage to create one.";
-            auto label=restic_label_problem(values.restic_label);if(!label.empty())return label;
-            return restic_password_problem(values.restic_password);
+            return restic_label_problem(values.restic_label);
         }
         case Mode::OneDrive:
             if(trim_copy(values.storage_config).empty())
@@ -472,11 +477,22 @@ inline std::wstring validation_problem(Step step,Values const& values){
     switch(step){
         case Step::Welcome:
             return values.mode_chosen?std::wstring{}:L"Choose how CloudSync should sync your files.";
+        case Step::Family:
+            return values.processor_family&&processor_family_ui::permitted(*values.processor_family,settings_mode_index(values.driver_mode))?std::wstring{}:L"Choose a supported preprocessor family. Existing storage cannot change family.";
         case Step::Configure:return configure_problem(values);
+        case Step::Encryption:
+            if(!values.processor_family)return L"The storage processor family is unavailable.";
+            if(*values.processor_family==processor_family_ui::Family::Restic){
+                auto problem=restic_password_problem(values.restic_password);if(!problem.empty())return problem;
+                if(values.restic_initialize&&!processor_family_ui::password_matches(values.restic_password,values.restic_confirm,true))return L"Confirm the new Restic repository password.";
+            }else if(values.cloudsync_encrypt&&!values.cloudsync_existing&&!processor_family_ui::password_matches(values.cloudsync_password,values.cloudsync_confirm,true))return L"Enter and confirm the CloudSync encryption password.";
+            return {};
         case Step::Folder:return folder_problem(values);
         case Step::Safety:return {};
         case Step::Review:{
+            auto family=validation_problem(Step::Family,values);if(!family.empty())return family;
             auto configured=configure_problem(values);if(!configured.empty())return configured;
+            auto encryption=validation_problem(Step::Encryption,values);if(!encryption.empty())return encryption;
             return folder_problem(values);
         }
         default:return {};
@@ -638,7 +654,8 @@ inline unsigned short pick_free_loopback_port(){
 // can open on top of it without nested-dialog limitations.
 enum class DirectStartChoice{Unchosen,Existing,InitializeEmpty};
 struct Initial{
-    int mode_index=0;
+    int mode_index=0; // actual driver, not effective runtime tag
+    std::optional<processor_family_ui::Family> processor_family=processor_family_ui::Family::CloudSync;
     bool configured=false,connected=false,resume_wps=false;
     std::wstring server_url,token,storage_config,restic_password,restic_label,root,state;
     bool remember_token=false,cloud_on=false,direct_delete=false,direct_initialize=false;
@@ -647,8 +664,13 @@ struct Initial{
     std::wstring profile_id;
 };
 struct Final{
-    int mode_index=0;
-    Mode mode=Mode::Server;
+    int mode_index=0; // actual driver
+    Mode mode=Mode::Server; // actual driver
+    int runtime_mode_index=0;
+    processor_family_ui::Family processor_family=processor_family_ui::Family::CloudSync;
+    bool cloudsync_encrypt=false,cloudsync_existing=false,restic_initialize=false;
+    std::wstring cloudsync_password;
+    std::optional<int> restic_compression_level;
     std::wstring server_url,token,storage_config,restic_password,restic_label,root,state;
     bool remember_token=true,conflict_keep_both=true,delete_propagation=false,on_demand=false,mount_after=false,direct_initialize=false;
 };
@@ -741,7 +763,9 @@ public:
     bool waiting_for_reconnect() const{return active_&&connecting_&&!connected_;}
     bool stopping_connection() const{return stopping_connection_;}
     bool first_sync_protective_held() const{return first_sync_identity_hold_;}
-    Mode mode() const{return mode_;}
+    Mode mode() const{return driver_mode_;}
+    std::optional<processor_family_ui::Family> family()const{return family_;}
+    int runtime_mode_index() const{return family_?processor_family_ui::runtime_mode(*family_,settings_mode_index(driver_mode_)):-1;}
     Step step() const{return step_;}
     bool mode_chosen() const{return mode_chosen_;}
     bool connected() const{return connected_;}
@@ -858,7 +882,12 @@ public:
         initial_=initial;fresh_wps_focus_diagnosed_=false;
         active_=true;browsing_=false;
         invalidate_io_caches();
-        step_=initial.resume_wps?Step::Configure:Step::Welcome;mode_=mode_from_settings_index(initial.mode_index);mode_chosen_=initial.configured||initial.resume_wps||(initial.preselect_explicit_fresh_wps&&mode_==Mode::Wps&&!initial.configured&&!initial.connected&&!initial.resume_wps&&initial.storage_config.empty());
+        step_=initial.resume_wps?Step::Configure:Step::Welcome;driver_mode_=mode_from_settings_index(initial.mode_index);family_=initial.processor_family;
+        if(!initial.configured&&!initial.connected&&!initial.resume_wps){family_=processor_family_ui::Family::CloudSync;}
+        if(driver_mode_==Mode::Restic)family_.reset(); // old persisted tag is not a family
+        mode_=family_==processor_family_ui::Family::Restic?Mode::Restic:driver_mode_;
+        mode_chosen_=initial.configured||initial.resume_wps||(initial.preselect_explicit_fresh_wps&&driver_mode_==Mode::Wps&&!initial.configured&&!initial.connected&&!initial.resume_wps&&initial.storage_config.empty());
+        cloudsync_encrypt_=false;cloudsync_existing_=false;restic_initialize_=false;restic_compression_level_.reset();restic_confirm_.clear();cloudsync_password_.clear();cloudsync_confirm_.clear();fresh_storage_path_.clear();
         server_url_=initial.server_url;token_=initial.token;storage_config_=initial.storage_config;
         config_intent_=default_config_intent(storage_config_);
         cloud_app_choice_=default_cloud_drive_app_choice(mode_);
@@ -891,9 +920,10 @@ public:
         reset_control_refs();
     }
     void choose_mode(Mode mode){
-        if(!active_||testing_||connecting_||connected_)return;
+        if(!active_||testing_||connecting_||connected_||mode==Mode::Restic)return;
+        if(initial_.configured&&mode!=driver_mode_)return;
         const bool wasOneDrive=mode_==Mode::OneDrive;
-        if(mode_!=mode){
+        if(driver_mode_!=mode){
             direct_choice_=DirectStartChoice::Unchosen;
             if(mode==mode_from_settings_index(initial_.mode_index)&&!initial_.storage_config.empty()){
                 storage_config_=initial_.storage_config;
@@ -903,7 +933,8 @@ public:
             storageCache_.valid=false;
             wpsDeletion_.reset();wpsDeletionPath_.clear();wpsDeletionEdited_=false;
         }
-        mode_=mode;mode_chosen_=true;
+        if(driver_mode_!=mode&&!initial_.configured){family_=processor_family_ui::Family::CloudSync;}
+        driver_mode_=mode;mode_=family_==processor_family_ui::Family::Restic?Mode::Restic:driver_mode_;mode_chosen_=true;
         config_intent_=default_config_intent(storage_config_);
         cloud_app_choice_=default_cloud_drive_app_choice(mode_);
         if(automatic_state_||(mode_==Mode::OneDrive&&(trim_copy(state_folder_).empty()||default_index_selected(local_folder_,state_folder_)))){
@@ -951,8 +982,10 @@ public:
         auto problem=full_validation(step_);
         if(!problem.empty()){error_=ui::tr(problem);status_.clear();status_kind_=0;render();return;}
         error_.clear();status_.clear();status_kind_=0;
-        if(step_==Step::Welcome){const bool freshWps=mode_==Mode::Wps&&!initial_.configured&&!initial_.resume_wps&&!fresh_wps_focus_diagnosed_&&storage_config_.empty();if(freshWps)fresh_wps_focus_diagnosed_=true;step_=Step::Configure;render(true,freshWps);return;}
-        if(step_==Step::Configure){test_message_.clear();test_status_kind_=0;step_=Step::Folder;render(true);return;}
+        if(step_==Step::Welcome){step_=Step::Family;render(true);return;}
+        if(step_==Step::Family){const bool freshWps=mode_==Mode::Wps&&!initial_.configured&&!initial_.resume_wps&&!fresh_wps_focus_diagnosed_&&storage_config_.empty();if(freshWps)fresh_wps_focus_diagnosed_=true;step_=Step::Configure;render(true,freshWps);return;}
+        if(step_==Step::Configure){test_message_.clear();test_status_kind_=0;load_existing_encryption();step_=Step::Encryption;render(true);return;}
+        if(step_==Step::Encryption){step_=Step::Folder;render(true);return;}
         if(step_==Step::Folder){if(!on_demand_available())on_demand_=false;
             if(mode_==Mode::Wps&&host_.remember_wps_selection)host_.remember_wps_selection(storage_config_,local_folder_,state_folder_);
             if(mode_==Mode::Wps&&!wpsDeletionEdited_)read_wps_deletion();
@@ -1001,7 +1034,8 @@ public:
     void test_access(){
         if(!active_||testing_||connecting_||connected_)return;
         capture_controls();
-        auto problem=full_validation(step_==Step::Review?Step::Review:Step::Configure);
+        if(mode_==Mode::Restic&&restic_initialize_){error_=ui::chinese()?L"新仓库将在确认连接时初始化；不能提前打开不存在的仓库。":L"A new repository is initialized only on confirmed connection; an unopened repository cannot be tested yet.";render();return;}
+        auto problem=full_validation(step_==Step::Review?Step::Review:mode_==Mode::Restic?Step::Encryption:Step::Configure);
         if(!problem.empty()){error_=ui::tr(problem);test_passed_=false;test_message_.clear();test_status_kind_=0;render();return;}
         error_.clear();status_.clear();status_kind_=0;test_passed_=false;test_status_kind_=0;
         testing_=true;
@@ -1117,13 +1151,13 @@ public:
         }
         render();
     }
-    void after_wps_result(bool saved,std::wstring const& config,std::wstring const& root,std::wstring const& state){
+    void after_wps_result(bool saved,std::wstring const& config,std::wstring const& root,std::wstring const& state,bool freshly_created=false){
         if(!active_)return;
         if(!saved){
             error_.clear();
             status_=ui::tr(L"WPS 365 guided setup was cancelled. You can open it again when you are ready.");status_kind_=0;render();return;
         }
-        if(!config.empty())storage_config_=config;
+        if(!config.empty()){if(freshly_created)fresh_storage_path_=config;storage_config_=config;}
         local_folder_=root;state_folder_=state;
         automatic_state_=default_index_selected(local_folder_,state_folder_);
         if(automatic_state_)state_folder_=default_index_directory(local_folder_);
@@ -1156,10 +1190,10 @@ public:
             }
         }catch(...){}
     }
-    void on_external_storage_config(std::wstring const& path){
+    void on_external_storage_config(std::wstring const& path,bool freshly_created=false){
         if(!active_||path.empty()||testing_||connecting_||connected_)return;
         bool different=storage_config_!=path;
-        storage_config_=path;
+        storage_config_=path;if(freshly_created)fresh_storage_path_=path;
         storageCache_.valid=false;
         if(mode_==Mode::Wps&&(different||!wpsDeletionEdited_))read_wps_deletion();
         invalidate_direct_choice_if_binding_changed();test_passed_=false;test_message_.clear();test_status_kind_=0;error_.clear();status_.clear();status_kind_=0;
@@ -1281,6 +1315,7 @@ private:
     void clear_secrets(){
         if(!token_.empty()){SecureZeroMemory(token_.data(),token_.size()*sizeof(wchar_t));token_.clear();}
         if(!restic_password_.empty()){SecureZeroMemory(restic_password_.data(),restic_password_.size()*sizeof(wchar_t));restic_password_.clear();}
+        for(auto* value:{&restic_confirm_,&cloudsync_password_,&cloudsync_confirm_})if(!value->empty()){SecureZeroMemory(value->data(),value->size()*sizeof(wchar_t));value->clear();}
     }
     void reset_control_refs(){
         titleBlock_=nullptr;stepBlock_=nullptr;errorText_=nullptr;testStatus_=nullptr;statusText_=nullptr;reviewBlock_=nullptr;stepBar_=nullptr;
@@ -1297,6 +1332,7 @@ private:
         conflictKeepBtn_=nullptr;conflictLatestBtn_=nullptr;deleteToggle_=nullptr;onDemandToggle_=nullptr;mountToggle_=nullptr;rememberToggle_=nullptr;
         directExistingBtn_=nullptr;directInitializeBtn_=nullptr;
         serverUrlBox_=nullptr;tokenBox_=nullptr;rootBox_=nullptr;stateBox_=nullptr;storagePathBox_=nullptr;resticPasswordBox_=nullptr;resticLabelBox_=nullptr;
+        familyCloudBtn_=nullptr;familyResticBtn_=nullptr;cryptEnable_=nullptr;resticInitializeToggle_=nullptr;resticCompression_=nullptr;resticConfirmBox_=nullptr;cloudsyncPasswordBox_=nullptr;cloudsyncConfirmBox_=nullptr;
         conflictNote_=nullptr;deleteNote_=nullptr;onDemandNote_=nullptr;
         folderWarning_=nullptr;wpsPathPendingHint_=nullptr;reviewWarning_=nullptr;reviewDeletionValue_=nullptr;review_deletion_risky_=false;
         resultSuccessIcon_=nullptr;resultWarning_=nullptr;resultNotice_=nullptr;resultMountNote_=nullptr;
@@ -1414,7 +1450,10 @@ private:
         else on_demand_=false;
     }
     Values values() const{
-        Values v;v.mode_chosen=mode_chosen_;v.mode=mode_;v.server_url=server_url_;v.token=token_;
+        Values v;v.mode_chosen=mode_chosen_;v.mode=mode_;v.driver_mode=driver_mode_;v.processor_family=family_;
+        v.cloudsync_encrypt=cloudsync_encrypt_;v.cloudsync_existing=cloudsync_existing_;v.restic_initialize=restic_initialize_;
+        v.restic_confirm=restic_confirm_;v.cloudsync_password=cloudsync_password_;v.cloudsync_confirm=cloudsync_confirm_;
+        v.server_url=server_url_;v.token=token_;
         v.storage_config=storage_config_;v.restic_password=restic_password_;v.restic_label=restic_label_;
         v.local_folder=local_folder_;v.state_folder=state_folder_;return v;
     }
@@ -1426,6 +1465,8 @@ private:
         auto const& info=cached_storage_info(path);
         if(!info.parsed_ok)return L"The selected file is not a valid CloudSync storage configuration.";
         auto const& backend=info.backend;
+        try{if(!family_||required_storage_family(read_storage_json(fs::path(path)))!=*family_)return L"The selected storage has a different or missing preprocessor family. Existing storage cannot change family.";}
+        catch(...){return L"The selected storage has a missing or invalid preprocessor family. Existing bytes were retained.";}
         if(mode_==Mode::Direct){
             if(backend==L"wps")return L"The selected configuration is for WPS 365. Choose WPS 365 as the connection type, or choose a direct-storage configuration.";
             if(backend!=L"local"&&backend!=L"s3"&&backend!=L"webdav"&&backend!=L"sftp"&&backend!=L"ftp"&&backend!=L"ftps")
@@ -1452,13 +1493,18 @@ private:
                 return err.empty()?L"Choose a Google Drive JSON configuration with backend google-drive.":err;
             return {};
         }
-        if(mode_==Mode::Restic){if(backend.empty())return L"The selected file is not a valid CloudSync storage configuration.";return {};}
+        if(mode_==Mode::Restic){if(backend!=L"local"&&backend!=L"s3"&&backend!=L"webdav"&&backend!=L"sftp"&&backend!=L"ftp"&&backend!=L"ftps")return L"Restic is not qualified for this storage driver.";return {};}
         return {};
     }
     std::wstring full_validation(Step step) const{
         if(step==Step::Welcome)return validation_problem(Step::Welcome,values());
+        auto family=validation_problem(Step::Family,values());if(!family.empty())return family;
+        if(step==Step::Family)return {};
         auto configured=configure_problem(values());if(!configured.empty())return configured;
         auto config=config_file_problem();if(!config.empty())return config;
+        if(static_cast<int>(step)>=static_cast<int>(Step::Encryption)){
+            auto encryption=validation_problem(Step::Encryption,values());if(!encryption.empty())return encryption;
+        }
         if(static_cast<int>(step)>=static_cast<int>(Step::Folder)){
             auto folder=validation_problem(Step::Folder,values());if(!folder.empty())return folder;
             if(mode_==Mode::Restic){
@@ -1497,6 +1543,12 @@ private:
         if(tokenBox_)token_=std::wstring(tokenBox_.Password());
         if(storagePathBox_&&mode_!=Mode::Wps)storage_config_=trim_copy(std::wstring(storagePathBox_.Text()));
         if(resticPasswordBox_)restic_password_=std::wstring(resticPasswordBox_.Password());
+        if(resticConfirmBox_)restic_confirm_=std::wstring(resticConfirmBox_.Password());
+        if(cloudsyncPasswordBox_)cloudsync_password_=std::wstring(cloudsyncPasswordBox_.Password());
+        if(cloudsyncConfirmBox_)cloudsync_confirm_=std::wstring(cloudsyncConfirmBox_.Password());
+        if(cryptEnable_&&!cloudsync_existing_)cloudsync_encrypt_=cryptEnable_.IsOn();
+        if(resticInitializeToggle_)restic_initialize_=resticInitializeToggle_.IsOn();
+        if(resticCompression_){int i=resticCompression_.SelectedIndex();restic_compression_level_=i<=0?std::optional<int>{}:i==1?std::optional<int>{0}:i<=8?std::optional<int>{i-9}:std::optional<int>{i-8};}
         if(resticLabelBox_)restic_label_=trim_copy(std::wstring(resticLabelBox_.Text()));
         if(rootBox_)local_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(rootBox_.Text())));
         if(stateBox_)state_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(stateBox_.Text())));
@@ -1535,7 +1587,7 @@ private:
         for(int i=0;i<mode_count;++i){
             if(modeIcons_[i])modeIcons_[i].Foreground(accentText);
             if(!modeCards_[i])continue;
-            bool selected=mode_chosen_&&static_cast<int>(mode_)==i;
+            bool selected=mode_chosen_&&static_cast<int>(driver_mode_)==i;
             modeCards_[i].BorderBrush(selected?accentFill:idleBorder);
             modeCards_[i].Background(selected?selectedBg:idleBg);
             modeCards_[i].BorderThickness({selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0});
@@ -1543,7 +1595,7 @@ private:
         auto styleCloudCard=[&](Border const& card,FontIcon const& icon,Mode target){
             if(icon)icon.Foreground(accentText);
             if(!card)return;
-            bool selected=mode_chosen_&&mode_==target;
+            bool selected=mode_chosen_&&driver_mode_==target;
             card.BorderBrush(selected?accentFill:idleBorder);
             card.Background(selected?selectedBg:idleBg);
             card.BorderThickness({selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0});
@@ -1631,7 +1683,9 @@ private:
         header_.Children().Append(stepBar_);
         switch(step_){
             case Step::Welcome:render_welcome();break;
+            case Step::Family:render_family();break;
             case Step::Configure:render_configure();break;
+            case Step::Encryption:render_encryption();break;
             case Step::Folder:render_folder();break;
             case Step::Safety:render_safety();break;
             case Step::Review:render_review();break;
@@ -1651,10 +1705,12 @@ private:
                 Control target{nullptr};
                 switch(self->step_){
                     case Step::Welcome:
-                        if(self->mode_chosen_&&self->mode_==Mode::OneDrive)target=self->oneDriveBtn_;
-                        else if(self->mode_chosen_&&self->mode_==Mode::GoogleDrive)target=self->googleDriveBtn_;
-                        else target=self->modeButtons_[self->mode_chosen_?static_cast<int>(self->mode_):0];
+                        if(self->mode_chosen_&&self->driver_mode_==Mode::OneDrive)target=self->oneDriveBtn_;
+                        else if(self->mode_chosen_&&self->driver_mode_==Mode::GoogleDrive)target=self->googleDriveBtn_;
+                        else target=self->modeButtons_[self->mode_chosen_?static_cast<int>(self->driver_mode_):0];
                         break;
+                    case Step::Family:target=self->familyCloudBtn_;break;
+                    case Step::Encryption:target=self->resticPasswordBox_?self->resticPasswordBox_.as<Control>():self->cryptEnable_.as<Control>();break;
                     case Step::Configure:
                         if(self->mode_==Mode::Server)target=self->serverUrlBox_;
                         else if(self->config_intent_==ConfigIntent::ImportExisting)target=self->chooseConfigBtn_?self->chooseConfigBtn_.as<Control>():self->storagePathBox_.as<Control>();
@@ -1725,17 +1781,19 @@ private:
     }
     static wchar_t const* step_label(Step step){
         switch(step){
-            case Step::Welcome:return L"Step 1 of 5";
-            case Step::Configure:return L"Step 2 of 5";
-            case Step::Folder:return L"Step 3 of 5";
-            case Step::Safety:return L"Step 4 of 5";
-            case Step::Review:return L"Step 5 of 5";
+            case Step::Welcome:return L"Step 1 of 7";
+            case Step::Family:return L"Step 2 of 7";
+            case Step::Configure:return L"Step 3 of 7";
+            case Step::Encryption:return L"Step 4 of 7";
+            case Step::Folder:return L"Step 5 of 7";
+            case Step::Safety:return L"Step 6 of 7";
+            case Step::Review:return L"Step 7 of 7";
             default:return L"Complete";
         }
     }
     void render_welcome(){
         body_.Children().Append(text(L"How should CloudSync sync your files?",17,true));
-        body_.Children().Append(subdued(L"Pick one option. You can change it later in Help & settings. Every choice lets you review the destination, local folder, safety defaults and connection before anything starts."));
+        body_.Children().Append(subdued(L"Pick the storage driver. The next step selects the preprocessor family, which stays fixed after storage is created. Review the destination, encryption, local folder and safety choices before anything starts."));
         auto grid=Grid();grid.ColumnSpacing(12);grid.RowSpacing(12);grid.VerticalAlignment(VerticalAlignment::Top);
         // Grid::SetRow does not create definitions. Without both explicit
         // rows, WPS/Restic were laid over Server/Direct on the single row.
@@ -1754,7 +1812,7 @@ private:
         });
         auto& cards=modeCards_;
         for(int index=0;index<mode_count;++index){
-            auto mode=static_cast<Mode>(index);
+            auto mode=static_cast<Mode>(index);if(mode==Mode::Restic)continue; // family is a separate step
             auto border=Border();border.CornerRadius({8,8,8,8});border.Padding({2,2,2,2});
             auto radio=RadioButton();radio.GroupName(L"SetupWizardMode");radio.HorizontalAlignment(HorizontalAlignment::Stretch);
             radio.HorizontalContentAlignment(HorizontalAlignment::Stretch);radio.VerticalContentAlignment(VerticalAlignment::Top);radio.Padding({14,14,14,14});
@@ -1765,7 +1823,7 @@ private:
             auto symbol=glyph(mode_card_glyph(mode),20);symbol.Foreground(accent_text_brush(theme_));symbol.VerticalAlignment(VerticalAlignment::Top);inner.Children().Append(symbol);
             auto title=text(hstring(ui::tr(mode_title(mode))),16,true);title.TextWrapping(TextWrapping::Wrap);title.VerticalAlignment(VerticalAlignment::Top);Grid::SetColumn(title,1);inner.Children().Append(title);
             auto description=subdued(hstring(ui::tr(mode_card_description(mode))),13);description.TextWrapping(TextWrapping::Wrap);Grid::SetRow(description,1);Grid::SetColumn(description,1);inner.Children().Append(description);
-            radio.Content(inner);radio.IsChecked(mode_chosen_&&static_cast<int>(mode_)==index);
+            radio.Content(inner);radio.IsChecked(mode_chosen_&&static_cast<int>(driver_mode_)==index);
             radio.Checked([weak=weak_from_this(),mode](auto&&,auto&&){
                 auto self=weak.lock();
                 if(!self||!self->active_||self->testing_||self->connecting_||self->connected_)return;
@@ -1918,6 +1976,81 @@ private:
         makeCard(ConfigIntent::ImportExisting,L"WizardIntentImportExisting",L"\uE8E5",importTitle,importDesc,1,intentImportCard_,intentImportBtn_,intentImportIcon_);
         section.Children().Append(grid);
         return section;
+    }
+    void choose_family(processor_family_ui::Family choice){
+        if(!active_||testing_||connecting_||connected_||initial_.configured||!processor_family_ui::permitted(choice,settings_mode_index(driver_mode_)))return;
+        if(family_==choice)return;
+        // Family selection changes only fresh draft state. Never rewrite an
+        // existing storage configuration to match the selection.
+        family_=choice;mode_=choice==processor_family_ui::Family::Restic?Mode::Restic:driver_mode_;
+        if(!storage_config_.empty()){
+            try{if(required_storage_family(read_storage_json(fs::path(storage_config_)))!=choice){storage_config_.clear();fresh_storage_path_.clear();}}
+            catch(...){storage_config_.clear();fresh_storage_path_.clear();}
+        }
+        storageCache_.valid=false;config_intent_=default_config_intent(storage_config_);apply_mode_defaults();
+        error_.clear();render();
+    }
+    void render_family(){
+        using F=processor_family_ui::Family;
+        body_.Children().Append(raw_text(hstring(ui::chinese()?L"选择前处理器大类":L"Choose the preprocessor family"),17,true));
+        body_.Children().Append(raw_subdued(hstring(ui::chinese()?L"存储驱动与前处理器独立。存储创建后，大类不可修改。":L"Storage driver and preprocessor family are independent. The family cannot change after storage is created.")));
+        auto make=[&](F option,wchar_t const* id,wchar_t const* title,wchar_t const* desc){
+            auto b=RadioButton();b.GroupName(L"WizardProcessorFamily");b.IsChecked(family_&&*family_==option);
+            auto box=StackPanel();box.Spacing(6);box.Children().Append(raw_text(hstring(title),15,true));box.Children().Append(raw_subdued(hstring(desc),13));b.Content(box);
+            b.IsEnabled(!initial_.configured&&processor_family_ui::permitted(option,settings_mode_index(driver_mode_)));
+            b.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(b,hstring(id));
+            b.Checked([weak=weak_from_this(),option](auto&&,auto&&){if(auto self=weak.lock())self->choose_family(option);});
+            body_.Children().Append(b);return b;
+        };
+        familyCloudBtn_=make(F::CloudSync,L"WizardFamilyCloudSync",ui::chinese()?L"CloudSync（默认）":L"CloudSync (default)",ui::chinese()?L"使用 CloudSync 统一前处理与同步策略。":L"Use CloudSync's shared processing and synchronization policy.");
+        familyResticBtn_=make(F::Restic,L"WizardFamilyRestic",L"Restic",ui::chinese()?L"原生加密、压缩和快照仓库。当前仅允许经过验证的直接存储。":L"Native encrypted, compressed snapshot repository. Currently qualified for Direct storage only.");
+        if(!processor_family_ui::restic_driver_qualified(settings_mode_index(driver_mode_)))body_.Children().Append(raw_subdued(hstring(ui::chinese()?L"此存储驱动的 Restic 仓库能力尚未验收。":L"Restic repository capability for this storage driver is not yet qualified.")));
+    }
+    void load_existing_encryption(){
+        cloudsync_existing_=false;
+        if(family_!=processor_family_ui::Family::CloudSync)return;
+        if(!storage_config_.empty()&&storage_config_!=fresh_storage_path_){
+            cloudsync_existing_=true;
+            try{auto opts=storage_map(read_storage_json(fs::path(storage_config_)),L"options");
+                auto found=opts.find(L"transform_encrypt");cloudsync_encrypt_=found!=opts.end()&&wps_cloud_option(found->second).value_or(false);
+            }catch(...){cloudsync_encrypt_=false;}
+        }
+        if(cloudsync_existing_){for(auto* s:{&cloudsync_password_,&cloudsync_confirm_}){if(!s->empty())SecureZeroMemory(s->data(),s->size()*sizeof(wchar_t));s->clear();}}
+    }
+    void render_encryption(){
+        const bool editable=!testing_&&!connecting_&&!connected_;
+        auto panel=StackPanel();panel.Spacing(10);
+        auto password_box=[&](wchar_t const* id,wchar_t const* label,std::wstring const& value){
+            PasswordBox b;b.Header(box_value(hstring(label)));b.MaxLength(4096);b.PasswordRevealMode(PasswordRevealMode::Peek);b.Password(hstring(value));b.IsEnabled(editable);
+            Automation::AutomationProperties::SetAutomationId(b,hstring(id));Automation::AutomationProperties::SetName(b,hstring(label));
+            b.PasswordChanged([weak=weak_from_this(),generation=render_generation_](auto&&,auto&&){if(auto self=weak.lock();self&&self->render_generation_==generation){self->capture_controls();self->on_edit();}});
+            panel.Children().Append(b);return b;
+        };
+        if(family_==processor_family_ui::Family::Restic){
+            panel.Children().Append(raw_text(hstring(ui::chinese()?L"Restic 原生加密（必需）":L"Native Restic encryption (required)"),16,true));
+            resticInitializeToggle_=make_toggle(ui::chinese()?L"初始化新的空仓库":L"Initialize a new empty repository",restic_initialize_);resticInitializeToggle_.IsEnabled(editable&&!initial_.configured);
+            Automation::AutomationProperties::SetAutomationId(resticInitializeToggle_,L"WizardResticInitialize");panel.Children().Append(resticInitializeToggle_);
+            resticInitializeToggle_.Toggled([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock();self&&self->resticInitializeToggle_){self->capture_controls();self->render();}});
+            resticPasswordBox_=password_box(L"WizardResticPassword",ui::chinese()?L"仓库密码":L"Repository password",restic_password_);
+            if(restic_initialize_){
+                resticConfirmBox_=password_box(L"WizardResticPasswordConfirm",ui::chinese()?L"确认仓库密码":L"Confirm repository password",restic_confirm_);
+                resticCompression_=ComboBox();resticCompression_.Header(box_value(hstring(ui::chinese()?L"原生压缩":L"Native compression")));
+                resticCompression_.Items().Append(box_value(hstring(ui::chinese()?L"默认 Zstd":L"Default Zstd")));resticCompression_.Items().Append(box_value(hstring(ui::chinese()?L"不压缩":L"Off")));
+                for(int level=-7;level<=22;++level)if(level)resticCompression_.Items().Append(box_value(hstring(L"Zstd " + std::to_wstring(level))));
+                int selected=!restic_compression_level_?0:*restic_compression_level_==0?1:*restic_compression_level_<0?*restic_compression_level_+9:*restic_compression_level_+8;
+                resticCompression_.SelectedIndex(selected);Automation::AutomationProperties::SetAutomationId(resticCompression_,L"WizardResticCompression");panel.Children().Append(resticCompression_);
+            }else panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"已有仓库将使用原生仓库密码解锁并保留既有压缩配置。":L"Unlock the existing repository with its native password; its compression configuration is preserved.")));
+            rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);rememberToggle_.IsEnabled(editable);panel.Children().Append(rememberToggle_);
+        }else{
+            panel.Children().Append(raw_text(hstring(ui::chinese()?L"CloudSync 内容加密（可选）":L"CloudSync content encryption (optional)"),16,true));
+            cryptEnable_=make_toggle(ui::chinese()?L"启用文件内容加密":L"Encrypt file contents",cloudsync_encrypt_);cryptEnable_.IsEnabled(editable&&!cloudsync_existing_&&driver_mode_!=Mode::Server);
+            if(driver_mode_==Mode::Server)panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"此服务器连接尚未开放内容加密配置。":L"This server connection does not expose content encryption configuration.")));panel.Children().Append(cryptEnable_);
+            Automation::AutomationProperties::SetAutomationId(cryptEnable_,L"WizardContentEncryption");
+            cryptEnable_.Toggled([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock();self&&self->cryptEnable_){self->capture_controls();self->render();}});
+            if(cloudsync_existing_){panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"已有配置的加密设置和密钥引用保持不变。":L"The existing configuration's encryption setting and key references are preserved.")));}
+            else if(cloudsync_encrypt_){cloudsyncPasswordBox_=password_box(L"WizardContentPassword",ui::chinese()?L"内容加密密码":L"Content encryption password",cloudsync_password_);cloudsyncConfirmBox_=password_box(L"WizardContentPasswordConfirm",ui::chinese()?L"确认内容加密密码":L"Confirm content encryption password",cloudsync_confirm_);}
+        }
+        body_.Children().Append(make_section_card(panel));
     }
     void render_configure(){
         auto connectedNote=initial_.connected;
@@ -2127,7 +2260,7 @@ private:
                     ui::chinese()?L"选择已有的存储配置文件。":L"Select an existing storage configuration file."));
 
                 auto createBody=StackPanel();createBody.Spacing(10);
-                createBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"先创建用于连接 Restic 仓库的存储配置，然后在下方填写工作区标签和仓库密码。":L"Create a storage configuration for your Restic repository first, then fill in the workspace label and repository password below."),13));
+                createBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"先创建用于连接 Restic 仓库的存储配置，然后填写工作区标签。":L"Create a storage configuration for your Restic repository first, then fill in the workspace label."),13));
                 editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",true);
                 editConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);editConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
                 editConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
@@ -2195,24 +2328,7 @@ private:
                     self->on_edit();
                 });
                 credCardBody.Children().Append(resticLabelBox_);
-                resticPasswordBox_=PasswordBox();resticPasswordBox_.IsEnabled(editable);resticPasswordBox_.Header(box_value(ui::tr(L"Restic repository password")));
-                resticPasswordBox_.PasswordRevealMode(PasswordRevealMode::Peek);resticPasswordBox_.MaxLength(4096);resticPasswordBox_.Password(hstring(restic_password_));
-                Automation::AutomationProperties::SetAutomationId(resticPasswordBox_,hstring(L"WizardResticPassword"));Automation::AutomationProperties::SetName(resticPasswordBox_,ui::htr(L"Restic repository password"));
-                resticPasswordBox_.PasswordChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
-                    auto self=weak.lock();
-                    if(!self||!self->active_||self->render_generation_!=rendered||!self->resticPasswordBox_||sender!=self->resticPasswordBox_)return;
-                    self->on_edit();
-                });
-                credCardBody.Children().Append(resticPasswordBox_);
-                rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);rememberToggle_.IsEnabled(editable);
-                Automation::AutomationProperties::SetAutomationId(rememberToggle_,hstring(L"WizardRememberCredentials"));
-                rememberToggle_.Toggled([weak=weak_from_this(),rendered](auto&&,auto&&){
-                    auto self=weak.lock();
-                    if(!self||!self->active_||self->render_generation_!=rendered||!self->rememberToggle_)return;
-                    self->remember_token_=self->rememberToggle_.IsOn();
-                });
-                credCardBody.Children().Append(rememberToggle_);
-                credCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"该存储库必须已经存在。如需创建新的空存储库，请跳过或取消此向导，然后使用“工作区 → 初始化 Restic 存储库”，或使用 restic 命令行进行初始化。":L"The repository must already exist. To create a new empty repository, skip or cancel this wizard and use Workspaces → Initialize Restic repository, or initialize it with the restic command line."),13));
+                credCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"下一步设置原生仓库密码和压缩。":L"Configure the native repository password and compression in the next step."),13));
                 body_.Children().Append(make_section_card(credCardBody));
                 update_configure_visibility();
                 break;
@@ -2480,10 +2596,11 @@ private:
         const auto currentPath=storage_config_;
         const auto rootDir=local_folder_;
         const auto stateDir=state_folder_;
-        auto onSaved=[weak=weak_from_this(),expectedMode=mode_](std::wstring const& savedPath){
+        auto onSaved=[weak=weak_from_this(),expectedMode=mode_,fresh=currentPath.empty()](std::wstring const& savedPath){
             auto self=weak.lock();
             if(!self||!self->active_||self->mode_!=expectedMode||self->testing_||self->connecting_||self->connected_)return;
             self->storage_config_=trim_copy(savedPath);
+            if(fresh)self->fresh_storage_path_=self->storage_config_;
             self->storageCache_.valid=false;
             self->invalidate_test();
             self->error_.clear();
@@ -2920,7 +3037,9 @@ private:
         auto intro=subdued(L"The connection or restore action below starts the requested operation. Optional access testing is separate.");
         Automation::AutomationProperties::SetAutomationId(intro,hstring(L"WizardReviewIntro"));body_.Children().Append(intro);
         auto rows=StackPanel();rows.Spacing(0);
-        add_review_row(rows,L"Connection type",ui::tr(mode_title(mode_)));
+        add_review_row(rows,L"Storage driver",ui::tr(mode_title(driver_mode_)));
+        add_review_row(rows,L"Preprocessor family",family_==processor_family_ui::Family::Restic?L"Restic":L"CloudSync");
+        add_review_row(rows,L"Encryption",family_==processor_family_ui::Family::Restic?L"Restic (required)":cloudsync_existing_?L"Existing configuration":cloudsync_encrypt_?L"Enabled (hidden password)":L"Off");
         if(mode_==Mode::Server){
             add_review_row(rows,L"Server URL",normalize_server_url(server_url_),false);
             add_review_row(rows,L"Access token",ui::tr(secret_effect(!token_.empty(),remember_token_)),false);
@@ -2966,7 +3085,7 @@ private:
         }
         auto testCardBody=StackPanel();testCardBody.Spacing(8);
         auto testActionRow=StackPanel();testActionRow.Orientation(Orientation::Horizontal);testActionRow.Spacing(10);
-        testBtn_=action_button(L"Test access",L"WizardTestAccess");testBtn_.IsEnabled(!testing_&&!connecting_);
+        testBtn_=action_button(L"Test access",L"WizardTestAccess");testBtn_.IsEnabled(!testing_&&!connecting_&&!(mode_==Mode::Restic&&restic_initialize_));
         testBtn_.Click([weak=weak_from_this()](auto&&,auto&&){if(auto self=weak.lock())self->test_access();});
         testActionRow.Children().Append(testBtn_);
         testCardBody.Children().Append(testActionRow);
@@ -2996,7 +3115,9 @@ private:
         if(!completion_notice_.empty()){resultNotice_=raw_text(hstring(completion_notice_),14);resultNotice_.TextWrapping(TextWrapping::Wrap);resultNotice_.Foreground(warning_brush(theme_));center.Children().Append(resultNotice_);}
         body_.Children().Append(center);
         auto rows=StackPanel();rows.Spacing(0);
-        add_review_row(rows,L"Connection type",ui::tr(mode_title(mode_)));
+        add_review_row(rows,L"Storage driver",ui::tr(mode_title(driver_mode_)));
+        add_review_row(rows,L"Preprocessor family",family_==processor_family_ui::Family::Restic?L"Restic":L"CloudSync");
+        add_review_row(rows,L"Encryption",family_==processor_family_ui::Family::Restic?L"Restic (required)":cloudsync_existing_?L"Existing configuration":cloudsync_encrypt_?L"Enabled (hidden password)":L"Off");
         if(mode_==Mode::Server)add_review_row(rows,L"Server URL",normalize_server_url(server_url_),false);
         else add_review_row(rows,L"Destination",describe_storage());
         add_review_row(rows,L"Local folder",local_folder_,false);
@@ -3156,7 +3277,8 @@ private:
             if(wpsDeletionEdited_)wps_ui::LegacyDeletion::replace_both(options,delete_propagation_);
             options[L"conflict_policy"]=conflict_keep_both_?L"copy":L"latest";
             options[L"cloud_files"]=(on_demand_available()&&on_demand_)?L"true":L"false";
-            StorageJson next;next.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
+            if(required_storage_family(json)!=processor_family_ui::Family::CloudSync){error=L"WPS storage has an incompatible processor family.";return L"apply-failed";}
+            StorageJson next=StorageJson::Parse(json.Stringify());next.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
             StorageJson rebuiltOptions;
             for(auto const& [key,value]:options)rebuiltOptions.Insert(hstring(key),StorageValue::CreateStringValue(hstring(value)));
             next.Insert(L"options",rebuiltOptions);
@@ -3174,7 +3296,9 @@ private:
         auto problem=full_validation(Step::Review);
         if(!problem.empty()){error_=ui::tr(problem);render();return;}
         trace("wizard: start_connect validated");
-        Final final;final.mode=mode_;final.mode_index=settings_mode_index(mode_);
+        Final final;final.mode=driver_mode_;final.mode_index=settings_mode_index(driver_mode_);final.runtime_mode_index=runtime_mode_index();
+        final.processor_family=*family_;final.cloudsync_encrypt=cloudsync_encrypt_;final.cloudsync_existing=cloudsync_existing_;final.cloudsync_password=cloudsync_password_;
+        final.restic_initialize=restic_initialize_;final.restic_compression_level=restic_compression_level_;
         final.server_url=normalize_server_url(server_url_);final.token=token_;final.storage_config=storage_config_;
         final.restic_password=restic_password_;final.restic_label=restic_label_;final.root=trim_copy(local_folder_);final.state=trim_copy(state_folder_);
         final.remember_token=remember_token_;final.conflict_keep_both=conflict_keep_both_;final.delete_propagation=delete_propagation_;
@@ -3192,6 +3316,7 @@ private:
         catch(std::exception const& e){failure=translate_exception_text(e.what());}
         if(!final.token.empty()){SecureZeroMemory(final.token.data(),final.token.size()*sizeof(wchar_t));final.token.clear();}
         if(!final.restic_password.empty()){SecureZeroMemory(final.restic_password.data(),final.restic_password.size()*sizeof(wchar_t));final.restic_password.clear();}
+        if(!final.cloudsync_password.empty()){SecureZeroMemory(final.cloudsync_password.data(),final.cloudsync_password.size()*sizeof(wchar_t));final.cloudsync_password.clear();}
         if(result==ConnectResult::Failed){connecting_=false;status_.clear();auto message=failure.empty()?std::wstring(L"CloudSync could not start with these settings."):failure;if(ui::chinese()&&message.find_first_of(L"\r\n")==std::wstring::npos){auto const& translated=ui::lookup(message);if(!translated.empty())message=translated;}error_=ui::tr(L"Could not connect: ")+capped_text(message,500);render();return;}
         if(result==ConnectResult::Connected){trace("wizard: calling mark_connected");mark_connected();trace("wizard: mark_connected done");return;}
         status_=ui::tr(result==ConnectResult::Reconnecting?L"Applying settings and reconnecting…":L"Connecting and completing the first synchronization…");status_kind_=0;render();
@@ -3272,7 +3397,7 @@ private:
                         ok=true;message=ui::chinese()?L"Google Drive 访问验证通过，未写入文件。":L"Google Drive access verified. No files were written.";
                     }else{
                         auto pass=password;
-                        run_cancellable_test_agent(L"restic --storage "+quote(config)+L" snapshots",pass,config,cancelToken,45000);
+                        run_cancellable_test_agent(L"--processor-family restic restic --storage "+quote(config)+L" snapshots",pass,config,cancelToken,45000);
                         ok=true;message=ui::tr(L"Restic repository opened and snapshot list read.");
                     }
                 }catch(hresult_error const& e){message=ui::tr(mode==Mode::Restic?L"Restic repository test failed: ":L"Storage access test failed: ")+capped_text(std::wstring(e.message()),500);}
@@ -3341,7 +3466,13 @@ private:
     std::optional<wps_ui::LegacyDeletion> wpsDeletion_;
     std::wstring wpsDeletionPath_;
     bool wpsDeletionEdited_=false;
-    Mode mode_=Mode::Server;Step step_=Step::Welcome;
+    Mode mode_=Mode::Server,driver_mode_=Mode::Server;Step step_=Step::Welcome;
+    std::optional<processor_family_ui::Family> family_=processor_family_ui::Family::CloudSync;
+    RadioButton familyCloudBtn_{nullptr},familyResticBtn_{nullptr};ToggleSwitch cryptEnable_{nullptr},resticInitializeToggle_{nullptr};ComboBox resticCompression_{nullptr};
+    PasswordBox resticConfirmBox_{nullptr},cloudsyncPasswordBox_{nullptr},cloudsyncConfirmBox_{nullptr};
+    bool cloudsync_encrypt_=false,cloudsync_existing_=false,restic_initialize_=false;
+    std::optional<int> restic_compression_level_;
+    std::wstring cloudsync_password_,cloudsync_confirm_,restic_confirm_,fresh_storage_path_;
     bool active_=false,browsing_=false,mode_chosen_=false,testing_=false,connecting_=false,stopping_connection_=false,connected_=false,test_passed_=false,first_sync_identity_hold_=false;
     bool automatic_state_=true,updating_state_=false,compact_viewport_=false,review_deletion_risky_=false;
     bool remember_token_=true,conflict_keep_both_=true,delete_propagation_=false,on_demand_=false,mount_after_=false,mount_requested_=false;

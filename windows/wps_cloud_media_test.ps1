@@ -12,7 +12,7 @@ Set-Content -Path (Join-Path $root 'hello.txt') -Value 'hello cloud media' -Enco
 $token1 = 'primary-' + [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 $token2 = 'shared-' + [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 $wps = Join-Path $dir 'wps.json'
-[IO.File]::WriteAllText($wps, (@{ backend='wps'; options=@{ cookie='wps_sid=test-cookie; csrf=test'; thumbnail_policy='cloud_first' }; credentials=@{} } | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($wps, (@{ backend='wps';processor_family='cloudsync'; options=@{ cookie='wps_sid=test-cookie; csrf=test'; thumbnail_policy='cloud_first' }; credentials=@{} } | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
 $primary = $null; $shared = $null; $ok = $false
 function Start-Server([string]$name,[string]$token,[string[]]$extra,[string]$wpsPath,[string]$out,[string]$err) {
     $env:CLOUDSYNC_TOKEN = $token; if($wpsPath){$env:CLOUDSYNC_WPS_STORAGE = $wpsPath}else{Remove-Item Env:CLOUDSYNC_WPS_STORAGE -ErrorAction SilentlyContinue}

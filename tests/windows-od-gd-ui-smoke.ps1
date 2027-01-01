@@ -995,6 +995,7 @@ try {
 
     $odConfigJson = [ordered]@{
         backend     = 'onedrive'
+        processor_family = 'cloudsync'
         options     = [ordered]@{
             root       = '/CloudSyncSmoke'
             drive_type = 'personal'
@@ -1008,6 +1009,7 @@ try {
 
     $gdConfigJson = [ordered]@{
         backend     = 'drive'
+        processor_family = 'cloudsync'
         options     = [ordered]@{
             root      = '/CloudSyncSmoke'
             client_id = 'smoke-test-client.apps.googleusercontent.com'

@@ -82,7 +82,7 @@ winrt::fire_and_forget first_use_ordinary_local_fixture_test(){
         write(left/L"Docs"/L"left.txt","left initial");write(right/L"Docs"/L"right.txt","right initial");
         write(left/L"Docs"/L"conflict.txt","agreed baseline");write(right/L"Docs"/L"conflict.txt","agreed baseline");write(left/L"Other"/L"keep.txt","keep physical other");
         // Separate real legacy Direct baseline, never reused by ordinary mode.
-        write(legacyRoot/L"legacy.txt","legacy one-way bytes");StorageJson config,options;config.Insert(L"backend",StorageValue::CreateStringValue(L"local"));options.Insert(L"root",StorageValue::CreateStringValue(hstring(legacyPeer.wstring())));config.Insert(L"options",options);
+        write(legacyRoot/L"legacy.txt","legacy one-way bytes");StorageJson config,options;config.Insert(L"backend",StorageValue::CreateStringValue(L"local"));config.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));options.Insert(L"root",StorageValue::CreateStringValue(hstring(legacyPeer.wstring())));config.Insert(L"options",options);
         auto legacyConfig=temp/L"legacy-storage.json";write(legacyConfig,to_string(config.Stringify()));
         step="actual legacy one-way baseline";co_await winrt::resume_background();bool legacyOk=false;
         try{run_agent(L"direct --root "+quote(legacyRoot.wstring())+L" --state "+quote(legacyState.wstring())+L" --storage "+

@@ -228,7 +228,7 @@ int wmain(int argc,wchar_t** argv){
 
         // Policy writes require an explicit editable WPS configuration.
         auto policyStorage=temp/L"policy-storage.json";
-        {std::ofstream f(policyStorage,std::ios::binary);f<<R"({"backend":"wps","options":{},"credentials":{}})";}
+        {std::ofstream f(policyStorage,std::ios::binary);f<<R"({"backend":"wps","processor_family":"cloudsync","options":{},"credentials":{}})";}
         const std::string policyFields=pStateEsc+"\",\"storage\":\""+json_escape(policyStorage.wstring());
         bool polDefOk=desktop_ipc::processor_policy_json(
             "{\"action\":\"set-default\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+

@@ -175,7 +175,7 @@ void test_onedrive_json_round_trip() {
 
     // 8. UTF-8 BOM + JSON \uXXXX escape handling
     std::string bomJson = "\xEF\xBB\xBF"
-                          "{\"backend\":\"onedrive\",\"options\":{\"account_type\":\"auto\","
+                          "{\"backend\":\"onedrive\",\"processor_family\":\"cloudsync\",\"options\":{\"account_type\":\"auto\","
                           "\"root\":\"Docs/\\u4E2D\\u6587\"},\"credentials\":{\"access_token\":\"OD_TOK\"}}";
     auto bomParsed = parse_onedrive_json(bomJson, &parseErr);
     TEST_CHECK(bomParsed.has_value());
@@ -305,13 +305,13 @@ void test_secret_in_env_field_rejection() {
     // 15. Parser rejects inline secrets in options & literal JWT in credentials
     std::wstring parseErr;
     TEST_CHECK(!parse_onedrive_json(
-        "{\"backend\":\"onedrive\",\"options\":{\"access_token\":\"raw-secret\"},\"credentials\":{\"access_token\":\"TOK\"}}",
+        "{\"backend\":\"onedrive\",\"processor_family\":\"cloudsync\",\"options\":{\"access_token\":\"raw-secret\"},\"credentials\":{\"access_token\":\"TOK\"}}",
         &parseErr).has_value());
     TEST_CHECK(!parse_onedrive_json(
-        "{\"backend\":\"onedrive\",\"options\":{},\"credentials\":{\"access_token\":\"eyJabc.def.ghi\"}}",
+        "{\"backend\":\"onedrive\",\"processor_family\":\"cloudsync\",\"options\":{},\"credentials\":{\"access_token\":\"eyJabc.def.ghi\"}}",
         &parseErr).has_value());
     TEST_CHECK(!parse_google_drive_json(
-        "{\"backend\":\"google-drive\",\"options\":{\"root_id\":\"root\"},\"credentials\":{\"access_token\":\"Bearer abc\"}}",
+        "{\"backend\":\"google-drive\",\"processor_family\":\"cloudsync\",\"options\":{\"root_id\":\"root\"},\"credentials\":{\"access_token\":\"Bearer abc\"}}",
         &parseErr).has_value());
 }
 
@@ -363,7 +363,7 @@ void test_provider_field_validation() {
     // 19. OneDrive parser rejects client_secret without refresh_token
     std::wstring err;
     TEST_CHECK(!parse_onedrive_json(
-        "{\"backend\":\"onedrive\",\"options\":{},\"credentials\":{\"access_token\":\"OD_A\",\"client_secret\":\"OD_S\"}}",
+        "{\"backend\":\"onedrive\",\"processor_family\":\"cloudsync\",\"options\":{},\"credentials\":{\"access_token\":\"OD_A\",\"client_secret\":\"OD_S\"}}",
         &err).has_value());
 
     // 20. Google Drive root_id, drive_id, and exact credential shapes
@@ -376,13 +376,13 @@ void test_provider_field_validation() {
     TEST_CHECK(!is_valid_google_drive_id(std::wstring(257, L'a')));
 
     TEST_CHECK(!parse_google_drive_json(
-        "{\"backend\":\"google-drive\",\"options\":{\"root_id\":\"root\"},\"credentials\":{\"client_id\":\"A\",\"refresh_token\":\"B\"}}",
+        "{\"backend\":\"google-drive\",\"processor_family\":\"cloudsync\",\"options\":{\"root_id\":\"root\"},\"credentials\":{\"client_id\":\"A\",\"refresh_token\":\"B\"}}",
         &err).has_value());
     TEST_CHECK(!parse_google_drive_json(
-        "{\"backend\":\"google-drive\",\"options\":{\"root_id\":\"root\",\"extra\":\"1\"},\"credentials\":{\"access_token\":\"A\"}}",
+        "{\"backend\":\"google-drive\",\"processor_family\":\"cloudsync\",\"options\":{\"root_id\":\"root\",\"extra\":\"1\"},\"credentials\":{\"access_token\":\"A\"}}",
         &err).has_value());
     TEST_CHECK(!parse_google_drive_json(
-        "{\"backend\":\"onedrive\",\"options\":{\"root_id\":\"root\"},\"credentials\":{\"access_token\":\"A\"}}",
+        "{\"backend\":\"onedrive\",\"processor_family\":\"cloudsync\",\"options\":{\"root_id\":\"root\"},\"credentials\":{\"access_token\":\"A\"}}",
         &err).has_value());
 }
 
@@ -598,6 +598,22 @@ void test_wizard_intent_and_app_origin_helpers() {
 
 } // namespace
 
+static void test_shared_processor_and_no_clobber(){
+    using namespace cloud_drive_config_ui;
+    const auto g=std::string(R"({"backend":"google-drive","processor_family":"cloudsync","options":{"root_id":"root","transform_encrypt":"true","transform_rules":"[]"},"credentials":{"access_token":"GD_TOKEN","transform_crypt_password":"CS_KEY"}})");
+    const auto o=std::string(R"({"backend":"onedrive","processor_family":"cloudsync","options":{"account_type":"auto","transform_encrypt":"true","transform_compress":"zstd"},"credentials":{"access_token":"OD_TOKEN","transform_crypt_password":"CS_KEY"}})");
+    std::wstring error;auto gd=parse_google_drive_json(g,&error);auto od=parse_onedrive_json(o,&error);TEST_CHECK(gd.has_value());TEST_CHECK(od.has_value());
+    if(gd&&od){auto gd2=parse_google_drive_json(build_google_drive_json(*gd),&error);auto od2=parse_onedrive_json(build_onedrive_json(*od),&error);TEST_CHECK(gd2&&gd2->shared.options==gd->shared.options&&gd2->shared.credentials==gd->shared.credentials);TEST_CHECK(od2&&od2->shared.options==od->shared.options&&od2->shared.credentials==od->shared.credentials);}
+    TEST_CHECK(!parse_google_drive_json(R"({"backend":"google-drive","processor_family":"cloudsync","options":{"root_id":"root","transform_crypt_password":"bad inline"},"credentials":{"access_token":"GD_TOKEN"}})",&error));
+    TEST_CHECK(!parse_google_drive_json(R"({"backend":"google-drive","processor_family":"cloudsync","options":{"root_id":"root","transform_encrypt":"true"},"credentials":{"access_token":"GD_TOKEN"}})",&error));
+    TEST_CHECK(!parse_google_drive_json(R"({"backend":"google-drive","processor_family":"restic","options":{"root_id":"root"},"credentials":{"access_token":"GD_TOKEN"}})",&error));
+    auto root=std::filesystem::temp_directory_path()/(L"cs-family-ui-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));std::filesystem::create_directory(root);auto path=root/L"gd.json";
+    TEST_CHECK(save_json_file(path,g,error));TEST_CHECK(!save_json_file(path,o,error));TEST_CHECK(read_json_file(path,error)==g);
+    TEST_CHECK(!save_json_file(path,o,error,g));TEST_CHECK(read_json_file(path,error)==g);
+    auto updated=g;updated.replace(updated.find("GD_TOKEN"),8,"GD_NEW");TEST_CHECK(save_json_file(path,updated,error,g));TEST_CHECK(read_json_file(path,error)==updated);
+    TEST_CHECK(!save_json_file(path,g,error,g));TEST_CHECK(read_json_file(path,error)==updated);
+    std::filesystem::remove(path);std::filesystem::remove(root);
+}
 int main() {
     test_persisted_mode_and_combo_mapping();
     test_onedrive_json_round_trip();
@@ -608,6 +624,7 @@ int main() {
     test_live_env_var_presence_and_file_round_trip();
     test_safety_defaults_copy();
     test_wizard_intent_and_app_origin_helpers();
+    test_shared_processor_and_no_clobber();
 
     std::cout << "cloud_drive_config_test: " << g_passed << " checks passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

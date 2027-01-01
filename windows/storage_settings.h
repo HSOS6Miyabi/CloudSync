@@ -1,5 +1,6 @@
 // Storage configuration editor for the native WinUI desktop.
 #include "storage_ordinary_reference_contract.h"
+#include "processor_family_ui.h"
 #include "storage_sftp_literal_validation.h"
 #include "storage_ftp_literal_validation.h"
 using StorageJson=Windows::Data::Json::JsonObject;
@@ -25,6 +26,11 @@ StorageJson read_storage_json(fs::path const& path){
 inline std::wstring storage_backend_for_direct_deletion(std::wstring const& path){
     if(path.empty())return {};
     try{return std::wstring(read_storage_json(fs::path(path)).GetNamedString(L"backend"));}catch(...){return {};}
+}
+processor_family_ui::Family required_storage_family(StorageJson const& json){
+    auto family=processor_family_ui::parse(std::wstring(json.GetNamedString(L"processor_family",L"")));
+    if(!family)throw std::runtime_error("Storage configuration has missing or invalid processor family. Existing bytes were retained.");
+    return *family;
 }
 StorageMap storage_map(StorageJson const& json,wchar_t const* key){
     StorageMap out;
@@ -242,7 +248,10 @@ struct StorageEditor{
             }
         });pane.fields.back().browse=select;pane.fields.back().ownerPanel=parent;row.Children().Append(select);parent.Children().Append(row);return box;
     }
-    explicit StorageEditor(Window const& window,std::wstring const& source,TransportCapabilities capabilities={}):transportCapabilities(capabilities){
+    processor_family_ui::Family family=processor_family_ui::Family::CloudSync;
+    StorageJson originalDocument{nullptr};
+    explicit StorageEditor(Window const& window,std::wstring const& source,TransportCapabilities capabilities={},
+        processor_family_ui::Family freshFamily=processor_family_ui::Family::CloudSync):transportCapabilities(capabilities),family(freshFamily){
         auto owner=hwnd(window);auto root=window.Content().as<FrameworkElement>();
         try{
             if(auto app=Application::Current()){
@@ -380,6 +389,7 @@ struct StorageEditor{
         }
         if(!source.empty()){
             auto json=read_storage_json(fs::path(source));
+            family=required_storage_family(json);originalDocument=StorageJson::Parse(json.Stringify());
             auto type=std::wstring(json.GetNamedString(L"backend"));
             for(size_t i=0;i<std::size(keys);++i)if(type==keys[i])originalBackend=static_cast<int>(i);
             if(originalBackend<0)throw std::runtime_error("Unsupported storage backend");
@@ -543,7 +553,10 @@ struct StorageEditor{
                 throw std::runtime_error("FTP or FTPS remote folder must be absolute");
         }
         if(selected==5)if(auto it=options.find(L"tls_ca_file");it!=options.end())validate_ftps_ca_file(it->second);
-        StorageJson result;result.Insert(L"backend",StorageValue::CreateStringValue(keys[selected]));
+        // Preserve unknown top-level metadata on edit; no automatic family migration.
+        StorageJson result=originalDocument?StorageJson::Parse(originalDocument.Stringify()):StorageJson{};
+        result.Insert(L"processor_family",StorageValue::CreateStringValue(hstring(processor_family_ui::key(family))));
+        result.Insert(L"backend",StorageValue::CreateStringValue(keys[selected]));
         result.Insert(L"options",storage_object(options));result.Insert(L"credentials",storage_object(credentials));
         return {result,std::move(secrets)};
     }
@@ -587,6 +600,7 @@ bool storage_configuration_can_update(std::wstring const& current,StorageJson co
         auto path=fs::path(current);
         if(!fs::equivalent(path.parent_path(),managed_storage_directory())||path.extension()!=L".json")return false;
         auto previous=read_storage_json(path);
+        if(required_storage_family(previous)!=required_storage_family(next))return false;
         auto type=std::wstring(previous.GetNamedString(L"backend"));
         if(type!=std::wstring(next.GetNamedString(L"backend")))return false;
         auto a=storage_map(previous,L"options"),b=storage_map(next,L"options");
@@ -603,25 +617,32 @@ bool storage_configuration_can_update(std::wstring const& current,StorageJson co
     }catch(...){return false;}
 }
 std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets,std::wstring const& current={},bool retain_previous_references=false){
+    auto family=required_storage_family(json);
+    std::vector<std::wstring> previousManaged;
+    // Verify exact existing family before even creating temp or touching DPAPI.
+    // Missing prior family, malformed JSON, and changed family preserve bytes.
+    if(!current.empty()){
+        auto previous=read_storage_json(fs::path(current));
+        if(required_storage_family(previous)!=family)throw std::runtime_error("The preprocessor family is fixed when storage is created. Existing configuration was retained.");
+        for(auto const& [key,name]:storage_map(previous,L"credentials"))if(managed_storage_secret(name))previousManaged.push_back(name);
+    }
     auto directory=managed_storage_directory();
     fs::create_directories(directory);
     auto path=current.empty()?directory/(storage_id()+L".json"):fs::path(current);
-    auto staged=directory/(storage_id()+L".tmp");
-    std::vector<std::wstring> previousManaged;
-    if(!current.empty())try{
-        auto previous=read_storage_json(fs::path(current));
-        for(auto const& [key,name]:storage_map(previous,L"credentials"))if(managed_storage_secret(name))previousManaged.push_back(name);
-    }catch(...){}
+    auto staged=path.parent_path()/(L".cloudsync-config-"+storage_id()+L".tmp");
+    bool ownStaged=false;
     std::set<std::wstring> retained;
     for(auto const& [key,name]:storage_map(json,L"credentials"))if(managed_storage_secret(name))retained.insert(name);
     try{
         for(auto& [name,value]:secrets){save_secret(value,name.c_str());SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}
-        std::ofstream output(staged,std::ios::binary|std::ios::trunc);
-        auto data=to_string(json.Stringify());output.write(data.data(),static_cast<std::streamsize>(data.size()));output.close();
-        if(!output)throw std::runtime_error("Cannot save storage configuration");
+        auto data=to_string(json.Stringify());
+        HANDLE output=CreateFileW(staged.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,nullptr);
+        if(output==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot create exclusive storage configuration stage");
+        ownStaged=true;DWORD count=0;bool written=data.size()<=MAXDWORD&&WriteFile(output,data.data(),static_cast<DWORD>(data.size()),&count,nullptr)&&count==data.size()&&FlushFileBuffers(output);CloseHandle(output);
+        if(!written)throw std::runtime_error("Cannot save storage configuration");
         if(!MoveFileExW(staged.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH|(current.empty()?0:MOVEFILE_REPLACE_EXISTING)))throw std::runtime_error("Cannot publish storage configuration");
     }catch(...){
-        std::error_code ec;fs::remove(staged,ec);
+        std::error_code ec;if(ownStaged)fs::remove(staged,ec);
         for(auto& [name,value]:secrets){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name.c_str());SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}
         throw;
     }

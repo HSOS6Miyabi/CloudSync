@@ -99,7 +99,7 @@ try {
     $peer = Join-Path $scope 'peer'
     foreach ($path in $app,$root,$peer) { $null = New-Item -ItemType Directory -Path $path }
     $config = Join-Path $scope 'storage.json'
-    [IO.File]::WriteAllText($config,(@{backend='local';options=@{root=$peer}} | ConvertTo-Json))
+    [IO.File]::WriteAllText($config,(@{backend='local';processor_family='cloudsync';options=@{root=$peer}} | ConvertTo-Json))
     $localFile = Join-Path $root 'proof.txt'
     $peerFile = Join-Path $peer 'files/proof.txt'
     $index = Join-Path $state 'direct.db'

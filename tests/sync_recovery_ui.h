@@ -438,7 +438,7 @@ winrt::fire_and_forget smoke_sync_recovery() {
             check(fs::create_directory(activeRoot)&&fs::create_directory(activeState),"media retry private paths");
             activeConfig=(activeState/L"fixture.json").wstring();
             {std::ofstream config(fs::path(activeConfig),std::ios::binary|std::ios::trunc);
-                config<<R"({"backend":"wps","credentials":{}})";check(bool(config),"synthetic WPS config");}
+                config<<R"({"backend":"wps","processor_family":"cloudsync","credentials":{}})";check(bool(config),"synthetic WPS config");}
             // The sibling cloudsync.exe is a purpose-built fake. Its worker
             // mode only stays alive; its server mode records a private launch
             // count and exits with synthetic hold codes 81 then 82.

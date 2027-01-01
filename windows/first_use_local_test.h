@@ -320,7 +320,7 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
             if(!endpoint.starts_with(prefix)||endpoint.size()<=prefix.size()||!setup_ui::path_within(hostFile,fs::temp_directory_path().wstring())||!fs::is_regular_file(hostFile))
                 throw std::runtime_error("SFTP UI fixture requires loopback and isolated host key file");
             auto port=endpoint.substr(prefix.size());if(port.size()>5||port.find_first_not_of(L"0123456789")!=std::wstring::npos||std::stoul(port)==0||std::stoul(port)>65535)throw std::runtime_error("invalid SFTP fixture port");
-            object.Insert(L"backend",StorageValue::CreateStringValue(L"sftp"));
+            object.Insert(L"backend",StorageValue::CreateStringValue(L"sftp"));object.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));
             options.Insert(L"endpoint",StorageValue::CreateStringValue(hstring(endpoint)));options.Insert(L"root",StorageValue::CreateStringValue(L"/direct"));
             options.Insert(L"known_hosts",StorageValue::CreateStringValue(hstring(hostFile)));
             options.Insert(L"user",StorageValue::CreateStringValue(L"cloudsync-ui-sftp-fixture"));options.Insert(L"password",StorageValue::CreateStringValue(L"cloudsync-ui-sftp-loopback-only"));
@@ -351,7 +351,7 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
             options.Insert(L"password",StorageValue::CreateStringValue(L"cloudsync-ui-ftps-token"));
             object.Insert(L"options",options);object.Insert(L"credentials",StorageJson{}); // explicit synthetic file only, no user secret storage
         }else{
-            object.Insert(L"backend",StorageValue::CreateStringValue(L"local"));
+            object.Insert(L"backend",StorageValue::CreateStringValue(L"local"));object.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));
             options.Insert(L"root",StorageValue::CreateStringValue(hstring(remote.wstring())));object.Insert(L"options",options);
         }
         {std::ofstream out(configuration,std::ios::binary);auto data=to_string(object.Stringify());out.write(data.data(),static_cast<std::streamsize>(data.size()));if(!out)throw std::runtime_error("cannot write synthetic local config");}

@@ -327,6 +327,7 @@ inline StorageJson make_config(std::wstring const& cookie,bool folders_scope,std
     options.Insert(L"conflict_policy",StorageValue::CreateStringValue(conflict_policy==L"latest"?L"latest":L"copy")); options.Insert(L"enable_rapid_upload",StorageValue::CreateStringValue(enable_rapid_upload?L"true":L"false"));
     if(plaintext_cookie)options.Insert(L"cookie",StorageValue::CreateStringValue(hstring(cookie)));
     StorageJson result;
+    result.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));
     result.Insert(L"backend",StorageValue::CreateStringValue(L"wps"));
     result.Insert(L"options",options);
     if(!plaintext_cookie){
@@ -438,9 +439,9 @@ struct WpsSetup{
     std::wstring expandingKey;
     int treeGeneration=0;
     std::wstring existingConfigPath,savedCookie,existingManagedCookie,verifiedCookie;
-    bool treeLoaded=false,verifying=false,testing=false,saving=false,closed=false,saved=false,autoVerified=false;
+    bool treeLoaded=false,verifying=false,testing=false,saving=false,closed=false,saved=false,savedFresh=false,autoVerified=false;
     int missingSaved=0,statusKind=0;
-    bool cloudPreferred=false,cloudAvailable=false,suppressCloud=false;
+    bool cloudPreferred=false,cloudAvailable=false,suppressCloud=false,cloudChangedByUser=false;
     winrt::event_token themeToken{};
     bool themeHooked=false;
     void clear_sensitive_ui_controls(){
