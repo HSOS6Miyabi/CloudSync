@@ -551,6 +551,10 @@ impl WpsSync {
                     .is_some_and(|f| f.id == hint.file_id && f.fver == hint.version),
                 "ordinary compatibility DTO identity differs; preserve pending revision"
             );
+            // A plain file without a provider checksum is proved by reading
+            // this exact version back. Transformed files stay pending.
+            let reads_back = actual_codec == Some("plain")
+                || !metadata_only_upload_revision(&self.db,&upload_revision.id)?;
             let uploaded = self.find_uploaded(
                 group_id,
                 parent_id,
@@ -559,26 +563,18 @@ impl WpsSync {
                 outcome.file.as_ref(),
                 stored_size,
                 &stored_sha1,
+                reads_back,
             )?;
-            // Fast path when WPS returns a matching 40-hex stored SHA-1;
-            // otherwise verify the uploaded object via bounded path-aware readback
-            // so plain files in workspaces with transforms enabled never strand
-            // in wps_upload_revision when WPS omits fsha on the initial listing.
             let checksum_ok = stored_sha1.len() == 40
                 && stored_sha1.bytes().all(|b| b.is_ascii_hexdigit())
                 && uploaded.fsha.eq_ignore_ascii_case(&stored_sha1);
             if !checksum_ok {
-                ensure!(!metadata_only_upload_revision(&self.db,&upload_revision.id)?,"WPS upload checksum missing; metadata-only revision remains pending for reconciliation");
-                let dl = self
-                    .client
-                    .observe_logical_for_path(group_id, uploaded.id, &path)
-                    .context("ordinary alternate upload readback failed; preserve pending revision")?;
-                ensure!(dl.group_id==group_id&&dl.file_id==uploaded.id&&dl.version==uploaded.fver,
-                    "ordinary alternate upload readback revision changed; preserve pending revision");
-                ensure!(
-                    dl.size == actual_size && dl.hash == actual_hash,
-                    "ordinary alternate upload readback differs; preserve pending revision"
-                );
+                ensure!(reads_back,"WPS upload checksum missing; metadata-only revision remains pending for reconciliation");
+                self.verify_ambiguous_upload(
+                    group_id, parent_id, &path, &remote_name, &uploaded,
+                    &actual_hash, actual_size, stored_size, &stored_sha1,
+                )
+                .context("ordinary alternate upload readback failed; preserve pending revision")?;
             }
             uploaded
         };
