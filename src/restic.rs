@@ -1112,6 +1112,56 @@ mod tests{
     use super::*;
     #[cfg(windows)]
     #[test]
+    fn full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop()->Result<()>{
+        use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+        use windows_sys::Win32::{Foundation::CloseHandle,System::Memory::{
+            CreateFileMappingW,MapViewOfFile,FlushViewOfFile,UnmapViewOfFile,PAGE_READWRITE,FILE_MAP_WRITE}};
+        const M:usize=1024*1024;const LEN:usize=512*M;
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("source");let state=t.path().join("state");
+        fs::create_dir(&root)?;
+        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([
+            ("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="isolated-restic-mmap-repository";
+        init(&config,password)?;
+        let path=root.join("mapped.bin");
+        let mut writer=fs::OpenOptions::new().create_new(true).read(true).write(true).share_mode(7).open(&path)?;
+        let block=vec![b'A';M];for _ in 0..LEN/M{writer.write_all(&block)?;}writer.sync_all()?;
+        let mapping=unsafe{CreateFileMappingW(writer.as_raw_handle() as _,std::ptr::null(),PAGE_READWRITE,0,0,std::ptr::null())};
+        ensure!(!mapping.is_null(),"fixture map failed");
+        let view=unsafe{MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,LEN)};
+        ensure!(!view.Value.is_null(),"fixture view failed");
+        struct MapGuard(windows_sys::Win32::Foundation::HANDLE,windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for MapGuard{fn drop(&mut self){unsafe{UnmapViewOfFile(self.1);CloseHandle(self.0);}}}
+        let mapped=MapGuard(mapping,view);
+        unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'B',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture flush");}
+        let old_stamp=path.metadata()?.modified()?;
+        let a=backup(&root,&state,&config,password,"mmap-proof")?.context("initial snapshot missing")?;
+        unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'C',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture flush changed");}
+        ensure!(path.metadata()?.modified()?==old_stamp&&path.metadata()?.len()==LEN as u64,
+            "fixture did not reproduce same-length/same-mtime mmap generation");
+        let b=backup(&root,&state,&config,password,"mmap-proof")?.context("metadata-only parent reused changed body")?;
+        assert_ne!(a.id,b.id);
+        assert!(backup(&root,&state,&config,password,"mmap-proof")?.is_none(),
+            "actual identical full body must not create duplicate snapshot");
+        assert_eq!(snapshots(&config,password)?.len(),2);
+        drop(mapped);drop(writer);
+        // Actual restored logical B3 using bounded repository range reads.
+        // No second complete raw file is constructed by the test.
+        let session=Session::open(&config,password,None)?;
+        for (id,byte) in [(&a.id,b'B'),(&b.id,b'C')]{
+            let mut actual=blake3::Hasher::new();let mut expected=blake3::Hasher::new();let block=vec![byte;M];
+            for off in (0..LEN).step_by(M){
+                let body=session.read_range(id,"workspace/mapped.bin",off as u64,M)?;
+                actual.update(&body);expected.update(&block);
+            }
+            assert_eq!(actual.finalize(),expected.finalize());
+        }
+        println!("RESTIC FULL same-metadata 512MiB mmap changed snapshot, exact same-tree no-op, both actual repository bodies verified B3");
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
     fn consumed_local_reader_proof_rejects_same_metadata_mixed_stream()->Result<()>{
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
         use windows_sys::Win32::{Foundation::CloseHandle,System::Memory::{
