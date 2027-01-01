@@ -2657,6 +2657,8 @@ fn decode_compression_bounded<R:Read,W:Write>(mode:CompressModeV2,mut input:R,ou
             let source:Box<dyn Read>=if let Some(hdr)=CsCompHeader::parse(&head[..head_len]){
                 ensure!(hdr.codec==mode,"CSCOMP codec mismatch in bounded decode");
                 expected_plain=Some(hdr.original_len);
+                // Stop at the stated length instead of finding out at the end.
+                out.limit=out.limit.min(hdr.original_len);
                 Box::new(input)
             }else{
                 Box::new(std::io::Cursor::new(head[..head_len].to_vec()).chain(input))

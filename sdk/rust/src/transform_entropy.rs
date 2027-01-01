@@ -659,9 +659,19 @@ pub fn decode_self_describing_file(
     let (source,mut input)=open_explicit_path_source(src,dst)?;
     let output=File::create(dst).with_context(||format!("create explicit decoded output {}",dst.display()))?;
     let writer=payload::Writer::new(&output,0)?;
-    let result=decode_self_describing_from(&mut input,source.len(),writer,crypt,expected_legacy)?;
+    let result=decode_self_describing_from(&mut input,source.len(),writer,crypt,expected_legacy,u64::MAX)?;
     input.finish(&source)?;output.sync_all()?;
     Ok(result)
+}
+
+/// A stream is decoded before its stored bytes are verified, so a damaged or
+/// hostile one must not fill the disk. CSCOMP states the decoded length. Old raw
+/// gzip cannot exceed this ratio; old raw zstd can, so the floor leaves room for
+/// real files that are almost empty.
+fn headerless_decoded_limit(stored_len: u64) -> u64 {
+    const DEFLATE_RATIO: u64 = 1032;
+    const FLOOR: u64 = 16 << 30;
+    stored_len.saturating_mul(DEFLATE_RATIO).max(FLOOR)
 }
 
 /// The same decoding for stored bytes that arrive as a stream, for example from
@@ -676,7 +686,8 @@ pub fn decode_self_describing_reader<R: Read, W: Write>(
     expected_legacy: Option<TransformEffectiveV2>,
 ) -> Result<(u64, &'static str)> {
     let mut stored = ExactStoredReader { input, remaining: stored_len, ended: false };
-    let result = decode_self_describing_from(&mut stored, stored_len, output, crypt, expected_legacy)?;
+    let limit = headerless_decoded_limit(stored_len);
+    let result = decode_self_describing_from(&mut stored, stored_len, output, crypt, expected_legacy, limit)?;
     stored.finish()?;
     Ok(result)
 }
@@ -687,6 +698,7 @@ fn decode_self_describing_from<R: Read, W: Write>(
     writer: W,
     crypt: Option<&RcloneCrypt>,
     expected_legacy: Option<TransformEffectiveV2>,
+    headerless_limit: u64,
 ) -> Result<(u64, &'static str)> {
     // The historical explicit-file API treats malformed reserved CSCOMP bytes as
     // raw unless a valid header or matching legacy compression signature is
@@ -700,6 +712,7 @@ fn decode_self_describing_from<R: Read, W: Write>(
             _=>CompressModeV2::Off,
         }
     };
+    let limit=|head:&[u8],mode|if mode==CompressModeV2::Off||CsCompHeader::parse(head).is_some(){u64::MAX}else{headerless_limit};
     let mut head=[0u8;CRYPT_HEADER_SIZE];let n=peek_header(&mut input,&mut head)?;
     let is_crypt=head[..n].starts_with(CRYPT_MAGIC);
     let replay=std::io::Cursor::new(&head[..n]).chain(&mut input);
@@ -707,13 +720,13 @@ fn decode_self_describing_from<R: Read, W: Write>(
         let key=crypt.context("encrypted object detected but no crypt key is configured")?;
         let mut decrypted=CryptDecodeReader::new(replay,key,stored_len)?;
         let mut inner=[0u8;CS_COMP_HEADER_SIZE];let n=peek_header(&mut decrypted,&mut inner)?;
-        let mode=detect(&inner[..n]);
-        let written=decode_compression_bounded(mode,std::io::Cursor::new(&inner[..n]).chain(&mut decrypted),writer,u64::MAX,27)?;
+        let mode=detect(&inner[..n]);let limit=limit(&inner[..n],mode);
+        let written=decode_compression_bounded(mode,std::io::Cursor::new(&inner[..n]).chain(&mut decrypted),writer,limit,27)?;
         let mut probe=[0u8;1];ensure!(decrypted.read(&mut probe)?==0&&decrypted.done&&!decrypted.failed,"unconsumed decrypted content");
         (written,mode)
     }else{
-        let mode=detect(&head[..n]);
-        (decode_compression_bounded(mode,replay,writer,u64::MAX,27)?,mode)
+        let mode=detect(&head[..n]);let limit=limit(&head[..n],mode);
+        (decode_compression_bounded(mode,replay,writer,limit,27)?,mode)
     };
     Ok((written,match (is_crypt,mode){
         (false,CompressModeV2::Off)=>"plain",(false,CompressModeV2::Gzip)=>"gzip",(false,CompressModeV2::Zstd)=>"zstd",
@@ -748,6 +761,52 @@ mod transform_entropy_tests {
             max_peak_bytes: stored as u64 + (2 << 20),
             max_zstd_window_log: 27,
         }
+    }
+
+    /// A few kilobytes that expand to 64 MiB must end at the allowed length.
+    #[test]
+    fn a_hostile_stream_stops_at_the_allowed_length() -> Result<()> {
+        const BOMB: u64 = 64 << 20;
+        const STATED: u64 = 1000;
+        struct Count(u64);
+        impl Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len() as u64;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let key = RcloneCrypt::new("synthetic-bomb-key", None)?;
+        for codec in [CompressModeV2::Gzip, CompressModeV2::Zstd] {
+            let zeros = || std::io::repeat(0).take(BOMB);
+            let mut raw = Vec::new();
+            match codec {
+                CompressModeV2::Gzip => { gzip_compress(zeros(), &mut raw, 9)?; }
+                _ => { zstd_compress(zeros(), &mut raw, 3)?; }
+            }
+            assert!(raw.len() < 100_000, "{codec:?}");
+            let mut framed = CsCompHeader { codec, original_len: STATED }.encode().to_vec();
+            framed.extend_from_slice(&raw);
+            let mut encrypted = Vec::new();
+            key.encrypt(&framed[..], &mut encrypted)?;
+            for stored in [&framed, &encrypted] {
+                let mut out = Count(0);
+                assert!(decode_self_describing_reader(&stored[..], stored.len() as u64, &mut out, Some(&key), None).is_err());
+                assert!(out.0 <= STATED, "{codec:?} wrote {}", out.0);
+            }
+            // Without a header the caller's limit counts.
+            let legacy = Some(TransformEffectiveV2 { encrypt: false, compress: codec });
+            let mut out = Count(0);
+            assert!(decode_self_describing_from(&mut &raw[..], raw.len() as u64, &mut out, None, legacy, STATED).is_err());
+            assert!(out.0 <= STATED, "{codec:?} wrote {}", out.0);
+            // The same old file is accepted while it stays below the limit.
+            let mut out = Count(0);
+            decode_self_describing_reader(&raw[..], raw.len() as u64, &mut out, None, legacy)?;
+            assert_eq!(out.0, BOMB);
+        }
+        Ok(())
     }
 
     #[test]
