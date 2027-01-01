@@ -5,7 +5,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     using State=processor_history_ui::State;
     using Capability=processor_history_ui::Capability;
     StackPanel root{nullptr};ToggleSwitch enable{nullptr};ComboBox strategy{nullptr};
-    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr};TextBox recentWindow{nullptr};TextBlock recentHint{nullptr};
+    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr};
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification;
     bool observationAvailable=false,qualificationAvailable=false;
@@ -21,15 +21,17 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         self->root.Children().Append(self->strategy);
         auto note=raw_text(hstring(tr_text(L"Even small edits retain the entire previous file, increasing redundancy and remote storage costs.",
                                           L"即使只做小幅编辑，也会保留完整的旧文件，可能产生大量冗余并占用远端存储。")),12);
-        note.TextWrapping(TextWrapping::Wrap);apply_secondary_foreground(note);self->root.Children().Append(note);
+        Automation::AutomationProperties::SetAutomationId(note,L"HistoryStorageCostNotice");note.TextWrapping(TextWrapping::Wrap);apply_secondary_foreground(note);self->root.Children().Append(note);
         auto scopeNote=raw_text(hstring(tr_text(L"History archives previous versions; recycle handles deleted current files. Permanently removing history never sends it to recycle. With provider-native recycle, packed files have neither history nor recycle; only member references are unlisted and garbage collected. With CloudSync-owned recycle, qualified packed history and trash use logical references, and physical reclamation waits for garbage collection.",
             L"历史归档旧版本，回收站处理已删除的当前文件。永久清理历史不会进入回收站。使用原生回收路径时，已打包文件不享有历史或回收站，仅移除成员引用并由垃圾回收释放空间。使用 CloudSync 自有回收路径时，已打包文件可按合资格逻辑引用记录历史和回收，物理空间等待垃圾回收才释放。")),12);
-        scopeNote.TextWrapping(TextWrapping::Wrap);apply_secondary_foreground(scopeNote);self->root.Children().Append(scopeNote);
+        Automation::AutomationProperties::SetAutomationId(scopeNote,L"HistoryPackingScopeNotice");scopeNote.TextWrapping(TextWrapping::Wrap);apply_secondary_foreground(scopeNote);self->root.Children().Append(scopeNote);
         self->maximum=TextBox();self->maximum.Header(box_value(hstring(tr_text(L"Maximum old versions per file",L"每个文件最多保留旧版本数"))));
         self->maximum.PlaceholderText(hstring(tr_text(L"10 when first enabled",L"首次开启时默认 10")));
         Automation::AutomationProperties::SetAutomationId(self->maximum,L"HistoryMaximumVersions");self->root.Children().Append(self->maximum);
         self->capabilities=raw_text(L"",12);self->capabilities.TextWrapping(TextWrapping::Wrap);
         Automation::AutomationProperties::SetAutomationId(self->capabilities,L"HistoryCapabilityStatus");self->root.Children().Append(self->capabilities);
+        self->inventoryStatus=raw_text(hstring(tr_text(L"No verified history inventory; this does not mean there are zero archives.",L"尚无已核验历史清单；这不表示归档为零。")),12);
+        self->inventoryStatus.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(self->inventoryStatus,L"HistoryInventoryStatus");self->root.Children().Append(self->inventoryStatus);
         self->manage=button(hstring(tr_text(L"Preview and delete all CloudSync history",L"预览并删除全部 CloudSync 历史")));
         Automation::AutomationProperties::SetAutomationId(self->manage,L"HistoryPurgePreview");self->root.Children().Append(self->manage);
         self->recentWindow=TextBox();self->recentWindow.Header(box_value(hstring(tr_text(L"Recent same-path history window (seconds)",L"近期同路径历史窗口（秒）"))));
@@ -39,6 +41,8 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         self->recentHint.TextWrapping(TextWrapping::Wrap);self->root.Children().Append(self->recentHint);
         self->observe=button(hstring(tr_text(L"Refresh history capability",L"刷新历史能力")));Automation::AutomationProperties::SetAutomationId(self->observe,L"HistoryObserveOwner");
         self->root.Children().Append(self->observe);
+        self->qualificationMaximum=TextBox();self->qualificationMaximum.Header(box_value(hstring(tr_text(L"Proposed test version limit (not saved)",L"拟测试版本上限（不保存）"))));
+        self->qualificationMaximum.Text(L"10");Automation::AutomationProperties::SetAutomationId(self->qualificationMaximum,L"HistoryQualificationMaximum");self->root.Children().Append(self->qualificationMaximum);
         self->qualify=button(hstring(tr_text(L"Verify this workspace capability",L"验证此工作区能力")));Automation::AutomationProperties::SetAutomationId(self->qualify,L"HistoryVerifyCapability");
         self->root.Children().Append(self->qualify);
         auto weak=self->weak_from_this();
@@ -51,8 +55,16 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
             live->requestPurgePreview();});
         self->load({}, {}, false);return self;
     }
+    void load_recent(std::optional<uint64_t> seconds,std::wstring_view status){
+        recentWindow.Text(hstring(std::to_wstring(seconds.value_or(3600))));recentWindow.IsEnabled(false);
+        if(status==L"active")recentHint.Text(hstring(tr_text(L"Qualified CloudSync-owned recycle and history combination active; window observed. Editing requires a qualified policy owner.",L"已核验 CloudSync 自有回收站与历史组合生效，已读取近期窗口；编辑须经过合资格策略 Owner。")));
+        else if(status==L"not_applicable_native")recentHint.Text(hstring(tr_text(L"Provider-native recycle does not use the recent window.",L"供应商原生回收不使用近期窗口。")));
+        else if(status==L"not_applicable_disabled")recentHint.Text(hstring(tr_text(L"Both CloudSync-owned recycle and history must be enabled; saved window retained.",L"须同时开启 CloudSync 自有回收站与历史；保留已保存窗口。")));
+        else recentHint.Text(hstring(tr_text(L"Combination is unqualified; no automatic reactivation.",L"组合尚未核验；不进行自动关联。")));
+    }
     void load(State const& current,Capability const& observed,bool qualified){
         committed=current;facts=observed;ownerQualified=qualified;loading=true;
+        if(!observed.observed)load_recent({},L"unqualified");
         enable.IsOn(current.enabled);strategy.SelectedIndex(current.strategy?0:-1);
         maximum.Text(current.maxVersions?hstring(std::to_wstring(*current.maxVersions)):hstring{});
         loading=false;refresh();
@@ -63,6 +75,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         maximum.IsEnabled(a.retention);manage.IsEnabled(a.purge&&bool(requestPurgePreview));
         observe.IsEnabled(!busy&&observationAvailable&&bool(requestObserve));
         qualify.IsEnabled(!busy&&qualificationAvailable&&bool(requestQualification));
+        qualificationMaximum.IsEnabled(qualify.IsEnabled());
         std::wstring message;
         if(!facts.observed)message=tr_text(L"Provider history capability has not been observed. No change can be applied.",L"尚未核验供应商历史能力，无法应用修改。");
         else if(facts.restic)message=tr_text(L"Restic uses its native snapshots; CloudSync history does not apply.",L"Restic 使用原生快照，不叠加 CloudSync 历史。");

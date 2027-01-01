@@ -4,9 +4,10 @@ struct RecyclePageControls{
     ToggleSwitch enabled{nullptr};ComboBox strategy{nullptr},originPicker{nullptr};
     TextBox days{nullptr},maxBytes{nullptr},deleteDelay{nullptr},historyWindow{nullptr},alternateName{nullptr};
     TextBlock status{nullptr},operationEvidence{nullptr},originEvidence{nullptr},inventory{nullptr},restoreHint{nullptr},historyWindowHint{nullptr};
-    ListView rows{nullptr};Button save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
+    ListView rows{nullptr};Button qualify{nullptr},save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
     recycle_settings_ui::Snapshot snapshot;
-    bool busy=false,loading=false;
+    bool busy=false,loading=false,qualificationSupported=false,qualificationUnknown=false;
+    recycle_settings_ui::Binding qualificationBinding;
     std::function<void()> observe,savePolicy,previewSelected,restoreSelected,previewErase,previewPurge;
 } recyclePage;
 uint64_t recyclePageEpoch=0;
@@ -34,6 +35,8 @@ void recycle_page_update_access(){
     p.historyWindow.IsEnabled(a.historyWindow&&bool(p.savePolicy));
     p.save.IsEnabled((a.policy||a.toggleOn||a.toggleOff)&&bool(p.savePolicy));
     p.refresh.IsEnabled(!p.busy&&bool(p.observe));
+    if(p.qualify)p.qualify.IsEnabled(!p.busy&&!p.qualificationUnknown&&p.qualificationSupported&&p.qualificationBinding.observed&&
+        p.snapshot.observed&&p.snapshot.ownerQualified&&!p.snapshot.canSelectManaged);
     // No current qualified origin inventory bridge exists. Origin selection
     // becomes interactive only with owner-scoped list callbacks; never infer
     // the historical origin from the selected deletion route.
@@ -203,7 +206,7 @@ winrt::fire_and_forget recycle_page_observe(){
     const auto generation=++recyclePageEpoch;
     const auto boundRoot=activeRoot.wstring(),boundState=activeState.wstring(),boundStorage=activeProcessorConfig;
     recyclePage.busy=true;recycle_page_update_access();
-    Snapshot decoded;
+    Snapshot decoded;Binding qualifiedBinding;bool qualifiedSupported=false;
     co_await winrt::resume_background();
     try{
         auto request=[&](wchar_t const* action){
@@ -291,6 +294,8 @@ winrt::fire_and_forget recycle_page_observe(){
         // positive capability as a complete inventory/approved mutation.
         decoded.view=View::Unavailable;decoded.completeInventory=false;decoded.policyEditable=false;
         decoded.observed=true;decoded.ownerQualified=true;
+        qualifiedSupported=*cg>0&&owner_qualification_ui::supports(result,owner_qualification_ui::Kind::Recycle);
+        if(qualifiedSupported)qualifiedBinding={boundRoot,boundState,boundStorage,{*cg,*rev,*split},true};
     }catch(...){decoded={};}
     co_await uiThread;
     if(quitting||rebuilding||generation!=recyclePageEpoch||!recyclePage.enabled)co_return;
@@ -298,7 +303,38 @@ winrt::fire_and_forget recycle_page_observe(){
     if(!child||activeRoot.wstring()!=boundRoot||activeState.wstring()!=boundState||activeProcessorConfig!=boundStorage){
         recycle_page_load({});co_return;
     }
+    recyclePage.qualificationSupported=qualifiedSupported;recyclePage.qualificationBinding=qualifiedBinding;
+    // A fresh successful owner observation is required after an unknown
+    // outcome. It grants neither automatic retry nor policy mutation.
+    if(decoded.observed)recyclePage.qualificationUnknown=false;
     recycle_page_load(decoded);
+}
+// One reusable owner-qualified transaction. The supplied capability comes
+// only from a fresh actual owner observation; no provider-name shortcut.
+winrt::fire_and_forget recycle_page_qualify(){
+    using namespace owner_qualification_ui;
+    auto lifetime=get_strong();auto& p=recyclePage;
+    if(quitting||rebuilding||p.busy||p.qualificationUnknown||!p.qualificationSupported||!p.snapshot.observed||
+       !p.snapshot.ownerQualified||p.snapshot.canSelectManaged)co_return;
+    const auto scope=p.qualificationBinding;const auto epoch=recyclePageEpoch;
+    auto current=[this,scope,epoch]{return !quitting&&!rebuilding&&epoch==recyclePageEpoch&&child&&activeRoot.wstring()==scope.root&&
+        activeState.wstring()==scope.state&&activeProcessorConfig==scope.storage&&recyclePage.qualificationBinding==scope;};
+    if(!current()||!valid_scope(scope))co_return;
+    Purpose purpose{Kind::Recycle,0,p.snapshot.policy.retentionDays,p.snapshot.policy.retentionMaxBytes};
+    if(!valid(purpose))co_return;
+    p.busy=true;recycle_page_update_access();
+    int32_t result=Held;
+    try{result=co_await verify(scope,purpose,settings.Content().try_as<FrameworkElement>(),current);}catch(...){result=owner_qualification_ui::Result::Unknown;}
+    if(!current()){
+        if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.qualificationSupported=false;recyclePage.qualificationBinding={};recycle_page_load({});}
+        co_return;
+    }
+    if(result==Qualified||result==owner_qualification_ui::Result::Unknown||result==Stale){
+        recyclePage.qualificationUnknown=result!=Qualified;recyclePage.qualificationSupported=false;
+        recyclePage.status.Text(hstring(result==Qualified?(ui::chinese()?L"合成能力验证通过；策略未变更。请重新核验工作区状态后再单独开启。":L"Synthetic capability verified. Policy unchanged. Re-observe before separately enabling."):
+            (ui::chinese()?L"验证结果未确认。请重新观察；不会自动重试或开启回收站。":L"Verification outcome unconfirmed. Re-observe; no automatic retry or enable.")));
+    }else if(result==Held)recyclePage.status.Text(hstring(ui::chinese()?L"能力预览不可用；未执行测试。":L"Capability preview unavailable; no test performed."));
+    recyclePage.busy=false;recycle_page_update_access();
 }
 StackPanel build_recycle_settings_page(){
     ++recyclePageEpoch;recyclePage=RecyclePageControls{};
@@ -329,6 +365,9 @@ StackPanel build_recycle_settings_page(){
     recyclePage.historyWindowHint=raw_text(L"",12);recyclePage.historyWindowHint.TextWrapping(TextWrapping::Wrap);
     Automation::AutomationProperties::SetAutomationId(recyclePage.historyWindowHint,L"HistoryRecentWindowApplicability");
     options.Children().Append(recyclePage.historyWindowHint);
+    recyclePage.qualify=button(label(L"Verify this workspace capability",L"验证此工作区能力"));
+    Automation::AutomationProperties::SetAutomationId(recyclePage.qualify,L"RecycleVerifyCapability");
+    options.Children().Append(recyclePage.qualify);
     auto explanation=raw_text(label(L"During the deletion delay a same-path rewrite replaces the current file without entering the recycle bin. History cleanup never enters recycle. With the provider-native route, packed files do not have history or recycle: member references are unlisted and garbage collected. With CloudSync-owned recycle, qualified packed history and trash use logical references, not copies of entire packs. Existing recycled items retain their original origin.",
         L"删除滞后期间同路径重写直接覆盖当前文件，不进入回收站。历史清理不进入回收站。使用原生回收路径时，已打包文件不享有历史或回收站，仅移除成员引用并由垃圾回收释放空间；使用 CloudSync 自有路径时，已打包文件可按合资格逻辑引用归档或回收，不复制整个包。已有回收项目保留原来源。"),12);
     explanation.TextWrapping(TextWrapping::Wrap);options.Children().Append(explanation);
@@ -364,6 +403,7 @@ StackPanel build_recycle_settings_page(){
     // initial layout is intentionally HOLD, not a fake empty/provider result.
     auto weak=get_weak();
     recyclePage.rows.SelectionChanged([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_update_access();});
+    recyclePage.qualify.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_qualify();});
     recyclePage.save.Click([weak](auto&&,auto&&){
         if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.savePolicy){
             if(!self->recycle_page_draft()){self->settings_message(ui::chinese()?L"保留限制、删除滞后或历史窗口无效。":L"Invalid retention limits, deletion delay or history window.",2);return;}

@@ -1,0 +1,99 @@
+// Actual embedded Preprocessors page in standard SmokeIsolation. Only the
+// presentation inputs and callbacks are synthetic; no real backend/owner.
+winrt::fire_and_forget smoke_history_settings_only(){
+    using namespace processor_history_ui;
+    auto lifetime=get_strong();winrt::apartment_context uiThread;
+    unsigned cases=0,stage=0,predicate=0,failed=0;UINT dpi=0;bool passed=false;
+    auto require=[&](bool ok){++predicate;if(!ok){failed=predicate;throw std::runtime_error("history fixture assertion");}};
+    try{
+        require(smoke&&smokeHistoryOnly&&!smokeDirectory.empty()&&profileId.starts_with(L"smoke-")&&!child&&fs::equivalent(fs::path(local_app_data()),smokeDirectory));
+        auto host=settings.Content().as<Grid>();
+        for(auto const& language:{std::wstring(L"en-US"),std::wstring(L"zh-CN")}){
+            ui::set_language(language);
+            for(int width:{940,640}){
+                fit_settings(settings,width,width==940?740:540);host.Children().Clear();
+                auto embedded=processor_policy_ui::build_embedded_page(settings);
+                auto state=embedded->state;auto panel=state->historyPanel;
+                // Make the actual configured surface visible; do not call
+                // refresh(), which would issue a real policy request.
+                state->workspace=smokeDirectory/L"history-synthetic-root";
+                state->stateDir=smokeDirectory/L"history-synthetic-state";
+                state->update_configured_visibility();
+                host.Children().Append(make_vertical_scroll(embedded->root));
+                stage=1;predicate=0;require(bool(panel));panel->enable.StartBringIntoView();
+                for(int i=0;i<50&&panel->enable.ActualWidth()<=0;++i){host.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(panel->enable.ActualWidth()>0);require(panel->strategy.ActualWidth()>0);
+                require(Automation::AutomationProperties::GetAutomationId(embedded->root)==L"PreprocessorsSettingsPage");
+                require(panel->root.Parent().try_as<Grid>()!=nullptr);
+                require(!panel->enable.IsOn()&&!panel->enable.IsEnabled());require(panel->strategy.Items().Size()==1&&panel->strategy.SelectedIndex()==0);
+                require(panel->maximum.Text().empty()&&!panel->maximum.IsEnabled());
+                require(!panel->manage.IsEnabled()&&!panel->qualify.IsEnabled()&&!panel->qualificationMaximum.IsEnabled());
+                auto inventory=std::wstring(panel->inventoryStatus.Text());
+                require(inventory.find(ui::chinese()?L"不表示归档为零":L"does not mean there are zero")!=std::wstring::npos);
+                auto packTitle=state->defaultPack.Header().try_as<TextBlock>();require(bool(packTitle));
+                require(std::wstring(packTitle.Text()).find(ui::chinese()?L"实验性特性":L"Experimental")!=std::wstring::npos);
+                auto scopeNotice=[&](){
+                    for(auto const& c:panel->root.Children())if(auto text=c.try_as<TextBlock>();text&&Automation::AutomationProperties::GetAutomationId(text)==L"HistoryPackingScopeNotice")return std::wstring(text.Text());
+                    return std::wstring{};
+                }();
+                require(scopeNotice.find(ui::chinese()?L"已打包文件不享有历史或回收站":L"packed files have neither history nor recycle")!=std::wstring::npos);++cases;
+                stage=2;predicate=0;
+                Capability native{true,false,true,true,true,NativeHistory::Native};
+                State off,on;on.enabled=true;on.maxVersions=10;
+                panel->load(off,native,false);require(!panel->enable.IsEnabled()&&!panel->manage.IsEnabled());
+                require(decide(off,on,native,false,false,false)==Decision::Hold);
+                // Only synthetic presentation authority, never production.
+                panel->load(off,native,true);require(panel->enable.IsEnabled()&&!panel->enable.IsOn());
+                require(decide(off,on,native,true,false,false)==Decision::NeedNativeConfirmation);
+                require(decide(off,on,native,true,true,false)==Decision::NeedRetentionPreview);
+                require(decide(off,on,native,true,true,true)==Decision::Ready);
+                require(!panel->committed.enabled);++cases;
+                stage=3;predicate=0;
+                unsigned purgePreview=0,probeRequests=0;
+                panel->requestPurgePreview=[&]{++purgePreview;};panel->load(off,native,true);
+                require(panel->manage.IsEnabled()&&!panel->enable.IsOn());
+                auto invoke=[](Button const& button){
+                    auto peer=Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(button);
+                    auto provider=peer.GetPattern(Automation::Peers::PatternInterface::Invoke).try_as<Automation::Provider::IInvokeProvider>();
+                    if(!provider)throw std::runtime_error("fixture invoke unavailable");provider.Invoke();
+                };
+                panel->manage.StartBringIntoView();host.UpdateLayout();invoke(panel->manage);
+                for(int i=0;i<50&&purgePreview==0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(purgePreview==1&&!panel->committed.enabled);
+                panel->requestPurgePreview={};panel->load(off,native,false);require(!panel->manage.IsEnabled());++cases;
+                stage=4;predicate=0;
+                panel->load_recent(3600,L"active");require(panel->recentWindow.Text()==L"3600"&&!panel->recentWindow.IsEnabled());
+                require(std::wstring(panel->recentHint.Text()).find(ui::chinese()?L"组合生效":L"combination active")!=std::wstring::npos);
+                panel->load_recent(7200,L"not_applicable_native");require(panel->recentWindow.Text()==L"7200"&&!panel->recentWindow.IsEnabled());
+                require(std::wstring(panel->recentHint.Text()).find(ui::chinese()?L"不使用近期窗口":L"does not use")!=std::wstring::npos);
+                panel->load_recent(7200,L"not_applicable_disabled");require(panel->recentWindow.Text()==L"7200"&&!panel->recentWindow.IsEnabled());
+                panel->load_recent(7200,L"unqualified");require(panel->recentWindow.Text()==L"7200"&&!panel->recentWindow.IsEnabled());++cases;
+                stage=5;predicate=0;
+                using namespace owner_qualification_ui;
+                panel->requestQualification=[&]{++probeRequests;};
+                auto absent=J::Parse(LR"({})"),positive=J::Parse(LR"({"qualification_preview_supported":true,"qualification_purposes":["history_move_and_archive"]})");
+                panel->qualificationAvailable=supports(absent,Kind::History);panel->refresh();
+                require(!panel->qualify.IsEnabled()&&!panel->qualificationMaximum.IsEnabled());
+                panel->qualificationAvailable=supports(positive,Kind::History);panel->refresh();
+                require(panel->qualify.IsEnabled()&&panel->qualificationMaximum.IsEnabled()&&panel->qualificationMaximum.Text()==L"10");
+                panel->qualificationMaximum.Text(L"17");
+                panel->qualify.StartBringIntoView();host.UpdateLayout();invoke(panel->qualify);
+                for(int i=0;i<50&&probeRequests==0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(probeRequests==1&&panel->qualificationMaximum.Text()==L"17"&&!panel->enable.IsOn()&&!panel->maximum.IsEnabled()&&panel->maximum.Text().empty()&&!panel->committed.maxVersions);
+                panel->requestQualification={};panel->qualificationAvailable=false;panel->refresh();require(!panel->qualify.IsEnabled());
+                state->closed=true;++state->requestEpoch;++cases;
+            }
+        }
+        stage=6;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==20&&dpi>0);passed=true;
+    }catch(...){trace("history settings fixture: fixed assertion failure");}
+    wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
+    if(n&&n<32768){
+        auto file=CreateFileW(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file!=INVALID_HANDLE_VALUE){
+            auto data=std::string(passed?"PASS:":"FAIL:")+" history_ui cases="+std::to_string(cases)+" stage="+std::to_string(stage)+" dpi="+std::to_string(dpi)+" predicate="+std::to_string(failed)+" last="+std::to_string(predicate)+"\n";
+            DWORD written=0;auto ok=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
+            CloseHandle(file);passed=passed&&ok;
+        }else passed=false;
+    }else passed=false;
+    smokePassed=passed;try{settings.Close();}catch(...){smokePassed=false;}Application::Current().Exit();
+}

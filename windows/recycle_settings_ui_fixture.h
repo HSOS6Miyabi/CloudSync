@@ -22,8 +22,30 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 v.enabled.StartBringIntoView();
                 for(int i=0;i<50&&(v.enabled.ActualWidth()<=0||v.strategy.ActualWidth()<=0);++i){host.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
                 require(v.enabled.ActualWidth()>0);require(v.strategy.ActualWidth()>0);
-                require(!v.enabled.IsEnabled());require(!v.save.IsEnabled());require(!v.purge.IsEnabled());require(!v.originPicker.IsEnabled());
+                require(!v.enabled.IsEnabled());require(!v.save.IsEnabled());require(!v.purge.IsEnabled());require(!v.originPicker.IsEnabled());require(v.qualify&&!v.qualify.IsEnabled());
                 require(v.strategy.SelectedIndex()==0);require(v.deleteDelay.Text()==L"4");require(v.historyWindow.Text()==L"3600");++cases;
+                // Exact synthetic readiness envelopes exercise the shared
+                // predicate and wire, never invoking the owner or a probe.
+                {
+                    using Q=owner_qualification_ui::Kind;
+                    using J=owner_qualification_ui::J;
+                    auto none=J::Parse(LR"({})");
+                    auto denied=J::Parse(LR"({"qualification_preview_supported":false,"qualification_purposes":["managed_recycle","history_move_and_archive"]})");
+                    auto history=J::Parse(LR"({"qualification_preview_supported":true,"qualification_purposes":["history_move_and_archive"]})");
+                    auto both=J::Parse(LR"({"qualification_preview_supported":true,"qualification_purposes":["managed_recycle","history_move_and_archive"]})");
+                    require(!owner_qualification_ui::supports(none,Q::Recycle)&&!owner_qualification_ui::supports(denied,Q::History));
+                    require(owner_qualification_ui::supports(history,Q::History)&&!owner_qualification_ui::supports(history,Q::Recycle));
+                    require(owner_qualification_ui::supports(both,Q::History)&&owner_qualification_ui::supports(both,Q::Recycle));
+                    owner_qualification_ui::Binding binding{L"synthetic-root",L"synthetic-state",L"synthetic-config",{1,2,3},true};
+                    owner_qualification_ui::Purpose proposed{Q::History,10,{},{}};
+                    auto preview=owner_qualification_ui::request(binding,proposed);
+                    require(preview.GetNamedString(L"action")==L"qualification-preview"&&!preview.HasKey(L"confirm_synthetic_probe")&&!preview.HasKey(L"qualification_preview_token"));
+                    auto confirm=owner_qualification_ui::request(binding,proposed,std::wstring(64,L'a'));
+                    require(confirm.GetNamedString(L"action")==L"qualification-confirm"&&confirm.GetNamedBoolean(L"confirm_synthetic_probe")&&confirm.GetNamedString(L"qualification_preview_token")==hstring(std::wstring(64,L'a')));
+                    auto purpose=preview.GetNamedObject(L"qualification_purpose");
+                    require(purpose.GetNamedString(L"purpose")==L"history_move_and_archive"&&purpose.GetNamedNumber(L"max_versions")==10);
+                    proposed.maxVersions=0;require(!owner_qualification_ui::valid(proposed));
+                }
                 // Synthetic scoped state mocked only at the presentation
                 // boundary, not a real provider or actual owner capability.
                 unsigned sent=0;v.savePolicy=[&]{++sent;};
