@@ -525,6 +525,23 @@ mod contract_tests {
         std::fs::remove_file(path)
     }
 
+    /// CI reports the time of this test for each system: it is the cost of
+    /// attaching a backend to a file, which dominates syncs of small files.
+    #[test]
+    fn thousands_of_small_files_in_a_row_release_their_handles() -> io::Result<()> {
+        let (path, file) = scratch("small")?;
+        Writer::new(&file, 0)?.write_all(b"small")?;
+        drop(file);
+        // macOS allows 256 open files per process by default.
+        for _ in 0..2000 {
+            let file = File::open(&path)?;
+            let mut data = Vec::new();
+            Reader::new(&file, 0)?.read_to_end(&mut data)?;
+            assert_eq!(data, b"small");
+        }
+        std::fs::remove_file(path)
+    }
+
     #[test]
     fn readers_outlive_the_file() -> io::Result<()> {
         let (path, file) = scratch("lifetime")?;
