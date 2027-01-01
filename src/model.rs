@@ -1562,6 +1562,7 @@ fn open_apply_alias_name(path:&Path)->std::io::Result<File>{
     o.open(path)
 }
 fn apply_alias_id(f:&File)->std::io::Result<(u64,[u8;16])>{
+    #[cfg(not(windows))]
     let invalid=||std::io::Error::new(std::io::ErrorKind::InvalidData,"Apply alias must be an ordinary exactly-two-link inode");
     #[cfg(windows)]{
         use std::os::windows::io::AsRawHandle;
@@ -1573,8 +1574,18 @@ fn apply_alias_id(f:&File)->std::io::Result<(u64,[u8;16])>{
             unsafe{GetFileInformationByHandleEx(h,FileIdInfo,(&mut id as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}==0{
             return Err(std::io::Error::last_os_error())
         }
-        if link.nNumberOfLinks!=2||link.dwFileAttributes&(0x10|0x40|0x400|0x1000|0x40000|0x100000|0x400000)!=0
-            ||id.VolumeSerialNumber==0||id.FileId.Identifier==[0;16]{return Err(invalid())}
+        // FILE_ATTRIBUTE_UNPINNED (0x100000) is only a Windows pin
+        // intention. It does not turn an otherwise ordinary data-bearing
+        // inode into a placeholder or imply recall. The shared StableSource
+        // still requires non-reparse/no-OFFLINE/no-RECALL actual data,
+        // exact two names/full native ID, whole B3 and unchanged proof.
+        // No exception for CF tags, unknown attributes or third links.
+        if link.nNumberOfLinks!=2||link.dwFileAttributes&(0x10|0x40|0x400|0x1000|0x40000|0x400000)!=0
+            ||id.VolumeSerialNumber==0||id.FileId.Identifier==[0;16]{
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,format!(
+                "Apply alias must be an ordinary exactly-two-link inode (links={}, attrs=0x{:08x}, native_id_present={})",
+                link.nNumberOfLinks,link.dwFileAttributes,id.VolumeSerialNumber!=0&&id.FileId.Identifier!=[0;16])))
+        }
         Ok((id.VolumeSerialNumber,id.FileId.Identifier))
     }
     #[cfg(unix)]{
@@ -1586,6 +1597,40 @@ fn apply_alias_id(f:&File)->std::io::Result<(u64,[u8;16])>{
     }
     #[cfg(not(any(windows,unix)))]{let _=f;Err(invalid())}
 }
+#[cfg(all(test,windows))]
+#[test]
+fn native_ordinary_apply_alias_unpinned_without_reparse_is_not_recall_or_third_link()->Result<()>{
+    use std::os::windows::{ffi::OsStrExt,fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW,FILE_ATTRIBUTE_UNPINNED,FILE_ATTRIBUTE_PINNED,FILE_ATTRIBUTE_NORMAL};
+    let t=tempfile::tempdir()?;
+    let root=t.path().join("root");fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&t.path().join("state"))?;
+    let name="item.bin";
+    let payload=b"owned unpinned ordinary exact two names";
+    let new=manifest(&payload[..])?.entry();
+    let stage_name=format!("download-{}",digest(format!("{name}\0{}",new.hash).as_bytes()));
+    let stage=w.work.join(&stage_name);let target=w.root.join(name);
+    fs::write(&stage,payload)?;
+    fs::hard_link(&stage,&target)?;
+    // Real NTFS metadata only on a newly created synthetic file. A host
+    // which cannot set the ordinary UNPINNED flag fails qualification.
+    let before=fs::symlink_metadata(&stage)?.file_attributes();
+    let wide=stage.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let attrs=(before&!(FILE_ATTRIBUTE_PINNED|FILE_ATTRIBUTE_NORMAL))|FILE_ATTRIBUTE_UNPINNED;
+    ensure!(unsafe{SetFileAttributesW(wide.as_ptr(),attrs)}!=0,"ordinary native UNPINNED fixture unavailable: {}",std::io::Error::last_os_error());
+    let actual=fs::symlink_metadata(&target)?.file_attributes();
+    ensure!(actual&FILE_ATTRIBUTE_UNPINNED!=0&&actual&(0x400|0x1000|0x40000|0x400000)==0,
+        "ordinary native UNPINNED fixture not exact, attrs=0x{actual:08x}");
+    let apply=Apply{path:name.into(),old:Entry::default(),new,stage:stage_name,backup:String::new()};
+    let seen=w.inspect_apply_destination(&apply)?;
+    assert!(seen.same(&apply.new));
+    assert_eq!(apply_alias_id(&open_apply_alias_name(&target)?)?,apply_alias_id(&open_apply_alias_name(&stage)?)?);
+    let foreign=t.path().join("third.bin");fs::hard_link(&target,&foreign)?;
+    assert!(w.inspect_apply_destination(&apply).is_err(),"a third native link must never qualify");
+    assert_eq!(fs::read(&foreign)?,payload);
+    Ok(())
+}
+
 #[cfg(any(windows,test))]
 fn fresh_server_restore_history_scope_matches(a:&Apply)->bool{
     valid_path(&a.path)&&a.old.kind=="file"&&a.new.kind=="file"&&
