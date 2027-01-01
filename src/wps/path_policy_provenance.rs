@@ -162,6 +162,13 @@ impl StreamIdentity {
     /// immutable file handle/root and enforce quota; this is no path reopen.
     pub(crate) fn observe<R: Read + Seek>(held: &mut R, expected_size: u64) -> Result<Self> {
         held.seek(SeekFrom::Start(0))?;
+        let observed=Self::observe_from_start(held,expected_size)?;
+        held.seek(SeekFrom::Start(0))?;
+        Ok(observed)
+    }
+    /// Positional IOCP readers are freshly created at offset zero and do
+    /// not implement Seek. Preserve the same full digest/extent/EOF proof.
+    pub(crate) fn observe_from_start<R:Read>(held:&mut R,expected_size:u64)->Result<Self>{
         let mut b3 = blake3::Hasher::new();
         let mut s1 = Sha1::new();
         let mut remaining = expected_size;
@@ -175,7 +182,6 @@ impl StreamIdentity {
         }
         let mut tail = [0u8; 1];
         ensure!(held.read(&mut tail)? == 0, "WPS held stream longer than expected");
-        held.seek(SeekFrom::Start(0))?;
         Ok(Self { size: expected_size, blake3: b3.finalize().to_hex().to_string(), sha1: ::hex::encode(s1.finalize()) })
     }
     fn matches_listing(&self, remote: &RemoteStamp) -> Result<()> {
@@ -266,6 +272,15 @@ impl PathPolicyReceipt {
         ensure!(StreamIdentity::observe(held, self.clear.size)? == self.clear,
             "WPS decoded logical digest differs from codec provenance");
         Ok(())
+    }
+    /// Same complete logical proof for a freshly positioned reader over the
+    /// caller-held final inode. No reopen or unchecked cursor reset.
+    pub(crate) fn verify_logical_from_start<R:Read>(
+        &self,scope:&FreshScopeProjection,policy:&TransformPolicyV2,path:&str,current:&RemoteStamp,held:&mut R,
+    )->Result<()> {
+        self.validate_current(scope,policy,path,current)?;
+        ensure!(StreamIdentity::observe_from_start(held,self.clear.size)?==self.clear,
+            "WPS decoded logical digest differs from codec provenance");Ok(())
     }
     /// Combined bounded decode proof for the same caller-held wire reader and
     /// fresh private output stage. Does not publish or alter a destination

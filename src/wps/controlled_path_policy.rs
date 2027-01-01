@@ -1161,11 +1161,11 @@ pub fn read_controlled_file(
     let (_,wire_magic)=observe_controlled_wire(&raw_client,&current_stamp,Some(receipt.wire()))?;
     #[cfg(windows)]
     publish_controlled_output(output_file,|stage|{
-        ensure!(decode_controlled_wire(&raw_client,&scope,&ctrl.policy,projected_path,&current_stamp,&receipt,&mut *stage)?==wire_magic,
+        ensure!(decode_controlled_wire(&raw_client,&scope,&ctrl.policy,projected_path,&current_stamp,&receipt,stage.writer())?==wire_magic,
             "WPS controlled wire header changed during replay");
         // Independent physical readback of the same final inode; no copy.
         stage.sync_all()?;
-        receipt.verify_logical(&scope,&ctrl.policy,projected_path,&current_stamp,stage)?;
+        receipt.verify_logical_from_start(&scope,&ctrl.policy,projected_path,&current_stamp,&mut stage.reader())?;
         requalify_controlled_path(&ctrl,&owner,&scope,projected_path,&current_stamp)?;
         ensure!(query_pending_revision(&conn,projected_path,ctrl.group,None,None,None)?.is_none(),
             "WPS controlled read now has an unconfirmed upload; final publication held");
@@ -1890,7 +1890,7 @@ fn controlled_output_uses_one_final_inode_and_never_overwrites()->Result<()>{
     publish_controlled_output(&output,|stage|{
         crate::managed_local_security::private_file_locked(stage)?;
         original_id=crate::managed_local_security::locked_id(stage)?;
-        stage.write_all(b"synthetic exact final bytes")?;Ok(())
+        stage.writer().write_all(b"synthetic exact final bytes")?;Ok(())
     })?;
     assert_eq!(crate::managed_local_security::identity(&output,false)?,original_id);
     crate::managed_local_security::private_file(&output)?;
@@ -1899,6 +1899,6 @@ fn controlled_output_uses_one_final_inode_and_never_overwrites()->Result<()>{
     assert!(publish_controlled_output(&output,|_|panic!("occupied final must not invoke visitor")).is_err());
     assert_eq!(fs::read(&output)?,b"synthetic exact final bytes");
     let failed=parent.join("failed-read.bin");
-    assert!(publish_controlled_output(&failed,|stage|{stage.write_all(b"unverified fixture")?;bail!("synthetic verification hold")}).is_err());
+    assert!(publish_controlled_output(&failed,|stage|{stage.writer().write_all(b"unverified fixture")?;bail!("synthetic verification hold")}).is_err());
     assert!(!failed.exists());assert_eq!(fs::read_dir(&parent)?.count(),1,"failed private owned stage removed");Ok(())
 }
