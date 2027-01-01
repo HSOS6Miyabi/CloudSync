@@ -141,6 +141,29 @@ impl RemoteDeleteDelay{
  }
  /// Indexed read for restart/reappearance, including when the index row
  /// is already absent. Phase 0/1 are explicitly not terminal receipts.
+ /// Indexed bounded recovery census. The existing due index is keyed
+ /// by scope/owner/phase/due/path; no whole-workspace scan or per-file poll.
+ /// Return original spelling, not the normalized guard. Any malformed or
+ /// unlinked confirmed record is HOLD, not an empty list.
+ pub(crate) fn pending_group_projection_paths(&self,limit:usize)->Result<Vec<String>>{
+  ensure!((1..=256).contains(&limit),"confirmed delete projection query limit");
+  let mut stmt=self.conn.prepare("SELECT path_guard,raw,b3,group_op,dispatch_proof,final_proof FROM remote_delete_delay WHERE scope=?1 AND owner=?2 AND phase=2 ORDER BY due_ms,path_guard LIMIT ?3")?;
+  let rows=stmt.query_map(params![h(self.scope),h(self.owner),limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?)))?;
+  let mut out=Vec::new();
+  for row in rows{let(guard,raw,b3,op,dispatch,proof)=row?;
+   let intent=decode(&raw,&b3)?;
+   ensure!(intent.relative.to_lowercase()==guard&&op.is_some_and(|o|o.len()==32&&o.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))&&dispatch.is_some_and(|x|blake3::Hash::from_hex(x).is_ok())&&proof.is_some_and(|x|blake3::Hash::from_hex(x).is_ok()),"confirmed delay projection evidence malformed");
+   out.push(intent.relative);
+  }
+  Ok(out)
+ }
+ /// Active owner invokes only after exhausting bounded confirmed projection
+ /// recovery. Unarmed waiting rows keep their frozen due time; all unknown
+ /// armed/confirmed rows, incomplete group/history and legacy schema HOLD.
+ /// This never licenses provider dispatch or policy change by itself.
+ pub(crate) fn require_runtime_management_settled(&self)->Result<()>{
+  require_remote_management_policy_transition_settled(&self.conn,self.scope,self.owner,true)
+ }
  pub(crate) fn confirmed_group_projection(&self,relative:&str)->Result<Option<ConfirmedGroupProjection>>{
   let row:Option<(String,Vec<u8>,String,i64,Option<String>,Option<String>,Option<String>)>=self.conn.query_row("SELECT owner,raw,b3,phase,group_op,dispatch_proof,final_proof FROM remote_delete_delay WHERE scope=?1 AND path_guard=?2",params![h(self.scope),relative.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
   let Some((owner,raw,b3,phase,op,dispatch,proof))=row else{return Ok(None)};
@@ -162,7 +185,7 @@ impl RemoteDeleteDelay{
  pub(crate) fn settle_projected(&mut self,intent:&PendingDeleteIntent,actual_receipt:[u8;32],index_projection_proof:[u8;32])->Result<()>{
   ensure!(actual_receipt!=[0;32]&&index_projection_proof!=[0;32],"delete delay projection missing");
   let(raw,b3)=intent.wire()?;
-  ensure!(self.conn.execute("DELETE FROM remote_delete_delay WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND raw=?4 AND b3=?5 AND phase=2 AND final_proof=?6",params![h(self.scope),h(self.owner),intent.relative.to_lowercase(),raw,b3,h(actual_receipt)])?==1,"delete delay projection CAS refused");Ok(())
+  ensure!(self.conn.execute("DELETE FROM remote_delete_delay WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND raw=?4 AND b3=?5 AND phase=2 AND final_proof=?6 AND group_op IS NULL",params![h(self.scope),h(self.owner),intent.relative.to_lowercase(),raw,b3,h(actual_receipt)])?==1,"delete delay projection CAS refused");Ok(())
  }
 }
 
@@ -243,7 +266,17 @@ mod contract_tests{
   assert_eq!(delay.observe_reappeared(&a,[9;32])?,Reappeared::ConfirmedDeletionNewOrRecentLogical);
   assert!(require_delay_policy_transition_settled(&delay.conn,scope,owner,true).is_err());
   assert!(delay.settle_projected(&a,[8;32],[7;32]).is_err());
-  delay.settle_projected(&a,proof,[7;32])?;
+  assert!(delay.settle_projected(&a,proof,[7;32]).is_err(),"linked group must not use generic projection");
+  assert_eq!(delay.pending_group_projection_paths(1)?,vec![a.relative.clone()]);
+  assert!(delay.pending_group_projection_paths(0).is_err());
+  assert!(delay.require_runtime_management_settled().is_err());
+  let projection=delay.confirmed_group_projection(&a.relative)?.context("confirmed projection fixture")?;
+  assert_eq!(projection.intent(),&a);assert_eq!(projection.op(),op);assert_eq!(projection.proof(),proof);
+  // Isolated delay SQL link fixture, not a real group/native receipt.
+  // Product callers must separately verify the actual group journal.
+  delay.settle_projected_group(&projection,[7;32])?;
+  assert!(delay.pending_group_projection_paths(1)?.is_empty());
+  assert!(delay.require_runtime_management_settled().is_ok());
   assert!(require_delay_policy_transition_settled(&delay.conn,scope,owner,false).is_ok());Ok(())
  }
 }

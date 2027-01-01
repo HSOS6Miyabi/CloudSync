@@ -20,23 +20,42 @@ pub(super) fn require_no_pending_projection(conn:&Connection,scope:[u8;32],owner
  let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_replace_projection WHERE scope=?1 AND path_guard=?2 AND (owner<>?3 OR projected IS NULL)) OR EXISTS(SELECT 1 FROM remote_history_intent i LEFT JOIN remote_history_replace_projection p ON p.scope=i.scope AND p.op=i.op WHERE i.scope=?1 AND i.path_guard=?2 AND i.phase=4 AND p.op IS NULL)",params![hex(scope),relative.to_lowercase(),hex(owner)],|r|r.get(0))?;
  ensure!(!pending,"history replacement index projection unresolved; HOLD");Ok(())
 }
-pub(crate) struct ConfirmedHistoryProjection{scope:[u8;32],owner:[u8;32],op:String,prior:crate::remote_history_logical_identity::LogicalIdentity,current:crate::remote_history_logical_identity::LogicalIdentity,publication:VerifiedReplacement}
+pub(crate) struct ConfirmedHistoryProjection{scope:[u8;32],owner:[u8;32],op:String,prior:crate::remote_history_logical_identity::LogicalIdentity,current:crate::remote_history_logical_identity::LogicalIdentity,publication:VerifiedReplacement,source:ReplacementSourcePlan}
 impl ConfirmedHistoryProjection{
  pub(crate) fn op(&self)->&str{&self.op}
  pub(crate) fn prior(&self)->&crate::remote_history_logical_identity::LogicalIdentity{&self.prior}
  pub(crate) fn current(&self)->&crate::remote_history_logical_identity::LogicalIdentity{&self.current}
  pub(crate) fn publication(&self)->&VerifiedReplacement{&self.publication}
+ pub(crate) fn source(&self)->&ReplacementSourcePlan{&self.source}
 }
 impl HistoryJournal{
+ /// Pending projection discovery uses the partial unique index; only
+ /// explicitly durable unsettled operations are visited, never live files.
+ /// A LEFT JOIN makes orphaned receipt links fail closed, not disappear.
+ pub(crate) fn pending_history_projection_paths(&self,limit:usize)->Result<Vec<String>>{
+  ensure!((1..=256).contains(&limit),"history projection query limit");
+  let mut stmt=self.conn.prepare("SELECT p.path_guard,p.owner,p.op,p.terminal,i.raw,i.b3,i.phase,i.final_proof FROM remote_history_replace_projection p LEFT JOIN remote_history_intent i ON i.scope=p.scope AND i.op=p.op WHERE p.scope=?1 AND p.projected IS NULL ORDER BY p.path_guard LIMIT ?2")?;
+  let rows=stmt.query_map(params![hex(self.scope),limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<Vec<u8>>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,Option<String>>(7)?)))?;
+  let mut out=Vec::new();
+  for row in rows{let(guard,owner,op,terminal,raw,b3,phase,proof)=row?;
+   ensure!(owner==hex(self.owner)&&op_id(&op)&&phase==Some(4)&&proof.as_ref()==Some(&terminal)&&blake3::Hash::from_hex(&terminal).is_ok(),"history projection link differs");
+   let intent:ArchiveIntent=decode(&raw.context("history projection intent absent")?,&b3.context("history projection intent digest absent")?)?;
+   ensure!(intent.original_relative.to_lowercase()==guard,"history projection logical path differs");
+   out.push(intent.original_relative);
+  }
+  Ok(out)
+ }
  pub(crate) fn confirmed_history_projection(&self,relative:&str)->Result<Option<ConfirmedHistoryProjection>>{
-  let row:Option<(String,String,String,u64,String,Vec<u8>,String)>=self.conn.query_row("SELECT p.owner,p.op,p.logical_id,p.sequence,p.terminal,s.receipt,s.receipt_b3 FROM remote_history_replace_projection p JOIN remote_history_replace_source s ON s.scope=p.scope AND s.owner=p.owner AND s.op=p.op JOIN remote_history_intent i ON i.scope=p.scope AND i.op=p.op WHERE p.scope=?1 AND p.path_guard=?2 AND p.projected IS NULL AND i.phase=4 AND i.final_proof=p.terminal",params![hex(self.scope),relative.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
-  let Some((owner,op,id,seq,terminal,raw,b3))=row else{require_no_pending_projection(&self.conn,self.scope,self.owner,relative)?;return Ok(None)};
+  let row:Option<(String,String,String,u64,String,Vec<u8>,String,Vec<u8>,String)>=self.conn.query_row("SELECT p.owner,p.op,p.logical_id,p.sequence,p.terminal,s.receipt,s.receipt_b3,s.raw,s.b3 FROM remote_history_replace_projection p JOIN remote_history_replace_source s ON s.scope=p.scope AND s.owner=p.owner AND s.op=p.op JOIN remote_history_intent i ON i.scope=p.scope AND i.op=p.op WHERE p.scope=?1 AND p.path_guard=?2 AND p.projected IS NULL AND i.phase=4 AND i.final_proof=p.terminal",params![hex(self.scope),relative.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional()?;
+  let Some((owner,op,id,seq,terminal,raw,b3,source_raw,source_b3))=row else{require_no_pending_projection(&self.conn,self.scope,self.owner,relative)?;return Ok(None)};
   ensure!(owner==hex(self.owner),"replacement projection owner differs");
   let logical_id=*blake3::Hash::from_hex(id)?.as_bytes();let proof=*blake3::Hash::from_hex(terminal)?.as_bytes();
   let publication:VerifiedReplacement=decode(&raw,&b3)?;
+  let source:ReplacementSourcePlan=decode(&source_raw,&source_b3)?;
+  ensure!(source.logical_id==logical_id&&source.relative==relative&&identity(&source.native_source_identity)&&source.source_proof!=[0;32]&&source.logical_bytes==publication.logical_bytes&&source.logical_blake3==publication.logical_blake3,"replacement projection retained source proof differs");
   let(prior,current)=crate::remote_history_logical_identity::require_settled_replace(&self.conn,self.scope,self.owner,logical_id,seq,proof)?;
   ensure!(prior.member.logical_relative==relative&&publication.logical_id==logical_id&&publication.exact_publication_proof==proof&&publication.membership()?==current.member,"replacement projection membership differs");
-  Ok(Some(ConfirmedHistoryProjection{scope:self.scope,owner:self.owner,op,prior,current,publication}))
+  Ok(Some(ConfirmedHistoryProjection{scope:self.scope,owner:self.owner,op,prior,current,publication,source}))
  }
  pub(crate) fn settle_history_projected(&mut self,ticket:&ConfirmedHistoryProjection,index_projection_proof:[u8;32])->Result<()>{
   ensure!(ticket.scope==self.scope&&ticket.owner==self.owner&&index_projection_proof!=[0;32],"replacement projection owner/proof differs");
