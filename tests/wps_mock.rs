@@ -3524,6 +3524,7 @@ fn owned_local_delete_rechecks_one_scan_remote_omission() {
 /// removes the local file (delete_local=true); both settle into a stable state.
 /// A change of the same size that could not be stored is still missing. It must
 /// come again, and a later local edit must not replace it.
+#[cfg(debug_assertions)]
 #[test]
 fn a_same_size_change_that_failed_locally_is_not_taken_as_received() {
     use cloudsync_transfer_io::fault::{arm, Fault};
@@ -3533,6 +3534,7 @@ fn a_same_size_change_that_failed_locally_is_not_taken_as_received() {
     });
 }
 
+#[cfg(debug_assertions)]
 #[cfg(windows)]
 #[test]
 fn a_change_refused_by_another_program_arrives_once_it_closes_the_file() {

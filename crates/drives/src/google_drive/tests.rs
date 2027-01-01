@@ -682,6 +682,7 @@ fn pass_with(f: &Fixture, transforms: Option<&cloudsync_base::storage_transforms
 
 /// The limit leaves room for the decoded file and nothing else: not for the
 /// stored bytes, not for a second decoded copy.
+#[cfg(debug_assertions)]
 #[test]
 fn a_processed_download_writes_the_file_only_once() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
@@ -701,6 +702,7 @@ fn a_processed_download_writes_the_file_only_once() -> Result<()> {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_disk_fault_keeps_the_old_file_and_a_retry_succeeds() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
@@ -757,6 +759,7 @@ fn a_download_without_the_right_key_keeps_the_old_file() -> Result<()> {
 
 /// A change of the same size that could not be stored is still missing. It must
 /// come again, and a later local edit must not replace it.
+#[cfg(debug_assertions)]
 #[test]
 fn a_same_size_change_that_failed_locally_is_not_taken_as_received() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
