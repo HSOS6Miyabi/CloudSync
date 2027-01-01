@@ -268,10 +268,12 @@ pub struct Snapshot{
     pub id:String,pub time:String,pub hostname:String,pub label:String,pub paths:Vec<String>,
     pub added_bytes:Option<u64>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub changed_paths:Option<Vec<String>>,
+    /// Present if files were on hold: says that the snapshot is incomplete and names them.
+    #[serde(default,skip_serializing_if="Option::is_none")]pub description:Option<String>,
 }
 fn snapshot(s:&SnapshotFile)->Snapshot{
     Snapshot{id:s.id.to_hex().as_str().into(),time:s.time.to_string(),hostname:s.hostname.clone(),label:s.label.clone(),paths:s.paths.iter().cloned().collect(),
-        added_bytes:s.summary.as_ref().map(|v|v.data_added_packed),changed_paths:None}
+        added_bytes:s.summary.as_ref().map(|v|v.data_added_packed),changed_paths:None,description:s.description.clone()}
 }
 pub fn snapshots(config:&Config,password:&str)->Result<Vec<Snapshot>>{
     let (repo,_lock)=open(config,password,None)?;
@@ -652,8 +654,65 @@ impl Verification{
         Ok(())
     }
 }
-struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>,preserved:Option<Arc<tempfile::TempPath>>}
-struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>}
+/// Files with a hard link CloudSync did not create. The snapshot keeps the
+/// version of the one before it, or goes without the file, and says so.
+struct HeldFiles{
+    base:Option<(String,String)>,previous:Mutex<Option<SharedSession>>,
+    open:Box<dyn Fn()->Result<Session>+Send+Sync>,label:String,
+    /// Path, and whether the version before is in the snapshot.
+    files:Mutex<std::collections::BTreeMap<String,bool>>,
+}
+impl HeldFiles{
+    fn new(session:Option<SharedSession>,base:Option<(&str,&str)>,label:&str,open:impl Fn()->Result<Session>+Send+Sync+'static)->Arc<Self>{
+        Arc::new(Self{base:base.map(|(id,root)|(id.into(),root.into())),previous:Mutex::new(session),open:Box::new(open),label:label.into(),files:Default::default()})
+    }
+    fn hold(&self,path:&str)->Result<Option<(Node,SharedSession,Reference)>>{
+        let shared={
+            let mut previous=self.previous.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            match previous.as_ref(){Some(session)=>session.clone(),None=>previous.insert(Arc::new(Mutex::new((self.open)()?))).clone()}
+        };
+        let found={
+            let session=shared.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            let base=match &self.base{Some(base)=>Some(base.clone()),None=>session.latest(&self.label)?.map(|id|(id,"workspace".into()))};
+            match base{
+                Some((id,root))=>{
+                    let full=if root.is_empty(){path.to_owned()}else{format!("{root}/{path}")};
+                    let s=session.repo.get_snapshot_from_str(&id,|_|true)?;
+                    match session.node(&s,&full)?{
+                        Some(n) if n.is_file()=>Some((Reference::from_version(&session.repository_id(),&version(&s,&full,&n)?)?,n)),
+                        _=>None,
+                    }
+                }
+                None=>None,
+            }
+        };
+        if self.files.lock().map_err(|_|anyhow::anyhow!("held files unavailable"))?.insert(path.into(),found.is_some()).is_none(){
+            eprintln!("FILE ON HOLD {path}: {}; snapshot incomplete: {}",crate::upload_source::UploadSourceError::Linked,
+                if found.is_some(){"it keeps the previous version"}else{"the file is not in it"});
+        }
+        Ok(found.map(|(reference,node)|(node,shared,reference)))
+    }
+    fn description(&self)->Result<Option<String>>{
+        const NAMED:usize=20;
+        let files=self.files.lock().map_err(|_|anyhow::anyhow!("held files unavailable"))?;
+        if files.is_empty(){return Ok(None)}
+        let mut out=format!("Incomplete: {} file(s) on hold because of a hard link that CloudSync did not create.",files.len());
+        for (kept,title) in [(true,"Previous version kept"),(false,"Not in this snapshot")]{
+            let names:Vec<_>=files.iter().filter(|(_,v)|**v==kept).map(|(p,_)|p.as_str()).collect();
+            if names.is_empty(){continue}
+            out+=&format!(" {title}: {}",names[..names.len().min(NAMED)].join(", "));
+            if names.len()>NAMED{out+=&format!(" and {} more",names.len()-NAMED);}
+            out.push('.');
+        }
+        Ok(Some(out))
+    }
+}
+/// One open tells the identity and whether the file has another link.
+fn key_and_links(path:&Path,m:&fs::Metadata)->(String,u64){
+    File::open(path).ok().and_then(|f|model::history_handle_key(&f).ok()).unwrap_or_else(||(model::file_key(path,m),1))
+}
+struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>,preserved:Option<Arc<tempfile::TempPath>>,held:Arc<HeldFiles>}
+struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>,held:Arc<HeldFiles>}
 enum OpenKind{Local,Reference(SharedSession,Reference)}
 enum ReaderKind{Local(SourceReader),Reference(SharedSession,Reference)}
 struct CheckedOpen{inner:OpenKind,path:PathBuf,root:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,verify:Arc<Verification>}
@@ -772,7 +831,8 @@ impl Iterator for CheckedIter{
                 if rel.is_empty()||rel.split('/').any(|p|p.eq_ignore_ascii_case(model::WORK))||self.rules.excludes(&rel){return Ok(None)}
                 ensure!(model::valid_path(&rel),"unsupported source path");
                 let mut remote=None;
-                if crate::cloud::is_placeholder(&item.path){
+                let placeholder=crate::cloud::is_placeholder(&item.path);
+                if placeholder{
                     let session=self.session.as_ref().context("cloud workspace requires a connected repository")?;
                     if let Some(info)=crate::cloud::restic_placeholder(&item.path)?{
                         ensure!(info.reference.repository==session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repository_id(),"foreign repository placeholder");
@@ -790,8 +850,16 @@ impl Iterator for CheckedIter{
                 let open=if item.node.is_file(){
                     let m=fs::symlink_metadata(&item.path)?;
                     if !m.is_file()||m.len()!=item.node.meta.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    let (key,links)=if placeholder{(model::file_key(&item.path,&m),1)}else{key_and_links(&item.path,&m)};
+                    if links>1&&!crate::links::is_approved_hardlink(&item.path,&self.root){
+                        let Some((mut node,session,reference))=self.held.hold(&rel)? else{return Ok(None)};
+                        node.name=item.node.name.clone();
+                        let open=CheckedOpen{inner:OpenKind::Reference(session,reference),path:item.path.clone(),root:self.root.clone(),
+                            size:node.meta.size,stamp:None,key:String::new(),verify:self.verify.clone()};
+                        return Ok(Some(ReadSourceEntry{path:item.path,node,open:Some(open)}))
+                    }
                     let inner=match remote{Some(r)=>r,None=>{item.open.context("missing source reader")?;OpenKind::Local}};
-                    Some(CheckedOpen{inner,path:item.path.clone(),root:self.root.clone(),size:m.len(),stamp:Some(m.modified()?),key:model::file_key(&item.path,&m),verify:self.verify.clone()})
+                    Some(CheckedOpen{inner,path:item.path.clone(),root:self.root.clone(),size:m.len(),stamp:Some(m.modified()?),key,verify:self.verify.clone()})
                 }else{None};
                 Ok(Some(ReadSourceEntry{path:item.path,node:item.node,open}))
             })();
@@ -919,7 +987,7 @@ impl ReadSource for CheckedSource{
     type Iter=MergedIter;
     fn size(&self)->rc::RusticResult<Option<u64>>{Ok(None)}
     fn entries(&self)->Self::Iter{
-        let local=CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone(),session:self.session.clone()}.peekable();
+        let local=CheckedIter{inner:self.inner.entries(),root:self.root.clone(),rules:self.rules.clone(),verify:self.verify.clone(),session:self.session.clone(),held:self.held.clone()}.peekable();
         let (preserved,initial_error)=match (&self.preserved,&self.session){
             (Some(file),Some(session))=>match PreservedIter::open(file.clone(),self.root.clone(),session.clone(),self.verify.clone()){
                 Ok(iter)=>(Some(iter.peekable()),None),Err(e)=>(None,Some(err(e))),
@@ -1002,7 +1070,11 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
         (Some(session),Some(base))=>preserve_entries(w,&rules,session,base)?,
         _=>None,
     };
-    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone(),session,preserved};
+    let held={
+        let (config,store,password,cache)=(config.clone(),store.clone(),password.to_owned(),w.state.join("restic-cache"));
+        HeldFiles::new(session.clone(),base,label,move||Session::open_on_store(&config,store.clone(),&password,Some(&cache)))
+    };
+    let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone(),session,preserved,held:held.clone()};
     let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());sn.command=Some("CloudSync workspace backup".into());
     let mut snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
     w.verify()?;
@@ -1017,6 +1089,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     // Default Rustic grouping is hostname+label+paths. Reuse only the exact
     // prior group, or the explicitly named whole-workspace base. The initial
     // archive snapshot is private in the intercepted pending backend.
+    snap.description=held.description()?;
     let parent=if let Some((parent,"workspace"))=base{
         Some(repo.get_snapshot_from_str(parent,|_|true)?)
     }else{
@@ -1030,6 +1103,9 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
             return Ok(recovered)
         }
         snap.parent=Some(previous.id);snap.parents=vec![previous.id];
+    }
+    // The archiver has saved it without these.
+    if snap.parent.is_some()||snap.description.is_some(){
         pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
         repo.save_snapshots(vec![snap.clone()])?;
     }
@@ -1309,6 +1385,47 @@ mod tests{
         assert!(s.read_range(&b.id,"workspace/dir/remove.txt",0,1).is_err());
         assert_eq!(s.read_range(&b.id,"workspace/edit.txt",0,3).unwrap(),b"new");
         assert!(!root.join("dir").exists());
+    }
+    #[test]
+    fn a_foreign_hard_link_holds_only_its_own_file_in_a_snapshot()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir_all(root.join("dir"))?;
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="held-test";init(&config,password)?;
+        for (p,b) in [("dir/linked","one"),("other","one")]{fs::write(root.join(p),b)?;}
+        let read=|id:&str,p:&str,len:usize|Session::open(&config,password,None)?.read_range(id,&format!("workspace/{p}"),0,len);
+        let run=||backup(&root,&state,&config,password,"held");
+        assert_eq!(run()?.unwrap().description,None);
+        // A file that has a version keeps it, a new one is left out. Both are named.
+        fs::hard_link(root.join("dir/linked"),t.path().join("outside"))?;fs::write(t.path().join("outside"),"two")?;
+        fs::write(root.join("new"),"new")?;fs::hard_link(root.join("new"),t.path().join("outside new"))?;
+        fs::write(root.join("other"),"two")?;
+        let held=run()?.context("the other file was not saved")?;
+        assert_eq!((read(&held.id,"dir/linked",3)?,read(&held.id,"other",3)?),(b"one".to_vec(),b"two".to_vec()));
+        assert!(read(&held.id,"new",3).is_err());
+        let text="Incomplete: 2 file(s) on hold because of a hard link that CloudSync did not create. Previous version kept: dir/linked. Not in this snapshot: new.";
+        assert_eq!(held.description.as_deref(),Some(text));
+        assert_eq!(snapshots(&config,password)?[0].description.as_deref(),Some(text),"not recorded in the repository");
+        assert!(run()?.is_none(),"nothing changed");
+        // The same in a mounted or watched workspace, complete and incremental.
+        let w=Workspace::open(&root,&state)?;
+        let session=Arc::new(Mutex::new(Session::open(&config,password,None)?));
+        fs::write(root.join("other"),"three")?;
+        let full=backup_with_session(&w,&config,password,"held",Some(session),Some((&held.id,"workspace")))?.unwrap();
+        publication::acknowledge(&w,&full.id)?;
+        assert_eq!((read(&full.id,"dir/linked",3)?,full.description.as_deref()),(b"one".to_vec(),Some(text)));
+        let session=Arc::new(Mutex::new(Session::open(&config,password,None)?));
+        fs::write(root.join("other"),"four")?;
+        let paths=["dir/linked","new","other"].map(|p|(p.to_owned(),false)).into();
+        let part=backup_changed(&w,&config,"held",session,&full.id,&paths)?.unwrap();
+        publication::acknowledge(&w,&part.id)?;
+        assert_eq!((read(&part.id,"dir/linked",3)?,part.description.as_deref()),(b"one".to_vec(),Some(text)));
+        drop(w);
+        // Without the other links everything is saved again.
+        for p in ["outside","outside new"]{fs::remove_file(t.path().join(p))?;}
+        let whole=run()?.unwrap();
+        assert_eq!((read(&whole.id,"dir/linked",3)?,read(&whole.id,"new",3)?,whole.description),(b"two".to_vec(),b"new".to_vec(),None));
+        Ok(())
     }
     #[test]
     fn a_workspace_may_be_empty_between_snapshots(){

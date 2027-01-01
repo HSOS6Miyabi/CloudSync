@@ -85,7 +85,7 @@ mod tests{
         let w=Workspace::open(&root,&temp.path().join("state")).unwrap();
         let store=Store::Local(temp.path().join("repo"));fs::create_dir(temp.path().join("repo")).unwrap();
         let payload=b"authenticated snapshot bytes";let id=crypto::hash(payload);let path=format!("snapshots/{id}");
-        let snapshot=Snapshot{id:id.clone(),time:"time".into(),hostname:"test".into(),label:"test".into(),paths:vec!["workspace".into()],added_bytes:None,changed_paths:Some(vec!["a".into()])};
+        let snapshot=Snapshot{id:id.clone(),time:"time".into(),hostname:"test".into(),label:"test".into(),paths:vec!["workspace".into()],added_bytes:None,changed_paths:Some(vec!["a".into()]),description:None};
         publish(&w,&store,"repository","test",&path,payload,&snapshot,None).unwrap();
         assert!(publish(&w,&store,"repository","test",&path,payload,&snapshot,None).is_err());
         assert!(resume(&w,&store,"foreign","test",||Ok(None)).is_err());
@@ -105,7 +105,7 @@ mod tests{
         let dir=tmp.path().join("repo");fs::create_dir(&dir).unwrap();let store=Store::Local(dir);
         let bytes=b"verified candidate";let id=crypto::hash(bytes);let path=format!("snapshots/{id}");
         let old=crypto::hash(b"old");let newer=crypto::hash(b"newer");
-        let snapshot=Snapshot{id:id.clone(),time:"t".into(),hostname:"test".into(),label:"test".into(),paths:vec![],added_bytes:None,changed_paths:None};
+        let snapshot=Snapshot{id:id.clone(),time:"t".into(),hostname:"test".into(),label:"test".into(),paths:vec![],added_bytes:None,changed_paths:None,description:None};
         publish(&w,&store,"repo","test",&path,bytes,&snapshot,Some(Some(&old))).unwrap();
         assert!(resume(&w,&store,"repo","test",||panic!("published objects need no head lookup")).unwrap().is_some());
         store.delete_file(&path).unwrap();

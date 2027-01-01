@@ -1269,6 +1269,30 @@ mod tests{
         assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,2,3,Some(&token))?.status,PollStatus::CommittedFirst);
         Ok(())
     }
+    #[test]
+    fn a_foreign_hard_link_lets_the_worker_wait_without_writing()->Result<()>{
+        fn files(dir:&Path,out:&mut std::collections::BTreeMap<PathBuf,Vec<u8>>)->Result<()>{
+            for e in fs::read_dir(dir)?{let p=e?.path();if p.is_dir(){files(&p,out)?;}else{let b=fs::read(&p)?;out.insert(p,b);}}Ok(())
+        }
+        let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?.join("p");security::create_private(&base)?;
+        let(w,s,r)=(base.join("w"),base.join("s"),base.join("r"));
+        for d in [&w,&s]{security::create_private(d)?;}
+        let source=w.join("a.bin");let mut file=security::open_move_locked(&source,true)?;file.write_all(&[7;9000])?;file.sync_all()?;drop(file);
+        let secret="synthetic-v4-linked-source";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+        let(owner,key,codec)=open_owner(&s,secret)?;let path=fixed_path(&owner)?;initialize(&owner,&key,&path)?;
+        let control=Control::open(&owner,&key,&path)?;let(_,token)=control.claim()?;let token=token.context("linked fixture claim")?;drop(control);
+        let other=base.join("other-name.bin");fs::hard_link(&source,&other)?;
+        let inventory=||->Result<_>{let mut out=std::collections::BTreeMap::new();files(&r,&mut out)?;
+            let journal=s.join(JOURNAL);if journal.exists(){files(&journal,&mut out)?;}Ok(out)};
+        let before=inventory()?;ensure!(!before.is_empty(),"nothing to compare");
+        for poll in 1..=2{
+            assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,poll,3,Some(&token))?.status,PollStatus::SourceWaiting);
+            assert!(inventory()?==before,"a waiting poll wrote to the repository or the journal");
+        }
+        fs::remove_file(&other)?;
+        assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,3,3,Some(&token))?.status,PollStatus::CommittedFirst);
+        Ok(())
+    }
     fn rearm_later_fixture(generation:u64)->Result<()>{
         fn snapshot(root:&Path)->Result<std::collections::BTreeMap<PathBuf,String>>{
             fn walk(p:&Path,out:&mut std::collections::BTreeMap<PathBuf,String>)->Result<()>{

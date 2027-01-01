@@ -64,8 +64,8 @@ fn settle(poll:u32,generation:u64,result:Result<WatchEvent>,unchanged:bool,sourc
     }
 }
 fn source_waiting(error:&crate::upload_source::UploadSourceError)->bool{
-    use crate::upload_source::UploadSourceError::{Busy,Changed};
-    matches!(error,Busy|Changed)
+    use crate::upload_source::UploadSourceError::{Busy,Changed,Linked};
+    matches!(error,Busy|Changed|Linked)
 }
 fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,selected:&str,material:Option<&ContentKeyMaterial<'_>>,poll:u32,limit:u64,admission:Option<&control::Claim>)->Result<WatchEvent>{
     let(p,blob)=owner.profile.as_ref().context("V4 watch authenticated profile")?;
