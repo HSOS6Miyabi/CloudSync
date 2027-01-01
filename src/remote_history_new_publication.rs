@@ -100,3 +100,32 @@ impl HistoryJournal{
   tx.commit()?;Ok(())
  }
 }
+
+#[cfg(test)]
+#[test]
+fn first_new_publication_phase_arm_confirm_projection_and_no_replay()->Result<()>{
+ let d=tempfile::tempdir()?;let scope=[1;32];let owner=[2;32];
+ let c=cloudsync_workspace_state::open(d.path())?;
+ let mut journal=HistoryJournal::open(c,scope,owner)?;
+ let plan=NewPublicationPlan{relative:"new.txt".into(),stored_relative:"files/new.txt".into(),native_source_identity:"synthetic-source".into(),logical_bytes:12,logical_blake3:[3;32],source_proof:[4;32],absence_proof:[5;32]};
+ assert!(journal.pending_new_publication_projections(8)?.is_empty());
+ let t=journal.arm_first_new_publication("11111111111111111111111111111111",plan.clone())?;
+ assert!(journal.pending_new_publication_projections(8).is_err());
+ assert!(journal.arm_first_new_publication("22222222222222222222222222222222",plan.clone()).is_err());
+ // Metadata state-machine fixture only. Actual adapter must supply a held
+ // native post-close identity/extent/B3 receipt before invoking confirm.
+ let object=HistoryObjectReceipt{relative:"new.txt".into(),object_id:"synthetic-object".into(),object_version:"synthetic-generation".into(),stored_bytes:Some(12)};
+ let confirmed=journal.confirm_first_new_publication(t,object,[6;32])?;
+ assert_eq!(confirmed.current().sequence,1);
+ assert!(require_new_publication_settled(&journal.conn,scope,owner).is_err());
+ drop(journal);
+ let conn=cloudsync_workspace_state::open_existing(d.path())?;
+ let mut journal=HistoryJournal::open(conn,scope,owner)?;
+ let recovered=journal.pending_new_publication_projections(8)?;
+ assert_eq!(recovered.len(),1);assert_eq!(recovered[0].current(),confirmed.current());
+ journal.settle_new_publication_projected(&recovered[0],[7;32])?;
+ assert!(journal.pending_new_publication_projections(8)?.is_empty());
+ assert!(require_new_publication_settled(&journal.conn,scope,owner).is_ok());
+ assert!(journal.arm_first_new_publication("33333333333333333333333333333333",plan).is_err());
+ Ok(())
+}
