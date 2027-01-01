@@ -58,6 +58,8 @@ def select(files, hunks, full, moved=()):
     core = [{"os": system, "part": part} for system in systems
             for part in ("lib", "managed", "integration", "wps")
             if part != "managed" or system.startswith("windows")]
+    if code:
+        core.append({"os": "windows-latest", "part": "recycle"})
     if large_file:
         core.append({"os": "windows-latest", "part": "large-file"})
     return {

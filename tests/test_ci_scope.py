@@ -52,7 +52,7 @@ class Scope(unittest.TestCase):
         legs = select(["src/links.rs"], lambda name: "", False)["core"]
         parts = {system: [leg["part"] for leg in legs if leg["os"] == system] for system in BOTH}
         self.assertEqual(parts["ubuntu-latest"], ["lib", "integration", "wps"])
-        self.assertEqual(parts["windows-latest"], ["lib", "managed", "integration", "wps"])
+        self.assertEqual(parts["windows-latest"], ["lib", "managed", "integration", "wps", "recycle"])
 
     def test_large_file_code(self):
         self.assertTrue(pick("src/large_file_chunk_local.rs")["large_file"])
