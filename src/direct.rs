@@ -476,6 +476,10 @@ impl Direct{
     fn open_mode_owned(w:Workspace,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode,family:Option<&crate::processor_family_gate::VerifiedProcessorFamily>)->Result<Self>{
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
         let never_used=preflight.never_used();
+        // One-way sync compares again with the local files, which alone count. In
+        // two-way sync an old entry can turn a restored file into a deletion.
+        ensure!(mode!=DirectMode::Bidirectional||!preflight.older(),
+            "the Direct index has lost its latest entries; two-way sync could delete files, so nothing was changed");
         match family{Some(verified)=>preflight.verify_locked_registered(&w,config,verified)?,None=>preflight.verify_locked(&w)?};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{

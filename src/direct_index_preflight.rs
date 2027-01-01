@@ -250,6 +250,23 @@ fn wal_checksum(data:&[u8],little_endian:bool,mut state:(u32,u32))->(u32,u32){
     }
     state
 }
+/// Whether the WAL held more than it does now: a tail cut off from outside leaves
+/// a valid but older index. After a hard kill SQLite's shared file remains, and
+/// both copies of its header still count the committed frames. `frames` is what
+/// the clone recovered. Without that file nothing is known, so the answer is yes.
+fn wal_was_longer(wal:&mut Held,shm:Option<&mut Held>,frames:u64)->Result<bool>{
+    let Some(shm)=shm else{return Ok(wal.original.len>0)};
+    if shm.original.len<96{return Ok(wal.original.len>0);}
+    let mut header=[0u8;96];shm.file.seek(SeekFrom::Start(0))?;shm.file.read_exact(&mut header)?;
+    let mut salts=[0u8;8];
+    if wal.original.len>=32{wal.file.seek(SeekFrom::Start(16))?;wal.file.read_exact(&mut salts)?;}
+    Ok(header.chunks_exact(48).any(|copy|{
+        let count=u64::from(u32::from_ne_bytes(copy[16..20].try_into().expect("four bytes")));
+        // No frames under other salts: the next cycle has begun, and it only
+        // begins once all of this WAL is in the main file.
+        if count==0{copy[..4]==[0;4]&&wal.original.len>0}else{copy[32..40]!=salts||count>frames}
+    }))
+}
 /// Explain every byte behind the last commit that the SQLite clone accepted;
 /// `end` is where that commit ends. Only two things may follow, in this order:
 /// 1. Frames of a transaction that was interrupted, in an unbroken checksum
@@ -312,8 +329,8 @@ fn explained_wal_tail(wal:&mut Held,page:u64,end:u64)->Result<bool>{
     Ok(true)
 }
 
-/// Returns whether the recovered index was never used.
-fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<bool>{
+/// Returns whether the recovered index was never used, and its number of frames.
+fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<(bool,u64)>{
     // Complete checkpointed binding is independent evidence; it never alone
     // authorizes recovery when a WAL exists.
     let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
@@ -332,7 +349,7 @@ fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,
     ensure!(explained_wal_tail(wal,page,bytes)?,"Direct WAL has an ambiguous tail; original retained");
     super::direct_webdav_move::gate(&db)?; // authoritative recovered snapshot, before opening Store
     super::direct_s3_publication::gate(&db)?;
-    drop(db);Ok(recovered.is_none())
+    drop(db);Ok((recovered.is_none(),frames as u64))
 }
 
 /// A rollback journal exists only while a new file is switched to WAL, before
@@ -353,7 +370,7 @@ fn admit_checkpointed(main:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:
     Ok(binding.is_none())
 }
 
-pub struct DirectIndexPreflight {root:PathBuf,root_id:String,state:PathBuf,state_before:Option<(PathBuf,String)>,files:Vec<Held>,never_used:bool,sidecars:Vec<&'static str>,fresh_neighbors:Option<model::DirectFreshNeighbors>}
+pub struct DirectIndexPreflight {root:PathBuf,root_id:String,state:PathBuf,state_before:Option<(PathBuf,String)>,files:Vec<Held>,never_used:bool,older:bool,sidecars:Vec<&'static str>,fresh_neighbors:Option<model::DirectFreshNeighbors>}
 impl DirectIndexPreflight {
     pub(super) fn inspect(root:&Path,state:&Path,initialize:bool,allow_empty_lock_retry:bool)->Result<Self> {
         let root=root.canonicalize().context(super::StartupIssue::RootUnavailable)?;let root_id=root_identity(&root)?;
@@ -364,7 +381,7 @@ impl DirectIndexPreflight {
         }else{None};
         no_processor_draft_state(&state)?;
         let path=state.join(DB);
-        let mut files=Vec::new();let mut fresh_neighbors=None;let mut never_used=false;
+        let mut files=Vec::new();let mut fresh_neighbors=None;let mut never_used=false;let mut older=false;
         let seen=match metadata_if_present(&path)? {
             None=>{
                 ensure!(sidecars(&state)?.is_empty(),"Direct index recovery sidecars exist without a main database; all retained");
@@ -395,6 +412,8 @@ impl DirectIndexPreflight {
                         ensure!(name!=WAL||held.original.len==0,"Direct recovery files changed; original retained");
                         files.push(held);
                     }
+                    let (wal,shm)=files.split_first_mut().context("empty Direct WAL")?;
+                    older=wal_was_longer(wal,shm.first_mut(),0)?;
                     never_used=admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.insert(0,main);
                 } else if seen.contains(&WAL){
                     // On non-Windows the original held read handles are not
@@ -402,9 +421,10 @@ impl DirectIndexPreflight {
                     #[cfg(not(windows))] anyhow::bail!("Direct WAL recovery requires verified stable original handles; all retained");
                     #[cfg(windows)] {
                         let mut wal=Held::open(&state,WAL)?;
-                        let shm=if seen.contains(&SHM){Some(Held::open(&state,SHM)?)}else{None};
+                        let mut shm=if seen.contains(&SHM){Some(Held::open(&state,SHM)?)}else{None};
                         ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
-                        never_used=validate_wal(&mut main,&mut wal,&mut stage,&root,&root_id)?;
+                        let frames;(never_used,frames)=validate_wal(&mut main,&mut wal,&mut stage,&root,&root_id)?;
+                        older=wal_was_longer(&mut wal,shm.as_mut(),frames)?;
                         files.push(main);files.push(wal);if let Some(shm)=shm{files.push(shm);}
                     }
                 } else {
@@ -416,7 +436,7 @@ impl DirectIndexPreflight {
                 seen
             }
         };
-        Ok(Self{root,root_id,state,state_before,files,never_used,sidecars:seen,fresh_neighbors})
+        Ok(Self{root,root_id,state,state_before,files,never_used,older,sidecars:seen,fresh_neighbors})
     }
     // Detached prospective opt-in admission only. Never route the existing
     // ordinary Direct mode through this gate and never initialize a database
@@ -458,6 +478,8 @@ impl DirectIndexPreflight {
     pub fn is_fresh(&self)->bool{self.files.is_empty()}
     /// The index exists, but its first start never got as far as an epoch.
     pub(super) fn never_used(&self)->bool{self.never_used}
+    /// The index may be older than what was already synchronized.
+    pub(super) fn older(&self)->bool{self.older}
     #[cfg(windows)]
     pub(crate) fn verify_processor_fresh_locked(self,w:&Workspace)->Result<()>{
         ensure!(self.is_fresh()&&self.fresh_neighbors.as_ref().is_some_and(|n|n.is_empty()),
