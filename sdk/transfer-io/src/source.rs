@@ -132,6 +132,33 @@ pub fn full_file_identity_handle(file:&File)->Result<String>{
 pub enum SpecialKind { ApprovedHardlink, ResidentCloud }
 type ScopeCheck=std::sync::Arc<dyn Fn(&File,&Path,u64)->Result<()>+Send+Sync>;
 struct Scope {kind:SpecialKind,check:ScopeCheck}
+fn generation_digest(id:&Identity,scope:Option<SpecialKind>,caller_path:bool,usn:Option<i64>)->String{
+    let mut h=blake3::Hasher::new();
+    h.update(b"cloudsync-stable-source-generation-v1\0");
+    h.update(&id.volume.to_le_bytes());h.update(&id.object);
+    h.update(&id.size.to_le_bytes());h.update(&id.modified.to_le_bytes());
+    h.update(&id.changed.to_le_bytes());h.update(&id.created.to_le_bytes());
+    h.update(&id.links.to_le_bytes());h.update(&id.cloud_tag.to_le_bytes());
+    h.update(&[match scope{None=>0,Some(SpecialKind::ApprovedHardlink)=>1,Some(SpecialKind::ResidentCloud)=>2},u8::from(caller_path)]);
+    match usn{Some(value)=>{h.update(&[1]);h.update(&value.to_le_bytes());},None=>{h.update(&[0]);}}
+    h.finalize().to_hex().to_string()
+}
+
+/// Strict metadata-only native generation observation on an already-held
+/// ordinary synchronous handle. No path open, payload read or namespace grant.
+/// Actual positive per-file USN is mandatory for this conditional history
+/// proof; NTFS unsupported/unavailable handle or non-NTFS is UNKNOWN. Even a
+/// genuine matching USN/identity cannot prove content B3 or exclude all
+/// mapped-write ABA; caller must retain the actual held move/owner authority.
+pub fn ordinary_generation_handle(file:&File)->Result<String>{
+    let before=identity(file,false)?;
+    if before.links!=1||before.created==0||before.cloud_tag!=0{return Err(UploadSourceError::Changed)}
+    let usn=source_usn(file).ok_or_else(||UploadSourceError::Unknown("actual native generation USN unavailable".into()))?;
+    let after=identity(file,false)?;
+    let after_usn=source_usn(file).ok_or_else(||UploadSourceError::Unknown("actual native generation USN readback unavailable".into()))?;
+    if before!=after||usn!=after_usn{return Err(UploadSourceError::Changed)}
+    Ok(generation_digest(&before,None,false,Some(usn)))
+}
 /// Compact, handle-free witness for reopening a previously admitted source.
 /// Private native identity includes full file ID and volume, kind, length and
 /// timestamps. This alone is NOT a content proof; use verify_generation_content
@@ -283,6 +310,16 @@ impl StableSource{
         Ok(SourceGenerationToken{path:self.path.clone(),identity:self.identity.clone(),
             original_usn:self.original_usn,scope_kind:self.scope.as_ref().map(|s|s.kind),
             scope_check:self.scope.as_ref().map(|s|s.check.clone()),caller_path:self.caller_path})
+    }
+    /// Persistable observation of the already-admitted native generation.
+    /// This does not serialize authority or grant a later open, and must be
+    /// accompanied by the actual logical digest and a renewed approved scope.
+    /// Missing versus present USN remains distinct (conservative HOLD).
+    pub fn generation_fingerprint(&self)->Result<String>{
+        self.verify_unchanged_inner()?;
+        let result=generation_digest(&self.identity,self.scope.as_ref().map(|s|s.kind),self.caller_path,self.original_usn);
+        self.verify_unchanged_inner()?;
+        Ok(result)
     }
     /// Compare a renewed admission against the exact original path, native
     /// identity and scope. Optional USN is compared only if genuine both times;
@@ -822,4 +859,18 @@ fn replacement_write_fence_compatible_upload_and_reader_but_existing_writer_busy
     drop(fence);
     assert!(OpenOptions::new().write(true).share_mode(ALL).open(&path).is_ok());
     drop(reader);
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn ordinary_held_generation_required_usn_matches_shared_source_and_rejects_new_inode(){
+    let d=tempfile::tempdir().unwrap();let p=d.path().join("actual-native-generation.bin");
+    std::fs::write(&p,b"actual synthetic generation").unwrap();
+    let file=File::open(&p).unwrap();let expected=ordinary_generation_handle(&file).expect("actual NTFS USN required");
+    let admitted=StableSource::open(&p).unwrap();assert_eq!(admitted.generation_fingerprint().unwrap(),expected);
+    drop(admitted);drop(file);
+    let parked=d.path().join("parked.bin");std::fs::rename(&p,&parked).unwrap();
+    std::fs::write(&p,b"actual synthetic generation").unwrap();
+    let fresh=File::open(&p).unwrap();
+    assert_ne!(ordinary_generation_handle(&fresh).expect("actual distinct NTFS USN"),expected);
 }
