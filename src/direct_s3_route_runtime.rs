@@ -62,6 +62,14 @@ pub const DIRECT_S3_ROUTE_CONFIG_FILE: &str = "direct-s3-processor-route.json";
 
 /// Dedicated state subdirectory for the default P6 session catalog adapter & runtime status.
 pub const DIRECT_S3_ROUTE_STATE_DIR: &str = "direct-s3-route-state";
+/// Leftovers of a stopped pass, mostly of versions that still staged packs in
+/// files. The caller holds the workspace and the destination exclusively.
+pub(crate) fn remove_stale_stages(workspace_state_dir: &Path) {
+    let root = workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+    crate::stale_stages::remove_folders(&root, &["cs-r23-pass-stage-", "cs-r23-pass-probe-"]);
+    crate::stale_stages::remove_folders(&root.join("pack-session"), &["cs-p6-pack-stage-"]);
+    crate::stale_stages::remove_folders(&root.join("split-session"), &["cs-p6-split-stage-"]);
+}
 
 const ROUTE_CONFIG_SCHEMA: u32 = 1;
 const ROUTE_CATALOG_SCHEMA: u32 = 1;

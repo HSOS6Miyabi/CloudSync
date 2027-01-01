@@ -990,6 +990,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    self.ensure_processor_pair_ready()?;
    let initial=self.sync_catalog()?;ensure!(!initial.files().iter().any(|f|reserved(&f.path))&&!initial.directories().iter().any(|d|reserved(&d.path)),"repository contains reserved workspace index name; rename it before automatic sync");
    let mut db=IndexDb::open(self)?;let mut report=SyncReport::default();let mut blocked=BTreeSet::new();
+   crate::stale_stages::remove_folders(&self.state.join("stage"),&["operation-"]);
    // An active selected revision may never fall through to an unrestricted
    // sync or preview pass. The synthetic scoped fixture supplies its own gate.
    #[cfg(test)] if gate.is_none(){active_selection_store::guard_ordinary(self,&db)?;}

@@ -93,6 +93,7 @@ pub mod managed_local_profile;
 mod managed_active_selection_contract;
 pub use cloudsync_base::storage_capability;
 mod pack_maintenance;
+mod stale_stages;
 pub mod immutable_pack;
 pub mod repository_key_codec;
 pub use cloudsync_base::sync_coordinator;
