@@ -811,7 +811,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     let mut bridge_handle: Option<bridge::BridgeHandle> = None;
     let (endpoint, bridge_token) = match &resolved.source {
         MountSource::Bridge { config_path, remote_path, driver } => {
-            let handle = bridge::start(config_path, remote_path, &resolved.caps.driver, effective.read_only)
+            let handle = bridge::start_with_state(config_path, remote_path, &resolved.caps.driver, effective.read_only, state_dir)
                 .with_context(|| format!("start CloudSync storage bridge for {driver}"))?;
             let endpoint = handle.endpoint.clone();
             let token = handle.token.clone();

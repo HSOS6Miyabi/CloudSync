@@ -22,6 +22,8 @@ pub struct Transfers {
     pub writer: Arc<tokio::sync::Mutex<()>>,
     pub buffers: Arc<Semaphore>,
     pub parts: super::parts::Journal,
+    #[cfg(windows)]
+    pub raw_ingress: Option<Arc<crate::local_ingress_journal::RawJournal>>,
     pub preprocess: Arc<super::preprocess::Preprocessor>,
 }
 // The request can stay open for hours. Check its original conditions again
@@ -338,6 +340,27 @@ async fn write(
         .map_or_else(|| name.clone(), |(dir, _)| format!("{dir}/{name}"));
     match store {
         Store::Local(root) => {
+            #[cfg(windows)]
+            if new {
+                let begin_path=p.clone();
+                let journal=db.3.raw_ingress.clone().context("qualified durable Local create unavailable")?;
+                let mut stage=db.call(move|s|{
+                    let Store::Local(root)=s else{anyhow::bail!("local ingress provider changed")};
+                    crate::local_ingress::LocalIngress::begin(root,&begin_path,journal)
+                }).await?;
+                let mut buf=vec![0u8;BLOCK];
+                loop{let n=rx.read(&mut buf).await?;if n==0{break}stage.append(&buf[..n],len).await?;}
+                commit.await?;
+                // Consume exact ingress stage readback outside global publish lock.
+                let stage=db.call(move |_|stage.seal(len)).await?;
+                let pp=db.3.preprocess.clone();
+                return db.write(move|s|{
+                    ensure!(pp.raw_upload_route(s,&p)?,DestinationChanged);
+                    rule.check_with_preprocess(s,&p,&pp)?;
+                    let Store::Local(root)=s else{anyhow::bail!("local ingress provider changed")};
+                    stage.publish_new(root,&p)
+                }).await;
+            }
             let target = local_path(&root, &p)?;
             let (file, path) = tempfile::Builder::new()
                 .prefix(".cloudsync-serve-")

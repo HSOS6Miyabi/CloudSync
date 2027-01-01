@@ -29,6 +29,10 @@ pub(crate) mod workspace_policy_state;
 pub mod extension_rules;
 pub mod links;
 pub(crate) mod storage_transforms;
+#[cfg(windows)]
+pub(crate) mod local_ingress;
+#[cfg(windows)]
+pub(crate) mod local_ingress_journal;
 pub(crate) mod store_stream_decode;
 pub(crate) mod explorer_processor_policy_vector;
 pub(crate) mod explorer_joint_policy_owner;

@@ -1,0 +1,129 @@
+//! Shared fresh Local HTTP ingress: one owned unpublished destination stage.
+//! No user-source lock, no whole ingress shadow, no by-name cleanup. Only a
+//! qualified actual create-only route may publish via this helper.
+use anyhow::{ensure,Context,Result};
+use std::{collections::HashMap,path::{Path,PathBuf},sync::{Arc,LazyLock,Mutex}};
+use crate::managed_local_security as security;
+use cloudsync_transfer_io::file::Exclusive;
+use crate::local_ingress_journal::RawJournal;
+const CHUNK:usize=128*1024;
+type StageKey=(PathBuf,String);
+static ACTIVE:LazyLock<Mutex<HashMap<StageKey,String>>>=LazyLock::new(||Mutex::new(HashMap::new()));
+fn key(path:&Path)->Result<StageKey>{let parent=std::fs::canonicalize(path.parent().context("ingress stage parent")?)?;let leaf=path.file_name().and_then(|s|s.to_str()).context("ingress stage name")?.to_ascii_lowercase();Ok((parent,leaf))}
+/// Only the exact current owned stage, never a broad filename-prefix match.
+pub(crate) fn is_active(path:&Path)->Result<bool>{
+ use std::os::windows::fs::OpenOptionsExt;
+ use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
+ let active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());if active.is_empty(){return Ok(false)};
+ let Some(leaf)=path.file_name().and_then(|s|s.to_str()).map(str::to_ascii_lowercase) else{return Ok(false)};
+ // Never hide a candidate solely because a user chose a similar name.
+ if !active.keys().any(|(_,n)|*n==leaf){return Ok(false)}
+ let exact=key(path).ok().is_some_and(|k|active.contains_key(&k));
+ let handle=match std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path){
+  Ok(f)=>f,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),Err(e) if exact=>return Err(e.into()),Err(_)=>return Ok(false),
+ };
+ let id=crate::remote_store::direct_local_file_id(&handle)?;
+ Ok(active.values().any(|owned|*owned==id))
+}
+pub(crate) fn has_active_descendant(dir:&Path)->Result<bool>{let active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());if active.is_empty(){return Ok(false)};let dir=std::fs::canonicalize(dir)?;Ok(active.keys().any(|(parent,_)|parent.starts_with(&dir)))}
+struct ActiveRegistration(StageKey);
+impl Drop for ActiveRegistration{fn drop(&mut self){ACTIVE.lock().unwrap_or_else(|e|e.into_inner()).remove(&self.0);}}
+pub(crate) struct LocalIngress{stage:Option<Exclusive>,journal:Arc<RawJournal>,op:String,path:PathBuf,target:PathBuf,parent_id:String,native_id:String,registration:ActiveRegistration,seen:u64,hash:blake3::Hasher,sealed:bool,dispatched:bool}
+impl LocalIngress{
+ pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
+  let(target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent absent")?;
+  ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");
+  let parent_id=crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent absent")?,true)?;
+  let name=format!(".cloudsync-local-ingress-{}",crate::model::new_id());
+  let stage_rel=relative.rsplit_once('/').map_or_else(||name.clone(),|(parent,_)|format!("{parent}/{name}"));
+  let path=target.parent().context("local ingress parent")?.join(&name);
+  drop(parents);
+  // Persist intent before CREATE_NEW, with no parent lease across DB I/O.
+  let op=journal.reserve(root,relative,&stage_rel,&parent_id)?;
+  let (now_target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent changed")?;
+  ensure!(now_target==target&&crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent")?,true)?==parent_id,"local ingress create parent changed");
+  // Only the exact stage name registry mutex and actual parent leases while
+  // creating the private inode; release both before waiting on any body I/O.
+  let registration_key=key(&path)?;
+  let mut active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());
+  ensure!(!active.contains_key(&registration_key),"ingress stage name collision");
+  let stage=match security::open_move_io(&path,true){Ok(s)=>s,Err(e)=>{drop(active);drop(parents);let _=journal.cancel_uncreated(&op,&stage_rel);return Err(e)}};
+  let native_id=match crate::remote_store::direct_local_file_id(&stage){Ok(id)=>id,Err(e)=>{let _=security::delete_locked(&stage);return Err(e)}};
+  active.insert(registration_key.clone(),native_id.clone());drop(active);drop(parents);
+  let registration=ActiveRegistration(registration_key);
+  if let Err(e)=journal.created(&op,&native_id){
+   // No successful native publication has been dispatched. Cleanup solely
+   // the actual held stage; uncertain metadata keeps its existing row.
+   let _=security::delete_locked(&stage);drop(stage);drop(registration);return Err(e)
+  }
+  Ok(Self{stage:Some(stage),journal,op,path,target,parent_id,native_id,registration,seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false})
+ }
+ fn stage(&self)->Result<&Exclusive>{self.stage.as_ref().context("local ingress stage unavailable")}
+ pub(crate) async fn append(&mut self,mut b:&[u8],expected:Option<u64>)->Result<()>{
+  ensure!(!self.sealed,"local ingress already sealed");ensure!(self.seen.checked_add(b.len()as u64).is_some_and(|end|expected.is_none_or(|n|end<=n)),"local ingress exceeds declared length");
+  let writer=self.stage()?.writer();while !b.is_empty(){let amount=b.len().min(CHUNK);let n=writer.write_at(self.seen,b[..amount].to_vec()).await?;ensure!(n>0&&n<=amount,"local ingress write count");self.hash.update(&b[..n]);self.seen+=n as u64;b=&b[n..];}Ok(())
+ }
+ /// Stage content verification occurs before the short parent leases; only
+ /// native handle rename and exact postconditions happen under those leases.
+ /// Caller has independently checked that its publication rule still allows
+ /// the new logical object. Native no-clobber is authoritative for collisions.
+ pub(crate) fn seal(mut self,expected:Option<u64>)->Result<Self>{
+  ensure!(expected.is_none_or(|n|n==self.seen),"local ingress body incomplete");
+  self.stage()?.sync_all()?;
+  let digest=self.hash.finalize().to_hex().to_string();
+  let actual=crate::ordinary_file::copy_checked(&mut self.stage()?.reader(),&mut std::io::sink(),self.seen)?;
+  ensure!(actual.size==self.seen&&actual.digest==digest&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress stage proof differs");
+  self.journal.seal(&self.op,&self.native_id,self.seen,&digest)?;self.sealed=true;Ok(self)
+ }
+ pub(crate) fn publish_new(mut self,root:&Path,relative:&str)->Result<crate::remote_store::Stat>{
+  ensure!(self.sealed&&self.stage()?.metadata()?.len()==self.seen&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress not sealed or native identity changed");
+  let digest=self.hash.finalize().to_hex().to_string();
+  self.journal.arm(&self.op,&self.native_id,self.seen,&digest)?;
+  self.dispatched=true;
+  // No journal wait under parent leases. A positive pre-dispatch rejection
+  // may return this held unpublished stage to exact owned cleanup.
+  let qualified=(||->Result<_>{let(target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress commit parent absent")?;
+   ensure!(target==self.target&&crate::model::ordinary_handle_identity(parents.last().context("local ingress commit parent")?,true)?==self.parent_id,"local ingress destination parent changed");
+   security::locked_path_matches(self.stage()?,&self.path)?;
+   ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");Ok((target,parents))})();
+  let(target,parents)=match qualified{Ok(v)=>v,Err(e)=>{if self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,true).is_ok(){self.dispatched=false;}return Err(e)}};
+  if let Err(e)=security::rename_locked(self.stage()?,&target){
+   drop(parents);
+   if matches!(e.downcast_ref::<security::LockedRenameIssue>(),Some(security::LockedRenameIssue::BeforeCall|security::LockedRenameIssue::SystemCallRejected))&&self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,true).is_ok(){self.dispatched=false;}
+   return Err(e)
+  }
+  ensure!(crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress final native identity differs");
+  crate::model::sync_dir(target.parent().context("local ingress sync parent")?)?;
+  let m=self.stage()?.metadata()?;ensure!(m.len()==self.seen,"local ingress final size differs");drop(parents);
+  self.journal.commit(&self.op,&self.native_id,self.seen,&digest)?;
+  let modified=m.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
+  Ok(crate::remote_store::Stat{file:true,size:self.seen,modified})
+ }
+}
+impl Drop for LocalIngress{fn drop(&mut self){
+ if !self.dispatched{if let Some(stage)=self.stage.take(){
+  if self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,false).is_ok(){
+   if security::delete_locked(&stage).is_ok(){drop(stage);if self.path.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){let _=self.journal.cleanup_done(&self.op,&self.native_id);}}
+   else{eprintln!("owned local ingress stage retained after cleanup failure");}
+  }
+ }}let _=&self.registration;
+}}
+#[cfg(test)] mod tests{
+ use super::*;
+ #[tokio::test]
+ async fn real_fresh_local_ingress_single_native_stage_512m()->Result<()>{
+  let root=tempfile::tempdir()?;let root=root.path().canonicalize()?;let target=root.join("final.bin");let state=tempfile::tempdir()?;let journal=RawJournal::open(state.path(),&root,"",&blake3::hash(b"fixture-local-root").to_hex().to_string())?;let mut stage=LocalIngress::begin(&root,"final.bin",journal.clone())?;
+  let stage_path=stage.path.clone();let id=stage.native_id.clone();assert!(is_active(&stage_path)?);
+  let sibling=root.join("unrelated");std::fs::create_dir(&sibling)?;let identical_name=sibling.join(stage_path.file_name().unwrap());std::fs::write(&identical_name,b"unrelated")?;assert!(!is_active(&identical_name)?);assert!(has_active_descendant(&root)?);assert!(!has_active_descendant(&sibling)?);
+  let mut block=vec![0u8;1024*1024];for(i,b)in block.iter_mut().enumerate(){*b=(i%251)as u8;}
+  let mut hash=blake3::Hasher::new();let n=512*1024*1024u64;for i in 0..512u64{block[..8].copy_from_slice(&i.to_le_bytes());stage.append(&block,Some(n)).await?;hash.update(&block);}
+  let stage=stage.seal(Some(n))?;assert!(!target.exists());let stat=stage.publish_new(&root,"final.bin")?;assert_eq!(stat.size,n);assert!(!stage_path.exists());assert!(!is_active(&stage_path)?);
+  let file=std::fs::File::open(&target)?;assert_eq!(crate::remote_store::direct_local_file_id(&file)?,id);let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),n)?;assert_eq!(actual.digest,hash.finalize().to_hex().as_str());assert_eq!(std::fs::read(&identical_name)?,b"unrelated");Ok(())
+ }
+ #[tokio::test]
+ async fn real_fresh_local_ingress_collision_and_abort_preserve_other()->Result<()>{
+  let root=tempfile::tempdir()?;let root=root.path().canonicalize()?;let state=tempfile::tempdir()?;let journal=RawJournal::open(state.path(),&root,"",&blake3::hash(b"fixture-local-race").to_hex().to_string())?;let mut stage=LocalIngress::begin(&root,"existing.bin",journal.clone())?;let owned=stage.path.clone();stage.append(b"ours",Some(4)).await?;let stage=stage.seal(Some(4))?;
+  std::fs::write(root.join("existing.bin"),b"theirs")?;assert!(stage.publish_new(&root,"existing.bin").is_err());assert!(!owned.exists());assert_eq!(std::fs::read(root.join("existing.bin"))?,b"theirs");
+  let mut stage=LocalIngress::begin(&root,"cancelled.bin",journal.clone())?;let owned=stage.path.clone();stage.append(b"partial",None).await?;drop(stage);assert!(!owned.exists()&&!root.join("cancelled.bin").exists());Ok(())
+ }
+}

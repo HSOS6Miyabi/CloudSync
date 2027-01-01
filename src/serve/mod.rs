@@ -282,7 +282,7 @@ pub fn run(a: Args) -> Result<()> {
             .map(|v| PathBuf::from(v).join(".cloudsync-serve"))
         })
         .ok_or_else(|| anyhow::anyhow!("specify --state"))?;
-    let state = base.join(namespace);
+    let state = base.join(&namespace);
     if let Store::Local(root) = &store {
         outside_share(&root.join(&prefix), &state)?;
     }
@@ -325,6 +325,11 @@ pub fn run(a: Args) -> Result<()> {
     let preprocessor = Arc::new(preprocess::Preprocessor::load(&cfg, &pp_opts, &store, &prefix)?);
     let shares = Arc::new(share::ShareStore::open(&state)?);
 
+    #[cfg(windows)]
+    let raw_ingress=match &store{
+        Store::Local(root)=>match crate::local_ingress_journal::RawJournal::open(&state,root,&prefix,&namespace){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}},
+        _=>None,
+    };
     let slots = a.transfers.min(a.memory_mib / 8);
     let transfers = stream::Transfers {
         native,
@@ -343,6 +348,8 @@ pub fn run(a: Args) -> Result<()> {
                 .checked_mul(1 << 20)
                 .ok_or_else(|| anyhow::anyhow!("staging quota overflow"))?,
         )?,
+        #[cfg(windows)]
+        raw_ingress,
         preprocess: preprocessor,
     };
     let db = Backend(Arc::new(store), prefix, direct, Arc::new(transfers));

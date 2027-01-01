@@ -69,6 +69,8 @@ struct BridgeCore {
     transforms: Option<Arc<crate::storage_transforms::WorkspaceTransforms>>,
     ext_rules: crate::extension_rules::SuffixRules,
     decoded_sizes: std::sync::Mutex<HashMap<(String, u64, Option<String>), u64>>,
+    #[cfg(windows)]
+    raw_ingress: Option<Arc<crate::local_ingress_journal::RawJournal>>,
 }
 
 type AppState = Arc<BridgeCore>;
@@ -131,7 +133,17 @@ impl BridgeCore {
         } else {
             format!("{}/{}", self.prefix, rel)
         };
+        #[cfg(windows)]
+        if self.active_stage_full(&full)? {return Err(ApiError::new(StatusCode::NOT_FOUND,"unpublished local ingress stage"));}
         Ok(full)
+    }
+    #[cfg(windows)]
+    fn active_stage_full(&self,full:&str)->Result<bool,ApiError>{
+        if !full.rsplit('/').next().is_some_and(|n|n.to_ascii_lowercase().starts_with(".cloudsync-local-ingress-")){return Ok(false)}
+        let BridgeStore::Concurrent(Store::Local(root))=&self.store else{return Ok(false)};
+        let path=crate::remote_store::local_path(root,full).map_err(ApiError::internal)?;
+        if crate::local_ingress::is_active(&path).map_err(ApiError::internal)?{return Ok(true)}
+        match self.raw_ingress.as_ref(){Some(j)=>j.owns_exact_pending(full).map_err(ApiError::internal),None=>Ok(false)}
     }
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T, ApiError>) -> Result<T, ApiError> {
         self.store.with_store(f)
@@ -149,13 +161,7 @@ impl BridgeCore {
             return Ok(rel.to_owned());
         }
         let resolved = crate::links::resolve_strm_chain(rel, |cur| {
-            let full = if cur.is_empty() {
-                self.prefix.clone()
-            } else if self.prefix.is_empty() {
-                cur.to_owned()
-            } else {
-                format!("{}/{}", self.prefix, cur)
-            };
+            let full=self.full(cur).ok()?;
             let st = self.with_store(|s| s.stat_dir_or_file(&full).map_err(ApiError::internal)).ok()??;
             if !st.file || st.size == 0 || st.size > crate::links::MAX_STRM_BYTES {
                 return None;
@@ -464,6 +470,8 @@ async fn list_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
             if raw_name.is_empty() || raw_name == "." || raw_name == ".." {
                 continue;
             }
+            #[cfg(windows)]
+            {let physical_child=if full.is_empty(){raw_name.clone()}else{format!("{full}/{raw_name}")};if core.active_stage_full(&physical_child)?{continue;}}
             let display_name = if stat.file { core.map_logical_leaf(&raw_name) } else { raw_name.clone() };
             let child_raw_rel = if rel.is_empty() { raw_name } else { format!("{rel}/{raw_name}") };
             let child_rel = if rel.is_empty() { display_name } else { format!("{rel}/{display_name}") };
@@ -687,6 +695,40 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
     })
     .await?;
     let expected=q.get("size").and_then(|v|v.parse::<u64>().ok());
+    #[cfg(windows)]
+    if !overwrite {
+        let stage=run_store(core.clone(),{let raw=raw.clone();move|core|{
+            let rel=validate_rel(&raw)?;
+            if let Some(tx)=core.transforms.as_ref(){if tx.active_for_path(&rel).map_err(ApiError::internal)?{return Ok(None)}}
+            let full=core.full(&core.map_stored_rel(&rel)?)?;
+            let (_,existing)=core.resolve_stored_full_for_read(&rel)?;
+            core.with_store(|store|{
+                let Store::Local(root)=store else{return Ok(None)};
+                for p in [&existing,&full]{if store.stat_dir_or_file(p).map_err(ApiError::internal)?.is_some(){return Err(ApiError::new(StatusCode::CONFLICT,"local create target already exists"));}}
+                if let Some((parent,_))=full.rsplit_once('/'){store.mkdir(parent).map_err(ApiError::internal)?;}
+                let journal=core.raw_ingress.clone().ok_or_else(||ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified durable Local create unavailable"))?;let stage=crate::local_ingress::LocalIngress::begin(root,&full,journal).map_err(ApiError::internal)?;Ok(Some((full,stage)))
+            })
+        }}).await?;
+        if let Some((full,mut stage))=stage{
+            use futures_util::StreamExt;
+            let mut body_stream=body.into_data_stream();
+            while let Some(part)=body_stream.next().await{let part=part.map_err(|e|ApiError::new(StatusCode::BAD_REQUEST,e.to_string()))?;stage.append(&part,expected).await.map_err(ApiError::internal)?;}
+            let stage=run_store(core.clone(),move |_|stage.seal(expected).map_err(ApiError::internal)).await?;
+            run_store(core,move|core|{
+                let rel=validate_rel(&raw)?;
+                if let Some(tx)=core.transforms.as_ref(){if tx.active_for_path(&rel).map_err(ApiError::internal)?{return Err(ApiError::new(StatusCode::CONFLICT,"local create path transform changed"));}}
+                let mapped=core.full(&core.map_stored_rel(&rel)?)?;
+                if mapped!=full{return Err(ApiError::new(StatusCode::CONFLICT,"local create path changed"));}
+                let (_,existing)=core.resolve_stored_full_for_read(&rel)?;
+                core.with_store(|store|{
+                    let Store::Local(root)=store else{return Err(ApiError::new(StatusCode::CONFLICT,"local create provider changed"));};
+                    for p in [&existing,&full]{if store.stat_dir_or_file(p).map_err(ApiError::internal)?.is_some(){return Err(ApiError::new(StatusCode::CONFLICT,"local create target already exists"));}}
+                    stage.publish_new(root,&full).map_err(ApiError::internal)?;Ok(())
+                })
+            }).await?;
+            return Ok(Json(json!({"ok":true})));
+        }
+    }
     let (tmp,_)=super::stage_http_body(body,expected).await.map_err(|(status,detail)|ApiError::new(status,detail))?;
     // `publish` stages and atomically replaces where the backend supports it;
     // the previous object is preserved until the new object is ready.
@@ -818,6 +860,11 @@ async fn rename_handler(State(core): State<AppState>, headers: HeaderMap, Json(r
             else{core.resolve_stored_full_for_read(&old_rel)?.1};
         let source=core.with_store(|s|s.stat_dir_or_file(&old_full).map_err(ApiError::internal))?
             .ok_or_else(||ApiError::new(StatusCode::NOT_FOUND,"rename source not found"))?;
+        #[cfg(windows)]
+        if !source.file{if let BridgeStore::Concurrent(Store::Local(root))=&core.store{
+            let path=crate::remote_store::local_path(root,&old_full).map_err(ApiError::internal)?;
+            if crate::local_ingress::has_active_descendant(&path).map_err(ApiError::internal)?{return Err(ApiError::new(StatusCode::CONFLICT,"directory contains active local ingress stage"));}
+        }}
         let new_full=if source.file{core.full(&core.map_stored_rel(&new_rel)?)?}else{core.full(&new_rel)?};
         if new_full==old_full{return Err(ApiError::new(StatusCode::CONFLICT,"logical rename maps to the same physical path"));}
         let (_,observed_new)=core.resolve_stored_full_for_read(&new_rel)?;
@@ -867,7 +914,13 @@ async fn close_handler(State(core): State<AppState>, headers: HeaderMap, _body: 
 /// root is `<storage root>/files[/<remote_path>]`, the logical tree used by
 /// CloudSync direct storage. Creates the tree when missing on a writable
 /// mount; a read-only mount requires it to exist.
-pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bool) -> Result<BridgeHandle> {
+pub fn start(config_path: &Path, remote_path: &str, driver: &str, read_only: bool) -> Result<BridgeHandle> {
+    // Preserve earlier callers; their config parent is the stable default
+    // metadata scope. The actual mount CLI supplies its existing state dir.
+    let state=config_path.parent().context("mount config parent")?;
+    start_with_state(config_path,remote_path,driver,read_only,state)
+}
+pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &str, read_only: bool, state:&Path) -> Result<BridgeHandle> {
     let mut config = Config::read_or_recover(config_path, None).context("read storage configuration for bridge")?;
     let _ = crate::sync_autorepair::auto_repair_storage_config(config_path, None, &mut config);
     let store = crate::sync_autorepair::open_with_repair_retry(
@@ -909,6 +962,13 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
         Some(raw) => crate::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for mount bridge")?,
         None => crate::extension_rules::worker().clone(),
     };
+    #[cfg(windows)]
+    let raw_ingress=match &store{
+        Store::Local(root) if !read_only=>{
+            let scope=crate::model::digest(&serde_json::to_vec(&(config.destination_fingerprint()?,&prefix,"vfs"))?);
+            match crate::local_ingress_journal::RawJournal::open(state,root,&prefix,&scope){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}}
+        },_=>None,
+    };
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     let core: AppState = Arc::new(BridgeCore {
         store: BridgeStore::new(store),
@@ -918,6 +978,8 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
         transforms,
         ext_rules,
         decoded_sizes: std::sync::Mutex::new(HashMap::new()),
+        #[cfg(windows)]
+        raw_ingress,
     });
     let app = Router::new()
         .route("/vfs/stat", post(stat_handler))
@@ -1017,6 +1079,8 @@ mod tests {
             transforms: tx.clone(),
             ext_rules,
             decoded_sizes: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(windows)]
+            raw_ingress:None,
         };
 
         // Write transformed payload via mapped name `tool.exe.clsy`
