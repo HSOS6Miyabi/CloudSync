@@ -487,6 +487,32 @@ impl LocalOwnedRecycleAdapter{
   ensure!(current.root_id==self.trash.proof.root_id&&current.identity.scope==self.trash.scope&&current.identity.owner==self.trash.owner,"bound recycle current owner differs");
   self.current=Some(current);Ok(self)
  }
+ /// Before group arm, ensure only exact owned generated parent directories.
+ /// Each native directory create has its own durable single-use ticket.
+ pub(crate) fn prepare_group_leaf_parents(&self,journal:&mut HistoryJournal,plan:&cloudsync_base::remote_history::HistoryDeleteGroup,op:&str,cap:&QualifiedHistoryGroup)->Result<()>{
+  cap.require(self.scope(),GroupDeleteKind::Recycle)?;
+  ensure!(plan.scope==self.scope()&&plan.owner==self.owner()&&plan.kind==GroupDeleteKind::Recycle,"recycle parent plan differs");
+  let mut parents=std::collections::BTreeSet::new();
+  for member in &plan.members{
+   let kind=match member{HistoryGroupMember::Current(_)=>cloudsync_base::remote_recycle::RecycleMemberKind::Current,HistoryGroupMember::Archived(_)=>cloudsync_base::remote_recycle::RecycleMemberKind::History};
+   let target=cloudsync_base::remote_recycle::recycle_group_member_path(op,kind,member.relative())?;
+   let tail=target.strip_prefix(".cloudsync-trash/").context("owned group path")?;
+   let (parent,_)=tail.rsplit_once('/').context("owned group leaf parent")?;
+   let mut prefix=String::new();
+   for part in parent.split('/'){if !prefix.is_empty(){prefix.push('/')}prefix.push_str(part);parents.insert(prefix.clone());}
+  }
+  for relative in parents{
+   if let Some((parent,absence))=self.trash.observe_fresh_directory(journal,&relative)?{
+    journal.reserve_trash_directory(&self.trash.proof,&relative,&parent,absence)?;
+    let ticket=journal.arm_trash_directory_create(&self.trash.proof,&relative,&parent)?;
+    let(id,proof)=self.trash.create_owned_directory(journal,&ticket)?;
+    journal.verify_created_trash_directory(&self.trash.proof,ticket,&id,proof)?;
+   }else{
+    self.trash.verify_directory(journal,&relative)?;
+   }
+  }
+  Ok(())
+ }
  fn current_records(&self,journal:&HistoryJournal)->Result<(u64,Vec<RecycledGroupRecord>)>{
   let _trash=self.trash.lease()?;let _history=self.history.as_ref().map(|h|h.lease()).transpose()?;
   journal.recycle_group_metadata_census(&self.trash.proof.root_id,self.history.as_ref().map(|h|&h.proof),RecycledGroupOrigin::Managed)
@@ -786,6 +812,15 @@ impl BoundOrdinaryCurrent{
   let file=open_observe(&path)?;let r=receipt(&file,actual.stored_relative())?;
   ensure!(r.object_id==actual.object_id()&&r.object_version==actual.object_version()&&r.stored_bytes==Some(actual.stored_bytes()),"ordinary current physical receipt changed");
   Ok(Self{identity,root_id:actual.root_id().into(),parent_id,stored:actual.stored_relative().into()})
+ }
+ pub(crate) fn recheck(&self,store:&Store)->Result<()>{
+  let root=root_for(store)?;
+  ensure!(crate::model::ordinary_directory_full_identity(&root)?==self.root_id,"bound current remote root changed");
+  let(path,parents)=direct_local_path_lease(&root,&self.stored)?.context("bound current ancestor absent")?;
+  ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("bound current parent")?)?==self.parent_id,"bound current parent changed");
+  let file=open_observe(&path)?;let actual=receipt(&file,&self.stored)?;let expected=self.current();
+  ensure!(actual.object_id==expected.object_id&&actual.object_version==expected.object_version&&actual.stored_bytes==expected.stored_bytes,"bound current remote version changed");
+  Ok(())
  }
  pub(crate) fn current(&self)->cloudsync_base::remote_history::CurrentFileVersion{
   let crate::remote_history_logical_identity::StoredMember::Ordinary{object_id,object_version,stored_bytes,..}=&self.identity.member.stored else{unreachable!("bound ordinary member")};

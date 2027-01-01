@@ -147,9 +147,22 @@ fn exact(a:&HistoryObjectReceipt,relative:&str,id:&str,version:&str,bytes:Option
 /// dispatch never replays or falls back to a copy or ordinary overwrite.
 pub(crate) fn archive_then_replace<T:HistoryTransport>(
  journal:&mut HistoryJournal,transport:&T,qualification:&QualifiedHistoryMove,status:&HistoryStatus,
- op:&str,old:&CurrentFileVersion,unix_ms:u64,source:&ReplacementSourcePlan,mut source_fence:impl FnMut(&ReplacementSourcePlan)->Result<()>,
+ op:&str,old:&CurrentFileVersion,unix_ms:u64,source:&ReplacementSourcePlan,source_fence:impl FnMut(&ReplacementSourcePlan)->Result<()>,
  publish_once:impl FnOnce(ArmedReplacementPublication)->Result<VerifiedReplacement>,
 )->Result<HistoryReplaceOutcome>{
+ let(outcome,())=archive_then_replace_held(journal,transport,qualification,status,op,old,unix_ms,source,source_fence,
+  |ticket|Ok((publish_once(ticket)?,())),|_,current|transport.observe_original(&current.object.relative)?.context("published current absent"))?;
+ Ok(outcome)
+}
+/// Same common workflow for an exclusive publisher. The real newly published
+/// native file remains held through its exact readback, journal completion
+/// and existing index projection. No path reopen or second payload read.
+pub(crate) fn archive_then_replace_held<T:HistoryTransport,L>(
+ journal:&mut HistoryJournal,transport:&T,qualification:&QualifiedHistoryMove,status:&HistoryStatus,
+ op:&str,old:&CurrentFileVersion,unix_ms:u64,source:&ReplacementSourcePlan,mut source_fence:impl FnMut(&ReplacementSourcePlan)->Result<()>,
+ publish_once:impl FnOnce(ArmedReplacementPublication)->Result<(VerifiedReplacement,L)>,
+ verify_held:impl FnOnce(&L,&VerifiedReplacement)->Result<HistoryObjectReceipt>,
+)->Result<(HistoryReplaceOutcome,L)>{
  require_transport(journal,transport)?;qualification.require_scope(transport.scope())?;
  ensure!(status.enabled&&status.requested&&status.max_versions.is_some_and(|n|n>0)&&status.native_move==cloudsync_base::remote_history::MoveEvidence::Qualified,"history replacement not enabled/qualified");
  let proof=transport.root();
@@ -167,15 +180,15 @@ pub(crate) fn archive_then_replace<T:HistoryTransport>(
  ensure!(transport.observe_original(&old.relative)?.is_none(),"old current path unexpectedly occupied after exact archive");
  source_fence(source)?;ensure!(transport.observe_original(&old.relative)?.is_none(),"new publication target occupied");
  let publish=journal.arm_replacement_publication(proof,op,&intent,source)?;
- let current=publish_once(publish)?;current.validate(source,&intent,&archived)?;
+ let(current,lease)=publish_once(publish)?;current.validate(source,&intent,&archived)?;
  transport.validate_publication_layout(&current.object.relative,&current.stored_relative)?;
- let readback=transport.observe_original(&old.relative)?.context("published current absent")?;
+ let readback=verify_held(&lease,&current)?;
  exact(&readback,&current.object.relative,&current.object.object_id,&current.object.object_version,current.object.stored_bytes)?;
  journal.settle_replacement_publication(proof,op,&intent,source,&archived,&current)?;
  // A concurrent new edit after positive publication needs a new reconcile;
  // it cannot erase real settled remote evidence or cause rollback/overwrite.
  let needs_source_rescan=source_fence(source).is_err();
- Ok(HistoryReplaceOutcome{archived,current,needs_source_rescan})
+ Ok((HistoryReplaceOutcome{archived,current,needs_source_rescan},lease))
 }
 /// Actual complete archived inventory: metadata-only durable rows are NOT
 /// enough; match every independently complete transport object exactly.

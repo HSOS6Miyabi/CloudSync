@@ -703,6 +703,18 @@ impl DirectPublishedLease {
         let receipt=crate::remote_history_transport::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version:version,stored_bytes:Some(stamp.size)};
         Ok((lease,receipt))
     }
+    #[cfg(windows)]
+    pub(crate) fn verify_history_publication_receipt(&self,root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity)
+      ->Result<crate::remote_history_transport::HistoryObjectReceipt>{
+        ensure!(crate::extension_rules::ordinary_files_namespace_path(logical)?==stored,"history publication stored path differs");
+        let dest=local_path(root,stored)?;
+        crate::managed_local_security::locked_path_matches(&self.file,&dest)?;
+        let stamp=self.baseline_stamp(expected)?;
+        let physical=self.physical()?.to_owned();
+        let object_version=cloudsync_transfer_io::source::ordinary_generation_exclusive(&self.file)?;
+        crate::managed_local_security::locked_path_matches(&self.file,&dest)?;
+        Ok(crate::remote_history_transport::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version,stored_bytes:Some(stamp.size)})
+    }
     pub(crate) fn baseline_stamp(&self,expected:&crate::ordinary_file::Identity)->Result<Stat>{
         #[cfg(windows)]
         {

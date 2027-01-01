@@ -55,6 +55,7 @@ impl SftpReconnectState{
 }
 
 #[path="direct_history.rs"] mod direct_history;
+#[cfg(windows)] #[path="direct_management_dispatch.rs"] mod direct_management_dispatch;
 #[path="direct_transfer_window.rs"] mod direct_transfer_window;
 #[path="direct_additions.rs"] mod direct_additions;
 #[cfg(windows)] #[path="direct_local_updates.rs"] mod direct_local_updates;
