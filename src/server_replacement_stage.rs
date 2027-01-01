@@ -111,6 +111,18 @@ pub(super) fn prepared_intent(w:&Workspace,u:&Upload,descriptor:&str,owner:&Stag
     ensure!(record.phase==Phase::Prepared&&record.receipt.is_none(),"Server replacement prepared evidence differs");
     Ok(record.intent)
 }
+/// Expired upload cleanup uses the same shared journal and native held
+/// disposition. The caller holds upload-id lock and checked no Index
+/// pending/receipt; an unknown phase or foreign same-name stage is retained.
+pub(super) fn discard_expired(w:&Workspace,u:&Upload,descriptor:&str,stage_owner:&StageOwner)->Result<()>{
+    let expected=serde_json::to_value(UploadDescriptor::qualified(u,descriptor)?)?;
+    let mut journal=journal(w,false)?;
+    let (reservation,bound,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(&u.mutation.id,&u.mutation.path)?;
+    reservation.require_remote(&expected)?;
+    ensure!(phase==-1&&bound.as_ref().is_some_and(|v|v.matches_bound_identity(&stage_owner.physical,&stage_owner.acl)),
+        "expired replacement candidate not durably unpublished and bound");
+    reservation.discard_bound_unpublished(&mut journal,&stage_owner.physical,&stage_owner.acl,&||owner(w))
+}
 pub(super) fn reconcile_projections(w:&Workspace,db:&crate::index::Index)->Result<()>{
     let Some(journal)=existing_journal(w)? else{return Ok(())};
     let mut after=String::new();
@@ -293,5 +305,39 @@ fn server_replacement_adapter_resumes_actual_same_stage_and_retires_old_inode()-
     assert_eq!(std::fs::read(active)?,bytes);
     projected(&w,&upload.mutation.id,&upload.mutation.path,&receipt,&"c".repeat(64))?;
     assert_eq!(crate::storage::staging(&w)?,0);
+    Ok(())
+}
+
+
+#[cfg(test)]
+#[test]
+fn expired_server_replacement_discards_only_exact_unpublished_native_stage()->Result<()>{
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    std::fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&state)?;
+    let active=w.root.join("a");std::fs::write(&active,b"prior")?;
+    let mut old=w.inspect("a",None,true)?;old.revision=1;
+    let old_id=crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(&active)?)?;
+    let bytes=b"new bytes";let manifest=Manifest{size:bytes.len() as u64,hash:model::digest(bytes),chunks:vec![Chunk{offset:0,len:bytes.len() as u32,hash:model::digest(bytes)}]};
+    let mut u=Upload{mutation:crate::index::Mutation{id:"a".repeat(64),path:"a".into(),epoch:"fixture".into(),basis:1,entry:manifest.entry()},manifest};
+    let descriptor=model::digest(&serde_json::to_vec(&u)?);
+    let stage=BoundStage::open(&w,&u,&descriptor,&old,true)?;
+    stage.resize(&w,bytes.len() as u64)?;
+    stage.write_chunk(&w,&u.manifest.chunks[0],bytes)?;
+    let owner=stage.owner()?;let path=stage.path.clone();drop(stage);
+    discard_expired(&w,&u,&descriptor,&owner)?;
+    assert!(!path.exists());assert_eq!(operation_phase(&w,&u.mutation.id,&u.mutation.path)?,Some(-3));
+    assert_eq!(crate::storage::staging(&w)?,0);
+    assert_eq!(std::fs::read(&active)?,b"prior");
+    assert_eq!(crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(&active)?)?,old_id);
+    // Same lexical name replaced with foreign native data is not authorized.
+    u.mutation.id="b".repeat(64);let descriptor=model::digest(&serde_json::to_vec(&u)?);
+    let stage=BoundStage::open(&w,&u,&descriptor,&old,true)?;
+    let owner=stage.owner()?;let path=stage.path.clone();drop(stage);
+    let unrelated=w.root.join("retained-other-generation");
+    std::fs::rename(&path,&unrelated)?;std::fs::write(&path,b"foreign")?;
+    assert!(discard_expired(&w,&u,&descriptor,&owner).is_err());
+    assert_eq!(std::fs::read(&path)?,b"foreign");assert!(unrelated.exists());
+    assert_eq!(operation_phase(&w,&u.mutation.id,&u.mutation.path)?,Some(-1));
     Ok(())
 }

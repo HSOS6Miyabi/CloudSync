@@ -209,6 +209,35 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         self.verify_private_candidate(&bound,&paths.stage,&file,owner)?;
         Ok((file,bound,paths.stage))
     }
+    /// Known-unpublished retention cleanup after caller independently
+    /// proves no pending/committed index effect. Only the exact private
+    /// bound candidate may be disposed, never the old user generation.
+    /// Crash after disposition but before journal settlement remains HOLD;
+    /// pathname absence alone cannot fabricate the terminal receipt.
+    pub(crate) fn discard_bound_unpublished(&self,journal:&mut ReplacementJournal,
+        expected_id:&str,expected_acl:&str,owner:&dyn Fn()->Result<()>)->Result<()>
+        where R:DeserializeOwned+PartialEq{
+        let (file,bound,path)=self.open_bound_candidate(journal,owner)?;
+        ensure!(bound.matches_bound_identity(expected_id,expected_acl),"replacement discard owner differs");
+        let paths=self.qualified_paths(owner)?;
+        ensure!(paths.stage==path&&!present(&paths.quarantine)?&&!present(&paths.archive)?,
+            "replacement discard has prior publication evidence; retain");
+        self.verify_private_candidate(&bound,&path,&file,owner)?;
+        security::delete_locked(&file)?;
+        drop(file);
+        ensure!(!present(&path)?,"replacement discard name not proven absent");
+        self.qualified_paths(owner)?;
+        let discard=serde_json::json!({
+            "kind":"native-held-unpublished-disposition-v1",
+            "reservation":self.digest()?,
+            "physical":expected_id,
+            "private_acl":expected_acl,
+            "path":utf8(&path)?,
+            "actual_disposition_succeeded":true,
+            "exact_name_observed_absent":true
+        });
+        journal.abandon_bound_unpublished(&self.op,&self.target,self,&bound,&discard)
+    }
     pub(crate) fn require_remote(&self,remote:&R)->Result<()> where R:PartialEq{
         ensure!(&self.remote==remote,"replacement remote descriptor changed");
         Ok(())

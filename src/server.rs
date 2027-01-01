@@ -1564,9 +1564,13 @@ impl Server{
         // Malformed/foreign DB evidence never gives deletion authority.
         if state.raw(id,&meta.digest).is_err(){return Ok(())}
         let data=self.upload_path(id)?;
+        #[cfg(windows)] let any_receipt;
         {
             let db=self.db.lock().unwrap();
             if db.pending()?.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){return Ok(())}
+            #[cfg(windows)]{
+                any_receipt=db.db.query_row("SELECT EXISTS(SELECT 1 FROM receipts WHERE id=?1)",[id],|r|r.get::<_,bool>(0))?;
+            }
             #[cfg(windows)]
             if db.server_create_receipt(id)?{
                 // Native move consumed the exact stage. Never unlink a
@@ -1580,12 +1584,26 @@ impl Server{
             let raw=state.raw(id,&meta.digest)?;
             let upload:Upload=serde_json::from_slice(&raw)?;
             if let Some(phase)=server_replacement_stage::operation_phase(&self.w,id,&upload.mutation.path)?{
-                if phase==8{
-                    // Projected native operation consumed the original stage.
+                if phase==-1&&!any_receipt{
+                    // Lock and earlier Index proof exclude a publication
+                    // attempt for this upload. Only the common exact
+                    // CandidateBound disposal can release this reservation.
+                    if let Some(owner)=meta.owner.as_ref(){
+                        match server_replacement_stage::discard_expired(&self.w,&upload,&meta.digest,owner){
+                            Ok(())=>{
+                                state.clear(id,&meta.digest)?;
+                                self.upload_manifests.lock().unwrap().remove(id);
+                            }
+                            Err(_)=>eprintln!("Expired native replacement candidate unqualified; retained"),
+                        }
+                    }
+                }else if phase==8&&any_receipt||phase==-3&&!any_receipt{
+                    // Positively projected/abandoned native operation.
                     // Never unlink any later name or another generation.
                     state.clear(id,&meta.digest)?;
                     self.upload_manifests.lock().unwrap().remove(id);
                 }
+                // Prepared/advanced/unknown operations keep evidence.
                 return Ok(())
             }
         }
