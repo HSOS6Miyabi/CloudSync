@@ -660,6 +660,49 @@ impl DirectPublishedLease {
         #[cfg(not(windows))]
         {bail!("Direct qualified local publication unavailable")}
     }
+    /// Final committed generation must be measured after the native writable
+    /// publication handle closes: NTFS can advance USN at CLOSE. Keep the
+    /// same ancestor pins; re-admit the same full native ID and independently
+    /// compare B3 under a new read-only, write/delete-excluding handle. This
+    /// explicit management operation never writes another payload copy.
+    #[cfg(windows)]
+    pub(crate) fn history_publication_receipt(self,root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity)
+      ->Result<(Self,crate::remote_history_transport::HistoryObjectReceipt)>{
+        use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OVERLAPPED,FILE_FLAG_OPEN_REPARSE_POINT};
+        ensure!(crate::extension_rules::ordinary_files_namespace_path(logical)?==stored,"history published stored path differs");
+        let dest=local_path(root,stored)?;
+        crate::managed_local_security::locked_path_matches(&self.file,&dest)?;
+        let _=self.baseline_stamp(expected)?;
+        let before=self.file.metadata()?;
+        ensure!(self._retained_predecessor.is_none(),"history requires fresh no-clobber publisher");
+        let DirectPublishedLease{file,_parents,physical,_retained_predecessor,expected:identity}=self;
+        drop(file);
+        // No cleanup/retry if reopening fails: the armed publication remains
+        // uncertain and preserves the original archive and final target.
+        let raw=File::options().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_REPARSE_POINT).open(&dest)?;
+        let file=unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(raw)}?;
+        let lease=Self{file,_parents,physical,_retained_predecessor,expected:identity};
+        let _=lease.physical()?;
+        crate::managed_local_security::locked_path_matches(&lease.file,&dest)?;
+        let meta=lease.file.metadata()?;
+        ensure!(meta.is_file()&&meta.len()==expected.size&&meta.creation_time()==before.creation_time()
+          &&meta.file_attributes()==before.file_attributes(),
+          "history published identity metadata changed after close");
+        // Last write timestamp can also finalize on writable CLOSE; only the
+        // actual read-only post-close stamp is committed.
+        let stamp=lease.baseline_stamp(expected)?;
+        let version=cloudsync_transfer_io::source::ordinary_generation_exclusive(&lease.file)?;
+        let actual=crate::ordinary_file::copy_checked(&mut lease.file.reader(),&mut std::io::sink(),expected.size)?;
+        ensure!(&actual==expected&&lease.baseline_stamp(expected)?==stamp
+          &&cloudsync_transfer_io::source::ordinary_generation_exclusive(&lease.file)?==version,
+          "history published content or generation changed after close");
+        crate::managed_local_security::locked_path_matches(&lease.file,&dest)?;
+        let physical=lease.physical()?.to_owned();
+        let receipt=crate::remote_history_transport::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version:version,stored_bytes:Some(stamp.size)};
+        Ok((lease,receipt))
+    }
     pub(crate) fn baseline_stamp(&self,expected:&crate::ordinary_file::Identity)->Result<Stat>{
         #[cfg(windows)]
         {
