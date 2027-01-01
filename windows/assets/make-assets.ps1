@@ -747,7 +747,8 @@ foreach($processor in @('crypt','compress','pack','preview','decrypt-error')){
 
 # Only reserve resource 245; actual split layout publication is not implemented.
 & (Join-Path $PSScriptRoot 'make-large-file-split-icon.ps1') -OutputPath (Join-Path $OutputDirectory 'processor-large-file-split.ico')
-& (Join-Path $PSScriptRoot 'make-index-folder-icon.ps1') -OutputDirectory $OutputDirectory -CloudAssetDirectory $PSScriptRoot -NoPreview
+& (Join-Path $PSScriptRoot 'make-index-folder-icon.ps1') -OutputDirectory $OutputDirectory -CloudAssetDirectory $PSScriptRoot -NoPreview -Role Index
+& (Join-Path $PSScriptRoot 'make-index-folder-icon.ps1') -OutputDirectory $OutputDirectory -CloudAssetDirectory $PSScriptRoot -NoPreview -Role SyncRoot
 }
 
 

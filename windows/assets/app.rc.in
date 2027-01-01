@@ -40,6 +40,7 @@
 245 ICON "@ASSET_DIR@/processor-large-file-split.ico"
 246 ICON "@ASSET_DIR@/processor-decrypt-error.ico"
 247 ICON "@ASSET_DIR@/index-folder.ico"
+248 ICON "@ASSET_DIR@/sync-root-folder.ico"
 250 ICON "@ASSET_DIR@/explorer-upload-0.ico"
 251 ICON "@ASSET_DIR@/explorer-upload-1.ico"
 252 ICON "@ASSET_DIR@/explorer-upload-2.ico"

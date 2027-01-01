@@ -1,5 +1,10 @@
-param([Parameter(Mandatory=$true)][string]$OutputDirectory,[string]$CloudAssetDirectory,[switch]$NoPreview)
+param([Parameter(Mandatory=$true)][string]$OutputDirectory,[string]$CloudAssetDirectory,[switch]$NoPreview,[ValidateSet('Index','SyncRoot')][string]$Role='Index')
 $ErrorActionPreference='Stop'
+if($Role -eq 'SyncRoot'){
+    $asset='sync-root-folder'; $backTop='#2079BD'; $backBottom='#09599D'; $frontTop='#B1DFFF'; $frontBottom='#459DE1'
+}else{
+    $asset='index-folder'; $backTop='#7653B9'; $backBottom='#50328B'; $frontTop='#BD9AEF'; $frontBottom='#825FC4'
+}
 if([string]::IsNullOrWhiteSpace($CloudAssetDirectory)){$CloudAssetDirectory=$PSScriptRoot}
 Add-Type -AssemblyName System.Drawing
 New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
@@ -50,9 +55,9 @@ function New-IndexFolder([int]$size){
     $back.AddBezier(2.65,22.7,1.35,22.7,.45,21.75,.45,20.45);$back.CloseFigure()
     $front=RoundRect .25 7.0 23.5 15.7 2.05
     try{
-        Gradient $back '#7653B9' '#50328B' $g
-        Gradient $front '#BD9AEF' '#825FC4' $g
-        # White blank brand cloud on the purple Fluent folder; no status glyph.
+        Gradient $back $backTop $backBottom $g
+        Gradient $front $frontTop $frontBottom $g
+        # White blank brand cloud on the role-colored Fluent folder; no status glyph.
         $cloud=if($size -le 24){$small}else{$master}
         $dest=[Drawing.PointF[]]@((P 4.8 7.55),(P 19.2 7.55),(P 4.8 21.95))
         $g.DrawImage($cloud,$dest,[Drawing.RectangleF]::new(0,0,$cloud.Width,$cloud.Height),[Drawing.GraphicsUnit]::Pixel,$attrs)
@@ -67,7 +72,7 @@ try{
         $ms=[IO.MemoryStream]::new()
         try{$bmp.Save($ms,[Drawing.Imaging.ImageFormat]::Png);$pngs+=,$ms.ToArray()}finally{$ms.Dispose()}
     }
-    $stream=[IO.File]::Create((Join-Path $OutputDirectory 'index-folder.ico'));$writer=[IO.BinaryWriter]::new($stream)
+    $stream=[IO.File]::Create((Join-Path $OutputDirectory "$asset.ico"));$writer=[IO.BinaryWriter]::new($stream)
     try{
         $writer.Write([uint16]0);$writer.Write([uint16]1);$writer.Write([uint16]$sizes.Count);$offset=6+16*$sizes.Count
         for($i=0;$i -lt $sizes.Count;$i++){
@@ -93,7 +98,7 @@ try{
                 }
             }finally{$bg.Dispose();$fg.Dispose()}
         }
-        $panel.Save((Join-Path $OutputDirectory 'index-folder-preview.png'),[Drawing.Imaging.ImageFormat]::Png)
+        $panel.Save((Join-Path $OutputDirectory "$asset-preview.png"),[Drawing.Imaging.ImageFormat]::Png)
     }finally{$font.Dispose();$g.Dispose();$panel.Dispose()}
     }
     $audit=@()
@@ -104,8 +109,8 @@ try{
             if($p.A -gt 0){$l=[Math]::Min($l,$x);$r=[Math]::Max($r,$x);$t=[Math]::Min($t,$y);$b=[Math]::Max($b,$y)}
             if($p.A -gt 0 -and $p.A -lt 245 -and $p.R -ge 242 -and $p.G -ge 242 -and $p.B -ge 242){$halo++}
         }}
-        if($l -ne 0 -or $r -ne ($size-1) -or $halo -ne 0){throw "index-folder contour or matte failed at $size px"}
+        if($l -ne 0 -or $r -ne ($size-1) -or $halo -ne 0){throw "$asset contour or matte failed at $size px"}
         $audit+=@{size=$size;alphaBounds=@($l,$t,$r,$b);nearWhitePartialHalo=$halo;corners=@($bmp.GetPixel(0,0).A,$bmp.GetPixel(0,$size-1).A,$bmp.GetPixel($size-1,0).A,$bmp.GetPixel($size-1,$size-1).A)}
     }
-    $audit|ConvertTo-Json -Depth 4|Set-Content (Join-Path $OutputDirectory 'index-folder-alpha.json') -Encoding utf8
+    $audit|ConvertTo-Json -Depth 4|Set-Content (Join-Path $OutputDirectory "$asset-alpha.json") -Encoding utf8
 }finally{foreach($bmp in $bitmaps.Values){$bmp.Dispose()};$attrs.Dispose();$master.Dispose();$small.Dispose()}

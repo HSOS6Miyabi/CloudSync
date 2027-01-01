@@ -809,7 +809,30 @@ std::wstring icon(){
         std::filesystem::path location(module);
         auto directory=location.parent_path();
         auto desktop=directory/L"CloudSyncDesktop.exe";
-        if(GetFileAttributesW(desktop.c_str())!=INVALID_FILE_ATTRIBUTES)return desktop.wstring()+L",0";
+        const DWORD desktopAttrs=GetFileAttributesW(desktop.c_str());
+        if(desktopAttrs!=INVALID_FILE_ATTRIBUTES&&(desktopAttrs&FILE_ATTRIBUTE_DIRECTORY)==0){
+            // The Explorer sync-root icon is a shared installed resource, not
+            // a desktop.ini or a per-root file. Only select the new ID when
+            // the actual sibling module has it and the Shell can decode it.
+            // Older installations keep their existing application icon fallback.
+            const HMODULE resources=LoadLibraryExW(desktop.c_str(),nullptr,
+                LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+            bool hasRootIcon=false;
+            if(resources){
+                const auto group=FindResourceW(resources,MAKEINTRESOURCEW(248),MAKEINTRESOURCEW(14));
+                hasRootIcon=group&&SizeofResource(resources,group)>6;
+                FreeLibrary(resources);
+            }
+            if(hasRootIcon){
+                HICON largeIcon=nullptr,smallIcon=nullptr;
+                const UINT extracted=ExtractIconExW(desktop.c_str(),-248,&largeIcon,&smallIcon,1);
+                const bool valid=extracted!=0&&extracted!=UINT(-1)&&largeIcon&&smallIcon;
+                if(largeIcon)DestroyIcon(largeIcon);
+                if(smallIcon)DestroyIcon(smallIcon);
+                if(valid)return desktop.wstring()+L",-248";
+            }
+            return desktop.wstring()+L",0";
+        }
         // Always give registered sync roots the branded folder icon, including
         // development agents running from target/ without the desktop shell
         // binary beside them. The .ico is a tracked application asset.

@@ -68,7 +68,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-master.png"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-small.png")
 set(CLOUDSYNC_ASSETS_NEEDED TRUE)
-if(EXISTS "${ASSET_DIR}/cloudsync.ico" AND EXISTS "${ASSET_DIR}/wizard.bmp" AND EXISTS "${ASSET_DIR}/index-folder.ico")
+if(EXISTS "${ASSET_DIR}/cloudsync.ico" AND EXISTS "${ASSET_DIR}/wizard.bmp" AND EXISTS "${ASSET_DIR}/index-folder.ico" AND EXISTS "${ASSET_DIR}/sync-root-folder.ico")
     set(CLOUDSYNC_ASSETS_NEEDED FALSE)
     foreach(ASSET_DEP
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1"
