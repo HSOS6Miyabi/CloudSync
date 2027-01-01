@@ -4,10 +4,13 @@
 //! (crypt + compress backends) and are skipped, with a diagnostic, when rclone
 //! is not available. The rest of the suite has no external dependencies.
 
+#[path = "support/rclone.rs"]
+mod rclone;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Instant;
 use wps365_sdk::transform::{
     compress_rclone_parts, decompress_rclone_parts, gzip_compress, gzip_decompress, parse_rclone_compress_data_name,
@@ -281,24 +284,6 @@ fn sdk_config_enables_pipeline_and_keeps_default_off() {
 // rclone oracle helpers
 // ---------------------------------------------------------------------------
 
-fn rclone_bin() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("RCLONE_BIN") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let on_path = if cfg!(windows) { "rclone.exe" } else { "rclone" };
-    if Command::new(on_path).arg("version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
-        return Some(PathBuf::from(on_path));
-    }
-    let known = PathBuf::from(r"C:\Program Files\WinGet\Links\rclone.exe");
-    if known.is_file() {
-        return Some(known);
-    }
-    None
-}
-
 struct Oracle {
     rclone: PathBuf,
     dir: tempfile::TempDir,
@@ -307,7 +292,7 @@ struct Oracle {
 
 impl Oracle {
     fn new() -> Option<Self> {
-        let rclone = rclone_bin()?;
+        let rclone = rclone::find()?;
         let dir = tempfile::tempdir().ok()?;
         let root = slash(dir.path());
         let password = obscure(&rclone, "oracle-password");
@@ -364,7 +349,7 @@ fn hex(text: &str) -> Vec<u8> {
 #[test]
 fn rclone_oracle_crypt_interoperates_both_directions() {
     let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone crypt oracle: rclone binary not found (set RCLONE_BIN)");
+        eprintln!("skipping rclone crypt oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
         return;
     };
     let plain = {
@@ -397,7 +382,7 @@ fn rclone_oracle_crypt_interoperates_both_directions() {
 #[test]
 fn rclone_oracle_compress_interoperates_both_directions() {
     let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone compress oracle: rclone binary not found (set RCLONE_BIN)");
+        eprintln!("skipping rclone compress oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
         return;
     };
     // 2.2 MiB compressible input spans three sgzip blocks.
@@ -440,7 +425,7 @@ fn rclone_oracle_compress_interoperates_both_directions() {
 #[test]
 fn rclone_oracle_combined_compress_then_encrypt() {
     let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone combined oracle: rclone binary not found (set RCLONE_BIN)");
+        eprintln!("skipping rclone combined oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
         return;
     };
     let plain = pattern(1_500_000);
@@ -480,7 +465,7 @@ fn rclone_oracle_combined_compress_then_encrypt() {
 #[test]
 fn rclone_oracle_matches_without_password2_and_64k_boundary() {
     let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone default-salt oracle: rclone binary not found (set RCLONE_BIN)");
+        eprintln!("skipping rclone default-salt oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
         return;
     };
     // A file whose length is an exact multiple of the crypt block size, with

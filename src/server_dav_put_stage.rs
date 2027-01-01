@@ -1332,8 +1332,10 @@ mod tests {
         // Subdirectory with distinct custom inheritable ACL (extra read SID).
         let shared = root.join("shared");
         sec::fixture_inherited_workspace(&shared)?;
+        // Published files name this user as owner; an elevated process would
+        // otherwise give its plain files to Administrators.
         let ref_file = shared.join("reference.bin");
-        fs::write(&ref_file, b"reference")?;
+        sec::fixture_write_owned_file(&ref_file, b"reference")?;
         let ref_sddl = sec::security_descriptor_sddl(&ref_file)?;
         let work_ref = w.work.join("work-ref.bin");
         fs::write(&work_ref, b"work")?;
@@ -1355,7 +1357,7 @@ mod tests {
 
         // 1b. New file candidate in normal auto-inherited directory (`root`, D:AI) must also match bit-for-bit.
         let root_ref = root.join("root-ref.bin");
-        fs::write(&root_ref, b"root-ref")?;
+        sec::fixture_write_owned_file(&root_ref, b"root-ref")?;
         let root_ref_sddl = sec::security_descriptor_sddl(&root_ref)?;
         let cand_root = w.work.join(format!("publish-{}", digest(b"dav-root-acl")));
         let (f_root, cand_root_sddl) = sec::create_dav_publish_candidate_for_create(&root, &cand_root)?;

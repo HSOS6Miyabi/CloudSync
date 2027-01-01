@@ -1127,14 +1127,17 @@ impl Workspace{
         let modified=from.metadata()?.modified()?;
         ensure!(e.file_key.is_empty()||e.file_key==original_id,"history rollback identity changed");
         history_verify_handle(&mut from,source,e,&original_id,modified)?;
-        #[cfg(windows)] let original_acl=crate::managed_local_security::acl_fingerprint_handle(&from)?;
+        // Only an ordinary copy keeps the source's ACL. A private copy gets its
+        // own, so its source may belong to another account (an elevated process
+        // creates files owned by Administrators).
+        #[cfg(windows)] let original_acl=if private{None}else{Some(crate::managed_local_security::acl_fingerprint_handle(&from)?)};
         // A replay is accepted only after checking independent identity and complete bytes.
         let validate_target=|dest:&Path,expected:Option<&str>|->Result<()>{
             let mut f=open_history_read(dest)?;let (id,links)=history_handle_key(&f)?;
             ensure!(id!=original_id&&links==1&&expected.is_none_or(|x|x==id),"history copy is not independent");
             #[cfg(windows)] {
                 if private{crate::managed_local_security::private_file_locked(&f)?;}
-                else{ensure!(crate::managed_local_security::acl_fingerprint_handle(&f)?==original_acl,"ordinary restore ACL changed");}
+                else{ensure!(crate::managed_local_security::acl_fingerprint_handle(&f).map(Some)?==original_acl,"ordinary restore ACL changed");}
             }
             let stamp=f.metadata()?.modified()?;history_verify_handle(&mut f,dest,e,&id,stamp)
         };
@@ -1179,7 +1182,7 @@ impl Workspace{
         // ordinary ACL. On uncertain ordinary ACLs, retain the rollback and stop.
         #[cfg(windows)] {
             if private{crate::managed_local_security::private_file_locked(stage.as_file())?;}
-            else{ensure!(crate::managed_local_security::acl_fingerprint_handle(stage.as_file())?==original_acl,"ordinary restore ACL cannot be preserved");}
+            else{ensure!(crate::managed_local_security::acl_fingerprint_handle(stage.as_file()).map(Some)?==original_acl,"ordinary restore ACL cannot be preserved");}
         }
         #[cfg(unix)] if !private{use std::os::unix::fs::{MetadataExt,PermissionsExt};let mode=from.metadata()?.mode()&0o777;stage.as_file().set_permissions(fs::Permissions::from_mode(mode))?;let sm=stage.as_file().metadata()?;let fm=from.metadata()?;ensure!(sm.uid()==fm.uid()&&sm.gid()==fm.gid()&&(sm.mode()&0o777)==mode,"ordinary restore owner or mode cannot be preserved");}
         let mut reader=cloudsync_transfer_io::file::input(&from)?;
@@ -1525,6 +1528,24 @@ pub fn summaries(entries:&Entries)->BTreeMap<u8,String>{
 #[cfg(test)]
 mod independent_history_tests{
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn private_copy_accepts_a_source_owned_by_another_account()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("files");fs::create_dir(&root)?;
+        let w=Workspace::open(&root,&t.path().join("state"))?;
+        let source=PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot")?).join("win.ini");
+        assert!(crate::managed_local_security::acl_fingerprint(&source).is_err(),"fixture must not belong to this user");
+        let bytes=fs::read(&source)?;let entry=manifest(&bytes[..])?.entry().wire();
+        let private=w.work.join(format!("retired-{}",new_id()));
+        w.independent_history_copy(&source,&private,&entry,true,false)?;
+        assert_eq!(fs::read(&private)?,bytes);
+        crate::managed_local_security::private_file(&private)?;
+        // An ordinary copy cannot keep that owner, so it still refuses.
+        let ordinary=w.work.join(format!("retired-{}",new_id()));
+        assert!(w.independent_history_copy(&source,&ordinary,&entry,false,false).is_err());
+        assert!(!ordinary.exists());
+        Ok(())
+    }
     #[cfg(windows)]
     #[test]
     fn generic_history_copy_qualifies_fresh_user_owner_for_both_stages()->Result<()>{

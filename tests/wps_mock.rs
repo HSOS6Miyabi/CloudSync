@@ -4497,6 +4497,43 @@ fn owned_loopback_partial_upload_metadata_completes_large_image_and_siblings_onc
     assert_eq!(baseline_rows(&h.state),rows);
 }
 
+/// The commit answer names the uploaded version, so once the server agrees and
+/// returns the archived bytes, the original revision is settled. A local edit
+/// made meanwhile is a separate, later version and never takes over that receipt.
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_late_commit_settles_original_then_uploads_the_local_edit() {
+    let h=Harness::empty();
+    let mut sync=h.open_upload();
+    sync_ok(&h,&mut sync);
+    let path="Root/a-late.bin";
+    state_lock(&h.server.state).committed_metadata_patch=Some(("a-late.bin".into(),json!({"fver":99})));
+    h.write_local(path,b"original");
+    sync.sync(false).expect_err("a conflicting version must not be confirmed");
+    let first=h.server.commits()[0].id;
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let pending:String=db.query_row("SELECT id FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get(0)).unwrap();
+    h.write_local(path,b"modified");
+    sync.sync(false).expect_err("contradiction still present");
+    assert_eq!(h.server.node(first).unwrap().content,b"original","an unconfirmed upload must not be overwritten");
+    state_lock(&h.server.state).committed_metadata_patch=None;
+    sync_ok(&h,&mut sync);
+    sync_ok(&h,&mut sync);
+    let rows:Vec<(String,String,i64,i64)>={
+        let mut q=db.prepare("SELECT id,hash,confirmed_id,confirmed_ver FROM wps_upload_revision WHERE path=?1 ORDER BY confirmed_ver").unwrap();
+        let rows=q.query_map([path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().expect("every revision is confirmed")
+    };
+    assert_eq!(rows.len(),2,"{rows:?}");
+    assert_eq!((&rows[0].0,&rows[0].1,rows[0].2),(&pending,&blake3::hash(b"original").to_hex().to_string(),first));
+    assert_eq!((&rows[1].1,rows[1].2),(&blake3::hash(b"modified").to_hex().to_string(),first));
+    assert!(rows[1].3>rows[0].3);
+    assert_eq!(h.server.commits().len(),2,"the original is never uploaded again");
+    assert_eq!(h.server.node(first).unwrap().content,b"modified");
+    assert_eq!(h.read_local(path),b"modified");
+    assert!(h.server.protocol_errors().is_empty());
+}
+
 #[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
 #[test]
 fn owned_loopback_delayed_commit_metadata_does_not_starve_siblings_or_replay() {
@@ -4521,23 +4558,15 @@ fn owned_loopback_delayed_commit_metadata_does_not_starve_siblings_or_replay() {
     let mut reopened=h.open_upload();
     reopened.sync(false).expect_err("contradiction still present");
     state_lock(&h.server.state).committed_metadata_patch=None;
-    // A now-consistent receipt must not settle a same-length local edit,
-    // nor a new file with the exact original bytes under the old name.
-    h.write_local(path,b"modified");
-    reopened.sync(false).expect_err("local edit must retain the original pending revision");
-    assert_eq!(h.read_local(path),b"modified");
-    assert!(!baseline_rows(&h.state).contains_key(path));
+    // A new file with the exact original bytes settles too, but only because
+    // the named version was read back, and never by sending it again.
     let original=h.root.join(path);
     let parked=h.state.join("parked-original.bin");
     fs::rename(&original,&parked).unwrap();
     h.write_local(path,b"original");
-    reopened.sync(false).expect_err("replacement must not inherit the original receipt");
-    assert!(!baseline_rows(&h.state).contains_key(path));
-    assert_eq!(h.read_local(path),b"original");
-    fs::remove_file(&original).unwrap();
-    fs::rename(&parked,&original).unwrap();
-    h.write_local(path,b"original");
+    let attempt:String=db.query_row("SELECT value FROM wps_meta WHERE key GLOB 'upload_attempt_v1_*'",[],|r|r.get(0)).unwrap();
     sync_ok(&h,&mut reopened);
+    assert_ne!(baseline_rows(&h.state)[path]["local_file_key"],serde_json::from_str::<Value>(&attempt).unwrap()["file_key"]);
     sync_ok(&h,&mut reopened);
     assert_eq!(baseline_rows(&h.state)[path]["upload_revision"]["id"],json!(pending));
     assert_eq!(h.server.commits().len(),2);
@@ -5146,18 +5175,21 @@ fn exercise_explicit_deletion(folder: bool, failure: bool) {
         if folder { st.lose_folder_delete_ack = true; }
         else { st.defer_single_leaf_delete_ack = true; st.sdk_delete_503_once = true; }
     }
+    // A lost reply to an applied delete settles on the automatic retry, which
+    // only observes that the folder is gone. A file still listed stays held.
+    let unresolved = failure && !folder;
     let mut clicked = false;
     let mut offer = Value::Null;
     wps_repair_pipe::watch(&mut watcher, &h.state, move |kind, v| {
         match kind {
             EventKind::ProviderNotice if v["code"] == "repair-held-v1" => offer = v["payload"].clone(),
             EventKind::SyncError => {
-                assert!(clicked && failure, "{v}");
+                assert!(clicked && unresolved, "{v}");
                 assert_eq!(v["category"], "delete-confirm-timeout");
                 return true;
             }
             EventKind::SyncLifecycle if v["event"] == "sync_ok" => {
-                if clicked { assert!(!failure); return true; }
+                if clicked { assert!(!unresolved); return true; }
                 assert_eq!(offer["items"][0]["path"], path);
                 assert_eq!(offer["items"][0]["file"], !folder);
                 wps_repair_pipe::apply(&offer, &[2]);
@@ -5168,8 +5200,7 @@ fn exercise_explicit_deletion(folder: bool, failure: bool) {
         false
     });
     drop(watcher);
-    let unresolved = failure && !folder;
-    assert_eq!(baseline_rows(&h.state).contains_key(path), failure);
+    assert_eq!(baseline_rows(&h.state).contains_key(path), unresolved);
     let mut reopened = h.open_upload();
     for _ in 0..2 {
         let pass = reopened.sync(false);
@@ -5453,7 +5484,7 @@ fn owned_loopback_directory_retention_never_masks_pending_upload_or_replays_it()
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
-fn owned_loopback_recursive_local_directory_delete_retains_hidden_and_visible_fixture(){
+fn owned_loopback_remote_folder_delete_removes_synced_leaf_and_retains_unsynced_entry(){
     let h=Harness::new();
     let mut sync=open_fixed_owned_deletion_fixture(&h);
     sync_ok(&h,&mut sync);
@@ -5462,16 +5493,22 @@ fn owned_loopback_recursive_local_directory_delete_retains_hidden_and_visible_fi
     h.write_local("Root/docs/.cloudsync-owned-sentinel",b"own hidden retained bytes");
     let deletes=h.server.delete_requests().len();
     h.server.fixture_delete(docs.id); // in-memory mock only
+    // An unchanged synced file follows its remote deletion where it can be
+    // deleted through a held handle. The folder and its unsynced entry stay.
     let err=sync.sync(false).expect_err("recursive local deletion must HOLD");
-    assert!(format!("{err:#}").contains("WPS recursive local directory deletion requires held physical identities; folder retained"),"{err:#}");
+    let hold=if cfg!(windows){"WPS recursive local directory deletion requires held physical identities; folder retained"}
+        else{"WPS local deletion requires supported held-file disposition; file retained"};
+    assert!(format!("{err:#}").contains(hold),"{err:#}");
     assert!(h.server.protocol_errors().is_empty());
     assert_eq!(h.server.delete_requests().len(),deletes);
     assert!(h.root.join("Root/docs").is_dir());
-    assert_eq!(fs::read(h.root.join("Root/docs/nested.txt")).unwrap(),before);
+    let nested=h.root.join("Root/docs/nested.txt");
+    if cfg!(windows){assert!(!nested.exists());}else{assert_eq!(fs::read(&nested).unwrap(),before);}
     assert_eq!(fs::read(h.root.join("Root/docs/.cloudsync-owned-sentinel")).unwrap(),b"own hidden retained bytes");
     assert_eq!(fs::read(h.root.join("Root/hello.txt")).unwrap(),b"hello from remote\n");
     let rows=baseline_rows(&h.state);
-    assert!(rows.contains_key("Root/docs")&&rows.contains_key("Root/docs/nested.txt"));
+    assert!(rows.contains_key("Root/docs"));
+    assert_eq!(rows.contains_key("Root/docs/nested.txt"),!cfg!(windows));
 }
 #[cfg(feature="owned-wps-loopback-fixture")]
 fn owned_fixture_baseline_raw(h:&Harness,path:&str)->String{

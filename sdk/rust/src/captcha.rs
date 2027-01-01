@@ -574,9 +574,14 @@ mod tests {
         assert!(positions.windows(2).all(|p| p[0] <= p[1]));
         assert!(positions.iter().all(|p| *p >= 0.0 && *p <= m));
         assert!(payload.tracks.iter().all(|p| (-1..=1).contains(&p.b)));
-        assert!(payload.tracks.iter().all(|p| (28..=700).contains(&p.c)));
-        let total: u64 = payload.tracks.iter().map(|p| p.c).sum();
-        assert!((650..=1600).contains(&total));
+        // A slow start, a quick drag, a slow approach and a pause before release.
+        let pauses: Vec<u64> = payload.tracks.iter().map(|p| p.c).collect();
+        let (start, rest) = pauses.split_at(2);
+        let (drag, end) = rest.split_at(rest.len() - 3);
+        assert!(start.iter().all(|c| (45..=85).contains(c)), "{pauses:?}");
+        assert!(drag.iter().all(|c| (28..=38).contains(c)), "{pauses:?}");
+        assert!(end[..2].iter().all(|c| (70..=160).contains(c)), "{pauses:?}");
+        assert!((400..=700).contains(&end[2]), "{pauses:?}");
         // JSON field order/format expected by the server.
         let json = serde_json::to_string(&payload).unwrap();
         assert!(json.starts_with("{\"canvasLength\":280,\"moveLength\":123.75,\"tracks\":["));

@@ -18,10 +18,11 @@ fn check_pair(r:&Path,path:&Path,e:ExpectedLogical,m:CompressModeV2,level:u32,ol
  let decoded=decode_rclone_pair_to_private_stage(&pair.data_name,File::open(pair.data_path())?,&pair.metadata,e,limits(),&r.join("stage"))?;
  assert_eq!(hash_file(decoded.path())?,(e.len,e.blake3));drop(decoded);drop(pair);assert_eq!(fs::read_dir(r.join("stage"))?.count(),0);assert!(max.get()<=MIB);Ok((max.get(),total.get()))
 }
+// Two reads: one measures the compressed size, one writes the single stage.
 #[test]fn actual_large_stream_pair_matches_existing_buffered_format(){
  let r=root("large");let plain=fixture(32*MIB+17);let e=expected(&plain);let path=r.join("plain.fixture");fs::write(&path,&plain).unwrap();
- let gz=compress_rclone_parts("synthetic.txt",&plain,6).unwrap();assert_eq!(gz.metadata_struct.mode,RCLONE_COMPRESS_MODE_GZIP);let g=check_pair(&r,&path,e,CompressModeV2::Gzip,6,&gz).unwrap();assert_eq!(g.1,e.len);
- let z=compress_rclone_zstd_parts("synthetic.txt",&plain,3).unwrap();assert_eq!(z.metadata_struct.mode,RCLONE_COMPRESS_MODE_ZSTD);let zz=check_pair(&r,&path,e,CompressModeV2::Zstd,3,&z).unwrap();assert_eq!(zz.1,e.len);
+ let gz=compress_rclone_parts("synthetic.txt",&plain,6).unwrap();assert_eq!(gz.metadata_struct.mode,RCLONE_COMPRESS_MODE_GZIP);let g=check_pair(&r,&path,e,CompressModeV2::Gzip,6,&gz).unwrap();assert_eq!(g.1,e.len*2);
+ let z=compress_rclone_zstd_parts("synthetic.txt",&plain,3).unwrap();assert_eq!(z.metadata_struct.mode,RCLONE_COMPRESS_MODE_ZSTD);let zz=check_pair(&r,&path,e,CompressModeV2::Zstd,3,&z).unwrap();assert_eq!(zz.1,e.len*2);
  println!("actual 32MiB+17 stream encoder old wire byte/hash equality gzip={g:?} zstd={zz:?} evidence={}",r.display());
 }
 struct ChangedOnRetry{c:Cursor<Vec<u8>>,starts:u32}

@@ -3,6 +3,9 @@
 //! Bidirectional Interoperability, Recoverable Staging, and Combined
 //! `Compress -> Encrypt -> Chunk` Acceptance Suite.
 
+#[path = "../sdk/rust/tests/support/rclone.rs"]
+mod rclone;
+
 use anyhow::{Context, Result};
 use cloudsync::{
     allow_roots::Binding,
@@ -36,18 +39,12 @@ use wps365_sdk::transform::{CompressModeV2, RcloneCrypt, CRYPT_MAGIC};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
-const PINNED_RCLONE_EXE: &str =
-    r"D:\Users\azusa\cs-rclone-official-v1.76.1-x64-qualification-r1\rclone.exe";
-const PINNED_RCLONE_SHA256: &str =
-    "a85e45ea173c71fba29698c784a2af6173a3baafc522e67b409c3de6c4ad80c7";
-const PINNED_RCLONE_BYTES: u64 = 84_426_752;
 
-fn evidence_dir() -> PathBuf {
-    std::env::var_os("CS_P5_EVIDENCE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(r"D:\Users\azusa\CloudSync-resume-20261226\p5-large-file-evidence-20261228")
-        })
+fn evidence_dir() -> Result<PathBuf> {
+    match std::env::var_os("CS_P5_EVIDENCE_DIR") {
+        Some(dir) => Ok(dir.into()),
+        None => Ok(scratch_base()?.join("evidence")),
+    }
 }
 
 fn scratch_base() -> Result<PathBuf> {
@@ -76,7 +73,7 @@ fn dos_slash_path(p: &Path) -> String {
 }
 
 fn write_receipt(filename: &str, value: &serde_json::Value) -> Result<()> {
-    let dir = evidence_dir();
+    let dir = evidence_dir()?;
     fs::create_dir_all(&dir)?;
     let path = dir.join(filename);
     fs::write(&path, serde_json::to_vec_pretty(value)?)?;
@@ -108,14 +105,11 @@ fn materialize_mod251_file(path: &Path, len: u64) -> Result<String> {
     Ok(b3.finalize().to_hex().to_string())
 }
 
-fn verify_pinned_rclone() -> Result<PathBuf> {
-    let p = PathBuf::from(PINNED_RCLONE_EXE);
-    assert_eq!(fs::metadata(&p)?.len(), PINNED_RCLONE_BYTES);
-    assert_eq!(external_sha256(&p)?, PINNED_RCLONE_SHA256);
-    Ok(p)
+fn required_rclone() -> PathBuf {
+    rclone::find().expect("this test needs rclone v1.76.1 or newer; install it or set RCLONE_BIN")
 }
 
-// Go/OpenList and the pinned executable supply independent SHA-256 references.
+// Go/OpenList and the official executable supply independent SHA-256 references.
 fn external_sha256(path: &Path) -> Result<String> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
@@ -238,7 +232,7 @@ fn sample_manifest_codec() -> (Binding, String, LargeChunkManifestCodecV4) {
 
 #[test]
 fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Result<()> {
-    let rclone = verify_pinned_rclone()?;
+    let rclone = required_rclone();
     let case_dir = fresh_case_dir("p5-01-compat")?;
     let res = (|| -> Result<()> {
         // 1. Default Off & explicit non-claim of automatic sync root registration
@@ -469,7 +463,7 @@ fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Re
 
 #[test]
 fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> {
-    let rclone = verify_pinned_rclone()?;
+    let rclone = required_rclone();
     let case_dir = fresh_case_dir("p5-02-threshold-257parts")?;
     let res = (|| -> Result<()> {
         let limits = LargeScaleLimits::standard_large();
@@ -656,8 +650,8 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
             &json!({
                 "test": "p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop",
                 "status": "PASS",
-                "rclone_exe": PINNED_RCLONE_EXE,
-                "rclone_sha256": PINNED_RCLONE_SHA256,
+                "rclone_exe": rclone.display().to_string(),
+                "rclone_sha256": external_sha256(&rclone)?,
                 "threshold_boundary_1gib_pm1": boundary_records,
                 "high_part_count_beyond_128_v3_limit": {
                     "logical_name": "dataset-257parts.bin",
@@ -684,7 +678,7 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
 
 #[test]
 fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib() -> Result<()> {
-    let rclone = verify_pinned_rclone()?;
+    let rclone = required_rclone();
     let case_dir = fresh_case_dir("p5-03-rclone-combo")?;
     let res = (|| -> Result<()> {
         let limits = LargeScaleLimits::standard_large();
@@ -919,8 +913,8 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
             &json!({
                 "test": "p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib",
                 "status": "PASS",
-                "rclone_version": "v1.76.1",
-                "rclone_sha256": PINNED_RCLONE_SHA256,
+                "rclone_version": rclone::version(&rclone),
+                "rclone_sha256": external_sha256(&rclone)?,
                 "pipeline_order": "Compress -> Encrypt (filename_encryption=off, .bin wire) -> Chunker",
                 "cs_to_rclone_gzip_crypt_chunker_beyond_1gib": {
                     "logical_name": "combo-cs-to-rclone.tar",
@@ -969,7 +963,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
 
 #[test]
 fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Result<()> {
-    let rclone = verify_pinned_rclone()?;
+    let rclone = required_rclone();
     let case_dir = fresh_case_dir("p5-04-faults-resume-race")?;
     let res = (|| -> Result<()> {
         let limits = LargeScaleLimits::standard_large();

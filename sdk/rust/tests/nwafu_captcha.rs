@@ -101,7 +101,6 @@ fn full_solution_signs_the_exact_payload_with_the_image_derived_key() {
         let intervals: Vec<u64> = solution.payload.tracks.iter().map(|p| p.c).collect();
         let expected_wait: u64 = intervals.iter().sum();
         assert_eq!(solution.wait_ms, expected_wait);
-        assert!(solution.wait_ms >= 600 && solution.wait_ms <= 1700, "{case}: wait {}", solution.wait_ms);
         // The encrypted `sign` really contains the JSON payload (server view).
         assert_eq!(decrypt_sign(&solution.sign, expected_key.as_bytes()), solution.payload_json, "{case}");
         // And `encrypt_slider_sign` is randomized (fresh IV/blind per call).

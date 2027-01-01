@@ -237,6 +237,17 @@ mod win_acl {
         let sddl = format!(
             "O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;S-1-5-21-123456789-987654321-123456789-98766)"
         );
+        create_file_with_sddl(p, &sddl, body);
+    }
+
+    /// Owned by the current user, everything else inherited. An elevated
+    /// process would otherwise make its plain new files belong to Administrators,
+    /// while published files always belong to the user.
+    pub fn create_user_owned_file(p: &Path, body: &[u8]) {
+        create_file_with_sddl(p, &format!("O:{}", current_user_sid()), body);
+    }
+
+    fn create_file_with_sddl(p: &Path, sddl: &str, body: &[u8]) {
         let w: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut f = unsafe {
             let mut sd = null_mut();
@@ -806,7 +817,7 @@ async fn live_http_dav_put_windows_acl_preservation_parent_inheritance_and_reado
     let shared_dir = root.join("shared");
     win_acl::create_dir_with_custom_inheritable_acl(&shared_dir);
     let ref_in_shared = shared_dir.join("native-ref.bin");
-    fs::write(&ref_in_shared, b"native") .unwrap();
+    win_acl::create_user_owned_file(&ref_in_shared, b"native");
     let expected_shared_sddl = win_acl::file_sddl(&ref_in_shared);
 
     // 2. Existing file with protected custom explicit DACL (distinct from root & shared)
@@ -825,7 +836,7 @@ async fn live_http_dav_put_windows_acl_preservation_parent_inheritance_and_reado
 
     let server = Server::open(&root, &state, TOKEN.into()).unwrap();
     let work_ref = server.w.work.join("work-acl-ref.bin");
-    fs::write(&work_ref, b"work").unwrap();
+    win_acl::create_user_owned_file(&work_ref, b"work");
     let work_sddl = win_acl::file_sddl(&work_ref);
     fs::remove_file(&work_ref).unwrap();
     assert_ne!(
