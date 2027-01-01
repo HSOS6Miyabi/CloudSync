@@ -13,51 +13,51 @@ use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},
  #[cfg(windows)]
  #[path="managed_packed_catalog_successor.rs"] pub(crate) mod packed_catalog_successor;
  #[cfg(windows)]
- pub fn managed_packed_data_put_first(state:&Path,workspace:&Path,repository:&Path,paths:Vec<String>,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::cli_put_first(state,workspace,repository,paths,format,encrypted,execute)}
+ pub fn managed_packed_data_put_first(state:&Path,workspace:&Path,repository:&Path,paths:Vec<String>,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::cli_put_first(state,workspace,repository,paths,format,encrypted,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::cli_read_first(state,path,output,execute)}
+ pub fn managed_packed_data_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::cli_read_first(state,path,output,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_put_folder_batch(state:&Path,workspace:&Path,repository:&Path,folder:String,leaves:Vec<String>,target:usize,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::cli_put_batch(state,workspace,repository,folder,leaves,target,format,encrypted,execute)}
+ pub fn managed_packed_data_put_folder_batch(state:&Path,workspace:&Path,repository:&Path,folder:String,leaves:Vec<String>,target:usize,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::cli_put_batch(state,workspace,repository,folder,leaves,target,format,encrypted,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_read_batch_file(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::cli_read_batch(state,path,output,execute)}
+ pub fn managed_packed_data_read_batch_file(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::cli_read_batch(state,path,output,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_put_next(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_put_next(state,leaves,prior_catalog,prior_baseline,execute)}
+ pub fn managed_packed_data_put_next(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_put_next(state,leaves,prior_catalog,prior_baseline,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_read_next(state,path,output,execute)}
+ pub fn managed_packed_data_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_read_next(state,path,output,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_configure_scheduler(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_configure_scheduler(state,leaves,prior_catalog,prior_baseline,execute)}
+ pub fn managed_packed_data_configure_scheduler(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_configure_scheduler(state,leaves,prior_catalog,prior_baseline,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_run_scheduler(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_scheduler(state,execute)}
+ pub fn managed_packed_data_run_scheduler(state:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_scheduler(state,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_queue_ordinary(state:&Path,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_queue_ordinary(state,changed,sibling,ch,bh,execute)}
+pub fn managed_packed_data_queue_ordinary(state:&Path,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_queue_ordinary(state,changed,sibling,ch,bh,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_run_ordinary(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_ordinary(state,execute)}
+pub fn managed_packed_data_run_ordinary(state:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_ordinary(state,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_ordinary_status(state:&Path)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_status(state)}
+pub fn managed_packed_data_ordinary_status(state:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_status(state)}
 #[cfg(windows)]
-pub fn managed_packed_data_enrollment_review(state:&Path)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_enrollment_review(state)}
+pub fn managed_packed_data_enrollment_review(state:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_enrollment_review(state)}
 #[cfg(windows)]
-pub fn managed_packed_data_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_control(state,action,execute)}
+pub fn managed_packed_data_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_control(state,action,execute)}
 #[cfg(windows)]
 pub fn managed_packed_data_desktop_capabilities()->serde_json::Value{packed_catalog_successor::fresh::desktop::desktop_capabilities()}
 #[cfg(windows)]
-pub fn managed_packed_data_desktop_init(state:&Path,workspace:&Path,repository:&Path,target:usize,format:crate::immutable_pack::Format,encrypted:bool,folder_rules:Option<&str>,interval_ms:u64,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_init(state,workspace,repository,target,format,encrypted,folder_rules,interval_ms,execute)}
+pub fn managed_packed_data_desktop_init(state:&Path,workspace:&Path,repository:&Path,target:usize,format:crate::immutable_pack::Format,encrypted:bool,folder_rules:Option<&str>,interval_ms:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::desktop::cli_desktop_init(state,workspace,repository,target,format,encrypted,folder_rules,interval_ms,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_desktop_status(state:&Path)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_status(state)}
+pub fn managed_packed_data_desktop_status(state:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::desktop::cli_desktop_status(state)}
 #[cfg(windows)]
-pub fn managed_packed_data_desktop_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_control(state,action,execute)}
+pub fn managed_packed_data_desktop_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::desktop::cli_desktop_control(state,action,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_desktop_run_once(state:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_run_once(state,execute)}
+pub fn managed_packed_data_desktop_run_once(state:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::desktop::cli_desktop_run_once(state,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_desktop_daemon(state:&Path,interval_ms:Option<u64>,max_cycles:Option<u32>,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_daemon(state,interval_ms,max_cycles,execute)}
+pub fn managed_packed_data_desktop_daemon(state:&Path,interval_ms:Option<u64>,max_cycles:Option<u32>,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::desktop::cli_desktop_daemon(state,interval_ms,max_cycles,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_desktop_resolve(state:&Path,action:&str,target:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_resolve(state,action,target,execute)}
+pub fn managed_packed_data_desktop_resolve(state:&Path,action:&str,target:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::desktop::cli_desktop_resolve(state,action,target,execute)}
 #[cfg(windows)]
-pub fn managed_packed_data_desktop_read(state:&Path,path:&str,output:&Path,generation:Option<u64>,from_tombstone:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_read(state,path,output,generation,from_tombstone,execute)}
+pub fn managed_packed_data_desktop_read(state:&Path,path:&str,output:&Path,generation:Option<u64>,from_tombstone:bool,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::desktop::cli_desktop_read(state,path,output,generation,from_tombstone,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_replace(state:&Path,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_replace(state,changed,sibling,prior_catalog,prior_baseline,execute)}
+ pub fn managed_packed_data_replace(state:&Path,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_replace(state,changed,sibling,prior_catalog,prior_baseline,execute)}
  #[cfg(windows)]
- pub fn managed_packed_data_read_replaced(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_read_replaced(state,path,output,execute)}
+ pub fn managed_packed_data_read_replaced(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_read_replaced(state,path,output,execute)}
  #[cfg(windows)]
  pub use packed_catalog_successor::fresh::layout::CurrentPackedLayoutProof;
  #[cfg(windows)]
@@ -156,6 +156,50 @@ pub fn managed_split_v3_init_registered(preflight:crate::managed_local_profile::
 pub fn managed_split_v3_sync_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_sync_registered(family,path,execute)}
 #[cfg(windows)]
 pub fn managed_split_v3_read_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cold::cli_read_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_put_first_registered(preflight:crate::managed_local_profile::ManagedFamilyPreflight,select:Vec<String>,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::cli_put_registered(preflight,select,format,encrypted,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_read_first_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::cli_read_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_put_folder_batch_registered(preflight:crate::managed_local_profile::ManagedFamilyPreflight,folder:String,select:Vec<String>,target:usize,format:crate::immutable_pack::Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::cli_put_batch_registered(preflight,folder,select,target,format,encrypted,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_read_batch_file_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::cli_read_batch_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_init_registered(preflight:crate::managed_local_profile::ManagedFamilyPreflight,target:usize,format:crate::immutable_pack::Format,encrypted:bool,folder_rules:Option<&str>,interval_ms:u64,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_init_registered(preflight,target,format,encrypted,folder_rules,interval_ms,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_status_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_status_registered(family)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_control_registered(family:crate::managed_local_profile::ManagedFamilyLease,action:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_control_registered(family,action,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_run_once_registered(family:crate::managed_local_profile::ManagedFamilyLease,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_run_once_registered(family,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_daemon_registered(family:crate::managed_local_profile::ManagedFamilyLease,interval_ms:Option<u64>,max_cycles:Option<u32>,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_daemon_registered(family,interval_ms,max_cycles,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_resolve_registered(family:crate::managed_local_profile::ManagedFamilyLease,action:&str,target:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_resolve_registered(family,action,target,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_desktop_read_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,generation:Option<u64>,from_tombstone:bool,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::desktop::cli_desktop_read_registered(family,path,output,generation,from_tombstone,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_put_next_registered(family:crate::managed_local_profile::ManagedFamilyLease,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_put_next_registered(family,leaves,prior_catalog,prior_baseline,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_read_next_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_read_next_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_configure_scheduler_registered(family:crate::managed_local_profile::ManagedFamilyLease,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_configure_scheduler_registered(family,leaves,prior_catalog,prior_baseline,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_run_scheduler_registered(family:crate::managed_local_profile::ManagedFamilyLease,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_scheduler_registered(family,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_queue_ordinary_registered(family:crate::managed_local_profile::ManagedFamilyLease,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_queue_ordinary_registered(family,changed,sibling,ch,bh,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_run_ordinary_registered(family:crate::managed_local_profile::ManagedFamilyLease,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_run_ordinary_registered(family,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_ordinary_status_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_status_registered(family)}
+#[cfg(windows)]
+pub fn managed_packed_data_ordinary_control_registered(family:crate::managed_local_profile::ManagedFamilyLease,action:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_ordinary_control_registered(family,action,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_enrollment_review_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::cli_enrollment_review_registered(family)}
+#[cfg(windows)]
+pub fn managed_packed_data_replace_registered(family:crate::managed_local_profile::ManagedFamilyLease,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_replace_registered(family,changed,sibling,prior_catalog,prior_baseline,execute)}
+#[cfg(windows)]
+pub fn managed_packed_data_read_replaced_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_read_replaced_registered(family,path,output,execute)}
 const MANIFEST_MAX:usize=16*1024*1024+65536;
 const PACK_MAX:u64=32*1024*1024;
 const RANGE_MAX:u64=9*1024*1024;

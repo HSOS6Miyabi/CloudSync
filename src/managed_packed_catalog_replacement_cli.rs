@@ -484,11 +484,22 @@ fn read_with_master(
     execute: bool,
     m: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    read_with_master_bound(state,path,output,execute,m,None)
+}
+fn read_with_master_bound(
+    state: &Path,
+    path: &str,
+    output: &Path,
+    execute: bool,
+    m: &str,
+    family:Option<Arc<ManagedFamilyLease>>,
+) -> Result<serde_json::Value> {
     ensure!(
         execute && valid_batch_path(path),
         "explicit replacement read path/execute required"
     );
-    let (public, key, p, base, prior_digest) = open_prior(state, m)?;
+    let (public, key, p, base, prior_digest) = open_prior_bound(state,m,family)?;
     let wire = read_held(&base.state.join(PROFILE))?;
     let profile: ReplacementProfile = key.open(DOMAIN, "2", &wire)?;
     let a = AuthorityReplacement::new(base, profile, &prior_digest)?;
@@ -564,6 +575,14 @@ fn read_with_master(
     Ok(
         serde_json::json!({"schema":1,"mode":"managed_packed_data_replacement","status":"verified_readback","repository_id":public.repo_id,"catalog_generation":expected.catalog_generation,"catalog_seal_digest":expected.catalog_seal_digest,"baseline_seal_digest":expected.baseline_seal_digest,"pack_id":expected.anchor.pack.id,"pack_manifest_generation":expected.anchor.pack_manifest_generation,"sealed_manifest_digest":expected.anchor.sealed_manifest_digest,"path":path,"logical_id":id,"logical_revision":expected.anchor.entry.identity.logical_revision,"bytes":bytes.len(),"logical_digest":hash(&bytes),"output":output,"output_file_id":physical,"automatic_sync":false,"ordinary_catalog_activated":false}),
     )
+}
+pub(crate) fn cli_replace_registered(family:ManagedFamilyLease,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;let opened=open_prior_bound(&state,&m,Some(Arc::new(family)))?;
+    put_with_master_inner(&state,changed,sibling,prior_catalog,prior_baseline,execute,&m,false,None,Some(opened),#[cfg(test)] false)
+}
+pub(crate) fn cli_read_replaced_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;let state=family.existing_layout()?;let m=master()?;
+    read_with_master_bound(&state,path,output,execute,&m,Some(Arc::new(family)))
 }
 pub(crate) fn cli_replace(
     state: &Path,
@@ -868,11 +887,24 @@ pub(super) fn queue_replacement(
     execute: bool,
     m: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    queue_replacement_bound(state,changed,sibling,ch,bh,execute,m,None)
+}
+pub(super) fn queue_replacement_bound(
+    state: &Path,
+    changed: &str,
+    sibling: &str,
+    ch: &str,
+    bh: &str,
+    execute: bool,
+    m: &str,
+    family:Option<Arc<ManagedFamilyLease>>,
+) -> Result<serde_json::Value> {
     ensure!(
         execute && leaf_pair(changed, sibling) && digest(ch) && digest(bh),
         "ordinary replacement requires exact pair/prior scope"
     );
-    let (public, key, _, base, prior_digest) = open_prior(state, m)?;
+    let (public, key, _, base, prior_digest) = open_prior_bound(state,m,family)?;
     absent(&base.state.join(NEXT_PROFILE))?;
     absent(&base.state.join(PROFILE))?;
     absent(&base.state.join(scheduler::SCHEDULER_PROFILE))?;

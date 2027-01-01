@@ -40,7 +40,11 @@ pub(super) fn prepare(base:&BatchAuthority,public:&Public,key:&CatalogKey,prior_
     ensure!(pinned(&file)?==(pin.file_id.clone(),pin.digest.clone()),"packed scheduler profile drift");Ok(Prepared::Ready(Ready{leaves,prior_catalog:ch,prior_baseline:bh,pin,fence:SchedulerFence{old:RefCell::new(held),ordinary}}))
 }
 pub(super) fn configure_with_master(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool,m:&str)->Result<serde_json::Value>{
-    ensure!(execute&&digest(prior_catalog)&&digest(prior_baseline),"packed scheduler explicit execute/prior receipts required");let(public,key,_,base,prior_digest)=open_prior(state,m)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(super::replacement_cli::PROFILE))?;absent(&base.state.join(SCHEDULER_PROFILE))?;absent(&base.state.join(WAKE)).context("ordinary wake already queued; no scheduler supersession")?;
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    configure_with_master_bound(state,leaves,prior_catalog,prior_baseline,execute,m,None)
+}
+pub(super) fn configure_with_master_bound(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
+    ensure!(execute&&digest(prior_catalog)&&digest(prior_baseline),"packed scheduler explicit execute/prior receipts required");let(public,key,_,base,prior_digest)=open_prior_bound(state,m,family)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(super::replacement_cli::PROFILE))?;absent(&base.state.join(SCHEDULER_PROFILE))?;absent(&base.state.join(WAKE)).context("ordinary wake already queued; no scheduler supersession")?;
     let session=FreshPackedCatalog::open(&base.repository,public.binding.clone(),&public.repo_id,&base,&key)?;ensure!(session.inspect_next()?==FirstStatus::Empty,"packed scheduler requires pristine first committed generation");let(_,ch,bh)=session.prior_for_next()?;ensure!(ch==prior_catalog&&bh==prior_baseline,"packed scheduler prior receipt stale");
     let p=SchedulerProfile{schema:1,enabled:true,repo_id:public.repo_id.clone(),binding_id:crate::repository_key_codec::pack_binding(&public.binding)?,prior_profile_digest:prior_digest.clone(),prior_catalog:ch,prior_baseline:bh,approved_leaves:leaves};validate(&base,&p,&prior_digest)?;
     let wire=key.seal(DOMAIN,"1",&p)?;write_once(&base.state.join(SCHEDULER_PROFILE),&wire)?;let actual=read_held(&base.state.join(SCHEDULER_PROFILE))?;ensure!(actual==wire&&key.open::<SchedulerProfile>(DOMAIN,"1",&actual)?==p&&session.inspect_next()?==FirstStatus::Empty,"packed scheduler opt-in readback changed");base.current()?;
@@ -84,7 +88,11 @@ impl OrdinaryWake{
     }
 }
 pub(super) fn queue_ordinary(state:&Path,execute:bool,m:&str)->Result<serde_json::Value>{
-    ensure!(execute,"marker2 ordinary wake requires execute");let(public,key,_,base,prior_digest)=open_prior(state,m)?;
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    queue_ordinary_bound(state,execute,m,None)
+}
+pub(super) fn queue_ordinary_bound(state:&Path,execute:bool,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
+    ensure!(execute,"marker2 ordinary wake requires execute");let(public,key,_,base,prior_digest)=open_prior_bound(state,m,family)?;
     absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(super::replacement_cli::PROFILE))?;absent(&base.state.join(ACK))?;
     let path=base.state.join(SCHEDULER_PROFILE);let wire=read_held(&path)?;let policy:SchedulerProfile=key.open(DOMAIN,"1",&wire)?;validate(&base,&policy,&prior_digest)?;
     let pin=pinned(&path)?;ensure!(pin.1==hash(&wire),"ordinary policy changed");
@@ -128,8 +136,12 @@ fn verified_prior(base:&BatchAuthority,public:&Public,key:&CatalogKey,prior_dige
     }base.current()
 }
 pub(super) fn idle_control(state:&Path,action:&str,execute:bool,m:&str)->Result<serde_json::Value>{
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    idle_control_bound(state,action,execute,m,None)
+}
+pub(super) fn idle_control_bound(state:&Path,action:&str,execute:bool,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
     ensure!(execute&&matches!(action,"pause"|"resume"|"stop"),"marker2 explicit control action/execute required");
-    let(public,key,_,base,prior_digest)=open_prior(state,m)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(super::replacement_cli::PROFILE))?;absent(&base.state.join(ACK))?;
+    let(public,key,_,base,prior_digest)=open_prior_bound(state,m,family)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(super::replacement_cli::PROFILE))?;absent(&base.state.join(ACK))?;
     let(wake,pin)=observed_wake(&base,&key)?.context("marker2 no queued wake")?;verified_prior(&base,&public,&key,&prior_digest,&wake)?;
     let pause=base.state.join("pause.request");let stop=base.state.join("stop.request");let paused=control_marker(&wake,&pin,"pause");let stopped=control_marker(&wake,&pin,"stop");
     let has_pause=observed_control(&pause,&key,&paused)?;let has_stop=observed_control(&stop,&key,&stopped)?;
@@ -148,7 +160,11 @@ pub(super) fn idle_control(state:&Path,action:&str,execute:bool,m:&str)->Result<
     })();match result{Ok(out)=>Ok(out),Err(_)=>Ok(serde_json::json!({"schema":1,"mode":"marker2_ordinary_idle_control","status":"held_control_receipt_unknown","action":action,"catalog_mutated":false,"wake_retained_or_unknown":true,"active_pass_control":false}))}
 }
 pub(super) fn idle_status(state:&Path,m:&str)->Result<serde_json::Value>{
-    let(public,key,_,base,prior_digest)=open_prior(state,m)?;let mut status="no_wake";let mut wake_digest=None;
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    idle_status_bound(state,m,None)
+}
+pub(super) fn idle_status_bound(state:&Path,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
+    let(public,key,_,base,prior_digest)=open_prior_bound(state,m,family)?;let mut status="no_wake";let mut wake_digest=None;
     if let Some((wake,pin))=observed_wake(&base,&key)?{wake_digest=Some(pin.1.clone());
         if absent(&base.state.join(ACK)).is_err(){
             let bytes=read_held(&base.state.join(ACK))?;let ack:WakeAck=key.open(ACK_DOMAIN,"2",&bytes)?;

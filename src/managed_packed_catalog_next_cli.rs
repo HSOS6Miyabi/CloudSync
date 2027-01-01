@@ -15,11 +15,15 @@ const NEXT_PROFILE_DOMAIN:&str="packed-data-explicit-folder-next-v1";
 struct NextProfile{schema:u32,prior_profile_digest:String,scope:NextScope,sources:Vec<SourceWitness>,#[serde(default,skip_serializing_if="Option::is_none")]scheduler_pin:Option<scheduler::SchedulerPin>,#[serde(default,skip_serializing_if="Vec::is_empty")]scheduler_pending:Vec<SourceWitness>}
 type OpenedPrior=(Public,CatalogKey,BatchProfile,BatchAuthority,String);
 fn open_prior(state:&Path,m:&str)->Result<OpenedPrior>{
+    ensure!(cfg!(test),"registered CloudSync family route required");open_prior_bound(state,m,None)
+}
+fn open_prior_bound(state:&Path,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<OpenedPrior>{
+    if let Some(f)=&family{ensure!(f.existing_layout()?==state,"packed prior owner state differs");}else{ensure!(cfg!(test),"registered CloudSync family route required");}
     let state=security::existing_dir(state)?;let _lease=RootLease::open(&state)?;let(lock,lock_id)=state_lock(&state,false)?;
     let wire=read_held(&state.join(PUBLIC))?;let public:Public=serde_json::from_slice(&wire)?;ensure!(public.schema==1&&digest(&public.repo_id)&&public.parameters.key_version==1,"packed next public profile invalid");
     let key=CatalogKey::new(m,&public.parameters,&public.binding,&public.repo_id)?;let sealed=read_held(&state.join(SEALED))?;let p:BatchProfile=key.open(BATCH_DOMAIN,"first",&sealed)?;
     ensure!(p.schema==1&&p.public==public&&p.state==state,"packed next requires the exact original folder-batch profile");
-    let a=BatchAuthority::new(p.workspace.clone(),state,p.repository.clone(),p.folder.clone(),&public,p.selected.clone(),lock,lock_id)?;a.pin(&p,&wire,&sealed)?;Ok((public,key,p,a,hash(&sealed)))
+    let a=BatchAuthority::new_with_family(family,p.workspace.clone(),state,p.repository.clone(),p.folder.clone(),&public,p.selected.clone(),lock,lock_id)?;a.pin(&p,&wire,&sealed)?;Ok((public,key,p,a,hash(&sealed)))
 }
 fn validate_new(base:&BatchAuthority,rows:&[SourceWitness])->Result<()>{let mut paths:BTreeSet<String>=base.selected.iter().map(|(p,_)|p.to_ascii_lowercase()).collect();let mut ids:BTreeSet<String>=base.selected.iter().map(|(_,id)|id.clone()).collect();let mut physical=BTreeSet::new();let mut total=0u64;ensure!((2..=32).contains(&rows.len()),"packed next requires 2–32 new leaves");for s in rows{ensure!(valid_batch_path(&s.path)&&s.path.strip_prefix(&format!("{}/",base.folder)).is_some_and(valid_leaf)&&paths.insert(s.path.to_ascii_lowercase())&&digest(&s.logical_id)&&ids.insert(s.logical_id.clone())&&digest(&s.digest)&&!s.physical_id.is_empty()&&physical.insert(&s.physical_id)&&s.bytes<=immutable_pack::MAX_RECORD as u64,"packed next alias, path or source identity");total=total.checked_add(s.bytes).context("packed next size overflow")?;}ensure!(total<=MAX_BATCH_LOGICAL,"packed next aggregate extent");Ok(())}
 struct NextAuthority{base:BatchAuthority,profile:NextProfile,pin:RefCell<Option<(String,String)>>,scheduler:Option<scheduler::SchedulerFence>}
@@ -93,13 +97,54 @@ fn put_internal(state:&Path,manual:Option<(Vec<String>,String,String)>,execute:b
     if ordinary{let terminal=a.current().and_then(|_|a.scheduler.as_ref().context("ordinary fence missing")?.finish(&key,current.catalog_generation,&current.catalog_seal_digest,&current.baseline_seal_digest)).and_then(|_|a.base.current());if terminal.is_err(){return Ok(serde_json::json!({"schema":1,"status":"held_committed_receipt_unknown","historical_commit_observed":true,"files":0,"ordinary_catalog_activated":false}));}result["ordinary_wake_acknowledged"]=serde_json::json!(true);}Ok(result)})();if ordinary&&receipt.is_err(){return Ok(serde_json::json!({"schema":1,"status":"held_committed_receipt_unknown","historical_commit_observed":true,"files":0,"ordinary_catalog_activated":false}));}receipt
 }
 fn read_with_master(state:&Path,path:&str,output:&Path,execute:bool,m:&str)->Result<serde_json::Value>{
-    ensure!(execute&&valid_batch_path(path),"packed next explicit read requires path/execute");let(public,key,p,base,prior_profile_digest)=open_prior(state,m)?;let wire=read_held(&base.state.join(NEXT_PROFILE))?;let profile:NextProfile=key.open(NEXT_PROFILE_DOMAIN,"2",&wire)?;let a=NextAuthority::new(base,profile,&prior_profile_digest)?;a.set_pin(&wire)?;
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    read_with_master_bound(state,path,output,execute,m,None)
+}
+fn read_with_master_bound(state:&Path,path:&str,output:&Path,execute:bool,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
+    ensure!(execute&&valid_batch_path(path),"packed next explicit read requires path/execute");let(public,key,p,base,prior_profile_digest)=open_prior_bound(state,m,family)?;let wire=read_held(&base.state.join(NEXT_PROFILE))?;let profile:NextProfile=key.open(NEXT_PROFILE_DOMAIN,"2",&wire)?;let a=NextAuthority::new(base,profile,&prior_profile_digest)?;a.set_pin(&wire)?;
     let session=FreshPackedCatalog::open(&a.base.repository,public.binding.clone(),&public.repo_id,&a,&key)?;session.verify_next_scope(&a.profile.scope,&a.profile.sources)?;
     let id=a.base.selected.iter().find(|(p,_)|p==path).map(|(_,id)|id.clone()).or_else(||a.profile.sources.iter().find(|s|s.path==path).map(|s|s.logical_id.clone())).context("packed next path outside reviewed scope")?;
     let selected=NextSelectedOwner{session:&session,path:path.to_owned(),id:id.clone()};let output=security::new_path(output)?;ensure!([&a.base.workspace,&a.base.state,&a.base.repository].iter().all(|root|disjoint(root,&output)),"packed next output overlaps profile");let parent=RootLease::open(output.parent().context("packed next output parent")?)?;
     let expected=selected.current_selected()?.context("packed next selected owner absent")?;let codec=DataPackKeySuite::new(m,&public.parameters,&public.binding,p.encrypted)?;let bytes=read_selected_packed_data(&selected,&session.base,&codec,&public.repo_id,&a.profile.scope.binding_id,2,path,&id)?;parent.verify()?;a.current()?;absent(&output)?;
     let mut f=security::open_move_locked(&output,true)?;security::private_file_locked(&f)?;let physical=security::locked_id(&f)?;f.write_all(&bytes)?;f.sync_all()?;f.seek(SeekFrom::Start(0))?;let mut got=Vec::new();(&mut f).take(bytes.len() as u64+1).read_to_end(&mut got)?;security::locked_path_matches(&f,&output)?;ensure!(got==bytes&&security::locked_id(&f)?==physical,"packed next output readback uncertain");parent.verify()?;a.current()?;session.verify_next_scope(&a.profile.scope,&a.profile.sources)?;ensure!(selected.current_selected()?.as_ref()==Some(&expected),"packed next owner changed after read; inspect");
     Ok(serde_json::json!({"schema":1,"mode":"managed_packed_data_next","status":"verified_readback","repository_id":public.repo_id,"prior_catalog_seal_digest":a.profile.scope.prior_catalog_digest,"prior_baseline_seal_digest":a.profile.scope.prior_baseline_digest,"ordinary_catalog_activated":false,"pack_id":expected.anchor.pack.id,"catalog_generation":expected.catalog_generation,"catalog_seal_digest":expected.catalog_seal_digest,"baseline_seal_digest":expected.baseline_seal_digest,"pack_manifest_generation":expected.anchor.pack_manifest_generation,"sealed_manifest_digest":expected.anchor.sealed_manifest_digest,"path":path,"logical_id":id,"bytes":bytes.len(),"logical_digest":hash(&bytes),"output":output,"output_file_id":physical,"automatic_sync":false}))
+}
+pub(crate) fn cli_put_next_registered(family:ManagedFamilyLease,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&digest(prior_catalog)&&digest(prior_baseline),"packed next explicit execute/prior required");
+    let state=family.existing_layout()?;let m=master()?;let opened=open_prior_bound(&state,&m,Some(Arc::new(family)))?;
+    put_internal(&state,Some((leaves,prior_catalog.to_owned(),prior_baseline.to_owned())),execute,&m,false,None,Some(opened))
+}
+pub(crate) fn cli_read_next_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;let state=family.existing_layout()?;let m=master()?;
+    read_with_master_bound(&state,path,output,execute,&m,Some(Arc::new(family)))
+}
+pub(crate) fn cli_configure_scheduler_registered(family:ManagedFamilyLease,leaves:Vec<String>,ch:&str,bh:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;scheduler::configure_with_master_bound(&state,leaves,ch,bh,execute,&m,Some(Arc::new(family)))
+}
+pub(crate) fn cli_run_scheduler_registered(family:ManagedFamilyLease,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;let opened=open_prior_bound(&state,&m,Some(Arc::new(family)))?;
+    let mut out=put_internal(&state,None,execute,&m,false,None,Some(opened))?;
+    out["automatic_grouping"]=serde_json::json!(true);out["background_service"]=serde_json::json!(false);out["ordinary_catalog_activated"]=serde_json::json!(false);Ok(out)
+}
+pub(crate) fn cli_queue_ordinary_registered(family:ManagedFamilyLease,changed:Option<&str>,sibling:Option<&str>,ch:Option<&str>,bh:Option<&str>,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;let family=Some(Arc::new(family));
+    match(changed,sibling,ch,bh){
+        (None,None,None,None)=>scheduler::queue_ordinary_bound(&state,execute,&m,family),
+        (Some(c),Some(s),Some(ch),Some(bh))=>replacement_cli::queue_replacement_bound(&state,c,s,ch,bh,execute,&m,family),
+        _=>anyhow::bail!("ordinary replacement requires complete explicit reviewed pair and prior seals")
+    }
+}
+pub(crate) fn cli_run_ordinary_registered(family:ManagedFamilyLease,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;let opened=open_prior_bound(&state,&m,Some(Arc::new(family)))?;ordinary_with_opened(&state,execute,&m,opened)
+}
+pub(crate) fn cli_ordinary_status_registered(family:ManagedFamilyLease)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;scheduler::idle_status_bound(&state,&m,Some(Arc::new(family)))
+}
+pub(crate) fn cli_ordinary_control_registered(family:ManagedFamilyLease,action:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;scheduler::idle_control_bound(&state,action,execute,&m,Some(Arc::new(family)))
+}
+pub(crate) fn cli_enrollment_review_registered(family:ManagedFamilyLease)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let m=master()?;enrollment_review_with_master_bound(&state,&m,Some(Arc::new(family)))
 }
 pub(crate) fn cli_put_next(state:&Path,leaves:Vec<String>,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(execute,"packed next explicit execute required");let m=master()?;put_with_master(state,leaves,prior_catalog,prior_baseline,execute,&m)}
 pub(crate) fn cli_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(execute,"packed next explicit execute required");let m=master()?;read_with_master(state,path,output,execute,&m)}
@@ -218,7 +263,11 @@ fn marker2_idle_authenticated_control_retains_wake_and_sticky_stop()->Result<()>
     assert_eq!(scheduler::idle_control(&state,"stop",true,m)?["status"],"stopped");assert!(scheduler::idle_control(&state,"resume",true,m).is_err());assert_eq!(scheduler::idle_status(&state,m)?["status"],"stopped");assert_eq!(ordinary_with_master(&state,true,m)?["status"],"held_paused_or_stopped");assert_eq!(pinned(&state.join(scheduler::WAKE))?,wake);assert_eq!(repository::latest(&repo.join("catalog-generations"))?,1);Ok(())
 }
 pub(crate) fn enrollment_review_with_master(state:&Path,m:&str)->Result<serde_json::Value>{
-    let(public,key,p,base,prior_digest)=open_prior(state,m)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(replacement_cli::PROFILE))?;
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    enrollment_review_with_master_bound(state,m,None)
+}
+pub(crate) fn enrollment_review_with_master_bound(state:&Path,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
+    let(public,key,p,base,prior_digest)=open_prior_bound(state,m,family)?;absent(&base.state.join(NEXT_PROFILE))?;absent(&base.state.join(replacement_cli::PROFILE))?;
     let session=FreshPackedCatalog::open(&base.repository,public.binding.clone(),&public.repo_id,&base,&key)?;
     ensure!(session.inspect_next()?==FirstStatus::Empty,"marker2 enrollment requires exact current first committed baseline");
     let(cat,ch,bh)=session.prior_for_next()?;let(ack,_) = session.baseline(&cat,&ch)?;

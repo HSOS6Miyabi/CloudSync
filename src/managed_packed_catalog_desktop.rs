@@ -911,6 +911,7 @@ impl<'a> ControlBoundary<'a> {
 }
 
 struct DesktopAuthority {
+    family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>,
     profile: DesktopProfile,
     profile_digest: String,
     public_digest: String,
@@ -920,7 +921,11 @@ struct DesktopAuthority {
 }
 
 impl DesktopAuthority {
-    fn open(state: &Path, master: &str) -> Result<(Self, CatalogKey)> {
+    fn open(state:&Path,master:&str)->Result<(Self,CatalogKey)>{
+        ensure!(cfg!(test),"registered CloudSync family route required");Self::open_bound(state,master,None)
+    }
+    fn open_bound(state: &Path, master: &str,family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>) -> Result<(Self,CatalogKey)> {
+        if let Some(f)=&family{f.verify_layout_scope(&f.workspace().root,state,f.repository())?;}else{ensure!(cfg!(test),"registered CloudSync family route required");}
         let state = security::existing_dir(state)?;
         let state_lease = RootLease::open(&state)?;
         let lock_path = state.join(DESKTOP_STATE_LOCK);
@@ -971,6 +976,7 @@ impl DesktopAuthority {
                 && disjoint(&profile.control_root, &profile.repository),
             "marker2 desktop profile binding mismatch"
         );
+        if let Some(f)=&family{f.verify_layout_scope(&profile.workspace,&profile.state,&profile.repository)?;}
         let ws_lease = RootLease::open(&profile.workspace)?;
         let repo_lease = RootLease::open(&profile.repository)?;
         let ctrl_lease = RootLease::open(&profile.control_root)?;
@@ -983,7 +989,7 @@ impl DesktopAuthority {
         );
         let _ = prof_id;
         let auth = Self {
-            profile,
+            family,profile,
             profile_digest: hash(&sealed),
             public_digest: hash(&pub_wire),
             leases: vec![state_lease, ws_lease, repo_lease, ctrl_lease],
@@ -994,7 +1000,11 @@ impl DesktopAuthority {
         Ok((auth, key))
     }
 
-    fn read_public_shared(state: &Path, master: &str) -> Result<(DesktopPublic, CatalogKey, DesktopProfile, String, String, String)> {
+    fn read_public_shared(state:&Path,master:&str)->Result<(DesktopPublic,CatalogKey,DesktopProfile,String,String,String)>{
+        ensure!(cfg!(test),"registered CloudSync family route required");Self::read_public_bound(state,master,None)
+    }
+    fn read_public_bound(state: &Path, master: &str,family:Option<&crate::managed_local_profile::ManagedFamilyLease>) -> Result<(DesktopPublic, CatalogKey, DesktopProfile, String, String, String)> {
+        if let Some(f)=family{f.verify_layout_scope(&f.workspace().root,state,f.repository())?;}else{ensure!(cfg!(test),"registered CloudSync family route required");}
         let state = security::existing_dir(state)?;
         let (pub_id, pub_wire) = read_immutable_profile_shared(&state.join(DESKTOP_PUBLIC))?;
         let public: DesktopPublic = serde_json::from_slice(&pub_wire)?;
@@ -1016,15 +1026,19 @@ impl DesktopAuthority {
                 && security::identity(&profile.control_root, true)? == profile.control_root_id,
             "marker2 desktop shared profile binding mismatch"
         );
+        if let Some(f)=family{f.verify_layout_scope(&profile.workspace,&profile.state,&profile.repository)?;}
         Ok((public, key, profile, hash(&pub_wire), prof_id, hash(&sealed)))
     }
 
     fn current(&self) -> Result<()> {
+        if let Some(f)=&self.family{f.verify_layout_scope(&self.profile.workspace,&self.profile.state,&self.profile.repository)?;}
         for l in &self.leases {
             l.verify()?;
         }
         for e in fs::read_dir(&self.profile.workspace)? {
-            let name = e?.file_name();
+            let e=e?;
+            if self.family.as_ref().is_some_and(|f|e.path()==f.workspace().work){self.family.as_ref().unwrap().verify_owner()?;continue;}
+            let name = e.file_name();
             let s = name.to_str().context("marker2 workspace entry non-utf8")?;
             ensure!(
                 !s.to_ascii_lowercase().starts_with(".cloudsync"),
@@ -1264,8 +1278,9 @@ impl ResidentObserved {
 }
 
 fn scan_workspace_census(
-    profile: &DesktopProfile,
+    auth: &DesktopAuthority,
 ) -> Result<(Vec<ResidentObserved>, BTreeMap<String, String>)> {
+    auth.current()?;let profile=&auth.profile;
     let mut observed = Vec::new();
     let mut folder_ids = BTreeMap::new();
     let mut seen_rel_ci = BTreeSet::new();
@@ -1274,6 +1289,7 @@ fn scan_workspace_census(
     let mut top_entries = Vec::new();
     for entry in fs::read_dir(&profile.workspace)? {
         let entry = entry?;
+        if auth.family.as_ref().is_some_and(|f|entry.path()==f.workspace().work){auth.current()?;continue;}
         let name = entry
             .file_name()
             .into_string()
@@ -1407,47 +1423,59 @@ pub fn desktop_init_with_master(
     execute: bool,
     master: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    desktop_init_bound(state,workspace,repository,target_bytes,default_format,default_encrypted,folder_rules_spec,interval_ms,execute,master,None)
+}
+fn desktop_init_bound(
+    state: &Path,
+    workspace: &Path,
+    repository: &Path,
+    target_bytes: usize,
+    default_format: Format,
+    default_encrypted: bool,
+    folder_rules_spec: Option<&str>,
+    interval_ms: u64,
+    execute: bool,
+    master: &str,
+    preflight:Option<crate::managed_local_profile::ManagedFamilyPreflight>,
+) -> Result<serde_json::Value> {
     ensure!(
         execute && PackBuilder::supports_target(Domain::Data, target_bytes),
         "marker2 desktop init requires --execute and 8/16/32 MiB target"
     );
     let folder_rules = parse_folder_rules(folder_rules_spec)?;
-    let state = if !state.exists() {
-        let s = security::new_path(state)?;
-        security::create_private(&s)?;
-        s
-    } else {
-        let s = security::existing_dir(state)?;
-        ensure!(
-            fs::read_dir(&s)?.next().is_none(),
-            "marker2 desktop state directory must be empty"
-        );
-        s
-    };
-    let workspace = if !workspace.exists() {
-        let w = security::new_path(workspace)?;
-        security::create_private(&w)?;
-        w
-    } else {
-        security::existing_dir(workspace)?
-    };
-    let repository = security::new_path(repository)?;
-    ensure!(
-        disjoint(&workspace, &state)
-            && disjoint(&workspace, &repository)
-            && disjoint(&state, &repository),
-        "marker2 desktop workspace/state/repository paths overlap"
-    );
-    for e in fs::read_dir(&workspace)? {
-        let name = e?
-            .file_name()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("marker2 workspace entry non-utf8"))?;
-        ensure!(
-            !name.to_ascii_lowercase().starts_with(".cloudsync"),
-            "existing sync workspace marker detected; choose a fresh marker2 workspace"
-        );
+    let workspace = if preflight.is_some(){security::existing_dir(workspace)?}else if !workspace.exists(){
+        let w=security::new_path(workspace)?;security::create_private(&w)?;w
+    }else{security::existing_dir(workspace)?};
+    let repository=security::new_path(repository)?;
+    for e in fs::read_dir(&workspace)?{
+        let name=e?.file_name().into_string().map_err(|_|anyhow::anyhow!("marker2 workspace entry non-utf8"))?;
+        ensure!(!name.to_ascii_lowercase().starts_with(".cloudsync"),"existing sync workspace marker detected; choose a fresh marker2 workspace");
     }
+    let repo_id = fresh_id()?;
+    let binding = Binding::new("managed-local-packed", &repo_id, &repo_id)
+        .map_err(|_| anyhow::anyhow!("marker2 desktop binding"))?;
+    let public = DesktopPublic {
+        schema: 1,
+        repo_id: repo_id.clone(),
+        binding: binding.clone(),
+        parameters: PublicParameters::generate(1)?,
+    };
+    let key = CatalogKey::new(master, &public.parameters, &public.binding, &public.repo_id)?;
+
+    let (state,family)=match preflight{
+        Some(preflight)=>{
+            let family=std::sync::Arc::new(preflight.open()?);
+            let actual=family.create_layout()?;ensure!(actual==state,"marker2 registered layout differs");
+            family.verify_layout_scope(&workspace,&actual,&repository)?;(actual,Some(family))
+        },
+        None=>{ensure!(cfg!(test),"registered CloudSync family route required");
+            let s=if !state.exists(){let s=security::new_path(state)?;security::create_private(&s)?;s}else{security::existing_dir(state)?};
+            (s,None)
+        }
+    };
+    ensure!(fs::read_dir(&state)?.next().is_none(),"marker2 desktop state directory must be empty");
+    ensure!(disjoint(&workspace,&state)&&disjoint(&workspace,&repository)&&disjoint(&state,&repository),"marker2 desktop workspace/state/repository paths overlap");
     let state_id = security::identity(&state, true)?;
     let control_root = fixed_control_root(&state, &state_id)?;
     ensure!(
@@ -1467,17 +1495,6 @@ pub fn desktop_init_with_master(
         .take(LOCK_BYTES.len() as u64 + 1)
         .read_to_end(&mut mark)?;
     ensure!(mark == LOCK_BYTES, "state lock readback invalid");
-
-    let repo_id = fresh_id()?;
-    let binding = Binding::new("managed-local-packed", &repo_id, &repo_id)
-        .map_err(|_| anyhow::anyhow!("marker2 desktop binding"))?;
-    let public = DesktopPublic {
-        schema: 1,
-        repo_id: repo_id.clone(),
-        binding: binding.clone(),
-        parameters: PublicParameters::generate(1)?,
-    };
-    let key = CatalogKey::new(master, &public.parameters, &public.binding, &public.repo_id)?;
 
     // Initialize FORMAT=2 repository (strictly incompatible with V1 LocalManagedRepository::open).
     security::create_private(&repository)?;
@@ -1602,7 +1619,7 @@ pub fn desktop_init_with_master(
 
     drop(lock);
     // Verify clean open and control boundary before returning enrollment receipt.
-    let (auth, key_reopened) = DesktopAuthority::open(&state, master)?;
+    let (auth, key_reopened) = DesktopAuthority::open_bound(&state, master,family.clone())?;
     let session = FreshPackedCatalog::open(
         &auth.profile.repository,
         auth.profile.public.binding.clone(),
@@ -1763,9 +1780,13 @@ fn format_status_json(
 }
 
 pub fn desktop_status_with_master(state: &Path, master: &str) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    desktop_status_bound(state,master,None)
+}
+fn desktop_status_bound(state: &Path, master: &str,family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>) -> Result<serde_json::Value> {
     // Try full exclusive read first (cross-verifies catalog on disk); if daemon is mid-pass holding state_lock,
     // read authenticated control observation snapshot seamlessly without blocking!
-    if let Ok((auth, key)) = DesktopAuthority::open(state, master) {
+    if let Ok((auth, key)) = DesktopAuthority::open_bound(state, master,family.clone()) {
         let prof_id = security::identity(&auth.profile.state.join(DESKTOP_SEALED), false)?;
         let ctrl = ControlBoundary::open(
             &key,
@@ -1828,7 +1849,7 @@ pub fn desktop_status_with_master(state: &Path, master: &str) -> Result<serde_js
     }
 
     let (_, key, profile, _, prof_id, prof_digest) =
-        DesktopAuthority::read_public_shared(state, master)?;
+        DesktopAuthority::read_public_bound(state, master,family.as_deref())?;
     let ctrl = ControlBoundary::open(
         &key,
         &profile.control_root,
@@ -1850,12 +1871,23 @@ pub fn desktop_control_with_master(
     execute: bool,
     master: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    desktop_control_bound(state,action,execute,master,None)
+}
+fn desktop_control_bound(
+    state: &Path,
+    action: &str,
+    execute: bool,
+    master: &str,
+    family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>,
+) -> Result<serde_json::Value> {
     ensure!(
         execute && matches!(action, "enable" | "wake" | "pause" | "resume" | "stop"),
         "marker2 desktop control requires --execute and valid action (enable|wake|pause|resume|stop)"
     );
     let (_, key, profile, _, prof_id, prof_digest) =
-        DesktopAuthority::read_public_shared(state, master)?;
+        DesktopAuthority::read_public_bound(state, master,family.as_deref())?;
+    if let Some(f)=&family{f.verify_layout_scope(&profile.workspace,&profile.state,&profile.repository)?;}
     let ctrl = ControlBoundary::open(
         &key,
         &profile.control_root,
@@ -2434,8 +2466,22 @@ fn desktop_run_pass_inner(
     master: &str,
     #[cfg(test)] fault_boundary: u8,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    desktop_run_pass_bound_inner(state,require_running_control,execute,master,None,#[cfg(test)] fault_boundary)
+}
+fn desktop_run_pass_bound(state:&Path,require_running_control:bool,execute:bool,master:&str,family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>)->Result<serde_json::Value>{
+    desktop_run_pass_bound_inner(state,require_running_control,execute,master,family,#[cfg(test)] 0)
+}
+fn desktop_run_pass_bound_inner(
+    state: &Path,
+    require_running_control: bool,
+    execute: bool,
+    master: &str,
+    family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>,
+    #[cfg(test)] fault_boundary: u8,
+) -> Result<serde_json::Value> {
     ensure!(execute, "marker2 desktop pass requires --execute");
-    let (auth, key) = DesktopAuthority::open(state, master)?;
+    let (auth, key) = DesktopAuthority::open_bound(state, master,family.clone())?;
     let prof_id = security::identity(&auth.profile.state.join(DESKTOP_SEALED), false)?;
 
     // Check control boundary first!
@@ -2514,7 +2560,7 @@ fn desktop_run_pass_inner(
         };
 
     // Perform exact workspace census!
-    let (mut residents, folder_ids) = scan_workspace_census(&auth.profile)?;
+    let (mut residents, folder_ids) = scan_workspace_census(&auth)?;
     let by_path: BTreeMap<String, usize> = residents
         .iter()
         .enumerate()
@@ -3118,6 +3164,17 @@ pub fn desktop_resolve_with_master(
     execute: bool,
     master: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    desktop_resolve_bound(state,action,target_id_or_path,execute,master,None)
+}
+fn desktop_resolve_bound(
+    state: &Path,
+    action: &str,
+    target_id_or_path: &str,
+    execute: bool,
+    master: &str,
+    family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>,
+) -> Result<serde_json::Value> {
     ensure!(
         execute
             && matches!(
@@ -3130,7 +3187,7 @@ pub fn desktop_resolve_with_master(
             ),
         "marker2 desktop resolve requires --execute and valid action"
     );
-    let (auth, key) = DesktopAuthority::open(state, master)?;
+    let (auth, key) = DesktopAuthority::open_bound(state, master,family.clone())?;
     let codec = AnyDataCodec::new(master, &auth.profile)?;
     let session = FreshPackedCatalog::open(
         &auth.profile.repository,
@@ -3205,7 +3262,7 @@ pub fn desktop_resolve_with_master(
         )?;
         drop(session);
         drop(auth);
-        return desktop_run_pass_with_master(state, false, true, master);
+        return desktop_run_pass_bound(state,false,true,master,family.clone());
     }
 
     let (cur_gen, cur_ch, cur_bh, cur_manifest, mut live_map, mut tombstones) =
@@ -3257,7 +3314,7 @@ pub fn desktop_resolve_with_master(
             if let Some(entry) = live_map.get_mut(&target_id) {
                 entry.source.physical_id = new_pid;
             }
-            let (mut residents, _) = scan_workspace_census(&auth.profile)?;
+            let (mut residents, _) = scan_workspace_census(&auth)?;
             commit_desktop_generation(
                 &auth,
                 &session,
@@ -3294,7 +3351,7 @@ pub fn desktop_resolve_with_master(
                 absent(&dst).is_ok(),
                 "file is still present on disk; logical delete requires confirmed absence"
             );
-            let (mut residents, _) = scan_workspace_census(&auth.profile)?;
+            let (mut residents, _) = scan_workspace_census(&auth)?;
             ensure!(
                 !residents
                     .iter()
@@ -3420,7 +3477,7 @@ pub fn desktop_resolve_with_master(
                     anchor: tomb.prior_anchor,
                 },
             );
-            let (mut residents, _) = scan_workspace_census(&auth.profile)?;
+            let (mut residents, _) = scan_workspace_census(&auth)?;
             commit_desktop_generation(
                 &auth,
                 &session,
@@ -3449,7 +3506,7 @@ pub fn desktop_resolve_with_master(
                 .map(|(id, _)| id.clone())
                 .context("target entry for cross-directory/cross-rule move not found")?;
             let prior = live_map.get(&target_id).unwrap().clone();
-            let (mut residents, folder_ids) = scan_workspace_census(&auth.profile)?;
+            let (mut residents, folder_ids) = scan_workspace_census(&auth)?;
             let moved_idx = residents
                 .iter()
                 .position(|r| r.physical_id == prior.source.physical_id)
@@ -3619,7 +3676,7 @@ pub fn desktop_resolve_with_master(
 
     drop(session);
     drop(auth);
-    desktop_run_pass_with_master(state, false, true, master)
+    desktop_run_pass_bound(state,false,true,master,family.clone())
 }
 
 pub fn desktop_read_with_master(
@@ -3631,8 +3688,21 @@ pub fn desktop_read_with_master(
     execute: bool,
     master: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    desktop_read_bound(state,path_or_id,output,generation,from_tombstone,execute,master,None)
+}
+fn desktop_read_bound(
+    state: &Path,
+    path_or_id: &str,
+    output: &Path,
+    generation: Option<u64>,
+    from_tombstone: bool,
+    execute: bool,
+    master: &str,
+    family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>,
+) -> Result<serde_json::Value> {
     ensure!(execute, "marker2 desktop read requires --execute");
-    let (auth, key) = DesktopAuthority::open(state, master)?;
+    let (auth, key) = DesktopAuthority::open_bound(state, master,family.clone())?;
     ensure!(
         [
             &auth.profile.workspace,
@@ -3773,9 +3843,20 @@ pub fn desktop_daemon_with_master(
     execute: bool,
     master: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    desktop_daemon_bound(state,interval_ms,max_cycles,execute,master,None)
+}
+fn desktop_daemon_bound(
+    state: &Path,
+    interval_ms: Option<u64>,
+    max_cycles: Option<u32>,
+    execute: bool,
+    master: &str,
+    family:Option<std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>>,
+) -> Result<serde_json::Value> {
     ensure!(execute, "marker2 desktop daemon requires --execute");
     let (_, key, profile, _, prof_id, prof_digest) =
-        DesktopAuthority::read_public_shared(state, master)?;
+        DesktopAuthority::read_public_bound(state, master,family.as_deref())?;
 
     let claim = fresh_id()?;
     // Held for the lifetime of this background owner process.
@@ -3836,6 +3917,7 @@ pub fn desktop_daemon_with_master(
     let mut retry: Option<(u64, u64)> = None;
     let mut backoff_ms = 1_000u64;
     loop {
+        if let Some(f)=&family{f.verify_layout_scope(&profile.workspace,&profile.state,&profile.repository)?;}
         let should_run;
         let (interval_ms, wake_counter);
         {
@@ -3890,7 +3972,7 @@ pub fn desktop_daemon_with_master(
         }
 
         if should_run {
-            match desktop_run_pass_with_master(state, true, true, master) {
+            match desktop_run_pass_bound(state,true,true,master,family.clone()) {
                 Ok(_) => {
                     retry = None;
                     backoff_ms = 1_000;
@@ -3915,7 +3997,7 @@ pub fn desktop_daemon_with_master(
     }
 
     drop(daemon_lock);
-    desktop_status_with_master(state, master)
+    desktop_status_bound(state,master,family.clone())
 }
 
 /// P2 typed proof entry point for multi-generation marker2 Desktop profiles.
@@ -3997,6 +4079,36 @@ pub fn with_current_desktop_layout<T>(
     )
 }
 
+pub(crate) fn cli_desktop_init_registered(preflight:crate::managed_local_profile::ManagedFamilyPreflight,target_bytes:usize,format:Format,encrypted:bool,folder_rules:Option<&str>,interval_ms:u64,execute:bool)->Result<serde_json::Value>{
+    preflight.require_selected_creation()?;ensure!(execute,"marker2 desktop init execute");let m=master_from_env()?;
+    let state=preflight.state().join("managed-layout");let workspace=preflight.root().to_path_buf();let repository=preflight.repository().to_path_buf();
+    desktop_init_bound(&state,&workspace,&repository,target_bytes,format,encrypted,folder_rules,interval_ms,execute,&m,Some(preflight))
+}
+pub(crate) fn cli_desktop_status_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=std::sync::Arc::new(family);let m=master_from_env()?;
+    desktop_status_bound(&state,&m,Some(family))
+}
+pub(crate) fn cli_desktop_control_registered(family:crate::managed_local_profile::ManagedFamilyLease,action:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=std::sync::Arc::new(family);let m=master_from_env()?;
+    desktop_control_bound(&state,action,execute,&m,Some(family))
+}
+pub(crate) fn cli_desktop_run_once_registered(family:crate::managed_local_profile::ManagedFamilyLease,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=std::sync::Arc::new(family);let m=master_from_env()?;
+    desktop_run_pass_bound(&state,false,execute,&m,Some(family))
+}
+pub(crate) fn cli_desktop_daemon_registered(family:crate::managed_local_profile::ManagedFamilyLease,interval_ms:Option<u64>,max_cycles:Option<u32>,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=std::sync::Arc::new(family);let m=master_from_env()?;
+    desktop_daemon_bound(&state,interval_ms,max_cycles,execute,&m,Some(family))
+}
+pub(crate) fn cli_desktop_resolve_registered(family:crate::managed_local_profile::ManagedFamilyLease,action:&str,target:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=std::sync::Arc::new(family);let m=master_from_env()?;
+    desktop_resolve_bound(&state,action,target,execute,&m,Some(family))
+}
+pub(crate) fn cli_desktop_read_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,generation:Option<u64>,from_tombstone:bool,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;
+    let state=family.existing_layout()?;let family=std::sync::Arc::new(family);let m=master_from_env()?;
+    desktop_read_bound(&state,path,output,generation,from_tombstone,execute,&m,Some(family))
+}
 // CLI entry wrappers reading CLOUDSYNC_MANAGED_MASTER once from sterile child env.
 pub(crate) fn cli_desktop_init(
     state: &Path,

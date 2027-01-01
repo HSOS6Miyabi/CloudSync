@@ -49,6 +49,7 @@ fn valid_batch_path(path: &str) -> bool {
     p.next().is_some_and(valid_leaf) && p.next().is_some_and(valid_leaf) && p.next().is_none()
 }
 struct BatchAuthority {
+    family:Option<Arc<ManagedFamilyLease>>,
     workspace: PathBuf,
     state: PathBuf,
     repository: PathBuf,
@@ -73,6 +74,21 @@ impl BatchAuthority {
         lock: File,
         lock_id: String,
     ) -> Result<Self> {
+        ensure!(cfg!(test),"registered CloudSync family route required");
+        Self::new_with_family(None,w,s,r,folder,pubkey,selected,lock,lock_id)
+    }
+    fn new_with_family(
+        family:Option<Arc<ManagedFamilyLease>>,
+        w: PathBuf,
+        s: PathBuf,
+        r: PathBuf,
+        folder: String,
+        pubkey: &Public,
+        selected: Vec<(String, String)>,
+        lock: File,
+        lock_id: String,
+    ) -> Result<Self> {
+        if let Some(f)=&family{f.verify_layout_scope(&w,&s,&r)?;}else{ensure!(cfg!(test),"registered CloudSync family route required");}
         ensure!(
             disjoint(&w, &s) && disjoint(&w, &r) && disjoint(&s, &r),
             "packed batch roots overlap"
@@ -103,11 +119,12 @@ impl BatchAuthority {
         let leases = vec![
             RootLease::open(&w)?,
             RootLease::open(&s)?,
-            RootLease::open(r.parent().context("packed batch repo parent")?)?,
+                RootLease::open(r.parent().context("packed batch repo parent")?)?,
             RootLease::open(&folder_path)?,
         ];
         let folder_id = security::identity(&folder_path, true)?;
         let this = Self {
+            family,
             workspace: w,
             state: s,
             repository: r,
@@ -128,7 +145,8 @@ impl BatchAuthority {
         for lease in &self.leases {
             lease.verify()?;
         }
-        workspace_current(&self.workspace)?;
+        if let Some(f)=&self.family{f.verify_layout_scope(&self.workspace,&self.state,&self.repository)?;}
+        workspace_current_bound(&self.workspace,self.family.as_deref())?;
         let p = self.workspace.join(&self.folder);
         ensure!(
             security::identity(&p, true)? == self.folder_id,
@@ -315,12 +333,28 @@ fn put_batch_with_master(
     execute: bool,
     m: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    put_batch_with_family(state,workspace,repository,folder,leaves,target,format,encrypted,execute,m,None)
+}
+fn put_batch_with_family(
+    state: &Path,
+    workspace: &Path,
+    repository: &Path,
+    folder: String,
+    leaves: Vec<String>,
+    target: usize,
+    format: Format,
+    encrypted: bool,
+    execute: bool,
+    m: &str,
+    preflight:Option<ManagedFamilyPreflight>,
+) -> Result<serde_json::Value> {
     ensure!(
         execute && target_ok(target),
         "explicit packed folder batch execute and 8/16/32MiB target required"
     );
     let paths = exact_paths(&folder, &leaves)?;
-    let s = security::existing_dir(state)?;
+    let s = if preflight.is_some(){state.to_path_buf()}else{security::existing_dir(state)?};
     let w = security::existing_dir(workspace)?;
     let r = security::new_path(repository)?;
     ensure!(
@@ -329,7 +363,6 @@ fn put_batch_with_master(
     );
     let p = w.join(&folder);
     let _leases = [
-        RootLease::open(&s)?,
         RootLease::open(&w)?,
         RootLease::open(r.parent().context("packed repo parent")?)?,
         RootLease::open(&p)?,
@@ -345,7 +378,6 @@ fn put_batch_with_master(
         .map(|p| Ok((p, fresh_id()?)))
         .collect::<Result<Vec<_>>>()?;
     let held = open_sources(&w, &selected)?;
-    let (lock, lock_id) = state_lock(&s, true)?;
     let repo_id = fresh_id()?;
     let binding = Binding::new("managed-local-packed", &repo_id, &repo_id)
         .map_err(|_| anyhow::anyhow!("packed batch binding"))?;
@@ -356,7 +388,9 @@ fn put_batch_with_master(
         parameters: PublicParameters::generate(1)?,
     };
     let key = CatalogKey::new(m, &public.parameters, &public.binding, &public.repo_id)?;
-    let a = BatchAuthority::new(w, s, r, folder, &public, selected, lock, lock_id)?;
+    let family=match preflight{Some(preflight)=>{let f=Arc::new(preflight.open()?);ensure!(f.create_layout()?==s,"packed managed layout differs");Some(f)},None=>{ensure!(cfg!(test),"registered CloudSync family route required");None}};
+    let _state_lease=RootLease::open(&s)?;let(lock,lock_id)=state_lock(&s,true)?;
+    let a = BatchAuthority::new_with_family(family,w, s, r, folder, &public, selected, lock, lock_id)?;
     let sources = BatchSources {
         a: &a,
         files: RefCell::new(held),
@@ -503,6 +537,17 @@ fn read_batch_with_master(
     execute: bool,
     m: &str,
 ) -> Result<serde_json::Value> {
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    read_batch_with_family(state,path,output,execute,m,None)
+}
+fn read_batch_with_family(
+    state: &Path,
+    path: &str,
+    output: &Path,
+    execute: bool,
+    m: &str,
+    family:Option<Arc<ManagedFamilyLease>>,
+) -> Result<serde_json::Value> {
     ensure!(
         execute && valid_batch_path(path),
         "explicit packed batch read path/execute required"
@@ -523,8 +568,8 @@ fn read_batch_with_master(
         profile.schema == 1 && profile.public == public && profile.state == state,
         "packed batch profile mismatch"
     );
-    let a = BatchAuthority::new(
-        profile.workspace.clone(),
+    let a = BatchAuthority::new_with_family(
+        family,profile.workspace.clone(),
         state,
         profile.repository.clone(),
         profile.folder.clone(),
@@ -631,6 +676,15 @@ pub(crate) fn cli_read_batch(
     read_batch_with_master(state, path, output, execute, &m)
 }
 
+pub(crate) fn cli_put_batch_registered(preflight:ManagedFamilyPreflight,folder:String,leaves:Vec<String>,target:usize,format:Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{
+    preflight.require_selected_creation()?;ensure!(execute,"explicit packed batch execute required");let m=master()?;
+    let state=preflight.state().join("managed-layout");let workspace=preflight.root().to_path_buf();let repo=preflight.repository().to_path_buf();
+    put_batch_with_family(&state,&workspace,&repo,folder,leaves,target,format,encrypted,execute,&m,Some(preflight))
+}
+pub(crate) fn cli_read_batch_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;let state=family.existing_layout()?;let m=master()?;
+    read_batch_with_family(&state,path,output,execute,&m,Some(Arc::new(family)))
+}
 #[cfg(test)]
 #[test]
 fn explicit_folder_batch_rollover_two_packs_and_singleton_stays_uncommitted() -> Result<()> {

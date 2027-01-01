@@ -212,7 +212,7 @@ enum Command{
     ManagedSplitV3{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ManagedSplitV3Command},
     /// Explicit first two-file Data Pack in a new private isolated Local repository.
     #[cfg(windows)]
-    ManagedPackedData{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedPackedDataCommand},
+    ManagedPackedData{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ManagedPackedDataCommand},
     /// Explicit fresh selected V4 streaming repository. No automatic sync or old profile adoption.
     #[cfg(windows)]
     ManagedStreamingV4{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedStreamingV4Command},
@@ -1119,6 +1119,18 @@ fn preflight_managed_workspace(a:&Args)->Result<Option<cloudsync::managed_local_
             let c=match command{ManagedSplitV3Command::Init{workspace,repository,..}=>Some((workspace,repository,true,false)),_=>None};
             (root,state,storage,c)
         },
+        Command::ManagedPackedData{root,state,storage,command}=>{
+            if matches!(command,ManagedPackedDataCommand::DesktopCapabilities){
+                ensure!(!a.enroll_processor_family,"capability query cannot enroll");
+                return Ok(None)
+            }
+            let c=match command{
+                ManagedPackedDataCommand::PutFirst{workspace,repository,..}
+                |ManagedPackedDataCommand::PutFolderBatch{workspace,repository,..}
+                |ManagedPackedDataCommand::DesktopInit{workspace,repository,..}=>Some((workspace,repository,true,false)),
+                _=>None,
+            };(root,state,storage,c)
+        },
         _=>return Ok(None),
     };
     ensure!(!a.transition_cloud_mode,"Managed local has no CF online-only mode transition");
@@ -1205,7 +1217,7 @@ fn run()->Result<()>{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
         }else if {
-            #[cfg(windows)] {matches!(&a.command,Command::ManagedLocal{..}|Command::ManagedSplitV3{..})}
+            #[cfg(windows)] {matches!(&a.command,Command::ManagedLocal{..}|Command::ManagedSplitV3{..}|Command::ManagedPackedData{..})}
             #[cfg(not(windows))] {false}
         }{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Managed workspace requires CloudSync family");
@@ -1600,40 +1612,41 @@ fn run()->Result<()>{
         return Ok(());
     }
     #[cfg(windows)]
-    if let Command::ManagedPackedData{state,command}=&a.command{
+    if let Command::ManagedPackedData{command,..}=&a.command{
+        let mut take=||managed_workspace_route.take().ok_or_else(||anyhow::anyhow!("Managed Pack family route unavailable"));
         let out=match command{
-            ManagedPackedDataCommand::PutFirst{workspace,repository,select,compression,content_crypt,execute}=>{
+            ManagedPackedDataCommand::PutFirst{select,compression,content_crypt,execute,..}=>{
                 let format=match compression{ManagedCompression::Raw=>cloudsync::immutable_pack::Format::Raw,ManagedCompression::Gzip=>cloudsync::immutable_pack::Format::Gzip,ManagedCompression::Zstd=>cloudsync::immutable_pack::Format::Zstd};
-                cloudsync::local_managed_repository::managed_packed_data_put_first(state,workspace,repository,select.clone(),format,*content_crypt,*execute)?
+                cloudsync::local_managed_repository::managed_packed_data_put_first_registered(take()?,select.clone(),format,*content_crypt,*execute)?
             },
-            ManagedPackedDataCommand::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_first(state,path,output,*execute)?,
-            ManagedPackedDataCommand::PutFolderBatch{workspace,repository,folder,select,target,compression,content_crypt,execute}=>{
+            ManagedPackedDataCommand::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_first_registered(take()?.open_existing()?,path,output,*execute)?,
+            ManagedPackedDataCommand::PutFolderBatch{folder,select,target,compression,content_crypt,execute,..}=>{
                 let format=match compression{ManagedCompression::Raw=>cloudsync::immutable_pack::Format::Raw,ManagedCompression::Gzip=>cloudsync::immutable_pack::Format::Gzip,ManagedCompression::Zstd=>cloudsync::immutable_pack::Format::Zstd};
-                cloudsync::local_managed_repository::managed_packed_data_put_folder_batch(state,workspace,repository,folder.clone(),select.clone(),target.bytes(),format,*content_crypt,*execute)?
+                cloudsync::local_managed_repository::managed_packed_data_put_folder_batch_registered(take()?,folder.clone(),select.clone(),target.bytes(),format,*content_crypt,*execute)?
             },
-            ManagedPackedDataCommand::ReadBatchFile{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_batch_file(state,path,output,*execute)?,
-            ManagedPackedDataCommand::PutNext{select,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_put_next(state,select.clone(),prior_catalog,prior_baseline,*execute)?,
-            ManagedPackedDataCommand::ConfigureScheduler{approve,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_configure_scheduler(state,approve.clone(),prior_catalog,prior_baseline,*execute)?,
-            ManagedPackedDataCommand::RunScheduler{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_scheduler(state,*execute)?,
-            ManagedPackedDataCommand::QueueOrdinary{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_queue_ordinary(state,changed.as_deref(),sibling.as_deref(),prior_catalog.as_deref(),prior_baseline.as_deref(),*execute)?,
-            ManagedPackedDataCommand::RunOrdinary{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_ordinary(state,*execute)?,
-            ManagedPackedDataCommand::OrdinaryStatus=>cloudsync::local_managed_repository::managed_packed_data_ordinary_status(state)?,
-            ManagedPackedDataCommand::EnrollmentReview=>cloudsync::local_managed_repository::managed_packed_data_enrollment_review(state)?,
-            ManagedPackedDataCommand::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_ordinary_control(state,action,*execute)?,
+            ManagedPackedDataCommand::ReadBatchFile{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_batch_file_registered(take()?.open_existing()?,path,output,*execute)?,
+            ManagedPackedDataCommand::PutNext{select,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_put_next_registered(take()?.open_existing()?,select.clone(),prior_catalog,prior_baseline,*execute)?,
+            ManagedPackedDataCommand::ConfigureScheduler{approve,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_configure_scheduler_registered(take()?.open_existing()?,approve.clone(),prior_catalog,prior_baseline,*execute)?,
+            ManagedPackedDataCommand::RunScheduler{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_scheduler_registered(take()?.open_existing()?,*execute)?,
+            ManagedPackedDataCommand::QueueOrdinary{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_queue_ordinary_registered(take()?.open_existing()?,changed.as_deref(),sibling.as_deref(),prior_catalog.as_deref(),prior_baseline.as_deref(),*execute)?,
+            ManagedPackedDataCommand::RunOrdinary{execute}=>cloudsync::local_managed_repository::managed_packed_data_run_ordinary_registered(take()?.open_existing()?,*execute)?,
+            ManagedPackedDataCommand::OrdinaryStatus=>cloudsync::local_managed_repository::managed_packed_data_ordinary_status_registered(take()?.open_existing()?)?,
+            ManagedPackedDataCommand::EnrollmentReview=>cloudsync::local_managed_repository::managed_packed_data_enrollment_review_registered(take()?.open_existing()?)?,
+            ManagedPackedDataCommand::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_ordinary_control_registered(take()?.open_existing()?,action,*execute)?,
             ManagedPackedDataCommand::DesktopCapabilities=>cloudsync::local_managed_repository::managed_packed_data_desktop_capabilities(),
-            ManagedPackedDataCommand::DesktopInit{workspace,repository,target,compression,content_crypt,folder_rules,interval_ms,execute}=>{
+            ManagedPackedDataCommand::DesktopInit{target,compression,content_crypt,folder_rules,interval_ms,execute,..}=>{
                 let format=match compression{ManagedCompression::Raw=>cloudsync::immutable_pack::Format::Raw,ManagedCompression::Gzip=>cloudsync::immutable_pack::Format::Gzip,ManagedCompression::Zstd=>cloudsync::immutable_pack::Format::Zstd};
-                cloudsync::local_managed_repository::managed_packed_data_desktop_init(state,workspace,repository,target.bytes(),format,*content_crypt,folder_rules.as_deref(),*interval_ms,*execute)?
+                cloudsync::local_managed_repository::managed_packed_data_desktop_init_registered(take()?,target.bytes(),format,*content_crypt,folder_rules.as_deref(),*interval_ms,*execute)?
             },
-            ManagedPackedDataCommand::DesktopStatus=>cloudsync::local_managed_repository::managed_packed_data_desktop_status(state)?,
-            ManagedPackedDataCommand::DesktopControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_control(state,action,*execute)?,
-            ManagedPackedDataCommand::DesktopRunOnce{execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_run_once(state,*execute)?,
-            ManagedPackedDataCommand::DesktopDaemon{interval_ms,max_cycles,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_daemon(state,*interval_ms,*max_cycles,*execute)?,
-            ManagedPackedDataCommand::DesktopResolve{action,target,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_resolve(state,action,target,*execute)?,
-            ManagedPackedDataCommand::DesktopRead{path,output,generation,from_tombstone,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_read(state,path,output,*generation,*from_tombstone,*execute)?,
-            ManagedPackedDataCommand::ReplacePair{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_replace(state,changed,sibling,prior_catalog,prior_baseline,*execute)?,
-            ManagedPackedDataCommand::ReadReplaced{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_replaced(state,path,output,*execute)?,
-            ManagedPackedDataCommand::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_next(state,path,output,*execute)?,
+            ManagedPackedDataCommand::DesktopStatus=>cloudsync::local_managed_repository::managed_packed_data_desktop_status_registered(take()?.open_existing()?)?,
+            ManagedPackedDataCommand::DesktopControl{action,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_control_registered(take()?.open_existing()?,action,*execute)?,
+            ManagedPackedDataCommand::DesktopRunOnce{execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_run_once_registered(take()?.open_existing()?,*execute)?,
+            ManagedPackedDataCommand::DesktopDaemon{interval_ms,max_cycles,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_daemon_registered(take()?.open_existing()?,*interval_ms,*max_cycles,*execute)?,
+            ManagedPackedDataCommand::DesktopResolve{action,target,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_resolve_registered(take()?.open_existing()?,action,target,*execute)?,
+            ManagedPackedDataCommand::DesktopRead{path,output,generation,from_tombstone,execute}=>cloudsync::local_managed_repository::managed_packed_data_desktop_read_registered(take()?.open_existing()?,path,output,*generation,*from_tombstone,*execute)?,
+            ManagedPackedDataCommand::ReplacePair{changed,sibling,prior_catalog,prior_baseline,execute}=>cloudsync::local_managed_repository::managed_packed_data_replace_registered(take()?.open_existing()?,changed,sibling,prior_catalog,prior_baseline,*execute)?,
+            ManagedPackedDataCommand::ReadReplaced{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_replaced_registered(take()?.open_existing()?,path,output,*execute)?,
+            ManagedPackedDataCommand::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_packed_data_read_next_registered(take()?.open_existing()?,path,output,*execute)?,
         };
         println!("{}",serde_json::to_string(&out)?);ensure!(out["status"]!="held_retained_state"&&out["status"]!="held_singleton_requires_separate_scope","packed state unresolved or singleton; inspect retained state, do not replay");ensure!(out["status"]!="held_existing_source_changed","packed scheduler previously selected source changed/missing; replacement not supported, no mutation");ensure!(out["status"]!="held_before_attempt","marker2 ordinary owner/control changed before submission; stage may remain, inspect");ensure!(out["status"]!="held_control_receipt_unknown","marker2 ordinary control receipt unknown; inspect current status");ensure!(out["status"]!="held_wake_receipt_unknown","marker2 ordinary wake receipt unknown; inspect, do not replay");ensure!(out["status"]!="held_committed_receipt_unknown","packed replacement historical commit observed but current receipt unqualified; inspect, do not replay");return Ok(())
     }
@@ -2735,11 +2748,11 @@ fn managed_packed_data_cli_requires_explicit_two_input_manual_scope(){
     // The production parser uses a 32MiB stack; preserve that exact context.
     std::thread::Builder::new().name("managed_packed_data_cli_requires_explicit_two_input_manual_scope".into()).stack_size(32*1024*1024).spawn(||{
     use clap::Parser;
-    let args=["cloudsync","managed-packed-data","--state","state","put-first","--workspace","work","--repository","repo","--select","one.bin","two.bin","--compression","gzip","--content-crypt","--execute"];
+    let args=["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-first","--workspace","work","--repository","repo","--select","one.bin","two.bin","--compression","gzip","--content-crypt","--execute"];
     assert!(matches!(Args::try_parse_from(args).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::PutFirst{select,compression:ManagedCompression::Gzip,content_crypt:true,execute:true,..},..} if select==["one.bin","two.bin"]));
     assert!(Args::try_parse_from(&args[..args.len()-1]).is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-first","--workspace","work","--repository","repo","--select","one.bin","--execute"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-first","--path","one.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadFirst{execute:true,..},..}));
+    assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-first","--workspace","work","--repository","repo","--select","one.bin","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-first","--path","one.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadFirst{execute:true,..},..}));
     }).expect("start packed CLI parser fixture").join().expect("packed CLI parser fixture panicked");
 }
 
@@ -2749,10 +2762,10 @@ fn managed_packed_folder_batch_cli_requires_explicit_folder_target_and_selected_
     // The production parser uses a 32MiB stack; preserve that exact context.
     std::thread::Builder::new().name("managed_packed_folder_batch_cli_requires_explicit_folder_target_and_selected_leaves".into()).stack_size(32*1024*1024).spawn(||{
     use clap::Parser;
-    let args=["cloudsync","managed-packed-data","--state","state","put-folder-batch","--workspace","work","--repository","repo","--folder","Docs","--select","a.bin","b.bin","c.bin","d.bin","--target","8-mib","--execute"];
+    let args=["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-folder-batch","--workspace","work","--repository","repo","--folder","Docs","--select","a.bin","b.bin","c.bin","d.bin","--target","8-mib","--execute"];
     assert!(matches!(Args::try_parse_from(args).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::PutFolderBatch{folder,select,target,execute:true,..},..} if folder=="Docs"&&select.len()==4&&target.bytes()==8*1024*1024));
     assert!(Args::try_parse_from(&args[..args.len()-1]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-batch-file","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadBatchFile{execute:true,..},..}));
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-batch-file","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadBatchFile{execute:true,..},..}));
     }).expect("start packed CLI parser fixture").join().expect("packed CLI parser fixture panicked");
 }
 
@@ -2762,11 +2775,11 @@ fn managed_packed_folder_batch_cli_requires_explicit_folder_target_and_selected_
 fn managed_packed_next_cli_requires_explicit_prior_receipt_and_selection(){
     use clap::Parser;
     std::thread::Builder::new().name("managed_packed_next_cli_requires_explicit_prior_receipt_and_selection".into()).stack_size(32*1024*1024).spawn(||{
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--prior-baseline","baseline"]).is_err());
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--execute"]).is_err());
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","--prior-catalog","catalog","--prior-baseline","baseline","--execute"]).is_err());
-        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--prior-baseline","baseline","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::PutNext{select,prior_catalog,prior_baseline,execute:true},..}if select.len()==2&&prior_catalog=="catalog"&&prior_baseline=="baseline"));
-        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-next","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadNext{execute:true,..},..}));
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--prior-baseline","baseline"]).is_err());
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--execute"]).is_err());
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-next","--select","a.bin","--prior-catalog","catalog","--prior-baseline","baseline","--execute"]).is_err());
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-next","--select","a.bin","b.bin","--prior-catalog","catalog","--prior-baseline","baseline","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::PutNext{select,prior_catalog,prior_baseline,execute:true},..}if select.len()==2&&prior_catalog=="catalog"&&prior_baseline=="baseline"));
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-next","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadNext{execute:true,..},..}));
     }).unwrap().join().unwrap();
 }
 
@@ -2776,12 +2789,12 @@ fn managed_packed_next_cli_requires_explicit_prior_receipt_and_selection(){
 fn managed_packed_scheduler_cli_requires_explicit_grant_and_run(){
     use clap::Parser;
     std::thread::Builder::new().name("packed-scheduler-cli".into()).stack_size(32*1024*1024).spawn(||{
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","configure-scheduler","--approve","a.bin","b.bin","--prior-catalog","c","--prior-baseline","b"]).is_err());
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","configure-scheduler","--approve","a.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).is_err());
-        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","configure-scheduler","--approve","a.bin","b.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ConfigureScheduler{approve,execute:true,..},..}if approve.len()==2));
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","run-scheduler"]).is_err());
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","run-scheduler","--select","a.bin","--execute"]).is_err());
-        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","run-scheduler","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::RunScheduler{execute:true},..}));
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","configure-scheduler","--approve","a.bin","b.bin","--prior-catalog","c","--prior-baseline","b"]).is_err());
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","configure-scheduler","--approve","a.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).is_err());
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","configure-scheduler","--approve","a.bin","b.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ConfigureScheduler{approve,execute:true,..},..}if approve.len()==2));
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","run-scheduler"]).is_err());
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","run-scheduler","--select","a.bin","--execute"]).is_err());
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","run-scheduler","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::RunScheduler{execute:true},..}));
     }).unwrap().join().unwrap();
 }
 
@@ -2791,11 +2804,11 @@ fn managed_packed_scheduler_cli_requires_explicit_grant_and_run(){
 fn managed_packed_replacement_cli_requires_explicit_pair_prior_seals_and_execute(){
     use clap::Parser;
     std::thread::Builder::new().name("packed-replace-cli".into()).stack_size(32*1024*1024).spawn(||{
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","replace-pair","--changed","a.bin","--sibling","b.bin","--prior-catalog","c","--prior-baseline","b"]).is_err());
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","replace-pair","--changed","a.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).is_err());
-        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","replace-pair","--changed","a.bin","--sibling","b.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReplacePair{changed,sibling,execute:true,..},..}if changed=="a.bin"&&sibling=="b.bin"));
-        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-replaced","--path","Docs/a.bin","--output","new.bin"]).is_err());
-        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--state","state","read-replaced","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadReplaced{execute:true,..},..}));
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","replace-pair","--changed","a.bin","--sibling","b.bin","--prior-catalog","c","--prior-baseline","b"]).is_err());
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","replace-pair","--changed","a.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).is_err());
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","replace-pair","--changed","a.bin","--sibling","b.bin","--prior-catalog","c","--prior-baseline","b","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReplacePair{changed,sibling,execute:true,..},..}if changed=="a.bin"&&sibling=="b.bin"));
+        assert!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-replaced","--path","Docs/a.bin","--output","new.bin"]).is_err());
+        assert!(matches!(Args::try_parse_from(["cloudsync","managed-packed-data","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-replaced","--path","Docs/a.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedPackedData{command:ManagedPackedDataCommand::ReadReplaced{execute:true,..},..}));
     }).unwrap().join().unwrap();
 }
 

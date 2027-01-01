@@ -3,7 +3,8 @@
 #[path="managed_packed_catalog_batch_cli.rs"] pub(crate) mod batch;
 use super::*;
 use crate::repository_key_codec::{DataPackKeySuite,PublicParameters};
-use std::{cell::RefCell,os::windows::fs::{MetadataExt,OpenOptionsExt}};
+use std::{cell::RefCell,os::windows::fs::{MetadataExt,OpenOptionsExt},sync::Arc};
+use crate::managed_local_profile::{ManagedFamilyLease,ManagedFamilyPreflight};
 const PROFILE_DOMAIN:&str="packed-data-explicit-profile-v1";
 const PUBLIC:&str="packed-profile-public.json";
 const SEALED:&str="packed-profile-sealed";
@@ -32,24 +33,32 @@ pub(super) fn open_resident_source(path:&Path)->Result<ResidentSource>{
 pub(super) fn open_resident_source_for_layout(path:&Path)->Result<ResidentSource>{open_resident_source(path)}
 fn valid_leaf(s:&str)->bool{valid_path(s)&&s.is_ascii()&&!s.contains('/')&&!s.contains('\\')&&!s.to_ascii_lowercase().starts_with(".cloudsync")&&!crate::local_apply_contract::reserved(s)}
 fn exact_selection(paths:&[String])->Result<()>{ensure!(paths.len()==2&&paths.iter().all(|s|valid_leaf(s))&&paths[0].to_ascii_lowercase()!=paths[1].to_ascii_lowercase(),"packed manual requires two distinct ordinary root leaf names");Ok(())}
-fn workspace_current(root:&Path)->Result<()>{for e in fs::read_dir(root)?{let name=e?.file_name();let s=name.to_str().context("packed workspace name unavailable")?;ensure!(!s.to_ascii_lowercase().starts_with(".cloudsync"),"existing sync workspace marker; explicit fresh workspace required");}Ok(())}
+fn workspace_current(root:&Path)->Result<()>{workspace_current_bound(root,None)}
+fn workspace_current_bound(root:&Path,family:Option<&ManagedFamilyLease>)->Result<()>{
+    if let Some(family)=family{family.verify_owner()?;ensure!(root==family.workspace().root,"pack workspace root differs from registered owner");}
+    for e in fs::read_dir(root)?{let e=e?;let name=e.file_name();let s=name.to_str().context("packed workspace name unavailable")?;
+      if family.is_some_and(|f|e.path()==f.workspace().work){family.unwrap().verify_owner()?;continue;}
+      ensure!(!s.to_ascii_lowercase().starts_with(".cloudsync"),"existing sync workspace marker; explicit fresh workspace required");}
+    Ok(())
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]
 struct Public { schema:u32,repo_id:String,binding:Binding,parameters:PublicParameters }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]
 struct Profile { schema:u32,public:Public,public_file_id:String,state_id:String,state_lock_id:String,workspace_id:String,repository_id:String,workspace:PathBuf,state:PathBuf,repository:PathBuf,selected:Vec<(String,String)>,format:Format,encrypted:bool }
 #[derive(Clone)]struct StatePin{public_id:String,public_hash:String,profile_id:String,profile_hash:String}
 fn pinned(path:&Path)->Result<(String,String)>{let id=security::identity(path,false)?;let wire=read_held(path)?;ensure!(security::identity(path,false)?==id,"packed state file identity changed");Ok((id,hash(&wire)))}
-struct CliAuthority { workspace:PathBuf,state:PathBuf,repository:PathBuf,binding:Binding,repo:String,selected:Vec<(String,String)>,
+struct CliAuthority { family:Option<Arc<ManagedFamilyLease>>,workspace:PathBuf,state:PathBuf,repository:PathBuf,binding:Binding,repo:String,selected:Vec<(String,String)>,
     workspace_lease:RootLease,state_lease:RootLease,repo_parent_lease:RootLease,lock:File,lock_id:String,pin:RefCell<Option<StatePin>> }
 impl CliAuthority {
-    fn new(workspace:PathBuf,state:PathBuf,repository:PathBuf,public:&Public,selected:Vec<(String,String)>,lock:File,lock_id:String)->Result<Self>{
+    fn new(family:Option<Arc<ManagedFamilyLease>>,workspace:PathBuf,state:PathBuf,repository:PathBuf,public:&Public,selected:Vec<(String,String)>,lock:File,lock_id:String)->Result<Self>{
+        if let Some(f)=&family{f.verify_layout_scope(&workspace,&state,&repository)?;}else{ensure!(cfg!(test),"registered CloudSync family route required");}
         ensure!(disjoint(&workspace,&state)&&disjoint(&workspace,&repository)&&disjoint(&state,&repository),"packed roots overlap");
         exact_selection(&selected.iter().map(|v|v.0.clone()).collect::<Vec<_>>())?;
         ensure!(selected.iter().all(|v|digest(&v.1))&&selected[0].1!=selected[1].1,"packed logical IDs invalid");
         let workspace_lease=RootLease::open(&workspace)?;let state_lease=RootLease::open(&state)?;let repo_parent_lease=RootLease::open(repository.parent().context("packed repository parent")?)?;
-        let this=Self{workspace,state,repository,binding:public.binding.clone(),repo:public.repo_id.clone(),selected,workspace_lease,state_lease,repo_parent_lease,lock,lock_id,pin:RefCell::new(None)};this.current()?;Ok(this)
+        let this=Self{family,workspace,state,repository,binding:public.binding.clone(),repo:public.repo_id.clone(),selected,workspace_lease,state_lease,repo_parent_lease,lock,lock_id,pin:RefCell::new(None)};this.current()?;Ok(this)
     }
-    fn current(&self)->Result<()> {self.workspace_lease.verify()?;self.state_lease.verify()?;self.repo_parent_lease.verify()?;workspace_current(&self.workspace)?;security::private_file_locked(&self.lock)?;security::locked_path_matches(&self.lock,&self.state.join(STATE_LOCK))?;ensure!(security::locked_id(&self.lock)?==self.lock_id,"packed state lock changed");
+    fn current(&self)->Result<()> {self.workspace_lease.verify()?;self.state_lease.verify()?;self.repo_parent_lease.verify()?;if let Some(f)=&self.family{f.verify_layout_scope(&self.workspace,&self.state,&self.repository)?;}workspace_current_bound(&self.workspace,self.family.as_deref())?;security::private_file_locked(&self.lock)?;security::locked_path_matches(&self.lock,&self.state.join(STATE_LOCK))?;ensure!(security::locked_id(&self.lock)?==self.lock_id,"packed state lock changed");
         if let Some(pin)=self.pin.borrow().as_ref(){ensure!(pinned(&self.state.join(PUBLIC))?==(pin.public_id.clone(),pin.public_hash.clone())&&pinned(&self.state.join(SEALED))?==(pin.profile_id.clone(),pin.profile_hash.clone()),"packed authenticated profile changed");}Ok(())}
     fn set_pin(&self,profile:&Profile,public:&[u8],sealed:&[u8])->Result<()>{let (public_id,public_hash)=pinned(&self.state.join(PUBLIC))?;let(profile_id,profile_hash)=pinned(&self.state.join(SEALED))?;ensure!(public_id==profile.public_file_id&&public_hash==hash(public)&&profile_hash==hash(sealed)&&profile.public.binding==self.binding&&profile.public.repo_id==self.repo&&profile.workspace==self.workspace&&profile.state==self.state&&profile.repository==self.repository&&profile.selected==self.selected&&profile.state_lock_id==self.lock_id&&security::identity(&self.workspace,true)?==profile.workspace_id&&security::identity(&self.state,true)?==profile.state_id&&security::identity(&self.repository,true)?==profile.repository_id,"packed state/profile physical binding changed");*self.pin.borrow_mut()=Some(StatePin{public_id,public_hash,profile_id,profile_hash});self.current()}
 }
@@ -67,14 +76,22 @@ impl HeldSources<'_>{
 impl FreshSourceOwner for HeldSources<'_>{fn current_sources(&self)->Result<Option<Vec<SourceWitness>>>{Ok(Some(self.observe_data()?.into_iter().map(|(s,_)|s).collect()))}}
 fn state_lock(state:&Path,create:bool)->Result<(File,String)>{let path=state.join(STATE_LOCK);if create{ensure!(fs::read_dir(state)?.next().is_none(),"fresh packed state must be empty");write_once(&path,LOCK_BYTES)?;}let mut f=security::existing_exclusive_lock(&path)?;security::private_file_locked(&f)?;let id=security::locked_id(&f)?;let mut marker=Vec::new();(&mut f).take(LOCK_BYTES.len() as u64+1).read_to_end(&mut marker)?;ensure!(marker==LOCK_BYTES,"packed state lock marker invalid");Ok((f,id))}
 fn put_with_master(state:&Path,workspace:&Path,repository:&Path,paths:Vec<String>,format:Format,encrypted:bool,execute:bool,m:&str)->Result<serde_json::Value>{
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    put_with_family(state,workspace,repository,paths,format,encrypted,execute,m,None)
+}
+fn put_with_family(state:&Path,workspace:&Path,repository:&Path,paths:Vec<String>,format:Format,encrypted:bool,execute:bool,m:&str,preflight:Option<ManagedFamilyPreflight>)->Result<serde_json::Value>{
     ensure!(execute,"explicit packed put execute required");exact_selection(&paths)?;
-    let state=security::existing_dir(state)?;let workspace=security::existing_dir(workspace)?;let repository=security::new_path(repository)?;
+    let state=if preflight.is_some(){state.to_path_buf()}else{security::existing_dir(state)?};let workspace=security::existing_dir(workspace)?;let repository=security::new_path(repository)?;
     ensure!(disjoint(&workspace,&state)&&disjoint(&workspace,&repository)&&disjoint(&state,&repository),"packed profile roots overlap");
-    let _state_lease=RootLease::open(&state)?;let _workspace_lease=RootLease::open(&workspace)?;let _parent_lease=RootLease::open(repository.parent().context("repository parent")?)?;workspace_current(&workspace)?;
+    let _workspace_lease=RootLease::open(&workspace)?;let _parent_lease=RootLease::open(repository.parent().context("repository parent")?)?;workspace_current(&workspace)?;
     // Check actual exact names and hold all source identities before any profile mutation.
     let mut selected=Vec::new();let mut files=Vec::new();let mut physical=BTreeSet::new();for path in paths{let p=workspace.join(&path);security::ordinary(&p,false)?;ensure!(resident(&fs::symlink_metadata(&p)?),"packed source must already be resident");ensure!(p.canonicalize()?.file_name()==Some(std::ffi::OsStr::new(&path)),"packed source exact spelling changed");let f=open_resident_source(&p)?;ensure!(resident(&f.metadata()?)&&f.metadata()?.len()<=immutable_pack::MAX_RECORD as u64&&physical.insert(security::locked_id(&f)?),"packed source exceeds bound or aliases");let id=fresh_id()?;selected.push((path.clone(),id.clone()));files.push((id,path,p,f));}
-    let (lock,lock_id)=state_lock(&state,true)?;let repo_id=fresh_id()?;let binding=Binding::new("managed-local-packed",&repo_id,&repo_id).map_err(|_|anyhow::anyhow!("packed binding"))?;let public=Public{schema:1,repo_id,binding,parameters:PublicParameters::generate(1)?};let key=CatalogKey::new(m,&public.parameters,&public.binding,&public.repo_id)?;
-    let a=CliAuthority::new(workspace,state,repository,&public,selected,lock,lock_id)?;let sources=HeldSources{authority:&a,files:RefCell::new(files)};
+    let repo_id=fresh_id()?;let binding=Binding::new("managed-local-packed",&repo_id,&repo_id).map_err(|_|anyhow::anyhow!("packed binding"))?;let public=Public{schema:1,repo_id,binding,parameters:PublicParameters::generate(1)?};let key=CatalogKey::new(m,&public.parameters,&public.binding,&public.repo_id)?;
+    let family=match preflight{Some(preflight)=>{
+      let family=Arc::new(preflight.open()?);ensure!(family.create_layout()?==state,"packed managed layout differs");Some(family)
+    },None=>{ensure!(cfg!(test),"registered CloudSync family route required");None}};
+    let _state_lease=RootLease::open(&state)?;let(lock,lock_id)=state_lock(&state,true)?;
+    let a=CliAuthority::new(family,workspace,state,repository,&public,selected,lock,lock_id)?;let sources=HeldSources{authority:&a,files:RefCell::new(files)};
     let session=FreshPackedCatalog::initialize(&a.repository,public.binding.clone(),&public.repo_id,&a,&key,true)?;
     let public_wire=serde_json::to_vec(&public)?;write_once(&a.state.join(PUBLIC),&public_wire)?;
     let profile=Profile{schema:1,public,public_file_id:security::identity(&a.state.join(PUBLIC),false)?,state_id:security::identity(&a.state,true)?,state_lock_id:a.lock_id.clone(),workspace_id:security::identity(&a.workspace,true)?,repository_id:security::identity(&a.repository,true)?,workspace:a.workspace.clone(),state:a.state.clone(),repository:a.repository.clone(),selected:a.selected.clone(),format,encrypted};
@@ -98,10 +115,14 @@ fn put_with_master(state:&Path,workspace:&Path,repository:&Path,paths:Vec<String
     Ok(result)
 }
 fn read_with_master(state:&Path,path:&str,output:&Path,execute:bool,m:&str)->Result<serde_json::Value>{
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    read_with_family(state,path,output,execute,m,None)
+}
+fn read_with_family(state:&Path,path:&str,output:&Path,execute:bool,m:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
     ensure!(execute&&valid_leaf(path),"explicit packed read execute/path required");let state=security::existing_dir(state)?;let _lease=RootLease::open(&state)?;let (lock,lock_id)=state_lock(&state,false)?;
     let public_wire=read_held(&state.join(PUBLIC))?;let public:Public=serde_json::from_slice(&public_wire)?;ensure!(public.schema==1&&digest(&public.repo_id)&&public.parameters.key_version==1,"packed public profile invalid");let key=CatalogKey::new(m,&public.parameters,&public.binding,&public.repo_id)?;
     let sealed=read_held(&state.join(SEALED))?;let profile:Profile=key.open(PROFILE_DOMAIN,"first",&sealed)?;ensure!(profile.schema==1&&profile.public==public&&profile.state==state,"packed authenticated profile mismatch");
-    let a=CliAuthority::new(profile.workspace.clone(),state,profile.repository.clone(),&public,profile.selected.clone(),lock,lock_id)?;a.set_pin(&profile,&public_wire,&sealed)?;
+    let a=CliAuthority::new(family,profile.workspace.clone(),state,profile.repository.clone(),&public,profile.selected.clone(),lock,lock_id)?;a.set_pin(&profile,&public_wire,&sealed)?;
     let session=FreshPackedCatalog::open(&a.repository,public.binding.clone(),&public.repo_id,&a,&key)?;
     let id=a.selected.iter().find(|(p,_)|p==path).context("packed read outside selection")?.1.clone();let selected=SelectedOwner{session:&session,path:path.to_owned(),id:id.clone()};
     let output=security::new_path(output)?;ensure!([&a.workspace,&a.state,&a.repository].iter().all(|root|disjoint(root,&output)),"packed output overlaps profile");let output_parent=RootLease::open(output.parent().context("packed output parent")?)?;
@@ -112,6 +133,15 @@ fn read_with_master(state:&Path,path:&str,output:&Path,execute:bool,m:&str)->Res
 pub(crate) fn cli_put_first(state:&Path,workspace:&Path,repository:&Path,paths:Vec<String>,format:Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{ensure!(execute,"explicit packed put execute required");let m=master()?;put_with_master(state,workspace,repository,paths,format,encrypted,execute,&m)}
 pub(crate) fn cli_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(execute,"explicit packed read execute required");let m=master()?;read_with_master(state,path,output,execute,&m)}
 
+pub(crate) fn cli_put_registered(preflight:ManagedFamilyPreflight,paths:Vec<String>,format:Format,encrypted:bool,execute:bool)->Result<serde_json::Value>{
+    preflight.require_selected_creation()?;ensure!(execute,"explicit packed put execute required");let m=master()?;
+    let state=preflight.state().join("managed-layout");let workspace=preflight.root().to_path_buf();let repo=preflight.repository().to_path_buf();
+    put_with_family(&state,&workspace,&repo,paths,format,encrypted,execute,&m,Some(preflight))
+}
+pub(crate) fn cli_read_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;let state=family.existing_layout()?;let m=master()?;
+    read_with_family(&state,path,output,execute,&m,Some(Arc::new(family)))
+}
 #[cfg(test)]
 #[test]
 fn explicit_manual_packed_profile_two_fresh_files_and_independent_readback()->Result<()> {
@@ -140,7 +170,7 @@ pub(crate) fn with_current_manual_layout<T>(state:&Path,path:&str,m:&str,use_pro
     ensure!(valid_leaf(path),"packed manual layout path invalid");let state=security::existing_dir(state)?;let _lease=RootLease::open(&state)?;let(lock,lock_id)=state_lock(&state,false)?;
     let public_wire=read_held(&state.join(PUBLIC))?;let public:Public=serde_json::from_slice(&public_wire)?;ensure!(public.schema==1&&digest(&public.repo_id)&&public.parameters.key_version==1,"packed manual layout public profile invalid");let key=CatalogKey::new(m,&public.parameters,&public.binding,&public.repo_id)?;
     let sealed=read_held(&state.join(SEALED))?;let profile:Profile=key.open(PROFILE_DOMAIN,"first",&sealed)?;ensure!(profile.schema==1&&profile.public==public&&profile.state==state,"packed manual layout profile mismatch");
-    let a=CliAuthority::new(profile.workspace.clone(),state,profile.repository.clone(),&public,profile.selected.clone(),lock,lock_id)?;a.set_pin(&profile,&public_wire,&sealed)?;
+    let a=CliAuthority::new(None,profile.workspace.clone(),state,profile.repository.clone(),&public,profile.selected.clone(),lock,lock_id)?;a.set_pin(&profile,&public_wire,&sealed)?;
     let session=FreshPackedCatalog::open(&a.repository,public.binding.clone(),&public.repo_id,&a,&key)?;ensure!(session.inspect_next()?==FirstStatus::Empty,"packed manual layout successor unresolved");
     let(cat,ch)=session.read_catalog()?;let(ack,_)=session.baseline(&cat,&ch)?;let id=a.selected.iter().find(|(p,_)|p==path).context("packed manual layout path not selected")?.1.clone();let source=ack.sources.iter().find(|s|s.path==path&&s.logical_id==id).context("packed manual layout source absent")?;
     let selected=SelectedOwner{session:&session,path:path.to_owned(),id};let anchors=cat.anchors.into_values().collect::<Vec<_>>();
