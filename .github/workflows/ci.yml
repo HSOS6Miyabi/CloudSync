@@ -107,6 +107,13 @@ jobs:
         run: |
           ./tests/windows-explorer-status-observation-pure.ps1
           ./tests/windows-explorer-selection-condition-scope.ps1
+      - name: Check the manifest of the Explorer menu package
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/windows-modern-menu-manifest.ps1
+      - name: Require a job or a reason for every test script and suite
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_test_jobs.py
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -122,6 +129,7 @@ jobs:
       - run: python tests/test_ci_scope.py -v
       - run: python tests/test_crate_layers.py -v
       - run: python tests/test_workflow_calls.py -v
+      - run: python tests/test_test_jobs.py -v
       - run: python tests/test_package_release.py -v
       - run: python tests/test_release_transport.py -v
       - run: python tests/test_release_plan.py -v
@@ -473,6 +481,7 @@ jobs:
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
           ./tests/windows-resident-worker-package-gate.ps1
+          ./tests/windows-installer-shell-features.ps1
   desktop:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
@@ -518,6 +527,7 @@ jobs:
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
           ./tests/windows-resident-worker-package-gate.ps1
+          ./tests/windows-installer-shell-features.ps1
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3
       - name: Require shipping transport capabilities

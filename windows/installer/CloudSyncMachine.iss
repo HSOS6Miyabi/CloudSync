@@ -1428,8 +1428,10 @@ begin
   end else Result := RunSetupHelper(Args, 'shell_configure');
 end;
 
-{ Post-install only, after normal machine shell verification and shortcut
-  creation. This is optional presentation metadata, not an admission gate. }
+{ Post-install only, after ConfigureMachineAdmission('Complete') has protected
+  the common shortcuts. Windows lets signed-in users delete a new one through an
+  inherited entry, and the script refuses such a file. This is optional
+  presentation metadata, not an admission gate. }
 function StampMachineShortcutIdentity(): Boolean;
 var
   Script, Args: String;
@@ -1441,9 +1443,13 @@ begin
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
     '" -InstallDirectory "' + ExpandConstant('{app}') + '" -ShellGeneration "{#ShellGeneration}" -Architecture "{#AppArch}" -StampOwnedShortcutIdentity';
   if MachineExisting then Args := Args + ' -Existing';
-  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    Result := ExitCode = 0;
+  try
+    if ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) then
+      Result := ExitCode = 0;
+  except
+    Log('CS_INSTALL shortcut stamp exception');
+  end;
 end;
 
 function ConfigureMachineAdmission(Mode: String): Boolean;
@@ -1811,13 +1817,13 @@ begin
       CreateShellLink(ExpandConstant('{commonprograms}\CloudSync.lnk'), 'CloudSync', ExpandConstant('{app}\CloudSyncDesktop.exe'), '', ExpandConstant('{app}'), '', 0, SW_SHOWNORMAL);
     if WizardIsTaskSelected('desktopicon') and not FileExists(ExpandConstant('{commondesktop}\CloudSync.lnk')) then
       CreateShellLink(ExpandConstant('{commondesktop}\CloudSync.lnk'), 'CloudSync', ExpandConstant('{app}\CloudSyncDesktop.exe'), '', ExpandConstant('{app}'), '', 0, SW_SHOWNORMAL);
-    if not StampMachineShortcutIdentity() then
-      Log('CS_INSTALL optional common shortcut AppUserModelID stamp unavailable; existing shortcut target retained');
     if not ConfigureMachineAdmission('Complete') then
     begin
       ShellRegistrationFailed := True;
       RaiseException(CustomMessage('AdmissionProvisionFailed'));
     end;
+    if not StampMachineShortcutIdentity() then
+      Log('CS_INSTALL optional common shortcut AppUserModelID stamp unavailable; existing shortcut target retained');
     ConfigureCloudSyncDumpPolicy();
     CleanUserShellShadow();
 #ifdef ModernMenuPackageAvailable
