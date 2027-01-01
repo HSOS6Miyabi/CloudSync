@@ -631,7 +631,8 @@ impl TransformReloader {
     /// Pin only the exact configuration actually admitted by the owner.
     /// This checks the complete parsed value and computes its stamp from the
     /// very same bounded read. The caller still verifies durable owner/scope.
-    pub(crate) fn set_storage_path_verified(&mut self,path:PathBuf,expected:&crate::storage_config::Config)->Result<()>{
+    #[doc(hidden)]
+    pub fn set_storage_path_verified(&mut self,path:PathBuf,expected:&crate::storage_config::Config)->Result<()>{
         self.set_storage_path(path);
         let (actual,stamp)=Self::read_config_stamp(self.storage_path.as_deref().expect("set path"))?;
         ensure!(actual.backend==expected.backend&&actual.processor_family==expected.processor_family

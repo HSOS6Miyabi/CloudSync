@@ -332,7 +332,40 @@ fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Resul
 }
 /// Runtime choices for an already qualified registered workspace route.
 pub enum RegisteredDirectMode{OneWay,Additions,LocalUpdates,LocalRecovery,Bidirectional(BidirectionalOptions)}
-pub struct Direct{review:crate::sync_decision::Review,w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+/// Typed immutable route/config failure, distinct from a failed candidate
+/// transform recipe. A changed actual storage/family must never be ignored
+/// while another sync pass commits data under an outdated route.
+#[derive(Debug)]
+struct DirectFamilyRouteHold;
+impl std::fmt::Display for DirectFamilyRouteHold{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("Direct workspace storage or processor family changed; explicit revalidation required")
+    }
+}
+impl std::error::Error for DirectFamilyRouteHold{}
+pub struct Direct{review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+/// Opaque borrowed actual Direct owner observation, constructed only after
+/// the registered runtime/config and existing remote owner marker are
+/// verified in the current request. Config scope is not an owned history
+/// root or capability token. Actual mutation still requires native fences.
+#[cfg(windows)]
+pub(crate) struct DirectRemoteManagementOwner<'a>{
+ workspace:&'a Workspace,verified:&'a crate::processor_family_gate::VerifiedProcessorFamily,
+ config:&'a Config,store:&'a Store,storage:&'a Path,owner_marker:&'a [u8],
+ epoch:String,destination:String,config_scope:String,
+}
+#[cfg(windows)]
+impl DirectRemoteManagementOwner<'_>{
+ pub(crate) fn workspace(&self)->&Workspace{self.workspace}
+ pub(crate) fn verified(&self)->&crate::processor_family_gate::VerifiedProcessorFamily{self.verified}
+ pub(crate) fn config(&self)->&Config{self.config}
+ pub(crate) fn store(&self)->&Store{self.store}
+ pub(crate) fn storage(&self)->&Path{self.storage}
+ pub(crate) fn owner_marker(&self)->&[u8]{self.owner_marker}
+ pub(crate) fn epoch(&self)->&str{&self.epoch}
+ pub(crate) fn destination(&self)->&str{&self.destination}
+ pub(crate) fn config_scope(&self)->&str{&self.config_scope}
+}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -419,7 +452,7 @@ impl Direct{
         verified.cloudsync()?;
         let actual_delete=if mode==DirectMode::OneWay{delete_remote}else{bidir.as_ref().is_some_and(|o|o.delete_remote)};
         let mut d=Self::open_mode_owned(w,config,initialize,if mode==DirectMode::OneWay{check_remote}else{false},actual_delete,preflight,mode,Some(&verified))?;
-        d.bidir_opts=bidir;Ok(d)
+        d.bidir_opts=bidir;d.registered_family=Some(verified);Ok(d)
     }
     fn open_mode_owned(w:Workspace,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode,family:Option<&crate::processor_family_gate::VerifiedProcessorFamily>)->Result<Self>{
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
@@ -520,7 +553,7 @@ impl Direct{
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-            let d=Self{review:Default::default(),w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -550,15 +583,29 @@ impl Direct{
             crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
         let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-        Ok(Self{review:Default::default(),w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn set_storage_config_path(&mut self, path: std::path::PathBuf) {
         self.reloader.set_storage_path(path);
     }
 
+    fn verify_runtime_config(&self,config:&Config)->Result<()>{
+        let checked=(||->Result<()>{
+            config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+            self.w.verify()?;
+            if let Some(v)=self.registered_family.as_ref(){v.verify_workspace(&self.w,config)?;}
+            let fingerprint:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0))?;
+            let destination:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0))?;
+            ensure!(fingerprint==config.fingerprint()?&&destination==config.destination_fingerprint()?,"Direct actual destination or configuration changed");
+            Ok(())
+        })();
+        checked.context(DirectFamilyRouteHold)
+    }
     pub fn load_transforms_from_storage(&mut self, storage: &Path, config: &Config) -> Result<()> {
-        self.set_storage_config_path(storage.to_path_buf());
+        self.verify_runtime_config(config)?;
+        self.reloader.set_storage_path_verified(storage.to_path_buf(),config)
+            .context(DirectFamilyRouteHold)?;
         if self.s3_processor_route.is_some() {
             return Ok(());
         }
@@ -568,6 +615,8 @@ impl Direct{
             &config.options,
             &config.credentials,
         )?;
+        #[cfg(windows)]
+        if self.registered_family.is_some(){self.admitted_config=Some(config.clone());}
         self.badges.clear();
         self.badges_dirty = true;
         Ok(())
@@ -652,13 +701,16 @@ impl Direct{
     }
 
     fn reload_transforms_if_changed(&mut self) -> Result<()> {
-        if self.s3_processor_route.is_some() {
-            return Ok(());
-        }
-        let Some(prepared) = self.reloader.prepare_reload()? else {
+        let Some(prepared) = self.reloader.prepare_reload().context(DirectFamilyRouteHold)? else {
             return Ok(());
         };
         let cfg = &prepared.config;
+        self.verify_runtime_config(cfg)?;
+        if self.s3_processor_route.is_some() {
+            // The active Pack/Split route has its own authoritative policy.
+            // Never acknowledge a candidate ordinary recipe that did not apply.
+            return Ok(());
+        }
         let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
         let next = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path.as_deref(),
@@ -692,6 +744,8 @@ impl Direct{
         self.transforms = next;
         self.badges.clear();
         self.badges_dirty = true;
+        #[cfg(windows)]
+        if self.registered_family.is_some(){self.admitted_config=Some(cfg.clone());}
         self.reloader.confirm_reload(prepared);
         eprintln!("Direct transparent preprocessor policy hot-reloaded.");
         Ok(())
@@ -1592,6 +1646,7 @@ impl Direct{
         Ok(())
     }
     fn reconnect_sftp_at_pass_boundary(&mut self,config:&Config)->Result<()>{
+        self.verify_runtime_config(config)?;
         direct_mode_gate(&self.db.db,self.mode)?; // verify reverse/legacy mode gate before SFTP reconnect
         self.w.verify()?;
         let original:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0))?;
@@ -1614,6 +1669,7 @@ impl Direct{
     fn sftp_identity_rejection(error:&anyhow::Error)->Option<&crate::remote_store::SftpHostIdentityError>{error.downcast_ref::<crate::remote_store::SftpHostIdentityError>()}
     pub fn run(&mut self,interval:Duration)->Result<()>{self.run_internal(interval,None)}
     pub fn run_with_config(&mut self,interval:Duration,config:&Config)->Result<()>{
+        self.verify_runtime_config(config)?;
         ensure!(matches!(&self.store,Store::Sftp(_))==(config.backend=="sftp"),"Direct reconnect configuration backend changed");
         self.run_internal(interval,(config.backend=="sftp").then_some(config))
     }
@@ -1652,9 +1708,60 @@ impl Direct{
             }
         }
     }
+    #[cfg(windows)]
+    fn observe_remote_management_owner(&self)->Result<DirectRemoteManagementOwner<'_>>{
+        // Dedicated packed/split owner catalog is not this ordinary
+        // policy scope; never reinterpret its config or history.
+        ensure!(self.s3_processor_route.is_none(),"Direct packed policy owner separate");
+        let verified=self.registered_family.as_ref().context("Direct actual registered owner missing")?;
+        let storage=self.reloader.storage_path().context("Direct actual configuration path missing")?;
+        let config=self.admitted_config.as_ref().context("Direct admitted configuration missing")?;
+        self.verify_runtime_config(config)?;
+        direct_s3_publication::gate(&self.db.db)?;
+        let current=Config::read(storage)?;
+        ensure!(current.processor_family==config.processor_family&&current.backend==config.backend
+            &&current.restic_native_compression==config.restic_native_compression&&current.options==config.options
+            &&current.credentials==config.credentials,"Direct actual configuration changed; reload first");
+        ensure!(self.store.direct_owner_marker_matches(OWNER,&self.owner)?,"Direct remote owner marker changed");
+        let epoch=self.db.epoch()?;let destination=self.destination_fingerprint()?;
+        // Authentication correlation only, never history root
+        // qualification. Reuse current remote owner readback.
+        let mut digest=blake3::Hasher::new();digest.update(b"CS/direct-authenticated-config-owner/v1");
+        for v in [epoch.as_bytes(),destination.as_bytes(),self.owner.as_slice()]{
+          digest.update(&u64::try_from(v.len())?.to_le_bytes());digest.update(v);
+        }
+        Ok(DirectRemoteManagementOwner{workspace:&self.w,verified,config,store:&self.store,storage,
+           owner_marker:&self.owner,epoch,destination,config_scope:digest.finalize().to_hex().to_string()})
+    }
+    /// Only at an actual safe watcher boundary, and only on a queued request.
+    /// The actual Store owner marker/revision is independently checked before
+    /// invoking the common policy owner. A backend advertisement never
+    /// qualifies history/recycle group mutation.
+    #[cfg(windows)]
+    fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue)->bool{
+        use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
+        queue.service_policy(|command|{
+            let observe=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}
+                |PolicyEditWire::Recycle{request:RecycleEditWire::Observe});
+            if !observe{return PolicyResult::HeldBeforeAttempt}
+            let Ok(actual)=self.observe_remote_management_owner() else{return PolicyResult::HeldBeforeAttempt};
+            match crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(
+                actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command,actual.store().recycle_advertisement(),actual.store().history_transport_advertisement()){
+                Ok(observed)=>observed,Err(_)=>PolicyResult::HeldBeforeAttempt
+            }
+        })
+    }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
         let (local_tx, mut local_rx) = crate::observer::wake_channel();
+        #[cfg(windows)]
+        let mut policy_queue=if self.s3_processor_route.is_none()&&matches!(self.mode,DirectMode::OneWay|DirectMode::Bidirectional){
+            match (&self.registered_family,&self.admitted_config){
+                (Some(verified),Some(config))=>verified.owner_control_host(&self.w,config,"direct",false)
+                    .and_then(|host|crate::owner_control_ipc::OwnerControlQueue::start_policy_with_wake(host,Some(local_tx.clone()))).ok(),
+                _=>None
+            }
+        }else{None};
         let observer=match crate::observer::Observer::start(&self.w.root,move ||{
             let _=local_tx.try_send(());
         }){
@@ -1685,6 +1792,8 @@ impl Direct{
             // Do not poll, reconnect, touch index/remote data, or consume sync requests.
             // The ordinary stop marker above still lets the user disconnect.
             if sftp_identity_hold||webdav_move_hold||s3_publication_hold{cloudsync_transfer_io::sleep(Duration::from_millis(250));continue;}
+            #[cfg(windows)]
+            if let Some(queue)=policy_queue.as_mut(){self.service_remote_management_owner(queue);}
             if controls.observe_pause(&mut paused)?{
                 if !paused{verify_boundary=true;}
                 sync_protocol::emit_sync_paused(paused);
@@ -1695,6 +1804,13 @@ impl Direct{
                 if let Err(e)=direct_s3_publication::gate(&self.db.db){
                     sync_protocol::emit_sync_status_error("permanent-error",Some("S3_PUBLICATION_UNRESOLVED"),&format!("{e:#}"));
                     s3_publication_hold=true;continue;
+                }
+                if let Err(e)=self.reload_transforms_if_changed(){
+                    if e.downcast_ref::<DirectFamilyRouteHold>().is_some(){
+                        sync_protocol::emit_sync_status_error("permanent-error",Some("PROCESSOR_FAMILY_ROUTE_UNQUALIFIED"),&format!("{e:#}"));
+                        return Err(e);
+                    }
+                    eprintln!("Direct transform reload skipped: {e:#}");
                 }
                 // Consume only when entering an admitted pass, never while paused or after a pass.
                 // For WebDAV and S3 defer consuming an already queued request until
@@ -1709,7 +1825,6 @@ impl Direct{
                 if self.mode==DirectMode::Bidirectional||(self.mode==DirectMode::OneWay&&self.delete_remote){
                     self.review.begin(&self.w.root,&self.w.state,observer.as_ref());
                 }
-                if let Err(e)=self.reload_transforms_if_changed(){eprintln!("Direct transform reload skipped: {e:#}");}
                 let force=last.elapsed()>=Duration::from_secs(900);
                 // Existing lock-parent STAT follows w.verify() before mkdir
                 // or lock claims; no extra healthy round trip. A prior possibly
@@ -1763,12 +1878,12 @@ impl Direct{
                                 verify_boundary=true;
                                 match kind{
                                     crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
-                                        if let Some(path)=self.reloader.storage_path().map(Path::to_path_buf){
-                                            if let Ok(mut cfg)=Config::read(&path){
-                                                let _=crate::sync_autorepair::auto_repair_storage_config(&path,Some(&self.w.state),&mut cfg);
-                                            }
+                                        // Never rewrite a newly proposed routing configuration
+                                        // before the actual family/destination has been revalidated.
+                                        // Valid transform hot reload is handled directly.
+                                        if let Err(e)=self.reload_transforms_if_changed(){
+                                            if e.downcast_ref::<DirectFamilyRouteHold>().is_some(){return Err(e)}
                                         }
-                                        let _=self.reload_transforms_if_changed();
                                     }
                                     crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging=>{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
                                     crate::sync_autorepair::ErrorKind::NetworkOrTransport
@@ -1886,6 +2001,8 @@ impl Direct{
                     }
                 }
                 let signaled=local_rx.wait(Duration::from_millis(250));
+                #[cfg(windows)]
+                if signaled{if let Some(queue)=policy_queue.as_mut(){self.service_remote_management_owner(queue);}}
                 if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
                     local_rx.clear();
                     local_rx.debounce(
@@ -1907,6 +2024,29 @@ impl Direct{
 #[cfg(test)]
 mod tests{
     use crate::remote_store::OpenDirectStore;
+    #[test]
+    fn direct_config_reload_changed_destination_holds_without_remote_dispatch()->anyhow::Result<()>{
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("root");let state=t.path().join("state");let first=t.path().join("first");let foreign=t.path().join("foreign");
+        for p in [&root,&first,&foreign]{std::fs::create_dir(p)?;}
+        let config:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync",
+            "options":{"root":first.to_str().unwrap()}}))?;
+        let path=t.path().join("config.json");std::fs::write(&path,serde_json::to_vec(&config)?)?;
+        let mut direct=Direct::open(&root,&state,&config,true,false,false)?;
+        direct.load_transforms_from_storage(&path,&config)?;
+        let mut changed=config.clone();changed.options.insert("root".into(),foreign.to_str().unwrap().into());
+        std::fs::write(&path,serde_json::to_vec(&changed)?)?;
+        let e=direct.reload_transforms_if_changed().unwrap_err();
+        assert!(e.downcast_ref::<DirectFamilyRouteHold>().is_some());
+        assert!(std::fs::read_dir(&foreign)?.next().is_none());
+        assert!(direct.verify_runtime_config(&config).is_ok());
+        assert!(direct.verify_runtime_config(&changed).is_err());
+        // Rejected change is not acknowledged; a subsequent safe trigger
+        // still sees the candidate until explicit restoration.
+        assert!(direct.reload_transforms_if_changed().is_err());
+        Ok(())
+    }
+
     #[test]
     fn direct_directory_protection_projection_matches_live_point_queries_and_rollback()->anyhow::Result<()>{
         use super::{DIRECT_DIRECTORY_PLAN_QUERY,DIRECT_PROTECTED_PATH_QUERY};
