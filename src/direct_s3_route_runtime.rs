@@ -982,6 +982,21 @@ impl PersistedAdapterCatalog {
     }
 }
 
+/// Pure mutation of the existing locked catalog snapshot; no second
+/// catalog, path-derived allocation, remote action or data copy.
+fn remove_exact_reference_projection(cat:&mut PersistedAdapterCatalog,relative:&str,id:&str,revision:u64,b3:&str,expected_prior_b3:&str,allow_already_projected:bool)->Result<()>{
+    let key=relative.to_lowercase();
+    let Some(row)=cat.records.get(&key) else{
+        ensure!(allow_already_projected&&!cat.pack_revisions.contains_key(id)&&!cat.records.values().any(|r|r.logical_id==id),"reference Pack projection absent or inconsistent");
+        return Ok(())
+    };
+    let CommittedLayoutPointer::DataPack{logical_id,logical_revision,..}=&row.layout else{bail!("reference Pack projection not ordinary packed member")};
+    ensure!(row.relative_path==relative&&row.canonical_path==key&&row.logical_id==id&&logical_id==id&&*logical_revision==revision&&row.logical_blake3==b3
+        &&blake3::hash(&serde_json::to_vec(row)?).to_hex().as_str()==expected_prior_b3&&cat.pack_revisions.get(id)==Some(&revision)
+        &&cat.records.values().filter(|r|r.logical_id==id).count()==1,"reference Pack projection predecessor changed; HOLD");
+    cat.records.remove(&key);cat.pack_revisions.remove(id);Ok(())
+}
+
 impl CatalogUpdate<'_> {
     // The reservation already owns the non-recursive catalog mutex. Recheck
     // the actual reserved state without attempting another lock. Refuse
@@ -1239,6 +1254,52 @@ impl P6SessionCatalogAdapter {
         );
         self.qualified.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Existing P6 adapter owner + exact stable catalog predecessor.
+    /// Called only by a route with independently observed management status;
+    /// never infer a native provider route from a filename or a legacy ID.
+    pub(crate) fn unlist_reference_current_native(
+        &self,owner:&RouteOwnerSnapshot,record:&CommittedRouteRecord,
+        history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+        still_missing:&dyn Fn()->Result<()>,
+    )->Result<()>{
+        use cloudsync_base::remote_recycle::{NativeRecyclePresence,RecycleStrategy};
+        use crate::immutable_pack::reference_lifecycle::{packed_current_management,PackedCurrentManagement};
+        self.verify_owner_snapshot(owner)?;
+        ensure!(recycle.requested_strategy==self.config.policy.recycle_strategy()&&recycle.requested==self.config.policy.recycle_enabled()&&history.requested==self.config.policy.history_enabled()&&history.history_strategy==self.config.policy.history_strategy()&&recycle.selected_strategy==Some(RecycleStrategy::NativeProvider)&&recycle.native_presence==NativeRecyclePresence::Present&&packed_current_management(history,recycle)?==PackedCurrentManagement::NativeUnlist,"actual Pack management route does not match durable policy");
+        let CommittedLayoutPointer::DataPack{logical_id,logical_revision,..}=&record.layout else{bail!("reference Pack committed member required")};
+        ensure!(logical_id==&record.logical_id&&record.canonical_path==record.relative_path.to_lowercase(),"reference Pack exact logical index row differs");
+        let row_digest=blake3::hash(&serde_json::to_vec(record)?).to_hex().to_string();
+        let codec=self.pack_codec()?;let session=self.open_pack_session()?;
+        let reserved=self.reserve_catalog_update(0)?;
+        ensure!(reserved.catalog.records.get(&record.canonical_path)==Some(record)&&reserved.catalog.pack_revisions.get(logical_id)==Some(logical_revision),"reference Pack committed index predecessor changed");
+        let update=std::cell::RefCell::new(Some(reserved));
+        let fence=||->Result<()>{self.verify_owner_snapshot_fields(owner)?;update.borrow().as_ref().context("reference Pack projection already used")?.verify_current()?;still_missing()};
+        let mut settle=||->Result<()>{
+            self.verify_owner_snapshot_fields(owner)?;
+            update.borrow_mut().take().context("reference Pack projection already consumed")?.commit(|cat|{
+                remove_exact_reference_projection(cat,&record.relative_path,logical_id,*logical_revision,&record.logical_blake3,&row_digest,false)
+            })
+        };
+        let outcome=session.publish_reference_current_unlist(history,recycle,logical_id,*logical_revision,&record.relative_path,&record.logical_blake3,&row_digest,codec,PackFaultBoundary::None,&fence,&mut settle)?;
+        ensure!(matches!(outcome,PackPublishOutcome::Committed(_)),"reference metadata Pack successor HOLD");
+        Ok(())
+    }
+
+    /// Only exact terminal reference evidence can resume a catalog projection.
+    /// No live-source absence is asserted again after a confirmed deletion:
+    /// a new local file may have appeared, and belongs to the next operation.
+    /// The existing catalog CAS removes only the recorded predecessor or
+    /// confirms that the same atomic prior projection already finished.
+    pub(crate) fn recover_reference_current_unlist(&self,owner:&RouteOwnerSnapshot)->Result<crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery>{
+        self.verify_owner_snapshot(owner)?;
+        let codec=self.pack_codec()?;let session=self.open_pack_session()?;
+        session.resolve_reference_interrupted(codec,|action,combined,_head|{
+            self.verify_owner_snapshot_fields(owner)?;
+            ensure!(!combined.catalog().references().iter().any(|r|r.member.identity.logical_id==action.logical_id()&&r.class==crate::immutable_pack::reference_lifecycle::ReferenceClass::Live),"confirmed unlisted Pack logical member still live");
+            self.reserve_catalog_update(0)?.commit(|cat|remove_exact_reference_projection(cat,action.relative(),action.logical_id(),action.revision(),action.logical_b3(),action.prior_projection_b3(),true))
+        })
     }
 
     fn open_pack_session(&self) -> Result<DirectS3DataPackSession> {
