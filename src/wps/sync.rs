@@ -5083,7 +5083,10 @@ impl WpsSync {
         ),Ok(1)) || UploadAttempt::forget(&tx,&r.id).is_err() || tx.commit().is_err() {return;}
         match metadata_only_upload_revision(&self.db,&r.id){
             Ok(true)=>{if let Err(e)=self.retire_metadata_upload_source_journal(&r.id){eprintln!("WPS metadata witness retained: {e:#}");}},
-            Ok(false)=>{if let Ok(path) = self.upload_archive_path(r) {let _ = fs::remove_file(path);}},
+            // Missing v2 metadata does not prove a legacy archive is ours,
+            // unpublished, replaceable, or unnecessary recovery evidence.
+            // Never unlink a pathname based on that negative observation.
+            Ok(false)=>{},
             Err(_)=>{} // uncertain storage class is never interpreted as a removable legacy archive
         }
     }
