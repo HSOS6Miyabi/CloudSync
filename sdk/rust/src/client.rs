@@ -2620,6 +2620,22 @@ impl std::fmt::Display for PostCommitSourceUncertain {
     }
 }
 impl std::error::Error for PostCommitSourceUncertain {}
+#[cfg(all(test,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn live_preflight_source_change_is_unpublished_without_transport(){
+    let socket=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let client=WpsClient::from_owned_loopback_fixture(&socket).unwrap();
+    let mut file=tempfile::tempfile().unwrap();file.write_all(b"live source").unwrap();
+    let hash=blake3::hash(b"live source").to_hex().to_string();
+    let sha=hex(&protocol_digest::Sha1::digest(b"live source"));
+    let guard=||->Result<()> {Err(cloudsync_transfer_io::source::UploadSourceError::Changed.into())};
+    let reopen=std::sync::Arc::new(||->Result<File>{panic!("preflight must not open reader")});
+    let err=client.upload_ordinary_live_source_observed_with_codec(1,0,"a.bin","a.bin",&file,11,&hash,&sha,None,None,false,&guard,reopen,false).unwrap_err();
+    assert!(is_unpublished_upload_error(&err));
+    assert!(err.is::<cloudsync_transfer_io::source::UploadSourceError>());
+    assert!(matches!(socket.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+}
 #[cfg(test)]
 #[test]
 fn postcommit_source_uncertainty_is_never_unpublished(){
@@ -6586,17 +6602,17 @@ impl WpsClient {
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
         let live=LiveHeldInput{file:source,verify,qualified_placeholder};
-        live.verify_source()?;
-        if let Some(transform)=self.select_transform_for_path(Some(relative_path))?{
+        live.verify_source().context(UnpublishedUpload)?;
+        if let Some(transform)=self.select_transform_for_path(Some(relative_path)).context(UnpublishedUpload)?{
             let planning_start=Instant::now();
-            if let Some(plan)=transform.plan_streaming_upload(Some(relative_path),expected_size,expected_hash,move||open())?{
+            if let Some(plan)=transform.plan_streaming_upload(Some(relative_path),expected_size,expected_hash,move||open()).context(UnpublishedUpload)?{
                 if self.is_owned_loopback_fixture(){eprintln!("WPS_FIXTURE_PHASE logical_plan_ms={}",planning_start.elapsed().as_millis());}
                 let preflight_start=Instant::now();
                 let wire_len=plan.wire_len();let block_new=existing.is_none()&&wire_len>=20*1024*1024;
                 let need_ticket_hashes=!block_new||self.enable_rapid_upload;
-                let prepared=plan.prepare_replay(need_ticket_hashes,need_ticket_hashes)?;
+                let prepared=plan.prepare_replay(need_ticket_hashes,need_ticket_hashes).context(UnpublishedUpload)?;
                 if self.is_owned_loopback_fixture(){eprintln!("WPS_FIXTURE_PHASE wire_preflight_ms={} wire_size={}",preflight_start.elapsed().as_millis(),wire_len);}
-                let codec=prepared.codec();live.verify_source()?;
+                let codec=prepared.codec();live.verify_source().context(UnpublishedUpload)?;
                 let transport_start=Instant::now();
                 let mut hint=None;let mut stored_sha1=String::new();
                 let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::PreparedStream(prepared,&live),wire_len,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
@@ -6625,9 +6641,9 @@ impl WpsClient {
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
         ensure!(blake3::hash(plain).to_hex().as_str().eq_ignore_ascii_case(expected_hash)
             &&hex(&protocol_digest::Sha1::digest(plain)).eq_ignore_ascii_case(expected_sha1),"WPS generated source identity changed");
-        verify()?;
-        let transformed=self.select_transform_for_path(Some(relative_path))?.as_ref()
-            .map(|t| t.encode_adaptive_generated_bytes(Some(relative_path),plain)).transpose()?.flatten();
+        verify().context(UnpublishedUpload)?;
+        let transformed=self.select_transform_for_path(Some(relative_path)).context(UnpublishedUpload)?.as_ref()
+            .map(|t| t.encode_adaptive_generated_bytes(Some(relative_path),plain)).transpose().context(UnpublishedUpload)?.flatten();
         let (stored,codec)=transformed.unwrap_or_else(||(plain.to_vec(),"plain"));
         let size=stored.len() as u64;let mut hint=None;let mut stored_sha1=String::new();
         let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::GeneratedMemory(stored,verify),size,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
@@ -6645,7 +6661,7 @@ impl WpsClient {
         ensure!(!self.seed_only_ephemeral&&!self.transform_active(),"controlled prepared stream requires raw ordinary client");
         require_upload_identity(group_id,parent_id,existing)?;
         let guard=LiveHeldInput{file:held,verify,qualified_placeholder:false};
-        guard.verify_source()?;
+        guard.verify_source().context(UnpublishedUpload)?;
         let wire_len=prepared.wire_len();
         let mut hint=None;let mut stored_sha1=String::new();
         let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::PreparedStream(prepared,&guard),wire_len,existing,None,&mut hint,&mut stored_sha1,None,false)?;
@@ -6658,7 +6674,7 @@ impl WpsClient {
         ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!crate::model::is_reserved_dot_segment(name),"WPS ordinary held stage unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
-        let transform = self.select_transform_for_path(relative_path)?;
+        let transform = self.select_transform_for_path(relative_path).context(UnpublishedUpload)?;
         if let Some(transform)=transform.as_ref(){
             // This legacy contract accepts only a held object, not a source
             // path. Duplicate the handle (never payload bytes); every producer
@@ -6666,15 +6682,15 @@ impl WpsClient {
             // original immutable stage and its lifecycle.
             // Preserve the old caller's paired SHA-1/BLAKE3 identity
             // contract before entering strict replay; hashing is not copying.
-            hash_held_reader_exact(source.held_file(),source.open_reader()?,expected_size,Some((expected_hash,expected_sha1)),false,false)?;
-            let held=std::sync::Arc::new(source.held_file().try_clone()?);
-            source.verify_source()?;
-            if let Some(plan)=transform.plan_streaming_upload(relative_path.or(Some(name)),expected_size,expected_hash,move||Ok(held.try_clone()?))?{
+            hash_held_reader_exact(source.held_file(),source.open_reader().context(UnpublishedUpload)?,expected_size,Some((expected_hash,expected_sha1)),false,false).context(UnpublishedUpload)?;
+            let held=std::sync::Arc::new(source.held_file().try_clone().context(UnpublishedUpload)?);
+            source.verify_source().context(UnpublishedUpload)?;
+            if let Some(plan)=transform.plan_streaming_upload(relative_path.or(Some(name)),expected_size,expected_hash,move||Ok(held.try_clone()?)).context(UnpublishedUpload)?{
                 let stored_size=plan.wire_len();let block_new=existing.is_none()&&stored_size>=20*1024*1024;
                 let need_ticket_hashes=!block_new||self.enable_rapid_upload;
-                let prepared=plan.prepare_replay(need_ticket_hashes,need_ticket_hashes)?;
+                let prepared=plan.prepare_replay(need_ticket_hashes,need_ticket_hashes).context(UnpublishedUpload)?;
                 let codec=prepared.codec();
-                source.verify_source()?;
+                source.verify_source().context(UnpublishedUpload)?;
                 let mut hint=None;let mut stored_sha1=String::new();
                 let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::PreparedStream(prepared,source),stored_size,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
                 return Ok((upload_outcome_from_held_digest(file,hint,stored_size,stored_sha1,true),codec));
