@@ -6789,8 +6789,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                panelStatusTitle==L"Disconnecting"){flush_transfer_render();emit_f1_metrics_trace("sync-deferred-suppressed");return;}
             if(heldHardLink.empty())
                 update_status(L"Waiting for files",L"Some files are in use or changing. Sync will retry automatically.",false,state_waiting);
-            else update_status(L"Waiting for files",heldHardLink+L": "+
-                ui::tr(L"This file has another hard link that CloudSync did not create. Remove that link to sync the file again. Nothing is deleted."),false,state_waiting);
+            else update_status(L"Waiting for files",hstring(heldHardLink+L": "+
+                ui::tr(L"This file has another hard link that CloudSync did not create. Remove that link to sync the file again. Nothing is deleted.")),false,state_waiting);
             wasError=false;
             flush_transfer_render();
             emit_f1_metrics_trace("sync-deferred");

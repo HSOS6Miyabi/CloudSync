@@ -123,11 +123,31 @@ debug = "line-tables-only"
 debug = false
 opt-level = 1
 
+# These crates encrypt, compress and hash. Without optimization the tests that move
+# hundreds of megabytes take twice as long.
+[profile.dev.package.wps365-sdk]
+opt-level = 1
+[profile.dev.package.cloudsync-transfer-io]
+opt-level = 1
+[profile.dev.package.protocol-digest]
+opt-level = 1
+[profile.dev.package.cloudsync-base]
+opt-level = 1
+
 [profile.test]
 debug = "line-tables-only"
 
 [profile.test.package."*"]
 debug = false
+opt-level = 1
+
+[profile.test.package.wps365-sdk]
+opt-level = 1
+[profile.test.package.cloudsync-transfer-io]
+opt-level = 1
+[profile.test.package.protocol-digest]
+opt-level = 1
+[profile.test.package.cloudsync-base]
 opt-level = 1
 
 [profile.release]

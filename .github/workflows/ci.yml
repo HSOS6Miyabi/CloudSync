@@ -149,7 +149,8 @@ jobs:
     if: needs.tracked-sources.outputs.code == 'true'
     # The parts compile different targets of the same crate, so splitting them
     # repeats no work: the unit tests, the other tests, and the WPS fixture builds.
-    # Windows runs one slow module of the unit tests (managed) on its own.
+    # Windows runs one slow module of the unit tests (managed) on its own, and the
+    # comparison with rclone beyond 1 GiB (large-file) when that code changed.
     # Every leg finishes, because the next push is compared with what was tested.
     strategy:
       fail-fast: false
@@ -171,7 +172,7 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-      - if: matrix.part == 'integration'
+      - if: matrix.part == 'integration' || matrix.part == 'large-file'
         uses: ./.github/actions/install-rclone
       # Later steps only run what this step built. When it fails they are skipped,
       # so the compiler error is the one failure to read.
@@ -188,6 +189,7 @@ jobs:
             }
             integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
             wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --no-run }
+            'large-file' { cargo test --locked --workspace --test p5_large_file_streaming_acceptance --no-run }
           }
       - name: Qualify Cloud Filter absence on hosted core retirement volumes
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
@@ -202,7 +204,7 @@ jobs:
       # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
       # here run one by one below, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' && matrix.part != 'large-file' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
       # Uses real Registry::register instead of malformed Native CLI startup.
@@ -234,9 +236,9 @@ jobs:
         shell: pwsh
         run: ./tests/hosted-owner-diagnostic.ps1
       # These stream more than 1 GiB and compare the result with rclone, which takes
-      # minutes. The push tier runs them only when the large-file code changed.
+      # minutes. The push tier has this part only when the large-file code changed.
       - name: Verify large-file streaming against rclone
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' && needs.tracked-sources.outputs.large_file == 'true' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'large-file' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file
       - name: Verify 512 MiB transfers and backups of the library
