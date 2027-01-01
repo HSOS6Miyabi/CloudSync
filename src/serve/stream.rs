@@ -533,3 +533,92 @@ fn limited_body(rx: DuplexStream, n: u64) -> (reqwest013::Body, oneshot::Receive
     });
     (reqwest013::Body::wrap_stream(stream), return_rx)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    use std::{collections::BTreeMap, path::Path};
+
+    fn service(root: &Path, state: &Path, compress: bool) -> Backend {
+        let mut options = BTreeMap::from([("root".into(), root.to_str().unwrap().into())]);
+        if compress { options.insert("transform_compress".into(), "zstd".into()); }
+        let config = crate::remote_store::Config {
+            processor_family: crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            backend: "local".into(),
+            options,
+            credentials: BTreeMap::new(),
+        };
+        let store = crate::remote_store::OpenStore::open(&config).unwrap();
+        let preprocess = super::super::preprocess::Preprocessor::load(&config, &Default::default(), &store, "").unwrap();
+        #[cfg(windows)]
+        let raw_ingress = {
+            let Store::Local(root) = &store else { unreachable!() };
+            Some(crate::local_ingress_journal::RawJournal::open(state, root, "", &crate::model::digest(b"fault-test")).unwrap())
+        };
+        Backend(Arc::new(store), String::new(), false, Arc::new(Transfers {
+            native: None,
+            upload_mode: super::super::UploadMode::Auto,
+            mode: DownloadMode::Proxy,
+            ttl: Duration::from_secs(60),
+            slots: Arc::new(Semaphore::new(4)),
+            writer: Default::default(),
+            buffers: Arc::new(Semaphore::new(64)),
+            parts: super::super::parts::Journal::open(state.to_owned(), 64, 1 << 30).unwrap(),
+            #[cfg(windows)]
+            raw_ingress,
+            preprocess: Arc::new(preprocess),
+        }))
+    }
+
+    /// An upload to a service with a local folder: the error is reported, the old
+    /// file stays, no unfinished file is listed, and the next attempt works.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disk_fault_during_an_upload_keeps_the_old_file_and_a_retry_succeeds() {
+        let text = |seed: u8| blake3::Hasher::new().update(&[seed]).finalize_xof();
+        let text = |seed| { let mut bytes = vec![0u8; 300_000]; text(seed).fill(&mut bytes); bytes };
+        let (old, new) = (text(1), text(2));
+        for compress in [false, true] {
+            for existing in [true, false] {
+                for fault in [Fault::Full(0), Fault::Full(40_000), Fault::NoProgress, Fault::Sync] {
+                    let what = format!("compress={compress} existing={existing} {fault:?}");
+                    let (root, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+                    let db = service(root.path(), &state.path().canonicalize().unwrap(), compress);
+                    let upload = |content: Vec<u8>, rule: Publication| {
+                        let db = db.clone();
+                        async move {
+                            let mut pipe = Pipe::start(db, "file.txt".into(), Some(content.len() as u64), rule);
+                            for part in content.chunks(BLOCK) {
+                                // The writer ends early when the disk is full.
+                                if pipe.push(part).await.is_err() { break; }
+                            }
+                            pipe.finish(None).await
+                        }
+                    };
+                    let rule = || if existing { Publication::Replace } else { Publication::Create };
+                    let stored = || async {
+                        let listed = db.call(|s| s.list("")).await.unwrap();
+                        let visible: Vec<_> = listed.into_iter().filter(|name| !super::super::backend::temporary(name)).collect();
+                        let pp = db.3.preprocess.clone();
+                        let read = db.call(move |s| match pp.stat_logical(s, "file.txt")? {
+                            Some(stat) => Ok(Some(pp.read_logical_range(s, "file.txt", 0, stat.size)?.to_vec())),
+                            None => Ok(None),
+                        }).await.unwrap();
+                        (visible, read)
+                    };
+                    if existing { upload(old.clone(), Publication::Create).await.unwrap(); }
+                    let before = stored().await;
+                    assert_eq!(before.1.as_ref(), existing.then_some(&old), "{what}");
+                    let disk = arm(root.path(), fault);
+                    assert!(upload(new.clone(), rule()).await.is_err(), "{what} was not reported");
+                    assert!(disk.hits() > 0, "{what} did not happen");
+                    drop(disk);
+                    assert!(stored().await == before, "{what} changed the stored files");
+                    upload(new.clone(), rule()).await.unwrap();
+                    assert!(stored().await.1.as_ref() == Some(&new), "{what}: the retry stored something else");
+                }
+            }
+        }
+    }
+}

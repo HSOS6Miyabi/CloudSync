@@ -253,7 +253,7 @@ fn copy_local(root: &std::path::Path, a: &str, b: &str, src: &Stat) -> Result<()
     let mut input = cloudsync_transfer_io::file::input(&std::fs::File::open(source)?)?;
     let bytes = std::io::copy(&mut input, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?)?;
     drop(input);
-    tmp.as_file().sync_all()?;
+    cloudsync_transfer_io::file::sync(tmp.as_file())?;
     let now = Store::Local(root.to_owned()).stat_dir_or_file(a)?;
     ensure!(bytes == src.size && now.as_ref() == Some(src), "source changed");
     // Not `?` alone: that error owns the temporary file and keeps it on disk.
@@ -397,6 +397,25 @@ mod tests {
             assert_eq!(after.contains_key("dir/a.txt"), !moving);
             assert_eq!(after.contains_key("new/dir/sub/b.txt"), !moving);
             assert!(!after.keys().any(|k| k.contains(".cloudsync-serve-")));
+        }
+    }
+
+    #[test]
+    fn a_disk_fault_during_a_local_copy_keeps_the_target_and_a_retry_succeeds() {
+        use cloudsync_transfer_io::fault::{arm, Fault};
+        let new = "n".repeat(300_000);
+        for fault in [Fault::Full(0), Fault::Full(200_000), Fault::NoProgress, Fault::Sync] {
+            let (dir, store) = store(&[("a", &new), ("b", "previous")]);
+            let before = tree(dir.path());
+            let disk = arm(dir.path(), fault);
+            for target in ["b", "new"] {
+                assert!(transfer(&store, "a", target, false).is_err(), "{fault:?} {target}");
+                assert_eq!(tree(dir.path()), before, "{fault:?} {target}");
+            }
+            assert!(disk.hits() > 1, "{fault:?} did not happen");
+            drop(disk);
+            transfer(&store, "a", "b", false).unwrap();
+            assert_eq!(tree(dir.path())["b"].as_deref(), Some(new.as_bytes()));
         }
     }
 

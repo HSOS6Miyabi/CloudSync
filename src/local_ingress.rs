@@ -69,7 +69,7 @@ impl LocalIngress{
  /// the new logical object. Native no-clobber is authoritative for collisions.
  pub(crate) fn seal(mut self,expected:Option<u64>)->Result<Self>{
   ensure!(expected.is_none_or(|n|n==self.seen),"local ingress body incomplete");
-  self.stage()?.sync_all()?;
+  cloudsync_transfer_io::file::sync(self.stage()?)?;
   let digest=self.hash.finalize().to_hex().to_string();
   let actual=crate::ordinary_file::copy_checked(&mut self.stage()?.reader(),&mut std::io::sink(),self.seen)?;
   ensure!(actual.size==self.seen&&actual.digest==digest&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress stage proof differs");

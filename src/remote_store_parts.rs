@@ -78,7 +78,7 @@ impl Store{
                     crate::ordinary_file::copy_checked(&mut reader,&mut meter.writer(&mut output),expected.size)?
                 }else{crate::ordinary_file::copy_checked(&mut reader,&mut output,expected.size)?};
                 ensure!(&identity==expected,"Direct prepared wire digest mismatch");
-                drop(output);tmp.as_file().sync_all()?;source.verify_unchanged()?;
+                drop(output);cloudsync_transfer_io::file::sync(tmp.as_file())?;source.verify_unchanged()?;
                 dispatch.begin();tmp.persist(&dest).map_err(|e|e.error)?;crate::model::sync_dir(parent)
             }
             Self::Ftp(ftp)=>{
@@ -175,7 +175,7 @@ impl Store{
                 let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
                 for part in parts{output.write_all(part)?;}
                 drop(output);
-                tmp.as_file().sync_all()?;
+                cloudsync_transfer_io::file::sync(tmp.as_file())?;
                 tmp.persist(&dest).map_err(|e|e.error)?;
                 crate::model::sync_dir(parent)
             }
@@ -293,6 +293,55 @@ mod tests{
         assert_eq!(crate::model::file_key(&path,&fs::symlink_metadata(&path)?),physical);
         assert_eq!(fs::read_dir(&root)?.count(),1);assert_eq!(fs::read_dir(&destination)?.count(),1);
         assert_eq!(fs::read_dir(workspace.path())?.count(),2);
+        Ok(())
+    }
+    /// Every way to store a file in a local folder: the error is reported, the
+    /// old file stays, nothing else is left behind, and the next attempt works.
+    #[test]
+    fn a_disk_fault_keeps_the_stored_file_and_a_retry_succeeds()->Result<()>{
+        use cloudsync_transfer_io::fault::{arm,Fault};
+        let old=vec![b'o';50_000];let new=vec![b'n';300_000];
+        let input=tempfile::tempdir()?;let source=input.path().join("source");fs::write(&source,&new)?;
+        let wanted=crate::ordinary_file::Identity{size:new.len() as u64,digest:blake3::hash(&new).to_hex().to_string()};
+        type Publish<'a>=Box<dyn Fn(&Store)->Result<()>+'a>;
+        let ways:[(&str,Publish);4]=[
+            ("publish",Box::new(|s|s.publish("dir/file",&source))),
+            ("publish_direct_checked",Box::new(|s|{
+                let held=crate::upload_source::StableUploadSource::open(&source)?;
+                s.publish_direct_checked("dir/file",&held,&wanted,&DirectDispatch::default(),None)
+            })),
+            ("publish_direct_wire",Box::new(|s|{
+                let held=crate::upload_source::StableUploadSource::open(&source)?;
+                s.publish_direct_wire("dir/file",&held,&wanted,&DirectDispatch::default(),&mut &new[..],None)
+            })),
+            ("publish_parts",Box::new(|s|s.publish_parts("dir/file",&[new[..100_000].to_vec().into(),new[100_000..].to_vec().into()]))),
+        ];
+        for (way,publish) in &ways{
+            for existing in [true,false]{
+                for fault in [Fault::Full(0),Fault::Full(200_000),Fault::NoProgress,Fault::Sync,Fault::Short]{
+                    let what=format!("{way}, existing={existing}, {fault:?}");
+                    let root=tempfile::tempdir()?;let store=Store::Local(root.path().canonicalize()?);
+                    let file=root.path().join("dir/file");
+                    fs::create_dir(root.path().join("dir"))?;
+                    if existing{fs::write(&file,&old)?;}
+                    let names=||fs::read_dir(root.path().join("dir")).unwrap().map(|e|e.unwrap().file_name()).collect::<Vec<_>>();
+                    let before=names();
+                    let short=matches!(fault,Fault::Short);
+                    let disk=arm(root.path(),fault);
+                    let result=publish(&store);
+                    assert!(disk.hits()>0,"{what} did not happen");
+                    drop(disk);
+                    if !short{
+                        assert!(result.is_err(),"{what} was not reported");
+                        assert_eq!(names(),before,"{what}");
+                        if existing{assert!(fs::read(&file)?==old,"{what} changed the old file");}
+                        publish(&store)?;
+                    }else{result?;}
+                    assert!(fs::read(&file)?==new,"{what}");
+                    assert_eq!(names(),["file"],"{what}");
+                }
+            }
+        }
         Ok(())
     }
     #[test]
