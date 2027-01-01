@@ -108,14 +108,39 @@ impl DirectoryWitness{
 }
 impl FileWitness{
     fn observe(p:&Path,bytes:u64,b3:&str,prior_id:Option<&str>)->Result<Self>{
+        Self::observe_inner(p,bytes,b3,prior_id,false)
+    }
+    // Only existing-target reservation admission. An ordinary shared read
+    // does not prove that a foreign handle allows DELETE access. The native
+    // move handle is opened with READ|WRITE|DELETE sharing, bound to the
+    // exact old object/ACL, then closed *before* digesting or network work.
+    // This is a current capability observation, never a future move permit.
+    fn observe_replaceable(p:&Path,bytes:u64,b3:&str,prior_id:&str)->Result<Self>{
+        Self::observe_inner(p,bytes,b3,Some(prior_id),true)
+    }
+    fn observe_inner(p:&Path,bytes:u64,b3:&str,prior_id:Option<&str>,probe_move:bool)->Result<Self>{
         ensure!(hex(b3,64),"invalid replacement B3");
-        let held=StableSource::open(p)?;let f=held.open_reader()?;
+        let held=StableSource::open(p)?;
         ensure!(held.len()==bytes&&prior_id.is_none_or(|k|held.legacy_file_key()==k),"replacement basis identity/length differs");
+        let f=if probe_move{security::open_history_move_file(p).map_err(|error|{
+            // A real sharing/lock violation is retryable. Permission or
+            // identity/ACL errors are not reclassified as an occupied file.
+            match cloudsync_transfer_io::source::deferred_error(error.as_ref()){
+                Some(cloudsync_transfer_io::source::UploadSourceError::Busy)=>
+                    anyhow::Error::from(cloudsync_transfer_io::source::UploadSourceError::Busy),
+                _=>error,
+            }
+        })?}else{held.open_reader()?};
         let result=Self{id:security::locked_id(&f)?,full_id:security::full_file_identity_handle(&f)?,
             legacy_key:held.legacy_file_key().to_owned(),acl:security::acl_fingerprint_handle(&f)?,
             bytes,b3:b3.to_owned()};
         result.verify_handle(&f,&result.acl)?;
+        // Preserve the previous ordinary shared-file path unchanged. For
+        // preflight, drop DELETE access before full B3 and verify ACL/ID
+        // again using the ordinary shared reader, not a second move probe.
+        let f=if probe_move{drop(f);None}else{Some(f)};
         held.verify_no_body_content(ContentDigest::new(bytes,blake3::Hash::from_hex(b3)?))?;
+        let f=match f{Some(f)=>f,None=>held.open_reader()?};
         result.verify_handle(&f,&result.acl)?;security::locked_path_matches(&f,p)?;
         Ok(result)
     }
@@ -178,7 +203,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         let reservation=Self{scope:scope.into(),op:op.into(),target:target.into(),
             root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,
             stage_leaf:StageLocation::TargetParent.leaf(op),quarantine_leaf:StageLocation::TargetParent.quarantine_leaf(op),
-            history_leaf:format!("retired-{history_id}"),old:FileWitness::observe(&active,old.size,&old.hash,Some(&old.file_key))?,remote};
+            history_leaf:format!("retired-{history_id}"),old:FileWitness::observe_replaceable(&active,old.size,&old.hash,&old.file_key)?,remote};
         let paths=reservation.qualified_paths(owner)?;
         ensure!(!present(&paths.stage)?&&!present(&paths.quarantine)?&&!present(&paths.archive)?,"reserved replacement name already occupied");
         Ok(reservation)
@@ -697,7 +722,7 @@ impl NativeReplacementIntent{
                         // different-directory inheritance before new publication.
                         // ArchiveArmed later applies the verified private
                         // history descriptor before moving into work.
-                        self.move_one(&p.target,&p.quarantine,&self.old,&self.old.acl,dir,owner,false)?;
+                        self.move_one_unsettled(&p.target,&p.quarantine,&self.old,&self.old.acl,dir,owner,false)?;
                     }else{ensure!(!target&&quarantine,"replacement old rename completion ambiguous; preserve all");}
                     self.old.acquire(&p.quarantine,&self.old.acl,false)?;
                     ensure!(!present(&p.target)?,"replacement user occupied gap; preserve stage and old");
@@ -716,7 +741,7 @@ impl NativeReplacementIntent{
                     self.old.acquire(&p.quarantine,&self.old.acl,false)?;
                     if !target&&stage{
                         let parent=self.parents.last().context("replacement target parent missing")?;
-                        self.move_one(&p.stage,&p.target,&self.new,&self.new.acl,parent,owner,false)?;
+                        self.move_one_unsettled(&p.stage,&p.target,&self.new,&self.new.acl,parent,owner,false)?;
                     }else{ensure!(target&&!stage,"replacement new rename unknown/foreign occupied gap; preserve all");}
                     self.new.acquire(&p.target,&self.new.acl,false)?;
                     ensure!(!present(&p.stage)?,"replacement new stage pathname reoccupied");
@@ -739,7 +764,7 @@ impl NativeReplacementIntent{
                         ensure!(current==self.old_acl.original_acl||current==self.old_acl.archive_acl,
                             "replacement quarantine ACL not recognized");
                         drop(f);
-                        self.move_one(&p.quarantine,&p.archive,&self.old,&current,&self.work,owner,true)?;
+                        self.move_one_unsettled(&p.quarantine,&p.archive,&self.old,&current,&self.work,owner,true)?;
                     }else{ensure!(!quarantine&&archive,"replacement archive rename completion ambiguous");}
                     let (_,archive_file)=self.old.acquire(&p.archive,&self.old_acl.archive_acl,false)?;
                     security::history_acl_verify(&archive_file,&self.old_acl)?;
@@ -768,7 +793,12 @@ impl NativeReplacementIntent{
             }
         }
     }
-    fn move_one(&self,from:&Path,to:&Path,witness:&FileWitness,acl:&str,dir:&DirectoryWitness,
+    // Native dispatch only. This helper does not authorize a durable phase
+    // advance. All three callers perform one *later*, full destination B3
+    // read under FileWitness::acquire before their respective journal CAS,
+    // including after restart. Do not cache the pre-rename digest across
+    // fence release, and do not hash the same destination twice back-to-back.
+    fn move_one_unsettled(&self,from:&Path,to:&Path,witness:&FileWitness,acl:&str,dir:&DirectoryWitness,
         owner:&dyn Fn()->Result<()>,archive_acl:bool)->Result<()>{
         self.paths(owner)?;
         let (guard,file)=witness.acquire(from,acl,true)?;
@@ -788,7 +818,9 @@ impl NativeReplacementIntent{
         witness.verify_handle(&file,desired)?;
         model::sync_dir(to.parent().context("replacement parent")?)?;
         self.paths(owner)?;
-        let (g,_)=witness.acquire(to,desired,false)?;g.verify_unchanged()?;
+        // The caller still independently acquires and reads the full exact
+        // destination before CAS, even if the writer changed same-size
+        // bytes after this native handle/fence was released.
         Ok(())
     }
 }
@@ -797,6 +829,38 @@ impl NativeReplacementIntent{
 mod same_parent_replacement_tests{
     use super::*;
     use std::io::Write;
+    #[test]
+    fn native_existing_target_denied_delete_admission_has_no_reservation_or_stage()->Result<()>{
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE};
+        let t=tempfile::tempdir()?;let root=t.path().join("workspace");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let w=model::Workspace::open(&root,&state)?;
+        let path=w.root.join("file.bin");fs::write(&path,b"old exact")?;
+        let old=w.inspect("file.bin",None,true)?;
+        let owner=||w.verify();
+        let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);
+        let foreign=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).open(&path)?;
+        // Ordinary shared read still works; only requested DELETE admission
+        // must fail. This is a benign foreign editor handle, not an upload lock.
+        assert_eq!(w.inspect("file.bin",None,true)?.hash,old.hash);
+        let capture=||NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,"file.bin",&history,
+            &old,serde_json::json!({"synthetic_remote_revision":1}),&owner);
+        let denied=match capture(){Ok(_)=>anyhow::bail!("DELETE-denied target was admitted"),Err(e)=>e};
+        assert!(cloudsync_transfer_io::source::is_deferred(denied.as_ref()),"{denied:#}");
+        assert!(!w.root.join(StageLocation::TargetParent.leaf(&op)).exists());
+        assert!(!w.root.join(StageLocation::TargetParent.quarantine_leaf(&op)).exists());
+        assert!(!w.work.join(format!("retired-{history}")).exists());
+        assert_eq!(fs::read(&path)?,b"old exact");
+        // Capture is read-only and has no durable journal reservation yet.
+        drop(foreign);let reservation=capture()?;
+        // The probe cannot hold DELETE access after returning: an ordinary
+        // editor with the same sharing policy can reopen immediately.
+        let foreign=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).open(&path)?;
+        assert_eq!(reservation.op(),op);
+        drop(foreign);assert_eq!(fs::read(&path)?,b"old exact");
+        Ok(())
+    }
+
     #[test]
     fn native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode()->Result<()>{
         let t=tempfile::tempdir()?;let root=t.path().join("workspace");let state=t.path().join("state");
@@ -844,6 +908,66 @@ mod same_parent_replacement_tests{
         assert_eq!(logical_size,512*1024*1024);assert_eq!(logical_b3,b3.as_str());
         assert!(record.intent.download_projection_for_remote(&serde_json::json!({"synthetic_remote_revision":8})).is_err());
         journal.projected(&op,&receipt,&"d".repeat(64))?;Ok(())
+    }
+
+    #[test]
+    fn native_unsettled_move_same_size_external_edit_holds_before_verified_phase()->Result<()>{
+        use std::cell::Cell;
+        let t=tempfile::tempdir()?;let root=t.path().join("workspace");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let w=model::Workspace::open(&root,&state)?;
+        let target=w.root.join("file.bin");fs::write(&target,b"old!")?;
+        let old=w.inspect("file.bin",None,true)?;
+        let old_id=security::full_file_identity_handle(&File::open(&target)?)?;
+        let scope="1".repeat(64);let op="2".repeat(64);let history="3".repeat(32);
+        let conn=crate::owned_workspace_state::open_owned_workspace_state(&w,true)?.context("fixture state missing")?;
+        let mut journal=ReplacementJournal::open(conn,&scope)?;
+        let owner=||w.verify();
+        let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,"file.bin",&history,
+            &old,serde_json::json!({"synthetic_remote_revision":1}),&owner)?;
+        reservation.reserve_name(&mut journal)?;
+        let(file,bound,stage)=reservation.create_candidate(&mut journal,&owner)?;
+        file.writer().write_all(b"new!")?;file.sync_all()?;
+        let b3=blake3::hash(b"new!").to_hex().to_string();
+        let new_id=security::full_file_identity_handle(&file)?;
+        let intent=reservation.seal_download_candidate(&mut journal,&bound,&file,&b3,4,4,"plain",&owner)?;
+        drop(file);
+        let changed=Cell::new(false);
+        let quarantine=w.root.join(StageLocation::TargetParent.quarantine_leaf(&op));
+        let racing_owner=||->Result<()>{
+            w.verify()?;
+            // First owner callback after same-inode new publication and
+            // short move fence release, before caller's final B3/CAS.
+            if !changed.get()&&!stage.exists()&&quarantine.exists()&&target.exists(){
+                let held=File::open(&target)?;
+                if security::full_file_identity_handle(&held)?==new_id{
+                    let stamp=held.metadata()?.modified()?;drop(held);
+                    let mut external=OpenOptions::new().write(true).open(&target)?;
+                    external.write_all(b"edit")?;external.sync_all()?;external.set_modified(stamp)?;
+                    let after=external.metadata()?;
+                    ensure!(after.len()==4&&after.modified()?==stamp,"fixture failed to preserve extent/mtime");
+                    changed.set(true);
+                }
+            }
+            Ok(())
+        };
+        assert!(intent.recover(&mut journal,&racing_owner,&mut |_|Ok(())).is_err());
+        assert!(changed.get(),"fixture did not mutate at the actual native boundary");
+        let row=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&op,"file.bin")?;
+        assert_eq!(row.phase,Phase::NewMoveArmed);assert!(row.receipt.is_none());
+        assert_eq!(fs::read(&target)?,b"edit");
+        assert_eq!(security::full_file_identity_handle(&File::open(&target)?)?,new_id);
+        assert_eq!(fs::read(&quarantine)?,b"old!");
+        assert_eq!(security::full_file_identity_handle(&File::open(&quarantine)?)?,old_id);
+        assert!(!w.work.join(format!("retired-{history}")).exists());
+        // Restart/re-entry reacquires and rehashes. It cannot reuse an
+        // earlier in-process digest, even though extent and mtime match.
+        drop(journal);
+        let conn=crate::owned_workspace_state::open_owned_workspace_state(&w,false)?.context("fixture state missing")?;
+        let mut journal=ReplacementJournal::open(conn,&scope)?;
+        assert!(intent.recover(&mut journal,&owner,&mut |_|Ok(())).is_err());
+        assert_eq!(journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&op,"file.bin")?.phase,Phase::NewMoveArmed);
+        Ok(())
     }
 }
 
