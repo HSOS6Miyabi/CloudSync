@@ -5,6 +5,8 @@ use std::sync::{Mutex,atomic::{AtomicUsize,AtomicBool,Ordering}};
 mod file_progress;
 #[doc(hidden)] pub use file_progress::FileProgress;
 mod file_window;
+mod exact_body;
+#[doc(hidden)] pub use exact_body::{exact_body_chunks,ExactBodyMessages};
 mod ranges;
 #[doc(hidden)] pub use ranges::{ordered_async_ranges,try_http_ranges};
 #[cfg(windows)]

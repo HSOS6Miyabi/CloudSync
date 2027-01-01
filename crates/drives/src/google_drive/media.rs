@@ -74,23 +74,11 @@ pub(super) fn transfer(src: impl Read, mut dst: impl Write, size: u64) -> Result
     Ok(sums.finish(size))
 }
 
-fn transfer_chunks(mut src:impl Read,size:u64,mut consume:impl FnMut(&[u8])->Result<()>)->Result<()>{
-    let mut left = size;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = match src.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => anyhow::bail!("Google Drive transfer read failed"),
-        };
-        left = left
-            .checked_sub(n as u64)
-            .context("Google Drive transfer exceeds expected size")?;
-        consume(&buf[..n])?;
-    }
-    ensure!(left == 0, "truncated Google Drive transfer");
-    Ok(())
+fn transfer_chunks(src:impl Read,size:u64,consume:impl FnMut(&[u8])->Result<()>)->Result<()>{
+    use cloudsync_base::transfer::{exact_body_chunks,ExactBodyMessages};
+    exact_body_chunks::<false,true>(src,size,ExactBodyMessages{
+        interrupted:"Google Drive transfer read failed",oversize:"Google Drive transfer exceeds expected size",short:"truncated Google Drive transfer",
+    },consume)
 }
 
 /// Opens a regular local file without following symlinks, FIFOs, or Windows reparse points.

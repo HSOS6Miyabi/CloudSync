@@ -4,7 +4,7 @@ use super::{
     hashes::{FileHashes, Verifier, VerifyingWriter},
     Drive, Item,
 };
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use reqwest::{
     header::{self, HeaderMap, HeaderName},
     Method, StatusCode,
@@ -22,24 +22,11 @@ fn single(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>> {
     Ok(value)
 }
 
-fn copy_exact(mut body: impl Read, out: &mut impl Write, mut left: u64) -> Result<()> {
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        // Probe for excess bytes at EOF. A failing reader may expose a signed
-        // URL in its error, so keep only the local writer's diagnostics.
-        let limit = left.saturating_add(1).min(buf.len() as u64) as usize;
-        let n = body
-            .read(&mut buf[..limit])
-            .map_err(|_| anyhow!("OneDrive download interrupted"))?;
-        if n == 0 {
-            ensure!(left == 0, "short OneDrive download");
-            return Ok(());
-        }
-        left = left
-            .checked_sub(n as u64)
-            .context("oversize OneDrive download")?;
-        out.write_all(&buf[..n])?;
-    }
+fn copy_exact(body:impl Read,out:&mut impl Write,len:u64)->Result<()>{
+    use cloudsync_base::transfer::{exact_body_chunks,ExactBodyMessages};
+    exact_body_chunks::<true,false>(body,len,ExactBodyMessages{
+        interrupted:"OneDrive download interrupted",oversize:"oversize OneDrive download",short:"short OneDrive download",
+    },|bytes|Ok(out.write_all(bytes)?))
 }
 
 impl Drive {
