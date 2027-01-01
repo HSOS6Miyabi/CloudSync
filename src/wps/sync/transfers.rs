@@ -16,6 +16,7 @@ pub(super) struct Upload {
     actual_sha1: String,
     actual_size: u64,
     upload_revision: UploadRevision,
+    transfer:Option<(transfer_intent::Journal,transfer_intent::Source)>,
 }
 
 enum UploadSource {
@@ -54,13 +55,28 @@ impl UploadSource {
     }
 }
 #[derive(Debug)]
-struct PreSendSourceUnavailable;
+pub(super) struct PreSendSourceUnavailable;
 impl std::fmt::Display for PreSendSourceUnavailable{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("upload source unavailable before submission")}
 }
 impl std::error::Error for PreSendSourceUnavailable{}
 impl Upload {
-    fn send(
+    fn send(&mut self,client:&WpsClient,progress:Option<&TransferProgress>)->Result<(wps365_sdk::ObservedUploadOutcome,&'static str)>{
+        // If admission fails here, no transport has been dispatched.
+        if let Some((journal,source))=self.transfer.as_mut(){
+            if let Err(error)=self.source.verify(){
+                journal.abandon_prepared(source)?;
+                return Err(error).context(PreSendSourceUnavailable)
+            }
+            journal.arm(source)?;
+        }
+        let result=self.send_transport(client,progress);
+        if let Some((journal,source))=self.transfer.as_mut(){
+            journal.record_transport(source,&result)?;
+        }
+        result
+    }
+    fn send_transport(
         &self,
         client: &WpsClient,
         progress: Option<&TransferProgress>,
@@ -334,10 +350,16 @@ impl WpsSync {
             )?;
         }
         source.verify()?;
-        let upload_revision=if self.seed_only_scope.is_some(){
-            self.stage_seed_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),source.seed_file_mut()?,&actual_hash,actual_size)?
+        let (upload_revision,transfer)=if self.seed_only_scope.is_some(){
+            (self.stage_seed_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),source.seed_file_mut()?,&actual_hash,actual_size)?,None)
         }else{
-            self.stage_metadata_upload_revision(&path,&le.file_key,group_id,parent_id,&remote_name,existing.as_ref(),&actual_hash,&actual_sha1,actual_size)?
+            let (generation,generated)=match &source{
+                UploadSource::Live(stable,_) => (Some(stable.generation_fingerprint()?),false),
+                UploadSource::Projection{..}=>(None,true),
+                _=>bail!("ordinary WPS source admission changed"),
+            };
+            let (r,journal,evidence)=self.stage_metadata_upload_revision(&path,&le.file_key,group_id,parent_id,&remote_name,existing.as_ref(),&actual_hash,&actual_sha1,actual_size,generation,generated,le.modified)?;
+            (r,Some((journal,evidence)))
         };
         if let Some(original) = self.seed_only_upload_original.as_mut() {
             original.verify(&source_path, &actual_hash, actual_size)?;
@@ -355,7 +377,7 @@ impl WpsSync {
             actual_hash,
             actual_sha1,
             actual_size,
-            upload_revision,
+            upload_revision,transfer,
         }))
     }
 
@@ -429,7 +451,7 @@ impl WpsSync {
             actual_hash,
             actual_sha1,
             actual_size,
-            upload_revision,
+            upload_revision,mut transfer,
         } = stage;
         let outcome = match upload_result {
             Ok(outcome) => outcome,
@@ -447,8 +469,8 @@ impl WpsSync {
                     }
                 }
                 if self.seed_only_scope.is_none()
-                    && (error.is::<PreSendSourceUnavailable>() || wps365_sdk::client::is_unpublished_upload_error(&error)
-                        || wps365_sdk::client::is_pre_upload_ticket_fault(&error))
+                    && transfer.as_ref().is_some_and(|(j,s)|j.phase(s).is_ok_and(|p|
+                        p==cloudsync_workspace_state::transfer_intent::TransferPhase::KnownUnpublished))
                 {
                     // The SDK has not sent a file commit. No visible
                     // revision can be confirmed, even after a part PUT.
@@ -457,6 +479,11 @@ impl WpsSync {
                 return Err(error);
             }
         };
+        if !self.seed_only_scope.is_some(){
+            let (journal,evidence)=transfer.as_ref().context("ordinary WPS transfer authority absent")?;
+            ensure!(journal.phase(evidence)?==cloudsync_workspace_state::transfer_intent::TransferPhase::Positive,
+                "ordinary WPS actual response identity unknown; preserve durable pending");
+        }
         self.client.check_bound_sync_session()?;
         // WPS listings and the baseline describe the stored bytes
         // (compressed/encrypted when transforms are on). The local
@@ -600,7 +627,9 @@ impl WpsSync {
             source.verify_current_content(actual.size,&actual.hash)?;
             if matches!(&source,UploadSource::Projection{..}){self.ensure_local_unchanged(&path,Some(&le))?;}
         }
-        self.confirm_upload_revision(&upload_revision, group_id, uploaded.id, uploaded.fver)?;
+        if self.seed_only_scope.is_some(){
+            self.confirm_upload_revision(&upload_revision, group_id, uploaded.id, uploaded.fver)?;
+        }
         // Shared source lease has completed; CFAPI representation work must not compete with our own read handle.
         drop(source);
         if self.seed_only_scope.is_some() {
@@ -691,11 +720,25 @@ impl WpsSync {
         if let Some(held) = ordinary_commit_hold.as_mut() {
             held.verify()?;
         }
-        replace_baseline_tree_atomic(&mut self.db, &mut self.baseline, &path, base)?;
+        let durable_verification=if let Some((journal,evidence))=transfer.as_mut(){
+            evidence.verify_prior_baseline(&self.db)?;
+            let confirmation=serde_json::json!({"kind":"exact-remote-and-local-confirmed",
+                "file_id":uploaded.id,"version":uploaded.fver,"group":group_id,"parent":parent_id,
+                "name":remote_name,"size":stored_size,"stored_sha1":stored_sha1,
+                "baseline":base});
+            journal.verified(evidence,&confirmation)?;
+            self.confirm_upload_revision(base.upload_revision.as_ref().context("verified upload revision missing")?,group_id,uploaded.id,uploaded.fver)?;
+            Some(confirmation)
+        }else{None};
+        replace_baseline_tree_atomic(&mut self.db, &mut self.baseline, &path, base.clone())?;
+        if let Some((journal,evidence))=transfer.as_mut(){
+            ensure!(exact_baseline_raw(&self.db,&path)?.as_deref()==Some(serde_json::to_string(&base)?.as_str()),"WPS baseline readback differs before native settlement");
+            self.client.settle_confirmed_block_receipt(group_id,parent_id,&remote_name,stored_size,&stored_sha1,uploaded.id,uploaded.fver)?;
+            // Verified remains durable if native settlement or projection
+            // fails. Re-running SDK settlement is idempotent, not a replay.
+            journal.projected(&self.db,evidence,durable_verification.as_ref().context("verification missing")?,&base)?;
+        }
         if self.seed_only_scope.is_none(){
-            if let Err(e)=self.client.settle_confirmed_block_receipt(group_id,parent_id,&remote_name,stored_size,&stored_sha1,uploaded.id,uploaded.fver){
-                eprintln!("WPS durable block receipt retained: {e:#}");
-            }
             if let Err(e)=self.retire_metadata_upload_source_journal(&completed_revision_id){eprintln!("WPS metadata witness retained: {e:#}");}
         }
         Self::activity(
@@ -750,12 +793,11 @@ impl WpsSync {
         self.client.check_bound_sync_session()?;
         let path = action.path().to_owned();
         self.require_native_replacement_path_clear(&path)?;
+        self.shared_upload_path_clear(&path)?;
         let client = self.client.clone();
         if matches!(action, Action::DownloadFile { .. }) {
             let node = self.resolve_remote_node(remote, &path, "file")?;
-            ensure_pending_upload_action_clear(
-                &self.db,
-                &path,
+            self.require_upload_action_clear(&path,
                 node.group_id,
                 node.parent_id,
                 &node.remote_name,
@@ -798,7 +840,7 @@ impl WpsSync {
         )?;
         let progress = stage.as_ref().and_then(|_| start());
         window.submit(action, move || {
-            let Some(stage) = stage else {
+            let Some(mut stage) = stage else {
                 return Ok(Finished::AlreadyCurrent(effects));
             };
             let outcome = stage.send(&client, progress.as_ref());

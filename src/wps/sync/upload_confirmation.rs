@@ -541,9 +541,7 @@ impl WpsSync {
         {
             return Ok(false);
         }
-        ensure_pending_upload_action_clear(
-            &self.db,
-            path,
+        self.require_upload_action_clear(path,
             node.group_id,
             node.parent_id,
             &node.remote_name,
@@ -802,6 +800,93 @@ impl WpsSync {
         Ok(())
     }
 
+    /// Reconcile the original positive upload independently of the current
+    /// generation, without any local history payload. A fresh current file
+    /// may be adopted only after actual shared full-BLAKE3 verification.
+    #[cfg(windows)]
+    fn reconcile_shared_historical_positive(&mut self,row:&Pending,entry:&Entry,target:&Path,remote:&BTreeMap<String,RemoteNode>)->Result<()>{
+        use cloudsync_workspace_state::transfer_intent::TransferPhase;
+        let marker:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{}",row.revision.id)],|r|r.get(0))?;
+        let source:transfer_intent::Source=serde_json::from_str(&marker)?;
+        let mut journal=transfer_intent::Journal::open(&self.w,&self.db,false)?.context("new WPS durable source missing")?;
+        let recorded=journal.load(&row.revision.id)?;
+        ensure!(recorded.phase==TransferPhase::Positive&&recorded.source==source&&source.revision==row.revision&&source.path==row.path&&
+            source.group_id==row.group&&source.parent_id==row.parent&&source.remote_name==row.name&&
+            source.expected_id==row.expected_id&&source.expected_ver==row.expected_version,"WPS prior upload lacks original positive durable response");
+        source.verify_prior_baseline(&self.db)?;
+        let outcome=recorded.outcome.context("actual original WPS response missing")?;
+        ensure!(outcome["kind"]=="positive-response","original WPS upload response is not qualified positive");
+        let id=outcome["file_id"].as_i64().context("original id")?;
+        let version=outcome["version"].as_i64().context("original version")?;
+        let stored_size=outcome["size"].as_u64().context("original stored size")?;
+        let stored_sha1=outcome["stored_sha1"].as_str().context("original stored SHA1")?;
+        let codec=outcome["codec"].as_str().context("original codec")?;
+        let node=remote.get(&row.path).context("original WPS remote version absent")?;
+        ensure!(node.kind=="file"&&!node.is_root&&node.group_id==row.group&&node.parent_id==row.parent&&node.remote_name==row.name&&
+            node.id==id&&node.fver==version&&node.size==stored_size&&(node.fsha.eq_ignore_ascii_case(stored_sha1)||(codec=="plain"&&node.fsha.is_empty()))&&
+            (row.expected_id==0||(row.expected_id==id&&version>row.expected_version)),"original WPS selected remote version differs");
+        self.client.check_bound_sync_session()?;
+        let first=self.client.observe_upload_metadata_exact(row.group,row.parent,id,Duration::from_secs(15))?;
+        ensure!(first.file_id==id&&first.version==version&&first.group_id==row.group&&first.parent_id==Some(row.parent)&&
+            first.name.as_deref()==Some(row.name.as_str())&&first.kind.as_deref()==Some("file")&&first.deleted==Some(false)&&
+            first.size==Some(stored_size)&&first.mtime==Some(node.mtime)&&(first.sha1.as_deref().is_some_and(|s|s.eq_ignore_ascii_case(stored_sha1))||(codec=="plain"&&first.sha1.as_deref().is_none_or(str::is_empty))),
+            "original WPS exact metadata differs");
+        let actual=self.client.observe_logical_exact_size_for_path(row.group,id,&row.path,row.revision.size)?;
+        ensure!(actual.group_id==row.group&&actual.file_id==id&&actual.version==version&&actual.size==row.revision.size&&actual.hash==row.revision.hash&&
+            actual.sha1.eq_ignore_ascii_case(&source.sha1)&&actual.stored_size==stored_size&&actual.stored_sha1.eq_ignore_ascii_case(stored_sha1)&&actual.codec==codec,
+            "original WPS actual logical/stored bytes differ");
+        ensure!(self.client.observe_upload_metadata_exact(row.group,row.parent,id,Duration::from_secs(15))?==first,"original WPS remote version changed during digest");
+        // The old submitted source facts come only from the durable source.
+        // If current bytes differ, do not mark that current source in sync.
+        let original=Entry{kind:"file".into(),hash:source.revision.hash.clone(),size:source.revision.size,modified:source.local_modified,file_key:source.file_key.clone(),..Entry::default()};
+        let root=self.w.root.clone();
+        let mut newly_proven=None;
+        let mut hold=None;
+        if entry.kind=="file"&&entry.hash==row.revision.hash&&entry.size==row.revision.size{
+            if let Some((_,bytes,regenerated))=crate::links::read_symlink_strm_for_rel(&root,&row.path)?{
+                ensure!(regenerated.file_key==entry.file_key&&regenerated.hash==row.revision.hash&&regenerated.size==row.revision.size&&
+                    model::digest(&bytes)==row.revision.hash,"current generated source bytes differ");
+                newly_proven=Some(entry.clone());
+            }else{
+                let stable=if self.provider.is_some()&&cloud::is_placeholder(target)&&cloud::wps_identity_at(target)?.is_some(){
+                    crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(target,&root)?
+                }else if crate::links::is_approved_hardlink(target,&root){crate::upload_source::StableUploadSource::open_approved_hardlink(target,&root)?}
+                else{crate::upload_source::StableUploadSource::open(target)?};
+                ensure!(stable.legacy_file_key()==entry.file_key,"current actual native source differs");
+                stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(row.revision.size,blake3::Hash::from_hex(&row.revision.hash)?))?;
+                newly_proven=Some(entry.clone());hold=Some(stable);
+            }
+        }
+        source.verify_prior_baseline(&self.db)?;self.w.verify()?;self.client.check_bound_sync_session()?;
+        if let Some(stable)=hold.as_ref(){stable.verify_unchanged()?;}
+        if newly_proven.is_some()&&hold.is_none(){
+            let Some((_,bytes,regenerated))=crate::links::read_symlink_strm_for_rel(&root,&row.path)? else{bail!("current generated source disappeared")};
+            ensure!(regenerated.file_key==entry.file_key&&model::digest(&bytes)==row.revision.hash,"current generated source changed");
+        }
+        let mut base=Baseline::from_parts(newly_proven.as_ref().unwrap_or(&original),&node.as_file(),node.parent_id);
+        base.stored_codec=Some(codec.into());base.upload_revision=Some(row.revision.clone());
+        let verification=serde_json::json!({"kind":"historical-exact-original-confirmed","file_id":id,"version":version,"group":row.group,"parent":row.parent,
+            "name":row.name,"size":stored_size,"stored_sha1":stored_sha1,"logical_b3":actual.hash,"stored_b3":actual.stored_hash,"baseline":base});
+        journal.verified(&source,&verification)?;
+        if let Some(stable)=hold.as_ref(){
+            // Full independent digest before (never during) a write transaction.
+            stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(row.revision.size,blake3::Hash::from_hex(&row.revision.hash)?))?;
+        }
+        let tx=self.db.transaction()?;
+        source.verify_prior_baseline(&tx)?;
+        let changed=tx.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND path=?4 AND group_id=?5 AND parent_id=?6 AND remote_name=?7 AND expected_id=?8 AND expected_ver=?9 AND hash=?10 AND size=?11 AND confirmed_id IS NULL AND confirmed_ver IS NULL AND EXISTS(SELECT 1 FROM wps_meta WHERE key=?12 AND value=?13)",
+            params![id,version,row.revision.id,row.path,row.group,row.parent,row.name,row.expected_id,row.expected_version,row.revision.hash,row.revision.size,UploadAttempt::key(&row.revision.id),row.attempt])?;
+        ensure!(changed==1,"historical WPS derived transfer changed");
+        UploadAttempt::forget(&tx,&row.revision.id)?;
+        tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![row.path,serde_json::to_string(&base)?])?;
+        if let Some(stable)=hold.as_ref(){stable.verify_unchanged()?;}
+        tx.commit()?;self.baseline.insert(row.path.clone(),base.clone());
+        ensure!(exact_baseline_raw(&self.db,&row.path)?.as_deref()==Some(serde_json::to_string(&base)?.as_str()),"historical WPS baseline readback differs before native settlement");
+        self.client.settle_confirmed_block_receipt(row.group,row.parent,&row.name,stored_size,stored_sha1,id,version)?;
+        journal.projected(&self.db,&source,&verification,&base)?;
+        Ok(())
+    }
+
     /// Flexible reconciliation used when the strict ordinary metadata path is
     /// unavailable (e.g. any folder enables compression/encryption so
     /// `ordinary_commit_metadata_supported()` is false for the whole client),
@@ -814,6 +899,16 @@ impl WpsSync {
     fn reconcile_metadata_only_upload(&mut self,row:&Pending,entry:&Entry,target:&Path,remote:&BTreeMap<String,RemoteNode>)->Result<()>{
         ensure!(metadata_only_upload_revision(&self.db,&row.revision.id)?&&row.matches_local(entry),
             "WPS metadata-only upload has no qualified unchanged clear source; HOLD");
+        let raw_source:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{}",row.revision.id)],|r|r.get(0))?;
+        let marker:serde_json::Value=serde_json::from_str(&raw_source)?;
+        let shared_source=if marker.get("native_generation").is_some()||marker.get("generated_link").is_some(){
+            Some(serde_json::from_value::<transfer_intent::Source>(marker)?)
+        }else{None};
+        let mut shared=if let Some(source)=shared_source.as_ref(){
+            let j=transfer_intent::Journal::open(&self.w,&self.db,false)?.context("new WPS source authority missing")?;
+            ensure!(source.revision==row.revision&&source.path==row.path&&j.load(&source.revision.id)?.source==*source,"durable WPS reconciliation source differs");
+            Some(j)
+        }else{None};
         let attempt=row.attempt()?.context("WPS metadata-only source marker absent")?;
         let receipt=attempt.receipt.context("WPS metadata-only original commit receipt absent; HOLD")?;
         ensure!(!attempt.file_key.is_empty()&&attempt.file_key==entry.file_key&&receipt.sha1.len()==40&&receipt.sha1.bytes().all(|b|b.is_ascii_hexdigit()),"WPS metadata-only receipt invalid");
@@ -844,6 +939,10 @@ impl WpsSync {
                 crate::upload_source::StableUploadSource::open_approved_hardlink(target,&root)?
             }else{crate::upload_source::StableUploadSource::open(target)?})
         };
+        if let Some(source)=shared_source.as_ref(){
+            let actual=stable.as_ref().map(|s|s.generation_fingerprint()).transpose()?;
+            source.verify_generation(actual.as_deref(),projection.is_some())?;
+        }
         if let Some(stable)=stable.as_ref(){
             let file=stable.open_reader()?;
             let proof=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::Reader::new(&file,0)?,&mut std::io::sink(),row.revision.size)?;
@@ -885,6 +984,15 @@ impl WpsSync {
         let mut base=Baseline::from_parts(entry,&node.as_file(),node.parent_id);
         base.stored_codec=Some(codec.into());
         base.upload_revision=Some(row.revision.clone());
+        let durable_verification=if let (Some(journal),Some(source))=(shared.as_mut(),shared_source.as_ref()){
+            let verification=serde_json::json!({"kind":"exact-remote-and-local-confirmed","file_id":node.id,"version":node.fver,"group":row.group,"parent":row.parent,
+                "name":row.name,"size":stored_size,"stored_sha1":receipt.sha1,"baseline":base});
+            let phase=journal.phase(source)?;
+            if phase==cloudsync_workspace_state::transfer_intent::TransferPhase::Verified{
+                ensure!(journal.load(&source.revision.id)?.verified.as_ref()==Some(&verification),"durable previous WPS verification differs");
+            }else{journal.verified(source,&verification)?;}
+            Some(verification)
+        }else{None};
         let tx=self.db.transaction()?;
         ensure!(exact_baseline_raw(&tx,&row.path)?==prior&&metadata_only_upload_revision(&tx,&row.revision.id)?,
             "WPS metadata-only settlement changed");
@@ -893,8 +1001,12 @@ impl WpsSync {
         ensure!(changed==1,"WPS metadata-only original attempt changed");
         UploadAttempt::forget(&tx,&row.revision.id)?;
         tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![row.path,serde_json::to_string(&base)?])?;
-        verify_source()?;tx.commit()?;self.baseline.insert(row.path.clone(),base);
-        if let Err(e)=self.client.settle_confirmed_block_receipt(row.group,row.parent,&row.name,stored_size,&receipt.sha1,node.id,node.fver){eprintln!("WPS durable block receipt retained: {e:#}");}
+        verify_source()?;tx.commit()?;self.baseline.insert(row.path.clone(),base.clone());
+        if let (Some(journal),Some(source))=(shared.as_mut(),shared_source.as_ref()){
+            ensure!(exact_baseline_raw(&self.db,&row.path)?.as_deref()==Some(serde_json::to_string(&base)?.as_str()),"WPS recovered projection readback differs before native settlement");
+            self.client.settle_confirmed_block_receipt(row.group,row.parent,&row.name,stored_size,&receipt.sha1,node.id,node.fver)?;
+            journal.projected(&self.db,source,durable_verification.as_ref().context("durable WPS recovery verification missing")?,&base)?;
+        }else if let Err(e)=self.client.settle_confirmed_block_receipt(row.group,row.parent,&row.name,stored_size,&receipt.sha1,node.id,node.fver){eprintln!("WPS durable block receipt retained: {e:#}");}
         if let Err(e)=self.retire_metadata_upload_source_journal(&row.revision.id){eprintln!("WPS metadata witness retained: {e:#}");}
         Ok(())
     }
@@ -1058,6 +1170,159 @@ impl WpsSync {
         Ok(false)
     }
 
+    fn shared_positive_projection(source:&transfer_intent::Source,outcome:&serde_json::Value)->Result<(CommitIdentityHint,serde_json::Value)>{
+        ensure!(outcome["kind"]=="positive-response","durable WPS response identity not positive");
+        let hint=CommitIdentityHint{file_id:outcome["file_id"].as_i64().context("response file id")?,version:outcome["version"].as_i64().context("response version")?,
+            group_id:outcome["group"].as_i64(),parent_id:outcome["parent"].as_i64(),name:outcome["name"].as_str().map(str::to_owned),size:outcome["hint_size"].as_u64(),sha1:outcome["hint_sha1"].as_str().map(str::to_owned)};
+        let size=outcome["size"].as_u64().context("response stored size")?;let sha=outcome["stored_sha1"].as_str().context("response stored SHA1")?;
+        let codec=outcome["codec"].as_str().context("response actual codec")?;
+        validate_observed_commit_hint(&hint,source.group_id,source.parent_id,&source.remote_name,size,sha)?;
+        ensure!(source.expected_id==0||(hint.file_id==source.expected_id&&hint.version>source.expected_ver),"durable WPS update response identity changed");
+        let wire=serde_json::json!({"revision_id":source.revision.id,"group":source.group_id,"parent":source.parent_id,"name":source.remote_name,
+            "file_id":hint.file_id,"version":hint.version,"size":size,"sha1":sha,"codec":codec});Ok((hint,wire))
+    }
+    fn project_shared_wire(index:&Connection,id:&str,wire:&serde_json::Value)->Result<()>{
+        let key=format!("upload_wire_v2_{id}");
+        let old:Option<String>=index.query_row("SELECT value FROM wps_meta WHERE key=?1",[&key],|r|r.get(0)).optional()?;
+        if let Some(raw)=old{ensure!(serde_json::from_str::<serde_json::Value>(&raw)?==*wire,"derived WPS wire proof differs")}
+        else{index.execute("INSERT INTO wps_meta VALUES(?1,?2)",params![key,serde_json::to_string(wire)?])?;}
+        Ok(())
+    }
+    // Rebuild only the derived WPS index projection of an exact shared row.
+    // This runs before any new file window starts; Prepared never reached
+    // dispatch. Armed/Unknown remain blocked even when no mirror survived.
+    pub(super) fn restore_shared_upload_projections(&mut self)->Result<()>{
+        use cloudsync_workspace_state::transfer_intent::TransferPhase;
+        let mut journal=transfer_intent::Journal::open(&self.w,&self.db,false)?;
+        // A new-style derived marker cannot stand in for its absent durable
+        // source. Old file-based metadata has a different explicit shape.
+        let markers={
+            let mut q=self.db.prepare("SELECT m.value FROM wps_meta m JOIN wps_upload_revision r ON m.key='upload_source_v2_'||r.id WHERE r.confirmed_id IS NULL AND r.confirmed_ver IS NULL")?;
+            let rows=q.query_map([],|r|r.get::<_,String>(0))?;rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for raw in markers{
+            let value:serde_json::Value=serde_json::from_str(&raw)?;
+            if value.get("native_generation").is_some()||value.get("generated_link").is_some(){
+                let source:transfer_intent::Source=serde_json::from_value(value)?;
+                let j=journal.as_ref().context("new WPS durable transfer authority missing")?;
+                // A previously compacted known-unpublished source may have a
+                // derived historical marker but no unfinished revision.
+                let found=j.find(&source.revision.id)?;
+                let pending:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NULL AND confirmed_ver IS NULL)",[&source.revision.id],|r|r.get(0))?;
+                if let Some(row)=found{
+                    ensure!(row.source==source,"derived WPS source differs from shared authority");
+                    if row.phase==TransferPhase::KnownUnpublished&&pending{
+                        // Never retire an already-positive derived receipt.
+                        let attempt=Pending::list(&self.db)?.into_iter().find(|r|r.revision.id==source.revision.id).context("unfinished mirror unavailable")?;
+                        ensure!(attempt.revision==source.revision&&attempt.path==source.path&&attempt.group==source.group_id&&attempt.parent==source.parent_id&&attempt.name==source.remote_name&&attempt.expected_id==source.expected_id&&attempt.expected_version==source.expected_ver&&
+                            attempt.attempt()?.is_some_and(|a|a.file_key==source.file_key&&a.receipt.is_none()),"unpublished mirror contains foreign source or receipt");
+                        self.discard_untransmitted_upload_revision(&source.revision);
+                    }
+                }else{ensure!(!pending,"unfinished new WPS source authority missing")}
+            }
+        }
+        let Some(journal)=journal.as_mut() else{return Ok(())};
+        for id in journal.active_operations()?{
+            let row=journal.load(&id)?;let source=row.source;
+            ensure!(source.revision.id==id&&row.target==source.path&&row.slot==source.slot()?&&row.object==source.object()?,"WPS transfer aliases/source mismatch");
+            let marker=serde_json::to_string(&source)?;
+            let marker_key=format!("upload_source_v2_{id}");
+            let actual_marker:Option<String>=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[&marker_key],|r|r.get(0)).optional()?;
+            ensure!(actual_marker.as_ref().is_none_or(|v|v==&marker),"foreign derived WPS upload source marker");
+            type Mirror=(String,i64,i64,String,i64,i64,String,u64,Option<i64>,Option<i64>);
+            let actual:Option<Mirror>=self.db.query_row("SELECT path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver FROM wps_upload_revision WHERE id=?1",[&id],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?))).optional()?;
+            let exact=|m:&Mirror|m.0==source.path&&m.1==source.group_id&&m.2==source.parent_id&&m.3==source.remote_name&&
+                m.4==source.expected_id&&m.5==source.expected_ver&&m.6==source.revision.hash&&m.7==source.revision.size;
+            ensure!(actual.as_ref().is_none_or(exact),"foreign derived WPS upload revision");
+            let confirmed=actual.as_ref().and_then(|m|m.8.zip(m.9));
+            ensure!(actual.as_ref().is_none_or(|m|m.8.is_some()==m.9.is_some()),"partial derived WPS receipt");
+            if row.phase==TransferPhase::Prepared{
+                ensure!(confirmed.is_none(),"unarmed WPS attempt has a derived confirmation");
+                let old:Option<String>=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[UploadAttempt::key(&id)],|r|r.get(0)).optional()?;
+                if let Some(raw)=old{let old:UploadAttempt=serde_json::from_str(&raw)?;
+                    ensure!(old.file_key==source.file_key&&old.receipt.is_none(),"unarmed WPS attempt has a foreign derived receipt");}
+                journal.abandon_prepared(&source)?;
+                if actual.is_some(){self.discard_untransmitted_upload_revision(&source.revision)}
+                continue
+            }
+            if row.phase==TransferPhase::Verified{
+                let verified=row.verified.as_ref().context("verified WPS source lacks exact verification")?;
+                let expected:Baseline=serde_json::from_value(verified.get("baseline").context("verified WPS projection missing")?.clone())?;
+                ensure!(expected.upload_revision.as_ref()==Some(&source.revision)&&expected.group_id==source.group_id&&
+                    expected.parent_id==source.parent_id&&expected.remote_name==source.remote_name&&expected.remote_id>0&&expected.fver>0,
+                    "verified WPS baseline identity differs");
+                if let Some((id,ver))=confirmed{
+                    ensure!(expected.remote_id==id&&expected.fver==ver,"verified derived WPS receipt disagrees");
+                }
+                if actual.is_some(){
+                    let raw=exact_baseline_raw(&self.db,&source.path)?;
+                    let expected_raw=serde_json::to_string(&expected)?;
+                    if raw.as_deref()!=Some(expected_raw.as_str()){
+                        // A durable Verified receipt already proves the
+                        // original publication. Restore only its exact prior
+                        // projection, not a guess about the current file.
+                        if raw.as_ref().map(|raw|model::digest(raw.as_bytes()))!=source.prior_baseline_b3{continue}
+                    }
+                    let tx=self.db.transaction()?;
+                    let (hint,wire)=Self::shared_positive_projection(&source,row.outcome.as_ref().context("verified original response missing")?)?;
+                    ensure!(hint.file_id==expected.remote_id&&hint.version==expected.fver,"verified baseline/original receipt differs");
+                    if actual_marker.is_none(){tx.execute("INSERT INTO wps_meta VALUES(?1,?2)",params![marker_key,marker])?;}
+                    Self::project_shared_wire(&tx,&id,&wire)?;
+                    if confirmed.is_none(){
+                        ensure!(tx.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND path=?4 AND hash=?5 AND size=?6 AND confirmed_id IS NULL AND confirmed_ver IS NULL",
+                            params![expected.remote_id,expected.fver,id,source.path,source.revision.hash,source.revision.size])?==1,"verified derived revision changed");
+                        UploadAttempt::forget(&tx,&id)?;
+                    }
+                    if raw.as_deref()!=Some(expected_raw.as_str()){
+                        ensure!(exact_baseline_raw(&tx,&source.path)?==raw,"verified prior projection changed");
+                        let prefix=format!("{}/",source.path);
+                        let child:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_base WHERE substr(path,1,length(?1))=?1)",[&prefix],|r|r.get(0))?;
+                        ensure!(!child,"verified upload projection would discard an unrelated child");
+                        tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![source.path,expected_raw])?;
+                    }
+                    tx.commit()?;self.baseline.insert(source.path.clone(),expected.clone());
+                    ensure!(exact_baseline_raw(&self.db,&source.path)?.as_deref()==Some(expected_raw.as_str()),"verified WPS projection readback differs before native settlement");
+                    self.client.settle_confirmed_block_receipt(source.group_id,source.parent_id,&source.remote_name,
+                        wire["size"].as_u64().context("original stored length missing")?,wire["sha1"].as_str().context("original stored SHA1 missing")?,hint.file_id,hint.version)?;
+                    journal.projected(&self.db,&source,verified,&expected)?;
+                    continue
+                }
+                // An absent derived row after dispatch is not automatically
+                // a new history. Retain the verified native evidence.
+                continue
+            }
+            ensure!(confirmed.is_none(),"unverified WPS durable transfer has derived confirmation");
+            let tx=self.db.transaction()?;
+            if actual.is_none(){
+                ensure!(pending_upload_revision_for_target(&tx,&source.path,source.group_id,source.parent_id,&source.remote_name,source.expected_id)?.is_none(),
+                    "another derived WPS attempt occupies the shared pending target");
+                tx.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![id,source.path,source.group_id,source.parent_id,source.remote_name,source.expected_id,source.expected_ver,source.revision.hash,source.revision.size])?;
+            }
+            if actual_marker.is_none(){tx.execute("INSERT INTO wps_meta VALUES(?1,?2)",params![marker_key,marker])?;}
+            let attempt:Option<String>=tx.query_row("SELECT value FROM wps_meta WHERE key=?1",[UploadAttempt::key(&id)],|r|r.get(0)).optional()?;
+            if attempt.is_none(){UploadAttempt::stage(&tx,&source.revision,&source.file_key)?;}
+            if matches!(row.phase,TransferPhase::Positive|TransferPhase::Verified){
+                let o=row.outcome.as_ref().context("positive durable WPS response missing")?;
+                let (hint,wire)=Self::shared_positive_projection(&source,o)?;
+                let sha=wire["sha1"].as_str().context("durable stored SHA1 missing")?;
+                Self::project_shared_wire(&tx,&id,&wire)?;
+                let current:String=tx.query_row("SELECT value FROM wps_meta WHERE key=?1",[UploadAttempt::key(&id)],|r|r.get(0))?;
+                let current:UploadAttempt=serde_json::from_str(&current)?;
+                ensure!(current.file_key==source.file_key,"derived WPS attempt source differs");
+                if let Some(r)=current.receipt{ensure!(r.file_id==hint.file_id&&r.version==hint.version&&r.sha1==sha,"derived WPS response differs")}
+                else{UploadAttempt::track_receipt(&tx,&source.revision,&source.file_key,&hint,sha,true)?;}
+            }else{
+                let current:String=tx.query_row("SELECT value FROM wps_meta WHERE key=?1",[UploadAttempt::key(&id)],|r|r.get(0))?;
+                let current:UploadAttempt=serde_json::from_str(&current)?;
+                ensure!(current.file_key==source.file_key&&current.receipt.is_none(),"unverified durable WPS attempt has foreign derived response");
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn recheck_pending_uploads(
         &mut self,
         local: &mut BTreeMap<String, Entry>,
@@ -1065,6 +1330,7 @@ impl WpsSync {
         recycle: &LocalRecycleShield,
         requested: &BTreeSet<String>,
     ) -> Result<Option<anyhow::Error>> {
+        self.restore_shared_upload_projections()?;
         if !has_pending_upload_revisions(&self.db)? {
             return Ok(None);
         }
@@ -1104,6 +1370,18 @@ impl WpsSync {
 
             if metadata_only_upload_revision(&self.db,&row.revision.id)? {
                 #[cfg(windows)] {
+                    let raw:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{}",row.revision.id)],|r|r.get(0))?;
+                    let marker:serde_json::Value=serde_json::from_str(&raw)?;
+                    let new_authority=marker.get("native_generation").is_some()||marker.get("generated_link").is_some();
+                    if new_authority{
+                        if !recycle.retain_baseline(path){if let Some(entry)=entry_opt.as_ref(){
+                            match self.reconcile_shared_historical_positive(row,entry,&target,remote){
+                                Ok(())=>{Self::activity(path,"wps-upload-verified",crate::sync_protocol::ItemKind::File,entry.size);continue;},
+                                Err(error)=>{first_failure.get_or_insert(error);}
+                            }
+                        }}
+                        continue
+                    }
                     if same_content && !recycle.retain_baseline(path) {
                         if let Some(entry)=entry_opt.as_ref(){
                             match self.reconcile_metadata_only_upload(row,entry,&target,remote){

@@ -29,9 +29,7 @@ impl WpsSync {
             if le.kind != "file" || re.kind != "file" || base.is_some_and(|b| b.kind != "file") {
                 continue;
             }
-            ensure_pending_upload_action_clear(
-                &self.db,
-                path,
+            self.require_upload_action_clear(path,
                 re.group_id,
                 re.parent_id,
                 &re.remote_name,

@@ -7029,6 +7029,15 @@ fn owned_loopback_block_commit_response_loss_verifies_without_replay() {
     let before = owned_fixture_block_receipt(&h.state,"lost-response-large.exe");
     assert_eq!(before.0,"active");
     assert_eq!(before.2,wps365_sdk::client::BlockPublication::CommitAttempted);
+    let durable=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let op:String=durable.query_row("SELECT op FROM transfer_intent WHERE phase IN (1,3)",[],|r|r.get(0)).unwrap();
+    drop(durable);
+    let derived=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    derived.execute("DELETE FROM wps_upload_revision WHERE id=?1",[&op]).unwrap();
+    for prefix in ["upload_source_v2_","upload_wire_v2_","upload_attempt_v1_"]{
+        derived.execute("DELETE FROM wps_meta WHERE key=?1",[format!("{prefix}{op}")]).unwrap();
+    }
+    drop(derived);
     // Matching bytes in the current namespace do not identify the original
     // operation/version whose positive response was lost. Never infer it.
     for _ in 0..2 {
@@ -7041,6 +7050,9 @@ fn owned_loopback_block_commit_response_loss_verifies_without_replay() {
         assert_eq!(owned_fixture_block_receipt(&h.state,"lost-response-large.exe"),before);
         assert_unknown_metadata_only(&h.state,&large);
     }
+    let durable=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(matches!(durable.query_row("SELECT phase FROM transfer_intent WHERE op=?1",[&op],|r|r.get::<_,i64>(0)).unwrap(),1|3));
+    assert!(!h.state.join("wps-upload-source-v2").exists());
     assert_eq!(h.server.commits().len(), 1, "recovery must settle or hold the receipt without replaying commit");
     assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 1);
     {
@@ -8791,31 +8803,83 @@ fn a_confirmed_upload_leaves_no_evidence_of_an_unfinished_one() {
     }
     sync_ok(&h,&mut sync);
     assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/finished.txt").map(Vec::as_slice),Some(&b"finished upload"[..]));
-    // One file left here stops a damaged index from being rebuilt.
     let evidence=h.state.join("wps-upload-source-v2");
-    let left=||{let mut names:Vec<_>=fs::read_dir(&evidence).unwrap().map(|e|e.unwrap().file_name().into_string().unwrap()).collect();names.sort();names};
-    assert!(left().is_empty(),"{:?}",left());
-    drop(sync);
+    assert!(!evidence.exists(),"new upload must not create a per-attempt source journal directory");
+    let id=baseline_rows(&h.state)["Root/finished.txt"]["upload_revision"]["id"].as_str().unwrap().to_owned();
+    let state=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (phase,source,projection):(i64,Vec<u8>,String)=state.query_row("SELECT phase,source,projection FROM transfer_intent WHERE op=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(phase,5);assert!(source.len()<64*1024);assert_eq!(projection.len(),64);
+    drop(state);drop(sync);
 
-    // A stop before the cleanup, or halfway through it: the next start finishes
-    // it. Evidence of an open upload, and a file with other content, stay.
-    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
-    let (key,raw):(String,String)=db.query_row("SELECT key,value FROM wps_meta WHERE key LIKE 'upload_source_v2_%'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-    let id=key.strip_prefix("upload_source_v2_").unwrap();
-    let witness=evidence.join(format!("{id}.json"));
-    #[cfg(windows)] let interrupted=[witness.clone()];
-    #[cfg(not(windows))] let interrupted=[witness.clone(),evidence.join(format!("{id}.json.removing"))];
-    for path in interrupted{
-        write_private(&path,raw.as_bytes());
-        drop(h.open_upload());
-        assert!(left().is_empty(),"{:?}",left());
+    // A same-name source file created separately after a new transfer is not
+    // one of our artifacts, even if its bytes happen to equal the derived
+    // marker. Existing old JSON cleanup remains only for its old schema.
+    fs::create_dir(&evidence).unwrap();
+    #[cfg(windows)]{
+        let user=format!("{}:F",std::env::var("USERNAME").unwrap());
+        assert!(std::process::Command::new("icacls").arg(&evidence).args(["/inheritance:r","/grant:r"]).arg(user).output().unwrap().status.success());
     }
-    write_private(&witness,b"changed");
-    drop(h.open_upload());assert_eq!(left(),[format!("{id}.json")]);
-    write_private(&witness,raw.as_bytes());
-    db.execute("UPDATE wps_upload_revision SET confirmed_id=NULL,confirmed_ver=NULL WHERE id=?1",[id]).unwrap();
-    drop(h.open_upload());assert_eq!(left(),[format!("{id}.json")]);
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&evidence,fs::Permissions::from_mode(0o700)).unwrap();}
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let raw:String=db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")],|r|r.get(0)).unwrap();
+    let foreign=evidence.join(format!("{id}.json"));write_private(&foreign,raw.as_bytes());
+    drop(h.open_upload());assert_eq!(fs::read(&foreign).unwrap(),raw.as_bytes());
+
+    // Authentic old-schema synthetic metadata + exact old private file.
+    // A completed old witness may be disposed, but pending or modified old
+    // evidence must remain. This fixture must not relabel the new state row.
+    let old_id="1".repeat(32);
+    let old_raw=serde_json::to_string(&json!({"schema":"wps-upload-source-v2","revision":{"id":old_id,"hash":"a".repeat(64),"size":1},
+        "path":"Root/legacy.txt","file_key":"legacy-fixture","group_id":GROUP_ID,"parent_id":ROOT_ID,"remote_name":"legacy.txt",
+        "expected_id":0,"expected_ver":0,"sha1":"b".repeat(40),"metadata_only":true})).unwrap();
+    db.execute("INSERT INTO wps_meta(key,value) VALUES(?1,?2)",rusqlite::params![format!("upload_source_v2_{old_id}"),old_raw]).unwrap();
+    db.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver) VALUES(?1,'Root/legacy.txt',?2,?3,'legacy.txt',0,0,?4,1,123456,1)",
+        rusqlite::params![old_id,GROUP_ID,ROOT_ID,"a".repeat(64)]).unwrap();
+    let witness=evidence.join(format!("{old_id}.json"));
+    write_private(&witness,old_raw.as_bytes());drop(h.open_upload());assert!(!witness.exists());
+    #[cfg(unix)]{
+        let interrupted=evidence.join(format!("{old_id}.json.removing"));
+        write_private(&interrupted,old_raw.as_bytes());drop(h.open_upload());assert!(!interrupted.exists());
+    }
+    write_private(&witness,b"changed");drop(h.open_upload());assert_eq!(fs::read(&witness).unwrap(),b"changed");
+    write_private(&witness,old_raw.as_bytes());
+    db.execute("UPDATE wps_upload_revision SET confirmed_id=NULL,confirmed_ver=NULL WHERE id=?1",[&old_id]).unwrap();
+    drop(h.open_upload());assert_eq!(fs::read(&witness).unwrap(),old_raw.as_bytes());
+    assert_eq!(fs::read(&foreign).unwrap(),raw.as_bytes());
 }
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_shared_intent_recovers_missing_derived_positive_without_replay(){
+    let h=Harness::empty();let path="Root/durable-positive.bin";
+    let mut sync=h.open_upload();sync_ok(&h,&mut sync);
+    state_lock(&h.server.state).committed_metadata_patch=Some(("durable-positive.bin".into(),json!({"fver":99})));
+    h.write_local(path,b"actual positive then interrupted projection");
+    assert!(sync.sync(false).is_err());drop(sync);
+    assert_eq!(h.server.commits().len(),1);
+    let state=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let id:String=state.query_row("SELECT op FROM transfer_intent WHERE phase=2",[],|r|r.get(0)).unwrap();
+    assert!(!h.state.join("wps-upload-source-v2").exists());
+    // Test only the reconstructable index projection, not the sole durable
+    // state or actual remote receipt. Simulate exit before its mirror existed.
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    db.execute("DELETE FROM wps_upload_revision WHERE id=?1",[&id]).unwrap();
+    for prefix in ["upload_source_v2_","upload_wire_v2_","upload_attempt_v1_"]{
+        db.execute("DELETE FROM wps_meta WHERE key=?1",[format!("{prefix}{id}")]).unwrap();
+    }
+    drop(db);drop(state);
+    state_lock(&h.server.state).committed_metadata_patch=None;
+    let before=h.server.commits().len();
+    let mut restarted=h.open_upload();sync_ok(&h,&mut restarted);
+    assert_eq!(h.server.commits().len(),before);
+    assert_eq!(baseline_rows(&h.state)[path]["upload_revision"]["id"],json!(id));
+    let state=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(state.query_row("SELECT phase FROM transfer_intent WHERE op=?1",[&id],|r|r.get::<_,i64>(0)).unwrap(),5);
+    assert_eq!(h.read_local(path),b"actual positive then interrupted projection");
+    assert!(h.server.protocol_errors().is_empty());
+    assert!(!h.state.join("wps-upload-source-v2").exists());
+}
+
 /// Evidence files keep the protected permissions of their folder's own files.
 fn write_private(path:&Path,bytes:&[u8]){
     let _=fs::remove_file(path);
@@ -8860,6 +8924,11 @@ fn wps_live_upload_no_plain_or_wire_snapshot_512mib() {
     let id=receipt["id"].as_str().expect("metadata-only upload identity");
     let journal=h.state.join("wps-upload-source-v2").join(format!("{id}.json"));
     assert!(!journal.exists(),"completed metadata journal was not retired");
+    assert!(!h.state.join("wps-upload-source-v2").exists(),"new 512MiB upload emitted an obsolete JSON witness");
+    let authority=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (phase,source):(i64,Vec<u8>)=authority.query_row("SELECT phase,source FROM transfer_intent WHERE op=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(phase,5);assert!(source.len()<64*1024);
+
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
     let raw:String=db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")],|r|r.get(0)).unwrap();
     assert!(raw.len()<16*1024,"upload metadata receipt became payload");

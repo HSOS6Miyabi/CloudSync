@@ -17,6 +17,7 @@ mod remote_delete;
 mod remote_original_receipt;
 mod remote_namespace;
 mod upload_confirmation;
+mod transfer_intent;
 mod retained;
 mod conflict_review;
 mod transfers;
@@ -3590,7 +3591,10 @@ impl WpsSync {
             };
             out.original_tracking_lease=Some(recycle_restore::OriginalRestoreLease::retain(&out,file,identity)?);
         }
-        if !seed_only_ephemeral{if let Err(e)=out.retire_settled_upload_witnesses(){eprintln!("WPS metadata witnesses retained: {e:#}");}}
+        if !seed_only_ephemeral{
+            out.restore_shared_upload_projections()?;
+            if let Err(e)=out.retire_settled_upload_witnesses(){eprintln!("WPS metadata witnesses retained: {e:#}");}
+        }
         Ok(out)
         })();
         drop(enter);
@@ -4343,8 +4347,11 @@ impl WpsSync {
                 recycle.add_path(old)?;recycle.add_path(&new_path)?;continue;
             }
             if !self.native_replacement_rename_clear(&old,&new_path)?{continue;}
-            ensure_pending_file_rename_clear(&self.db,old,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
-                &new_path,node.group_id,node.parent_id,&node.remote_name,node.id,false)?;
+            match self.require_upload_file_rename_clear(old,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
+                &new_path,node.group_id,node.parent_id,&node.remote_name,node.id,false){
+                Err(e) if e.is::<cloudsync_workspace_state::transfer_intent::PendingTransferOverlap>()=>continue,
+                Err(e)=>return Err(e),Ok(())=>{}
+            }
             // Do not move a file over a different existing baseline witness.
             let old_raw=observe_remote_rename_baseline(&self.db,&self.baseline,old,&new_path,base)?;
             let (mut refreshed,same_content)=rebind_rename_baseline(base,&node,&local_old)?;
@@ -4492,8 +4499,11 @@ impl WpsSync {
                     recycle.add_path(&old)?;recycle.add_path(&new_path)?;continue;
                 }
                 if !self.native_replacement_rename_clear(&old,&new_path)?{continue;}
-                ensure_pending_file_rename_clear(&self.db,&old,old_remote.group_id,old_remote.parent_id,&old_remote.remote_name,old_remote.id,
-                    &new_path,target_group,target_parent,new_segment,target_id,renamed&&moved)?;
+                match self.require_upload_file_rename_clear(&old,old_remote.group_id,old_remote.parent_id,&old_remote.remote_name,old_remote.id,
+                    &new_path,target_group,target_parent,new_segment,target_id,renamed&&moved){
+                    Err(e) if e.is::<cloudsync_workspace_state::transfer_intent::PendingTransferOverlap>()=>continue,
+                    Err(e)=>return Err(e),Ok(())=>{}
+                }
             }
             if renamed || moved {
                 #[cfg(feature="owned-wps-loopback-fixture")]
@@ -4648,6 +4658,8 @@ impl WpsSync {
         let mut pending_bookkeeping=false;
         let pending_targets=upload_confirmation::UploadTargets::load(&self.db)?;
         let has_pending_revisions = !pending_targets.is_empty();
+        let shared_pending=self.shared_upload_journal()?;
+        let shared_active=shared_pending.as_ref().map(|j|j.active_operations()).transpose()?.is_some_and(|ids|!ids.is_empty());
         let mut baseline_ops: Vec<PlanBaselineOp> = Vec::new();
         let protect_originals = report.ask_missing && (self.track_original_recovery
             || remote_original_receipt::has_receipts(&self.db)?);
@@ -4668,6 +4680,28 @@ impl WpsSync {
 
         for path in paths {
             if scan_hold_intersects(&report.scan_deferred_paths,&path){continue}
+            if shared_active{
+                let journal=shared_pending.as_ref().context("active shared upload authority missing")?;
+                let check=(||->Result<()>{
+                    journal.require_path_clear(&path)?;
+                    if let Some(base)=self.baseline.get(&path){
+                        if base.group_id>0&&base.parent_id>=0&&base.remote_id>=0&&!base.remote_name.is_empty(){journal.require_clear(&path,base.group_id,base.parent_id,&base.remote_name,base.remote_id)?;}
+                    }
+                    if let Some(node)=remote.get(&path){
+                        if node.group_id>0&&node.parent_id>=0&&node.id>=0&&!node.remote_name.is_empty(){journal.require_clear(&path,node.group_id,node.parent_id,&node.remote_name,node.id)?;}
+                    }
+                    Ok(())
+                })();
+                match check{
+                    Err(e) if e.is::<cloudsync_workspace_state::transfer_intent::PendingTransferOverlap>()=>{
+                        pending_bookkeeping=true;
+                        if deferred_planner_directory_topology(self.baseline.get(&path),remote.get(&path)){skip.insert(path.clone());}
+                        continue;
+                    }
+                    Err(e)=>return Err(e),
+                    Ok(())=>{}
+                }
+            }
             if planner_path_skipped(&skip,&path){
                 continue;
             }
@@ -5177,37 +5211,24 @@ impl WpsSync {
     // Ordinary writes retain the small attempt metadata, not a local copy of
     // uploaded plaintext. The immutable v1 archive is available only to old
     // revisions and the narrowly scoped synthetic seed-only fixture.
-    fn stage_metadata_upload_revision(&mut self,path:&str,file_key:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,hash:&str,sha1:&str,size:u64)->Result<UploadRevision>{
-        ensure!(self.seed_only_scope.is_none()&&model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64&&sha1.len()==40&&sha1.bytes().all(|b|b.is_ascii_hexdigit()),"invalid metadata-only upload revision");
+    fn stage_metadata_upload_revision(&mut self,path:&str,file_key:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,hash:&str,sha1:&str,size:u64,native_generation:Option<String>,generated_link:bool,local_modified:u64)->Result<(UploadRevision,transfer_intent::Journal,transfer_intent::Source)>{
+        ensure!(self.seed_only_scope.is_none()&&size<=i64::MAX as u64,"invalid metadata-only upload revision");
         let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
         ensure!(pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?.is_none(),"A previous upload remains unconfirmed. Reconcile its stored revision before any retry; pending evidence preserved.");
         self.w.verify()?;
         let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};
-        let key=format!("upload_source_v2_{}",r.id);
-        let evidence=serde_json::json!({"schema":"wps-upload-source-v2","revision":r,"path":path,"file_key":file_key,"group_id":group_id,"parent_id":parent_id,"remote_name":remote_name,"expected_id":expected_id,"expected_ver":expected_ver,"sha1":sha1,"metadata_only":true});
-        let bytes=serde_json::to_vec(&evidence)?;
-        // A durable, tiny, owner-private witness precedes the database row.
-        // If sqlite is lost, rebuilding must HOLD rather than blindly retry.
-        let dir=self.w.state.join("wps-upload-source-v2");
-        if !dir.exists(){
-            #[cfg(windows)] crate::managed_local_security::create_private(&dir)?;
-            #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&dir)?;}
-            #[cfg(not(any(windows,unix)))] bail!("private upload journal unavailable");
-        }
-        let md=fs::symlink_metadata(&dir)?;
-        ensure!(md.is_dir()&&!md.file_type().is_symlink()&&dir.canonicalize()?==dir,"unsafe upload source journal");
-        #[cfg(windows)] crate::managed_local_security::private_dir(&dir)?;
-        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;ensure!(md.permissions().mode()&0o077==0,"upload source journal not private");}
-        #[cfg(windows)] let mut journal=tempfile::Builder::new().make_in(&dir,crate::managed_local_security::create_wps_upload_archive_child)?;
-        #[cfg(not(windows))] let mut journal=tempfile::NamedTempFile::new_in(&dir)?;
-        use std::io::Write;
-        journal.write_all(&bytes)?;journal.as_file().sync_all()?;
-        journal.persist_noclobber(dir.join(format!("{}.json",r.id))).map_err(|e|e.error)?;
+        let prior_baseline_b3=exact_baseline_raw(&self.db,path)?.map(|raw|model::digest(raw.as_bytes()));
+        let evidence=transfer_intent::Source::new(&r,path,file_key,group_id,parent_id,remote_name,expected_id,expected_ver,sha1,native_generation,generated_link,local_modified,prior_baseline_b3)?;
+        let mut journal=transfer_intent::Journal::open(&self.w,&self.db,true)?.context("WPS shared transfer authority unavailable")?;
+        // The source in state.db is authoritative. The existing sync index
+        // keys below are DERIVED compatibility projections, not an authority
+        // to send. No per-attempt JSON file or payload stage is created.
+        journal.prepare(&evidence)?;
         let tx=self.db.transaction()?;
         tx.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![r.id,path,group_id,parent_id,remote_name,expected_id,expected_ver,r.hash,r.size])?;
-        tx.execute("INSERT INTO wps_meta(key,value) VALUES(?1,?2)",params![key,serde_json::to_string(&evidence)?])?;
+        tx.execute("INSERT INTO wps_meta(key,value) VALUES(?1,?2)",params![format!("upload_source_v2_{}",r.id),serde_json::to_string(&evidence)?])?;
         UploadAttempt::stage(&tx,&r,file_key)?;tx.commit()?;
-        Ok(r)
+        Ok((r,journal,evidence))
     }
     fn stage_seed_upload_revision(&mut self,path:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,input:&mut fs::File,hash:&str,size:u64)->Result<UploadRevision>{
         ensure!(self.seed_only_scope.is_some()&&model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64,"invalid saved-seed revision");
@@ -5239,6 +5260,15 @@ impl WpsSync {
         ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()),"invalid metadata upload witness identity");
         let raw:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")],|r|r.get(0))?;
         ensure!(raw.len()<=64*1024,"metadata upload witness unexpectedly large");
+        if let Ok(source)=serde_json::from_str::<transfer_intent::Source>(&raw){
+            let journal=transfer_intent::Journal::open(&self.w,&self.db,false)?.context("shared source authority missing")?;
+            let phase=journal.phase(&source)?;
+            ensure!(matches!(phase,cloudsync_workspace_state::transfer_intent::TransferPhase::Projected|cloudsync_workspace_state::transfer_intent::TransferPhase::KnownUnpublished),
+                "shared transfer source is not terminal");
+            // This operation never created a source JSON. Even a newly
+            // appearing same-name file is foreign evidence; do not delete it.
+            return Ok(())
+        }
         self.w.verify()?;let dir=self.w.state.join("wps-upload-source-v2");let p=dir.join(format!("{id}.json"));
         #[cfg(windows)]{
             use std::io::Read;use std::os::windows::fs::OpenOptionsExt;
@@ -5929,7 +5959,7 @@ impl WpsSync {
         let node = self.resolve_remote_node(remote, path, "file")?;
         let seed_only=self.seed_only_scope.is_some();
         if !seed_only{
-            ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
+            self.require_upload_action_clear(path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
         }
         if seed_only{
             ensure!(expected_local.is_none()&&Self::placeholder_eligible(path),"saved-seed download requires an absent ordinary item");
@@ -6011,7 +6041,7 @@ impl WpsSync {
         if !seed_only{
             // Resolve ambiguity before any conflict retention or destination
             // publication. Ordinary private readback alone is not a receipt.
-            ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
+            self.require_upload_action_clear(path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
         }
         let dest = self.w.path(path)?;
         if dest.is_dir() {
@@ -6144,7 +6174,7 @@ impl WpsSync {
 
     fn apply_create_placeholder(&mut self, path: &str, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let node = self.resolve_remote_node(remote, path, "file")?;
-        if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;}
+        if self.seed_only_scope.is_none(){self.require_upload_action_clear(path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;}
         self.ensure_local_unchanged(path, None)?;
         let Some(identity) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote, None) };
         let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote, None) };
@@ -6210,7 +6240,7 @@ impl WpsSync {
     /// local state falls back to a normal verified download.
     fn apply_update_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let node = self.resolve_remote_node(remote, path, "file")?;
-        if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;}
+        if self.seed_only_scope.is_none(){self.require_upload_action_clear(path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;}
         let Some(base) = self.baseline.get(path).cloned() else { return self.apply_download(path, remote, local.get(path)) };
         let Some(le) = local.get(path).cloned() else { return self.apply_download(path, remote, None) };
         let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote, Some(&le)) };
@@ -6284,7 +6314,7 @@ impl WpsSync {
     fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let _route=local_delete_dispatch(self.options.delete_local,self.explicit_local_recycle_requested,true)?;
         let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
-        if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,None)?;}
+        if self.seed_only_scope.is_none(){self.require_upload_action_clear(path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,None)?;}
         self.verify_remote_absence_for_local_delete(path, &base, remote)?;
         let le = local.get(path).with_context(|| format!("missing local entry for placeholder delete {path}"))?;
         self.ensure_local_unchanged(path, Some(le))?;
@@ -6527,7 +6557,7 @@ impl WpsSync {
             bail!("conflict planner lost remote entry {path}");
         };
         if self.seed_only_scope.is_none(){
-            ensure_pending_upload_action_clear(&self.db,path,re.group_id,re.parent_id,&re.remote_name,re.id,
+            self.require_upload_action_clear(path,re.group_id,re.parent_id,&re.remote_name,re.id,
                 (le.kind=="dir"||re.kind=="dir").then_some((remote,re.kind=="dir")))?;
         }
         self.ensure_local_unchanged(path, Some(&le))?;
@@ -6538,7 +6568,7 @@ impl WpsSync {
             if reviewed {self.check_conflict_version(path,&le,&re)?;}
             // Preserve edits made while the remote version was downloading.
             self.ensure_local_unchanged(path, Some(&le))?;
-            if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,re.group_id,re.parent_id,&re.remote_name,re.id,None)?;}
+            if self.seed_only_scope.is_none(){self.require_upload_action_clear(path,re.group_id,re.parent_id,&re.remote_name,re.id,None)?;}
             if download.size == le.size && download.hash == le.hash {
                 return self.adopt_equal_file_with_codec(path,&le,&re,Some(decoded_codec),representation_pending);
             }
@@ -6602,6 +6632,38 @@ impl WpsSync {
         Ok(())
     }
 
+    fn shared_upload_journal(&self)->Result<Option<transfer_intent::Journal>>{
+        if self.seed_only_scope.is_some(){return Ok(None)}
+        transfer_intent::Journal::open(&self.w,&self.db,false)
+    }
+    fn shared_upload_path_clear(&self,path:&str)->Result<()>{
+        if let Some(journal)=self.shared_upload_journal()?{journal.require_path_clear(path)?;}
+        Ok(())
+    }
+    fn require_upload_action_clear(&self,path:&str,group:i64,parent:i64,name:&str,id:i64,subtree:Option<(&BTreeMap<String,RemoteNode>,bool)>)->Result<()>{
+        if let Some(journal)=self.shared_upload_journal()?{
+            journal.require_clear(path,group,parent,name,id)?;
+            if let Some((remote,true))=subtree{
+                if !journal.active_operations()?.is_empty(){
+                // Include all observed descendants for remote aliases, not
+                // merely strings that happen to share a local prefix.
+                let prefix=format!("{path}/");let children=remote.values().filter(|n|n.path.starts_with(&prefix));
+                for child in children{
+                    journal.require_clear(&child.path,child.group_id,child.parent_id,&child.remote_name,child.id)?;
+                }
+                }
+            }
+        }
+        ensure_pending_upload_action_clear(&self.db,path,group,parent,name,id,subtree)
+    }
+    fn require_upload_file_rename_clear(&self,old_path:&str,old_group:i64,old_parent:i64,old_name:&str,old_id:i64,new_path:&str,new_group:i64,new_parent:i64,new_name:&str,new_id:i64,rename_then_move:bool)->Result<()>{
+        if let Some(journal)=self.shared_upload_journal()?{
+            journal.require_clear(old_path,old_group,old_parent,old_name,old_id)?;
+            journal.require_clear(new_path,new_group,new_parent,new_name,new_id)?;
+            if rename_then_move{journal.require_clear(old_path,old_group,old_parent,new_name,old_id)?;}
+        }
+        ensure_pending_file_rename_clear(&self.db,old_path,old_group,old_parent,old_name,old_id,new_path,new_group,new_parent,new_name,new_id,rename_then_move)
+    }
     fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:impl FnOnce()->Option<TransferProgress>,effects: &mut ActionEffects, reviewed:bool) -> Result<()> {
         self.client.check_bound_sync_session()?;
         let ActionEffects {
@@ -6612,6 +6674,7 @@ impl WpsSync {
         } = effects;
         let action_path = action.path().to_owned();
         self.require_native_replacement_path_clear(&action_path)?;
+        self.shared_upload_path_clear(&action_path)?;
         let is_update = matches!(&action, Action::UpdateFile { .. });
         let remote_directory_delete=matches!(&action,Action::DeleteRemoteDir{..});
         let local_directory_delete=matches!(&action,Action::DeleteLocalDir{..});
@@ -6626,7 +6689,7 @@ impl WpsSync {
                     if pending_planner_bookkeeping(&self.db,&path,self.baseline.get(&path),remote.get(&path),remote,false)?{
                         return Err(super::startup::reconciliation_required("Unconfirmed WPS upload intersects directory creation target"));
                     }
-                    ensure_pending_upload_action_clear(&self.db,&path,group_id,parent_id,segment,0,None)?;
+                    self.require_upload_action_clear(&path,group_id,parent_id,segment,0,None)?;
                 }
                 // Reuse an existing same-name directory when WPS reports it.
                 if let Some(existing) = remote.get(&path).filter(|n| n.kind == "dir" && n.group_id == group_id && n.parent_id == parent_id && !n.is_root && n.path == path && n.remote_name == segment) {
@@ -6703,9 +6766,7 @@ impl WpsSync {
                         *retained_remote_directory = true;
                         return Ok(());
                     }
-                    ensure_pending_upload_action_clear(
-                        &self.db,
-                        &path,
+                    self.require_upload_action_clear(&path,
                         base.group_id,
                         base.parent_id,
                         &base.remote_name,
@@ -6740,7 +6801,7 @@ impl WpsSync {
                 let observed=remote.get(&path).context("WPS planned delete snapshot identity unavailable")?;
                 verify_remote_delete(self.options.delete_remote, &base, observed)?;
                 if self.seed_only_scope.is_none(){
-                    ensure_pending_upload_action_clear(&self.db,&path,observed.group_id,observed.parent_id,&observed.remote_name,observed.id,
+                    self.require_upload_action_clear(&path,observed.group_id,observed.parent_id,&observed.remote_name,observed.id,
                         (base.kind=="dir").then_some((remote,true)))?;
                 }
                 // Revalidate the unfiltered parent and the local absence as late
@@ -6790,7 +6851,7 @@ impl WpsSync {
                 let route=local_delete_dispatch(self.options.delete_local,self.explicit_local_recycle_requested,false)?;
                 let base = self.baseline.get(&path).cloned().with_context(|| format!("missing baseline for local delete {path}"))?;
                 if self.seed_only_scope.is_none(){
-                    ensure_pending_upload_action_clear(&self.db,&path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
+                    self.require_upload_action_clear(&path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
                         (base.kind=="dir").then_some((remote,true)))?;
                 }
                 if !local_directory_delete {
@@ -7751,6 +7812,12 @@ impl WpsSync {
                     crate::upload_source::mark_waiting(&target);
                 }
                 if first_deferred.is_none(){first_deferred=Some(error.context(format!("WPS source upload deferred: {action_path}")));}
+                continue;
+            }
+            if result.as_ref().err().is_some_and(|e|e.is::<cloudsync_workspace_state::transfer_intent::PendingTransferOverlap>()){
+                explorer.finish(&target,false,None);
+                report.retry_paths.insert(action_path.clone());report.protect_ancestors(&action_path);
+                if first_deferred.is_none(){first_deferred=result.err().map(|e|e.context(format!("WPS durable target pending: {action_path}")));}
                 continue;
             }
             let result=result.map_err(|error| if held_upload {
