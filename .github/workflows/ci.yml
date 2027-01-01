@@ -259,6 +259,15 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-namespace
+      # Windows runs only the parts that depend on the system, in a later step.
+      - name: Run the WPS suite against the loopback service
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Linux' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-loopback
+      - name: Check that the documented WPS hold still stops its tests
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Linux' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-hold
       - name: Verify standalone WPS SDK state and one-attempt deletion
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: |

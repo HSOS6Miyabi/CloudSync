@@ -30,8 +30,9 @@ if ($hosted -and $IsWindows) { $platforms += 'hosted-windows' }
 
 $table = @((Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'gated-fixtures.psd1')).Suites)
 foreach ($entry in $table) {
-    if ($entry.Platform -cnotin 'any','windows','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or !$entry.Tests -eq !$entry.Filter -or
-        ($entry.Batch -and ($entry.Runner -or $entry.Ignored -or $entry.NoCapture -or $entry.Evidence))) {
+    if ($entry.Platform -cnotin 'any','windows','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or
+        @('Tests','Filter','Except' | Where-Object { $entry[$_] }).Count -ne 1 -or ($entry.Expect -and !$entry.Tests) -or
+        ($entry.Batch -and ($entry.Runner -or $entry.Ignored -or $entry.NoCapture -or $entry.Evidence -or $entry.Expect))) {
         throw "Malformed fixture suite $($entry.Name)"
     }
 }
@@ -93,7 +94,7 @@ if (!$entries) {
     throw "Fixture suite $Suite requires platform $($known.Platform -join ' or ')"
 }
 if ($hosted -and $env:RUNNER_ARCH -cnotin 'X64','ARM64') { throw 'Unexpected hosted fixture architecture' }
-if ($List) { return @($entries | ForEach-Object { $_.Tests ?? $_.Filter }) }
+if ($List) { return @($entries | ForEach-Object { $_.Tests ?? $_.Filter ?? $_.Except }) }
 if ($Shipping) { $options += @('--release', '--features', 'cloudsync/webdav-http3') }
 
 # The restored owner must come from one of the two reviewed ACL outcomes.
@@ -121,6 +122,14 @@ function Invoke-ExactTest([hashtable]$Entry, [string]$Test) {
     $output = @(& cargo @options @($Entry.Select) $Test -- @libtest 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
+    if ($Entry.Expect) {
+        if (@($output -cmatch '^running 1 test$').Count -ne 1) { return 'the test was not executed exactly once' }
+        if ($code -eq 0) { return 'the test passes now: remove it from the expected failures' }
+        if (@($output -cmatch '^test result: FAILED\. 0 passed; 1 failed;').Count -ne 1 -or !($output -join "`n").Contains($Entry.Expect)) {
+            return "the test did not fail with: $($Entry.Expect)"
+        }
+        return
+    }
     if ($code -ne 0) { return "cargo exited with $code" }
     if (@($output -cmatch '^running 1 test$').Count -ne 1) { return 'the test was not executed exactly once' }
     if (@($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) { return 'expected 1 passed, 0 failed, 0 ignored' }
@@ -149,6 +158,24 @@ function Invoke-FilteredTests([hashtable]$Entry) {
     $count = Get-TestCount $output
     if ($code -ne 0) { return "cargo exited with $code" }
     if (!$count.Passed) { return 'no test that runs matches the filter' }
+}
+
+# --skip takes any part of a name, so a name must not cover a second test.
+function Invoke-OtherTests([hashtable]$Entry) {
+    $names = @($table | Where-Object { $_.Name -ceq $Entry.Except } | ForEach-Object { $_.Tests })
+    if (!$names) { return "the suite $($Entry.Except) lists no test" }
+    $output = @(& cargo @options @($Entry.Select) -- --list 2>&1 | ForEach-Object { $_.ToString() })
+    if ($LASTEXITCODE -ne 0) { $output | Out-Host; return 'the tests cannot be listed' }
+    $all = @($output | ForEach-Object { if ($_ -cmatch '^(\S+): test$') { $Matches[1] } })
+    foreach ($name in $names) {
+        $covered = @($all | Where-Object { $_.Contains($name) })
+        if ($covered.Count -ne 1 -or $covered[0] -cne $name) { return "$name matches $($covered.Count) tests: $($covered -join ', ')" }
+    }
+    $output = @(& cargo @options --no-fail-fast @($Entry.Select) -- --color never @($names | ForEach-Object { '--skip'; $_ }) 2>&1 | ForEach-Object { $_.ToString() })
+    $code = $LASTEXITCODE
+    $output | Out-Host
+    if ($code -ne 0) { return "cargo exited with $code" }
+    if ((Get-TestCount $output).Passed -lt 1) { return 'no test was run' }
 }
 
 # One process for every name of the entry. Returns the reason for each name that
@@ -189,9 +216,10 @@ foreach ($entry in $entries) {
             [Environment]::SetEnvironmentVariable($key, $settings[$key])
         }
         $batch = if ($entry.Batch) { Invoke-TestBatch $entry }
-        foreach ($test in @($entry.Tests ?? $entry.Filter)) {
+        foreach ($test in @($entry.Tests ?? $entry.Filter ?? "all tests except $($entry.Except)")) {
             $count++
             $reason = if ($entry.Filter) { Invoke-FilteredTests $entry }
+                elseif ($entry.Except) { Invoke-OtherTests $entry }
                 elseif ($entry.Batch) { $batch[$test] }
                 else { Invoke-ExactTest $entry $test }
             if ($reason) {
