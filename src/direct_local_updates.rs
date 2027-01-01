@@ -195,11 +195,21 @@ impl Direct {
         };
         // Never remove an uncertain stage by name. Commit the recovery
         // descriptor before moving the old file out of the live namespace.
-        ensure!(
-            db.is_autocommit(),
-            "Direct Local update requires its own durable intent"
-        );
-        ensure!(db.execute("INSERT INTO main.meta(key,value) SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM main.direct_files WHERE path=?3 AND entry=?4 AND stamp=?5 AND shard=?6) AND EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' AND value='local-updates-v1')",params![PENDING,receipt,p,original,stamp,shard])?==1,"Direct Local baseline or mode changed");
+        if !db.is_autocommit() {
+            // The mutation was never attempted; do not strand the exact held
+            // unpublished generation. No pathname-based removal.
+            sec::delete_locked(&stage).context("Direct Local update intent unavailable; owned stage retained")?;
+            anyhow::bail!("Direct Local update requires its own durable intent");
+        }
+        let reserved=db.execute("INSERT INTO main.meta(key,value) SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM main.direct_files WHERE path=?3 AND entry=?4 AND stamp=?5 AND shard=?6) AND EXISTS(SELECT 1 FROM main.meta WHERE key='direct_reverse_required_v1' AND value='local-updates-v1')",params![PENDING,receipt,p,original,stamp,shard])?;
+        // A successful statement reporting zero changes definitively did not
+        // arm the intent. On SQLite error above, or anything after a successful
+        // arm, preserve the candidate and its evidence instead.
+        if reserved==0 {
+            sec::delete_locked(&stage).context("Direct Local reservation refused; owned stage retained")?;
+            anyhow::bail!("Direct Local baseline or mode changed");
+        }
+        ensure!(reserved==1,"Direct Local update intent outcome unknown");
         owner_lease.verify(&self.owner)?;
         sec::rename_locked(old, &archive)?;
         after_archive(target)?;
@@ -367,6 +377,32 @@ mod tests {
             assert_eq!(fs::read(path.join(format!("previous-{id}")))?, prior);
         }
         Ok(())
+    }
+    #[test]
+    fn local_updates_known_unarmed_refusal_discards_only_held_candidate() -> Result<()> {
+        for upload in [false,true] {
+            let f=Fixture::new()?;let d=f.open(false)?;let base=baseline(&d)?;
+            let local=f.root.join("a");let remote=f.remote.join("files/a");
+            fs::write(if upload{&local}else{&remote},b"next")?;
+            let parent=if upload{f.remote.join("files")}else{f.root.clone()};
+            let foreign=parent.join(".cloudsync-upload-0123456789abcdef0123456789abcdef");
+            fs::write(&foreign,b"foreign")?;
+            // An actual statement with a positive zero-row outcome; no arm.
+            d.db.db.execute_batch("CREATE TEMP TRIGGER fixture_refuse_local_reservation BEFORE INSERT ON main.meta WHEN NEW.key='direct_local_update_pending_v1' BEGIN SELECT RAISE(IGNORE); END;")?;
+            let names=||->Result<std::collections::BTreeSet<std::ffi::OsString>>{Ok(fs::read_dir(&parent)?.map(|r|r.map(|e|e.file_name())).collect::<std::io::Result<_>>()?)};
+            let before=names()?;
+            let error=d.update_local_pair("a",&base, |_| anyhow::bail!("must not dispatch")).unwrap_err();
+            assert!(error.to_string().contains("baseline or mode changed"),"{error:#}");
+            assert_eq!(names()?,before);assert_eq!(fs::read(&foreign)?,b"foreign");
+            assert_eq!(fs::read(&local)?,if upload{b"next"}else{b"base"});
+            assert_eq!(fs::read(&remote)?,if upload{b"base"}else{b"next"});
+            assert_eq!(baseline(&d)?,base);
+            assert!(!d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM main.meta WHERE key=?1)",[PENDING],|r|r.get::<_,bool>(0))?);
+            d.db.db.execute_batch("DROP TRIGGER fixture_refuse_local_reservation;")?;
+            d.update_local_pair("a",&base, |_|Ok(()))?;
+            assert_eq!(fs::read(&local)?,b"next");assert_eq!(fs::read(&remote)?,b"next");
+            assert_eq!(fs::read(&foreign)?,b"foreign");
+        }Ok(())
     }
     #[test]
     fn local_updates_conflicts_and_removals_never_advance() -> Result<()> {
