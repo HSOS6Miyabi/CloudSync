@@ -159,16 +159,18 @@ pub(super) fn upload(
     digest: &str,
     settings: Option<Multipart>,
 ) -> Result<ConditionalPutOutcome> {
+    upload_buffer(op,runtime,key,Buffer::from(payload),digest,settings)
+}
+
+pub(super) fn upload_buffer(op:&Operator,runtime:&tokio::runtime::Runtime,key:&str,
+    payload:Buffer,digest:&str,settings:Option<Multipart>)->Result<ConditionalPutOutcome>{
+    let mut expected=blake3::Hasher::new();for chunk in payload.clone(){expected.update(&chunk);}
+    ensure!(expected.finalize().to_hex().as_str()==digest,"immutable member wire differs from exact plan");
     let size = payload.len() as u64;
     let plan = settings.map(|m| m.for_size(size)).transpose()?;
     let Some(plan) = plan.filter(|p| p.concurrency > 1 && size > p.part as u64) else {
-        return s3_conditional_put_owned_once(
-            op,
-            runtime,
-            key,
-            payload,
-            Some(digest.to_owned()),
-            &Condition::IfNoneMatchStar,
+        return s3_conditional_put_buffer_once_scoped(
+            op,runtime,key,payload,Some(digest.to_owned()),&Condition::IfNoneMatchStar,false,
         );
     };
     // Both callers verify the staged Vec before transferring ownership here.
@@ -179,10 +181,11 @@ pub(super) fn upload(
         op: op.clone(),
         key: key.into(),
         state: state.clone(),
-        digests: payload
-            .chunks(plan.part)
-            .map(|p| (p.len(), blake3::hash(p)))
-            .collect(),
+        digests:(0..payload.len()).step_by(plan.part).map(|start|{
+            let end=(start+plan.part).min(payload.len());
+            let mut h=blake3::Hasher::new();for chunk in payload.slice(start..end){h.update(&chunk);}
+            (end-start,h.finalize())
+        }).collect(),
     };
     let isolated = op
         .clone()
@@ -194,10 +197,9 @@ pub(super) fn upload(
             .chunk(plan.part)
             .concurrent(plan.concurrency)
             .await?;
-        let bytes = bytes::Bytes::from(payload);
-        for start in (0..bytes.len()).step_by(plan.part) {
-            let end = (start + plan.part).min(bytes.len());
-            if let Err(e) = writer.write(bytes.slice(start..end)).await {
+        for start in (0..payload.len()).step_by(plan.part) {
+            let end = (start + plan.part).min(payload.len());
+            if let Err(e) = writer.write(payload.slice(start..end)).await {
                 let _ = writer.abort().await;
                 return Err(e);
             }

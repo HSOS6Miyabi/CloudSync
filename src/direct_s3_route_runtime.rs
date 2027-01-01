@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use wps365_sdk::transform::{
-    self, CompressModeV2, DecodeStageLimits, ExpectedLogical, RcloneCrypt,
+    self, CompressModeV2, DecodeStageLimits, RcloneCrypt,
 };
 
 #[cfg(windows)]
@@ -614,7 +614,7 @@ pub struct PreparedPackMember {
     pub logical_bytes: u64,
     pub logical_blake3: String,
     pub wire_bytes: u64,
-    pub held_source_path: PathBuf,
+    pub held_source: Arc<RouteHeldSource>,
 }
 
 #[derive(Clone, Debug)]
@@ -645,7 +645,7 @@ pub struct PreparedSplitCandidate {
     pub key_version: Option<u32>,
     pub split_setting: SplitSettingV2,
     pub limits: RouteLimitsConfig,
-    pub held_source_path: PathBuf,
+    pub held_source: Arc<RouteHeldSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1234,9 +1234,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         let mut growth = 0u64;
         let mut inputs = Vec::with_capacity(group.members.len());
         for m in &group.members {
-            let bytes = fs::read(&m.held_source_path).with_context(|| {
-                format!("read held pack source {}", m.held_source_path.display())
-            })?;
+            let bytes=m.held_source.read_small(MAX_RECORD as u64)?;
             ensure!(
                 bytes.len() as u64 == m.logical_bytes
                     && hash_b3(&bytes) == m.logical_blake3,
@@ -1259,7 +1257,12 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         }
 
         let update = self.reserve_catalog_update(growth)?;
-        let (outcome, entries) = session.publish_directory_batch_with_entries(
+        let source_fence=||->Result<()>{
+            self.verify_owner_snapshot(owner)?;
+            for member in &group.members{member.held_source.verify_no_body()?;}
+            Ok(())
+        };
+        let (outcome, entries) = session.publish_directory_batch_with_entries_fenced(
             &inputs,
             group.desired_format,
             group.encrypted,
@@ -1268,6 +1271,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             &codec,
             PackFaultBoundary::None,
             Some(&self.config.policy),
+            Some(&source_fence),
         )?;
 
         match outcome {
@@ -1433,16 +1437,18 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 &file.relative_path, &file.canonical_path, &file.directory_id, &file.logical_id,
                 &file.source_identity_digest, Some(&file.logical_name),
             )?)?;
-            let outcome = session.publish_large_file_split_v4(
-                &file.held_source_path,
-                &file.logical_name,
-                transform,
-                content_key.as_ref(),
-                &split_mode,
-                limits,
-                &manifest_codec,
-                SplitFaultBoundary::None,
-            )?;
+            let held=file.held_source.clone();let open=held.clone();let guard=held.clone();
+            let expected=transform::ExpectedLogical{len:file.logical_bytes,
+                blake3:*blake3::Hash::from_hex(&file.logical_blake3)?.as_bytes()};
+            let prepared=crate::large_file_streaming_chunk::prepare_remote_split_v4(
+                &file.logical_name,expected,transform,content_key.as_ref(),&split_mode,limits,
+                &self.config.binding,&self.config.repo_id,&manifest_codec,
+                move||open.open_reader(),move||guard.verify())?;
+            ensure!(prepared.manifest().data_group.wire_bytes==file.wire_bytes,
+                "actual prepared Split wire extent differs from route measurement");
+            let check=||->Result<()>{self.verify_owner_snapshot(owner)?;held.verify_no_body()};
+            let outcome=session.publish_remote_split_v4(&prepared,limits,&manifest_codec,SplitFaultBoundary::None,&check)?;
+
 
             match outcome {
                 SplitPublishOutcome::ConflictHold {
@@ -1648,227 +1654,131 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
 // Held Local Source & Post-Transform Wire Measurement
 // ============================================================================
 
-struct HeldLocalSource {
-    relative_path: String,
-    canonical_path: String,
-    parent_dir: String,
-    directory_id: String,
-    parent_id: String,
-    logical_id: String,
-    source_identity_digest: String,
-    logical_bytes: u64,
-    logical_blake3: String,
-    held_stage_path: PathBuf,
-    /// Keeps the original local source handle open with `FILE_SHARE_READ` on
-    /// Windows so concurrent writers cannot mutate it while we route/publish.
-    _source_guard: File,
+/// Exact in-root source capability retained through dispatch. This is not a
+/// staged copy and never denies concurrent external reads/writes/deletes.
+/// The remote publisher must compare the actual consumed B3 with logical_b3
+/// and use verify() before committing the remote authenticated head.
+#[derive(Debug)]
+pub struct RouteHeldSource{
+    root:PathBuf,
+    relative:String,
+    source:crate::upload_source::StableUploadSource,
+    logical_b3:blake3::Hash,
 }
-
-#[cfg(unix)]
-fn unix_source_stamp(meta: &fs::Metadata) -> String {
-    use std::os::unix::fs::MetadataExt;
-    format!("posix:{}:{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(),
-        meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
-}
-
-#[cfg(unix)]
-fn unix_source_unchanged(file: &File, path: &Path, before: &str) -> bool {
-    let matches = |m: fs::Metadata| m.is_file() && unix_source_stamp(&m) == before;
-    file.metadata().is_ok_and(matches) && fs::symlink_metadata(path).is_ok_and(matches)
-}
-
-fn open_held_source_file(full_path: &Path) -> Result<(File, String)> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        let meta = fs::symlink_metadata(full_path)?;
-        ensure!(
-            meta.is_file()
-                && !meta.file_type().is_symlink()
-                && (meta.file_attributes() & 0x400) == 0,
-            "Direct S3 route refuses symlink/reparse or non-regular file: {}",
-            full_path.display()
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(full_path)?;
-        let opened_meta = file.metadata()?;
-        ensure!(
-            opened_meta.is_file() && (opened_meta.file_attributes() & 0x400) == 0,
-            "held source changed type on open: {}",
-            full_path.display()
-        );
-        let phys_id = crate::managed_local_security::identity(full_path, false)?;
-        Ok((file, phys_id))
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Reject symlinks at open and avoid blocking on a substituted FIFO.
-        let file = OpenOptions::new().read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(full_path)?;
-        let meta = file.metadata()?;
-        ensure!(meta.is_file(), "Direct S3 route refuses non-regular file: {}", full_path.display());
-        Ok((file, unix_source_stamp(&meta)))
-    }
-    #[cfg(not(any(unix, windows)))]
-    bail!("Direct S3 route cannot verify source identity on this platform")
-}
-
-/// Fast-path verification for an already-committed file: holds the source open
-/// (with `FILE_SHARE_READ` on Windows), verifies exact byte length, physical
-/// identity, and streaming BLAKE3 without creating or fsyncing a temp stage copy.
-fn verify_unchanged_committed_without_staging(
-    workspace_root: &Path,
-    relative_path: &str,
-    existing: &CommittedRouteRecord,
-    max_logical_bytes: u64,
-    selection_revision: u64,
-    policy_revision: u64,
-    split_revision: u64,
-) -> Result<bool> {
-    if existing.selection_revision != selection_revision
-        || existing.policy_revision != policy_revision
-        || existing.split_revision != split_revision
-    {
-        return Ok(false);
-    }
-    let full_path = workspace_root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let (mut source_file, phys_id_before) = open_held_source_file(&full_path)?;
-    let expected_len = source_file.metadata()?.len();
-    if expected_len != existing.logical_bytes || expected_len > max_logical_bytes {
-        return Ok(false);
-    }
-    let mut b3 = blake3::Hasher::new();
-    let mut buf = vec![0u8; STREAM_IO_BUF];
-    let mut total = 0u64;
-    loop {
-        let n = source_file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total = total
-            .checked_add(n as u64)
-            .context("source size overflow")?;
-        if total > expected_len {
-            return Ok(false);
-        }
-        b3.update(&buf[..n]);
-    }
-    if total != expected_len || source_file.metadata()?.len() != expected_len {
-        return Ok(false);
-    }
-    #[cfg(windows)]
-    {
-        let phys_id_after = crate::managed_local_security::identity(&full_path, false)?;
-        if phys_id_after != phys_id_before {
-            return Ok(false);
-        }
-    }
-    #[cfg(unix)]
-    if !unix_source_unchanged(&source_file, &full_path, &phys_id_before) {
-        return Ok(false);
-    }
-    Ok(b3.finalize().to_hex().as_str() == existing.logical_blake3)
-}
-
-fn hold_and_stage_local_source(
-    workspace_root: &Path,
-    stage_dir: &Path,
-    binding_digest: &str,
-    relative_path: &str,
-    max_logical_bytes: u64,
-    idx: usize,
-) -> Result<HeldLocalSource> {
-    let canonical_path = canonical_logical_path(relative_path)?;
-    let full_path = workspace_root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let (mut source_file, phys_id_before) = open_held_source_file(&full_path)?;
-    let expected_len = source_file.metadata()?.len();
-    ensure!(
-        expected_len <= max_logical_bytes,
-        "local file '{}' exceeds max_logical_bytes ({} > {})",
-        relative_path,
-        expected_len,
-        max_logical_bytes
-    );
-
-    let staged_name = format!("held-{idx:06}-{}.bin", &hash_b3(canonical_path.as_bytes())[..16]);
-    let held_stage_path = stage_dir.join(staged_name);
-    let mut staged = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&held_stage_path)?;
-
-    let mut b3 = blake3::Hasher::new();
-    let mut buf = vec![0u8; STREAM_IO_BUF];
-    let mut total = 0u64;
-    loop {
-        let n = source_file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        #[cfg(all(test, unix))]
-        if total == 0 {
-            if let Some(hook) = tests::AFTER_FIRST_READ.take() {
-                hook();
+impl RouteHeldSource{
+    fn scope(root:&Path,relative:&str)->Result<PathBuf>{
+        canonical_logical_path(relative)?;
+        let root=fs::canonicalize(root)?;
+        let mut path=root.clone();
+        let parts=relative.split('/').collect::<Vec<_>>();
+        for part in &parts[..parts.len()-1]{
+            path.push(part);
+            let m=fs::symlink_metadata(&path)?;
+            ensure!(m.is_dir()&&!m.file_type().is_symlink(),"route source ancestor not ordinary");
+            #[cfg(windows)]{
+                use std::os::windows::fs::MetadataExt;
+                ensure!(m.file_attributes()&0x400==0,"route source ancestor reparse point");
             }
         }
-        total = total
-            .checked_add(n as u64)
-            .context("source size overflow")?;
-        ensure!(total <= max_logical_bytes, "source grew past max_logical_bytes");
-        b3.update(&buf[..n]);
-        staged.write_all(&buf[..n])?;
+        path.push(parts[parts.len()-1]);
+        ensure!(fs::canonicalize(&path)?==path,"route source escaped or changed lexical scope");
+        Ok(path)
     }
-    staged.sync_all()?;
-    drop(staged);
-
-    ensure!(
-        total == expected_len && source_file.metadata()?.len() == expected_len,
-        "held local source size drifted during staging: {relative_path}"
-    );
-    #[cfg(windows)]
-    {
-        let phys_id_after = crate::managed_local_security::identity(&full_path, false)?;
-        ensure!(
-            phys_id_after == phys_id_before,
-            "held local source physical identity changed during staging: {relative_path}"
-        );
+    fn open(root:&Path,relative:&str,max:u64)->Result<Self>{
+        let root=fs::canonicalize(root)?;
+        let path=Self::scope(&root,relative)?;
+        let source=crate::upload_source::StableUploadSource::open(&path)?;
+        ensure!(source.len()<=max,"local source exceeds max_logical_bytes");
+        let mut reader=source.open_reader()?;
+        let mut hasher=blake3::Hasher::new();
+        let mut buf=vec![0u8;STREAM_IO_BUF];
+        let mut n=0u64;
+        loop{
+            let got=reader.read(&mut buf)?;
+            if got==0{break;}
+            #[cfg(all(test,unix))]
+            if n==0{if let Some(hook)=tests::AFTER_FIRST_READ.take(){hook();}}
+            n=n.checked_add(got as u64).context("source size overflow")?;
+            ensure!(n<=source.len(),"source grew during route observation");
+            hasher.update(&buf[..got]);
+        }
+        ensure!(n==source.len(),"source size changed during route observation");
+        source.verify_unchanged().context("source drifted during observation")?;
+        let out=Self{root,relative:relative.to_owned(),source,logical_b3:hasher.finalize()};
+        out.verify()?;Ok(out)
     }
+    pub fn verify(&self)->Result<()>{
+        ensure!(Self::scope(&self.root,&self.relative)?==self.source.path(),"source scope changed");
+        self.source.verify_unchanged().context("source drifted during observation")?;
+        Ok(())
+    }
+    pub fn open_reader(&self)->Result<File>{self.verify()?;Ok(self.source.open_reader()?)}
+    pub fn logical_bytes(&self)->u64{self.source.len()}
+    pub fn logical_hash(&self)->blake3::Hash{self.logical_b3}
+    pub fn verify_no_body(&self)->Result<()>{
+        self.verify()?;
+        self.source.verify_no_body_content(crate::upload_source::ContentDigest{
+            bytes:self.source.len(),blake3:*self.logical_b3.as_bytes()})?;
+        Ok(())
+    }
+    fn read_small(&self,max:u64)->Result<Vec<u8>>{
+        ensure!(self.source.len()<=max,"bounded small route source exceeded");
+        let mut bytes=Vec::new();
+        self.open_reader()?.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64==self.source.len()&&blake3::hash(&bytes)==self.logical_b3,
+            "actual route source body changed");
+        self.verify()?;Ok(bytes)
+    }
+    fn original_physical_spelling(&self)->Result<String>{
+        // Preserve the established source_identity_digest spelling; native
+        // strong identity checks are handled by StableUploadSource.
+        #[cfg(windows)]{
+            let (vol,id)=self.source.legacy_file_key().split_once(':').context("route source ID")?;
+            Ok(format!("{:08x}:{:016x}",u32::from_str_radix(vol,16)?,u64::from_str_radix(id,16)?))
+        }
+        #[cfg(unix)]{
+            use std::os::unix::fs::MetadataExt;
+            let m=self.open_reader()?.metadata()?;
+            Ok(format!("posix:{}:{}:{}:{}:{}:{}:{}",m.dev(),m.ino(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec()))
+        }
+        #[cfg(not(any(unix,windows)))]{bail!("route source physical identity unsupported")}
+    }
+}
 
-    #[cfg(unix)]
-    ensure!(
-        unix_source_unchanged(&source_file, &full_path, &phys_id_before),
-        "held local source drifted during staging: {relative_path}"
-    );
-
-    let logical_blake3 = b3.finalize().to_hex().to_string();
-    let source_identity_digest = hash_b3(
-        format!("{phys_id_before}\0{canonical_path}\0{total}\0{logical_blake3}").as_bytes(),
-    );
-    let parent_dir = parent_dir_of(&canonical_path).to_owned();
-    let directory_id = derive_directory_id(binding_digest, &parent_dir);
-    let parent_id = derive_parent_id(binding_digest, &parent_dir);
-    let logical_id = derive_logical_id(binding_digest, &canonical_path);
-
-    Ok(HeldLocalSource {
-        relative_path: relative_path.to_owned(),
-        canonical_path,
-        parent_dir,
-        directory_id,
-        parent_id,
-        logical_id,
-        source_identity_digest,
-        logical_bytes: total,
-        logical_blake3,
-        held_stage_path,
-        _source_guard: source_file,
-    })
+struct HeldLocalSource{
+    relative_path:String,canonical_path:String,parent_dir:String,
+    directory_id:String,parent_id:String,logical_id:String,source_identity_digest:String,
+    logical_bytes:u64,logical_blake3:String,source:Arc<RouteHeldSource>,
+}
+fn verify_unchanged_committed_without_staging(
+    workspace_root:&Path,relative_path:&str,existing:&CommittedRouteRecord,max_logical_bytes:u64,
+    selection_revision:u64,policy_revision:u64,split_revision:u64,
+)->Result<bool>{
+    if existing.selection_revision!=selection_revision||existing.policy_revision!=policy_revision||existing.split_revision!=split_revision{return Ok(false);}
+    let root=fs::canonicalize(workspace_root)?;
+    let path=RouteHeldSource::scope(&root,relative_path)?;
+    let source=crate::upload_source::StableUploadSource::open(&path)?;
+    if source.len()!=existing.logical_bytes||source.len()>max_logical_bytes{return Ok(false);}
+    let expected=crate::upload_source::ContentDigest{
+        bytes:existing.logical_bytes,blake3:*blake3::Hash::from_hex(&existing.logical_blake3)?.as_bytes()};
+    source.verify_no_body_content(expected)?;
+    ensure!(RouteHeldSource::scope(&root,relative_path)?==path,"source scope changed");
+    Ok(true)
+}
+fn hold_local_source(workspace_root:&Path,binding_digest:&str,relative_path:&str,max_logical_bytes:u64)->Result<HeldLocalSource>{
+    let canonical_path=canonical_logical_path(relative_path)?;
+    let source=Arc::new(RouteHeldSource::open(workspace_root,relative_path,max_logical_bytes)?);
+    let logical_bytes=source.logical_bytes();
+    let logical_blake3=source.logical_hash().to_hex().to_string();
+    let phys=source.original_physical_spelling()?;
+    source.verify()?;
+    let source_identity_digest=hash_b3(format!("{phys}\0{canonical_path}\0{logical_bytes}\0{logical_blake3}").as_bytes());
+    let parent_dir=parent_dir_of(&canonical_path).to_owned();
+    let directory_id=derive_directory_id(binding_digest,&parent_dir);
+    let parent_id=derive_parent_id(binding_digest,&parent_dir);
+    let logical_id=derive_logical_id(binding_digest,&canonical_path);
+    Ok(HeldLocalSource{relative_path:relative_path.to_owned(),canonical_path,parent_dir,directory_id,parent_id,logical_id,
+        source_identity_digest,logical_bytes,logical_blake3,source})
 }
 
 struct OwnedWireObservation {
@@ -1905,7 +1815,6 @@ fn measure_post_transform_wire(
     repo_id: &str,
     master_key: Option<&str>,
     key_params: Option<&PublicParameters>,
-    probe_dir: &Path,
 ) -> Result<OwnedWireObservation> {
     let format = compression_to_format(effective.compress);
     let encrypted = effective.content_crypt;
@@ -1934,7 +1843,7 @@ fn measure_post_transform_wire(
             held.logical_bytes
         };
         let exact_small_wire = if needs_rclone_small_bytes(wire_bytes) {
-            let plain = fs::read(&held.held_stage_path)?;
+            let plain = held.source.read_small(large_file_chunk::RCLONE_META_READ_MAX as u64)?;
             if encrypted {
                 let (master, params) = (
                     master_key.context("missing master key for encrypted small wire probe")?,
@@ -1960,54 +1869,30 @@ fn measure_post_transform_wire(
         });
     }
 
-    // Actual streaming compression measurement (O(1) bounded memory, identical codec to Split V4).
-    let compress_tmp = tempfile::Builder::new()
-        .prefix("cs-r23-wire-probe-")
-        .tempdir_in(probe_dir)?;
-    let mut reader = File::open(&held.held_stage_path)?;
-    reader.seek(SeekFrom::Start(0))?;
-    let expected_logical = ExpectedLogical {
-        len: held.logical_bytes,
-        blake3: *blake3::Hash::from_hex(&held.logical_blake3)?.as_bytes(),
-    };
-    let sdk_limits = DecodeStageLimits {
-        max_plain: limits.max_logical_bytes,
-        max_stored: limits.max_wire_bytes,
-        max_metadata: limits.max_sidecar_bytes,
-    };
-    let pair = transform::encode_rclone_pair_large_to_private_stage(
-        leaf_name_of(&held.relative_path),
-        &mut reader,
-        expected_logical,
-        compression_to_v2(effective.compress),
-        transform::WriteLevels::encoder(compression_level, compression_to_v2(effective.compress)),
-        sdk_limits,
-        compress_tmp.path(),
-    )?;
-    let compressed_len = pair.data_len;
-    let wire_bytes = if encrypted {
-        RcloneCrypt::encrypted_size(compressed_len)
-    } else {
-        compressed_len
-    };
-    let exact_small_wire = if needs_rclone_small_bytes(wire_bytes) {
-        let compressed_bytes = fs::read(pair.data_path())?;
-        if encrypted {
-            let (master, params) = (
-                master_key.context("missing master key for encrypted small wire probe")?,
-                key_params.context("missing PublicParameters")?,
-            );
-            let (crypt, _) = derive_split_content_crypt(master, params, binding_digest, repo_id)?;
-            let mut enc = Vec::new();
-            crypt.encrypt(&compressed_bytes[..], &mut enc)?;
-            Some(enc)
-        } else {
-            Some(compressed_bytes)
-        }
-    } else {
-        None
-    };
-    drop(pair);
+    // Count and hash the official codec into a bounded sink. If the rule
+    // asks to distinguish a small Rclone JSON-like payload, replay only that
+    // bounded payload into memory after its measured size is known.
+    let limits_sdk=DecodeStageLimits{max_plain:limits.max_logical_bytes,
+        max_stored:limits.max_wire_bytes,max_metadata:limits.max_sidecar_bytes};
+    let mode=compression_to_v2(effective.compress);
+    let pair=transform::plan_new_large_rclone_pair(leaf_name_of(&held.relative_path),
+        held.source.open_reader()?,held.logical_bytes,mode,
+        transform::WriteLevels::encoder(compression_level,mode),limits_sdk)?;
+    ensure!(pair.metadata_struct.blake3.as_deref()==Some(held.logical_blake3.as_str()),
+        "route codec measured a different logical body");
+    held.source.verify()?;
+    let wire_bytes=if encrypted{RcloneCrypt::encrypted_size(pair.data_len)}else{pair.data_len};
+    ensure!(wire_bytes<=limits.max_wire_bytes,"measured route wire exceeds configured bound");
+    let exact_small_wire=if needs_rclone_small_bytes(wire_bytes){
+        let mut wire=Vec::new();
+        if encrypted{
+            let (master,params)=(master_key.context("missing master key")?,key_params.context("missing key parameters")?);
+            let (crypt,_)=derive_split_content_crypt(master,params,binding_digest,repo_id)?;
+            pair.write_data(held.source.open_reader()?,&mut wire,Some(&crypt))?;
+        }else{pair.write_data(held.source.open_reader()?,&mut wire,None)?;}
+        ensure!(wire.len() as u64==wire_bytes,"small replay extent changed");
+        held.source.verify()?;Some(wire)
+    }else{None};
 
     Ok(OwnedWireObservation {
         logical_bytes: held.logical_bytes,
@@ -2318,15 +2203,6 @@ pub fn execute_opted_in_direct_s3_pass(
 
     // 4. Hold local sources, skip already-committed unchanged files, and measure
     //    ACTUAL post-transform wire lengths for pending selected files.
-    let stage_parent = inputs.state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
-    fs::create_dir_all(&stage_parent)?;
-    let stage_tmp = tempfile::Builder::new()
-        .prefix("cs-r23-pass-stage-")
-        .tempdir_in(&stage_parent)?;
-    let probe_tmp = tempfile::Builder::new()
-        .prefix("cs-r23-pass-probe-")
-        .tempdir_in(&stage_parent)?;
-
     let key_ready = attachment.has_key_ready();
     let mut outcomes: Vec<FileRouteOutcome> = Vec::new();
     let mut already_committed_files = 0usize;
@@ -2345,7 +2221,7 @@ pub fn execute_opted_in_direct_s3_pass(
 
     let mut candidates: Vec<CandidateItem> = Vec::new();
 
-    for (idx, rel_path) in inputs.observed_files.iter().enumerate() {
+    for rel_path in inputs.observed_files.iter() {
         let excluded = inputs.rules.excludes(rel_path);
         if selection.classify(rel_path, excluded) != Ok(Scope::Include) {
             // Unselected / excluded neighbor: never touched or published.
@@ -2379,13 +2255,11 @@ pub fn execute_opted_in_direct_s3_pass(
                 }
             }
         }
-        let held = match hold_and_stage_local_source(
+        let held = match hold_local_source(
             inputs.workspace_root,
-            stage_tmp.path(),
             &binding_digest,
             rel_path,
             cfg.limits.max_logical_bytes,
-            idx,
         ) {
             Ok(h) => h,
             Err(err) => {
@@ -2439,7 +2313,6 @@ pub fn execute_opted_in_direct_s3_pass(
                     &cfg.repo_id,
                     attachment.master_key.as_deref(),
                     cfg.key_params.as_ref(),
-                    probe_tmp.path(),
                 ) {
                     Ok(obs) => Some(obs),
                     Err(_) => None,
@@ -2595,7 +2468,7 @@ pub fn execute_opted_in_direct_s3_pass(
                         key_version: obs.key_version,
                         split_setting,
                         limits: cfg.limits,
-                        held_source_path: item.held.held_stage_path.clone(),
+                        held_source: item.held.source.clone(),
                     };
                     let result = attachment.adapter.publish_split_file(&owner_snapshot, &prepared);
                     if let Some(hold) = result.as_ref().err().and_then(|e| e.downcast_ref::<PackCapacityHold>()) {
@@ -2699,7 +2572,7 @@ pub fn execute_opted_in_direct_s3_pass(
                             logical_bytes: peer.held.logical_bytes,
                             logical_blake3: peer.held.logical_blake3.clone(),
                             wire_bytes: p_obs.wire_bytes,
-                            held_source_path: peer.held.held_stage_path.clone(),
+                            held_source: peer.held.source.clone(),
                         });
                     }
                     let group = PreparedPackGroup {

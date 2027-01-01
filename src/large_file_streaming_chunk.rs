@@ -820,7 +820,7 @@ fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str,
 }
 
 struct StreamingPartSlicer<'a> {
-    staged_dir: &'a Path,
+    staged_dir: Option<&'a Path>,
     role_tag: &'a str,
     wire_name: String,
     expected_wire_bytes: u64,
@@ -834,7 +834,7 @@ struct StreamingPartSlicer<'a> {
     current_part_idx: u32,
     current_part_offset: u64,
     current_part_written: u64,
-    current_file: Option<(File, String, String)>,
+    current_file: Option<(Option<File>, String, String)>,
     current_b3: blake3::Hasher,
     parts: Vec<StagedPartJournalEntry>,
     whole_written: u64,
@@ -853,6 +853,16 @@ impl<'a> StreamingPartSlicer<'a> {
         split_mode: &'a LargeSplitMode,
         limits: LargeScaleLimits,
     ) -> Result<Self> {
+        Self::new_inner(Some(staged_dir),role_tag,wire_name,expected_wire_bytes,split_mode,limits)
+    }
+
+    fn new_remote_measure(role_tag:&'a str,wire_name:String,expected_wire_bytes:u64,
+        split_mode:&'a LargeSplitMode,limits:LargeScaleLimits)->Result<Self>{
+        Self::new_inner(None,role_tag,wire_name,expected_wire_bytes,split_mode,limits)
+    }
+
+    fn new_inner(staged_dir:Option<&'a Path>,role_tag:&'a str,wire_name:String,expected_wire_bytes:u64,
+        split_mode:&'a LargeSplitMode,limits:LargeScaleLimits)->Result<Self>{
         ensure!(
             expected_wire_bytes <= limits.max_wire_bytes,
             "wire bytes {expected_wire_bytes} exceed max_wire_bytes {}",
@@ -1014,8 +1024,7 @@ impl<'a> StreamingPartSlicer<'a> {
         let idx = self.current_part_idx;
         let rel = self.part_relative_path(idx, outcome)?;
         let stage_name = format!("{}-part-{idx:05}.part", self.role_tag);
-        let stage_path = self.staged_dir.join(&stage_name);
-        let f=security::open_move_locked(&stage_path,true)?;
+        let f=self.staged_dir.map(|dir|security::open_move_locked(&dir.join(&stage_name),true)).transpose()?;
         self.current_file = Some((f, stage_name, rel));
         self.current_part_offset = self.whole_written - self.current_part_written;
         self.current_b3 = blake3::Hasher::new();
@@ -1023,13 +1032,13 @@ impl<'a> StreamingPartSlicer<'a> {
     }
 
     fn close_current_part(&mut self) -> Result<()> {
-        let Some((mut f, stage_filename, relative_path)) = self.current_file.take() else {
+        let Some((f, stage_filename, relative_path)) = self.current_file.take() else {
             return Ok(());
         };
-        f.flush()?;
-        f.sync_all()?;
-        let stage_file_id=security::locked_id(&f)?;
-        drop(f);
+        let stage_file_id=if let Some(mut f)=f{
+            f.flush()?;f.sync_all()?;
+            Some(security::locked_id(&f)?)
+        }else{None};
         let blake3 = if self.current_part_written == self.expected_wire_bytes {
             self.whole_b3.finalize()
         } else {
@@ -1042,17 +1051,13 @@ impl<'a> StreamingPartSlicer<'a> {
             offset_in_wire: self.current_part_offset,
             bytes: self.current_part_written,
             blake3,
-            stage_file_id:Some(stage_file_id),
+            stage_file_id,
         };
-        let receipt_path = self
-            .staged_dir
-            .join(format!("{}-part-{:05}.receipt.json", self.role_tag, self.current_part_idx));
-        let mut rf = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&receipt_path)?;
-        rf.write_all(&serde_json::to_vec(&entry)?)?;
-        rf.sync_all()?;
+        if let Some(dir)=self.staged_dir{
+            let receipt_path=dir.join(format!("{}-part-{:05}.receipt.json",self.role_tag,self.current_part_idx));
+            let mut rf=OpenOptions::new().write(true).create_new(true).open(&receipt_path)?;
+            rf.write_all(&serde_json::to_vec(&entry)?)?;rf.sync_all()?;
+        }
         self.parts.push(entry);
         self.current_part_idx += 1;
         self.current_part_written = 0;
@@ -1075,12 +1080,10 @@ impl<'a> StreamingPartSlicer<'a> {
                 self.current_part_offset = self.whole_written;
                 let rel = self.part_relative_path(self.current_part_idx, outcome)?;
                 let stage_name = format!("{}-part-{:05}.part", self.role_tag, self.current_part_idx);
-                let stage_path = self.staged_dir.join(&stage_name);
-                let f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&stage_path)?;
+                let f=if let Some(dir)=self.staged_dir{
+                    Some(OpenOptions::new().write(true).create_new(true)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(dir.join(&stage_name))?)
+                }else{None};
                 self.current_file = Some((f, stage_name, rel));
                 self.current_part_written = 0;
                 self.current_b3 = blake3::Hasher::new();
@@ -1101,7 +1104,7 @@ impl<'a> StreamingPartSlicer<'a> {
             if cap < self.expected_wire_bytes {
                 self.current_b3.update(slice);
             }
-            if let Some((f, _, _)) = &mut self.current_file {
+            if let Some((Some(f), _, _)) = &mut self.current_file {
                 f.write_all(slice)?;
             }
             self.current_part_written += take as u64;
@@ -1256,7 +1259,7 @@ impl Write for StreamingPartSlicer<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some((f, _, _)) = &mut self.current_file {
+        if let Some((Some(f), _, _)) = &mut self.current_file {
             f.flush()?;
         }
         Ok(())
@@ -1539,6 +1542,138 @@ fn publish_role_from_journal(
         sent_parts,
         sent_bytes,
     )))
+}
+
+
+/// Exact remote-only V4 metadata + shared replay capability. No local part
+/// inode exists, and therefore remote manifest member file IDs stay empty.
+/// The actual S3 member ETag/readback binds publication separately.
+pub(crate) struct PreparedRemoteSplitV4{
+    manifest:LargeChunkManifestV4,
+    sealed:Vec<u8>,
+    data:StagedRoleJournal,
+    sidecar:Option<StagedRoleJournal>,
+    pair:transform::PreparedRclonePairReplay,
+}
+impl PreparedRemoteSplitV4{
+    pub(crate) fn manifest(&self)->&LargeChunkManifestV4{&self.manifest}
+    pub(crate) fn sealed(&self)->&[u8]{&self.sealed}
+    pub(crate) fn start(&self)->Result<RemoteSplitReplay<'_>>{
+        Ok(RemoteSplitReplay{plan:self,data:self.pair.start()?,
+            sidecar:std::io::Cursor::new(self.pair.metadata()),next:0,data_pos:0,sidecar_pos:0})
+    }
+}
+fn remote_measure_role(name:String,len:u64,digest:blake3::Hash,role:&str,
+    mut reader:impl Read,split_mode:&LargeSplitMode,limits:LargeScaleLimits)->Result<StagedRoleJournal>{
+    let mut sink=StreamingPartSlicer::new_remote_measure(role,name,len,split_mode,limits)?;
+    // Read all the way through exact SDK EOF/source-proof receipt.
+    ensure!(io::copy(&mut reader,&mut sink)?==len,"remote wire measurement extent changed");
+    let (role,_)=sink.finish()?;
+    ensure!(role.wire_blake3==digest.to_hex().as_str()&&role.parts.iter().all(|p|p.stage_file_id.is_none()),
+        "remote wire measurement differs or ambiguously has local stage IDs");
+    Ok(role)
+}
+fn remote_group(role:&StagedRoleJournal,is_sidecar:bool)->WireGroupDescriptorV4{
+    let kind=match (is_sidecar,role.outcome){
+        (false,WireSplitOutcome::PassThrough)=>PhysicalMemberRole::DataPlain,
+        (false,_)=>PhysicalMemberRole::DataChunk,
+        (true,WireSplitOutcome::PassThrough)=>PhysicalMemberRole::SidecarPlain,
+        (true,_)=>PhysicalMemberRole::SidecarChunk,
+    };
+    let marker_kind=if is_sidecar{PhysicalMemberRole::SidecarCommitMarker}else{PhysicalMemberRole::CommitMarker};
+    let mut members=role.parts.iter().map(|p|PhysicalMemberRecord{relative_path:p.relative_path.clone(),
+        role:kind,index:Some(p.index),offset_in_wire:p.offset_in_wire,bytes:p.bytes,blake3:p.blake3.clone(),
+        win32_file_id:String::new()}).collect::<Vec<_>>();
+    members.extend(role.markers.iter().map(|m|PhysicalMemberRecord{relative_path:m.relative_path.clone(),
+        role:marker_kind,index:None,offset_in_wire:role.wire_bytes,bytes:m.raw_bytes.len() as u64,
+        blake3:m.blake3.clone(),win32_file_id:String::new()}));
+    WireGroupDescriptorV4{wire_name:role.wire_name.clone(),wire_bytes:role.wire_bytes,
+        wire_blake3:role.wire_blake3.clone(),wire_md5:role.wire_md5.clone(),wire_sha1:role.wire_sha1.clone(),
+        outcome:role.outcome,members}
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_remote_split_v4(logical_name:&str,expected:ExpectedLogical,
+    transform:CombinedTransformSpec,content_key:Option<&ContentKeyMaterial<'_>>,
+    split_mode:&LargeSplitMode,limits:LargeScaleLimits,
+    binding:&Binding,repo_id:&str,codec:&LargeChunkManifestCodecV4,
+    open:impl Fn()->Result<File>+Send+Sync+'static,
+    fence:impl Fn()->Result<()>+Send+Sync+'static)->Result<PreparedRemoteSplitV4>{
+    limits.validate()?;transform.validate()?;
+    ensure!(valid_path(logical_name)&&!logical_name.contains('/'),"invalid remote Split logical name");
+    limits.chunk_limits().leaf(logical_name)?;
+    if let LargeSplitMode::Explicit(cfg)=split_mode{cfg.validate(limits)?;}
+    ensure!(content_key.map(|k|k.key_version)==transform.key_version,"remote Split content key mismatch");
+    let sdk_limits=DecodeStageLimits{max_plain:limits.max_logical_bytes,max_stored:limits.max_wire_bytes,
+        max_metadata:limits.max_sidecar_bytes};
+    let pair=transform::prepare_rclone_pair_replay_with_dialect(logical_name,expected,
+        transform.compress,transform.compression_level,sdk_limits,content_key.map(|k|k.crypt.clone()),
+        transform::RclonePairReplayDialect::LargeOfficial,open,fence)?;
+    let compressed=transform.compress!=CompressModeV2::Off;
+    let data_base=if compressed{pair.data_name()}else{logical_name};
+    let data_name=if transform.encrypt{format!("{data_base}.bin")}else{data_base.to_owned()};
+    let data=remote_measure_role(data_name,pair.data_len(),pair.data_blake3(),"data",pair.start()?,split_mode,limits)?;
+    let sidecar=if compressed{
+        let base=pair.metadata_name();let name=if transform.encrypt{format!("{base}.bin")}else{base.to_owned()};
+        Some(remote_measure_role(name,pair.metadata().len() as u64,pair.metadata_blake3(),"sidecar",
+            pair.metadata(),split_mode,limits)?)
+    }else{None};
+    let proposal_id=PreparedStreamingProposal::reserve()?.0;
+    let manifest=LargeChunkManifestV4{version:MANIFEST_V4_VERSION,seal_key_version:codec.key_version,
+        binding:binding.clone(),repo_id:repo_id.to_owned(),proposal_id,logical_name:logical_name.to_owned(),
+        logical_bytes:pair.logical_len(),logical_blake3:pair.logical_blake3().to_hex().to_string(),
+        transform,actual_compress_mode:compressed.then(||pair.metadata_struct().mode),split_mode:split_mode.clone(),
+        data_group:remote_group(&data,false),sidecar_group:sidecar.as_ref().map(|r|remote_group(r,true))};
+    let sealed=codec.seal(&manifest,limits)?;
+    let reopened=codec.open(&sealed,limits)?;
+    ensure!(reopened==manifest,"remote Split sealed manifest readback differs");
+    Ok(PreparedRemoteSplitV4{manifest,sealed,data,sidecar,pair})
+}
+pub(crate) struct RemoteSplitReplay<'a>{
+    plan:&'a PreparedRemoteSplitV4,data:Box<dyn Read+Send>,
+    sidecar:std::io::Cursor<&'a [u8]>,next:usize,data_pos:u64,sidecar_pos:u64,
+}
+impl RemoteSplitReplay<'_>{
+    /// At most one bounded final remote member in memory, no whole role
+    /// spool. The final payload member must observe exact EOF *before* its
+    /// remote conditional PUT (the producer withholds its final bytes).
+    pub(crate) fn read_member(&mut self,expected:&PhysicalMemberRecord,max_member:u64)->Result<opendal::Buffer>{
+        let groups=&self.plan.manifest;
+        let data_n=groups.data_group.members.len();
+        let (member,role,reader,pos,side)=if self.next<data_n{
+            (groups.data_group.members.get(self.next).context("data member missing")?,
+                &self.plan.data,&mut *self.data as &mut dyn Read,&mut self.data_pos,false)
+        }else{
+            (groups.sidecar_group.as_ref().context("unexpected sidecar member")?.members
+                .get(self.next-data_n).context("sidecar member absent")?,
+                self.plan.sidecar.as_ref().context("sidecar role absent")?,
+                &mut self.sidecar as &mut dyn Read,&mut self.sidecar_pos,true)
+        };
+        ensure!(member==expected&&member.bytes>0&&member.bytes<=max_member,"remote Split member plan changed/bound");
+        let body=if matches!(member.role,PhysicalMemberRole::CommitMarker|PhysicalMemberRole::SidecarCommitMarker){
+            ensure!(*pos==role.wire_bytes&&member.offset_in_wire==*pos,"marker precedes complete payload");
+            role.markers.iter().find(|m|m.relative_path==member.relative_path)
+                .context("remote marker absent")?.raw_bytes.clone()
+        }else{
+            ensure!(member.offset_in_wire==*pos,"remote member not sequential");
+            let mut body=vec![0u8;member.bytes.try_into()?];reader.read_exact(&mut body)?;
+            *pos=pos.checked_add(member.bytes).context("remote wire extent overflow")?;
+            ensure!(*pos<=role.wire_bytes,"remote wire exceeded extent");
+            if *pos==role.wire_bytes{let mut b=[0];ensure!(reader.read(&mut b)?==0,"remote wire excess or lost EOF proof");}
+            body
+        };
+        let _=side;
+        ensure!(body.len() as u64==member.bytes&&blake3::hash(&body).to_hex().as_str()==member.blake3,
+            "actual remote member extent/BLAKE3 differs");
+        self.next+=1;Ok(opendal::Buffer::from(body))
+    }
+    pub(crate) fn finish(&mut self)->Result<()>{
+        let manifest=&self.plan.manifest;
+        let side=manifest.sidecar_group.as_ref();
+        ensure!(self.next==manifest.data_group.members.len()+side.map_or(0,|g|g.members.len())
+            &&self.data_pos==manifest.data_group.wire_bytes
+            &&self.sidecar_pos==side.map_or(0,|g|g.wire_bytes),"remote Split replay incomplete");
+        Ok(())
+    }
 }
 
 /// Stream a logical file (`>1 GiB` capable) through `Compress -> Encrypt -> Split`

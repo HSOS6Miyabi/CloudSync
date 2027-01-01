@@ -284,7 +284,7 @@ fn pack_source_rewrite_is_held_then_retried() -> Result<()> {
     assert_eq!(first.packed_files, 0, "{:?}", first.file_outcomes);
     assert!(first.file_outcomes.iter().any(|o| matches!(o, FileRouteOutcome::Held {
         relative_path, reason, ..
-    } if relative_path == "a" && reason.contains("drifted during staging"))));
+    } if relative_path == "a" && reason.contains("drifted during observation"))));
     assert!(adapter.list_committed()?.is_empty());
     assert!(adapter.open_pack_session()?.observe_remote_head_readonly()?.is_none());
     assert_eq!(pass(&adapter, &root, &files)?.packed_files, 2);
@@ -304,12 +304,12 @@ fn pack_source_path_replacement_is_held() -> Result<()> {
     fs::write(&source, b"initial")?;
     let link = root.join("link");
     std::os::unix::fs::symlink(&source, &link)?;
-    assert!(open_held_source_file(&link).is_err());
+    assert!(RouteHeldSource::open(root,"link",100).is_err());
     let replacement = root.join("other");
     fs::write(&replacement, b"changed")?;
     AFTER_FIRST_READ.set(Some(Box::new(move || fs::rename(replacement, source).unwrap())));
-    let result = hold_and_stage_local_source(root, root, &hash_b3(b"binding"), "a", 100, 1);
-    assert!(result.err().is_some_and(|e| e.to_string().contains("drifted during staging")));
+    let result = hold_local_source(root, &hash_b3(b"binding"), "a", 100);
+    assert!(result.err().is_some_and(|e| e.to_string().contains("drifted during observation")));
     Ok(())
 }
 

@@ -241,6 +241,12 @@ fn new_pack_stage(dir:&Path)->Result<tempfile::NamedTempFile>{
  }
  #[cfg(not(windows))]{Ok(tempfile::NamedTempFile::new_in(dir)?)}
 }
+struct PackAssembly{info:PackInfo,entries:Vec<Entry>,start:usize,end:usize,sealed:Vec<u8>,trailer:Vec<u8>}
+pub(crate) struct MemoryPack{info:PackInfo,parts:Vec<bytes::Bytes>}
+impl MemoryPack{
+ pub(crate) fn info(&self)->&PackInfo{&self.info}
+ pub(crate) fn parts(&self)->&[bytes::Bytes]{&self.parts}
+}
 pub struct PackBuilder{target:usize,hard:usize,dir:PathBuf,directory_data_small_test:bool}
 impl PackBuilder{
  /// Actual supported writer targets; configuration callers should use this
@@ -261,38 +267,69 @@ impl PackBuilder{
    pos=pos.checked_add(r.bytes.len()).context("Data scheduler payload overflow")?;header_estimate=header_estimate.checked_add(added).context("Data scheduler footer overflow")?;
   }ranges.push(start..records.len());Ok(ranges)
  }
- pub fn build(&self,group:Domain,records:&[Encoded],mode:GroupMode,codec:&impl RecordCodec)->Result<(Vec<Stage>,Vec<Entry>)>{
-  if records.is_empty(){return Ok((vec![],vec![]))}
+ fn plan_assemblies(&self,group:Domain,records:&[Encoded],mode:GroupMode,codec:&impl RecordCodec)->Result<Vec<PackAssembly>>{
+  if records.is_empty(){return Ok(vec![])}
   if self.directory_data_small_test{ensure!(group==Domain::Data&&matches!(mode,GroupMode::Directory),"explicit small data mode is directory-only");}else{ensure!(Self::supports_target(group,self.target),"domain-specific pack target");}
   let class=PackClass::from_record(&records[0],mode);ensure!(codec.authenticated_index(&class),"missing authenticated pack index codec");let mut seen_dirs=BTreeSet::new();let mut previous=None;let mut per_dir=BTreeMap::<String,usize>::new();
   for r in records{ensure!(class.matches(&r.identity,&r.placement),"pack authorization/policy/key/domain/placement boundary mismatch");if previous.as_ref()!=Some(&r.identity.directory_id){ensure!(seen_dirs.insert(r.identity.directory_id.clone()),"noncontiguous directory group");previous=Some(r.identity.directory_id.clone());}let bytes=per_dir.entry(r.identity.directory_id.clone()).or_default();*bytes=bytes.checked_add(r.bytes.len()).context("directory size overflow")?;}
   if let GroupMode::SmallSiblings{max_dir_bytes}=mode{ensure!(max_dir_bytes>0&&max_dir_bytes<=self.target/4&&per_dir.values().all(|n|*n<=max_dir_bytes),"siblings are not tiny");}
-  let mut stages=vec![];let mut entries=vec![];let mut stage=new_pack_stage(&self.dir)?;let mut hasher=blake3::Hasher::new();let mut pos=0usize;let mut pending=vec![];let mut header_estimate=256usize;
-  let finish=|mut stage:tempfile::NamedTempFile,mut hasher:blake3::Hasher,pos:usize,pending:&mut Vec<Entry>,stages:&mut Vec<Stage>,entries:&mut Vec<Entry>|->Result<()>{
+  let mut assemblies=vec![];let mut hasher=blake3::Hasher::new();let(mut start,mut pos)=(0usize,0usize);
+  let mut pending=vec![];let mut header_estimate=256usize;
+  let finish=|mut hasher:blake3::Hasher,start:usize,end:usize,pos:usize,pending:&mut Vec<Entry>,assemblies:&mut Vec<PackAssembly>|->Result<()>{
    if pending.is_empty(){return Ok(())}
    let header=serde_json::to_vec(&Footer{version:1,domain:group,class:class.clone(),payload_len:pos as u64,entries:pending.clone()})?;
    ensure!(header.len()<=MIB,"pack footer exceeds independent bound");
    let sealed=codec.seal_footer(&class,&header)?;ensure!(sealed.len()<=MAX_FOOTER,"sealed footer too large");
    let mut trailer=(sealed.len() as u32).to_le_bytes().to_vec();trailer.extend_from_slice(TRAILER_MAGIC);
-   let total=pos.checked_add(sealed.len()).and_then(|n|n.checked_add(trailer.len())).context("pack size overflow")?;ensure!(total<=self.hard,"footer pushes pack beyond hard limit");
-   stage.write_all(&sealed)?;stage.write_all(&trailer)?;hasher.update(&sealed);hasher.update(&trailer);
-   stage.as_file().sync_all()?;let id=hasher.finalize().to_hex().to_string();let info=PackInfo{domain:group,class:class.clone(),id:id.clone(),len:total as u64,payload_len:pos as u64};
-   for mut e in pending.drain(..){e.pack_id=id.clone();entries.push(e)}
-   #[cfg(windows)] stage.disable_cleanup(true); stages.push(Stage{info,file:Some(stage)});Ok(())
+   let total=pos.checked_add(sealed.len()).and_then(|n|n.checked_add(trailer.len())).context("pack size overflow")?;
+   ensure!(total<=self.hard,"footer pushes pack beyond hard limit");
+   hasher.update(&sealed);hasher.update(&trailer);
+   let id=hasher.finalize().to_hex().to_string();
+   let info=PackInfo{domain:group,class:class.clone(),id:id.clone(),len:total as u64,payload_len:pos as u64};
+   let mut entries=std::mem::take(pending);for e in &mut entries{e.pack_id=id.clone();}
+   assemblies.push(PackAssembly{info,entries,start,end,sealed,trailer});Ok(())
   };
-  for r in records{
+  for (i,r) in records.iter().enumerate(){
    ensure!(r.identity.domain==group,"pack domains must not mix");
    ensure!(!r.bytes.is_empty()&&r.bytes.len()<=self.hard,"record exceeds hard limit");
    let mut sample=Entry{identity:r.identity.clone(),placement:r.placement.clone(),pack_id:String::new(),offset:pos as u64,stored_len:r.bytes.len() as u64,stored_digest:hash(&r.bytes)};
    let added=serde_json::to_vec(&sample)?.len()+2;
    if !pending.is_empty()&&(header_estimate+added>MIB||pos.checked_add(r.bytes.len()).and_then(|n|n.checked_add(header_estimate+added+4096+12)).context("pack overflow")?>self.target){
-    finish(stage,hasher,pos,&mut pending,&mut stages,&mut entries)?;
-    stage=new_pack_stage(&self.dir)?;hasher=blake3::Hasher::new();pos=0;header_estimate=256;
+    finish(hasher,start,i,pos,&mut pending,&mut assemblies)?;
+    hasher=blake3::Hasher::new();start=i;pos=0;header_estimate=256;
    }
-   sample.offset=pos as u64;stage.write_all(&r.bytes)?;hasher.update(&r.bytes);pos+=r.bytes.len();
+   sample.offset=pos as u64;hasher.update(&r.bytes);pos+=r.bytes.len();
    pending.push(sample);header_estimate+=added;
   }
-  finish(stage,hasher,pos,&mut pending,&mut stages,&mut entries)?;Ok((stages,entries))
+  finish(hasher,start,records.len(),pos,&mut pending,&mut assemblies)?;Ok(assemblies)
+ }
+ pub fn build(&self,group:Domain,records:&[Encoded],mode:GroupMode,codec:&impl RecordCodec)->Result<(Vec<Stage>,Vec<Entry>)>{
+  let plans=self.plan_assemblies(group,records,mode,codec)?;
+  let(mut stages,mut entries)=(vec![],vec![]);
+  for plan in plans{
+   let mut stage=new_pack_stage(&self.dir)?;
+   for r in &records[plan.start..plan.end]{stage.write_all(&r.bytes)?;}
+   stage.write_all(&plan.sealed)?;stage.write_all(&plan.trailer)?;stage.as_file().sync_all()?;
+   #[cfg(windows)] stage.disable_cleanup(true);
+   stages.push(Stage{info:plan.info,file:Some(stage)});entries.extend(plan.entries);
+  }
+  Ok((stages,entries))
+ }
+ /// Data Pack final wire is bounded by the same 8/16/32MiB protocol
+ /// target. Move each already-encoded record into a reference-counted
+ /// segment with no disk spool or second contiguous pack allocation.
+ pub(crate) fn build_owned_data_parts(target:usize,mut records:Vec<Encoded>,codec:&impl RecordCodec)->Result<(Vec<MemoryPack>,Vec<Entry>)>{
+  ensure!(Self::supports_target(Domain::Data,target),"invalid memory Data Pack target");
+  let builder=Self{target,hard:target,dir:PathBuf::new(),directory_data_small_test:false};
+  let plans=builder.plan_assemblies(Domain::Data,&records,GroupMode::Directory,codec)?;
+  let(mut packs,mut entries)=(vec![],vec![]);
+  for plan in plans{
+   let mut parts=Vec::with_capacity(plan.end-plan.start+2);
+   for r in &mut records[plan.start..plan.end]{parts.push(bytes::Bytes::from(std::mem::take(&mut r.bytes)));}
+   parts.push(bytes::Bytes::from(plan.sealed));parts.push(bytes::Bytes::from(plan.trailer));
+   packs.push(MemoryPack{info:plan.info,parts});entries.extend(plan.entries);
+  }
+  Ok((packs,entries))
  }
 }
 pub trait PackStore{
