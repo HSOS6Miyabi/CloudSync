@@ -198,6 +198,7 @@ fn main() {
                 "native/joint_readback_shape.h",
                 "native/workspace_retirement_idle.h",
                 "native/hydration_admission.h",
+                "native/shell_hydration_folder_meter.h",
                 "native/cloud_joint_v3_production.inc",
                 "native/search_scope_readiness.h",
             ],

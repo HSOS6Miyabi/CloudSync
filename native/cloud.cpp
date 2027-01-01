@@ -21,12 +21,16 @@
 #include <condition_variable>
 #include <atomic>
 #include "hydration_admission.h"
+#include "shell_hydration_folder_meter.h"
 #include "workspace_retirement_idle.h"
 #include "search_scope_readiness.h"
 extern "C" int32_t cs_shell_register_with_outcome(const wchar_t*,const uint8_t*,uint32_t,int32_t,int32_t*,int32_t*);
 extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
 extern "C" void cs_shell_progress_reset_root(const wchar_t*) noexcept;
+extern "C" int32_t cs_shell_transfer_progress(const wchar_t*,uint64_t,uint64_t,int);
+extern "C" void* cs_begin_directory_transfer(const wchar_t*,int64_t*,uint64_t,uint64_t,uint64_t);
+extern "C" void cs_end_directory_read(void*,int64_t);
 extern "C" int32_t cs_shell_verify_and_repair_sync_root(const wchar_t*,int32_t,int32_t,int32_t*);
 extern "C" void cs_shell_notify_sync_root_tree(const wchar_t*);
 extern "C" int32_t cs_root_owned(const wchar_t*);
@@ -103,6 +107,8 @@ struct Context{
     std::mutex mutex;
     std::condition_variable drained;
     size_t active=0;
+    std::mutex folder_meter_mutex;
+    cs_hydration_folder::Meter folder_meter;
     DeferredFetch* fetches=nullptr; // intrusive list under mutex; no allocation on cancel
     // The provider's ordinary loop publishes its acknowledged pause policy.
     // New hydrate requests never wait on the loop, filesystem or read session.
@@ -461,6 +467,39 @@ struct HydrationReportScope {
         return true;
     }
 };
+// A Shell progress update is scoped to the actual directory placeholder
+// admitted under this connection. Only attribute handles; no data or recall.
+std::wstring folder_meter_path(std::wstring path){
+    if(path.rfind(L"\\\\?\\UNC\\",0)==0)path=L"\\\\"+path.substr(8);
+    else if(path.rfind(L"\\\\?\\",0)==0)path.erase(0,4);
+    for(auto& ch:path)if(ch==L'/')ch=L'\\';
+    while(path.size()>3&&path.back()==L'\\')path.pop_back();return path;
+}
+bool folder_meter_under(std::wstring const& path,std::wstring const& root){
+    if(root.empty()||path.size()<=root.size())return false;
+    return CompareStringOrdinal(path.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)==CSTR_EQUAL&&
+        (root.back()==L'\\'||path[root.size()]==L'\\');
+}
+bool folder_meter_physical(std::wstring const& path,uint64_t& volume,uint64_t& id,bool directory){
+    Handle h(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,sharing,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+    BY_HANDLE_FILE_INFORMATION f{};if(!h||!GetFileInformationByHandle(h,&f)||directory!=bool(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return false;
+    volume=f.dwVolumeSerialNumber;id=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;return volume&&id;
+}
+void publish_folder_meter(std::vector<cs_hydration_folder::Update> const& updates){
+    for(auto const& u:updates){uint64_t volume=0,id=0;if(!folder_meter_physical(u.parent.path,volume,id,true)||volume!=u.parent.volume||id!=u.parent.id)continue;
+        // Never paint 100% while a native request is still active. Final
+        // clearing is advisory only and does not claim successful delivery.
+        if(u.active&&(!u.total||u.done>=u.total))continue;
+        (void)cs_shell_transfer_progress(u.parent.path.c_str(),u.done,u.total,u.active?1:0);
+    }
+}
+struct FolderReadLease{
+    void* token=nullptr;int64_t stamp=0;
+    FolderReadLease(void* t,int64_t s):token(t),stamp(s){}
+    FolderReadLease(FolderReadLease const&)=delete;
+    FolderReadLease(FolderReadLease&& other) noexcept:token(other.token),stamp(other.stamp){other.token=nullptr;}
+    ~FolderReadLease(){if(token)cs_end_directory_read(token,stamp);}
+};
 // CF_CALLBACK_INFO and its pointers expire when the platform callback
 // returns. Own exactly the fields needed by CfExecute and pin Context until
 // the last range has either completed or been rejected.
@@ -479,6 +518,9 @@ struct DeferredFetch {
     DeferredFetch* next=nullptr;
     DWORD session=MAXDWORD;
     uint64_t activity=0,trace_id=0;
+    std::wstring folder_path;uint64_t folder_file_id=0,folder_root_id=0;
+    std::vector<FolderReadLease> folder_leases;bool folder_meter_started=false;
+    ULONGLONG last_folder_tick=0;
     // Provider-read samples and successfully published hydration progress are
     // different witnesses. CfExecute acknowledges bytes to the filter, while
     // network progress can be ahead of the verified/accepted range.
@@ -492,6 +534,13 @@ struct DeferredFetch {
         info.TransferKey=ci.TransferKey;
         info.RequestKey=ci.RequestKey;
         info.FileSize=ci.FileSize;
+        folder_file_id=uint64_t(ci.FileId.QuadPart);folder_root_id=uint64_t(ci.SyncRootFileId.QuadPart);
+        if(ci.NormalizedPath&&ci.VolumeDosName){
+            const auto n=wcsnlen_s(ci.NormalizedPath,32767),v=wcsnlen_s(ci.VolumeDosName,32767);
+            if(n&&v&&n+v<32767){folder_path.assign(ci.NormalizedPath,n);
+                if(folder_path.size()<2||folder_path[1]!=L':')folder_path=std::wstring(ci.VolumeDosName,v)+folder_path;
+                folder_path=folder_meter_path(std::move(folder_path));}
+        }
         info.CallbackContext=&ctx;
         if(ci.CorrelationVector){correlation=*ci.CorrelationVector;info.CorrelationVector=&correlation;}
         if(ci.FileIdentityLength){
@@ -527,7 +576,42 @@ struct DeferredFetch {
         next=ctx.fetches;
         ctx.fetches=this;
     }
+    void begin_folder_meter() noexcept{
+        try{
+            auto& ctx=lease.context;auto root=folder_meter_path(ctx.root_path);
+            if(!folder_file_id||!folder_root_id||!folder_meter_under(folder_path,root)||info.FileSize.QuadPart<=0)return;
+            uint64_t volume=0,file=0,rootVolume=0,rootId=0;
+            if(!folder_meter_physical(folder_path,volume,file,false)||file!=folder_file_id||
+               !folder_meter_physical(root,rootVolume,rootId,true)||rootVolume!=volume||rootId!=folder_root_id)return;
+            std::vector<cs_hydration_folder::Parent> parents;
+            auto parent=folder_path;
+            while(true){auto split=parent.find_last_of(L'\\');if(split==std::wstring::npos)break;parent.resize(split);
+                if(!folder_meter_under(parent,root))break;
+                uint64_t pv=0,pid=0;if(!folder_meter_physical(parent,pv,pid,true)||pv!=volume)break;
+                int64_t stamp=0;auto token=cs_begin_directory_transfer(parent.c_str(),&stamp,pv,pid,folder_root_id);
+                if(token){FolderReadLease guard(token,stamp);folder_leases.push_back(std::move(guard));parents.push_back({parent,pv,pid});}
+            }
+            if(parents.empty())return;
+            std::lock_guard lock(ctx.folder_meter_mutex);
+            folder_meter_started=true; // even partial allocation must be retired by destructor
+            auto updates=ctx.folder_meter.begin(reinterpret_cast<uintptr_t>(this),{folder_file_id,uint64_t(info.FileSize.QuadPart),identity},{uint64_t(range.first),uint64_t(range.last)},std::move(parents));
+            publish_folder_meter(updates);
+        }catch(...){/* No advisory failure may interrupt hydration. */}
+    }
+    void accept_folder_meter(int64_t accepted_start,int64_t accepted_end) noexcept{
+        if(!folder_meter_started)return;
+        try{auto& ctx=lease.context;std::lock_guard lock(ctx.folder_meter_mutex);
+            auto updates=ctx.folder_meter.accepted(reinterpret_cast<uintptr_t>(this),{uint64_t(accepted_start),uint64_t(accepted_end)});
+            const auto now=GetTickCount64();if(!last_folder_tick||now-last_folder_tick>=250){last_folder_tick=now;publish_folder_meter(updates);}
+        }catch(...){}
+    }
+    void finish_folder_meter() noexcept{
+        if(!folder_meter_started)return;
+        try{auto& ctx=lease.context;std::lock_guard lock(ctx.folder_meter_mutex);publish_folder_meter(ctx.folder_meter.finish(reinterpret_cast<uintptr_t>(this)));}catch(...){}
+        folder_meter_started=false;
+    }
     ~DeferredFetch(){
+        finish_folder_meter();
         retire_native(3);
         auto& ctx=lease.context;
         {
@@ -663,6 +747,7 @@ void run_fetch(void* request,int32_t cancelled) noexcept {
     auto* ci=&job->info;
     auto off=job->off;
     const auto end=job->end;
+    job->begin_folder_meter();
     if(ctx->progress)job->activity=ctx->progress(static_cast<const uint8_t*>(ci->FileIdentity),
         ci->FileIdentityLength,FetchStart,0,0,job->range.last-job->range.first);
     try{
@@ -680,8 +765,9 @@ void run_fetch(void* request,int32_t cancelled) noexcept {
             const auto hr=transfer(ci,off,n,data.data(),0);
             job->trace("transfer",off,n,hr);
             if(FAILED(hr))return;
-            off+=n;
+            const auto accepted_start=off;off+=n;
             job->delivered=off;
+            job->accept_folder_meter(accepted_start,off);
             job->trace("accepted",job->range.completed(off),job->range.last-job->range.first,hr);
             job->report(off,true);
         }
