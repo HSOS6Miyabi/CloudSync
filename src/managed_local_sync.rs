@@ -442,9 +442,11 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let f=security::wps_replace_directory_lease(p)?;
    ensure!(security::identity(p,true)?==id&&security::wps_replace_directory_acl(&f)?==acl,"history parent changed");Ok(f)
   }
-  fn history_rename(&self,path:&str,phase:ReplacementRenamePhase,f:&std::fs::File,to:&Path,parent:&std::fs::File,id:&str,full:&str,acl:&str,parent_id:&str,parent_acl:&str)->Result<()>{
+  fn history_rename(&self,path:&str,phase:ReplacementRenamePhase,f:&std::fs::File,from:&Path,to:&Path,parent:&std::fs::File,id:&str,full:&str,acl:&str,parent_id:&str,parent_acl:&str)->Result<()>{
    ensure!(security::full_file_identity_handle(f)?==full,"history native generation changed");
    self.authority.work_ok()?;
+   // Same held object must still occupy the expected source path immediately before dispatch. This shortens, not eliminates, the shared-delete TOCTOU.
+   security::locked_path_matches(f,from)?;
    security::rename_into_verified_directory(f,parent,to.file_name().context("history leaf")?,id,acl,parent_id,Some(parent_acl))?;
    security::locked_path_matches(f,to)?;
    ensure!(security::full_file_identity_handle(f)?==full&&security::identity(to.parent().context("history parent")?,true)?==parent_id,"history rename postcondition unconfirmed");
@@ -480,6 +482,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     db.update_pending(r,&current)?;
    }
    let mut history=if missing(&archive){
+    let old_gate=cloudsync_transfer_io::source::StableSource::open(&quarantine)?;
     let mut f=match old.take(){Some(f)=>f,None=>security::open_history_move_file(&quarantine)?};
     parents.verify_leaf(&quarantine,&f)?;
     let acl=security::acl_fingerprint_handle(&f)?;
@@ -487,12 +490,17 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     Self::history_check(&mut f,&a.original_id,&h.old_full_id,&acl,&r.before)?;
     parents.verify_leaf(&dest,&next)?;Self::history_check(&mut next,id,full,&a.fingerprint,&r.after)?;
     source.verify_unchanged()?;
-    let old_gate=cloudsync_transfer_io::source::StableSource::open(&quarantine)?;old_gate.verify_unchanged()?;drop(old_gate);
+    let archive_fence=old_gate.acquire_replacement_write_fence()?;
+    security::locked_path_matches(&f,&quarantine)?;
     security::history_acl_apply(&f,&h.acl)?;
     #[cfg(test)] Self::fixture_history_phase(&r.path,ReplacementRenamePhase::AfterHistoryAcl)?;
-    Self::history_check(&mut f,&a.original_id,&h.old_full_id,&h.acl.archive_acl,&r.before)?;
+    // DACL change is intentional; recheck exact metadata here, full B3 after releasing short fence below.
+    ensure!(security::locked_id(&f)?==a.original_id&&security::full_file_identity_handle(&f)?==h.old_full_id,"old native generation changed in ACL transition");
+    security::history_acl_verify(&f,&h.acl)?;
     db.check_history_dirs()?;
+    security::locked_path_matches(&f,&quarantine)?;
     security::rename_into_verified_directory(&f,&history_parent,archive.file_name().context("history leaf")?,&a.original_id,&h.acl.archive_acl,&h.history_parent_id,Some(&h.history_parent_acl))?;
+    drop(archive_fence);drop(old_gate);
     #[cfg(test)] Self::fixture_history_phase(&r.path,ReplacementRenamePhase::AfterHistoryArchive)?;
     f
    }else{
@@ -526,15 +534,20 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let parent=Self::history_parent(&dest,&a.parent_id,&h.workspace_parent_acl)?;
    let parents=self.ack_parent(r,&dest)?;
    if missing(&dest)&&!missing(&quarantine){
+    let rollback_source=cloudsync_transfer_io::source::StableSource::open(&quarantine)?;
     let mut old=security::open_history_move_file(&quarantine)?;
     parents.verify_leaf(&quarantine,&old)?;
     Self::history_check(&mut old,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
-    self.history_rename(&r.path,ReplacementRenamePhase::RecoverOriginal,&old,&dest,&parent,&a.original_id,&h.old_full_id,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
+    let rollback_fence=rollback_source.acquire_replacement_write_fence()?;
+    self.history_rename(&r.path,ReplacementRenamePhase::RecoverOriginal,&old,&quarantine,&dest,&parent,&a.original_id,&h.old_full_id,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
+    drop(rollback_fence);
    }else if !missing(&dest)&&missing(&quarantine){
     let stable=crate::upload_source::StableUploadSource::open(&dest)?;
     let mut old=stable.open_reader()?;
     Self::history_check(&mut old,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
     stable.verify_unchanged()?;
+    // Busy retains even the already verified stage; do not recreate on every retry.
+    drop(stable.acquire_replacement_write_fence()?);
    }else{return Ok(false)}
    if !missing(&stage){
     let mut f=security::open_move_locked(&stage,false)?;
@@ -547,6 +560,9 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   fn remote_replace_from(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str,stop_after_move:bool,write_next:impl FnOnce(&mut std::fs::File)->Result<()>)->Result<bool>{
    let dest=workspace_target(&self.authority,path,false)?;
    let stable=crate::upload_source::StableUploadSource::open(&dest)?;
+   // A short preflight avoids decoding a whole new candidate when an
+   // existing writer already forbids destructive replacement. Release before any read/decode.
+   drop(stable.acquire_replacement_write_fence()?);
    let private_original=security::private_file(&dest).is_ok();
    let mut original=security::open_history_move_file(&dest)?;
    let original_id=security::locked_id(&original)?;
@@ -583,13 +599,15 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    db.check_history_dirs()?;ensure!(missing(&db.archive(&r))&&missing(&quarantine),"history namespace changed");
    stable.verify_unchanged()?;
    #[cfg(test)] Self::fixture_history_phase(path,ReplacementRenamePhase::BeforeOldMove)?;
-   self.history_rename(path,ReplacementRenamePhase::Quarantine,&original,&quarantine,&parent,&a.original_id,&h.old_full_id,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
-   drop(stable);Self::history_check(&mut original,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
+   // The only user-visible write exclusion is around the final old-name move; existing readers/share-delete remain compatible.
+   let replacement_fence=stable.acquire_replacement_write_fence()?;
+   self.history_rename(path,ReplacementRenamePhase::Quarantine,&original,&dest,&quarantine,&parent,&a.original_id,&h.old_full_id,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
+   drop(replacement_fence);drop(stable);Self::history_check(&mut original,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
    if stop_after_move{return Ok(false)}
    let prior=r.clone();r.acl.as_mut().unwrap().history_move.as_mut().unwrap().phase=HistoryMovePhase::PublishDispatched;
    db.update_pending(&prior,&r)?;
    let(a,h)=Self::history_plan(&r,db)?;
-   self.history_rename(path,ReplacementRenamePhase::Publish,&next,&dest,&parent,a.stage_id.as_deref().context("stage id")?,h.stage_full_id.as_deref().context("stage native id")?,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
+   self.history_rename(path,ReplacementRenamePhase::Publish,&next,&stage,&dest,&parent,a.stage_id.as_deref().context("stage id")?,h.stage_full_id.as_deref().context("stage native id")?,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
    // Exclusive stage handle ceases as soon as user-visible publication succeeds.
    drop(next);let source=crate::upload_source::StableUploadSource::open(&dest)?;let next=source.open_reader()?;
    self.complete_history_move(db,&r,&source,next,Some(original))
@@ -1258,6 +1276,38 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
       ensure!(value.len==new.size&&blake3::Hash::from_bytes(value.blake3).to_hex().as_str()==new.digest,"fixture remote changed");Ok(())
    })?,"fixture interruption");
    let dest=workspace_target(&self.authority,path,false)?;ensure!(!dest.exists(),"fixture expected moved source");Ok(())
+  }
+  /// Synthetic regression only: writer arrives after a full verified candidate
+  /// was decoded. No old/new data may move while that writer remains.
+  pub fn fixture_history_late_writer(&self,path:&str)->Result<serde_json::Value>{
+   let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;
+   let cat=self.sync_catalog()?;let remote=cat.file_by_path(path).context("fixture remote")?;let new=remote_identity(&remote);
+   let dest=workspace_target(&self.authority,path,false)?;let old_id=security::identity(&dest,false)?;
+   let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+   let mut late_writer=None;
+   let result=self.remote_replace_from(&mut db,path,&old,&new,&remote.id,false,|output|{
+    let value=object.read_current_into(&remote.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),output)?;
+    ensure!(value.len==new.size&&blake3::Hash::from_bytes(value.blake3).to_hex().as_str()==new.digest,"fixture remote changed");
+    // Normal compatible write handle. Does not actually mutate the source.
+    late_writer=Some(fs::OpenOptions::new().write(true).open(&dest)?);Ok(())
+   });
+   let error=result.err().context("fixture writer did not prevent old rename")?;
+   ensure!(matches!(error.downcast_ref::<crate::upload_source::UploadSourceError>(),Some(crate::upload_source::UploadSourceError::Busy)),"fixture did not return sharing Busy: {error:#}");
+   let rows=db.pendings()?;ensure!(rows.len()==1,"fixture missing exact pending candidate");let row=&rows[0];
+   let(a,h)=Self::history_plan(row,&db)?;
+   ensure!(h.phase==HistoryMovePhase::Planned,"fixture destructive phase unexpectedly dispatched");
+   let(_,stage,q)=self.inherited_paths(&db,row)?;
+   ensure!(security::identity(&dest,false)?==old_id&&identity_path(&dest)?==old&&
+       security::identity(&stage,false)?==a.stage_id.as_deref().context("fixture stage id")?&&identity_path(&stage)?==new&&!q.exists()&&!db.archive(row).exists(),"fixture initial HOLD witness changed");
+   let stage_full=security::full_file_identity_handle(&fs::File::open(&stage)?)?;
+   let result=self.recover_pending(&mut db,row);
+   let recovery_error=result.err().context("fixture busy recovery discarded candidate")?;
+   ensure!(matches!(recovery_error.downcast_ref::<crate::upload_source::UploadSourceError>(),Some(crate::upload_source::UploadSourceError::Busy)),"fixture recovery not Busy: {recovery_error:#}");
+   ensure!(db.pendings()?.len()==1&&security::identity(&dest,false)?==old_id&&
+      security::full_file_identity_handle(&fs::File::open(&stage)?)?==stage_full&&identity_path(&stage)?==new&&!q.exists()&&!db.archive(row).exists(),"fixture busy retry lost physical stage");
+   drop(late_writer.take());
+   ensure!(self.recover_pending(&mut db,row)?&&db.pendings()?.is_empty()&&security::identity(&dest,false)?==old_id&&identity_path(&dest)?==old&&!stage.exists()&&!q.exists(),"fixture released writer rollback not safe");
+   Ok(serde_json::json!({"late_writer_holds":true,"busy_recovery_preserved_stage":true,"released_writer_rollback":true,"stage_full_id":stage_full}))
   }
   pub fn fixture_interrupt_managed_update(&self,path:&str)->Result<()>{self.fixture_interrupt_inherited_update(path)}
   pub fn fixture_interrupt_legacy_update(&self,path:&str)->Result<()>{

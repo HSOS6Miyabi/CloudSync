@@ -156,6 +156,14 @@ impl fmt::Debug for StableSource{
             .field("scope",&self.scope.as_ref().map(|s|s.kind)).field("caller_path",&self.caller_path).finish_non_exhaustive()
     }
 }
+/// A tiny final destructive-replacement sharing fence, never an upload lock.
+/// Readers and FILE_SHARE_DELETE remain permitted. Existing data writers
+/// cause Busy; a new writer cannot acquire write-data access only while this
+/// handle is alive. Hold solely across an immediately dispatched,
+/// identity-bound atomic rename/metadata transition; no body read, transfer,
+/// digest, retry delay or remote I/O while held. Dropping it restores ordinary
+/// shared R/W/D admission. This type intentionally exposes no data handle.
+pub struct ReplacementWriteFence<'a>{_handle:File,_source:&'a StableSource}
 impl StableSource{
     pub fn open(path:&Path)->Result<Self>{Self::open_inner(path,None,false)}
     /// Legacy standalone SDK: the caller explicitly supplied this ordinary
@@ -286,6 +294,36 @@ impl StableSource{
         self.verify_unchanged_inner()
     }
     pub fn verify_unchanged(&self)->Result<()>{self.verify_unchanged_inner()}
+    /// Qualify a still-current physical object for a destructive local name
+    /// switch, not for upload/read access. Caller already consumed/verified
+    /// the bytes, holds required parent/path authority and must drop this
+    /// fence immediately after the atomic namespace operation. Windows
+    /// sharing is the actual kernel write-access witness; no PID guessing.
+    #[cfg(windows)]
+    pub fn acquire_replacement_write_fence(&self)->Result<ReplacementWriteFence<'_>>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_NO_RECALL,FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ,FILE_SHARE_DELETE,
+        };
+        self.verify_unchanged_inner()?;
+        // Request read-data rights so the kernel actually participates in
+        // share checks; attribute-only opens can bypass them.
+        let handle=OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL)
+            .open(&self.path).map_err(map_io)?;
+        self.check_identity(&handle)?;
+        self.check_scope(&handle)?;
+        self.check_identity(&self.held)?;
+        self.check_usn()?;
+        self.check_identity(&reopen_current(&self.path,false)?)?;
+        Ok(ReplacementWriteFence{_handle:handle,_source:self})
+    }
+    #[cfg(not(windows))]
+    pub fn acquire_replacement_write_fence(&self)->Result<ReplacementWriteFence<'_>>{
+        Err(UploadSourceError::Unknown("destructive replacement write fence unsupported".into()))
+    }
     /// Lightweight in-flight block fence, not an admission or commit check.
     /// It verifies exact current/held native identity and metadata without a
     /// fresh data-access probe or a provider/root query per small block.
@@ -755,4 +793,27 @@ mod tests {
         assert!(deferred_error(&io::Error::new(io::ErrorKind::WouldBlock,"network")).is_none());
         assert!(matches!(deferred_error(&UploadSourceError::Changed),Some(UploadSourceError::Changed)));
     }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn replacement_write_fence_compatible_upload_and_reader_but_existing_writer_busy(){
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+    const ALL:u32=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE;
+    let d=tempfile::tempdir().unwrap();let path=d.path().join("owned-fence.bin");
+    std::fs::write(&path,b"owned synthetic data").unwrap();
+    let writer=OpenOptions::new().write(true).share_mode(ALL).open(&path).unwrap();
+    let source=StableSource::open(&path).unwrap();
+    assert!(source.open_reader().is_ok(),"compatible upload must keep working");
+    assert!(matches!(source.acquire_replacement_write_fence(),Err(UploadSourceError::Busy)));
+    drop(writer);
+    let reader=OpenOptions::new().read(true).share_mode(ALL).open(&path).unwrap();
+    let source=StableSource::open(&path).unwrap();
+    let fence=source.acquire_replacement_write_fence().unwrap();
+    assert!(OpenOptions::new().read(true).share_mode(ALL).open(&path).is_ok());
+    assert_eq!(OpenOptions::new().write(true).share_mode(ALL).open(&path).unwrap_err().raw_os_error(),Some(32));
+    drop(fence);
+    assert!(OpenOptions::new().write(true).share_mode(ALL).open(&path).is_ok());
+    drop(reader);
 }

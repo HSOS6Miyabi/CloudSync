@@ -5,7 +5,7 @@
 //! Explorer waiting status; no provider-specific policy lives in the SDK.
 use std::{collections::HashMap,fs::File,path::{Path,PathBuf},sync::{LazyLock,Mutex}};
 use cloudsync_transfer_io::source::{StableSource,SpecialKind,Result,deferred_error};
-pub use cloudsync_transfer_io::source::{UploadSourceError,is_deferred,ActualConsumedContent,ContentDigest,ContentProofMode,ContentProofObserver,SourceGenerationToken};
+pub use cloudsync_transfer_io::source::{UploadSourceError,is_deferred,ActualConsumedContent,ContentDigest,ContentProofMode,ContentProofObserver,SourceGenerationToken,ReplacementWriteFence};
 
 // Waiting can be reported before an upload is planned. If the subsequent
 // scan sees identical content, no upload admission will otherwise clear it.
@@ -144,6 +144,9 @@ impl StableUploadSource{
     pub fn modified_ns(&self)->u64{self.source.modified_ns()}
     pub fn open_reader(&self)->Result<File>{self.publish_busy(self.source.open_reader())}
     pub fn verify_unchanged(&self)->Result<()>{self.publish_busy(self.source.verify_unchanged())}
+    /// Short final incoming local destructive-rename fence. Never a
+    /// body-transfer lock or an implicit upload badge on an incoming replacement.
+    pub fn acquire_replacement_write_fence(&self)->Result<ReplacementWriteFence<'_>>{self.source.acquire_replacement_write_fence()}
     pub fn verify_identity_only(&self)->Result<()>{self.source.verify_identity_only()}
     pub fn verify_consumed_content(&self,mode:ContentProofMode,witness:ActualConsumedContent)->Result<()>{self.publish_busy(self.source.verify_consumed_content(mode,witness))}
     pub fn verify_no_body_content(&self,expected:ContentDigest)->Result<()>{self.publish_busy(self.source.verify_no_body_content(expected))}
