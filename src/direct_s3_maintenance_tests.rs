@@ -870,6 +870,9 @@ fn an_unknown_head_result_pauses_uploads_and_says_why() -> Result<()> {
         d.pass()?;
         d.write("docs/a", "a2")?;
         d.write("docs/b", "b2")?;
+        // A refused attempt leaves its manifest under the same generation.
+        fail_put(&oracle, "/head", 403, false);
+        assert!(d.pass().is_err());
         fail_put(&oracle, "/head", status, false);
         let first = format!("{:#}", d.pass().unwrap_err());
         let puts = oracle.lock().unwrap().pack_puts;

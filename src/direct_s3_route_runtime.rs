@@ -1374,7 +1374,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             let session = self.open_pack_session()?;
             let status = session.reopen_inspect_and_confirm(codec)?;
             if !matches!(status, PackReopenStatus::CleanIdle { .. }) {
-                return Ok(Some(session.hold_text(&status)));
+                return Ok(Some(session.hold_text(&status)?));
             }
         }
         #[cfg(windows)]

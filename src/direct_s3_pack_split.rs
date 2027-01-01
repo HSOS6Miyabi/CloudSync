@@ -2244,14 +2244,23 @@ impl DirectS3DataPackSession {
     }
 
     /// Explains to the user a publication that is not settled.
-    pub(crate) fn hold_text(&self, status: &PackReopenStatus) -> String {
-        let proven = matches!(status, PackReopenStatus::HeldMultiHeadConflict { .. }
-            | PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending { .. });
+    pub(crate) fn hold_text(&self, status: &PackReopenStatus) -> Result<String> {
+        let proven = match status {
+            PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending { .. } => true,
+            // An earlier refused attempt can leave another manifest of the same
+            // generation. Only a head that moved on proves something.
+            PackReopenStatus::HeldMultiHeadConflict { remote_head_generation, .. } => {
+                let (intent, _) =
+                    read_json_bounded::<PackJournalIntent>(&self.active_intent_path(), S3_PREVIEW_MANIFEST_MAX)?;
+                *remote_head_generation >= intent.next_generation
+            }
+            _ => false,
+        };
         let marker = self.active_head_dispatched_path();
         if proven || !marker.exists() {
-            return format!("an upload of packed files was interrupted; the next sync settles it [{status:?}]");
+            return Ok(format!("an upload of packed files was interrupted; the next sync settles it [{status:?}]"));
         }
-        format!("{} [{status:?}]", unknown_head_text(&marker))
+        Ok(format!("{} [{status:?}]", unknown_head_text(&marker)))
     }
 
     /// Ends an interrupted publication once the remote head proves its outcome.
