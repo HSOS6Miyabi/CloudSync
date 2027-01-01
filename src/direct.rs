@@ -301,20 +301,26 @@ impl DirectUploadInput {
         Ok(Some((codec.into(),crate::ordinary_file::Identity{size,digest})))
     }
 }
-// Observe the exact predecessor of an ordinary FTP/FTPS pending file
-// publication before any remote stage or rename. Standard FTP has no CAS;
-// this detects pre-existing divergence, never promises a conditional update.
-fn verify_ftp_file_predecessor(store:&Store,dest:&str,old:&Entry,p:&str)->Result<()>{
-    if old.exists(){
-        ensure!(old.kind=="file"&&old.valid(),"invalid Direct FTP file baseline: {p}");
-        let actual=store.copy_full_checked(dest,old.size,&mut std::io::sink())
-            .with_context(||format!("Direct cannot verify previous FTP file: {p}"))?;
-        ensure!(actual.size==old.size&&actual.digest==old.hash,"Direct remote content conflict: {p}");
-    }else{
-        ensure!(old.valid(),"invalid Direct FTP absent baseline: {p}");
-        ensure!(store.stat_dir_or_file(dest)?.is_none(),"Direct remote create conflict: {p}");
-    }
-    Ok(())
+// Observe what an ordinary pending file publication would replace, before any
+// remote stage or rename. This detects existing divergence; it is not a
+// conditional update. `true`: the destination already holds exactly the new
+// content, because a run ended between publishing it and recording it here.
+// Only one-way mode owns its destination, so only there that is no conflict.
+fn already_published(mode:DirectMode,store:&Store,dest:&str,old:&Entry,new:&Entry,p:&str)->Result<bool>{
+    ensure!(old.valid()&&(!old.exists()||old.kind=="file"),"invalid Direct file baseline: {p}");
+    let conflict=if old.exists(){"content"}else{"create"};
+    let at=if old.exists(){store.stat(dest)}else{store.stat_dir_or_file(dest)}
+        .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
+    let Some(at)=at else{
+        ensure!(!old.exists(),"Direct remote file is missing: {p}");
+        return Ok(false)
+    };
+    ensure!(at.file&&((old.exists()&&at.size==old.size)||at.size==new.size),"Direct remote {conflict} conflict: {p}");
+    let actual=store.copy_full_checked(dest,at.size,&mut std::io::sink())
+        .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
+    if old.exists()&&actual.size==old.size&&actual.digest==old.hash{return Ok(false)}
+    ensure!(mode==DirectMode::OneWay&&actual.size==new.size&&actual.digest==new.hash,"Direct remote {conflict} conflict: {p}");
+    Ok(true)
 }
 // An acknowledged standard FTP rename is not a verified final target.
 // Read the complete actual published ordinary file before advancing the Direct
@@ -469,6 +475,11 @@ impl Direct{
     }
     fn open_mode_owned(w:Workspace,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode,family:Option<&crate::processor_family_gate::VerifiedProcessorFamily>)->Result<Self>{
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
+        let never_used=preflight.never_used();
+        // One-way sync compares again with the local files, which alone count. In
+        // two-way sync an old entry can turn a restored file into a deletion.
+        ensure!(mode!=DirectMode::Bidirectional||!preflight.older(),
+            "the Direct index has lost its latest entries; two-way sync could delete files, so nothing was changed");
         match family{Some(verified)=>preflight.verify_locked_registered(&w,config,verified)?,None=>preflight.verify_locked(&w)?};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
@@ -496,6 +507,9 @@ impl Direct{
         let workspace_preflight_us=gap_lap(&mut at);
         let store=config.open_direct()?;
         store.check_disjoint(&w.root,&w.state)?;
+        // Before the empty index gets an epoch of its own: an owner here means
+        // that this or another workspace already worked with the storage.
+        if never_used{ensure!(store.stat(OWNER)?.is_none(),StartupIssue::DestinationOwnedElsewhere);}
         let store_overlap_us=gap_lap(&mut at);
 
         let db=Index::open(&w.state.join("direct.db"),&w.root)?;
@@ -1179,24 +1193,18 @@ impl Direct{
                 // Check only the pending file predecessor, not every remote file.
                 // As with the HTTP check, this detects existing divergence; it
                 // is not an atomic conditional replacement or reverse-sync proof.
-                if matches!(&self.store,Store::Local(_))&&old.kind=="file"{
-                    ensure!(old.valid(),"invalid Direct Local file baseline: {p}");
-                    let (exp_size,exp_digest)=prior_wire.as_ref().map(|(_,id)|(id.size,id.digest.as_str())).unwrap_or((old.size,old.hash.as_str()));
-                    let actual=self.store.copy_full_checked(&dest,exp_size,&mut std::io::sink())
-                        .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
-                    ensure!(actual.digest==exp_digest,"Direct remote content conflict: {p}");
-                }
                 // FTP/FTPS verified upload stages do not qualify the previous
                 // destination. Observe file replacements and first creates
                 // even when the optional pass-wide Stat scan is disabled.
                 // Existing explicit directory-to-file removal is a separate
                 // path with its existing deletion guard; do not reclassify it.
-                if matches!(&self.store,Store::Ftp(_))&&(old.kind=="file"||!old.exists()){
+                let published=if (matches!(&self.store,Store::Local(_))&&old.kind=="file")
+                    ||(matches!(&self.store,Store::Ftp(_))&&(old.kind=="file"||!old.exists())){
                     let check_old=if let Some((_,id))=&prior_wire{
                         Entry{kind:"file".into(),size:id.size,hash:id.digest.clone(),..old.clone()}
                     }else{old.clone()};
-                    verify_ftp_file_predecessor(&self.store,&dest,&check_old,p)?;
-                }
+                    already_published(self.mode,&self.store,&dest,&check_old,&wire_entry,p)?
+                }else{false};
                 // Keep the verified staged bytes alive before removing the old
                 // remote directory. Failed source verification must not mutate it.
                 if type_changed&&old.kind=="dir"{
@@ -1204,7 +1212,8 @@ impl Direct{
                     at=gap.is_some().then(std::time::Instant::now);
                 }
                 progress=Some(crate::transfer::FileProgress::start(&self.w.root,p,true,wire_entry.size,Some(&e.file_key)));
-                if self.store.is_webdav(){
+                if published{src.held.verify_unchanged()?;}
+                else if self.store.is_webdav(){
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
                     let expected=crate::ordinary_file::Identity{size:wire_entry.size,digest:wire_entry.hash.clone()};
                     let stage=if let Some(wire)=src.wire.take(){
@@ -2355,9 +2364,10 @@ mod tests{
         assert_eq!(prior.len(),divergent.len());
         let old=Entry{kind:"file".into(),hash:blake3::hash(prior).to_hex().to_string(),size:prior.len() as u64,..Entry::default()};
         let missing=Entry::default();
-        let check=|old:&Entry|verify_ftp_file_predecessor(&store,"files/item.bin",old,"item.bin");
+        let new=Entry{hash:blake3::hash(b"owned next content").to_hex().to_string(),size:18,..old.clone()};
+        let check=|old:&Entry|already_published(DirectMode::OneWay,&store,"files/item.bin",old,&new,"item.bin");
         fs::write(&target,prior)?;
-        check(&old)?;
+        assert!(!check(&old)?);
         assert_eq!(fs::read(&target)?,prior);
         fs::write(&target,divergent)?;
         let held=check(&old).expect_err("same-size pre-existing divergence must HOLD");
@@ -3415,6 +3425,33 @@ mod tests{
         }
     }
     #[test]
+    fn an_upload_that_was_not_recorded_is_recorded_by_the_next_start()->Result<()>{
+        // One file takes the single route, three take the parallel one.
+        for (count,known) in [(1,true),(3,true),(1,false),(3,false)]{
+            let t=tempfile::tempdir()?;
+            let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+            fs::create_dir(&root)?;
+            let names:Vec<_>=(0..count).map(|n|format!("f{n}")).collect();
+            fs::write(root.join("kept"),b"kept")?;
+            if known{for n in &names{fs::write(root.join(n),b"old")?;}}
+            let cfg=local_config(&remote);
+            let mut d=Direct::open(&root,&state,&cfg,true,false,false)?;
+            d.sync(true)?;d.sync(true)?;drop(d);
+            // The process ended after the rename and before the index commit.
+            for n in &names{fs::write(root.join(n),b"new content")?;fs::write(remote.join("files").join(n),b"new content")?;}
+            let before=names.iter().map(|n|Ok(fs::metadata(remote.join("files").join(n))?.modified()?)).collect::<Result<Vec<_>>>()?;
+            let mut d=Direct::open(&root,&state,&cfg,false,false,false)?;
+            d.sync(true)?;d.sync(true)?;
+            assert_eq!(pending_count(&d),0);
+            let after=names.iter().map(|n|Ok(fs::metadata(remote.join("files").join(n))?.modified()?)).collect::<Result<Vec<_>>>()?;
+            if known||cfg!(windows){assert_eq!(before,after,"published twice");}
+            // The recorded state is usable: the next change goes up as usual.
+            fs::write(root.join("f0"),b"third")?;d.sync(true)?;
+            assert_eq!(fs::read(remote.join("files/f0"))?,b"third");
+        }
+        Ok(())
+    }
+    #[test]
     fn direct_local_replacement_preserves_same_stat_peer_edit()->Result<()>{
         for check_remote in [false,true]{
             let t=tempfile::tempdir()?;
@@ -3548,8 +3585,18 @@ mod tests{
         assert!(failed.sync(true).is_err());failed.publication_before_commit=None;
         assert!(baseline_paths(&failed).is_empty());assert!(pending_count(&failed)>0);
         assert_eq!(fs::read(v2.join("files/unacked.txt")).unwrap(),b"unacknowledged");
-        assert!(failed.sync(true).is_err()); // no path adoption or overwrite on retry
+        // Other bytes at the destination are neither overwritten nor recorded.
+        fs::write(v2.join("files/unacked.txt"),b"someone else's").unwrap();
+        assert!(failed.sync(true).is_err());
         assert!(baseline_paths(&failed).is_empty());assert!(pending_count(&failed)>0);
+        assert_eq!(fs::read(v2.join("files/unacked.txt")).unwrap(),b"someone else's");
+        // Exactly the pending bytes are recorded, but without a proof of
+        // origin: a later local deletion never removes that file.
+        fs::write(v2.join("files/unacked.txt"),b"unacknowledged").unwrap();
+        failed.sync(true).unwrap();
+        assert_eq!(baseline_paths(&failed),["unacked.txt"]);assert_eq!(pending_count(&failed),0);
+        assert_eq!(failed.db.db.query_row("SELECT COUNT(*) FROM direct_delete_identity",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+        fs::remove_file(r2.join("unacked.txt")).unwrap();let _=failed.sync(true);
         assert_eq!(fs::read(v2.join("files/unacked.txt")).unwrap(),b"unacknowledged");
     }
     #[cfg(windows)]
@@ -3750,17 +3797,26 @@ impl direct_history::OwnedTransfer for SftpDirectTransfer<'_>{
 impl Direct{
  fn publish_owned_file(&self,target:&str,source:&mut DirectUploadInput,old:&Entry,new:&Entry,dispatch:&crate::remote_store::DirectDispatch,
     progress:Option<&mut crate::transfer::FileProgress>)->Result<Option<crate::remote_store::DirectPublishedLease>>{
+   let entry=new;
    let new=crate::ordinary_file::Identity{size:new.size,digest:new.hash.clone()};
    if !self.store.is_sftp(){
       if let Some(wire)=source.wire.as_mut(){
          if old.kind!="file"{
-             if let Some(pin)=self.store.direct_publish_local_new_wire(target,&source.held,&new,dispatch,wire)?{return Ok(Some(pin))}
+             match self.store.direct_publish_local_new_wire(target,&source.held,&new,dispatch,wire){
+                Ok(None)=>{}
+                Err(_) if already_published(self.mode,&self.store,target,old,entry,target).unwrap_or(false)=>{source.held.verify_unchanged()?;return Ok(None)}
+                done=>return done
+            }
          }
          self.store.publish_direct_wire(target,&source.held,&new,dispatch,wire,progress)?;
          return Ok(None)
       }
       if old.kind!="file"{
-         if let Some(pin)=self.store.direct_publish_local_new_checked(target,&source.held,&new,dispatch)?{return Ok(Some(pin))}
+         match self.store.direct_publish_local_new_checked(target,&source.held,&new,dispatch){
+             Ok(None)=>{}
+             Err(_) if already_published(self.mode,&self.store,target,old,entry,target).unwrap_or(false)=>{source.held.verify_unchanged()?;return Ok(None)}
+             done=>return done
+         }
       }
       // The ordinary replacement does not produce a deletion authorization;
       // it now checks the actual streamed source before destination commit.

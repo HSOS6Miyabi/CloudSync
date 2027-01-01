@@ -63,7 +63,8 @@ impl Direct {
         }
         let jobs=qualified;
         if jobs.is_empty(){return Ok(())}
-        let additions = self.mode.discovers();
+        let mode = self.mode;
+        let additions = mode.discovers();
         let mut sources = Vec::with_capacity(jobs.len());
         let mut witnesses = Vec::new();
         let targets: Vec<_> = jobs.iter().map(|(p, _, _)| Self::remote_path(p)).collect();
@@ -103,8 +104,11 @@ impl Direct {
         // As on the serial route this is not a conditional replacement.
         let ready = pool
             .run(sources, |(store, source, p, dest, e, old)| {
-                if matches!(store, Store::Ftp(_)) {
-                    verify_ftp_file_predecessor(&store, dest, old, p)?;
+                let mut published = false;
+                if !(store.is_s3() || store.is_webdav()) {
+                    if old.exists() || !matches!(store, Store::Local(_)) {
+                        published = already_published(mode, &store, dest, old, e, p)?;
+                    }
                 } else if old.exists() {
                     ensure!(old.valid(), "invalid Direct file baseline: {p}");
                     let current = store.copy_full_checked(dest, old.size, &mut std::io::sink())?;
@@ -112,13 +116,13 @@ impl Direct {
                         current.digest == old.hash,
                         "Direct remote content conflict: {p}"
                     );
-                } else if !matches!(store, Store::Local(_)) {
+                } else {
                     ensure!(
                         store.stat(dest)?.is_none(),
                         "Direct remote create conflict: {p}"
                     );
                 }
-                Ok((store, source, p, dest, e, old))
+                Ok((store, source, p, dest, e, old, published))
             })?
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
@@ -133,7 +137,7 @@ impl Direct {
             crate::transfer::FileProgress::start(&self.w.root, p, true, e.size, Some(&e.file_key))
         ).collect();
         let ready = ready.into_iter().zip(progress.iter_mut()).collect();
-        let outcomes = pool.run(ready, |((store, source, p, dest, e, old), meter)| {
+        let outcomes = pool.run(ready, |((store, source, p, dest, e, old, published), meter)| {
             let expected = crate::ordinary_file::Identity {
                 size: e.size,
                 digest: e.hash.clone(),
@@ -146,17 +150,25 @@ impl Direct {
                 store.create_s3_addition_checked(dest, &source.held, &expected)?;
             } else {
                 let dispatch = Default::default();
-                if !old.exists() {
-                    if let Some(lease) =
-                        store.direct_publish_local_new_checked(dest, &source.held, &expected, &dispatch)?
-                    {
-                        return Ok(Receipt::Ready(
-                            lease.baseline_stamp(&expected)?,
-                            Some(lease),
-                        ));
+                let mut published = published;
+                if !old.exists() && !published {
+                    match store.direct_publish_local_new_checked(dest, &source.held, &expected, &dispatch) {
+                        Ok(Some(lease)) => {
+                            return Ok(Receipt::Ready(
+                                lease.baseline_stamp(&expected)?,
+                                Some(lease),
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(_) if already_published(mode, &store, dest, old, e, p).unwrap_or(false) => published = true,
+                        Err(error) => return Err(error),
                     }
                 }
-                store.publish_direct_checked(dest, &source.held, &expected, &dispatch, Some(meter))?;
+                if published {
+                    source.held.verify_unchanged()?;
+                } else {
+                    store.publish_direct_checked(dest, &source.held, &expected, &dispatch, Some(meter))?;
+                }
             }
             let stamp = if store.is_s3() {
                 store.direct_s3_published_stamp(dest, &expected)?

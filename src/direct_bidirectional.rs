@@ -3778,6 +3778,53 @@ mod tests {
         Ok(())
     }
 
+    /// A file deleted by the peer and restored here looks like a file the peer has
+    /// just deleted, if the entries about the first deletion are lost.
+    #[cfg(windows)]
+    #[test]
+    fn a_journal_cut_from_outside_is_held_before_it_deletes_a_restored_file() -> Result<()> {
+        for damage in ["none", "cut", "emptied", "cut, shared file gone"] {
+            let tmp = tempfile::tempdir()?;
+            let (root, state, peer) = (tmp.path().join("root"), tmp.path().join("state"), tmp.path().join("peer"));
+            for d in [&root, &state, &peer] { fs::create_dir_all(d)?; }
+            let cfg = local_cfg(&peer);
+            let opts = BidirectionalOptions { delete_local: true, delete_remote: true, conflict_copy: false };
+            for f in ["restored", "other"] { fs::write(root.join(f), b"v1")?; }
+            let (wal, shm) = (state.join("direct.db-wal"), state.join("direct.db-shm"));
+            let mut d = open_bidir(&root, &state, &cfg, true, opts)?;
+            d.sync(true)?;
+            d.sync(true)?;
+            let before = fs::metadata(&wal)?.len();
+            fs::remove_file(peer.join("files/restored"))?;
+            d.sync(true)?;
+            assert!(!root.join("restored").exists() && fs::metadata(&wal)?.len() > before);
+            // The files as a hard kill leaves them.
+            let names = ["direct.db", "direct.db-wal", "direct.db-shm"];
+            let killed = names.iter().map(|n| Ok(fs::read(state.join(n))?)).collect::<Result<Vec<_>>>()?;
+            drop(d);
+            for (n, bytes) in names.iter().zip(&killed) { fs::write(state.join(n), bytes)?; }
+            match damage {
+                "none" => {}
+                "emptied" => fs::write(&wal, b"")?,
+                _ => fs::OpenOptions::new().write(true).open(&wal)?.set_len(before)?,
+            }
+            if damage.ends_with("gone") { fs::remove_file(&shm)?; }
+            fs::write(root.join("restored"), b"v1")?;
+            let opened = open_bidir(&root, &state, &cfg, false, opts);
+            if damage == "none" {
+                opened?.sync(true)?;
+                assert_eq!(fs::read(peer.join("files/restored"))?, b"v1");
+            } else {
+                let error = match opened { Err(e) => format!("{e:#}"), Ok(_) => panic!("{damage}: admitted") };
+                // An emptied journal leaves a main file without the first entries at all.
+                assert!(error.contains("lost its latest entries") || damage == "emptied", "{damage}: {error}");
+                assert!(!peer.join("files/restored").exists());
+            }
+            assert_eq!(fs::read(root.join("restored"))?, b"v1", "{damage}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn bidirectional_recreated_conflict_copy_keeps_baseline() -> Result<()> {
         let tmp = tempfile::tempdir()?;

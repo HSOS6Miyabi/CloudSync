@@ -198,7 +198,12 @@ impl VerifiedProcessorFamily{
  /// state component, with its exact authority/witness and no sidecars. Other
  /// pre-existing or ambiguous workspace index data remains HOLD.
  pub(crate) fn verify_fresh_authority_only(&self,w:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<cloudsync_workspace_state::AuthoritySeal>{
-  ensure!(self.created,"runtime family observation is not a fresh enrollment receipt");self.require_config(config)?;
+  ensure!(self.created,"runtime family observation is not a fresh enrollment receipt");self.verify_unused_authority_only(w,config)
+ }
+ /// The same proof for a workspace whose first start was interrupted: its
+ /// registration exists, and the shared state holds nothing else yet.
+ pub(crate) fn verify_unused_authority_only(&self,w:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<cloudsync_workspace_state::AuthoritySeal>{
+  self.require_config(config)?;
   let registry=self.registry.as_ref().context("actual registry owner binding absent")?;
   let owner=registry.registered_family_owner(&self.binding.owner_id,w,self.family)?;
   owner.verify_current()?;

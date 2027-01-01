@@ -33,7 +33,8 @@ impl Drop for ExclusiveLock {
 pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, internal_state_identity: Option<String>, _locks: Option<std::sync::Arc<(ExclusiveLock,ExclusiveLock)>> }
 
 pub const INTERNAL_INDEX: &str="index";
-const INTERNAL_MARKER: &str=".cloudsync-index-v1";
+#[doc(hidden)]
+pub const INTERNAL_MARKER: &str=".cloudsync-index-v1";
 const INTERNAL_MARKER_CONTENT:&[u8]=b"CloudSync internal index v1\n";
 
 fn ordinary_directory(p:&Path)->Result<fs::Metadata>{
