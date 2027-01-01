@@ -6113,7 +6113,7 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     assert_eq!((old.8,old.9),(None,None));
     assert_eq!(old.6,hash);assert_eq!(old.7,data.len() as u64);
     assert!(old.0.len()==32&&old.0.bytes().all(|v|v.is_ascii_hexdigit()));
-    assert_upload_recorded(&h.state,&old.0,data);
+    assert_upload_recorded(&h.state,&old.0,&data);
     drop(sync);
     // The old candidate becomes readable again, but this is only current
     // same-ID content evidence; it does not settle the lost verification.
@@ -6137,7 +6137,7 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     assert_eq!(h.server.delete_requests().len(),prior_deletes);
     assert_eq!(pending(),old);
     assert!(!baseline_rows(&h.state).contains_key(path));
-    assert_eq!(h.read_local(path),data);assert_upload_recorded(&h.state,&old.0,data);
+    assert_eq!(h.read_local(path),data);assert_upload_recorded(&h.state,&old.0,&data);
     let final_node=h.server.node(actual.id).unwrap();
     assert_eq!((final_node.id,final_node.fver,final_node.content),(node.id,node.fver,node.content));
     assert!(h.server.protocol_errors().is_empty());
