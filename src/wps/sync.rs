@@ -5345,7 +5345,7 @@ impl WpsSync {
         if !current.fsha.is_empty(){
             ensure!(current.fsha.eq_ignore_ascii_case(sha1),"saved-seed upload current checksum mismatch");
         }else{
-            let downloaded=self.client.download_seed_only_exact(group,current.id,&self.w.work,size,None)?;
+            let downloaded=self.client.observe_seed_only_exact(group,current.id,size,None)?;
             ensure!(downloaded.size==size&&downloaded.stored_size==size&&downloaded.hash==logical_hash&&
                 downloaded.stored_sha1.eq_ignore_ascii_case(sha1),"saved-seed actual upload readback bytes differ");
             let (observed,files)=expected.observe(&self.client,group,parent)?;
