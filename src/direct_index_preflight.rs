@@ -255,8 +255,11 @@ fn wal_checksum(data:&[u8],little_endian:bool,mut state:(u32,u32))->(u32,u32){
 /// both copies of its header still count the committed frames. `frames` is what
 /// the clone recovered. Without that file nothing is known, so the answer is yes.
 fn wal_was_longer(wal:&mut Held,shm:Option<&mut Held>,frames:u64)->Result<bool>{
-    let Some(shm)=shm else{return Ok(wal.original.len>0)};
-    if shm.original.len<96{return Ok(wal.original.len>0);}
+    // This function is reached only when a WAL sidecar exists. Zero
+    // bytes may be a legitimate emptied WAL or an external truncation;
+    // without its header witness neither can authorize two-way deletion.
+    let Some(shm)=shm else{return Ok(true)};
+    if shm.original.len<96{return Ok(true);}
     let mut header=[0u8;96];shm.file.seek(SeekFrom::Start(0))?;shm.file.read_exact(&mut header)?;
     let mut salts=[0u8;8];
     if wal.original.len>=32{wal.file.seek(SeekFrom::Start(16))?;wal.file.read_exact(&mut salts)?;}

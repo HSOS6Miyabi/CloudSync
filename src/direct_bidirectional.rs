@@ -3783,7 +3783,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_journal_cut_from_outside_is_held_before_it_deletes_a_restored_file() -> Result<()> {
-        for damage in ["none", "cut", "emptied", "cut, shared file gone"] {
+        for damage in ["none", "cut", "emptied", "cut, shared file gone", "emptied, shared file gone"] {
             let tmp = tempfile::tempdir()?;
             let (root, state, peer) = (tmp.path().join("root"), tmp.path().join("state"), tmp.path().join("peer"));
             for d in [&root, &state, &peer] { fs::create_dir_all(d)?; }
@@ -3805,7 +3805,7 @@ mod tests {
             for (n, bytes) in names.iter().zip(&killed) { fs::write(state.join(n), bytes)?; }
             match damage {
                 "none" => {}
-                "emptied" => fs::write(&wal, b"")?,
+                "emptied" | "emptied, shared file gone" => fs::write(&wal, b"")?,
                 _ => fs::OpenOptions::new().write(true).open(&wal)?.set_len(before)?,
             }
             if damage.ends_with("gone") { fs::remove_file(&shm)?; }
@@ -3817,12 +3817,39 @@ mod tests {
             } else {
                 let error = match opened { Err(e) => format!("{e:#}"), Ok(_) => panic!("{damage}: admitted") };
                 // An emptied journal leaves a main file without the first entries at all.
-                assert!(error.contains("lost its latest entries") || damage == "emptied", "{damage}: {error}");
+                assert!(error.contains("lost its latest entries") || damage.starts_with("emptied"), "{damage}: {error}");
                 assert!(!peer.join("files/restored").exists());
             }
             assert_eq!(fs::read(root.join("restored"))?, b"v1", "{damage}");
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpointed_old_index_with_empty_wal_and_no_shared_header_is_held()->Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let (root,state,peer)=(tmp.path().join("root"),tmp.path().join("state"),tmp.path().join("peer"));
+        for path in [&root,&state,&peer]{fs::create_dir(path)?;}
+        let cfg=local_cfg(&peer);let opts=BidirectionalOptions{delete_local:true,delete_remote:true,conflict_copy:false};
+        fs::write(root.join("restored"),b"v1")?;fs::write(root.join("kept"),b"kept")?;
+        let mut d=open_bidir(&root,&state,&cfg,true,opts)?;d.sync(true)?;d.sync(true)?;
+        let (busy,_,_):(i64,i64,i64)=d.db.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(busy,0);let main=state.join("direct.db");let wal=state.join("direct.db-wal");let shm=state.join("direct.db-shm");
+        assert_eq!(fs::metadata(&wal)?.len(),0);let known_old=fs::read(&main)?;
+        fs::remove_file(peer.join("files/restored"))?;d.sync(true)?;
+        assert!(!root.join("restored").exists()&&fs::metadata(&wal)?.len()>32);
+        drop(d);
+        // Restore only the already-valid old checkpoint. The later committed
+        // frames are gone and their shared-header witness is independently lost.
+        fs::write(&main,&known_old)?;fs::write(&wal,b"")?;
+        if shm.exists(){fs::remove_file(&shm)?;}
+        fs::write(root.join("restored"),b"v1")?;
+        let error=match open_bidir(&root,&state,&cfg,false,opts){Err(e)=>format!("{e:#}"),Ok(_)=>panic!("older valid checkpoint admitted")};
+        assert!(error.contains("lost its latest entries"),"wrong admission failure: {error}");
+        assert_eq!(fs::read(&main)?,known_old);assert_eq!(fs::metadata(&wal)?.len(),0);assert!(!shm.exists());
+        assert_eq!(fs::read(root.join("restored"))?,b"v1");assert!(!peer.join("files/restored").exists());
+        assert_eq!(fs::read(peer.join("files/kept"))?,b"kept");Ok(())
     }
 
     #[test]
