@@ -1047,6 +1047,9 @@ impl Registry{
     /// metadata fails closed; ordinary user data in root is not touched.
     pub fn begin_fresh_family_registration(self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool,family:crate::processor_family::ProcessorFamily)->Result<PendingFamilyRegistration>{
         ensure!(valid_profile(profile)&&valid_mode_family(mode,cloud,family),"invalid fresh processor family registration");
+        // Unsupported setup must not create a registry or acquire its writer lock.
+        #[cfg(not(windows))]
+        ensure!(mode!="managed-local","Managed Local requires Windows");
         let lock=self.lock()?;
         let existing=self.list_unlocked()?;
         ensure!(!existing.iter().any(|r|r.profile==profile),"fresh setup cannot reuse existing profile");
@@ -1069,8 +1072,6 @@ impl Registry{
         }
         // Managed Local always had a separate new private directory. Do
         // not adopt an ordinary existing directory, or repair its ACL later.
-        #[cfg(not(windows))]
-        ensure!(mode!="managed-local","Managed Local requires Windows");
         #[cfg(windows)]
         if mode=="managed-local"{
             ensure!(!cloud&&family==crate::processor_family::ProcessorFamily::CloudSync,"Managed Local requires ordinary CloudSync family");
