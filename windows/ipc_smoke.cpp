@@ -226,40 +226,28 @@ int wmain(int argc,wchar_t** argv){
         check(polGetOk&&polErr.empty(),"OP_PROCESSOR_POLICY get succeeds on internal index workspace");
         check(contains(polResp,"\"policy_revision\":0")&&contains(polResp,"\"compression\":\"off\""),"OP_PROCESSOR_POLICY get initial snapshot matches");
 
-        // Policy writes require an explicit editable WPS configuration.
+        // This synthetic workspace has no registered exclusive owner; a
+        // readable preview and observed generation do not grant mutation.
         auto policyStorage=temp/L"policy-storage.json";
         {std::ofstream f(policyStorage,std::ios::binary);f<<R"({"backend":"wps","processor_family":"cloudsync","options":{},"credentials":{}})";}
+        auto readPolicy=[&](){std::ifstream f(policyStorage,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());};
+        auto unchanged=readPolicy();
         const std::string policyFields=pStateEsc+"\",\"storage\":\""+json_escape(policyStorage.wstring());
-        bool polDefOk=desktop_ipc::processor_policy_json(
-            "{\"action\":\"set-default\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
-            "\",\"expected_revision\":0,\"expected_split_revision\":0,\"compression\":\"gzip\",\"content_crypt\":\"off\",\"pack\":\"off\",\"self_preview\":\"off\",\"split_mode\":\"off\"}",
-            polResp,polErr);
-        check(polDefOk&&polErr.empty(),"OP_PROCESSOR_POLICY set-default succeeds");
-        check(contains(polResp,"\"policy_revision\":1")&&contains(polResp,"\"compression\":\"gzip\"")&&contains(polResp,"\"pack\":false"),"OP_PROCESSOR_POLICY set-default updated snapshot");
-
-        bool polRuleOk=desktop_ipc::processor_policy_json(
-            "{\"action\":\"set-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
-            "\",\"expected_revision\":1,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\",\"compression\":\"zstd\",\"compression_level\":22,\"content_crypt\":\"inherit\",\"self_preview\":\"inherit\",\"split_mode\":\"inherit\",\"target\":\"Docs\"}",
-            polResp,polErr);
-        if(!polRuleOk)std::cerr<<"Fixture set-rule: "<<utf8(polErr)<<"\n";
-        check(polRuleOk&&polErr.empty(),"OP_PROCESSOR_POLICY set-rule succeeds");
-        check(contains(polResp,"\"policy_revision\":2")&&contains(polResp,"\"split_revision\":0")&&contains(polResp,"\"compression\":\"zstd\"")&&contains(polResp,"\"split_mode\":\"off\""),"OP_PROCESSOR_POLICY set-rule updated snapshot");
-
-        // Stale CAS error must fail cleanly WITHOUT restarting the server.
+        const bool observedZero=contains(polResp,"\"control_generation\":0");
+        check(observedZero,"OP_PROCESSOR_POLICY initial control generation actually observed");
         DWORD pidBeforeErr=desktop_ipc::server_pid();
-        std::string staleResp;std::wstring staleErr;
-        bool staleFailed=!desktop_ipc::processor_policy_json(
-            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
-            "\",\"expected_revision\":0,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\"}",
-            staleResp,staleErr);
-        check(staleFailed&&!staleErr.empty()&&desktop_ipc::server_pid()==pidBeforeErr,"OP_PROCESSOR_POLICY stale CAS returns error without restarting server");
-
-        bool polRemOk=desktop_ipc::processor_policy_json(
-            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
-            "\",\"expected_revision\":2,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\",\"target\":\"Docs\"}",
-            polResp,polErr);
-        check(polRemOk&&polErr.empty(),"OP_PROCESSOR_POLICY remove-rule succeeds");
-        check(contains(polResp,"\"policy_revision\":3")&&contains(polResp,"\"rules\":[]")&&contains(polResp,"\"compression\":\"gzip\""),"OP_PROCESSOR_POLICY remove-rule cleared rule cleanly");
+        const auto requestBase="{\"action\":\"set-default\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
+            "\",\"expected_revision\":0,\"expected_split_revision\":0,\"compression\":\"gzip\",\"content_crypt\":\"off\",\"pack\":\"off\",\"self_preview\":\"off\",\"split_mode\":\"off\"";
+        bool rejected=!desktop_ipc::processor_policy_json(requestBase+"}",polResp,polErr);
+        check(rejected&&!polErr.empty(),"OP_PROCESSOR_POLICY refuses missing observed control generation");
+        if(observedZero){
+            rejected=!desktop_ipc::processor_policy_json(requestBase+",\"expected_control_generation\":0}",polResp,polErr);
+            check(rejected&&!polErr.empty(),"OP_PROCESSOR_POLICY refuses no-owner mutation even with observed generation");
+        }
+        check(readPolicy()==unchanged&&desktop_ipc::server_pid()==pidBeforeErr,"OP_PROCESSOR_POLICY HOLD preserves configuration and resident process");
+        polGetOk=desktop_ipc::processor_policy_json(
+            "{\"action\":\"get\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+"\",\"target\":\"Docs\"}",polResp,polErr);
+        check(polGetOk&&contains(polResp,"\"policy_revision\":0")&&contains(polResp,"\"compression\":\"off\""),"OP_PROCESSOR_POLICY HOLD did not publish a mutation");
 
         // ---- OP_CLI_JSON_RPC allowlist -------------------------------
         std::string rpcResp;std::wstring rpcErr;

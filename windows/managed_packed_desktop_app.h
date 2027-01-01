@@ -14,10 +14,11 @@ struct PackedM2SavedRecord {
     fs::path workspace;
     fs::path state;
     fs::path repository;
+    fs::path storage;
     fs::path controlRoot;
     uint64_t targetBytes = 16ull * 1024ull * 1024ull;
     std::wstring compression = L"zstd";
-    bool contentCrypt = true;
+    bool contentCrypt = false;
     uint64_t intervalMs = 5000;
     std::wstring folderRules;
 };
@@ -47,6 +48,8 @@ std::wstring packedM2CurrentPhase = L"unavailable";
 bool packedM2DaemonAlive = false;
 bool packedM2PauseConfirmed = false;
 bool packedM2StickyStop = false;
+bool packedM2ControlOnly = true;
+bool packedM2ActiveOwner = false;
 
 // Setup controls
 ComboBox packedM2ModeCombo{nullptr};
@@ -178,6 +181,7 @@ static std::wstring packed_m2_serialize_record(PackedM2SavedRecord const& rec) {
     j.Insert(L"workspace", Val::CreateStringValue(hstring(rec.workspace.wstring())));
     j.Insert(L"state", Val::CreateStringValue(hstring(rec.state.wstring())));
     j.Insert(L"repository", Val::CreateStringValue(hstring(rec.repository.wstring())));
+    j.Insert(L"storage",Val::CreateStringValue(hstring(rec.storage.wstring())));j.Insert(L"processor_family",Val::CreateStringValue(L"cloudsync"));
     j.Insert(L"control_root", Val::CreateStringValue(hstring(rec.controlRoot.wstring())));
     j.Insert(L"workspace_file_id", Val::CreateStringValue(hstring(rec.grant.workspace_id)));
     j.Insert(L"state_file_id", Val::CreateStringValue(hstring(rec.grant.state_id)));
@@ -211,6 +215,7 @@ static PackedM2SavedRecord packed_m2_parse_record(std::wstring const& raw, std::
     rec.workspace = std::wstring(j.GetNamedString(L"workspace"));
     rec.state = std::wstring(j.GetNamedString(L"state"));
     rec.repository = std::wstring(j.GetNamedString(L"repository"));
+    if(j.GetNamedString(L"processor_family")!=L"cloudsync")throw std::runtime_error("Invalid marker2 processor family");rec.storage=std::wstring(j.GetNamedString(L"storage"));
     rec.controlRoot = std::wstring(j.GetNamedString(L"control_root", L""));
     rec.grant.workspace_id = std::wstring(j.GetNamedString(L"workspace_file_id"));
     rec.grant.state_id = std::wstring(j.GetNamedString(L"state_file_id"));
@@ -224,19 +229,21 @@ static PackedM2SavedRecord packed_m2_parse_record(std::wstring const& raw, std::
     rec.grant.revision = static_cast<unsigned>(j.GetNamedNumber(L"selected_revision", 1));
     rec.targetBytes = static_cast<uint64_t>(j.GetNamedNumber(L"target_bytes", 16.0 * 1024.0 * 1024.0));
     rec.compression = std::wstring(j.GetNamedString(L"compression", L"zstd"));
-    rec.contentCrypt = j.GetNamedBoolean(L"content_crypt", true);
+    rec.contentCrypt = j.GetNamedBoolean(L"content_crypt");
     rec.intervalMs = static_cast<uint64_t>(j.GetNamedNumber(L"interval_ms", 5000.0));
     rec.folderRules = std::wstring(j.GetNamedString(L"folder_rules", L""));
     if (rec.grant.profile != expectedProfile || !managed_packed_master_grant::valid(rec.grant) ||
         !managed_local_manual::valid_path_text(rec.workspace) ||
         !managed_local_manual::valid_path_text(rec.state) ||
-        !managed_local_manual::valid_path_text(rec.repository)) {
+        !managed_local_manual::valid_path_text(rec.repository)||!managed_local_manual::valid_path_text(rec.storage)) {
         throw std::runtime_error("Marker2 desktop record binding invalid");
     }
     return rec;
 }
 
 bool packed_m2_dirs_intact(PackedM2SavedRecord const& rec) const {
+    managed_local_manual::Record owner;owner.profileId=rec.grant.profile;owner.workspace=rec.workspace;owner.repository=rec.repository;owner.state=rec.state;owner.storage=rec.storage;
+    if(!managed_local_manual::owner_config_matches(owner,false))return false;
     auto okDir = [](fs::path const& p) {
         if (p.empty()) return false;
         auto attrs = GetFileAttributesW(p.c_str());
@@ -309,7 +316,8 @@ PackedM2ExecOutput packed_m2_invoke_cli(
     std::wstring const& subcommandArgs,
     std::wstring_view masterSecret,
     bool detachedBackgroundDaemon = false,
-    DWORD timeoutMs = 120000)
+    DWORD timeoutMs = 120000,
+    PackedM2SavedRecord const* owner = nullptr,bool enroll=false)
 {
     PackedM2ExecOutput out;
     auto exe = executable_dir() / L"cloudsync.exe";
@@ -317,8 +325,17 @@ PackedM2ExecOutput packed_m2_invoke_cli(
         out.diag = L"companion-cloudsync-missing";
         return out;
     }
-    const auto args = L"managed-packed-data --state " + quote(stateDir.wstring()) + L" " + subcommandArgs;
-    decision_process::Environment env(child_environment(L""), {}, masterSecret);
+    std::wstring args;
+    if(!owner){
+        if(subcommandArgs!=L"desktop-capabilities"||!masterSecret.empty()||enroll){out.diag=L"managed-owner-binding-required";return out;}
+        args=L"managed-packed-data desktop-capabilities";
+    }else{
+        managed_local_manual::Record check;check.profileId=owner->grant.profile;check.workspace=owner->workspace;check.repository=owner->repository;check.state=owner->state;check.storage=owner->storage;
+        if(!managed_local_manual::owner_config_matches(check,enroll)||stateDir!=owner->state){out.diag=L"managed-owner-binding-mismatch";return out;}
+        args=L"--desktop-profile "+quote(check.profileId)+L" --processor-family cloudsync"+(enroll?std::wstring(L" --enroll-processor-family"):L"")+
+            L" managed-packed-data --root "+quote(check.workspace.wstring())+L" --state "+quote(check.state.wstring())+L" --storage "+quote(check.storage.wstring())+L" "+subcommandArgs;
+    }
+    decision_process::Environment env(child_environment(owner?owner->storage.wstring():L""), {}, masterSecret);
     if (env.block.empty() || args.find(L'\0') != std::wstring::npos) {
         out.diag = L"invalid-child-environment";
         return out;
@@ -363,13 +380,18 @@ PackedM2ExecOutput packed_m2_invoke_cli(
     if (!out.diag.empty()) return out;
     out.exitCode = result.exit_code;
     out.ok = result.exit_code == 0;
-    if (out.ok) {
-        out.rawJson = std::move(result.stdout_bytes);
-    } else {
+    if (!out.ok) {
         out.diag = widen_text(result.stderr_bytes.empty() ? result.stdout_bytes : result.stderr_bytes);
         if (out.diag.size() > 360) out.diag = out.diag.substr(0, 360) + L"…";
     }
+    // CLI intentionally prints authenticated HOLD/unknown receipts to stdout
+    // with nonzero exit. Preserve them, without converting exit failure to OK.
+    out.rawJson=std::move(result.stdout_bytes);
     return out;
+}
+
+PackedM2ExecOutput packed_m2_invoke_cli(PackedM2SavedRecord const& owner,std::wstring const& subcommandArgs,std::wstring_view masterSecret,bool detachedBackgroundDaemon=false,DWORD timeoutMs=120000,bool enroll=false){
+    return packed_m2_invoke_cli(owner.state,subcommandArgs,masterSecret,detachedBackgroundDaemon,timeoutMs,&owner,enroll);
 }
 
 bool packed_m2_with_authenticated_master(
@@ -606,6 +628,21 @@ void packed_m2_update_button_states() {
     bool idle = !packedM2Busy;
     bool isDesktop = packedM2Record && packedM2Record->submode == L"desktop";
     if (packedM2RefreshBtn) packedM2RefreshBtn.IsEnabled(idle);
+    if(isDesktop&&packedM2ControlOnly){
+        auto const& p=packedM2CurrentPhase;
+        if(packedM2EnableBtn)packedM2EnableBtn.IsEnabled(idle&&!packedM2ActiveOwner&&!packedM2DaemonAlive&&(p==L"ready"||p==L"stopped"));
+        if(packedM2WakeBtn)packedM2WakeBtn.IsEnabled(idle&&(p==L"running"||p==L"ready"));
+        if(packedM2PauseBtn)packedM2PauseBtn.IsEnabled(idle&&(p==L"running"||p==L"ready"));
+        if(packedM2ResumeBtn)packedM2ResumeBtn.IsEnabled(idle&&(p==L"paused"||p==L"pause_requested"));
+        if(packedM2StopBtn)packedM2StopBtn.IsEnabled(idle&&(p==L"running"||p==L"ready"||p==L"paused"||p==L"pause_requested"));
+        if(packedM2ColdReadBtn)packedM2ColdReadBtn.IsEnabled(false);
+        if(packedM2RecoverMissingBtn)packedM2RecoverMissingBtn.IsEnabled(false);
+        if(packedM2ConfirmDeleteBtn)packedM2ConfirmDeleteBtn.IsEnabled(false);
+        if(packedM2ApproveMoveBtn)packedM2ApproveMoveBtn.IsEnabled(false);
+        if(packedM2ReconcileHeadBtn)packedM2ReconcileHeadBtn.IsEnabled(false);
+        if(packedM2RestoreTombBtn)packedM2RestoreTombBtn.IsEnabled(false);
+        return;
+    }
     if (!isDesktop) {
         if (packedM2EnableBtn) packedM2EnableBtn.IsEnabled(false);
         if (packedM2WakeBtn) packedM2WakeBtn.IsEnabled(false);
@@ -657,11 +694,100 @@ static std::wstring packed_m2_format_epoch_ms(uint64_t ms) {
     return std::wstring(buf);
 }
 
+// Exact 08 CLI receipt contract. Missing/null fields must never become
+// assertions that the owner stopped or that the catalog is empty.
+struct PackedM2ControlReceipt{
+    bool valid=false,active=false,full=false,applied=false,observed=false,held=false,daemon=false,daemonKnown=false;
+    std::wstring phase=L"unavailable",operation;
+};
+static PackedM2ControlReceipt packed_m2_receipt(Windows::Data::Json::JsonObject const& j){
+    PackedM2ControlReceipt r;
+    using T=Windows::Data::Json::JsonValueType;
+    auto str=[&](wchar_t const* key)->std::wstring{
+        if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=T::String)return {};
+        return std::wstring(j.GetNamedString(key));
+    };
+    auto boolean=[&](wchar_t const* key)->std::optional<bool>{
+        if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=T::Boolean)return {};
+        return j.GetNamedBoolean(key);
+    };
+    auto number=[&](wchar_t const* key){return j.HasKey(key)&&j.GetNamedValue(key).ValueType()==T::Number;};
+    if(!number(L"schema")||j.GetNamedNumber(L"schema")!=1||str(L"mode")!=L"marker2_desktop_status")return r;
+    const auto catalog=boolean(L"catalog_observed"),control=boolean(L"control_observed");
+    if(!catalog||!control)return r;
+    auto kind=str(L"status"),outcome=str(L"operation_outcome");
+    r.active=kind.rfind(L"active_owner_control_",0)==0;
+    r.operation=str(L"operation");
+    r.held=boolean(L"terminal_hold").value_or(false);
+    const auto phase=str(L"phase"),controlPhase=str(L"control_phase");
+    const bool known=phase==L"ready"||phase==L"running"||phase==L"paused"||phase==L"pause_requested"||
+        phase==L"stop_requested"||phase==L"stopped"||phase==L"finished"||phase==L"hold";
+    if(r.active){
+        if(*catalog||boolean(L"retry_permitted")!=std::optional<bool>{false}||!boolean(L"terminal_hold"))return r;
+        if(r.held){
+            // A held response may include an observed earlier stamp; it is
+            // not usable for another mutation without a new status request.
+            r.valid=(kind==L"active_owner_control_held"&&outcome==L"held_before_attempt")||
+                (kind==L"active_owner_control_unknown_hold"&&outcome==L"unknown_after_dispatch");
+            return r;
+        }
+        auto proof=str(L"control_proof");
+        const bool proofOk=proof.size()==64&&std::all_of(proof.begin(),proof.end(),[](wchar_t x){
+            return (x>=L'0'&&x<=L'9')||(x>=L'a'&&x<=L'f');})&&proof.find_first_not_of(L'0')!=std::wstring::npos;
+        if(!*control||!known||phase!=controlPhase||!number(L"epoch")||j.GetNamedNumber(L"epoch")<=0||
+           !number(L"control_sequence")||!proofOk)return r;
+        r.observed=kind==L"active_owner_control_observed"&&outcome==L"observed"&&r.operation==L"status";
+        r.applied=kind==L"active_owner_control_applied"&&outcome==L"applied"&&
+            (r.operation==L"wake"||r.operation==L"pause"||r.operation==L"resume"||r.operation==L"stop");
+        r.valid=r.observed||r.applied;
+        r.daemon=r.valid;r.daemonKnown=r.valid;
+    }else{
+        if(!*control||!known||!number(L"epoch")||!number(L"control_sequence"))return r;
+        const auto daemon=boolean(L"daemon_alive");r.daemonKnown=daemon.has_value();r.daemon=daemon.value_or(false);
+        if(kind==L"idle_owner_control_applied"){
+            r.applied=!*catalog&&outcome==L"applied"&&boolean(L"terminal_hold")==std::optional<bool>{false}&&
+                boolean(L"retry_permitted")==std::optional<bool>{false}&&
+                (r.operation==L"enable"||r.operation==L"wake"||r.operation==L"pause"||r.operation==L"resume"||r.operation==L"stop");
+            r.valid=r.applied;
+        }else if(kind.empty()){r.valid=true;r.observed=true;r.full=*catalog;}
+    }
+    if(r.valid)r.phase=phase;
+    return r;
+}
+static PackedM2ControlReceipt packed_m2_receipt(std::string const& raw){
+    try{return packed_m2_receipt(Windows::Data::Json::JsonObject::Parse(to_hstring(raw)));}
+    catch(...){return {};}
+}
 void packed_m2_apply_status_json(std::string const& rawJson) {
     using Json = Windows::Data::Json::JsonObject;
     using JVal = Windows::Data::Json::JsonValueType;
     if (!packedM2Record) return;
     auto j = Json::Parse(to_hstring(rawJson));
+
+    if(packedM2Record->submode==L"desktop"){
+        const auto r=packed_m2_receipt(j);
+        packedM2ControlOnly=true;
+        packedM2ActiveOwner=r.active;
+        if(!r.valid||!r.full){
+            packedM2CurrentPhase=r.valid&&!r.held?r.phase:L"unavailable";
+            packedM2DaemonAlive=r.valid&&r.daemonKnown&&r.daemon;
+            packedM2PauseConfirmed=packedM2CurrentPhase==L"paused";
+            packedM2StickyStop=packedM2CurrentPhase==L"stopped";
+            auto label=packedM2CurrentPhase!=L"unavailable"?
+                packed_m2_tr(L"Authenticated control phase: ",L"已认证控制阶段：")+packedM2CurrentPhase:
+                packed_m2_tr(L"Control held or unconfirmed",L"控制挂起或未确认");
+            if(packedM2PhaseText)packedM2PhaseText.Text(hstring(label));
+            if(packedM2DaemonText)packedM2DaemonText.Text(hstring(packed_m2_tr(
+                L"Control ledger only; full catalog not observed",L"仅控制账本；未核验完整 Catalog")));
+            if(packedM2WakeText)packedM2WakeText.Text(hstring(packed_m2_tr(L"Schedule details not refreshed",L"本次未刷新调度详情")));
+            if(packedM2GenText)packedM2GenText.Text(hstring(packed_m2_tr(
+                L"Catalog not observed; previous entries are stale",L"本次未核验 Catalog；旧条目保留但已过期")));
+            packed_m2_tray_update(packedM2CurrentPhase==L"unavailable"?state_error:
+                packedM2PauseConfirmed?state_paused:packedM2StickyStop?state_offline:
+                packedM2CurrentPhase==L"hold"?state_error:packedM2CurrentPhase==L"running"?state_syncing:state_offline,label);
+            packed_m2_update_button_states();return;
+        }
+    }else{packedM2ControlOnly=false;packedM2ActiveOwner=false;}
 
     if (packedM2Record->submode != L"desktop") {
         auto st = std::wstring(j.GetNamedString(L"status", L"unavailable"));
@@ -918,6 +1044,7 @@ void packed_m2_apply_status_json(std::string const& rawJson) {
         syncListIfChanged(packedM2TombstoneList, packedM2TombstoneCache, nextTombs, true);
     }
 
+    packedM2ControlOnly=false;packedM2ActiveOwner=false;
     packed_m2_tray_update(trayState, phaseLabel);
     packed_m2_update_button_states();
 }
@@ -938,7 +1065,7 @@ winrt::fire_and_forget packed_m2_refresh_status(bool quietTimer = false) {
     co_await winrt::resume_background();
     authed = packed_m2_with_authenticated_master(rec, [&](std::wstring_view master) {
         res = packed_m2_invoke_cli(
-            rec.state,
+            rec,
             rec.submode == L"desktop" ? L"desktop-status" : L"ordinary-status",
             master,
             false,
@@ -948,14 +1075,17 @@ winrt::fire_and_forget packed_m2_refresh_status(bool quietTimer = false) {
     co_await ui;
     packedM2RefreshBusy = false;
     if (quitting) co_return;
-    if (authed && res.ok) {
+    const auto receipt=packed_m2_receipt(res.rawJson);
+    if ((authed&&res.ok) || (rec.submode==L"desktop"&&receipt.valid&&receipt.active&&receipt.held)) {
         try {
             packed_m2_apply_status_json(res.rawJson);
             if (!quietTimer) {
-                packed_m2_set_status(packed_m2_tr(L"Authenticated Marker2 status refreshed.", L"已刷新受保护认证的 Marker2 实时状态。"));
+                packed_m2_set_status(packedM2ControlOnly?packed_m2_tr(
+                    L"Control response only; catalog not observed.",L"仅控制回执；未核验 Catalog。"):
+                    packed_m2_tr(L"Authenticated Marker2 status refreshed.", L"已刷新受保护认证的 Marker2 实时状态。"));
             }
         } catch (...) {
-            packedM2CurrentPhase = L"unavailable";
+            packedM2ControlOnly=true;packedM2CurrentPhase = L"unavailable";
             if (packedM2PhaseText) {
                 packedM2PhaseText.Text(hstring(packed_m2_tr(
                     L"UNAVAILABLE · Status payload could not be parsed",
@@ -968,8 +1098,13 @@ winrt::fire_and_forget packed_m2_refresh_status(bool quietTimer = false) {
             }
         }
     } else {
-        if (!quietTimer || packedM2CurrentPhase == L"unavailable") {
-            packedM2CurrentPhase = L"unavailable";
+        if(rec.submode==L"desktop"){
+            packedM2ControlOnly=true;
+            if(packedM2GenText)packedM2GenText.Text(hstring(packed_m2_tr(
+                L"Catalog not observed; previous entries are stale",L"本次未核验 Catalog；旧条目保留但已过期")));
+        }
+        if (rec.submode==L"desktop" || !quietTimer || packedM2CurrentPhase == L"unavailable") {
+            packedM2ControlOnly=true;packedM2CurrentPhase = L"unavailable";
             if (packedM2PhaseText) {
                 packedM2PhaseText.Text(hstring(packed_m2_tr(
                     L"UNAVAILABLE · Authentication or status check failed",
@@ -987,7 +1122,8 @@ winrt::fire_and_forget packed_m2_refresh_status(bool quietTimer = false) {
 winrt::fire_and_forget packed_m2_trigger_control(std::wstring action) {
     auto lifetime = get_strong();
     winrt::apartment_context ui;
-    if (packedM2Busy || !packedM2Record) co_return;
+    if (packedM2Busy || !packedM2Record || (packedM2Record->submode==L"desktop"&&
+        (packedM2CurrentPhase==L"unavailable"||(action==L"enable"&&packedM2ActiveOwner)))) co_return;
     auto rec = *packedM2Record;
     packed_m2_set_busy(true);
     packed_m2_set_status(packed_m2_tr(L"Submitting sealed control action: ", L"正在向独立控制边界写入认证指令：") + action + L"…");
@@ -997,73 +1133,45 @@ winrt::fire_and_forget packed_m2_trigger_control(std::wstring action) {
     co_await winrt::resume_background();
     ok = packed_m2_with_authenticated_master(rec, [&](std::wstring_view master) {
         if (rec.submode != L"desktop") {
-            ctrlOut = packed_m2_invoke_cli(rec.state, L"ordinary-control --action " + action + L" --execute", master);
+            ctrlOut = packed_m2_invoke_cli(rec, L"ordinary-control --action " + action + L" --execute", master);
             if (!ctrlOut.ok) return false;
-            statusOut = packed_m2_invoke_cli(rec.state, L"ordinary-status", master);
+            statusOut = packed_m2_invoke_cli(rec, L"ordinary-status", master);
             return statusOut.ok;
         }
-        if (action == L"enable" || action == L"resume") {
-            ctrlOut = packed_m2_invoke_cli(rec.state, L"desktop-control --action " + action + L" --execute", master);
-            if (!ctrlOut.ok) return false;
-            // Ensure single background daemon owner is running (daemon-owner.lock guarantees single instance).
-            (void)packed_m2_invoke_cli(
-                rec.state,
-                L"desktop-daemon --interval-ms " + std::to_wstring(rec.intervalMs) + L" --execute",
-                master,
-                true);
-            for (int i = 0; i < 15; ++i) {
-                Sleep(140);
-                statusOut = packed_m2_invoke_cli(rec.state, L"desktop-status", master);
-                if (statusOut.ok && statusOut.rawJson.find("\"daemon_alive\":true") != std::string::npos) {
-                    break;
-                }
-            }
-            return statusOut.ok;
+        if(action!=L"enable"&&action!=L"resume"&&action!=L"wake"&&action!=L"pause"&&action!=L"stop")return false;
+        ctrlOut=packed_m2_invoke_cli(rec,L"desktop-control --action "+action+L" --execute",master);
+        const auto receipt=packed_m2_receipt(ctrlOut.rawJson);
+        statusOut=ctrlOut;
+        if(!ctrlOut.ok||!receipt.valid||!receipt.applied||receipt.operation!=action)return false;
+        // A live owner already dispatched the request, including its exact
+        // ledger stamp. No implicit retry, daemon spawn or run-once.
+        if(receipt.active)return true;
+        // Explicit idle Enable is the one authorized daemon-start operation;
+        // a status-only response or a resume/wake cannot launch a second owner.
+        if(action==L"enable"&&receipt.daemonKnown&&!receipt.daemon){
+            auto started=packed_m2_invoke_cli(rec,L"desktop-daemon --interval-ms "+
+                std::to_wstring(rec.intervalMs)+L" --execute",master,true);
+            if(!started.ok)return false;
         }
-        if (action == L"wake") {
-            ctrlOut = packed_m2_invoke_cli(rec.state, L"desktop-control --action wake --execute", master);
-            if (!ctrlOut.ok) return false;
-            statusOut = packed_m2_invoke_cli(rec.state, L"desktop-status", master);
-            if (statusOut.ok && statusOut.rawJson.find("\"daemon_alive\":false") != std::string::npos) {
-                // Execute one bounded pass immediately when daemon is offline and task is active.
-                statusOut = packed_m2_invoke_cli(rec.state, L"desktop-run-once --execute", master);
-            } else {
-                for (int i = 0; i < 20; ++i) {
-                    Sleep(150);
-                    statusOut = packed_m2_invoke_cli(rec.state, L"desktop-status", master);
-                    if (statusOut.ok && statusOut.rawJson.find("\"wake_counter\":") != std::string::npos) {
-                        try {
-                            auto j = Windows::Data::Json::JsonObject::Parse(to_hstring(statusOut.rawJson));
-                            if (j.GetNamedNumber(L"observed_wake_counter", 0) >= j.GetNamedNumber(L"wake_counter", 1)) {
-                                break;
-                            }
-                        } catch (...) {}
-                    }
-                }
-            }
-            return statusOut.ok;
-        }
-        if (action == L"pause" || action == L"stop") {
-            ctrlOut = packed_m2_invoke_cli(rec.state, L"desktop-control --action " + action + L" --execute", master);
-            if (!ctrlOut.ok) return false;
-            std::string targetToken = (action == L"pause") ? "\"pause_confirmed\":true" : "\"sticky_stop\":true";
-            for (int i = 0; i < 25; ++i) {
-                statusOut = packed_m2_invoke_cli(rec.state, L"desktop-status", master);
-                if (statusOut.ok && statusOut.rawJson.find(targetToken) != std::string::npos &&
-                    (action == L"pause" || statusOut.rawJson.find("\"phase\":\"stopped\"") != std::string::npos)) {
-                    break;
-                }
-                Sleep(150);
-            }
-            return statusOut.ok;
-        }
-        return false;
+        // Subsequent observation is read-only. It never replaces the
+        // mutation receipt with an assumed transition based on substring.
+        auto current=packed_m2_invoke_cli(rec,L"desktop-status",master);
+        if(packed_m2_receipt(current.rawJson).valid)statusOut=std::move(current);
+        return true;
     });
     co_await ui;
     packed_m2_set_busy(false);
-    if (ok && statusOut.ok) {
+    if(rec.submode==L"desktop"){
+        const auto receipt=packed_m2_receipt(ctrlOut.rawJson);
+        const auto current=packed_m2_receipt(statusOut.rawJson);
+        if(current.valid){try{packed_m2_apply_status_json(statusOut.rawJson);}catch(...){}}
+        else{packedM2ControlOnly=true;packedM2CurrentPhase=L"unavailable";packed_m2_update_button_states();}
+        packed_m2_set_status(ok&&receipt.valid&&receipt.applied&&receipt.operation==action?
+            packed_m2_tr(L"Authenticated control action applied; phase shown separately: ",L"已认证控制指令生效；实际阶段单独显示：")+action:
+            packed_m2_tr(L"Control held or unconfirmed; inspect current status, do not replay: ",L"控制挂起或未确认；请检查当前状态，不要重发：")+action);
+    } else if (ok && statusOut.ok) {
         try { packed_m2_apply_status_json(statusOut.rawJson); } catch (...) {}
-        packed_m2_set_status(packed_m2_tr(L"Confirmed Marker2 control transition: ", L"已确认完成 Marker2 控制状态切换：") + action);
+        packed_m2_set_status(packed_m2_tr(L"Marker2 batch control response received: ", L"已收到 Marker2 批次控制回执：") + action);
     } else {
         packed_m2_set_status(packed_m2_tr(L"Control action rejected or unconfirmed: ", L"控制指令被拒绝或未确认：") +
                              (!ctrlOut.diag.empty() ? ctrlOut.diag : statusOut.diag));
@@ -1073,7 +1181,7 @@ winrt::fire_and_forget packed_m2_trigger_control(std::wstring action) {
 winrt::fire_and_forget packed_m2_trigger_resolve(std::wstring resolveAction, bool fromTombstoneList = false) {
     auto lifetime = get_strong();
     winrt::apartment_context ui;
-    if (packedM2Busy || !packedM2Record || packedM2Record->submode != L"desktop") co_return;
+    if (packedM2Busy || !packedM2Record || packedM2ControlOnly || packedM2Record->submode != L"desktop") co_return;
     std::wstring target = L"head";
     if (resolveAction != L"reconcile-committed-head") {
         auto list = fromTombstoneList ? packedM2TombstoneList : packedM2IssueList;
@@ -1091,7 +1199,7 @@ winrt::fire_and_forget packed_m2_trigger_resolve(std::wstring resolveAction, boo
     co_await winrt::resume_background();
     ok = packed_m2_with_authenticated_master(rec, [&](std::wstring_view master) {
         out = packed_m2_invoke_cli(
-            rec.state,
+            rec,
             L"desktop-resolve --action " + resolveAction + L" --target " + quote(target) + L" --execute",
             master);
         return out.ok;
@@ -1109,7 +1217,7 @@ winrt::fire_and_forget packed_m2_trigger_resolve(std::wstring resolveAction, boo
 winrt::fire_and_forget packed_m2_trigger_cold_read() {
     auto lifetime = get_strong();
     winrt::apartment_context ui;
-    if (packedM2Busy || !packedM2Record || !packedM2LiveList || packedM2LiveList.SelectedIndex() < 0) co_return;
+    if (packedM2Busy || !packedM2Record || packedM2ControlOnly || !packedM2LiveList || packedM2LiveList.SelectedIndex() < 0) co_return;
     auto item = packedM2LiveList.SelectedItem().try_as<ListViewItem>();
     if (!item || !item.Tag()) co_return;
     std::wstring relPath = std::wstring(unbox_value<hstring>(item.Tag()));
@@ -1125,7 +1233,7 @@ winrt::fire_and_forget packed_m2_trigger_cold_read() {
     auto outFile = verifyParent / (L"verify-" + storage_id() + L".bin");
     ok = packed_m2_with_authenticated_master(rec, [&](std::wstring_view master) {
         out = packed_m2_invoke_cli(
-            rec.state,
+            rec,
             L"desktop-read --path " + quote(relPath) + L" --output " + quote(outFile.wstring()) + L" --execute",
             master);
         return out.ok;
@@ -1183,7 +1291,7 @@ winrt::fire_and_forget packed_m2_submit_setup() {
     uint64_t targetBytes = (targetIdx == 0) ? (8ull * 1024 * 1024) : (targetIdx == 2) ? (32ull * 1024 * 1024) : (16ull * 1024 * 1024);
     int compIdx = packedM2CompCombo ? packedM2CompCombo.SelectedIndex() : 0;
     std::wstring compFlag = (compIdx == 1) ? L"gzip" : (compIdx == 2) ? L"raw" : L"zstd";
-    bool encryptOn = packedM2CryptCheck ? toggle_checked(packedM2CryptCheck) : true;
+    bool encryptOn = packedM2CryptCheck ? toggle_checked(packedM2CryptCheck) : false;
     std::wstring rulesSpec = packedM2RulesBox ? std::wstring(packedM2RulesBox.Text()) : L"";
     uint64_t intervalSec = 5;
     if (!enrollExisting) {
@@ -1199,8 +1307,8 @@ winrt::fire_and_forget packed_m2_submit_setup() {
             packed_m2_set_status(packed_m2_tr(L"Enter distinct absolute local workspace and repository paths.", L"请填写彼此独立的本地工作区绝对路径与 Data Pack 仓库绝对路径。"));
             co_return;
         }
-    } else if (!managed_local_manual::valid_path_text(existingState)) {
-        packed_m2_set_status(packed_m2_tr(L"Enter an existing absolute marker2 state folder path.", L"请填写已有 marker2 状态目录的绝对路径。"));
+    } else {
+        packed_m2_set_status(packed_m2_tr(L"Existing enrollment needs explicit storage configuration, workspace and authenticated registered profile. The older state-only setup is not admitted.", L"连接已有仓库必须明确选择存储配置、工作目录和已认证的注册工作区。旧版仅状态目录的入口已停用，不会猜测。"));
         co_return;
     }
 
@@ -1244,7 +1352,8 @@ winrt::fire_and_forget packed_m2_submit_setup() {
                 cmd += L" --folder-rules " + quote(rulesSpec);
             }
             cmd += L" --execute";
-            initOut = packed_m2_invoke_cli(stateDir, cmd, master);
+            savedRec.grant.profile=profileId;savedRec.workspace=wsPath;savedRec.repository=repoPath;savedRec.state=stateDir;savedRec.storage=managed_local_manual::fresh_owner_config(profileId,repoPath);
+            initOut = packed_m2_invoke_cli(savedRec, cmd, master,false,120000,true);
             if (!initOut.ok) {
                 errDetail = initOut.diag;
             } else {
@@ -1285,15 +1394,15 @@ winrt::fire_and_forget packed_m2_submit_setup() {
                 packed_m2_store_new_profile(savedRec, master, facts);
 
                 // Enable task and spawn persistent single-owner background daemon!
-                enableOut = packed_m2_invoke_cli(savedRec.state, L"desktop-control --action enable --execute", master);
-                (void)packed_m2_invoke_cli(
-                    savedRec.state,
-                    L"desktop-daemon --interval-ms " + std::to_wstring(savedRec.intervalMs) + L" --execute",
-                    master,
-                    true);
+                enableOut = packed_m2_invoke_cli(savedRec, L"desktop-control --action enable --execute", master);
+                const auto enableReceipt=packed_m2_receipt(enableOut.rawJson);
+                if(enableOut.ok&&enableReceipt.valid&&enableReceipt.applied&&!enableReceipt.active&&
+                   enableReceipt.operation==L"enable"&&enableReceipt.daemonKnown&&!enableReceipt.daemon)
+                    (void)packed_m2_invoke_cli(savedRec,L"desktop-daemon --interval-ms "+
+                        std::to_wstring(savedRec.intervalMs)+L" --execute",master,true);
                 for (int i = 0; i < 15; ++i) {
                     Sleep(140);
-                    statusOut = packed_m2_invoke_cli(savedRec.state, L"desktop-status", master);
+                    statusOut = packed_m2_invoke_cli(savedRec, L"desktop-status", master);
                     if (statusOut.ok && statusOut.rawJson.find("\"daemon_alive\":true") != std::string::npos) {
                         break;
                     }
@@ -1301,42 +1410,9 @@ winrt::fire_and_forget packed_m2_submit_setup() {
                 enrolledOk = true;
             }
         } else {
-            initOut = packed_m2_invoke_cli(existingState, L"enrollment-review", master);
-            if (!initOut.ok) {
-                errDetail = initOut.diag;
-            } else {
-                auto j = Windows::Data::Json::JsonObject::Parse(to_hstring(initOut.rawJson));
-                savedRec.submode = L"batch_enrolled";
-                savedRec.grant.profile = profileId;
-                savedRec.grant.repository = std::wstring(j.GetNamedString(L"repository_id"));
-                savedRec.grant.binding = std::wstring(j.GetNamedString(L"binding_id"));
-                savedRec.workspace = std::wstring(j.GetNamedString(L"workspace"));
-                savedRec.state = std::wstring(j.GetNamedString(L"state"));
-                savedRec.repository = std::wstring(j.GetNamedString(L"repository"));
-                savedRec.grant.workspace_id = std::wstring(j.GetNamedString(L"workspace_file_id"));
-                savedRec.grant.state_id = std::wstring(j.GetNamedString(L"state_file_id"));
-                savedRec.grant.repository_id = std::wstring(j.GetNamedString(L"repository_file_id"));
-                savedRec.grant.state_lock_id = std::wstring(j.GetNamedString(L"state_lock_file_id"));
-                savedRec.grant.public_id = std::wstring(j.GetNamedString(L"public_file_id"));
-                savedRec.grant.public_digest = std::wstring(j.GetNamedString(L"public_digest"));
-                savedRec.grant.profile_id = std::wstring(j.GetNamedString(L"profile_file_id"));
-                savedRec.grant.profile_digest = std::wstring(j.GetNamedString(L"profile_digest"));
-                savedRec.grant.selection_digest = std::wstring(j.GetNamedString(L"selection_digest"));
-                savedRec.grant.revision = static_cast<unsigned>(j.GetNamedNumber(L"selected_revision"));
-
-                managed_packed_master_grant::ReviewFacts facts{
-                    true,
-                    fs::is_regular_file(executable_dir() / L"cloudsync.exe"),
-                    j.GetNamedString(L"mode") == L"marker2_enrollment_review",
-                    packed_m2_dirs_intact(savedRec),
-                    !j.GetNamedBoolean(L"credential_returned", true),
-                    !j.GetNamedBoolean(L"enrollment_written", true),
-                    !j.GetNamedBoolean(L"ordinary_v1_activated", true) && !profile_is_managed_manual(profileId)
-                };
-                packed_m2_store_new_profile(savedRec, master, facts);
-                statusOut = packed_m2_invoke_cli(savedRec.state, L"ordinary-status", master);
-                enrolledOk = true;
-            }
+            // Explicit owner inputs are mandatory. The old state-only path is
+            // intentionally unreachable until a new attach flow supplies them.
+            errDetail=L"managed-owner-binding-required";
         }
     } catch (...) {
         errDetail = packed_m2_tr(
@@ -1352,9 +1428,12 @@ winrt::fire_and_forget packed_m2_submit_setup() {
         if (statusOut.ok) {
             try { packed_m2_apply_status_json(statusOut.rawJson); } catch (...) {}
         }
-        packed_m2_set_status(packed_m2_tr(
-            L"Marker2 Data Pack profile enrolled with scoped DPAPI grant and persistent control boundary.",
-            L"Marker2 Data Pack 工作区已完成认证登记（专属 DPAPI 凭据 + 独立控制边界），持续小文件聚合已就绪。"));
+        const auto observed=packed_m2_receipt(statusOut.rawJson);
+        const bool live=statusOut.ok&&observed.valid&&observed.daemonKnown&&observed.daemon;
+        packed_m2_set_status(live?packed_m2_tr(
+            L"Marker2 profile enrolled; owner observed online.",L"Marker2 工作区已完成认证登记，并已核验 Owner 在线。"):
+            packed_m2_tr(L"Marker2 profile enrolled; owner start not confirmed. Inspect status before enabling.",
+                L"Marker2 工作区已完成认证登记；Owner 启动尚未确认，请检查状态后再启用。"));
     } else {
         packed_m2_set_status(packed_m2_tr(L"Marker2 setup did not complete: ", L"Marker2 工作区登记未完成：") + errDetail);
     }
@@ -1469,7 +1548,7 @@ void packed_m2_render_setup() {
 
     packedM2CryptCheck = CheckBox();
     packedM2CryptCheck.Content(box_value(hstring(packed_m2_tr(L"Enable per-file AEAD content encryption before packing", L"启用逐文件 AEAD 内容加密后再聚合入包 (Compress -> Encrypt -> Pack)"))));
-    packedM2CryptCheck.IsChecked(true);
+    packedM2CryptCheck.IsChecked(false);
     Automation::AutomationProperties::SetAutomationId(packedM2CryptCheck, L"Marker2EncryptToggle");
     packedM2NewPanel.Children().Append(packedM2CryptCheck);
 
@@ -1487,7 +1566,8 @@ void packed_m2_render_setup() {
     packedM2ExistingStateBox = TextBox();
     packedM2ExistingStateBox.Header(box_value(hstring(packed_m2_tr(L"Existing Marker2 State Folder", L"已有 Marker2 私有状态目录"))));
     Automation::AutomationProperties::SetAutomationId(packedM2ExistingStateBox, L"Marker2ExistingStateBox");
-    packedM2EnrollPanel.Children().Append(packedM2ExistingStateBox);
+    packedM2ExistingStateBox.IsEnabled(false);packedM2EnrollPanel.Children().Append(packedM2ExistingStateBox);
+    packedM2EnrollPanel.Children().Append(raw_text(hstring(packed_m2_tr(L"State-only enrollment is not permitted. Existing storage remains untouched.",L"不允许仅凭状态目录建立连接，原有存储保持不变。")),13));
     root.Children().Append(packedM2EnrollPanel);
 
     packedM2MasterBox = PasswordBox();

@@ -15,10 +15,10 @@ struct Profile{
 };
 inline std::optional<Profile> observe(std::wstring const& profile){try{
     RegKey h;if(RegOpenKeyExW(HKEY_CURRENT_USER,key(profile).c_str(),0,KEY_QUERY_VALUE,&h.value)!=ERROR_SUCCESS)return {};auto raw=read_record(h.value);if(!raw)return {};
-    auto j=wire::Json::Parse(winrt::hstring(*raw));wire::fields(j,9);if(wire::number(j,L"schema",1)!=1||j.GetNamedString(L"mode")!=L"managed_local_manual_v1"||!wire::number(j,L"generation",managed_workspace_picker::max_generation))return {};
+    auto j=wire::Json::Parse(winrt::hstring(*raw));wire::fields(j,12);if(j.GetNamedString(L"processor_family")!=L"cloudsync"||j.GetNamedString(L"profile")!=profile)return {};if(wire::number(j,L"schema",1)!=1||j.GetNamedString(L"mode")!=L"managed_local_manual_v1"||!wire::number(j,L"generation",managed_workspace_picker::max_generation))return {};
     auto compression=j.GetNamedString(L"compression");if(compression!=L"raw"&&compression!=L"gzip"&&compression!=L"zstd")return {};static_cast<void>(j.GetNamedBoolean(L"content_crypt"));
-    tr::Binding b{wire::string(j,L"repository_id",64),fs::path(wire::string(j,L"workspace",32768)),fs::path(wire::string(j,L"repository",32768)),fs::path(wire::string(j,L"state",32768))};
-    if(!managed_master_cache::valid_repository(b.repositoryId)||!tr::safe_absolute(b.workspace)||!tr::safe_absolute(b.repository)||!tr::safe_absolute(b.state))return {};
+    tr::Binding b{wire::string(j,L"repository_id",64),fs::path(wire::string(j,L"workspace",32768)),fs::path(wire::string(j,L"repository",32768)),fs::path(wire::string(j,L"state",32768)),profile,fs::path(wire::string(j,L"storage",32768))};
+    if(!managed_master_cache::valid_repository(b.repositoryId)||!tr::safe_absolute(b.workspace)||!tr::safe_absolute(b.repository)||!tr::safe_absolute(b.state)||!tr::safe_absolute(b.storage))return {};
     machine_install_admission::known_folder local(FOLDERID_LocalAppData);if(!local.value)return {};auto expected=fs::path(local.value)/L"CloudSync"/L"ManagedLocal"/profile;
     if(!machine_install_admission::same(expected,b.state.parent_path())||!b.state.filename().wstring().starts_with(L"state-"))return {};
     // Existing profile physical directories and profile.json are held through
@@ -32,7 +32,7 @@ inline std::optional<Profile> observe(std::wstring const& profile){try{
     return Profile{profile,std::move(*raw),std::move(*token),std::move(b),std::move(lease)};
 }catch(...){return {};}}
 inline std::optional<std::wstring> current_master(Profile const& profile,std::shared_ptr<managed_selection_settings_installed::Verified const> const& installed){try{
-    if(!installed||!installed->recheck()||!profile.lease||tr::profile_token(profile.binding)!=std::optional<std::wstring>(profile.physicalToken)||!tr::same_named_file(profile.binding.state/L"profile.json",profile.lease->profile.value))return {};
+    if(!installed||!installed->recheck()||!profile.lease||tr::profile_token(profile.binding)!=std::optional<std::wstring>(profile.physicalToken)||!tr::same_named_file(profile.binding.state/L"profile.json",profile.lease->profile.value)||!tr::same_named_file(profile.binding.storage,profile.lease->storage.value))return {};
     RegKey h;if(RegOpenKeyExW(HKEY_CURRENT_USER,key(profile.id).c_str(),0,KEY_QUERY_VALUE,&h.value)!=ERROR_SUCCESS||read_record(h.value)!=std::optional<std::wstring>(profile.rawRecord))return {};
     DWORD bytes=0;if(RegGetValueW(h.value,nullptr,L"ManagedLocalMasterV1",RRF_RT_REG_BINARY,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||!bytes||bytes>131072)return {};
     std::vector<BYTE> encrypted(bytes);struct WipeBytes{std::vector<BYTE>& b;~WipeBytes(){if(!b.empty())SecureZeroMemory(b.data(),b.size());}} wipe{encrypted};

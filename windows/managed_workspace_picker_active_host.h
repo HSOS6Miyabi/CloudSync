@@ -220,7 +220,7 @@ class Host : public std::enable_shared_from_this<Host>{
     }
  public:
     static std::shared_ptr<Host> attach(ux::Window window,tr::Binding binding,std::shared_ptr<tr::InheritanceGate> gate,std::shared_ptr<tr::CompanionAdmission> pair,std::function<std::optional<std::wstring>()> secret,bool chinese){
-        if(!window||!gate||!pair||!gate->qualified()||!pair->qualified()||!secret||!digest(binding.repositoryId)||!tr::safe_absolute(binding.workspace)||!tr::safe_absolute(binding.repository)||!tr::safe_absolute(binding.state))return {};
+        if(!window||!gate||!pair||!gate->qualified()||!pair->qualified()||!secret||!digest(binding.repositoryId)||!tr::safe_absolute(binding.workspace)||!tr::safe_absolute(binding.repository)||!tr::safe_absolute(binding.state)||!tr::safe_absolute(binding.storage)||!managed_master_cache::valid_profile(binding.profileId))return {};
         auto owner=std::shared_ptr<Host>(new Host(std::move(window),std::move(binding),std::move(gate),std::move(pair),std::move(secret),chinese));owner->wire();return owner;
     }
     bool safe_to_release()const noexcept{return idle();}

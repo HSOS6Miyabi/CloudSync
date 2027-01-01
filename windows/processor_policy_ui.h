@@ -77,6 +77,7 @@ struct PolicySnapshot {
     bool previewKeyAssumed = false;
     uint64_t policyRevision = 0;
     uint64_t controlGeneration = 0;
+    bool controlGenerationObserved = false;
     uint64_t splitRevision = 0;
     uint64_t catalogGeneration = 0;
     std::wstring policyDigest;
@@ -91,8 +92,9 @@ struct CliRequest {
     CliVerb verb = CliVerb::Get;
     fs::path workspace;
     fs::path state;
-    std::wstring storageConfig;
+    std::wstring storageConfig,profileId;
     uint64_t expectedRevision = 0;
+    std::optional<uint64_t> expectedControlGeneration;
     uint64_t expectedSplitRevision = 0;
     std::wstring kind = L"directory";
     std::wstring path;
@@ -362,7 +364,8 @@ inline bool valid_cli_token(std::wstring const& token) {
 inline std::wstring build_cli_arguments(CliRequest const& req) {
     std::wstring command;
     if (req.surface == Surface::ManagedLocal) {
-        command += L"managed-local --state " + quote(req.state.wstring());
+        if(req.profileId.empty()||req.storageConfig.empty()||!req.workspace.is_absolute()||!req.state.is_absolute()||!fs::path(req.storageConfig).is_absolute())throw std::runtime_error("Managed policy owner binding is missing");
+        command += L"--desktop-profile "+quote(req.profileId)+L" --processor-family cloudsync managed-local --root "+quote(req.workspace.wstring())+L" --state "+quote(req.state.wstring())+L" --storage "+quote(req.storageConfig);
         switch (req.verb) {
             case CliVerb::Get: command += L" processor-policy-get"; break;
             case CliVerb::SetDefault: command += L" processor-policy-set-default"; break;
@@ -477,6 +480,10 @@ inline std::string build_ipc_policy_request(CliRequest const& req, std::optional
     str(L"state", req.state.wstring());
     if (!req.storageConfig.empty()) str(L"storage", req.storageConfig);
     if (req.verb != CliVerb::Get) {
+        if(req.surface==Surface::OrdinaryWorkspace){
+            if(!req.expectedControlGeneration)throw std::runtime_error("Missing observed control generation");
+            obj.Insert(L"expected_control_generation",JsonVal::CreateNumberValue(static_cast<double>(*req.expectedControlGeneration)));
+        }
         obj.Insert(L"expected_revision", JsonVal::CreateNumberValue(static_cast<double>(req.expectedRevision)));
         obj.Insert(L"expected_split_revision", JsonVal::CreateNumberValue(static_cast<double>(req.expectedSplitRevision)));
     }
@@ -564,6 +571,7 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     if (!req.storageConfig.empty() && !managed_local_manual::valid_path_text(fs::path(req.storageConfig))) {
         return fail_snapshot(L"invalid-local-path");
     }
+    if(req.surface==Surface::ManagedLocal&&(!managed_master_cache::valid_profile(req.profileId)||!managed_local_manual::valid_path_text(req.workspace)||!managed_local_manual::valid_path_text(fs::path(req.storageConfig))))return fail_snapshot(L"managed-owner-binding-required");
     if (req.surface == Surface::ManagedLocal && (master.empty() || master.size() > 1024 || master.find(L'\0') != std::wstring::npos)) {
         return fail_snapshot(L"master-required");
     }
@@ -658,7 +666,9 @@ inline PolicySnapshot parse_policy_receipt(std::string const& rawOut) {
         snap.keyReady = json_bool(json, L"key_ready", false);
         snap.previewKeyAssumed = json_bool(json, L"preview_key_assumed", false);
         snap.policyRevision = json_u64(json, L"policy_revision");
-        snap.controlGeneration = json_u64(json, L"control_generation");
+        snap.controlGenerationObserved=json.HasKey(L"control_generation")&&
+            json.GetNamedValue(L"control_generation").ValueType()==JsonType::Number;
+        if(snap.controlGenerationObserved)snap.controlGeneration=json_u64(json,L"control_generation");
         snap.splitRevision = json_u64(json, L"split_revision");
         snap.catalogGeneration = json_u64(json, L"catalog_generation");
         snap.policyDigest = json_str(json, L"policy_digest");
@@ -1385,7 +1395,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     Surface surface = Surface::OrdinaryWorkspace;
     fs::path workspace;
     fs::path stateDir;
-    std::wstring storageConfig;
+    std::wstring storageConfig,ownerProfileId;
     std::wstring modeLabel;
     bool isConnected = false;
     std::wstring master;
@@ -2152,8 +2162,13 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         req.surface = self->surface;
         req.workspace = self->workspace;
         req.state = self->stateDir;
-        req.storageConfig = self->storageConfig;
+        req.storageConfig = self->storageConfig;req.profileId=self->ownerProfileId;
         req.expectedRevision = self->policyRevision;
+        if(self->lastSnapshot.controlGenerationObserved)req.expectedControlGeneration=self->lastSnapshot.controlGeneration;
+        if(req.verb!=CliVerb::Get&&req.surface==Surface::OrdinaryWorkspace&&!req.expectedControlGeneration){
+            self->set_status(tr_text(L"Current owner control generation was not observed. Refresh policy before saving.",
+                L"未核验当前 Owner 控制代次。请刷新策略后再保存。"),InfoBarSeverity::Warning);co_return;
+        }
         req.expectedSplitRevision = self->splitRevision;
         std::wstring masterCopy = self->master;
         managed_master_cache::Wipe copyWipe{masterCopy};
@@ -2251,7 +2266,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             self->set_status(tr_text(L"Current workspace root identity did not match. Reopen this workspace.", L"当前工作区根目录不匹配，请重新打开工作区。"), InfoBarSeverity::Error);
             co_return;
         }
-        self->qualifiedSnapshot = true;
+        // Missing generation may still be displayed read-only, never used
+        // for an ordinary owner mutation. A genuinely observed zero is valid.
+        self->qualifiedSnapshot=req.surface==Surface::ManagedLocal||snap.controlGenerationObserved;
         self->apply_snapshot(snap, syncFormToTarget);
         self->set_busy(false);
         self->set_status(okMessage, req.verb == CliVerb::Get ? InfoBarSeverity::Informational : InfoBarSeverity::Success);
@@ -3495,7 +3512,8 @@ inline winrt::fire_and_forget show_dialog(
     std::wstring storageConfig = L"",
     std::wstring modeLabel = L"",
     std::function<void()> onClosed = nullptr,
-    bool isConnected = false)
+    bool isConnected = false,
+    std::wstring ownerProfileId = L"")
 {
     managed_master_cache::Wipe inputMasterWipe{master};
     struct CloseNotifier {
@@ -3525,7 +3543,7 @@ inline winrt::fire_and_forget show_dialog(
     state->surface = surface;
     state->workspace = std::move(workspace);
     state->stateDir = std::move(stateDir);
-    state->storageConfig = std::move(storageConfig);
+    state->storageConfig = std::move(storageConfig);state->ownerProfileId=std::move(ownerProfileId);
     state->modeLabel = std::move(modeLabel);
     state->isConnected = isConnected;
     state->master = master;

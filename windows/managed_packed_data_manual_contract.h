@@ -4,6 +4,7 @@
 // exact current same-head pair, held source/root/output paths and natural child
 // receipts independently. Never call legacy managed_operation or cache a master.
 #include <array>
+#include <algorithm>
 #include <cstddef>
 #include <initializer_list>
 #include <utility>
@@ -22,7 +23,7 @@ namespace managed_packed_data_manual {
 using Json=winrt::Windows::Data::Json::JsonObject;
 using Args=std::vector<std::wstring>;
 struct Source {std::wstring leaf,physicalId,digest;uint64_t bytes{};};
-struct Request {std::wstring workspace,state,repository;std::array<Source,2> sources;std::array<std::wstring,2> outputs;std::wstring compression=L"raw";bool contentCrypt=false;};
+struct Request {std::wstring workspace,state,repository;std::array<Source,2> sources;std::array<std::wstring,2> outputs;std::wstring compression=L"raw";bool contentCrypt=false;std::wstring profile,storage;};
 struct Child {uint64_t pid{},birth{};bool exactImage{},sameHeadPair{},natural{},completePipes{},unforced{};uint32_t exitCode{};Args observedArguments;std::wstring stdoutText;};
 struct ObservedOutput{std::wstring canonicalPath,physicalId,digest;uint64_t bytes{};bool heldCurrent{};};
 struct Row{std::wstring leaf,logicalId,digest;uint64_t bytes{};};
@@ -43,7 +44,11 @@ inline std::optional<std::wstring> normalized_absolute(std::wstring_view input){
     if(input.back()==L'\\')return {};return fold(input);
 }
 inline bool disjoint(std::wstring const&a,std::wstring const&b){return a!=b&&!a.starts_with(b+L"\\")&&!b.starts_with(a+L"\\");}
+inline bool owner_profile(std::wstring_view p){return !p.empty()&&p.size()<=64&&std::all_of(p.begin(),p.end(),[](wchar_t c){return (c>=L'a'&&c<=L'z')||(c>=L'0'&&c<=L'9')||c==L'-';});}
 inline bool valid(Request const&r){
+    auto config=normalized_absolute(r.storage);if(!owner_profile(r.profile)||!config)return false;
+    auto ownerRoot=normalized_absolute(r.workspace),ownerState=normalized_absolute(r.state),ownerRepository=normalized_absolute(r.repository);
+    if(!ownerRoot||!ownerState||!ownerRepository||!disjoint(*config,*ownerRoot)||!disjoint(*config,*ownerState)||!disjoint(*config,*ownerRepository))return false;
     auto w=normalized_absolute(r.workspace),s=normalized_absolute(r.state),p=normalized_absolute(r.repository),o0=normalized_absolute(r.outputs[0]),o1=normalized_absolute(r.outputs[1]);
     if(!w||!s||!p||!o0||!o1||!disjoint(*w,*s)||!disjoint(*w,*p)||!disjoint(*s,*p)||!disjoint(*o0,*o1))return false;
     for(auto const& o:{*o0,*o1})if(!disjoint(o,*w)||!disjoint(o,*s)||!disjoint(o,*p))return false;
@@ -51,8 +56,8 @@ inline bool valid(Request const&r){
     for(auto const& x:r.sources)if(!leaf(x.leaf)||!physical_id(x.physicalId)||!digest(x.digest)||x.bytes>8u*1024u*1024u)return false;
     return fold(r.sources[0].leaf)!=fold(r.sources[1].leaf)&&r.sources[0].physicalId!=r.sources[1].physicalId;
 }
-inline std::optional<Args> put_arguments(Request const&r){if(!valid(r))return {};Args a{L"managed-packed-data",L"--state",r.state,L"put-first",L"--workspace",r.workspace,L"--repository",r.repository,L"--select",r.sources[0].leaf,r.sources[1].leaf,L"--compression",r.compression};if(r.contentCrypt)a.push_back(L"--content-crypt");a.push_back(L"--execute");return a;}
-inline std::optional<Args> read_arguments(Request const&r,size_t index){if(!valid(r)||index>=2)return {};return Args{L"managed-packed-data",L"--state",r.state,L"read-first",L"--path",r.sources[index].leaf,L"--output",r.outputs[index],L"--execute"};}
+inline std::optional<Args> put_arguments(Request const&r){if(!valid(r))return {};Args a{L"--desktop-profile",r.profile,L"--processor-family",L"cloudsync",L"--enroll-processor-family",L"managed-packed-data",L"--root",r.workspace,L"--state",r.state,L"--storage",r.storage,L"put-first",L"--workspace",r.workspace,L"--repository",r.repository,L"--select",r.sources[0].leaf,r.sources[1].leaf,L"--compression",r.compression};if(r.contentCrypt)a.push_back(L"--content-crypt");a.push_back(L"--execute");return a;}
+inline std::optional<Args> read_arguments(Request const&r,size_t index){if(!valid(r)||index>=2)return {};return Args{L"--desktop-profile",r.profile,L"--processor-family",L"cloudsync",L"managed-packed-data",L"--root",r.workspace,L"--state",r.state,L"--storage",r.storage,L"read-first",L"--path",r.sources[index].leaf,L"--output",r.outputs[index],L"--execute"};}
 inline bool natural(Child const&c,Args const&expected){return c.pid&&c.birth&&c.exactImage&&c.sameHeadPair&&c.natural&&c.completePipes&&c.unforced&&!c.exitCode&&c.observedArguments==expected&&!c.stdoutText.empty()&&c.stdoutText.size()<=16384;}
 inline uint64_t integer(Json const&j,wchar_t const*k){double n=j.GetNamedNumber(k);if(!std::isfinite(n)||n<0||n>9007199254740991.0||std::floor(n)!=n)throw winrt::hresult_invalid_argument();return uint64_t(n);}
 inline std::wstring str(Json const&j,wchar_t const*k){return std::wstring(j.GetNamedString(k));}

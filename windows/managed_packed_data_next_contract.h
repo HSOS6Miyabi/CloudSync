@@ -11,7 +11,7 @@ struct RequestNext{
     std::wstring workspace,state,repository,folder,repositoryId,priorCatalogDigest,priorBaselineDigest;
     Anchor old;std::wstring oldPhysicalId;
     std::array<Source,2> newSources;std::array<std::wstring,2> outputs;
-};
+std::wstring profile,storage;};
 struct ObservedScope{
     std::wstring repositoryId,priorCatalogDigest,priorBaselineDigest,catalogDigest,baselineDigest;
     Anchor old;bool priorAndCurrentAuthenticated{},heldCurrent{};
@@ -21,6 +21,9 @@ inline bool anchor_valid(Anchor const&a){return digest(a.logicalId)&&digest(a.di
 inline bool same_anchor(Anchor const&a,Anchor const&b){return a.path==b.path&&a.logicalId==b.logicalId&&a.digest==b.digest&&a.packId==b.packId&&a.manifestDigest==b.manifestDigest&&a.bytes==b.bytes&&a.manifestGeneration==b.manifestGeneration;}
 inline std::wstring folder_path(std::wstring const&folder,std::wstring const&name){return folder+L"/"+name;}
 inline bool valid_next(RequestNext const&r){
+    auto config=normalized_absolute(r.storage);if(!owner_profile(r.profile)||!config)return false;
+    auto ownerRoot=normalized_absolute(r.workspace),ownerState=normalized_absolute(r.state),ownerRepository=normalized_absolute(r.repository);
+    if(!ownerRoot||!ownerState||!ownerRepository||!disjoint(*config,*ownerRoot)||!disjoint(*config,*ownerState)||!disjoint(*config,*ownerRepository))return false;
     auto w=normalized_absolute(r.workspace),s=normalized_absolute(r.state),p=normalized_absolute(r.repository),o0=normalized_absolute(r.outputs[0]),o1=normalized_absolute(r.outputs[1]);
     if(!w||!s||!p||!o0||!o1||!disjoint(*w,*s)||!disjoint(*w,*p)||!disjoint(*s,*p)||!disjoint(*o0,*o1))return false;
     for(auto const&o:{*o0,*o1})if(!disjoint(o,*w)||!disjoint(o,*s)||!disjoint(o,*p))return false;
@@ -29,8 +32,8 @@ inline bool valid_next(RequestNext const&r){
     for(auto const&x:r.newSources)if(!leaf(x.leaf)||!physical_id(x.physicalId)||!digest(x.digest)||x.bytes>8u*1024u*1024u||x.physicalId==r.oldPhysicalId||fold(folder_path(r.folder,x.leaf))==fold(r.old.path))return false;
     return fold(r.newSources[0].leaf)!=fold(r.newSources[1].leaf)&&r.newSources[0].physicalId!=r.newSources[1].physicalId;
 }
-inline std::optional<Args> put_next_arguments(RequestNext const&r){if(!valid_next(r))return {};return Args{L"managed-packed-data",L"--state",r.state,L"put-next",L"--select",r.newSources[0].leaf,r.newSources[1].leaf,L"--prior-catalog",r.priorCatalogDigest,L"--prior-baseline",r.priorBaselineDigest,L"--execute"};}
-inline std::optional<Args> read_next_arguments(RequestNext const&r,size_t index){if(!valid_next(r)||index>=2)return {};return Args{L"managed-packed-data",L"--state",r.state,L"read-next",L"--path",index==0?r.old.path:folder_path(r.folder,r.newSources[0].leaf),L"--output",r.outputs[index],L"--execute"};}
+inline std::optional<Args> put_next_arguments(RequestNext const&r){if(!valid_next(r))return {};return Args{L"--desktop-profile",r.profile,L"--processor-family",L"cloudsync",L"managed-packed-data",L"--root",r.workspace,L"--state",r.state,L"--storage",r.storage,L"put-next",L"--select",r.newSources[0].leaf,r.newSources[1].leaf,L"--prior-catalog",r.priorCatalogDigest,L"--prior-baseline",r.priorBaselineDigest,L"--execute"};}
+inline std::optional<Args> read_next_arguments(RequestNext const&r,size_t index){if(!valid_next(r)||index>=2)return {};return Args{L"--desktop-profile",r.profile,L"--processor-family",L"cloudsync",L"managed-packed-data",L"--root",r.workspace,L"--state",r.state,L"--storage",r.storage,L"read-next",L"--path",index==0?r.old.path:folder_path(r.folder,r.newSources[0].leaf),L"--output",r.outputs[index],L"--execute"};}
 inline bool common_next(Json const&j,RequestNext const&r,std::wstring_view status){return integer(j,L"schema")==1&&str(j,L"mode")==L"managed_packed_data_next"&&str(j,L"status")==status&&!j.GetNamedBoolean(L"automatic_sync")&&!j.GetNamedBoolean(L"ordinary_catalog_activated")&&str(j,L"repository_id")==r.repositoryId&&str(j,L"prior_catalog_seal_digest")==r.priorCatalogDigest&&str(j,L"prior_baseline_seal_digest")==r.priorBaselineDigest;}
 inline Anchor anchor_json(Json const&j){return {str(j,L"path"),str(j,L"logical_id"),str(j,L"logical_digest"),str(j,L"pack_id"),str(j,L"sealed_manifest_digest"),integer(j,L"bytes"),integer(j,L"pack_manifest_generation")};}
 inline bool current_next(Json const&j,VerifiedNext const&r){return integer(j,L"catalog_generation")==2&&str(j,L"catalog_seal_digest")==r.catalogDigest&&str(j,L"baseline_seal_digest")==r.baselineDigest;}

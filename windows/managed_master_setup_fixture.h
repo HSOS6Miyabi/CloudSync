@@ -1,5 +1,6 @@
 #pragma once
 #include "managed_master_binding.h"
+#include "managed_master_cache.h"
 // Independent developer-only managed Local fixture helper. Not wired into the
 // product or test launch until the managed-local CLI contract is verified.
 namespace managed_master_fixture {
@@ -19,13 +20,13 @@ struct Result{bool success=false;std::wstring repositoryId;uint64_t generation=0
 // Code accepts only the three explicitly reviewed developer fixture verbs;
 // all paths are independently created below the known temporary test root.
 // No raw stderr, child arguments, or master may be displayed or logged.
-inline Result run(Command verb,fs::path const& fixture,fs::path const& state,fs::path const& workspace,fs::path const& repository,std::wstring master){
+inline Result run(Command verb,fs::path const& fixture,fs::path const& state,fs::path const& workspace,fs::path const& repository,std::wstring const& profile,fs::path const& storage,std::wstring master){
     Wipe masterWipe{master};if(master.empty()||master.size()>2048||master.find(L'\0')!=std::wstring::npos)throw std::runtime_error("invalid synthetic master");
     auto contained=[&](fs::path const& path){return setup_ui::path_within(path.wstring(),fixture.wstring())&&path!=fixture&&path.is_absolute();};
-    if(!setup_ui::path_within(fixture.wstring(),fs::temp_directory_path().wstring())||!contained(state)||!contained(workspace)||!contained(repository))
+    if(!setup_ui::path_within(fixture.wstring(),fs::temp_directory_path().wstring())||!contained(state)||!contained(workspace)||!contained(repository)||!contained(storage)||!managed_master_cache::valid_profile(profile))
         throw std::runtime_error("managed test requires isolated physical roots");
     auto executable=executable_dir()/L"cloudsync.exe";
-    auto command=quote(executable.wstring())+L" managed-local --state "+quote(state.wstring());
+    auto command=quote(executable.wstring())+L" --desktop-profile "+quote(profile)+L" --processor-family cloudsync"+(verb==Command::List?std::wstring{}:L" --enroll-processor-family")+L" managed-local --root "+quote(workspace.wstring())+L" --state "+quote(state.wstring())+L" --storage "+quote(storage.wstring());
     if(verb==Command::Init)command+=L" init --workspace "+quote(workspace.wstring())+L" --repository "+quote(repository.wstring())+L" --compression zstd --content-crypt";
     else if(verb==Command::Attach)command+=L" attach --workspace "+quote(workspace.wstring())+L" --repository "+quote(repository.wstring());
     else command+=L" list";

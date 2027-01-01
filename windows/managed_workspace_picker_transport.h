@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include "child_pipe_iocp.h"
+#include "managed_master_cache.h"
 #include "managed_picker_coordinator.h"
 #include <variant>
 #include <iterator>
@@ -18,7 +19,7 @@
 namespace managed_workspace_picker::transport {
 namespace fs=std::filesystem;
 using Query=std::variant<Request,proof::ProofRequest>;
-struct Binding {std::wstring repositoryId;fs::path workspace,repository,state;};
+struct Binding {std::wstring repositoryId;fs::path workspace,repository,state;std::wstring profileId;fs::path storage;};
 // Pair provenance must come from an independently verified installed package
 // receipt (protected marker) or a separately qualified synthetic build pair.
 // Current runtime marker lacks these digests, so production remains blocked.
@@ -172,10 +173,13 @@ inline std::optional<std::wstring> directory_id(fs::path const& path){
     wchar_t text[26]{};swprintf_s(text,L"%08x:%08x%08x",data.dwVolumeSerialNumber,data.nFileIndexHigh,data.nFileIndexLow);return std::wstring(text);
 }
 inline std::optional<std::wstring> profile_token(Binding const& binding){
-    if(!digest(binding.repositoryId))return std::nullopt;
+    if(!digest(binding.repositoryId)||!managed_master_cache::valid_profile(binding.profileId)||!safe_absolute(binding.storage))return std::nullopt;
     auto w=directory_id(binding.workspace);auto r=directory_id(binding.repository);auto s=directory_id(binding.state);
     if(!w||!r||!s||*w==*r||*w==*s||*r==*s)return std::nullopt;
-    return *w+L"/"+*r+L"/"+*s;
+    Handle config(CreateFileW(binding.storage.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+    BY_HANDLE_FILE_INFORMATION c{};if(!config||!GetFileInformationByHandle(config.value,&c)||(c.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return std::nullopt;
+    wchar_t configId[26]{};swprintf_s(configId,L"%08x:%08x%08x",c.dwVolumeSerialNumber,c.nFileIndexHigh,c.nFileIndexLow);
+    return binding.profileId+L"/"+*w+L"/"+*r+L"/"+*s+L"/"+configId;
 }
 // Hold ordinary directory ancestors without delete sharing. A read-only
 // transaction must not silently attach to a replacement profile/companion.
@@ -330,11 +334,11 @@ inline schedule::Task<std::optional<CompanionLease>> lock_companion(fs::path con
 #endif
     co_return std::optional<CompanionLease>(std::move(lease));
 }
-struct ProfileLease{std::vector<Handle> ancestors;Handle profile;};
+struct ProfileLease{std::vector<Handle> ancestors;Handle profile,storage;};
 inline std::optional<ProfileLease> lock_profile(Binding const& binding){
     ProfileLease lease;
-    if(!hold_ancestors(binding.state,lease.ancestors)||!hold_ancestors(binding.workspace,lease.ancestors)||!hold_ancestors(binding.repository,lease.ancestors))return std::nullopt;
-    auto held=held_ordinary_file(binding.state/L"profile.json");if(!held)return std::nullopt;lease.profile=std::move(*held);
+    if(!hold_ancestors(binding.state,lease.ancestors)||!hold_ancestors(binding.workspace,lease.ancestors)||!hold_ancestors(binding.repository,lease.ancestors)||!hold_ancestors(binding.storage.parent_path(),lease.ancestors))return std::nullopt;
+    auto held=held_ordinary_file(binding.state/L"profile.json");if(!held)return std::nullopt;lease.profile=std::move(*held);auto config=held_ordinary_file(binding.storage);if(!config)return std::nullopt;lease.storage=std::move(*config);
     return std::optional<ProfileLease>(std::move(lease));
 }
 inline bool same_named_file(fs::path const& path,HANDLE held){
@@ -381,9 +385,9 @@ inline schedule::Task<ChildResult> run_child(fs::path const& executable,Binding 
     // generated argv/input, never a raw string or the generic manual launcher.
     bool exactRequest=fixed_request(request);
     if(settings){auto args=active::arguments(*settings);exactRequest=args&&*args==request.args&&active::input(*settings)==request.input;}
-    if(!inheritance.qualified()||job.invalidated.load()||!safe_absolute(executable)||!safe_absolute(b.state)||!exactRequest)co_return std::move(result);
+    if(!inheritance.qualified()||job.invalidated.load()||!safe_absolute(executable)||!safe_absolute(b.state)||!safe_absolute(b.storage)||!managed_master_cache::valid_profile(b.profileId)||!exactRequest)co_return std::move(result);
     std::vector<wchar_t> env;WipeBytes envWipe{env};ephemeral_environment(master,env);
-    std::wstring command=quote_arg(executable.wstring())+L" managed-local --state "+quote_arg(b.state.wstring());
+    std::wstring command=quote_arg(executable.wstring())+L" --desktop-profile "+quote_arg(b.profileId)+L" --processor-family cloudsync managed-local --root "+quote_arg(b.workspace.wstring())+L" --state "+quote_arg(b.state.wstring())+L" --storage "+quote_arg(b.storage.wstring());
     for(auto const& arg:request.args)command+=L" "+quote_arg(arg);
     if(command.size()>=32760)co_return std::move(result);
     auto inheritanceWindow=inheritance.enter();
@@ -403,7 +407,7 @@ inline schedule::Task<ChildResult> run_child(fs::path const& executable,Binding 
     HANDLE inherit[]={inRead.value,outWrite.value,errWrite.value};
     if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),nullptr,nullptr))co_return std::move(result);
     PROCESS_INFORMATION pi{};
-    if(job.invalidated.load()||!same_named_file(executable,companion.exe.value)||!same_named_file(b.state/L"profile.json",profile.profile.value))co_return std::move(result);
+    if(job.invalidated.load()||!same_named_file(executable,companion.exe.value)||!same_named_file(b.state/L"profile.json",profile.profile.value)||!same_named_file(b.storage,profile.storage.value))co_return std::move(result);
     if(!CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT|CREATE_SUSPENDED,env.data(),executable.parent_path().c_str(),&startup.StartupInfo,&pi))co_return std::move(result);
     result.started=true;result.pid=pi.dwProcessId;Handle child(pi.hProcess),thread(pi.hThread);
     // Parent no longer owns the three inherited child ends; EOF is observable.

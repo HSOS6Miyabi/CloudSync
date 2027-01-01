@@ -119,7 +119,7 @@ fs::path managed_new_state(){
 bool managed_state_matches(managed_local_manual::Record const& record)const{
     try{
         auto parent=managed_state_parent();auto attrs=GetFileAttributesW(parent.c_str()),stateAttrs=GetFileAttributesW(record.state.c_str());
-        return attrs!=INVALID_FILE_ATTRIBUTES&&stateAttrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_DIRECTORY)&&(stateAttrs&FILE_ATTRIBUTE_DIRECTORY)&&
+        return record.profileId==profileId&&managed_local_manual::owner_config_matches(record,false)&&attrs!=INVALID_FILE_ATTRIBUTES&&stateAttrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_DIRECTORY)&&(stateAttrs&FILE_ATTRIBUTE_DIRECTORY)&&
           (attrs&FILE_ATTRIBUTE_REPARSE_POINT)==0&&(stateAttrs&FILE_ATTRIBUTE_REPARSE_POINT)==0&&managed_local_manual::same_existing(parent,record.state.parent_path());
     }catch(...){return false;}
 }
@@ -260,7 +260,7 @@ winrt::fire_and_forget managed_submit(){
     auto verb=proposal.mode==managed_setup_ui::Mode::Create?managed_local_manual::Action::Init:managed_local_manual::Action::Attach;
     managed_local_manual::Result result;bool repositoryReady=false,saved=false;
     co_await winrt::resume_background();try{
-        managed_local_manual::Record requested;requested.workspace=proposal.workspace;requested.repository=proposal.repository;requested.state=managed_new_state();requested.compression=proposal.compression;requested.contentCrypt=proposal.contentCrypt;
+        managed_local_manual::Record requested;requested.workspace=proposal.workspace;requested.repository=proposal.repository;requested.state=managed_new_state();requested.compression=proposal.compression;requested.contentCrypt=proposal.contentCrypt;requested.profileId=profileId;requested.storage=managed_local_manual::fresh_owner_config(profileId,requested.repository);
         result=managed_local_manual::run(verb,requested,master);
         if(result.success){repositoryReady=true;result.record.state=fs::canonical(result.record.state);managed_store_new(result.record,master);saved=true;}
     }catch(...){if(!repositoryReady)result=managed_local_manual::failure(L"local-setup-failed");}
@@ -371,7 +371,7 @@ void open_managed_processor_policy(std::wstring const& initialTarget){
         managedRecord->state,
         initialTarget,
         std::move(master),
-        [weak]{if(auto self=weak.get();self&&!self->quitting)self->managed_message(self->managed_text(L"Transparent preprocessor policy updated for this repository.",L"当前受管理仓库的透明预处理策略已更新。"));});
+        [weak]{if(auto self=weak.get();self&&!self->quitting)self->managed_message(self->managed_text(L"Transparent preprocessor policy updated for this repository.",L"当前受管理仓库的透明预处理策略已更新。"));},managedRecord->storage.wstring(),L"managed_local",nullptr,false,managedRecord->profileId);
 }
 void open_managed_window(){
     settings=Window();settings.Title(hstring(managed_window_title()));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,940,740);
