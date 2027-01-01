@@ -3331,6 +3331,19 @@ impl WpsClient {
         )
     }
 
+    /// Shared, read-only host companion: reuse a positively qualified matching
+    /// session cache in memory, never persist login/refresh or block journals
+    /// into another workspace owner's state. No initial password login for an
+    /// absent/foreign cache unless an explicit configured cookie already exists.
+    /// Authentication/refresh can still contact the configured provider.
+    pub fn from_config_with_readonly_session_cache_and_secret_resolver<C:WpsConfig+?Sized>(
+        config:&C,state_dir:&Path,resolve_secret:impl Fn(&str,&str)->Result<Option<String>>,
+    )->Result<Self>{
+        Self::open_with_session_cache_policy(
+            config,Some(state_dir),false,|_|unreachable!("normal policy uses existing resolver"),
+            Self::initial_login,resolve_secret,|_|Ok(()),false)
+    }
+
     /// Explicit saved-seed single-pass mode. The host must qualify its
     /// dedicated Workspace and use its normal managed reference resolution.
     /// This mode never reads or writes a raw session cache, performs a grant
@@ -3430,6 +3443,13 @@ impl WpsClient {
         initial_login:impl FnOnce(Option<&WpsEmailLoginRequest>,Option<&NwafuLoginRequest>)->Result<String>,
         resolve_secret:impl Fn(&str,&str)->Result<Option<String>>,
         check:impl FnOnce(&Self)->Result<()>)->Result<Self>{
+        Self::open_with_session_cache_policy(config,state_dir,seed_only_ephemeral,seed_reader,initial_login,resolve_secret,check,true)
+    }
+    fn open_with_session_cache_policy<C:WpsConfig+?Sized>(config:&C,state_dir:Option<&Path>,seed_only_ephemeral:bool,
+        seed_reader:impl FnOnce(&str)->Result<String>,
+        initial_login:impl FnOnce(Option<&WpsEmailLoginRequest>,Option<&NwafuLoginRequest>)->Result<String>,
+        resolve_secret:impl Fn(&str,&str)->Result<Option<String>>,
+        check:impl FnOnce(&Self)->Result<()>,persist_session:bool)->Result<Self>{
         ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
         // Parse before credential resolution or request. Saved-seed mode always
         // suppresses rapid regardless of the ordinary configuration preference.
@@ -3467,15 +3487,39 @@ impl WpsClient {
         let mut active_cookie = configured_cookie.clone().unwrap_or_default();
         let mut fresh_login = false;
         if let Some(path) = state_path.as_ref().filter(|_| !seed_only_ephemeral) {
-            if let Ok(bytes) = fs::read(path) {
-                if let Ok(session) = serde_json::from_slice::<SessionFile>(&bytes) {
-                    if session.source_hash == source_hash && !session.cookie.trim().is_empty() {
-                        active_cookie = session.cookie;
+            if persist_session{
+                if let Ok(bytes) = fs::read(path) {
+                    if let Ok(session) = serde_json::from_slice::<SessionFile>(&bytes) {
+                        if session.source_hash == source_hash && !session.cookie.trim().is_empty() {
+                            active_cookie = session.cookie;
+                        }
                     }
+                }
+            }else{
+                // Cache metadata is bounded and held by ordinary exact native
+                // identity. Do not traverse a foreign link/reparse or treat a
+                // read conflict as cache absence and initiate a password login.
+                match fs::symlink_metadata(path){
+                    Ok(_)=>{
+                        let held=cloudsync_transfer_io::source::StableSource::open(path)?;
+                        ensure!(held.len()<=1024*1024,"WPS readonly session cache exceeds bound");
+                        let mut reader=held.open_reader()?.take(1024*1024+1);
+                        let mut bytes=Vec::new();reader.read_to_end(&mut bytes)?;
+                        ensure!(bytes.len() as u64==held.len(),"WPS readonly session cache extent changed");
+                        held.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(
+                            bytes.len() as u64,blake3::hash(&bytes)))?;
+                        let session:SessionFile=serde_json::from_slice(&bytes).context("invalid WPS readonly session cache")?;
+                        ensure!(session.source_hash==source_hash&&!session.cookie.trim().is_empty(),
+                            "WPS readonly session cache does not match configured identity");
+                        active_cookie=session.cookie;
+                    },
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                    Err(e)=>return Err(e.into()),
                 }
             }
         }
         if active_cookie.trim().is_empty() {
+            ensure!(persist_session,"shared WPS companion has no qualified saved session; start owning sync first");
             ensure!(!seed_only_ephemeral,"managed saved WPS seed is unavailable");
             active_cookie=initial_login(wps_email.as_ref(),nwafu.as_ref())?;
             fresh_login=true;
@@ -3527,8 +3571,8 @@ impl WpsClient {
             sync_account_unverified: AtomicBool::new(false),
         };
         check(&client)?;
-        client.state_path=state_path;
-        if fresh_login || client.refresh_serial.load(Ordering::Relaxed)!=0 {
+        client.state_path=if persist_session{state_path}else{None};
+        if persist_session&&(fresh_login || client.refresh_serial.load(Ordering::Relaxed)!=0) {
             client.save_session(&client.cookie_header())?;
         }
         Ok(client)
@@ -9569,6 +9613,29 @@ mod tests {
         assert_eq!(reopened.cookie_header(),"wps_sid=synthetic-rotated");
         assert!(!WpsClient::from_config_policy_with_login(&config,None,false,|_|panic!("unexpected seed"),|_,_|panic!("configured cookie must win")).unwrap().state_path.is_some());
     }
+    #[test]
+    fn readonly_session_cache_uses_actual_matching_cache_without_persisting_or_login(){
+        let d=tempfile::tempdir().unwrap();
+        let path=d.path().join("wps-session.json");
+        let configured="wps_sid=synthetic-original";
+        let config=crate::Config::wps().with_option("cookie",configured);
+        let cache=SessionFile{source_hash:blake3::hash(configured.as_bytes()).to_hex().to_string(),cookie:"wps_sid=synthetic-rotated".into()};
+        let original=serde_json::to_vec(&cache).unwrap();fs::write(&path,&original).unwrap();
+        let client=WpsClient::from_config_with_readonly_session_cache_and_secret_resolver(&config,d.path(),|_,_|Ok(None)).unwrap();
+        assert_eq!(client.cookie_header(),"wps_sid=synthetic-rotated");assert!(client.state_path.is_none());
+        client.save_session("wps_sid=synthetic-never-persist").unwrap();
+        assert_eq!(fs::read(&path).unwrap(),original);
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(),1);
+        let foreign=SessionFile{source_hash:"foreign".into(),cookie:"wps_sid=foreign".into()};
+        let foreign_bytes=serde_json::to_vec(&foreign).unwrap();fs::write(&path,&foreign_bytes).unwrap();
+        assert!(WpsClient::from_config_with_readonly_session_cache_and_secret_resolver(&config,d.path(),|_,_|Ok(None)).is_err());
+        assert_eq!(fs::read(&path).unwrap(),foreign_bytes);
+        fs::remove_file(&path).unwrap();
+        let empty=crate::Config::wps().with_option("wps_email","fixture@example.invalid").with_option("wps_password","synthetic");
+        let absent=WpsClient::open_with_session_cache_policy(&empty,Some(d.path()),false,|_|panic!("seed"),|_,_|panic!("readonly must not login"),|_,_|Ok(None),|_|Ok(()),false);
+        assert!(absent.is_err());assert!(fs::read_dir(d.path()).unwrap().next().is_none());
+    }
+
     #[test]
     fn from_config_with_secret_resolver_resolves_cookie_without_env() {
         let env_name = "CLOUDSYNC_UI_STORAGE_UNIT_TEST_MISSING_COOKIE_ENV";
