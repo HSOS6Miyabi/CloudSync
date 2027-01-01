@@ -37,7 +37,7 @@ Use --cloud-files on a supported Windows NTFS volume to enable on-demand placeho
 
 WebDAV is available at /dav/ with username cloudsync and the configured token as password. Native synchronization uses /v1/ and does not use WebDAV.
 
-Deploy behind a TLS reverse proxy with HTTP/1.1 upstream, forwarded Upgrade/Connection headers for WebSockets, and buffering disabled for SSE. Keep the state directory outside the workspace, and exclude .cloudsync-work from unrelated backup or synchronization tools.
+Deploy behind a TLS reverse proxy with HTTP/1.1 upstream, forwarded Upgrade/Connection headers for WebSockets, and buffering disabled for SSE. Keep the state directory outside the workspace, and exclude .cloudsync-work from unrelated backup or synchronization tools. On Linux and macOS CloudSync creates both folders without write permission for group and others. It leaves the permissions of an existing folder unchanged; if others can write to it, finished temporary files stay there, and a message at the start says so.
 
 ## Windows desktop
 
