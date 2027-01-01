@@ -226,16 +226,17 @@ fn settle_legacy(conn:&mut Connection,dir:&Path,proof:Option<&StateProof>)->Resu
     Ok(())
 }
 fn policy_db(dir:&Path,owner:Option<&Binding>,create:bool,initialize_empty:bool)->Result<Option<Connection>> {
-    let exists=present(&dir.join(cloudsync_workspace_state::DATABASE_FILE))?;
-    if !present(dir)?&&!create{return Ok(None)}
-    if create{fs::create_dir_all(dir)?;}
+    // Owner load is not an explicit initialization request.
+    if !present(dir)?&&!initialize_empty{return Ok(None)}
+    if initialize_empty{fs::create_dir_all(dir)?;}
     let dir=dir.canonicalize()?;
     let proof=owned_state_scope_supplier(&dir)?;
     let scope=scope(&dir,proof.as_ref())?;
-    let witness=cloudsync_workspace_state::authority_witness_present_scoped(&dir,scope.as_ref())?;
-    ensure!(!witness||exists,"workspace state authority missing; never restore legacy policy");
+    // Common noncreating probe preserves orphan initializer/journal evidence
+    // and gives a competing first creator its bounded publication window.
+    let exists=cloudsync_workspace_state::existing_authority_present_scoped(&dir,scope.as_ref())?;
     let legacy=present(&dir.join(OLD_POLICY))?||present(&dir.join(OLD_SPLIT))?;
-    if !exists&&!legacy&&!create{return Ok(None)}
+    if !exists&&!legacy&&!initialize_empty{return Ok(None)}
     ensure!(exists||create&&owner.is_some(),"legacy policy requires actual owner migration");
     let mut conn=match (exists,scope.as_ref()){
         (true,Some(s))=>cloudsync_workspace_state::open_existing_scoped(&dir,s)?,
@@ -288,11 +289,6 @@ pub fn load_pair(dir:&Path)->Result<(Option<ExplorerProcessorPolicyConfig>,Optio
 pub(crate) fn load_pair_for_owner(dir:&Path,owner:&Binding)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     // If there is no authority or old evidence, leave the workspace entirely
     // untouched until the first actual save.
-    if !present(&dir.join(cloudsync_workspace_state::DATABASE_FILE))?
-        &&!present(&dir.join(cloudsync_workspace_state::AUTHORITY_WITNESS))?
-        &&!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?{
-        return Ok((None,None))
-    }
     let Some(conn)=policy_db(dir,Some(owner),true,false)?else{return Ok((None,None))};
     read_bundle(&conn)
 }
@@ -329,6 +325,27 @@ mod tests {
     use crate::{allow_roots::Binding,processor_policy::Effective};
     fn fixture_policy(binding:Binding,revision:u64)->Policy{
         serde_json::from_value(serde_json::json!({"binding":binding,"revision":revision,"default":Effective::default(),"rules":[]})).unwrap()
+    }
+    #[test] fn policy_load_never_bypasses_orphan_state_authority() -> Result<()> {
+        let d=tempfile::tempdir()?;
+        let binding=Binding::new("test","state","root").unwrap();
+        let absent=d.path().join("absent");
+        assert!(load_pair(&absent)?.0.is_none());
+        assert!(load_pair_for_owner(&absent,&binding)?.0.is_none());
+        assert!(!absent.exists());
+        for leaf in [".cloudsync-state-init-AbCd12.sqlite","state.db-wal"] {
+            let evidence=d.path().join(leaf);
+            fs::write(&evidence,b"unknown fixture")?;
+            assert!(load_pair(d.path()).is_err());
+            assert!(load_pair_for_owner(d.path(),&binding).is_err());
+            assert_eq!(fs::read(&evidence)?,b"unknown fixture");
+            assert!(!d.path().join(cloudsync_workspace_state::DATABASE_FILE).exists());
+            assert!(!d.path().join(cloudsync_workspace_state::AUTHORITY_WITNESS).exists());
+            fs::remove_file(evidence)?;
+        }
+        assert!(load_pair_for_owner(d.path(),&binding)?.0.is_none());
+        assert_eq!(fs::read_dir(d.path())?.count(),0);
+        Ok(())
     }
     #[test] fn one_state_db_atomic_policy_and_split() -> Result<()> {
         let dir=tempfile::tempdir()?;

@@ -383,10 +383,11 @@ pub(super) fn settle(state:&Path,scope:Option<&LocalExcludedScope<'_>>,group:i64
 
 /// Ordinary baseline recovery cannot erase or ignore durable block evidence.
 pub(super) fn has_evidence_for_rebuild(state:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<bool>{
+    // Noncreating authority probe also blocks orphan initializer artifacts,
+    // surviving sidecars and bounded in-flight first initialization.
+    let exists=cloudsync_workspace_state::existing_authority_present_scoped(state,scope)?;
     if !legacy_names(state)?.is_empty(){return Ok(true)}
-    if !state.join("state.db").try_exists()?{
-        return Ok(cloudsync_workspace_state::authority_witness_present_scoped(state,scope)?||state.join("state.db-wal").try_exists()?||state.join("state.db-shm").try_exists()?||state.join("state.db-journal").try_exists()?)
-    }
+    if !exists{return Ok(false)}
     let (_,has)=cloudsync_workspace_state::inspect_qualified_authority_scoped(state,scope,|c,_|{
         let anchor_version:Option<i64>=c.query_row("SELECT version FROM schema_versions WHERE module=?1",[ANCHOR_MODULE],|r|r.get(0)).optional()?;
         if let Some(version)=anchor_version{ensure!(version==1,"WPS legacy anchor schema unknown");let latched:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM wps_block_legacy_hold)",[],|r|r.get(0))?;if latched{return Ok(true)}}
@@ -684,6 +685,21 @@ mod concurrent_existing_wps_authority_tests{
         assert_eq!(fs::read(&marker)?,marker_bytes);
         let c=open_existing(d.path(),None)?;
         assert_eq!(c.query_row("SELECT COUNT(*) FROM wps_block_attempt",[],|r|r.get::<_,i64>(0))?,0);Ok(())
+    }
+    #[test]fn rebuild_probe_never_bypasses_orphan_state_authority()->Result<()>{
+        let d=tempfile::tempdir()?;
+        assert!(!has_evidence_for_rebuild(d.path(),None)?);
+        for leaf in [".cloudsync-state-init-AbCd12.sqlite","state.db-wal"]{
+            let path=d.path().join(leaf);
+            fs::write(&path,b"unknown fixture")?;
+            assert!(has_evidence_for_rebuild(d.path(),None).is_err());
+            assert_eq!(fs::read(&path)?,b"unknown fixture");
+            assert!(!d.path().join("state.db").exists());
+            assert!(!d.path().join(".cloudsync-state-v1").exists());
+            fs::remove_file(path)?;
+        }
+        assert!(!has_evidence_for_rebuild(d.path(),None)?);
+        assert_eq!(fs::read_dir(d.path())?.count(),0);Ok(())
     }
     #[test]fn absent_or_stale_authority_all_three_fail_closed_without_create()->Result<()>{
         let d=tempfile::tempdir()?;
