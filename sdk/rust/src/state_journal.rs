@@ -220,7 +220,14 @@ fn import_legacy_once(c:&mut Connection,state:&Path,scope:Option<&LocalExcludedS
     tx.commit()?;Ok(())
 }
 fn open(state:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<Connection>{
-    let mut c=match scope{Some(scope)=>cloudsync_workspace_state::open_scoped(state,scope)?,None=>cloudsync_workspace_state::open(state)?};
+    let c=match scope{Some(scope)=>cloudsync_workspace_state::open_scoped(state,scope)?,None=>cloudsync_workspace_state::open(state)?};
+    open_initialized(c,state,scope)
+}
+fn open_existing(state:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<Connection>{
+    let c=match scope{Some(scope)=>cloudsync_workspace_state::open_existing_scoped(state,scope)?,None=>cloudsync_workspace_state::open_existing(state)?};
+    open_initialized(c,state,scope)
+}
+fn open_initialized(mut c:Connection,state:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<Connection>{
     cloudsync_workspace_state::ensure_schema(&mut c,MODULE,VERSION,|tx|{
         tx.execute_batch(SCHEMA)?;Ok(())
     })?;
@@ -239,9 +246,10 @@ fn target_is_blocked(c:&Connection,group:i64,parent:i64,name:&str)->Result<bool>
 /// No new state.db is necessary before the first block/legacy evidence.
 pub(super) fn require_clear_target(state:&Path,scope:Option<&LocalExcludedScope<'_>>,group:i64,parent:i64,name:&str)->Result<()>{
     if !state.try_exists()?{ensure!(scope.is_none(),"WPS owned scoped state directory unavailable");return Ok(())}
-    if !state.join("state.db").try_exists()?&&legacy_names(state)?.is_empty(){
-        ensure!(!cloudsync_workspace_state::authority_witness_present_scoped(state,scope)?&&!state.join("state.db-wal").try_exists()?&&!state.join("state.db-shm").try_exists()?&&!state.join("state.db-journal").try_exists()?,"WPS durable state main DB unavailable");return Ok(())}
-    let c=open(state,scope)?;
+    let c=if cloudsync_workspace_state::existing_authority_present_scoped(state,scope)?{
+        open_existing(state,scope)?
+    }else if legacy_names(state)?.is_empty(){return Ok(())}
+    else{open(state,scope)?}; // explicit first legacy migration only
     ensure!(!target_is_blocked(&c,group,parent,name)?,"WPS previous block publication requires explicit reconciliation");
     Ok(())
 }
@@ -354,8 +362,8 @@ fn retire_unpublished_at(state:&Path,owner:Option<&LocalExcludedScope<'_>>,id:&s
 /// Called only after exact original positive provider identity and remote
 /// evidence have settled. Direct uploads without a block receipt are no-op.
 pub(super) fn settle(state:&Path,scope:Option<&LocalExcludedScope<'_>>,group:i64,parent:i64,name:&str,size:u64,sha1:&str,file_id:i64,version:i64)->Result<()>{
-    if !state.join("state.db").try_exists()?{ ensure!(!cloudsync_workspace_state::authority_witness_present_scoped(state,scope)?&&!state.join("state.db-wal").try_exists()?&&!state.join("state.db-shm").try_exists()?&&!state.join("state.db-journal").try_exists()?,"WPS durable state main DB unavailable"); return Ok(()) }
-    let mut c=open(state,scope)?;
+    if !cloudsync_workspace_state::existing_authority_present_scoped(state,scope)?{return Ok(())}
+    let mut c=open_existing(state,scope)?;
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let ids:Vec<String>={
         let mut q=tx.prepare("SELECT a.id FROM wps_block_attempt a JOIN wps_block_target t ON t.id=a.target_id WHERE t.group_id=?1 AND t.parent_id=?2 AND a.name=?3 AND a.wire_size=?4 AND a.wire_sha1=?5 AND a.response_id=?6 AND a.response_version=?7 AND a.disposition='positive_unsettled'")?;
@@ -440,8 +448,8 @@ pub(super) fn retire_imported_for_host(state:&Path,scope:Option<&LocalExcludedSc
 }
 
 pub(super) fn positive_candidate(state:&Path,scope:Option<&LocalExcludedScope<'_>>,group:i64,parent:i64,name:&str,size:u64,sha1:&str,file_id:i64,version:i64)->Result<Option<String>>{
-    if !state.join("state.db").try_exists()?{ ensure!(!cloudsync_workspace_state::authority_witness_present_scoped(state,scope)?&&!state.join("state.db-wal").try_exists()?&&!state.join("state.db-shm").try_exists()?&&!state.join("state.db-journal").try_exists()?,"WPS durable state main DB unavailable");return Ok(None)}
-    let c=open(state,scope)?;
+    if !cloudsync_workspace_state::existing_authority_present_scoped(state,scope)?{return Ok(None)}
+    let c=open_existing(state,scope)?;
     let wire:Option<String>=c.query_row("SELECT a.wire_b3 FROM wps_block_attempt a JOIN wps_block_target t ON t.id=a.target_id WHERE t.group_id=?1 AND t.parent_id=?2 AND a.name=?3 AND a.wire_size=?4 AND a.wire_sha1=?5 AND a.response_id=?6 AND a.response_version=?7 AND a.disposition='positive_unsettled'",
        params![group,parent,name,size,sha1,file_id,version],|r|r.get(0)).optional()?;
     Ok(wire)
@@ -647,4 +655,54 @@ pub(super) fn observed_block_parts(state:&Path,owner:Option<&LocalExcludedScope<
     ensure!(pos==*next_seq&&raw.len()==*event_bytes as usize,"WPS block receipt counters differ");
     ensure!(inspect_block_journal_scope(&raw,&scope.json())?==BlockPublication::ResponseIdentity(id,version),"WPS block receipt exact positive identity absent");
     Ok(parts)
+}
+
+#[cfg(test)]
+mod concurrent_existing_wps_authority_tests{
+    use super::*;
+    #[test]fn settle_positive_clear_wait_for_same_first_authority()->Result<()>{
+        let d=tempfile::tempdir()?;let c=open(d.path(),None)?;drop(c);
+        let marker=d.path().join(".cloudsync-state-v1");let marker_bytes=fs::read(&marker)?;
+        let main=d.path().join("state.db");let pending=d.path().join("synthetic-first-initializer.sqlite");
+        // Synthetic fixture isolates the exact witness→main visibility gap;
+        // never perform such a rename on a caller's real state.
+        fs::rename(&main,&pending)?;
+        let publisher=std::thread::spawn(move||->Result<()>{std::thread::sleep(std::time::Duration::from_millis(150));fs::rename(&pending,&main)?;Ok(())});
+        let mut readers=Vec::new();
+        for i in 0..3{
+            let dir=d.path().to_owned();
+            readers.push(std::thread::spawn(move||->Result<()>{
+                match i{
+                    0=>settle(&dir,None,1,0,"small.bin",20,&"a".repeat(40),17,3)?,
+                    1=>{assert_eq!(positive_candidate(&dir,None,1,0,"small.bin",20,&"a".repeat(40),17,3)?,None);}
+                    _=>require_clear_target(&dir,None,1,0,"small.bin")?,
+                }
+                Ok(())
+            }));
+        }
+        publisher.join().unwrap()?;for t in readers{t.join().unwrap()?;}
+        assert_eq!(fs::read(&marker)?,marker_bytes);
+        let c=open_existing(d.path(),None)?;
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM wps_block_attempt",[],|r|r.get::<_,i64>(0))?,0);Ok(())
+    }
+    #[test]fn absent_or_stale_authority_all_three_fail_closed_without_create()->Result<()>{
+        let d=tempfile::tempdir()?;
+        settle(d.path(),None,1,0,"small.bin",20,&"a".repeat(40),17,3)?;
+        assert_eq!(positive_candidate(d.path(),None,1,0,"small.bin",20,&"a".repeat(40),17,3)?,None);
+        require_clear_target(d.path(),None,1,0,"small.bin")?;
+        assert!(!d.path().join("state.db").exists());
+        let c=open(d.path(),None)?;drop(c);
+        let marker=d.path().join(".cloudsync-state-v1");let f=fs::OpenOptions::new().write(true).open(&marker)?;
+        f.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()-std::time::Duration::from_secs(60)))?;drop(f);
+        let marker_bytes=fs::read(&marker)?;
+        // Deliberately remove only the known synthetic staged test authority.
+        fs::rename(d.path().join("state.db"),d.path().join("synthetic-missing-main.sqlite"))?;
+        assert!(settle(d.path(),None,1,0,"small.bin",20,&"a".repeat(40),17,3).is_err());
+        assert!(positive_candidate(d.path(),None,1,0,"small.bin",20,&"a".repeat(40),17,3).is_err());
+        assert!(require_clear_target(d.path(),None,1,0,"small.bin").is_err());
+        assert!(!d.path().join("state.db").exists());assert_eq!(fs::read(marker)?,marker_bytes);
+        fs::write(d.path().join("state.db"),b"synthetic corrupt")?;
+        assert!(settle(d.path(),None,1,0,"small.bin",20,&"a".repeat(40),17,3).is_err());
+        assert_eq!(fs::read(d.path().join("state.db"))?,b"synthetic corrupt");Ok(())
+    }
 }

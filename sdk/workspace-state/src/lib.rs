@@ -193,16 +193,42 @@ fn wait_for_first_creator(dir:&Path,path:&Path,scope:Option<&LocalExcludedScope<
     // is never permission to recreate. A newly published marker may be a
     // competing first initializer; wait briefly for its winner only.
     ensure!(authority_witness_present_scoped(dir,scope)?,"workspace authority witness absent");
-    let age=fs::metadata(dir.join(AUTHORITY_WITNESS))?.modified()?.elapsed().unwrap_or_default();
+    let witness_path=dir.join(AUTHORITY_WITNESS);
+    let (held,witness_id)=checked_open_scoped(&witness_path,false,scope)?;
+    let directory_id=directory_identity_scoped(dir,scope)?;
+    // A future timestamp does not establish freshness. Never create from a
+    // timed observation, and never reset the wait window by rewriting a marker.
+    let age=held.metadata()?.modified()?.elapsed().context("authority witness timestamp unavailable or future")?;
     if age<=FIRST_INITIALIZER_WINDOW{
         let start=std::time::Instant::now();
-        while start.elapsed()<FIRST_INITIALIZER_WINDOW{
-            if present(path)?{return Ok(())}
-            std::thread::sleep(Duration::from_millis(25));
+        while let Some(remaining)=FIRST_INITIALIZER_WINDOW.checked_sub(start.elapsed()){
+            if present(path)?{break}
+            if remaining.is_zero(){break}
+            std::thread::sleep(Duration::from_millis(25).min(remaining));
         }
     }
     ensure!(present(path)?,"workspace state main missing with durable authority witness (HOLD)");
+    ensure!(directory_identity_scoped(dir,scope)?==directory_id&&authority_witness_present_scoped(dir,scope)?
+        &&checked_open_scoped(&witness_path,false,scope)?.1==witness_id,"workspace authority changed during initializer wait; HOLD");
     Ok(())
+}
+/// Probe existing authority without creating a DB or a witness. A verified
+/// fresh witness with an in-flight first creator gets the common short wait;
+/// old/missing-main or orphan journal evidence is never treated as absence.
+pub fn existing_authority_present_scoped(dir:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<bool>{
+    if !present(dir)?{ensure!(scope.is_none(),"owned scoped state directory unavailable");return Ok(false)}
+    if let Some(sc)=scope{ensure!(sc.state_dir==dir,"scope root mismatch");}
+    checked_open_scoped(dir,true,scope)?;
+    let path=dir.join(DATABASE_FILE);
+    if present(&path)?{return Ok(true)}
+    if authority_witness_present_scoped(dir,scope)?{wait_for_first_creator(dir,&path,scope)?;return Ok(true)}
+    let orphan=present(&dir.join("state.db-wal"))?||present(&dir.join("state.db-shm"))?||present(&dir.join("state.db-journal"))?;
+    // Re-observe after sidecar scan: a competing creator may have published
+    // its witness/main between the first two observations.
+    if present(&path)?{return Ok(true)}
+    if authority_witness_present_scoped(dir,scope)?{wait_for_first_creator(dir,&path,scope)?;return Ok(true)}
+    ensure!(!orphan,"workspace state main DB missing with surviving journal; HOLD");
+    Ok(false)
 }
 fn checked_main_header(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
     // Read header before READ_WRITE SQLite can recover a foreign hot journal.
@@ -357,10 +383,11 @@ fn open_mode(state_dir:&Path, allow_create:bool,scope:Option<&LocalExcludedScope
     let path=state_dir.join(DATABASE_FILE);
     let witness=authority_witness_present_scoped(state_dir,scope)?;
     if !present(&path)? {
-        ensure!(allow_create,"workspace state authority missing (never recreate on normal reopen)");
-        // Main missing with old marker never falls back to legacy import.
+        // Existing-only callers may observe a genuine competing initializer,
+        // but only the explicit first-creation path can publish any new DB.
         if witness { wait_for_first_creator(state_dir,&path,scope)?; }
         else{
+            ensure!(allow_create,"workspace state authority missing (never recreate on normal reopen)");
             for suffix in ["-wal","-shm","-journal"]{
                 ensure!(!present(&state_dir.join(format!("{DATABASE_FILE}{suffix}")))?,
                     "workspace state main DB missing with surviving journal");
@@ -597,5 +624,62 @@ pub fn ensure_schema(conn:&mut Connection,module:&str,version:i64,init:impl FnOn
         assert!(inspect_authority_readonly(d.path()).is_err());
         assert!(!d.path().join(DATABASE_FILE).exists());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod existing_initializer_wait_tests{
+    use super::*;
+    #[test]
+    fn actual_multithread_existing_only_observes_first_creator_without_creating()->Result<()>{
+        let d=tempfile::tempdir()?;let path=d.path().join(DATABASE_FILE);
+        assert!(create_witness(d.path(),None)?);
+        let (_,original_witness)=checked_open_scoped(&d.path().join(AUTHORITY_WITNESS),false,None)?;
+        let dir=d.path().to_owned();let main=path.clone();
+        let creator=std::thread::spawn(move||->Result<()>{std::thread::sleep(Duration::from_millis(150));create_first_scoped(&dir,&main,None)});
+        let mut observers=Vec::new();
+        for i in 0..4{
+            let dir=d.path().to_owned();
+            observers.push(std::thread::spawn(move||->Result<()>{
+                // Exercise both the explicit existing-only open and the
+                // presence probe while the same first creator is pending.
+                if i%2==0{assert!(existing_authority_present_scoped(&dir,None)?);}
+                let c=open_existing(&dir)?;check_identity(&c)?;Ok(())
+            }));
+        }
+        creator.join().unwrap()?;for t in observers{t.join().unwrap()?;}
+        assert_eq!(checked_open_scoped(&d.path().join(AUTHORITY_WITNESS),false,None)?.1,original_witness);
+        assert!(path.is_file());Ok(())
+    }
+    #[test]
+    fn fresh_witness_without_winner_waits_bounded_and_never_creates()->Result<()>{
+        let d=tempfile::tempdir()?;assert!(create_witness(d.path(),None)?);
+        let marker=d.path().join(AUTHORITY_WITNESS);let bytes=fs::read(&marker)?;
+        let start=std::time::Instant::now();
+        assert!(existing_authority_present_scoped(d.path(),None).is_err());
+        // Scheduler jitter may exceed exact wall time slightly; the loop
+        // itself clips every sleep to the remaining <=2s window.
+        assert!(start.elapsed()>=Duration::from_millis(1800)&&start.elapsed()<Duration::from_secs(4));
+        assert!(!d.path().join(DATABASE_FILE).exists());assert_eq!(fs::read(marker)?,bytes);Ok(())
+    }
+    #[test]
+    fn stale_or_missing_or_corrupt_authority_never_recreated()->Result<()>{
+        let d=tempfile::tempdir()?;assert!(!existing_authority_present_scoped(d.path(),None)?);
+        assert!(!d.path().join(AUTHORITY_WITNESS).exists());assert!(!d.path().join(DATABASE_FILE).exists());
+        assert!(open_existing(d.path()).is_err());
+        assert!(create_witness(d.path(),None)?);
+        let witness=d.path().join(AUTHORITY_WITNESS);
+        let f=fs::OpenOptions::new().write(true).open(&witness)?;
+        f.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()-Duration::from_secs(60)))?;drop(f);
+        let bytes=fs::read(&witness)?;let begin=std::time::Instant::now();
+        assert!(existing_authority_present_scoped(d.path(),None).is_err());assert!(begin.elapsed()<FIRST_INITIALIZER_WINDOW);
+        assert!(open_existing(d.path()).is_err());assert!(!d.path().join(DATABASE_FILE).exists());
+        assert_eq!(fs::read(&witness)?,bytes);
+        fs::write(d.path().join(DATABASE_FILE),b"synthetic corrupt authority")?;
+        assert!(existing_authority_present_scoped(d.path(),None)?);assert!(open_existing(d.path()).is_err());
+        assert_eq!(fs::read(d.path().join(DATABASE_FILE))?,b"synthetic corrupt authority");
+        let orphan=tempfile::tempdir()?;fs::write(orphan.path().join("state.db-wal"),b"synthetic orphan")?;
+        assert!(existing_authority_present_scoped(orphan.path(),None).is_err());
+        assert!(!orphan.path().join(DATABASE_FILE).exists());assert_eq!(fs::read(orphan.path().join("state.db-wal"))?,b"synthetic orphan");Ok(())
     }
 }
