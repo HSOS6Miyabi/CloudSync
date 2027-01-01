@@ -8731,6 +8731,28 @@ fn a_foreign_hard_link_never_deletes_the_cloud_copy() {
 
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
+fn without_a_checksum_only_a_plain_upload_is_proved_by_reading_it_back() {
+    for (path,name,settles) in [("Root/plain.txt","plain.txt",true),("Root/Compressed/item.txt","item.txt",false)]{
+        let h=Harness::empty();
+        let mut sync=h.open_upload();
+        let config=h.temp.path().join("wps-storage-v11.json");
+        let mut rules=h.config.clone();
+        rules.options.insert("transform_rules".into(),json!([{"kind":"directory","path":"Root/Compressed","patch":{"compress":"zstd"}}]).to_string());
+        write_storage_json(&config,&rules);
+        sync.set_storage_config_path(config);
+        fs::write(h.state.join("policy.reload"),b"1").unwrap();
+        state_lock(&h.server.state).empty_checksum_target=Some(name.into());
+        h.write_local(path,&b"no checksum for this one ".repeat(40));
+        let result=sync.sync(false);
+        assert_eq!(result.is_ok(),settles,"{path}: {result:?}");
+        assert_eq!(!h.server.blob_downloads().is_empty(),settles,"{path}");
+        assert_eq!(baseline_rows(&h.state).contains_key(path),settles,"{path}");
+        assert_eq!(h.server.commits().len(),1);
+    }
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
 fn a_newer_version_of_an_own_upload_waits_alone_and_says_why() {
     let h=Harness::empty();
     let mut sync=h.open_upload();

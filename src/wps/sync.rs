@@ -5469,7 +5469,7 @@ impl WpsSync {
         Ok((file,held))
     }
 
-    fn find_uploaded(&self, group_id: i64, parent_id: i64, name: &str, existing: Option<&RemoteNode>, committed: Option<&WpsFile>, expected_size: u64, expected_sha1: &str) -> Result<WpsFile> {
+    fn find_uploaded(&self, group_id: i64, parent_id: i64, name: &str, existing: Option<&RemoteNode>, committed: Option<&WpsFile>, expected_size: u64, expected_sha1: &str, reads_back: bool) -> Result<WpsFile> {
         let committed=Some(committed.context("ordinary upload response identity unavailable; preserve pending revision")?);
         let sha_matches = |a: &str, b: &str| -> bool { a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(b) };
         if let Some(committed) = committed {
@@ -5493,7 +5493,9 @@ impl WpsSync {
             let candidate = if let (Some(committed),[observed])=(committed,matches.as_slice()){
                 (observed.id==committed.id&&observed.fver==committed.fver&&observed.fsize==committed.fsize&&
                     observed.groupid==group_id&&observed.parentid==parent_id&&observed.ftype=="file"&&!observed.deleted&&
-                    observed.fsha.len()==40&&observed.fsha.bytes().all(|b|b.is_ascii_hexdigit())&&observed.fsha.eq_ignore_ascii_case(expected_sha1)&&
+                    // The checksum often follows a moment later, which saves the download.
+                    (observed.fsha.is_empty()&&reads_back&&attempt>=2||
+                        observed.fsha.len()==40&&observed.fsha.bytes().all(|b|b.is_ascii_hexdigit())&&observed.fsha.eq_ignore_ascii_case(expected_sha1))&&
                     sha_matches(&observed.fsha,&committed.fsha)).then(||observed.clone())
             }else{None};
             if let Some(file) = candidate {
@@ -5504,7 +5506,10 @@ impl WpsSync {
                 }
             }
             if attempt < 11 {
-                cloudsync_transfer_io::sleep(Duration::from_millis(250 * (attempt as u64 + 1).min(4)));
+                let pause=Duration::from_millis(250 * (attempt as u64 + 1).min(4));
+                #[cfg(feature="owned-wps-loopback-fixture")]
+                let pause=pause/50;
+                cloudsync_transfer_io::sleep(pause);
             }
         }
         bail!("ordinary upload response not confirmed by current scoped listing; preserve pending revision");
