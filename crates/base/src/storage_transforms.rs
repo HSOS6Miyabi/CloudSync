@@ -65,7 +65,7 @@ fn desktop_secret_label_matches(storage_path:Option<&Path>,backend:&str,
 
 
 mod decode_writer;
-pub use decode_writer::DecodeWriter;
+pub use decode_writer::{DecodeWriter,LogicalDownloadWriter};
 
 #[derive(Clone)]
 pub struct WorkspaceTransforms {

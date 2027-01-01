@@ -817,34 +817,9 @@ impl RemoteView<'_>{
         }else{
             let item=existing.context("Drive download object missing")?;
             ensure!(w.inspect(path,Some(&local),false)?==local,"Drive destination changed before download");
-            let (mut stage,mut new,progress)=media::download(self.client,w,item,path,&local)?;
-            let mut stored_codec=None;
-            let need_codec=recorded_codec.as_deref().is_some_and(|c|!c.is_empty()&&c!="plain");
-            if let Some(tx)=self.transforms{
-                let (decoded,dec_entry,detected)=media::decode_stage(w,tx,path,recorded_codec.as_deref(),item,stage)?;
-                stage=decoded;
-                new=dec_entry;
-                if detected!="plain"{stored_codec=Some(detected.to_string());}
-            }else if need_codec{
-                let lp=w.path(path).ok();
-                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(),path,cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,false);
-                anyhow::bail!("cannot download transformed Google Drive file {path} ({}) without configured preprocessor key",recorded_codec.as_deref().unwrap_or("unknown"));
-            }else{
-                match wps365_sdk::transform::probe_file_self_describing_header(&stage.path){
-                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt=>{
-                        let lp=w.path(path).ok();
-                        cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(),path,cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,false);
-                        anyhow::bail!("encrypted Google Drive file {path} requires decryption key");
-                    }
-                    wps365_sdk::transform::SelfDescribingKind::CsComp(_)=>{
-                        let (decoded,dec_entry,detected)=media::decode_stage_unconfigured(w,path,item,stage)?;
-                        stage=decoded;
-                        new=dec_entry;
-                        if detected!="plain"{stored_codec=Some(detected.to_string());}
-                    }
-                    wps365_sdk::transform::SelfDescribingKind::Plain=>{}
-                }
-            }
+            let (stage,new,detected,progress)=media::download_decoded(
+                self.client,w,item,path,path,&local,self.transforms,recorded_codec.as_deref())?;
+            let stored_codec=(detected!="plain").then(||detected.to_owned());
             self.check_child(path,Some(item))?;
             Ok((new,item.clone(),stored_codec,Some(stage),progress))
         }
@@ -1187,42 +1162,9 @@ impl Pass<'_> {
                 self.w.inspect(path, Some(old), false)? == *old,
                 "local destination changed before Google Drive transfer"
             );
-            let (mut stage, mut new, transfer) = media::download(self.client, self.w, item, path, old)?;
-            let need_codec = recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain");
-            if let Some(tx) = self.transforms {
-                let (decoded, dec_entry, detected) =
-                    media::decode_stage(self.w, tx, path, recorded_codec, item, stage)?;
-                stage = decoded;
-                new = dec_entry;
-                if detected != "plain" {
-                    stored_codec = Some(detected.to_string());
-                }
-            } else if need_codec {
-                let lp = self.w.path(path).ok();
-                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
-                anyhow::bail!(
-                    "cannot download transformed Google Drive file {path} ({}) without configured preprocessor key",
-                    recorded_codec.unwrap_or("unknown")
-                );
-            } else {
-                match wps365_sdk::transform::probe_file_self_describing_header(&stage.path) {
-                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
-                        let lp = self.w.path(path).ok();
-                        cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
-                        anyhow::bail!("encrypted Google Drive file {path} requires decryption key");
-                    }
-                    wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
-                        let (decoded, dec_entry, detected) =
-                            media::decode_stage_unconfigured(self.w, path, item, stage)?;
-                        stage = decoded;
-                        new = dec_entry;
-                        if detected != "plain" {
-                            stored_codec = Some(detected.to_string());
-                        }
-                    }
-                    wps365_sdk::transform::SelfDescribingKind::Plain => {}
-                }
-            }
+            let (stage,new,detected,transfer)=media::download_decoded(
+                self.client,self.w,item,path,path,old,self.transforms,recorded_codec)?;
+            if detected!="plain"{stored_codec=Some(detected.to_owned());}
             (Some(stage), new, Some(transfer))
         };
         self.check_child(path, Some(item))?;
@@ -1250,36 +1192,10 @@ impl Pass<'_> {
         ensure!(!self.rules.excludes(&copy) && !self.local.contains_key(&copy)
             && !self.remote.contains_key(&copy), "conflict copy unavailable");
         self.check_child(&copy, None)?;
-        let (mut stage, mut new, progress) = media::download(self.client, self.w, item, &copy, &Entry::default())?;
-        let need_codec = recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain");
-        if let Some(tx) = self.transforms {
-            let (decoded, dec_entry, _) =
-                media::decode_stage(self.w, tx, path, recorded_codec, item, stage)?;
-            stage = decoded;
-            new = dec_entry;
-        } else if need_codec {
-            let lp = self.w.path(path).ok();
-            cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
-            anyhow::bail!(
-                "cannot decode transformed Google Drive conflict copy for {path} ({}) without configured preprocessor key",
-                recorded_codec.unwrap_or("unknown")
-            );
-        } else {
-            match wps365_sdk::transform::probe_file_self_describing_header(&stage.path) {
-                wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
-                    let lp = self.w.path(path).ok();
-                    cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
-                    anyhow::bail!("encrypted Google Drive conflict copy for {path} requires decryption key");
-                }
-                wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
-                    let (decoded, dec_entry, _) =
-                        media::decode_stage_unconfigured(self.w, path, item, stage)?;
-                    stage = decoded;
-                    new = dec_entry;
-                }
-                wps365_sdk::transform::SelfDescribingKind::Plain => {}
-            }
-        }
+        // Selected codec belongs to the original path; only progress and
+        // publication use the new conflict destination.
+        let (stage,new,_,progress)=media::download_decoded(
+            self.client,self.w,item,&copy,path,&Entry::default(),self.transforms,recorded_codec)?;
         self.check_child(path, Some(item))?;
         let saved = self.apply(&copy, &Entry::default(), new.clone(), Some(stage))?;
         ensure!(saved.same(&new), "local conflict copy changed");

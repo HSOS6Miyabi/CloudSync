@@ -68,8 +68,13 @@ impl Checksums {
     }
 }
 
-pub(super) fn transfer(mut src: impl Read, mut dst: impl Write, size: u64) -> Result<Hashes> {
+pub(super) fn transfer(src: impl Read, mut dst: impl Write, size: u64) -> Result<Hashes> {
     let mut sums=Checksums::default();
+    transfer_chunks(src,size,|bytes|sums.write(&mut dst,bytes))?;
+    Ok(sums.finish(size))
+}
+
+fn transfer_chunks(mut src:impl Read,size:u64,mut consume:impl FnMut(&[u8])->Result<()>)->Result<()>{
     let mut left = size;
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -82,10 +87,10 @@ pub(super) fn transfer(mut src: impl Read, mut dst: impl Write, size: u64) -> Re
         left = left
             .checked_sub(n as u64)
             .context("Google Drive transfer exceeds expected size")?;
-        sums.write(&mut dst,&buf[..n])?;
+        consume(&buf[..n])?;
     }
     ensure!(left == 0, "truncated Google Drive transfer");
-    Ok(sums.finish(size))
+    Ok(())
 }
 
 /// Opens a regular local file without following symlinks, FIFOs, or Windows reparse points.
@@ -268,98 +273,25 @@ pub(super) fn encode_snapshot(
     Ok(Some((super::writes::UploadSource::from_projection(bytes::Bytes::from(encoded)), wire_size, Some(wire_hashes), codec)))
 }
 
-pub(super) fn decode_stage_unconfigured(
-    w: &Workspace,
-    path: &str,
-    item: &Item,
-    wire: DownloadStage,
-) -> Result<(DownloadStage, Entry, &'static str)> {
-    let decoded_tmp = tempfile::Builder::new()
-        .prefix("google-drive-download-")
-        .rand_bytes(32)
-        .tempfile_in(&w.work)?;
-    let (_, detected) = match cloudsync_base::storage_transforms::decode_any_file(
-        None,
-        path,
-        None,
-        &wire.path,
-        decoded_tmp.path(),
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
-                let lp = w.path(path).ok();
-                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
-            }
-            return Err(err);
-        }
-    };
-    let hashes = hash_file(decoded_tmp.path())?;
-    if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
-        decoded_tmp.as_file().set_modified(modified)?;
-    }
-    decoded_tmp.as_file().sync_all()?;
-    w.verify()?;
-    cloudsync_base::model::sync_dir(&w.work)?;
-    let leaf = decoded_tmp
-        .path()
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("invalid decoded download stage name")?
-        .to_owned();
-    let (_, path_out) = decoded_tmp.keep().map_err(|err| err.error)?;
-    let stage = DownloadStage {
-        name: leaf,
-        path: path_out,
-        journaled: false,
-    };
-    drop(wire);
-    Ok((stage, hashes.entry, detected))
+/// Actual logical output digest and extent. The provider's stored digests
+/// are maintained independently on the incoming stream. The only output is
+/// the unpublished final-stage file; no wire stage or whole-file readback.
+struct LogicalSink<'a,W:Write>{
+    dst:&'a mut W,
+    hash:blake3::Hasher,
+    size:u64,
 }
-
-pub(super) fn decode_stage(
-    w: &Workspace,
-    transforms: &cloudsync_base::storage_transforms::WorkspaceTransforms,
-    path: &str,
-    recorded_codec: Option<&str>,
-    item: &Item,
-    wire: DownloadStage,
-) -> Result<(DownloadStage, Entry, &'static str)> {
-    let decoded_tmp = tempfile::Builder::new()
-        .prefix("google-drive-download-")
-        .rand_bytes(32)
-        .tempfile_in(&w.work)?;
-    let (_, detected) = match transforms.decode_to_file(path, recorded_codec, &wire.path, decoded_tmp.path()) {
-        Ok(v) => v,
-        Err(err) => {
-            if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
-                let lp = w.path(path).ok();
-                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
-            }
-            return Err(err);
-        }
-    };
-    let hashes = hash_file(decoded_tmp.path())?;
-    if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
-        decoded_tmp.as_file().set_modified(modified)?;
+impl<'a,W:Write> LogicalSink<'a,W>{
+    fn new(dst:&'a mut W)->Self{Self{dst,hash:blake3::Hasher::new(),size:0}}
+    fn entry(self)->Entry{Entry{kind:"file".into(),hash:self.hash.finalize().to_hex().to_string(),size:self.size,..Entry::default()}}
+}
+impl<W:Write> Write for LogicalSink<'_,W>{
+    fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+        let n=self.dst.write(bytes)?;
+        self.size=self.size.checked_add(n as u64).ok_or_else(||io::Error::other("Google Drive logical extent overflow"))?;
+        self.hash.update(&bytes[..n]);Ok(n)
     }
-    decoded_tmp.as_file().sync_all()?;
-    w.verify()?;
-    cloudsync_base::model::sync_dir(&w.work)?;
-    let leaf = decoded_tmp
-        .path()
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("invalid decoded download stage name")?
-        .to_owned();
-    let (_, path) = decoded_tmp.keep().map_err(|err| err.error)?;
-    let stage = DownloadStage {
-        name: leaf,
-        path,
-        journaled: false,
-    };
-    drop(wire);
-    Ok((stage, hashes.entry, detected))
+    fn flush(&mut self)->io::Result<()>{self.dst.flush()}
 }
 
 /// Own cleanup between NamedTempFile::keep and the durable apply journal.
@@ -380,13 +312,16 @@ impl Drop for DownloadStage {
 /// Ownership of the stage passes to the caller only after both metadata and
 /// bytes agree. Workspace::apply verifies the BLAKE3 again before publication,
 /// and hard-linking preserves the native remote `modifiedTime` applied below.
-pub(super) fn download(
+pub(super) fn download_decoded(
     client: &Client,
     w: &Workspace,
     item: &Item,
-    path: &str,
+    display_path: &str,
+    policy_path: &str,
     previous: &Entry,
-) -> Result<(DownloadStage, Entry, cloudsync_base::transfer::FileProgress)> {
+    transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
+    recorded_codec: Option<&str>,
+) -> Result<(DownloadStage, Entry, &'static str, cloudsync_base::transfer::FileProgress)> {
     super::listing::validate_metadata(item)?;
     ensure!(
         valid_id(&item.id)
@@ -426,14 +361,22 @@ pub(super) fn download(
         .prefix("google-drive-download-")
         .rand_bytes(32)
         .tempfile_in(&w.work)?;
-    let mut progress = cloudsync_base::transfer::FileProgress::start(&w.root, path, false, size,
+    let mut progress = cloudsync_base::transfer::FileProgress::start(&w.root, display_path, false, size,
         previous.exists().then_some(previous.file_key.as_str()));
-    let mut sums = Checksums::default();
-    let hashes = if cloudsync_base::transfer::try_http_ranges(size,
-        |start,end| request(Some((start,end))),
-        |bytes| sums.write(&mut progress.writer(&mut stage),bytes))? {
-        sums.finish(size)
-    } else {
+    let feedback_path=w.path(policy_path).ok();
+    let mut logical=LogicalSink::new(&mut stage);
+    let mut decoder=cloudsync_base::storage_transforms::LogicalDownloadWriter::new(
+        transforms,recorded_codec,feedback_path.as_deref(),policy_path,size,&mut logical)?;
+    // The Drive-native wire checksum adapter is also used by uploads.
+    // Logical BLAKE3 is measured exactly once on the decoded output, so an
+    // ordinary untransformed file does not incur a second BLAKE3 pass.
+    let mut wire=super::writes::NativeSent::new();
+    let mut consume=|bytes:&[u8]|->Result<()>{
+        progress.writer(&mut decoder).write_all(bytes)?;
+        wire.update(bytes);Ok(())
+    };
+    if !cloudsync_base::transfer::try_http_ranges(size,
+        |start,end| request(Some((start,end))), &mut consume)? {
         let response=request(None)?;
         ensure!(
             response.status() == StatusCode::OK
@@ -451,20 +394,24 @@ pub(super) fn download(
                     .is_none(),
             "unexpected Google Drive media response"
         );
-        transfer(response, progress.writer(&mut stage), size)?
-    };
-    ensure!(
-        hashes.matches(item),
-        "Google Drive download checksum mismatch"
-    );
-    if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
-        stage.as_file().set_modified(modified)?;
+        transfer_chunks(response,size,&mut consume)?;
     }
-    stage.as_file().sync_all()?;
+    wire.verify(item).context("Google Drive download checksum mismatch")?;
     ensure!(
         client.get(&item.id)?.same(item),
         "Google Drive file changed during download"
     );
+    // Only after the real stored size, every supplied provider checksum
+    // and exact remote version match may shared decode report its result.
+    let detected=decoder.finish()?;
+    let entry=logical.entry();
+    if detected=="plain"{
+        ensure!(entry.size==size,"Google Drive plain stored/logical extent differs");
+    }
+    if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
+        stage.as_file().set_modified(modified)?;
+    }
+    stage.as_file().sync_all()?;
     w.verify()?;
     cloudsync_base::model::sync_dir(&w.work)?;
     let leaf = stage
@@ -479,7 +426,16 @@ pub(super) fn download(
         path,
         journaled: false,
     };
-    Ok((stage, hashes.entry, progress))
+    Ok((stage, entry, detected, progress))
+}
+
+/// Compatibility fixture selector; production callers always supply codec
+/// policy and use the same single-stage pipeline.
+#[cfg(test)]
+pub(super) fn download(client:&Client,w:&Workspace,item:&Item,path:&str,previous:&Entry)
+    ->Result<(DownloadStage,Entry,cloudsync_base::transfer::FileProgress)>{
+    let (stage,entry,_,progress)=download_decoded(client,w,item,path,path,previous,None,None)?;
+    Ok((stage,entry,progress))
 }
 
 #[cfg(test)]
@@ -617,36 +573,28 @@ mod tests {
         assert!(wire_hashes.is_none(), "ordinary transform should use verified stream receipt");
         assert_eq!(codec, "zstd+crypt");
 
-        let wire_leaf = format!("google-drive-download-{}", "a".repeat(32));
-        let wire_path = w.work.join(&wire_leaf);
-        {
-            let mut out = File::create(&wire_path)?;
-            let mut offset = 0;
-            let mut buf = vec![0; 64 * 1024];
-            while offset < wire_size {
-                let n = (wire_size - offset).min(buf.len() as u64) as usize;
-                enc.read_block(offset, &mut buf[..n])?;
-                out.write_all(&buf[..n])?;
-                offset += n as u64;
-            }
-            out.sync_all()?;
-        }
-        assert_ne!(fs::read(&wire_path)?, plain);
         let item: Item = serde_json::from_value(serde_json::json!({
             "id": "gd1", "name": "note.txt", "mimeType": "text/plain", "version": "1",
             "trashed": false, "parents": ["root"], "size": wire_size.to_string(),
         }))?;
-        let (dec_stage, dec_entry, detected) = decode_stage(
-            &w,
-            &tx,
-            "note.txt",
-            Some(codec),
-            &item,
-            DownloadStage { name: wire_leaf, path: wire_path, journaled: false },
-        )?;
-        assert_eq!(detected, "zstd+crypt");
-        assert_eq!(dec_entry.size as usize, plain.len());
-        assert_eq!(fs::read(&dec_stage.path)?, plain);
+        let mut output=tempfile::Builder::new().prefix("google-drive-download-").rand_bytes(32).tempfile_in(&w.work)?;
+        let mut logical=LogicalSink::new(&mut output);
+        let mut writer=cloudsync_base::storage_transforms::LogicalDownloadWriter::new(
+            Some(&tx),Some(codec),None,"note.txt",wire_size,&mut logical)?;
+        let mut offset=0;let mut buf=vec![0;64*1024];
+        while offset<wire_size{
+            let n=(wire_size-offset).min(buf.len() as u64) as usize;
+            enc.read_block(offset,&mut buf[..n])?;writer.write_all(&buf[..n])?;offset+=n as u64;
+        }
+        let detected=writer.finish()?;
+        let dec_entry=logical.entry();
+        output.as_file().sync_all()?;
+        assert_eq!(detected,"zstd+crypt");
+        assert_eq!(dec_entry.size as usize,plain.len());
+        assert_eq!(dec_entry.hash,blake3::hash(plain).to_hex().to_string());
+        assert_eq!(fs::read(output.path())?,plain);
+        let candidates=fs::read_dir(&w.work)?.filter_map(|e|e.ok()).filter(|e|e.file_name().to_string_lossy().starts_with("google-drive-download-")).count();
+        assert_eq!(candidates,1,"sole logical output only");
 
         let record = super::super::Record {
             local: dec_entry,

@@ -2,7 +2,7 @@
 //! the decoded bytes go straight to the caller's unpublished file, so neither a
 //! stored nor a decoded second copy of the file exists.
 use super::{decode_any_reader, WorkspaceTransforms};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cloudsync_transfer_io::{Pull, Push};
 use std::{
     io::{self, Read, Write},
@@ -150,11 +150,173 @@ impl Write for Output<'_> {
     }
 }
 
+/// Passes an ordinary download through and notices a stored format that says so
+/// itself, for a workspace without any processor setting.
+enum PlainOrDecoded<'a, W> {
+    /// The first bytes, until they can hold a complete header.
+    Probing(&'a mut W, Vec<u8>),
+    Plain(&'a mut W),
+    Decoding(DecodeWriter<&'a mut W>),
+}
+
+struct SelfDescribingGuardWriter<'a, W> {
+    state: Option<PlainOrDecoded<'a, W>>,
+    stored_len: u64,
+    local_path: Option<&'a std::path::Path>,
+    rel_path: &'a str,
+}
+
+impl<'a, W: std::io::Write> SelfDescribingGuardWriter<'a, W> {
+    fn new(out: &'a mut W, stored_len: u64, local_path: Option<&'a std::path::Path>, rel_path: &'a str) -> Self {
+        let prefix = Vec::with_capacity(wps365_sdk::transform::CRYPT_HEADER_SIZE);
+        Self { state: Some(PlainOrDecoded::Probing(out, prefix)), stored_len, local_path, rel_path }
+    }
+
+    fn finish(self) -> Result<Option<&'static str>> {
+        match self.state.context("logical download already failed")? {
+            PlainOrDecoded::Probing(out, prefix) => out.write_all(&prefix)?,
+            PlainOrDecoded::Plain(_) => {}
+            PlainOrDecoded::Decoding(decoder) => return Ok(Some(decoder.finish()?.1)),
+        }
+        Ok(None)
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for SelfDescribingGuardWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use wps365_sdk::transform::{probe_self_describing_header, SelfDescribingKind, CRYPT_HEADER_SIZE};
+        let (out, mut prefix) = match self.state.take() {
+            Some(PlainOrDecoded::Probing(out, prefix)) => (out, prefix),
+            mut other => {
+                let written = match &mut other {
+                    Some(PlainOrDecoded::Plain(out)) => out.write(buf),
+                    Some(PlainOrDecoded::Decoding(decoder)) => decoder.write(buf),
+                    _ => Err(std::io::Error::other("logical download already failed")),
+                };
+                self.state = other;
+                return written;
+            }
+        };
+        let taken = buf.len().min(CRYPT_HEADER_SIZE - prefix.len());
+        prefix.extend_from_slice(&buf[..taken]);
+        self.state = Some(if prefix.len() < CRYPT_HEADER_SIZE {
+            PlainOrDecoded::Probing(out, prefix)
+        } else {
+            match probe_self_describing_header(&prefix) {
+                SelfDescribingKind::RcloneCrypt => {
+                    super::report_decrypt_error(
+                        self.local_path,
+                        self.rel_path,
+                        super::DecryptFailureKind::MissingKey,
+                        false,
+                    );
+                    return Err(std::io::Error::other(format!(
+                        "encrypted stored file {} requires decryption key",
+                        self.rel_path
+                    )));
+                }
+                SelfDescribingKind::CsComp(_) => {
+                    let mut decoder = DecodeWriter::new(None, self.rel_path, None, self.stored_len, out);
+                    decoder.write_all(&prefix)?;
+                    PlainOrDecoded::Decoding(decoder)
+                }
+                SelfDescribingKind::Plain => {
+                    out.write_all(&prefix)?;
+                    PlainOrDecoded::Plain(out)
+                }
+            }
+        });
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Shared staged logical-download cursor. The provider writes its actual stored
+/// bytes through this cursor and must verify stored length/hash and version
+/// independently before calling finish. The caller owns exactly one unpublished
+/// destination stage (or a digest sink); no stored or decoded second file is made.
+/// An I/O error poisons the cursor: never resume/replay into a partially written
+/// candidate. Final publication, BLAKE3, durability and native ownership remain
+/// the caller's qualified stage/transaction contract.
+pub struct LogicalDownloadWriter<'a, W: Write> {
+    state: Option<LogicalMode<'a,W>>,
+    local_path: Option<&'a std::path::Path>,
+    path: &'a str,
+}
+enum LogicalMode<'a,W> {
+    Auto(SelfDescribingGuardWriter<'a,W>),
+    Configured(DecodeWriter<&'a mut W>),
+}
+impl<'a,W:Write> LogicalDownloadWriter<'a,W> {
+    pub fn new(transforms: Option<&WorkspaceTransforms>, recorded_codec: Option<&str>,
+        local_path: Option<&'a std::path::Path>, path: &'a str, stored_len:u64,
+        out:&'a mut W)->Result<Self>{
+        let non_plain=recorded_codec.is_some_and(|c|!c.is_empty()&&c!="plain");
+        let state=match transforms{
+            Some(tx)=>LogicalMode::Configured(DecodeWriter::new(Some(tx),path,recorded_codec,stored_len,out)),
+            None if !non_plain=>LogicalMode::Auto(SelfDescribingGuardWriter::new(out,stored_len,local_path,path)),
+            None=>{
+                super::report_decrypt_error(local_path,path,super::DecryptFailureKind::MissingKey,false);
+                anyhow::bail!("cannot download transformed file {path} ({}) without configured preprocessor key",recorded_codec.unwrap_or("unknown"));
+            }
+        };
+        Ok(Self{state:Some(state),local_path,path})
+    }
+    /// Only after the provider's actual stored bytes / version proof succeeds.
+    pub fn finish(mut self)->Result<&'static str>{
+        match self.state.take().context("logical download cursor failed; discard candidate")?{
+            LogicalMode::Auto(guard)=>Ok(guard.finish()?.unwrap_or("plain")),
+            LogicalMode::Configured(decoder)=>match decoder.finish(){
+                Ok((_,detected))=>Ok(detected),
+                Err(error)=>{
+                    if let Some(kind)=super::classify_decrypt_failure(&error){
+                        super::report_decrypt_error(self.local_path,self.path,kind,false);
+                    }
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+impl<W:Write> Write for LogicalDownloadWriter<'_,W>{
+    fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+        let result=match self.state.as_mut(){
+            Some(LogicalMode::Auto(guard))=>guard.write(bytes),
+            Some(LogicalMode::Configured(decoder))=>decoder.write(bytes),
+            None=>Err(io::Error::other("logical download cursor failed; discard candidate")),
+        };
+        if result.is_err(){self.state=None;}
+        result
+    }
+    fn flush(&mut self)->io::Result<()>{
+        if self.state.is_none(){return Err(io::Error::other("logical download cursor failed; discard candidate"));}
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage_transforms::decode_any_file;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn shared_logical_download_cursor_refuses_replay_after_sink_failure(){
+        struct Fail;
+        impl Write for Fail{
+            fn write(&mut self,_:&[u8])->io::Result<usize>{Err(io::Error::other("synthetic sink failure"))}
+            fn flush(&mut self)->io::Result<()>{Ok(())}
+        }
+        let mut sink=Fail;
+        let bytes=[0x42u8;128];
+        let mut cursor=LogicalDownloadWriter::new(None,None,None,"synthetic.bin",bytes.len() as u64,&mut sink).unwrap();
+        assert!(cursor.write_all(&bytes).is_err());
+        assert!(cursor.write_all(&bytes).is_err());
+        assert!(cursor.finish().is_err());
+    }
 
     fn workspace(password: &str) -> WorkspaceTransforms {
         let options = [("transform_encrypt", "true"), ("transform_compress", "zstd"), ("transform_crypt_password", password)];

@@ -114,9 +114,12 @@ pub(super) struct StableReceipt {
     deferred: Option<cloudsync_base::upload_source::UploadSourceError>,
 }
 impl NativeSent {
-    fn new() -> Self { Self { sha256: protocol_digest::Sha256::new(), md5: protocol_digest::Md5::new() } }
-    fn update(&mut self, data: &[u8]) { self.sha256.update(data); self.md5.update(data); }
-    fn verify(self, item: &Item) -> Result<()> {
+    #[inline]
+    pub(super) fn new() -> Self { Self { sha256: protocol_digest::Sha256::new(), md5: protocol_digest::Md5::new() } }
+    #[inline]
+    pub(super) fn update(&mut self, data: &[u8]) { self.sha256.update(data); self.md5.update(data); }
+    #[inline]
+    pub(super) fn verify(self, item: &Item) -> Result<()> {
         ensure!(item.sha256_checksum.is_some() || item.md5_checksum.is_some(), "Google Drive upload returned no content checksum");
         if let Some(expected) = &item.sha256_checksum { ensure!(hex::encode(self.sha256.finalize()).eq_ignore_ascii_case(expected), "Google Drive wire SHA256 mismatch"); }
         if let Some(expected) = &item.md5_checksum { ensure!(hex::encode(self.md5.finalize()).eq_ignore_ascii_case(expected), "Google Drive wire MD5 mismatch"); }

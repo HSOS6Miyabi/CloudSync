@@ -8,7 +8,7 @@ use super::{
 };
 use cloudsync_base::{
     storage_config::Config,
-    storage_transforms::DecodeWriter,
+    storage_transforms::LogicalDownloadWriter,
     sync_protocol::{self, ItemKind},
     sync_decision::{Choice, Item as ReviewItem, MissingChoice, Review},
     sync_runtime::{
@@ -102,90 +102,6 @@ fn non_plain_codec(recorded_codec: Option<&str>) -> bool {
     recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain")
 }
 
-/// Passes an ordinary download through and notices a stored format that says so
-/// itself, for a workspace without any processor setting.
-enum PlainOrDecoded<'a, W> {
-    /// The first bytes, until they can hold a complete header.
-    Probing(&'a mut W, Vec<u8>),
-    Plain(&'a mut W),
-    Decoding(DecodeWriter<&'a mut W>),
-}
-
-struct SelfDescribingGuardWriter<'a, W> {
-    state: Option<PlainOrDecoded<'a, W>>,
-    stored_len: u64,
-    local_path: Option<&'a Path>,
-    rel_path: &'a str,
-}
-
-impl<'a, W: std::io::Write> SelfDescribingGuardWriter<'a, W> {
-    fn new(out: &'a mut W, stored_len: u64, local_path: Option<&'a Path>, rel_path: &'a str) -> Self {
-        let prefix = Vec::with_capacity(wps365_sdk::transform::CRYPT_HEADER_SIZE);
-        Self { state: Some(PlainOrDecoded::Probing(out, prefix)), stored_len, local_path, rel_path }
-    }
-
-    fn finish(self) -> Result<Option<&'static str>> {
-        match self.state.context("OneDrive download already failed")? {
-            PlainOrDecoded::Probing(out, prefix) => out.write_all(&prefix)?,
-            PlainOrDecoded::Plain(_) => {}
-            PlainOrDecoded::Decoding(decoder) => return Ok(Some(decoder.finish()?.1)),
-        }
-        Ok(None)
-    }
-}
-
-impl<W: std::io::Write> std::io::Write for SelfDescribingGuardWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        use wps365_sdk::transform::{probe_self_describing_header, SelfDescribingKind, CRYPT_HEADER_SIZE};
-        let (out, mut prefix) = match self.state.take() {
-            Some(PlainOrDecoded::Probing(out, prefix)) => (out, prefix),
-            mut other => {
-                let written = match &mut other {
-                    Some(PlainOrDecoded::Plain(out)) => out.write(buf),
-                    Some(PlainOrDecoded::Decoding(decoder)) => decoder.write(buf),
-                    _ => Err(std::io::Error::other("OneDrive download already failed")),
-                };
-                self.state = other;
-                return written;
-            }
-        };
-        let taken = buf.len().min(CRYPT_HEADER_SIZE - prefix.len());
-        prefix.extend_from_slice(&buf[..taken]);
-        self.state = Some(if prefix.len() < CRYPT_HEADER_SIZE {
-            PlainOrDecoded::Probing(out, prefix)
-        } else {
-            match probe_self_describing_header(&prefix) {
-                SelfDescribingKind::RcloneCrypt => {
-                    cloudsync_base::storage_transforms::report_decrypt_error(
-                        self.local_path,
-                        self.rel_path,
-                        cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
-                        false,
-                    );
-                    return Err(std::io::Error::other(format!(
-                        "encrypted OneDrive file {} requires decryption key",
-                        self.rel_path
-                    )));
-                }
-                SelfDescribingKind::CsComp(_) => {
-                    let mut decoder = DecodeWriter::new(None, self.rel_path, None, self.stored_len, out);
-                    decoder.write_all(&prefix)?;
-                    PlainOrDecoded::Decoding(decoder)
-                }
-                SelfDescribingKind::Plain => {
-                    out.write_all(&prefix)?;
-                    PlainOrDecoded::Plain(out)
-                }
-            }
-        });
-        Ok(taken)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Writes the decoded file to `out`, an unpublished stage or a digest, while it
 /// downloads. No other copy of it exists. An error means `out` must be dropped.
 fn download_decoded_to_writer(
@@ -197,37 +113,9 @@ fn download_decoded_to_writer(
     item: &Item,
     out: &mut impl std::io::Write,
 ) -> Result<(Option<String>, Option<u64>)> {
-    let detected = if transforms.is_none() && !non_plain_codec(recorded_codec) {
-        let mut guard = SelfDescribingGuardWriter::new(out, item.size, local_path, path);
-        drive.download(item, 0, item.size, &mut guard)?;
-        guard.finish()?.unwrap_or("plain")
-    } else {
-        let Some(tx) = transforms else {
-            cloudsync_base::storage_transforms::report_decrypt_error(
-                local_path,
-                path,
-                cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
-                false,
-            );
-            anyhow::bail!(
-                "cannot download transformed OneDrive file {path} ({}) without configured preprocessor key",
-                recorded_codec.unwrap_or("unknown")
-            );
-        };
-        let mut decoder = DecodeWriter::new(Some(tx), path, recorded_codec, item.size, out);
-        // Checks the stored bytes against the hashes of the service first. Only
-        // then is a failed decoding a question of the key.
-        drive.download(item, 0, item.size, &mut decoder)?;
-        match decoder.finish() {
-            Ok((_, detected)) => detected,
-            Err(err) => {
-                if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
-                    cloudsync_base::storage_transforms::report_decrypt_error(local_path, path, kind, false);
-                }
-                return Err(err);
-            }
-        }
-    };
+    let mut writer = LogicalDownloadWriter::new(transforms, recorded_codec, local_path, path, item.size, out)?;
+    drive.download(item, 0, item.size, &mut writer)?;
+    let detected = writer.finish()?;
     Ok(if detected == "plain" { (None, None) } else { (Some(detected.to_owned()), Some(item.size)) })
 }
 
