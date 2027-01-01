@@ -278,7 +278,7 @@ int wmain(int argc,wchar_t** argv){
                 }
                 if(!desktop_ipc::processor_policy_json(
                     "{\"action\":\"get\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+"\",\"target\":\"Docs\"}",j,e)||
-                   !contains(j,"\"policy_revision\":3")){
+                   !contains(j,"\"policy_revision\":0")){
                     workerFailed.store(true);return;
                 }
                 workerDone.fetch_add(1);

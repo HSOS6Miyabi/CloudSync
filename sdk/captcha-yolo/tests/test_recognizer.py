@@ -152,7 +152,8 @@ class RecognizerContract(unittest.TestCase):
         script = ROOT / "scripts/predict.py"
         winml = subprocess.run([py, str(script), str(img), "--provider", "winml"], capture_output=True, text=True, timeout=120)
         self.assertEqual(winml.returncode, 3)
-        err = json.loads(winml.stderr)
+        # onnxruntime can print warnings about the hardware first.
+        err = json.loads(winml.stderr[winml.stderr.index("{"):])
         self.assertIn("LearningModel.LoadFromFilePath", err["error"])
         self.assertIn("--provider dml", err["error"])
         self.assertEqual(err["provider_requested"], "winml")

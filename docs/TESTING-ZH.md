@@ -12,17 +12,42 @@
 
 ## 分层
 
-| 层 | 内容 | 位置 | 运行时机 |
-|---|---|---|---|
-| 静态检查 | 构建输入是否入库、传输 I/O、通知、消息框、安装器启动项 | `scripts/check_tracked_sources.py`、`tests/*-policy.ps1` 等 | 每次推送 |
-| 单元测试 | 单个模块，无外部服务 | Rust 在源文件的 `mod tests`，C++ 为 `pure` 标签，Python 在 `tests/test_*.py` | 每次推送 |
-| 平台集成 | 进程、文件系统、Cloud Filter、USN、桌面 | `tests/*.rs`、`tests/gated-fixtures.psd1`、C++ 的 `system` 标签 | 每次推送运行 Linux 与 Windows x64，其余平台每晚或改动相关时 |
-| 存储协议 | 用 release 程序对接本机 S3、WebDAV、SFTP、FTP 服务 | `tests/remote_protocols.py` | 每次推送 |
-| 实机与安装 | Explorer、Restic 实机、安装器、桌面界面、C++ 的 `agent` 标签 | `ci.yml` 的完整档 | 每晚、手动和签名发布前 |
-| 规模测试 | 百万级条目、内存上限、退役卷 release 版本 | `.github/workflows/nightly.yml` | 同上 |
-| 实盘测试 | 需要真实账号 | 带 `#[ignore]` 的 `*_live` 用例 | 仅手动 |
+用例数是一次完整档中实际运行的数量，取自 运行 53202394797（`b5fba9d`，2027-01-02），不含 `ignored`。数量只用来判断量级，以任务日志为准。
 
-目前没有 CI 任务的测试：`mount-helper`（Go）、`sdk/java`、验证码识别器和需要浏览器的 Serve 脚本。改动这些目录时先在本机运行。
+| 层 | 内容 | 位置 | 任务 | 档 | 用例数 |
+|---|---|---|---|---|---|
+| 静态检查 | 入库文件、crate 依赖方向、工作流权限、传输 I/O、通知、消息框、菜单清单、安装器启动项、每个脚本和套件都有任务 | `scripts/check_*.py`、`tests/*.ps1` | `tracked-sources`、`source-policy` | 推送 | 11 项 |
+| 脚本测试 | CI 范围选择、发布计划、打包 | `tests/test_*.py` | `scripts` | 推送 | 47 |
+| 编译检查 | 全部目标 `cargo check` | – | `compile-check` | 推送 | Linux、macOS、Windows ARM64 |
+| 单元测试（Rust） | 单个模块 | 源文件的 `mod tests` | `core` 的 `lib`、`managed` | 推送 | Linux 1424、macOS 1420、Windows x64 1996 |
+| 桌面单元与系统测试（C++） | `pure` 只用断言，`system` 使用进程、窗口和测试注册表键 | `pure`、`system` 标签 | `desktop-build`、`desktop` | 改动桌面时、完整 | 66 |
+| 平台集成 | 进程、文件系统、Cloud Filter、USN、WPS 回环服务 | `tests/*.rs`、`tests/gated-fixtures.psd1` | `core` 的 `integration`、`wps`、`wps-extra`、`large-file` | 推送 | Linux 448、macOS 323、Windows x64 673 |
+| 其他语言 | 挂载助手（Go）、Java SDK、验证码识别器 | `mount-helper`、`sdk/java`、`sdk/captcha-yolo` | `components` | 改动这些目录时、完整 | Go 81、Java 60、Python 9 |
+| 存储协议 | release 程序对接本机 S3、WebDAV、SFTP、FTP、FTPS：Direct、Restic 和锁互斥 | `tests/remote_protocols.py` | `storage-protocols` | 推送 | 5 种协议，各 3 段 |
+| 程序互通 | README 中的启动命令、网页与 WebDAV/S3 服务、nginx 与 Unix socket、官方 Restic | `tests/readme_start.py`、`tests/serve*.cjs`、`tests/nginx-unix.sh`、`tests/restic-compat.sh` | `linux-interop` | 推送 | 4 + 5 + 2 个脚本 |
+| 桌面 | 二进制 IPC、界面与语言切换、工作区退役、资源管理器联合图标 | `tests/windows-desktop.ps1` 等 | `desktop-behavior` | 完整 | x64 与 ARM64 各 6 段 |
+| 安装器 | 安装、重装、卸载、Cloud Filter 生命周期 | `tests/windows-machine-installer-smoke.ps1` | `installer`、`installer-smoke` | 完整 | x64 与 ARM64 |
+| 规模 | 百万级条目、5000 个小文件、退役卷 release 版本 | `.github/workflows/nightly.yml` | `nightly` | 完整 | 5 |
+| 手动 | 真实账号、有人值守的桌面、需要维护者批准的用例 | 带 `#[ignore]` 的 `*_live` 用例、`scripts/check_test_jobs.py` 中的名单 | 无 | – | 40 个脚本 |
+
+推送档始终运行 Linux 与 Windows x64，改动相关时加上 macOS 和 ARM64。完整档运行全部平台。
+
+### 单独登记的套件
+
+名单和运行条件只写在 `tests/gated-fixtures.psd1`。下表只说明在哪里运行：
+
+| 任务 | 套件 |
+|---|---|
+| `core` `lib` | `usn-off`；Windows 另有 `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library`，改动大文件代码时加 `large-file-library` |
+| `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach` |
+| `core` `wps` | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold` |
+| `core` `wps-extra`（Windows x64） | `wps-recycle`、`wps-cloud-files`、`wps-large` |
+| `core` `large-file`（Windows x64） | `large-file` |
+| `desktop-behavior`（ARM64） | `explorer-joint` |
+| `nightly` | `small-files`，以及 release 版本的 `retirement-volume`、`unstarted-retirement` |
+
+- `wps-hold` 是预期失败：用例必须停在已记录的 HOLD 上。用例通过或以其他方式失败都会报错。
+- `windows-client` 平台的用例需要 Windows 11。Windows Server 不注册同步根的资源管理器状态，所以只有 ARM64 镜像能运行。
 
 ## 新测试放在哪里
 
@@ -34,10 +59,11 @@
 - **C++**：源文件放在 `tests/` 或 `windows/`，在 `windows/CMakeLists.txt` 用 `cloudsync_test_program` 声明程序并用 `cloudsync_test` 登记。只用断言和临时文件的选 `pure`，使用进程、窗口、回环端口或测试注册表键的选 `system`，需要 `cloudsync.exe` 的选 `agent`。这些目标保留 `assert`，Release 配置下同样生效。
 - **Go**：`mount-helper` 内的 `*_test.go`。
 - **Java**：`sdk/java/src/test`，并在 `AllTests` 中调用。未被 `AllTests` 调用的类不会运行。
-- **Python 与 Node**：放在 `tests/`，并在 `ci.yml` 的 `scripts` 任务中加一行，没有自动发现。
+- **Python 与 Node**：放在 `tests/`，并在 `ci.yml` 的对应任务中加一行（不需要程序的放 `scripts`，启动程序的放 `linux-interop`），没有自动发现。
+- **启动桌面程序或已打包命令行的脚本**：在 `desktop-behavior` 任务中加一步。不要放进 `desktop`，否则失败时安装器任务会被跳过。
 - **源码文本约束**：PowerShell 脚本放在 `tests/`，在 `source-policy` 任务中加一行，并确认能在 Linux 的 `pwsh` 下运行。
 
-新增文件后先 `git add`，再运行 `python3 scripts/check_tracked_sources.py`。
+新增文件后先 `git add`，再运行 `python3 scripts/check_tracked_sources.py` 和 `python3 scripts/check_test_jobs.py`。后者要求每个测试脚本和套件都有任务运行，或写明只能手动运行的原因。
 
 ## 本机运行
 
@@ -55,7 +81,9 @@
 | Go | 在 `mount-helper` 中运行 `go vet ./...` 和 `go test ./...`（`CGO_ENABLED=0`） |
 | Java | 在 `sdk/java` 中运行 `bash build.sh test`，需要 JDK 17 或更高版本 |
 | 发布脚本 | `python tests/test_package_release.py`，另有 `test_release_transport.py` 和 `test_release_plan.py` |
-| Serve 脚本 | `node src/serve/blake3.test.cjs` 和 `node tests/serve_sync_drive.cjs` |
+| 验证码识别器 | 安装 `sdk/captcha-yolo/requirements.txt` 后运行 `python sdk/captcha-yolo/tests/test_recognizer.py` |
+| README 中的启动命令 | `python3 tests/readme_start.py target/debug/cloudsync`（Linux 或 macOS） |
+| 网页、WebDAV 与 S3 服务 | 先 `cargo build`，再运行 `node tests/serve.cjs`、`serve_stream.cjs`、`serve_sync_drive.cjs` 和 `node src/serve/blake3.test.cjs`。`serve_ui.cjs` 需要 Chrome |
 
 SDK 的转换测试需要 rclone v1.76.1。已知 1.60.1 和 1.71.2 无法通过 zstd 对照。用环境变量 `RCLONE_BIN` 指定路径。
 
