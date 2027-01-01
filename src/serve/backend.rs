@@ -513,7 +513,7 @@ mod tests {
 }
 
 #[cfg(test)]mod capability_hold_real_tests{
- use super::*;
+ use super::*;use crate::remote_store::OpenStore;
  #[test]fn unsupported_s3_native_move_never_addresses_existing_objects()->Result<()>{
   use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
   let runtime=cloudsync_transfer_io::runtime()?;
