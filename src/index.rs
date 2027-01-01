@@ -224,14 +224,7 @@ impl Index{
             state_dir,
             "index",
             true,
-            ||{
-                let has_pending_work=state_dir.join("work").read_dir().ok().is_some_and(|mut d|d.next().is_some());
-                if has_pending_work{
-                    crate::db_recovery::RebuildSafety::HoldFailClosed("pending staged work exists in state/work")
-                }else{
-                    crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
-                }
-            },
+            ||crate::db_recovery::staged_work_safety(&root.join(WORK),state_dir),
         )?;
         Self::initialize(recovered.conn,root,false)
     }
@@ -2139,6 +2132,37 @@ mod ordinary_pending_identity_memory_tests{
         assert!(!root.join("bad.bin").exists());
         assert_eq!(std::fs::read(&bad_staged)?,b"must-not-be-applied");
         assert_eq!(meta(&owner_db.db,"pending")?.as_deref(),Some(bad_raw.as_str()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod corrupt_index_tests{
+    use super::*;
+    // The internal index sits inside the staging directory it must not count.
+    fn damaged()->Result<(tempfile::TempDir,Workspace,std::path::PathBuf)>{
+        let t=tempfile::tempdir()?;
+        let w=Workspace::open(t.path(),&t.path().join(WORK).join(INTERNAL_INDEX))?;
+        let path=w.state.join("index.db");
+        set(&Index::open(&path,&w.root)?.db,"marker","kept")?;
+        crate::db_recovery::break_schema_entry(&path,"bucket_index");
+        Ok((t,w,path))
+    }
+    #[test]
+    fn idle_internal_index_is_recovered_with_its_rows()->Result<()>{
+        let (_t,w,path)=damaged()?;
+        assert_eq!(meta(&Index::open(&path,&w.root)?.db,"marker")?.as_deref(),Some("kept"));
+        Ok(())
+    }
+    #[test]
+    fn staged_file_holds_recovery_and_leaves_the_index_untouched()->Result<()>{
+        let (_t,w,path)=damaged()?;
+        std::fs::write(w.work.join(".tmpAbC123"),b"staged upload")?;
+        let original=std::fs::read(&path)?;
+        let error=Index::open(&path,&w.root).err().context("recovered over staged work")?;
+        assert!(format!("{error:#}").contains("staged"),"{error:#}");
+        assert_eq!(std::fs::read(&path)?,original);
+        assert!(w.work.join(".tmpAbC123").exists());
         Ok(())
     }
 }

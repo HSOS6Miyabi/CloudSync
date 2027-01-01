@@ -232,7 +232,9 @@ pub fn set_manual(state:&Path,relative:&str,exclude:bool)->Result<()>{
     let lock=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(state.join("exclusions.lock"))?;
     fs2::FileExt::lock_exclusive(&lock)?;
     let destination=state.join("exclusions.manual.txt");
-    let old=read_text(&destination).unwrap_or_default();
+    // An unreadable list is not an empty one: replacing it would drop every
+    // exclusion, and the excluded files would start to sync.
+    let old=read_text(&destination).context("manual exclusions are unreadable; list kept unchanged")?;
     let mut paths=BTreeSet::new();
     for line in old.lines(){
         let trimmed=line.trim();
@@ -245,7 +247,9 @@ pub fn set_manual(state:&Path,relative:&str,exclude:bool)->Result<()>{
         paths.insert(p.to_lowercase());
     }
     if exclude{paths.insert(name.to_lowercase());}else{paths.remove(&name.to_lowercase());}
-    if destination.is_file(){let _=std::fs::copy(&destination,state.join("exclusions.manual.txt.bak"));}
+    if destination.try_exists()?{
+        std::fs::copy(&destination,state.join("exclusions.manual.txt.bak")).context("back up manual exclusions; list kept unchanged")?;
+    }
     let mut tmp=tempfile::NamedTempFile::new_in(state)?;
     for p in paths{writeln!(tmp,"path:{p}")?;}
     ensure!(tmp.as_file().metadata()?.len()<=MAX_BYTES as u64,"manual exclusion list exceeds 1 MiB");
@@ -315,5 +319,25 @@ mod tests{
         let r=Rules::read(t.path()).unwrap();
         assert!(!r.excludes("folder/keep[1]/a"));
         assert!(r.excludes("x/cache/a"));
+    }
+    #[test]
+    fn unreadable_manual_rules_are_an_error_and_stay_untouched(){
+        let t=tempfile::tempdir().unwrap();
+        let list=t.path().join("exclusions.manual.txt");let bak=t.path().join("exclusions.manual.txt.bak");
+        // One bad byte in front of the private folder the user excluded.
+        let broken=b"path:caf\xe9\npath:private\n";
+        fs::write(&list,broken).unwrap();fs::write(&bak,b"path:private\n").unwrap();
+        assert!(set_manual(t.path(),"other",true).is_err());
+        assert_eq!(fs::read(&list).unwrap(),broken);
+        assert_eq!(fs::read(&bak).unwrap(),b"path:private\n");
+    }
+    #[test]
+    fn failed_backup_keeps_the_manual_rules(){
+        let t=tempfile::tempdir().unwrap();
+        let list=t.path().join("exclusions.manual.txt");
+        fs::write(&list,b"path:private\n").unwrap();
+        fs::create_dir(t.path().join("exclusions.manual.txt.bak")).unwrap();
+        assert!(set_manual(t.path(),"private",false).is_err());
+        assert_eq!(fs::read(&list).unwrap(),b"path:private\n");
     }
 }

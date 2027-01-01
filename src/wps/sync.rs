@@ -93,6 +93,72 @@ fn missing_transform_fingerprint_has_history(db:&Connection)->Result<bool>{
     })
 }
 
+/// A corrupt index cannot list its unfinished transfers. A file that may belong
+/// to one, or a place that cannot be checked for one, is a hold.
+fn index_rebuild_safety(w:&Workspace)->crate::db_recovery::RebuildSafety{
+    let missing=|e:std::io::Error|e.kind()==std::io::ErrorKind::NotFound;
+    let no_history=fs::read_dir(w.state.join("wps-upload-history-v1")).map_or_else(missing,|mut d|d.next().is_none());
+    let no_blocks=fs::symlink_metadata(w.state.join("wps-block-cache.json")).map_or_else(missing,|_|false);
+    if no_history&&no_blocks{
+        crate::db_recovery::staged_work_safety(&w.work,&w.state)
+    }else{
+        crate::db_recovery::RebuildSafety::HoldFailClosed("pending WPS upload/block journal files exist")
+    }
+}
+/// Load the readable baseline and record whether encrypted files may exist.
+/// A row that no longer decodes is dropped and its path compared as new. What it
+/// described is then unknown, and every later start sees only the survivors, so
+/// this evidence is only ever raised here, never lowered.
+fn load_baseline_rows(db:&mut Connection,state:&Path,binding:&str,key_fp:Option<String>)->Result<BTreeMap<String,Baseline>>{
+    let mut baseline = BTreeMap::new();
+    let mut corrupt_rows: Vec<String> = Vec::new();
+    let mut encrypted = crate::db_recovery::lkg_encryption_evidence(state)
+        || db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key='has_encrypted_files_v1' AND value<>'0')", [], |r| r.get(0))?;
+    {
+        let mut query = db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
+        let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (path, data) = row?;
+            match serde_json::from_str::<Baseline>(&data) {
+                Ok(item) => {
+                    if item.kind == "file" && item.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
+                        encrypted = true;
+                    }
+                    baseline.insert(path, item);
+                }
+                Err(_) => {
+                    corrupt_rows.push(path);
+                }
+            }
+        }
+    }
+    encrypted |= !corrupt_rows.is_empty();
+    // One transaction: a crash must not drop the rows and leave the old flag.
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO wps_meta VALUES('has_encrypted_files_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [if encrypted { "1" } else { "0" }],
+    )?;
+    for path in &corrupt_rows {
+        tx.execute("DELETE FROM wps_base WHERE path=?1", [path])?;
+    }
+    tx.commit()?;
+    if !corrupt_rows.is_empty() {
+        crate::sync_protocol::emit_auto_repair("wps-index", "dropped-corrupt-baseline-rows", true, &format!("count={}", corrupt_rows.len()));
+    }
+    crate::db_recovery::save_lkg_meta(
+        state,
+        &crate::db_recovery::LkgMeta {
+            backend: "wps".into(),
+            binding_digest: Some(binding.to_owned()),
+            has_encrypted_files: encrypted,
+            crypt_key_fingerprint: key_fp,
+            updated_at_unix: 0,
+        },
+    );
+    Ok(baseline)
+}
+
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Options {
@@ -3062,15 +3128,7 @@ impl WpsSync {
                 &w.state,
                 "wps",
                 true,
-                ||{
-                    let has_rev_hist=w.state.join("wps-upload-history-v1").read_dir().ok().is_some_and(|mut d|d.next().is_some());
-                    let has_block_cache=w.state.join("wps-block-cache.json").is_file();
-                    if has_rev_hist||has_block_cache{
-                        crate::db_recovery::RebuildSafety::HoldFailClosed("pending WPS upload/block journal files exist")
-                    }else{
-                        crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
-                    }
-                },
+                ||index_rebuild_safety(&w),
             ).context("open WPS sync state")?;
             recovered.conn
         };
@@ -3214,48 +3272,7 @@ impl WpsSync {
         w.verify()?;
         tx.commit()?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_unconfirmed ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,id) WHERE confirmed_id IS NULL OR confirmed_ver IS NULL OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer' OR confirmed_id<=0 OR confirmed_ver<=0; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
-        let mut baseline = BTreeMap::new();
-        let mut corrupt_rows: Vec<String> = Vec::new();
-        let mut has_encrypted_any = false;
-        {
-            let mut query = db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
-            let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (path, data) = row?;
-                match serde_json::from_str::<Baseline>(&data) {
-                    Ok(item) => {
-                        if item.kind == "file" && item.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
-                            has_encrypted_any = true;
-                        }
-                        baseline.insert(path, item);
-                    }
-                    Err(_) => {
-                        corrupt_rows.push(path);
-                    }
-                }
-            }
-        }
-        if !corrupt_rows.is_empty() {
-            let n = corrupt_rows.len();
-            for p in &corrupt_rows {
-                let _ = db.execute("DELETE FROM wps_base WHERE path=?1", [p]);
-            }
-            crate::sync_protocol::emit_auto_repair("wps-index", "dropped-corrupt-baseline-rows", true, &format!("count={n}"));
-        }
-        let _ = db.execute(
-            "INSERT INTO wps_meta VALUES('has_encrypted_files_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [if has_encrypted_any { "1" } else { "0" }],
-        );
-        crate::db_recovery::save_lkg_meta(
-            &w.state,
-            &crate::db_recovery::LkgMeta {
-                backend: "wps".into(),
-                binding_digest: Some(binding.clone()),
-                has_encrypted_files: has_encrypted_any,
-                crypt_key_fingerprint: crypt_key_fp.clone().or(previous_key_fp.clone()),
-                updated_at_unix: 0,
-            },
-        );
+        let baseline=load_baseline_rows(&mut db,&w.state,&binding,crypt_key_fp.clone().or_else(||previous_key_fp.clone()))?;
         enter(Stage::CloudProvider)?;
         let mut provider = None;
         if options.cloud_files && transforms_active {
@@ -9570,6 +9587,61 @@ mod tests {
         assert!(missing_transform_fingerprint_has_history(&db).unwrap());
         db.execute_batch("DROP TABLE wps_upload_revision; CREATE VIEW wps_upload_revision AS SELECT 1 AS id;").unwrap();
         assert!(missing_transform_fingerprint_has_history(&db).unwrap());
+    }
+
+    #[test]
+    fn unreadable_baseline_rows_never_lower_encryption_evidence(){
+        let state=tempfile::tempdir().unwrap();
+        let plain=serde_json::to_string(&Baseline::dir(1,2,0,"dir",0,1)).unwrap();
+        let mut db=Connection::open(state.path().join("wps-sync.db")).unwrap();
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;").unwrap();
+        db.execute("INSERT INTO wps_base VALUES('root/dir',?1)",[&plain]).unwrap();
+        let evidence=||crate::sync_autorepair::workspace_has_encrypted_files(Some(state.path()));
+        load_baseline_rows(&mut db,state.path(),"binding",None).unwrap();
+        assert!(!evidence(),"a fully readable plain baseline is not encrypted");
+
+        db.execute("INSERT INTO wps_base VALUES('root/secret','{truncated')",[]).unwrap();
+        // The second start sees only what the first one could read.
+        for start in 1..=2{
+            let rows=load_baseline_rows(&mut db,state.path(),"binding",None).unwrap();
+            assert_eq!(rows.keys().collect::<Vec<_>>(),["root/dir"]);
+            assert!(evidence(),"start {start} dropped the evidence");
+        }
+    }
+
+    #[test]
+    fn rebuilt_index_keeps_last_known_encryption_evidence(){
+        let state=tempfile::tempdir().unwrap();
+        crate::db_recovery::save_lkg_meta(state.path(),&crate::db_recovery::LkgMeta{backend:"wps".into(),has_encrypted_files:true,..Default::default()});
+        let mut db=Connection::open(state.path().join("wps-sync.db")).unwrap();
+        db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;").unwrap();
+        for start in 1..=2{
+            assert!(load_baseline_rows(&mut db,state.path(),"binding",None).unwrap().is_empty());
+            assert!(crate::sync_autorepair::workspace_has_encrypted_files(Some(state.path())),"start {start} dropped the evidence");
+        }
+    }
+
+    #[test]
+    fn index_rebuild_holds_on_staged_or_unverifiable_work(){
+        use crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild;
+        let mut wrong=Vec::new();
+        for case in ["idle","staged","history","history unreadable","blocks"]{
+            let t=tempfile::tempdir().unwrap();
+            // The internal index lives inside the staging directory.
+            let w=Workspace::open(t.path(),&t.path().join(model::WORK).join(model::INTERNAL_INDEX)).unwrap();
+            let history=w.state.join("wps-upload-history-v1");
+            match case{
+                "staged"=>fs::create_dir(w.work.join("wps-replace-1")).unwrap(),
+                "history"=>{fs::create_dir(&history).unwrap();fs::write(history.join("1.revision"),b"x").unwrap();}
+                "history unreadable"=>fs::write(&history,b"not a directory").unwrap(),
+                "blocks"=>fs::write(w.state.join("wps-block-cache.json"),b"{}").unwrap(),
+                _=>{}
+            }
+            if (index_rebuild_safety(&w)==SafeNonDeletingRebuild)!=(case=="idle"){wrong.push(case);}
+        }
+        assert!(wrong.is_empty(),"{wrong:?}");
     }
 
     #[test]

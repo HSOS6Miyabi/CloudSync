@@ -10,31 +10,36 @@
 //! - **Recovery admission**: Only typed SQLite corruption enters the ladder.
 //!   Consult the caller's gate before Stage 1. HOLD does not admit any repair
 //!   mutation. A SafeNonDeletingRebuild result is not a proof of row survival.
-//! - **Stage 1**: Attempt quarantine and stale SHM cleanup, reopen and quick
-//!   check. The current quarantine result is best-effort, not durable proof.
+//! - **Stage 1**: Copy the database and its sidecars into quarantine and read
+//!   the copy back; without that copy nothing further runs. Then clean a stale
+//!   SHM, reopen and quick check.
 //! - **Stage 2**: Attempt REINDEX and quick check. Structurally damaged index
 //!   pages may make REINDEX itself fail with SQLITE_CORRUPT, even when table
 //!   rows remain readable; this is not a guaranteed repair. Expression indexes
 //!   need owner-specific pure UDFs registered before REINDEX; the current
 //!   generic connection does not provide that registration.
-//! - **Stage 3**: Attempt row salvage into a new database. Skipped rows and
-//!   reconstruction failures are not proof of an equivalent schema or state.
-//! - **Stage 4**: For a caller admitted by its gate, attempt a fresh connection.
+//! - **Stage 3**: Attempt row salvage into a new database. It replaces the
+//!   original only if every row of every table was read. A missing journal row
+//!   looks like finished work (a repeated create, a lost delete hold), so a
+//!   partial salvage is an error and the original stays in place.
+//! - **Stage 4**: Only when the schema itself cannot be read: for a caller
+//!   admitted by its gate, attempt a fresh connection.
 //!   This helper does not itself restore the application's LKG binding or
 //!   enforce a non-deleting synchronization pass; the caller owns those steps.
 
 use crate::sync_protocol;
-use anyhow::{bail, Context, Result};
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use rusqlite::{config::DbConfig, Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const LKG_META_FILE: &str = "last-known-good-meta.json";
 const MAX_LKG_META_BYTES: u64 = 256 * 1024;
 const MAX_QUARANTINE_DIRS: usize = 5;
+const QUARANTINE_PREFIX: &str = "corrupt-quarantine-";
 
 fn unix_secs() -> u64 {
     SystemTime::now()
@@ -97,6 +102,16 @@ pub fn load_lkg_meta(state_dir: &Path) -> Option<LkgMeta> {
     serde_json::from_slice::<LkgMeta>(trimmed).ok()
 }
 
+/// Whether the last-known-good record says, or can no longer rule out, that
+/// this workspace held encrypted files.
+pub(crate) fn lkg_encryption_evidence(state_dir: &Path) -> bool {
+    match load_lkg_meta(state_dir) {
+        Some(meta) => meta.has_encrypted_files,
+        None => !matches!(fs::symlink_metadata(state_dir.join(LKG_META_FILE)),
+            Err(e) if e.kind() == ErrorKind::NotFound),
+    }
+}
+
 /// Apply standard performance & safety PRAGMAs tuned for 10M-file scale.
 pub fn apply_standard_pragmas(conn: &Connection, keep_full_sync: bool) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(10))?;
@@ -112,53 +127,143 @@ pub fn apply_standard_pragmas(conn: &Connection, keep_full_sync: bool) -> rusqli
     ))
 }
 
-/// Quarantine a corrupt file (and optional `-wal`/`-shm` sidecars for DBs) into
-/// `<state_dir>/corrupt-quarantine-<ts>/`, pruning old quarantine folders.
-pub fn quarantine_file(state_dir: &Path, path: &Path, include_sqlite_sidecars: bool) -> Option<PathBuf> {
-    if !path.exists() {
-        return None;
-    }
-    let dir = state_dir.join(format!("corrupt-quarantine-{}", unix_secs()));
-    if fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
-    prune_old_quarantines(state_dir);
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    let dest = dir.join(&name);
-    let _ = fs::copy(path, &dest);
-    if include_sqlite_sidecars {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let side = PathBuf::from(format!("{}{suffix}", path.display()));
-            if side.is_file() {
-                let _ = fs::copy(&side, dir.join(format!("{name}{suffix}")));
-            }
-        }
-    }
-    Some(dest)
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
-fn prune_old_quarantines(state_dir: &Path) {
-    let Ok(rd) = fs::read_dir(state_dir) else {
-        return;
-    };
-    let mut dirs: Vec<PathBuf> = rd
+/// Open an existing database read-only without adding files beside it.
+///
+/// For a WAL-mode database SQLite creates an empty `-wal` and `-shm`, and on
+/// POSIX a read-only connection cannot remove them. Other startup checks take a
+/// WAL as unfinished work. Without a `-wal` every commit is in the main file, so
+/// `immutable` can read it. It also ignores locks and hot journals, which is why
+/// a rollback-mode database, or one with a `-wal`, is opened normally.
+pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // Header byte 19 is the file format read version; 2 means WAL.
+    let mut header = [0u8; 20];
+    let wal_mode = File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok() && header[19] == 2;
+    let no_wal = matches!(fs::symlink_metadata(with_suffix(path, "-wal")),
+        Err(e) if e.kind() == ErrorKind::NotFound);
+    if !(wal_mode && no_wal) {
+        return Connection::open_with_flags(path, flags);
+    }
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+}
+
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    loop {
+        let n = a.read(&mut left)?;
+        if n == 0 {
+            return Ok(b.read(&mut right)? == 0);
+        }
+        match b.read_exact(&mut right[..n]) {
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+            read => read?,
+        }
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn copy_verified(from: &Path, to: &Path) -> Result<()> {
+    fs::copy(from, to)?;
+    fs::OpenOptions::new().write(true).open(to)?.sync_all()?;
+    ensure!(same_bytes(from, to)?, "quarantine copy differs from its source");
+    Ok(())
+}
+
+/// Existing quarantines, oldest first. Other names were not made here.
+fn quarantines(state_dir: &Path) -> Vec<(u64, u32, PathBuf)> {
+    let mut dirs: Vec<_> = fs::read_dir(state_dir)
+        .into_iter()
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("corrupt-quarantine-"))
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let tag = name.to_str()?.strip_prefix(QUARANTINE_PREFIX)?;
+            let (secs, n) = tag.split_once('-').unwrap_or((tag, "0"));
+            Some((secs.parse().ok()?, n.parse().ok()?, e.path()))
         })
         .collect();
-    if dirs.len() <= MAX_QUARANTINE_DIRS {
-        return;
-    }
     dirs.sort();
-    let drop_n = dirs.len().saturating_sub(MAX_QUARANTINE_DIRS);
-    for old in dirs.into_iter().take(drop_n) {
-        let _ = fs::remove_dir_all(old);
+    dirs
+}
+
+/// Copy a corrupt file (and a database's `-wal`/`-journal`/`-shm`) into a new
+/// `<state_dir>/corrupt-quarantine-<secs>[-<n>]/` and return the copy's path.
+/// `Ok` means that every existing file was copied, synced and read back.
+///
+/// A file that stays held is quarantined again on every start, so an identical
+/// earlier copy is reused. Otherwise retries would push older evidence out.
+pub fn quarantine_file(state_dir: &Path, path: &Path, include_sqlite_sidecars: bool) -> Result<PathBuf> {
+    let name = path.file_name().context("quarantine source has no file name")?;
+    let suffixes: &[&str] = if include_sqlite_sidecars { &["", "-wal", "-journal", "-shm"] } else { &[""] };
+    let mut present = Vec::new();
+    for &suffix in suffixes {
+        match fs::symlink_metadata(with_suffix(path, suffix)) {
+            Ok(_) => present.push(suffix),
+            Err(e) if e.kind() == ErrorKind::NotFound && !suffix.is_empty() => {}
+            Err(e) => return Err(e).context("check file for quarantine"),
+        }
     }
+    // SQLite rebuilds the SHM from the WAL, so it does not distinguish copies.
+    let identical = |copy: &Path| {
+        suffixes.iter().filter(|s| **s != "-shm").all(|suffix| {
+            let (a, b) = (with_suffix(path, suffix), with_suffix(copy, suffix));
+            if present.contains(suffix) { same_bytes(&a, &b).unwrap_or(false) } else { !b.exists() }
+        })
+    };
+    let earlier = quarantines(state_dir).into_iter().rev().map(|(_, _, dir)| dir.join(name));
+    if let Some(copy) = earlier.into_iter().find(|copy| identical(copy)) {
+        return Ok(copy);
+    }
+
+    fs::create_dir_all(state_dir)?;
+    let secs = unix_secs();
+    let mut n = 0u32;
+    let dir = loop {
+        let tag = if n == 0 { secs.to_string() } else { format!("{secs}-{n}") };
+        let dir = state_dir.join(format!("{QUARANTINE_PREFIX}{tag}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).context("create quarantine directory"),
+        }
+    };
+    let copy = dir.join(name);
+    let copied = present
+        .iter()
+        .try_for_each(|suffix| copy_verified(&with_suffix(path, suffix), &with_suffix(&copy, suffix)))
+        .and_then(|()| crate::model::sync_dir(&dir))
+        .and_then(|()| crate::model::sync_dir(state_dir));
+    if let Err(e) = copied {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e.context("copy file into quarantine"));
+    }
+    // The clock may have gone back, so the new copy is excluded by path.
+    let old: Vec<_> = quarantines(state_dir).into_iter().map(|q| q.2).filter(|d| *d != dir).collect();
+    for stale in &old[..old.len().saturating_sub(MAX_QUARANTINE_DIRS - 1)] {
+        let _ = fs::remove_dir_all(stale);
+    }
+    Ok(copy)
 }
 
 fn is_sqlite_corruption(err: &rusqlite::Error) -> bool {
@@ -184,8 +289,8 @@ fn probe_schema_o1(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Remove a stale/corrupt `-shm` file only when `-wal` is absent or empty.
 pub fn cleanup_orphan_shm(db_path: &Path) -> bool {
-    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-    let shm = PathBuf::from(format!("{}-shm", db_path.display()));
+    let wal = with_suffix(db_path, "-wal");
+    let shm = with_suffix(db_path, "-shm");
     if !shm.is_file() {
         return false;
     }
@@ -206,7 +311,6 @@ pub struct RecoveredDb {
     pub recovery_action: Option<&'static str>,
     pub rebuilt_from_scratch: bool,
     pub salvaged_rows: usize,
-    pub skipped_corrupt_rows: usize,
 }
 
 /// Caller admission after typed corruption, before any recovery stage.
@@ -218,6 +322,24 @@ pub enum RebuildSafety {
     SafeNonDeletingRebuild,
     /// Do not enter the recovery ladder (including SHM cleanup or REINDEX).
     HoldFailClosed(&'static str),
+}
+
+/// Rebuild gate shared by the workspace indexes. A corrupt index cannot say
+/// which files in `work` (`<root>/.cloudsync-work`) it still owned, so anything
+/// besides the instance lock and the internal index itself is a hold, and so is
+/// a directory that cannot be listed.
+pub(crate) fn staged_work_safety(work: &Path, state_dir: &Path) -> RebuildSafety {
+    let staged = match fs::read_dir(work) {
+        Ok(mut entries) => entries.any(|entry| {
+            !entry.is_ok_and(|e| e.file_name() == "instance.lock" || e.path() == state_dir)
+        }),
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    };
+    if staged {
+        RebuildSafety::HoldFailClosed("staged files remain in .cloudsync-work, or it cannot be read")
+    } else {
+        RebuildSafety::SafeNonDeletingRebuild
+    }
 }
 
 // Invalid UTF-8 TEXT cannot be represented as an owned Value without loss.
@@ -232,50 +354,69 @@ fn owned_salvage_value(value: rusqlite::types::ValueRef<'_>) -> rusqlite::Result
     }
 }
 
-fn salvage_sqlite_tables(src_path: &Path, dst_path: &Path, keep_full_sync: bool) -> Result<(usize, usize)> {
-    let src = Connection::open_with_flags(
-        src_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+/// Copy every readable row into a new database. The second count is a lower
+/// bound of what is missing: one per bad row or schema entry, and one per table
+/// that could not be read to its end. `None` means that the schema is corrupt
+/// before its first table, so nothing can be found to copy.
+fn salvage_sqlite_tables(src_path: &Path, dst_path: &Path, keep_full_sync: bool) -> Result<Option<(usize, usize)>> {
+    let src = open_read_only(src_path)?;
     let _ = src.busy_timeout(Duration::from_secs(3));
     let _ = src.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA writable_schema=ON;");
 
-    if dst_path.exists() {
-        let _ = fs::remove_file(dst_path);
-    }
-    let dst = Connection::open(dst_path)?;
-    apply_standard_pragmas(&dst, keep_full_sync)?;
-
-    // Collect table DDLs first.
+    let mut salvaged = 0usize;
+    let mut lost = 0usize;
     let mut tables: Vec<(String, String)> = Vec::new();
+    let mut indexes: Vec<String> = Vec::new();
     {
-        let mut stmt = src.prepare(
-            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for row in rows.flatten() {
-            tables.push(row);
+        let mut stmt = match src.prepare(
+            "SELECT type, name, sql FROM sqlite_master WHERE name IS NULL OR name NOT LIKE 'sqlite_%'",
+        ) {
+            Err(e) if is_sqlite_corruption(&e) => return Ok(None),
+            stmt => stmt?,
+        };
+        let mut rows = stmt.query([])?;
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) if tables.is_empty() && is_sqlite_corruption(&e) => return Ok(None),
+                Err(_) => {
+                    lost += 1;
+                    break;
+                }
+            };
+            match (row.get::<_, String>(0).as_deref(), row.get(1), row.get(2)) {
+                (Ok("table"), Ok(name), Ok(ddl)) => tables.push((name, ddl)),
+                (Ok("index"), _, Ok(ddl)) => indexes.push(ddl),
+                // These hold no rows, and their owner recreates them on open.
+                (Ok("index" | "trigger" | "view"), ..) => {}
+                _ => lost += 1,
+            }
         }
     }
     if tables.is_empty() {
         bail!("no readable tables in corrupt SQLite database");
     }
 
-    let mut salvaged = 0usize;
-    let mut skipped = 0usize;
+    if dst_path.exists() {
+        let _ = fs::remove_file(dst_path);
+    }
+    let dst = Connection::open(dst_path)?;
+    apply_standard_pragmas(&dst, keep_full_sync)?;
+    // Tables are copied in schema order, which may put a child before its parent.
+    dst.execute_batch("PRAGMA foreign_keys=OFF;")?;
 
     for (name, ddl) in &tables {
-        let _ = dst.execute_batch(ddl);
         let escaped = name.replace('"', "\"\"");
-        let Ok(mut info) = src.prepare(&format!("PRAGMA table_info(\"{escaped}\")")) else {
-            continue;
-        };
-        let cols: Vec<String> = info
-            .query_map([], |r| r.get::<_, String>(1))
-            .ok()
-            .map(|it| it.flatten().collect())
+        let cols: Vec<String> = src
+            .prepare(&format!("PRAGMA table_info(\"{escaped}\")"))
+            .and_then(|mut info| {
+                let names = info.query_map([], |r| r.get(1))?.collect();
+                names
+            })
             .unwrap_or_default();
-        if cols.is_empty() {
+        if cols.is_empty() || dst.execute_batch(ddl).is_err() {
+            lost += 1;
             continue;
         }
         let col_list = cols
@@ -283,78 +424,96 @@ fn salvage_sqlite_tables(src_path: &Path, dst_path: &Path, keep_full_sync: bool)
             .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(",");
+        let Ok(mut select) = src.prepare(&format!("SELECT {col_list} FROM \"{escaped}\"")) else {
+            lost += 1;
+            continue;
+        };
+        let Ok(mut rows) = select.query([]) else {
+            lost += 1;
+            continue;
+        };
         let placeholders = vec!["?"; cols.len()].join(",");
-        let insert_sql = format!(
-            "INSERT OR IGNORE INTO \"{escaped}\" ({col_list}) VALUES ({placeholders})"
-        );
         let tx = dst.unchecked_transaction()?;
-        if let Ok(mut select) = src.prepare(&format!("SELECT {col_list} FROM \"{escaped}\"")) {
-            let mut rows = match select.query([]) {
-                Ok(r) => r,
+        // Not OR IGNORE: a row refused by a constraint is missing, not salvaged.
+        let mut insert = tx.prepare(&format!(
+            "INSERT INTO \"{escaped}\" ({col_list}) VALUES ({placeholders})"
+        ))?;
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
                 Err(_) => {
-                    let _ = tx.commit();
-                    continue;
+                    lost += 1;
+                    break;
                 }
             };
-            if let Ok(mut ins) = tx.prepare(&insert_sql) {
-                loop {
-                    match rows.next() {
-                        Ok(Some(row)) => {
-                            let mut vals = Vec::with_capacity(cols.len());
-                            let mut ok_row = true;
-                            for i in 0..cols.len() {
-                                match row.get_ref(i).and_then(owned_salvage_value) {
-                                    Ok(v) => vals.push(v),
-                                    Err(_) => {
-                                        ok_row = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if ok_row
-                                && ins
-                                    .execute(rusqlite::params_from_iter(vals.iter()))
-                                    .is_ok()
-                            {
-                                salvaged += 1;
-                            } else {
-                                skipped += 1;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(_) => {
-                            skipped += 1;
-                            break;
-                        }
-                    }
+            let values: rusqlite::Result<Vec<_>> =
+                (0..cols.len()).map(|i| row.get_ref(i).and_then(owned_salvage_value)).collect();
+            match values.map(|v| insert.execute(rusqlite::params_from_iter(v))) {
+                Ok(Ok(_)) => salvaged += 1,
+                Ok(Err(e)) if e.sqlite_error_code() != Some(ErrorCode::ConstraintViolation) => {
+                    return Err(e.into());
                 }
+                _ => lost += 1,
             }
         }
+        drop(insert);
         tx.commit()?;
     }
 
-    // Recreate non-auto indexes cleanly on the fresh DB.
-    if let Ok(mut stmt) = src.prepare(
-        "SELECT sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL",
-    ) {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for idx_sql in rows.flatten() {
-                let _ = dst.execute_batch(&idx_sql);
-            }
-        }
+    // An index that needs an application function fails here; its owner creates
+    // it again on open.
+    for ddl in &indexes {
+        let _ = dst.execute_batch(ddl);
     }
 
     if !quick_check_ok(&dst) {
         bail!("salvaged SQLite database failed quick_check");
     }
-    Ok((salvaged, skipped))
+    Ok(Some((salvaged, lost)))
 }
 
 fn try_open_stage0(db_path: &Path, keep_full_sync: bool) -> rusqlite::Result<Connection> {
+    // A failed probe must not checkpoint on close: the WAL of a corrupt
+    // database would be merged and deleted before the gate and the backup.
+    // Without a WAL, closing normally removes the empty one this probe makes.
+    let has_wal = fs::metadata(with_suffix(db_path, "-wal")).is_ok_and(|m| m.len() > 0);
     let conn = Connection::open(db_path)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)?;
     apply_standard_pragmas(&conn, keep_full_sync)?;
     probe_schema_o1(&conn)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
+}
+
+/// Put `new` (or nothing) in place of the corrupt database. `backup` is its
+/// verified copy. SQLite would replay an old WAL or journal into the new file,
+/// so they go first, and come back if the replacement then fails.
+fn replace_database(db_path: &Path, new: Option<&Path>, backup: &Path) -> Result<()> {
+    let remove = |path: &Path| match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let replaced = ["-shm", "-journal", "-wal"]
+        .iter()
+        .try_for_each(|suffix| remove(&with_suffix(db_path, suffix)))
+        .and_then(|()| match new {
+            Some(new) => fs::rename(new, db_path),
+            None => remove(db_path),
+        });
+    if let Err(e) = replaced {
+        for suffix in ["-wal", "-journal"] {
+            let original = with_suffix(db_path, suffix);
+            if !original.exists() {
+                let _ = fs::copy(with_suffix(backup, suffix), original);
+            }
+        }
+        return Err(e).context("replace corrupt SQLite database; original kept");
+    }
+    if let Some(parent) = db_path.parent() {
+        crate::model::sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 /// Open a SQLite database with the 4-stage military-grade self-healing ladder.
@@ -376,7 +535,6 @@ where
                 recovery_action: None,
                 rebuilt_from_scratch: false,
                 salvaged_rows: 0,
-                skipped_corrupt_rows: 0,
             });
         }
         Err(e) => e,
@@ -387,13 +545,14 @@ where
 
     // Pending-data HOLD must precede even Stage 1: do not clear sidecars or
     // change indexes before the caller's decision.
-    let safety = safety_gate();
-    if let RebuildSafety::HoldFailClosed(reason) = &safety {
+    if let RebuildSafety::HoldFailClosed(reason) = safety_gate() {
         bail!("SQLite database is corrupted and cannot be safely rebuilt: {reason} ({first_err})");
     }
 
-    // Stage 1: quarantine db + sidecars, clear orphan/corrupt -shm, retry.
-    let _ = quarantine_file(state_dir, db_path, true);
+    // Stage 1: everything below can change the original, so a complete copy
+    // comes first. Then clear an orphan/corrupt -shm and retry.
+    let backup = quarantine_file(state_dir, db_path, true)
+        .with_context(|| format!("SQLite database is corrupted and could not be backed up; original kept ({first_err})"))?;
     let _ = cleanup_orphan_shm(db_path);
     if let Ok(conn) = try_open_stage0(db_path, keep_full_sync) {
         if quick_check_ok(&conn) {
@@ -408,7 +567,6 @@ where
                 recovery_action: Some("shm-cleanup"),
                 rebuilt_from_scratch: false,
                 salvaged_rows: 0,
-                skipped_corrupt_rows: 0,
             });
         }
         // Stage 2: try REINDEX. Verify with full integrity_check(1) since
@@ -427,66 +585,56 @@ where
                 recovery_action: Some("reindex"),
                 rebuilt_from_scratch: false,
                 salvaged_rows: 0,
-                skipped_corrupt_rows: 0,
             });
         }
     }
 
     // Stage 3: table-level row salvage into a brand-new SQLite database.
     let salvage_path = state_dir.join(format!(".salvage-{}-{}.db", backend, unix_secs()));
-    if let Ok((salvaged, skipped)) = salvage_sqlite_tables(db_path, &salvage_path, keep_full_sync) {
-        let _ = fs::remove_file(PathBuf::from(format!("{}-wal", db_path.display())));
-        let _ = fs::remove_file(PathBuf::from(format!("{}-shm", db_path.display())));
-        if fs::rename(&salvage_path, db_path).is_ok()
-            || (fs::copy(&salvage_path, db_path).is_ok() && fs::remove_file(&salvage_path).is_ok())
-        {
-            if let Ok(conn) = try_open_stage0(db_path, keep_full_sync) {
-                sync_protocol::emit_auto_repair(
-                    "sqlite-recovery",
-                    "row-salvage",
-                    true,
-                    &format!("{backend}: salvaged={salvaged} skipped={skipped}"),
-                );
-                return Ok(RecoveredDb {
-                    conn,
-                    recovery_action: Some("row-salvage"),
-                    rebuilt_from_scratch: false,
-                    salvaged_rows: salvaged,
-                    skipped_corrupt_rows: skipped,
-                });
-            }
+    let salvage = salvage_sqlite_tables(db_path, &salvage_path, keep_full_sync);
+    let replaced = match salvage {
+        Ok(Some((rows, 0))) => {
+            replace_database(db_path, Some(&salvage_path), &backup).map(|()| Some(rows))
         }
-    }
-    let _ = fs::remove_file(&salvage_path);
-
-    // Stage 4: completely smashed/zeroed DB -> consult safety_gate before rebuild.
-    match safety {
-        RebuildSafety::HoldFailClosed(reason) => {
-            bail!("SQLite database is corrupted and cannot be safely rebuilt: {reason} ({first_err})")
-        }
-        RebuildSafety::SafeNonDeletingRebuild => {
-            let _ = fs::remove_file(db_path);
-            let _ = fs::remove_file(PathBuf::from(format!("{}-wal", db_path.display())));
-            let _ = fs::remove_file(PathBuf::from(format!("{}-shm", db_path.display())));
-            let _ = fs::remove_file(PathBuf::from(format!("{}-journal", db_path.display())));
-            let conn = Connection::open(db_path)
-                .with_context(|| format!("recreate clean SQLite db {}", db_path.display()))?;
-            apply_standard_pragmas(&conn, keep_full_sync)?;
+        Ok(Some((rows, lost))) => {
             sync_protocol::emit_auto_repair(
                 "sqlite-recovery",
-                "safe-non-deleting-rebuild",
-                true,
-                &format!("{backend}: rebuilt clean index after quarantine"),
+                "row-salvage",
+                false,
+                &format!("{backend}: salvaged={rows} lost>={lost}, original kept"),
             );
-            Ok(RecoveredDb {
-                conn,
-                recovery_action: Some("safe-non-deleting-rebuild"),
-                rebuilt_from_scratch: true,
-                salvaged_rows: 0,
-                skipped_corrupt_rows: 0,
-            })
+            Err(anyhow!(
+                "SQLite database is corrupted and at least {lost} rows or tables are unreadable \
+                 ({rows} rows readable); original kept ({first_err})"
+            ))
         }
-    }
+        // Stage 4: there is nothing to salvage, and the gate admitted a
+        // non-deleting rebuild.
+        Ok(None) => replace_database(db_path, None, &backup).map(|()| None),
+        Err(e) => Err(anyhow!(
+            "SQLite database is corrupted and could not be salvaged; original kept: {e:#} ({first_err})"
+        )),
+    };
+    let rows = match replaced {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = fs::remove_file(&salvage_path);
+            return Err(e);
+        }
+    };
+    let conn = try_open_stage0(db_path, keep_full_sync)
+        .with_context(|| format!("open replaced SQLite db {}", db_path.display()))?;
+    let (action, detail) = match rows {
+        Some(rows) => ("row-salvage", format!("salvaged={rows}")),
+        None => ("safe-non-deleting-rebuild", "rebuilt clean index after quarantine".to_owned()),
+    };
+    sync_protocol::emit_auto_repair("sqlite-recovery", action, true, &format!("{backend}: {detail}"));
+    Ok(RecoveredDb {
+        conn,
+        recovery_action: Some(action),
+        rebuilt_from_scratch: rows.is_none(),
+        salvaged_rows: rows.unwrap_or(0),
+    })
 }
 
 /// Attempt REINDEX on an already-opened database after a later query failure.
@@ -506,6 +654,18 @@ pub fn repair_live_index(conn: &Connection, backend: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Make the schema probe report corruption while other objects stay readable:
+/// the stored definition of `name` no longer parses.
+#[cfg(test)]
+pub(crate) fn break_schema_entry(path: &Path, name: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA writable_schema=ON;").unwrap();
+    let changed = conn
+        .execute("UPDATE sqlite_master SET sql='CREATE broken(' WHERE name=?1", [name])
+        .unwrap();
+    assert_eq!(changed, 1, "no schema entry {name}");
 }
 
 #[cfg(test)]
@@ -529,7 +689,7 @@ mod tests {
         assert!(repair_live_index(&conn, "test"));
         drop(conn);
 
-        let (salvaged, skipped) = salvage_sqlite_tables(&src_path, &dst_path, true)?;
+        let (salvaged, skipped) = salvage_sqlite_tables(&src_path, &dst_path, true)?.unwrap();
         assert_eq!(salvaged, 5);
         assert_eq!(skipped, 0);
 
@@ -710,7 +870,7 @@ mod tests {
 
         // Stage 3 salvages all 200 rows into a fresh DB with intact rebuilt indexes.
         let salvaged_path = dir.path().join("salvaged-from-corrupt-idx.db");
-        let (salvaged, skipped) = salvage_sqlite_tables(&db_path, &salvaged_path, true)?;
+        let (salvaged, skipped) = salvage_sqlite_tables(&db_path, &salvaged_path, true)?.unwrap();
         assert_eq!(salvaged, 200);
         assert_eq!(skipped, 0);
         let clean = Connection::open(&salvaged_path)?;
@@ -721,6 +881,175 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(found, "key-0042");
+        Ok(())
+    }
+
+    /// A baseline plus the journal row that stops a create from being repeated.
+    fn journal_db(dir: &Path) -> Result<PathBuf> {
+        let path = dir.join("journal.db");
+        Connection::open(&path)?.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE baseline(path TEXT PRIMARY KEY, id TEXT NOT NULL);
+             CREATE INDEX baseline_id ON baseline(id);
+             CREATE TABLE creates(path TEXT PRIMARY KEY, id TEXT NOT NULL);
+             INSERT INTO baseline VALUES('a','1'),('b','2');
+             INSERT INTO creates VALUES('c','3');",
+        )?;
+        Ok(path)
+    }
+
+    fn recover(db: &Path, state: &Path) -> Result<RecoveredDb> {
+        open_or_recover_sqlite(db, state, "test", true, || RebuildSafety::SafeNonDeletingRebuild)
+    }
+
+    #[test]
+    fn partial_salvage_is_refused_and_keeps_the_original() -> Result<()> {
+        for damage in ["unreadable journal table", "undecodable journal row"] {
+            let dir = tempfile::tempdir()?;
+            let path = journal_db(dir.path())?;
+            if damage == "unreadable journal table" {
+                break_schema_entry(&path, "creates");
+            } else {
+                Connection::open(&path)?
+                    .execute("UPDATE creates SET id=CAST(X'FF' AS TEXT)", [])?;
+                break_schema_entry(&path, "baseline_id");
+            }
+            let original = fs::read(&path)?;
+            // Every restart meets the same file. It must stay held, and the
+            // retries must not fill the quarantine with copies of it. An empty
+            // WAL left behind would look like unfinished work to other checks.
+            for start in 0..MAX_QUARANTINE_DIRS + 2 {
+                let err = recover(&path, dir.path()).err();
+                let err = err.unwrap_or_else(|| panic!("{damage}: start {start} lost the journal row"));
+                assert!(format!("{err:#}").contains("original kept"), "{damage}: {err:#}");
+                assert_eq!(fs::read(&path)?, original, "{damage}: start {start} changed the original");
+                assert!(!with_suffix(&path, "-wal").exists(), "{damage}: start {start} left a WAL");
+            }
+            let copies = quarantines(dir.path());
+            assert_eq!(copies.len(), 1, "{damage}: {copies:?}");
+            assert_eq!(fs::read(copies[0].2.join("journal.db"))?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_salvage_replaces_the_database_after_a_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = journal_db(dir.path())?;
+        break_schema_entry(&path, "baseline_id");
+        let original = fs::read(&path)?;
+        let rec = recover(&path, dir.path())?;
+        assert_eq!((rec.recovery_action, rec.salvaged_rows), (Some("row-salvage"), 3));
+        let rows: i64 = rec.conn.query_row(
+            "SELECT (SELECT count(*) FROM baseline)+(SELECT count(*) FROM creates)", [], |r| r.get(0))?;
+        assert_eq!(rows, 3);
+        assert_eq!(fs::read(quarantines(dir.path())[0].2.join("journal.db"))?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn held_database_keeps_its_wal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = journal_db(dir.path())?;
+        // Crash with committed rows that only the WAL has.
+        let writer = Connection::open(&path)?;
+        writer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        writer.execute_batch(
+            "INSERT INTO creates VALUES('d','4');
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql='CREATE broken(' WHERE name='creates';",
+        )?;
+        drop(writer);
+        let wal = with_suffix(&path, "-wal");
+        let before = (fs::read(&path)?, fs::read(&wal)?);
+        assert!(!before.1.is_empty());
+        for gate in [RebuildSafety::HoldFailClosed("pending"), RebuildSafety::SafeNonDeletingRebuild] {
+            assert!(open_or_recover_sqlite(&path, dir.path(), "test", true, || gate).is_err());
+            assert!((fs::read(&path)?, fs::read(&wal)?) == before, "held database changed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_replacement_puts_the_wal_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("x.db");
+        // A directory with content can be neither removed as a file nor replaced.
+        fs::create_dir(&path)?;
+        fs::write(path.join("kept"), b"x")?;
+        let (new, backup) = (dir.path().join("new.db"), dir.path().join("backup.db"));
+        fs::write(&new, b"new")?;
+        fs::write(with_suffix(&backup, "-wal"), b"wal")?;
+        for replacement in [Some(new.as_path()), None] {
+            fs::write(with_suffix(&path, "-wal"), b"wal")?;
+            assert!(replace_database(&path, replacement, &backup).is_err());
+            assert_eq!(fs::read(with_suffix(&path, "-wal"))?, b"wal");
+            assert!(path.join("kept").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_stops_when_the_backup_cannot_be_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("state");
+        fs::write(&blocked, b"a file, not a state directory")?;
+        let smashed = dir.path().join("smashed.db");
+        fs::write(&smashed, vec![0xDE; 8192])?;
+        let damaged = journal_db(dir.path())?;
+        break_schema_entry(&damaged, "baseline_id");
+        for path in [smashed, damaged] {
+            let original = fs::read(&path)?;
+            assert!(recover(&path, &blocked).is_err(), "{}", path.display());
+            assert_eq!(fs::read(&path)?, original, "{}", path.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quarantine_fails_unless_every_existing_sidecar_is_copied() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("x.db");
+        fs::write(&path, b"db")?;
+        fs::write(dir.path().join("x.db-wal"), b"wal")?;
+        let copy = quarantine_file(dir.path(), &path, true).unwrap();
+        assert_eq!(fs::read(copy.with_file_name("x.db-wal"))?, b"wal");
+
+        fs::write(&path, b"db 2")?;
+        fs::create_dir(dir.path().join("x.db-journal"))?;
+        assert!(quarantine_file(dir.path(), &path, true).is_err());
+        assert_eq!(quarantines(dir.path()).len(), 1, "a partial copy must not look like a backup");
+        Ok(())
+    }
+
+    #[test]
+    fn quarantines_in_one_second_do_not_overwrite_each_other() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rules.txt");
+        let mut copies = Vec::new();
+        for content in ["one", "two", "three", "four"] {
+            fs::write(&path, content)?;
+            copies.push((quarantine_file(dir.path(), &path, false).unwrap(), content));
+        }
+        for (copy, content) in copies {
+            assert_eq!(fs::read_to_string(&copy)?, content, "{}", copy.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_keeps_the_new_quarantine_and_drops_the_oldest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // The clock was ahead when these were made. Text order would put -10 before -9.
+        let old = [9, 10, 11, 12, 13, 14].map(|n| dir.path().join(format!("corrupt-quarantine-99999999999-{n}")));
+        for d in &old {
+            fs::create_dir(d)?;
+        }
+        let path = dir.path().join("rules.txt");
+        fs::write(&path, b"new")?;
+        let copy = quarantine_file(dir.path(), &path, false).unwrap();
+        assert_eq!(fs::read(&copy)?, b"new");
+        assert_eq!(old.map(|d| d.exists()), [false, false, true, true, true, true]);
         Ok(())
     }
 }
