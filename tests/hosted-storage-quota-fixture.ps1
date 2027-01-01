@@ -1,8 +1,12 @@
-param([ValidateSet('','aarch64-pc-windows-msvc')][string]$Target='',
-      [ValidateSet('history_restore_stage_quota_failure_preserves_live_history_and_retry_identity','complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen','durable_commit_with_unreceived_loopback_reply_retries_without_second_publication','ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history','ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits')][string]$Fixture='history_restore_stage_quota_failure_preserves_live_history_and_retry_identity')
+param([ValidateSet('','aarch64-pc-windows-msvc')][string]$Target='',[string]$Fixture='')
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Requires genuine disposable GitHub-hosted runner' }
-$nativeTransport = $Fixture -cne 'history_restore_stage_quota_failure_preserves_live_history_and_retry_identity'
+$suites=(Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'gated-fixtures.psd1')).Suites
+$quota=@($suites|Where-Object {$_.Name -ceq 'storage-quota'}|ForEach-Object {$_.Tests})
+$native=@($suites|Where-Object {$_.Name -ceq 'native-transport'}|ForEach-Object {$_.Tests})
+if(!$Fixture) { $Fixture=$quota[0] }
+if($Fixture -cnotin ($quota+$native)) { throw 'Unknown private volume fixture' }
+$nativeTransport = $Fixture -cin $native
 if($nativeTransport -and !$IsWindows) { throw 'Native transport fixture requires Windows' }
 if([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or ![IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)) { throw 'Runner TEMP is not a fully qualified local path' }
 $base=[IO.Path]::GetFullPath($env:RUNNER_TEMP)

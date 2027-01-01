@@ -30,11 +30,12 @@ jobs:
       - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
       - run: cmake --build windows/build --config Release --parallel
       - name: Exercise all synchronization modes and capture their settings
+        id: screenshots
         shell: pwsh
         run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() && steps.screenshots.outcome != 'skipped' }}
         with:
           name: cloudsync-storage-ui-${{ matrix.arch }}
           path: dist/ui-screenshots/*.png
-          if-no-files-found: error
+          if-no-files-found: ${{ steps.screenshots.outcome == 'success' && 'error' || 'warn' }}

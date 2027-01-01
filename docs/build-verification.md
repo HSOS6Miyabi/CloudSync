@@ -12,6 +12,14 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 
 - **本地编译提速**（2027-01-01）：`.cargo/config.toml` 统一固定 `--cfg reqwest_unstable`，避免切换 `--features webdav-http3` 时使依赖缓存失效；`Cargo.toml` 为 `dev`/`test` 启用 `line-tables-only` 并剥离依赖调试信息（不影响 `release` / `release-fast`）；切换 `CARGO_TARGET_DIR` 时可先 dot-source `. ./scripts/use-prebuilt-openssl.ps1` 复用已有静态 OpenSSL（跳过 Perl/`nmake` 全量重编）。WinUI 侧 `windows/CMakeLists.txt` 已启用 `/MP` 并为 `CloudSyncDesktop`、`CloudSyncRecoveryUiTest`、`CloudSyncDesktopFirstUseTest` 共享 `windows/pch.h`（已包含不可变 WinRT Automation 头）。
 
+## CI 结构与单独运行的用例
+
+- `tracked-sources` 最先运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。失败时其余构建不启动。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
+- `source-policy` 运行传输 I/O、经典通知和经典消息框三项静态检查，与桌面构建互不阻断。
+- 各测试任务先编译（`compile` 步骤），编译失败时跳过后续用例，只留下编译错误。
+- 需要单独运行的用例只登记在 `tests/gated-fixtures.psd1`。`tests/gated-fixtures.ps1 -Core` 据此跳过，`-Suite <名称>` 逐个运行，并要求恰好运行 1 项、通过 1 项、忽略 0 项。加 `-List` 只输出名单，不运行测试。
+- 检出换行由 `.gitattributes` 固定，PowerShell 脚本为 CRLF，其余文本为 LF。安装器脚本的长度和 BLAKE3 固定值按 CRLF 计算，不受本机 `core.autocrlf` 影响。
+
 ## Rust 第三方依赖预编译
 
 在仓库根目录执行。日常直接用 `cargo fast` 即可，首次缺少的依赖由 Cargo 自动编译。希望在开始开发前先准备依赖时才需要 Node.js 预热脚本。

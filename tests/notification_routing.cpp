@@ -40,8 +40,11 @@ struct Host {
 
 // The child only dispatches. Once it exits, every PostMessage has completed
 // and we can inspect the parent's queue without guessing a delivery delay.
+// An expired route must arrive without its token: the receiver then only opens
+// the review surface and never applies the old action.
 bool check(std::wstring const& argument, Host const* target = nullptr,
-           cs_notice::Action action = cs_notice::Action::activity, std::wstring selection = {}) {
+           cs_notice::Action action = cs_notice::Action::activity, std::wstring selection = {},
+           bool expired = false) {
     wchar_t path[32768]{};
     DWORD length = GetModuleFileNameW(nullptr, path, 32768);
     if (!length || length >= 32768) return false;
@@ -70,10 +73,16 @@ bool check(std::wstring const& argument, Host const* target = nullptr,
     };
     if (!target) { const bool empty=!next(); if(!empty)std::wcerr<<L"unexpected action for "<<argument<<L"\n"; return empty; }
     const bool delivered=next();
-    const bool matches=delivered&&msg.hwnd==target->window&&msg.wParam==static_cast<WPARAM>(action)&&msg.lParam==target->token;
+    const LPARAM token=expired?0:target->token;
+    const bool matches=delivered&&msg.hwnd==target->window&&msg.wParam==static_cast<WPARAM>(action)&&msg.lParam==token;
     const bool unique=matches&&!next();
-    if(!unique)std::wcerr<<L"route mismatch for "<<argument<<L" delivered="<<delivered<<L" hwnd="<<(delivered&&msg.hwnd==target->window)<<L" action="<<(delivered&&msg.wParam==static_cast<WPARAM>(action))<<L" token="<<(delivered&&msg.lParam==target->token)<<L"\n";
+    if(!unique)std::wcerr<<L"route mismatch for "<<argument<<L" delivered="<<delivered<<L" hwnd="<<(delivered&&msg.hwnd==target->window)<<L" action="<<(delivered&&msg.wParam==static_cast<WPARAM>(action))<<L" token="<<(delivered&&msg.lParam==token)<<L"\n";
     return unique;
+}
+
+bool check_expired(std::wstring const& argument, Host const& owner, cs_notice::Action action,
+                   std::wstring selection = {}) {
+    return check(argument, &owner, action, std::move(selection), true);
 }
 } // namespace
 
@@ -119,7 +128,10 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     using cs_notice::Action;
-    if(!check(first.key+L".resolve")||!check(first.key+L".restore"))return 1;
+    if(!check_expired(first.key+L".resolve",first,Action::conflict_details)||
+       !check_expired(first.key+L".resolve",first,Action::keep_local,L"local")||
+       !check_expired(first.key+L".remove",first,Action::remove)||
+       !check_expired(first.key+L".restore",first,Action::restore))return 1;
     if(!SetPropW(first.window,cs_notice::decision_property,reinterpret_cast<HANDLE>(first.token))||
        !SetPropW(first.window,cs_notice::conflict_property,reinterpret_cast<HANDLE>(first.token))||
        !SetPropW(second.window,cs_notice::decision_property,reinterpret_cast<HANDLE>(second.token)))return 1;
@@ -132,9 +144,10 @@ int wmain(int argc, wchar_t** argv) {
        !check(first.key+L".resolve",&first,Action::conflict_details,L"unknown")||
        !check(second.key+L".restore",&second,Action::restore)||
        !check(second.key+L".review",&second,Action::review)||
-       !check(first.key+L".review",&first,Action::review)||!check(second.key+L".resolve"))return 1;
+       !check(first.key+L".review",&first,Action::review)||
+       !check_expired(second.key+L".resolve",second,Action::conflict_details))return 1;
     RemovePropW(first.window,cs_notice::conflict_property);
-    if(!check(first.key+L".resolve",nullptr,Action::keep_remote,L"remote"))return 1;
+    if(!check_expired(first.key+L".resolve",first,Action::keep_remote,L"remote"))return 1;
     if(!SetPropW(first.window,cs_notice::verify_property,reinterpret_cast<HANDLE>(first.token))||
        !SetPropW(second.window,cs_notice::verify_property,reinterpret_cast<HANDLE>(second.token)))return 1;
     if(!check(first.key+L".verify",&first,Action::verify)||
@@ -145,13 +158,15 @@ int wmain(int argc, wchar_t** argv) {
        !check(second.key+L".retry",&second,Action::retry)||
        !check(second.key+L".details",&second,Action::details))return 1;
     RemovePropW(first.window,cs_notice::verify_property);
-    if(!check(first.key+L".verify")||!check(first.key+L".retry")||!check(first.key+L".repair")||!check(first.key+L".details")||
+    if(!check_expired(first.key+L".verify",first,Action::verify)||!check_expired(first.key+L".retry",first,Action::retry)||
+       !check_expired(first.key+L".repair",first,Action::repair)||!check_expired(first.key+L".details",first,Action::details)||
        !check(second.key+L".verify",&second,Action::verify))return 1;
     if(!SetPropW(first.window,cs_notice::pressure_property,reinterpret_cast<HANDLE>(first.token))||
        !check(first.key+L".lower",&first,Action::lower_limits)||
        !check(first.key+L".limits",&first,Action::parallel_settings))return 1;
     RemovePropW(first.window,cs_notice::pressure_property);
-    if(!check(first.key+L".lower")||!check(first.key+L".limits"))return 1;
+    if(!check_expired(first.key+L".lower",first,Action::lower_limits)||
+       !check_expired(first.key+L".limits",first,Action::parallel_settings))return 1;
     // A user can reuse a retired display name. Even a host with the exact
     // old window caption must never receive the old notification's action.
     constexpr wchar_t reused[] = L"CloudSync synthetic-reused-display-name";

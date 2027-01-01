@@ -55,6 +55,25 @@ $keyCodec = 'rayon::spawn(move || {
 $keyTokens = [regex]::Matches($keyCodec,'\w+|\S') | ForEach-Object { [regex]::Escape($_.Value) }
 $keyKernel = [regex]($keyTokens -join '\s*')
 
+# Share passwords: one permit, credentials already in memory, no file or socket.
+$shareCodec = 'rayon::spawn(move || {
+    let _permit = permit;
+    let derive = || -> Result<String> {
+        if legacy {
+            return Ok(legacy_hash_password(&salt, &password));
+        }
+        let params = scrypt::Params::new(17, 8, 1).map_err(|_| anyhow!("invalid scrypt parameters"))?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        scrypt::scrypt(password.as_bytes(), salt.as_bytes(), &params, &mut key[..])
+            .map_err(|_| anyhow!("share password derivation failed"))?;
+        use base64::Engine;
+        Ok(format!("{SCRYPT_PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(&key[..])))
+    };
+    let _ = send.send(derive());
+})'
+$shareTokens = [regex]::Matches($literal.Replace($shareCodec,$blank),'\w+|\S') | ForEach-Object { [regex]::Escape($_.Value) }
+$shareKernel = [regex]($shareTokens -join '\s*')
+
 # Permit each reviewed service thread once, never exempt an entire file.
 $namedThreads = @{
     'src/main.rs' = @('cloudsync-main') # CLI stack
@@ -137,6 +156,10 @@ foreach ($dir in 'src','sdk/transfer-io/src','sdk/rust/src') {
         }
         if ($path -eq 'src/key_backup.rs') {
             $code = $keyKernel.Replace($code,$blank,1)
+        }
+        if ($path -eq 'src/serve/share.rs' -and
+            $code -cmatch '\bstatic PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new\(1\);') {
+            $code = $shareKernel.Replace($code,$blank,1)
         }
         if ($path -eq 'src/model.rs') {
             foreach ($kernel in $cpuKernels) { $code = $kernel.Replace($code,$blank,1) }

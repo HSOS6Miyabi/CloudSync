@@ -33,7 +33,31 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
+  # An uncommitted build input fails every build below in its own way. Name the
+  # file once, in seconds, and skip the rest.
+  tracked-sources:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require every referenced build input to be tracked
+        run: python3 scripts/check_tracked_sources.py
+  source-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check transfer I/O and tray icon lookup policy
+        shell: pwsh
+        run: ./tests/transfer-io-policy.ps1
+      - name: Reject classic notifications
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/no-classic-notifications.ps1
+      - name: Reject classic message boxes
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/no-classic-messageboxes.ps1
   core:
+    needs: tracked-sources
     strategy:
       fail-fast: false
       matrix:
@@ -43,341 +67,52 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Later steps only run what this step built. When it fails they are skipped,
+      # so the compiler error is the one failure to read.
+      - name: Compile all core test targets
+        id: compile
+        run: cargo test --locked --all-targets --no-run
       - name: Qualify Cloud Filter absence on hosted core retirement volumes
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          CS_RETIRE_CF_FIXTURE: '1'
-        run: |
-          $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
-          $PSNativeCommandUseErrorActionPreference=$false
-          $output=@(cargo test --lib -- $case --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
-          $code=$LASTEXITCODE
-          $output | Write-Output
-          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
-              @($output -cmatch 'RETIREMENT_CF_VOLUME_VERIFIED$').Count -ne 1 -or
-              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-            throw 'Missing explicit ordinary-directory absence after the owned registration lifecycle'
-          }
-      # The preview fixtures and Windows-only fixture guards require explicit own-scope USN-off. Run them separately
-      # below; they remain required coverage, including when the other tests fail.
+        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
+      # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
+      # here run one by one below, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
-        run: >-
-          ${{ runner.os == 'Windows' && './tests/hosted-core-temp.ps1;' || '' }}
-          cargo test --all-targets --
-          --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
-          ${{ runner.os == 'Windows' && '--skip complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen' || '' }}
-          ${{ runner.os == 'Windows' && '--skip durable_commit_with_unreceived_loopback_reply_retries_without_second_publication' || '' }}
-          ${{ runner.os == 'Windows' && '--skip ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history' || '' }}
-          ${{ runner.os == 'Windows' && '--skip ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits' || '' }}
-          --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
-          --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
-          --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
-          --skip remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback
-          ${{ runner.os == 'Windows' && '--skip direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree' || '' }}
-          ${{ runner.os == 'Windows' && '--skip index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete' || '' }}
-          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack' || '' }}
-          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access' || '' }}
-          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access' || '' }}
-          ${{ runner.os == 'Windows' && '--skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route' || '' }}
-          ${{ runner.os == 'Windows' && '--skip managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation' || '' }}
-          ${{ runner.os == 'Windows' && '--skip managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads' || '' }}
-          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body' || '' }}
-          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range' || '' }}
-          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin' || '' }}
-          ${{ runner.os == 'Windows' && '--skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget' || '' }}
-          ${{ runner.os == 'Windows' && '--skip direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes' || '' }}
-          ${{ runner.os == 'Windows' && '--skip direct::tests::verified_source_eof_drift_rejected_without_publication' || '' }}
-          ${{ runner.os == 'Windows' && '--skip direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback' || '' }}
-          ${{ runner.os == 'Windows' && '--skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_quota_accounting_mismatch_rejects_before_reservation' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_fresh_restore_private_history_owner_and_receipt' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_tagged_restore_restart_before_private_history' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_pending_history_metadata_collision_prevents_acknowledgement' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::shared_full_refresh_does_not_prune_owner_history' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::shared_full_refresh_preserves_owner_expired_uploads' || '' }}
-          ${{ runner.os == 'Windows' && '--skip server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal' || '' }}
-          ${{ runner.os == 'Windows' && '--skip wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold' || '' }}
-          ${{ runner.os == 'Windows' && '--skip original_history_pin_prune_preserves_physical_bytes_and_fails_closed' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::retire_local_recovery::tests::exact_ordinary_recovery_moves_only_qualified_file_without_overwriting' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber' || '' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Core
       - name: Verify owned fixtures with explicit USN-off
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
-        env:
-          CLOUDSYNC_USN_ACCESS: 'off'
-        run: |
-          $tests = @(
-            'immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim',
-            'immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback',
-            'remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate',
-            'remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback'
-          )
-          if ($env:RUNNER_OS -eq 'Windows') {
-            $tests += @(
-              'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree',
-              'index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete',
-              'local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack',
-              'local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access',
-              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access',
-              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route',
-              'managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation',
-              'managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads',
-              'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body',
-              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range',
-              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
-              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget',
-              'direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes',
-              'direct::tests::verified_source_eof_drift_rejected_without_publication',
-              'direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback',
-              'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
-              'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
-              'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
-              'server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk',
-              'server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry',
-              'server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description',
-              'server::ordinary_quota_accounting_mismatch_rejects_before_reservation',
-              'server::ordinary_server_fresh_restore_private_history_owner_and_receipt',
-              'server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original',
-              'server::ordinary_server_tagged_restore_restart_before_private_history',
-              'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
-              'server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original',
-              'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision',
-              'server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision',
-              'server::ordinary_pending_history_metadata_collision_prevents_acknowledgement',
-              'server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change',
-              'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
-              'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
-              'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage',
-              'server::shared_full_refresh_does_not_prune_owner_history',
-              'server::shared_full_refresh_preserves_owner_expired_uploads',
-              'server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final',
-              'wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity',
-              'wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity',
-              'wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer',
-              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused',
-              'wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes',
-              'wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change',
-              'wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states',
-              'wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history',
-              'wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown',
-              'wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal',
-              'wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold'
-            )
-          }
-          $failed = $false
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($test in $tests) {
-            $extra = @()
-            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') { $extra = @('--nocapture') }
-            $output = @(cargo test --lib $test -- --exact --test-threads=1 @extra 2>&1 | ForEach-Object { $_.ToString() })
-            $code = $LASTEXITCODE
-            $output | Write-Output
-            if ($code -ne 0 -or !($output -match '^running 1 test$') -or !($output -match '^test result: ok\. 1 passed; 0 failed;')) {
-              $failed = $true
-              Write-Warning "Required exact owned fixture failed or was not executed: $test"
-            }
-            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') {
-              $prefix = 'test ' + $test + ' ... '
-              $marked = @($output | ForEach-Object { if ($_.StartsWith($prefix)) { $_.Substring($prefix.Length) } else { $_ } } | Where-Object { $_.StartsWith('OWN_SERVER_FRESH_OWNER ') })
-              $proof = if ($marked.Count -eq 1) { [regex]::Match($marked[0], '^OWN_SERVER_FRESH_OWNER reference_owner_matches_user=(true|false|unknown) reference_acl_qualified=(true|false) legacy_refusal_exercised=(true|false)$') } else { $null }
-              if ($null -eq $proof -or !$proof.Success) {
-                $failed = $true
-                Write-Warning 'Owned server fresh-owner evidence missing or malformed'
-              } else {
-                $owner = $proof.Groups[1].Value; $qualified = $proof.Groups[2].Value; $legacy = $proof.Groups[3].Value
-                if ($qualified -ceq $legacy -or ($owner -ceq 'false' -and $qualified -ceq 'true') -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-                  $failed = $true
-                  Write-Warning 'Owned server fresh-owner evidence inconsistent'
-                }
-              }
-            }
-          }
-          if ($failed) { exit 1 }
+        run: ./tests/gated-fixtures.ps1 -Suite usn-off
       - name: Verify exact owned WPS private child, history and recovery
-        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Disposable hosted Windows required' }
-          $target = @()
-          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected hosted fixture architecture' }
-          $tests = @(
-            'managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing',
-            'wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages',
-            'wps::sync::retire_local_recovery::tests::exact_ordinary_recovery_moves_only_qualified_file_without_overwriting'
-          )
-          $failed = $false
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($test in $tests) {
-            $output = @(cargo test --locked @target --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-            $code = $LASTEXITCODE
-            $output | Write-Output
-            if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-              $failed = $true
-              Write-Warning "Required exact owned WPS private fixture failed or was not executed: $test"
-            }
-          }
-          if ($failed) { exit 1 }
+        run: ./tests/gated-fixtures.ps1 -Suite wps-private
       - name: Verify exact owned preview plaintext and WPS upload archive
-        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Disposable hosted Windows required' }
-          $target = @()
-          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected hosted fixture architecture' }
-          $tests = @(
-            'preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes',
-            'preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement',
-            'preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention',
-            'managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber'
-          )
-          $failed = $false
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($test in $tests) {
-            $output = @(cargo test --locked @target --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-            $code = $LASTEXITCODE
-            $output | Write-Output
-            if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-              $failed = $true
-              Write-Warning "Required exact owned preview/archive fixture failed or was not executed: $test"
-            }
-          }
-          if ($failed) { exit 1 }
+        run: ./tests/gated-fixtures.ps1 -Suite preview-archive
       - name: Collect owned current-user creation diagnostic (not business acceptance)
-        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        env:
-          CLOUDSYNC_OWN_OWNER_DIAGNOSTIC: '1'
-          CLOUDSYNC_USN_ACCESS: 'off'
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
-            throw 'Hosted Windows diagnostic scope not qualified'
-          }
-          $test = 'managed_local_security::platform::hosted_owner_diagnostic::hosted_created_fixture_owner_boolean_diagnostic'
-          $target = @()
-          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected diagnostic runner architecture' }
-          $PSNativeCommandUseErrorActionPreference = $false
-          $out = @(cargo test --locked @target --lib $test -- --ignored --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-          $code = $LASTEXITCODE
-          # Only fixed diagnostic booleans and count; never echo arbitrary
-          # cargo/native error payload, user SIDs, ownership or ACL content.
-          $seen = @{}
-          $row = '^OWN_OWNER_DIAGNOSTIC (ordinary_temp_root|ordinary_directory|ordinary_file|explicit_private_directory|explicit_private_child_directory|explicit_private_child_file) owner_is_user=(true|false) owner_is_default=(true|false) dacl_present=(true|false) dacl_protected=(true|false)$'
-          $single = '^OWN_OWNER_DIAGNOSTIC (token_default_is_user|ordinary_file_fingerprint_qualified|create_private_qualified|private_child_file_fingerprint_qualified)=(true|false)$'
-          foreach($line in $out) {
-            $pos = $line.IndexOf('OWN_OWNER_DIAGNOSTIC ',[StringComparison]::Ordinal)
-            if($pos -lt 0) { continue }
-            $marker = $line.Substring($pos).Trim()
-            if ($marker -cmatch $row) { $key=$Matches[1] }
-            elseif ($marker -cmatch $single) { $key=$Matches[1] }
-            else { throw 'Malformed diagnostic row; not emitted' }
-            if($seen.ContainsKey($key)) { throw 'Duplicate owned diagnostic row' }
-            $seen[$key]=$marker
-          }
-          $required = @('token_default_is_user','ordinary_temp_root','ordinary_directory','ordinary_file','ordinary_file_fingerprint_qualified','create_private_qualified')
-          foreach($name in $required) {
-            if(!$seen.ContainsKey($name)) { throw 'Required owned diagnostic row absent' }
-          }
-          if($seen['create_private_qualified'] -ceq 'OWN_OWNER_DIAGNOSTIC create_private_qualified=true') {
-            foreach($name in @('explicit_private_directory','explicit_private_child_directory','explicit_private_child_file','private_child_file_fingerprint_qualified')) {
-              if(!$seen.ContainsKey($name)) { throw 'Qualified private fixture child diagnostic absent' }
-            }
-          } else {
-            foreach($name in @('explicit_private_child_directory','explicit_private_child_file','private_child_file_fingerprint_qualified')) {
-              if($seen.ContainsKey($name)) { throw 'Rejected private fixture unexpectedly observed child' }
-            }
-          }
-          foreach($key in ($seen.Keys|Sort-Object)) { Write-Output $seen[$key] }
-          $running = @($out -cmatch '^running 1 test$')
-          $passed = @($out -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
-          if($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) {
-            throw 'Owned diagnostic did not finish exactly one naturally passing test'
-          }
-          Write-Output 'OWN_OWNER_DIAGNOSTIC_COLLECTION_COMPLETE business_acceptance=false'
+        run: ./tests/hosted-owner-diagnostic.ps1
       - name: Verify exact owned storage quota restore fixture
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
-        run: ./tests/hosted-storage-quota-fixture.ps1
+        run: ./tests/gated-fixtures.ps1 -Suite storage-quota
       - name: Verify four exact owned native transport fixtures
-        if: always() && !cancelled() && runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $cases = @(
-            'complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen',
-            'durable_commit_with_unreceived_loopback_reply_retries_without_second_publication',
-            'ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history',
-            'ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits'
-          )
-          $failed = $false
-          foreach($fixture in $cases) {
-            try { ./tests/hosted-storage-quota-fixture.ps1 -Fixture $fixture }
-            catch { $failed = $true; Write-Warning "Exact owned native transport fixture failed: $fixture" }
-          }
-          if($failed) { throw 'Required owned native transport fixture failed' }
+        run: ./tests/gated-fixtures.ps1 -Suite native-transport
       - name: Verify exact owned storage history fixture with explicit USN-off
-        if: always() && !cancelled() && runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
-        env:
-          CLOUDSYNC_USN_ACCESS: 'off'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $test = 'original_history_pin_prune_preserves_physical_bytes_and_fails_closed'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $output = @(cargo test --locked --test storage $test -- --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-          $code = $LASTEXITCODE
-          $output | Write-Output
-          $running = @($output -cmatch '^running 1 test$')
-          $passed = @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
-          if ($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) { throw 'Required exact owned storage fixture failed or was not executed' }
+        run: ./tests/gated-fixtures.ps1 -Suite storage-history
       - name: Verify exact owned WPS namespace rename and move
-        if: always() && !cancelled() && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Disposable hosted runner required' }
-          if ($env:RUNNER_OS -cnotin @('Windows','Linux','macOS') -or $env:RUNNER_ARCH -cnotin @('X64','ARM64')) { throw 'Unexpected hosted fixture platform' }
-          $target = @()
-          if ($env:RUNNER_OS -ceq 'Windows' -and $env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-          $test = 'renames_and_moves_keep_remote_id_and_do_not_reupload'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $output = @(cargo test --locked @target --features owned-wps-loopback-fixture --test wps_mock $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-          $code = $LASTEXITCODE
-          $output | Write-Output
-          if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-            throw 'Required exact owned WPS namespace fixture failed or was not executed'
-          }
+        run: ./tests/gated-fixtures.ps1 -Suite wps-namespace
       - name: Verify standalone WPS SDK state and one-attempt deletion
         if: runner.os == 'Windows'
         run: |
@@ -392,7 +127,7 @@ jobs:
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
       - name: Verify Restic Hydration on native Windows Cloud Files
-        if: always() && !cancelled() && runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
       - name: Verify WPS detach ownership, offline retries and request handling
@@ -402,7 +137,7 @@ jobs:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_USN_ACCESS: 'off'
       - name: Verify Restic Reconnect on native Windows Cloud Files
-        if: always() && !cancelled() && runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
       - if: runner.os == 'Windows'
@@ -413,6 +148,7 @@ jobs:
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
   linux-release:
+    needs: tracked-sources
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -435,6 +171,7 @@ jobs:
           bash tests/nginx-unix.sh
           bash tests/restic-compat.sh target/release/cloudsync
   macos-release:
+    needs: tracked-sources
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -452,6 +189,7 @@ jobs:
           path: target/release/cloudsync
           if-no-files-found: error
   arm64-core:
+    needs: tracked-sources
     runs-on: windows-11-arm
     steps:
       - uses: actions/checkout@v4
@@ -461,342 +199,57 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-pc-windows-msvc-tests
+      # Later steps only run what this step built. When it fails they are skipped,
+      # so the compiler error is the one failure to read.
+      - name: Compile all core test targets
+        id: compile
+        run: cargo test --locked --target aarch64-pc-windows-msvc --all-targets --no-run
       - name: Qualify Cloud Filter absence on hosted ARM64 core retirement volumes
         shell: pwsh
-        env:
-          CS_RETIRE_CF_FIXTURE: '1'
-        run: |
-          $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
-          $PSNativeCommandUseErrorActionPreference=$false
-          $output=@(cargo test --target aarch64-pc-windows-msvc --lib -- $case --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
-          $code=$LASTEXITCODE
-          $output | Write-Output
-          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
-              @($output -cmatch 'RETIREMENT_CF_VOLUME_VERIFIED$').Count -ne 1 -or
-              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-            throw 'Missing explicit ordinary-directory absence after the owned registration lifecycle'
-          }
-      # The preview fixtures and Windows-only fixture guards require explicit own-scope USN-off. Run them separately
-      # below; they remain required coverage, including when the other tests fail.
+        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
+      # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
+      # here run one by one below, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
-        run: >-
-          ./tests/hosted-core-temp.ps1;
-          cargo test --target aarch64-pc-windows-msvc --all-targets --
-          --skip history_restore_stage_quota_failure_preserves_live_history_and_retry_identity
-          --skip complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen
-          --skip durable_commit_with_unreceived_loopback_reply_retries_without_second_publication
-          --skip ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history
-          --skip ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits
-          --skip immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim
-          --skip immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback
-          --skip remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate
-          --skip remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback
-          --skip direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree
-          --skip index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete
-          --skip local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack
-          --skip local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access
-          --skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access
-          --skip local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route
-          --skip managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation
-          --skip managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads
-          --skip preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body
-          --skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range
-          --skip preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin
-          --skip preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget
-          --skip direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes
-          --skip direct::tests::verified_source_eof_drift_rejected_without_publication
-          --skip direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback
-          --skip moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation
-          --skip server::committed_upload_cleanup_keeps_description_until_data_is_cleared
-          --skip server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history
-          --skip server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk
-          --skip server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry
-          --skip server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description
-          --skip server::ordinary_quota_accounting_mismatch_rejects_before_reservation
-          --skip server::ordinary_server_fresh_restore_private_history_owner_and_receipt
-          --skip server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original
-          --skip server::ordinary_server_tagged_restore_restart_before_private_history
-          --skip server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry
-          --skip server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original
-          --skip server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision
-          --skip server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision
-          --skip server::ordinary_pending_history_metadata_collision_prevents_acknowledgement
-          --skip server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change
-          --skip server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write
-          --skip server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold
-          --skip server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage
-          --skip server::shared_full_refresh_does_not_prune_owner_history
-          --skip server::shared_full_refresh_preserves_owner_expired_uploads
-          --skip server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final
-          --skip wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity
-          --skip wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity
-          --skip wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer
-          --skip wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused
-          --skip wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes
-          --skip wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change
-          --skip wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states
-          --skip wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history
-          --skip wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown
-          --skip wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal
-          --skip wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold
-          --skip original_history_pin_prune_preserves_physical_bytes_and_fails_closed
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip wps::sync::retire_local_recovery::tests::exact_ordinary_recovery_moves_only_qualified_file_without_overwriting' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention' || '' }}
-          ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && '--skip managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber' || '' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Core
       - name: Verify owned fixtures with explicit USN-off
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
-        env:
-          CLOUDSYNC_USN_ACCESS: 'off'
-        run: |
-          $tests = @(
-            'immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim',
-            'immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback',
-            'remote_store::s3_preview_read_bridge::tests::s3_preview_existing_operator_strict_head_and_pack_request_gate',
-            'remote_store::webdav_empty::webdav_preview_read::tests::webdav_existing_session_strict_conditional_preview_read_no_fallback'
-          )
-          $tests += @(
-              'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree',
-              'index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete',
-              'local_managed_repository::managed_preview_auth_adapter_tests::authenticated_local_catalog_preview_adapter_refuses_stale_scope_and_missing_pack',
-              'local_managed_repository::managed_preview_auth_adapter_tests::managed_native_pdf_reference_cold_read_has_zero_original_access',
-              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access',
-              'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route',
-              'managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation',
-              'managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads',
-              'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body',
-              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range',
-              'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin',
-              'preview_pack::preview_http_viewport_fixture::repeated_permuted_and_gapped_viewport_exact_range_budget',
-              'direct::tests::direct_journal_unavailable_start_and_resume_verify_same_metadata_bytes',
-              'direct::tests::verified_source_eof_drift_rejected_without_publication',
-              'direct::direct_index_preflight::tests::direct_private_snapshot_child_owner_group_dacl_noclobber_readback',
-              'moves::tests::pending_move_unknown_rename_result_retries_only_after_reobservation',
-              'server::committed_upload_cleanup_keeps_description_until_data_is_cleared',
-              'server::ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history',
-              'server::committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chunk',
-              'server::expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry',
-              'server::expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description',
-              'server::ordinary_quota_accounting_mismatch_rejects_before_reservation',
-              'server::ordinary_server_fresh_restore_private_history_owner_and_receipt',
-              'server::ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original',
-              'server::ordinary_server_tagged_restore_restart_before_private_history',
-              'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry',
-              'server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original',
-              'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision',
-              'server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision',
-              'server::ordinary_pending_history_metadata_collision_prevents_acknowledgement',
-              'server::ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change',
-              'server::ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write',
-              'server::ordinary_upload_stage_same_handle_parallel_resume_and_orphan_hold',
-              'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage',
-              'server::shared_full_refresh_does_not_prune_owner_history',
-              'server::shared_full_refresh_preserves_owner_expired_uploads',
-              'server::upload_description_private_write_failure_preserves_owned_resume_and_existing_final',
-              'wps::sync::saved_seed_only_archive_holds_private_parent_and_final_identity',
-              'wps::sync::saved_seed_only_download_held_publication_retains_no_clobber_identity',
-              'wps::sync::saved_seed_only_original_handle_refuses_replace_or_writer',
-              'wps::sync::saved_seed_only_original_same_bytes_replaced_after_scan_is_refused',
-              'wps::sync::local_replace::tests::wps_existing_download_replacement_normal_and_late_target_preserve_exact_bytes',
-              'wps::sync::local_replace::tests::wps_existing_download_replacement_refuses_same_byte_identity_drift_and_retains_on_sql_change',
-              'wps::sync::local_replace::tests::wps_existing_replacement_cold_pending_inspection_preserves_late_and_published_states',
-              'wps::sync::local_replace::tests::wps_existing_replacement_proposed_baseline_requires_exact_upload_history',
-              'wps::sync::local_replace::tests::wps_published_settlement_commit_boundary_rollback_and_unknown',
-              'wps::sync::local_replace::tests::wps_published_settlement_exact_provenance_and_stale_review_refusal',
-              'wps::sync::local_replace::tests::wps_published_settlement_reviewed_identity_and_sql_drift_hold'
-          )
-          $failed = $false
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($test in $tests) {
-            $extra = @()
-            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') { $extra = @('--nocapture') }
-            $output = @(cargo test --target aarch64-pc-windows-msvc --lib $test -- --exact --test-threads=1 @extra 2>&1 | ForEach-Object { $_.ToString() })
-            $code = $LASTEXITCODE
-            $output | Write-Output
-            if ($code -ne 0 -or !($output -match '^running 1 test$') -or !($output -match '^test result: ok\. 1 passed; 0 failed;')) {
-              $failed = $true
-              Write-Warning "Required exact owned fixture failed or was not executed: $test"
-            }
-            if ($test -ceq 'server::ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage') {
-              $prefix = 'test ' + $test + ' ... '
-              $marked = @($output | ForEach-Object { if ($_.StartsWith($prefix)) { $_.Substring($prefix.Length) } else { $_ } } | Where-Object { $_.StartsWith('OWN_SERVER_FRESH_OWNER ') })
-              $proof = if ($marked.Count -eq 1) { [regex]::Match($marked[0], '^OWN_SERVER_FRESH_OWNER reference_owner_matches_user=(true|false|unknown) reference_acl_qualified=(true|false) legacy_refusal_exercised=(true|false)$') } else { $null }
-              if ($null -eq $proof -or !$proof.Success) {
-                $failed = $true
-                Write-Warning 'Owned server fresh-owner evidence missing or malformed'
-              } else {
-                $owner = $proof.Groups[1].Value; $qualified = $proof.Groups[2].Value; $legacy = $proof.Groups[3].Value
-                if ($qualified -ceq $legacy -or ($owner -ceq 'false' -and $qualified -ceq 'true') -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-                  $failed = $true
-                  Write-Warning 'Owned server fresh-owner evidence inconsistent'
-                }
-              }
-            }
-          }
-          if ($failed) { exit 1 }
+        run: ./tests/gated-fixtures.ps1 -Suite usn-off
       - name: Verify exact owned WPS private child, history and recovery
-        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Disposable hosted Windows required' }
-          $target = @()
-          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected hosted fixture architecture' }
-          $tests = @(
-            'managed_local_security::platform::wps_new_private_child_owner_preserves_inherited_group_dacl_and_refuses_existing',
-            'wps::sync::history_private_stage_actual_caller_tests::history_private_stage_actual_caller_preserves_destination_and_cleans_failure_stages',
-            'wps::sync::retire_local_recovery::tests::exact_ordinary_recovery_moves_only_qualified_file_without_overwriting'
-          )
-          $failed = $false
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($test in $tests) {
-            $output = @(cargo test --locked @target --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-            $code = $LASTEXITCODE
-            $output | Write-Output
-            if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-              $failed = $true
-              Write-Warning "Required exact owned WPS private fixture failed or was not executed: $test"
-            }
-          }
-          if ($failed) { exit 1 }
+        run: ./tests/gated-fixtures.ps1 -Suite wps-private
       - name: Verify exact owned preview plaintext and WPS upload archive
-        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Disposable hosted Windows required' }
-          $target = @()
-          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected hosted fixture architecture' }
-          $tests = @(
-            'preview_pack::private_stage_tests::preview_plaintext_stage_created_private_before_source_bytes',
-            'preview_pack::private_stage_tests::preview_uncertain_input_identity_keeps_owned_fixture_and_replacement',
-            'preview_pack::real_local_preview_batch_tests::local_repository_two_directory_preview_batch_reopen_resize_and_retention',
-            'managed_local_security::platform::wps_ordinary_upload_archive_child_owner_acl_temp_and_noclobber'
-          )
-          $failed = $false
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($test in $tests) {
-            $output = @(cargo test --locked @target --lib $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-            $code = $LASTEXITCODE
-            $output | Write-Output
-            if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-              $failed = $true
-              Write-Warning "Required exact owned preview/archive fixture failed or was not executed: $test"
-            }
-          }
-          if ($failed) { exit 1 }
+        run: ./tests/gated-fixtures.ps1 -Suite preview-archive
       - name: Collect owned current-user creation diagnostic (not business acceptance)
-        if: always() && !cancelled() && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        env:
-          CLOUDSYNC_OWN_OWNER_DIAGNOSTIC: '1'
-          CLOUDSYNC_USN_ACCESS: 'off'
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
-            throw 'Hosted Windows diagnostic scope not qualified'
-          }
-          $test = 'managed_local_security::platform::hosted_owner_diagnostic::hosted_created_fixture_owner_boolean_diagnostic'
-          $target = @()
-          if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-          elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected diagnostic runner architecture' }
-          $PSNativeCommandUseErrorActionPreference = $false
-          $out = @(cargo test --locked @target --lib $test -- --ignored --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-          $code = $LASTEXITCODE
-          # Only fixed diagnostic booleans and count; never echo arbitrary
-          # cargo/native error payload, user SIDs, ownership or ACL content.
-          $seen = @{}
-          $row = '^OWN_OWNER_DIAGNOSTIC (ordinary_temp_root|ordinary_directory|ordinary_file|explicit_private_directory|explicit_private_child_directory|explicit_private_child_file) owner_is_user=(true|false) owner_is_default=(true|false) dacl_present=(true|false) dacl_protected=(true|false)$'
-          $single = '^OWN_OWNER_DIAGNOSTIC (token_default_is_user|ordinary_file_fingerprint_qualified|create_private_qualified|private_child_file_fingerprint_qualified)=(true|false)$'
-          foreach($line in $out) {
-            $pos = $line.IndexOf('OWN_OWNER_DIAGNOSTIC ',[StringComparison]::Ordinal)
-            if($pos -lt 0) { continue }
-            $marker = $line.Substring($pos).Trim()
-            if ($marker -cmatch $row) { $key=$Matches[1] }
-            elseif ($marker -cmatch $single) { $key=$Matches[1] }
-            else { throw 'Malformed diagnostic row; not emitted' }
-            if($seen.ContainsKey($key)) { throw 'Duplicate owned diagnostic row' }
-            $seen[$key]=$marker
-          }
-          $required = @('token_default_is_user','ordinary_temp_root','ordinary_directory','ordinary_file','ordinary_file_fingerprint_qualified','create_private_qualified')
-          foreach($name in $required) {
-            if(!$seen.ContainsKey($name)) { throw 'Required owned diagnostic row absent' }
-          }
-          if($seen['create_private_qualified'] -ceq 'OWN_OWNER_DIAGNOSTIC create_private_qualified=true') {
-            foreach($name in @('explicit_private_directory','explicit_private_child_directory','explicit_private_child_file','private_child_file_fingerprint_qualified')) {
-              if(!$seen.ContainsKey($name)) { throw 'Qualified private fixture child diagnostic absent' }
-            }
-          } else {
-            foreach($name in @('explicit_private_child_directory','explicit_private_child_file','private_child_file_fingerprint_qualified')) {
-              if($seen.ContainsKey($name)) { throw 'Rejected private fixture unexpectedly observed child' }
-            }
-          }
-          foreach($key in ($seen.Keys|Sort-Object)) { Write-Output $seen[$key] }
-          $running = @($out -cmatch '^running 1 test$')
-          $passed = @($out -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
-          if($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) {
-            throw 'Owned diagnostic did not finish exactly one naturally passing test'
-          }
-          Write-Output 'OWN_OWNER_DIAGNOSTIC_COLLECTION_COMPLETE business_acceptance=false'
+        run: ./tests/hosted-owner-diagnostic.ps1
       - name: Verify exact owned storage quota restore fixture
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
-        run: ./tests/hosted-storage-quota-fixture.ps1 -Target aarch64-pc-windows-msvc
+        run: ./tests/gated-fixtures.ps1 -Suite storage-quota
       - name: Verify four exact owned native transport fixtures
-        if: always() && !cancelled() && runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $cases = @(
-            'complete_stage_cancel_before_commit_preserves_old_version_over_loopback_reopen',
-            'durable_commit_with_unreceived_loopback_reply_retries_without_second_publication',
-            'ordinary_native_localized_edit_counts_chunk_requests_and_preserves_history',
-            'ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits'
-          )
-          $failed = $false
-          foreach($fixture in $cases) {
-            try { ./tests/hosted-storage-quota-fixture.ps1 -Target aarch64-pc-windows-msvc -Fixture $fixture }
-            catch { $failed = $true; Write-Warning "Exact owned native transport fixture failed: $fixture" }
-          }
-          if($failed) { throw 'Required owned native transport fixture failed' }
+        run: ./tests/gated-fixtures.ps1 -Suite native-transport
       - name: Verify exact owned storage history fixture with explicit USN-off
-        if: always() && !cancelled() && runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
-        env:
-          CLOUDSYNC_USN_ACCESS: 'off'
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $test = 'original_history_pin_prune_preserves_physical_bytes_and_fails_closed'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $output = @(cargo test --locked --target aarch64-pc-windows-msvc --test storage $test -- --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-          $code = $LASTEXITCODE
-          $output | Write-Output
-          $running = @($output -cmatch '^running 1 test$')
-          $passed = @($output -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')
-          if ($code -ne 0 -or $running.Count -ne 1 -or $passed.Count -ne 1) { throw 'Required exact owned storage fixture failed or was not executed' }
+        run: ./tests/gated-fixtures.ps1 -Suite storage-history
       - name: Verify exact owned WPS namespace rename and move
-        if: always() && !cancelled() && runner.environment == 'github-hosted'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.environment == 'github-hosted' }}
         shell: pwsh
-        run: |
-          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Disposable hosted runner required' }
-          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'ARM64') { throw 'ARM64 hosted Windows required' }
-          $target = @('--target','aarch64-pc-windows-msvc')
-          $test = 'renames_and_moves_keep_remote_id_and_do_not_reupload'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $output = @(cargo test --locked @target --features owned-wps-loopback-fixture --test wps_mock $test -- --exact --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
-          $code = $LASTEXITCODE
-          $output | Write-Output
-          if ($code -ne 0 -or @($output -match '^running 1 test$').Count -ne 1 -or @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-            throw 'Required exact owned WPS namespace fixture failed or was not executed'
-          }
+        run: ./tests/gated-fixtures.ps1 -Suite wps-namespace
       - run: cargo test --target aarch64-pc-windows-msvc --test sync cloud_filter -- --nocapture
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: '1'
   desktop:
+    needs: tracked-sources
     strategy:
       fail-fast: false
       matrix:
@@ -824,8 +277,10 @@ jobs:
             windows/.winapp
             windows/build/winapp-tools
           key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
-      - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
-      - run: cmake --build windows/build --config Release --parallel
+      - name: Configure the desktop
+        run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
+      - name: Build the desktop
+        run: cmake --build windows/build --config Release --parallel
       - name: Verify x64 thumbnail SIMD parity and target baseline
         if: matrix.arch == 'x64'
         shell: pwsh
@@ -842,15 +297,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncWorkspaceNameReuseTest.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check transfer I/O and tray icon lookup policy
-        shell: pwsh
-        run: ./tests/transfer-io-policy.ps1
       - name: Verify notification content, rate limits and routing after display name reuse
         shell: pwsh
         run: |
-          & ./tests/no-classic-notifications.ps1
-          & ./tests/no-classic-messageboxes.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build windows/build --config Release --target CloudSyncNotificationPayloadTest CloudSyncNotificationRoutingTest CloudSyncRecoveryGuidanceTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncNotificationPayloadTest.exe
@@ -862,6 +311,8 @@ jobs:
       - name: Verify native Explorer command COM classes
         shell: pwsh
         run: |
+          cmake --build windows/build --config Release --target CloudSyncShellTest CloudSyncThumbnailTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncShellTest.exe (Resolve-Path windows/build/Release/CloudSyncShell.dll).Path
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncThumbnailTest.exe (Resolve-Path windows/build/Release/CloudSyncThumbnail.dll).Path (Resolve-Path tests/fixtures/cloud_thumbnail_test.png).Path
@@ -878,6 +329,7 @@ jobs:
       - shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
       - name: Launch WinUI 3 and validate the settings and activity center
+        id: screenshots
         shell: pwsh
         run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
       - name: Reject unsupported WPS probes before desktop startup
@@ -888,19 +340,7 @@ jobs:
         run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
       - name: Qualify Cloud Filter absence on the desktop retirement volume
         shell: pwsh
-        env:
-          CS_RETIRE_CF_FIXTURE: '1'
-        run: |
-          $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
-          $PSNativeCommandUseErrorActionPreference=$false
-          $output=@(cargo test --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3 --lib -- $case --ignored --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
-          $code=$LASTEXITCODE
-          $output | Write-Output
-          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
-              @($output -cmatch 'RETIREMENT_CF_VOLUME_VERIFIED$').Count -ne 1 -or
-              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-            throw 'Missing explicit ordinary-directory absence after the owned registration lifecycle'
-          }
+        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume -Shipping -Target ${{ matrix.target }}
       - name: Verify isolated busy, idle, reuse and cleanup flows in both desktop languages
         shell: pwsh
         env:
@@ -917,21 +357,11 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
+      # Reuse the Release lib build of the volume qualification. This positive case
+      # uses real Registry::register instead of malformed Native CLI startup.
       - name: Verify legitimate pre-open registrations retain and retire actual local data
         shell: pwsh
-        run: |
-          # Reuse the same Release lib build used for the desktop volume
-          # qualification; this positive case uses real Registry::register
-          # instead of deliberately malformed Native CLI startup.
-          $case='workspaces::unstarted_retirement_tests::unstarted_native_and_wps_pairs_retire_with_empty_or_marker_only_index'
-          $PSNativeCommandUseErrorActionPreference=$false
-          $output=@(cargo test --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3 --lib -- $case --exact --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
-          $code=$LASTEXITCODE
-          $output | Write-Output
-          if ($code -ne 0 -or @($output -cmatch '^running 1 test$').Count -ne 1 -or
-              @($output -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;').Count -ne 1) {
-            throw 'Explicit positive pre-open registration/retirement proof missing'
-          }
+        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement -Shipping -Target ${{ matrix.target }}
       - name: Verify malformed Native preflight and idle retirement with the paired CLI
         shell: pwsh
         run: |
@@ -940,12 +370,13 @@ jobs:
           pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload rendered Windows screenshots
-        if: always()
+        if: ${{ !cancelled() && steps.screenshots.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: cloudsync-ui-screenshots-${{ matrix.arch }}
           path: dist/ui-screenshots/*.png
-          if-no-files-found: error
+          # A failed launch is reported by its own step. Only a passed one must leave images.
+          if-no-files-found: ${{ steps.screenshots.outcome == 'success' && 'error' || 'warn' }}
       - if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
@@ -1024,6 +455,7 @@ jobs:
             dist/installer/CloudSync-Setup-*.exe.blake3
           if-no-files-found: error
   ntfs-usn-arm64:
+    needs: tracked-sources
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
@@ -1039,6 +471,7 @@ jobs:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
           CLOUDSYNC_USN_ACCESS: limited
   explorer:
+    needs: tracked-sources
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
@@ -1055,18 +488,20 @@ jobs:
           CLOUDSYNC_EXPLORER_TEST: '1'
       - run: cargo build
       - name: Verify native Windows 11 Explorer menu and availability status
+        id: explorer
         shell: powershell
         env:
           OBSERVE_STATUS: ${{ inputs.observe_explorer_status }}
         run: |
           ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe -VerifyNativeStatusRefresh:($env:OBSERVE_STATUS -eq 'true')
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() && steps.explorer.outcome != 'skipped' }}
         with:
           name: cloudsync-explorer-windows11-arm64
           path: dist/explorer-review/
           if-no-files-found: warn
   restic-cloud:
+    needs: tracked-sources
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
@@ -1077,12 +512,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-pc-windows-msvc-explorer
+      - name: Compile the repository lifecycle tests
+        id: compile
+        run: cargo test --locked --target aarch64-pc-windows-msvc --lib --test restic_pause_reconnect --no-run
       - name: Verify Restic Hydration on native Windows Cloud Files
-        if: success()
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
       - name: Verify Restic Reconnect on native Windows Cloud Files
-        if: always() && !cancelled()
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
   installer:
@@ -1213,6 +650,7 @@ jobs:
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
       - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ${{ matrix.backend }}'
   scale:
+    needs: tracked-sources
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1227,6 +665,7 @@ jobs:
           CLOUDSYNC_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture
   client-scale:
+    needs: tracked-sources
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -1251,7 +690,7 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [core, arm64-core, linux-release, macos-release, desktop]
+    needs: [source-policy, core, arm64-core, linux-release, macos-release, desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

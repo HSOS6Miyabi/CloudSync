@@ -467,7 +467,7 @@ void test_source_contracts(fs::path const& windows_dir, bool require_integrated)
            "edit_storage_uses_get_strong",
            "edit_storage coroutine must keep App alive across co_await");
 
-    std::string const test_storage_fn = extract_function_slice(main_code, "test_storage()", 6000);
+    std::string const test_storage_fn = extract_function_slice(main_code, "test_storage(bool resumeSync=false)", 6000);
     expect(!test_storage_fn.empty(), "test_storage_found");
     expect(test_storage_fn.find("get_strong()") != std::string::npos,
            "test_storage_uses_get_strong");
