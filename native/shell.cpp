@@ -1771,6 +1771,12 @@ std::wstring sync_badge_icon_resource(int state){
     if(state==1)return L"CloudSyncDesktop.exe,-231";
     return state==2?L"imageres.dll,-98":L"imageres.dll,-84";
 }
+// The sync result does not depend on this badge, so a failure is only reported, once
+// for each step: one reason usually covers every excluded item.
+template<int step> void excluded_badge_failed(const char* what,HRESULT code){
+    static std::atomic_flag reported=ATOMIC_FLAG_INIT;
+    if(!reported.test_and_set())std::fprintf(stderr,"CloudSync: Explorer did not accept the excluded state (%s, 0x%08lx)\n",what,static_cast<unsigned long>(code));
+}
 // Write PKEY_StorageProviderCustomStates (pid 120) directly to the item's
 // extrinsic store for link items (.lnk/.url/.wsh) without calling WinRT
 // StorageFile::GetFileFromPathAsync, which rejects or resolves shortcuts.
@@ -2238,6 +2244,7 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
                                 }
                             }catch(winrt::hresult_error const& e){
                                 if(decrypt_err)std::fprintf(stderr,"CloudSync decrypt badge WinRT SetAsync failed (0x%08lx); trying extrinsic store\n",static_cast<unsigned long>(e.code().value));
+                                else if(excludedNow)excluded_badge_failed<1>("SetAsync",e.code().value);
                             }
                         }
                         if(!wroteWinrt){
@@ -2249,9 +2256,10 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
                             write_link_custom_states(item.get(),entries);
                         }
                     }
-                }
+                }else if(after&STS_EXCLUDED)excluded_badge_failed<2>("existing states",E_ACCESSDENIED);
             }catch(winrt::hresult_error const& e){
                 if(is_link||decrypt_err)std::fprintf(stderr,"CloudSync: custom state write failed (0x%08lx).\n",static_cast<unsigned long>(e.code().value));
+                else if(after&STS_EXCLUDED)excluded_badge_failed<3>("property store",e.code().value);
             }catch(...){}
         }
         return notify_property_update(item.get(),path,parent_refresh_for_status(before,after)||(state>=1&&state!=10&&state!=12));
