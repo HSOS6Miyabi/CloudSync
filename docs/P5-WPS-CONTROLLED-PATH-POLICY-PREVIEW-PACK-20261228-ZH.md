@@ -106,3 +106,12 @@
    - **普通旧有 WPS 工作区默认不自动迁移/不自动开启**：受控逐路径前处理与远端加密预览 Pack 仅在显式受控新建空白空间启用，尚未接入普通桌面设置向导的自动后台周期合包调度（避免在无服务端 CAS 下对旧存量非空目录产生隐式混合迁移风险）。
    - **非提权桌面 Shell 注册约束**：标准安装脚本 `windows/installer/register-shell.ps1` 默认写 `HKLM\Software\Classes\CLSID` 并在失败时触发 UAC 提权等待；在无管理员提权且用户 `.png` 关联了 `UserChoice`（如 `PBrush`）的机器上，普通用户态验证需绑定 `HKCU\Software\Classes\CLSID`（含 `DisableProcessIsolation = 1`）与对应 ProgId `ShellEx` 扩展项。
    - **豁免范围**：ARM64 平台与 FTP/FTPS 协议按交接总说明未在本轮验收。
+
+## 后续 P0 变更（已进入主树，待联合验收）：受控读取和重开对账不创建整文件副本（2027-01-02）
+
+- `path-policy-read` 的旧实现已验证远端存储和逻辑流后调用 `File::create(output_file)`，因此可能覆盖现有目标；新实现安全默认不覆盖现有对象。现有普通文件、目录、链接或不可确认的目标一律保留，未增加隐式覆盖或 force 选项。
+- 读取先独立核对服务端准确版本、祖先和完整存储摘要，再以共用的有界流解码写入输出目录同卷的唯一最终有效载荷 inode（受保护 ACL、持有独占句柄）。在逻辑长度、BLAKE3、SHA-1、远端再确认和本地收据一致后，以同父目录句柄无替换原子改名；不创建完整原始文件、明文副本、解码 spill 或额外最终复制。错误仅清理可确认为本次持有的未发布 stage，发布状态不确定则不删除目标。
+- `path-policy-reopen-reconcile` 使用同一 verified reader/decoder 与无实体输出的摘要 sink，仍要求精确 wire / clear 两套摘要与当前策略/范围/版本，不把读回当作重新上传。仅显式 settle 同既有收据规则；跨策略裸 move HOLD 不改变。
+- 这是提交 `415b44c9` 的验证范围说明，当前仅有隔离 SDK、provenance 四项和 Windows 原生原语证据；主机实际联编、loopback raw visitor、受控 final 入口仍需实盘联合验收，不可据此称完成产品全路。
+
+- 如以后明确新增 orce/overwrite 语义，必须先取得既有目标身份及 ACL/版本确认，再复用已有共享短破坏 fence 与验证过的 replacement 原语。当前 CLI 无该旗标，不以旧覆盖行为作为无条件授权。
