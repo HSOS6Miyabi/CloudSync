@@ -196,6 +196,18 @@
                 'renames_and_moves_keep_remote_id_and_do_not_reupload'
             )
         }
+        # The core run synchronizes 500 files. Only the nightly run uses this size.
+        @{
+            Name = 'small-files'
+            Platform = 'windows'
+            Select = @('--test', 'scale_10m_stress')
+            Skip = $false
+            NoCapture = $true
+            Env = @{ CLOUDSYNC_DIRECT_SCALE_FILES = '5000' }
+            Tests = @(
+                'direct_local_small_files_incremental_sync'
+            )
+        }
         @{
             Name = 'wps-loopback'
             Platform = 'any'

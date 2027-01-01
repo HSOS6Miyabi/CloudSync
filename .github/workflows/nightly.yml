@@ -71,3 +71,7 @@ jobs:
       - name: Verify legitimate pre-open registrations retain and retire actual local data
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement -Shipping -Target ${{ matrix.target }}
+      - name: Synchronize 5000 small files
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite small-files -Shipping -Target ${{ matrix.target }}
