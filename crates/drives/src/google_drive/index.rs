@@ -400,6 +400,72 @@ impl Index {
         }
     }
 
+    /// Native replacement scope is derived from the already-open, account-
+    /// bound index and actual workspace native ownership, not credentials or
+    /// a caller-supplied arbitrary label.
+    #[cfg(windows)]
+    pub(super) fn native_replacement_scope(&self,w:&Workspace)->Result<String>{
+        w.require_exclusive_owner()?;
+        let binding:String=self.0.query_row("SELECT identity FROM binding WHERE singleton=1",[],|r|r.get(0))?;
+        ensure!(binding.len()==64&&binding.bytes().all(|c|c.is_ascii_hexdigit()),"Drive index binding invalid");
+        let root=model::ordinary_directory_full_identity(&w.root)?;
+        let state=model::ordinary_directory_full_identity(&w.state)?;
+        Ok(model::digest(&serde_json::to_vec(&("google-drive-native-replacement-v1",root,state,binding))?))
+    }
+
+    /// Never use the ordinary self-healing read for positive transaction
+    /// evidence: corrupt or foreign baseline metadata must remain HOLD.
+    #[cfg(windows)]
+    pub(super) fn native_prior_raw(&self,path:&str)->Result<Option<String>>{
+        ensure!(valid_path(path),"invalid Drive native projection path");
+        let raw:Option<(String,String)>=self.0.query_row(
+            "SELECT id,record FROM baseline WHERE path=?1 COLLATE BINARY",[path],|r|Ok((r.get(0)?,r.get(1)?)))
+            .optional()?;
+        if let Some((id,raw))=raw{
+            let row:Record=serde_json::from_str(&raw)?;
+            check_record(path,&row)?;
+            ensure!(id==row.remote.id,"Drive native projection record ID differs");
+            Ok(Some(raw))
+        }else{Ok(None)}
+    }
+
+    /// Phase-7 native receipt held by the caller throughout this transaction.
+    /// Exact prior raw row CAS, or exact already-projected restart row; never
+    /// adopt another ID, clear a create reservation or auto-repair uncertainty.
+    #[cfg(windows)]
+    pub(super) fn commit_native_projection(&self,path:&str,prior:Option<&str>,row:&Record)->Result<String>{
+        check_record(path,row)?;
+        ensure!(row.local.kind=="file"&&!row.local.file_key.is_empty(),"Drive native projection missing local identity");
+        let raw=serde_json::to_string(row)?;
+        let tx=self.0.unchecked_transaction()?;
+        let current:Option<(String,String)>=tx.query_row(
+            "SELECT id,record FROM baseline WHERE path=?1 COLLATE BINARY",[path],|r|Ok((r.get(0)?,r.get(1)?)))
+            .optional()?;
+        let prefix=format!("{path}/");let upper=format!("{path}0");
+        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM creates WHERE path=?1 OR id=?2 OR (path>=?3 AND path<?4))",
+            params![path,row.remote.id,prefix,upper],|r|r.get::<_,bool>(0))?,
+            "Drive native projection overlaps creation reservation");
+        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM baseline WHERE path>=?1 AND path<?2)",
+            params![prefix,upper],|r|r.get::<_,bool>(0))?,"Drive native file baseline contains descendants");
+        if current.as_ref().is_some_and(|(id,s)|id==&row.remote.id&&s==&raw){
+            // Actual already-projected receipt after an interrupted phase8.
+        }else{
+            ensure!(current.as_ref().map(|(_,s)|s.as_str())==prior,
+                "Drive native projection exact prior baseline differs");
+            if let Some((id,s))=current{
+                ensure!(id==row.remote.id,"Drive native projection remote ID differs");
+                ensure!(tx.execute("UPDATE baseline SET record=?1 WHERE path=?2 COLLATE BINARY AND id=?3 AND record=?4 COLLATE BINARY",
+                    params![raw,path,id,s])?==1,"Drive native projection prior CAS failed");
+            }else{
+                ensure!(tx.execute("INSERT INTO baseline(path,id,record) VALUES(?1,?2,?3)",
+                    params![path,row.remote.id,raw])?==1,"Drive native projection absent row CAS failed");
+            }
+        }
+        tx.commit()?;
+        ensure!(self.native_prior_raw(path)?.as_deref()==Some(raw.as_str()),"Drive native projection durable readback differs");
+        Ok(model::digest(raw.as_bytes()))
+    }
+
     pub(super) fn remove(&self, path: &str) -> Result<()> {
         ensure!(valid_path(path), "invalid Drive removal path");
         self.0
