@@ -6,6 +6,7 @@ fn wps_fod_scope_shortcut_created_during_watch() -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
     let mock = MockWps::start();
     let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let (root, state) = upload_root(&temp);
     eprintln!("Owned live shortcut fixture (retained on failure): {}",temp.path().display());
     let target = temp.path().join("inert-test-target.txt");
@@ -34,7 +35,7 @@ fn wps_fod_scope_shortcut_created_during_watch() -> anyhow::Result<()> {
     let exe_bytes=fs::read(&exe_sample)?;
     anyhow::ensure!(bytes.len()>=76 && bytes[..4]==[76,0,0,0],"invalid Shell link header");
     anyhow::ensure!(exe_bytes.len()>=76 && exe_bytes[..4]==[76,0,0,0],"invalid exe Shell link header");
-    let mut sync=open_upload(&temp,&mock,true);
+    let mut sync=open_upload(&temp,&fixture_family,&mock,true);
     let check=Arc::new(Mutex::new(None::<anyhow::Result<()>>));
     let result=check.clone();
     let active_root=root.clone();

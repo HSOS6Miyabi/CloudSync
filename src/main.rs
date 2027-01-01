@@ -1041,6 +1041,44 @@ fn preflight_direct_workspace(a:&Args)->Result<Option<(cloudsync::processor_fami
     let config=cloudsync::remote_store::Config::read(storage)?;
     Ok(Some(cloudsync::direct::Direct::preflight_family_route(profile,root,state,&config,*initialize,a.enroll_processor_family)?))
 }
+fn preflight_wps_workspace(a:&Args)->Result<Option<(cloudsync::processor_family_gate::RegisteredWorkspaceRoute,cloudsync::remote_store::Config)>>{
+    use cloudsync::processor_family_gate::RegisteredWorkspaceRoute;
+    if let Command::WpsDetach{root,state,storage}=&a.command{
+        ensure!(!a.enroll_processor_family&&!a.transition_cloud_mode,"explicit WPS detach cannot enroll or start another mode transition");
+        let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered WPS detach profile required"))?;
+        let config=cloudsync::remote_store::Config::read(storage)?;
+        config.require_processor_family(ProcessorFamily::CloudSync)?;
+        let route=RegisteredWorkspaceRoute::preflight_registered_mode(profile,root,state,"wps",ProcessorFamily::CloudSync,&config)?;
+        return Ok(Some((route,config)))
+    }
+    let (root,state,storage,may_enroll)=match &a.command{
+        Command::Wps{root,state,storage,seed_only_ephemeral,seed_only_metadata_only,..}=>{
+            if *seed_only_metadata_only{
+                ensure!(!a.enroll_processor_family,"metadata-only WPS preflight cannot enroll");
+                return Ok(None);
+            }
+            (root,state,storage,!*seed_only_ephemeral)
+        },
+        #[cfg(windows)]
+        Command::WpsRestoreObservedOriginal{root,state,storage,..}=>(root,state,storage,false),
+        _=>return Ok(None),
+    };
+    ensure!(!a.enroll_processor_family||(may_enroll&&a.processor_family.as_deref()==Some("cloudsync")),
+        "fresh WPS enrollment requires explicit CloudSync family and ordinary workspace creation");
+    let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered WPS workspace profile required"))?;
+    let config=cloudsync::remote_store::Config::read(storage)?;
+    config.require_processor_family(ProcessorFamily::CloudSync)?;
+    ensure!(config.backend=="wps","WPS workspace requires WPS storage");
+    let cloud=cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files;
+    ensure!(may_enroll||!cloud,"isolated saved-seed/original restore requires ordinary existing workspace");
+    let route=if a.transition_cloud_mode{
+        ensure!(may_enroll&&!a.enroll_processor_family,"WPS cloud mode transition requires an existing normal workspace");
+        RegisteredWorkspaceRoute::preflight_runtime_transition(profile,root,state,"wps",ProcessorFamily::CloudSync,&config,cloud)?
+    }else{
+        RegisteredWorkspaceRoute::preflight(profile,root,state,"wps",cloud,ProcessorFamily::CloudSync,&config,a.enroll_processor_family)?
+    };
+    Ok(Some((route,config)))
+}
 fn preflight_restic_workspace(a:&Args,config:&cloudsync::remote_store::Config,password:&str)->Result<Option<cloudsync::restic::RegisteredWorkspaceRoute>>{
     use cloudsync::restic::RegisteredWorkspaceRoute;
     let Command::Restic{command,..}=&a.command else{return Ok(None)};
@@ -1080,6 +1118,14 @@ fn run()->Result<()>{
     #[cfg(windows)] cloudsync::own_created_objects()?;
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
+    // A pre-signalled paired desktop stop exits before profile admission,
+    // configuration reads or provider activity; ordinary callers cannot opt in.
+    if let Command::Wps{desktop_startup_stop_pipe_handle:Some(handle),once,seed_only_ephemeral,..}=&a.command{
+        ensure!(a.desktop_profile.is_some()&&!*once&&!*seed_only_ephemeral,"startup stop is for a paired desktop WPS watch");
+        cloudsync::wps::startup::install_desktop_stop_handle(*handle)?;
+        if cloudsync::wps::startup::desktop_stop_requested()?{return Ok(())}
+    }
+
     // The first registered-family runtime layer is Restic. Other adapters
     // gain the same explicit flags only with their actual owned entrypoints.
     let (restic_config,native_restic_secret,restic_workspace_route)=if let Command::Restic{storage,command}=&a.command{
@@ -1103,6 +1149,22 @@ fn run()->Result<()>{
         }else if native{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
+        }else if matches!(&a.command,Command::Wps{..}|Command::WpsDetach{..}|Command::WpsSeedOnlyReconcile{..}|
+            Command::WpsInspect{..}|Command::WpsHistory{..}|Command::WpsRecycle{..}|Command::WpsPathHistory{..}|Command::WpsCloudpushProbe{..}){
+            ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"WPS requires CloudSync processor family");
+            ensure!(!a.enroll_processor_family||matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}),"WPS enrollment is ordinary workspace creation only");
+            ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}),"WPS transition requires existing normal workspace");
+        }else if {
+            #[cfg(windows)] {matches!(&a.command,Command::WpsRestoreObservedOriginal{..})}
+            #[cfg(not(windows))] {false}
+        }{
+            ensure!(!a.enroll_processor_family&&!a.transition_cloud_mode&&a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"registered original restore requires existing CloudSync workspace");
+        }else if let Command::StorageTest{storage,..}=&a.command{
+            ensure!(!a.enroll_processor_family&&!a.transition_cloud_mode,"transport test cannot enroll or transition a workspace");
+            if let Some(f)=a.processor_family.as_deref(){
+                let family=if f=="restic"{ProcessorFamily::Restic}else{ProcessorFamily::CloudSync};
+                cloudsync::remote_store::Config::read(storage)?.require_processor_family(family)?;
+            }
         }else{
             ensure!(a.processor_family.is_none()&&!a.enroll_processor_family&&!a.transition_cloud_mode,
                 "this runtime has not yet adopted explicit registered processor-family arguments");
@@ -1110,6 +1172,7 @@ fn run()->Result<()>{
         (None,None,None)
     };
     let native_workspace_route=preflight_native_workspace(&a)?;
+    let mut wps_workspace_route=preflight_wps_workspace(&a)?;
     let direct_workspace_route=preflight_direct_workspace(&a)?;
     if matches!(&a.command,Command::DirectS3Route(_)){
         let Command::DirectS3Route(args)=a.command else{unreachable!()};
@@ -1241,13 +1304,6 @@ fn run()->Result<()>{
         Client::validate_connection_options(server,token)?;
         Client::validate_startup_layout(root,state)?;
     }
-    // A pre-signalled paired desktop stop exits before profile admission,
-    // configuration reads or provider activity; ordinary callers cannot opt in.
-    if let Command::Wps{desktop_startup_stop_pipe_handle:Some(handle),once,seed_only_ephemeral,..}=&a.command{
-        ensure!(a.desktop_profile.is_some()&&!*once&&!*seed_only_ephemeral,"startup stop is for a paired desktop WPS watch");
-        cloudsync::wps::startup::install_desktop_stop_handle(*handle)?;
-        if cloudsync::wps::startup::desktop_stop_requested()?{return Ok(())}
-    }
     // Saved native provider cards use read-only probes. Do not initialize workspace
     // placeholder exposure or registration merely to read account/space metadata.
     if let Command::StorageTest{storage,write,saved_card_mode:Some(mode)}=&a.command{
@@ -1256,6 +1312,7 @@ fn run()->Result<()>{
             ensure!(saved_card_test_guard(&config.backend,*write,Some(mode.as_str()))?,"saved-card admission unavailable");
             if config.backend=="onedrive"{return cloudsync::onedrive::Drive::open(&config)?.connection_test(false)}
             if config.backend=="google-drive"{return google_drive_connection_test(&config,*write)}
+            config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
             return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
         }
     }
@@ -1657,9 +1714,7 @@ fn run()->Result<()>{
     let register=|root:&std::path::Path,state:&std::path::Path,mode:&str,cloud:bool|->Result<()>{
         if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.register(profile,root,state,mode,cloud)?;}Ok(())
     };
-    let detached=||->Result<()>{
-        if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.detached(profile)?;}Ok(())
-    };
+
     match a.command{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
@@ -1694,6 +1749,7 @@ fn run()->Result<()>{
         #[cfg(debug_assertions)]
         Command::WpsProbeFolder{personal_space,storage,folder,mode}=>{
             let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
             if personal_space {
                 let group = cloudsync::wps::ops::personal_probe_group(&config, &folder)?;
                 config.options.insert("folders".into(), format!("{group}:0"));
@@ -1725,6 +1781,7 @@ fn run()->Result<()>{
         Command::WpsTestStatus{ref storage,ref name}=>{
             let config=cloudsync::remote_store::Config::read(storage)
                 .map_err(|_|anyhow::anyhow!("WPS test status unknown (configuration unavailable)"))?;
+            config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
             let status=cloudsync::wps::ops::connection_test_status(&config,name)?;
             println!("WPS test status {status}");
             return Ok(());
@@ -1788,9 +1845,11 @@ fn run()->Result<()>{
             if config.backend=="onedrive"{return cloudsync::onedrive::Drive::open(&config)?.connection_test(write)}
             if config.backend=="google-drive"{return google_drive_connection_test(&config,write)}
             if saved_readonly{
-                return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
+                config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
+            return cloudsync::wps::ops::saved_card_readonly_connection_test(&config);
             }
             if config.backend=="wps"{
+                config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
                 cloudsync::wps::ops::connection_test(&config,write)?;
                 return Ok(());
             }
@@ -2036,10 +2095,10 @@ fn run()->Result<()>{
         Command::WpsRestoreObservedOriginal{root,state,storage,path,nonce,receipt_digest,execute}=>{
             ensure!(execute==(nonce.is_some()&&receipt_digest.is_some())&&(execute||nonce.is_none()&&receipt_digest.is_none()),
                 "explicit restore requires both exact reviewed nonce and receipt digest; review supplies neither");
-            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let (route,config)=wps_workspace_route.take().ok_or_else(||anyhow::anyhow!("WPS original restore family route unavailable"))?;
             ensure!(config.backend=="wps"&&!cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files,
                 "original restore requires existing ordinary WPS workspace");
-            let mut sync=cloudsync::wps::WpsSync::open_existing_original_restore(&root,&state,&config)?;
+            let mut sync=cloudsync::wps::WpsSync::open_registered_existing_original_restore(&root,&state,&config,route)?;
             let result=sync.restore_observed_original(&path,nonce.as_deref().unwrap_or(""),receipt_digest.as_deref().unwrap_or(""),execute)?;
             println!("{}",result);Ok(())
         }
@@ -2055,14 +2114,17 @@ fn run()->Result<()>{
                     cloudsync::sync_protocol::emit_auto_repair("config-options","clamped-cli-interval",true,"wps: interval->10");
                 }
                 startup::step(Stage::Options,||{ensure!(interval>=10,"WPS polling interval must be at least 10 seconds");ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");Ok(())})?;
-                let mut config=startup::step(Stage::Configuration,||{
-                    let config=cloudsync::remote_store::Config::read_or_recover(&storage,(!seed_only_ephemeral).then_some(state.as_path()))?;
+                let (mut first_route,config)=startup::step(Stage::Configuration,||{
+                    if let Some((route,config))=wps_workspace_route.take(){return Ok((Some(route),config))}
+                    ensure!(seed_only_metadata_only,"WPS workspace family route unavailable");
+                    let config=cloudsync::remote_store::Config::read(&storage)?;
+                    config.require_processor_family(ProcessorFamily::CloudSync)?;
                     ensure!(config.backend=="wps","WPS sync requires a storage configuration with backend 'wps'");
-                    Ok(config)
+                    Ok((None,config))
                 })?;
-                if !seed_only_ephemeral {
-                    let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
-                }
+                ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"WPS requires CloudSync processor family");
+                ensure!(!a.enroll_processor_family||a.processor_family.as_deref()==Some("cloudsync"),
+                    "fresh WPS enrollment requires explicit --processor-family cloudsync");
                 let cloud=startup::step(Stage::Options,||Ok(cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files))?;
                 startup::desktop_stop_checkpoint()?;
                 let mut sync=if seed_only_ephemeral{
@@ -2072,24 +2134,44 @@ fn run()->Result<()>{
                         let receipt=cloudsync::wps::WpsSync::seed_only_metadata_preflight(&state,&config,&scope)?;
                         println!("WPS SEED ONLY PREFLIGHT {}",receipt);return Ok(())
                     }
-                    cloudsync::wps::WpsSync::open_reported_seed_only_ephemeral(&root,&state,&config,scope)?
+                    ensure!(!a.enroll_processor_family,"saved-seed requires existing registered family");
+                    let route=first_route.take().ok_or_else(||anyhow::anyhow!("existing saved-seed family route unavailable"))?;
+                    cloudsync::wps::WpsSync::open_registered_seed_only_ephemeral(&root,&state,&config,scope,route)?
                 }else{
-                    startup::step(Stage::Registration,||register(&root,&state,"wps",cloud))?;
+                    let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("explicit workspace profile required"))?;
                     let config_cell=std::cell::RefCell::new(config);
-                    let mut s=cloudsync::sync_autorepair::open_with_repair_retry(
+                    let mut s=if a.transition_cloud_mode{
+                        let cfg=config_cell.borrow();
+                        let route=first_route.take().ok_or_else(||anyhow::anyhow!("WPS cloud transition route unavailable"))?;
+                        cloudsync::wps::WpsSync::open_registered_cloud_mode_transition(&root,&state,&cfg,Some(&storage),route,true,pause_hydration)?
+                    }else{cloudsync::sync_autorepair::open_with_repair_retry(
                         "wps",
                         Some(&state),
                         3,
                         ||startup::desktop_stop_requested().unwrap_or(false),
-                        |_|cloudsync::wps::WpsSync::open_reported_with_pause_hydration_and_storage(&root,&state,&config_cell.borrow(),Some(&storage),pause_hydration),
-                        |kind,_err,_attempt|match kind{
+                        |_|{
+                            let cfg=config_cell.borrow();
+                            let route=startup::step(Stage::Registration,||match first_route.take(){
+                                Some(v)=>Ok(v),
+                                None=>cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight(
+                                    profile,&root,&state,"wps",cloud,ProcessorFamily::CloudSync,&cfg,false),
+                            })?;
+                            cloudsync::wps::WpsSync::open_registered(&root,&state,&cfg,Some(&storage),route,true,pause_hydration)
+                        },
+                        |kind,_err,_attempt|{
+                            // Retrying after a failed fresh enrollment is allowed only
+                            // once the exact durable family owner is known. Repair no
+                            // config/session cache before a matching actual owner lease.
+                            let cfg=config_cell.borrow();
+                            let owned=cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight(
+                                profile,&root,&state,"wps",cloud,cloudsync::processor_family::ProcessorFamily::CloudSync,&cfg,false)
+                                .and_then(|route|route.open(&cfg));
+                            drop(cfg);
+                            let Ok((_owner,_verified))=owned else{return false};
+                            match kind{
                             cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
-                                if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
-                                    if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
-                                        *config_cell.borrow_mut()=fresh;
-                                        return !repairs.is_empty();
-                                    }
-                                }
+                                // Explicit revalidation is needed for a changed
+                                // route; do not rewrite its Config in a retry.
                                 false
                             }
                             cloudsync::sync_autorepair::ErrorKind::AuthExpired=>{
@@ -2112,8 +2194,9 @@ fn run()->Result<()>{
                             |cloudsync::sync_autorepair::ErrorKind::CloudProviderOrShellDrift
                             |cloudsync::sync_autorepair::ErrorKind::StaleRemoteCursor=>true,
                             _=>false,
+                        }
                         },
-                    )?;
+                    )?};
                     s.set_storage_config_path(storage.clone());
                     cloudsync::sync_autorepair::save_last_known_good_config(&state,&config_cell.borrow());
                     s
@@ -2128,10 +2211,6 @@ fn run()->Result<()>{
                 if startup::desktop_stop_requested()?{return Ok(())}
                 // A detach.request (or a fallback run without a registered Cloud
                 // Filter root) clears the desktop registration just like native mode.
-                #[cfg(windows)]
-                if cloud&&!cloudsync::cloud::owned_root(&root).map_err(|e|startup::tag(Stage::CloudProvider,e))?{
-                    detached().map_err(|e|startup::tag(Stage::Registration,e))?;
-                }
                 Ok(())
             })();
             if result.as_ref().err().is_some_and(startup::is_desktop_stop){return Ok(())}
@@ -2141,6 +2220,7 @@ fn run()->Result<()>{
         Command::WpsSeedOnlyReconcile{root,state,storage,snapshot,snapshot_sha256,name,bytes,sha256,sha1,blake3,remote_id,remote_version,scope_digest,output}=>{
             let recovered=(||->Result<serde_json::Value>{
                 let config=cloudsync::remote_store::Config::read(&storage)?;
+                config.require_processor_family(ProcessorFamily::CloudSync)?;
                 let readback=match(remote_id,remote_version,scope_digest.as_deref(),output.as_deref()){
                     (None,None,None,None)=>None,
                     (Some(id),Some(version),Some(digest),Some(path)) if id>0&&version>0=>Some((id,version,digest,path)),
@@ -2154,15 +2234,16 @@ fn run()->Result<()>{
                 Err(_)=>{println!("WPS SEED ONLY RECOVERY {}",serde_json::json!({"state":"recovery-unverified","remote_count":"unknown","candidate":null,"pending_preserved":"unverified","business_mutation_requested":false}));Err(anyhow::anyhow!("saved-seed pending recovery was not verified"))}
             }
         }
-        Command::WpsDetach{root,state,storage}=>{
-            let config=cloudsync::remote_store::Config::read(&storage)?;
-            match cloudsync::wps::detach(&root,&state,&config){
-                Ok(())=>{detached()?;cloudsync::sync_protocol::emit_detach_ok();Ok(())}
+        Command::WpsDetach{root,state,..}=>{
+            let (route,config)=wps_workspace_route.take().ok_or_else(||anyhow::anyhow!("registered WPS detach route unavailable"))?;
+            match cloudsync::wps::sync::detach_registered(&root,&state,&config,route){
+                Ok(())=>{cloudsync::sync_protocol::emit_detach_ok();Ok(())}
                 Err(error)=>{cloudsync::sync_protocol::emit_detach_error(&format!("{error:#}"));Err(error)}
             }
         }
   Command::WpsInspect{storage,max_depth,max_nodes,parent_group,parent_id,parent_path}=>{
   let config=cloudsync::remote_store::Config::read(&storage)?;
+  config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
   let value=if parent_group.is_some()||parent_id.is_some()||!parent_path.is_empty(){
     let group=parent_group.ok_or_else(||anyhow::anyhow!("--parent-group is required when --parent-id or --parent-path is given"))?;
     ensure!(parent_id.unwrap_or(0)>=0,"--parent-id must be zero or a positive WPS file id");
@@ -2187,6 +2268,7 @@ fn run()->Result<()>{
   }
   Command::WpsHistory{storage,state,command}=>{
   let config=cloudsync::remote_store::Config::read(&storage)?;
+  config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
   let client=cloudsync::wps::WpsClient::from_config(&config,state.as_deref())?;
   match command{
   WpsHistoryCommand::List{group,file,offset,count}=>{
@@ -2212,6 +2294,7 @@ fn run()->Result<()>{
   }
   Command::WpsRecycle{storage,state,command}=>{
   let config=cloudsync::remote_store::Config::read(&storage)?;
+  config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
   let client=cloudsync::wps::WpsClient::from_config(&config,state.as_deref())?;
   match command{
   WpsRecycleCommand::List{corp_id,group,parent,page_size,max_pages}=>{
@@ -2236,6 +2319,7 @@ fn run()->Result<()>{
   }
   Command::WpsCloudpushProbe{storage,state,protocol}=>{
   let config=cloudsync::remote_store::Config::read(&storage)?;
+  config.require_processor_family(cloudsync::processor_family::ProcessorFamily::CloudSync)?;
   let client=cloudsync::wps::WpsClient::from_config(&config,state.as_deref())?;
   let result=cloudsync::wps::cloudpush::auth_probe(&client,&protocol)?;
   println!("{}",serde_json::to_string(&result)?);

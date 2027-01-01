@@ -332,6 +332,10 @@ impl RegisteredWorkspaceRoute{
  pub fn preflight_registered_mode(profile:&str,root:&std::path::Path,state:&std::path::Path,mode:&str,family:ProcessorFamily,config:&crate::remote_store::Config)->Result<Self>{
   Self::preflight_registered_intent(crate::workspaces::Registry::user()?,profile,root,state,mode,family,&ProcessorRouteSpec::config(config)?,WorkspaceRouteIntent::Maintenance)
  }
+ #[cfg(debug_assertions)]
+ pub(crate) fn preflight_registered_mode_in(registry:crate::workspaces::Registry,profile:&str,root:&std::path::Path,state:&std::path::Path,mode:&str,family:ProcessorFamily,config:&crate::remote_store::Config)->Result<Self>{
+  Self::preflight_registered_intent(registry,profile,root,state,mode,family,&ProcessorRouteSpec::config(config)?,WorkspaceRouteIntent::Maintenance)
+ }
  pub fn preflight_runtime_transition(profile:&str,root:&std::path::Path,state:&std::path::Path,mode:&str,family:ProcessorFamily,config:&crate::remote_store::Config,target_cloud:bool)->Result<Self>{
   Self::preflight_runtime_transition_in(crate::workspaces::Registry::user()?,profile,root,state,mode,family,config,target_cloud)
  }

@@ -25,10 +25,11 @@ fn wps_desktop_reconnect_existing_placeholders() -> anyhow::Result<()> {
     let mock = MockWps::start();
     for i in 1..=ROUNDS { mock.add_file(0, &name(i), &data(i, LEN)); }
     let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp)?;
     let (root, _) = upload_root(&temp);
     eprintln!("Owned desktop reconnect fixture: {}", temp.path().display());
     let (_lease, frames) = wps_repair_pipe::before_open()?;
-    let open = || WpsSync::open_owned_drive_fixture(&temp, &mock.fixture_listener, true, "copy");
+    let open = || WpsSync::open_owned_drive_fixture(&temp,&fixture_family, &mock.fixture_listener, true, "copy");
     let run_round = |round: u32| -> anyhow::Result<()> {
         let path = root.join("Team").join(name(round));
         if round > 0 {

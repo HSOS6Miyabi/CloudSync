@@ -405,6 +405,7 @@ mod large_progress {
             cloud::ensure_plain_tree(dir)?;
         }
         let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp)?;
         eprintln!("Private large fixture: {}", temp.path().display());
         let (root, state) = upload_root(&temp);
         let ids = || -> Result<_> {
@@ -438,7 +439,7 @@ mod large_progress {
         }
         .start()?;
         let mut watcher =
-            WpsSync::open_owned_visual_transfer_fixture(&temp, &mock.fixture_listener)?;
+            WpsSync::open_owned_visual_transfer_fixture(&temp,&fixture_family, &mock.fixture_listener)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             watcher.set_transfer_limits(cloudsync::transfer::Limits::default())?;
             watcher.sync(true)?;

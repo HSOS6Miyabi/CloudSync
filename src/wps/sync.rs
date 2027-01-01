@@ -1523,6 +1523,8 @@ type PriorLeaves<'a> = std::cell::OnceCell<std::collections::HashMap<(i64, i64),
 
 pub struct WpsSync {
     w: Workspace,
+    processor_family:crate::processor_family_gate::VerifiedProcessorFamily,
+    family_config:Config,
     file_parallelism: usize,
     extension_rules: crate::extension_rules::SuffixRules,
     reloader: crate::storage_transforms::TransformReloader,
@@ -2861,9 +2863,95 @@ pub enum OwnedSyncFixture<'a> {
     ReportedSecond,
 }
 
+enum WpsFamilyAdmission {
+    Registered(crate::processor_family_gate::RegisteredWorkspaceRoute),
+    Transition(crate::processor_family_gate::RegisteredWorkspaceRoute),
+    #[cfg(debug_assertions)]
+    OwnedFixture(Workspace,crate::processor_family_gate::VerifiedProcessorFamily),
+}
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub struct OwnedWpsFixtureFamily{
+    registry:crate::workspaces::Registry,
+    owner:PathBuf,
+    fresh:std::sync::Mutex<bool>,
+    transition:std::sync::Mutex<Option<bool>>,
+}
+#[cfg(debug_assertions)]
+impl OwnedWpsFixtureFamily{
+    pub fn new(temp:&tempfile::TempDir)->Result<Self>{
+        Ok(Self{registry:crate::workspaces::Registry::owned_fixture(temp)?,
+            owner:temp.path().canonicalize()?,fresh:std::sync::Mutex::new(true),transition:std::sync::Mutex::new(None)})
+    }
+    /// Explicit synthetic fixture mode change, not a fallback on a failed
+    /// ordinary reopen. The shared registered owner must already exist.
+    pub fn request_cloud_mode_transition(&self,target_cloud:bool)->Result<()>{
+        ensure!(!*self.fresh.lock().map_err(|_|anyhow::anyhow!("fixture enrollment mutex poisoned"))?,"fixture must first enroll");
+        let mut next=self.transition.lock().map_err(|_|anyhow::anyhow!("fixture transition mutex poisoned"))?;
+        ensure!(next.is_none(),"fixture transition already requested");
+        *next=Some(target_cloud);Ok(())
+    }
+    #[doc(hidden)]
+    pub fn detach_registered_fixture(&self,temp:&tempfile::TempDir,root:&Path,state:&Path,config:&Config)->Result<()>{
+        ensure!(temp.path().canonicalize()?==self.owner&&! *self.fresh.lock().map_err(|_|anyhow::anyhow!("fixture enrollment mutex poisoned"))?,"fixture must hold existing registered authority");
+        let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_registered_mode_in(
+            self.registry.clone(),"fixture",root,state,"wps",crate::processor_family::ProcessorFamily::CloudSync,config)?;
+        detach_registered(root,state,config,route)
+    }
+    fn admission(&self,temp:&tempfile::TempDir,root:&Path,state:&Path,config:&Config)->Result<WpsFamilyAdmission>{
+        ensure!(temp.path().canonicalize()?==self.owner,
+            "owned WPS fixture root changed");
+        for path in [root,state] {
+            let existing=path.ancestors().find(|p|p.exists()).context("fixture ancestor missing")?;
+            ensure!(existing.canonicalize()?.starts_with(&self.owner),
+                "WPS fixture path outside explicit owner");
+        }
+        let cloud=Options::from_config(config)?.cloud_files;
+        let mut fresh=self.fresh.lock().map_err(|_|anyhow::anyhow!("fixture enrollment mutex poisoned"))?;
+        if let Some(target)=self.transition.lock().map_err(|_|anyhow::anyhow!("fixture transition mutex poisoned"))?.take(){
+            ensure!(!*fresh&&target==cloud,"fixture explicit mode transition differs");
+            let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_runtime_transition_in(
+                self.registry.clone(),"fixture",root,state,"wps",crate::processor_family::ProcessorFamily::CloudSync,config,target)?;
+            return Ok(WpsFamilyAdmission::Transition(route))
+        }
+        let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_in(
+            self.registry.clone(),"fixture",root,state,"wps",cloud,
+            crate::processor_family::ProcessorFamily::CloudSync,config,*fresh)?;
+        let (workspace,verified)=route.open(config)?;
+        *fresh=false;
+        Ok(WpsFamilyAdmission::OwnedFixture(workspace,verified))
+    }
+}
 impl WpsSync {
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn open_test_registered(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,root:&Path,state:&Path,config:&Config)->Result<Self>{
+        let admission=family.admission(temp,root,state,config)?;
+        Self::open_staged_inner_with_storage(root,state,config,None,false,crate::pause_hydration::Policy::Allow,
+            None,None,false,Some(admission))
+    }
     pub fn open(root: &Path, state: &Path, config: &Config) -> Result<Self> {
         Self::open_staged(root,state,config,false,crate::pause_hydration::Policy::Allow,None)
+    }
+    /// Host runtime admission. A route is constructed by the common registry
+    /// authority before Workspace creation/open; the same held workspace
+    /// enters WPS. Standalone wps365-sdk remains independent of host profiles.
+    pub fn open_registered(root:&Path,state:&Path,config:&Config,storage:Option<&Path>,
+        route:crate::processor_family_gate::RegisteredWorkspaceRoute,reporting:bool,
+        policy:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_staged_inner_with_storage(root,state,config,storage,reporting,policy,None,None,false,Some(WpsFamilyAdmission::Registered(route)))
+    }
+    /// A mode change is a separately typed existing-owner action. It
+    /// cannot alter the immutable preprocessing family or enroll an owner.
+    pub fn open_registered_cloud_mode_transition(root:&Path,state:&Path,config:&Config,storage:Option<&Path>,
+        route:crate::processor_family_gate::RegisteredWorkspaceRoute,reporting:bool,
+        policy:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_staged_inner_with_storage(root,state,config,storage,reporting,policy,None,None,false,Some(WpsFamilyAdmission::Transition(route)))
+    }
+    pub fn open_registered_seed_only_ephemeral(root:&Path,state:&Path,config:&Config,scope:SeedOnlyScope,
+        route:crate::processor_family_gate::RegisteredWorkspaceRoute)->Result<Self>{
+        Self::open_staged_inner_with_storage(root,state,config,None,true,crate::pause_hydration::Policy::Allow,
+            Some(scope),None,false,Some(WpsFamilyAdmission::Registered(route)))
     }
     /// Normal desktop CLI startup: publish fixed phases, never provider text.
     pub fn open_reported(root:&Path,state:&Path,config:&Config)->Result<Self>{
@@ -2873,7 +2961,7 @@ impl WpsSync {
         Self::open_staged(root,state,config,true,policy,None)
     }
     pub fn open_reported_with_pause_hydration_and_storage(root:&Path,state:&Path,config:&Config,storage:Option<&Path>,policy:crate::pause_hydration::Policy)->Result<Self>{
-        Self::open_staged_inner_with_storage(root,state,config,storage,true,policy,None,None,false)
+        Self::open_staged_inner_with_storage(root,state,config,storage,true,policy,None,None,false,None)
     }
     /// Explicit owned ordinary-file, one-pass saved-seed test operation.
     pub fn open_reported_seed_only_ephemeral(root:&Path,state:&Path,config:&Config,scope:SeedOnlyScope)->Result<Self>{
@@ -2900,10 +2988,10 @@ impl WpsSync {
     }
     // The integration fixture uses only its own TempDir and retained
     // listener. No user-supplied config, existing profile, or session cache.
-    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn open_owned_loopback_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener)->Result<Self>{
-        Self::open_owned_sync_fixture(temp,listener,OwnedSyncFixture::Ordinary)
+    pub fn open_owned_loopback_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener)->Result<Self>{
+        Self::open_owned_sync_fixture(temp,family,listener,OwnedSyncFixture::Ordinary)
     }
     /// Debug owned-loopback regression only: construct the real former
     /// private archive layout for an already observed synthetic pending row.
@@ -2911,9 +2999,9 @@ impl WpsSync {
     /// or production upload archive writer is introduced.
     #[cfg(all(windows,debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn fixture_make_legacy_unknown_archive(temp:&tempfile::TempDir,listener:&std::net::TcpListener,path:&str,data:&[u8])->Result<String>{
+    pub fn fixture_make_legacy_unknown_archive(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,path:&str,data:&[u8])->Result<String>{
         use std::io::Write;
-        let mut sync=Self::open_owned_loopback_fixture(temp,listener)?;
+        let mut sync=Self::open_owned_loopback_fixture(temp,family,listener)?;
         sync.w.verify()?;
         ensure!(model::valid_path(path)&&!data.is_empty()&&data.len()<=1024*1024,"legacy fixture source extent invalid");
         let (id,hash,size,group,parent,expected_id,expected_ver):(String,String,u64,i64,i64,i64,i64)=sync.db.query_row(
@@ -2972,21 +3060,21 @@ impl WpsSync {
         Ok((root,state))
     }
 
-    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn open_owned_internal_drive_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener)->Result<Self>{
+    pub fn open_owned_internal_drive_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener)->Result<Self>{
         let root=temp.path().join("workspace");
         fs::create_dir_all(&root)?;
         let state=root.join(model::WORK).join(model::INTERNAL_INDEX);
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"drive".into()),("cloud_files".into(),"true".into())]),credentials:BTreeMap::new()};
         let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?;
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
+        Self::open_staged_inner_with_storage(&root,&state,&config,None,false,crate::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,&root,&state,&config)?))
     }
 
-    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn open_owned_selected_folder_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,group:i64,folder:i64)->Result<Self>{
+    pub fn open_owned_selected_folder_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,group:i64,folder:i64)->Result<Self>{
         ensure!(group>0&&folder>0,"invalid selected folder fixture");
         let (root,state)=Self::owned_sync_paths(temp,true)?;
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"wps".into(),options:BTreeMap::from([
@@ -2994,23 +3082,23 @@ impl WpsSync {
             ("cloud_files".into(),"true".into()),("delete_remote".into(),"false".into()),
             ("delete_local".into(),"false".into())]),credentials:BTreeMap::new()};
         let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?;
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
+        Self::open_staged_inner_with_storage(&root,&state,&config,None,false,crate::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,&root,&state,&config)?))
     }
 
-    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn open_owned_drive_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,cloud:bool,policy:&str)->Result<Self>{
-        Self::open_owned_drive_inner(temp,listener,cloud,policy,false)
+    pub fn open_owned_drive_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,cloud:bool,policy:&str)->Result<Self>{
+        Self::open_owned_drive_inner(temp,family,listener,cloud,policy,false)
     }
 
-    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn open_owned_visual_transfer_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener)->Result<Self>{
-        Self::open_owned_drive_inner(temp,listener,true,"copy",true)
+    pub fn open_owned_visual_transfer_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener)->Result<Self>{
+        Self::open_owned_drive_inner(temp,family,listener,true,"copy",true)
     }
 
-    #[cfg(feature="owned-wps-loopback-fixture")]
-    fn open_owned_drive_inner(temp:&tempfile::TempDir,listener:&std::net::TcpListener,cloud:bool,policy:&str,visual:bool)->Result<Self>{
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
+    fn open_owned_drive_inner(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,cloud:bool,policy:&str,visual:bool)->Result<Self>{
         ensure!(matches!(policy,"copy"|"local"|"remote"|"latest"),"unknown fixture conflict policy");
         let (root,state)=Self::owned_sync_paths(temp,cloud)?;
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"wps".into(),options:BTreeMap::from([
@@ -3018,12 +3106,12 @@ impl WpsSync {
             ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
         let client=if visual{WpsClient::from_owned_visual_transfer_fixture(listener)?}
             else{WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?};
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
+        Self::open_staged_inner_with_storage(&root,&state,&config,None,false,crate::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,&root,&state,&config)?))
     }
 
-    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn open_owned_sync_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,mode:OwnedSyncFixture<'_>)->Result<Self>{
+    pub fn open_owned_sync_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,mode:OwnedSyncFixture<'_>)->Result<Self>{
         let (root,state)=Self::owned_sync_paths(temp,false)?;
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),"100:200".into()),
@@ -3048,16 +3136,16 @@ impl WpsSync {
         if reporting {
             for key in ["delete_remote","delete_local","cloud_files"] {config.options.insert(key.into(),"false".into());}
         }
-        let mut sync=Self::open_staged_inner(&root,&state,&config,reporting,crate::pause_hydration::Policy::Allow,None,Some(client),false)?;
+        let mut sync=Self::open_staged_inner_with_storage(&root,&state,&config,None,reporting,crate::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,&root,&state,&config)?))?;
         sync.namespace_fixture_fault=namespace_fixture_fault;
         Ok(sync)
     }
     // Explicit fresh owned-loopback test only. Unlike the historical fixture,
     // this selects one exact observed dedicated folder and disables both
     // deletion directions and Files On-Demand. Normal account entry unchanged.
-    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
     #[doc(hidden)]
-    pub fn open_owned_fresh_scope_loopback_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener,folder:i64,name:&str)->Result<Self>{
+    pub fn open_owned_fresh_scope_loopback_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,folder:i64,name:&str)->Result<Self>{
         let suffix=name.strip_prefix("CloudSync-Test-").context("WPS fixture dedicated folder name invalid")?;
         ensure!(folder>0&&folder!=200&&suffix.len()==32&&suffix.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
             "WPS fixture dedicated folder identity invalid");
@@ -3088,12 +3176,12 @@ impl WpsSync {
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),format!("100:{folder}")),
             ("delete_remote".into(),"false".into()),("delete_local".into(),"false".into()),("cloud_files".into(),"false".into())]),credentials:BTreeMap::new()};
-        Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
+        Self::open_staged_inner_with_storage(&root,&state,&config,None,false,crate::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,&root,&state,&config)?))
     }
     fn open_staged_inner(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>,original_restore_only:bool)->Result<Self>{
-        Self::open_staged_inner_with_storage(root,state,config,None,reporting,pause_hydration,seed_only_scope,fixture_client,original_restore_only)
+        Self::open_staged_inner_with_storage(root,state,config,None,reporting,pause_hydration,seed_only_scope,fixture_client,original_restore_only,None)
     }
-    fn open_staged_inner_with_storage(root:&Path,state:&Path,config:&Config,storage_path:Option<&Path>,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>,original_restore_only:bool)->Result<Self>{
+    fn open_staged_inner_with_storage(root:&Path,state:&Path,config:&Config,storage_path:Option<&Path>,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>,original_restore_only:bool,route:Option<WpsFamilyAdmission>)->Result<Self>{
         let seed_only_ephemeral=seed_only_scope.is_some();
         ensure!(fixture_client.is_none()||!seed_only_ephemeral,"WPS fixture cannot use saved-seed mode");
         use super::startup::{self,Stage,Code};
@@ -3103,7 +3191,21 @@ impl WpsSync {
         enter(Stage::Options)?;
         ensure!(config.backend == "wps", "WPS sync requires backend 'wps'");
         config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        let route=route.context("WPS workspace requires explicit registered processor-family authority")?;
         let options = Options::from_config(config)?;
+        match &route{
+            WpsFamilyAdmission::Registered(route)=>route.require_requested(root,state,"wps",options.cloud_files,crate::processor_family::ProcessorFamily::CloudSync)?,
+            WpsFamilyAdmission::Transition(route)=>{
+                ensure!(!seed_only_ephemeral&&!original_restore_only,"special existing-only operation cannot transition cloud mode");
+                route.require_requested_transition(root,state,"wps",options.cloud_files,crate::processor_family::ProcessorFamily::CloudSync)?;
+            }
+            #[cfg(debug_assertions)]
+            WpsFamilyAdmission::OwnedFixture(workspace,verified)=>{
+                ensure!(!seed_only_ephemeral&&!original_restore_only&&workspace.root==std::path::absolute(root)?.canonicalize()?
+                    &&workspace.state==std::path::absolute(state)?.canonicalize()?,"fixture owner workspace mismatch");
+                verified.require_config(config)?;
+            }
+        }
         // Explicit active mode is presently rejected by the parser before
         // auth. Never manufacture capability from this requested string.
         let explicit_local_recycle_requested=config.options.get("delete_local_mode").is_some_and(|v|v=="recycle");
@@ -3124,13 +3226,30 @@ impl WpsSync {
         // Seed and explicit restore must qualify their existing owners before index access.
         if !seed_only_ephemeral&&!original_restore_only{preflight_local_root(root,state)?;}
         #[cfg(windows)]
-        let (w,seed_only_owner)=if seed_only_ephemeral{
+        let (w,processor_family,seed_only_owner,mode_transition)=if seed_only_ephemeral{
             let (workspace,owner)=Workspace::open_existing_wps_seed_only(root,state)?;
             ensure!(!cloud::owned_root(&workspace.root)?,"saved-seed test cannot use a Cloud Filter root");
-            (workspace,Some(owner))
-        }else{(Workspace::open(root,state)?,None)};
+            let WpsFamilyAdmission::Registered(route)=route else {bail!("saved-seed requires existing registered route")};
+            let (w,family)=route.verify_existing(workspace,config)?;
+            (w,family,Some(owner),None)
+        }else{
+            let (w,family,transition)=match route{
+                WpsFamilyAdmission::Registered(route)=>{let (w,v)=route.open(config)?;(w,v,None)},
+                WpsFamilyAdmission::Transition(route)=>{let(w,v,t)=route.open_for_runtime_transition(config,options.cloud_files)?;(w,v,Some(t))},
+                #[cfg(debug_assertions)]
+                WpsFamilyAdmission::OwnedFixture(workspace,verified)=>(workspace,verified,None),
+            };
+            (w,family,None,transition)
+        };
         #[cfg(not(windows))]
-        let w=Workspace::open(root,state)?;
+        let (w,processor_family)=match route{
+            WpsFamilyAdmission::Registered(route)=>route.open(config)?,
+            WpsFamilyAdmission::Transition(_)=>bail!("Windows Cloud Files mode transition requires Windows"),
+            #[cfg(debug_assertions)]
+            WpsFamilyAdmission::OwnedFixture(workspace,verified)=>(workspace,verified),
+        };
+        processor_family.cloudsync()?;
+        processor_family.require_config(config)?;
         if original_restore_only{
             ensure!(!seed_only_ephemeral&&!options.cloud_files&&fixture_client.is_none(),"invalid original restore opening mode");
             let db=w.state.join("wps-sync.db");
@@ -3394,6 +3513,14 @@ impl WpsSync {
             cloud::ensure_plain_tree(&w.root)?;
             cloud::unregister(&w.root)?;
         }
+        #[cfg(windows)]
+        if let Some(transition)=mode_transition{
+            // No promotion of an unavailable-provider fallback. The shared
+            // commit independently checks exact same owner/current CF+Explorer
+            // identity or a genuinely plain tree after unregister.
+            ensure!(!options.cloud_files||provider.is_some(),"requested Cloud Files transition unavailable; prior registration retained");
+            transition.commit(&w,&processor_family,config)?;
+        }
         // Newly registered CFAPI root can become local-excluded only after
         // provider startup. Refresh the exact owner proof before first upload.
         if !seed_only_ephemeral&&provider.is_some(){
@@ -3410,7 +3537,7 @@ impl WpsSync {
         }
         let reloader = crate::storage_transforms::TransformReloader::new(w.state.clone(), None);
         let discovered_codecs = crate::storage_transforms::DiscoveredCodecs::load(&w.state);
-        let mut out=Self { w, db, client, options, explicit_local_recycle_requested, track_original_recovery, restore_returned_original,
+        let mut out=Self { w, processor_family, family_config:config.clone(), db, client, options, explicit_local_recycle_requested, track_original_recovery, restore_returned_original,
             extension_rules: crate::extension_rules::worker().clone(),
             reloader,
             badges: crate::storage_transforms::ExplorerBadgeCache::default(),
@@ -3702,6 +3829,8 @@ impl WpsSync {
             return Ok(false);
         };
         let cfg = &prepared.config;
+        self.processor_family.require_config(cfg)?;
+        self.processor_family.cloudsync()?;
         let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
         let credentials = cfg.credentials.clone();
         let backend = cfg.backend.clone();
@@ -6873,7 +7002,13 @@ impl WpsSync {
     /// Existing-only ordinary workspace admission for explicit observed-original
     /// recovery. No register/attach or Files-On-Demand connection is started.
     #[cfg(windows)]
-    pub fn open_existing_original_restore(root:&Path,state:&Path,config:&Config)->Result<Self>{
+    pub fn open_existing_original_restore(_root:&Path,_state:&Path,_config:&Config)->Result<Self>{
+        bail!("WPS original restoration requires an explicitly verified existing family route")
+    }
+    #[cfg(windows)]
+    pub fn open_registered_existing_original_restore(root:&Path,state:&Path,config:&Config,
+        route:crate::processor_family_gate::RegisteredWorkspaceRoute)->Result<Self>{
+        route.require_existing()?;
         ensure!(root.is_absolute()&&state.is_absolute()&&!Options::from_config(config)?.cloud_files,
             "WPS original restore requires existing ordinary absolute workspace");
         for p in [root,state]{crate::managed_local_security::ordinary(p,true)?;crate::managed_local_security::local_ntfs(p)?;}
@@ -6894,7 +7029,7 @@ impl WpsSync {
             let _=seed_only_source_identity(&held)?;seed_only_held_path_matches(&held,&p.canonicalize()?)?;leases.push(held);
         }
         ensure!(!cloud::owned_root(root)?,"WPS original restore cannot open Cloud Filter workspace");
-        let mut sync=Self::open_staged_inner(root,state,config,true,crate::pause_hydration::Policy::Allow,None,None,true)?;
+        let mut sync=Self::open_staged_inner_with_storage(root,state,config,None,true,crate::pause_hydration::Policy::Allow,None,None,true,Some(WpsFamilyAdmission::Registered(route)))?;
         // The actual Workspace's original two exclusive lock handles are
         // independently qualified against their names; retain this owner
         // plus the DB's earlier genuine read lease for the whole operation.
@@ -7542,8 +7677,15 @@ impl WpsSync {
     fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()> {
         require_resolved_journals(&self.db)?;
         let root = self.w.root.clone();
+        let config=if let Some(path)=self.reloader.storage_path(){
+            Config::read(path)?
+        }else{self.family_config.clone()};
+        self.processor_family.require_config(&config)?;
+        let transition=self.processor_family.begin_configured_detach(&self.w,&config)?;
         if self.provider.is_none() && !cloud::owned_root(&root)? {
-            bail!("Cloud Filter is not connected");
+            cloud::finish_machine_terminal_if_plain(&root)?;
+            if let Some(transition)=transition{transition.commit(&self.w,&self.processor_family,&config)?;}
+            return Ok(())
         }
         if self.provider.is_none() {
             self.provider = Some(WpsCloud::start_with_pause_hydration_and_state(&root,self.client.clone(),reject,Some(self.w.state.clone())).context("connect WPS Files On-Demand provider for detach")?);
@@ -7561,6 +7703,7 @@ impl WpsSync {
         cloud::revert_tree(&root, false).context("restore local WPS files")?;
         cloud::ensure_plain_tree(&root)?;
         cloud::unregister(&root).context("remove CloudSync sync root registration")?;
+        if let Some(transition)=transition{transition.commit(&self.w,&self.processor_family,&config)?;}
         Ok(())
     }
 
@@ -7701,7 +7844,11 @@ impl WpsSync {
                                 crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
                                     if let Some(path) = self.reloader.storage_path().map(Path::to_path_buf) {
                                         if let Ok(mut cfg) = Config::read(&path) {
-                                            let _ = crate::sync_autorepair::auto_repair_storage_config(&path, Some(&self.w.state), &mut cfg);
+                                            self.processor_family.require_config(&cfg)?;
+                                            // An ordinary family-owned workspace cannot use the old
+                                            // unqualified index-only external-config rewrite. The
+                                            // owned shared repair transaction is a separate capability.
+                                            eprintln!("WPS config repair requires owned external-config intent; no legacy rewrite");
                                         }
                                     }
                                     let _ = self.reload_transforms_if_changed();
@@ -8437,6 +8584,7 @@ pub fn clear_reviewed_pending_reconciliation(
 /// uses the same account / folder selection and transform bindings as sync;
 /// it never accepts an arbitrary remote object id.
 pub struct WpsPathHistory {
+    workspace:Workspace,
     client: WpsClient,
     group: i64,
     file: i64,
@@ -8699,7 +8847,9 @@ impl WpsPathHistory {
         let root = &registration.workspace.root;
         let state = &registration.workspace.state;
         ensure!(root.join(model::WORK).is_dir(), "WPS workspace metadata is unavailable");
-        let w = Workspace::open_shared(root, state)?;
+        let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_shared_existing(
+            profile,root,state,"wps",crate::processor_family::ProcessorFamily::CloudSync,config)?;
+        let w=route.open_shared_existing(config)?;
         ensure!(
             model::file_key(root, &fs::symlink_metadata(root)?) == registration.workspace.root_id()
                 && model::file_key(state, &fs::symlink_metadata(state)?) == registration.workspace.state_id(),
@@ -8753,7 +8903,7 @@ impl WpsPathHistory {
         // Authenticate using the existing configured application's normal client,
         // then verify the same non-secret account/scope binding as WpsSync.
         let options = Options::from_config(config)?;
-        let client = WpsClient::from_config(config, Some(state))?;
+        let client = WpsClient::from_config_with_readonly_session_cache_and_secret_resolver(config,state,|_,_|Ok(None))?;
         let info = client.authenticate_for_bound_sync().context("sign in to WPS")?;
         let spaces = client.list_spaces().context("list WPS spaces")?;
         let mut roots = resolve_roots(config, &options, &spaces, &client)?;
@@ -8768,11 +8918,12 @@ impl WpsPathHistory {
             &binding, profile, registration.workspace.root_id(), registration.workspace.state_id(),
             &registration.relative, row.group_id, row.remote_id, &current_transform,
         ))?);
-        Ok(Self {client, group:row.group_id, file:row.remote_id, relative:registration.relative,
+        Ok(Self {workspace:w,client, group:row.group_id, file:row.remote_id, relative:registration.relative,
             selection:selected_binding, _profile_lease:lease})
     }
 
     pub fn list(&self) -> Result<serde_json::Value> {
+        self.workspace.verify()?;
         let histories = self.client.list_histories(self.group, self.file, 0, 50)?;
         ensure!(histories.iter().all(|h| (h.groupid == 0 || h.groupid == self.group)
             && (h.fileid == 0 || h.fileid == self.file)), "WPS history identity mismatch");
@@ -8789,6 +8940,7 @@ impl WpsPathHistory {
         self.download_copy_with_reserve(expected,version,output,HistoryCopyReserve::default())
     }
     pub fn download_copy_with_reserve(&self, expected: &str, version: i64, output: &Path, reserve:HistoryCopyReserve) -> Result<()> {
+        self.workspace.verify()?;
         ensure!(expected == self.selection && version > 0, "The selected WPS file or version changed; open its history again");
         ensure!(!output.exists(), "Choose a new filename to preserve existing data.");
         let output_parent=output.parent().context("Choose an existing folder outside synchronized workspaces")?;verify_history_local_path(output_parent,false)?;let parent=output_parent.canonicalize()?;
@@ -8857,31 +9009,45 @@ pub(crate) fn check_removal_journals(state:&Path)->Result<()> {
 /// configured WPS client to hydrate online-only files, then reverts every
 /// placeholder and removes the registration. If the root is already plain the
 /// command succeeds; foreign/unregistered reparse points still fail explicitly.
-pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
-    ensure!(config.backend == "wps", "WPS detach requires a storage configuration with backend 'wps'");
+pub fn detach(_root:&Path,_state:&Path,_config:&Config)->Result<()>{
+    bail!("WPS detach requires explicit existing registered processor-family owner")
+}
+pub fn detach_registered(root:&Path,state:&Path,config:&Config,
+    route:crate::processor_family_gate::RegisteredWorkspaceRoute)->Result<()>{
     config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+    route.require_existing()?;
+    route.require_requested_registered_mode(root,state,"wps",crate::processor_family::ProcessorFamily::CloudSync)?;
     #[cfg(not(windows))]
-    {
-        let _ = (root, state, config);
-        anyhow::bail!("WPS Files On-Demand requires Windows");
-    }
+    {let _=route;bail!("WPS Files On-Demand requires Windows")}
     #[cfg(windows)]
     {
-        let root = root.canonicalize().context("open WPS sync root")?;
-        ensure!(root.is_dir(), "WPS sync root must be a directory");
-        let state=state.canonicalize().context("open WPS detach index")?;
-        // Standalone CLI callers may have no desktop lease. Keep both
-        // exclusive locks through hydration, reversion and unregistration.
-        let locks=crate::workspaces::Registry::lock_detach_pair(&root,&state)?;
-        check_removal_journals(&state)?;
-        if locks.unstarted || !cloud::owned_root(&root)? {
-            return cloud::finish_machine_terminal_if_plain(&root);
-        }
-        let config=config.clone();
-        let provider=WpsCloud::start_for_detach(&root,move||open_detach_client(&state,&config))
-            .context("connect WPS Files On-Demand provider for detach")?;
-        detach_with_provider(&root,provider)
+        let (w,verified)=route.open(config)?;
+        verified.cloudsync()?;verified.require_config(config)?;
+        let transition=verified.begin_configured_detach(&w,config)?;
+        detach_held_workspace(&w,config)?;
+        if let Some(transition)=transition{transition.commit(&w,&verified,config)?;}
+        Ok(())
     }
+}
+/// Detach a workspace whose actual exclusive owner has already been
+/// acquired by the shared family admission route. Never obtain another
+/// independent lock pair or treat a missing registration as fresh.
+#[cfg(windows)]
+pub(crate) fn detach_held_workspace(w:&Workspace,config:&Config)->Result<()>{
+    ensure!(config.backend=="wps","WPS detach requires backend 'wps'");
+    w.verify()?;
+    check_removal_journals(&w.state)?;
+    if !cloud::owned_root(&w.root)?{
+        cloud::finish_machine_terminal_if_plain(&w.root)?;
+        w.verify()?;
+        return Ok(())
+    }
+    let state=w.state.clone();
+    let config=config.clone();
+    let provider=WpsCloud::start_for_detach(&w.root,move||open_detach_client(&state,&config))
+        .context("connect WPS Files On-Demand provider for detach")?;
+    detach_with_provider(&w.root,provider)?;
+    w.verify()
 }
 #[cfg(windows)]
 fn open_detach_client(state:&Path,config:&Config)->Result<Arc<WpsClient>>{

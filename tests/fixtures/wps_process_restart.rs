@@ -43,6 +43,7 @@ fn interrupt_after_ack() -> ! {
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
     let mut sync = WpsSync::open_owned_sync_fixture(
         &h.temp,
+        &h.family,
         &h.server.fixture_listener,
         OwnedSyncFixture::RemoteDeleteSettlementFailure,
     )

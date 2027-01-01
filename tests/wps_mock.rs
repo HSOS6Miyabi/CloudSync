@@ -2331,6 +2331,7 @@ fn handle_delete(st: &mut MockState, req: &HttpRequest, group: i64) -> Result<Ht
 // ---------------------------------------------------------------------------
 
 struct Harness {
+    family:cloudsync::wps::sync::OwnedWpsFixtureFamily,
     server: MockWps,
     temp: TempDir,
     root: PathBuf,
@@ -2368,7 +2369,8 @@ impl Harness {
         options.insert("delete_local".into(), "true".into());
         options.insert("cookie".into(), INITIAL_COOKIE.into());
         let config = Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
-        Self { server, temp, root, state, config }
+        let family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).expect("explicit isolated WPS fixture registry");
+        Self { family, server, temp, root, state, config }
     }
 
     fn config_with_folders(&self, folders: &str) -> Config {
@@ -2378,13 +2380,13 @@ impl Harness {
     }
 
     fn open(&self) -> WpsSync {
-        WpsSync::open(&self.root, &self.state, &self.config).expect("WpsSync::open with local mock server")
+        WpsSync::open_test_registered(&self.temp,&self.family,&self.root,&self.state,&self.config).expect("WpsSync::open with local mock server")
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
     fn open_parallel_no_rapid(&self) -> WpsSync {
         state_lock(&self.server.state).current_kso = Some("fixture-fixed".into());
-        WpsSync::open_owned_sync_fixture(&self.temp, &self.server.fixture_listener, OwnedSyncFixture::OrdinaryNoRapid)
+        WpsSync::open_owned_sync_fixture(&self.temp, &self.family, &self.server.fixture_listener, OwnedSyncFixture::OrdinaryNoRapid)
             .expect("open owned parallel-transfer WPS fixture without rapid lookup")
     }
 
@@ -2396,7 +2398,7 @@ impl Harness {
     }
 
     fn try_open(&self, config: &Config) -> anyhow::Result<WpsSync> {
-        WpsSync::open(&self.root, &self.state, config)
+        WpsSync::open_test_registered(&self.temp,&self.family,&self.root,&self.state,config)
     }
 
     fn write_local(&self, relative: &str, bytes: &[u8]) {
@@ -2668,7 +2670,7 @@ fn check_wps_root_replacement(legacy: bool) {
     reset_requests(&h);
     // The owned listener also permits actual delete submissions to the mock.
     #[cfg(feature="owned-wps-loopback-fixture")]
-    let reopened = WpsSync::open_owned_loopback_fixture(&h.temp, &h.server.fixture_listener);
+    let reopened = WpsSync::open_owned_loopback_fixture(&h.temp, &h.family, &h.server.fixture_listener);
     #[cfg(not(feature="owned-wps-loopback-fixture"))]
     let reopened = h.try_open(&h.config);
     let error = match reopened {
@@ -2745,9 +2747,10 @@ fn wps_host_root_fresh_index_follows_directory_rename() {
     sync_ok(&h, &mut h.open());
     let moved = h.temp.path().join("renamed");
     fs::rename(&h.root, &moved).unwrap();
-    sync_ok(&h, &mut WpsSync::open(&moved, &h.state, &h.config).unwrap());
+    assert!(WpsSync::open_test_registered(&h.temp,&h.family,&moved,&h.state,&h.config).is_err(),
+        "a different registered path needs explicit owner requalification");
     assert_eq!(binding()["identity"], first["identity"]);
-    assert_eq!(binding()["path"], json!(moved.canonicalize().unwrap()));
+    assert_eq!(binding()["path"], first["path"]);
     assert_eq!(fs::read(moved.join("Root/a.txt")).unwrap(), b"first");
     assert_eq!(h.server.blob_downloads(), vec![id]);
     assert_no_remote_write(&h);
@@ -2906,6 +2909,7 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     }
     let h=Harness::with_server(MockWps::start_concurrent());
     let b_temp=tempfile::tempdir().unwrap();
+    let b_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&b_temp).unwrap();
     let b_root=b_temp.path().join("workspace");let b_state=b_temp.path().join("state");
     fs::create_dir(&b_root).unwrap();fs::create_dir(&b_state).unwrap();
     let config=h.temp.path().join("concurrent-storage.json");
@@ -2918,7 +2922,8 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
                 ("fixture-second",OwnedSyncFixture::ReportedSecond)
             }else{("fixture-fixed",OwnedSyncFixture::Reported)};
             state_lock(&h.server.state).issued_kso.insert(session.into());
-            return WpsSync::open_owned_sync_fixture(temp,&h.server.fixture_listener,mode)?.sync(true);
+            let family=if temp.path()==b_temp.path(){&b_family}else{&h.family};
+            return WpsSync::open_owned_sync_fixture(temp,family,&h.server.fixture_listener,mode)?.sync(true);
         }
         let result=Command::new(&exe).arg("wps").arg("--root").arg(temp.path().join("workspace"))
             .arg("--state").arg(temp.path().join("state")).arg("--storage").arg(&config).arg("--once")
@@ -3291,7 +3296,7 @@ fn local_create_update_and_remote_edit_round_trip() {
         // This one explicit fixture uses an inert pre-issued synthetic
         // session. Existing mock tests keep their real rotation model.
         state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-        WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).expect("open explicit owned loopback fixture")
+        WpsSync::open_owned_loopback_fixture(&h.temp,&h.family,&h.server.fixture_listener).expect("open explicit owned loopback fixture")
     };
     #[cfg(not(feature="owned-wps-loopback-fixture"))]
     let mut sync = h.open();
@@ -3610,7 +3615,8 @@ fn folder_selection_is_pinned_and_binding_rejects_changes() {
     let other_state = h.temp.path().join("state-other");
     fs::create_dir_all(&other_root).expect("create second workspace");
     let other_config = h.config_with_folders("100:210");
-    let mut other = WpsSync::open(&other_root, &other_state, &other_config).expect("fresh state accepts the other folder selection");
+    let other_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&h.temp).unwrap();
+    let mut other = WpsSync::open_test_registered(&h.temp,&other_family,&other_root,&other_state,&other_config).expect("fresh state accepts the other folder selection");
     sync_ok(&h, &mut other);
     assert_eq!(
         local_files(&other_root),
@@ -3920,10 +3926,10 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     #[cfg(feature="owned-wps-loopback-fixture")]
     let mut up = {
         state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-        WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::Transform(&config)).unwrap()
+        WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::Transform(&config)).unwrap()
     };
     #[cfg(not(feature="owned-wps-loopback-fixture"))]
-    let mut up = WpsSync::open(&h.root, &h.state, &config).expect("open transformed WPS sync");
+    let mut up = WpsSync::open_test_registered(&h.temp,&h.family,&h.root,&h.state,&config).expect("open transformed WPS sync");
     if !cfg!(feature="owned-wps-loopback-fixture"){
         assert_custom_upload_denied(&h,&mut up,"Root/secret.txt",&plain);
         return;
@@ -3965,14 +3971,15 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
 
     // A fresh workspace downloads and transparently decrypts/decompresses.
     let temp2=tempfile::tempdir().unwrap();
+    let temp2_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp2).unwrap();
     let root2=temp2.path().join("workspace");
     let state2=temp2.path().join("state");
     fs::create_dir_all(&root2).unwrap();
     fs::create_dir_all(&state2).unwrap();
     #[cfg(feature="owned-wps-loopback-fixture")]
-    let mut down=WpsSync::open_owned_sync_fixture(&temp2,&h.server.fixture_listener,OwnedSyncFixture::Transform(&config)).unwrap();
+    let mut down=WpsSync::open_owned_sync_fixture(&temp2,&temp2_family,&h.server.fixture_listener,OwnedSyncFixture::Transform(&config)).unwrap();
     #[cfg(not(feature="owned-wps-loopback-fixture"))]
-    let mut down=WpsSync::open(&root2,&state2,&config).unwrap();
+    let mut down=WpsSync::open_test_registered(&temp2,&temp2_family,&root2,&state2,&config).unwrap();
     sync_ok(&h, &mut down);
     assert_eq!(local_files(&root2).get("Root/secret.txt").map(Vec::as_slice), Some(plain.as_slice()), "download must yield plaintext");
     let rows2 = baseline_rows(&state2);
@@ -4029,14 +4036,15 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     let mut wrong = config.clone();
     wrong.options.insert("transform_crypt_password".into(), "wrong-password".into());
     let temp3=tempfile::tempdir().unwrap();
+    let temp3_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp3).unwrap();
     let root3=temp3.path().join("workspace");
     let state3=temp3.path().join("state");
     fs::create_dir_all(&root3).unwrap();
     fs::create_dir_all(&state3).unwrap();
     #[cfg(feature="owned-wps-loopback-fixture")]
-    let mut bad=WpsSync::open_owned_sync_fixture(&temp3,&h.server.fixture_listener,OwnedSyncFixture::Transform(&wrong)).unwrap();
+    let mut bad=WpsSync::open_owned_sync_fixture(&temp3,&temp3_family,&h.server.fixture_listener,OwnedSyncFixture::Transform(&wrong)).unwrap();
     #[cfg(not(feature="owned-wps-loopback-fixture"))]
-    let mut bad=WpsSync::open(&root3,&state3,&wrong).unwrap();
+    let mut bad=WpsSync::open_test_registered(&temp3,&temp3_family,&root3,&state3,&wrong).unwrap();
     let error = bad.sync(false).expect_err("wrong crypt password must fail");
     let message = format!("{error:#}");
     assert!(message.contains("authentication failed") || message.contains("bad magic"), "unexpected error: {message}");
@@ -4379,7 +4387,7 @@ fn wps_transfer_direction_matches_real_file_actions() {
             state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
             let pass=||{
                 println!("\nBEGIN_WPS_PASS");
-                WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::Reported).unwrap().sync(true).unwrap();
+                WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::Reported).unwrap().sync(true).unwrap();
                 println!("END_WPS_PASS");
             };
             pass();
@@ -4464,7 +4472,7 @@ fn wps_transfer_direction_matches_real_file_actions() {
 #[cfg(feature="owned-wps-loopback-fixture")]
 fn open_fixed_owned_deletion_fixture(h:&Harness)->WpsSync{
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).expect("open owned deletion fixture")
+    WpsSync::open_owned_loopback_fixture(&h.temp,&h.family,&h.server.fixture_listener).expect("open owned deletion fixture")
 }
 #[cfg(feature="owned-wps-loopback-fixture")]
 fn open_owned_sdk_syncer(h:&Harness)->wps365_sdk::Syncer{
@@ -4666,7 +4674,7 @@ fn owned_loopback_legacy_pending_requires_full_bytes_and_archives_unknown_receip
     drop(sync);
     // Build the actual former ACL-private archive and old metadata shape,
     // under the owned-loopback fixture's exact TempDir and native handle.
-    let pending=WpsSync::fixture_make_legacy_unknown_archive(&h.temp,&h.server.fixture_listener,path,data).unwrap();
+    let pending=WpsSync::fixture_make_legacy_unknown_archive(&h.temp,&h.family,&h.server.fixture_listener,path,data).unwrap();
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
     let archive=h.state.join("wps-upload-history-v1").join(format!("{pending}.revision"));
     assert_eq!(fs::read(&archive).unwrap(),data);
@@ -6287,7 +6295,7 @@ mod restore_conflict;
 fn owned_loopback_leaf_delete_settlement_rollback_reopens_without_post() {
     let h=Harness::new();
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::RemoteDeleteSettlementFailure)
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::RemoteDeleteSettlementFailure)
         .expect("open owned deletion settlement-fault fixture");
     sync_ok(&h,&mut sync);
     let path="Root/hello.txt";
@@ -6346,7 +6354,7 @@ fn owned_loopback_leaf_delete_hold_allows_independent_sibling_upload() {
 fn owned_loopback_leaf_delete_requires_durable_intent_before_post() {
     let h=Harness::new();
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::RemoteDeleteArmFailure)
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::RemoteDeleteArmFailure)
         .expect("open owned deletion arm-fault fixture");
     sync_ok(&h,&mut sync);
     let path="Root/hello.txt";
@@ -6374,7 +6382,7 @@ fn owned_loopback_leaf_delete_requires_durable_intent_before_post() {
 fn owned_remote_rename_sql_failure_reobserves_equal_bytes_without_remote_mutation(){
     let mut h=Harness::new();h.temp.disable_cleanup(true);
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::RemoteLocalSettlementFailure).unwrap();
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::RemoteLocalSettlementFailure).unwrap();
     sync_ok(&h,&mut sync);
     let old="Root/hello.txt";let new="Root/hello-remote-moved.txt";
     let raw=owned_fixture_baseline_raw(&h,old);
@@ -6398,7 +6406,7 @@ fn owned_remote_rename_sql_failure_reobserves_equal_bytes_without_remote_mutatio
     assert_eq!(h.server.blob_downloads().len(),blob_count);
     drop(sync);
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    let mut restarted=WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).unwrap();
+    let mut restarted=WpsSync::open_owned_loopback_fixture(&h.temp,&h.family,&h.server.fixture_listener).unwrap();
     sync_ok(&h,&mut restarted);
     assert!(!h.root.join(old).exists());assert_eq!(fs::read(h.root.join(new)).unwrap(),before);
     let rows=baseline_rows(&h.state);assert!(!rows.contains_key(old));
@@ -6424,7 +6432,7 @@ fn owned_remote_rename_sql_failure_reobserves_equal_bytes_without_remote_mutatio
 fn owned_loopback_namespace_settlement_rollback_refuses_replay() {
     let h=Harness::new();
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::NamespaceSettlementFailure).unwrap();
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::NamespaceSettlementFailure).unwrap();
     sync_ok(&h,&mut sync);
     let old="Root/hello.txt";
     let target="Root/docs/renamed-by-fixture.txt";
@@ -6444,7 +6452,7 @@ fn owned_loopback_namespace_settlement_rollback_refuses_replay() {
     sync.sync(false).expect_err("same process cannot replay");
     drop(sync);
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    assert!(WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).is_err(),"restart must hold unresolved namespace journal");
+    assert!(WpsSync::open_owned_loopback_fixture(&h.temp,&h.family,&h.server.fixture_listener).is_err(),"restart must hold unresolved namespace journal");
     assert_eq!(count(),1);
     assert_eq!(h.server.rename_requests().len(),1);
     assert_eq!(h.server.move_requests().len(),1);
@@ -6458,7 +6466,7 @@ fn owned_loopback_namespace_settlement_rollback_refuses_replay() {
 fn owned_loopback_namespace_arm_failure_sends_no_mutation() {
     let h=Harness::new();
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::NamespaceArmFailure).unwrap();
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::NamespaceArmFailure).unwrap();
     sync_ok(&h,&mut sync);
     let old="Root/hello.txt";
     let target="Root/docs/rename-not-dispatched.txt";
@@ -6525,7 +6533,7 @@ fn owned_namespace_ambiguous_rename_holds_move(fault:u8){
     sync.sync(false).expect_err("pending intent must block further dispatch");
     drop(sync);
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    assert!(WpsSync::open_owned_loopback_fixture(&h.temp,&h.server.fixture_listener).is_err());
+    assert!(WpsSync::open_owned_loopback_fixture(&h.temp,&h.family,&h.server.fixture_listener).is_err());
     assert_eq!(h.server.rename_requests().len(),1);
     assert!(h.server.move_requests().is_empty());
     assert_eq!(owned_fixture_baseline_raw(&h,old),prior);
@@ -6554,7 +6562,7 @@ fn owned_host_rapid_disabled_uncertain_commit(disconnect:bool){
     for existing in [false,true]{
         let h=Harness::new();
         {let mut st=state_lock(&h.server.state);st.current_kso=Some("fixture-fixed".into());st.rapid_fixture_enabled=true;}
-        let open=||WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
+        let open=||WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
         let mut sync=open();
         sync_ok(&h,&mut sync);
         let name=if existing{"hello.txt"}else{"host-rapid-disabled-uncertain.txt"};
@@ -6615,7 +6623,7 @@ fn owned_host_rapid_disabled_uncertain_commit(disconnect:bool){
 fn owned_loopback_host_rapid_disabled_cached_upload_settles_ordinary_baseline(){
     let h=Harness::empty();
     {let mut st=state_lock(&h.server.state);st.current_kso=Some("fixture-fixed".into());st.rapid_fixture_enabled=true;}
-    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
     sync_ok(&h,&mut sync);
     let name="host-rapid-disabled-cached.bin";
     let path=format!("Root/{name}");
@@ -6662,7 +6670,7 @@ fn owned_loopback_ordinary_chunked_listing_progress_and_size_rejection(){
         assert_eq!(actual.first(),Some(&(0,size)));assert_eq!(actual.last(),Some(&(size,size)));
         assert!(actual.iter().all(|(d,t)|*t==size&&*d<=size));
     }
-    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
+    let mut sync=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::OrdinaryNoRapid).unwrap();
     sync_ok(&h,&mut sync);
     assert_eq!(h.read_local("Root/chunked.bin"),bytes);
     let original=baseline_rows(&h.state);
@@ -6884,7 +6892,7 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
 #[cfg(feature="owned-wps-loopback-fixture")]
 fn owned_block_sync(h: &Harness) -> WpsSync {
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
-    WpsSync::open_owned_loopback_fixture(&h.temp, &h.server.fixture_listener)
+    WpsSync::open_owned_loopback_fixture(&h.temp, &h.family, &h.server.fixture_listener)
         .expect("open owned multipart WPS loopback fixture")
 }
 
@@ -7094,7 +7102,7 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
     }
 
     println!("BEGIN_APPLIED_COMMIT_FIRST");
-    let mut interrupted = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+    let mut interrupted = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("open owned reported WPS fixture");
     assert!(interrupted.sync(false).is_err(), "applied commit with lost response must remain pending without an original receipt");
     println!("END_APPLIED_COMMIT_FIRST");
@@ -7105,7 +7113,7 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
     assert_eq!(before.0,"active");
     assert_eq!(before.2,wps365_sdk::client::BlockPublication::CommitAttempted);
     assert_unknown_metadata_only(&h.state,&large);
-    let mut watcher = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+    let mut watcher = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("open reported watcher for applied-commit Verify");
     let state = h.server.state.clone();
     let expected = large.clone();
@@ -7406,7 +7414,7 @@ fn owned_loopback_parallel_block_409_reports_partial_bytes_and_commits_once() {
     let probe = install_transfer_probe(&h, TransferRoute::BlockPart, 2, 2, None);
 
     println!("BEGIN_BLOCK_PROGRESS_409");
-    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("open owned reported multipart progress fixture");
     sync.set_transfer_limits(cloudsync::transfer::Limits {
         files: 1,
@@ -7731,7 +7739,7 @@ fn owned_loopback_equal_size_parallel_partial_failure_reopens_only_unsettled_fil
     let probe = install_transfer_probe(&h, TransferRoute::Upload, 3, 3, Some("equal-b-fails.bin"));
 
     println!("BEGIN_EQUAL_SIZE_PARTIAL_FIRST");
-    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("open owned reported equal-size WPS fixture");
     sync.set_parallelism(3).unwrap();
     assert!(sync.sync(false).is_err(), "the explicit HTTP 400 must remain visible after all siblings drain");
@@ -7759,7 +7767,7 @@ fn owned_loopback_equal_size_parallel_partial_failure_reopens_only_unsettled_fil
     drop(sync);
     state_lock(&h.server.state).transfer_probe = None;
     println!("BEGIN_EQUAL_SIZE_PARTIAL_REOPEN");
-    let mut reopened = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+    let mut reopened = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("reopen owned reported equal-size WPS fixture");
     reopened.set_parallelism(3).unwrap();
     reopened.sync(false).expect("retry only the unresolved equal-size file");
@@ -7919,7 +7927,7 @@ fn owned_loopback_three_synthetic_exe_batch_parallel_progress_reopens_quietly() 
         "60,231 KiB uses the unmodified default per-file worker schedule");
 
     println!("BEGIN_SYNTHETIC_EXE_FIRST");
-    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("open owned reported WPS loopback fixture");
     sync.sync(false).expect("first synthetic EXE batch upload");
     println!("END_SYNTHETIC_EXE_FIRST");
@@ -7976,7 +7984,7 @@ fn owned_loopback_three_synthetic_exe_batch_parallel_progress_reopens_quietly() 
     };
     drop(sync);
     println!("BEGIN_SYNTHETIC_EXE_REOPEN");
-    let mut reopened = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+    let mut reopened = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("reopen owned reported WPS loopback fixture");
     reopened.sync(false).expect("unchanged synthetic EXE batch reopen");
     println!("END_SYNTHETIC_EXE_REOPEN");
@@ -8118,6 +8126,7 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     {
         let mut s = WpsSync::open_owned_sync_fixture(
             &h.temp,
+            &h.family,
             &h.server.fixture_listener,
             OwnedSyncFixture::Transform(&on_cfg),
         )
@@ -8150,6 +8159,7 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     {
         let mut s = WpsSync::open_owned_sync_fixture(
             &h.temp,
+            &h.family,
             &h.server.fixture_listener,
             OwnedSyncFixture::Transform(&off_cfg),
         )
@@ -8165,6 +8175,7 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     {
         let res = WpsSync::open_owned_sync_fixture(
             &h.temp,
+            &h.family,
             &h.server.fixture_listener,
             OwnedSyncFixture::Transform(&bad_key_cfg),
         );
@@ -8818,7 +8829,7 @@ fn wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib() {
     config.options.insert("transform_crypt_password".into(),"synthetic-no-copy-password".into());
     config.options.insert("transform_crypt_password2".into(),"synthetic-no-copy-salt".into());
     state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
-    let mut up=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::LargeTransform(&config)).unwrap();
+    let mut up=WpsSync::open_owned_sync_fixture(&h.temp,&h.family,&h.server.fixture_listener,OwnedSyncFixture::LargeTransform(&config)).unwrap();
     let path="Root/live-transform-no-copy-512mib.txt";
     let mut plain=vec![0u8;512*1024*1024];let mut random=0xd1b54a32d192ed03u64;
     for (i,chunk) in plain.chunks_mut(1024*1024).enumerate(){
@@ -8848,3 +8859,20 @@ fn wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib() {
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[path="support/wps_transformed_range_no_spool.rs"]
 mod transformed_range_no_spool;
+
+#[test]
+fn ordinary_wps_requires_explicit_family_before_workspace_or_network(){
+    let h=Harness::new();
+    let before=h.server.requests().len();
+    assert!(WpsSync::open(&h.root,&h.state,&h.config).is_err());
+    assert_eq!(h.server.requests().len(),before);
+    assert!(!h.state.join("state.db").exists()&&!h.state.join("wps-sync.db").exists());
+    let sync=h.open();drop(sync);
+    let conn=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let family:String=conn.query_row("SELECT family FROM processor_family_binding WHERE id=1",[],|r|r.get(0)).unwrap();
+    assert_eq!(family,"cloudsync");drop(conn);
+    let mut wrong=h.config.clone();wrong.processor_family=cloudsync::processor_family::ProcessorFamily::Restic;
+    let requests=h.server.requests().len();assert!(h.try_open(&wrong).is_err());
+    assert_eq!(h.server.requests().len(),requests);
+    let sync=h.open();drop(sync);
+}

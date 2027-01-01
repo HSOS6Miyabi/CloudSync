@@ -63,13 +63,14 @@ fn wps_shell_register_overlap_preflight_returns_access_denied_without_crash() ->
 
     let mock = MockWps::start();
     let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let (parent_root, _) = upload_root(&temp);
     let nested = parent_root.join("nested");
     let sibling = temp.path().join("workspace2");
     fs::create_dir_all(&nested)?;
     fs::create_dir_all(&sibling)?;
 
-    let mut sync = open_upload(&temp, &mock, true);
+    let mut sync = open_upload(&temp,&fixture_family, &mock, true);
     let _cleanup_parent = Cleanup {
         root: parent_root.clone(),
     };

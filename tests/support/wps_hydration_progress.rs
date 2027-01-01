@@ -270,6 +270,7 @@ mod hydration_progress {
         ensure!(!tail_only || (!shell && !tail_first));
         let bytes = archive(shell);
         let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp)?;
         let (root, state) = upload_root(&temp);
         let outside = temp.path().join("copy-destination");
         fs::create_dir(&outside)?;
@@ -307,9 +308,9 @@ mod hydration_progress {
         let mut sync = if shell {
             // Existing debug-only loopback visual session has a longer, fixed
             // lease; never extend or refresh a real provider session.
-            WpsSync::open_owned_visual_transfer_fixture(&temp,&mock.fixture_listener)?
+            WpsSync::open_owned_visual_transfer_fixture(&temp,&fixture_family,&mock.fixture_listener)?
         } else {
-            WpsSync::open_owned_drive_fixture(&temp,&mock.fixture_listener,true,"copy")?
+            WpsSync::open_owned_drive_fixture(&temp,&fixture_family,&mock.fixture_listener,true,"copy")?
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             sync.sync(true)?;

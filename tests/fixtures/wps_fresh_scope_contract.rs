@@ -642,7 +642,7 @@ mod one_attempt_disposition{
             let bytes:Vec<u8>=(0..65537).map(|x|((x*31+x/251)%256) as u8).collect();
             let before_commits=h.server.commit_bodies().len();
             {
-                let mut sync=WpsSync::open_owned_fresh_scope_loopback_fixture(&upload,&h.server.fixture_listener,id,&name).unwrap();
+                let mut sync=WpsSync::open_owned_fresh_scope_loopback_fixture(&upload,&cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&upload).unwrap(),&h.server.fixture_listener,id,&name).unwrap();
                 sync.sync(false).unwrap();
                 let p=upload.path().join("workspace").join(&name).join("owned-roundtrip.bin");
                 assert!(p.parent().unwrap().is_dir()&&!p.exists());
@@ -656,7 +656,7 @@ mod one_attempt_disposition{
             assert_eq!(rows[&rel]["hash"],cloudsync::model::digest(&bytes));assert_eq!(rows[&rel]["fsha"],sha1_hex(&bytes));
             assert_eq!(h.server.commit_bodies().len(),before_commits+1);
             {
-                let mut sync=WpsSync::open_owned_fresh_scope_loopback_fixture(&download,&h.server.fixture_listener,id,&name).unwrap();
+                let mut sync=WpsSync::open_owned_fresh_scope_loopback_fixture(&download,&cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&download).unwrap(),&h.server.fixture_listener,id,&name).unwrap();
                 sync.sync(false).unwrap();
             }
             let p=download.path().join("workspace").join(&name).join("owned-roundtrip.bin");

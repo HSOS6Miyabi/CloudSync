@@ -1211,6 +1211,7 @@ fn remote_excluded_and_hidden_items_are_untouched_and_not_baselined() {
     let dot_config = mock.add_file(0, ".config", &data(75, 64));
     let dot_jpg = mock.add_file(0, ".jpg", &data(76, 80));
     let temp = mock.add_file(0, "notes.tmp", &data(72, 120));
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let docs = mock.add_folder(0, "docs");
     let guide = mock.add_file(docs, "guide.txt", &data(73, 400));
     let hidden = mock.add_file(0, ".cloudsync-tmp", &data(74, 90));
@@ -1218,7 +1219,7 @@ fn remote_excluded_and_hidden_items_are_untouched_and_not_baselined() {
     let root = dir.path().join("root");
     std::fs::create_dir(&root).unwrap();
     let state = dir.path().join("state");
-    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &config(&mock, false)).unwrap();
     sync.sync(true).unwrap();
     let team = root.join("Team");
     assert_eq!(std::fs::read(team.join("keep.txt")).unwrap(), data(71, 300));
@@ -1313,12 +1314,13 @@ fn pagination_dedupes_overlaps_requires_terminal_marker_and_enforces_budget() {
 fn configured_loopback_is_not_an_owned_upload_fixture() {
     let mock = MockWps::start();
     let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let root = temp.path().join("workspace");
     let state = temp.path().join("state");
     std::fs::create_dir_all(root.join("Team")).unwrap();
     let file = root.join("Team/local.txt");
     std::fs::write(&file, b"ordinary fixture").unwrap();
-    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &config(&mock, false)).unwrap();
     let error = sync.sync(true).expect_err("ordinary config must not authorize a mock upload");
     assert!(format!("{error:#}").contains("WPS rapid lookup endpoint unavailable"), "{error:#}");
     assert!(mock.commits().is_empty() && lock(&mock.state).pending.is_empty());
@@ -1326,15 +1328,15 @@ fn configured_loopback_is_not_an_owned_upload_fixture() {
     assert!(baseline_paths(&state).is_empty());
 }
 
-fn open_drive_test(temp: &tempfile::TempDir, mock: &MockWps, policy: &str) -> WpsSync {
+fn open_drive_test(temp: &tempfile::TempDir, family:&cloudsync::wps::sync::OwnedWpsFixtureFamily, mock: &MockWps, policy: &str) -> WpsSync {
     std::fs::create_dir_all(temp.path().join("state")).unwrap();
     #[cfg(feature = "owned-wps-loopback-fixture")]
-    { WpsSync::open_owned_drive_fixture(temp, &mock.fixture_listener, false, policy).unwrap() }
+    { WpsSync::open_owned_drive_fixture(temp,family, &mock.fixture_listener, false, policy).unwrap() }
     #[cfg(not(feature = "owned-wps-loopback-fixture"))]
     {
         let mut cfg = config(mock, false);
         cfg.options.insert("conflict_policy".into(), policy.into());
-        WpsSync::open(&temp.path().join("workspace"), &temp.path().join("state"), &cfg).unwrap()
+        WpsSync::open_test_registered(temp,family,&temp.path().join("workspace"), &temp.path().join("state"), &cfg).unwrap()
     }
 }
 
@@ -1349,9 +1351,10 @@ fn conflict_policy_selects_local_remote_or_latest_without_creating_copies() {
         let local = data(43, 800);
         let id = mock.add_file(0, "doc.txt", &base);
         let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
-        let mut sync = open_drive_test(&temp, &mock, policy);
+        let mut sync = open_drive_test(&temp,&fixture_family, &mock, policy);
         sync.sync(true).unwrap();
         let path = root.join("Team").join("doc.txt");
         assert_eq!(std::fs::read(&path).unwrap(), base);
@@ -1398,10 +1401,11 @@ fn conflict_policy_local_resolves_initial_same_name_files_without_a_copy() {
     let local = data(52, 450);
     let id = mock.add_file(0, "doc.txt", &remote);
     let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let root = temp.path().join("workspace");
     std::fs::create_dir_all(root.join("Team")).unwrap();
     std::fs::write(root.join("Team").join("doc.txt"), &local).unwrap();
-    let mut sync = open_drive_test(&temp, &mock, "local");
+    let mut sync = open_drive_test(&temp,&fixture_family, &mock, "local");
     sync.sync(true).unwrap();
     assert!(conflict_copies(&root.join("Team")).is_empty());
     assert_eq!(mock.content(id), local);
@@ -1562,10 +1566,11 @@ fn delete_item_failures_and_unconfirmed_deletes_keep_baseline_until_confirmed() 
     let content = data(95, 300);
     let id = mock.add_file(0, "gone.txt", &content);
     let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let root = temp.path().join("workspace");
     std::fs::create_dir(&root).unwrap();
     let state = temp.path().join("state");
-    let mut sync = open_drive_test(&temp,&mock,"copy");
+    let mut sync = open_drive_test(&temp,&fixture_family,&mock,"copy");
     sync.sync(true).unwrap();
     let path = root.join("Team").join("gone.txt");
     assert_eq!(std::fs::read(&path).unwrap(), content);
@@ -1637,10 +1642,11 @@ fn downloads_require_complete_200_and_verified_size_sha1() {
     // End-to-end: apply_download verifies the listing's sha1 before replacing
     // anything locally.
     let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let root = temp.path().join("root");
     std::fs::create_dir(&root).unwrap();
     let state = temp.path().join("state");
-    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &config(&mock, false)).unwrap();
     let error = sync.sync(true).unwrap_err();
     assert!(format!("{error:#}").contains("sha1 mismatch"), "{error:#}");
     let path = root.join("Team").join("f.bin");
@@ -1658,11 +1664,12 @@ fn upload_commit_metadata_is_verified_before_baseline() {
     let mock = MockWps::start();
     let content = data(98, 777);
     let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let root = temp.path().join("workspace");
     std::fs::create_dir_all(root.join("Team")).unwrap();
     std::fs::write(root.join("Team").join("new.txt"), &content).unwrap();
     let state = temp.path().join("state");
-    let mut sync = open_drive_test(&temp, &mock, "copy");
+    let mut sync = open_drive_test(&temp,&fixture_family, &mock, "copy");
     mock.set_commit_bad_fsha(true);
     let error = sync.sync(true).unwrap_err();
     assert_eq!(error.root_cause().to_string(), "saved-seed explicit commit hint mismatched; retain unconfirmed revision");
@@ -1677,7 +1684,7 @@ fn upload_commit_metadata_is_verified_before_baseline() {
     let revision = pending();
     mock.set_commit_bad_fsha(false);
     drop(sync);
-    let mut reopened = open_drive_test(&temp, &mock, "copy");
+    let mut reopened = open_drive_test(&temp,&fixture_family, &mock, "copy");
     let held = reopened.sync(true).expect_err("a later listing cannot attest the original commit");
     assert!(format!("{held:#}").contains("Unconfirmed WPS upload requires reconciliation"), "{held:#}");
     assert_eq!(pending(), revision);
@@ -1694,6 +1701,7 @@ fn upload_commit_metadata_is_verified_before_baseline() {
 fn explicit_upload_clear_does_not_resubmit_identical_content_under_local_policy() {
     let mock=MockWps::start();
     let temp=tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let root=temp.path().join("workspace");
     let state=temp.path().join("state");
     std::fs::create_dir_all(root.join("Team")).unwrap();
@@ -1701,7 +1709,7 @@ fn explicit_upload_clear_does_not_resubmit_identical_content_under_local_policy(
     let bytes=data(39,111111);
     std::fs::write(&path,&bytes).unwrap();
     mock.set_commit_bad_fsha(true);
-    let mut sync=open_drive_test(&temp,&mock,"local");
+    let mut sync=open_drive_test(&temp,&fixture_family,&mock,"local");
     sync.sync(true).expect_err("mismatched upload receipt must hold");
     drop(sync);
     assert_eq!(mock.commits().len(),1);
@@ -1751,7 +1759,7 @@ fn explicit_upload_clear_does_not_resubmit_identical_content_under_local_policy(
     assert_eq!(result["cleared_upload_revisions"],1);
     mock.set_commit_bad_fsha(false);
     lock(&mock.state).omit_current_sha1=true;
-    let mut reopened=open_drive_test(&temp,&mock,"local");
+    let mut reopened=open_drive_test(&temp,&fixture_family,&mock,"local");
     reopened.sync(true).unwrap();
     reopened.sync(true).unwrap();
     assert_eq!(mock.commits().len(),1,"same version must not be re-submitted");
@@ -1777,10 +1785,11 @@ fn download_does_not_overwrite_local_edits_made_after_scan() {
     let local = data(102, 800);
     let id = mock.add_file(0, "race.txt", &base);
     let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let root = temp.path().join("root");
     std::fs::create_dir(&root).unwrap();
     let state = temp.path().join("state");
-    let mut sync = WpsSync::open(&root, &state, &config(&mock, false)).unwrap();
+    let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &config(&mock, false)).unwrap();
     sync.sync(true).unwrap();
     let path = root.join("Team").join("race.txt");
     assert_eq!(std::fs::read(&path).unwrap(), base);
@@ -1846,13 +1855,13 @@ mod windows_cloud {
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
-    fn open_upload(temp: &tempfile::TempDir, mock: &MockWps, cloud: bool) -> WpsSync {
-        WpsSync::open_owned_drive_fixture(temp, &mock.fixture_listener, cloud, "copy").unwrap()
+    fn open_upload(temp: &tempfile::TempDir, family:&cloudsync::wps::sync::OwnedWpsFixtureFamily, mock: &MockWps, cloud: bool) -> WpsSync {
+        WpsSync::open_owned_drive_fixture(temp,family, &mock.fixture_listener, cloud, "copy").unwrap()
     }
 
     #[cfg(not(feature = "owned-wps-loopback-fixture"))]
-    fn open_upload(temp: &tempfile::TempDir, mock: &MockWps, cloud: bool) -> WpsSync {
-        WpsSync::open(&temp.path().join("workspace"), &temp.path().join("state"), &config(mock, cloud)).unwrap()
+    fn open_upload(temp: &tempfile::TempDir, family:&cloudsync::wps::sync::OwnedWpsFixtureFamily, mock: &MockWps, cloud: bool) -> WpsSync {
+        WpsSync::open_test_registered(temp,family,&temp.path().join("workspace"), &temp.path().join("state"), &config(mock, cloud)).unwrap()
     }
 
     struct Cleanup {
@@ -1913,9 +1922,10 @@ mod windows_cloud {
         let guide_id = mock.add_file(docs, "guide.txt", &guide);
 
         let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, state) = upload_root(&temp);
         let _cleanup = Cleanup { root: root.clone() };
-        let mut sync = open_upload(&temp, &mock, true);
+        let mut sync = open_upload(&temp,&fixture_family, &mock, true);
         sync.sync(true).unwrap();
 
         let team = root.join("Team");
@@ -2131,12 +2141,13 @@ mod windows_cloud {
         let content = data(21, 5_500);
         mock.add_file(0, "offline.txt", &content);
         let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, state) = new_root(&temp, "wps-fod-detach");
         let _cleanup = Cleanup { root: root.clone() };
         let cfg = config(&mock, true);
         let config_path = temp.path().join("wps-config.json");
         fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &cfg).unwrap();
         sync.sync(true).unwrap();
         let offline_path = root.join("Team").join("offline.txt");
         assert!(cloudsync::cloud::is_placeholder(&offline_path));
@@ -2195,9 +2206,13 @@ mod windows_cloud {
         assert_eq!(local.canonicalize().unwrap(),app.canonicalize().unwrap());
         let registry = cloudsync::workspaces::Registry::user().unwrap();
         let temp = tempfile::tempdir().unwrap();
+        let mock=MockWps::start();
+        let cfg=config(&mock,true);
         for profile in ["first","second"] {
             let (root,state) = new_root(&temp,profile);
-            registry.register(profile,&root,&state,"wps",true).unwrap();
+            let route=cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight(
+                profile,&root,&state,"wps",true,cloudsync::processor_family::ProcessorFamily::CloudSync,&cfg,true).unwrap();
+            drop(route.open(&cfg).unwrap());
         }
         let records = registry.list().unwrap();
         assert_eq!(records.len(),2);
@@ -2205,20 +2220,24 @@ mod windows_cloud {
         let _first_cleanup = Cleanup { root:first.root.clone() };
         let last = &records[1];
         let _cleanup = Cleanup { root:last.root.clone() };
-        let mock = MockWps::start();
+
         let a = data(14,6112);
         let b = data(17,8999);
         mock.add_file(0,"a-resident.txt",&a);
         mock.add_file(0,"z-offline.txt",&b);
-        let cfg = config(&mock,true);
+        let open=|record:&cloudsync::workspaces::Registration|{
+            let route=cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight(
+                &record.profile,&record.root,&record.state,"wps",true,cloudsync::processor_family::ProcessorFamily::CloudSync,&cfg,false).unwrap();
+            WpsSync::open_registered(&record.root,&record.state,&cfg,None,route,false,cloudsync::pause_hydration::Policy::Allow)
+        };
         let first_file = first.root.join("Team/a-resident.txt");
         let first_other = first.root.join("Team/z-offline.txt");
-        let mut first_sync = WpsSync::open(&first.root,&first.state,&cfg).unwrap();
+        let mut first_sync = open(first).unwrap();
         first_sync.sync(true).unwrap();
         assert_eq!(fs::read(&first_file).unwrap(),a);
         assert_eq!(fs::read(&first_other).unwrap(),b);
         drop(first_sync);
-        let mut sync = WpsSync::open(&last.root,&last.state,&cfg).unwrap();
+        let mut sync = open(last).unwrap();
         sync.sync(true).unwrap();
         let resident = last.root.join("Team/a-resident.txt");
         let offline = last.root.join("Team/z-offline.txt");
@@ -2238,7 +2257,7 @@ mod windows_cloud {
         assert!(cloudsync::cloud::owned_root(&last.root).unwrap());
         assert_eq!(mock.blob_requests().len(),downloads);
         assert!(format!("{refused:#}").contains("cannot revert locally"),"{refused:#}");
-        let sync = WpsSync::open(&last.root,&last.state,&cfg).unwrap();
+        let sync = open(last).unwrap();
         assert_eq!(fs::read(&offline).unwrap(),b);
         drop(sync);
         let downloads = mock.blob_requests().len();
@@ -2292,14 +2311,14 @@ mod windows_cloud {
     }
 
     #[test]
-    fn wps_detach_plain_unstarted_workspace_does_not_create_metadata() {
+    fn wps_detach_unregistered_plain_workspace_refuses_without_metadata() {
         if !live() { return; }
         let mock = MockWps::start();
         let temp = tempfile::tempdir().unwrap();
         let (root,state) = new_root(&temp,"unstarted");
         fs::create_dir(&state).unwrap();
         let cfg = config(&mock, true);
-        cloudsync::wps::detach(&root,&state,&cfg).unwrap();
+        assert!(cloudsync::wps::detach(&root,&state,&cfg).is_err());
         assert!(!root.join(cloudsync::model::WORK).exists());
         assert_eq!(fs::read_dir(&state).unwrap().count(),0);
         fs::write(state.join("instance.lock"),b"").unwrap();
@@ -2314,10 +2333,11 @@ mod windows_cloud {
         let content = data(77, 6831);
         mock.add_file(0, "resident.txt", &content);
         let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, state) = new_root(&temp, "wps-fod-resident-detach");
         let _cleanup = Cleanup { root: root.clone() };
         let cfg = config(&mock, true);
-        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &cfg).unwrap();
         sync.sync(true).unwrap();
         let file = root.join("Team").join("resident.txt");
         assert_eq!(fs::read(&file).unwrap(), content);
@@ -2332,13 +2352,13 @@ mod windows_cloud {
         for lock in [root.join(cloudsync::model::WORK).join("instance.lock"), state.join("instance.lock")] {
             let held = fs::OpenOptions::new().read(true).write(true).open(lock).unwrap();
             fs2::FileExt::try_lock_exclusive(&held).unwrap();
-            let err = cloudsync::wps::detach(&root, &state, &offline).expect_err("detached a busy workspace");
+            let err = fixture_family.detach_registered_fixture(&temp,&root,&state,&offline).expect_err("detached a busy workspace");
             assert!(format!("{err:#}").contains("workspace or index is active"), "{err:#}");
             assert!(cloudsync::cloud::owned_root(&root).unwrap());
             assert!(cloudsync::cloud::is_placeholder(&file));
             assert_eq!(mock.blob_requests().len(), downloads);
         }
-        cloudsync::wps::detach(&root, &state, &offline).unwrap();
+        fixture_family.detach_registered_fixture(&temp,&root,&state,&offline).unwrap();
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert!(!cloudsync::cloud::is_placeholder(&file));
         assert_eq!(fs::read(&file).unwrap(), content);
@@ -2355,12 +2375,13 @@ mod windows_cloud {
         let content = data(22, 5_700);
         mock.add_file(0, "preflight.txt", &content);
         let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, state) = new_root(&temp, "wps-fod-desktop-detach-preflight");
         let _cleanup = Cleanup { root: root.clone() };
         let cfg = config(&mock, true);
         let config_path = temp.path().join("wps-config.json");
         fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let mut sync = WpsSync::open(&root, &state, &cfg).unwrap();
+        let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &cfg).unwrap();
         sync.sync(true).unwrap();
         let file = root.join("Team").join("preflight.txt");
         assert!(cloudsync::cloud::is_placeholder(&file));
@@ -2640,9 +2661,10 @@ mod windows_cloud {
         let existing = data(40, 1_200);
         let remote_id = mock.add_file(0, "remote.txt", &existing);
         let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, _state) = upload_root(&temp);
         let _cleanup = Cleanup { root: root.clone() };
-        let mut sync = open_upload(&temp, &mock, true);
+        let mut sync = open_upload(&temp,&fixture_family, &mock, true);
         sync.sync(true).unwrap();
         let team = root.join("Team");
         let remote_path = team.join("remote.txt");
@@ -2683,7 +2705,7 @@ mod windows_cloud {
         // Reopening the download surface must not immediately pin the file
         // again; only a real read is allowed to hydrate it.
         drop(sync);
-        let mut sync = open_upload(&temp, &mock, true);
+        let mut sync = open_upload(&temp,&fixture_family, &mock, true);
         sync.sync(true).unwrap();
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(0), "restart must preserve online-only residency");
         assert!(placeholder_clean(&photo_path, "Team/photo.jpg"));
@@ -2758,13 +2780,14 @@ mod windows_cloud {
         let remote_bytes=data(60,8192);
         let remote_id=mock.add_file(0,"excluded-remote.bin",&remote_bytes);
         let mut temp=retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned CFAPI status fixture (retained on failure): {}",temp.path().display());
         let (root,state)=upload_root(&temp);
         let id=|p:&Path|cloudsync::cloud::file_id(p).unwrap();
         let temp_id=id(temp.path());let root_id=id(&root);let state_id=id(&state);
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert!(!cloudsync::cloud::explorer_registered(&root).unwrap());
-        let mut sync = open_upload(&temp, &mock, true);
+        let mut sync = open_upload(&temp,&fixture_family, &mock, true);
         sync.sync(true).unwrap();
         let team=root.join("Team");
         let remote=team.join("excluded-remote.bin");
@@ -3084,6 +3107,7 @@ mod windows_cloud {
         for hold_read in [false,true] {
             let mock=MockWps::start();
             let mut temp=retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
             eprintln!("Owned pre-FOD executable refresh fixture (read-holder={hold_read}): {}",temp.path().display());
             let (root,state)=upload_root(&temp);
             let team=root.join("Team");
@@ -3094,7 +3118,7 @@ mod windows_cloud {
             let second_bytes=data(144,23_017);
             fs::write(&first,&first_bytes)?;
             fs::write(&second,&second_bytes)?;
-            let mut old=open_upload(&temp,&mock,false);
+            let mut old=open_upload(&temp,&fixture_family,&mock,false);
             old.sync(true)?;
             anyhow::ensure!(!cloudsync::cloud::is_placeholder(&first)&&!cloudsync::cloud::is_placeholder(&second),
                 "pre-FOD files unexpectedly became placeholders");
@@ -3116,7 +3140,8 @@ mod windows_cloud {
             let failing=team.join("new-upload-fails-once.exe");
             let failing_bytes=data(145,4_097);
             fs::write(&failing,&failing_bytes)?;
-            let mut upgraded=open_upload(&temp,&mock,true);
+            fixture_family.request_cloud_mode_transition(true)?;
+            let mut upgraded=open_upload(&temp,&fixture_family,&mock,true);
             let mut read_holder=if hold_read {Some(fs::OpenOptions::new().read(true).share_mode(0x1).open(&first)?)} else {None};
             let test_result=(||->anyhow::Result<()> {
                 // Publish stale transfer witnesses only once the upgraded
@@ -3183,6 +3208,7 @@ mod windows_cloud {
         if !live(){return Ok(());}
         let mock=MockWps::start();
         let mut temp=retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned stale-queue restart fixture (retained on failure): {}",temp.path().display());
         let (root,state)=upload_root(&temp);
         let initial=(cloudsync::cloud::file_id(temp.path())?,cloudsync::cloud::file_id(&root)?,cloudsync::cloud::file_id(&state)?);
@@ -3196,13 +3222,14 @@ mod windows_cloud {
         // baseline. The Files-On-Demand upgrade must retrofit it after
         // reopening without a remote upload.
         {
-            let mut old=open_upload(&temp,&mock,false);
+            let mut old=open_upload(&temp,&fixture_family,&mock,false);
             old.sync(true)?;
             anyhow::ensure!(!cloudsync::cloud::is_placeholder(&legacy),"legacy pre-FOD file unexpectedly became a placeholder");
         }
         let commits=mock.commits().len();
         {
-            let mut upgraded=open_upload(&temp,&mock,true);
+            fixture_family.request_cloud_mode_transition(true)?;
+            let mut upgraded=open_upload(&temp,&fixture_family,&mock,true);
             upgraded.sync(true)?;
             anyhow::ensure!(cloudsync::cloud::is_placeholder(&legacy)&&placeholder_clean(&legacy,"Team/legacy.jpg"),"ordinary legacy file was not retrofitted as the current WPS placeholder");
             let flags=cloudsync::cloud::shell_read_sync_flags(&legacy)?.ok_or_else(||anyhow::anyhow!("legacy Shell sync status unavailable after retrofit"))?;
@@ -3229,7 +3256,7 @@ mod windows_cloud {
         // Add the remote fixture before opening the provider so the first
         // attach creates a normal in-sync Cloud Files placeholder.
         let restart_bytes=mock.content(stable_id);
-        let mut sync=open_upload(&temp,&mock,true);
+        let mut sync=open_upload(&temp,&fixture_family,&mock,true);
         sync.sync(true)?;
         anyhow::ensure!(placeholder_clean(&restart,"Team/restart.jpg"),"restart fixture did not start in sync");
         // Establish residency while the provider and loopback listener are
@@ -3247,7 +3274,7 @@ mod windows_cloud {
         cloudsync::cloud::shell_transfer_progress(&restart,3,restart_bytes.len() as u64,true)?;
         let before=cloudsync::cloud::shell_read_item_properties(&restart)?;
         anyhow::ensure!(before.transfer_progress.is_some(),"dirty placeholder did not retain an interrupted Shell transfer");
-        let mut reopened=open_upload(&temp,&mock,true);
+        let mut reopened=open_upload(&temp,&fixture_family,&mock,true);
         reopened.sync(true)?;
         anyhow::ensure!(placeholder_clean(&restart,"Team/restart.jpg"),"restart did not restore the verified placeholder identity");
         let flags=cloudsync::cloud::shell_read_sync_flags(&restart)?.ok_or_else(||anyhow::anyhow!("restarted Shell sync status unavailable"))?;
@@ -3278,6 +3305,7 @@ mod windows_cloud {
 
         let mock=MockWps::start();
         let mut temp=retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned old-EXE startup reconciliation fixture (retained on failure): {}",temp.path().display());
         let (root,state)=upload_root(&temp);
         let team=root.join("Team");
@@ -3291,7 +3319,7 @@ mod windows_cloud {
 
         // Seed ordinary pre-FOD BLAKE3 baselines and real loopback WPS objects.
         {
-            let mut old=open_upload(&temp,&mock,false);
+            let mut old=open_upload(&temp,&fixture_family,&mock,false);
             old.sync(true)?;
         }
         let original_commits=mock.commits();
@@ -3362,7 +3390,8 @@ mod windows_cloud {
         let failing=team.join("unrelated-upload-fails-once.exe");
         let failing_bytes=data(153,5_013);
         fs::write(&failing,&failing_bytes)?;
-        let mut reopened=open_upload(&temp,&mock,true);
+        fixture_family.request_cloud_mode_transition(true)?;
+        let mut reopened=open_upload(&temp,&fixture_family,&mock,true);
         let mut event_pipe_lease:Option<wps_repair_pipe::EventPipeLease>=None;
         let test_result=(||->anyhow::Result<()> {
             // The provider is now connected while the original EXEs remain
@@ -3482,6 +3511,7 @@ mod windows_cloud {
         let mock=MockWps::start();
         let online_bytes=data(174,8192);mock.add_file(0,"online-only.bin",&online_bytes);
         let mut temp=retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned directory-chain fixture (retained on failure): {}",temp.path().display());
         let (root,state)=upload_root(&temp);let team=root.join("Team");
         let branch_a=team.join("branch-a");let branch_b=team.join("branch-b");
@@ -3490,7 +3520,7 @@ mod windows_cloud {
         let b=branch_b.join("b.exe");let b_bytes=data(172,6171);fs::write(&b,&b_bytes)?;
         let excluded=branch_b.join("excluded-local.txt");let excluded_bytes=data(173,3333);fs::write(&excluded,&excluded_bytes)?;
         fs::write(state.join("exclusions.txt"),"path:Team/branch-b/excluded-local.txt\n")?;
-        let mut sync=open_upload(&temp,&mock,true);
+        let mut sync=open_upload(&temp,&fixture_family,&mock,true);
         if let Err(error)=sync.sync(true){let detach=sync.detach();anyhow::ensure!(detach.is_ok(),"initial sync failed ({error:#}) and normal detach failed: {detach:?}");return Err(error.into());}
         let setup_files_clean=placeholder_clean(&a,"Team/branch-a/a.exe")&&placeholder_clean(&b,"Team/branch-b/b.exe");
         let excluded_shell=cloudsync::cloud::shell_read_item_properties(&excluded).ok();
@@ -3529,7 +3559,7 @@ mod windows_cloud {
         let dirty_a=mark_sample("branch-a-not-in-sync",&branch_a);let dirty_b=mark_sample("branch-b-not-in-sync",&branch_b);let dirty_team=mark_sample("Team-not-in-sync",&team);
         let progress_before=[&dirty_team,&dirty_a,&dirty_b].map(|sample|sample.1.as_ref().and_then(|s|s.transfer_progress));
         let native_dirty=native_chain();
-        drop(sync);let mut restarted=open_upload(&temp,&mock,true);let restart_result=restarted.sync(true);
+        drop(sync);let mut restarted=open_upload(&temp,&fixture_family,&mock,true);let restart_result=restarted.sync(true);
         let active=0x27|0x10|0x80|0x100|0x8;
         let settle=|stage:&str,path:&Path|{
             let start=Instant::now();let mut flags=cloudsync::cloud::shell_read_sync_flags(path).ok().flatten();
@@ -3598,6 +3628,7 @@ mod windows_cloud {
         let mock=MockWps::start();
         let team_id=mock.add_folder(0,"Team");
         let mut temp=retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned selected-Team scope fixture (retained on failure): {}",temp.path().display());
         let root=temp.path().join("workspace");
         let state=temp.path().join("state");
@@ -3614,7 +3645,7 @@ mod windows_cloud {
         // Ordinary WpsSync::open has no private SDK upload-control fixture.
         // Use the feature-gated owned selected-folder loopback constructor so
         // the test cannot fall back to an account/profile or user endpoint.
-        let mut sync=WpsSync::open_owned_selected_folder_fixture(&temp,&mock.fixture_listener,GROUP,team_id)?;
+        let mut sync=WpsSync::open_owned_selected_folder_fixture(&temp,&fixture_family,&mock.fixture_listener,GROUP,team_id)?;
         sync.sync(true)?;
         let team=root.join("Team");
         let check_scope_badge=|path:&Path,expected:bool,label:&str|->anyhow::Result<()> {
@@ -3673,6 +3704,7 @@ mod windows_cloud {
         if !live() { return Ok(()); }
         let mock=MockWps::start();
         let mut temp=retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned CFAPI failure fixture (retained on failure): {}",temp.path().display());
         let observation=(std::env::var("CLOUDSYNC_CFAPI_OBSERVE").as_deref()==Ok("1"))
             .then(ObservationGate::from_stdin);
@@ -3686,7 +3718,7 @@ mod windows_cloud {
             cloudsync::cloud::file_id(&root)?,cloudsync::cloud::file_id(&state)?)) };
         let initial_ids=ids()?;
         assert!(!cloudsync::cloud::owned_root(&root)? && !cloudsync::cloud::explorer_registered(&root)?);
-        let mut sync=open_upload(&temp,&mock,true);
+        let mut sync=open_upload(&temp,&fixture_family,&mock,true);
         // Only detach through the provider of this exact fixture. Keep
         // partially registered or unresolved evidence on any failed detach.
         let pass = |sync: &mut WpsSync| -> anyhow::Result<()> {
@@ -3789,14 +3821,14 @@ mod windows_cloud {
         let team_still_held=cloudsync::cloud::shell_read_item_properties(&team)?;
         mock.set_commit_bad_fsha(false);
         drop(sync);
-        let mut reopened=open_upload(&temp,&mock,true);
+        let mut reopened=open_upload(&temp,&fixture_family,&mock,true);
         let restart=reopened.sync(true);
         let restart_status=status(&file,"restart",Some(("同步错误",232)));
         let team_restart=cloudsync::cloud::shell_read_item_properties(&team)?;
         checkpoint("restart");
         drop(reopened);
         let clear=cloudsync::wps::sync::clear_pending_reconciliation(&root,&state,"upload-revision",true)?;
-        let mut resolved=open_upload(&temp,&mock,true);
+        let mut resolved=open_upload(&temp,&fixture_family,&mock,true);
         pass(&mut resolved)?;
         let settled=status(&file,"settled",None);
         let team_settled=cloudsync::cloud::shell_read_item_properties(&team)?;
@@ -3828,7 +3860,7 @@ mod windows_cloud {
                 (SELECT 'upload_attempt_v1_' || id FROM wps_upload_revision
                  WHERE path='Team/legacy.jpg' AND confirmed_id IS NULL AND confirmed_ver IS NULL)",[])?;
             drop(db);
-            let mut recovered=open_upload(&temp,&mock,true);
+            let mut recovered=open_upload(&temp,&fixture_family,&mock,true);
             let before_get=mock.blob_body_downloads();
             let recheck=recovered.sync(true);
             let clean=cloudsync::cloud::placeholder_at(&old,"Team/legacy.jpg");
@@ -3842,7 +3874,7 @@ mod windows_cloud {
                 drop(recovered);
                 anyhow::ensure!(ids()?==initial_ids,"owned root changed before fixture fallback");
                 cloudsync::wps::sync::clear_pending_reconciliation(&root,&state,"upload-revision",true)?;
-                let mut fallback=open_upload(&temp,&mock,true);
+                let mut fallback=open_upload(&temp,&fixture_family,&mock,true);
                 pass(&mut fallback)?;
                 fallback
             }else{recovered};
@@ -3932,9 +3964,10 @@ mod windows_cloud {
         let png=include_bytes!("fixtures/cloud_thumbnail_test.png");
         let id=mock.add_file(0,"synthetic.png",png);
         let temp=tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root,state)=new_root(&temp,"wps-fod-thumbnail-metadata");
         let _cleanup=Cleanup{root:root.clone()};
-        let mut sync=WpsSync::open(&root,&state,&config(&mock,true)).unwrap();
+        let mut sync=WpsSync::open_test_registered(&temp,&fixture_family,&root,&state,&config(&mock,true)).unwrap();
         sync.sync(true).unwrap();
         let photo=root.join("Team").join("synthetic.png");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo).unwrap(),Some(0));
@@ -3977,6 +4010,7 @@ mod windows_cloud {
         let names = ["newer-local.txt", "newer-remote.txt", "same-second.txt"];
         let ids = names.map(|name| mock.add_file(0, name, b"initial"));
         let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned latest fixture retained on failure: {}", temp.path().display());
         let root = temp.path().join("workspace");
         fs::create_dir(&root)?;
@@ -3984,7 +4018,7 @@ mod windows_cloud {
         let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
         let team = root.join("Team");
         anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
-        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener)?;
+        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp,&fixture_family, &mock.fixture_listener)?;
         watcher.sync(true)?;
         anyhow::ensure!(cloud::file_id(&root)? == root_id && cloud::owned_root(&root)?);
         for (i, name) in names.iter().enumerate() {
@@ -4103,6 +4137,7 @@ mod windows_cloud {
         let local = data(33, 128_007);
         let id = mock.add_file(0, "conflict.txt", &original);
         let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned conflict fixture retained on failure: {}", temp.path().display());
         let root = temp.path().join("workspace");
         fs::create_dir(&root)?;
@@ -4111,7 +4146,7 @@ mod windows_cloud {
         let file = root.join("Team/conflict.txt");
         let root_id = cloud::file_id(&root)?;
         anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
-        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener)?;
+        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp,&fixture_family, &mock.fixture_listener)?;
         watcher.sync(true)?;
         anyhow::ensure!(cloud::owned_root(&root)? && cloud::file_id(&root)? == root_id);
         anyhow::ensure!(placeholder_clean(&file, "Team/conflict.txt"));
@@ -4195,6 +4230,7 @@ mod windows_cloud {
         let bytes = data(73, 131_385);
         let id = mock.add_file(folder, "photo.jpg", &bytes);
         let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned recovery fixture retained on failure: {}", temp.path().display());
         let root = temp.path().join("workspace");
         fs::create_dir(&root)?;
@@ -4203,7 +4239,7 @@ mod windows_cloud {
         let file = dir.join("photo.jpg");
         let root_id = cloud::file_id(&root)?;
         anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
-        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener)?;
+        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp,&fixture_family, &mock.fixture_listener)?;
         watcher.sync(true)?;
         anyhow::ensure!(cloud::owned_root(&root)? && cloud::file_id(&root)? == root_id);
         anyhow::ensure!(placeholder_clean(&file, "Team/Photos/photo.jpg") && cloud::placeholder_on_disk_bytes(&file)? == Some(0));
@@ -4268,6 +4304,7 @@ mod windows_cloud {
         use cloudsync::cloud;
         let mock = MockWps::start();
         let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let hidden = retain_directory.then(|| {
             let folder = mock.add_folder(0, "Protected");
             mock.add_file(folder, ".keep", b"never delete this cloud child")
@@ -4281,7 +4318,7 @@ mod windows_cloud {
         };
         let initial = ids()?;
         anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
-        let open = || WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener);
+        let open = || WpsSync::open_owned_internal_drive_fixture(&temp,&fixture_family, &mock.fixture_listener);
         let mut sync = open()?;
         sync.sync(true)?;
         anyhow::ensure!(cloud::owned_root(&root)? && ids()? == initial);
@@ -4461,6 +4498,7 @@ mod windows_cloud {
         let live_child_id = mock.add_file(live_folder_id, "inside.exe", &data(122, 8_111));
         let offline_id = mock.add_file(0, "offline-delete.txt", &data(123, 4_201));
         let mut temp = retained_cloud_status_temp();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         eprintln!("Owned live-delete fixture (retained on failure): {}", temp.path().display());
         let (root, state) = upload_root(&temp);
         let team = root.join("Team");
@@ -4471,7 +4509,7 @@ mod windows_cloud {
         // Run the actual WPS watcher against only this listener and owned root.
         // The first settled summary is the live observer's boundary: only then
         // does this callback perform the two synthetic Explorer deletions.
-        let mut sync = open_upload(&temp, &mock, true);
+        let mut sync = open_upload(&temp,&fixture_family, &mock, true);
         let live_prompted = Arc::new(AtomicBool::new(false));
         let callback_prompted = Arc::clone(&live_prompted);
         let callback_error = Arc::new(Mutex::new(None::<String>));
@@ -4533,7 +4571,7 @@ mod windows_cloud {
         // watcher startup, absence alone must produce a reviewed repair offer;
         // it must not replay a remote DELETE or drop the retained baseline.
         fs::remove_file(&offline)?;
-        let mut reopened = open_upload(&temp, &mock, true);
+        let mut reopened = open_upload(&temp,&fixture_family, &mock, true);
         let reviewed = Arc::new(Mutex::new(BTreeSet::new()));
         let callback_reviewed = Arc::clone(&reviewed);
         wps_repair_pipe::watch(&mut reopened, &state, move |kind, value| {
@@ -4569,11 +4607,12 @@ mod windows_cloud {
         mock.add_file(0,"remote.bin",&data(17,4096));
         mock.add_folder(0,"Settled");
         let temp=tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let root=temp.path().join("workspace");
         let _cleanup=Cleanup{root:root.clone()};
         let state=root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
         let cfg=config(&mock,true);
-        let mut sync=WpsSync::open_owned_internal_drive_fixture(&temp,&mock.fixture_listener).unwrap();
+        let mut sync=WpsSync::open_owned_internal_drive_fixture(&temp,&fixture_family,&mock.fixture_listener).unwrap();
         sync.sync(true).unwrap();
         let local=root.join("Team").join("CloudSyncShell.dll");
         let bytes=data(18,8192);
@@ -4582,7 +4621,7 @@ mod windows_cloud {
         assert!(!mock.commits().is_empty());
         assert!(cloudsync::cloud::is_placeholder(&root.join("Team/Settled")));
         drop(sync);
-        let mut sync=WpsSync::open_owned_internal_drive_fixture(&temp,&mock.fixture_listener).unwrap();
+        let mut sync=WpsSync::open_owned_internal_drive_fixture(&temp,&fixture_family,&mock.fixture_listener).unwrap();
         sync.sync(false).unwrap();
         drop(sync);
         cloudsync::wps::sync::detach(&root,&state,&cfg).unwrap();
@@ -4599,12 +4638,13 @@ mod windows_cloud {
         let preserved_contents=data(70,1024);
         let preserved_file=mock.add_file(preserved,"remote-user-data.bin",&preserved_contents);
         let temp=tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root,_)=new_root(&temp,"wps-fod-internal-index");
         let work=root.join(cloudsync::model::WORK);
         let state=work.join(cloudsync::model::INTERNAL_INDEX);
         let _cleanup=Cleanup{root:root.clone()};
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
-        let mut sync=WpsSync::open(&root,&state,&config(&mock,true)).unwrap();
+        let mut sync=WpsSync::open_test_registered(&temp,&fixture_family,&root,&state,&config(&mock,true)).unwrap();
         sync.sync(true).unwrap();
         assert_eq!(fs::metadata(&work).unwrap().file_attributes()&2,2);
         assert_eq!(fs::metadata(&state).unwrap().file_attributes()&2,2);
@@ -4638,6 +4678,7 @@ mod windows_cloud {
         }
         let mock = MockWps::start();
         let temp = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, state) = upload_root(&temp);
         let _cleanup = Cleanup { root: root.clone() };
         let team = root.join("Team");
@@ -4658,7 +4699,7 @@ mod windows_cloud {
         // Build the pre-fix workspace with FOD off: local files are uploaded and
         // remain ordinary, with real-content-hash baselines.
         {
-            let mut old = open_upload(&temp, &mock, false);
+            let mut old = open_upload(&temp,&fixture_family, &mock, false);
             old.sync(true).unwrap();
         }
         let commits = mock.commits().len();
@@ -4674,7 +4715,8 @@ mod windows_cloud {
         // synced clean ordinary files from the current remote revision without
         // re-uploading or downloading; dirty files go through the normal upload.
         {
-            let mut sync = open_upload(&temp, &mock, true);
+            fixture_family.request_cloud_mode_transition(true).unwrap();
+            let mut sync = open_upload(&temp,&fixture_family, &mock, true);
             sync.sync(true).unwrap();
             assert_eq!(mock.commits().len(), commits + 1, "only the dirty file is uploaded; clean files are retrofitted");
             assert_eq!(mock.blob_requests().len(), blobs, "retrofit and the dirty upload must not download file content");
