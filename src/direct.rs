@@ -1308,8 +1308,11 @@ impl Direct{
                 self.s3_processor_route.as_mut().unwrap(),
                 &pass_inputs,
             )?;
+            let missing=crate::direct_s3_processor_route::missing_records(
+                self.s3_processor_route.as_ref().unwrap(),&pass_inputs,&report)?;
+            let dropped_files=self.settle_missing_packed(missing,changed,&report)?;
             writer.release().context("Direct S3 Pack/Split route pass committed; writer release not confirmed")?;
-            sync_protocol::emit_sync_summary(
+            self.review.summary(
                 (report.packed_files+report.split_files+report.already_committed_files) as u64,
                 0,
                 Some(&serde_json::json!({
@@ -1320,6 +1323,7 @@ impl Direct{
                     "held_singletons":report.held_singletons,
                     "held_other":report.held_other,
                     "raw_fallback_count":report.raw_fallback_count,
+                    "dropped_files":dropped_files,
                     "counts_basis":"direct_s3_processor_route"
                 })),
             );
@@ -1626,7 +1630,7 @@ impl Direct{
                 if !self.store.is_webdav()&&!self.store.is_s3()&&direct_manual_ready(paused,controls.sync_pending()?){let _=controls.take_sync(false);}
                 local_rx.clear();
                 if let Some(obs)=&observer{let _=obs.take(false);}
-                if self.mode==DirectMode::Bidirectional||(self.mode==DirectMode::OneWay&&self.delete_remote&&self.s3_processor_route.is_none()){
+                if self.mode==DirectMode::Bidirectional||(self.mode==DirectMode::OneWay&&self.delete_remote){
                     self.review.begin(&self.w.root,&self.w.state,observer.as_ref());
                 }
                 if let Err(e)=self.reload_transforms_if_changed(){eprintln!("Direct transform reload skipped: {e:#}");}

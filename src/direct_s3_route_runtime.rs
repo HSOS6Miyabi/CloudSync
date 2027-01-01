@@ -771,6 +771,16 @@ pub struct DirectS3RoutePassReport {
     pub raw_fallback_count: usize,
     pub workspace_hold_reason: Option<String>,
     pub file_outcomes: Vec<FileRouteOutcome>,
+    #[serde(skip)]
+    pub(crate) complete: Option<CompletePass>,
+}
+
+/// What a later step of the same pass needs. Never stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompletePass {
+    owner: RouteOwnerSnapshot,
+    /// Content of files that have no remote copy under their own name.
+    unpublished: BTreeSet<String>,
 }
 
 /// Persisted / queryable runtime status for CLI `direct-s3-route status` and APIs.
@@ -822,6 +832,16 @@ pub trait DirectS3DurableCatalogAdapter: Send + Sync {
         owner: &RouteOwnerSnapshot,
         group: &PreparedPackGroup,
     ) -> Result<PackGroupCommitOutcome>;
+    /// Removes packed files from the current remote generation and returns how
+    /// many it no longer lists. Keeps every stored object.
+    fn drop_pack_records(
+        &self,
+        _owner: &RouteOwnerSnapshot,
+        _records: &[CommittedRouteRecord],
+        _still_missing: &dyn Fn() -> Result<()>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
     fn publish_split_file(
         &self,
         owner: &RouteOwnerSnapshot,
@@ -941,6 +961,17 @@ struct CatalogUpdate<'a> {
     path: PathBuf,
     catalog: PersistedAdapterCatalog,
     prior_digest: Option<blake3::Hash>,
+}
+
+impl PersistedAdapterCatalog {
+    /// A file the head does not list counts as never uploaded, so that it is
+    /// uploaded again if it comes back.
+    fn forget_packed(&mut self, gone: impl Fn(&str) -> bool) {
+        self.records.retain(|_, r| {
+            !matches!(&r.layout, CommittedLayoutPointer::DataPack { logical_id, .. } if gone(logical_id))
+        });
+        self.pack_revisions.retain(|id, _| !gone(id));
+    }
 }
 
 impl CatalogUpdate<'_> {
@@ -1314,6 +1345,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             let outcome = session.resolve_interrupted(&self.build_pack_codec()?, |current| {
                 // The next publication must continue from the remote revisions.
                 self.reserve_catalog_update(0)?.commit(|cat| {
+                    cat.forget_packed(|id| !current.manifest.entries.contains_key(&format!("data:{id}")));
                     cat.pack_revisions = current.manifest.entries.values()
                         .map(|e| (e.identity.logical_id.clone(), e.identity.logical_revision))
                         .collect();
@@ -1503,6 +1535,48 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     held_singleton_paths: receipt.held_singleton_paths,
                 })
             }
+        }
+    }
+
+    fn drop_pack_records(
+        &self,
+        owner: &RouteOwnerSnapshot,
+        records: &[CommittedRouteRecord],
+        still_missing: &dyn Fn() -> Result<()>,
+    ) -> Result<usize> {
+        let wanted: BTreeMap<String, (u64, String)> = records
+            .iter()
+            .filter_map(|r| match &r.layout {
+                CommittedLayoutPointer::DataPack { logical_id, logical_revision, .. } => {
+                    Some((logical_id.clone(), (*logical_revision, r.logical_blake3.clone())))
+                }
+                CommittedLayoutPointer::DataSplitV4 { .. } => None,
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+        self.verify_owner_snapshot(owner)?;
+        let codec = self.build_pack_codec()?;
+        let session = self.open_pack_session()?;
+        let update = std::cell::RefCell::new(Some(self.reserve_catalog_update(0)?));
+        let fence = || -> Result<()> {
+            self.verify_owner_snapshot_fields(owner)?;
+            update.borrow().as_ref().context("catalog update already used")?.verify_current()?;
+            still_missing()
+        };
+        let mut dropped = 0;
+        let outcome = session.drop_records(&wanted, &codec, PackFaultBoundary::None, &fence, &mut |gone| {
+            dropped = gone.len();
+            let update = update.borrow_mut().take().context("catalog update already used")?;
+            update.commit(|cat| {
+                cat.forget_packed(|id| gone.contains(id));
+                Ok(())
+            })
+        })?;
+        match outcome {
+            None | Some(PackPublishOutcome::Committed(_)) => Ok(dropped),
+            Some(held) => bail!("Direct S3 Pack/Split route HOLD while removing deleted files: {held:?}"),
         }
     }
 
@@ -2293,6 +2367,7 @@ pub fn execute_opted_in_direct_s3_pass(
                     reason: reason.clone(),
                 })
                 .collect(),
+            complete: None,
         };
         let status = DirectS3RouteRuntimeStatus {
             schema: ROUTE_STATUS_SCHEMA,
@@ -2880,6 +2955,21 @@ pub fn execute_opted_in_direct_s3_pass(
         }
     }
 
+    // None if the content of one of them is unknown: it could be the only
+    // other copy of a file that looks deleted.
+    let unpublished = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            FileRouteOutcome::Held { relative_path, .. }
+            | FileRouteOutcome::ConflictOrInterruptedHold { relative_path, .. } => Some(
+                candidates.iter().find(|c| &c.held.relative_path == relative_path).map(|c| c.held.logical_blake3.clone()),
+            ),
+            _ => None,
+        })
+        .collect::<Option<BTreeSet<_>>>();
+    let complete = unpublished
+        .filter(|_| fatal_hold_reason.is_none())
+        .map(|unpublished| CompletePass { owner: owner_snapshot.clone(), unpublished });
     let committed = attachment.adapter.list_committed()?;
     let report = DirectS3RoutePassReport {
         admission: Admission::ExplicitOptIn,
@@ -2896,6 +2986,7 @@ pub fn execute_opted_in_direct_s3_pass(
         raw_fallback_count: 0,
         workspace_hold_reason: fatal_hold_reason.clone(),
         file_outcomes: outcomes,
+        complete,
     };
 
     let status = DirectS3RouteRuntimeStatus {
@@ -2921,6 +3012,45 @@ pub fn execute_opted_in_direct_s3_pass(
         bail!("Direct S3 Pack/Split route conflict/interrupted HOLD (0 Raw fallback): {reason}");
     }
     Ok(report)
+}
+
+/// Uploaded files that are in scope and no longer in the workspace. Empty unless
+/// the pass was complete, and always empty for a workspace without files: an
+/// unmounted or unreadable folder looks the same.
+pub(crate) fn missing_records(
+    attachment: &DirectS3RouteAttachment,
+    inputs: &DirectPassInputs<'_>,
+    report: &DirectS3RoutePassReport,
+) -> Result<Vec<CommittedRouteRecord>> {
+    let Some(pass) = report.complete.as_ref().filter(|_| !inputs.observed_files.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let present = inputs.observed_files.iter().map(|p| canonical_logical_path(p)).collect::<Result<BTreeSet<_>>>()?;
+    let mut missing = attachment.adapter.list_committed()?;
+    missing.retain(|r| !present.contains(&r.canonical_path) && !pass.unpublished.contains(&r.logical_blake3));
+    if missing.is_empty() {
+        return Ok(missing);
+    }
+    let policy = LocalPolicyStore::open(inputs.state_dir.to_path_buf(), inputs.selection_binding.clone())
+        .and_then(|store| store.load())
+        .map_err(|e| anyhow::anyhow!("Direct selection policy load failed: {e:?}"))?;
+    ensure!(policy.revision() == pass.owner.selection_revision, "selection changed during the pass");
+    missing.retain(|r| {
+        policy.selection().classify(&r.relative_path, inputs.rules.excludes(&r.relative_path)) == Ok(Scope::Include)
+    });
+    Ok(missing)
+}
+
+/// Removes these files from the current remote generation. `still_missing` is
+/// asked again right before the head changes.
+pub(crate) fn drop_missing(
+    attachment: &DirectS3RouteAttachment,
+    report: &DirectS3RoutePassReport,
+    records: &[CommittedRouteRecord],
+    still_missing: &dyn Fn() -> Result<()>,
+) -> Result<usize> {
+    let pass = report.complete.as_ref().context("files can only be dropped after a complete pass")?;
+    attachment.adapter.drop_pack_records(&pass.owner, records, still_missing)
 }
 
 /// Read-only status query for a Direct workspace (works for both legacy un-enrolled
@@ -3049,4 +3179,4 @@ pub fn disable_workspace_route(
 
 #[cfg(test)]
 #[path = "direct_s3_route_tests.rs"]
-mod tests;
+pub(crate) mod tests;
