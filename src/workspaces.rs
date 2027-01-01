@@ -169,6 +169,9 @@ impl PendingRuntimeModeTransition<'_,'_>{
             self.verified.verify_registration_owner(self.owner.profile(),self.owner.root_id(),self.owner.state_id(),self.owner.family())?;
             let prove=||->Result<()>{
                 workspace.require_exclusive_owner()?;
+                // Durable v2 binds the actual full native root/state IDs,
+                // not only the legacy registry/shell identity projection.
+                self.verified.verify_registration_physical(workspace)?;
                 if self.cloud{
                     let r=crate::cloud::shell_query_sync_root(&workspace.root)?;
                     ensure!(r.cf_owned&&r.by_id_found&&r.by_folder_found&&crate::cloud::owned_root(&workspace.root)?,
@@ -186,6 +189,7 @@ impl PendingRuntimeModeTransition<'_,'_>{
                 &&identity(&actual.root)?==actual.root_id&&identity(&actual.state)?==actual.state_id,
                 "runtime transition owner changed; registration retained");
             prove()?;
+            self.verified.verify_registration_physical(workspace)?;
             actual.cloud=self.cloud;
             self.owner.registry.save(&actual)
         }
@@ -216,6 +220,7 @@ impl PendingFamilyRegistration{
         let fresh=self.fresh_owner()?;
         verified.verify_registry(&self.registry)?;
         verified.verify_registration_owner(fresh.profile(),fresh.root_id(),fresh.state_id(),fresh.family())?;
+        verified.verify_registration_physical(&self.workspace)?;
         self.registry.save_new(&self.record)?;
         Ok(self.workspace)
     }
@@ -794,6 +799,7 @@ impl Registry{
         owner.verify_current()?;
         verified.verify_registry(owner.registry)?;
         verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+        verified.verify_registration_physical(owner.workspace())?;
         let record=&owner.record;
         ensure!(record.cloud!=cloud&&matches!(record.mode.as_str(),"native"|"wps"|"restic")
             &&valid_mode_family(&record.mode,cloud,record.processor_family),

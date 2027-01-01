@@ -7,7 +7,9 @@ use anyhow::{ensure,Context,Result};
 use rusqlite::{Connection,OptionalExtension,params};
 use serde::{Serialize,Deserialize};
 const MODULE:&str="processor_family";
-const VERSION:i64=1;
+// Version 1 stored legacy short registry IDs. It is *not* sufficient for
+// new immutable ownership. Never alter or recreate such a row implicitly.
+const VERSION:i64=2;
 /// The same owner gate accepts either a transport Config or a native role.
 /// Only canonical nonsecret destination facts are hashed; listener addresses
 /// and rotating auth credentials are not server identity.
@@ -30,6 +32,8 @@ pub(crate) struct FamilyOwnerBinding{
  owner_id:String,
  root_native:String,
  state_native:String,
+ root_full_native:String,
+ state_full_native:String,
  destination_scope:String,
 }
 impl FamilyOwnerBinding{
@@ -38,9 +42,33 @@ impl FamilyOwnerBinding{
  fn from_verified_owner(owner_id:&str,root_native:&str,state_native:&str,destination_scope:&str)->Result<Self>{
   ensure!([owner_id,root_native,state_native].iter().all(|v|!v.is_empty()&&v.len()<=512&&!v.chars().any(char::is_control)),"invalid processor owner binding");
   ensure!(destination_scope.len()==64&&destination_scope.bytes().all(|v|v.is_ascii_hexdigit()&&!v.is_ascii_uppercase()),"invalid destination scope fingerprint");
-  Ok(Self{owner_id:owner_id.into(),root_native:root_native.into(),state_native:state_native.into(),destination_scope:destination_scope.into()})
+  Ok(Self{owner_id:owner_id.into(),root_native:root_native.into(),state_native:state_native.into(),root_full_native:root_native.into(),state_full_native:state_native.into(),destination_scope:destination_scope.into()})
+ }
+ fn from_registered_owner(owner_id:&str,root_legacy:&str,state_legacy:&str,workspace:&crate::model::Workspace,destination_scope:&str)->Result<Self>{
+  workspace.verify()?;
+  let mut binding=Self::from_verified_owner(owner_id,root_legacy,state_legacy,destination_scope)?;
+  binding.root_full_native=full_directory_identity(&workspace.root)?;
+  binding.state_full_native=full_directory_identity(&workspace.state)?;
+  workspace.verify()?;binding.verify_registered_physical(workspace)?;Ok(binding)
+ }
+ fn verify_registered_physical(&self,workspace:&crate::model::Workspace)->Result<()>{
+  workspace.verify()?;
+  ensure!(full_directory_identity(&workspace.root)?==self.root_full_native&&full_directory_identity(&workspace.state)?==self.state_full_native,"full physical processor-family workspace identity changed");
+  workspace.verify()
  }
  fn digest(&self)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(self)?).to_hex().to_string())}
+}
+
+fn full_directory_identity(path:&std::path::Path)->Result<String>{
+ #[cfg(windows)]{return crate::model::ordinary_directory_full_identity(path)}
+ #[cfg(unix)]{
+  use std::os::unix::fs::{OpenOptionsExt,MetadataExt};
+  let held=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_DIRECTORY|libc::O_CLOEXEC).open(path)?;
+  let m=held.metadata()?;let current=std::fs::symlink_metadata(path)?;
+  ensure!(m.is_dir()&&current.is_dir()&&!current.file_type().is_symlink()&&m.ino()!=0&&m.dev()==current.dev()&&m.ino()==current.ino(),"full POSIX directory identity unavailable");
+  return Ok(format!("unix:{:016x}:{:016x}",m.dev(),m.ino()))
+ }
+ #[cfg(not(any(windows,unix)))]{let _=path;anyhow::bail!("full native directory identity is not qualified")}
 }
 
 fn family_text(f:ProcessorFamily)->&'static str{match f{ProcessorFamily::CloudSync=>"cloudsync",ProcessorFamily::Restic=>"restic"}}
@@ -93,17 +121,18 @@ impl VerifiedProcessorFamily{
   let registry=self.registry.as_ref().context("actual registry owner binding absent")?;
   let owner=registry.registered_family_owner(&self.binding.owner_id,w,self.family)?;
   owner.verify_current()?;
-  self.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+  self.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;self.verify_registration_physical(w)?;
   let proof=crate::workspace_policy_state::owned_state_scope_supplier(&w.state)?;
   let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&w.state,p.as_ref())).transpose()?;
   let (seal,verified)=cloudsync_workspace_state::inspect_qualified_authority_scoped(&w.state,scope.as_ref(),|tx,seal|{
     ensure!(seal.schema_modules.len()==1&&seal.schema_modules.get(MODULE)==Some(&VERSION),"other state components prevent fresh-only qualification");
     load_bound_owner(tx,&self.binding,config.processor_family,Some(owner.family()))
   })?;
-  self.require_same_owner(&verified.binding)?;owner.verify_current()?;Ok(seal)
+  self.require_same_owner(&verified.binding)?;self.verify_registration_physical(w)?;owner.verify_current()?;Ok(seal)
  }
  pub(crate) fn verify_registry(&self,registry:&crate::workspaces::Registry)->Result<()>{ensure!(self.registry.as_ref().is_some_and(|r|r.same_authority(registry)),"processor family registry authority differs");Ok(())}
  pub(crate) fn require_same_owner(&self,current:&FamilyOwnerBinding)->Result<()>{ensure!(&self.binding==current,"processor route owner generation changed");Ok(())}
+ pub(crate) fn verify_registration_physical(&self,workspace:&crate::model::Workspace)->Result<()>{self.binding.verify_registered_physical(workspace)}
  pub(crate) fn verify_registration_owner(&self,profile:&str,root_id:&str,state_id:&str,family:ProcessorFamily)->Result<()>{
   ensure!(self.binding.owner_id==profile&&self.binding.root_native==root_id&&self.binding.state_native==state_id&&self.family==family,
    "processor family receipt does not belong to pending registration");Ok(())
@@ -136,7 +165,7 @@ fn enroll_created_owner(conn:&mut Connection,fresh:&FreshProcessorEnrollment)->R
 fn load_bound_owner(conn:&Connection,binding:&FamilyOwnerBinding,config:ProcessorFamily,registration:Option<ProcessorFamily>)->Result<VerifiedProcessorFamily>{
  agree(config,registration)?;
  let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
- ensure!(version==Some(VERSION),"immutable processor-family enrollment unavailable; no implicit legacy default");
+ ensure!(version==Some(VERSION),"immutable processor-family enrollment unavailable or prior short-ID schema; retained, explicit full-native qualification required");
  let (n,stored,digest,family):(i64,Option<Vec<u8>>,String,String)=conn.query_row(
   "SELECT length(owner),CASE WHEN length(owner)<=4096 THEN owner END,owner_b3,family FROM processor_family_binding WHERE id=1",[],
   |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("immutable processor-family row missing")?;
@@ -167,7 +196,7 @@ pub(crate) fn inspect_registered(owner:&crate::workspaces::RegisteredFamilyInspe
 fn inspect_registered_spec(owner:&crate::workspaces::RegisteredFamilyInspection<'_>,spec:&ProcessorRouteSpec)->Result<ProcessorFamilyPreflight>{
  owner.verify_current()?;
  spec.require_family(owner.family())?;
- let binding=FamilyOwnerBinding::from_verified_owner(owner.profile(),owner.root_id(),owner.state_id(),&spec.scope)?;
+ let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
  let workspace=owner.workspace();
  let proof=crate::workspace_policy_state::owned_state_scope_supplier(&workspace.state)?;
  let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&workspace.state,p.as_ref())).transpose()?;
@@ -176,6 +205,7 @@ fn inspect_registered_spec(owner:&crate::workspaces::RegisteredFamilyInspection<
  })?;
  owner.verify_current()?;
  verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+ verified.verify_registration_physical(owner.workspace())?;
  Ok(ProcessorFamilyPreflight{binding:verified.binding,family:verified.family})
 }
 fn open_authority(workspace:&crate::model::Workspace,create:bool)->Result<Connection>{
@@ -197,12 +227,13 @@ pub(crate) fn enroll_registered(owner:&crate::workspaces::FreshRegisteredOwner<'
 fn enroll_registered_spec(owner:&crate::workspaces::FreshRegisteredOwner<'_>,spec:&ProcessorRouteSpec)->Result<VerifiedProcessorFamily>{
  owner.verify_current()?;
  spec.require_family(owner.family())?;
- let binding=FamilyOwnerBinding::from_verified_owner(owner.profile(),owner.root_id(),owner.state_id(),&spec.scope)?;
+ let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
  let fresh=FreshProcessorEnrollment::from_fresh_owner(binding,spec.family,Some(owner.family()))?;
  let mut conn=open_authority(owner.workspace(),true)?;
  let mut verified=enroll_created_owner(&mut conn,&fresh)?;verified.registry=Some(owner.registry().clone());
  owner.verify_current()?;
  verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+ verified.verify_registration_physical(owner.workspace())?;
  Ok(verified)
 }
 /// Runtime owner gate: only an actual validated current registration, opened
@@ -211,11 +242,12 @@ pub(crate) fn load_registered(owner:&crate::workspaces::RegisteredFamilyOwner<'_
 fn load_registered_spec(owner:&crate::workspaces::RegisteredFamilyOwner<'_>,spec:&ProcessorRouteSpec)->Result<VerifiedProcessorFamily>{
  owner.verify_current()?;
  spec.require_family(owner.family())?;
- let binding=FamilyOwnerBinding::from_verified_owner(owner.profile(),owner.root_id(),owner.state_id(),&spec.scope)?;
+ let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
  let conn=open_authority(owner.workspace(),false)?;
  let mut verified=load_bound_owner(&conn,&binding,spec.family,Some(owner.family()))?;verified.registry=Some(owner.registry().clone());
  owner.verify_current()?;
  verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+ verified.verify_registration_physical(owner.workspace())?;
  Ok(verified)
 }
 /// Combined runtime handoff after the startup preflight, preserving the
@@ -505,6 +537,21 @@ impl FileTreeFamilyScope{
   let v=load_bound_owner(&c,&b,ProcessorFamily::CloudSync,Some(ProcessorFamily::CloudSync))?;
   assert_eq!(v.family(),ProcessorFamily::CloudSync);assert!(v.restic().is_err());v.cloudsync()?.verify_owner(&b)?;
   Ok(())
+ }
+ #[test]fn actual_legacy_short_id_schema_is_held_not_rewritten()->Result<()>{
+  let d=tempfile::tempdir()?;let mut db=cloudsync_workspace_state::open(d.path())?;
+  let legacy=serde_json::json!({"owner_id":"legacy-owner","root_native":"legacy-root","state_native":"legacy-state","destination_scope":blake3::hash(b"legacy").to_hex().to_string()});
+  let raw=serde_json::to_vec(&legacy)?;let digest=blake3::hash(&raw).to_hex().to_string();
+  cloudsync_workspace_state::ensure_schema(&mut db,MODULE,1,|tx|{
+    tx.execute_batch("CREATE TABLE processor_family_binding(id INTEGER PRIMARY KEY CHECK(id=1),owner BLOB NOT NULL,owner_b3 TEXT NOT NULL,family TEXT NOT NULL CHECK(family IN ('cloudsync','restic')));")?;
+    tx.execute("INSERT INTO processor_family_binding VALUES(1,?1,?2,'cloudsync')",params![raw,digest])?;Ok(())
+  })?;
+  let binding=FamilyOwnerBinding::from_verified_owner("legacy-owner","legacy-root","legacy-state",&blake3::hash(b"legacy").to_hex().to_string())?;
+  assert!(load_bound_owner(&db,&binding,ProcessorFamily::CloudSync,None).is_err());
+  let fresh=FreshProcessorEnrollment::from_fresh_owner(binding,ProcessorFamily::CloudSync,None)?;
+  assert!(enroll_created_owner(&mut db,&fresh).is_err());
+  let stored:Vec<u8>=db.query_row("SELECT owner FROM processor_family_binding WHERE id=1",[],|r|r.get(0))?;
+  assert_eq!(stored,raw);let version:i64=db.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0))?;assert_eq!(version,1);Ok(())
  }
  #[test]fn actual_restic_family_reopen_only_native_password_and_no_cloudsync()->Result<()>{
   let dir=tempfile::tempdir()?;let mut c=cloudsync_workspace_state::open(dir.path())?;let b=owner("restic-owner")?;
