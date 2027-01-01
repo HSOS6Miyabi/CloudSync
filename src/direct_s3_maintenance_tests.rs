@@ -563,7 +563,7 @@ fn an_interrupted_removal_never_loses_a_file_that_comes_back() -> Result<()> {
             let r = d.adapter.lookup_committed(n)?.context("record")?;
             Ok((derive_logical_id(&binding, n), (1, r.logical_blake3)))
         }).collect::<Result<BTreeMap<_, _>>>()?;
-        let outcome = d.adapter.open_pack_session()?.drop_records(&wanted, d.adapter.pack_codec()?, fault,
+        let outcome = d.adapter.open_pack_session()?.drop_records(&wanted, &d.adapter.config.policy, d.adapter.pack_codec()?, fault,
             &|| Ok(()), &mut |_| bail!("the process stopped before"))?;
         assert!(matches!(outcome, Some(PackPublishOutcome::InterruptedHold { .. })), "{fault:?}");
         // Both files are back before the next pass, unchanged.
@@ -619,6 +619,31 @@ fn with_history(dir: &Path) -> Result<(Device, Arc<Mutex<Oracle>>)> {
     d.remove("gone/y")?;
     assert_eq!(d.pass_and_drop(&Rules::default())?.1, 2);
     Ok((d, oracle))
+}
+
+#[test]
+fn legacy_pack_reference_request_is_held_before_any_head_or_unlist() -> Result<()> {
+    use cloudsync_base::remote_recycle::{RecycleStrategy,RecycleRetention};
+    use cloudsync_base::remote_history::HistoryStrategy;
+    let dir=tempfile::tempdir()?;
+    let (d,oracle)=with_history(dir.path())?;
+    let policy=d.adapter.config.policy.clone();
+    let history=policy.clone().with_history(true,Some(3),HistoryStrategy::MoveAndArchive)?;
+    let cs=history.clone().with_recycle(Some(true),RecycleStrategy::MoveToOwnedTrash,RecycleRetention::default())?;
+    let native=history.clone().with_recycle(Some(true),RecycleStrategy::NativeProvider,RecycleRetention::default())?;
+    let off=policy.clone().with_recycle(Some(false),RecycleStrategy::MoveToOwnedTrash,RecycleRetention::default())?;
+    assert!(crate::immutable_pack::require_legacy_pack_mutation(&cs).is_err());
+    assert!(crate::immutable_pack::require_legacy_pack_mutation(&history).is_err());
+    crate::immutable_pack::require_legacy_pack_mutation(&native)?;
+    crate::immutable_pack::require_legacy_pack_mutation(&off)?;
+    let before=oracle.lock().unwrap().objects.clone();
+    let wanted=BTreeMap::new();
+    let called=std::cell::Cell::new(false);
+    let result=d.adapter.open_pack_session()?.drop_records(&wanted,&cs,d.adapter.pack_codec()?,PackFaultBoundary::None,
+        &||{called.set(true);Ok(())},&mut |_|{called.set(true);Ok(())});
+    assert!(result.is_err());assert!(!called.get());
+    assert_eq!(oracle.lock().unwrap().objects,before);
+    d.assert_readable()
 }
 
 #[test]

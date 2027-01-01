@@ -241,6 +241,8 @@ impl<'w> CatalogV2<'w>{
         stage.verify_held_source(source)?;self.prepare_scoped(Layout::Split,&[source],false,Some(stage))
     }
     fn prepare_scoped<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource],crypt:bool,zstd:Option<&HeldZstdSplitStageV2<'_>>)->Result<PreparedV2<'a,'w>>{
+        // Before PREPARED, source hashing/recheck or physical session creation.
+        if layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.admission.policy)?;}
         ensure!(!(crypt&&zstd.is_some())&&(!crypt&&zstd.is_none()||layout==Layout::Split),"v2 explicit transform is Split only");
         let(g,seal,count)=self.verify()?;let prior_complete=self.require_complete(g,&seal)?;
         ensure!(g<16&&count+sources.len()<=MAX_ROWS&&match layout{Layout::Pack=>(2..=8).contains(&sources.len()),Layout::Split=>sources.len()==1},"v2 first-pass operation bound");
@@ -283,6 +285,7 @@ impl<'a,'w> PreparedV2<'a,'w>{
     pub(crate) fn catalog_created_witness(&self)->&CatalogCreatedWitness{self.catalog.created}
     pub(crate) fn prior_complete_reference(&self)->(&str,u64,&str){let r=&self.plan.prior_complete;(&r.journal_id,r.sequence,&r.digest)}
     pub(crate) fn verify_prepared(&self)->Result<()> {
+        if self.plan.layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.catalog.admission.policy)?;}
         let(g,seal,_)=self.catalog.verify()?;ensure!(g==self.plan.prior_generation&&seal==self.plan.prior_catalog_digest&&hash(&self.raw)==self.digest,"v2 prepared prior drift");
         let n:i64=self.catalog.db.query_row("SELECT count(*) FROM main.cs_processor_pending_v2 WHERE slot=1 AND operation=?1 AND phase=1 AND plan_raw=?2 AND plan_digest=?3 AND prior_generation=?4 AND prior_catalog_digest=?5 AND armed_raw IS NULL AND armed_digest IS NULL AND dispatch_raw IS NULL AND dispatch_digest IS NULL",params![&self.plan.operation,&self.raw,&self.digest,self.plan.prior_generation,&self.plan.prior_catalog_digest],|r|r.get(0))?;
         ensure!(n==1,"v2 PREPARED record drift");Ok(())
@@ -357,6 +360,7 @@ impl<'a,'w,'s> ArmedV2<'a,'w,'s>{
         let c=&self.plan.sources[0];ensure!(c.relative.rsplit('/').next()==Some(leaf)&&c.size==extent&&c.hash==digest,"v2 Split staged source differs from durable candidate");Ok(())
     }
     pub(crate) fn verify(&self)->Result<()> {
+        if self.plan.layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.catalog.admission.policy)?;}
         let(g,seal,_)=self.catalog.verify()?;self.planned.verify_current()?;self.created.verify_current()?;
         ensure!(g==self.plan.prior_generation&&seal==self.plan.prior_catalog_digest&&WitnessRef::from_issued(self.planned.reference())?==self.binding.planned&&WitnessRef::from_issued(self.created.reference())?==self.binding.created&&self.created.session_fid()==self.binding.session_fid,"v2 armed owner/session drift");
         let n:i64=self.catalog.db.query_row("SELECT count(*) FROM main.cs_processor_pending_v2 WHERE slot=1 AND operation=?1 AND phase=2 AND plan_raw=?2 AND plan_digest=?3 AND prior_generation=?4 AND prior_catalog_digest=?5 AND armed_raw=?6 AND armed_digest=?7 AND dispatch_raw IS NULL AND dispatch_digest IS NULL",params![&self.plan.operation,&self.plan_raw,&self.plan_digest,self.plan.prior_generation,&self.plan.prior_catalog_digest,&self.armed_raw,&self.armed_digest],|r|r.get(0))?;

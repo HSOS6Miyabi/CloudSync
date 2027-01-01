@@ -2335,6 +2335,7 @@ impl DirectS3DataPackSession {
         policy: Option<&crate::processor_policy::Policy>,
         source_fence:Option<&dyn Fn()->Result<()>>,
     ) -> Result<PackPublishOutcome> {
+        if let Some(policy)=policy{immutable_pack::require_legacy_pack_mutation(policy)?;}
         self.verify_active()?;
         ensure!(
             PackBuilder::supports_target(Domain::Data, pack_target_bytes),
@@ -2480,11 +2481,13 @@ impl DirectS3DataPackSession {
     pub(crate) fn drop_records(
         &self,
         wanted: &BTreeMap<String, (u64, String)>,
+        policy: &crate::processor_policy::Policy,
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
         source_fence: &dyn Fn() -> Result<()>,
         settle: &mut dyn FnMut(&BTreeSet<String>) -> Result<()>,
     ) -> Result<Option<PackPublishOutcome>> {
+        immutable_pack::require_legacy_pack_mutation(policy)?;
         ensure!(!self.v2_only, "v2 Pack requires the typed SQL dispatch path");
         self.verify_active()?;
         ensure!(

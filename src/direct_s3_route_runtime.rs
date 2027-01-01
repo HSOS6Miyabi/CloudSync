@@ -1477,6 +1477,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         owner: &RouteOwnerSnapshot,
         group: &PreparedPackGroup,
     ) -> Result<PackGroupCommitOutcome> {
+        crate::immutable_pack::require_legacy_pack_mutation(&self.config.policy)?;
         self.verify_owner_snapshot(owner)?;
         ensure!(
             group.members.len() >= 2,
@@ -1614,6 +1615,8 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         if wanted.is_empty() {
             return Ok(BTreeSet::new());
         }
+        // Before reserving local projection or unlisting remote members.
+        crate::immutable_pack::require_legacy_pack_mutation(&self.config.policy)?;
         self.verify_owner_snapshot(owner)?;
         let codec = self.pack_codec()?;
         let session = self.open_pack_session()?;
@@ -1624,7 +1627,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             still_missing()
         };
         let mut dropped = BTreeSet::new();
-        let outcome = session.drop_records(&wanted, codec, PackFaultBoundary::None, &fence, &mut |gone| {
+        let outcome = session.drop_records(&wanted, &self.config.policy, codec, PackFaultBoundary::None, &fence, &mut |gone| {
             dropped = gone.clone();
             let update = update.borrow_mut().take().context("catalog update already used")?;
             update.commit(|cat| {

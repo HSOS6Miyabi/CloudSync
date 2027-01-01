@@ -635,6 +635,20 @@ fn plan_compaction(all:&BTreeMap<String,PackInfo>,pinned:&[Manifest],pins_comple
 /// Uninhabited until a verified combined-reference publisher can issue this
 /// capability; no caller can construct one from a path or boolean.
 pub(crate) enum QualifiedPackGc {}
+/// This legacy mutation wire has path-derived member IDs and no authenticated
+/// history/trash reference closure. It may continue ordinary Pack/unlist,
+/// but cannot silently consume a request for CS-owned version management.
+/// Explicit Native strategy keeps Packed unlist-only: there is no separate
+/// provider object for the member. Unresolved default with an actual
+/// management request must HOLD rather than infer native capability.
+#[inline]
+pub(crate) fn require_legacy_pack_mutation(policy:&crate::processor_policy::Policy)->Result<()>{
+ use cloudsync_base::remote_recycle::RecycleStrategy;
+ let requested=policy.history_enabled()||policy.recycle_enabled()==Some(true);
+ ensure!(!requested||policy.recycle_strategy()==RecycleStrategy::NativeProvider,
+  "Pack reference lifecycle HOLD: explicit stable logical identity enrollment and authenticated combined manifest publication required");
+ Ok(())
+}
 pub(crate) const PACK_GC_HOLD:&str="physical Pack GC HOLD: authenticated combined reference publication, exact head and permanent deletion capability are not qualified";
 #[inline]
 pub(crate) fn require_pack_gc_authority(authority:Option<&QualifiedPackGc>)->Result<()>{

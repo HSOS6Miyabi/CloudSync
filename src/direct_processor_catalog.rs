@@ -195,6 +195,7 @@ impl Catalog {
     pub(super) fn grant(&self)->&Arc<ActiveS3Grant>{&self.grant}
     pub(super) fn key_parameters(&self)->&PublicParameters{&self.owner.key_parameters}
     pub(super) fn arm<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource])->Result<Armed<'a>>{
+        if layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.policy)?;}
         self.verify_owner()?;let generation=self.verify_meta(&self.db)?;
         let (rows,seal)=catalog_digest(&self.db)?;
         ensure!(rows as usize + sources.len()<=MAX_ROWS,"processor catalog row limit");
@@ -252,6 +253,7 @@ impl Armed<'_>{
     pub(super) fn sources(&self)->&[Candidate]{&self.plan.sources}
     pub(super) fn plan_digest(&self)->&str{&self.digest}
     pub(super) fn verify(&self)->Result<()> {
+        if self.plan.layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.catalog.policy)?;}
         self.catalog.verify_owner()?;ensure!(self.catalog.verify_meta(&self.catalog.db)?==self.plan.prior_generation&&catalog_digest(&self.catalog.db)?.1==self.plan.prior_catalog_digest,"processor armed prior catalog drift");
         let n:i64=self.catalog.db.query_row("SELECT count(*) FROM main.cs_processor_pending_v1",[],|r|r.get(0))?;
         let exact:i64=self.catalog.db.query_row("SELECT count(*) FROM main.cs_processor_pending_v1 WHERE slot=1 AND operation=?1 AND plan_raw=?2 AND plan_digest=?3 AND prior_generation=?4 AND prior_catalog_digest=?5",params![&self.plan.operation,&self.raw,&self.digest,self.plan.prior_generation,&self.plan.prior_catalog_digest],|r|r.get(0))?;
