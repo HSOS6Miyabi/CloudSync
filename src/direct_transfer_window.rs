@@ -165,7 +165,7 @@ impl Direct {
                     }
                 }
                 if published {
-                    source.held.verify_unchanged()?;
+                    source.held.verify_expected_entry(e)?;
                 } else {
                     store.publish_direct_checked(dest, &source.held, &expected, &dispatch, Some(meter))?;
                 }

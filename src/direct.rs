@@ -1212,7 +1212,7 @@ impl Direct{
                     at=gap.is_some().then(std::time::Instant::now);
                 }
                 progress=Some(crate::transfer::FileProgress::start(&self.w.root,p,true,wire_entry.size,Some(&e.file_key)));
-                if published{src.held.verify_unchanged()?;}
+                if published{src.held.verify_expected_entry(e)?;}
                 else if self.store.is_webdav(){
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
                     let expected=crate::ordinary_file::Identity{size:wire_entry.size,digest:wire_entry.hash.clone()};
@@ -1237,7 +1237,7 @@ impl Direct{
                         let old_wire=if let Some((_,id))=&prior_wire{
                             Entry{kind:"file".into(),size:id.size,hash:id.digest.clone(),..old.clone()}
                         }else{old.clone()};
-                        publication=self.publish_owned_file(&dest,&mut src,&old_wire,&wire_entry,&Default::default(),progress.as_mut())?;
+                        publication=self.publish_owned_file(&dest,&mut src,&old_wire,&wire_entry,e,&Default::default(),progress.as_mut())?;
                     }
                 }
                 if let Some(gap)=gap.as_deref_mut(){gap.publish_us+=gap_lap(&mut at);gap.verified_files+=1;}
@@ -3424,6 +3424,41 @@ mod tests{
             if attempt==0{drop(d);d=Direct::open(&root,&state,&config,false,true,false).unwrap();}
         }
     }
+    // A pending same-content target is only a no-body acknowledgement after
+    // independent verification of the current actual logical source. Restore
+    // mtime/length/identity after a local write before the guard even opens.
+    #[cfg(windows)]
+    #[test]
+    fn direct_no_body_restart_ack_rejects_stale_logical_bytes()->Result<()>{
+        for first in [false,true]{
+            let t=tempfile::tempdir()?;
+            let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
+            fs::create_dir(&root)?;fs::write(root.join("kept"),b"kept")?;
+            let path=root.join("f");if !first{fs::write(&path,b"old")?;}
+            let cfg=local_config(&remote);let mut d=Direct::open(&root,&state,&cfg,true,false,false)?;d.sync(true)?;d.sync(true)?;
+            let old=if first{Entry::default()}else{d.w.inspect("f",None,true)?};
+            let before=local_delete_baseline_rows(&d);
+            fs::write(&path,b"desired")?;
+            let desired=d.w.inspect("f",None,true)?;
+            let prior_mtime=fs::metadata(&path)?.modified()?;
+            let target=remote.join("files/f");fs::write(&target,b"desired")?;
+            let target_mtime=fs::metadata(&target)?.modified()?;
+            // A same-length write whose timestamp and physical identity still
+            // satisfy initial admission. The stale scan Entry remains desired.
+            fs::write(&path,b"foreign")?;
+            File::options().write(true).open(&path)?.set_modified(prior_mtime)?;
+            let stale=d.source_for_upload("f",&desired,false)?;
+            stale.held.verify_unchanged()?;drop(stale);
+            // Check that the new upstream shortcut really would be selected.
+            assert!(already_published(DirectMode::OneWay,&d.store,"files/f",&old,&desired,"f")?);
+            let rules=Rules::read(&d.w.state)?;
+            assert!(d.apply("f",&desired,&old,&rules).is_err());
+            assert_eq!(local_delete_baseline_rows(&d),before);
+            assert_eq!(fs::read(&path)?,b"foreign");assert_eq!(fs::read(&target)?,b"desired");
+            assert_eq!(fs::metadata(&target)?.modified()?,target_mtime);
+        }
+        Ok(())
+    }
     #[test]
     fn an_upload_that_was_not_recorded_is_recorded_by_the_next_start()->Result<()>{
         // One file takes the single route, three take the parallel one.
@@ -3795,7 +3830,7 @@ impl direct_history::OwnedTransfer for SftpDirectTransfer<'_>{
  }
 }
 impl Direct{
- fn publish_owned_file(&self,target:&str,source:&mut DirectUploadInput,old:&Entry,new:&Entry,dispatch:&crate::remote_store::DirectDispatch,
+ fn publish_owned_file(&self,target:&str,source:&mut DirectUploadInput,old:&Entry,new:&Entry,logical:&Entry,dispatch:&crate::remote_store::DirectDispatch,
     progress:Option<&mut crate::transfer::FileProgress>)->Result<Option<crate::remote_store::DirectPublishedLease>>{
    let entry=new;
    let new=crate::ordinary_file::Identity{size:new.size,digest:new.hash.clone()};
@@ -3804,7 +3839,7 @@ impl Direct{
          if old.kind!="file"{
              match self.store.direct_publish_local_new_wire(target,&source.held,&new,dispatch,wire){
                 Ok(None)=>{}
-                Err(_) if already_published(self.mode,&self.store,target,old,entry,target).unwrap_or(false)=>{source.held.verify_unchanged()?;return Ok(None)}
+                Err(_) if already_published(self.mode,&self.store,target,old,entry,target).unwrap_or(false)=>{source.held.verify_expected_entry(logical)?;return Ok(None)}
                 done=>return done
             }
          }
@@ -3814,7 +3849,7 @@ impl Direct{
       if old.kind!="file"{
          match self.store.direct_publish_local_new_checked(target,&source.held,&new,dispatch){
              Ok(None)=>{}
-             Err(_) if already_published(self.mode,&self.store,target,old,entry,target).unwrap_or(false)=>{source.held.verify_unchanged()?;return Ok(None)}
+             Err(_) if already_published(self.mode,&self.store,target,old,entry,target).unwrap_or(false)=>{source.held.verify_expected_entry(logical)?;return Ok(None)}
              done=>return done
          }
       }

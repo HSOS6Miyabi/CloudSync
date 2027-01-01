@@ -2010,7 +2010,7 @@ impl Direct {
                 }
             } else {
                 let _lease =
-                    self.publish_owned_file(&remote_key, &mut snapshot, &old_entry, &wire_entry, &dispatch, progress.as_mut()).map_err(failed)?;
+                    self.publish_owned_file(&remote_key, &mut snapshot, &old_entry, &wire_entry, &entry, &dispatch, progress.as_mut()).map_err(failed)?;
             }
         }
 
