@@ -833,7 +833,10 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
     let candidate=parent.join(format!(".cloudsync-upload-{op_id}-candidate"));
     let stage=crate::managed_local_security::open_move_io(&candidate,true)?;
     let physical=direct_local_file_id(&stage)?;
-    let prepare=(||->Result<_>{
+    // Nothing was published or moved until `dispatch.begin()`. Every way out before
+    // it removes the candidate: another program may hold the target for hours, and
+    // each attempt would leave a full copy behind.
+    let prepare=(||->Result<Option<cloudsync_transfer_io::file::Exclusive>>{
         let actual=if let Some(reader)=wire.as_mut(){
             crate::ordinary_file::copy_checked(reader,&mut stage.writer(),desired.size)?
         }else{
@@ -845,32 +848,24 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
             bail!("Local peer staged source changed")
         }
         if let Some(s)=held_source{s.verify_unchanged()?;}
-        Ok(())
+        cloudsync_transfer_io::file::sync(&stage)?;
+        let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),desired.size)?;
+        ensure!(&readback==desired&&direct_local_file_id(&stage)?==physical,"Local peer publication stage changed");
+        let old=crate::managed_local_security::open_move_io(&dest,false)?;
+        if direct_local_file_id(&old)?!=prior_physical||old.metadata()?.len()!=prior.identity.size{return Ok(None)}
+        let actual_old=crate::ordinary_file::copy_checked(&mut old.reader(),&mut std::io::sink(),prior.identity.size)?;
+        if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{return Ok(None)}
+        if let Some(s)=held_source{s.verify_unchanged()?;}
+        Ok(Some(old))
     })();
-    if let Err(error)=prepare{
-        if crate::managed_local_security::delete_locked(&stage).is_err(){return Err(error.context("owned candidate retained"))}
-        return Err(error)
-    }
-    stage.sync_all()?;
-    let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),desired.size)?;
-    ensure!(&readback==desired&&direct_local_file_id(&stage)?==physical,"Local peer publication stage changed");
-    let old=crate::managed_local_security::open_move_io(&dest,false)?;
-    if direct_local_file_id(&old)?!=prior_physical||old.metadata()?.len()!=prior.identity.size{
-        // This exact candidate is still exclusively held and was never published.
-        crate::managed_local_security::delete_locked(&stage)?;
-        return Ok(None)
-    }
-    let actual_old=crate::ordinary_file::copy_checked(&mut old.reader(),&mut std::io::sink(),prior.identity.size)?;
-    if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{
-        crate::managed_local_security::delete_locked(&stage)?;
-        return Ok(None)
-    }
-    if let Some(s)=held_source{
-        if let Err(error)=s.verify_unchanged(){
-            crate::managed_local_security::delete_locked(&stage)?;
-            return Err(error.into())
+    let old=match prepare{
+        Ok(Some(old))=>old,
+        Ok(None)=>{crate::managed_local_security::delete_locked(&stage)?;return Ok(None)}
+        Err(error)=>{
+            if crate::managed_local_security::delete_locked(&stage).is_err(){return Err(error.context("owned candidate retained"))}
+            return Err(error)
         }
-    }
+    };
     // Both no-replace moves use exclusively held files. If interrupted,
     // candidate and predecessor remain recoverable; never overwrite a recreated target.
     dispatch.begin();
@@ -1054,6 +1049,46 @@ fn bidirectional_local_peer_held_replace_rejects_new_generation_and_retains_arch
     assert_eq!(fs::read(&item)?,b"new-version");
     assert_eq!(fs::read(&archive)?,b"predecessor");
     assert_eq!(store.local_peer_replacement_archive(op2)?.context("archive missing")?,prior.identity);
+    Ok(())
+}
+/// Before the old file is moved, every failure leaves the folder as it was. The
+/// same operation can then run again.
+#[cfg(all(test,windows))]
+#[test]
+fn a_failed_identity_bound_publication_leaves_nothing_behind()->Result<()>{
+    use cloudsync_transfer_io::fault::{arm,hold_open,Fault};
+    let new=vec![b'n';300_000];
+    let desired=crate::ordinary_file::Identity{size:new.len() as u64,digest:crate::model::digest(&new)};
+    for replace in [false,true]{
+        // None: another program holds the old file open.
+        for fault in [Some(Fault::Full(0)),Some(Fault::Full(200_000)),Some(Fault::NoProgress),Some(Fault::Sync),None]{
+            if fault.is_none()&&!replace{continue;}
+            let what=format!("replace={replace} {fault:?}");
+            let temp=tempfile::tempdir()?;let root=temp.path().join("peer");
+            fs::create_dir_all(root.join("files"))?;fs::create_dir(root.join(".cloudsync-direct"))?;
+            let root=root.canonicalize()?;let store=Store::Local(root.clone());
+            let item=root.join("files/item");let source=temp.path().join("source");fs::write(&source,&new)?;
+            if replace{fs::write(&item,b"old")?;}
+            let prior=store.observe_direct_verified("files/item",64)?;
+            let publish=||->Result<bool>{Ok(match &prior{
+                Some(prior)=>store.direct_publish_local_peer_replacement("files/item",&source,&desired,prior,"0123456789abcdef0123456789abcdef",&Default::default())?,
+                None=>store.direct_publish_local_new("files/item",&source,&desired,&Default::default())?,
+            }.is_some())};
+            let names=||fs::read_dir(root.join("files")).unwrap().map(|e|e.unwrap().file_name()).collect::<Vec<_>>();
+            let before=names();
+            {
+                let _held=fault.is_none().then(||hold_open(&item)).transpose()?;
+                let disk=fault.map(|fault|arm(&root,fault));
+                assert!(publish().is_err(),"{what} was not reported");
+                assert!(disk.is_none_or(|disk|disk.hits()>0),"{what} did not happen");
+                assert_eq!(names(),before,"{what}");
+                if replace{assert_eq!(fs::read(&item)?,b"old","{what}");}
+            }
+            assert!(publish()?,"{what}: the retry was refused");
+            assert!(fs::read(&item)?==new,"{what}");
+            assert_eq!(names(),["item"],"{what}");
+        }
+    }
     Ok(())
 }
 #[cfg(all(test,windows))]
