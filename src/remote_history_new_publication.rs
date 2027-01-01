@@ -191,3 +191,37 @@ fn first_new_publication_phase_arm_confirm_projection_and_no_replay()->Result<()
  assert!(journal.arm_first_new_publication("33333333333333333333333333333333",plan).is_err());
  Ok(())
 }
+
+#[cfg(all(test,windows))]
+#[test]
+fn actual_bound_parent_first_new_publication_receipt_no_clobber()->Result<()>{
+ use crate::remote_store::{Store,DirectDispatch};
+ let d=tempfile::tempdir()?;
+ let root=d.path().join("remote");std::fs::create_dir(&root)?;
+ let root=root.canonicalize()?;std::fs::create_dir(root.join("files"))?;
+ let local=d.path().join("source");std::fs::write(&local,b"actual new ordinary fixture")?;
+ let source=crate::upload_source::StableUploadSource::open(&local)?;
+ let stored=crate::extension_rules::ordinary_files_namespace_path("new.txt")?;
+ let (_path,parents)=crate::remote_store::direct_local_path_lease(&root,&stored)?.context("actual destination parent")?;
+ let parent_id=crate::model::ordinary_directory_full_identity_handle(parents.last().context("fixture actual parent")?)?;
+ let bytes=std::fs::read(&local)?;let hash=blake3::hash(&bytes);let expected=crate::ordinary_file::Identity{size:bytes.len() as u64,digest:hash.to_hex().to_string()};
+ let scope=[21;32];let owner=[22;32];let state=d.path().join("state");std::fs::create_dir(&state)?;
+ let conn=cloudsync_workspace_state::open(&state)?;let mut journal=HistoryJournal::open(conn,scope,owner)?;
+ let plan=NewPublicationPlan{relative:"new.txt".into(),stored_relative:stored.clone(),native_source_identity:source.generation_fingerprint()?,logical_bytes:expected.size,logical_blake3:*hash.as_bytes(),source_proof:[23;32],absence_proof:[24;32]};
+ let armed=journal.arm_first_new_publication("55555555555555555555555555555555",plan)?;
+ let store=Store::Local(root.clone());let dispatch=DirectDispatch::default();
+ let lease=store.direct_publish_local_new_bound_parent(&stored,&parent_id,&source,&expected,&dispatch)?;
+ let(lease,object)=lease.history_publication_receipt(&root,"new.txt",&stored,&expected)?;
+ assert_eq!(object.stored_bytes,Some(expected.size));assert_eq!(lease.physical()?,object.object_id);
+ let proof=*blake3::hash(&serde_json::to_vec(&object)?).as_bytes();
+ let projection=journal.confirm_first_new_publication(armed,object,proof)?;
+ assert_eq!(projection.current().member.logical_b3,*hash.as_bytes());
+ drop(lease);drop(parents);
+ assert_eq!(std::fs::read(root.join(&stored))?,bytes);
+ assert!(store.direct_publish_local_new_bound_parent(&stored,&parent_id,&source,&expected,&dispatch).is_err());
+ assert_eq!(std::fs::read(root.join(&stored))?,bytes);
+ // This synthetic direct-index proof exercises terminal metadata phase only;
+ // actual product index projection is covered by separate Direct fixture.
+ journal.settle_new_publication_projected(&projection,[25;32])?;
+ assert!(journal.pending_new_publication_projections(8)?.is_empty());Ok(())
+}
