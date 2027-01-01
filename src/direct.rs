@@ -1810,10 +1810,64 @@ impl Direct{
         response
     }
     #[cfg(windows)]
+    fn service_inactive_retention_setting(&self,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot,
+        command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
+        use crate::owner_control_ipc::{PolicyEditWire,ManagementPolicyEditWire,PolicyResult};
+        let PolicyEditWire::ManagementPolicy{request}=&command.edit else{return PolicyResult::HeldBeforeAttempt};
+        let(change,preview)=match request{
+            ManagementPolicyEditWire::Preview{change,..}=>(*change,true),
+            ManagementPolicyEditWire::Confirm{change,..}=>(*change,false),
+        };
+        if !change.is_inactive_retention()||command.validate_wire().is_err()
+            ||self.mode!=DirectMode::OneWay||self.s3_processor_route.is_some()||!matches!(&self.store,Store::Local(_)){return PolicyResult::HeldBeforeAttempt}
+        if preview{slot.invalidate();}
+        let writer=if preview{None}else{
+            if slot.precheck_management(command).is_err(){return PolicyResult::HeldBeforeAttempt}
+            match self.store.lock(".cloudsync-direct/write.lock"){Ok(w)=>Some(w),Err(_)=>{slot.invalidate();return PolicyResult::HeldBeforeAttempt}}
+        };
+        let response=(||->PolicyResult{
+            let pre=(||->Result<_>{
+                let actual=self.observe_remote_management_owner()?;
+                let ready=crate::remote_history_transport::inspect_direct_local_probe_readiness(&actual)?;
+                ensure!(ready.roots().history().is_none()&&ready.roots().trash().is_none(),"inactive setting requires actual owned-root absence");
+                crate::workspace_policy_state::inspect_inactive_retention_evidence(actual.workspace())?;
+                let snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())?;
+                let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+                ensure!(snapshot.revisions()==revisions,"actual inactive policy revisions changed");
+                let draft=crate::workspace_policy_state::InitialManagementPolicyDraft::prepare(snapshot.policy().clone(),snapshot.split().cloned(),change,revisions)?;
+                let next_seal=snapshot.resulting_policy_seal(draft.next())?;
+                let mut h=blake3::Hasher::new_derive_key("CS/inactive-retention-policy-preview/v1");
+                h.update(&snapshot.seal());h.update(&ready.binding_proof());h.update(&next_seal);
+                h.update(&serde_json::to_vec(&change)?);
+                Ok((actual,ready,draft,next_seal,*h.finalize().as_bytes()))
+            })();
+            let Ok((actual,ready,draft,next_seal,binding))=pre else{slot.invalidate();return PolicyResult::HeldBeforeAttempt};
+            if preview{return match slot.issue_management(command,binding,false){Ok(snapshot)=>PolicyResult::ManagementPolicyPreviewed{snapshot},Err(_)=>PolicyResult::HeldBeforeAttempt}}
+            let Ok(approval)=slot.consume_management(command,binding) else{return PolicyResult::HeldBeforeAttempt};
+            if approval.change()!=change||approval.probe_proof().is_some()||approval.native_warning_confirmed(){return PolicyResult::HeldBeforeAttempt}
+            let committed=(||->Result<_>{
+                writer.as_ref().context("actual inactive writer absent")?.verify()?;
+                draft.commit_inactive_retention(actual.workspace(),ready.scope(),ready.owner())?;
+                let after=self.observe_remote_management_owner()?;
+                let after_ready=crate::remote_history_transport::inspect_direct_local_probe_readiness(&after)?;
+                ensure!(after_ready.binding_proof()==ready.binding_proof(),"inactive setting actual root evidence changed during commit");
+                let after_snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope())?;
+                ensure!(after_snapshot.seal()==next_seal,"inactive setting actual policy/config readback differs");
+                Ok(serde_json::json!({"changes_policy":true,"deletes_payload":false,"processor_enabled":false,"native_provider_retention_changed":false,
+                    "history_max_versions":after_snapshot.policy().policy.history_max_versions(),"recycle_retention":after_snapshot.policy().policy.recycle_retention(),
+                    "expected_control_generation":after_snapshot.revisions().0,"expected_revision":after_snapshot.revisions().1,"expected_split_revision":after_snapshot.revisions().2}))
+            })();
+            match committed{Ok(snapshot)=>PolicyResult::ManagementPolicyApplied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
+        })();
+        if let Some(writer)=writer{if writer.release().is_err(){return PolicyResult::UnknownAfterAttempt}}
+        response
+    }
+    #[cfg(windows)]
     fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
         queue.service_policy(|command|{
             if matches!(&command.edit,PolicyEditWire::Qualification{..}){return self.service_explicit_management_qualification(slot,&command)}
+            if matches!(&command.edit,PolicyEditWire::ManagementPolicy{..}){return self.service_inactive_retention_setting(slot,&command)}
             if matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy){
                 if self.mode!=DirectMode::OneWay||!matches!(&self.store,Store::Local(_))||command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
                 let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
@@ -1865,6 +1919,11 @@ impl Direct{
                         &&self.mode==DirectMode::OneWay&&matches!(&self.store,Store::Local(_))
                         &&roots.0==Some(false)&&roots.1==Some(false);
                     snapshot["initial_policy_seed_supported"]=serde_json::json!(initial_seed);
+                    let inactive_retention=ready.as_ref().is_some_and(|r|r.roots().history().is_none()&&r.roots().trash().is_none())
+                        &&crate::workspace_policy_state::inspect_inactive_retention_evidence(actual.workspace()).is_ok()
+                        &&crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())
+                            .is_ok_and(|p|!p.policy().policy.history_enabled()&&p.policy().policy.recycle_enabled()!=Some(true));
+                    snapshot["management_policy_inactive_retention_supported"]=serde_json::json!(inactive_retention);
                     snapshot["qualification_preview_supported"]=serde_json::json!(supported);
                     snapshot["qualification_purposes"]=if supported{serde_json::json!(["history_move_and_archive","managed_recycle"])}else{serde_json::json!([])};
 

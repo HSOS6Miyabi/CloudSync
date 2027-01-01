@@ -293,13 +293,17 @@ impl QualificationEditWire{
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 pub(crate) enum ManagementPolicyChange{
  History{enabled:bool,max_versions:Option<u32>},
+ ConfigureInactiveHistoryRetention{max_versions:Option<u32>},
+ ConfigureInactiveRecycleRetention{retention:cloudsync_base::remote_recycle::RecycleRetention},
  Recycle{enabled:bool,strategy:cloudsync_base::remote_recycle::RecycleStrategy,retention:cloudsync_base::remote_recycle::RecycleRetention},
 }
 impl ManagementPolicyChange{
  fn validate(self)->Result<()>{match self{
   Self::History{enabled,max_versions}=>ensure!(max_versions!=Some(0)&&(!enabled||max_versions.is_some()),"positive history retention limit required"),
-  Self::Recycle{retention,..}=>retention.validate()?,
+  Self::ConfigureInactiveHistoryRetention{max_versions}=>ensure!(max_versions!=Some(0),"positive history retention limit required"),
+  Self::Recycle{retention,..}|Self::ConfigureInactiveRecycleRetention{retention}=>retention.validate()?,
  }Ok(())}
+ pub(crate) fn is_inactive_retention(self)->bool{matches!(self,Self::ConfigureInactiveHistoryRetention{..}|Self::ConfigureInactiveRecycleRetention{..})}
  pub(crate) fn required_probe(self)->Option<QualificationPurpose>{match self{
   Self::History{enabled:true,max_versions:Some(max_versions)}=>Some(QualificationPurpose::HistoryMoveAndArchive{max_versions}),
   Self::Recycle{enabled:true,strategy:cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash,retention}=>Some(QualificationPurpose::ManagedRecycle{retention}),

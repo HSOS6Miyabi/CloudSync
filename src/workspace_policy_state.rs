@@ -271,6 +271,13 @@ fn require_no_seed_evidence(conn:&Connection,dir:&Path)->Result<()>{
 /// initializes a module, or creates WAL/SHM siblings. The SDK handles both
 /// active WAL and checkpointed authority with its native physical proof.
 #[cfg(windows)]
+pub(crate) fn inspect_inactive_retention_evidence(w:&crate::model::Workspace)->Result<()>{
+    with_owned_state_scope(w,|dir,scope|{
+        let(_,())=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|require_no_seed_evidence(tx,dir))?;
+        Ok(())
+    })
+}
+#[cfg(windows)]
 pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Binding)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     with_owned_state_scope(w,|dir,scope|{
         ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor policy retained; explicit owner migration required");
@@ -347,6 +354,14 @@ impl InitialManagementPolicyDraft{
   validate(&old)?;verify_binding(Some(&old),old_split.as_ref(),Some(old.policy.binding()))?;
   ensure!((old.control_generation,old.policy.revision(),old_split.as_ref().map_or(0,|s|s.revision()))==revisions,"management policy revision stale");
   let policy=match change{
+   ManagementPolicyChange::ConfigureInactiveHistoryRetention{max_versions}=>{
+    ensure!(!old.policy.history_enabled()&&old.policy.recycle_enabled()!=Some(true),"inactive preference edit requires no active management route");
+    old.policy.clone().with_history(false,max_versions,old.policy.history_strategy())
+   }
+   ManagementPolicyChange::ConfigureInactiveRecycleRetention{retention}=>{
+    ensure!(!old.policy.history_enabled()&&old.policy.recycle_enabled()!=Some(true),"inactive preference edit requires no active management route");
+    old.policy.clone().with_recycle(old.policy.recycle_enabled(),old.policy.recycle_strategy(),retention)
+   }
    ManagementPolicyChange::History{enabled:true,max_versions:Some(limit)}=>{
     ensure!(!old.policy.history_enabled()&&limit>0,"initial history route only; existing activation/retention edit held");
     // Existing retained origin/groups are excluded by the independently
@@ -372,6 +387,16 @@ impl InitialManagementPolicyDraft{
  /// Internal last-CAS operation. The actual owner must independently prove
  /// selected root enrollment/dispatcher readiness before ever invoking this;
  /// it is deliberately not a public writer/IPC operation.
+ pub(crate) fn commit_inactive_retention(&self,w:&crate::model::Workspace,scope:[u8;32],owner:[u8;32])->Result<()>{
+  ensure!(!self.old.policy.history_enabled()&&!self.next.policy.history_enabled()
+    &&self.old.policy.recycle_enabled()!=Some(true)&&self.next.policy.recycle_enabled()==self.old.policy.recycle_enabled()
+    &&self.next.policy.recycle_strategy()==self.old.policy.recycle_strategy()&&self.next.policy.history_strategy()==self.old.policy.history_strategy(),"inactive-only retention edit changed activation or strategy");
+  w.require_exclusive_owner()?;w.verify()?;
+  let mut conn=open_owned_workspace_state(w,false)?.context("existing inactive policy authority absent")?;
+  let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  require_no_seed_evidence(&tx,&w.state)?;
+  self.compare_swap_in_tx(&tx,scope,owner)?;w.verify()?;tx.commit()?;Ok(())
+ }
  fn compare_swap_in_tx(&self,tx:&rusqlite::Transaction<'_>,scope:[u8;32],owner:[u8;32])->Result<()>{
   crate::external_config_edit::require_settled(tx)?;
   crate::remote_delete_delay::require_remote_management_policy_transition_settled(tx,scope,owner,false)?;
