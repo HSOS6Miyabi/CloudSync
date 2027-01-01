@@ -47,8 +47,15 @@ fn ordinary_directory(p:&Path)->Result<fs::Metadata>{
     }
     Ok(m)
 }
+/// A permissive umask would make new folders writable by the group. Owned files
+/// are only removed from a folder nobody else can write to.
+fn own_folders()->fs::DirBuilder{
+    #[allow(unused_mut)] let mut builder=fs::DirBuilder::new();
+    #[cfg(unix)] std::os::unix::fs::DirBuilderExt::mode(&mut builder,0o755);
+    builder
+}
 fn make_directory(p:&Path)->Result<()>{
-    match fs::create_dir(p){
+    match own_folders().create(p){
         Ok(())=>Ok(()),
         Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>Ok(()),
         Err(e)=>Err(e.into()),
@@ -166,7 +173,7 @@ fn internal_marker(state:&Path,allow_create:bool)->Result<()>{
     // Reject other overlapping paths before creating anything in the workspace.
     let proposed=proposed_path(&state)?;
     ensure!(!proposed.starts_with(root),"state must be outside workspace or its reserved .cloudsync-work/index");
-    if allow_create{fs::create_dir_all(&state)?;}else{ordinary_directory(&state)?;}
+    if allow_create{own_folders().recursive(true).create(&state)?;}else{ordinary_directory(&state)?;}
     let state=state.canonicalize()?;
     ensure!(!state.starts_with(root),"state must be outside workspace or its reserved .cloudsync-work/index");
     Ok((state,false))
@@ -351,17 +358,11 @@ impl Workspace {
                 let e=e?;ensure!(e.file_name()==std::ffi::OsStr::new("instance.lock")||(internal&&e.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER)),"foreign index metadata appeared during family creation");
             }
         }
-        // A permissive umask leaves these folders writable by the group. Owned
-        // files are only removed from a folder nobody else can write to.
+        // Somebody may share an existing folder on purpose, so it stays as it is.
         #[cfg(unix)] if !shared{for dir in [&work,&state]{
-            use std::os::unix::fs::{MetadataExt,PermissionsExt};
-            let m=fs::symlink_metadata(dir)?;
-            if m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o022!=0{
-                // Without it the workspace still works, but keeps such files.
-                match fs::set_permissions(dir,fs::Permissions::from_mode(m.mode()&0o7755)){
-                    Ok(())=>eprintln!("{}: removed write permission for group and others",dir.display()),
-                    Err(e)=>eprintln!("{}: cannot remove write permission for group and others: {e}",dir.display()),
-                }
+            use std::os::unix::fs::MetadataExt;
+            if fs::symlink_metadata(dir)?.mode()&0o022!=0{
+                eprintln!("{}: others can write to this folder, so CloudSync leaves its finished temporary files there; to change that: chmod go-w",dir.display());
             }
         }}
         let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks};
@@ -885,6 +886,30 @@ pub fn manifest_with(mut r:impl Read,parallel:bool)->Result<Manifest>{
         bytes.copy_within(consumed..,0);bytes.truncate(bytes.len()-consumed);
     }
     out.hash=h.finalize().to_hex().to_string();Ok(out)
+}
+#[cfg(all(test,unix))]
+mod folder_permission_tests{
+    use super::*;
+    use std::os::unix::{fs::PermissionsExt,process::CommandExt};
+    #[test]
+    fn new_folders_are_closed_to_the_group_and_shared_ones_stay_shared(){
+        // The umask belongs to the whole process, so a child changes its own.
+        if std::env::var_os("CS_TEST_OPEN_UMASK").is_none(){
+            let mut child=std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact","model::folder_permission_tests::new_folders_are_closed_to_the_group_and_shared_ones_stay_shared"]).env("CS_TEST_OPEN_UMASK","1");
+            unsafe{child.pre_exec(||{libc::umask(0o002);Ok(())});}
+            let output=child.output().unwrap();let text=String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success()&&text.contains("1 passed"),"{text}");return;
+        }
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("root");fs::create_dir(&root).unwrap();
+        let mode=|p:&Path|fs::metadata(p).unwrap().permissions().mode()&0o777;
+        let w=Workspace::open(&root,&t.path().join("new/state")).unwrap();
+        assert_eq!((mode(&root),mode(&w.work),mode(&w.state)),(0o775,0o755,0o755));drop(w);
+        let shared=t.path().join("shared");fs::create_dir(&shared).unwrap();
+        fs::set_permissions(root.join(WORK),fs::Permissions::from_mode(0o775)).unwrap();
+        let w=Workspace::open(&root,&shared).unwrap();
+        assert_eq!((mode(&w.work),mode(&w.state)),(0o775,0o775));
+    }
 }
 #[cfg(test)]
 mod chunk_tests{
