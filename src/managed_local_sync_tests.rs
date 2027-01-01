@@ -33,6 +33,22 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "selected-pass-witness-a"=>ManagedSession::open(&a).unwrap().fixture_selected_pass_witness_short_borrows().unwrap(),
  "active-scope-store-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_store_review_and_reopen().unwrap(),
  "active-scope-preflight-hold-a"=>ManagedSession::open(&a).unwrap().fixture_active_selection_preflight_hold().unwrap(),
+ "catalog-stale-put-a"=>{
+  let w:serde_json::Value=serde_json::from_slice(&fs::read(r.join("catalog-actions-fixture.json")).unwrap()).unwrap();
+  run(&a,Action::Put{path:"course/file.txt".into(),expected:w["generation"].as_u64().unwrap()}).unwrap()
+ },
+ "catalog-final-actions-b"=>{
+  let w:serde_json::Value=serde_json::from_slice(&fs::read(r.join("catalog-actions-fixture.json")).unwrap()).unwrap();let session=ManagedSession::open(&b).unwrap();
+  let generation=w["generation"].as_u64().unwrap();let logical=w["logical"].as_str().unwrap().to_owned();let proposal=w["proposal"].as_str().unwrap().to_owned();
+  let get=session.execute(Action::Get{path:"course/file.txt".into()}).unwrap();
+  let history=session.execute(Action::History{generation,id:logical.clone(),output:"history.bin".into()}).unwrap();
+  let first=managed_local_security::identity(&r.join("workspace-b/history.bin"),false).unwrap();
+  let history_again=session.execute(Action::History{generation,id:logical.clone(),output:"history.bin".into()}).unwrap();assert_eq!(history,history_again);assert_eq!(managed_local_security::identity(&r.join("workspace-b/history.bin"),false).unwrap(),first);
+  let proposal_result=session.execute(Action::Proposal{id:proposal.clone(),output:"proposal.bin".into()}).unwrap();
+  let conflict=session.execute(Action::History{generation,id:logical,output:"occupied.bin".into()}).is_err();
+  let proposal_conflict=session.execute(Action::Proposal{id:proposal,output:"occupied.bin".into()}).is_err();
+  serde_json::json!({"get":get,"history":history,"proposal":proposal_result,"conflicts_preserved":conflict&&proposal_conflict})
+ },
  "workspace-selection-union-b"=>{
   let s=ManagedSession::open(&b).unwrap();
   let first=s.workspace_selection_tree_json("",None,0,2).unwrap();
@@ -644,6 +660,21 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  println!("MANAGED_ACTIVE_STORE_FIXTURE root={}",r.display());
 }
 
+#[test]fn managed_catalog_get_history_proposal_materialize_exact_generations_without_stage_spool(){
+ let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b");fs::create_dir(a.parent().unwrap()).unwrap();
+ let old=bytes("history exact",1024*1024+17);let current=bytes("current exact",1024*1024+29);let held=bytes("proposal exact",1024*1024+31);write_owned(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ let initial=worker(&r,"list-a");let generation=initial["profile"]["generation"].as_u64().unwrap();let logical=initial["files"][0]["id"].as_str().unwrap().to_owned();
+ write_owned(&a,&current).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);let head=worker(&r,"list-a")["profile"]["generation"].as_u64().unwrap();assert!(head>generation);
+ let fixture_file=r.join("catalog-actions-fixture.json");write_owned(&fixture_file,serde_json::to_vec(&serde_json::json!({"generation":generation,"logical":logical})).unwrap()).unwrap();
+ write_owned(&a,&held).unwrap();let proposal=worker(&r,"catalog-stale-put-a");assert_eq!(proposal["status"],"conflict_retained");assert_eq!(worker(&r,"list-a")["profile"]["generation"],head);
+ fs::write(&fixture_file,serde_json::to_vec(&serde_json::json!({"generation":generation,"logical":logical,"proposal":proposal["proposal"]})).unwrap()).unwrap();
+ worker(&r,"attach-b");write_owned(b.join("occupied.bin"),b"outside existing bytes").unwrap();let occupied_id=managed_local_security::identity(&b.join("occupied.bin"),false).unwrap();
+ let before=own_inventory(&r.join("repo"));let exported=worker(&r,"catalog-final-actions-b");assert_eq!(exported["get"]["status"],"materialized");assert_eq!(exported["history"]["status"],"history_materialized");assert_eq!(exported["proposal"]["status"],"proposal_materialized");assert_eq!(exported["conflicts_preserved"],true);
+ assert_eq!(fs::read(b.join("course/file.txt")).unwrap(),current);assert_eq!(fs::read(b.join("history.bin")).unwrap(),old);assert_eq!(fs::read(b.join("proposal.bin")).unwrap(),held);assert_eq!(fs::read(b.join("occupied.bin")).unwrap(),b"outside existing bytes");assert_eq!(managed_local_security::identity(&b.join("occupied.bin"),false).unwrap(),occupied_id);
+ for p in [b.join("course/file.txt"),b.join("history.bin"),b.join("proposal.bin")]{managed_local_security::private_file(&p).unwrap();}
+ assert_eq!(fs::read_dir(r.join("state-b/stage")).unwrap().count(),0);for dir in [b.clone(),b.join("course")]{assert!(!fs::read_dir(dir).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-stage-")));}
+ assert_eq!(own_inventory(&r.join("repo")),before);println!("MANAGED_CATALOG_ACTIONS_REAL generation={generation} current={head} root={}",r.display());
+}
 #[test]fn managed_sync_real_two_device_baseline_update_recovery_conflict(){
  let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();fs::create_dir(r.join("workspace-a/empty")).unwrap();
  let first=bytes("first",1024*1024+13);write_owned(&a,&first).unwrap();let first_sync=worker(&r,"sync-a");assert_eq!(first_sync["uploaded"],1);assert_eq!(first_sync["remote_directories"],2);

@@ -539,6 +539,8 @@ impl Keys{
   security::rename_into_verified_directory(&stage.file,&parent_handle,target.file_name().context("fresh materialization leaf")?,&legacy,&acl,&parent_id,Some(&parent_acl))?;
   parents.verify_leaf(&target,&stage.file)?;ensure!(security::full_file_identity_handle(&stage.file)?==stage.full&&security::acl_fingerprint_handle(&stage.file)?==acl,"fresh materialization final identity changed");
   if let Some(receipt)=published_id{ensure!(receipt.is_none(),"fresh materialization duplicate receipt");*receipt=Some(legacy);}
+  // Failure after publication retains the exact published generation, never rolls it back or replays bytes.
+  if !selected{fence()?;a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"fresh materialization authority changed after publication; inspect retained file");}
   Ok(expected)
  }
   fn materialize(a:&ProfileAuthority,path:&str,v:VerifiedObject,stage:&ManagedStage)->Result<()>{
