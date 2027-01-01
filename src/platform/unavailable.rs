@@ -12,8 +12,15 @@ pub(super) const CAPABILITIES:CompiledCapabilities=CompiledCapabilities{
     presentation:NativeSupport::NotImplemented,
     placeholder_hydration:NativeSupport::NotImplemented,
     os_recycle_restore:NativeSupport::NotImplemented,
+    desktop_secret_store:NativeSupport::NotImplemented,
 };
 #[inline]
 pub(super) fn file_feedback(_:&Path,_:FileFeedback)->FeedbackDispatch{FeedbackDispatch::Unavailable}
 #[inline]
+pub(super) fn request_file_refresh(_:&Path)->FeedbackDispatch{FeedbackDispatch::Unavailable}
+#[inline]
 pub(super) fn processor_indicators(_:&Path,_:u32)->Result<PresentationReceipt>{Ok(PresentationReceipt::Unavailable)}
+
+#[inline]
+pub(super) fn managed_desktop_secret<F>(_:&str,_:F)->Result<Option<String>>
+where F:FnOnce(&str,Option<&str>)->bool {Ok(None)}

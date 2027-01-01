@@ -36,10 +36,35 @@ impl ShellFeedbackState {
             Self::RetryWarning=>7,Self::ResolvedError=>8,Self::ResolvedWarning=>9,Self::VerifiedCurrent=>10,Self::OutsideScope=>11,Self::VerifiedDirectory=>12,
             Self::DecryptError=>13,Self::WaitingUpload=>14,Self::ResolvedWaitingUpload=>15 }
     }
+    #[inline]
     pub(crate) fn after_verified_action(success:bool,representation_pending:bool)->Option<Self>{
-        if !success { None }
-        else if representation_pending { Some(Self::RepresentationPending) }
-        else { Some(Self::Legacy(ShellSyncState::Clear)) }
+        crate::platform::FileFeedback::after_verified_action(success,representation_pending).map(Self::from)
+    }
+}
+// Compatibility translation only. Existing native status codes remain
+// exactly the same; the shared workflow chooses neutral feedback.
+impl From<crate::platform::FileFeedback> for ShellFeedbackState{
+    #[inline]
+    fn from(event:crate::platform::FileFeedback)->Self{
+        use crate::platform::FileFeedback as F;
+        match event{
+            F::ClearTransfer=>Self::Legacy(ShellSyncState::Clear),
+            F::Excluded=>Self::Legacy(ShellSyncState::Excluded),
+            F::PermanentError=>Self::Legacy(ShellSyncState::PermanentError),
+            F::Conflict=>Self::Legacy(ShellSyncState::Conflict),
+            F::RepresentationPending=>Self::RepresentationPending,
+            F::Included=>Self::Included,
+            F::ResolvedBoth=>Self::ResolvedBoth,
+            F::RetryWarning=>Self::RetryWarning,
+            F::ResolvedError|F::DecryptResolved=>Self::ResolvedError,
+            F::ResolvedWarning=>Self::ResolvedWarning,
+            F::VerifiedCurrent=>Self::VerifiedCurrent,
+            F::OutsideScope=>Self::OutsideScope,
+            F::VerifiedDirectory=>Self::VerifiedDirectory,
+            F::DecryptFailed=>Self::DecryptError,
+            F::WaitingUpload=>Self::WaitingUpload,
+            F::ResolvedWaitingUpload=>Self::ResolvedWaitingUpload,
+        }
     }
 }
 #[cfg(windows)]
@@ -65,6 +90,17 @@ mod shell_feedback_tests {
         assert_eq!(S::after_verified_action(false,true),None);
         assert_eq!(S::after_verified_action(true,true),Some(S::RepresentationPending));
         assert_eq!(S::after_verified_action(true,false),Some(S::Legacy(Legacy::Clear)));
+    }
+    #[test]
+    fn neutral_feedback_preserves_every_existing_native_code(){
+        use crate::platform::FileFeedback as F;
+        for (event,expected) in [(F::ClearTransfer,0),(F::Excluded,1),(F::PermanentError,2),
+            (F::Conflict,3),(F::RepresentationPending,4),(F::Included,5),(F::ResolvedBoth,6),
+            (F::RetryWarning,7),(F::ResolvedError,8),(F::ResolvedWarning,9),(F::VerifiedCurrent,10),
+            (F::OutsideScope,11),(F::VerifiedDirectory,12),(F::DecryptFailed,13),(F::DecryptResolved,8),
+            (F::WaitingUpload,14),(F::ResolvedWaitingUpload,15)]{
+            assert_eq!(S::from(event).native_code(),expected);
+        }
     }
     #[test]
     fn private_feedback_uses_existing_native_codes_without_public_variants(){

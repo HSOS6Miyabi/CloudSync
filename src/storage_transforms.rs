@@ -15,7 +15,6 @@ pub(crate) const POLICY_RELOAD_FILE: &str = "policy.reload";
 pub(crate) const RECONCILE_QUEUE_FILE: &str = "preprocessor-reconcile.json";
 pub(crate) const FILE_REUPLOAD_DEBOUNCE_SECS: u64 = 30;
 const KEY_PURPOSE_PREFIX: &str = "CloudSync.ContentKey.v1|";
-const MANAGED_SECRET_PREFIX: &str = "CLOUDSYNC_UI_STORAGE_";
 const TAGGED_KEY_PREFIX: &str = "CLOUDSYNC_UI_STORAGE_C5A1D0A1";
 
 /// Resolve a storage credential referenced by env-var name. Checks the process
@@ -35,39 +34,14 @@ pub(crate) fn resolve_storage_secret(
             return Ok(Some(value));
         }
     }
-    #[cfg(windows)]
-    {
-        if env_name.starts_with(MANAGED_SECRET_PREFIX) {
-            if let Some(secret) = read_desktop_dpapi_secret(storage_path, backend, credentials, cred_key, env_name)? {
-                return Ok(Some(secret));
-            }
-        }
-    }
-    let _ = (storage_path, backend, credentials, cred_key);
-    Ok(None)
+    crate::platform::managed_desktop_secret(env_name,|profile,label|
+        desktop_secret_label_matches(storage_path,backend,credentials,cred_key,env_name,profile,label))
 }
 
-#[cfg(windows)]
-fn read_desktop_dpapi_secret(
-    storage_path: Option<&Path>,
-    backend: &str,
-    credentials: &BTreeMap<String, String>,
-    cred_key: &str,
-    env_name: &str,
-) -> Result<Option<String>> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LocalFree};
-    use windows_sys::Win32::Security::Cryptography::{
-        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
-    };
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
-    use zeroize::Zeroizing;
-
-    fn wide_z(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
+/// Existing desktop protection-purpose binding is a shared authorization
+/// rule, not part of the Windows credential retrieval effect.
+fn desktop_secret_label_matches(storage_path:Option<&Path>,backend:&str,
+    credentials:&BTreeMap<String,String>,cred_key:&str,env_name:&str,profile:&str,label:Option<&str>)->bool {
     fn lexically_normal_win(p: &Path) -> String {
         let mut s = p.to_string_lossy().replace('/', "\\");
         while s.len() > 3 && s.ends_with('\\') {
@@ -75,130 +49,20 @@ fn read_desktop_dpapi_secret(
         }
         s
     }
-
-    let profile = std::env::var("CLOUDSYNC_DESKTOP_PROFILE")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "default".to_owned());
-    let reg_subkey = if profile == "default" {
-        "Software\\CloudSync\\Desktop".to_owned()
-    } else {
-        format!("Software\\CloudSync\\Desktop\\Profiles\\{profile}")
-    };
-    let subkey_w = wide_z(&reg_subkey);
-    let val_w = wide_z(env_name);
-
-    let mut bytes_len: u32 = 0;
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            val_w.as_ptr(),
-            RRF_RT_REG_BINARY,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut bytes_len,
-        )
-    };
-    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
-        return Ok(None);
+    let scoped=backend=="wps"&&matches!(cred_key,"transform_crypt_password"|"transform_crypt_password2")&&
+        env_name.starts_with(TAGGED_KEY_PREFIX);
+    if scoped {
+        let Some(storage)=storage_path else{return false};
+        let Some(primary_ref)=credentials.get("transform_crypt_password") else{return false};
+        let secondary_ref=credentials.get("transform_crypt_password2").map(String::as_str).unwrap_or("");
+        let expected=format!("{KEY_PURPOSE_PREFIX}{profile}|{}|{primary_ref}|{secondary_ref}|{cred_key}",
+            lexically_normal_win(storage));
+        label.is_some_and(|l|l.eq_ignore_ascii_case(&expected))
+    }else{
+        !label.is_some_and(|l|l.starts_with(KEY_PURPOSE_PREFIX))
     }
-    if rc != ERROR_SUCCESS || bytes_len == 0 || bytes_len > 131_072 {
-        return Ok(None);
-    }
-    let mut encrypted = vec![0u8; bytes_len as usize];
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            val_w.as_ptr(),
-            RRF_RT_REG_BINARY,
-            ptr::null_mut(),
-            encrypted.as_mut_ptr().cast(),
-            &mut bytes_len,
-        )
-    };
-    if rc != ERROR_SUCCESS {
-        return Ok(None);
-    }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes_len,
-        pbData: encrypted.as_mut_ptr(),
-    };
-    let mut plain = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: ptr::null_mut(),
-    };
-    let mut desc_ptr: *mut u16 = ptr::null_mut();
-    let ok = unsafe {
-        CryptUnprotectData(
-            &input,
-            &mut desc_ptr,
-            ptr::null(),
-            ptr::null_mut(),
-            ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut plain,
-        )
-    };
-    if ok == 0 || plain.pbData.is_null() {
-        return Ok(None);
-    }
-    let result = (|| -> Option<String> {
-        let label = if !desc_ptr.is_null() {
-            let mut len = 0usize;
-            while len < 4096 && unsafe { *desc_ptr.add(len) } != 0 {
-                len += 1;
-            }
-            let slice = unsafe { std::slice::from_raw_parts(desc_ptr, len) };
-            Some(String::from_utf16_lossy(slice))
-        } else {
-            None
-        };
-        let scoped = backend == "wps"
-            && matches!(cred_key, "transform_crypt_password" | "transform_crypt_password2")
-            && env_name.starts_with(TAGGED_KEY_PREFIX);
-        if scoped {
-            let storage = storage_path?;
-            let primary_ref = credentials.get("transform_crypt_password")?;
-            let secondary_ref = credentials
-                .get("transform_crypt_password2")
-                .map(String::as_str)
-                .unwrap_or("");
-            let expected = format!(
-                "{KEY_PURPOSE_PREFIX}{profile}|{}|{primary_ref}|{secondary_ref}|{cred_key}",
-                lexically_normal_win(storage)
-            );
-            if !label.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(&expected)) {
-                return None;
-            }
-        } else if label.as_deref().is_some_and(|l| l.starts_with(KEY_PURPOSE_PREFIX)) {
-            return None;
-        }
-        if plain.cbData % 2 != 0 {
-            return None;
-        }
-        let u16_len = (plain.cbData / 2) as usize;
-        let raw_u16 = unsafe { std::slice::from_raw_parts(plain.pbData.cast::<u16>(), u16_len) };
-        let value = Zeroizing::new(String::from_utf16(raw_u16).ok()?);
-        if value.is_empty() {
-            None
-        } else {
-            Some((*value).clone())
-        }
-    })();
-    unsafe {
-        if !plain.pbData.is_null() {
-            std::ptr::write_bytes(plain.pbData, 0, plain.cbData as usize);
-            LocalFree(plain.pbData.cast());
-        }
-        if !desc_ptr.is_null() {
-            LocalFree(desc_ptr.cast());
-        }
-    }
-    Ok(result)
 }
+
 
 pub(crate) struct WorkspaceTransforms {
     policy: TransformPolicyV2,
@@ -1717,4 +1581,21 @@ mod tests {
         assert!(tx.active_for_path("logs/a.log")?);
         Ok(())
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn desktop_secret_purpose_policy_remains_exact_without_native_secret_reads(){
+    let path=Path::new(r"D:\workspace\storage.json");
+    let env="CLOUDSYNC_UI_STORAGE_C5A1D0A1_test";
+    let credentials=BTreeMap::from([("transform_crypt_password".into(),"ref-a".into()),
+        ("transform_crypt_password2".into(),"ref-b".into())]);
+    let label=r"CloudSync.ContentKey.v1|profile|D:\workspace\storage.json|ref-a|ref-b|transform_crypt_password";
+    assert!(desktop_secret_label_matches(Some(path),"wps",&credentials,"transform_crypt_password",env,"profile",Some(label)));
+    assert!(!desktop_secret_label_matches(Some(path),"wps",&credentials,"transform_crypt_password2",env,"profile",Some(label)));
+    assert!(!desktop_secret_label_matches(Some(path),"wps",&credentials,"transform_crypt_password",env,"other",Some(label)));
+    assert!(!desktop_secret_label_matches(Some(path),"s3",&credentials,"transform_crypt_password",env,"profile",Some(label)));
+    assert!(!desktop_secret_label_matches(None,"wps",&credentials,"transform_crypt_password",env,"profile",Some(label)));
+    assert!(desktop_secret_label_matches(None,"s3",&credentials,"transform_crypt_password","CLOUDSYNC_UI_STORAGE_regular","profile",None));
 }

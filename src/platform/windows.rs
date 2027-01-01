@@ -10,17 +10,28 @@ pub(super) const CAPABILITIES:CompiledCapabilities=CompiledCapabilities{
     // Existing read-only Recycle Bin qualification and detached native probe
     // do not confer production restore authority.
     os_recycle_restore:NativeSupport::ObservationOnly,
+    desktop_secret_store:NativeSupport::RequiresRuntimeQualification,
 };
 #[inline]
 pub(super) fn file_feedback(path:&Path,event:FileFeedback)->FeedbackDispatch{
-    match event{
-        FileFeedback::DecryptFailed=>crate::cloud_native::shell_decrypt_error(path),
-        FileFeedback::DecryptResolved=>crate::cloud_native::shell_clear_decrypt_error(path),
-    };
+    crate::cloud_native::shell_feedback_status(path,event.into());
+    FeedbackDispatch::RequestedWithoutReceipt
+}
+#[inline]
+pub(super) fn request_file_refresh(path:&Path)->FeedbackDispatch{
+    crate::cloud_native::notify_sync_result(path);
     FeedbackDispatch::RequestedWithoutReceipt
 }
 #[inline]
 pub(super) fn processor_indicators(path:&Path,mask:u32)->Result<PresentationReceipt>{
     crate::cloud_native::shell_processor_badges(path,mask).map(|accepted|
         if accepted{PresentationReceipt::Accepted}else{PresentationReceipt::NotAccepted})
+}
+
+#[path="windows_secret.rs"]
+mod secret;
+#[inline]
+pub(super) fn managed_desktop_secret<F>(env_name:&str,validate_label:F)->Result<Option<String>>
+where F:FnOnce(&str,Option<&str>)->bool {
+    secret::read(env_name,validate_label)
 }

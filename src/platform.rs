@@ -20,9 +20,26 @@ pub(crate) struct CompiledCapabilities{
     pub presentation:NativeSupport,
     pub placeholder_hydration:NativeSupport,
     pub os_recycle_restore:NativeSupport,
+    pub desktop_secret_store:NativeSupport,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum FileFeedback{DecryptFailed,DecryptResolved}
+pub(crate) enum FileFeedback{
+    ClearTransfer,Excluded,PermanentError,Conflict,RepresentationPending,
+    Included,ResolvedBoth,RetryWarning,ResolvedError,ResolvedWarning,
+    VerifiedCurrent,OutsideScope,VerifiedDirectory,DecryptFailed,DecryptResolved,
+    WaitingUpload,ResolvedWaitingUpload,
+}
+impl FileFeedback{
+    /// Shared presentation decision after an actually verified action. It
+    /// never creates the verification, and dispatch never clears another
+    /// independently owned diagnostic.
+    #[inline]
+    pub(crate) fn after_verified_action(success:bool,representation_pending:bool)->Option<Self>{
+        if !success{None}
+        else if representation_pending{Some(Self::RepresentationPending)}
+        else{Some(Self::ClearTransfer)}
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum FeedbackDispatch{
     /// Best-effort native presentation, not a positive shell state receipt.
@@ -56,11 +73,31 @@ pub(crate) const fn compiled_capabilities()->CompiledCapabilities{selected::CAPA
 pub(crate) fn file_feedback(path:&Path,event:FileFeedback)->FeedbackDispatch{
     selected::file_feedback(path,event)
 }
+/// Advisory unit adapter for existing statically generic callbacks. Its
+/// omitted receipt is never a completed sync/hydration or permission proof.
+#[inline]
+pub(crate) fn publish_file_feedback(path:&Path,event:FileFeedback){
+    let _=file_feedback(path,event);
+}
+#[inline]
+pub(crate) fn request_file_refresh(path:&Path)->FeedbackDispatch{
+    selected::request_file_refresh(path)
+}
+#[inline]
+pub(crate) fn refresh_file(path:&Path){let _=request_file_refresh(path);}
 /// The mask is the shared preprocessor semantic bitset. Platform-specific
 /// icon/badge mapping never supplies policy or fabricates a positive receipt.
 #[inline]
 pub(crate) fn processor_indicators(path:&Path,mask:u32)->Result<PresentationReceipt>{
     selected::processor_indicators(path,mask)
+}
+/// Managed desktop secret lookup only. OS-specific retrieval is static;
+/// the caller's shared purpose policy runs BEFORE any plaintext is returned.
+#[inline]
+pub(crate) fn managed_desktop_secret<F>(env_name:&str,validate_label:F)->Result<Option<String>>
+where F:FnOnce(&str,Option<&str>)->bool {
+    if !env_name.starts_with("CLOUDSYNC_UI_STORAGE_"){return Ok(None)}
+    selected::managed_desktop_secret(env_name,validate_label)
 }
 #[cfg(test)]
 mod tests{
@@ -73,6 +110,7 @@ mod tests{
             assert_eq!(caps.presentation,NativeSupport::RequiresRuntimeQualification);
             assert_eq!(caps.placeholder_hydration,NativeSupport::RequiresRuntimeQualification);
             assert_eq!(caps.os_recycle_restore,NativeSupport::ObservationOnly);
+            assert_eq!(caps.desktop_secret_store,NativeSupport::RequiresRuntimeQualification);
         }
         #[cfg(not(windows))]{
             #[cfg(target_os="macos")]assert_eq!(caps.kind,PlatformKind::MacOsFileProvider);
@@ -81,11 +119,18 @@ mod tests{
             assert_eq!(caps.presentation,NativeSupport::NotImplemented);
             assert_eq!(caps.placeholder_hydration,NativeSupport::NotImplemented);
             assert_eq!(caps.os_recycle_restore,NativeSupport::NotImplemented);
+            assert_eq!(caps.desktop_secret_store,NativeSupport::NotImplemented);
+            assert!(managed_desktop_secret("CLOUDSYNC_UI_STORAGE_test",|_,_|panic!("unsupported adapter must not call label policy")).unwrap().is_none());
             let p=Path::new("unimplemented-presentation-does-not-read");
             assert_eq!(file_feedback(p,FileFeedback::DecryptFailed),FeedbackDispatch::Unavailable);
             assert_eq!(file_feedback(p,FileFeedback::DecryptResolved),FeedbackDispatch::Unavailable);
             assert_eq!(processor_indicators(p,63).unwrap(),PresentationReceipt::Unavailable);
+            assert_eq!(request_file_refresh(p),FeedbackDispatch::Unavailable);
         }
+        assert!(managed_desktop_secret("unmanaged fixture reference",|_,_|panic!("unmanaged prefix must not access native store")).unwrap().is_none());
+        assert_eq!(FileFeedback::after_verified_action(false,true),None);
+        assert_eq!(FileFeedback::after_verified_action(true,true),Some(FileFeedback::RepresentationPending));
+        assert_eq!(FileFeedback::after_verified_action(true,false),Some(FileFeedback::ClearTransfer));
         assert!(!PresentationReceipt::Unavailable.confirmed());
         assert!(!PresentationReceipt::NotAccepted.confirmed());
         assert!(PresentationReceipt::Accepted.confirmed());
