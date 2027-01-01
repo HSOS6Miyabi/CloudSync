@@ -10,11 +10,14 @@ fn service<'a>(queue:&mut Option<OwnerControlQueue>,verified:&VerifiedProcessorF
     let Some(queue)=queue.as_mut()else{return Ok(false)};
     Ok(queue.service_policy(|command|{
         let observe=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}|PolicyEditWire::Recycle{request:RecycleEditWire::Observe});
-        if !observe{return PolicyResult::HeldBeforeAttempt}
+        let initialize=matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy);
+        if !observe&&!initialize{return PolicyResult::HeldBeforeAttempt}
+        if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
         let Ok((workspace,scope))=actual()else{return PolicyResult::HeldBeforeAttempt};
         let same=(||->Result<()>{let current=Config::read(storage)?;
             ensure!(current.processor_family==config.processor_family&&current.backend==config.backend&&current.restic_native_compression==config.restic_native_compression&&current.options==config.options&&current.credentials==config.credentials,"actual configuration changed; owner re-admission required");Ok(())})();
         if same.is_err(){return PolicyResult::HeldBeforeAttempt}
+        if initialize{return match crate::managed_local_profile::processor_policy_control::initialize_owned_ordinary_policy(workspace,verified,storage,config,&scope){Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}}
         match crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(workspace,verified,storage,config,&scope,&command,recycle(),history()){
             Ok(observed)=>observed,Err(_)=>PolicyResult::HeldBeforeAttempt}
     }))

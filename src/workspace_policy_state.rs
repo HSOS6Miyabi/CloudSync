@@ -250,6 +250,23 @@ fn policy_db(dir:&Path,owner:Option<&Binding>,create:bool,initialize_empty:bool)
     }
     Ok(Some(conn))
 }
+#[cfg(windows)]
+fn require_no_seed_legacy_paths(dir:&Path)->Result<()>{
+    ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor input retained; seed held");
+    // Explicit absent observation or initial seed only. Never treat a retired
+    // name without its durable receipt as a new workspace or delete it.
+    for entry in fs::read_dir(dir)?{
+        let name=entry?.file_name();let name=name.to_string_lossy();
+        ensure!(!name.starts_with("explorer-processor-policy.json.retired-")&&!name.starts_with("explorer-split-policy-v2.json.retired-"),"orphan retired policy evidence; seed held");
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn require_no_seed_evidence(conn:&Connection,dir:&Path)->Result<()>{
+    crate::external_config_edit::require_settled(conn)?;
+    crate::remote_history_journal::require_no_remote_management_evidence_for_policy_seed(conn)?;
+    require_no_seed_legacy_paths(dir)
+}
 /// Owner observation never starts a writer connection, imports legacy bytes,
 /// initializes a module, or creates WAL/SHM siblings. The SDK handles both
 /// active WAL and checkpointed authority with its native physical proof.
@@ -262,9 +279,7 @@ pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Bi
             let version:Option<i64>=tx.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
             if version.is_none(){
                 ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('processor_policy_bundle','processor_legacy_import'))",[],|r|r.get::<_,bool>(0))?,"orphan processor policy evidence; HOLD");
-                // Without the actual initial-evidence fence a missing module is
-                // not an observed empty policy. Explicit seed uses that fence.
-                anyhow::bail!("processor policy module absent; no qualified empty observation yet")
+                require_no_seed_evidence(tx,dir)?;return Ok((None,None))
             }
             ensure!(version==Some(2),"processor policy schema unavailable");
             let pair=read_bundle(tx)?;verify_binding(pair.0.as_ref(),pair.1.as_ref(),Some(binding))?;
@@ -273,12 +288,45 @@ pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Bi
                 let name:String=row.get(0)?;let digest:String=row.get(1)?;let physical:String=row.get(2)?;let phase:i64=row.get(3)?;
                 ensure!(known_legacy_name(&name)&&crate::model::valid_hash(&digest)&&!physical.is_empty()&&phase==2&&!present(&dir.join(retired_name(&name,&digest)))?,"processor legacy evidence not settled");
             }
-            ensure!(pair.0.is_some(),"processor policy generation absent; no qualified empty observation yet");
+            if pair.0.is_none(){
+                ensure!(pair.1.is_none()&&!tx.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"prior processor generation evidence; HOLD");
+                require_no_seed_evidence(tx,dir)?;
+            }
             Ok(pair)
         })?;
         ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor policy appeared during observation");
         Ok(pair)
     })
+}
+/// Explicit initial owner request only. Existing workspace state authority is
+/// mandatory; creation is limited to the policy module. Unknown evidence is
+/// kept and neither legacy import nor external config replacement is invoked.
+#[cfg(windows)]
+pub(crate) fn open_initial_pair_for_owned_seed(w:&crate::model::Workspace)->Result<Connection>{
+    w.require_exclusive_owner()?;w.verify()?;
+    let mut conn=open_owned_workspace_state(w,false)?.context("initial policy requires existing authority")?;
+    require_no_seed_evidence(&conn,&w.state)?;
+    let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
+    if version.is_none(){ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('processor_policy_bundle','processor_legacy_import'))",[],|r|r.get::<_,bool>(0))?,"orphan processor metadata; seed held");}
+    cloudsync_workspace_state::ensure_schema(&mut conn,MODULE,2,|tx|{
+        require_no_seed_evidence(tx,&w.state)?;
+        tx.execute_batch("CREATE TABLE processor_policy_bundle(id INTEGER PRIMARY KEY CHECK(id=1),policy BLOB,split BLOB); CREATE TABLE processor_legacy_import(name TEXT PRIMARY KEY,digest TEXT NOT NULL,physical_id TEXT NOT NULL,phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 2)) WITHOUT ROWID;")?;
+        tx.execute("INSERT INTO processor_policy_bundle(id,policy,split) VALUES(1,NULL,NULL)",[])?;Ok(())
+    })?;
+    w.verify()?;Ok(conn)
+}
+#[cfg(windows)]
+pub(crate) fn insert_initial_pair(conn:&Connection,w:&crate::model::Workspace,policy:Policy,key_ready:bool)->Result<()>{
+    ensure!(!conn.is_autocommit()&&policy.revision()==1,"initial policy requires active owner transaction and revision one");
+    require_no_seed_evidence(conn,&w.state)?;
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"prior processor input receipt; seed held");
+    let (old,split)=read_bundle(conn)?;ensure!(old.is_none()&&split.is_none(),"initial policy already exists; refresh current generation");
+    let digest=ManagedWriteRecipe::policy_digest(&policy).map_err(|e|anyhow::anyhow!("initial policy digest: {e}"))?;
+    let cfg=ExplorerProcessorPolicyConfig{policy,policy_digest:digest,control_generation:1,key_ready};validate(&cfg)?;
+    let raw=serde_json::to_vec(&cfg)?;ensure!(raw.len() as u64<=MAX_BYTES,"initial processor policy exceeds bound");
+    ensure!(conn.execute("UPDATE processor_policy_bundle SET policy=?1 WHERE id=1 AND policy IS NULL AND split IS NULL",[raw])?==1,"initial policy CAS changed");
+    let (seen,split)=read_bundle(conn)?;ensure!(split.is_none()&&seen.as_ref().is_some_and(|p|p.control_generation==1&&p.policy_digest==cfg.policy_digest&&p.key_ready==cfg.key_ready),"initial policy readback differs");
+    require_no_seed_evidence(conn,&w.state)?;Ok(())
 }
 pub fn load_pair(dir:&Path)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     let Some(conn)=policy_db(dir,None,false,false)?else{return Ok((None,None))};

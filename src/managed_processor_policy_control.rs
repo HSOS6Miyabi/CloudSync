@@ -1902,6 +1902,30 @@ fn validate_desktop_edit(
     Ok(())
 }
 
+/// Explicit generation-zero initial ordinary policy metadata. No external
+/// configuration rewrite, no history/recycle activation or group mutation.
+#[cfg(windows)]
+pub(crate) fn initialize_owned_ordinary_policy(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str)->Result<serde_json::Value>{
+    verified.verify_workspace(w,config)?;config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+    ensure!(authenticated_scope.len()==64&&crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
+    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"actual initial policy state differs");
+    let (old,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;ensure!(old.is_none()&&split.is_none(),"initial policy already exists; refresh generation");
+    // Ordinary Drive admission already validates these logical transforms.
+    // Do not seed unknown pack/split/filename settings from an unrelated mode.
+    ensure!(config.options.keys().filter(|k|k.starts_with("transform_")).all(|k|matches!(k.as_str(),"transform_encrypt"|"transform_compress"|"transform_compress_level"|"transform_rules"|"transform_write_levels"|"transform_crypt_password"|"transform_crypt_password2")),"unqualified ordinary initial transform fields");
+    let available=|key:&str,optional:bool|match config.credentials.get(key).map(|s|s.trim()).filter(|s|!s.is_empty()){
+        Some(name)=>!name.starts_with("CLOUDSYNC_UI_STORAGE_")&&std::env::var_os(name).is_some_and(|v|!v.is_empty()),
+        None=>optional||config.options.get(key).is_some_and(|v|!v.is_empty()),
+    };
+    let key_ready=available("transform_crypt_password",false)&&available("transform_crypt_password2",true);
+    let (draft,_)=seed_policy_from_wps_options(binding,&config.options)?;
+    ensure!(draft.revision()==0&&!draft.history_enabled()&&draft.recycle_enabled().is_none(),"initial policy draft unexpectedly enabled");
+    let policy=draft.materialize_owner_revision(1).map_err(|e|anyhow::anyhow!("initial policy revision: {e}"))?;
+    crate::external_config_edit_native::publish_owned_initial_policy_metadata(storage,w,verified,config,authenticated_scope,policy,key_ready)?;
+    Ok(serde_json::json!({"expected_control_generation":1,"expected_revision":1,"expected_split_revision":0}))
+}
+
 /// Current owner configuration and policy correlation for an explicit
 /// readiness probe. It deliberately creates neither policy nor journal rows.
 /// Gate must independently prove actual scoped local roots and transport and

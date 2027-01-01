@@ -1805,6 +1805,26 @@ impl Direct{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
         queue.service_policy(|command|{
             if matches!(&command.edit,PolicyEditWire::Qualification{..}){return self.service_explicit_management_qualification(slot,&command)}
+            if matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy){
+                if self.mode!=DirectMode::OneWay||!matches!(&self.store,Store::Local(_))||command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
+                let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
+                let result=match self.observe_remote_management_owner(){
+                    Ok(actual)=>{
+                        // No row is not actual remote absence. An existing
+                        // unowned or previously enrolled root cannot seed a
+                        // new policy generation.
+                        match crate::remote_history_transport::inspect_direct_management_roots(&actual){
+                            Ok(Some(roots)) if roots.history().is_none()&&roots.trash().is_none()=>{
+                                match crate::managed_local_profile::processor_policy_control::initialize_owned_ordinary_policy(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope()){
+                                    Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
+                            }
+                            _=>PolicyResult::HeldBeforeAttempt,
+                        }
+                    }
+                    Err(_)=>PolicyResult::HeldBeforeAttempt,
+                };
+                return if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
+            }
             let observe=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}
                 |PolicyEditWire::Recycle{request:RecycleEditWire::Observe});
             if !observe{return PolicyResult::HeldBeforeAttempt}

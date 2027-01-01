@@ -128,6 +128,27 @@ fn rename_exact(from:&Path,to:&Path,expected:&FileSeal,lease:&File,r:&Reservatio
 /// Initial owned repair only. Prior pending/unknown evidence never implicitly
 /// resumes or authorizes mutation. Native provider adapter must supply actual
 /// authenticated scope digest (not a user option or generic alias).
+/// DB-only seed with exact held config identity and ACL proof before commit.
+/// An unrelated config writer is not authorized; a postcommit drift yields
+/// unknown/re-observe, never an automatic rollback of the durable generation.
+pub(crate) fn publish_owned_initial_policy_metadata(path:&Path,w:&model::Workspace,verified:&VerifiedProcessorFamily,before:&Config,
+    authenticated_scope:&str,policy:crate::processor_policy::Policy,key_ready:bool)->Result<()>{
+    verified.verify_workspace(w,before)?;
+    ensure!(authenticated_scope.len()==64&&model::valid_hash(authenticated_scope),"initial owner scope unavailable");
+    let path=canonical_target(path)?;ensure!(!path.starts_with(&w.root),"policy config cannot be workspace payload");
+    let folder=path.parent().context("initial configuration parent unavailable")?;
+    let dir=parent(folder)?;let parent_id=physical(&dir,true)?;let parent_acl_digest=parent_acl(&dir)?;
+    let (held,seen,raw)=capture(&path,false)?;ensure!(same(&parse(&raw)?,before),"initial config differs from admitted value");
+    let mut c=crate::workspace_policy_state::open_initial_pair_for_owned_seed(w)?;
+    let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::workspace_policy_state::insert_initial_pair(&tx,w,policy,key_ready)?;
+    let check=||->Result<()>{let (current,seal,raw)=capture(&path,false)?;
+        ensure!(seal==seen&&physical(&held,false)?==seal.native_id&&physical(&current,false)?==seal.native_id&&same(&parse(&raw)?,before),"initial configuration changed");
+        let actual_parent=parent(folder)?;
+        ensure!(physical(&dir,true)?==parent_id&&physical(&actual_parent,true)?==parent_id&&parent_acl(&dir)?==parent_acl_digest&&parent_acl(&actual_parent)?==parent_acl_digest,"initial config parent changed");
+        w.require_exclusive_owner()?;w.verify()?;Ok(())};
+    check()?;verified.verify_workspace(w,before)?;tx.commit()?;check()?;Ok(())
+}
 pub(crate) fn publish_owned(path:&Path,w:&model::Workspace,verified:&VerifiedProcessorFamily,
     before:&Config,after:&Config,authenticated_scope:&str)->Result<()>{
     verified.verify_workspace(w,before)?;verified.require_config(after)?;
