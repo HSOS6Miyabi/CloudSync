@@ -758,7 +758,7 @@ impl Preprocessor {
     /// only when this particular logical path has no transformed/aliased
     /// physical target and the final physical spelling is exactly unchanged.
     pub(super) fn raw_upload_route(&self,store:&Store,full_path:&str)->Result<bool>{
-        if !self.active(){return Ok(true)}
+        if !self.active()||super::backend::temporary(full_path){return Ok(true)}
         if cloudsync_base::links::strm_logical_name(full_path).is_some()||
             self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
             self.0.pack_enabled||self.0.catalog_db_present{return Ok(false)}

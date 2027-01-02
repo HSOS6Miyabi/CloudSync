@@ -56,15 +56,18 @@ def fixture_owner_environment(directory, role):
         path = owner / leaf
         path.mkdir(mode=0o700)
         env[variable] = str(path.resolve())
+    if sys.platform == "darwin":
+        (owner / "home" / "Library" / "Application Support").mkdir(parents=True, exist_ok=True)
     return env
 
 
 def direct_fixture_invocation(directory, backend, source, storage):
     env = fixture_owner_environment(directory, "direct")
-    args = (EXE, "--desktop-profile", f"protocol-{backend}-direct",
-            "--processor-family", "cloudsync", "direct", "--root", source,
-            "--state", directory / "state", "--storage", storage, "--once")
-    return args, env
+    common = ("--processor-family", "cloudsync", "direct", "--root", source,
+              "--state", directory / "state", "--storage", storage, "--once")
+    args = (EXE, "--desktop-profile", f"protocol-{backend}-direct", *common)
+    foreign_args = (EXE, "--desktop-profile", f"protocol-{backend}-direct-foreign", *common)
+    return args, foreign_args, env
 
 
 def fixture_storage_config(directory, backend, options, name, family, root=None):
@@ -118,11 +121,15 @@ def serve(directory, args, p):
                 proc.kill()
                 proc.wait()
 
-def exercise_direct(directory, backend, args, source, f, read, head, env):
+def exercise_direct(directory, backend, args, foreign_args, source, f, read, head, env):
     # Fresh enrollment is an explicit one-shot operation, not a reconnect flag.
     run(*args, "--enroll-processor-family", "--initialize", "--delete-remote", env=env)
     assert read("direct/files/sample") == b"version one"
     assert read("direct/files/skip.tmp") is None
+    # Negative: foreign profile must be refused against the existing owned workspace.
+    foreign = subprocess.run([str(a) for a in (*foreign_args, "--delete-remote")],
+                             env=env, capture_output=True, text=True, timeout=180)
+    assert foreign.returncode != 0, "foreign Direct profile must be rejected"
     large = None
     if backend == "s3":
         # A 12 MiB object must use three S3 parts with the 5 MiB setting.
@@ -296,7 +303,7 @@ def exercise(directory, backend, options, read, head=None):
     f.write_bytes(b"version one")
     (source / "skip.tmp").write_text("temporary")
     direct_config = config("direct")
-    args, direct_env = direct_fixture_invocation(directory, backend, source, direct_config)
+    args, foreign_args, direct_env = direct_fixture_invocation(directory, backend, source, direct_config)
     run(EXE, "storage-test", "--storage", direct_config, "--write", env=direct_env)
 
     def direct():
@@ -314,7 +321,7 @@ def exercise(directory, backend, options, read, head=None):
             assert f.read_bytes() == b"version one"
             print("EXPECTED HOLD: Direct over SFTP is refused without proven path confinement", flush=True)
         else:
-            exercise_direct(directory, backend, args, source, f, read, head, direct_env)
+            exercise_direct(directory, backend, args, foreign_args, source, f, read, head, direct_env)
 
     def restic():
         exercise_restic(directory, backend, fixture_storage_config(

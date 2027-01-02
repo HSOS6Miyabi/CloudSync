@@ -241,9 +241,9 @@ fn vfs_bridge_lists_with_stat_streams_large_reads_and_serves_concurrent_requests
         w.join().unwrap();
     }
 
-    // 4. /vfs/write buffered upload persists exact bytes.
+    // 4. /vfs/write upload honors the platform Local overwrite qualification contract.
     let upload_payload = vec![0x5Au8; 600 * 1024 + 19];
-    client
+    let write_resp = client
         .put(format!("{endpoint}/vfs/write"))
         .header("X-CloudSync-VFS-Token", &token)
         .query(&[
@@ -253,10 +253,47 @@ fn vfs_bridge_lists_with_stat_streams_large_reads_and_serves_concurrent_requests
         ])
         .body(upload_payload.clone())
         .send()
-        .unwrap()
-        .error_for_status()
         .unwrap();
-    assert_eq!(fs::read(files_root.join("uploaded.bin")).unwrap(), upload_payload);
+    #[cfg(windows)]
+    {
+        write_resp.error_for_status().unwrap();
+        assert_eq!(fs::read(files_root.join("uploaded.bin")).unwrap(), upload_payload);
+        // Existing Local replacement with overwrite=true remains held (503) and preserves original bytes.
+        let overwrite_existing = client
+            .put(format!("{endpoint}/vfs/write"))
+            .header("X-CloudSync-VFS-Token", &token)
+            .query(&[
+                ("path", "uploaded.bin"),
+                ("overwrite", "true"),
+                ("size", "4"),
+            ])
+            .body(b"new!".to_vec())
+            .send()
+            .unwrap();
+        assert_eq!(overwrite_existing.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fs::read(files_root.join("uploaded.bin")).unwrap(), upload_payload);
+    }
+    #[cfg(not(windows))]
+    {
+        // On non-Windows platforms, Local overwrite=true is intentionally held (503)
+        // to avoid falling back to a second complete spool-and-copy file.
+        assert_eq!(write_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!files_root.join("uploaded.bin").exists());
+        client
+            .put(format!("{endpoint}/vfs/write"))
+            .header("X-CloudSync-VFS-Token", &token)
+            .query(&[
+                ("path", "uploaded.bin"),
+                ("overwrite", "false"),
+                ("size", &upload_payload.len().to_string()),
+            ])
+            .body(upload_payload.clone())
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(fs::read(files_root.join("uploaded.bin")).unwrap(), upload_payload);
+    }
 
     handle.shutdown();
     println!("AUDIT_VFS_BRIDGE_OK entries=201 streamed_bytes={large_len} concurrent_reads=120");
