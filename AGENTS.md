@@ -4,9 +4,9 @@
 
 接手前先核对当前分支和实际工作树。先读[维护者交接与用户需求](docs/MAINTAINER-HANDOFF-20261230-ZH.md)，再按任务查[最新 Windows 0.1.4 故障与验收](docs/WINDOWS-CLOUD-RECOVERY-V14-ZH.md)、[当前代码维护优先级](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md)及下表的构建验证。保留他人未提交的修改与历史回执。仅补测本轮变更或尚未验收的范围，交接时标明版本、测试环境和未验证的部分。
 
-**模型代称消歧**　若当前运行环境为 Gemini / Antigravity，`ASTRA` 指代 `Neon`，`LUNA` 指代 `Helium`。若当前运行环境为 Codex，`Neon` 指代 `ASTRA`，`Helium` 指代 `LUNA`。
+**跨平台协作与模型代称**　协作者包括 Dot、Antigravity Gemini 和 Codex GPT。Antigravity 与 Codex 按任务复杂度派工：简单任务交 `LUNA`，复杂任务交 `ASTRA`；Antigravity Gemini 读者将 `LUNA` 理解为 `Helium`、`ASTRA` 理解为 `Neon`。Dot 则使用 Astra low 处理简单任务，Astra ultra 处理复杂任务。
 
-**多人协作与增量提交**　开发和冲突语义合并用 Ultra；提交、推送、验收、清理等非开发任务用 Astra low。动态轮转保持 7 个席位有事做；直接在主线工作，不新建分支，每小步编译通过即以 `[skip ci]` 提交推送，不等完整验收。[详细协作规则](docs/MAINTAINER-DETAILED-RULES-ZH.md#多人协作与增量提交)
+**多人协作与增量提交**　简单任务包括常规编译、验收、提交、推送、清理；复杂任务包括复杂开发、架构、疑难排查与冲突语义合并。开发席只负责开发，按复杂度选择本平台对应模型；冲突必须做语义合并。动态轮转保持 7 个席位有事做；直接在主线工作，不新建分支，每小步编译通过即以 `[skip ci]` 提交推送，不等完整验收。[详细协作规则](docs/MAINTAINER-DETAILED-RULES-ZH.md#多人协作与增量提交)
 
 **并行测试与编译发版**　编译发版与自动化测试并行执行，禁止串行等待测试跑完才开始编译打包、拖慢人工测试交付；若后续测试检出问题，修复后再重新编译发版即可。
 
