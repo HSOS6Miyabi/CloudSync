@@ -11,41 +11,68 @@ on:
         default: false
 permissions:
   contents: read
-  actions: read
 env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
-  # Temporary: the tests whose mock server had a nonblocking connection, 20 times.
-  # Each round uses about 1000 ports, so one machine only runs five of them.
-  repeat:
+  tracked-sources:
+    runs-on: ubuntu-latest
+    outputs:
+      full: 'true'
+      desktop: 'false'
+      large_file: 'true'
+      components: 'true'
+      code: 'true'
+      library_os: '["windows-11-arm"]'
+      library: '[]'
+    steps:
+      - run: 'true'
+  compile-check:
+    needs: tracked-sources
+    if: needs.tracked-sources.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-11-arm]
-        machine: [1, 2, 3, 4]
+        os: [ubuntu-latest, macos-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        id: deps
         with:
-          name: library-tests-${{ matrix.os }}
-          run-id: '53264232472'
-          github-token: ${{ github.token }}
-      - run: node scripts/test-programs.mjs unpack library-tests.tar.zst
-      - shell: pwsh
-        run: |
-          $tests = @('wps::remote_data_pack::tests::', 'management_wps_actual_loopback_is_get_only', 's3_management_observation_head_only_exact_selected',
-            'bound_policy_account_read_uses_only_current_cookie_get')
-          $bad = 0
-          foreach ($round in 1..5) {
-            $output = node scripts/test-programs.mjs run --features owned-wps-loopback-fixture --lib --no-fail-fast -- @tests 2>&1 | ForEach-Object { "$_" }
-            $code = $LASTEXITCODE
-            $passed = 0
-            $output -cmatch '^test result: ok\. \d+ passed' | ForEach-Object { $passed += [int]($_ -replace '^test result: ok\. (\d+) .*', '$1') }
-            "round ${round}: exit $code, passed $passed"
-            if ($code -or $passed -ne 8) { $bad++; $output }
-          }
-          if ($bad) { throw "$bad of 5 rounds failed" }
+          key: check
+      - run: cargo check --locked --workspace --all-targets
+      - if: github.ref == 'refs/heads/main' && steps.deps.outputs.native-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: target/native-cache
+          key: ${{ steps.deps.outputs.native-key }}
+      # macOS and ARM64 have no core job on most pushes.
+      - name: Test the file backend of this platform
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p cloudsync-transfer-io --lib
+  scale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: ci
+      - run: cargo test --locked --profile ci --features cloudsync/webdav-http3 --test scale --test client_scale --no-run
+      - name: Million-record index benchmark
+        run: /usr/bin/time -v cargo test --locked --profile ci --features cloudsync/webdav-http3 --test scale million_record_streaming_index -- --ignored --nocapture
+      - name: Physical file-tree benchmark
+        if: ${{ !cancelled() }}
+        env:
+          CLOUDSYNC_BENCH_FILES: '1000000'
+        run: /usr/bin/time -v cargo test --locked --profile ci --features cloudsync/webdav-http3 --test scale physical_file_tree -- --ignored --nocapture
+      - name: Million-file client initial and incremental synchronization
+        if: ${{ !cancelled() }}
+        env:
+          CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
+        run: /usr/bin/time -v cargo test --locked --profile ci --features cloudsync/webdav-http3 --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
