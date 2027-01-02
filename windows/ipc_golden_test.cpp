@@ -7,6 +7,7 @@
 #include "binary_event_pipe.h"
 #include "desktop_ipc.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -126,8 +127,27 @@ void successful_calls() {
         ShellSelection out;
         CHECK("shell_lookup", desktop_ipc::shell_lookup(kPath, out));
         CHECK("shell_lookup", out.valid && out.profile == L"default" && out.root == L"D:\\\u540c\u6b65" && out.state == L"C:\\state" && out.mode == L"client");
-        CHECK("shell_lookup", out.cloud && out.rootId == L"root-id" && out.stateId == L"state-id");
+        CHECK("shell_lookup", out.cloud && out.rootId == L"root-id" && out.stateId == L"state-id" && out.processorFamily == L"cloudsync");
         CHECK("shell_lookup", out.relative == L"\u62a5\u544a.txt" && !out.excluded && out.repositoryPath == L"\u62a5\u544a.txt");
+        auto frame = golden("response-shell-lookup");
+        Bytes payload(frame.begin()+desktop_ipc::HEADER_LEN,frame.end());
+        auto missing=payload;missing.resize(missing.size()-13); // length + "cloudsync"
+        ShellSelection refused;
+        CHECK("shell_lookup missing family", !desktop_ipc::detail::decode_shell_selection(missing,refused)&&!refused.valid);
+        auto unknown=payload;
+        std::string invalid="undefined";
+        std::copy(invalid.begin(),invalid.end(),unknown.end()-invalid.size());
+        CHECK("shell_lookup unknown family", !desktop_ipc::detail::decode_shell_selection(unknown,refused)&&!refused.valid);
+        auto mismatch=missing;mismatch.insert(mismatch.end(),{6,0,0,0,'r','e','s','t','i','c'});
+        CHECK("shell_lookup mismatched family", !desktop_ipc::detail::decode_shell_selection(mismatch,refused)&&!refused.valid);
+        payload.push_back(0);
+        CHECK("shell_lookup trailing bytes", !desktop_ipc::detail::decode_shell_selection(payload,refused)&&!refused.valid);
+    }
+    {
+        Server server(L"request-shell-lookup", L"response-shell-lookup-restic");
+        ShellSelection out;
+        CHECK("shell_lookup restic", desktop_ipc::shell_lookup(kPath,out));
+        CHECK("shell_lookup restic", out.valid&&out.processorFamily==L"restic"&&out.mode==L"restic"&&!out.cloud);
     }
     {
         Server server(L"request-storage-usage", L"response-storage-usage");

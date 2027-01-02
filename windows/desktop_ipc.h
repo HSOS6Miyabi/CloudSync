@@ -51,7 +51,7 @@ struct CapacityInfo{
 };
 struct ShellSelection{
     bool valid=false;
-    std::wstring profile,root,state,mode,rootId,stateId,relative,repositoryPath,error;
+    std::wstring profile,root,state,mode,rootId,stateId,relative,repositoryPath,error,processorFamily;
     bool cloud=false,excluded=false;
 };
 
@@ -703,6 +703,8 @@ inline bool decode_shell_selection(std::vector<uint8_t> const& payload,ShellSele
     if(!reader.str(selection.profile)||!reader.str(selection.root)||!reader.str(selection.state)||!reader.str(selection.mode))return false;
     if(!reader.boolean(selection.cloud)||!reader.str(selection.rootId)||!reader.str(selection.stateId))return false;
     if(!reader.str(selection.relative)||!reader.boolean(selection.excluded)||!reader.str(selection.repositoryPath))return false;
+    if(!reader.str(selection.processorFamily)||(selection.processorFamily!=L"cloudsync"&&selection.processorFamily!=L"restic"))return false;
+    if((selection.mode==L"restic")!=(selection.processorFamily==L"restic"))return false;
     if(!reader.finish())return false;
     selection.valid=true;out=std::move(selection);return true;
 }

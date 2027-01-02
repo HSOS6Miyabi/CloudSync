@@ -2382,7 +2382,7 @@ mod history_ui_binding_contract {
 // credentials, network, filesystem access, or production scope decisions.
 #[cfg(test)]
 mod native_history_selection_contract {
-    use crate::{desktop_ipc::ShellSelectionWire, model::valid_path};
+    use crate::{desktop_ipc::ShellSelectionWire, model::valid_path, processor_family::ProcessorFamily};
     #[derive(Clone)]
     struct LiveBinding {
         profile: String,
@@ -2397,6 +2397,7 @@ mod native_history_selection_contract {
     // owner. It cannot be made from this wire; this function is only a test.
     fn eligible(wire: &ShellSelectionWire, live: &LiveBinding) -> bool {
         wire.mode == "native"
+            && wire.processor_family == ProcessorFamily::CloudSync
             && !wire.excluded
             && valid_path(&wire.relative)
             && !live.profile.is_empty()
@@ -2418,6 +2419,7 @@ mod native_history_selection_contract {
         let wire = ShellSelectionWire {
             profile: "synthetic-profile".into(), root: "synthetic-root".into(),
             state: "synthetic-state".into(), mode: "native".into(), cloud: false,
+            processor_family: ProcessorFamily::CloudSync,
             root_id: "synthetic-root-id".into(), state_id: "synthetic-state-id".into(),
             relative: "docs/example.txt".into(), excluded: false, repository_path: "workspace/docs/example.txt".into(),
         };
@@ -2435,6 +2437,8 @@ mod native_history_selection_contract {
         let mut excluded = wire.clone(); excluded.excluded = true;
         assert!(!eligible(&excluded, &live));
         let mut other = wire.clone(); other.mode = "restic".into();
+        assert!(!eligible(&other, &live));
+        let mut other = wire.clone(); other.processor_family = ProcessorFamily::Restic;
         assert!(!eligible(&other, &live));
         let mut other = wire.clone(); other.root_id = "different".into();
         assert!(!eligible(&other, &live));

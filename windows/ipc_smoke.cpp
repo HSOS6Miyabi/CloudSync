@@ -185,7 +185,7 @@ int wmain(int argc,wchar_t** argv){
         ShellSelection selection;
         bool selOk=desktop_ipc::shell_lookup(wsFile.wstring(),selection);
         check(selOk&&selection.valid,"shell_lookup binary call succeeds");
-        check(selection.profile==L"smoke"&&selection.mode==L"native"&&selection.cloud==false&&selection.excluded==false,"shell_lookup workspace fields");
+        check(selection.profile==L"smoke"&&selection.mode==L"native"&&selection.processorFamily==L"cloudsync"&&selection.cloud==false&&selection.excluded==false,"shell_lookup workspace fields");
         check(selection.relative==L"文档 1.txt"&&selection.repositoryPath==L"workspace/文档 1.txt","shell_lookup UTF-8 relative/repository path");
         check(!selection.rootId.empty()&&!selection.stateId.empty()&&selection.root==rootCanon,"shell_lookup identity fields");
         auto afterAll=desktop_ipc::stats();

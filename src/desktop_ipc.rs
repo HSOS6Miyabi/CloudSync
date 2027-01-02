@@ -110,6 +110,7 @@ pub struct ShellSelectionWire {
     pub relative: String,
     pub excluded: bool,
     pub repository_path: String,
+    pub processor_family: crate::processor_family::ProcessorFamily,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -559,9 +560,11 @@ pub fn decode_storage_usage(payload: &[u8]) -> Result<UsageReport> {
 
 /// `shell_lookup` payload: workspace `profile`, `root`, `state`, `mode`,
 /// `u8 cloud`, `root_id`, `state_id`; then selection `relative`,
-/// `u8 excluded`, `repository_path`.
+/// `u8 excluded`, `repository_path`, then mandatory canonical `processor_family`.
 pub fn encode_shell_selection(selection: &crate::workspaces::Selection) -> Result<Vec<u8>> {
     let w = &selection.workspace;
+    ensure!((w.mode == "restic") == (w.processor_family == crate::processor_family::ProcessorFamily::Restic),
+        "shell selection mode and processor family differ");
     let mut e = Encoder::new();
     e.str(&w.profile)?;
     e.str(&path_bytes_lossy(&w.root))?;
@@ -573,6 +576,7 @@ pub fn encode_shell_selection(selection: &crate::workspaces::Selection) -> Resul
     e.str(&selection.relative)?;
     e.boolean(selection.excluded);
     e.str(&selection.repository_path)?;
+    e.str(w.processor_family.as_str())?;
     Ok(e.buf)
 }
 
@@ -588,8 +592,16 @@ pub fn decode_shell_selection(payload: &[u8]) -> Result<ShellSelectionWire> {
     let relative = d.str()?;
     let excluded = d.boolean()?;
     let repository_path = d.str()?;
+    use crate::processor_family::ProcessorFamily;
+    let processor_family = match d.str()?.as_str() {
+        "cloudsync" => ProcessorFamily::CloudSync,
+        "restic" => ProcessorFamily::Restic,
+        _ => bail!("unknown shell selection processor family"),
+    };
+    ensure!((mode == "restic") == (processor_family == ProcessorFamily::Restic),
+        "shell selection mode and processor family differ");
     d.finish()?;
-    Ok(ShellSelectionWire { profile, root, state, mode, cloud, root_id, state_id, relative, excluded, repository_path })
+    Ok(ShellSelectionWire { profile, root, state, mode, cloud, root_id, state_id, relative, excluded, repository_path, processor_family })
 }
 
 // ---------------------------------------------------------------------------
@@ -2296,13 +2308,46 @@ mod tests {
         let bin_value = json!({
             "workspace": {
                 "profile": wire.profile, "root": wire.root, "state": wire.state, "mode": wire.mode,
-                "cloud": wire.cloud, "root_id": wire.root_id, "state_id": wire.state_id
+                "cloud": wire.cloud, "root_id": wire.root_id, "state_id": wire.state_id,
+                "processor_family": wire.processor_family
             },
             "relative": wire.relative, "excluded": wire.excluded, "repository_path": wire.repository_path
         });
         assert_eq!(bin_value, cli_value, "binary shell_lookup differs from CLI JSON semantics");
         assert_eq!(wire.relative, "文档 1.txt");
         assert_eq!(wire.repository_path, "workspace/文档 1.txt");
+        assert_eq!(wire.processor_family, crate::processor_family::ProcessorFamily::CloudSync);
+
+        // Independent Restic registration and actual read-only selection; do not
+        // infer the processor family from a display mode or a missing field.
+        let restic_root = temp.path().join("restic root");
+        let restic_state = temp.path().join("restic state");
+        std::fs::create_dir_all(&restic_root).unwrap();
+        std::fs::create_dir_all(&restic_state).unwrap();
+        let restic_file = restic_root.join("report.txt");
+        std::fs::write(&restic_file, b"owned fixture").unwrap();
+        let restic_root = restic_root.canonicalize().unwrap();
+        let restic_state = restic_state.canonicalize().unwrap();
+        let db = rusqlite::Connection::open(restic_state.join("restic-workspace.db")).unwrap();
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        drop(db);
+        let record = json!({
+            "profile": "restic-smoke", "root": restic_root, "state": restic_state,
+            "mode": "restic", "cloud": false, "processor_family": "restic",
+            "root_id": id(&restic_root), "state_id": id(&restic_state)
+        });
+        std::fs::write(registry_dir.join("restic-smoke.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        let restic_cli = Registry::user().unwrap().select(&restic_file).unwrap();
+        let response = dispatch(OP_SHELL_LOOKUP, &encode_path_request(&restic_file.to_string_lossy()).unwrap());
+        assert_eq!(response.status, STATUS_OK);
+        let restic = decode_shell_selection(&response.payload).unwrap();
+        assert_eq!(restic.processor_family, crate::processor_family::ProcessorFamily::Restic);
+        assert_eq!(json!({"workspace": {
+            "profile": restic.profile, "root": restic.root, "state": restic.state, "mode": restic.mode,
+            "cloud": restic.cloud, "root_id": restic.root_id, "state_id": restic.state_id,
+            "processor_family": restic.processor_family
+        }, "relative": restic.relative, "excluded": restic.excluded, "repository_path": restic.repository_path}),
+            serde_json::to_value(&restic_cli).unwrap());
 
         // A path outside every workspace is an operation error, mirrored by
         // the CLI's non-zero exit; the desktop falls back to the CLI path.
