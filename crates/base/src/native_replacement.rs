@@ -37,6 +37,54 @@ impl StageLocation{
             Self::TargetParent=>target.parent().context("replacement stage parent missing")?.join(stage_leaf)})
     }
 }
+/// Actual immutable standalone root-control authority, obtained once from
+/// the already-held marker and positive durable marker digest of the owner.
+/// It is not another filesystem lock or an arbitrary caller-supplied work
+/// directory. The app owns the same state.db and full family/marker binding.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeStandaloneControlProof{
+    root_full:String,control_full:String,marker_full:String,marker_b3:String,
+}
+impl NativeStandaloneControlProof{
+    pub fn from_held_marker(root:&Path,marker:&File,expected_b3:&str)->Result<Self>{
+        use std::io::{Read,Seek,SeekFrom};
+        ensure!(hex(expected_b3,64),"standalone replacement marker digest invalid");
+        let root=root.canonicalize()?;let control=root.join(".cloudsync-direct");let path=control.join("owner.json");
+        let r=ordinary_directory(&root)?;let w=ordinary_directory(&control)?;
+        security::private_dir(&control)?;security::private_file_locked(marker)?;security::locked_path_matches(marker,&path)?;
+        let mut reader=marker;reader.seek(SeekFrom::Start(0))?;
+        let mut bytes=Vec::new();reader.take(4097).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=4096&&blake3::hash(&bytes).to_hex().as_str()==expected_b3,"standalone replacement owner marker bytes changed");
+        let value:serde_json::Value=serde_json::from_slice(&bytes)?;
+        ensure!(value.get("version").and_then(serde_json::Value::as_u64)==Some(2)
+            &&value.get("role").and_then(serde_json::Value::as_str)==Some("standalone-local-processor")
+            &&value.get("binding").and_then(serde_json::Value::as_str).is_some_and(|v|hex(v,64)),"standalone replacement marker role unknown");
+        Ok(Self{root_full:model::ordinary_directory_full_identity_handle(&r)?,
+            control_full:model::ordinary_directory_full_identity_handle(&w)?,
+            marker_full:security::full_file_identity_handle(marker)?,marker_b3:expected_b3.into()})
+    }
+}
+#[derive(Clone,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+enum ReplacementControl{
+    #[default] WorkspaceWork,
+    Standalone(NativeStandaloneControlProof),
+}
+impl ReplacementControl{
+    fn is_workspace(&self)->bool{matches!(self,Self::WorkspaceWork)}
+    fn verify_paths(&self,root:&Path,work:&Path,root_handle:&File,work_handle:&File)->Result<()>{
+        ensure!(work.parent()==Some(root),"replacement control outside actual root");
+        match self{
+            Self::WorkspaceWork=>ensure!(work.file_name().and_then(|v|v.to_str())==Some(model::WORK),"replacement work scope changed"),
+            Self::Standalone(proof)=>{
+                ensure!(work.file_name().and_then(|v|v.to_str())==Some(".cloudsync-direct")&&native_id(&proof.marker_full)&&hex(&proof.marker_b3,64)
+                    &&model::ordinary_directory_full_identity_handle(root_handle)?==proof.root_full
+                    &&model::ordinary_directory_full_identity_handle(work_handle)?==proof.control_full,"standalone replacement control identity changed");
+            }
+        }Ok(())
+    }
+}
+
 /// Metadata produced by an actual completed provider download/decoder.
 /// Logical size/BLAKE3 already live in the sealed native FileWitness; never
 /// duplicate or copy payload. The remote basis is bound to the exact canonical
@@ -66,6 +114,7 @@ pub struct NativeReplacementIntent{
     version:u32,scope:String,op:String,target:String,
     #[serde(default,skip_serializing_if="StageLocation::is_work")] stage_location:StageLocation,
     root:DirectoryWitness,work:DirectoryWitness,parents:Vec<DirectoryWitness>,
+    #[serde(default,skip_serializing_if="ReplacementControl::is_workspace")] control:ReplacementControl,
     stage_leaf:String,quarantine_leaf:String,history_leaf:String,
     old:FileWitness,new:FileWitness,old_acl:security::HistoryAclTransition,
     #[serde(default,skip_serializing_if="Option::is_none")] download_projection:Option<NativeDownloadProjection>,
@@ -181,6 +230,7 @@ pub struct ReplacementPaths{target:PathBuf,stage:PathBuf,quarantine:PathBuf,arch
 pub struct NativeReplacementReservation<R>{
     scope:String,op:String,target:String,
     root:DirectoryWitness,work:DirectoryWitness,parents:Vec<DirectoryWitness>,
+    #[serde(default,skip_serializing_if="ReplacementControl::is_workspace")] control:ReplacementControl,
     stage_leaf:String,quarantine_leaf:String,history_leaf:String,
     old:FileWitness, remote:R,
 }
@@ -200,18 +250,38 @@ impl NativeBoundCandidate{
 impl<R:Serialize> NativeReplacementReservation<R>{
     pub fn capture(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
         old:&model::Entry,remote:R,owner:&dyn Fn()->Result<()>)->Result<Self>{
+        Self::capture_control(root,work,scope,op,target,history_id,old,remote,ReplacementControl::WorkspaceWork,owner)
+    }
+    /// Same native replacement state machine and same target-parent stage;
+    /// only its actual qualified old-generation private control location
+    /// differs. The standalone owner retains the marker capability and calls
+    /// require_standalone_control on every loaded reservation/intent.
+    pub fn capture_standalone(root:&Path,scope:&str,op:&str,target:&str,history_id:&str,
+        old:&model::Entry,remote:R,proof:&NativeStandaloneControlProof,owner:&dyn Fn()->Result<()>)->Result<Self>{
+        Self::capture_control(root,&root.join(".cloudsync-direct"),scope,op,target,history_id,old,remote,ReplacementControl::Standalone(proof.clone()),owner)
+    }
+    pub fn require_standalone_control(&self,proof:&NativeStandaloneControlProof)->Result<()>{
+        ensure!(self.control==ReplacementControl::Standalone(proof.clone()),"standalone replacement owner proof differs");Ok(())
+    }
+    fn capture_control(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
+        old:&model::Entry,remote:R,control:ReplacementControl,owner:&dyn Fn()->Result<()>)->Result<Self>{
         owner()?;
         ensure!(old.kind=="file"&&old.valid()&&!old.file_key.is_empty()&&hex(history_id,32)
             &&hex(scope,64)&&hex(op,64)&&model::valid_path(target),"invalid replacement reservation");
         let root=root.canonicalize()?;let work=work.canonicalize()?;
-        ensure!(work.parent()==Some(&root)&&work.file_name().and_then(|v|v.to_str())==Some(model::WORK),"invalid replacement owner work");
+        if control.is_workspace(){
+            ensure!(work.parent()==Some(&root)&&work.file_name().and_then(|v|v.to_str())==Some(model::WORK),"invalid replacement owner work");
+        }else{
+            let r=ordinary_directory(&root)?;let w=ordinary_directory(&work)?;
+            control.verify_paths(&root,&work,&r,&w)?;
+        }
         let active=root.join(target.replace('/',std::path::MAIN_SEPARATOR_STR));
         ensure!(active.canonicalize()?==active&&!active.starts_with(&work),"replacement target scope differs");
         let mut parents=vec![DirectoryWitness::capture(&root)?];let mut cursor=root.clone();
         let parts=target.split('/').collect::<Vec<_>>();
         for part in &parts[..parts.len()-1]{cursor.push(part);parents.push(DirectoryWitness::capture(&cursor)?);}
         let reservation=Self{scope:scope.into(),op:op.into(),target:target.into(),
-            root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,
+            root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,control,
             stage_leaf:StageLocation::TargetParent.leaf(op),quarantine_leaf:StageLocation::TargetParent.quarantine_leaf(op),
             history_leaf:format!("retired-{history_id}"),old:FileWitness::observe_replaceable(&active,old.size,&old.hash,&old.file_key)?,remote};
         let paths=reservation.qualified_paths(owner)?;
@@ -222,10 +292,10 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     pub fn op(&self)->&str{&self.op}
     fn digest(&self)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(self)?).to_hex().to_string())}
     fn qualified_paths(&self,owner:&dyn Fn()->Result<()>)->Result<ReplacementPaths>{
-        owner()?;self.root.open()?;self.work.open()?;
+        owner()?;let r=self.root.open()?;let w=self.work.open()?;
         let root=Path::new(&self.root.path);let work=Path::new(&self.work.path);
-        ensure!(hex(&self.scope,64)&&hex(&self.op,64)&&model::valid_path(&self.target)&&work.parent()==Some(root)
-            &&work.file_name().and_then(|v|v.to_str())==Some(model::WORK)
+        self.control.verify_paths(root,work,&r,&w)?;drop(r);drop(w);
+        ensure!(hex(&self.scope,64)&&hex(&self.op,64)&&model::valid_path(&self.target)
             &&self.stage_leaf==StageLocation::TargetParent.leaf(&self.op)
             &&self.quarantine_leaf==StageLocation::TargetParent.quarantine_leaf(&self.op)
             &&hex(self.history_leaf.strip_prefix("retired-").unwrap_or_default(),32),"replacement reservation scope changed");
@@ -433,7 +503,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         new.verify_handle(candidate,&self.old.acl)?;
         self.old.verify_handle(&old,&self.old.acl)?;
         let intent=NativeReplacementIntent{version:3,scope:self.scope.clone(),op:self.op.clone(),target:self.target.clone(),
-            stage_location:StageLocation::TargetParent,root:self.root.clone(),work:self.work.clone(),parents:self.parents.clone(),
+            stage_location:StageLocation::TargetParent,root:self.root.clone(),work:self.work.clone(),parents:self.parents.clone(),control:self.control.clone(),
             stage_leaf:self.stage_leaf.clone(),quarantine_leaf:self.quarantine_leaf.clone(),history_leaf:self.history_leaf.clone(),
             old:self.old.clone(),new,old_acl,download_projection};
         intent.paths(owner)?;
@@ -532,6 +602,9 @@ fn projection_readback(witness:&FileWitness,path:&Path,acl:&str)->Result<(File,m
     Ok((file,entry))
 }
 impl NativeReplacementIntent{
+    pub fn require_standalone_control(&self,proof:&NativeStandaloneControlProof)->Result<()>{
+        ensure!(self.control==ReplacementControl::Standalone(proof.clone()),"standalone replacement intent owner proof differs");Ok(())
+    }
     /// A committed projection is meaningful only for the exact provider
     /// remote basis originally reserved. The caller independently qualifies
     /// this remote generation and the actual visible/archived native files,
@@ -589,9 +662,9 @@ impl NativeReplacementIntent{
             &&hex(self.history_leaf.strip_prefix("retired-").unwrap_or_default(),32)
             &&self.old.full_id!=self.new.full_id&&self.old.acl==self.new.acl
             &&self.old_acl.original_acl==self.old.acl,"unqualified replacement intent");
-        self.root.open()?;self.work.open()?;
+        let root_handle=self.root.open()?;let work_handle=self.work.open()?;
         let r=Path::new(&self.root.path);let w=Path::new(&self.work.path);
-        ensure!(w.parent()==Some(r)&&w.file_name().and_then(|l|l.to_str())==Some(model::WORK),"replacement work scope changed");
+        self.control.verify_paths(r,w,&root_handle,&work_handle)?;drop(root_handle);drop(work_handle);
         let target=r.join(self.target.replace('/',std::path::MAIN_SEPARATOR_STR));
         let mut chain=Vec::new();let mut cursor=r.to_owned();
         let parts=self.target.split('/').collect::<Vec<_>>();
@@ -636,7 +709,7 @@ impl NativeReplacementIntent{
         let old_acl=security::history_acl_plan(&f)?;
         held.verify_unchanged()?;
         let intent=Self{version:3,scope:scope.into(),op:op.into(),target:target.into(),
-            root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,
+            root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,control:ReplacementControl::WorkspaceWork,
             stage_location:StageLocation::Work,stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl,download_projection:None};
         intent.paths(owner)?;
         Ok(intent)
