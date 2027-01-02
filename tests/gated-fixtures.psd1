@@ -16,6 +16,7 @@
 #           the core run reports them as ignored instead of passed
 # Except    instead of Tests: runs every test of the binary but those that the
 #           named suite lists. Each of them has to match exactly one test
+# Least     with Filter or Except: smallest believable number of tests, otherwise 1
 # Expect    every test must fail, and its output must contain this text. A test
 #           that passes or fails in another way breaks the suite, so the entry
 #           goes away together with its cause
@@ -251,6 +252,7 @@
             Platform = 'any'
             Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
             Except = @('wps-hold', 'wps-large')
+            Least = 100
         }
         # Beside the other tests these outlive the session of the fixture.
         @{
@@ -504,6 +506,7 @@
             Platform = 'windows'
             Select = @('--features', 'owned-wps-recycle-fixture', '--lib')
             Filter = 'recycle'
+            Least = 10
         }
         # Only the SDK has these two modules, and only with this feature.
         @{

@@ -54,7 +54,7 @@ $slow = [ordered]@{
     managed = @('local_managed_repository::', 'managed_local_profile::managed_preview_sync::')
     sync = @('managed_local_profile::managed_sync_tests::')
 }
-$least = @{ lib = 1500; managed = 80; sync = 30 }
+$least = @{ lib = 1400; managed = 80; sync = 30; integration = 250; all = 1650 }
 function Get-CoreFilter([string]$Part) {
     $skips | ForEach-Object { '--skip'; $_ }
     if ($Part -ceq 'lib' -and $IsWindows) { $slow.Values | ForEach-Object { $_ } | ForEach-Object { '--skip'; $_ } }
@@ -108,12 +108,13 @@ if ($Core) {
         [Environment]::SetEnvironmentVariable("CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUNNER", "node $runner")
     }
     $times = [Collections.Generic.List[object]]::new()
-    $binary = ''; $test = ''; $started = 0
+    $binary = ''; $test = ''; $started = 0; $counted = $true
     Invoke-CargoTest ($options + $targets + '--no-fail-fast' + '--' + $filters + '-Zunstable-options' + '--report-time') 2>&1 | ForEach-Object {
         # Cargo colours its own lines on hosted runners.
         $line = $_.ToString() -replace '\e\[[0-9;]*m'
         if ($line -cmatch '^\s*Running (?:unittests )?(\S+) \(') { $binary = $Matches[1] }
-        if ($line -cmatch '^running (\d+) tests?$') { $started += [int]$Matches[1] }
+        if ($line -ceq 'Counting one test program') { $counted = $false }
+        if (!$counted -and $line -cmatch '^running (\d+) tests?$') { $started += [int]$Matches[1]; $counted = $true }
         # Output of the test itself can separate its name from its result.
         if ($line -cmatch '^test (\S+)') { $test = $Matches[1] }
         if ($line -cmatch '(?:ok|FAILED)\S* <(\d+\.\d+)s>$') {
@@ -129,7 +130,7 @@ if ($Core) {
         @("### 20 slowest tests: $Core", '', '| Seconds | Binary | Test |', '|---:|---|---|') +
             @($slowest | ForEach-Object { '| {0:n1} | {1} | `{2}` |' -f $_.Seconds, $_.Binary, $_.Test }) >> $env:GITHUB_STEP_SUMMARY
     }
-    if (!$started) { throw "No test ran for $Core" }
+    if ($started -lt $least[$Core]) { throw "$Core started only $started tests, at least $($least[$Core]) are expected" }
     if ($env:CLOUDSYNC_TEST_PROGRAMS) {
         $expected = (Get-Content -LiteralPath $partsFile -Raw | ConvertFrom-Json).$Core
         if ($started -ne $expected) { throw "$Core started $started tests instead of $expected" }
@@ -209,7 +210,7 @@ function Invoke-FilteredTests([hashtable]$Entry) {
     $output | Out-Host
     $count = Get-TestCount $output
     if ($code -ne 0) { return "cargo exited with $code" }
-    if (!$count.Passed) { return 'no test that runs matches the filter' }
+    if ($count.Passed -lt ($Entry.Least ?? 1)) { return "only $($count.Passed) tests match the filter" }
 }
 
 # --skip takes any part of a name, so a name must not cover a second test.
@@ -227,7 +228,8 @@ function Invoke-OtherTests([hashtable]$Entry) {
     $code = $LASTEXITCODE
     $output | Out-Host
     if ($code -ne 0) { return "cargo exited with $code" }
-    if ((Get-TestCount $output).Passed -lt 1) { return 'no test was run' }
+    $passed = (Get-TestCount $output).Passed
+    if ($passed -lt ($Entry.Least ?? 1)) { return "only $passed tests were run" }
 }
 
 # One process for every name of the entry. Returns the reason for each name that
