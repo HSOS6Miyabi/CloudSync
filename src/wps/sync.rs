@@ -3958,6 +3958,11 @@ impl WpsSync {
         let cfg = &prepared.config;
         self.processor_family.require_config(cfg)?;
         self.processor_family.cloudsync()?;
+        // Connection policy is an admission setting, not a transform edit.
+        // Keep the pending marker and hold future network work if an external
+        // change invalidates this live connection. Reconnect creates the new
+        // policy-bound client (the normal settings UI already disconnects).
+        self.client.require_connection_security_config(cfg)?;
         let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
         let credentials = cfg.credentials.clone();
         let backend = cfg.backend.clone();
