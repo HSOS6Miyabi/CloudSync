@@ -213,6 +213,72 @@ impl HistoryInventory{
   Ok(self.versions.clone())
  }
 }
+
+/// Bounded display metadata only. The opaque token binds exact archived
+/// object identity and version; it is NOT a raw content digest or read permit.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryVersionRow {
+ pub logical_id:String,pub original_relative:String,pub unix_ms:u64,
+ pub stored_bytes:Option<u64>,pub version_token:String,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryVersionPage {
+ pub rows:Vec<HistoryVersionRow>,pub next_cursor:Option<String>,
+ pub complete_owned_inventory:bool,
+}
+impl HistoryInventory {
+ fn version_row(&self,v:&ArchivedVersion)->Result<HistoryVersionRow>{
+  let token=blake3::hash(&serde_json::to_vec(&("CS/owned-history-version/v1",self.scope,self.owner,v))?).to_hex().to_string();
+  Ok(HistoryVersionRow{logical_id:blake3::Hash::from_bytes(v.logical_id).to_hex().to_string(),
+   original_relative:v.original_relative.clone(),unix_ms:v.unix_ms,stored_bytes:v.stored_bytes,version_token:token})
+ }
+ fn page_cursor(&self,digest:&str,logical:Option<[u8;32]>,offset:usize)->Result<String>{
+  let n=u64::try_from(offset)?;
+  let seal=blake3::hash(&serde_json::to_vec(&("CS/owned-history-page/v1",self.scope,self.owner,digest,logical,n))?).to_hex().to_string();
+  Ok(format!("{n}:{seal}"))
+ }
+ /// Only callable on a positively complete inventory. A changed census,
+ /// filter, or scope invalidates pagination rather than skipping unseen rows.
+ pub fn list_versions(&self,logical:Option<[u8;32]>,cursor:Option<&str>,limit:u16)->Result<HistoryVersionPage>{
+  ensure!((1..=32).contains(&limit)&&logical!=Some([0;32]),"history page request invalid");
+  ensure!(logical.is_none_or(|id|self.versions.iter().any(|v|v.logical_id==id)),"selected logical history not established by actual archive census");
+  let digest=self.purge_preview()?.digest;
+  let offset=if let Some(c)=cursor{
+   ensure!(c.len()<=85,"history cursor extent");
+   let(n,_)=c.split_once(':').context("history cursor invalid")?;
+   let n:usize=n.parse()?;
+   ensure!(n>0&&self.page_cursor(&digest,logical,n)?==c,"history cursor changed with inventory/filter");
+   n
+  }else{0};
+  let mut rows=Vec::new();let mut bytes=0usize;let mut next_cursor=None;
+  let mut matched=self.versions.iter().filter(|v|logical.is_none_or(|id|v.logical_id==id));
+  for _ in 0..offset{ensure!(matched.next().is_some(),"history cursor beyond complete inventory");}
+  for v in matched{
+   let row=self.version_row(v)?;
+   let extent=serde_json::to_vec(&row)?.len();
+   // Leave ample room under the bounded owner IPC envelope, including JSON
+   // escaping, revisions and presentation metadata. Never omit a large row.
+   ensure!(extent<=256*1024,"one history row exceeds safe presentation extent");
+   if rows.len()==usize::from(limit)||bytes.checked_add(extent).context("history page extent")?>512*1024{
+    next_cursor=Some(self.page_cursor(&digest,logical,offset.checked_add(rows.len()).context("history page offset")?)?);break;
+   }
+   bytes+=extent;rows.push(row);
+  }
+  Ok(HistoryVersionPage{rows,next_cursor,complete_owned_inventory:true})
+ }
+ /// Exact metadata preview of a previously listed version under the same
+ /// logical file. Never follows a raw provider locator or reads payload.
+ pub fn preview_version(&self,logical:[u8;32],version_token:&str)->Result<HistoryVersionRow>{
+  ensure!(logical!=[0;32]&&version_token.len()==64&&version_token.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),"history version identity invalid");
+  for v in self.versions.iter().filter(|v|v.logical_id==logical){
+   let row=self.version_row(v)?;if row.version_token==version_token{return Ok(row)}
+  }
+  anyhow::bail!("exact owned historical version no longer present")
+ }
+}
+
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PurgePreview{pub count:usize,pub stored_bytes:Option<u64>,pub digest:String}
