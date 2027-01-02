@@ -36,6 +36,15 @@
    let stored=stored_relative.clone();
    let committed=HistoryObjectReceipt{relative:p.clone(),object_id:object_id.clone(),object_version:object_version.clone(),stored_bytes:Some(*stored_bytes)};
    let Store::Local(remote)=&direct.store else{anyhow::bail!("actual local restore Store unqualified")};
+   // Do not scan or submit a virtual OS Recycle Bin MoveItem while its
+   // native move-only/no-copy contract is unqualified. Exact prior native
+   // receipts are retained for future qualification, not mutation authority.
+   // A previously armed native actor can never fall through to hydration.
+   if ticket.phase()==1{
+    match crate::os_recycle_lookup::strict_os_recycle_move_qualification(){
+     crate::os_recycle_lookup::StrictOsRecycleMoveQualification::UnqualifiedNoMoveOnlyContract=>{},
+    }
+   }else{ensure!(ticket.actor()==Some("hydrate")&&matches!(ticket.phase(),3|4|5|6),"local restore actor/phase previously unresolved; no hydration fallback")}
    let lease=crate::remote_store::DirectPublishedLease::open_committed_history(remote,&p,&stored,&expected,&committed)?;
    // A new hydration streams to the actual one final stage. Existing exact
    // stage/target recovery instead independently reads the remote digest into

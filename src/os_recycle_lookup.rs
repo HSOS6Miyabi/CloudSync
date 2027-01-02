@@ -6,6 +6,19 @@ use anyhow::{ensure,Context,Result};
 use crate::model::{self,Workspace};
 use std::{ffi::{CString,OsStr},fs,os::windows::ffi::OsStrExt,path::Path};
 
+/// Native Shell MoveItem is deliberately not an actual no-copy production
+/// capability. The published contract queues a virtual Shell operation and
+/// reports progress; it does not guarantee no internal copy/delete fallback.
+/// TSF_MOVE_AS_COPY_DELETE can reject an explicitly advertised copy path,
+/// but absence of that flag or a later same-inode receipt is not sufficient.
+/// No Windows Bin scan or dispatch is needed to decide this current limit.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum StrictOsRecycleMoveQualification{UnqualifiedNoMoveOnlyContract}
+#[inline]
+pub(crate) const fn strict_os_recycle_move_qualification()->StrictOsRecycleMoveQualification{
+    StrictOsRecycleMoveQualification::UnqualifiedNoMoveOnlyContract
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct Observed{
@@ -96,6 +109,10 @@ pub(crate) fn observe_candidate(w:&Workspace,relative:&str,bytes:u64,digest:blak
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn strict_os_recycle_move_remains_unqualified_without_api_contract(){
+        assert_eq!(strict_os_recycle_move_qualification(),StrictOsRecycleMoveQualification::UnqualifiedNoMoveOnlyContract);
+    }
     #[test]
     fn os_recycle_full_identity_and_dos_scope_are_exact(){
         assert!(native_id("0000000000000001:10000000000000000000000000000000").is_ok());
