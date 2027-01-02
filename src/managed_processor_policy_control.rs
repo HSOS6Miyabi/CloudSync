@@ -748,7 +748,7 @@ fn upsert_rules_with_pack_options(
         next_v2_rev,
         current_v2.default_setting(),
         next_v2_rules,
-    )?;
+    )?.with_checksum_compatibility_draft(current_v2.checksum_compatibility());
     Ok((next_v1, next_v2))
 }
 
@@ -780,7 +780,7 @@ pub(crate) fn default_rules_with_pack(
     } else {
         current_v2.revision().checked_add(1).context("split revision overflow")?
     };
-    let next_v2 = LargeFileSplitPolicyV2::new(binding.clone(), split_revision, input.split, current_v2.rules().to_vec())?;
+    let next_v2 = LargeFileSplitPolicyV2::new(binding.clone(), split_revision, input.split, current_v2.rules().to_vec())?.with_checksum_compatibility_draft(current_v2.checksum_compatibility());
     Ok((next_v1, next_v2))
 }
 
@@ -848,7 +848,7 @@ fn remove_rule_pair_options(
     } else {
         current_v2.revision().checked_add(1).context("split revision overflow")?
     };
-    let next_v2 = LargeFileSplitPolicyV2::new(binding.clone(), next_v2_rev, current_v2.default_setting(), next_v2_rules)?;
+    let next_v2 = LargeFileSplitPolicyV2::new(binding.clone(), next_v2_rev, current_v2.default_setting(), next_v2_rules)?.with_checksum_compatibility_draft(current_v2.checksum_compatibility());
     Ok((next_v1, next_v2))
 }
 

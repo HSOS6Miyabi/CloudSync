@@ -19,6 +19,15 @@
  #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
  #[serde(rename_all="snake_case")]
  pub enum SplitFormatV2{RcloneSimpleJson,OpenListFolder}
+ /// Optional external checksum interoperability, never the authoritative BLAKE3.
+ #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+ pub enum ExternalHashCompatibility{
+   #[default] #[serde(rename="off")] Off,
+   #[serde(rename="rclone_md5_open_list_sha256")] RcloneMd5OpenListSha256,
+   #[serde(rename="rclone_sha1_open_list_sha256")] RcloneSha1OpenListSha256,
+ }
+ impl ExternalHashCompatibility{fn is_off(&self)->bool{*self==Self::Off}}
+
 
  #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
  #[serde(tag="mode",rename_all="snake_case",deny_unknown_fields)]
@@ -105,6 +114,8 @@
    revision:u64,
    default:SplitSettingV2,
    rules:Vec<SplitRuleV2>,
+   #[serde(default,skip_serializing_if="ExternalHashCompatibility::is_off")]
+   checksum_compatibility:ExternalHashCompatibility,
  }
  #[derive(Deserialize)]
  #[serde(deny_unknown_fields)]
@@ -114,11 +125,12 @@
    revision:u64,
    #[serde(default)]default:SplitSettingV2,
    rules:Vec<SplitRuleV2>,
+   #[serde(default)]checksum_compatibility:ExternalHashCompatibility,
  }
  impl TryFrom<SplitPolicyWireV2> for LargeFileSplitPolicyV2{
    type Error=anyhow::Error;
    fn try_from(w:SplitPolicyWireV2)->Result<Self>{
-      Self{schema:w.schema,binding:w.binding,revision:w.revision,default:w.default,rules:w.rules}.checked()
+      Self{schema:w.schema,binding:w.binding,revision:w.revision,default:w.default,rules:w.rules,checksum_compatibility:w.checksum_compatibility}.checked()
    }
  }
  fn normalize(path:&str)->Result<String>{
@@ -131,14 +143,18 @@
     root==path||path.strip_prefix(root).is_some_and(|s|s.starts_with('/'))
  }
  impl LargeFileSplitPolicyV2{
-   pub fn off(binding:Binding)->Self{Self{schema:SCHEMA,binding,revision:0,default:SplitSettingV2::Off,rules:vec![]}}
+   pub fn off(binding:Binding)->Self{Self{schema:SCHEMA,binding,revision:0,default:SplitSettingV2::Off,rules:vec![],checksum_compatibility:ExternalHashCompatibility::Off}}
    pub fn new(binding:Binding,revision:u64,default:SplitSettingV2,rules:Vec<SplitRuleV2>)->Result<Self>{
-      Self{schema:SCHEMA,binding,revision,default,rules}.checked()
+      Self{schema:SCHEMA,binding,revision,default,rules,checksum_compatibility:ExternalHashCompatibility::Off}.checked()
    }
    pub fn revision(&self)->u64{self.revision}
    pub fn binding(&self)->&Binding{&self.binding}
    pub fn default_setting(&self)->SplitSettingV2{self.default}
    pub fn rules(&self)->&[SplitRuleV2]{&self.rules}
+   pub fn checksum_compatibility(&self)->ExternalHashCompatibility{self.checksum_compatibility}
+   /// Draft only: actual owner CAS assigns a new split revision when changed.
+   pub fn with_checksum_compatibility_draft(mut self,mode:ExternalHashCompatibility)->Self{self.checksum_compatibility=mode;self}
+
    fn checked(mut self)->Result<Self>{
       ensure!(self.schema==SCHEMA&&self.rules.len()<=RULE_COUNT_MAX,"unsupported split policy schema/bound");
       self.default.checked()?;

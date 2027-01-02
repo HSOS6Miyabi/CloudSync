@@ -2148,7 +2148,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     threshold_bytes,
                     part_bytes,
                 } => {
-                    let ext_fmt = ExternalChunkFormat::cloudsync_default(format);
+                    let ext_fmt = ExternalChunkFormat::for_cloudsync(format,self.config.split.checksum_compatibility());
                     LargeSplitMode::Explicit(LargeSplitConfig {
                         format: ext_fmt,
                         threshold_bytes,

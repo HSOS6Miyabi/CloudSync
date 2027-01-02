@@ -127,6 +127,12 @@ pub enum RcloneHashMode {
     None,
 }
 
+/// One OpenList compatibility marker. Old persisted store_hashes without
+/// this field denotes the historical all-three layout (read evidence).
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum OpenListChecksumMarker{Sha256}
+
 /// External physical wire format for chunked objects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -141,6 +147,8 @@ pub enum ExternalChunkFormat {
         prefix: String,
         suffix: String,
         store_hashes: bool,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        checksum_marker:Option<OpenListChecksumMarker>,
     },
 }
 
@@ -148,10 +156,16 @@ impl ExternalChunkFormat {
     /// CloudSync's own integrity is BLAKE3. External checksum markers are
     /// an explicit compatibility feature, not implied by external layout.
     pub fn cloudsync_default(format:crate::large_file_chunk_policy::SplitFormatV2)->Self{
-        use crate::large_file_chunk_policy::SplitFormatV2;
+        Self::for_cloudsync(format,crate::large_file_chunk_policy::ExternalHashCompatibility::Off)
+    }
+    pub fn for_cloudsync(format:crate::large_file_chunk_policy::SplitFormatV2,compat:crate::large_file_chunk_policy::ExternalHashCompatibility)->Self{
+        use crate::large_file_chunk_policy::{SplitFormatV2,ExternalHashCompatibility as C};
         match format{
-            SplitFormatV2::RcloneSimpleJson=>Self::rclone_default(None),
-            SplitFormatV2::OpenListFolder=>Self::openlist_default(".part",false),
+            SplitFormatV2::RcloneSimpleJson=>Self::RcloneChunker{
+                pattern:"*.rclone_chunk.###".into(),start_from:1,txn:None,
+                hash_mode:match compat{C::Off=>RcloneHashMode::None,C::RcloneMd5OpenListSha256=>RcloneHashMode::Md5,C::RcloneSha1OpenListSha256=>RcloneHashMode::Sha1},
+            },
+            SplitFormatV2::OpenListFolder=>Self::openlist_default(".part",compat!=C::Off),
         }
     }
     pub fn rclone_default(txn: Option<String>) -> Self {
@@ -168,7 +182,15 @@ impl ExternalChunkFormat {
             prefix: "[openlist_chunk]".into(),
             suffix: suffix.into(),
             store_hashes,
+            checksum_marker:store_hashes.then_some(OpenListChecksumMarker::Sha256),
         }
+    }
+    /// Historical all-three evidence is parseable, never a new write choice.
+    fn require_new_checksum_layout(&self)->Result<()>{
+        if let Self::OpenListFolder{store_hashes,checksum_marker,..}=self{
+            ensure!(*store_hashes==checksum_marker.is_some(),"legacy OpenList all-hash layout is read-only; explicit migration required");
+        }
+        Ok(())
     }
 }
 
@@ -312,7 +334,8 @@ impl LargeSplitConfig {
                     limits.chunk_limits(),
                 )?;
             }
-            ExternalChunkFormat::OpenListFolder { prefix, suffix, .. } => {
+            ExternalChunkFormat::OpenListFolder { prefix, suffix, store_hashes,checksum_marker } => {
+                ensure!(*store_hashes||checksum_marker.is_none(),"disabled OpenList marker route invalid");
                 let fmt = chunk::OpenListFormat {
                     prefix: prefix.clone(),
                     suffix: suffix.clone(),
@@ -878,6 +901,7 @@ impl<'a> StreamingPartSlicer<'a> {
             limits.max_wire_bytes
         );
         limits.chunk_limits().leaf(&wire_name)?;
+        if let LargeSplitMode::Explicit(config)=split_mode{config.format.require_new_checksum_layout()?;}
         Ok(Self {
             staged_dir,
             role_tag,
@@ -987,8 +1011,8 @@ impl<'a> StreamingPartSlicer<'a> {
                     ExternalChunkFormat::RcloneChunker { hash_mode, .. } =>
                         chunk::WireHashers::select(*hash_mode == RcloneHashMode::Md5,
                                                    *hash_mode == RcloneHashMode::Sha1, false),
-                    ExternalChunkFormat::OpenListFolder { store_hashes: true, .. } =>
-                        chunk::WireHashers::select(true, true, true),
+                    ExternalChunkFormat::OpenListFolder { store_hashes:true,checksum_marker:Some(OpenListChecksumMarker::Sha256),.. } =>
+                        chunk::WireHashers::select(false, false, true),
                     _ => chunk::WireHashers::default(),
                 };
             }
@@ -1182,23 +1206,15 @@ impl<'a> StreamingPartSlicer<'a> {
                     ExternalChunkFormat::OpenListFolder {
                         prefix,
                         suffix,
-                        store_hashes,
+                        store_hashes,checksum_marker,
                     } => {
                         if *store_hashes {
+                            ensure!(*checksum_marker==Some(OpenListChecksumMarker::Sha256),"legacy OpenList checksum publication refused");
+                            let digest=checksums.sha256.as_ref().context("missing OpenList SHA256")?;
                             let folder = format!("{prefix}{}", self.wire_name);
-                            for (kind, digest) in [
-                                ("md5", &wire_md5),
-                                ("sha1", &wire_sha1),
-                                ("sha256", checksums.sha256.as_ref().context("missing OpenList SHA-256")?),
-                            ] {
-                                let rel = format!("{folder}/hash_{kind}_{digest}{suffix}");
-                                let raw = vec![0u8];
-                                markers.push(StagedMarkerJournalEntry {
-                                    relative_path: rel,
-                                    blake3: blake3::hash(&raw).to_hex().to_string(),
-                                    raw_bytes: raw,
-                                });
-                            }
+                            let rel=format!("{folder}/hash_sha256_{digest}{suffix}");
+                            let raw=vec![0u8];
+                            markers.push(StagedMarkerJournalEntry{relative_path:rel,blake3:blake3::hash(&raw).to_hex().to_string(),raw_bytes:raw});
                         }
                     }
                 }

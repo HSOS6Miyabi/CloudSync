@@ -83,7 +83,7 @@ impl WireSummaryV4 {
                     u64::from(data_parts) == 1 + (self.bytes - 1) / part, "V4 split extent");
                 match &cfg.format {
                     ExternalChunkFormat::RcloneChunker { .. } => ensure!(self.metadata_members == 1, "V4 rclone marker extent"),
-                    ExternalChunkFormat::OpenListFolder { store_hashes, .. } => ensure!(self.metadata_members == if *store_hashes { 3 } else { 0 }, "V4 OpenList marker extent"),
+                    ExternalChunkFormat::OpenListFolder { store_hashes,checksum_marker,.. } => ensure!(self.metadata_members == if !*store_hashes { 0 } else if checksum_marker.is_some(){1}else{3}, "V4 OpenList marker extent"),
                 }
             }
         }
@@ -278,7 +278,7 @@ fn group_summary(group: &WireGroupDescriptorV4, sidecar: bool, route: &Streaming
         _ if group.outcome == WireSplitOutcome::PassThrough => (false, false),
         ExternalChunkFormat::RcloneChunker { hash_mode, .. } =>
             (*hash_mode == RcloneHashMode::Md5, *hash_mode == RcloneHashMode::Sha1),
-        ExternalChunkFormat::OpenListFolder { store_hashes, .. } => (*store_hashes, *store_hashes),
+        ExternalChunkFormat::OpenListFolder { store_hashes,checksum_marker,.. } => (*store_hashes&&checksum_marker.is_none(),*store_hashes&&checksum_marker.is_none()),
     };
     ensure!(digest(&group.wire_blake3) && valid_path(&group.wire_name) && !group.wire_name.contains('/') &&
         (if md5 { hex_width(&group.wire_md5, 32) } else { group.wire_md5.is_empty() }) &&
@@ -544,7 +544,7 @@ mod tests {
             format: ExternalChunkFormat::openlist_default(".part", true), threshold_bytes: 4*1024*1024, part_bytes: 4*1024*1024
         }};
         let EntryLayoutV4::StreamingV4 { observed } = &mut c.entries[0].layout;
-        observed.data.metadata_members = 3;
+        observed.data.metadata_members = 1;
         assert!(c.canonical_wire().is_ok());
         let EntryLayoutV4::StreamingV4 { observed } = &mut c.entries[0].layout;
         observed.data.metadata_members = 2;
