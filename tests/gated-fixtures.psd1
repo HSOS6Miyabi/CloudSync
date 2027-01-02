@@ -508,6 +508,18 @@
                 'windows_cloud::wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move'
                 'windows_cloud::wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png'
                 'windows_cloud::wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes'
+            )
+        }
+        # Checks what Windows refuses to a user who is no administrator.
+        @{
+            Name = 'wps-cloud-files'
+            Platform = 'windows-client'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_cloud_files')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_USN_ACCESS = 'off' }
+            Runner = 'standard-user-fixture.ps1'
+            Ignored = $true
+            Skip = $false
+            Tests = @(
                 'windows_cloud::wps_shell_register_overlap_preflight_returns_access_denied_without_crash'
             )
         }
