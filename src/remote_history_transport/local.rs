@@ -13,6 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,DELETE,FILE_SHAR
 const MARKER:&str=".cloudsync-history-owner-v1";
 const MAX_MARKER:u64=1024;
 const MAX_HISTORY_ENTRIES:usize=1_000_000;
+#[path="local_browse_read.rs"] mod local_browse_read;
+pub(crate) use local_browse_read::{DetachedLocalHistoryRead,CompletedLocalHistoryRead};
 #[derive(Clone,Copy)]
 enum LocalOwnedNamespace { History, Trash }
 impl LocalOwnedNamespace {

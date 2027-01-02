@@ -65,6 +65,37 @@ fn actual_owned_archive_purge_preserves_current_and_requires_confirmation()->Res
   crate::remote_history_journal::flow::observe_history_inventory_readonly(&view,&adapter)
  })?;
  assert_eq!(readonly.purge_preview()?,inventory.purge_preview()?);assert_eq!(state_names()?,before);
+ // Capture under the real authenticated readonly state transaction, then
+ // drop the transaction before the separate Send native scan runs.
+ use cloudsync_base::snapshot_policy::BrowseSnapshotLimits;
+ let capture=||->Result<DetachedLocalHistoryRead>{
+  let(_,plan)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+   let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+   LocalHistoryTransport::open_readonly(&store,&view,&root_proof,scope,owner)?
+    .prepare_detached_history_read(&view,BrowseSnapshotLimits::default(),||false)
+  })?;
+  Ok(plan)
+ };
+ let runtime=cloudsync_transfer_io::runtime()?;
+ fn check_send<T:Send>(_:&T){}
+ let task=capture()?.sweep(||false);check_send(&task);
+ let complete=cloudsync_transfer_io::wait_on(runtime,task)?;
+ let(_,detached)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+  let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+  complete.finish(&view,||false)
+ })?;
+ assert_eq!(detached.purge_preview()?,inventory.purge_preview()?);
+ assert_eq!(state_names()?,before);
+ let visits=std::sync::atomic::AtomicUsize::new(0);
+ let cancellation=cloudsync_transfer_io::wait_on(runtime,capture()?.sweep(||visits.fetch_add(1,std::sync::atomic::Ordering::Relaxed)>=4));
+ assert!(cancellation.is_err()&&visits.load(std::sync::atomic::Ordering::Relaxed)>=5);
+ // Detached native authority cannot adopt a foreign archive leaf that
+ // appeared after the capture, even though the SQLite rows did not change.
+ let plan=capture()?;let foreign_archive=root.join(HISTORY_ROOT).join("unrecorded-fixture.bin");
+ fs::write(&foreign_archive,b"not owned")?;
+ let mismatch=cloudsync_transfer_io::wait_on(runtime,plan.sweep(||false));fs::remove_file(&foreign_archive)?;
+ assert!(mismatch.is_err());assert_eq!(state_names()?,before);
+ let stale=cloudsync_transfer_io::wait_on(runtime,capture()?.sweep(||false))?;
  assert!(absent(&root.join(".cloudsync-direct/write.lock"))?);
  assert_eq!(fs::read(root.join(relative))?,new_bytes);
 
@@ -83,6 +114,11 @@ fn actual_owned_archive_purge_preserves_current_and_requires_confirmation()->Res
  assert_eq!(terminal.versions,1);assert!(absent(&root.join(&outcome.archived.archive_relative))?);
  assert_eq!(fs::read(root.join(relative))?,new_bytes);assert_eq!(fs::read(root.join("foreign.bin"))?,b"unrelated fixture");
  assert_eq!(observe_history_inventory(&journal,&transport)?.purge_preview()?.count,0);
+ let stale_result=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+  let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+  stale.finish(&view,||false)
+ });
+ assert!(stale_result.is_err(),"the pre-purge detached proof must not survive a changed actual journal");
  // After actual owned mutation is complete, close the writer and verify
  // checkpointed immutable readonly inspection stays noncreating too.
  drop(journal);let before=state_names()?;
