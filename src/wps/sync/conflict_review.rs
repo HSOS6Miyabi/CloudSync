@@ -219,7 +219,9 @@ impl WpsSync {
             "WPS cloud conflict scope changed"
         );
         let parents = media_observation::ordinary_parents(&self.w, &dest)?;
-        let work = security::wps_replace_directory_lease(&self.w.work)?;
+        // CloudSync excluded its own work folder from Files On-Demand, which
+        // makes it a reparse point. This lease accepts that one kind.
+        let work = crate::model::ordinary_directory_lease(&self.w.work)?;
         held_final_path_matches(&work, &self.w.work)?;
         let verify = || -> Result<()> {
             media_observation::verify_parents(&self.w, &dest, &parents)?;
