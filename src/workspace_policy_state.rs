@@ -393,6 +393,44 @@ impl InitialManagementPolicyDraft{
   let next=ExplorerProcessorPolicyConfig{policy,policy_digest:digest,control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?,key_ready:old.key_ready};
   validate(&next)?;Ok(Self{old,old_split,next})
  }
+
+ /// Internal future-capture OFF draft. Retention preference and every
+ /// unrelated processor field remain exactly as before. It grants no
+ /// operation; product must provide retained ordinary/group dispatch readiness.
+ pub(crate) fn prepare_history_disable(old:ExplorerProcessorPolicyConfig,old_split:Option<LargeFileSplitPolicyV2>,revisions:(u64,u64,u64))->Result<Self>{
+  validate(&old)?;verify_binding(Some(&old),old_split.as_ref(),Some(old.policy.binding()))?;
+  ensure!((old.control_generation,old.policy.revision(),old_split.as_ref().map_or(0,|v|v.revision()))==revisions&&old.policy.history_enabled(),"history OFF current old policy/revisions differ");
+  let policy=old.policy.clone().with_history(false,old.policy.history_max_versions(),old.policy.history_strategy())?;
+  let digest=ManagedWriteRecipe::policy_digest(&policy)?;
+  ensure!(digest!=old.policy_digest&&policy.revision()==old.policy.revision(),"history OFF metadata-only policy differs");
+  let next=ExplorerProcessorPolicyConfig{policy,policy_digest:digest,control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?,key_ready:old.key_ready};
+  validate(&next)?;Ok(Self{old,old_split,next})
+ }
+ /// Actual OFF transition only, *not* a public setter. Caller independently
+ /// proves complete ordinary/retained group runtime and current native routes
+ /// before creating the explicit owner confirmation. Existing archive/root
+ /// and original positive proof stay; no native payload or vendor operation.
+ /// Policy + retained disposition + remaining active restamp are atomic.
+ pub(crate) fn commit_history_disabled_retained(&self,w:&crate::model::Workspace,
+  routes:&[crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute],
+  old_stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp,
+  new_stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp,confirmation:[u8;32])->Result<()>{
+  let expected=self.old.policy.clone().with_history(false,self.old.policy.history_max_versions(),self.old.policy.history_strategy())?;
+  ensure!(!routes.is_empty()&&confirmation!=[0;32]&&self.old.policy.history_enabled()&&self.next.policy==expected
+   &&self.next.key_ready==self.old.key_ready&&old_stamp.control_generation==self.old.control_generation&&old_stamp.policy_digest==self.old.policy_digest
+   &&old_stamp.policy_revision==self.old.policy.revision()&&old_stamp.split_revision==self.old_split.as_ref().map_or(0,|v|v.revision())
+   &&new_stamp.control_generation==self.next.control_generation&&new_stamp.policy_digest==self.next.policy_digest
+   &&new_stamp.policy_revision==self.next.policy.revision()&&new_stamp.split_revision==old_stamp.split_revision,
+   "history OFF exact old/new policy or root stamps differ");
+  let scope=routes[0].scope();let owner=routes[0].owner();
+  w.require_exclusive_owner()?;w.verify()?;
+  let mut conn=open_owned_workspace_state(w,false)?.context("history OFF existing owner authority absent")?;
+  let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  self.compare_swap_in_tx(&tx,scope,owner)?;
+  crate::remote_history_journal::retain_history_root_in_tx(&tx,routes,old_stamp,new_stamp,confirmation)?;
+  ensure!(crate::remote_history_journal::require_retained_history_binding(&tx,scope,owner,new_stamp)?.is_some(),"history OFF exact retained root readback absent");
+  w.verify()?;tx.commit()?;Ok(())
+ }
  pub(crate) fn current(&self)->&ExplorerProcessorPolicyConfig{&self.old}
  pub(crate) fn next(&self)->&ExplorerProcessorPolicyConfig{&self.next}
  /// Internal last-CAS operation. The actual owner must independently prove
