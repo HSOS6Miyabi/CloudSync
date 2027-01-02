@@ -1820,10 +1820,15 @@ const SIBLING_BYTES: u64 = 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReferenceUnlistIntent{
     logical_id:String,revision:u64,relative:String,logical_b3:String,prior_projection_b3:String,
+    // None is native packed unlist. Some is the exact CS-owned group;
+    // never a provider trash object or a second physical payload.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    owned_group_id:Option<String>,
 }
 impl ReferenceUnlistIntent{
     pub(crate) fn logical_id(&self)->&str{&self.logical_id}
     pub(crate) fn revision(&self)->u64{self.revision}
+    pub(crate) fn owned_group_id(&self)->Option<&str>{self.owned_group_id.as_deref()}
     pub(crate) fn relative(&self)->&str{&self.relative}
     pub(crate) fn logical_b3(&self)->&str{&self.logical_b3}
     pub(crate) fn prior_projection_b3(&self)->&str{&self.prior_projection_b3}
@@ -1838,7 +1843,11 @@ impl ReferenceUnlistIntent{
         ensure!(valid_hex64(&self.prior_projection_b3)&&self.prior_projection_b3!="0".repeat(64),"exact prior Pack projection digest required");
         let(member,_)=prior.catalog().select(&self.logical_id,self.revision,&prior.manifest().packs)?;
         ensure!(member.class==ReferenceClass::Live&&member.relative==self.relative&&member.member.identity.plain_digest==self.logical_b3,"exact live Pack reference predecessor changed");
-        prior.plan_current_delete(PackedCurrentManagement::NativeUnlist,prior.catalog().generation(),&self.logical_id,self.revision,None)
+        let mode=if let Some(group)=&self.owned_group_id{
+            ensure!(valid_hex64(group)&&group!="0".repeat(64).as_str(),"invalid CS-owned Pack group ID");
+            PackedCurrentManagement::Owned{capture_history:false,recycle:true}
+        }else{PackedCurrentManagement::NativeUnlist};
+        prior.plan_current_delete(mode,prior.catalog().generation(),&self.logical_id,self.revision,self.owned_group_id.as_deref())
     }
 }
 pub(crate) enum ReferenceMetadataRecovery{NoPending,Settled(Head),NeverCommitted,Hold(PackReopenStatus)}
@@ -2805,13 +2814,34 @@ impl DirectS3DataPackSession {
         settle:&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>,
     )->Result<PackPublishOutcome>{
         use immutable_pack::reference_lifecycle::{PackedCurrentManagement,packed_current_management};
-        ensure!(!self.v2_only&&packed_current_management(history,recycle)?==PackedCurrentManagement::NativeUnlist,"native selected Pack reference unlist not qualified");
+        ensure!(packed_current_management(history,recycle)?==PackedCurrentManagement::NativeUnlist,"native selected Pack reference unlist not qualified");
+        self.publish_reference_current_removal(None,logical_id,revision,relative,logical_b3,prior_projection_b3,codec,fault,source_fence,settle)
+    }
+    /// Actual selected CS-owned recycle moves every current/history logical
+    /// ref into one authenticated group. No provider object trash call.
+    /// New random group is persisted in the existing P6 intent before CAS.
+    pub(crate) fn publish_reference_current_owned_recycle(&self,
+        history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+        logical_id:&str,revision:u64,relative:&str,logical_b3:&str,prior_projection_b3:&str,
+        codec:&impl RecordCodec,fault:PackFaultBoundary,source_fence:&dyn Fn()->Result<()>,
+        settle:&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>,
+    )->Result<PackPublishOutcome>{
+        use immutable_pack::reference_lifecycle::{PackedCurrentManagement,packed_current_management};
+        ensure!(matches!(packed_current_management(history,recycle)?,PackedCurrentManagement::Owned{recycle:true,..}),"CS-owned Pack reference recycle not qualified");
+        self.publish_reference_current_removal(Some(random_hex32()?),logical_id,revision,relative,logical_b3,prior_projection_b3,codec,fault,source_fence,settle)
+    }
+    fn publish_reference_current_removal(&self,owned_group_id:Option<String>,
+        logical_id:&str,revision:u64,relative:&str,logical_b3:&str,prior_projection_b3:&str,
+        codec:&impl RecordCodec,fault:PackFaultBoundary,source_fence:&dyn Fn()->Result<()>,
+        settle:&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>,
+    )->Result<PackPublishOutcome>{
+        ensure!(!self.v2_only,"fixture physical-v2 Pack owner cannot enter legacy successor");
         self.verify_active()?;
         ensure!(!self.active_intent_path().exists(),"unresolved Pack reference intent; HOLD before any successor");
         source_fence()?;
         let(head,wire)=self.observe_remote_head_readonly()?.context("Pack reference current head absent")?;
         let prior=self.read_reference_manifest_for_head(&head,&wire,codec)?;
-        let unlist=ReferenceUnlistIntent{logical_id:logical_id.into(),revision,relative:relative.into(),logical_b3:logical_b3.into(),prior_projection_b3:prior_projection_b3.into()};
+        let unlist=ReferenceUnlistIntent{logical_id:logical_id.into(),revision,relative:relative.into(),logical_b3:logical_b3.into(),prior_projection_b3:prior_projection_b3.into(),owned_group_id};
         let next=unlist.plan(&prior)?;
         let mut mutation=P6Mutation::legacy();
         mutation.reference_schema=Some(2);
