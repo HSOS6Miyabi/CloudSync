@@ -3148,6 +3148,70 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     assert_upload_recorded(&b_state,receipt_b["id"].as_str().expect("durable upload id"),b_data);
     // Ordinary reconciling clients must not silently erase the previously
     // acknowledged A revision when they observe B's later canonical update.
+    if !cfg!(windows){
+        // The provider lacks the old A version and this platform lacks the
+        // identity-bound local retention move. A must HOLD with its exact
+        // original, while B can converge quietly. This is not a successful
+        // replacement or a relaxation of the native publication guard.
+        let path="Root/hello.txt";
+        let a_path=h.root.join(path);let b_path=b_root.join(path);
+        let witness=|file:&Path|{
+            let bytes=fs::read(file).unwrap();
+            let key=cloudsync::model::file_key(file,&fs::metadata(file).unwrap());
+            assert!(!key.is_empty(),"expected native identity for owned original");
+            (key,blake3::hash(&bytes),bytes)
+        };
+        let a_original=witness(&a_path);let b_original=witness(&b_path);
+        assert_eq!(a_original.2,a_data);assert_eq!(b_original.2,b_data);
+        assert_eq!(a_original.1,blake3::hash(a_data));assert_eq!(b_original.1,blake3::hash(b_data));
+        let a_baseline=baseline_rows(&h.state)[path].clone();
+        let b_baseline=baseline_rows(&b_state)[path].clone();
+        assert_eq!(a_baseline["upload_revision"],receipt_a);assert_eq!(b_baseline["upload_revision"],receipt_b);
+        assert_eq!(a_baseline["hash"],a_original.1.to_hex().to_string());
+        assert_eq!(b_baseline["hash"],b_original.1.to_hex().to_string());
+        assert_eq!(a_baseline["local_file_key"],a_original.0);assert_eq!(b_baseline["local_file_key"],b_original.0);
+        let remote_node=h.server.node(201).unwrap();
+        assert_eq!(remote_node.content,b_data);
+        assert_eq!(a_baseline["remote_id"].as_i64(),Some(remote_node.id));
+        assert_eq!(b_baseline["remote_id"].as_i64(),Some(remote_node.id));
+        assert!(a_baseline["fver"].as_i64().unwrap()<remote_node.fver,"A must still name its earlier acknowledged version");
+        assert_eq!(b_baseline["fver"].as_i64(),Some(remote_node.fver));
+        let remote_before=h.server.remote_tree(ROOT_ID,"Root");
+        let local_a_before=local_files(&h.root);let local_b_before=local_files(&b_root);
+        assert_eq!(local_a_before.values().chain(local_b_before.values()).chain(remote_before.values())
+            .filter(|bytes|bytes.as_slice()==a_data).count(),1,"the last acknowledged A version starts with exactly one local original");
+        let commit_count=h.server.commits().len();let mutations=h.server.mutations();let deletes=h.server.delete_requests();
+        let tickets=h.server.create_updates();let renames=h.server.rename_requests();
+        let (urls,gets,body_bytes)={let st=state_lock(&h.server.state);
+            (st.download_urls.clone(),st.blob_downloads.clone(),st.blob_response_payload_bytes)};
+        for _ in 0..2{
+            // once reopens the same owner against the same retained loopback
+            // listener; each failure must name the actual download action.
+            let error=format!("{:#}",once(&h.temp).expect_err("A's last local revision must HOLD without native retention"));
+            assert!(error.contains(r#"DownloadFile { path: "Root/hello.txt" }"#)&&
+                error.contains("retained local version HOLD: identity-bound native rename unavailable"),"{error}");
+            once(&b_temp).expect("B's already-current revision must remain quiet");
+            assert_eq!(witness(&a_path),a_original);assert_eq!(witness(&b_path),b_original);
+            assert_eq!(baseline_rows(&h.state)[path],a_baseline);assert_eq!(baseline_rows(&b_state)[path],b_baseline);
+            assert_upload_recorded(&h.state,receipt_a["id"].as_str().unwrap(),a_data);
+            assert_upload_recorded(&b_state,receipt_b["id"].as_str().unwrap(),b_data);
+            let now=h.server.node(remote_node.id).unwrap();
+            assert_eq!((now.id,now.group_id,now.parent_id,now.name,now.fver,now.content),
+                (remote_node.id,remote_node.group_id,remote_node.parent_id,remote_node.name.clone(),remote_node.fver,remote_node.content.clone()));
+            assert_eq!(h.server.remote_tree(ROOT_ID,"Root"),remote_before);
+            assert_eq!(local_files(&h.root),local_a_before);assert_eq!(local_files(&b_root),local_b_before);
+            assert!(cloudsync::wps::sync::replaced_versions(&h.state).unwrap().is_empty());
+            assert!(cloudsync::wps::sync::replaced_versions(&b_state).unwrap().is_empty());
+            assert_eq!(h.server.commits().len(),commit_count);assert_eq!(h.server.mutations(),mutations);
+            assert_eq!(h.server.delete_requests(),deletes);assert_eq!(h.server.create_updates(),tickets);assert_eq!(h.server.rename_requests(),renames);
+            {let st=state_lock(&h.server.state);assert_eq!(st.download_urls,urls,"no speculative download URL");
+                assert_eq!(st.blob_downloads,gets,"no speculative blob GET");
+                assert_eq!(st.blob_response_payload_bytes,body_bytes,"no speculative response payload");}
+            assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
+        }
+        eprintln!("no-CAS actual two clients: paired checks={}, commits={}, A retained-local HOLD twice, B quiet, both original identities/digests/baselines preserved, no additional copies or downloads",race.prechecks(),h.server.commits().len()-prior);
+        return;
+    }
     once(&h.temp).expect("post-conflict reconciliation A");
     once(&b_temp).expect("post-conflict reconciliation B");
     assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
