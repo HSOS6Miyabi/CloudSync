@@ -648,7 +648,7 @@ pub fn decode_rclone_pair_streaming_with_receipt<R: Read, W: Write>(
     data_name: &str, data: R, stored_len: u64, metadata: &[u8],
     expected: ExpectedLogical, limits: DecodeStageLimits, out: W,
 ) -> Result<(u64, [u8; 32])> {
-    decode_rclone_pair_streaming_inner(data_name,data,stored_len,metadata,expected.len,Some(expected.blake3),limits,out)
+    decode_rclone_pair_streaming_inner(data_name,data,stored_len,metadata,expected.len,Some(expected.blake3),limits,out,false)
 }
 
 /// Legacy sidecar-only observation for non-manifest consumers. This preserves
@@ -658,11 +658,24 @@ pub fn decode_rclone_pair_streaming_with_receipt<R: Read, W: Write>(
 pub fn decode_rclone_pair_streaming_observed<R:Read,W:Write>(
     data_name:&str,data:R,stored_len:u64,metadata:&[u8],logical_len:u64,limits:DecodeStageLimits,out:W,
 )->Result<(u64,[u8;32])>{
-    decode_rclone_pair_streaming_inner(data_name,data,stored_len,metadata,logical_len,None,limits,out)
+    decode_rclone_pair_streaming_inner(data_name,data,stored_len,metadata,logical_len,None,limits,out,false)
+}
+/// Native CloudSync logical receipt; no SHA/MD digest fallback even if the
+/// incoming metadata claims a historical sidecar. The existing explicit
+/// compatibility functions preserve the actual rclone interoperability API.
+pub fn decode_native_blake3_pair_streaming<R:Read,W:Write>(
+    data_name:&str,data:R,stored_len:u64,metadata:&[u8],expected:ExpectedLogical,limits:DecodeStageLimits,out:W,
+)->Result<(u64,[u8;32])>{
+    decode_rclone_pair_streaming_inner(data_name,data,stored_len,metadata,expected.len,Some(expected.blake3),limits,out,true)
+}
+pub fn decode_native_blake3_pair_observed<R:Read,W:Write>(
+    data_name:&str,data:R,stored_len:u64,metadata:&[u8],logical_len:u64,limits:DecodeStageLimits,out:W,
+)->Result<(u64,[u8;32])>{
+    decode_rclone_pair_streaming_inner(data_name,data,stored_len,metadata,logical_len,None,limits,out,true)
 }
 fn decode_rclone_pair_streaming_inner<R:Read,W:Write>(
     data_name:&str,data:R,stored_len:u64,metadata:&[u8],expected_len:u64,expected_hash:Option<[u8;32]>,
-    limits:DecodeStageLimits,out:W,
+    limits:DecodeStageLimits,out:W,blake3_only:bool,
 )->Result<(u64,[u8;32])>{
     ensure!(
         metadata.len() <= limits.max_metadata
@@ -676,7 +689,7 @@ fn decode_rclone_pair_streaming_inner<R:Read,W:Write>(
         u64::try_from(meta.size).ok() == Some(expected_len),
         "sidecar and expected logical size disagree"
     );
-    meta.validate_digest(expected_hash.as_ref())?;
+    if blake3_only{meta.require_native_blake3(expected_hash.as_ref())?;}else{meta.validate_digest(expected_hash.as_ref())?;}
     let mut stored = ExactStoredReader {
         input: data,
         remaining: stored_len,
@@ -781,4 +794,30 @@ mod observed_pair_tests{
         assert!(decode_rclone_pair_streaming_observed(&parts.data_name,&parts.data[..],stored,&serde_json::to_vec(&meta)?,len,limits,std::io::sink()).is_err());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_pair_default_refuses_md5_before_payload_io_and_explicit_legacy_still_works()->Result<()>{
+    use protocol_digest::Digest;
+    struct NoRead;
+    impl Read for NoRead{
+        fn read(&mut self,_:&mut[u8])->std::io::Result<usize>{panic!("legacy sidecar reached payload I/O")}
+    }
+    let plain=b"actual native digest fixture".repeat(4096);
+    let pair=compress_rclone_parts("owned.txt",&plain,6)?;
+    let expected=ExpectedLogical{len:plain.len()as u64,blake3:*blake3::hash(&plain).as_bytes()};
+    let stored=pair.data.len()as u64;
+    let limits=DecodeStageLimits{max_plain:expected.len,max_stored:stored,max_metadata:256*1024};
+    let mut meta=pair.metadata_struct.clone();meta.blake3=None;
+    meta.md5=Some(::hex::encode(protocol_digest::Md5::digest(&plain)));
+    let legacy=serde_json::to_vec(&meta)?;
+    assert!(decode_native_blake3_pair_streaming(&pair.data_name,NoRead,stored,&legacy,expected,limits,std::io::sink()).is_err());
+    assert!(decode_native_blake3_pair_observed(&pair.data_name,NoRead,stored,&legacy,expected.len,limits,std::io::sink()).is_err());
+    assert_eq!(decode_rclone_pair_streaming_with_receipt(&pair.data_name,&pair.data[..],stored,&legacy,expected,limits,std::io::sink())?,(expected.len,expected.blake3));
+    assert_eq!(decode_native_blake3_pair_streaming(&pair.data_name,&pair.data[..],stored,&pair.metadata,expected,limits,std::io::sink())?,(expected.len,expected.blake3));
+    let stage=tempfile::tempdir()?;
+    assert!(decode_native_blake3_pair_to_private_stage(&pair.data_name,std::io::Cursor::new(&pair.data),&legacy,expected,limits,stage.path()).is_err());
+    assert_eq!(std::fs::read_dir(stage.path())?.count(),0);
+    Ok(())
 }

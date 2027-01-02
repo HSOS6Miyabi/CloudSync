@@ -853,6 +853,15 @@ fn present_digest<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
 }
 
 impl RcloneObjectMetadata {
+    /// Native CS default: a sidecar must contain the BLAKE3 logical digest,
+    /// never silently select an MD5 compatibility decoder. This is merely
+    /// format admission; the actual logical bytes must still be verified.
+    /// Call before any body read or private final-stage creation.
+    pub fn require_native_blake3(&self,expected:Option<&[u8;32]>)->Result<()>{
+        ensure!(self.md5.is_none()&&self.blake3.is_some(),
+            "historical rclone MD5 sidecar requires explicit checksum compatibility");
+        self.validate_digest(expected)
+    }
     fn validate_digest(&self, expected: Option<&[u8; 32]>) -> Result<()> {
         match (&self.blake3, &self.md5) {
             (Some(hex), None) => {
@@ -2285,14 +2294,22 @@ fn decode_seekable_zstd_to_stage<R:Read+std::io::Seek,W:Write>(data:&mut R,store
 /// and a trusted workspace-private staging directory. Encrypted pair inputs
 /// are decrypted separately into private temporary sources first. No partial
 /// output is returned on failure, and no destination file is modified.
-pub fn decode_rclone_pair_to_private_stage<R:Read+std::io::Seek>(data_name:&str,mut data:R,metadata:&[u8],expected:ExpectedLogical,limits:DecodeStageLimits,stage_dir:&Path)->Result<VerifiedDecoded>{
+pub fn decode_rclone_pair_to_private_stage<R:Read+std::io::Seek>(data_name:&str,data:R,metadata:&[u8],expected:ExpectedLogical,limits:DecodeStageLimits,stage_dir:&Path)->Result<VerifiedDecoded>{
+ decode_rclone_pair_private_stage_inner(data_name,data,metadata,expected,limits,stage_dir,false)
+}
+/// Native CloudSync manifest decoder; no fallback to legacy MD5. Legacy
+/// external consumers retain the old explicitly named compatibility API.
+pub fn decode_native_blake3_pair_to_private_stage<R:Read+std::io::Seek>(data_name:&str,data:R,metadata:&[u8],expected:ExpectedLogical,limits:DecodeStageLimits,stage_dir:&Path)->Result<VerifiedDecoded>{
+ decode_rclone_pair_private_stage_inner(data_name,data,metadata,expected,limits,stage_dir,true)
+}
+fn decode_rclone_pair_private_stage_inner<R:Read+std::io::Seek>(data_name:&str,mut data:R,metadata:&[u8],expected:ExpectedLogical,limits:DecodeStageLimits,stage_dir:&Path,blake3_only:bool)->Result<VerifiedDecoded>{
  use std::io::SeekFrom;
  ensure!(metadata.len()<=limits.max_metadata&&expected.len<=limits.max_plain,"object exceeds caller resource limits");
  let m=std::fs::symlink_metadata(stage_dir)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid private staging directory");
  #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"private staging reparse point");}
  let meta:RcloneObjectMetadata=serde_json::from_slice(metadata).context("decode rclone sidecar")?;
  ensure!(u64::try_from(meta.size).ok()==Some(expected.len),"sidecar and authenticated logical size disagree");
- meta.validate_digest(Some(&expected.blake3))?;
+ if blake3_only{meta.require_native_blake3(Some(&expected.blake3))?;}else{meta.validate_digest(Some(&expected.blake3))?;}
  let stored=data.seek(SeekFrom::End(0))?;ensure!(stored<=limits.max_stored,"stored object exceeds caller limit");data.seek(SeekFrom::Start(0))?;
  let stage=tempfile::NamedTempFile::new_in(stage_dir)?;
  let mut out=StageDigest::new(payload::Writer::new(stage.as_file(), 0)?,expected.len,meta.md5.as_deref().unwrap_or_default());
