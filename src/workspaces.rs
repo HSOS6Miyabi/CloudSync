@@ -723,7 +723,8 @@ impl Registry{
         use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
         let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
         ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}!=0
-            &&info.dwFileAttributes&0x410==0&&info.nNumberOfLinks==1
+            &&info.dwFileAttributes&0x10==0&&info.nNumberOfLinks==1
+            &&(info.dwFileAttributes&0x400==0||crate::cloud::is_local_excluded_handle(file))
             &&info.dwVolumeSerialNumber!=0&&(info.nFileIndexHigh!=0||info.nFileIndexLow!=0)
             &&info.nFileSizeHigh==0&&info.nFileSizeLow==0,"invalid ordinary single-link lock");
         Ok(())
@@ -761,20 +762,22 @@ impl Registry{
         use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
         let work=root.join(crate::model::WORK);
+        let excluded=|path:&Path|crate::cloud::path_is_work_or_child(path)&&crate::cloud::is_local_excluded_path(path);
         for directory in [root,state,work.as_path()]{
             let m=fs::symlink_metadata(directory)?;
             // Cloud Filter marks its registered root as a reparse point.
             // Only accept the exact provider-owned root, never a nested
-            // placeholder, junction, or reparse point in either metadata path.
+            // placeholder or junction. Below the root, only the metadata that
+            // CloudSync itself has excluded from synchronization is accepted.
             let ordinary=m.file_attributes()&0x400==0;
             ensure!(m.is_dir()&&!m.file_type().is_symlink()&&directory.canonicalize()?==directory
-                &&(ordinary||(directory==root&&crate::cloud::owned_root(root)?)),
+                &&(ordinary||(if directory==root{crate::cloud::owned_root(root)?}else{excluded(directory)})),
                 "workspace metadata directory is unavailable or replaced");
         }
         let mut retained=Vec::new();
         for path in [work.join("instance.lock"),state.join("instance.lock")]{
             let m=fs::symlink_metadata(&path)?;
-            ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.file_attributes()&0x400==0&&m.len()==0,
+            ensure!(m.is_file()&&!m.file_type().is_symlink()&&(m.file_attributes()&0x400==0||excluded(&path))&&m.len()==0,
                 "workspace lock is missing or invalid; original binding retained");
             let file=OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;

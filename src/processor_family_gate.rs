@@ -62,18 +62,23 @@ impl FamilyOwnerBinding{
  fn from_registered_owner(owner_id:&str,root_legacy:&str,state_legacy:&str,workspace:&crate::model::Workspace,spec:&ProcessorRouteSpec)->Result<Self>{
   workspace.verify()?;
   let mut binding=Self::from_verified_owner(owner_id,root_legacy,state_legacy,&spec.scope)?;binding.creation_checksum_seed=spec.creation_checksum_seed;
-  binding.root_full_native=full_directory_identity(&workspace.root)?;
+  binding.root_full_native=full_root_identity(&workspace.root)?;
   binding.state_full_native=full_directory_identity(&workspace.state)?;
   workspace.verify()?;binding.verify_registered_physical(workspace)?;Ok(binding)
  }
  fn verify_registered_physical(&self,workspace:&crate::model::Workspace)->Result<()>{
   workspace.verify()?;
-  ensure!(full_directory_identity(&workspace.root)?==self.root_full_native&&full_directory_identity(&workspace.state)?==self.state_full_native,"full physical processor-family workspace identity changed");
+  ensure!(full_root_identity(&workspace.root)?==self.root_full_native&&full_directory_identity(&workspace.state)?==self.state_full_native,"full physical processor-family workspace identity changed");
   workspace.verify()
  }
  fn digest(&self)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(self)?).to_hex().to_string())}
 }
 
+/// Only the root may be the sync root of Files On-Demand, never the index.
+fn full_root_identity(path:&std::path::Path)->Result<String>{
+ #[cfg(windows)]{crate::model::workspace_root_full_identity(path)}
+ #[cfg(not(windows))]{full_directory_identity(path)}
+}
 fn full_directory_identity(path:&std::path::Path)->Result<String>{
  #[cfg(windows)]{return crate::model::ordinary_directory_full_identity(path)}
  #[cfg(unix)]{
@@ -808,6 +813,40 @@ impl FileTreeFamilyScope{
   let held_names=names()?;
   assert!(verified.verify_workspace_readonly(&w,&cfg).is_err());
   assert_eq!(names()?,held_names);assert!(!main.try_exists()?);assert!(kept.is_file());Ok(())
+ }
+ /// Registers a real sync root in a folder of its own, without any account.
+ #[cfg(windows)]
+ #[test]fn files_on_demand_root_opens_again_and_other_reparse_points_stay_refused()->Result<()>{
+  use std::{fs,os::windows::fs::MetadataExt};
+  use crate::{cloud,model,remote_store::Config,workspaces::Registry};
+  struct Cleanup(std::path::PathBuf);
+  impl Drop for Cleanup{fn drop(&mut self){if cloud::owned_root(&self.0).unwrap_or(false){let _=cloud::detach(&self.0,None,None);}}}
+  cloud::expose_placeholders()?;
+  let t=cloud::sync_root_tempdir("cs-family-cloud-")?;let base=t.path().canonicalize()?;
+  let root=base.join("root");fs::create_dir(&root)?;let _cleanup=Cleanup(root.clone());
+  let state=root.join(model::WORK).join(model::INTERNAL_INDEX);
+  let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"wps","processor_family":"cloudsync"}))?;
+  let registry=Registry::owned_fixture(&t)?;
+  let route=|enroll|RegisteredWorkspaceRoute::preflight_in(registry.clone(),"cloud-root",&root,&state,"wps",true,ProcessorFamily::CloudSync,&cfg,enroll);
+  let ordinary=model::ordinary_directory_full_identity(&root)?;
+  let (w,_)=route(true)?.open(&cfg)?;
+  let mut provider=cloud::Provider::start(&root,"http://127.0.0.1:9".into(),String::new())?;
+  assert!(fs::symlink_metadata(&root)?.file_attributes()&0x400!=0&&cloud::is_local_excluded_path(&w.work));
+  provider.disconnect()?;drop(provider);drop(w);
+  // Every later start and the detach read the registration again.
+  let (w,verified)=route(false)?.open(&cfg)?;verified.verify_workspace(&w,&cfg)?;drop((w,verified));
+  assert!(!Registry::lock_detach_pair(&root,&state)?.unstarted);
+  assert_eq!(model::workspace_root_full_identity(&root)?,ordinary);
+  assert!(model::ordinary_directory_full_identity(&root).is_err());
+  // A link to the very same root is not the root.
+  let link=base.join("link");
+  let made=std::process::Command::new("cmd.exe").args(["/d","/c","mklink","/J"]).arg(&link).arg(&root).output()?;
+  assert!(made.status.success(),"test junction unavailable");
+  assert!(model::workspace_root_full_identity(&link).is_err());
+  fs::remove_dir(&link)?;
+  cloud::detach(&root,None,None)?;
+  assert_eq!(model::ordinary_directory_full_identity(&root)?,ordinary);
+  let (w,_)=route(false)?.open(&cfg)?;w.verify()
  }
  #[test]fn actual_legacy_short_id_schema_is_held_not_rewritten()->Result<()>{
   let d=tempfile::tempdir()?;let mut db=cloudsync_workspace_state::open(d.path())?;

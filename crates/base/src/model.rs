@@ -2150,12 +2150,17 @@ mod independent_history_tests{
 }
 #[cfg(windows)]
 #[doc(hidden)] pub fn ordinary_handle_identity(file:&File,directory:bool)->Result<String>{
+    handle_identity(file,directory,||crate::cloud_native::is_local_excluded_handle(file))
+}
+/// `reparse` proves the one reparse point that the caller accepts.
+#[cfg(windows)]
+fn handle_identity(file:&File,directory:bool,reparse:impl FnOnce()->bool)->Result<String>{
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
     let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
     ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}!=0 &&
         info.dwFileAttributes&(0x1000|0x40000|0x400000)==0 &&
-        (info.dwFileAttributes&0x400==0 || crate::cloud_native::is_local_excluded_handle(file)) &&
+        (info.dwFileAttributes&0x400==0 || reparse()) &&
         ((info.dwFileAttributes&0x10)!=0)==directory &&
         (directory||info.nNumberOfLinks==1)&&info.dwVolumeSerialNumber!=0&&
         (info.nFileIndexHigh!=0||info.nFileIndexLow!=0),"ordinary handle identity unavailable");
@@ -2168,6 +2173,29 @@ mod independent_history_tests{
 #[doc(hidden)] pub fn ordinary_directory_full_identity(path:&Path)->Result<String>{
     let file=ordinary_directory_lease(path)?;
     full_identity_of_qualified_directory(&file)
+}
+/// The same identity for the root of a workspace. Files On-Demand makes that
+/// folder a reparse point of Cloud Filter. It is accepted only if Cloud Filter
+/// itself names exactly this directory as a sync root registered by CloudSync.
+/// A junction, a placeholder inside a root and the root of another provider
+/// stay refused. The held handle denies renaming and deleting, and carries the
+/// Cloud Filter tag itself, so the proof by path cannot follow a link and is
+/// about the directory whose identity is returned.
+#[cfg(windows)]
+#[doc(hidden)] pub fn workspace_root_full_identity(path:&Path)->Result<String>{
+    let file=directory_handle(path)?;
+    let _=handle_identity(&file,true,||has_cloud_filter_tag(&file)&&crate::cloud_native::owned_root(path).unwrap_or(false))?;
+    full_identity_of_qualified_directory(&file)
+}
+#[cfg(windows)]
+fn has_cloud_filter_tag(file:&File)->bool{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Storage::FileSystem::{GetFileInformationByHandleEx,FILE_ATTRIBUTE_TAG_INFO,FileAttributeTagInfo},
+        System::SystemServices::{IO_REPARSE_TAG_CLOUD,IO_REPARSE_TAG_CLOUD_MASK}};
+    let mut info:FILE_ATTRIBUTE_TAG_INFO=unsafe{std::mem::zeroed()};
+    (unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileAttributeTagInfo,
+        (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32)}!=0)
+        &&info.ReparseTag&!IO_REPARSE_TAG_CLOUD_MASK==IO_REPARSE_TAG_CLOUD
 }
 /// Existing held parent: verify ordinary type, then query full native ID.
 /// Path opener above already checks the handle, so its hot path is unchanged.
@@ -2202,14 +2230,19 @@ fn native_directory_full_identity_distinguishes_replacement()->Result<()>{
 }
 #[cfg(windows)]
 #[doc(hidden)] pub fn ordinary_directory_lease(path:&Path)->Result<File>{
+    let file=directory_handle(path)?;
+    let _=ordinary_handle_identity(&file,true)?;
+    Ok(file)
+}
+/// Holds the name of a directory. The caller still has to qualify the handle.
+#[cfg(windows)]
+fn directory_handle(path:&Path)->Result<File>{
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE};
     // Attribute-only handles do not enforce the no-delete share mode.
-    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY)
+    Ok(fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    let _=ordinary_handle_identity(&file,true)?;
-    Ok(file)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?)
 }
 #[cfg(windows)]
 fn wps_session_lock_name_lease(path:&Path,original:&File)->Result<File>{
