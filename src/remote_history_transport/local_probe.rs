@@ -330,9 +330,17 @@ pub(crate) fn inspect_confirmable_root_enrollment(conn:&Connection,ready:&Direct
  }
  fn load_one_active_management_route(conn:&Connection,ready:&DirectLocalProbeReadiness,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp,
   probe:[u8;32],root:crate::remote_history_journal::EnrolledManagementRoot,native_warning_confirmed:bool)->Result<VerifiedActiveManagementRoute>{
+  let qualification=load_original_root_qualification(conn,ready,probe,&root)?;
+  Ok(VerifiedActiveManagementRoute{scope:ready.scope(),owner:ready.owner(),root,qualification,native_warning_confirmed,stamp:stamp.clone()})
+ }
+ /// One exact original positive native measurement reconstructor, shared by
+ /// active root activation and retained history read/cleanup. The latter
+ /// exposes only the retained permanent-delete proof, never move authority.
+ fn load_original_root_qualification(conn:&Connection,ready:&DirectLocalProbeReadiness,probe:[u8;32],root:&crate::remote_history_journal::EnrolledManagementRoot)
+  ->Result<DurableProbeOutcome>{
   use crate::remote_history_journal::EnrolledManagementRoot;
   let scope=ready.scope();let owner=ready.owner();
-  let purpose=match &root{
+  let purpose=match root{
    EnrolledManagementRoot::History(actual)=>{ensure!(ready.roots.history.as_ref()==Some(actual),"active history marker/root differs");ProbePurpose::HistoryMoveAndArchive},
    EnrolledManagementRoot::Trash(actual)=>{ensure!(ready.roots.trash.as_ref()==Some(actual),"active trash marker/root differs");ProbePurpose::ManagedRecycle},
   };
@@ -347,8 +355,40 @@ pub(crate) fn inspect_confirmable_root_enrollment(conn:&Connection,ready:&Direct
    &&actual_purpose==purpose&&old_readiness!=[0;32]&&policy_subject!=[0;32],"active original probe target differs");
   let result:ProbeReceipt=serde_json::from_slice(&result)?;
   ensure!(result.root_id==root_id&&result.parent_id==parent_id&&result.directory_id==dir_id,"active original probe identities differ");
-  let qualification=result.qualify(scope,purpose,probe)?;
-  Ok(VerifiedActiveManagementRoute{scope,owner,root,qualification,native_warning_confirmed,stamp:stamp.clone()})
+  result.qualify(scope,purpose,probe)
+ }
+ /// Existing history-OFF root authority reconstructed from the original
+ /// positive measured probe and exact current owner/root/OFF stamp. This is
+ /// deliberately a DIFFERENT token from VerifiedActiveManagementRoute.
+ /// Only browse/read and explicitly confirmed permanent cleanup may use it.
+ pub(crate) struct VerifiedRetainedHistoryRoute{
+  scope:[u8;32],owner:[u8;32],root:crate::remote_history_journal::ScopeProof,
+  probe:[u8;32],permanent:QualifiedPermanentDelete,
+  native_warning_confirmed:bool,stamp:crate::remote_history_journal::ActiveManagementPolicyStamp,
+ }
+ impl VerifiedRetainedHistoryRoute{
+  pub(crate) fn scope(&self)->[u8;32]{self.scope}
+  pub(crate) fn owner(&self)->[u8;32]{self.owner}
+  pub(crate) fn root(&self)->&crate::remote_history_journal::ScopeProof{&self.root}
+  pub(crate) fn probe_proof(&self)->[u8;32]{self.probe}
+  pub(crate) fn permanent_delete(&self)->&QualifiedPermanentDelete{&self.permanent}
+  pub(crate) fn stamp(&self)->&crate::remote_history_journal::ActiveManagementPolicyStamp{&self.stamp}
+  pub(crate) fn native_warning_confirmed(&self)->bool{self.native_warning_confirmed}
+ }
+ pub(crate) fn load_retained_history_route(conn:&Connection,ready:&DirectLocalProbeReadiness,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp)
+  ->Result<Option<VerifiedRetainedHistoryRoute>>{
+  ensure!(stamp.readiness==ready.binding_proof(),"retained history actual native readiness differs");
+  let scope=ready.scope();let owner=ready.owner();
+  let Some(binding)=crate::remote_history_journal::require_retained_history_binding(conn,scope,owner,stamp)? else{
+   ensure!(ready.roots().history().is_none(),"actual existing history root lacks retained provenance; HOLD");
+   return Ok(None)
+  };
+  ensure!(binding.scope()==scope&&binding.owner()==owner&&binding.stamp()==stamp&&ready.roots().history()==Some(binding.root()),"retained history actual scope/root/policy differs");
+  let actual=crate::remote_history_journal::EnrolledManagementRoot::History(binding.root().clone());
+  let observed=load_original_root_qualification(conn,ready,binding.probe(),&actual)?;
+  let(_,permanent)=observed.history()?;
+  permanent.require_scope(scope)?;
+  Ok(Some(VerifiedRetainedHistoryRoute{scope,owner,root:binding.root().clone(),probe:binding.probe(),permanent:*permanent,native_warning_confirmed:binding.native_warning_confirmed(),stamp:stamp.clone()}))
  }
 
 // Both independent purpose-bound actual scope receipts are mandatory; do
