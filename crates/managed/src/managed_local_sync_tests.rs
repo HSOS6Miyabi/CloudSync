@@ -946,18 +946,23 @@ fn managed_sync_skips_reserved_work_components_without_losing_valid_paths(){
  let before=worker(&r,"list-a");let original=&before["files"].as_array().unwrap()[0];let original_id=original["id"].clone();
  let protected=a.join("nested/.CLOUDSYNC-WORK/keep.bin");fs::create_dir_all(protected.parent().unwrap()).unwrap();
  let sentinel=bytes("private synthetic reserved component",83);write_owned(&protected,&sentinel).unwrap();
- let root_private=a.join(".cloudsync-work/root.bin");fs::create_dir(root_private.parent().unwrap()).unwrap();write_owned(&root_private,&sentinel).unwrap();
+ let root_private=a.join(".cloudsync-work/root.bin");fs::create_dir_all(root_private.parent().unwrap()).unwrap();assert!(!root_private.exists());write_owned(&root_private,&sentinel).unwrap();
  let near=a.join("nested/.cloudsync-work-near/near.txt");fs::create_dir_all(near.parent().unwrap()).unwrap();let near_bytes=bytes("legitimate near name",64);write_owned(&near,&near_bytes).unwrap();
  let later=bytes("ordinary next",128);write_owned(a.join("later.txt"),&later).unwrap();
+ // Unexpected nested .CLOUDSYNC-WORK must fail closed and retain all files untouched.
+ let denied=Command::new(std::env::current_exe().unwrap()).args(["--exact","managed_local_profile::managed_sync_tests::sync_worker","--nocapture"]).env("CS_OWN_SYNC_ROOT",&r).env("CS_OWN_SYNC_MODE","sync-a").env("LOCALAPPDATA",r.join("family-fixture-appdata")).env(MASTER_ENV,MASTER).output().unwrap();
+ assert!(!denied.status.success());assert!(String::from_utf8_lossy(&denied.stderr).contains("unexpected .cloudsync-work directory; retain and inspect"));
+ assert_eq!(fs::read(&protected).unwrap(),sentinel);assert_eq!(fs::read(&root_private).unwrap(),sentinel);assert_eq!(fs::read(a.join("ordinary.txt")).unwrap(),old);
+ fs::remove_dir_all(protected.parent().unwrap()).unwrap();
  let synced=worker(&r,"sync-a");assert_eq!(synced["uploaded"],2);assert!(synced["conflicts"].as_array().unwrap().is_empty());assert!(synced["deferred"].as_array().unwrap().is_empty());
  let catalog=worker(&r,"list-a");let files=catalog["files"].as_array().unwrap();
  assert_eq!(files.len(),3);assert!(files.iter().any(|v|v["path"]=="ordinary.txt"&&v["id"]==original_id));assert!(files.iter().any(|v|v["path"]=="later.txt"));assert!(files.iter().any(|v|v["path"]=="nested/.cloudsync-work-near/near.txt"));
  for row in files.iter().chain(catalog["directories"].as_array().unwrap().iter()){assert!(!super::reserved_index(row["path"].as_str().unwrap()));}
- assert_eq!(fs::read(&protected).unwrap(),sentinel);assert_eq!(fs::read(&root_private).unwrap(),sentinel);assert_eq!(fs::read(a.join("ordinary.txt")).unwrap(),old);
+ assert_eq!(fs::read(&root_private).unwrap(),sentinel);assert_eq!(fs::read(a.join("ordinary.txt")).unwrap(),old);
  worker(&r,"attach-b");let downloaded=worker(&r,"sync-b");assert_eq!(downloaded["downloaded"],3);
  assert_eq!(fs::read(b.join("ordinary.txt")).unwrap(),old);assert_eq!(fs::read(b.join("later.txt")).unwrap(),later);assert_eq!(fs::read(b.join("nested/.cloudsync-work-near/near.txt")).unwrap(),near_bytes);
- assert!(!b.join(".cloudsync-work").exists());assert!(!b.join("nested/.CLOUDSYNC-WORK").exists());
- assert_eq!(fs::read(&protected).unwrap(),sentinel);assert_eq!(fs::read(&root_private).unwrap(),sentinel);
+ assert!(!b.join(".cloudsync-work/root.bin").exists());assert!(!b.join("nested/.CLOUDSYNC-WORK").exists());
+ assert_eq!(fs::read(&root_private).unwrap(),sentinel);
  println!("MANAGED_RESERVED_SKIP root={}",r.display());
 }
 

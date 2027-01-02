@@ -401,10 +401,27 @@ fn inspect_existing_bound_owner(workspace:&cloudsync_base::model::Workspace,bind
  family:ProcessorFamily,registered:ProcessorFamily)->Result<VerifiedProcessorFamily>{
  inspect_owner_state(workspace,|conn|load_bound_owner(conn,binding,family,Some(registered)))
 }
-fn inspect_owner_state<T>(workspace:&cloudsync_base::model::Workspace,read:impl FnOnce(&Connection)->Result<T>)->Result<T>{
+fn inspect_owner_state<T>(workspace:&cloudsync_base::model::Workspace,mut read:impl FnMut(&Connection)->Result<T>)->Result<T>{
  let proof=crate::workspace_policy_state::owned_state_scope_supplier(&workspace.state)?;
  let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&workspace.state,p.as_ref())).transpose()?;
- cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&workspace.state,scope.as_ref(),|tx,_|read(tx)).map(|(_,value)|value)
+ for attempt in 0..6{
+  match cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&workspace.state,scope.as_ref(),|tx,_|read(tx)){
+   Ok((_,value))=>return Ok(value),
+   Err(err) if attempt<5 && (
+    err.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::NotFound||e.raw_os_error()==Some(32))
+    || err.downcast_ref::<rusqlite::Error>().is_some_and(|e|matches!(e.sqlite_error_code(),Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)))
+    || matches!(err.to_string().as_str(),
+     "state main not checkpointed or actively open; HOLD"
+     |"incomplete active WAL pair; HOLD"
+     |"state authority changed during read"
+     |"live state artifact replaced")
+   )=>{
+    std::thread::sleep(std::time::Duration::from_millis(25));
+   }
+   Err(err)=>return Err(err),
+  }
+ }
+ unreachable!()
 }
 fn open_authority(workspace:&cloudsync_base::model::Workspace,create:bool)->Result<Connection>{
  workspace.verify()?;

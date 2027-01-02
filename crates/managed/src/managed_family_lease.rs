@@ -8,7 +8,7 @@ use cloudsync_store::remote_store::Config;
 
 pub struct ManagedFamilyLease {
     workspace: Workspace,
-    family: VerifiedProcessorFamily,
+    family: Option<VerifiedProcessorFamily>,
     config: Config,
     repository: PathBuf,
     fresh_repository: bool,
@@ -95,6 +95,30 @@ impl ManagedFamilyPreflight {
         ensure!(!self.fresh_enrollment,"existing Managed operation cannot consume fresh enrollment");
         self.open()
     }
+    /// Auxiliary read/control route that verifies the registered CloudSync
+    /// owner without taking the exclusive writer lock, so status/control/cold-read
+    /// commands can observe a running background worker.
+    pub fn open_shared_existing(self) -> Result<ManagedFamilyLease> {
+        ensure!(!self.fresh_enrollment,"shared existing Managed operation cannot consume fresh enrollment");
+        let Self{route,config,root:canonical_root,state:canonical_state,repository:expected,
+            root_id,state_anchor_id,repository_anchor_id,..}=self;
+        ensure!(security::identity(&canonical_root,true)?==root_id
+            && security::identity(&canonical_state,true)?==state_anchor_id
+            && security::identity(&expected,true)?==repository_anchor_id
+            && configured_repository(&config,false)?==expected,
+            "managed preflight native scope changed before shared open");
+        let workspace=route.open_shared_existing(&config)?;
+        ensure!(security::identity(&canonical_root,true)?==root_id
+            && security::identity(&canonical_state,true)?==state_anchor_id
+            && security::identity(&expected,true)?==repository_anchor_id,
+            "managed preflight native scope changed after shared open");
+        ensure!(workspace.root == canonical_root && workspace.state == canonical_state,
+            "managed shared route returned different canonical roots");
+        security::private_dir(&workspace.state)?;
+        let this=ManagedFamilyLease{workspace,family:None,config,repository:expected,fresh_repository:false,empty_creation:false};
+        this.verify_owner()?;
+        Ok(this)
+    }
     pub(crate) fn open(self) -> Result<ManagedFamilyLease> {
         let Self{route,config,root:canonical_root,state:canonical_state,repository:expected,
             fresh_enrollment,fresh_repository,empty_creation:require_empty_workspace,root_id,state_anchor_id,repository_anchor_id}=self;
@@ -119,7 +143,7 @@ impl ManagedFamilyPreflight {
         ensure!(family.was_fresh_enrollment() == fresh_enrollment, "managed creation route mismatch");
         security::private_dir(&workspace.state)?;
         if fresh_enrollment { family.verify_fresh_authority_only(&workspace, &config)?; }
-        let this = ManagedFamilyLease { workspace, family, config, repository: expected, fresh_repository, empty_creation: require_empty_workspace };
+        let this = ManagedFamilyLease { workspace, family: Some(family), config, repository: expected, fresh_repository, empty_creation: require_empty_workspace };
         this.verify_owner()?;
         Ok(this)
     }
@@ -128,9 +152,10 @@ impl ManagedFamilyLease {
     pub(crate) fn workspace(&self) -> &Workspace { &self.workspace }
     pub(crate) fn repository(&self) -> &Path { &self.repository }
     pub(crate) fn require_creation(&self, fresh_repository: bool) -> Result<()> {
-        ensure!(self.family.was_fresh_enrollment() && self.fresh_repository == fresh_repository
+        let family=self.family.as_ref().context("exclusive managed owner required for creation")?;
+        ensure!(family.was_fresh_enrollment() && self.fresh_repository == fresh_repository
             && self.empty_creation, "ordinary Managed initialization requires exact fresh empty owner/repository intent");
-        self.family.verify_fresh_authority_only(&self.workspace, &self.config)?;
+        family.verify_fresh_authority_only(&self.workspace, &self.config)?;
         // Only the common Workspace's own reserved work directory may
         // have appeared since the explicit empty preflight.
         for entry in std::fs::read_dir(&self.workspace.root)? {
@@ -139,16 +164,19 @@ impl ManagedFamilyLease {
         self.verify_owner()
     }
     pub(crate) fn require_existing(&self) -> Result<()> {
-        ensure!(!self.family.was_fresh_enrollment(), "existing managed operation cannot consume fresh enrollment");
+        if let Some(family)=&self.family{
+            ensure!(!family.was_fresh_enrollment(), "existing managed operation cannot consume fresh enrollment");
+        }
         self.verify_owner()
     }
     /// The fixed layout child keeps legacy layout-specific exact-name
     /// checks independent of the common authority DB. It never has its own
     /// processor-family enrollment. Existing state-only roots are not adopted.
     pub(crate) fn create_layout(&self)->Result<PathBuf>{
-        ensure!(self.family.was_fresh_enrollment() && self.fresh_repository && !self.empty_creation,
+        let family=self.family.as_ref().context("exclusive managed owner required for layout creation")?;
+        ensure!(family.was_fresh_enrollment() && self.fresh_repository && !self.empty_creation,
             "new selected layout requires fresh registered repository");
-        self.family.verify_fresh_authority_only(&self.workspace,&self.config)?;
+        family.verify_fresh_authority_only(&self.workspace,&self.config)?;
         let path=self.workspace.state.join("managed-layout");
         let checked=security::new_path(&path)?;
         ensure!(checked==path,"managed layout path changed");
@@ -188,18 +216,23 @@ impl ManagedFamilyLease {
     /// acquire its own actual route; no credential/authority is minted here.
     pub(crate) fn verify_worker_route(&self,profile:&str,storage:&Path)->Result<Config>{
         self.require_existing()?;
+        let family=self.family.as_ref().context("exclusive managed owner required for worker launch")?;
         let config=Config::read(storage)?;
-        self.family.require_config(&config)?;
+        family.require_config(&config)?;
         let registry=cloudsync_engine::workspaces::Registry::user()?;
         let owner=registry.registered_family_owner(profile,&self.workspace,ProcessorFamily::CloudSync)?;
         owner.verify_runtime_mode("managed-local",false)?;
         owner.verify_current()?;
-        self.family.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+        family.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
         Ok(config)
     }
     pub(crate) fn verify_owner(&self) -> Result<()> {
-        self.family.cloudsync()?;
-        self.family.verify_workspace(&self.workspace, &self.config)?;
+        if let Some(family)=&self.family{
+            family.cloudsync()?;
+            family.verify_workspace(&self.workspace, &self.config)?;
+        }else{
+            self.workspace.verify()?;
+        }
         security::private_dir(&self.workspace.state)?;
         Ok(())
     }

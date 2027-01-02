@@ -92,6 +92,18 @@ fn open_owner_with_busy_retry(state:&Path,secret:&str)->Result<(Owner,CatalogKey
         }
     }
 }
+fn open_owner_registered_with_busy_retry(family:Arc<ManagedFamilyLease>,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManifestCodecV4)>{
+    let start=std::time::Instant::now();
+    loop{
+        match open_owner_registered(family.clone(),secret){
+            Ok(v)=>return Ok(v),
+            Err(e) if control::busy(&e)&&start.elapsed()<std::time::Duration::from_secs(30)=>{
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e)=>return Err(e),
+        }
+    }
+}
 
 pub(crate) fn cli_ordinary_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,
     encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
@@ -584,11 +596,27 @@ pub(crate) fn cli_ordinary_control_registered(family:ManagedFamilyLease,action:&
     let secret=master()?;
 
     let kind=control::request_kind(action)?;
-    let(owner,key,_)=open_owner_registered(Arc::new(family),&secret)?;
-    let alive=probe_runner_alive(&owner)?;
-    let control_path=control::fixed_path(&owner)?;
-    let ctl=Control::open(&owner,&key,&control_path)?;
-    let outcome=ctl.request(kind)?;
+    let family=Arc::new(family);
+    let start=std::time::Instant::now();
+    let (alive,outcome)=loop{
+        let(owner,key,_)=open_owner_registered_with_busy_retry(family.clone(),&secret)?;
+        let alive=probe_runner_alive(&owner)?;
+        let control_path=control::fixed_path(&owner)?;
+        let ctl=match Control::open(&owner,&key,&control_path){
+            Ok(v)=>v,
+            Err(e) if control::busy(&e)&&start.elapsed()<std::time::Duration::from_secs(30)=>{
+                drop(owner);std::thread::sleep(std::time::Duration::from_millis(100));continue;
+            }
+            Err(e)=>return Err(e),
+        };
+        match ctl.request(kind){
+            Ok(v)=>break (alive,v),
+            Err(e) if control::busy(&e)&&start.elapsed()<std::time::Duration::from_secs(30)=>{
+                drop(ctl);drop(owner);std::thread::sleep(std::time::Duration::from_millis(100));continue;
+            }
+            Err(e)=>return Err(e),
+        }
+    };
     let canonical_action=match action{"resume"=>"wake",other=>other};
     Ok(match outcome{
         AppendOutcome::DurablyRecorded(st)=>serde_json::json!({
@@ -661,7 +689,7 @@ pub(super) fn ordinary_status_owned(state:&Path,secret:&str)->Result<serde_json:
 pub(crate) fn cli_ordinary_status_registered(family:ManagedFamilyLease)->Result<serde_json::Value>{
     let secret=master()?;
 
-    let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
+    let(owner,key,codec)=open_owner_registered_with_busy_retry(Arc::new(family),&secret)?;
     let(p,blob)=owner.profile.as_ref().context("V4 ordinary status authenticated profile")?;
     let content=if p.transform.encrypt{ContentSecret::load(true)?}else{None};
     let material=content.as_ref().map(ContentSecret::material).transpose()?;
@@ -1030,11 +1058,21 @@ mod tests{
 
         // 2. Existing V3 workspace/state must never auto-adopt marker4.
         let wv3=owned.join("wv3");let sv3=owned.join("sv3");let rv3=owned.join("rv3");
-        security::create_private(&wv3)?;security::create_private(&sv3)?;
+        security::create_private(&wv3)?;
         fs::write(wv3.join("a.bin"),vec![0x61u8;4096])?;
         std::env::set_var("CLOUDSYNC_MANAGED_MASTER",secret);
-        let v3_init=crate::local_managed_repository::managed_split_v3_init_with_part(
-            &sv3,&wv3,&rv3,vec!["a.bin".into()],true,4194304)?;
+        let v3_cfg:cloudsync_store::remote_store::Config=serde_json::from_value(serde_json::json!({
+            "backend":"local","processor_family":"cloudsync","options":{"root":rv3},"credentials":{}
+        }))?;
+        let v3_reg_dir=tempfile::tempdir_in(&owned)?;
+        let v3_reg=cloudsync_engine::workspaces::Registry::owned_fixture(&v3_reg_dir)?;
+        let v3_route=cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute::preflight_in(
+            v3_reg,"fixture-v3",&wv3,&sv3,"managed-local",false,
+            cloudsync_base::processor_family::ProcessorFamily::CloudSync,&v3_cfg,true)?;
+        let v3_preflight=crate::managed_local_profile::ManagedFamilyPreflight::new(
+            v3_route,v3_cfg,&wv3,&sv3,Some(rv3.as_path()),"managed-local",true,true,false)?;
+        let v3_init=crate::local_managed_repository::managed_split_v3_init_registered(
+            v3_preflight,vec!["a.bin".into()],true,4194304)?;
         assert_eq!(v3_init["mode"],"managed_split_v3");
         let before_v3_state=snapshot_tree(&sv3)?;
         let before_v3_repo=snapshot_tree(&rv3)?;
@@ -1541,8 +1579,10 @@ mod tests{
         let active_pid=ActivePidGuard(std::cell::Cell::new(None));
         let bin=std::env::current_exe()
             .ok()
-            .and_then(|p|p.parent().and_then(Path::parent).map(|d|d.join("cloudsync.exe")))
-            .filter(|p|p.is_file())
+            .and_then(|p|p.ancestors().skip(1).find_map(|d|{
+                let c=d.join("cloudsync.exe");
+                c.is_file().then_some(c)
+            }))
             .unwrap_or_else(||std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(||PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
@@ -1555,19 +1595,33 @@ mod tests{
         security::create_private(&owned)?;
         let root=RootLease::open(&owned)?;
         let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
-        for d in [&w,&s,&o]{security::create_private(d)?;}
+        let appdata=owned.join("appdata");
+        for d in [&w,&o,&appdata]{security::create_private(d)?;}
+        let storage_cfg=owned.join("storage.json");
+        fs::write(&storage_cfg,serde_json::to_vec(&serde_json::json!({
+            "backend":"local","processor_family":"cloudsync","options":{"root":r},"credentials":{}
+        }))?)?;
 
         let secret="p4-real-cli-master-secret";
         let pw="p4-real-cli-crypt-pw";
         let salt="p4-real-cli-crypt-salt";
 
         let run_cli=|args:&[&str]|->Result<(bool,i32,serde_json::Value,String)>{
-            let out=ProcessCommand::new(&bin)
+            let mut cmd=ProcessCommand::new(&bin);
+            cmd.env("LOCALAPPDATA",&appdata)
                 .env("CLOUDSYNC_MANAGED_MASTER",secret)
                 .env("CLOUDSYNC_MANAGED_V4_CONTENT_PASSWORD",pw)
                 .env("CLOUDSYNC_MANAGED_V4_CONTENT_SALT",salt)
+                .arg("--desktop-profile").arg("fixture-v4-cli")
+                .arg("--processor-family").arg("cloudsync");
+            if args.first()==Some(&"ordinary-init"){
+                cmd.arg("--enroll-processor-family");
+            }
+            let out=cmd
                 .arg("managed-streaming-v4")
+                .arg("--root").arg(&w)
                 .arg("--state").arg(&s)
+                .arg("--storage").arg(&storage_cfg)
                 .args(args)
                 .output()?;
             let code=out.status.code().unwrap_or(-1);
@@ -1627,8 +1681,9 @@ mod tests{
         active_pid.0.set(Some(pid1));
         println!("P4_EVIDENCE cli_bg_worker_1 pid={pid1}");
 
+        let layout=s.join("managed-layout");
         // Wait for gen1 baseline on disk before running authenticated ordinary-status!
-        wait_disk(&||s.join(JOURNAL).join("baseline.v4").is_file(),"bg gen1 baseline.v4")?;
+        wait_disk(&||layout.join(JOURNAL).join("baseline.v4").is_file(),"bg gen1 baseline.v4")?;
         let st1=wait_status(&|v|v["committed_generation"]==1&&v["live_process_observed"]==true,"bg gen1 commit")?;
         assert_eq!(st1["actual_split"],true);
         assert_eq!(st1["data_parts"],2);
@@ -1664,13 +1719,13 @@ mod tests{
         let (ok,_,res_req,err)=run_cli(&["ordinary-control","--action","resume","--execute"])?;
         ensure!(ok,"resume failed: {err}");
         assert_eq!(res_req["requested_action"],"resume");
-        wait_disk(&||s.join(JOURNAL).join("next").join("baseline.v4").is_file(),"bg gen2 baseline.v4")?;
+        wait_disk(&||layout.join(JOURNAL).join("next").join("baseline.v4").is_file(),"bg gen2 baseline.v4")?;
 
         for g in 3..=4u64{
             let patch=incompressible_bytes(&format!("cli-gen{g}"),96);
             mutate_in_place(&src,&mut cur,(g as usize)*8192,&patch,&src_id)?;
             history_digests.push(blake3_hex(&cur));
-            wait_disk(&||gen(&s.join(JOURNAL).join("chain"),g).join("baseline.v4").is_file(),&format!("bg gen{g} baseline.v4"))?;
+            wait_disk(&||gen(&layout.join(JOURNAL).join("chain"),g).join("baseline.v4").is_file(),&format!("bg gen{g} baseline.v4"))?;
         }
         wait_status(&|v|v["committed_generation"]==4&&v["phase"]=="running","bg gen4 committed")?;
 

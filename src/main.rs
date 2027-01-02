@@ -1187,7 +1187,15 @@ fn preflight_managed_workspace(a:&Args)->Result<Option<cloudsync::managed_local_
     let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered Managed workspace profile required"))?;
     let config=cloudsync::remote_store::Config::read(storage)?;
     config.require_processor_family(ProcessorFamily::CloudSync)?;
-    let route=RegisteredWorkspaceRoute::preflight(profile,root,state,"managed-local",false,ProcessorFamily::CloudSync,&config,a.enroll_processor_family)?;
+    let shared_auxiliary=matches!(&a.command,Command::ManagedStreamingV4{command:
+        ManagedStreamingV4Command::OrdinaryStatus
+        |ManagedStreamingV4Command::OrdinaryControl{..}
+        |ManagedStreamingV4Command::ReadGeneration{..},..});
+    let route=if shared_auxiliary{
+        RegisteredWorkspaceRoute::preflight_shared_existing(profile,root,state,"managed-local",ProcessorFamily::CloudSync,&config)?
+    }else{
+        RegisteredWorkspaceRoute::preflight(profile,root,state,"managed-local",false,ProcessorFamily::CloudSync,&config,a.enroll_processor_family)?
+    };
     Ok(Some(ManagedFamilyPreflight::new(route,config,root,state,repo,"managed-local",a.enroll_processor_family,fresh_repository,empty)?))
 }
 fn preflight_restic_workspace(a:&Args,config:&cloudsync::remote_store::Config,password:&str)->Result<Option<cloudsync::restic::RegisteredWorkspaceRoute>>{
@@ -1588,7 +1596,7 @@ fn run()->Result<()>{
             ManagedStreamingV4Command::WatchControlStatus{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_status_registered(preflight.open_existing()?,control)?,
             ManagedStreamingV4Command::WatchSelectedControlled{path,control,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_controlled_registered(preflight.open_existing()?,path,control,*interval_seconds,*max_polls,*generation_limit,*execute)?,
             ManagedStreamingV4Command::SyncGeneration{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_generation_registered(preflight.open_existing()?,path,*expected,*execute)?,
-            ManagedStreamingV4Command::ReadGeneration{path,generation,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_generation_registered(preflight.open_existing()?,path,*generation,output,*execute)?,
+            ManagedStreamingV4Command::ReadGeneration{path,generation,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_generation_registered(preflight.open_shared_existing()?,path,*generation,output,*execute)?,
             ManagedStreamingV4Command::WatchControlRearmReview{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_review_registered(preflight.open_existing()?,control)?,
             ManagedStreamingV4Command::WatchControlRearmFirst{control,terminal_event_digest,catalog_digest,baseline_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_first_registered(preflight.open_existing()?,control,terminal_event_digest,catalog_digest,baseline_digest,*execute)?,
             ManagedStreamingV4Command::WatchControlRearmLaterReview{control,generation}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_later_review_registered(preflight.open_existing()?,control,*generation)?,
@@ -1605,8 +1613,8 @@ fn run()->Result<()>{
                 if let Some(token)=launch_token{cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker_launch_registered(family,*interval_seconds,*max_polls,*generation_limit,*execute,token.clone())?}
                 else{cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker_registered(family,*interval_seconds,*max_polls,*generation_limit,*execute)?}
             },
-            ManagedStreamingV4Command::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_control_registered(preflight.open_existing()?,action,*execute)?,
-            ManagedStreamingV4Command::OrdinaryStatus=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_status_registered(preflight.open_existing()?)?,
+            ManagedStreamingV4Command::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_control_registered(preflight.open_shared_existing()?,action,*execute)?,
+            ManagedStreamingV4Command::OrdinaryStatus=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_status_registered(preflight.open_shared_existing()?)?,
             ManagedStreamingV4Command::OrdinaryReconcileReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile_review_registered(preflight.open_existing()?)?,
             ManagedStreamingV4Command::OrdinaryReconcile{expected_epoch,expected_sequence,expected_generation,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile_registered(preflight.open_existing()?,*expected_epoch,*expected_sequence,*expected_generation,*execute)?,
             ManagedStreamingV4Command::OrdinaryRearmReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_rearm_review_registered(preflight.open_existing()?)?,
