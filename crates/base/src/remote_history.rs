@@ -812,6 +812,47 @@ mod history_page_scale_fixture{
   out.reverse();Ok(out)
  }
  #[test]
+ fn history_asof_6000_pages_digest_once_and_explicit_scope_stale()->Result<()>{
+  use super::history_page_meter as meter;
+  let raw=records()?;let exact:BTreeSet<_>=raw.iter().map(|v|(blake3::Hash::from_bytes(v.logical_id).to_hex().to_string(),v.unix_ms)).collect();
+  let inventory=HistoryInventory::from_complete_observation([41;32],[42;32],6001,raw,true)?;
+  let normal=inventory.list_versions(None,None,32)?;
+  let subject=blake3::hash(b"fixture actual owner subject").to_hex().to_string();
+  let foreign=blake3::hash(b"other owner").to_hex().to_string();
+  let now=Instant::now();meter::reset();
+  let snapshot=HistoryMetadataSnapshot::new(inventory.clone(),&subject,1_700_000_000_000,now)?;
+  assert_eq!(meter::read().digests,1);
+  let mut cursor=None;let mut seen=BTreeSet::new();let mut pages=0;let mut first_cursor=None;let start=Instant::now();
+  loop{
+   meter::reset();
+   let page=snapshot.page(&subject,6001,None,cursor.as_deref(),32,now)?;
+   let work=meter::read();assert_eq!(work.digests,0);assert!(work.visited<=33);
+   assert_eq!(page.inventory_digest,normal.inventory_digest);
+   if pages==0{assert_eq!(page.rows,normal.rows);first_cursor=page.next_cursor.clone();assert_ne!(first_cursor,normal.next_cursor);}
+   for row in page.rows{assert!(seen.insert((row.logical_id,row.unix_ms)))}
+   pages+=1;cursor=page.next_cursor;if cursor.is_none(){break}
+  }
+  assert_eq!(seen,exact);assert_eq!(pages,188);
+  let cursor=first_cursor.as_deref().context("fixture snapshot first cursor")?;
+  assert!(snapshot.page(&foreign,6001,None,Some(cursor),32,now).is_err());
+  assert!(snapshot.page(&subject,6002,None,Some(cursor),32,now).is_err());
+  assert!(snapshot.page(&subject,6001,Some([12;32]),Some(cursor),32,now).is_err());
+  assert!(snapshot.page(&subject,6001,None,normal.next_cursor.as_deref(),32,now).is_err());
+  assert!(snapshot.page(&subject,6001,None,Some(cursor),32,now+HistoryMetadataSnapshot::TTL).is_err());
+  let refreshed=HistoryMetadataSnapshot::new(inventory,&subject,1_700_000_000_010,now)?;
+  assert!(refreshed.page(&subject,6001,None,Some(cursor),32,now).is_err(),"same data refreshed cannot revive old cursor");
+  let mut cursor=None;let mut selected=BTreeSet::new();
+  loop{
+   meter::reset();let page=refreshed.page(&subject,6001,Some([12;32]),cursor.as_deref(),32,now)?;
+   assert_eq!(meter::read().digests,0);
+   for row in page.rows{assert_eq!(row.logical_id,blake3::Hash::from_bytes([12;32]).to_hex().to_string());assert!(selected.insert(row.unix_ms))}
+   cursor=page.next_cursor;if cursor.is_none(){break}
+  }
+  assert_eq!(selected.len(),500);
+  println!("HISTORY-ASOF-PURE pages={pages} metadata_digest_once=1 page_digests=0 elapsed_ms={} (no native/provider census)",start.elapsed().as_millis());
+  Ok(())
+ }
+ #[test]
  fn history_streamed_canonical_digest_matches_previous_bytes_and_cursor()->Result<()>{
   let mut versions=records()?;
   // Object version is ordinary provider metadata, not a raw exposed token.
