@@ -121,9 +121,38 @@ pub(crate) fn restore_group_from_observed_with_local_projection<T:RecycleTranspo
  let record=inventory.select_group(group_op)?.clone();
  let authority=journal.resume_group_history_authority(group_op,transport.root_id(),transport.history_proof())?;
  let plan=record.plan.restore_plan(choice)?;
- let(remote_preflight,layout)=transport.restore_preflight_bound(journal,&record,&plan)?;
- let preflight=local_and_remote_restore_preflight(remote_preflight,local.as_ref())?;
- ensure!(preflight==expected_preflight,"restore preflight changed from confirmed exact absent target/parent proof");
+ cap.require(journal.scope,GroupDeleteKind::Recycle)?;
+ if let Some(local)=&local{
+  let prior=journal.restore_prior_member(&record)?;local.validate()?;
+  ensure!(local.scope==journal.scope&&local.owner==journal.owner&&local.group_op==group_op&&local.logical_id==prior.logical_id&&local.bytes==prior.member.logical_len&&local.blake3==prior.member.logical_b3&&plan.target_relatives.last()==Some(&local.relative),"actual local restore subject differs before directory creation");
+ }
+ let prepared=transport.restore_preparation(journal,&record,&plan)?;
+ let confirmed=local_and_remote_restore_preflight(prepared.preview,local.as_ref())?;
+ ensure!(confirmed==expected_preflight,"restore preflight changed from confirmed exact absent target/parent proof");
+ let(preflight,layout)=if let Some(parents)=prepared.parents{
+  ensure!(transport.origin()==RecycledGroupOrigin::Managed,"native provider restore cannot create CS owned archive parents");
+  journal.restore_prior_member(&record)?;
+  let root=transport.history_proof().context("actual restore history root absent")?;
+  parents.validate(transport.scope(),transport.owner(),group_op,root,&plan)?;
+  journal.require_owned_root(root)?;
+  let mut parent_id=parents.first_parent_id.clone();let mut created=Vec::new();
+  // Only after exact confirmation. Each next parent comes from the actual
+  // one-use native create receipt, never from a guessed path.
+  for relative in &parents.missing{
+   let actual=transport.observe_restore_archive_parent(journal,relative)?.context("planned restore directory no longer absent")?;
+   ensure!(actual==parent_id,"planned restore archive parent changed");
+   journal.reserve_directory(root,relative,&actual)?;
+   let ticket=journal.arm_directory_create(root,relative,&actual)?;
+   let id=transport.create_restore_archive_parent(journal,&ticket)?;
+   journal.verify_created_directory(root,ticket,&id)?;
+   created.push((relative.clone(),actual,id.clone()));parent_id=id;
+  }
+  let after=transport.restore_preparation(journal,&record,&plan)?;
+  ensure!(after.parents.is_none()&&after.layout==prepared.layout&&after.current_parent==prepared.current_parent&&after.preview!=[0;32],
+   "actual post-create restore targets/current parent differ");
+  let fully_bound=*blake3::hash(&serde_json::to_vec(&("CS/restore-confirmed-created-parents/v1",confirmed,&parents,created,after.preview))?).as_bytes();
+  (fully_bound,after.layout)
+ }else{(confirmed,prepared.layout)};
  journal.begin_group_restore_with_local_projection(&authority,cap,group_op,&record.plan,&plan,preflight,layout,local)?;
  execute_members(journal,transport,&authority,cap,group_op,&record.plan)?;
  journal.finish_group_phase(&authority,group_op,&record.plan,confirmed_now_ms()?,window_seconds,None)?;

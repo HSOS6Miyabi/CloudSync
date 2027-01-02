@@ -67,6 +67,37 @@ pub(crate) trait GroupMutationTransport{
   pub(crate) scope:[u8;32],pub(crate) owner:[u8;32],pub(crate) root_id:String,pub(crate) group_op:String,
   pub(crate) logical:String,pub(crate) stored:String,pub(crate) parent_id:String,pub(crate) content_b3:[u8;32],
  }
+/// Read-only exact planned archive directories inside the already-owned
+ /// history root. Only the first missing directory has an existing native
+ /// parent. Descendant IDs must come from actual creation receipts, never
+ /// guessed or adopted by path during confirmation.
+ #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize)]
+ pub(crate) struct RestoreArchiveParents{
+  pub(crate) scope:[u8;32],pub(crate) owner:[u8;32],pub(crate) group_op:String,pub(crate) history_root_id:String,
+  pub(crate) first_parent_id:String,pub(crate) missing:Vec<String>,
+ }
+ impl RestoreArchiveParents{
+  pub(crate) fn validate(&self,scope:[u8;32],owner:[u8;32],op:&str,root:&ScopeProof,plan:&HistoryGroupRestorePlan)->Result<()>{
+   ensure!(self.scope==scope&&self.owner==owner&&self.group_op==op&&self.history_root_id==root.history_folder_id&&!self.first_parent_id.is_empty()
+    &&!self.missing.is_empty()&&self.missing.len()<=128,"alternate archive parent scope/extent differs");
+   ensure!(matches!(&plan.choice,cloudsync_base::remote_history::GroupRestoreChoice::Alternate{explicit_user_choice:true,..}),"new restore archive parent requires explicit alternate path");
+   let mut previous=None::<&str>;
+   for path in &self.missing{
+    ensure!(crate::model::valid_path(path)&&!crate::model::has_reserved_dot_segment(path)&&path.split('/').count()<=128,"invalid planned archive directory");
+    if let Some(parent)=previous{ensure!(path.rsplit_once('/').map(|(p,_)|p)==Some(parent),"planned archive directories not a single exact chain")}
+    previous=Some(path);
+   }
+   let final_parent=previous.unwrap();
+   ensure!(plan.target_relatives.len()>1&&plan.target_relatives[..plan.target_relatives.len()-1].iter().all(|v|
+    v.strip_prefix(".cloudsync-history/").and_then(|t|t.rsplit_once('/').map(|(p,_)|p))==Some(final_parent)),
+    "planned archive directory not exact group archive target parent");
+   Ok(())
+  }
+ }
+ pub(crate) struct RestorePreparation{
+  pub(crate) preview:[u8;32],pub(crate) layout:Option<RestoreStoredLayout>,pub(crate) parents:Option<RestoreArchiveParents>,
+  pub(crate) current_parent:Option<String>,
+ }
 pub(crate) trait RecycleTransport:GroupMutationTransport{
  fn origin(&self)->RecycledGroupOrigin;
  fn history_proof(&self)->Option<&ScopeProof>;
@@ -78,6 +109,18 @@ pub(crate) trait RecycleTransport:GroupMutationTransport{
  fn restore_preflight(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<[u8;32]>;
  fn restore_preflight_bound(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<([u8;32],Option<RestoreStoredLayout>)>{
   Ok((self.restore_preflight(journal,record,plan)?,None))
+ }
+ /// Read-only preview. Default existing-target routes cannot create any
+ /// archive parent. Thin adapters report actual first absence and parent ID.
+ fn restore_preparation(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<RestorePreparation>{
+  let(preview,layout)=self.restore_preflight_bound(journal,record,plan)?;
+  Ok(RestorePreparation{preview,layout,parents:None,current_parent:None})
+ }
+ fn observe_restore_archive_parent(&self,_journal:&HistoryJournal,_relative:&str)->Result<Option<String>>{
+  anyhow::bail!("restore archive directory creation unqualified")
+ }
+ fn create_restore_archive_parent(&self,_journal:&HistoryJournal,_ticket:&crate::remote_history_journal::HistoryDirectoryReservation)->Result<String>{
+  anyhow::bail!("restore archive directory creation unqualified")
  }
  fn reactivate_preflight(&self,journal:&HistoryJournal,authority:&RecentHistoryAuthority,record:&RecycledGroupRecord,plan:&ReactivateHistoryPlan)->Result<[u8;32]>;
  /// Bounded readback of an actual recorded native/owned recycle object.
