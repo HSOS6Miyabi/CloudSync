@@ -2009,7 +2009,7 @@ impl Client{
                 match auto_repair.plan(e){
                     cloudsync_base::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
                         first=true;
-                        if matches!(kind,cloudsync_base::sync_autorepair::ErrorKind::CloudProviderOrShellDrift|cloudsync_base::sync_autorepair::ErrorKind::StaleRemoteCursor){self.idle=None;}
+                        if matches!(kind,cloudsync_base::sync_autorepair::ErrorKind::CloudProviderOrShellDrift|cloudsync_base::sync_autorepair::ErrorKind::StaleRemoteCursor|cloudsync_base::sync_autorepair::ErrorKind::TransientRemoteNotFound){self.idle=None;}
                         if kind==cloudsync_base::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
                         auto_retries+=1;
                         cloudsync_transfer_io::sleep(delay);
@@ -2051,7 +2051,11 @@ impl Client{
                 Err(e)=>{
                     backoff.record_err();
                     if let Some(c)=&self.cloud{c.status(2);}
-                    cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));
+                    if cloudsync_base::sync_autorepair::is_offline_sync_error(&e){
+                        cloudsync_base::sync_protocol::emit_sync_status_error("offline",None,&format!("{e:#}"));
+                    }else{
+                        cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));
+                    }
                 },
             }
             let deadline=std::time::Instant::now()+backoff.next_wait(interval);

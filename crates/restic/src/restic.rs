@@ -1378,7 +1378,13 @@ fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Po
             match result{
                 Ok(())=>{cloudsync_base::sync_protocol::emit_sync_ok();gate.completed();fallback_dirty=false;},
                 Err(error) if cloudsync_base::upload_source::is_deferred(error.as_ref())=>cloudsync_base::upload_source::emit_sync_deferred(),
-                Err(error)=>cloudsync_base::sync_protocol::emit_sync_error(&format!("{error:#}"))
+                Err(error)=>{
+                    if cloudsync_base::sync_autorepair::is_offline_sync_error(&error){
+                        cloudsync_base::sync_protocol::emit_sync_status_error("offline",None,&format!("{error:#}"));
+                    }else{
+                        cloudsync_base::sync_protocol::emit_sync_error(&format!("{error:#}"));
+                    }
+                }
             }
         }
         rx.wait(Duration::from_secs(1));

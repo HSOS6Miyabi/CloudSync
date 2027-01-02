@@ -3622,7 +3622,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(title==L"Syncing is interrupted")return "interrupted";
         if(title==L"Synchronization needs attention"||title==L"CloudSync needs attention"||title==L"Attention required")return "needs-attention";
         if(title==L"Files are available locally")return "detached-local";
-        if(title==L"Not connected")return "offline";
+        if(title==L"Not connected"||title==L"Offline")return "offline";
         return "other";
     }
     void emit_f1_metrics_trace(char const* stage,std::optional<DWORD> pidOverride=std::nullopt,std::optional<DWORD> exitCode=std::nullopt) noexcept{
@@ -6727,6 +6727,33 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         }
                         break;
                     }
+                    if(!provider.empty()&&code==L"pending-audit-v1"){
+                        try{
+                            auto payload=obj.GetNamedObject(L"payload");
+                            auto read_u64=[&](wchar_t const* key)->uint64_t{
+                                if(!payload.HasKey(key))return 0;
+                                auto v=payload.GetNamedValue(key);
+                                return v.ValueType()==Windows::Data::Json::JsonValueType::Number?static_cast<uint64_t>(std::max(0.0,v.GetNumber())):0;
+                            };
+                            const uint64_t healed=read_u64(L"healed_files")+read_u64(L"healed_dirs")+read_u64(L"healed_excluded")+read_u64(L"healed_badges");
+                            uint64_t remaining=0;
+                            if(payload.HasKey(L"remaining_pending")){
+                                auto v=payload.GetNamedValue(L"remaining_pending");
+                                if(v.ValueType()==Windows::Data::Json::JsonValueType::Array)remaining=v.GetArray().Size();
+                                else if(v.ValueType()==Windows::Data::Json::JsonValueType::Number)remaining=static_cast<uint64_t>(std::max(0.0,v.GetNumber()));
+                            }
+                            if(healed>0){
+                                add_log(ui::chinese()
+                                    ? L"已自动修复 "+std::to_wstring(healed)+L" 项同步状态图标。"
+                                    : L"Automatically repaired "+std::to_wstring(healed)+L" sync status icon(s).");
+                            }else if(remaining>0){
+                                add_log(ui::chinese()
+                                    ? L"检测到 "+std::to_wstring(remaining)+L" 项同步状态待刷新，将在下一轮同步核对。"
+                                    : L"Detected "+std::to_wstring(remaining)+L" item(s) with pending sync status; will re-check on the next pass.");
+                            }
+                        }catch(...){/* advisory only */}
+                        break;
+                    }
                     if(!provider.empty()||!code.empty()){
                         add_log(L"Provider notice ("+(provider.empty()?L"unknown":provider)+L"): "+(code.empty()?L"notice":code));
                     }
@@ -6823,7 +6850,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;
             try{
                 auto value=JsonObject::Parse(to_hstring(line.substr(12)));
-                if(value.GetNamedString(L"state")==L"permanent-error"){pendingSyncErrorState=state_permanent_error;pendingMoveReason=value.GetNamedString(L"reason",L"")==webdav_move_notice::reason;pendingS3Reason=value.GetNamedString(L"reason",L"")==s3_publication_notice::reason;}
+                auto stateStr=value.GetNamedString(L"state",L"");
+                if(stateStr==L"permanent-error"){pendingSyncErrorState=state_permanent_error;pendingMoveReason=value.GetNamedString(L"reason",L"")==webdav_move_notice::reason;pendingS3Reason=value.GetNamedString(L"reason",L"")==s3_publication_notice::reason;}
+                else if(stateStr==L"offline"){pendingSyncErrorState=state_offline;}
             }catch(...){}
             return;
         }
@@ -7123,6 +7152,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 flush_transfer_render();
                 emit_f1_metrics_trace("sync-error");
                 if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_attention(detail);
+                return;
+            }
+            const bool offlineState=(errorState==state_offline)&&!needsAttention&&!identityRejected&&!s3Notice;
+            if(offlineState){
+                if(recovery==Issue::Unknown||recovery==Issue::Scope){
+                    const bool serviceHint=frameIssue==Issue::Service||
+                        line.find("api-error-404")!=std::string::npos||
+                        line.find("api-error-5xx")!=std::string::npos||
+                        line.find("request-failed")!=std::string::npos||
+                        line.find("remote-snapshot-failed")!=std::string::npos;
+                    recovery=serviceHint?Issue::Service:Issue::Network;
+                }
+                auto guidance=std::wstring(sync_recovery::summary(recovery,ui::chinese()));
+                wasError=true;update_status(L"Offline",hstring(guidance),false,state_offline,recovery);
+                flush_transfer_render();
+                emit_f1_metrics_trace("sync-error");
+                if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_retry(wpsStartup.retrying?startup_detail():std::wstring{});
                 return;
             }
             const auto issue=identityRejected?cs_notice::SyncIssue::sftp_identity:
@@ -15495,6 +15541,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             handle_line("DIRECT-STARTUP synthetic-unknown"); // Also returns early.
             handle_line("SYNC ERROR temporary");
             if(panelStatusState!=state_error)throw std::runtime_error("auxiliary direct line leaked permanent status");
+            handle_line(R"(SYNC STATUS {"state":"offline"})");
+            handle_line("SYNC ERROR timeout");
+            if(panelStatusState!=state_offline)throw std::runtime_error("typed offline error did not enter offline state");
+            handle_line("SYNC ERROR unknown");
+            if(panelStatusState!=state_error)throw std::runtime_error("previous offline status leaked to unknown error");
+            handle_line(R"(SYNC STATUS {"state":"offline"})");
+            handle_line("SYNC ERROR WPS watch stage synchronization (request-failed)");
+            if(panelStatusState!=state_offline)throw std::runtime_error("typed WPS offline error did not enter offline state");
+            {
+                const auto logBefore=log.size();
+                binary_event_pipe::EventFrame auditFrame{
+                    binary_event_pipe::kProtocolVersion,
+                    binary_event_pipe::EventKind::ProviderNotice,
+                    0,
+                    R"({"provider":"wps","code":"pending-audit-v1","payload":{"healed_files":1,"healed_dirs":0,"healed_excluded":0,"healed_badges":0,"remaining_pending":[]}})"
+                };
+                handle_event_frame(auditFrame);
+                if(log.substr(logBefore).find(L"Provider notice (")!=std::wstring::npos)
+                    throw std::runtime_error("pending-audit-v1 leaked raw Provider notice text");
+            }
             pendingConflictCopyNotice=false;retainedDirectoryNotice=false;paused=false;pauseTransition=PauseTransition::Idle;
             handle_line("SYNC START");handle_line(R"(ACTIVITY {"path":"synthetic report.txt","action":"conflict","size":8,"time":1700000000})");
             handle_line("SYNC PAUSED");handle_line("SYNC OK");if(panelStatusState!=state_paused||!pendingConflictCopyNotice)throw std::runtime_error("pause hid conflict notice");
