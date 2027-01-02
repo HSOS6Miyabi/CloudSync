@@ -1,0 +1,21 @@
+name: Measure
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  state:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p cloudsync-workspace-state --lib --no-run
+      - run: cargo test --locked -p cloudsync-workspace-state --lib
+      - name: Repeat the tests of the observation lock
+        run: |
+          failed=0
+          for i in $(seq 50); do
+            cargo test -q --locked -p cloudsync-workspace-state --lib -- unix_concurrent_writer unix_writer_opened unix_opening_for unix_nested > out.txt 2>&1 || { failed=$((failed+1)); tail -20 out.txt; }
+          done
+          echo "50 rounds, $failed failed"
+          test $failed = 0
