@@ -14,6 +14,9 @@ enum class State { NotReported, Hold, VerifiedReadonly };
 struct Summary {
     State state=State::NotReported;
     uint64_t generation=0,historyVersions=0,trashGroups=0,trashMembers=0;
+    std::wstring headDigest;
+    bool historyPage=false,recyclePage=false;
+    bool operator==(Summary const&) const=default;
 };
 inline Summary held() noexcept{return {State::Hold};}
 inline bool reported(Summary const& s) noexcept{return s.state!=State::NotReported;}
@@ -44,7 +47,10 @@ inline Summary decode(J const& result) noexcept{
         const auto history=integer(body,L"selected_history_versions",maxRefs),groups=integer(body,L"selected_trash_groups",maxRefs),members=integer(body,L"selected_trash_members",maxRefs);
         if(!generation||!*generation||!history||!groups||!members||*groups>*members||
            (*groups==0)!=(*members==0)||*history+*members>maxRefs)return held();
-        return {State::VerifiedReadonly,*generation,*history,*groups,*members};
+        return {State::VerifiedReadonly,*generation,*history,*groups,*members,
+            std::wstring(body.GetNamedString(L"head_pointer_digest")),
+            result.GetNamedBoolean(L"reference_history_page_supported",false),
+            result.GetNamedBoolean(L"reference_recycle_page_supported",false)};
     }catch(...){return held();}
 }
 inline std::wstring history_text(Summary const& s,bool zh){
