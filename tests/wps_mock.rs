@@ -543,6 +543,8 @@ struct MockState {
     mutations: Vec<String>,
     commits: Vec<CommitRecord>,
     blob_downloads: Vec<i64>,
+    // Sum of mock blob response payload lengths, not a network delivery claim.
+    blob_response_payload_bytes: u64,
     download_urls: Vec<i64>,
     create_update_bodies: Vec<Value>,
     commit_bodies: Vec<Value>,
@@ -677,6 +679,7 @@ impl MockState {
             mutations: Vec::new(),
             commits: Vec::new(),
             blob_downloads: Vec::new(),
+            blob_response_payload_bytes: 0,
             download_urls: Vec::new(),
             create_update_bodies: Vec::new(),
             commit_bodies: Vec::new(),
@@ -1623,6 +1626,7 @@ fn handle_blob(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Result<Ht
     let mut body=node.content.clone();
     if let Some(range) = req.header("range") {
         if st.range_not_supported {
+            st.blob_response_payload_bytes+=body.len() as u64;
             return Ok(HttpResponse {
                 disconnect_before_response:false,
                 chunked:false,
@@ -1640,6 +1644,7 @@ fn handle_blob(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Result<Ht
         if start > end || end >= total { return Err(format!("byte range {start}-{end} exceeds object size {total}")); }
         let sliced = body[start as usize..=end as usize].to_vec();
         st.partial_blob_downloads.push((file_id, start, end, total));
+        st.blob_response_payload_bytes+=sliced.len() as u64;
         return Ok(HttpResponse {
             disconnect_before_response:false,
             chunked:false,
@@ -1669,6 +1674,7 @@ fn handle_blob(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Result<Ht
         st.interrupt_chunked_once = None;
         body.truncate(1024 * 1024);
     }
+    st.blob_response_payload_bytes+=body.len() as u64;
     Ok(HttpResponse {
         disconnect_before_response:false,
         chunked:fixture.is_some(),
@@ -9748,13 +9754,53 @@ fn an_own_upload_that_only_exists_here_stays_as_a_visible_copy() {
             for _ in 0..2 { sync_ok(&h, &mut sync); }
             assert_kept_copy(&h, &format!("{history:?}"));
         }else{
+            use notify::{EventKind,RecursiveMode,Watcher};
             let before=h.server.blob_downloads();
+            let (before_urls,before_body)={let st=state_lock(&h.server.state);(st.download_urls.clone(),st.blob_response_payload_bytes)};
+            let path="Root/shared.txt";let original=h.root.join(path);
+            let before_key=cloudsync::model::file_key(&original,&fs::metadata(&original).unwrap());
+            assert!(!before_key.is_empty());
+            let before_b3=blake3::hash(&fs::read(&original).unwrap());
+            let before_baseline=baseline_rows(&h.state)[path].clone();
+            let work=h.root.join(".cloudsync-work").canonicalize().unwrap();
+            // The plain/range download stages use NamedTempFile::new_in(work).
+            // Watch even transient default-prefix creations, not just leftovers.
+            let stages=||fs::read_dir(&work).unwrap().map(|e|e.unwrap().file_name())
+                .filter(|n|n.to_string_lossy().starts_with(".tmp")).collect::<BTreeSet<_>>();
+            let before_stages=stages();
+            let (tx,rx)=std::sync::mpsc::channel();
+            let mut watcher=notify::recommended_watcher(move |event:notify::Result<notify::Event>|{let _=tx.send(event);}).unwrap();
+            watcher.watch(&work,RecursiveMode::NonRecursive).unwrap();
             for _ in 0..2{
                 let error=sync.sync(false).expect_err("no native identity-bound source rename");
                 assert!(format!("{error:#}").contains("retained local version HOLD"));
             }
-            assert_eq!(h.read_local("Root/shared.txt"),b"uploaded from here");
+            // Positive observer control after both passes, on the same directory
+            // and with the same actual stage constructor. Wait for its event.
+            let probe=tempfile::NamedTempFile::new_in(&work).unwrap();
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+            let mut other_creates=Vec::new();let mut probe_seen=false;
+            while !probe_seen{
+                let remaining=deadline.checked_duration_since(std::time::Instant::now()).expect("stage observer probe timed out");
+                let event=rx.recv_timeout(remaining).expect("stage observer probe unavailable").expect("stage observer lost evidence");
+                assert!(!event.need_rescan(),"stage observer overflowed");
+                if matches!(event.kind,EventKind::Create(_)){
+                    for created in event.paths{
+                        if created==probe.path(){probe_seen=true;}
+                        else if created.file_name().is_some_and(|n|n.to_string_lossy().starts_with(".tmp")){other_creates.push(created);}
+                    }
+                }
+            }
+            drop(probe);drop(watcher);
+            assert!(other_creates.is_empty(),"speculative payload stages were created: {other_creates:?}");
+            assert_eq!(stages(),before_stages,"no speculative replacement stage left behind");
+            assert_eq!(h.read_local(path),b"uploaded from here");
+            assert_eq!(cloudsync::model::file_key(&original,&fs::metadata(&original).unwrap()),before_key);
+            assert_eq!(blake3::hash(&fs::read(&original).unwrap()),before_b3);
+            assert_eq!(baseline_rows(&h.state)[path],before_baseline);
             assert_eq!(h.server.blob_downloads(),before,"no speculative replacement download");
+            {let st=state_lock(&h.server.state);assert_eq!(st.download_urls,before_urls,"no speculative download URL");
+                assert_eq!(st.blob_response_payload_bytes,before_body,"zero speculative mock response payload bytes");}
             assert!(replaced(&h).is_empty());assert!(h.server.delete_requests().is_empty());
         }
     }

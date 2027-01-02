@@ -6190,8 +6190,7 @@ impl WpsSync {
             Some(expected) if !seed_only=>self.own_version_at_stake(path,expected,&node)?,
             _=>OwnVersion::NotAtStake,
         };
-        #[cfg(not(windows))]
-        ensure!(!matches!(&own,OwnVersion::OnlyLocal{..}),"WPS retained local version HOLD: identity-bound native rename unavailable on this platform; old file retained");
+        own.require_supported_replacement()?;
         let mut replaced_row=None;
         let (download, decoded_codec)=if let Some((committed, codec))=prefetched{
             ensure!(!seed_only && !reviewed,"invalid prefetched WPS transfer");
