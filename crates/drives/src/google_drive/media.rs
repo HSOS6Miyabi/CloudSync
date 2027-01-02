@@ -5,8 +5,10 @@ use super::{
 };
 use cloudsync_base::{model::{Entry,Workspace},transfer::{raw_content_range_matches,raw_identity_encoding}};
 use anyhow::{ensure, Context, Result};
+#[cfg(test)]
 use protocol_digest::Md5;
 use reqwest::{header, Method, StatusCode};
+#[cfg(test)]
 use protocol_digest::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -14,12 +16,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
 pub(super) struct Hashes {
     pub(super) entry: Entry,
     sha256: String,
     md5: String,
 }
 
+#[cfg(test)]
 impl Hashes {
     pub(super) fn matches(&self, item: &Item) -> bool {
         !item.trashed
@@ -38,6 +42,7 @@ impl Hashes {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Checksums {
     local: blake3::Hasher,
@@ -45,6 +50,7 @@ struct Checksums {
     md5: Md5,
 }
 
+#[cfg(test)]
 impl Checksums {
     fn write(&mut self, dst: &mut impl Write, bytes: &[u8]) -> Result<()> {
         dst.write_all(bytes)?;
@@ -68,6 +74,7 @@ impl Checksums {
     }
 }
 
+#[cfg(test)]
 pub(super) fn transfer(src: impl Read, mut dst: impl Write, size: u64) -> Result<Hashes> {
     let mut sums=Checksums::default();
     transfer_chunks(src,size,|bytes|sums.write(&mut dst,bytes))?;
@@ -163,25 +170,20 @@ fn verify_ordinary_ancestors(w: &Workspace, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_projected_link(bytes: &[u8], entry: Entry, expected: &Entry, mut dst: impl Write) -> Result<Hashes> {
-    ensure!(expected.valid() && entry.same(expected), "local Google Drive symlink projection changed");
-    // The projection already hashed this immutable buffer. Only Drive's
-    // remote checksum fields require additional digests.
-    dst.write_all(bytes)?;
-    Ok(Hashes {
-        entry: Entry { kind: "file".into(), size: entry.size, hash: entry.hash, ..Entry::default() },
-        sha256: ::hex::encode(Sha256::digest(bytes)),
-        md5: ::hex::encode(Md5::digest(bytes)),
-    })
-}
-
-fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> Result<Hashes> {
-    ensure!(
-        expected.kind == "file" && expected.valid(),
-        "expected an ordinary local file"
-    );
-    if let Some((_, bytes, strm_entry)) = cloudsync_base::links::read_symlink_strm_for_rel(&w.root, path)? {
-        return write_projected_link(&bytes, strm_entry, expected, dst);
+/// Compare an actual local generation against the already selected remote
+/// item without calculating hashes not used by the comparison.
+pub(super) fn matches_local(w:&Workspace,path:&str,expected:&Entry,item:&Item)->Result<bool>{
+    ensure!(expected.kind=="file"&&expected.valid(),"expected an ordinary local file");
+    if item.trashed||item.folder()||item.unsupported()
+        ||item.size.as_deref().and_then(|s|s.parse::<u64>().ok())!=Some(expected.size)
+        ||(item.sha256_checksum.is_none()&&item.md5_checksum.is_none()){
+        return Ok(false)
+    }
+    let mut native=super::writes::NativeSent::for_item(item)?;
+    if let Some((_,bytes,strm_entry))=cloudsync_base::links::read_symlink_strm_for_rel(&w.root,path)?{
+        ensure!(strm_entry.same(expected),"local Google Drive symlink projection changed");
+        native.update(&bytes);
+        return Ok(native.verify(item).is_ok())
     }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
@@ -209,22 +211,21 @@ fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> R
         metadata.len() == expected.size,
         "local Google Drive source changed"
     );
-    let hashes = transfer(src, dst, expected.size)?;
-    ensure!(
-        hashes.entry.same(expected),
-        "local Google Drive content changed during transfer"
-    );
+    let mut logical=blake3::Hasher::new();
+    transfer_chunks(src,expected.size,|bytes|{
+        logical.update(bytes);
+        native.update(bytes);
+        Ok(())
+    })?;
+    let observed=Entry{kind:"file".into(),size:expected.size,hash:logical.finalize().to_hex().to_string(),..Entry::default()};
+    ensure!(observed.same(expected),"local Google Drive content changed during transfer");
     let current = w.inspect(path, None, true)?;
     ensure!(
         current.same(expected)
             && (expected.file_key.is_empty() || current.file_key == expected.file_key),
         "local Google Drive source changed during transfer"
     );
-    Ok(hashes)
-}
-
-pub(super) fn hashes(w: &Workspace, path: &str, expected: &Entry) -> Result<Hashes> {
-    read_local(w, path, expected, io::sink())
+    Ok(native.verify(item).is_ok())
 }
 
 /// Hold the actual regular source with permissive sharing. Both preparation
@@ -233,7 +234,7 @@ pub(super) fn snapshot(
     w: &Workspace,
     path: &str,
     expected: &Entry,
-) -> Result<(super::writes::UploadSource, Option<Hashes>)> {
+) -> Result<super::writes::UploadSource> {
     w.verify()?;
     ensure!(expected.kind == "file" && expected.valid(), "expected an ordinary local file");
     // Link projections are newly generated content, not a file snapshot.
@@ -242,7 +243,7 @@ pub(super) fn snapshot(
         ensure!(expected.valid()&&entry.same(expected),"local Google Drive symlink projection changed");
         // The bytes are an immutable bounded projection. The actual shared
         // upload receipt checks selected MD5, without redundant prehashes.
-        return Ok((super::writes::UploadSource::from_projection(bytes::Bytes::from(bytes)), None));
+        return Ok(super::writes::UploadSource::from_projection(bytes::Bytes::from(bytes)));
     }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
@@ -256,14 +257,7 @@ pub(super) fn snapshot(
     // No second scan/hash. The transport's exact committing bytes establish
     // the expected BLAKE3 and selected native MD5 in the same pass.
     held.verify_unchanged()?;
-    Ok((super::writes::UploadSource::from_stable(held, expected.hash.clone()), None))
-}
-
-pub(super) fn hash_file(path: &Path) -> Result<Hashes> {
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut reader = cloudsync_transfer_io::file::Reader::new(&file, 0)?;
-    transfer(&mut reader, io::sink(), size)
+    Ok(super::writes::UploadSource::from_stable(held, expected.hash.clone()))
 }
 
 pub(super) fn encode_snapshot(
@@ -272,19 +266,19 @@ pub(super) fn encode_snapshot(
     path: &str,
     source: &super::writes::UploadSource,
     plain_size: u64,
-) -> Result<Option<(super::writes::UploadSource, u64, Option<Hashes>, &'static str)>> {
+) -> Result<Option<(super::writes::UploadSource, u64, &'static str)>> {
     if !transforms.active_for_path(path)? {
         return Ok(None);
     }
     if let Some((held, digest)) = source.stable() {
         return Ok(transforms.stream_upload_for_path(path, held.clone(), digest)?
-            .map(|(wire, size, codec)| (super::writes::UploadSource::from_stream(wire, Some(held)), size, None, codec)));
+            .map(|(wire, size, codec)| (super::writes::UploadSource::from_stream(wire, Some(held)), size, codec)));
     }
     let bytes = source.projection().context("Google Drive upload has no qualified transform source")?;
     ensure!(bytes.len() as u64 == plain_size, "generated projection size changed");
     let Some((encoded, codec)) = transforms.encode_generated_for_path(path, bytes)? else { return Ok(None); };
     let wire_size = encoded.len() as u64;
-    Ok(Some((super::writes::UploadSource::from_projection(bytes::Bytes::from(encoded)), wire_size, None, codec)))
+    Ok(Some((super::writes::UploadSource::from_projection(bytes::Bytes::from(encoded)), wire_size, codec)))
 }
 
 /// Actual logical output digest and extent. The provider's stored digests
@@ -536,6 +530,27 @@ mod tests {
     }
 
     #[test]
+    fn local_comparison_keeps_selected_identity_and_stale_source_fence()->Result<()>{
+        let d=tempfile::tempdir()?;
+        let root=d.path().join("root");fs::create_dir(&root)?;
+        fs::write(root.join("file"),b"abc")?;
+        let w=Workspace::open(&root,&d.path().join("state"))?;
+        let entry=w.inspect("file",None,true)?;
+        let mut remote:Item=serde_json::from_value(serde_json::json!({
+            "id":"file","name":"file","mimeType":"application/octet-stream","version":"1","trashed":false,
+            "size":"3","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "md5Checksum":"900150983cd24fb0d6963f7d28e17f72"
+        }))?;
+        assert!(matches_local(&w,"file",&entry,&remote)?);
+        remote.sha256_checksum=Some("0".repeat(64));
+        assert!(!matches_local(&w,"file",&entry,&remote)?);
+        remote.sha256_checksum=None;
+        assert!(matches_local(&w,"file",&entry,&remote)?);
+        fs::write(root.join("file"),b"xyz")?;
+        assert!(matches_local(&w,"file",&entry,&remote).is_err());
+        Ok(())
+    }
+    #[test]
     fn held_upload_allows_local_edit_and_rejects_stale_scan() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("root");
@@ -545,7 +560,7 @@ mod tests {
         let original = vec![0xab; 70_000];
         std::fs::write(&file, &original)?;
         let expected = w.inspect("example.bin", None, true)?;
-        let (stage, _) = snapshot(&w, "example.bin", &expected)?;
+        let stage = snapshot(&w, "example.bin", &expected)?;
         let mut exact = vec![0; original.len()];
         stage.read_block(0, &mut exact)?;
         assert_eq!(exact, original);
@@ -613,8 +628,7 @@ mod tests {
         let name = "video.strma";
         let w = Workspace::open(&root, &dir.path().join("state"))?;
         let entry = w.inspect(name, None, true)?;
-        let (stage, hashes) = snapshot(&w, name, &entry)?;
-        assert!(hashes.is_none(),"generated upload uses actual selected receipt");
+        let stage = snapshot(&w, name, &entry)?;
         assert_eq!(stage.projection().unwrap().len() as u64,entry.size);
         assert_eq!(blake3::hash(stage.projection().unwrap()).to_hex().as_str(),entry.hash.as_str());
         assert_eq!(stage.projection().unwrap(), format!("{}\n", target.display()).as_bytes());
@@ -631,7 +645,7 @@ mod tests {
         let plain = &b"google drive dynamic transform payload".repeat(32)[..];
         fs::write(root.join("note.txt"), plain)?;
         let local = w.inspect("note.txt", None, true)?;
-        let (src, _) = snapshot(&w, "note.txt", &local)?;
+        let src = snapshot(&w, "note.txt", &local)?;
 
         let opts = std::collections::BTreeMap::from([
             ("transform_compress".into(), "zstd".into()),
@@ -643,8 +657,7 @@ mod tests {
             &std::collections::BTreeMap::new(),
         )?
         .unwrap();
-        let (enc, wire_size, wire_hashes, codec) = encode_snapshot(&w, &tx, "note.txt", &src, local.size)?.unwrap();
-        assert!(wire_hashes.is_none(), "ordinary transform should use verified stream receipt");
+        let (enc, wire_size, codec) = encode_snapshot(&w, &tx, "note.txt", &src, local.size)?.unwrap();
         assert_eq!(codec, "zstd+crypt");
 
         let item: Item = serde_json::from_value(serde_json::json!({

@@ -897,13 +897,12 @@ impl RemoteView<'_>{
         -> Result<Transferred> {
         let existing=self.remote.get(path);
         if let Some(id)=upload_id{
-            let (mut source,mut hashes)=media::snapshot(w,path,&local)?;
+            let mut source=media::snapshot(w,path,&local)?;
             let mut upload_size=local.size;
             let mut stored_codec=None;
             if let Some(tx)=self.transforms{
-                if let Some((enc,wire_size,wire_hashes,codec))=media::encode_snapshot(w,tx,path,&source,local.size)?{
+                if let Some((enc,wire_size,codec))=media::encode_snapshot(w,tx,path,&source,local.size)?{
                     source=enc;
-                    hashes=wire_hashes;
                     upload_size=wire_size;
                     stored_codec=Some(codec.to_string());
                 }
@@ -917,7 +916,6 @@ impl RemoteView<'_>{
             let mut progress=cloudsync_base::transfer::FileProgress::start(&w.root,path,true,upload_size,Some(&local.file_key));
             let result=self.client.upload_observed(&id,&parent,&upload_name(path,existing)?,existing,source,upload_size,modified.as_deref(),
                 &mut |done|progress.position(done))?;
-            ensure!(hashes.as_ref().is_none_or(|h| h.matches(&result)),"Google Drive upload checksum mismatch");
             self.check_child(path,Some(&result))?;
             Ok((local,result,stored_codec,Delivery::Upload,progress))
         }else{
@@ -1225,19 +1223,18 @@ impl Pass<'_> {
     fn upload(&self, path: &str, local: &Entry, existing: Option<&Item>) -> Result<(Item, Option<String>)> {
         let mut stored_codec = None;
         let snapshot = if local.kind == "file" {
-            let (mut source, mut hashes) = media::snapshot(self.w, path, local)?;
+            let mut source = media::snapshot(self.w, path, local)?;
             let mut upload_size = local.size;
             if let Some(tx) = self.transforms {
-                if let Some((enc, wire_size, wire_hashes, codec)) =
+                if let Some((enc, wire_size, codec)) =
                     media::encode_snapshot(self.w, tx, path, &source, local.size)?
                 {
                     source = enc;
-                    hashes = wire_hashes;
                     upload_size = wire_size;
                     stored_codec = Some(codec.to_string());
                 }
             }
-            Some((source, upload_size, hashes))
+            Some((source, upload_size))
         } else {
             None
         };
@@ -1247,7 +1244,7 @@ impl Pass<'_> {
         } else {
             self.check_child(path, existing)?
         };
-        if let Some((source, _, _)) = &snapshot {
+        if let Some((source, _)) = &snapshot {
             source.verify_held()?;
             if source.projection().is_some() {
                 ensure!(self.w.inspect(path, None, true)? == *local, "local projection changed before upload");
@@ -1256,7 +1253,7 @@ impl Pass<'_> {
             ensure!(self.w.inspect(path, None, true)? == *local, "local directory changed before upload");
         }
         let mut progress = None;
-        let result = if let Some((source, upload_size, hashes)) = snapshot {
+        let result = if let Some((source, upload_size)) = snapshot {
             let modified_time = format_rfc3339(local.modified);
             let mut transfer = cloudsync_base::transfer::FileProgress::start(
                 &self.w.root, path, true, upload_size, Some(&local.file_key),
@@ -1272,10 +1269,6 @@ impl Pass<'_> {
                 &mut |done| transfer.position(done),
             )?;
             progress = Some(transfer);
-            ensure!(
-                hashes.as_ref().is_none_or(|h| h.matches(&uploaded)),
-                "Google Drive upload checksum mismatch"
-            );
             uploaded
         } else {
             ensure!(existing.is_none(), "cannot replace Drive folder");
@@ -1527,7 +1520,7 @@ impl Pass<'_> {
                         } else {
                             let same = stored_codec.as_deref().is_none_or(|c| c.is_empty() || c == "plain")
                                 && !self.transforms.is_some_and(|tx| tx.active_for_path(path).unwrap_or(true))
-                                && media::hashes(self.w, path, &local)?.matches(item);
+                                && media::matches_local(self.w,path,&local,item)?;
                             if !same {
                                 let fp = self.w.root.join(path);
                                 cloudsync_base::platform::publish_file_feedback(&fp, cloudsync_base::platform::FileFeedback::Conflict);
