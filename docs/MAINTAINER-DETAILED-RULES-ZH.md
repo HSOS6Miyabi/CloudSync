@@ -4,7 +4,7 @@
 
 ## 多人协作与增量提交
 
-- 协作者包括 Antigravity Gemini 与 Codex GPT。本文使用 Codex 代称 LUNA、ASTRA；Antigravity Gemini 读者分别理解为 Helium、Neon。按复杂度派工：简单任务（常规编译/验收、机械 Git 提交与推送、清理等）优先 LUNA/Helium；复杂开发、架构、疑难排查及语义冲突合并交 ASTRA/Neon。开发席只处理代码开发，开发与语义合并使用 Ultra；简单非开发任务用 Luna low，复杂非开发验收可用 Astra low。不得用机械选边代替语义合并。根据任务动态轮转，保持 7 个席位有实际工作。
+- 协作者包括 Dot、Antigravity Gemini 和 Codex GPT。Antigravity 与 Codex：简单任务交 LUNA，复杂任务交 ASTRA；Antigravity Gemini 读者将 LUNA 理解为 Helium、ASTRA 理解为 Neon。Dot：简单任务交 Astra low，复杂任务交 Astra ultra。简单任务包括常规编译/验收、机械 Git 提交与推送、清理；复杂任务包括复杂开发、架构、疑难排查和冲突语义合并。开发席只负责开发；不得用机械选边代替语义合并。根据任务动态轮转，保持 7 个席位有实际工作。
 - 直接在主线协作，不创建开发分支。每个有意义的小进展，只要实际编译通过，即由提交席及时提交并推送主线，提交消息一律包含 `[skip ci]`；不要求功能完整或所有验收完成后才提交。保留现有他人工作，合并前确认实际工作树与远端，避免遗漏、覆盖或丢弃他人提交。
 - 编译通过不等于功能通过或发布。尚不可用、尚未闭合、未验收以及编译失败的部分须如实记录并持续修复；不得弱化已有数据安全门槛来换取通过。
 
