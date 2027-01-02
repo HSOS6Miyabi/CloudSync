@@ -5879,7 +5879,7 @@ impl WpsSync {
         let verify=|p:&Path,f:&fs::File|reservation.verify_private_candidate(&bound,p,f,&authority);
         let mut stage_owner=Some(crate::owned_native_final_stage::NativeOwnedFinalStage::bind_created(file,stage.clone(),cap,&verify)?);
         let discard=stage_owner.as_ref().context("replacement stage owner missing")?.discard_witness();
-        let owned=match client.download_owned_exact_for_path(&observed,path,recorded_codec,Duration::from_secs(86400),
+        let owned=match client.download_owned_b3_exact_for_path(&observed,path,recorded_codec,Duration::from_secs(86400),
             |_|stage_owner.take().context("replacement stage owner already consumed"),progress){
             Ok(value)=>value,
             Err(error)=>{
@@ -6049,7 +6049,7 @@ impl WpsSync {
         Ok(())
     }
 
-    fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>,created_feedback_id:&mut Option<String>,reviewed:bool,prefetched:Option<(wps365_sdk::Download,&'static str)>)->Result<()>{
+    fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>,created_feedback_id:&mut Option<String>,reviewed:bool,prefetched:Option<(wps365_sdk::B3Download,&'static str)>)->Result<()>{
         *created_feedback_id=None;
         let node = self.resolve_remote_node(remote, path, "file")?;
         let seed_only=self.seed_only_scope.is_some();
@@ -6438,7 +6438,7 @@ impl WpsSync {
 
     // Both ordinary restores and conflicts must verify the stored bytes before
     // moving a local edit or adopting the remote revision as already identical.
-    fn verify_listed_download(path: &str, node: &RemoteNode, download: &wps365_sdk::Download) -> Result<()> {
+    fn verify_listed_download(path: &str, node: &RemoteNode, download: &wps365_sdk::B3Download) -> Result<()> {
         Self::verify_listed_payload(path,node,download.stored_size,&download.stored_sha1)
     }
     fn verify_listed_payload(path:&str,node:&RemoteNode,stored_size:u64,stored_sha1:&str)->Result<()>{
@@ -6447,7 +6447,7 @@ impl WpsSync {
         // the streamed download's own BLAKE3/size verification below.
         if Self::placeholder_eligible(path) {
             // Remote listing size/sha1 describe the stored object; download.size
-            // and download.sha1 describe the decoded plaintext.
+            // and download.hash describe the decoded logical plaintext.
             ensure!(stored_size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, stored_size);
             if !node.fsha.is_empty() {
                 ensure!(stored_sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
@@ -6658,7 +6658,7 @@ impl WpsSync {
         self.ensure_local_unchanged(path, Some(&le))?;
         if le.kind == "file" && re.kind == "file" {
             let recorded_codec = self.baseline.get(path).and_then(|b| b.stored_codec.as_deref());
-            let (download, decoded_codec) = self.client.download_to_for_path_with_codec_report(re.group_id, re.id, path, recorded_codec, &self.w.work, None)?;
+            let (download, decoded_codec) = self.client.download_b3_to_for_path_with_codec_report(re.group_id, re.id, path, recorded_codec, &self.w.work, None)?;
             Self::verify_listed_download(path, &re, &download)?;
             if reviewed {self.check_conflict_version(path,&le,&re)?;}
             // Preserve edits made while the remote version was downloading.

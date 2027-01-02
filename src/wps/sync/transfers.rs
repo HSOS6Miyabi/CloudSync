@@ -146,7 +146,7 @@ fn fetch_verified_ranges(
     work: &Path,
     workers: usize,
     progress: Option<&TransferProgress>,
-) -> Result<wps365_sdk::Download> {
+) -> Result<wps365_sdk::B3Download> {
     use protocol_digest::Digest;
     use std::io::{Seek, Write};
     let mut file = tempfile::NamedTempFile::new_in(work)?;
@@ -180,12 +180,11 @@ fn fetch_verified_ranges(
     file.flush()?;
     file.as_file().sync_all()?;
     file.rewind()?;
-    Ok(wps365_sdk::Download {
+    Ok(wps365_sdk::B3Download {
         file,
         size: received,
         stored_size: received,
-        stored_sha1: sha1.clone(),
-        sha1,
+        stored_sha1: sha1,
         hash: blake.finalize().to_hex().to_string(),
     })
 }
@@ -196,7 +195,7 @@ pub(super) fn fetch(
     path: &str,
     work: &Path,
     progress: Option<&TransferProgress>,
-) -> Result<wps365_sdk::Download> {
+) -> Result<wps365_sdk::B3Download> {
     Ok(fetch_with_codec(client, node, path, None, work, progress)?.0)
 }
 
@@ -207,7 +206,7 @@ pub(super) fn fetch_with_codec(
     recorded_codec: Option<&str>,
     work: &Path,
     progress: Option<&TransferProgress>,
-) -> Result<(wps365_sdk::Download, &'static str)> {
+) -> Result<(wps365_sdk::B3Download, &'static str)> {
     if pathless_ordinary_transfer_shortcut(
         client.transform_active(),
         client.transform_policy().is_some(),
@@ -223,7 +222,7 @@ pub(super) fn fetch_with_codec(
             }
         }
         return client
-            .download_ordinary_with_listing_progress(
+            .download_ordinary_b3_with_listing_progress(
                 node.group_id,
                 node.id,
                 work,
@@ -232,7 +231,7 @@ pub(super) fn fetch_with_codec(
             )
             .map(|d| (d, "plain"));
     } else {
-        client.download_to_for_path_with_codec_report(
+        client.download_b3_to_for_path_with_codec_report(
             node.group_id,
             node.id,
             path,
@@ -780,7 +779,7 @@ impl WpsSync {
 pub(super) enum Finished {
     AlreadyCurrent(ActionEffects),
     Uploaded(Box<Upload>, Result<(wps365_sdk::ObservedUploadOutcome, &'static str)>),
-    Downloaded(wps365_sdk::Download, &'static str),
+    Downloaded(wps365_sdk::B3Download, &'static str),
     #[cfg(windows)] ExistingOwnedDownload(Option<TransferProgress>),
 }
 
