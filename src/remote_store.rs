@@ -948,6 +948,17 @@ impl Store {
         ensure!(!parent_id.is_empty(),"bound publication parent identity absent");
         direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),None,Some(parent_id))
     }
+    /// Same existing final native stage, streaming prepared wire reader,
+    /// and exact held destination parent. Never creates a missing parent or
+    /// falls back to an ordinary overwrite after unknown publication.
+    #[cfg(windows)]
+    pub(crate) fn direct_publish_local_new_wire_bound_parent(&self,p:&str,parent_id:&str,source:&crate::upload_source::StableUploadSource,
+        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,wire:&mut dyn Read)->Result<DirectPublishedLease>{
+        let Self::Local(root)=self else{bail!("actual bound Local wire publisher unavailable")};
+        checked_relative(p)?;
+        ensure!(!parent_id.is_empty(),"bound wire publication parent identity absent");
+        direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),Some(wire),Some(parent_id))
+    }
     pub(crate) fn direct_publish_local_new_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
         expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
         #[cfg(windows)]
