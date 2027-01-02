@@ -67,14 +67,16 @@ fn resident(m: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-/// A physical source observation, not an enrollment/remote authority. Holds
-/// every selected parent and the actual file in deny-write/delete read mode.
+/// A physical source observation, not an enrollment/remote authority. The
+/// explicit Zstd qualification uses the shared non-interfering upload source;
+/// existing other qualification routes retain their original admission mode.
 /// The surrounding host must retain its independently verified owner lock.
 pub(super) struct HeldProcessorSource {
     root: PathBuf,
     root_lease: RootLease,
     parents: Vec<(PathBuf, File, String)>,
-    file: File,
+    file: Option<File>,
+    shared_source:Option<crate::upload_source::StableUploadSource>,
     full: PathBuf,
     relative: String,
     id: String,
@@ -89,6 +91,12 @@ impl HeldProcessorSource {
         ensure!(out.size==size&&out.hash==hash,"processor source differs from expected bytes");Ok(out)
     }
     pub(super) fn capture(root:&Path,relative:&str,selection:&Selection,excluded:bool)->Result<Self>{
+        Self::capture_inner(root,relative,selection,excluded,false)
+    }
+    pub(super) fn capture_shared(root:&Path,relative:&str,selection:&Selection,excluded:bool)->Result<Self>{
+        Self::capture_inner(root,relative,selection,excluded,true)
+    }
+    fn capture_inner(root:&Path,relative:&str,selection:&Selection,excluded:bool,shared:bool)->Result<Self>{
         ensure!(model::valid_path(relative) && !relative.split('/').any(|p|
             p.to_ascii_lowercase().starts_with(".cloudsync-")) &&
             !crate::local_apply_contract::reserved(relative), "reserved processor source path");
@@ -112,14 +120,31 @@ impl HeldProcessorSource {
         let m = security::ordinary(&full, false)?; resident(&m)?;
         let size=m.len();ensure!(size>0&&size<=MAX_SOURCE&&full.canonicalize()?==full,"processor source path or extent changed");
         let id = security::identity(&full, false)?;
-        let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | NO_RECALL).open(&full)?;
-        let mut out = Self { root: root.to_owned(), root_lease, parents, file, full,
+        let (file,shared_source)=if shared{
+            let guard=crate::upload_source::StableUploadSource::open(&full)?;
+            // The common legacy key is unpadded; qualification's existing
+            // Win32 ID uses fixed-width hex. Bind the actual reader's full
+            // native identity below rather than comparing textual dialects.
+            ensure!(guard.len()==size&&guard.cached_ordinary_native_id().is_some(),
+                "shared processor source identity or extent changed");
+            // The long-lived common guard owns only an attribute handle. A
+            // data reader exists only for the actual bounded reads, never the
+            // transport wait or metadata/codec qualification outside them.
+            (None,Some(guard))
+        }else{
+            let file=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|NO_RECALL).open(&full)?;
+            (Some(file),None)
+        };
+        let mut out = Self { root: root.to_owned(), root_lease, parents, file, shared_source, full,
             relative: relative.to_owned(), id, size, hash: String::new() };
-        out.hash=out.read_exact_inner(false)?.1;out.verify()?;
+        // read_exact_inner already performs both shared generation fences.
+        out.hash=out.read_exact_inner(false)?.1;
+        if !shared{out.verify()?;}
         Ok(out)
     }
     fn check_identity(&self) -> Result<()> {
+        if let Some(guard)=self.shared_source.as_ref(){guard.verify_unchanged()?;}
         self.root_lease.verify()?;
         for (p, f, id) in &self.parents {
             resident(&security::ordinary(p, true)?)?;
@@ -128,18 +153,30 @@ impl HeldProcessorSource {
                 "processor source ancestor changed");
         }
         let m = security::ordinary(&self.full, false)?; resident(&m)?;
-        let h = self.file.metadata()?; resident(&h)?;
-        ensure!(m.len() == self.size && h.len() == self.size && self.full.canonicalize()? == self.full &&
-            self.full.starts_with(&self.root) && security::locked_id(&self.file)? == self.id &&
-            security::identity(&self.full, false)? == self.id, "processor source identity or extent changed");
-        security::locked_path_matches(&self.file, &self.full)?;
+        ensure!(m.len()==self.size&&self.full.canonicalize()?==self.full&&self.full.starts_with(&self.root)
+            &&security::identity(&self.full,false)?==self.id,"processor source identity or extent changed");
+        if let Some(file)=self.file.as_ref(){
+            let h=file.metadata()?;resident(&h)?;
+            ensure!(h.len()==self.size&&security::locked_id(file)?==self.id,"held processor source changed");
+            security::locked_path_matches(file,&self.full)?;
+        }else{
+            self.shared_source.as_ref().context("shared processor source guard missing")?.verify_unchanged()?;
+        }
         Ok(())
+    }
+    fn source_reader(&self)->Result<File>{
+        if let Some(guard)=self.shared_source.as_ref(){
+            let file=guard.open_reader()?;
+            ensure!(guard.cached_ordinary_native_id().as_deref()==Some(security::full_file_identity_handle(&file)?.as_str())
+                &&security::locked_id(&file)?==self.id&&file.metadata()?.len()==self.size,"shared processor actual reader identity changed");
+            security::locked_path_matches(&file,&self.full)?;Ok(file)
+        }else{Ok(self.file.as_ref().context("held processor data handle missing")?.try_clone()?)}
     }
     fn read_exact_inner(&self, collect: bool) -> Result<(Option<Vec<u8>>,String)> {
         self.check_identity()?;
         ensure!(!collect || self.size <= MAX_RECORD as u64, "processor Pack record exceeds bound");
         let mut data = collect.then(|| Vec::with_capacity(self.size as usize));
-        let mut file = self.file.try_clone()?;
+        let mut file = self.source_reader()?;
         file.seek(SeekFrom::Start(0))?;
         let mut h = blake3::Hasher::new();
         let mut buf = [0u8;64*1024];

@@ -5,7 +5,7 @@
 //! never recompresses or derives the Split decision from logical size.
 use super::*;
 use serde::{Deserialize,Serialize};
-use std::io::Write;
+#[cfg(test)] use std::io::Write;
 use wps365_sdk::transform::{self,CompressModeV2,DecodeStageLimits,ExpectedLogical,
     RcloneObjectMetadata,RCLONE_COMPRESS_MODE_ZSTD,RCLONE_COMPRESS_MIN_RATIO};
 
@@ -66,34 +66,47 @@ impl ZstdSplitWireRecipeV2{
         Ok(config)
     }
 }
-/// Owns a no-write/no-delete lease over the exact copied SDK output, its
+/// Owns a protected read lease over the exact directly encoded output, its
 /// enclosing private root and same held logical source. No remote authority.
 pub(crate) struct HeldZstdSplitStageV2<'s>{
-    source:&'s HeldProcessorSource,root:PathBuf,lease:RootLease,path:PathBuf,file:File,id:String,
+    source:&'s HeldProcessorSource,root:PathBuf,lease:RootLease,path:PathBuf,file:File,id:String,full_id:String,
     recipe:ZstdSplitWireRecipeV2,metadata:Vec<u8>,
 }
-fn checked_stage_hash(file:&File,path:&Path,id:&str,bytes:u64)->Result<String>{
+fn checked_stage_hash(file:&File,path:&Path,id:&str,full_id:&str,bytes:u64)->Result<String>{
     let named=security::ordinary(path,false)?;let held=file.metadata()?;
     resident(&named)?;resident(&held)?;
     security::private_file_locked(file)?;security::locked_path_matches(file,path)?;
     ensure!(bytes>0&&bytes<=MAX_STORED&&named.len()==bytes&&held.len()==bytes
-        &&security::identity(path,false)?==id&&security::locked_id(file)?==id,
+        &&security::identity(path,false)?==id&&security::locked_id(file)?==id&&security::full_file_identity_handle(file)?==full_id,
         "v2 Zstd staged primary identity or extent changed");
     let mut reader=file.try_clone()?;reader.seek(SeekFrom::Start(0))?;
     let mut hash=blake3::Hasher::new();let mut left=bytes;let mut buf=[0u8;64*1024];
     while left>0{let want=left.min(buf.len() as u64) as usize;reader.read_exact(&mut buf[..want])?;
         hash.update(&buf[..want]);left-=want as u64;}
     ensure!(reader.read(&mut buf[..1])?==0&&file.metadata()?.len()==bytes
-        &&security::locked_id(file)?==id&&security::identity(path,false)?==id,
+        &&security::locked_id(file)?==id&&security::identity(path,false)?==id&&security::full_file_identity_handle(file)?==full_id,
         "v2 Zstd staged primary EOF or identity changed");
     security::locked_path_matches(file,path)?;Ok(hash.finalize().to_hex().to_string())
+}
+// Cleanup only the exact CREATE_NEW candidate while the original write/delete
+// handle is still held. Unknown ownership, root or post-delete state is HOLD.
+fn discard_owned_attempt(out:File,path:&Path,id:&str,full_id:&str,lease:&RootLease)->Result<()>{
+    lease.verify()?;security::private_file_locked(&out)?;security::locked_path_matches(&out,path)?;
+    ensure!(security::locked_id(&out)?==id&&security::full_file_identity_handle(&out)?==full_id,
+        "v2 Zstd rejected candidate identity differs; retain");
+    security::delete_locked(&out)?;drop(out);lease.verify()?;
+    ensure!(fs::symlink_metadata(path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "v2 Zstd rejected candidate cleanup unknown; retain");Ok(())
 }
 impl<'s> HeldZstdSplitStageV2<'s>{
     /// The caller supplies an explicitly fresh, canonical, private, disjoint
     /// scratch directory. All role paths are checked BEFORE encoder staging.
     /// Negative mode/threshold outcomes leave no provider/durable state.
     pub(in crate::direct) fn prepare(source:&'s HeldProcessorSource,root:&Path,excluded:&[&Path],setting:SplitSettingV2)->Result<Self>{
-        source.verify()?;
+        // No deny-write/delete source admission for this compressed route.
+        // The SDK pins and verifies the logical digest during its only encode.
+        ensure!(source.shared_source.is_some(),"v2 Zstd requires shared source admission");
+        source.check_identity()?;
         let canonical=root.canonicalize()?;ensure!(canonical==root,"v2 Zstd stage requires canonical path");
         let lease=RootLease::open(root)?;
         let mut disjoint=vec![source.root()];disjoint.extend_from_slice(excluded);
@@ -105,72 +118,65 @@ impl<'s> HeldZstdSplitStageV2<'s>{
             if role.is_dir(){ensure!(security::identity(root,true)?!=security::identity(&role,true)?,"v2 Zstd stage aliases protected role");}
         }
         ensure!(fs::read_dir(root)?.next().is_none(),"v2 Zstd stage must be fresh empty");
-        let required=source.size().checked_mul(3).and_then(|n|n.checked_add(96*1024*1024))
+        let stage_limit=source.size().checked_add(32*1024*1024).context("v2 Zstd stage bound")?.min(MAX_STORED);
+        let required=stage_limit.checked_add(96*1024*1024)
             .and_then(|n|n.checked_add(LargeScaleLimits::standard_large().reserve_free_disk_bytes))
             .context("v2 Zstd stage disk budget overflow")?;
         ensure!(fs2::available_space(root)? >= required,"v2 Zstd staging disk budget HOLD");
         let logical_leaf=source.relative().rsplit('/').next().context("v2 Zstd logical leaf")?;
-        let mut reader=source.file.try_clone()?;reader.seek(SeekFrom::Start(0))?;
+        let SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,part_bytes,threshold_bytes}=setting
+            else{anyhow::bail!("v2 Zstd Split requires explicit rclone configuration")};
+        ensure!(part_bytes>0&&threshold_bytes>=part_bytes,"v2 Zstd Split configuration refused");
+
         let expected=ExpectedLogical{len:source.size(),blake3:*blake3::Hash::from_hex(source.hash())?.as_bytes()};
-        let bounds=DecodeStageLimits{max_plain:MAX_SOURCE,max_stored:MAX_STORED,max_metadata:MAX_METADATA};
-        let pair=transform::encode_rclone_pair_large_to_private_stage(logical_leaf,&mut reader,expected,
-            CompressModeV2::Zstd,LEVEL,bounds,root)?;
-        source.verify()?;lease.verify()?;
-        if pair.metadata_struct.mode!=RCLONE_COMPRESS_MODE_ZSTD{
-            // The SDK owns its temporary file. Negative prequalification can
-            // use scratch I/O, but no retained stage/provider/durable owner.
-            // Never remove an unexpected path or mask failed owned cleanup.
-            drop(pair);source.verify()?;lease.verify()?;
-            ensure!(fs::read_dir(root)?.next().is_none(),"v2 Zstd prequalification temporary stage cleanup HOLD");
-            anyhow::bail!("v2 Zstd encoder selected uncompressed mode; HOLD no raw fallback");
-        }
-        let SplitSettingV2::Configured{part_bytes,threshold_bytes,..}=setting
-            else{anyhow::bail!("v2 Zstd Split requires explicit configuration")};
-        if part_bytes==0||pair.data_len<=threshold_bytes||pair.data_len<=part_bytes{
-            drop(pair);source.verify()?;lease.verify()?;
-            ensure!(fs::read_dir(root)?.next().is_none(),"v2 Zstd prequalification temporary stage cleanup HOLD");
-            anyhow::bail!("v2 Zstd measured compressed primary below Split threshold; HOLD");
-        }
-        let metadata=pair.metadata.clone();
-        ensure!(metadata.len()<=MAX_METADATA&&serde_json::to_vec(&pair.metadata_struct)?==metadata
-            &&u64::try_from(pair.metadata_struct.size)?==source.size(),"v2 Zstd canonical sidecar mismatch");
-        let recipe=ZstdSplitWireRecipeV2{scheme:SCHEME.into(),level:LEVEL,actual_mode:pair.metadata_struct.mode,
-            wire_name:pair.data_name.clone(),wire_bytes:pair.data_len,
-            wire_blake3:blake3::Hash::from_bytes(pair.data_blake3).to_hex().to_string(),
-            primary_parts:(1+(pair.data_len-1)/part_bytes).try_into()?,sidecar_name:pair.metadata_name.clone(),
-            sidecar_bytes:metadata.len() as u64,sidecar_blake3:blake3::hash(&metadata).to_hex().to_string()};
-        recipe.validate_for(setting,source.size(),logical_leaf)?;
-        // SDK owns the RW NamedTempFile. A second read/share-READ lease
-        // cannot be assumed compatible while that writer is open on Windows.
-        // Copy only its independently sealed output into our exact private
-        // CREATE_NEW leaf; lock that physical ID after the writer closes.
-        let sdk_path=pair.data_path();ensure!(sdk_path.parent()==Some(root),"v2 Zstd SDK stage escaped");
-        let mut it=fs::read_dir(root)?;let sole=it.next().context("v2 Zstd SDK output missing")??;
-        ensure!(sole.path()==sdk_path&&it.next().is_none(),"v2 Zstd stage census differs");
-        let sdk_meta=security::ordinary(sdk_path,false)?;resident(&sdk_meta)?;
-        ensure!(sdk_meta.len()==recipe.wire_bytes,"v2 Zstd SDK output extent changed");
-        let sdk_file=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|2|4)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|NO_RECALL).open(sdk_path)?;
-        security::locked_path_matches(&sdk_file,sdk_path)?;
-        let sdk_id=security::locked_id(&sdk_file)?;
-        ensure!(sdk_id==security::identity(sdk_path,false)?,"v2 Zstd SDK output identity changed");
+        let bounds=DecodeStageLimits{max_plain:MAX_SOURCE,max_stored:stage_limit,max_metadata:MAX_METADATA};
+        // Exactly one private payload inode, qualified before the first byte.
+        // The shared SDK encoder writes its actual compressed representation
+        // straight here and never builds a NamedTempFile or raw fallback.
         let path=root.join(LEAF);let mut out=security::create_direct_processor_zstd_stage_child(&path)?;
         security::private_file_locked(&out)?;security::locked_path_matches(&out,&path)?;
         let id=security::locked_id(&out)?;
-        let mut input=sdk_file;let mut hasher=blake3::Hasher::new();let mut left=recipe.wire_bytes;
-        let mut buf=[0u8;64*1024];
-        while left>0{let n=left.min(buf.len() as u64) as usize;input.read_exact(&mut buf[..n])?;
-            out.write_all(&buf[..n])?;hasher.update(&buf[..n]);left-=n as u64;}
-        ensure!(input.read(&mut buf[..1])?==0&&input.metadata()?.len()==recipe.wire_bytes
-            &&security::locked_id(&input)?==sdk_id&&security::identity(sdk_path,false)?==sdk_id
-            &&hasher.finalize().to_hex().as_str()==recipe.wire_blake3,
-            "v2 Zstd copied SDK output failed exact digest/EOF");
-        out.sync_all()?;ensure!(out.metadata()?.len()==recipe.wire_bytes&&security::locked_id(&out)?==id,
-            "v2 Zstd stage writer identity changed");
-        drop(out);drop(input);drop(pair);lease.verify()?;
+        let full_id=security::full_file_identity_handle(&out)?;
+        ensure!(out.metadata()?.len()==0,"v2 Zstd candidate not fresh");
+        let encoded=(||->Result<(ZstdSplitWireRecipeV2,Vec<u8>)>{
+            let mut reader=source.source_reader()?;
+            let pair=transform::encode_rclone_pair_large_qualified_to_writer(logical_leaf,&mut reader,expected,
+                CompressModeV2::Zstd,LEVEL,bounds,&mut out)?
+                .context("v2 Zstd encoder selected uncompressed/unrepresentable mode; HOLD no raw fallback")?;
+            drop(reader); // no data reader across output fsync, verification or transport wait
+            source.check_identity()?;lease.verify()?;
+            ensure!(pair.metadata_struct.mode==RCLONE_COMPRESS_MODE_ZSTD
+                &&pair.data_len>threshold_bytes&&pair.data_len>part_bytes,
+                "v2 Zstd measured compressed primary below Split threshold; HOLD");
+            let metadata=pair.metadata;
+            ensure!(metadata.len()<=MAX_METADATA&&serde_json::to_vec(&pair.metadata_struct)?==metadata
+                &&u64::try_from(pair.metadata_struct.size)?==source.size(),"v2 Zstd canonical sidecar mismatch");
+            let recipe=ZstdSplitWireRecipeV2{scheme:SCHEME.into(),level:LEVEL,actual_mode:pair.metadata_struct.mode,
+                wire_name:pair.data_name,wire_bytes:pair.data_len,
+                wire_blake3:blake3::Hash::from_bytes(pair.data_blake3).to_hex().to_string(),
+                primary_parts:(1+(pair.data_len-1)/part_bytes).try_into()?,sidecar_name:pair.metadata_name,
+                sidecar_bytes:metadata.len() as u64,sidecar_blake3:blake3::hash(&metadata).to_hex().to_string()};
+            recipe.validate_for(setting,source.size(),logical_leaf)?;
+            out.sync_all()?;security::private_file_locked(&out)?;security::locked_path_matches(&out,&path)?;
+            ensure!(out.metadata()?.len()==recipe.wire_bytes&&security::locked_id(&out)?==id
+                &&security::full_file_identity_handle(&out)?==full_id,"v2 Zstd writer identity or extent changed");
+            source.check_identity()?;lease.verify()?;Ok((recipe,metadata))
+        })();
+        let(recipe,metadata)=match encoded{
+            Ok(pair)=>pair,
+            Err(err)=>{
+                discard_owned_attempt(out,&path,&id,&full_id,&lease)
+                    .with_context(||format!("v2 Zstd refused ({err:#}); exact attempt cleanup HOLD"))?;
+                return Err(err)
+            }
+        };
+        // No copy: the same final candidate changes from exclusive writer
+        // to a read-only/no-write-delete private lease. Unknown substitution,
+        // sharing conflict or first independent B3 mismatch retains evidence.
+        drop(out);lease.verify()?;
         let file=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|NO_RECALL).open(&path)?;
-        let stage=Self{source,root:root.to_owned(),lease,path,file,id,recipe,metadata};
+        let stage=Self{source,root:root.to_owned(),lease,path,file,id,full_id,recipe,metadata};
         stage.verify()?;Ok(stage)
     }
     pub(in crate::direct) fn verify_held_source(&self,source:&HeldProcessorSource)->Result<()>{
@@ -190,7 +196,7 @@ impl<'s> HeldZstdSplitStageV2<'s>{
         self.source.verify()?;self.lease.verify()?;
         let mut it=fs::read_dir(&self.root)?;let sole=it.next().context("v2 Zstd retained output missing")??;
         ensure!(sole.path()==self.path&&it.next().is_none(),"v2 Zstd retained stage census differs");
-        ensure!(checked_stage_hash(&self.file,&self.path,&self.id,self.recipe.wire_bytes)?==self.recipe.wire_blake3
+        ensure!(checked_stage_hash(&self.file,&self.path,&self.id,&self.full_id,self.recipe.wire_bytes)?==self.recipe.wire_blake3
             &&self.metadata.len() as u64==self.recipe.sidecar_bytes
             &&blake3::hash(&self.metadata).to_hex().as_str()==self.recipe.sidecar_blake3,
             "v2 Zstd retained exact pair differs");
@@ -235,4 +241,79 @@ fn zstd_v2_recipe_geometry_requires_actual_mode_primary_and_bounded_sidecar()->R
     ]{assert!(refused.validate_for(setting,12*M,"owned.bin").is_err());}
     assert!(recipe.validate_for(setting,12*M,"other.bin").is_err());
     Ok(())
+}
+
+#[cfg(test)]
+fn owned_zstd_fixture_roots()->Result<(tempfile::TempDir,PathBuf,PathBuf)>{
+    let base=tempfile::tempdir()?;let canonical=base.path().canonicalize()?;
+    let source=canonical.join("source");let stage=canonical.join("stage");
+    crate::explorer_joint_v3_publisher::create_private_dir(&source)?;
+    crate::explorer_joint_v3_publisher::create_private_dir(&stage)?;
+    Ok((base,source.canonicalize()?,stage.canonicalize()?))
+}
+#[cfg(test)]
+fn owned_zstd_setting()->SplitSettingV2{
+    SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes:4*1024*1024,part_bytes:4*1024*1024}
+}
+#[cfg(test)]
+#[test]
+fn zstd_v2_refused_threshold_and_changed_shared_source_do_not_leave_payload()->Result<()>{
+    let(_base,root,stage)=owned_zstd_fixture_roots()?;let path=root.join("owned.bin");
+    let mut file=File::options().write(true).create_new(true).open(&path)?;
+    let block=vec![0u8;1024*1024];for _ in 0..8{file.write_all(&block)?;}file.sync_all()?;drop(file);
+    let held=HeldProcessorSource::capture_shared(&root,"owned.bin",&Selection::All,false)?;
+    let error=HeldZstdSplitStageV2::prepare(&held,&stage,&[],owned_zstd_setting()).err().context("threshold must HOLD")?;
+    ensure!(format!("{error:#}").contains("below Split threshold"),"unexpected strict threshold error: {error:#}");
+    assert_eq!(fs::read_dir(&stage)?.count(),0);held.verify()?;
+    // A real external writer can open while our shared source is admitted.
+    let mut other=OpenOptions::new().write(true).share_mode(0).open(&path)?;other.write_all(b"changed")?;other.sync_all()?;drop(other);
+    assert!(HeldZstdSplitStageV2::prepare(&held,&stage,&[],owned_zstd_setting()).is_err());
+    assert_eq!(fs::read_dir(&stage)?.count(),0);Ok(())
+}
+#[cfg(test)]
+#[test]
+#[ignore="explicit owned 512 MiB native source/output stage profile"]
+fn zstd_v2_single_512_mib_owned_primary_identity_and_shared_source()->Result<()>{
+    use std::sync::atomic::{AtomicBool,Ordering};
+    const M:u64=1024*1024;const N:u64=512*M;
+    let(_base,root,stage_root)=owned_zstd_fixture_roots()?;let path=root.join("owned.bin");
+    let mut output=File::options().write(true).create_new(true).open(&path)?;
+    let mut seed=blake3::Hasher::new();seed.update(b"owned strict Zstd 512 MiB mixed data");let mut random=seed.finalize_xof();
+    let mut block=vec![0u8;M as usize];let mut expected=blake3::Hasher::new();
+    for _ in 0..N/M{random.fill(&mut block[..M as usize/2]);output.write_all(&block)?;expected.update(&block);}
+    output.sync_all()?;drop(output);let expected=*expected.finalize().as_bytes();
+    let source=HeldProcessorSource::capture_shared(&root,"owned.bin",&Selection::All,false)?;
+    let original=security::full_file_identity_handle(&source.source_reader()?)?;
+    assert_eq!(source.hash(),blake3::Hash::from_bytes(expected).to_hex().as_str());
+    let stop=AtomicBool::new(false);
+    let(stage_result,census)=std::thread::scope(|scope|{
+        let sample=scope.spawn(||->Result<(usize,usize,u64)>{
+            let(mut samples,mut max_files,mut peak)=(0,0,0);
+            loop{
+                ensure!(fs::read_dir(&root)?.count()==1,"unexpected additional source object");
+                let mut files=0;let mut bytes=0;
+                for e in fs::read_dir(&stage_root)?{let e=e?;ensure!(e.file_name()==LEAF,"unexpected SDK/intermediate leaf");
+                    let meta=e.metadata()?;ensure!(meta.is_file(),"unexpected stage member");files+=1;bytes+=meta.len();}
+                ensure!(files<=1,"multiple complete physical stages");samples+=1;max_files=max_files.max(files);peak=peak.max(bytes);
+                if stop.load(Ordering::Acquire){break}std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok((samples,max_files,peak))
+        });
+        let stage=HeldZstdSplitStageV2::prepare(&source,&stage_root,&[],owned_zstd_setting());
+        stop.store(true,Ordering::Release);(stage,sample.join())
+    });
+    let stage=stage_result?;let(samples,max_files,peak)=census.map_err(|_|anyhow::anyhow!("stage census thread failed"))??;
+    assert!(samples>=2&&max_files==1&&peak>=stage.recipe.wire_bytes());
+    assert_eq!(security::full_file_identity_handle(&stage.file)?,stage.full_id);
+    assert_eq!(security::full_file_identity_handle(&source.source_reader()?)?,original);
+    assert_ne!(stage.full_id,original);assert_eq!(fs::read_dir(&stage_root)?.count(),1);
+    let verified=transform::decode_native_blake3_pair_streaming(stage.recipe.wire_name(),stage.reader()?,stage.recipe.wire_bytes(),
+        stage.metadata(),ExpectedLogical{len:N,blake3:expected},DecodeStageLimits{max_plain:N,max_stored:MAX_STORED,max_metadata:MAX_METADATA},std::io::sink())?;
+    assert_eq!(verified,(N,expected));
+    eprintln!("owned 512 MiB logical={N} stored={} source_full_id={} receiving_and_final_full_id={} peak_owned_stage_bytes={peak} census_samples={samples} peak_stage_files={max_files}",stage.recipe.wire_bytes(),original,stage.full_id);
+    // Source is never deny-write/delete locked by the qualification stage.
+    // Same-length external edit succeeds and invalidates the exact receipt.
+    let mut writer=OpenOptions::new().write(true).share_mode(0).open(&path)?;writer.write_all(b"external edit")?;writer.sync_all()?;drop(writer);
+    assert!(stage.verify().is_err());assert_eq!(fs::read_dir(&stage_root)?.count(),1);
+    drop(stage);drop(source);Ok(())
 }

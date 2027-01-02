@@ -181,7 +181,8 @@ fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_s
         let selected=if crypt{route_crypt_split(&local_policy,&local_split,&local_binding,f)?}else if zstd.is_some(){route_zstd_split(&local_policy,&local_split,&local_binding,f)?}else{route(&local_policy,&local_split,&local_binding,f)?};
         let Some(layout)=selected else{held.push(f.relative.clone());continue};
         total=total.checked_add(f.size).context("processor pass size overflow")?;ensure!(total<=2*MAX_SOURCE,"processor first-pass byte limit");
-        let source=HeldProcessorSource::capture(&root,&f.relative,&selection,false)?;
+        let source=if zstd.is_some(){HeldProcessorSource::capture_shared(&root,&f.relative,&selection,false)?}
+            else{HeldProcessorSource::capture(&root,&f.relative,&selection,false)?};
         ensure!(source.size()==f.size&&source.physical_id()==f.id,"processor source changed after census");
         match layout{Layout::Pack=>pack.entry(f.relative.rsplit_once('/').map_or("",|(p,_)|p).to_owned()).or_default().push(source),Layout::Split=>split.push(source)}
     }
