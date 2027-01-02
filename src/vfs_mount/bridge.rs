@@ -1114,7 +1114,11 @@ mod tests {
     #[cfg(windows)]
     fn http_fixture_block(i:u64)->Vec<u8>{
         let mut block=vec![0u8;1024*1024];
-        for (j,b) in block.iter_mut().enumerate(){*b=(j%251) as u8;}
+        // The actual adaptive sampler intentionally measures byte entropy,
+        // not periodicity. A uniform 251-symbol pattern exceeded its 7.5-bit
+        // gate and exercised crypt-only. Use a low-entropy, still varying
+        // deterministic payload to exercise the combined zstd+crypt route.
+        for (j,b) in block.iter_mut().enumerate(){*b=(j%31) as u8;}
         block[..8].copy_from_slice(&i.to_le_bytes());block
     }
     #[cfg(windows)]
@@ -1152,9 +1156,9 @@ mod tests {
             fn flush(&mut self)->std::io::Result<()>{Ok(())}
         }
         let mut output=Digest(std::io::sink(),blake3::Hasher::new());
-        let (decoded,_)=crate::storage_transforms::decode_any_reader_with_logical_limit(
+        let (decoded,codec)=crate::storage_transforms::decode_any_reader_with_logical_limit(
             core.transforms.as_deref(),"payload.bin",None,cloudsync_transfer_io::file::input(&file)?,rows.7,&mut output,Some(n))?;
-        assert_eq!(decoded,n);assert_eq!(output.1.finalize().to_hex().as_str(),expected);
+        assert_eq!(codec,"zstd+crypt");assert_eq!(decoded,n);assert_eq!(output.1.finalize().to_hex().as_str(),expected);
         // Transformed overwrite is still unqualified; a foreign target must
         // stay unchanged without even polling the body stream.
         std::fs::write(root.join("foreign.bin"),b"foreign")?;
