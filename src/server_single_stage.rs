@@ -6,15 +6,14 @@
 use anyhow::{ensure,Context,Result};
 #[cfg(test)] use anyhow::bail;
 #[cfg(test)] use rusqlite::{Connection,OptionalExtension};
-use serde::{Serialize,Deserialize};
+#[cfg(test)] use serde::{Serialize,Deserialize};
 use std::{fs::{self,File,OpenOptions},path::{Path,PathBuf},os::windows::fs::OpenOptionsExt};
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,DELETE,FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
 use crate::{managed_local_security as security,upload_source::StableUploadSource};
 
-#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(deny_unknown_fields)]
-struct Witness{physical:String,size:u64,digest:String,acl:String}
+pub(crate) use super::server_single_stage_intent::NewCreateIntent;
+use super::server_single_stage_intent::Witness;
 #[cfg(test)]
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -299,45 +298,12 @@ mod tests{
         Ok(())
     }
 }
-// Production candidate for a new, previously absent native Server file.
-// This type is persisted inside Index's tagged Pending, not a side marker.
-// The existing receipt+index transaction settles it after verified move.
-#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NewCreateIntent{
-    version:u32,upload_id:String,target:String,root:String,root_id:String,
-    work_id:String,parent_chain:Vec<(String,String)>,source:Witness,
-    // Legacy v2 pending records predate state DB ownership. Their absent
-    // field has canonical old serialization; new writes always set Some.
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    source_owner:Option<super::server_upload_state::StageOwner>,
-}
 impl NewCreateIntent{
-    fn stage_name(&self)->String{format!("single-stage-v2-{}",self.upload_id)}
-    pub(crate) fn validate_receipt(&self,m:&crate::index::Mutation)->Result<()>{
-        ensure!(self.version==2&&crate::model::valid_hash(&m.id)&&self.upload_id==m.id&&self.target==m.path&&
-            m.entry.kind=="file"&&m.entry.valid()&&self.source.size==m.entry.size&&self.source.digest==m.entry.hash&&
-            !self.root.is_empty()&&!self.root_id.is_empty()&&!self.work_id.is_empty()&&!self.source.physical.is_empty()&&!self.source.acl.is_empty(),
-            "invalid v2 create receipt binding");
-        Ok(())
-    }
-    fn upload_name(&self)->String{format!("upload-{}",self.upload_id)}
     fn verify_owner(&self,file:&File)->Result<()>{
         ensure!(security::locked_id(file)?==self.source.physical&&
             security::acl_fingerprint_handle(file)?==self.source.acl&&file.metadata()?.len()==self.source.size,
             "v2 publication owner or length differs");
         if let Some(owner)=&self.source_owner{owner.verify(file)?;}
-        Ok(())
-    }
-    pub(crate) fn validate(&self,p:&crate::index::Pending)->Result<()>{
-        let m=p.mutation.as_ref().context("v2 creation mutation missing")?;
-        ensure!(self.version==2&&crate::model::valid_hash(&self.upload_id)&&self.upload_id==m.id&&
-            self.target==m.path&&self.target==p.apply.path&&self.stage_name()==p.apply.stage&&p.apply.backup.is_empty()&&
-            !p.apply.old.exists()&&p.apply.new.kind=="file"&&p.apply.new==m.entry&&
-            self.source.size==m.entry.size&&self.source.digest==m.entry.hash&&
-            !self.root.is_empty()&&!self.root_id.is_empty()&&!self.work_id.is_empty()&&
-            !self.parent_chain.is_empty()&&self.parent_chain.len()<=256&&!self.source.physical.is_empty()&&
-            !self.source.acl.is_empty(),"invalid v2 absent-create binding");
         Ok(())
     }
     fn paths(&self,w:&crate::model::Workspace)->Result<(PathBuf,PathBuf)>{

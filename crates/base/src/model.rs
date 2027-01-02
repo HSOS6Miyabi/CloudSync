@@ -1354,6 +1354,7 @@ impl ScopedUploadStage {
         }
         #[cfg(unix)] {
             use std::os::unix::fs::OpenOptionsExt;
+            if create_new { opts.mode(0o644); }
             opts.custom_flags(libc::O_NOFOLLOW);
         }
         #[cfg(windows)]
@@ -1786,6 +1787,15 @@ impl Workspace {
             // The pending Apply already binds this deterministic history ID.
             // Verify/copy the old bytes before any original pathname mutation.
             ensure!(!a.old.file_key.is_empty(),"history source identity was not journaled");
+            #[cfg(unix)]
+            if std::env::var_os("CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2").is_some(){
+                // Strict single-stage mode never falls back to full-file
+                // independent_history_copy on Unix; callers must qualify and
+                // use unix_native_retirement or HOLD explicitly.
+                return Err(unix_native_retirement::UnixOverwriteHoldError(
+                    unix_native_retirement::UnixOverwriteHoldReason::NoAtomicTargetIdentityCas,
+                ).into());
+            }
             if before.kind=="file"{
                 ensure!(!backup.exists(),"retired version already exists");
                 #[cfg(windows)]
@@ -2322,4 +2332,1541 @@ fn saved_seed_only_owner_holds_directory_and_lock_names_until_drop()->Result<()>
         }
     }
     Ok(())
+}
+
+/// Unix existing-target overwrite, deletion, and in-place history retirement
+/// qualification gate and durable `(dev, ino)` recovery state machine.
+///
+/// Ordinary Unix user directories cannot prove OS-enforced atomic
+/// target-identity CAS or absence of external same-UID writers/mmaps: neither
+/// advisory `flock`, same UID, `0o700` mode, plain `rename`, nor CoW proves
+/// immutable history or atomic target-version CAS. Those workspaces MUST HOLD
+/// without falling back to full-file copies (`independent_history_copy`).
+///
+/// When a dedicated server namespace IS explicitly qualified by OS boundary
+/// (`UnixTargetIsolation::DedicatedNamespaceQualified`), this module executes
+/// zero-copy descriptor-relative `renameat2(RENAME_NOREPLACE)` /
+/// `renameatx_np(RENAME_EXCL)` retirement and publication bound to the shared
+/// `ReplacementJournal` (`state.db`), preserving exact `(dev, ino)` identities
+/// and verifying full BLAKE3 readback at every commit boundary.
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod unix_native_retirement {
+    use super::{digest, valid_hash, valid_path, Entry, Workspace};
+    use crate::native_replacement_journal::{Phase, ReplacementJournal};
+    use crate::rename::rename_no_replace_at;
+    use anyhow::{bail, ensure, Context, Result};
+    use serde::{Deserialize, Serialize};
+    use std::{
+        ffi::CString,
+        fmt,
+        fs::{File, Metadata, OpenOptions, Permissions},
+        io::ErrorKind,
+        mem::MaybeUninit,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{
+                ffi::OsStrExt,
+                fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            },
+        },
+        path::{Component, Path},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum UnixTargetIsolation {
+        /// Standard shared-UID Unix workspace. Advisory `flock`, same UID,
+        /// `0o700` mode, plain `rename`, and CoW do NOT prove atomic
+        /// target-identity CAS or exclude open same-UID writers/mmaps.
+        /// Qualification MUST return `Hold(NoAtomicTargetIdentityCas)`.
+        OrdinarySharedUid,
+        /// Explicitly qualified dedicated server namespace where OS isolation
+        /// (dedicated service UID / mount namespace / isolated test harness)
+        /// excludes external same-UID writers and mmaps.
+        DedicatedNamespaceQualified,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum UnixOverwriteHoldReason {
+        UnsupportedNoClobberRename,
+        NoAtomicTargetIdentityCas,
+        CrossVolume { work_dev: u64, target_dev: u64 },
+        UnqualifiedParent { detail: String },
+        ForeignOrMultiLinkedTarget { detail: String },
+        NonEmptyDirectory,
+        TargetChangedOrWriterActive { detail: String },
+    }
+
+    impl fmt::Display for UnixOverwriteHoldReason {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::UnsupportedNoClobberRename => f.write_str(
+                    "Unix in-place retirement HOLD: OS lacks atomic descriptor-relative no-clobber rename",
+                ),
+                Self::NoAtomicTargetIdentityCas => f.write_str(
+                    "Unix in-place retirement HOLD: ordinary shared-UID directory cannot prove OS-enforced atomic target-identity CAS or writer/mmap isolation; refusing full-file copy fallback",
+                ),
+                Self::CrossVolume { work_dev, target_dev } => write!(
+                    f,
+                    "Unix in-place retirement HOLD: cross-volume staging/target (work_dev={work_dev}, target_dev={target_dev})"
+                ),
+                Self::UnqualifiedParent { detail } => {
+                    write!(f, "Unix in-place retirement HOLD: unqualified parent ({detail})")
+                }
+                Self::ForeignOrMultiLinkedTarget { detail } => {
+                    write!(f, "Unix in-place retirement HOLD: foreign/symlink/hardlinked target ({detail})")
+                }
+                Self::NonEmptyDirectory => f.write_str(
+                    "Unix in-place retirement HOLD: target is a non-empty directory",
+                ),
+                Self::TargetChangedOrWriterActive { detail } => {
+                    write!(f, "Unix in-place retirement HOLD: target changed or active writer ({detail})")
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct UnixOverwriteHoldError(pub UnixOverwriteHoldReason);
+
+    impl fmt::Display for UnixOverwriteHoldError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl std::error::Error for UnixOverwriteHoldError {}
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum UnixOverwriteQualification {
+        Qualified {
+            work_dev: u64,
+            target_dev: u64,
+            target_ino: u64,
+            target_nlink: u64,
+        },
+        Hold(UnixOverwriteHoldReason),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct UnixInodeWitness {
+        pub dev: u64,
+        pub ino: u64,
+        pub uid: u32,
+        pub gid: u32,
+        pub mode: u32,
+        pub size: u64,
+        pub b3: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct UnixRetirementIntent {
+        pub version: u32,
+        pub op: String,
+        pub target: String,
+        pub root: String,
+        pub root_id: String,
+        pub work_id: String,
+        pub parent_chain: Vec<(String, String)>,
+        pub old: UnixInodeWitness,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub new: Option<UnixInodeWitness>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stage_leaf: Option<String>,
+        pub quarantine_leaf: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub history_leaf: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct UnixRetirementReceipt {
+        pub intent_b3: String,
+        pub op: String,
+        pub target: String,
+        pub old_dev: u64,
+        pub old_ino: u64,
+        pub old_b3: String,
+        pub old_size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub archived_leaf: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub new_dev: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub new_ino: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub new_b3: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub new_size: Option<u64>,
+    }
+
+    fn native_dir_id(m: &Metadata) -> Result<String> {
+        ensure!(m.ino() != 0, "Unix directory native identity unavailable");
+        Ok(format!("{}:{}", m.dev(), m.ino()))
+    }
+
+    fn check_owned_dir(file: &File) -> Result<String> {
+        let m = file.metadata()?;
+        ensure!(
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+            "Unix directory must be owned by current euid and not writable by group/other"
+        );
+        native_dir_id(&m)
+    }
+
+    fn open_dir(path: &Path) -> Result<File> {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        check_owned_dir(&f)?;
+        Ok(f)
+    }
+
+    fn valid_leaf(name: &std::ffi::OsStr) -> Result<CString> {
+        let raw = name.as_bytes();
+        ensure!(
+            !raw.is_empty() && raw != b"." && raw != b".." && !raw.contains(&b'/'),
+            "Unix retirement leaf escaped scope"
+        );
+        Ok(CString::new(raw)?)
+    }
+
+    fn open_at(dir: &File, name: &CString, flags: libc::c_int) -> Result<Option<File>> {
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            return Ok(Some(unsafe { File::from_raw_fd(fd) }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(err.into())
+        }
+    }
+
+    fn fstat_exact(dir: &File, name: &CString, dev: u64, ino: u64, uid: u32) -> bool {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return false;
+        }
+        let st = unsafe { st.assume_init() };
+        (st.st_dev as u64, st.st_ino as u64, st.st_uid, st.st_nlink as u64) == (dev, ino, uid, 1)
+    }
+
+    struct HeldParents {
+        work: File,
+        target_chain: Vec<File>,
+        root_id: String,
+        work_id: String,
+        chain: Vec<(String, String)>,
+        target_leaf: CString,
+    }
+
+    impl HeldParents {
+        fn capture(w: &Workspace, rel_path: &str) -> Result<Self> {
+            w.require_exclusive_owner()?;
+            w.verify()?;
+            ensure!(valid_path(rel_path), "invalid Unix retirement path");
+            let target_path = w.path(rel_path)?;
+            let parent = target_path.parent().context("Unix retirement parent missing")?;
+            let relative = parent.strip_prefix(&w.root)?;
+            let root = open_dir(&w.root)?;
+            let root_id = check_owned_dir(&root)?;
+            let mut current_path = w.root.clone();
+            let mut chain = vec![(
+                current_path
+                    .to_str()
+                    .context("Unix root Unicode unavailable")?
+                    .to_owned(),
+                root_id.clone(),
+            )];
+            let mut target_chain = vec![root];
+            for part in relative.components() {
+                let Component::Normal(part) = part else {
+                    bail!("Unix retirement parent escaped workspace root");
+                };
+                let name = valid_leaf(part)?;
+                let f = open_at(
+                    target_chain.last().context("Unix root missing")?,
+                    &name,
+                    libc::O_RDONLY | libc::O_DIRECTORY,
+                )?
+                .context("Unix retirement parent directory absent")?;
+                current_path.push(part);
+                let id = check_owned_dir(&f)?;
+                chain.push((
+                    current_path
+                        .to_str()
+                        .context("Unix parent Unicode unavailable")?
+                        .to_owned(),
+                    id,
+                ));
+                target_chain.push(f);
+                ensure!(target_chain.len() <= 256, "Unix retirement parent chain exceeds bound");
+            }
+            let work = open_dir(&w.work)?;
+            let work_id = check_owned_dir(&work)?;
+            let dest_dev = target_chain.last().context("Unix parent missing")?.metadata()?.dev();
+            let work_dev = work.metadata()?.dev();
+            if work_dev != dest_dev {
+                return Err(UnixOverwriteHoldError(UnixOverwriteHoldReason::CrossVolume {
+                    work_dev,
+                    target_dev: dest_dev,
+                })
+                .into());
+            }
+            let target_leaf =
+                valid_leaf(target_path.file_name().context("Unix retirement target leaf missing")?)?;
+            w.verify()?;
+            Ok(Self { work, target_chain, root_id, work_id, chain, target_leaf })
+        }
+
+        fn dest(&self) -> Result<&File> {
+            self.target_chain.last().context("Unix destination parent missing")
+        }
+
+        fn verify_against(&self, w: &Workspace, intent: &UnixRetirementIntent) -> Result<()> {
+            let now = Self::capture(w, &intent.target)?;
+            ensure!(
+                w.root.to_str() == Some(intent.root.as_str())
+                    && self.root_id == intent.root_id
+                    && self.work_id == intent.work_id
+                    && self.chain == intent.parent_chain
+                    && now.root_id == self.root_id
+                    && now.work_id == self.work_id
+                    && now.chain == self.chain,
+                "Unix retirement root or parent chain generation changed"
+            );
+            ensure!(
+                check_owned_dir(&self.work)? == self.work_id
+                    && self.target_chain.len() == self.chain.len(),
+                "Unix retirement held work directory changed"
+            );
+            for (file, (_, id)) in self.target_chain.iter().zip(&self.chain) {
+                ensure!(&check_owned_dir(file)? == id, "Unix retirement held parent changed");
+            }
+            Ok(())
+        }
+    }
+
+    fn capture_witness(file: &File, expected_size: u64, expected_b3: &str) -> Result<UnixInodeWitness> {
+        let before = file.metadata()?;
+        ensure!(
+            before.is_file()
+                && before.nlink() == 1
+                && before.ino() != 0
+                && before.uid() == unsafe { libc::geteuid() }
+                && before.mode() & 0o022 == 0
+                && before.len() == expected_size,
+            "Unix inode witness unqualified (type/nlink/owner/mode/size)"
+        );
+        let read = crate::ordinary_file::copy_checked(
+            &mut cloudsync_transfer_io::file::input(file)?,
+            &mut std::io::sink(),
+            expected_size,
+        )?;
+        let after = file.metadata()?;
+        ensure!(
+            read.size == expected_size
+                && read.digest == expected_b3
+                && (
+                    before.dev(),
+                    before.ino(),
+                    before.uid(),
+                    before.gid(),
+                    before.mode(),
+                    before.nlink(),
+                    before.len(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec(),
+                ) == (
+                    after.dev(),
+                    after.ino(),
+                    after.uid(),
+                    after.gid(),
+                    after.mode(),
+                    after.nlink(),
+                    after.len(),
+                    after.mtime(),
+                    after.mtime_nsec(),
+                    after.ctime(),
+                    after.ctime_nsec(),
+                ),
+            "Unix inode bytes or generation changed during observation"
+        );
+        Ok(UnixInodeWitness {
+            dev: before.dev(),
+            ino: before.ino(),
+            uid: before.uid(),
+            gid: before.gid(),
+            mode: before.mode(),
+            size: before.len(),
+            b3: read.digest,
+        })
+    }
+
+    fn verify_witness(file: &File, expected: &UnixInodeWitness, allow_private_mode: bool) -> Result<()> {
+        let before = file.metadata()?;
+        let mode_ok = before.mode() == expected.mode
+            || (allow_private_mode
+                && (before.mode() & !0o777) == (expected.mode & !0o777)
+                && (before.mode() & 0o077) == 0);
+        ensure!(
+            before.is_file()
+                && before.nlink() == 1
+                && before.dev() == expected.dev
+                && before.ino() == expected.ino
+                && before.uid() == expected.uid
+                && before.gid() == expected.gid
+                && mode_ok
+                && before.len() == expected.size,
+            "Unix inode metadata differs from durable intent; preserve all files"
+        );
+        let read = crate::ordinary_file::copy_checked(
+            &mut cloudsync_transfer_io::file::input(file)?,
+            &mut std::io::sink(),
+            expected.size,
+        )?;
+        let after = file.metadata()?;
+        ensure!(
+            read.size == expected.size
+                && read.digest == expected.b3
+                && (
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    before.mtime(),
+                    before.mtime_nsec(),
+                    before.ctime(),
+                    before.ctime_nsec(),
+                ) == (
+                    after.dev(),
+                    after.ino(),
+                    after.len(),
+                    after.mtime(),
+                    after.mtime_nsec(),
+                    after.ctime(),
+                    after.ctime_nsec(),
+                ),
+            "Unix inode content or generation changed; preserve all files"
+        );
+        Ok(())
+    }
+
+    fn validate_intent(intent: &UnixRetirementIntent, op: &str, target: &str) -> Result<()> {
+        ensure!(
+            intent.version == 1
+                && valid_hash(op)
+                && intent.op == op
+                && valid_path(target)
+                && intent.target == target
+                && !intent.root.is_empty()
+                && !intent.root_id.is_empty()
+                && !intent.work_id.is_empty()
+                && !intent.parent_chain.is_empty()
+                && intent.parent_chain.len() <= 256
+                && intent.old.ino != 0
+                && valid_hash(&intent.old.b3)
+                && intent.quarantine_leaf == format!("retire-q-{op}")
+                && intent.new.is_some() == intent.stage_leaf.is_some(),
+            "invalid Unix retirement durable intent"
+        );
+        if let Some(new) = &intent.new {
+            ensure!(
+                new.ino != 0
+                    && valid_hash(&new.b3)
+                    && new.dev == intent.old.dev
+                    && new.ino != intent.old.ino,
+                "invalid Unix retirement replacement witness"
+            );
+        }
+        if let Some(stage) = &intent.stage_leaf {
+            let _ = valid_leaf(std::ffi::OsStr::new(stage))?;
+            ensure!(stage != &intent.quarantine_leaf, "stage leaf collides with quarantine");
+        }
+        if let Some(hist) = &intent.history_leaf {
+            ensure!(
+                crate::history_id::backup_id(hist).is_some(),
+                "Unix retirement history leaf must be a valid retired-<id>"
+            );
+            ensure!(
+                hist != &intent.quarantine_leaf
+                    && intent.stage_leaf.as_deref() != Some(hist.as_str()),
+                "Unix retirement history leaf collides with stage or quarantine"
+            );
+        }
+        Ok(())
+    }
+
+    /// Explicit typed qualification gate for Unix existing-target overwrite,
+    /// deletion, and in-place history retirement. Never pretends advisory lock,
+    /// same UID, `0o700`, plain `rename`, or CoW proves atomic target-identity
+    /// CAS, and never falls back to full-file copies.
+    pub fn qualify_unix_in_place_retirement(
+        w: &Workspace,
+        rel_path: &str,
+        expected_old: &Entry,
+        isolation: UnixTargetIsolation,
+    ) -> Result<UnixOverwriteQualification> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (w, rel_path, expected_old, isolation);
+            return Ok(UnixOverwriteQualification::Hold(
+                UnixOverwriteHoldReason::UnsupportedNoClobberRename,
+            ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if isolation != UnixTargetIsolation::DedicatedNamespaceQualified {
+                return Ok(UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::NoAtomicTargetIdentityCas,
+                ));
+            }
+            let parents = match HeldParents::capture(w, rel_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(hold) = e.downcast_ref::<UnixOverwriteHoldError>() {
+                        return Ok(UnixOverwriteQualification::Hold(hold.0.clone()));
+                    }
+                    return Ok(UnixOverwriteQualification::Hold(
+                        UnixOverwriteHoldReason::UnqualifiedParent {
+                            detail: format!("{e:#}"),
+                        },
+                    ));
+                }
+            };
+            let dest = parents.dest()?;
+            let work_dev = parents.work.metadata()?.dev();
+            let target_file = match open_at(dest, &parents.target_leaf, libc::O_RDONLY) {
+                Ok(Some(f)) => f,
+                Ok(None) => {
+                    return Ok(UnixOverwriteQualification::Hold(
+                        UnixOverwriteHoldReason::TargetChangedOrWriterActive {
+                            detail: "target absent".into(),
+                        },
+                    ));
+                }
+                Err(e) => {
+                    return Ok(UnixOverwriteQualification::Hold(
+                        UnixOverwriteHoldReason::ForeignOrMultiLinkedTarget {
+                            detail: format!("{e:#}"),
+                        },
+                    ));
+                }
+            };
+            let m = target_file.metadata()?;
+            if m.is_dir() {
+                let target_path = w.path(rel_path)?;
+                if std::fs::read_dir(&target_path)?.next().is_some() {
+                    return Ok(UnixOverwriteQualification::Hold(
+                        UnixOverwriteHoldReason::NonEmptyDirectory,
+                    ));
+                }
+                return Ok(UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::ForeignOrMultiLinkedTarget {
+                        detail: "target is a directory, not an ordinary file".into(),
+                    },
+                ));
+            }
+            if !m.is_file() || m.nlink() != 1 || m.ino() == 0 {
+                return Ok(UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::ForeignOrMultiLinkedTarget {
+                        detail: format!("is_file={}, nlink={}, ino={}", m.is_file(), m.nlink(), m.ino()),
+                    },
+                ));
+            }
+            if m.dev() != work_dev {
+                return Ok(UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::CrossVolume {
+                        work_dev,
+                        target_dev: m.dev(),
+                    },
+                ));
+            }
+            if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+                return Ok(UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::ForeignOrMultiLinkedTarget {
+                        detail: format!("uid={}, mode={:o}", m.uid(), m.mode()),
+                    },
+                ));
+            }
+            let actual_key = format!("{}:{}", m.dev(), m.ino());
+            if expected_old.kind != "file"
+                || (!expected_old.file_key.is_empty() && expected_old.file_key != actual_key)
+                || m.len() != expected_old.size
+            {
+                return Ok(UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::TargetChangedOrWriterActive {
+                        detail: format!(
+                            "expected key={} size={}, actual key={} size={}",
+                            expected_old.file_key,
+                            expected_old.size,
+                            actual_key,
+                            m.len()
+                        ),
+                    },
+                ));
+            }
+            Ok(UnixOverwriteQualification::Qualified {
+                work_dev,
+                target_dev: m.dev(),
+                target_ino: m.ino(),
+                target_nlink: m.nlink(),
+            })
+        }
+    }
+
+    pub fn prepare_unix_in_place_retirement(
+        w: &Workspace,
+        journal: &mut ReplacementJournal,
+        op: &str,
+        rel_path: &str,
+        expected_old: &Entry,
+        stage_leaf: Option<&str>,
+        expected_new: Option<&Entry>,
+        history_leaf: Option<&str>,
+        isolation: UnixTargetIsolation,
+    ) -> Result<UnixRetirementIntent> {
+        ensure!(valid_hash(op) && valid_path(rel_path), "invalid Unix retirement op/path");
+        ensure!(
+            stage_leaf.is_some() == expected_new.is_some(),
+            "Unix retirement stage and new entry must match"
+        );
+        match qualify_unix_in_place_retirement(w, rel_path, expected_old, isolation)? {
+            UnixOverwriteQualification::Hold(reason) => {
+                return Err(UnixOverwriteHoldError(reason).into());
+            }
+            UnixOverwriteQualification::Qualified { .. } => {}
+        }
+        let parents = HeldParents::capture(w, rel_path)?;
+        let old_file = open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?
+            .context("Unix retirement target disappeared before prepare")?;
+        let old_witness = capture_witness(&old_file, expected_old.size, &expected_old.hash)?;
+        ensure!(
+            expected_old.file_key.is_empty()
+                || expected_old.file_key == format!("{}:{}", old_witness.dev, old_witness.ino),
+            "Unix retirement target identity differs from journaled basis"
+        );
+        let new_witness = if let (Some(leaf), Some(new_entry)) = (stage_leaf, expected_new) {
+            ensure!(new_entry.kind == "file" && new_entry.valid(), "invalid replacement entry");
+            let stage_c = valid_leaf(std::ffi::OsStr::new(leaf))?;
+            let stage_file = open_at(&parents.work, &stage_c, libc::O_RDONLY)?
+                .context("Unix replacement stage absent before prepare")?;
+            let witness = capture_witness(&stage_file, new_entry.size, &new_entry.hash)?;
+            ensure!(
+                witness.dev == old_witness.dev && witness.ino != old_witness.ino,
+                "Unix replacement stage must share volume with distinct inode"
+            );
+            stage_file.sync_all()?;
+            Some(witness)
+        } else {
+            None
+        };
+        let quarantine_leaf = format!("retire-q-{op}");
+        let quarantine_c = valid_leaf(std::ffi::OsStr::new(&quarantine_leaf))?;
+        ensure!(
+            open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?.is_none(),
+            "Unix retirement quarantine name already occupied; preserve evidence"
+        );
+        if let Some(hist) = history_leaf {
+            let hist_c = valid_leaf(std::ffi::OsStr::new(hist))?;
+            ensure!(
+                open_at(&parents.work, &hist_c, libc::O_RDONLY)?.is_none(),
+                "Unix retirement history destination already occupied; preserve evidence"
+            );
+        }
+        let intent = UnixRetirementIntent {
+            version: 1,
+            op: op.to_owned(),
+            target: rel_path.to_owned(),
+            root: w.root.to_str().context("Unix root Unicode unavailable")?.to_owned(),
+            root_id: parents.root_id.clone(),
+            work_id: parents.work_id.clone(),
+            parent_chain: parents.chain.clone(),
+            old: old_witness,
+            new: new_witness,
+            stage_leaf: stage_leaf.map(str::to_owned),
+            quarantine_leaf,
+            history_leaf: history_leaf.map(str::to_owned),
+        };
+        validate_intent(&intent, op, rel_path)?;
+        parents.verify_against(w, &intent)?;
+        journal.reserve(op, rel_path, &intent)?;
+        Ok(intent)
+    }
+
+    /// Dispose the quarantined old inode ONLY after `Phase::Committed` when no
+    /// history/recycle copy is retained. Verifies exact `(dev, ino, uid, nlink==1,
+    /// size, b3)` and `fstatat(AT_SYMLINK_NOFOLLOW)` immediately before `unlinkat`.
+    pub fn dispose_committed_quarantine(
+        w: &Workspace,
+        journal: &ReplacementJournal,
+        op: &str,
+        rel_path: &str,
+        isolation: UnixTargetIsolation,
+    ) -> Result<bool> {
+        if isolation != UnixTargetIsolation::DedicatedNamespaceQualified {
+            return Err(
+                UnixOverwriteHoldError(UnixOverwriteHoldReason::NoAtomicTargetIdentityCas).into(),
+            );
+        }
+        let record = journal.load::<UnixRetirementIntent, UnixRetirementReceipt>(op, rel_path)?;
+        ensure!(
+            record.phase as i64 >= Phase::Committed as i64 && record.receipt.is_some(),
+            "cannot dispose quarantine before durable commit receipt"
+        );
+        ensure!(
+            record.intent.history_leaf.is_none(),
+            "cannot dispose archived history inode"
+        );
+        validate_intent(&record.intent, op, rel_path)?;
+        let parents = HeldParents::capture(w, rel_path)?;
+        parents.verify_against(w, &record.intent)?;
+        let quarantine_c = valid_leaf(std::ffi::OsStr::new(&record.intent.quarantine_leaf))?;
+        let Some(q_file) = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)? else {
+            return Ok(false);
+        };
+        verify_witness(&q_file, &record.intent.old, true)?;
+        ensure!(
+            fstat_exact(
+                &parents.work,
+                &quarantine_c,
+                record.intent.old.dev,
+                record.intent.old.ino,
+                record.intent.old.uid,
+            ),
+            "quarantine leaf identity changed before disposal; retained"
+        );
+        if unsafe { libc::unlinkat(parents.work.as_raw_fd(), quarantine_c.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        parents.work.sync_all()?;
+        ensure!(
+            open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?.is_none(),
+            "quarantine leaf unexpectedly present after disposal"
+        );
+        Ok(true)
+    }
+
+    pub fn recover_unix_in_place_retirement(
+        w: &Workspace,
+        journal: &mut ReplacementJournal,
+        op: &str,
+        rel_path: &str,
+        isolation: UnixTargetIsolation,
+        stop_after: Option<Phase>,
+    ) -> Result<UnixRetirementReceipt> {
+        let record = journal.load::<UnixRetirementIntent, UnixRetirementReceipt>(op, rel_path)?;
+        let intent = record.intent;
+        validate_intent(&intent, op, rel_path)?;
+        let intent_b3 = digest(&serde_json::to_vec(&intent)?);
+        if record.phase as i64 >= Phase::Committed as i64 {
+            let receipt = record
+                .receipt
+                .context("committed Unix retirement missing durable receipt")?;
+            ensure!(
+                receipt.intent_b3 == intent_b3
+                    && receipt.op == op
+                    && receipt.target == rel_path
+                    && receipt.old_dev == intent.old.dev
+                    && receipt.old_ino == intent.old.ino,
+                "Unix retirement durable receipt differs from intent"
+            );
+            return Ok(receipt);
+        }
+        if isolation != UnixTargetIsolation::DedicatedNamespaceQualified {
+            return Err(
+                UnixOverwriteHoldError(UnixOverwriteHoldReason::NoAtomicTargetIdentityCas).into(),
+            );
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (w, stop_after);
+            return Err(
+                UnixOverwriteHoldError(UnixOverwriteHoldReason::UnsupportedNoClobberRename).into(),
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+        let parents = HeldParents::capture(w, rel_path)?;
+        parents.verify_against(w, &intent)?;
+        let quarantine_c = valid_leaf(std::ffi::OsStr::new(&intent.quarantine_leaf))?;
+        let stage_c = intent
+            .stage_leaf
+            .as_deref()
+            .map(|s| valid_leaf(std::ffi::OsStr::new(s)))
+            .transpose()?;
+        let hist_c = intent
+            .history_leaf
+            .as_deref()
+            .map(|s| valid_leaf(std::ffi::OsStr::new(s)))
+            .transpose()?;
+
+        let mut phase = record.phase;
+        if stop_after == Some(phase) {
+            bail!("unix retirement fixture interrupted at {phase:?}");
+        }
+
+        if phase == Phase::Prepared {
+            let t = open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?
+                .context("Unix retirement target absent in Prepared")?;
+            verify_witness(&t, &intent.old, false)?;
+            ensure!(
+                open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?.is_none(),
+                "Unix retirement quarantine occupied in Prepared"
+            );
+            if let Some(hc) = &hist_c {
+                ensure!(
+                    open_at(&parents.work, hc, libc::O_RDONLY)?.is_none(),
+                    "Unix retirement history occupied in Prepared"
+                );
+            }
+            if let (Some(sc), Some(new_w)) = (&stage_c, &intent.new) {
+                let s = open_at(&parents.work, sc, libc::O_RDONLY)?
+                    .context("Unix replacement stage absent in Prepared")?;
+                verify_witness(&s, new_w, false)?;
+            }
+            parents.verify_against(w, &intent)?;
+            journal.advance(op, &intent, Phase::Prepared, Phase::OldMoveArmed)?;
+            phase = Phase::OldMoveArmed;
+            if stop_after == Some(phase) {
+                bail!("unix retirement fixture interrupted at {phase:?}");
+            }
+        }
+
+        if phase == Phase::OldMoveArmed {
+            match (
+                open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?,
+                open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?,
+            ) {
+                (Some(t), None) => {
+                    verify_witness(&t, &intent.old, false)?;
+                    parents.verify_against(w, &intent)?;
+                    rename_no_replace_at(
+                        parents.dest()?.as_raw_fd(),
+                        &parents.target_leaf,
+                        parents.work.as_raw_fd(),
+                        &quarantine_c,
+                    )?;
+                    parents.dest()?.sync_all()?;
+                    parents.work.sync_all()?;
+                }
+                (None, Some(q)) => {
+                    verify_witness(&q, &intent.old, false)?;
+                }
+                _ => bail!(
+                    "Unix retirement OldMoveArmed state ambiguous or foreign; preserve all files"
+                ),
+            }
+            ensure!(
+                open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?.is_none(),
+                "Unix retirement target still present after OldMoveArmed"
+            );
+            let q = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?
+                .context("Unix retirement quarantine absent after OldMoveArmed")?;
+            verify_witness(&q, &intent.old, false)?;
+            parents.verify_against(w, &intent)?;
+            journal.advance(op, &intent, Phase::OldMoveArmed, Phase::OldQuarantined)?;
+            phase = Phase::OldQuarantined;
+            if stop_after == Some(phase) {
+                bail!("unix retirement fixture interrupted at {phase:?}");
+            }
+        }
+
+        if phase == Phase::OldQuarantined {
+            ensure!(
+                open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?.is_none(),
+                "Unix retirement foreign target appeared in OldQuarantined; preserve all files"
+            );
+            let q = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?
+                .context("Unix retirement quarantine missing in OldQuarantined")?;
+            verify_witness(&q, &intent.old, false)?;
+            if let (Some(sc), Some(new_w)) = (&stage_c, &intent.new) {
+                let s = open_at(&parents.work, sc, libc::O_RDONLY)?
+                    .context("Unix replacement stage missing in OldQuarantined")?;
+                verify_witness(&s, new_w, false)?;
+            }
+            parents.verify_against(w, &intent)?;
+            journal.advance(op, &intent, Phase::OldQuarantined, Phase::NewMoveArmed)?;
+            phase = Phase::NewMoveArmed;
+            if stop_after == Some(phase) {
+                bail!("unix retirement fixture interrupted at {phase:?}");
+            }
+        }
+
+        if phase == Phase::NewMoveArmed {
+            if let (Some(sc), Some(new_w)) = (&stage_c, &intent.new) {
+                match (
+                    open_at(&parents.work, sc, libc::O_RDONLY)?,
+                    open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?,
+                ) {
+                    (Some(s), None) => {
+                        verify_witness(&s, new_w, false)?;
+                        s.sync_all()?;
+                        parents.verify_against(w, &intent)?;
+                        rename_no_replace_at(
+                            parents.work.as_raw_fd(),
+                            sc,
+                            parents.dest()?.as_raw_fd(),
+                            &parents.target_leaf,
+                        )?;
+                        parents.work.sync_all()?;
+                        parents.dest()?.sync_all()?;
+                    }
+                    (None, Some(t)) => {
+                        verify_witness(&t, new_w, false)?;
+                    }
+                    _ => bail!(
+                        "Unix replacement NewMoveArmed state ambiguous or foreign target; preserve all files"
+                    ),
+                }
+                ensure!(
+                    open_at(&parents.work, sc, libc::O_RDONLY)?.is_none(),
+                    "Unix replacement stage unexpectedly recreated after NewMoveArmed"
+                );
+                let t = open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?
+                    .context("Unix replacement target missing after NewMoveArmed")?;
+                verify_witness(&t, new_w, false)?;
+            } else {
+                ensure!(
+                    open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?.is_none(),
+                    "Unix deletion target unexpectedly occupied in NewMoveArmed; preserve all files"
+                );
+            }
+            parents.verify_against(w, &intent)?;
+            journal.advance(op, &intent, Phase::NewMoveArmed, Phase::NewVerified)?;
+            phase = Phase::NewVerified;
+            if stop_after == Some(phase) {
+                bail!("unix retirement fixture interrupted at {phase:?}");
+            }
+        }
+
+        if phase == Phase::NewVerified {
+            if let Some(new_w) = &intent.new {
+                let t = open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?
+                    .context("Unix replacement target missing in NewVerified")?;
+                verify_witness(&t, new_w, false)?;
+            } else {
+                ensure!(
+                    open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?.is_none(),
+                    "Unix deletion target occupied in NewVerified; preserve all files"
+                );
+            }
+            let q = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?
+                .context("Unix retirement quarantine missing in NewVerified")?;
+            verify_witness(&q, &intent.old, false)?;
+            if let Some(hc) = &hist_c {
+                ensure!(
+                    open_at(&parents.work, hc, libc::O_RDONLY)?.is_none(),
+                    "Unix retirement history leaf occupied in NewVerified; preserve all files"
+                );
+            }
+            parents.verify_against(w, &intent)?;
+            journal.advance(op, &intent, Phase::NewVerified, Phase::ArchiveArmed)?;
+            phase = Phase::ArchiveArmed;
+            if stop_after == Some(phase) {
+                bail!("unix retirement fixture interrupted at {phase:?}");
+            }
+        }
+
+        if phase == Phase::ArchiveArmed {
+            if let Some(hc) = &hist_c {
+                match (
+                    open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?,
+                    open_at(&parents.work, hc, libc::O_RDONLY)?,
+                ) {
+                    (Some(q), None) => {
+                        verify_witness(&q, &intent.old, false)?;
+                        parents.verify_against(w, &intent)?;
+                        rename_no_replace_at(
+                            parents.work.as_raw_fd(),
+                            &quarantine_c,
+                            parents.work.as_raw_fd(),
+                            hc,
+                        )?;
+                        q.set_permissions(Permissions::from_mode(0o600))?;
+                        q.sync_all()?;
+                        parents.work.sync_all()?;
+                    }
+                    (None, Some(h)) => {
+                        verify_witness(&h, &intent.old, true)?;
+                        if h.metadata()?.mode() & 0o077 != 0 {
+                            h.set_permissions(Permissions::from_mode(0o600))?;
+                            h.sync_all()?;
+                            parents.work.sync_all()?;
+                        }
+                    }
+                    _ => bail!(
+                        "Unix retirement ArchiveArmed state ambiguous or foreign history; preserve all files"
+                    ),
+                }
+                ensure!(
+                    open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?.is_none(),
+                    "Unix retirement quarantine still present after ArchiveArmed"
+                );
+                let h = open_at(&parents.work, hc, libc::O_RDONLY)?
+                    .context("Unix retirement history missing after ArchiveArmed")?;
+                ensure!(h.metadata()?.mode() & 0o077 == 0, "Unix archived history is not private");
+                verify_witness(&h, &intent.old, true)?;
+            } else {
+                let q = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?
+                    .context("Unix retirement quarantine missing before no-history commit")?;
+                verify_witness(&q, &intent.old, false)?;
+            }
+            parents.verify_against(w, &intent)?;
+            journal.advance(op, &intent, Phase::ArchiveArmed, Phase::Archived)?;
+            phase = Phase::Archived;
+            if stop_after == Some(phase) {
+                bail!("unix retirement fixture interrupted at {phase:?}");
+            }
+        }
+
+        ensure!(phase == Phase::Archived, "unexpected Unix retirement phase before commit");
+        if let Some(new_w) = &intent.new {
+            let t = open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?
+                .context("Unix replacement target missing before commit")?;
+            verify_witness(&t, new_w, false)?;
+        } else {
+            ensure!(
+                open_at(parents.dest()?, &parents.target_leaf, libc::O_RDONLY)?.is_none(),
+                "Unix deletion target occupied before commit"
+            );
+        }
+        if let Some(hc) = &hist_c {
+            let h = open_at(&parents.work, hc, libc::O_RDONLY)?
+                .context("Unix retirement history missing before commit")?;
+            ensure!(h.metadata()?.mode() & 0o077 == 0, "Unix archived history is not private");
+            verify_witness(&h, &intent.old, true)?;
+        } else {
+            let q = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?
+                .context("Unix retirement quarantine missing before commit")?;
+            verify_witness(&q, &intent.old, false)?;
+        }
+        parents.verify_against(w, &intent)?;
+
+        let receipt = UnixRetirementReceipt {
+            intent_b3,
+            op: op.to_owned(),
+            target: rel_path.to_owned(),
+            old_dev: intent.old.dev,
+            old_ino: intent.old.ino,
+            old_b3: intent.old.b3.clone(),
+            old_size: intent.old.size,
+            archived_leaf: intent.history_leaf.clone(),
+            new_dev: intent.new.as_ref().map(|n| n.dev),
+            new_ino: intent.new.as_ref().map(|n| n.ino),
+            new_b3: intent.new.as_ref().map(|n| n.b3.clone()),
+            new_size: intent.new.as_ref().map(|n| n.size),
+        };
+        journal.commit(op, &intent, &receipt)?;
+        if intent.history_leaf.is_none() {
+            let _ = dispose_committed_quarantine(w, journal, op, rel_path, isolation)?;
+        }
+        Ok(receipt)
+        }
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::io::Write;
+
+        fn owned_fixture() -> Result<(tempfile::TempDir, Workspace, String)> {
+            let t = tempfile::tempdir()?;
+            let root = t.path().join("root");
+            let state = t.path().join("state");
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, Permissions::from_mode(0o755))?;
+            let w = Workspace::open(&root, &state)?;
+            let scope = digest(format!("unix-retirement-test:{}", root.display()).as_bytes());
+            Ok((t, w, scope))
+        }
+
+        fn open_journal(w: &Workspace, scope: &str) -> Result<ReplacementJournal> {
+            let conn = cloudsync_workspace_state::open(&w.state)?;
+            ReplacementJournal::open(conn, scope)
+        }
+
+        fn write_owned_file(path: &Path, data: &[u8]) -> Result<(u64, u64)> {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o644)
+                .open(path)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            let m = f.metadata()?;
+            Ok((m.dev(), m.ino()))
+        }
+
+        #[test]
+        fn unix_qualification_holds_ordinary_shared_uid_without_copy_or_advisory_lock_claim(
+        ) -> Result<()> {
+            let (_t, w, scope) = owned_fixture()?;
+            // Even a 0o700 directory owned by current UID with Workspace's
+            // exclusive flock MUST still HOLD on OrdinarySharedUid!
+            fs::set_permissions(&w.root, Permissions::from_mode(0o700))?;
+            let target = w.root.join("doc.bin");
+            let (old_dev, old_ino) = write_owned_file(&target, b"important old bytes")?;
+            let old_entry = w.inspect("doc.bin", None, true)?;
+            let stage_name = format!("upload-{}", digest(b"hold-op"));
+            let stage_path = w.work.join(&stage_name);
+            let (new_dev, new_ino) = write_owned_file(&stage_path, b"new candidate bytes")?;
+            let new_entry = Entry {
+                kind: "file".into(),
+                hash: digest(b"new candidate bytes"),
+                size: b"new candidate bytes".len() as u64,
+                ..Default::default()
+            };
+            assert_eq!(
+                qualify_unix_in_place_retirement(
+                    &w,
+                    "doc.bin",
+                    &old_entry,
+                    UnixTargetIsolation::OrdinarySharedUid,
+                )?,
+                UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::NoAtomicTargetIdentityCas
+                )
+            );
+            let mut journal = open_journal(&w, &scope)?;
+            let op = digest(b"hold-op");
+            let hist = format!("retired-{}", super::super::new_id());
+            let err = prepare_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "doc.bin",
+                &old_entry,
+                Some(&stage_name),
+                Some(&new_entry),
+                Some(&hist),
+                UnixTargetIsolation::OrdinarySharedUid,
+            )
+            .expect_err("OrdinarySharedUid must HOLD");
+            assert_eq!(
+                err.downcast_ref::<UnixOverwriteHoldError>(),
+                Some(&UnixOverwriteHoldError(
+                    UnixOverwriteHoldReason::NoAtomicTargetIdentityCas
+                ))
+            );
+            // Zero copies or mutations occurred.
+            let m_old = fs::metadata(&target)?;
+            let m_new = fs::metadata(&stage_path)?;
+            assert_eq!((m_old.dev(), m_old.ino()), (old_dev, old_ino));
+            assert_eq!((m_new.dev(), m_new.ino()), (new_dev, new_ino));
+            assert_eq!(fs::read(&target)?, b"important old bytes");
+            assert_eq!(fs::read(&stage_path)?, b"new candidate bytes");
+            assert!(!w.work.join(&hist).exists());
+            Ok(())
+        }
+
+        #[test]
+        fn unix_in_place_overwrite_preserves_exact_inodes_and_recovers_every_phase() -> Result<()> {
+            for stop in [
+                Phase::Prepared,
+                Phase::OldMoveArmed,
+                Phase::OldQuarantined,
+                Phase::NewMoveArmed,
+                Phase::NewVerified,
+                Phase::ArchiveArmed,
+                Phase::Archived,
+            ] {
+                let (_t, w, scope) = owned_fixture()?;
+                let target = w.root.join("item.bin");
+                let old_bytes = b"original unix inode bytes";
+                let new_bytes = b"replacement unix inode bytes";
+                let (old_dev, old_ino) = write_owned_file(&target, old_bytes)?;
+                let old_entry = w.inspect("item.bin", None, true)?;
+                let op = digest(format!("overwrite-{stop:?}").as_bytes());
+                let stage_name = format!("upload-{op}");
+                let stage_path = w.work.join(&stage_name);
+                let (new_dev, new_ino) = write_owned_file(&stage_path, new_bytes)?;
+                let new_entry = Entry {
+                    kind: "file".into(),
+                    hash: digest(new_bytes),
+                    size: new_bytes.len() as u64,
+                    ..Default::default()
+                };
+                let hist_leaf = format!("retired-{}", super::super::new_id());
+                let hist_path = w.work.join(&hist_leaf);
+                {
+                    let mut journal = open_journal(&w, &scope)?;
+                    prepare_unix_in_place_retirement(
+                        &w,
+                        &mut journal,
+                        &op,
+                        "item.bin",
+                        &old_entry,
+                        Some(&stage_name),
+                        Some(&new_entry),
+                        Some(&hist_leaf),
+                        UnixTargetIsolation::DedicatedNamespaceQualified,
+                    )?;
+                    assert!(recover_unix_in_place_retirement(
+                        &w,
+                        &mut journal,
+                        &op,
+                        "item.bin",
+                        UnixTargetIsolation::DedicatedNamespaceQualified,
+                        Some(stop),
+                    )
+                    .is_err());
+                }
+                // Reopen journal across simulated crash and recover.
+                let mut journal = open_journal(&w, &scope)?;
+                let receipt = recover_unix_in_place_retirement(
+                    &w,
+                    &mut journal,
+                    &op,
+                    "item.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                    None,
+                )?;
+                assert_eq!((receipt.old_dev, receipt.old_ino), (old_dev, old_ino));
+                assert_eq!((receipt.new_dev, receipt.new_ino), (Some(new_dev), Some(new_ino)));
+                assert_eq!(receipt.archived_leaf.as_deref(), Some(hist_leaf.as_str()));
+                let live_m = fs::metadata(&target)?;
+                let hist_m = fs::metadata(&hist_path)?;
+                assert_eq!((live_m.dev(), live_m.ino(), live_m.nlink()), (new_dev, new_ino, 1));
+                assert_eq!((hist_m.dev(), hist_m.ino(), hist_m.nlink()), (old_dev, old_ino, 1));
+                assert_eq!(hist_m.mode() & 0o077, 0);
+                assert_eq!(fs::read(&target)?, new_bytes);
+                assert_eq!(fs::read(&hist_path)?, old_bytes);
+                assert!(!stage_path.exists());
+                assert!(!w.work.join(format!("retire-q-{op}")).exists());
+                // Post-commit edit to live target is never overwritten by replay.
+                fs::write(&target, b"post-commit third party edit")?;
+                let replayed = recover_unix_in_place_retirement(
+                    &w,
+                    &mut journal,
+                    &op,
+                    "item.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                    None,
+                )?;
+                assert_eq!(replayed, receipt);
+                assert_eq!(fs::read(&target)?, b"post-commit third party edit");
+            }
+            // Same-content foreign inode at target during OldQuarantined must HOLD and preserve all.
+            let (_t, w, scope) = owned_fixture()?;
+            let target = w.root.join("item.bin");
+            let (old_dev, old_ino) = write_owned_file(&target, b"old")?;
+            let old_entry = w.inspect("item.bin", None, true)?;
+            let op = digest(b"foreign-hold-op");
+            let stage_name = format!("upload-{op}");
+            let (new_dev, new_ino) = write_owned_file(&w.work.join(&stage_name), b"desired")?;
+            let new_entry = Entry {
+                kind: "file".into(),
+                hash: digest(b"desired"),
+                size: 7,
+                ..Default::default()
+            };
+            let hist_leaf = format!("retired-{}", super::super::new_id());
+            let mut journal = open_journal(&w, &scope)?;
+            prepare_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "item.bin",
+                &old_entry,
+                Some(&stage_name),
+                Some(&new_entry),
+                Some(&hist_leaf),
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+            )?;
+            assert!(recover_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "item.bin",
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+                Some(Phase::OldQuarantined),
+            )
+            .is_err());
+            let (foreign_dev, foreign_ino) = write_owned_file(&target, b"desired")?;
+            assert_ne!((foreign_dev, foreign_ino), (new_dev, new_ino));
+            assert!(recover_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "item.bin",
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+                None,
+            )
+            .is_err());
+            assert_eq!(fs::metadata(&target)?.ino(), foreign_ino);
+            assert_eq!(fs::metadata(w.work.join(&stage_name))?.ino(), new_ino);
+            assert_eq!(fs::metadata(w.work.join(format!("retire-q-{op}")))?.ino(), old_ino);
+            assert_eq!(fs::metadata(w.work.join(format!("retire-q-{op}")))?.dev(), old_dev);
+            assert!(!w.work.join(&hist_leaf).exists());
+            Ok(())
+        }
+
+        #[test]
+        fn unix_in_place_delete_with_history_and_without_history_preserves_or_disposes_exact_inode(
+        ) -> Result<()> {
+            // Case 1: Delete with history archives exact old inode with zero copy.
+            let (_t, w, scope) = owned_fixture()?;
+            let target = w.root.join("gone.bin");
+            let (old_dev, old_ino) = write_owned_file(&target, b"archive me")?;
+            let old_entry = w.inspect("gone.bin", None, true)?;
+            let op = digest(b"delete-with-history");
+            let hist_leaf = format!("retired-{}", super::super::new_id());
+            let mut journal = open_journal(&w, &scope)?;
+            prepare_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "gone.bin",
+                &old_entry,
+                None,
+                None,
+                Some(&hist_leaf),
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+            )?;
+            let receipt = recover_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "gone.bin",
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+                None,
+            )?;
+            assert!(!target.exists());
+            assert_eq!(receipt.archived_leaf.as_deref(), Some(hist_leaf.as_str()));
+            assert_eq!(receipt.new_ino, None);
+            let hist_m = fs::metadata(w.work.join(&hist_leaf))?;
+            assert_eq!((hist_m.dev(), hist_m.ino(), hist_m.nlink()), (old_dev, old_ino, 1));
+            assert_eq!(fs::read(w.work.join(&hist_leaf))?, b"archive me");
+
+            // Case 2: Delete without history disposes exact old inode only post-commit.
+            let (_t2, w2, scope2) = owned_fixture()?;
+            let target2 = w2.root.join("drop.bin");
+            let (old_dev2, old_ino2) = write_owned_file(&target2, b"dispose after commit")?;
+            let old_entry2 = w2.inspect("drop.bin", None, true)?;
+            let op2 = digest(b"delete-no-history");
+            let mut journal2 = open_journal(&w2, &scope2)?;
+            prepare_unix_in_place_retirement(
+                &w2,
+                &mut journal2,
+                &op2,
+                "drop.bin",
+                &old_entry2,
+                None,
+                None,
+                None,
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+            )?;
+            assert!(recover_unix_in_place_retirement(
+                &w2,
+                &mut journal2,
+                &op2,
+                "drop.bin",
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+                Some(Phase::Archived),
+            )
+            .is_err());
+            // Before Committed, quarantine still holds exact old inode.
+            let q_path = w2.work.join(format!("retire-q-{op2}"));
+            assert_eq!(
+                (fs::metadata(&q_path)?.dev(), fs::metadata(&q_path)?.ino()),
+                (old_dev2, old_ino2)
+            );
+            let receipt2 = recover_unix_in_place_retirement(
+                &w2,
+                &mut journal2,
+                &op2,
+                "drop.bin",
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+                None,
+            )?;
+            assert!(receipt2.archived_leaf.is_none());
+            assert!(!target2.exists() && !q_path.exists());
+            // A later foreign file with the same quarantine name is never unlinked.
+            let (_, foreign_ino) = write_owned_file(&q_path, b"dispose after commit")?;
+            assert_ne!(foreign_ino, old_ino2);
+            assert!(dispose_committed_quarantine(
+                &w2,
+                &journal2,
+                &op2,
+                "drop.bin",
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+            )
+            .is_err());
+            assert_eq!(fs::metadata(&q_path)?.ino(), foreign_ino);
+            Ok(())
+        }
+
+        #[test]
+        fn unix_in_place_refuses_symlink_hardlink_nonempty_dir_and_group_writable_parent(
+        ) -> Result<()> {
+            let (_t, w, _scope) = owned_fixture()?;
+            let dummy = Entry {
+                kind: "file".into(),
+                hash: digest(b"x"),
+                size: 1,
+                ..Default::default()
+            };
+            // Symlink at target
+            let real = w.root.join("real.bin");
+            write_owned_file(&real, b"x")?;
+            std::os::unix::fs::symlink(&real, w.root.join("link.bin"))?;
+            assert!(matches!(
+                qualify_unix_in_place_retirement(
+                    &w,
+                    "link.bin",
+                    &dummy,
+                    UnixTargetIsolation::DedicatedNamespaceQualified
+                )?,
+                UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::ForeignOrMultiLinkedTarget { .. }
+                )
+            ));
+            // Hardlink (nlink == 2)
+            fs::hard_link(&real, w.root.join("second.bin"))?;
+            assert!(matches!(
+                qualify_unix_in_place_retirement(
+                    &w,
+                    "real.bin",
+                    &dummy,
+                    UnixTargetIsolation::DedicatedNamespaceQualified
+                )?,
+                UnixOverwriteQualification::Hold(
+                    UnixOverwriteHoldReason::ForeignOrMultiLinkedTarget { .. }
+                )
+            ));
+            // Non-empty directory
+            fs::create_dir(w.root.join("folder"))?;
+            write_owned_file(&w.root.join("folder/child"), b"c")?;
+            assert_eq!(
+                qualify_unix_in_place_retirement(
+                    &w,
+                    "folder",
+                    &dummy,
+                    UnixTargetIsolation::DedicatedNamespaceQualified
+                )?,
+                UnixOverwriteQualification::Hold(UnixOverwriteHoldReason::NonEmptyDirectory)
+            );
+            // Group-writable parent
+            fs::create_dir(w.root.join("gw"))?;
+            fs::set_permissions(w.root.join("gw"), Permissions::from_mode(0o775))?;
+            write_owned_file(&w.root.join("gw/file"), b"x")?;
+            assert!(matches!(
+                qualify_unix_in_place_retirement(
+                    &w,
+                    "gw/file",
+                    &dummy,
+                    UnixTargetIsolation::DedicatedNamespaceQualified
+                )?,
+                UnixOverwriteQualification::Hold(UnixOverwriteHoldReason::UnqualifiedParent { .. })
+            ));
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "real Unix 512 MiB in-place overwrite and history retirement acceptance"]
+        fn unix_in_place_real_512mib_overwrite_and_history_zero_copy() -> Result<()> {
+            let (_t, w, scope) = owned_fixture()?;
+            let write_512mib = |path: &Path, mut seed: u32| -> Result<(u64, u64, String)> {
+                let mut f = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o644)
+                    .open(path)?;
+                let mut block = vec![0u8; 1024 * 1024];
+                let mut h = blake3::Hasher::new();
+                for _ in 0..512 {
+                    for chunk in block.chunks_exact_mut(4) {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        chunk.copy_from_slice(&seed.to_le_bytes());
+                    }
+                    f.write_all(&block)?;
+                    h.update(&block);
+                }
+                f.sync_all()?;
+                let m = f.metadata()?;
+                Ok((m.dev(), m.ino(), h.finalize().to_hex().to_string()))
+            };
+            let target = w.root.join("large.bin");
+            let (old_dev, old_ino, old_b3) = write_512mib(&target, 0x13579bdf)?;
+            let old_entry = Entry {
+                kind: "file".into(),
+                hash: old_b3.clone(),
+                size: 512 * 1024 * 1024,
+                file_key: format!("{old_dev}:{old_ino}"),
+                ..Default::default()
+            };
+            let op = digest(b"unix-512mib-in-place-overwrite");
+            let stage_name = format!("upload-{op}");
+            let stage_path = w.work.join(&stage_name);
+            let (new_dev, new_ino, new_b3) = write_512mib(&stage_path, 0x2468ace1)?;
+            let new_entry = Entry {
+                kind: "file".into(),
+                hash: new_b3.clone(),
+                size: 512 * 1024 * 1024,
+                ..Default::default()
+            };
+            let hist_leaf = format!("retired-{}", super::super::new_id());
+            let hist_path = w.work.join(&hist_leaf);
+            let mut journal = open_journal(&w, &scope)?;
+            prepare_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "large.bin",
+                &old_entry,
+                Some(&stage_name),
+                Some(&new_entry),
+                Some(&hist_leaf),
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+            )?;
+            let receipt = recover_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "large.bin",
+                UnixTargetIsolation::DedicatedNamespaceQualified,
+                None,
+            )?;
+            assert_eq!((receipt.old_dev, receipt.old_ino), (old_dev, old_ino));
+            assert_eq!((receipt.new_dev, receipt.new_ino), (Some(new_dev), Some(new_ino)));
+            let live_m = fs::metadata(&target)?;
+            let hist_m = fs::metadata(&hist_path)?;
+            assert_eq!((live_m.dev(), live_m.ino(), live_m.nlink(), live_m.len()), (new_dev, new_ino, 1, 512 * 1024 * 1024));
+            assert_eq!((hist_m.dev(), hist_m.ino(), hist_m.nlink(), hist_m.len()), (old_dev, old_ino, 1, 512 * 1024 * 1024));
+            assert!(!stage_path.exists());
+            // Confirm zero publish-* or history-copy-* files in work dir.
+            for entry in fs::read_dir(&w.work)? {
+                let name = entry?.file_name();
+                let s = name.to_string_lossy();
+                assert!(!s.starts_with("publish-") && !s.starts_with("history-copy-"), "unexpected full copy artifact: {s}");
+            }
+            super::super::verify_file(&target, &new_entry)?;
+            super::super::verify_file(&hist_path, &old_entry)?;
+            Ok(())
+        }
+    }
 }

@@ -22,14 +22,7 @@ fn open_at(dir:RawFd,name:&CString)->Result<Option<File>>{
     match Error::last_os_error(){e if e.kind()==ErrorKind::NotFound=>Ok(None),e=>Err(e.into())}
 }
 fn move_no_replace(dir:RawFd,from:&CString,to:&CString)->std::io::Result<()>{
-    #[cfg(target_os="linux")]
-    let result=unsafe{libc::syscall(libc::SYS_renameat2,dir,from.as_ptr(),dir,to.as_ptr(),libc::RENAME_NOREPLACE)};
-    #[cfg(target_os="macos")]
-    let result=unsafe{libc::renameatx_np(dir,from.as_ptr(),dir,to.as_ptr(),libc::RENAME_EXCL)};
-    #[cfg(not(any(target_os="linux",target_os="macos")))]
-    let result={let _=(dir,from,to);return Err(ErrorKind::Unsupported.into())};
-    #[cfg(any(target_os="linux",target_os="macos"))]
-    if result==0{Ok(())}else{Err(Error::last_os_error())}
+    cloudsync_base::rename::rename_no_replace_at(dir,from,dir,to)
 }
 fn names(dir:RawFd,name:&CString,held:&Metadata)->bool{
     let mut now=MaybeUninit::<libc::stat>::uninit();

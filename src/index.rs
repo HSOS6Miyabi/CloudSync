@@ -77,11 +77,11 @@ struct RestorePendingV1{request:RestoreQuery,pending:Pending}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaggedRestorePending{restore_pending_v1:RestorePendingV1}
-#[cfg(windows)]
+#[cfg(any(windows,target_os="linux",target_os="macos"))]
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServerCreatePendingV2{intent:crate::server::server_single_stage::NewCreateIntent,pending:Pending}
-#[cfg(windows)]
+#[cfg(any(windows,target_os="linux",target_os="macos"))]
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaggedServerCreatePending{server_create_single_stage_v2:ServerCreatePendingV2}
@@ -96,17 +96,17 @@ struct TaggedServerReplacementPending{server_replacement_single_stage_v3:ServerR
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PendingRecord{
-    #[cfg(windows)]
+    #[cfg(any(windows,target_os="linux",target_os="macos"))]
     ServerCreate(TaggedServerCreatePending),
     #[cfg(windows)]
     ServerReplacement(TaggedServerReplacementPending),
     Restore(TaggedRestorePending),Ordinary(Pending)
 }
-#[cfg(windows)]
+#[cfg(any(windows,target_os="linux",target_os="macos"))]
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServerCreateReceiptV2{intent:crate::server::server_single_stage::NewCreateIntent,mutation:Mutation}
-#[cfg(windows)]
+#[cfg(any(windows,target_os="linux",target_os="macos"))]
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaggedServerCreateReceipt{server_create_single_stage_v2:ServerCreateReceiptV2}
@@ -758,7 +758,7 @@ impl Index{
         let row:Option<(String,String)>=self.db.query_row("SELECT mutation,entry FROM receipts WHERE id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((a,b))=row{
             if a==json(m)?{return Ok(Some(serde_json::from_str(&b)?))}
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="linux",target_os="macos"))]
             if let Ok(tag)=serde_json::from_str::<TaggedServerCreateReceipt>(&a){
                 ensure!(json(&tag)?==a,"unrecognized v2 create receipt encoding");
                 let saved=tag.server_create_single_stage_v2;
@@ -784,7 +784,7 @@ impl Index{
         }
         Ok(None)
     }
-    #[cfg(windows)]
+    #[cfg(any(windows,target_os="linux",target_os="macos"))]
     pub(crate) fn server_create_receipt(&self,id:&str)->Result<bool>{
         ensure!(valid_hash(id),"invalid v2 receipt identity");
         let row:Option<String>=self.db.query_row("SELECT mutation FROM receipts WHERE id=?1",[id],|r|r.get(0)).optional()?;
@@ -794,6 +794,7 @@ impl Index{
             tag.server_create_single_stage_v2.intent.validate_receipt(&tag.server_create_single_stage_v2.mutation)?;
             return Ok(true)
         }
+        #[cfg(windows)]
         if let Ok(tag)=serde_json::from_str::<TaggedServerReplacementReceipt>(&row){
             ensure!(json(&tag)?==row&&tag.server_replacement_single_stage_v3.mutation.id==id,"invalid Server replacement receipt");
             let saved=tag.server_replacement_single_stage_v3;
@@ -868,7 +869,7 @@ impl Index{
         Self::create_pending(&t,&json(p)?)?;
         t.commit()?;Ok(())
     }
-    #[cfg(windows)]
+    #[cfg(any(windows,target_os="linux",target_os="macos"))]
     pub(crate) fn prepare_server_create(&self,p:&Pending,intent:&crate::server::server_single_stage::NewCreateIntent)->Result<()>{
         let mode:String=self.db.query_row("PRAGMA journal_mode",[],|r|r.get(0))?;
         let synchronous:i64=self.db.query_row("PRAGMA synchronous",[],|r|r.get(0))?;
@@ -930,7 +931,7 @@ impl Index{
         let record:PendingRecord=serde_json::from_str(&raw)
             .context("unrecognized pending operation; preserve staged data")?;
         match &record{
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="linux",target_os="macos"))]
             PendingRecord::ServerCreate(tag)=>{
                 ensure!(json(tag)?==raw,"unrecognized v2 Server creation journal encoding");
                 let v=&tag.server_create_single_stage_v2;
@@ -959,7 +960,7 @@ impl Index{
     }
     pub fn pending(&self)->Result<Option<Pending>>{
         Ok(Self::pending_record(&self.db)?.map(|(_,p)|match p{
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="linux",target_os="macos"))]
             PendingRecord::ServerCreate(v)=>v.server_create_single_stage_v2.pending,
             #[cfg(windows)]
             PendingRecord::ServerReplacement(v)=>v.server_replacement_single_stage_v3.pending,
@@ -973,7 +974,7 @@ impl Index{
     fn pending_binding_at_finish(db:&Connection,p:&Pending,expected:Option<&RestoreQuery>)->Result<(String,Option<String>)>{
         let(raw,record)=Self::pending_record(db)?.context("pending journal missing before commit")?;
         let tagged=match record{
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="linux",target_os="macos"))]
             PendingRecord::ServerCreate(v)=>{
                 ensure!(expected.is_none(),"v2 creation cannot settle a restore");
                 let v=v.server_create_single_stage_v2;
@@ -1031,7 +1032,7 @@ impl Index{
         // the literal raw record observed before filesystem replay.
         let(raw,tagged)=Self::pending_binding_at_finish(&t,p,q)?;
         ensure!(expected_raw.is_none_or(|v|v==raw),"pending recovery journal changed before commit");
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux",target_os="macos"))]
         let server_create_lease=match Self::pending_record(&t)?.context("pending journal missing before commit")?.1{
             PendingRecord::ServerCreate(v)=>{
                 Some(crate::server::server_single_stage::verify_new_create(w,p,&v.server_create_single_stage_v2.intent,&e)?)
@@ -1100,11 +1101,11 @@ impl Index{
                 .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
                 .open(w.path(&p.apply.path)?).is_err());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux",target_os="macos"))]
         if let Some(lease)=server_create_lease.as_ref(){lease.verify(w)?;}
         if let Some(source)=no_body.as_ref(){source.verify_unchanged()?;}
         t.commit()?;
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux",target_os="macos"))]
         drop(server_create_lease);
         #[cfg(windows)]
         drop(_ordinary_publish_lease);
@@ -1156,7 +1157,7 @@ impl Index{
         let pending=Self::pending_record(&self.db)?;
         crate::moves::recover(w,self)?;
         if let Some((raw,record))=pending{
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="linux",target_os="macos"))]
             let record=match record{
                 PendingRecord::ServerCreate(v)=>{
                     let v=v.server_create_single_stage_v2;
@@ -1171,6 +1172,7 @@ impl Index{
                     self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,None,Some(&raw))?;
                     return Ok(())
                 }
+                #[cfg(windows)]
                 PendingRecord::ServerReplacement(tag)=>{
                     let v=tag.server_replacement_single_stage_v3;
                     let p=v.pending;
@@ -1185,7 +1187,7 @@ impl Index{
                 other=>other
             };
             let (p,restore)=match record{
-                #[cfg(windows)]
+                #[cfg(any(windows,target_os="linux",target_os="macos"))]
                 PendingRecord::ServerCreate(_)=>unreachable!("handled v2 creation above"),
                 #[cfg(windows)]
                 PendingRecord::ServerReplacement(_)=>unreachable!("handled v3 replacement above"),

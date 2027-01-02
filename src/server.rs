@@ -1580,7 +1580,7 @@ impl Server{
             #[cfg(windows)]{
                 any_receipt=db.db.query_row("SELECT EXISTS(SELECT 1 FROM receipts WHERE id=?1)",[id],|r|r.get::<_,bool>(0))?;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="linux",target_os="macos"))]
             if db.server_create_receipt(id)?{
                 // Native move consumed the exact stage. Never unlink a
                 // subsequent generation, even if its contents match.
@@ -1893,7 +1893,7 @@ impl Server{
             self.notice.send_replace(db.seq()?);
             return Ok(entry.wire())
         }
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux",target_os="macos"))]
         if m.entry.kind=="file"&&!old.exists(){
             let (u,meta)=self.load_upload(&m.id)?;
             ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
@@ -1923,7 +1923,17 @@ impl Server{
         #[cfg(windows)]
         let stage=String::new();
         #[cfg(not(windows))]
-        if m.entry.kind=="file"&&std::env::var_os("CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2").is_some(){
+        if (m.entry.kind=="file"||(m.entry.kind.is_empty()&&old.kind=="file"))&&std::env::var_os("CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2").is_some(){
+            #[cfg(any(target_os="linux",target_os="macos"))]
+            if old.kind=="file"{
+                use cloudsync_base::model::unix_native_retirement::{
+                    qualify_unix_in_place_retirement,UnixOverwriteHoldError,UnixOverwriteQualification,UnixTargetIsolation,
+                };
+                if let UnixOverwriteQualification::Hold(reason)=qualify_unix_in_place_retirement(
+                    &self.w,&m.path,&old,UnixTargetIsolation::OrdinarySharedUid)?{
+                    return Err(UnixOverwriteHoldError(reason).into());
+                }
+            }
             anyhow::bail!("Server single-stage publication on this platform not yet qualified; preserve previous version and original upload");
         }
         #[cfg(not(windows))]
@@ -4058,8 +4068,14 @@ fn server_v2_fresh_create_512mib_exact_quota_same_inode()->Result<()>{
     Ok(())
 }
 
+#[cfg(any(windows,target_os="linux",target_os="macos"))]
+#[path="server_single_stage_intent.rs"]
+mod server_single_stage_intent;
 #[cfg(windows)]
 #[path="server_single_stage.rs"]
+pub(crate) mod server_single_stage;
+#[cfg(any(target_os="linux",target_os="macos"))]
+#[path="server_single_stage_unix.rs"]
 pub(crate) mod server_single_stage;
 #[cfg(windows)]
 #[path="server_replacement_stage.rs"]
@@ -4222,6 +4238,7 @@ fn a_crash_while_publishing_an_upload_leaves_one_version_after_a_restart()->Resu
 fn an_uploaded_file_replaces_only_an_empty_folder()->Result<()>{
     for child in [false,true]{
         let t=tempfile::tempdir()?;let root=t.path().join("root");fs::create_dir_all(root.join("item"))?;
+        #[cfg(unix)] fs::set_permissions(&root,<fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755))?;
         if child{fs::write(root.join("item/child"),b"child")?;}
         let server=Server::open(&root,&t.path().join("state"),"owned-folder-fixture".into())?;
         let u=send_fixture_upload(&server,"item",b"file")?;
@@ -4234,6 +4251,202 @@ fn an_uploaded_file_replaces_only_an_empty_folder()->Result<()>{
         let next=send_fixture_upload(&server,"other",b"x")?;server.commit_mutation(next.mutation)?;
         assert!(server.db.lock().unwrap().pending()?.is_none());
         if child{assert_eq!(fs::read(root.join("item/child"))?,b"child");assert!(server.db.lock().unwrap().receipt(&u.mutation)?.is_none());}
+    }
+    Ok(())
+}
+
+#[cfg(all(test,any(target_os="linux",target_os="macos")))]
+#[test]
+#[ignore="real Unix 512 MiB single-stage absent-create acceptance"]
+fn server_unix_single_stage_real_512mib_new_inode_without_publish_copy()->Result<()>{
+    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;
+    fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
+    let policy=crate::storage::Policy{staging_bytes:(512*MAX_CHUNK)as u64,..Default::default()};
+    let server=Server::open_with_policy(&root,&state,"owned-server-unix-single-stage-fixture".into(),policy)?;
+    let mut blocks=Vec::with_capacity(512);
+    let mut whole=blake3::Hasher::new();let mut chunks=Vec::new();
+    let mut seed=0x8c44d961u32;
+    for n in 0..512u64{
+        let mut block=vec![0u8;MAX_CHUNK];
+        for chunk in block.chunks_exact_mut(4){
+            seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;
+            chunk.copy_from_slice(&seed.to_le_bytes());
+        }
+        let hash=digest(&block);
+        whole.update(&block);
+        chunks.push(Chunk{offset:n*MAX_CHUNK as u64,len:MAX_CHUNK as u32,hash});
+        blocks.push(block);
+    }
+    let manifest=Manifest{size:(512*MAX_CHUNK)as u64,hash:whole.finalize().to_hex().to_string(),chunks};
+    let (epoch,old)={let db=server.db.lock().unwrap();(db.epoch()?,db.entry("item.bin")?)};
+    assert!(!old.exists());
+    let m=Mutation{id:digest(b"unix-single-stage-512mib-op"),path:"item.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
+    let u=Upload{mutation:m.clone(),manifest:manifest.clone()};
+    let missing=server.prepare_upload(u.clone())?;assert_eq!(missing.missing.len(),512);
+    let stage=server.upload_path(&m.id)?;
+    let native=fs::metadata(&stage)?;
+    assert_eq!(native.len(),manifest.size);assert_eq!(native.nlink(),1);
+    for i in missing.missing{server.accept_chunk(&m.id,i,&blocks[i],false)?;}
+    drop(blocks);
+    assert_eq!(crate::storage::staging(&server.w)?,manifest.size);
+    assert!(!server.upload_publish_path(&m.id)?.exists());
+    let got=server.commit_mutation(m.clone())?;
+    assert_eq!(got.hash,manifest.hash);
+    let visible=fs::metadata(root.join("item.bin"))?;
+    assert_eq!((native.dev(),native.ino(),visible.len(),visible.nlink()),(visible.dev(),visible.ino(),manifest.size,1));
+    verify_manifest(&root.join("item.bin"),&manifest)?;
+    assert!(!stage.exists()&&!server.upload_publish_path(&m.id)?.exists());
+    assert_eq!(crate::storage::staging(&server.w)?,0);
+    let db=server.db.lock().unwrap();assert!(db.server_create_receipt(&m.id)?&&db.pending()?.is_none());
+    assert_eq!(db.receipt(&m)?,Some(got));drop(db);
+    assert_eq!(server.commit_mutation(m)?.hash,manifest.hash);
+    Ok(())
+}
+
+#[cfg(all(test,any(target_os="linux",target_os="macos")))]
+#[test]
+fn server_unix_single_stage_real_restart_before_and_after_rename_and_foreign_hold()->Result<()>{
+    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+    for mode in [0,1,2]{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
+        let server=Server::open(&root,&state,"owned-unix-single-stage-restart".into())?;
+        let u=send_fixture_upload(&server,"item.bin",b"owned bytes")?;
+        let stage=server.upload_path(&u.mutation.id)?;let native=fs::metadata(&stage)?;
+        let target=root.join("item.bin");
+        {
+            let db=server.db.lock().unwrap();let old=db.entry("item.bin")?;
+            let metadata=server.upload_state()?.get(&u.mutation.id)?.context("owned upload metadata absent")?;
+            let p=Pending{apply:Apply{path:"item.bin".into(),old,new:u.mutation.entry.clone(),
+                stage:format!("single-stage-v2-{}",u.mutation.id),backup:String::new()},mutation:Some(u.mutation.clone())};
+            let intent=server_single_stage::prepare_new_create(&server.w,&p,&u.manifest,metadata.owner.as_ref())?;
+            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            db.prepare_server_create(&p,&intent)?;
+            if mode==1{server_single_stage::apply_new_create(&server.w,&p,&intent)?;}
+            if mode==2{
+                fs::write(&target,b"owned bytes")?;
+                assert!(server_single_stage::apply_new_create(&server.w,&p,&intent).is_err());
+                assert_eq!(fs::metadata(&stage)?.ino(),native.ino());
+                assert_ne!(fs::metadata(&target)?.ino(),native.ino());
+                assert!(db.receipt(&u.mutation)?.is_none()&&db.pending()?.is_some());
+            }
+        }
+        drop(server);
+        if mode==2{
+            assert!(Server::open(&root,&state,"owned-unix-single-stage-restart".into()).is_err());
+            assert_eq!(fs::read(&stage)?,b"owned bytes");assert_eq!(fs::read(&target)?,b"owned bytes");
+            assert_eq!(fs::metadata(&stage)?.ino(),native.ino());assert_ne!(fs::metadata(&target)?.ino(),native.ino());
+        }else{
+            let server=Server::open(&root,&state,"owned-unix-single-stage-restart".into())?;
+            assert_eq!(fs::read(&target)?,b"owned bytes");assert!(!stage.exists());
+            assert_eq!(fs::metadata(&target)?.ino(),native.ino());
+            let db=server.db.lock().unwrap();
+            assert!(db.server_create_receipt(&u.mutation.id)?&&db.pending()?.is_none());
+            assert!(db.receipt(&u.mutation)?.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test,any(target_os="linux",target_os="macos")))]
+#[test]
+fn server_unix_single_stage_concurrent_create_symlink_dir_and_unknown_commit_hold()->Result<()>{
+    use std::os::unix::fs::{MetadataExt,PermissionsExt};
+    // 1. Concurrent create at destination before apply_new_create: no-clobber preserves both.
+    {
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
+        let server=Server::open(&root,&state,"unix-concurrent-create".into())?;
+        let u=send_fixture_upload(&server,"race.bin",b"uploaded")?;
+        let stage=server.upload_path(&u.mutation.id)?;let stage_ino=fs::metadata(&stage)?.ino();
+        let target=root.join("race.bin");
+        let db=server.db.lock().unwrap();let old=db.entry("race.bin")?;
+        let meta=server.upload_state()?.get(&u.mutation.id)?.context("upload meta absent")?;
+        let p=Pending{apply:Apply{path:"race.bin".into(),old,new:u.mutation.entry.clone(),
+            stage:format!("single-stage-v2-{}",u.mutation.id),backup:String::new()},mutation:Some(u.mutation.clone())};
+        let intent=server_single_stage::prepare_new_create(&server.w,&p,&u.manifest,meta.owner.as_ref())?;
+        fs::write(&target,b"concurrent")?;
+        assert!(server_single_stage::apply_new_create(&server.w,&p,&intent).is_err());
+        assert_eq!(fs::read(&target)?,b"concurrent");
+        assert_eq!(fs::metadata(&stage)?.ino(),stage_ino);
+    }
+    // 2. Directory or symlink at destination before apply_new_create: refused, untouched.
+    for is_symlink in [false,true]{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
+        let server=Server::open(&root,&state,"unix-dir-symlink-hold".into())?;
+        let u=send_fixture_upload(&server,"slot",b"uploaded")?;
+        let target=root.join("slot");
+        let db=server.db.lock().unwrap();let old=db.entry("slot")?;
+        let meta=server.upload_state()?.get(&u.mutation.id)?.context("upload meta absent")?;
+        let p=Pending{apply:Apply{path:"slot".into(),old,new:u.mutation.entry.clone(),
+            stage:format!("single-stage-v2-{}",u.mutation.id),backup:String::new()},mutation:Some(u.mutation.clone())};
+        let intent=server_single_stage::prepare_new_create(&server.w,&p,&u.manifest,meta.owner.as_ref())?;
+        if is_symlink{
+            let outside=t.path().join("outside");fs::write(&outside,b"outside")?;
+            std::os::unix::fs::symlink(&outside,&target)?;
+        }else{
+            fs::create_dir(&target)?;fs::write(target.join("keep"),b"keep")?;
+        }
+        assert!(server_single_stage::apply_new_create(&server.w,&p,&intent).is_err());
+        if is_symlink{assert!(fs::symlink_metadata(&target)?.file_type().is_symlink());}
+        else{assert_eq!(fs::read(target.join("keep"))?,b"keep");}
+    }
+    // 3. Unknown commit: stage name recreated after rename holds and is never unlinked.
+    {
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
+        let server=Server::open(&root,&state,"unix-unknown-commit-hold".into())?;
+        let u=send_fixture_upload(&server,"doc.bin",b"payload")?;
+        let stage=server.upload_path(&u.mutation.id)?;let native_ino=fs::metadata(&stage)?.ino();
+        let target=root.join("doc.bin");
+        {
+            let db=server.db.lock().unwrap();let old=db.entry("doc.bin")?;
+            let meta=server.upload_state()?.get(&u.mutation.id)?.context("upload meta absent")?;
+            let p=Pending{apply:Apply{path:"doc.bin".into(),old,new:u.mutation.entry.clone(),
+                stage:format!("single-stage-v2-{}",u.mutation.id),backup:String::new()},mutation:Some(u.mutation.clone())};
+            let intent=server_single_stage::prepare_new_create(&server.w,&p,&u.manifest,meta.owner.as_ref())?;
+            db.prepare_server_create(&p,&intent)?;
+            server_single_stage::apply_new_create(&server.w,&p,&intent)?;
+            // Foreign file recreates the old upload stage name before finish_pending.
+            fs::write(&stage,b"payload")?;
+            assert_ne!(fs::metadata(&stage)?.ino(),native_ino);
+            assert!(server_single_stage::verify_new_create(&server.w,&p,&intent,&server.w.inspect("doc.bin",None,true)?).is_err());
+        }
+        drop(server);
+        assert!(Server::open(&root,&state,"unix-unknown-commit-hold".into()).is_err());
+        assert_eq!(fs::metadata(&target)?.ino(),native_ino);
+        assert!(stage.exists());
+    }
+    // 4. Group-writable parent directory refuses publication and retains stage.
+    {
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
+        fs::create_dir(root.join("shared"))?;
+        fs::set_permissions(root.join("shared"),fs::Permissions::from_mode(0o775))?;
+        let server=Server::open(&root,&state,"unix-gw-parent-hold".into())?;
+        let u=send_fixture_upload(&server,"shared/item.bin",b"data")?;
+        assert!(server.commit_mutation(u.mutation.clone()).is_err());
+        assert!(!root.join("shared/item.bin").exists());
+        assert!(server.upload_path(&u.mutation.id)?.exists());
+    }
+    // 5. Ordinary Unix workspace existing-target overwrite MUST HOLD at qualification gate.
+    {
+        use cloudsync_base::model::unix_native_retirement::{
+            qualify_unix_in_place_retirement,UnixOverwriteHoldReason,UnixOverwriteQualification,UnixTargetIsolation,
+        };
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
+        fs::write(root.join("existing.bin"),b"v1")?;
+        let server=Server::open(&root,&state,"unix-overwrite-gate-hold".into())?;
+        let old=server.db.lock().unwrap().entry("existing.bin")?;
+        assert_eq!(
+            qualify_unix_in_place_retirement(&server.w,"existing.bin",&old,UnixTargetIsolation::OrdinarySharedUid)?,
+            UnixOverwriteQualification::Hold(UnixOverwriteHoldReason::NoAtomicTargetIdentityCas)
+        );
     }
     Ok(())
 }
