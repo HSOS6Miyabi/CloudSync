@@ -13,6 +13,7 @@ inline std::wstring quota_message(std::wstring_view code,bool zh,bool success){
     if(code==L"quota-access-denied")return zh?L"当前账号无权查看配额。":L"Permission to view quota denied.";
     if(code==L"quota-timeout")return zh?L"容量查询超时，请稍后刷新。":L"Storage query timed out. Refresh to retry.";
     if(code==L"quota-network"||code==L"quota-connection-failed")return zh?L"无法连接容量服务，请检查网络。":L"Cannot connect to the storage service.";
+    if(code==L"quota-redirect")return zh?L"配额查询重定向被连接安全策略拒绝，或跳转后未取得有效配额。":L"Quota redirect blocked by connection policy or did not return valid quota.";
     if(code==L"quota-rate-limit")return zh?L"服务端限制了查询频率，请稍后刷新。":L"Too many capacity requests. Try again later.";
     if(code==L"quota-service")return zh?L"容量服务暂时不可用。":L"Storage service temporarily unavailable.";
     if(code==L"quota-identity")return zh?L"SFTP 主机身份与保存的指纹不符。":L"SFTP host identity could not be verified.";

@@ -590,6 +590,9 @@ struct SlotDisplayModel {
     if (code == L"quota-network" || code == L"quota-connection-failed") {
         return zh ? L"无法连接远端容量服务，请检查网络。" : L"Cannot connect to the remote storage service.";
     }
+    if (code == L"quota-redirect") {
+        return zh ? L"配额查询重定向被连接安全策略拒绝，或跳转后未取得有效配额。" : L"Quota redirect blocked by connection policy or did not return valid quota.";
+    }
     if (code == L"quota-rate-limit") {
         return zh ? L"服务端限制了查询频率，请稍后刷新。" : L"Too many capacity requests. Try again later.";
     }

@@ -1165,7 +1165,7 @@ void test_report_validation_and_quota_codes() {
              L"wps-auth", L"wps-no-company",
              L"onedrive-auth", L"google-drive-auth",
              L"quota-access-denied", L"quota-timeout", L"quota-network",
-             L"quota-connection-failed", L"quota-rate-limit", L"quota-service",
+             L"quota-connection-failed", L"quota-redirect", L"quota-rate-limit", L"quota-service",
              L"quota-identity", L"quota-config-invalid", L"quota-command",
              L"quota-unsupported", L"quota-truncated", L"quota-unavailable",
              L"sftp-requires-storage-config", L"wps-no-quota", L"quota-invalid"}) {
