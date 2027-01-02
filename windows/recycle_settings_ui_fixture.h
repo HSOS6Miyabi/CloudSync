@@ -141,9 +141,57 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 require(RI::decode(verified).state==RI::State::Hold);
                 recycle_page_load({});require(v.referenceInventory.Visibility()==Visibility::Collapsed&&sent==0);
                 ++cases;
+                stage=8;predicate=0;
+                namespace RP=reference_page_ui;namespace PF=reference_page_ui_fixture;
+                auto list=v.referencePage;require(bool(list));
+                auto scope=PF::scope();auto summary=RI::decode(PF::summary());
+                recycle_page_load(readonly,RI::decode(PF::summary(false,false)),scope);
+                require(!list->load.IsEnabled()&&list->rows.Items().Size()==0);
+                unsigned reads=0;bool callbackOK=true;
+                list->requestPage=[&](auto q,auto b,auto sum,uint64_t serial){
+                    ++reads;callbackOK=callbackOK&&PF::request_exact(q,b,sum);
+                    list->finish(serial,RP::decode(PF::page(q,sum.trashGroups==0),sum,b,q));
+                };
+                recycle_page_load(readonly,summary,scope);require(list->load.IsEnabled()&&!list->details.IsEnabled());
+                auto invoke=[](Button const& button){
+                    auto peer=Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(button);
+                    auto provider=peer.GetPattern(Automation::Peers::PatternInterface::Invoke).try_as<Automation::Provider::IInvokeProvider>();
+                    if(!provider)throw std::runtime_error("fixture invoke unavailable");provider.Invoke();
+                };
+                list->load.StartBringIntoView();host.UpdateLayout();
+                for(int i=0;i<50&&list->load.ActualWidth()<=0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;host.UpdateLayout();}
+                require(list->load.ActualWidth()>0&&Automation::AutomationProperties::GetAutomationId(list->load)==L"RecyclePackedReferenceLoad");
+                invoke(list->load);
+                for(int i=0;i<50&&reads<1;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(reads==1&&callbackOK&&list->rows.Items().Size()==1&&v.rows.Items().Size()==0&&!v.restore.IsEnabled()&&!v.preview.IsEnabled());
+                auto row=list->rows.Items().GetAt(0).as<TextBlock>();
+                require(std::wstring(row.Text()).find(ui::chinese()?L"占用空间未知":L"stored size unknown")!=std::wstring::npos&&
+                    std::wstring(row.Text()).find(ui::chinese()?L"回收时间未知":L"deletion time unknown")!=std::wstring::npos);
+                list->rows.SelectedIndex(0);list->refresh_controls();require(list->details.IsEnabled());
+                list->details.StartBringIntoView();host.UpdateLayout();invoke(list->details);
+                for(int i=0;i<50&&reads<2;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(reads==2&&callbackOK&&list->current.kind==RP::Kind::TrashMembers&&list->page&& !list->page->rows[0].wasCurrent&&list->next.IsEnabled());
+                list->next.StartBringIntoView();host.UpdateLayout();invoke(list->next);
+                for(int i=0;i<50&&reads<3;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(reads==3&&callbackOK&&list->page&&list->page->rows[0].wasCurrent&&list->page->rows[0].revision==2&&!list->next.IsEnabled());
+                require(!v.restore.IsEnabled()&&!v.erase.IsEnabled()&&!v.purge.IsEnabled()&&!v.preview.IsEnabled()&&list->back.IsEnabled());
+                auto q=list->root_query();auto bad=PF::page(q);
+                bad.GetNamedObject(L"reference_page").Insert(L"origin",RP::V::CreateStringValue(L"native"));require(!RP::decode(bad,summary,scope,q));
+                bad=PF::page(q);bad.GetNamedObject(L"reference_page").Insert(L"permanent_delete_qualified",RP::V::CreateBooleanValue(true));require(!RP::decode(bad,summary,scope,q));
+                bad=PF::page(q);bad.GetNamedObject(L"reference_page").GetNamedArray(L"rows").GetObjectAt(0).Insert(L"stored_bytes",RP::V::CreateNumberValue(0));
+                require(!RP::decode(bad,summary,scope,q));
+                auto oldSerial=list->serial;recycle_page_load(readonly,summary,PF::scope(L"changed-root"));
+                list->finish(oldSerial,RP::decode(PF::page(q),summary,scope,q));require(list->rows.Items().Size()==0&&!list->details.IsEnabled());
+                auto empty=RI::decode(PF::summary(true));recycle_page_load(readonly,empty,scope);list->dispatch(q);
+                require(reads==4&&callbackOK&&list->rows.Items().Size()==0&&
+                    std::wstring(list->status.Text()).find(ui::chinese()?L"没有此类引用":L"No matching references")!=std::wstring::npos);
+                recycle_page_load(readonly,RI::held());require(list->rows.Items().Size()==0&&!list->load.IsEnabled()&&
+                    std::wstring(list->status.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
+                list->requestPage={};recycle_page_load({});require(list->root.Visibility()==Visibility::Collapsed);
+                ++cases;
             }
         }
-        dpi=GetDpiForWindow(hwnd(settings));require(cases==28&&dpi>0);passed=true;
+        dpi=GetDpiForWindow(hwnd(settings));require(cases==32&&dpi>0);passed=true;
     }catch(...){trace("recycle settings fixture: fixed assertion failure");}
     recyclePage.savePolicy={};recyclePage.observe={};
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);

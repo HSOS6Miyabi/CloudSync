@@ -1193,6 +1193,7 @@ std::optional<int> read_checked_profile_mode(){
 #include "processor_key_control.h"
 #include "ui_guards.h"
 #include "processor_policy_ui.h"
+#include "reference_page_ui_fixture.h"
 std::wstring find_managed_profile_for_path(std::wstring const& rawPath){
     if(rawPath.empty())return {};
     for(auto const& candidate:profile_ids()){

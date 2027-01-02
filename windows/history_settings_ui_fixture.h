@@ -138,9 +138,53 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 require(RI::decode(RI::J::Parse(LR"({})")).state==RI::State::NotReported);
                 panel->load({}, {},false);require(panel->referenceInventory.Visibility()==Visibility::Collapsed);
                 ++cases;
+                stage=7;predicate=0;
+                namespace RP=reference_page_ui;namespace PF=reference_page_ui_fixture;
+                auto list=panel->referencePage;require(bool(list));
+                auto scope=PF::scope();auto summary=RI::decode(PF::summary());
+                auto noReady=RI::decode(PF::summary(false,false));panel->load_reference_inventory(noReady,scope);
+                require(!list->load.IsEnabled()&&list->rows.Items().Size()==0);
+                unsigned reads=0;bool callbackOK=true;
+                list->requestPage=[&](auto q,auto b,auto sum,uint64_t serial){
+                    ++reads;callbackOK=callbackOK&&PF::request_exact(q,b,sum);
+                    list->finish(serial,RP::decode(PF::page(q,sum.historyVersions==0),sum,b,q));
+                };
+                panel->load_reference_inventory(summary,scope);
+                require(list->load.IsEnabled()&&!list->next.IsEnabled()&&!list->details.IsEnabled());
+                list->load.StartBringIntoView();host.UpdateLayout();
+                for(int i=0;i<50&&list->load.ActualWidth()<=0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;host.UpdateLayout();}
+                require(list->load.ActualWidth()>0&&Automation::AutomationProperties::GetAutomationId(list->load)==L"HistoryPackedReferenceLoad");
+                invoke(list->load);
+                for(int i=0;i<50&&reads<1;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(reads==1&&callbackOK&&list->rows.Items().Size()==1&&list->next.IsEnabled()&&!panel->manage.IsEnabled());
+                list->next.StartBringIntoView();host.UpdateLayout();invoke(list->next);
+                for(int i=0;i<50&&reads<2;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(reads==2&&callbackOK&&list->page&&list->page->rows[0].revision==2&&!list->next.IsEnabled());
+                list->rows.SelectedIndex(0);list->refresh_controls();require(list->details.IsEnabled());
+                list->details.StartBringIntoView();host.UpdateLayout();invoke(list->details);
+                for(int i=0;i<50&&reads<3;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(reads==3&&callbackOK&&list->current.kind==RP::Kind::HistoryVersion&&list->page&&list->page->rows[0].revision==2&&!list->details.IsEnabled());
+                require(list->back.IsEnabled()&&!panel->manage.IsEnabled()&&!panel->enable.IsEnabled());
+                auto query=list->root_query();auto bad=PF::page(query);bad.GetNamedObject(L"reference_page").Insert(L"content_preview_qualified",V::CreateBooleanValue(true));
+                require(!RP::decode(bad,summary,scope,query));
+                bad=PF::page(query);bad.GetNamedObject(L"reference_page").Insert(L"head_pointer_digest",V::CreateStringValue(hstring(PF::digest(L'b'))));
+                require(!RP::decode(bad,summary,scope,query));
+                bad=PF::page(query);bad.Insert(L"expected_revision",V::CreateNumberValue(99));require(!RP::decode(bad,summary,scope,query));
+                bad=PF::page(query);bad.Insert(L"reference_page_state",V::CreateStringValue(L"hold"));bad.Insert(L"reference_page",V::CreateNullValue());
+                require(!RP::decode(bad,summary,scope,query));
+                auto oldSerial=list->serial;panel->load_reference_inventory(summary,PF::scope(L"changed-root"));
+                list->finish(oldSerial,RP::decode(PF::page(query),summary,scope,query));
+                require(list->rows.Items().Size()==0&&!list->details.IsEnabled()&&!list->next.IsEnabled());
+                auto emptyReferenceSummary=RI::decode(PF::summary(true));panel->load_reference_inventory(emptyReferenceSummary,scope);
+                list->dispatch(query);require(reads==4&&callbackOK&&list->rows.Items().Size()==0&&
+                    std::wstring(list->status.Text()).find(ui::chinese()?L"没有此类引用":L"No matching references")!=std::wstring::npos);
+                panel->load_reference_inventory(RI::held());require(list->rows.Items().Size()==0&&!list->load.IsEnabled()&&
+                    std::wstring(list->status.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
+                list->requestPage={};panel->load_reference_inventory({});require(list->root.Visibility()==Visibility::Collapsed);
+                ++cases;
             }
         }
-        stage=7;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==24&&dpi>0);passed=true;
+        stage=8;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==28&&dpi>0);passed=true;
     }catch(...){trace("history settings fixture: fixed assertion failure");}
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
     if(n&&n<32768){
