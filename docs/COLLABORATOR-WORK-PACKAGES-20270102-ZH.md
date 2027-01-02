@@ -327,7 +327,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | ID | 优先级 | 指派 | 完整交付范围 | 状态 | 预计工作量 |
 |---|---|---|---|---|---|
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | OPEN | 1–3h |
-| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A` 已本地提交，待 `OUT-15B` 外部调用方接线与真实隔离供应商账户资格验收） |
+| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已本地提交，待与上游 `19fdf60b` 语义合并后推送；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
 | OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | OPEN | 1–3h+ / 取决隔离账户可用性 |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
@@ -465,3 +465,18 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `cargo test -j 128 --locked --lib --features webdav-http3 --target-dir target/seat14-out15a -- remote_recycle` → exit `0`（`cloudsync` 8/8 + `cloudsync-base` 8/8 = `16 passed; 0 failed`）
   - `cargo test -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat14-out15a -- local_owned_purge` → exit `0`（`2 passed; 0 failed`）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 将外部调用方（`direct_management_{purge,restore}.rs`、`drive_owner_policy.rs`、`remote_history_journal.rs`）接线到 `*_with_permit` 入口（`OUT-15B`）以及真实隔离供应商账户资格验收仍为 `HOLD`；当前本地提交等待与上游 `19fdf60b` 语义合并后推送。
+
+### OUT-15B 完成记录
+- ID / status / date / 开发者（可选）：`OUT-15B`（`OUT-15` 子项） / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`e770a934` — `feat(recycle): enforce opaque single-use GD native trash authority and durable unknown-commit store (OUT-15B) [skip ci]`（本地提交，待与上游 `19fdf60b` 语义合并后一并推送）
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；隔离本机 loopback HTTP Workspace A/B mock fixture（**非**真实 Google Drive 账户）
+- 涉及文件（精确 3 个文件，保留 Dot 的 `056f86dd` 生产 HOLD）：
+  - `crates/drives/src/google_drive/trash_observation.rs`
+  - `crates/drives/src/google_drive/mod.rs`
+  - `src/drive_owner_policy.rs`
+  - 主要改动：opaque、不可克隆、单次消费 `NativeTrashAuthorityPermit`；严格强叶节点 `If-Match`/ETag（拒绝缺失/空/通配符/弱/未知/重复 ETag，显式 `leaf_etag_is_whole_subtree_cas: false`）；提交前后完整祖先链与空文件夹子树校验；持久化 SQLite `NativeTrashUnknownCommitStore`（`PRAGMA synchronous=FULL`，即使更换新 `op_id` 也拒绝盲目重放）；删除强制 HTTP 404 不存在回读与完整祖先链复核；禁止账户级 `emptyTrash`；生产保持 `native_recycle_write_qualified: false`。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat15-out15b`，`-j 128 --locked`）：
+  - `cargo check -j 128 --locked -p cloudsync-drives --target-dir target/seat15-out15b` → exit `0`
+  - `cargo test -j 128 --locked -p cloudsync-drives --target-dir target/seat15-out15b -- trash` → exit `0`（`10 passed; 0 failed; 0 ignored`）
+  - `cargo test -j 128 --locked --lib --features webdav-http3 --target-dir target/seat15-out15b -- drive_owner_policy` → exit `0`（`1 passed; 0 failed; 0 ignored`）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 Google Drive / OneDrive / WPS 供应商账户写操作资格验收仍为 `HOLD`；当前本地提交等待 `19fdf60b` 语义合并完成后一并推送。
