@@ -148,8 +148,12 @@ pub(crate) fn require_restic_family(config:&Config)->Result<()>{
     config.require_processor_family(crate::processor_family::ProcessorFamily::Restic)?;
     // Native BLAKE3 must not fall through the standard rustic SHA256 engine
     // while its repository-native algorithm propagation is unqualified.
-    ensure!(config.require_restic_repository_format()?==crate::remote_store::ResticRepositoryFormat::ResticSha256,
+    let selected=config.require_restic_repository_format()?;
+    #[cfg(not(all(test,feature="owned-restic-hash-fixture")))]
+    ensure!(selected==crate::remote_store::ResticRepositoryFormat::ResticSha256,
         "CloudSync private Restic-family BLAKE3 repository engine is not qualified; no SHA256 fallback");
+    #[cfg(all(test,feature="owned-restic-hash-fixture"))]
+    let _=selected;
     Ok(())
 }
 pub(crate) fn require_restic_password(config:&Config,password:&str)->Result<()>{
@@ -1585,4 +1589,144 @@ fn native_restic_init_compression_does_not_rewrite_attached_repository()->Result
     assert_eq!(attached.repository,info.repository);assert_eq!(attached.compression,Some(0));
     assert!(init(&config,pw).is_err());assert_eq!(fs::read(path.join("config"))?,original);
     Ok(())
+}
+
+#[cfg(all(test,feature="owned-restic-hash-fixture"))]
+mod owned_repository_hash_fixture {
+    use super::*;
+    use crate::remote_store::ResticRepositoryFormat;
+
+    fn config(path:&Path,format:ResticRepositoryFormat)->Result<Config>{
+        Ok(serde_json::from_value(serde_json::json!({
+            "backend":"local","processor_family":"restic","restic_repository_format":format,
+            "options":{"root":path.to_str().context("fixture path encoding")?}
+        }))?)
+    }
+    fn digest(path:&Path)->Result<(u64,String)>{
+        let mut f=File::open(path)?;
+        let mut h=blake3::Hasher::new();
+        let mut total=0u64;
+        let mut buf=vec![0;1024*1024];
+        loop{let n=f.read(&mut buf)?;if n==0{break}h.update(&buf[..n]);total+=n as u64;}
+        Ok((total,h.finalize().to_hex().to_string()))
+    }
+    fn audit_objects(root:&Path)->Result<serde_json::Value>{
+        let mut rows=serde_json::Map::new();
+        for kind in ["keys","snapshots","index","data"]{
+            let mut leaves=Vec::new();
+            for e in fs::read_dir(root.join(kind))?{
+                let e=e?;
+                if kind=="data"{
+                    ensure!(e.file_type()?.is_dir(),"unexpected pack layout");
+                    for file in fs::read_dir(e.path())?{
+                        let f=file?;ensure!(f.file_type()?.is_file(),"nonfile pack");
+                        leaves.push(f.path());
+                    }
+                }else{
+                    ensure!(e.file_type()?.is_file(),"unexpected repository object layout");
+                    leaves.push(e.path());
+                }
+            }
+            let mut bytes=0u64;
+            for p in &leaves{
+                let (n,b3)=digest(p)?;
+                assert_eq!(p.file_name().and_then(|n|n.to_str()),Some(b3.as_str()),"actual named stored object digest: {}",p.display());
+                if kind=="data"{assert_eq!(p.parent().unwrap().file_name().and_then(|n|n.to_str()),Some(&b3[..2]));}
+                bytes+=n;
+            }
+            assert!(!leaves.is_empty(),"no {kind} objects actually published");
+            rows.insert(kind.into(),serde_json::json!({"objects":leaves.len(),"named_stored_bytes":bytes}));
+        }
+        Ok(serde_json::Value::Object(rows))
+    }
+
+    #[test]
+    fn native_blake3_owned_512m_actual_repository_lifecycle()->Result<()>{
+        const M:usize=1024*1024;
+        const LEN:usize=512*M;
+        let d=tempfile::tempdir()?;
+        let (root,state,repo)=(d.path().join("source"),d.path().join("state"),d.path().join("repo"));
+        fs::create_dir(&root)?;
+        let cfg=config(&repo,ResticRepositoryFormat::NativeBlake3)?;
+        let pw="owned-native-B3-repository-fixture";
+        let mut src=File::create(root.join("large.bin"))?;
+        let mut block=vec![0u8;M];
+        let mut logical=blake3::Hasher::new();
+        for ordinal in 0..512u64{
+            // Deterministic, changing per MiB, bounded fixture memory.
+            let mut x=ordinal+1;
+            for part in block.chunks_exact_mut(8){
+                x^=x<<13;x^=x>>7;x^=x<<17;part.copy_from_slice(&x.to_le_bytes());
+            }
+            src.write_all(&block)?;logical.update(&block);
+        }
+        src.sync_all()?;drop(src);
+        let expected=logical.finalize().to_hex().to_string();
+        fs::write(root.join("small.txt"),b"before")?;
+        rc::reset_repository_hash_audit();
+        init(&cfg,pw)?;
+        let a=backup(&root,&state,&cfg,pw,"native-b3")?.context("missing first snapshot")?;
+        assert!(backup(&root,&state,&cfg,pw,"native-b3")?.is_none(),"identical snapshot unexpectedly published");
+        let w=Workspace::open(&root,&state)?;
+        let session=Arc::new(Mutex::new(Session::open(&cfg,pw,None)?));
+        fs::write(root.join("small.txt"),b"after")?;
+        let changes=[("small.txt".to_owned(),false)].into_iter().collect();
+        let b=backup_changed(&w,&cfg,"native-b3",session,&a.id,&changes)?.context("missing delta snapshot")?;
+        publication::acknowledge(&w,&b.id)?;
+        drop(w);
+        let s=Session::open(&cfg,pw,None)?;
+        let info=s.native_repository_info();
+        assert_eq!(info.repository_format,ResticRepositoryFormat::NativeBlake3);
+        assert_eq!(info.version,0x43534233);
+        let v=s.entry_version(&b.id,"workspace/large.bin")?.context("missing large entry")?;
+        let r=Reference::from_version(&info.repository,&v)?;
+        assert_eq!(r.size,LEN as u64);
+        assert!(s.verify_local(&r,&root.join("large.bin"))?);
+        assert_eq!(s.read_range(&b.id,"workspace/large.bin",(LEN-M) as u64,M)?,block);
+        assert_eq!(s.read_range(&a.id,"workspace/small.txt",0,6)?,b"before");
+        assert_eq!(s.read_range(&b.id,"workspace/small.txt",0,5)?,b"after");
+        let target=d.path().join("restore.bin");
+        s.export(&b.id,"workspace/large.bin",&target)?;
+        assert_eq!(digest(&target)?,(LEN as u64,expected.clone()));
+        assert!(s.export(&b.id,"workspace/large.bin",&target).is_err());
+        drop(s);
+        check(&cfg,pw,true)?;
+        let hashes=rc::repository_hash_audit();
+        assert_eq!((hashes.sha256_oneshot,hashes.sha256_stream,hashes.sha256_bytes),(0,0,0),"native repository addressing must not invoke SHA256");
+        assert!(hashes.blake3_oneshot>0&&hashes.blake3_stream>0&&hashes.blake3_bytes>=LEN as u64);
+        let objects=audit_objects(&repo)?;
+        println!("RESTIC-NATIVE-HASH {}",serde_json::json!({
+            "logical_bytes":LEN,"logical_b3":expected,"repository":info.repository,
+            "first_snapshot":a.id,"delta_snapshot":b.id,"stored_objects":objects,
+            "sha256":{"oneshot":hashes.sha256_oneshot,"stream":hashes.sha256_stream,"bytes":hashes.sha256_bytes},
+            "blake3":{"oneshot":hashes.blake3_oneshot,"stream":hashes.blake3_stream,"bytes":hashes.blake3_bytes}
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn format_mismatch_denies_before_actual_repository_lock_or_mutation()->Result<()>{
+        let d=tempfile::tempdir()?;
+        let pw="owned-format-mismatch-fixture";
+        for format in [ResticRepositoryFormat::NativeBlake3,ResticRepositoryFormat::ResticSha256]{
+            let path=d.path().join(match format{ResticRepositoryFormat::NativeBlake3=>"native",ResticRepositoryFormat::ResticSha256=>"standard"});
+            let good=config(&path,format)?;
+            // Construct through the same actual repository engine, but without
+            // creating the app's operation-lock namespace in advance.
+            let store=good.open()?;
+            let mut opts=ConfigOptions::default();opts.set_version=Some(2);
+            repository(backend(&good,store)?,None)?.init(&credentials(pw)?,&KeyOptions::default(),&opts)?;
+            assert!(!path.join("cloudsync").exists());
+            let before=fs::read(path.join("config"))?;
+            let other=match format{ResticRepositoryFormat::NativeBlake3=>ResticRepositoryFormat::ResticSha256,ResticRepositoryFormat::ResticSha256=>ResticRepositoryFormat::NativeBlake3};
+            let wrong=config(&path,other)?;
+            assert!(Session::open(&wrong,pw,None).is_err());
+            assert!(check(&wrong,pw,false).is_err());
+            assert!(init(&wrong,pw).is_err());
+            assert!(!path.join("cloudsync").exists(),"foreign format mutated operation-lock namespace");
+            assert_eq!(fs::read(path.join("config"))?,before);
+            assert_eq!(Session::open(&good,pw,None)?.native_repository_info().repository_format,format);
+        }
+        Ok(())
+    }
 }
