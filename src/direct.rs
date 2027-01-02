@@ -1931,6 +1931,10 @@ impl Direct{
         use cloudsync_base::remote_recycle::RecycledGroupOrigin;
         let query=match &command.edit{
             PolicyEditWire::History{request:HistoryEditWire::Observe}|PolicyEditWire::Recycle{request:RecycleEditWire::Observe}=>None,
+            PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id,cursor,limit}}=>
+                Some((ReferencePageQuery::HistoryVersions{logical_id:logical_id.clone()},cursor.as_deref(),*limit)),
+            PolicyEditWire::History{request:HistoryEditWire::PreviewVersion{logical_id,version_token}}=>
+                Some((ReferencePageQuery::HistoryMember{logical_id:logical_id.clone(),version_token:version_token.clone()},None,1)),
             PolicyEditWire::Recycle{request:RecycleEditWire::List{origin:RecycledGroupOrigin::Managed,cursor,limit}}=>
                 Some((ReferencePageQuery::TrashGroups,cursor.as_deref(),*limit)),
             PolicyEditWire::Recycle{request:RecycleEditWire::PreviewGroup{origin:RecycledGroupOrigin::Managed,group_token}}=>
@@ -1941,7 +1945,11 @@ impl Direct{
         };
         command.validate_wire()?;
         let mut base_command=command.clone();
-        if query.is_some(){base_command.edit=PolicyEditWire::Recycle{request:RecycleEditWire::Observe};}
+        if query.is_some(){
+            base_command.edit=if matches!(&command.edit,PolicyEditWire::History{..}){
+                PolicyEditWire::History{request:HistoryEditWire::Observe}
+            }else{PolicyEditWire::Recycle{request:RecycleEditWire::Observe}};
+        }
         ensure!(self.mode==DirectMode::OneWay&&self.store.is_s3(),"actual packed reference observer route unavailable");
         let attachment=self.s3_processor_route.as_ref().context("actual attached Pack route absent")?;
         let actual=self.observe_actual_direct_owner()?;
