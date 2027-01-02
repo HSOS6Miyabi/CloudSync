@@ -674,10 +674,12 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
     let raw = q.get("path").map(String::as_str).unwrap_or("").to_string();
     let overwrite = q.get("overwrite").map(|v| v == "true").unwrap_or(false);
     // Verify existence through the same provider as publication.
-    run_store(core.clone(), {
+    let transformed=run_store(core.clone(), {
         let raw = raw.clone();
         move |core| {
+            let rel=validate_rel(&raw)?;
             let full = core.full(&raw)?;
+            let transformed=match core.transforms.as_ref(){Some(tx)=>tx.active_for_path(&rel).map_err(ApiError::internal)?,None=>false};
             core.with_store(|store| {
                 if let Some(existing)=store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
                     if !existing.file {
@@ -690,7 +692,13 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
                         return Err(ApiError::new(StatusCode::CONFLICT, format!("already exists: {raw}")));
                     }
                 }
-                Ok(())
+                // Never stage a full transformed temp and then copy it again
+                // through a generic publication. Only the qualified Local fresh
+                // sink currently has an actual one-final-stage transaction.
+                if transformed && (overwrite || !cfg!(windows) || !matches!(store,Store::Local(_))) {
+                    return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified one-stage transformed publication unavailable"));
+                }
+                Ok(transformed)
             })
         }
     })
@@ -700,7 +708,6 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
     if !overwrite {
         let stage=run_store(core.clone(),{let raw=raw.clone();move|core|{
             let rel=validate_rel(&raw)?;
-            if let Some(tx)=core.transforms.as_ref(){if tx.active_for_path(&rel).map_err(ApiError::internal)?{return Ok(None)}}
             let full=core.full(&core.map_stored_rel(&rel)?)?;
             let (_,existing)=core.resolve_stored_full_for_read(&rel)?;
             core.with_store(|store|{
@@ -717,19 +724,46 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
             let stage=run_store(core.clone(),move |_|stage.seal(expected).map_err(ApiError::internal)).await?;
             run_store(core,move|core|{
                 let rel=validate_rel(&raw)?;
-                if let Some(tx)=core.transforms.as_ref(){if tx.active_for_path(&rel).map_err(ApiError::internal)?{return Err(ApiError::new(StatusCode::CONFLICT,"local create path transform changed"));}}
+                let active=match core.transforms.as_ref(){Some(tx)=>tx.active_for_path(&rel).map_err(ApiError::internal)?,None=>false};
+                if active!=transformed{return Err(ApiError::new(StatusCode::CONFLICT,"local create path transform changed"));}
                 let mapped=core.full(&core.map_stored_rel(&rel)?)?;
                 if mapped!=full{return Err(ApiError::new(StatusCode::CONFLICT,"local create path changed"));}
                 let (_,existing)=core.resolve_stored_full_for_read(&rel)?;
                 core.with_store(|store|{
                     let Store::Local(root)=store else{return Err(ApiError::new(StatusCode::CONFLICT,"local create provider changed"));};
                     for p in [&existing,&full]{if store.stat_dir_or_file(p).map_err(ApiError::internal)?.is_some(){return Err(ApiError::new(StatusCode::CONFLICT,"local create target already exists"));}}
-                    stage.publish_new(root,&full).map_err(ApiError::internal)?;Ok(())
+                    if transformed {
+                        let tx=core.transforms.as_ref().ok_or_else(||ApiError::new(StatusCode::CONFLICT,"local create transform unavailable"))?;
+                        // The Local Store is concurrent; recheck logical alias
+                        // and target mapping after the final wire stream, before
+                        // the existing owned no-clobber native publication.
+                        let mut validation_error=None;
+                        let published=stage.publish_transformed_new(root,&full,&rel,tx,||{
+                            let checked=(||->Result<(),ApiError>{
+                                if !tx.active_for_path(&rel).map_err(ApiError::internal)? || core.full(&core.map_stored_rel(&rel)?)?!=full {
+                                    return Err(ApiError::new(StatusCode::CONFLICT,"local create path transform changed"));
+                                }
+                                let (_,existing)=core.resolve_stored_full_for_read(&rel)?;
+                                for p in [&existing,&full]{
+                                    if store.stat_dir_or_file(p).map_err(ApiError::internal)?.is_some(){
+                                        return Err(ApiError::new(StatusCode::CONFLICT,"local create target already exists"));
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            checked.map_err(|error|{validation_error=Some(error);anyhow!("local create final validation failed")})
+                        });
+                        published.map_err(|error|validation_error.unwrap_or_else(||ApiError::internal(error)))?;
+                    }else{
+                        stage.publish_new(root,&full).map_err(ApiError::internal)?;
+                    }
+                    Ok(())
                 })
             }).await?;
             return Ok(Json(json!({"ok":true})));
         }
     }
+    if transformed{return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified transformed create sink unavailable"));}
     let (tmp,_)=super::stage_http_body(body,expected).await.map_err(|(status,detail)|ApiError::new(status,detail))?;
     // `publish` stages and atomically replaces where the backend supports it;
     // the previous object is preserved until the new object is ready.
@@ -741,10 +775,7 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
             let full = core.full(&stored_rel)?;
             if let Some(ref tx) = core.transforms {
                 if tx.active_for_path(&rel).map_err(ApiError::internal)? {
-                    let work = std::env::temp_dir();
-                    if let Some((enc_stage, _, _)) = tx.encode_for_path(&rel, &tmp, &work).map_err(ApiError::internal)? {
-                        return core.with_store(|store| store.publish(&full, enc_stage.path()).map_err(ApiError::internal));
-                    }
+                    return Err(ApiError::new(StatusCode::CONFLICT,"write path transform changed"));
                 }
             }
             core.with_store(|store| store.publish(&full, &tmp).map_err(ApiError::internal))
