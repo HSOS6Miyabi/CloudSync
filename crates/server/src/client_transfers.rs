@@ -352,7 +352,7 @@ impl Client {
         Ok(out)
     }
     #[cfg(windows)]
-    fn reconcile_client_replacement_projections(&self) -> Result<usize> {
+    pub(super) fn reconcile_client_replacement_projections(&self) -> Result<usize> {
         let has_pending = self.db.pending()?.is_some();
         cloudsync_base::model::native_client_replacement::reconcile_committed_projections(
             &self.w,
@@ -648,6 +648,25 @@ impl Client {
         self.finish_download(plan, interrupt)
     }
 
+    #[cfg(windows)]
+    pub(super) fn download_pinned_with_proof(
+        &self, p:&str, e:&Entry, l:&Entry, interrupt:Interrupt<'_>,
+    )->Result<(String,crate::client_replacement::ReceivingProof)>{
+        let plan=self.prepare_download_with_history(p,e,l,true,interrupt)?;
+        // CF old generation must still be the qualified pinned object. Do
+        // not populate an ordinary reservation if its placeholder changed.
+        if !matches!(&plan,Plan::Receive{..}){
+            self.discard_unpublished_plan(plan)?;
+            anyhow::bail!("pinned CF target changed before receiving stage; HOLD")
+        }
+        self.link().transport(p,&plan,None,interrupt)?;
+        let proof=match &plan{
+            Plan::Receive{stage,out,..}=>crate::client_replacement::ReceivingProof::capture(&self.w,stage,out)?,
+            _=>unreachable!("pinned receiving plan already checked"),
+        };
+        Ok((self.finish_download(plan,interrupt)?,proof))
+    }
+
     #[cfg(unix)]
     fn qualify_unix_client_replacement_hold(
         &self,
@@ -778,13 +797,6 @@ impl Client {
             "local file changed"
         );
         self.db.prepare(&op)?;
-        #[cfg(windows)]
-        if l.kind == "file" && e.kind == "file" {
-            self.w.apply_fresh_client_download(&op.apply)?;
-        } else {
-            self.w.apply(&op.apply)?;
-        }
-        #[cfg(not(windows))]
         self.w.apply(&op.apply)?;
         // Apply has a live durable journal. The visible file may still
         // share exactly two names with the verified private stage until

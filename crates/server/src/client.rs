@@ -561,7 +561,7 @@ fn joint_diagnostic_cause_never_follows_a_same_path_replacement(){
 #[test]
 fn joint_conflict_binds_post_pull_resident_identity_and_still_rejects_later_replacement(){
     use cloudsync_engine::cloud::JointBadgeEvidence as Badge;
-    // Before pull: pre_pull_id ("50a529f8:0001"). After apply_fresh_client_download: post_pull_id ("50a529f8:000a").
+    // Before pull: pre_pull_id ("50a529f8:0001"). After native single-inode replacement: post_pull_id ("50a529f8:000a").
     let post_pull_id="50a529f8:000a0000004d556e";
     let diag=JointDiagnostic::at_event(JointDiagKind::Conflict("a.txt.conflict-1".into()),post_pull_id,Some(post_pull_id.into()));
     assert_eq!(joint_badge_for_observation(Some(&diag),Some(post_pull_id)),Some(Badge::Conflict("a.txt.conflict-1".into())));
@@ -900,7 +900,11 @@ impl Client{
             joint,
         };
         #[cfg(windows)]
-        if tagged {client.recover_conflict_repin()?;}
+        {
+            if tagged {client.recover_conflict_repin()?;}
+            crate::client_replacement::reconcile_projections(&client.w,&client.db)?;
+            client.reconcile_client_replacement_projections()?;
+        }
         Ok(client)
     }
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
@@ -1689,6 +1693,11 @@ impl Client{
         if let Some(c)=&self.cloud{c.status(1);}
         let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
+        #[cfg(windows)]
+        {
+            crate::client_replacement::reconcile_projections(&self.w,&self.db)?;
+            self.reconcile_client_replacement_projections()?;
+        }
         let mode=if recovered{Scan::Full(true)}else{mode};
         let (mode,cursor)=cloudsync_engine::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         #[cfg(windows)]

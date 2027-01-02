@@ -124,7 +124,7 @@ pub fn record(db:&Connection,p:&Pending,w:&Workspace)->Result<()>{
 // capture_tree caller and existing INSERT OR IGNORE behavior are untouched.
 // An exact duplicate keeps its original creation timestamp, but a mismatched
 // historical row must never acknowledge another version's archive.
-pub(crate) fn record_pending_version(db:&Connection,id:&str,p:&str,e:&Entry)->Result<()>{
+#[doc(hidden)] pub fn record_pending_version(db:&Connection,id:&str,p:&str,e:&Entry)->Result<()>{
     record_version(db,id,p,e)?;
     let (path,raw,size):(String,String,i64)=db.query_row(
         "SELECT path,entry,size FROM main.history WHERE id=?1 COLLATE BINARY",[id],

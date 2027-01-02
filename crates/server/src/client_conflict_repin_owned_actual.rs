@@ -78,10 +78,14 @@ fn owned_native_pinned_conflict_pause_and_cold_repin_actual()->Result<()>{
     ensure!(!TEST_AFTER_OWNED_REVERT.with(|v|v.replace(false))&&!resumed?,"one exact post-revert fault boundary was not reached");
     let tag=read(&client.db)?.context("actual post-revert tag missing")?;let record=&tag.conflict_repin_v1;
     let stage_id=record.stage_id.clone();let backup=record.pending.apply.backup.clone();
+    let native=record.native.as_ref().context("retained native repin proof missing")?;
+    ensure!(!native.armed&&native.intent.is_none()&&cloudsync_base::managed_local_security::full_file_identity_handle(&File::open(&target)?)?==native.original_full,
+        "post-revert full native original proof differs");
     ensure!(record.root_id==root_id&&record.pending.apply.old.file_key==old_id&&record.conflict_path==cp
         &&record.conflict_observed.same(&observed)&&record.pending.apply.new.hash==digest(incoming)
         &&cloudsync_engine::cloud::file_id(&target)?==old_id&&!cloudsync_engine::cloud::is_placeholder(&target)&&fs::read(&target)?==local,"post-revert owned checkpoint differs");
-    check_stage(&client.w.work.join(&record.pending.apply.stage),&stage_id,&record.pending.apply.new)?;
+    check_stage(&client.w.work.join(&record.pending.apply.stage),&stage_id,&record.pending.apply.new,
+        record.native.as_ref().map(|n|&n.proof))?;
     ensure!(server.db.lock().map_err(|_|anyhow::anyhow!("owned server lock poisoned"))?.seq()?==seq_committed,"conflict committed twice before restart");
     client.cloud.as_mut().context("owned provider missing")?.disconnect()?;drop(client.cloud.take());drop(client);
     let requests_before=loopback.requests.load(Ordering::SeqCst);
@@ -91,8 +95,11 @@ fn owned_native_pinned_conflict_pause_and_cold_repin_actual()->Result<()>{
         &&cloudsync_engine::cloud::file_id(&target)?==stage_id&&stage_id!=old_id&&cloudsync_engine::cloud::placeholder_is_pinned(&target)?==Some(true)
         &&cloudsync_engine::cloud::local_thumbnail_available(&target)?&&fs::read(&target)?==incoming,"cold exact replacement/pin did not settle");
     let history=crate::storage::independent_history_id(&backup).context("owned history id")?;
-    ensure!(fs::read(client.w.work.join(&backup))?==local&&cloudsync_engine::cloud::file_id(&client.w.work.join(&backup))?==old_id
-        &&fs::read(client.w.work.join(format!("retired-{history}")))?==local,"old rollback/history bytes/identity differ");
+    let archive=client.w.work.join(format!("retired-{history}"));
+    ensure!(!client.w.work.join(&backup).exists()&&!client.w.work.join(&record.pending.apply.stage).exists()
+        &&fs::read(&archive)?==local&&cloudsync_engine::cloud::file_id(&archive)?==old_id
+        &&cloudsync_base::managed_local_security::full_file_identity_handle(&File::open(&archive)?)?==native.original_full,
+        "sole old inode archive differs or a second copy survived");
     println!("OWNED_NATIVE_CONFLICT_COLD root_id={root_id} old_id={old_id} new_stage_id={stage_id} no_recovery_request=true pinned=true");
     client.sync_once(true)?;
     ensure!(server.db.lock().map_err(|_|anyhow::anyhow!("owned server lock poisoned"))?.seq()?==seq_committed

@@ -1285,7 +1285,23 @@ impl Provider{
             &&owned_root(root)?&&local_thumbnail_available(&target)?,"pinned conflict scope changed");
         Ok(Some(d.identity))
     }
-    #[doc(hidden)] pub fn revert_pinned_conflict_exact(&self,root:&Path,p:&str,old:&Entry,root_id:&str,expected:&[u8])->Result<()> {
+    #[doc(hidden)] pub fn pinned_conflict_native_id(&self,root:&Path,p:&str,old:&Entry,expected:&[u8],expected_acl:Option<&str>)->Result<String>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+        ensure!(self.pinned_conflict_identity(root,p,old)?.as_deref()==Some(expected),"pinned conflict original scope changed");
+        let target=root.join(p);
+        let held=std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_NO_RECALL).open(&target)?;
+        let id=cloudsync_base::native_replacement::resident_cf_native_id(&held,old.size)?;
+        cloudsync_base::managed_local_security::locked_path_matches(&held,&target)?;
+        if let Some(acl)=expected_acl{
+            ensure!(cloudsync_base::managed_local_security::acl_fingerprint_handle(&held)?==acl,
+                "pinned original/receiving ACL differs; original pin retained");
+        }
+        ensure!(self.pinned_conflict_identity(root,p,old)?.as_deref()==Some(expected),"pinned conflict original identity changed");
+        Ok(id)
+    }
+    #[doc(hidden)] pub fn revert_pinned_conflict_exact(&self,root:&Path,p:&str,old:&Entry,root_id:&str,expected:&[u8],full_id:&str,expected_acl:&str)->Result<()> {
         ensure!(file_id(root)?==root_id&&owned_root(root)?&&self.pinned_conflict_identity(root,p,old)?.as_deref()==Some(expected),"pinned conflict proof changed");
         let (vol,fid)=conflict_fid(&old.file_key)?;let (rv,rf)=conflict_fid(root_id)?;ensure!(vol==rv,"pinned conflict volume changed");
         // Verify old bytes and revert using the same exclusive, no-recall
@@ -1299,20 +1315,25 @@ impl Provider{
             &&u64::from(m.dwVolumeSerialNumber)==vol&&((u64::from(m.nFileIndexHigh)<<32)|u64::from(m.nFileIndexLow))==fid
             &&((u64::from(m.nFileSizeHigh)<<32)|u64::from(m.nFileSizeLow))==old.size
             &&m.dwFileAttributes&(0x1000|0x40000|0x400000)==0,"held prior conflict identity/extent differs");
+        ensure!(cloudsync_base::native_replacement::resident_cf_native_id(&held,old.size)?==full_id
+            &&cloudsync_base::managed_local_security::acl_fingerprint_handle(&held)?==expected_acl,
+            "held pinned conflict full identity/ACL differs");
         let mut named=vec![0u16;32768];let count=unsafe{GetFinalPathNameByHandleW(held.as_raw_handle() as _,named.as_mut_ptr(),named.len() as u32,0)} as usize;
         ensure!(count>0&&count<named.len()&&std::ffi::OsString::from_wide(&named[..count]).as_os_str()==canonical.as_os_str(),"held prior conflict pathname differs");
         let mut digest=blake3::Hasher::new();let n=std::io::copy(&mut held,&mut digest)?;
         ensure!(n==old.size&&digest.finalize().to_hex().as_str()==old.hash,"held prior conflict bytes differ");
         ensure!(hr(unsafe{cs_revert_pinned_conflict_held(wide(&target).as_ptr(),held.as_raw_handle(),vol,fid,rf,expected.as_ptr(),expected.len() as u32,old.size)})?==0,"pinned conflict revert uncertain");
-        drop(held);ensure!(file_id(&target)?==old.file_key,"pinned conflict file replaced");Ok(())
+        drop(held);ensure!(file_id(&target)?==old.file_key
+            &&cloudsync_base::managed_local_security::full_file_identity_handle(&std::fs::File::open(&target)?)?==full_id,
+            "pinned conflict full native file replaced");Ok(())
     }
     #[doc(hidden)] pub fn mark_and_pin_conflict_exact(&self,root:&Path,p:&str,e:&Entry,root_id:&str,item_id:&str)->Result<std::fs::File> {
         let target=root.join(p);let expected=identity(p,e)?;
         ensure!(owned_root(root)?&&file_id(root)?==root_id&&file_id(&target)?==item_id&&local_thumbnail_available(&target)?,"pinned conflict replacement scope changed");
-        cloudsync_base::model::verify_file(&target,e)?;
         let (vol,fid)=conflict_fid(item_id)?;let (rv,rf)=conflict_fid(root_id)?;ensure!(vol==rv,"pinned conflict replacement volume changed");
         if let Some(d)=details(&target)?{
             ensure!(d.identity==expected&&d.size==e.size&&d.state==1&&d.pin!=3,"pinned conflict replacement identity changed");
+            cloudsync_base::model::verify_file(&target,e)?;
         }else{
             let m=std::fs::metadata(&target)?;let modified=m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64;
             ensure!(m.len()==e.size&&file_id(&target)?==item_id,"pinned conflict replacement changed");
