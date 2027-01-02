@@ -147,6 +147,7 @@ pub enum StartupIssue{
     DestinationUninitialized,DestinationNotEmpty,DestinationOwnedElsewhere,
     DestinationUnverified,SftpHostIdentityRejected,WebdavMoveUnresolved,RegistrationRejected,
     EncryptionKeyMismatch,
+    EncryptionKeyUnconfirmed,
 }
 impl StartupIssue{
     pub fn event(self)->(&'static str,&'static str){match self{
@@ -162,11 +163,12 @@ impl StartupIssue{
         Self::WebdavMoveUnresolved=>("index","WEBDAV_MOVE_UNRESOLVED"),
         Self::RegistrationRejected=>("registration","REGISTRATION_REJECTED"),
         Self::EncryptionKeyMismatch=>("configuration","ENCRYPTION_KEY_MISMATCH"),
+        Self::EncryptionKeyUnconfirmed=>("configuration","ENCRYPTION_KEY_UNCONFIRMED"),
     }}
     pub fn report<T>(result:Result<T>,fallback:Self,desktop:bool)->Result<T>{
         if desktop{
             if let Err(error)=&result{
-                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else if cloudsync_base::content_key_check::is_mismatch(error){Self::EncryptionKeyMismatch}else if error.downcast_ref::<direct_webdav_move::Hold>().is_some(){Self::WebdavMoveUnresolved}else if error.downcast_ref::<crate::remote_store::DestinationOverlap>().is_some(){Self::DestinationOverlap}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=if error.downcast_ref::<direct_s3_publication::Hold>().is_some(){("index","S3_PUBLICATION_UNRESOLVED")}else{issue.event()};
+                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else if cloudsync_base::content_key_check::is_unconfirmed(error){Self::EncryptionKeyUnconfirmed}else if cloudsync_base::content_key_check::is_mismatch(error){Self::EncryptionKeyMismatch}else if error.downcast_ref::<direct_webdav_move::Hold>().is_some(){Self::WebdavMoveUnresolved}else if error.downcast_ref::<crate::remote_store::DestinationOverlap>().is_some(){Self::DestinationOverlap}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=if error.downcast_ref::<direct_s3_publication::Hold>().is_some(){("index","S3_PUBLICATION_UNRESOLVED")}else{issue.event()};
                 eprintln!("DIRECT-STARTUP 1 {stage} {code}");
             }
         }
@@ -187,6 +189,7 @@ impl std::fmt::Display for StartupIssue{
         Self::WebdavMoveUnresolved=>"Direct WebDAV MOVE outcome unresolved; preserve both versions",
         Self::RegistrationRejected=>"Direct workspace registration did not complete",
         Self::EncryptionKeyMismatch=>"the encryption key does not match the files stored by this workspace",
+        Self::EncryptionKeyUnconfirmed=>"the encryption key cannot be confirmed for every file stored by this workspace",
     })}
 }
 impl std::error::Error for StartupIssue{}

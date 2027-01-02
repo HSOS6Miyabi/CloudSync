@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,OptionalExtension};
 use std::{cmp::Reverse,collections::{BTreeSet,BinaryHeap}};
-use wps365_sdk::transform::{CRYPT_BLOCK_SIZE,CRYPT_HEADER_SIZE};
+use wps365_sdk::transform::{CRYPT_BLOCK_SIZE,CRYPT_HEADER_SIZE,CRYPT_MAGIC};
 
 const MODULE:&str="content_key";
 const VERSION:i64=1;
@@ -19,16 +19,20 @@ const VERSION:i64=1;
 const MAX_PROOF_FILES:usize=256;
 const SHOWN_FILES:usize=10;
 
-/// The configured key does not read the files of this workspace.
+/// The configured key does not read the files of this workspace, or files that
+/// would confirm it are gone.
 #[derive(Debug)]
-pub struct KeyMismatch;
+pub struct KeyMismatch{unconfirmed:bool}
 impl std::fmt::Display for KeyMismatch{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-        f.write_str("the encryption key does not match the files stored by this workspace")
+        f.write_str(if self.unconfirmed{"the encryption key cannot be confirmed for every file stored by this workspace"}
+            else{"the encryption key does not match the files stored by this workspace"})
     }
 }
 impl std::error::Error for KeyMismatch{}
 pub fn is_mismatch(error:&anyhow::Error)->bool{error.downcast_ref::<KeyMismatch>().is_some()}
+/// No stored file speaks against the key, but not every one confirms it.
+pub fn is_unconfirmed(error:&anyhow::Error)->bool{error.downcast_ref::<KeyMismatch>().is_some_and(|m|m.unconfirmed)}
 
 /// The files a driver has recorded as stored encrypted.
 pub trait EncryptedFiles{
@@ -36,6 +40,8 @@ pub trait EncryptedFiles{
     /// Whether a key without a record needs the proof of every file. Otherwise a
     /// sample is read, and files without provable content do not count.
     fn every_file_must_prove(&self)->bool{false}
+    /// Whether this file was recorded without any content.
+    fn recorded_empty(&self,_path:&str)->Result<bool>{Ok(false)}
     /// Every file in path order, with its modification time where known.
     fn each(&self,visit:&mut dyn FnMut(&str,i64)->Result<()>)->Result<()>;
     /// At most `limit` stored bytes from the start. `None` without such a file.
@@ -106,22 +112,37 @@ fn shown(files:&[String])->String{
     if files.len()>SHOWN_FILES{text.push_str(&format!(" and {} more",files.len()-SHOWN_FILES));}
     text
 }
-fn refused(detail:String)->anyhow::Error{
-    anyhow::anyhow!("{detail} Nothing was uploaded, downloaded or deleted.").context(KeyMismatch)
+fn counted(files:usize)->String{if files==1{"1 file".into()}else{format!("{files} files")}}
+fn are(files:usize)->String{format!("{} {}",counted(files),if files==1{"is"}else{"are"})}
+fn refused(detail:String)->anyhow::Error{refusal(detail,false)}
+fn refusal(detail:String,unconfirmed:bool)->anyhow::Error{
+    anyhow::anyhow!("{detail} Nothing was uploaded, downloaded or deleted.").context(KeyMismatch{unconfirmed})
 }
 
 /// What the key reads. Each file costs at most one cipher block.
 #[derive(Default)]
-struct Proof{fits:usize,other:Vec<String>,unreadable:usize,failed:Option<anyhow::Error>}
+struct Proof{
+    fits:usize,other:Vec<String>,
+    /// Empty by the record and in the storage: no content that a key could lose.
+    empty:usize,
+    missing:Vec<String>,
+    /// Stored bytes that are no encrypted content although the record says so.
+    replaced:Vec<String>,
+    unreadable:usize,failed:Option<anyhow::Error>,
+}
 impl Proof{
     const UNPROVEN:&'static str="the encryption key could not be checked because stored files could not be read; nothing was changed";
     fn add(&mut self,files:&impl EncryptedFiles,key:&WorkspaceTransforms,path:&str)->Result<()>{
         let opens=files.read_start(path,(CRYPT_HEADER_SIZE+CRYPT_BLOCK_SIZE) as u64)
-            .and_then(|wire|wire.map_or(Ok(None),|wire|key.opens_crypt_prefix(&wire)));
+            .and_then(|wire|wire.map(|wire|Ok((key.opens_crypt_prefix(&wire)?,wire))).transpose());
         match opens{
-            Ok(Some(true))=>self.fits+=1,
-            Ok(Some(false))=>self.other.push(path.to_owned()),
-            Ok(None)=>{}
+            Ok(Some((Some(true),_)))=>self.fits+=1,
+            Ok(Some((Some(false),_)))=>self.other.push(path.to_owned()),
+            Ok(Some((None,wire)))=>{
+                if wire.len()==CRYPT_HEADER_SIZE&&wire.starts_with(CRYPT_MAGIC)&&files.recorded_empty(path)?{self.empty+=1;}
+                else{self.replaced.push(path.to_owned());}
+            }
+            Ok(None)=>self.missing.push(path.to_owned()),
             Err(error)=>{
                 // An offline storage fails for every file; one broken file does not.
                 if matches!(classify_error(&error),ErrorKind::NetworkOrTransport|ErrorKind::RateLimitOrService|ErrorKind::AuthExpired){
@@ -185,15 +206,24 @@ pub fn admit(w:&Workspace,driver:&str,files:&impl EncryptedFiles,next:Option<&Wo
     let proof=proof.finish()?;
     if !proof.other.is_empty(){
         return Err(refused(if proof.fits==0{
-            format!("The configured encryption password or salt does not read the files already stored by this workspace, for example {}. Restore the original password and salt.",shown(&proof.other))
+            format!("The configured encryption password or salt does not open {} stored by this workspace: {}. Restore the original password and salt.",counted(proof.other.len()),shown(&proof.other))
         }else{
-            format!("The configured encryption password and salt read {} of {} checked files, but not: {}. Those were stored with another key or are damaged. Restore the original password and salt if this is the wrong one. To keep it, run the same command once with --once --accept-encryption-key, which lists every affected file.",
+            format!("The configured encryption password and salt open {} of {} checked files, but not: {}. Those were stored with another key or are damaged. Restore the original password and salt if this is the wrong one. To keep it, run the same command once with --once --accept-encryption-key, which lists every affected file.",
                 proof.fits,proof.fits+proof.other.len(),shown(&proof.other))
         }));
     }
-    if files.every_file_must_prove()&&proof.fits!=total{
+    if files.every_file_must_prove()&&proof.fits+proof.empty!=total{
         ensure!(proof.unreadable==0,Proof::UNPROVEN);
-        return Err(refused(format!("Only {} of {total} recorded encrypted files positively authenticate the configured key. Empty, missing or replaced files are not proof. Restore the missing evidence or use --once --accept-encryption-key to explicitly keep the configured key.",proof.fits)));
+        // The confirmed files are no proof for the others, but nothing says the key is wrong.
+        let mut text=format!("Only {} of {} encrypted files confirm the configured encryption key.",proof.fits,total-proof.empty);
+        if !proof.missing.is_empty(){
+            text.push_str(&format!(" {} missing in the storage, so the key cannot be confirmed for them: {}.",are(proof.missing.len()),shown(&proof.missing)));
+        }
+        if !proof.replaced.is_empty(){
+            text.push_str(&format!(" {} no longer the encrypted content that this workspace stored, so the key cannot be confirmed for them: {}.",are(proof.replaced.len()),shown(&proof.replaced)));
+        }
+        text.push_str(" Restore them in the storage, or run the same command once with --once --accept-encryption-key to keep the configured key.");
+        return Err(refusal(text,true));
     }
     if proof.fits==0{
         // Empty, replaced or missing files fit every key, so nothing speaks

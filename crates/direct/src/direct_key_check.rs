@@ -33,6 +33,10 @@ impl EncryptedFiles for Stored<'_>{
         while let Some(row)=rows.next()?{visit(&row.get::<_,String>(0)?,row.get::<_,Option<i64>>(1)?.unwrap_or(0))?;}
         Ok(())
     }
+    fn recorded_empty(&self,path:&str)->Result<bool>{
+        Ok(self.db.query_row("SELECT CASE WHEN json_valid(entry) THEN json_extract(entry,'$.size')=0 END FROM direct_files WHERE path=?1",[path],
+            |r|r.get::<_,Option<bool>>(0)).optional()?.flatten().unwrap_or(false))
+    }
     fn read_start(&self,path:&str,limit:u64)->Result<Option<Vec<u8>>>{
         let remote=Direct::remote_path(path);
         let Some(stat)=self.store.stat(&remote)?.filter(|s|s.file) else{return Ok(None)};
@@ -63,7 +67,7 @@ impl Direct{
 mod tests{
     use super::*;
     use cloudsync_engine::workspace_policy_state::open_owned_workspace_state;
-    use cloudsync_base::content_key_check::{is_mismatch,read_record,KeyRecord};
+    use cloudsync_base::content_key_check::{is_mismatch,is_unconfirmed,read_record,KeyRecord};
     use std::collections::BTreeMap;
 
     const MODULE:&str="content_key";
@@ -236,7 +240,7 @@ mod tests{
     }
 
     #[test]
-    fn a_key_without_proof_is_not_recorded()->Result<()>{
+    fn empty_files_need_no_proof_and_record_no_key()->Result<()>{
         let right=key(PASSWORD,SALT);
         let f=Fixture::new(false)?;
         fs::write(f.root.join("empty.txt"),b"")?;
@@ -244,10 +248,31 @@ mod tests{
         assert!(f.wire("empty.txt").starts_with(wps365_sdk::transform::CRYPT_MAGIC));
         f.forget_record()?;
         let before=f.snapshot()?;
-        let error=f.start(&right,false).unwrap_err();
-        assert!(is_mismatch(&error)&&format!("{error:#}").contains("Only 0 of 1"));
+        f.start(&right,false)?;
         assert_eq!(f.record()?,None,"an empty file fits every key");
-        assert!(f.snapshot()?==before,"unknown key must not authorize synchronization");
+        assert!(f.snapshot()?.0==before.0);
+        // Next to files with content it does not count: they alone decide.
+        f.write("a.txt","a")?;f.start_unchecked(&right)?;
+        let before=f.snapshot()?;
+        let error=f.start(&key("owned-other-password",SALT),false).unwrap_err();
+        assert!(is_mismatch(&error)&&!is_unconfirmed(&error)&&format!("{error:#}").contains("does not open 1 file "),"{error:#}");
+        assert!(f.snapshot()?==before);
+        // Only a header is left of a file with content: nothing confirms the key for it.
+        let (stored,wire)=(f.remote.join("files/a.txt"),f.wire("a.txt"));
+        fs::write(&stored,&wire[..wps365_sdk::transform::CRYPT_HEADER_SIZE])?;
+        let before=f.snapshot()?;
+        let error=f.start(&right,false).unwrap_err();
+        let text=format!("{error:#}");
+        assert!(is_unconfirmed(&error)&&text.contains("Only 0 of 1")&&text.contains("\"a.txt\"")&&!text.contains("empty.txt")&&!text.contains("does not"),"{text}");
+        assert!(f.snapshot()?==before);
+        fs::write(&stored,&wire)?;
+        f.start(&right,false)?;
+        assert!(f.record()?.is_some_and(|r|r.identity.is_some()));
+        // A missing empty file is missing: whether it was empty cannot be seen any more.
+        f.forget_record()?;fs::remove_file(f.remote.join("files/empty.txt"))?;
+        let error=f.start(&right,false).unwrap_err();
+        let text=format!("{error:#}");
+        assert!(is_unconfirmed(&error)&&text.contains("1 file is missing in the storage")&&text.contains("\"empty.txt\""),"{text}");
         f.start(&right,true)?;
         assert!(f.record()?.is_some(),"explicit acceptance is a separate path");
 
