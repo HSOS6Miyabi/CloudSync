@@ -11,6 +11,7 @@ pub(crate) struct Oracle {
     readonly_delete_requests:usize,
     pack_puts: usize,
     pack_ranges: usize,
+    pack_get_keys: Vec<String>,
     manifest_gets: usize,
     reference_page_head_stats:usize,
     reference_page_head_gets:usize,
@@ -65,7 +66,7 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
         if parts.method==Method::HEAD{s.reference_page_head_stats+=1;}
         if parts.method==Method::GET{s.reference_page_head_gets+=1;}
     }
-    if parts.method==Method::GET&&key.contains("/data-pack/")&&key.contains("/packs/"){s.reference_page_pack_gets+=1;}
+    if parts.method==Method::GET&&key.contains("/data-pack/")&&key.contains("/packs/"){s.reference_page_pack_gets+=1;s.pack_get_keys.push(key.to_owned());}
 
     if let Some(prefix) = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("prefix=")) {
         let prefix = format!("/fixture/{}", prefix.replace("%2F", "/"));
@@ -301,6 +302,75 @@ fn packed_native_unlist_owned_loopback_preserves_crypt_zstd_history_and_peer()->
     })?;
     assert!(matches!(terminal,ReferenceMetadataRecovery::Settled(_)));assert!(projected);
     let s=oracle.lock().unwrap();assert_eq!(observed_before(&s),sent);assert_eq!(hash_b3(&s.objects.get(&hist_key).context("old pack lost")?.0),historical_id);assert_eq!(hash_b3(&s.objects.get(&shared_key).context("shared pack lost")?.0),shared_id);
+    Ok(())
+}
+
+#[test]
+fn reference_singleton_replacement_actual_loopback_p6_no_old_payload_rewrite()->Result<()>{
+    use crate::immutable_pack::{self,Manifest,Placement,GroupMode};
+    use crate::immutable_pack::reference_lifecycle::{MemberReference,ReferenceClass,ReferenceManifest,PackReferenceCatalog};
+    use crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery;
+    use cloudsync_base::remote_history::{HistoryStatus,HistoryAvailability,HistoryStrategy,MoveEvidence,ProviderHistory};
+    use cloudsync_base::remote_recycle::{RecycleAdvertisement,RecycleOperations,RecycleOpEvidence,NativeRecyclePresence,RecycleStrategy,RecycleViewOrigin,recycle_status_for_strategy};
+    for capture in [false,true]{
+        let dir=tempfile::tempdir()?;let(adapter,oracle)=fixture(dir.path())?;
+        let session=adapter.open_pack_session()?;let codec=adapter.pack_codec()?;
+        let id=random_hex64()?;let sibling=random_hex64()?;
+        let binding=session.binding_id().to_owned();let directory=hash_b3(b"reference-dir");let parent=hash_b3(b"reference-parent");
+        let old_bytes=b"old packed member";let sibling_bytes=b"unchanged peer";let new_bytes=b"new singleton member";
+        let old_b3=hash_b3(old_bytes);let new_b3=hash_b3(new_bytes);
+        let records=[(&id,old_bytes.as_slice()),(&sibling,sibling_bytes.as_slice())].into_iter().map(|(id,bytes)|immutable_pack::prepare_scoped_at_level(id.clone(),None,1,0,binding.clone(),directory.clone(),Placement{parent_id:parent.clone(),temperature:1},Domain::Data,Format::Raw,false,None,bytes,codec,6)).collect::<Result<Vec<_>>>()?;
+        let(mut stages,entries)=PackBuilder::build_owned_data_parts(8*1024*1024,records,GroupMode::Directory,codec)?;
+        assert_eq!(stages.len(),1);assert_eq!(entries.len(),2);
+        let old=stages.pop().context("fixture prior pack absent")?;let old_id=old.info().id.clone();
+        let old_payload:Vec<u8>=old.parts().iter().flat_map(|p|p.iter().copied()).collect();
+        assert_eq!(hash_b3(&old_payload),old_id);
+        let refs:Vec<_>=entries.iter().map(|e|MemberReference{relative:if e.identity.logical_id==id{"docs/a"}else{"docs/b"}.into(),member:e.clone(),class:ReferenceClass::Live}).collect();
+        let manifest=Manifest{generation:1,binding_id:binding.clone(),entries:entries.into_iter().map(|e|(format!("data:{}",e.identity.logical_id),e)).collect(),packs:BTreeMap::from([(old_id.clone(),old.info().clone())]),tombstones:BTreeMap::new()};
+        let catalog=PackReferenceCatalog::from_complete_observation(binding.clone(),1,1,refs,BTreeSet::from([id.clone(),sibling.clone()]),&manifest.packs,true)?;
+        let prior=ReferenceManifest::new(manifest,catalog)?;
+        let sealed=codec.seal_reference_manifest(&prior)?;let digest=hash_b3(&sealed);let tag=format!("\"{digest}\"");let old_tag=format!("\"{old_id}\"");
+        let seal=HistoricalSeal{generation:1,digest:digest.clone(),bytes:sealed.len() as u64,etag:tag.clone()};
+        let wire=RemoteDataPackHeadWire{schema:1,domain:"data-pack-v1".into(),repo_id:adapter.config.repo_id.clone(),binding_id:binding.clone(),generation:1,manifest:seal,
+            predecessor_head_etag:None,predecessor_manifest_digest:None,pack_etags:BTreeMap::from([(old_id.clone(),old_tag.clone())]),reference_schema:Some(2)};
+        let head_bytes=serde_json::to_vec(&wire)?;let head_tag=format!("\"{}\"",hash_b3(&head_bytes));
+        // Test-only seed of an authenticated prior immutable generation in
+        // the owned HTTP oracle. Actual successor and recovery both use the
+        // production S3 conditional transport, not direct oracle mutation.
+        let namespace=format!("/fixture/route/data-pack/{binding}/{}",adapter.config.repo_id);
+        let old_key=format!("{namespace}/packs/{old_id}");
+        {
+            let mut o=oracle.lock().unwrap();
+            o.objects.insert(old_key.clone(),(old_payload.clone(),old_tag));
+            o.objects.insert(format!("{namespace}/generations/{:020}/{digest}",1),(sealed,tag));
+            o.objects.insert(format!("{namespace}/head"),(head_bytes,head_tag));
+        }
+        let(_,actual)=session.observe_reference_head_readonly(codec)?;assert_eq!(actual,prior);
+        // Selected policy shapes are synthetic fixture inputs, not a claim
+        // that this S3 provider supports ordinary native history/trash.
+        let history=HistoryStatus{native_history:ProviderHistory::Unsupported,native_move:if capture{MoveEvidence::Qualified}else{MoveEvidence::Unsupported},
+            availability:if capture{HistoryAvailability::Optional}else{HistoryAvailability::MoveUnqualified},requested:capture,enabled:capture,max_versions:capture.then_some(3),history_strategy:HistoryStrategy::MoveAndArchive,native_duplicate_confirmation_required:false};
+        let recycle=recycle_status_for_strategy(false,[1;32],RecycleAdvertisement{native_presence:NativeRecyclePresence::Absent,operations:RecycleOperations::all(RecycleOpEvidence::Unsupported)},None,None,RecycleStrategy::MoveToOwnedTrash,Some(false),RecycleViewOrigin::Unavailable);
+        let before=oracle.lock().unwrap().puts;
+        let result=session.publish_reference_current_replacement(&history,&recycle,&id,1,"docs/a",&old_b3,&hash_b3(b"prior projection fixture"),&hash_b3(b"held source fixture"),&new_b3,0,0,0,Format::Raw,false,None,6,8*1024*1024,new_bytes,codec,PackFaultBoundary::DisconnectAtHeadLostResponse,&|| Ok(()),&mut |_,_,_,_| bail!("lost response must not project"))?;
+        assert!(matches!(result,PackPublishOutcome::InterruptedHold{..}));
+        let sent=oracle.lock().unwrap().puts;assert_eq!(sent-before,3,"exact new pack + manifest + head and no old pack rewrite");
+        let reopened=adapter.open_pack_session()?;let mut projected=false;
+        let terminal=reopened.resolve_reference_replacement_interrupted(codec,|action,head,entry,etag|{
+            assert_eq!(action.logical_id(),id);assert_eq!(action.prior_revision(),1);assert_eq!(action.new_revision(),2);
+            assert_eq!(action.new_b3(),new_b3);assert_eq!(entry.identity.plain_digest,new_b3);assert!(!etag.is_empty());
+            assert!(!action.projection_receipt(head)?.is_empty());projected=true;Ok(())
+        })?;
+        assert!(matches!(terminal,ReferenceMetadataRecovery::Settled(_)));assert!(projected);
+        let(_,combined)=reopened.observe_reference_head_readonly(codec)?;
+        assert_eq!(combined.catalog().select(&id,2,&combined.manifest().packs)?.0.member.identity.plain_digest,new_b3);
+        assert_eq!(combined.catalog().select(&sibling,1,&combined.manifest().packs)?.0,prior.catalog().select(&sibling,1,&prior.manifest().packs)?.0);
+        assert_eq!(combined.catalog().select(&id,1,&combined.manifest().packs).is_ok(),capture);
+        let o=oracle.lock().unwrap();
+        assert_eq!(o.puts,sent,"terminal recovery must never replay an upload");
+        assert_eq!(o.objects.get(&old_key).unwrap().0,old_payload);assert!(!o.pack_get_keys.contains(&old_key),"old shared payload must not be read");
+        assert!(o.deletes.is_empty());
+    }
     Ok(())
 }
 
