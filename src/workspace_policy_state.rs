@@ -441,6 +441,45 @@ impl InitialManagementPolicyDraft{
   ensure!(crate::remote_history_journal::require_retained_history_binding(&tx,scope,owner,new_stamp)?.is_some(),"history OFF exact retained root readback absent");
   w.verify()?;tx.commit()?;Ok(())
  }
+ /// Exact shared switch preview from actual complete old/new route plan.
+ /// Neither this draft nor base metadata is route permission.
+ pub(crate) fn prepare_recycle_route_switch(old:ExplorerProcessorPolicyConfig,old_split:Option<LargeFileSplitPolicyV2>,revisions:(u64,u64,u64),
+  plan:&cloudsync_base::remote_recycle_transition::RecycleRouteTransitionPlan)->Result<Self>{
+  validate(&old)?;verify_binding(Some(&old),old_split.as_ref(),Some(old.policy.binding()))?;
+  ensure!((old.control_generation,old.policy.revision(),old_split.as_ref().map_or(0,|v|v.revision()))==revisions&&plan.old_digest()==old.policy_digest,
+   "recycle switch actual old draft differs");
+  ensure!(plan.target()==cloudsync_base::remote_recycle_transition::RecycleRouteTarget::DisabledManaged,"new route activation unavailable");
+  let(strategy,enabled)=plan.target().setting();
+  let policy=old.policy.clone().with_recycle(Some(enabled),strategy,old.policy.recycle_retention())?;
+  let digest=ManagedWriteRecipe::policy_digest(&policy)?;
+  ensure!(digest==plan.new_digest()&&digest!=old.policy_digest&&policy.revision()==old.policy.revision(),"recycle switch exact new draft differs");
+  let next=ExplorerProcessorPolicyConfig{policy,policy_digest:digest,control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?,key_ready:old.key_ready};
+  validate(&next)?;Ok(Self{old,old_split,next})
+ }
+ /// Internal actual owner commit contract. Future adapter caller must
+ /// independently qualify both source and target and produce the fresh
+ /// plan under writer. No direct desktop/user entry point is connected.
+ pub(crate) fn commit_recycle_route_switch(&self,w:&crate::model::Workspace,writer:&crate::remote_store::StorageLock,
+  roots:&crate::remote_history_journal::VerifiedRecycleSwitchRoots<'_>,
+  preview:&cloudsync_base::remote_recycle_transition::RecycleRouteTransitionPlan,fresh:&cloudsync_base::remote_recycle_transition::RecycleRouteTransitionPlan,
+  old:&crate::remote_history_journal::ActiveManagementPolicyStamp,new:&crate::remote_history_journal::ActiveManagementPolicyStamp,
+  approval:&crate::owner_control_ipc::ConfirmedManagementPolicy)->Result<crate::remote_history_journal::recycle_switch::RecycleSwitchReceipt>{
+  ensure!(fresh.target()==cloudsync_base::remote_recycle_transition::RecycleRouteTarget::DisabledManaged,"new route activation unavailable");
+  let(strategy,enabled)=fresh.target().setting();
+  let expected=self.old.policy.clone().with_recycle(Some(enabled),strategy,self.old.policy.recycle_retention())?;
+  ensure!(self.next.policy==expected&&self.next.key_ready==self.old.key_ready
+   &&old.control_generation==self.old.control_generation&&old.policy_digest==self.old.policy_digest&&old.policy_revision==self.old.policy.revision()
+   &&old.split_revision==self.old_split.as_ref().map_or(0,|v|v.revision())&&new.control_generation==self.next.control_generation
+   &&new.policy_digest==self.next.policy_digest&&new.policy_revision==self.next.policy.revision()&&new.split_revision==old.split_revision,"recycle route switch old/new draft stamps differ");
+  w.require_exclusive_owner()?;w.verify()?;writer.verify()?;
+  let mut conn=open_owned_workspace_state(w,false)?.context("actual recycle switch existing state absent")?;
+  crate::remote_history_journal::recycle_switch::initialize_after_confirm(&mut conn,preview,fresh,old,new,approval)?;
+  let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let prepared=crate::remote_history_journal::recycle_switch::prepare_in_tx(&tx,preview,fresh,old,new,approval)?;
+  self.compare_swap_in_tx(&tx,fresh.scope(),fresh.owner())?;
+  let receipt=prepared.finish_with_root_restamp(roots,writer)?;
+  w.verify()?;writer.verify()?;tx.commit()?;Ok(receipt)
+ }
  pub(crate) fn current(&self)->&ExplorerProcessorPolicyConfig{&self.old}
  pub(crate) fn next(&self)->&ExplorerProcessorPolicyConfig{&self.next}
  /// Internal last-CAS operation. The actual owner must independently prove
