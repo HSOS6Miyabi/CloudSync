@@ -70,13 +70,13 @@ fn parse(raw:&[u8])->Result<Config>{Ok(serde_json::from_slice(raw.strip_prefix(b
 /// credential is returned or persisted. The existing owner must reobserve
 /// this seal at confirmation; it is not external mutation authorization.
 pub(crate) fn observe_qualification_config_seal(path:&Path,w:&model::Workspace,verified:&VerifiedProcessorFamily,before:&Config)->Result<[u8;32]>{
-    verified.verify_workspace(w,before)?;
+    verified.verify_workspace_readonly(w,before)?;
     let path=canonical_target(path)?;ensure!(!path.starts_with(&w.root),"qualification config cannot be workspace payload");
     let folder=path.parent().context("qualification config parent unavailable")?;
     let dir=parent(folder)?;let parent_id=physical(&dir,true)?;let parent_acl_digest=parent_acl(&dir)?;
     let (_,seal,raw)=capture(&path,false)?;ensure!(same(&parse(&raw)?,before),"qualification config differs from admitted value");
     let again=parent(folder)?;ensure!(physical(&again,true)?==parent_id&&parent_acl(&again)?==parent_acl_digest,"qualification config parent changed");
-    verified.verify_workspace(w,before)?;
+    verified.verify_workspace_readonly(w,before)?;
     let mut h=blake3::Hasher::new_derive_key("CloudSync qualification configuration seal v1");
     let encoded=serde_json::to_vec(&(seal,parent_id,parent_acl_digest))?;h.update(&encoded);Ok(*h.finalize().as_bytes())
 }

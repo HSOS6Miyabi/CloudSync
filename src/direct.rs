@@ -607,10 +607,14 @@ impl Direct{
     }
 
     fn verify_runtime_config(&self,config:&Config)->Result<()>{
+        self.verify_runtime_config_with(config,|verified,w,cfg|verified.verify_workspace(w,cfg))
+    }
+    fn verify_runtime_config_with(&self,config:&Config,
+        verify:impl FnOnce(&crate::processor_family_gate::VerifiedProcessorFamily,&Workspace,&Config)->Result<()>)->Result<()>{
         let checked=(||->Result<()>{
             config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
             self.w.verify()?;
-            if let Some(v)=self.registered_family.as_ref(){v.verify_workspace(&self.w,config)?;}
+            if let Some(v)=self.registered_family.as_ref(){verify(v,&self.w,config)?;}
             let fingerprint:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0))?;
             let destination:String=self.db.db.query_row("SELECT value FROM meta WHERE key='direct_destination'",[],|r|r.get(0))?;
             ensure!(fingerprint==config.fingerprint()?&&destination==config.destination_fingerprint()?,"Direct actual destination or configuration changed");
@@ -1772,7 +1776,7 @@ impl Direct{
         let verified=self.registered_family.as_ref().context("Direct actual registered owner missing")?;
         let storage=self.reloader.storage_path().context("Direct actual configuration path missing")?;
         let config=self.admitted_config.as_ref().context("Direct admitted configuration missing")?;
-        self.verify_runtime_config(config)?;
+        self.verify_runtime_config_with(config,|verified,w,cfg|verified.verify_workspace_readonly(w,cfg))?;
         direct_s3_publication::gate(&self.db.db)?;
         let current=Config::read(storage)?;
         ensure!(current.processor_family==config.processor_family&&current.backend==config.backend

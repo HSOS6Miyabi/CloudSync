@@ -192,6 +192,20 @@ impl VerifiedProcessorFamily{
    let actual=load_registered_spec(&owner,spec)?;self.require_same_owner(&actual.binding)?;Ok(())
  }
  pub fn verify_workspace(&self,w:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<()>{self.verify_workspace_spec(w,&ProcessorRouteSpec::config(config)?)}
+ /// Pure queued owner observation. Do not enter the writer/recovery opener
+ /// to implement a read-only management policy or inventory request.
+ #[doc(hidden)]
+ pub fn verify_workspace_readonly(&self,w:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<()>{
+  let spec=ProcessorRouteSpec::config(config)?;self.require_spec(&spec)?;
+  let registry=self.registry.as_ref().context("actual registry owner binding absent")?;
+  let owner=registry.registered_family_owner(&self.binding.owner_id,w,self.family)?;
+  owner.verify_current()?;spec.require_family(owner.family())?;
+  let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
+  let actual=inspect_existing_bound_owner(owner.workspace(),&binding,spec.family,owner.family())?;
+  owner.verify_current()?;actual.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+  actual.verify_registration_physical(owner.workspace())?;self.require_same_owner(&actual.binding)
+ }
+
  pub fn verify_native_client_workspace(&self,w:&crate::model::Workspace,endpoint:&str)->Result<()>{self.verify_workspace_spec(w,&ProcessorRouteSpec::native_client(endpoint)?)}
  pub fn verify_native_server_workspace(&self,w:&crate::model::Workspace)->Result<()>{self.verify_workspace_spec(w,&ProcessorRouteSpec::native_server()?)}
  /// Narrow fresh-direct qualification: the family enrollment is the sole
@@ -283,16 +297,22 @@ fn inspect_registered_spec(owner:&crate::workspaces::RegisteredFamilyInspection<
  owner.verify_current()?;
  spec.require_family(owner.family())?;
  let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
- let workspace=owner.workspace();
- let proof=crate::workspace_policy_state::owned_state_scope_supplier(&workspace.state)?;
- let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&workspace.state,p.as_ref())).transpose()?;
- let (_,verified)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&workspace.state,scope.as_ref(),|tx,_|{
-  load_bound_owner(tx,&binding,spec.family,Some(owner.family()))
- })?;
+ let verified=inspect_existing_bound_owner(owner.workspace(),&binding,spec.family,owner.family())?;
  owner.verify_current()?;
  verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
  verified.verify_registration_physical(owner.workspace())?;
  Ok(ProcessorFamilyPreflight{binding:verified.binding,family:verified.family})
+}
+/// Pure existing authority re-observation. The actual registry owner is
+/// checked by its caller before and after this readonly SQLite snapshot.
+fn inspect_existing_bound_owner(workspace:&crate::model::Workspace,binding:&FamilyOwnerBinding,
+ family:ProcessorFamily,registered:ProcessorFamily)->Result<VerifiedProcessorFamily>{
+ let proof=crate::workspace_policy_state::owned_state_scope_supplier(&workspace.state)?;
+ let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&workspace.state,p.as_ref())).transpose()?;
+ let (_,verified)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&workspace.state,scope.as_ref(),|tx,_|{
+  load_bound_owner(tx,binding,family,Some(registered))
+ })?;
+ Ok(verified)
 }
 fn open_authority(workspace:&crate::model::Workspace,create:bool)->Result<Connection>{
  workspace.verify()?;
