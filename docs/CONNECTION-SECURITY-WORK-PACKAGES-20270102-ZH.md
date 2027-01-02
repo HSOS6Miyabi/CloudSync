@@ -7,12 +7,12 @@
 | 字段（与 AGENTS 公共类型一致） | UI（两行两列） | 默认 |
 |---|---|---|
 | `ignore_tls_certificate_errors` | 忽略 TLS 证书错误 / Ignore TLS certificate errors | false |
-| `follow_redirects` | 跟随重定向 / Follow redirects | false |
+| `follow_redirects` | 跟随重定向 / Follow redirects | true |
 | `allow_cross_domain_redirects` | 允许重定向到外域 / Allow redirects to external domains | false |
 | `allow_credential_forwarding` | 允许转发凭据 / Allow credential forwarding | false |
 
-- 只采用 Ultra 已实现的公共类型及其规范序列化入口；以主线实际类型为准，不因一个驱动产生第二套字段。不要把四项当成密码或 provider 自己的配置。新建/缺项默认全 false；无效/重复来源按规范拒绝，旧配置读取与写回必须核实，避免误启用危险选项。各域/会话/工作区的既有账号、目标和配置绑定不因策略变化重注册或迁移。
-- 跟随开关关时不自动跟随 HTTP 重定向。允许外域是独立选项；不是凭据转发许可。凭据转发关时，无论同源还是跨域，后续重定向请求不得携带原请求的认证头、Cookie 或其他凭据，匿名跳转后不得重新附加原凭据。只有明确允许跟随、外域及凭据转发三项时，产品通用重定向策略才允许跨域转发；根据用户明确要求，不设额外目标域白名单。明确提示任意重定向目标可能收到凭据。
+- 只采用 Ultra 已实现的公共类型及其规范序列化入口；以主线实际类型为准，不因一个驱动产生第二套字段。不要把四项当成密码或 provider 自己的配置。用户 16:01 最新决定：新建/缺项默认 `follow_redirects=true`，其余三项 false；无效/重复来源按规范拒绝，旧配置读取与写回必须核实，避免误启用危险选项。各域/会话/工作区的既有账号、目标和配置绑定不因策略变化重注册或迁移。
+- 默认跟随符合普通策略的同域 HTTP 重定向，但目标 hop 匿名（不携带凭据），跨域默认拒绝；显式关闭跟随开关时不自动跟随 HTTP 重定向。允许外域是独立选项；不是凭据转发许可。凭据转发关时，无论同源还是跨域，后续重定向请求不得携带原请求的认证头、Cookie 或其他凭据，匿名跳转后不得重新附加原凭据。只有明确允许跟随、外域及凭据转发三项时，产品通用重定向策略才允许跨域转发；根据用户明确要求，不设额外目标域白名单。明确提示任意重定向目标可能收到凭据。
 - 禁止 HTTPS→明文降级、URL userinfo，保持目标 URL、会话绑定、签名、对象身份、条件请求、未知提交及非幂等重放约束。普通重定向设置不能解除安全协议的独立限制；不能安全支持的特殊路由须明确 HOLD / 原因而非误称已支持。不能因为通用转发允许而把旧 token 附加到独立匿名 signed URL。认领者只在授权的隔离 loopback 测试中使用 dummy 标记；不访问真实账户、生产连接、不发送真实凭据。
 - TLS 错误忽略只在用户显式开启、适用连接上生效。关闭时正常证书校验和已有 CA 信任绑定必须保留。用户 16:00 追加：**SFTP/SSH 使用同一个开关表达忽略远端主机密钥指纹变更，默认 false，严格校验；名称/说明在 SSH 语境明确显示主机密钥及风险**。HTTP 重定向三项在 SFTP/SSH、FTP/FTPS、Local 等非 HTTP 路径不适用，不虚假支持。不另建 SSH 专用复选框。已有 `tls_ca_file` 是验证信任来源，不等同忽略错误。
 - 记录实际生效配置到连接构造/重连而不是只保存 UI；同一连接策略快照供普通客户端、向导探测与运行时共用，危险改变须明确确认并重建有关连接/缓存。`storage_config.rs:300 destination_fingerprint` 是目标身份而非可变传输参数，不粗暴改变已有身份；传输策略变化单独验证/重新连接。保留旧策略/指纹/所有权证据。
@@ -35,16 +35,16 @@
 - `crates/drives/src/onedrive/http.rs:96,113,146–211` Graph origin / signed URL 规则；`auth.rs:566` OAuth、`download.rs:44–89` 显式 Graph302/307 handoff。实际 HTTP redirect 要遵循 public follow/cross，不可因服务默认行为隐式开启；服务下发独立 signed URL 不自动附 Graph Authorization；保持 exact account/session 与 scope。`google_drive/http.rs:75,257,364–388,729` 普通 client、upload Location 严格 binding、redirect negative；308 resumable progress 是协议消息，不是普通 redirect。JSON URL/session continuation 和实际 HTTP 重定向分别处理。供应商独立签名/回执/版本策略仍有效。
 - TLS opt-in 不能只在普通 helper 生效却使实际 provider 连接继续使用无关默认设置。安全敏感专用路由如果不能安全支持该设置要显式 HOLD 并报告原因，不是宣称已支持。OpenList/rclone 此 tree 仅 crypt/chunk 格式（`src/main.rs:2777–2779`，`windows/main.cpp:9607,9621`），非独立网络驱动，不虚构一套网络配置。
 
-**验收**：各 WPS、OD、GD 实际 owned loopback normal read 进行四项矩阵与凭据匿名链测定。仅 synthetic header/cookie 数据；默认 off 全拒绝符合条件的跳转及无效证书；明确 opt-in 可验证行为；provider signed handoff 不携带旧 token，GD308 不被重定向 policy 误伤；严格 range/conditional write/unknown commit/admission negative 不重放。SDK standalone/host 同配置一致。区分 pure helper、真实 loopback、实际 live provider 未验，不发送真实账户。
+**验收**：各 WPS、OD、GD 实际 owned loopback normal read 进行四项矩阵与凭据匿名链测定。仅 synthetic header/cookie 数据；默认允许普通同域匿名跳转、拒绝跨域跳转及无效证书；显式 follow=false 拒绝自动跳转；明确 opt-in 可验证行为；provider signed handoff 不携带旧 token，GD308 不被重定向 policy 误伤；严格 range/conditional write/unknown commit/admission negative 不重放。SDK standalone/host 同配置一致。区分 pure helper、真实 loopback、实际 live provider 未验，不发送真实账户。
 
 ## C — Windows 公共 2×2 UI、向导、设置及存储持久化
 
 **owner 边界**：C 负责公共一次性复用控件、所有 UI draft/save/reload/cancel、wizard/profiles/config serialization、连接参数交 D；不另写 HTTP 客户端或 provider token 处理。四项固定顺序、统一语义与中英本地化，SFTP 显示主机密钥语境，非适用项有清楚原因。危险警示不隐蔽。
 
 - Direct/Restic `windows/storage_settings.h:134,163–185,253,331,349–351,378,390–435,440–565,583`、`windows/main.cpp:11257`；已有 CA 支持按 capability 呈现，保持原 trust change guard。WPS `main.cpp:9089,9152,9489,9687,9880,9910` shared form/setup/save，以实际 wizard/config parser 路径写入公共字段；OD/GD `windows/cloud_drive_config_ui.h:111,124,947,1110,1575,1712,1720,2069,2076` draft/load/serializer。所有存储驱动共用同一控件，而不是复制每个页面。Native Server 共用 `setup_wizard.h:2112`、`main.cpp:12796,4737,10561,10583,10881,12048` profile 持久化/恢复/重连，绑定 D 提供的 typed settings bridge；不能只写 UI。
-- 参考独立 prewarm QA 合同 `D:\Users\azusa\dot-cs-connection-security-qa-contract-4f4a20718e3c43aea970cb0f94603b91\CONNECTION-SECURITY-UI-QA-r2.md` SHA256 `9D48EC92B59AB4F10D1215851BA92206E7FB59F6A8FD6391D4364FD74FFB13CF`，及 `Inspect-ConnectionSecurityOwnedUI.ps1` SHA256 `5613BE6A6413FD9324BC52A48FE5A022D837E3A541C68FE9FFA91C83AB91A13C`（实际 parser0，UI 尚未执行）。**此旧 QA 文档称 SSH 不适用，已由 16:00 用户最新主机密钥语义覆盖**，执行前更正该测试约束；其他 UI 规则仍有效。
+- 参考独立 prewarm QA 合同 `D:\Users\azusa\dot-cs-connection-security-qa-contract-4f4a20718e3c43aea970cb0f94603b91\CONNECTION-SECURITY-UI-QA-r3.md` SHA256 `A759532348D24EC1898B4FF80DB1D892553EFC5CB18896006293BA84D9A896A6`，及 `Inspect-ConnectionSecurityOwnedUI-r2.ps1` SHA256 `59B5283452ADF0566CE47B767E53140A2A25E158A5C9C83AEBFEF3D1D8C93C15`（实际 parser0，UI 尚未执行）。r3 已纳入 16:00 SSH 主机密钥语义及旧 WinHTTP 两端口 dummy witness，但 **r3 及其 UIA helper 的 all-off 默认断言已由用户16:01 follow_redirects=true 覆盖，必须先升级该谓词再运行**；其他 UI 规则仍有效。
 
-**验收**：实际 product component（不要做仿制 Grid），640/940 DIP、zh-CN/en-US、175% DPI，两列两行且不重叠/截字，四个稳定 automation IDs `ConnectionSecurityIgnoreTls`、`ConnectionSecurityFollowRedirects`、`ConnectionSecurityAllowExternalRedirects`、`ConnectionSecurityForwardCredentials`，支持项默认 all-off。真实 owned SmokeIsolation + exact PE + 当前交互 session unique HWND 的 UIA readback，draft/save/reopen/cancel 使用实际生产 parser/serializer，backend switch 不迁移无关安全例外，确认跨域凭据风险、TLS/SSH 风险以及 unsupported UI。只用 dummy 配置，不运行真实账户 probe；UI 通过不能冒称 runtime adapter 已接。D 完成后 probe/settings/reconnect 实际一致验证。
+**验收**：实际 product component（不要做仿制 Grid），640/940 DIP、zh-CN/en-US、175% DPI，两列两行且不重叠/截字，四个稳定 automation IDs `ConnectionSecurityIgnoreTls`、`ConnectionSecurityFollowRedirects`、`ConnectionSecurityAllowExternalRedirects`、`ConnectionSecurityForwardCredentials`，支持项默认仅 `follow_redirects` 勾选，其余三项未勾选；非适用 HTTP 控件 disabled 并明确说明实际不生效。真实 owned SmokeIsolation + exact PE + 当前交互 session unique HWND 的 UIA readback，draft/save/reopen/cancel 使用实际生产 parser/serializer，backend switch 不迁移无关安全例外，确认跨域凭据风险、TLS/SSH 风险以及 unsupported UI。只用 dummy 配置，不运行真实账户 probe；UI 通过不能冒称 runtime adapter 已接。D 完成后 probe/settings/reconnect 实际一致验证。
 
 ## D — Native CS Server（HTTP/WS/WinHTTP）及 SSH/SFTP/FTPS 传输
 
