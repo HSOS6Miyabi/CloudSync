@@ -893,6 +893,39 @@ mod history_page_scale_fixture{
   Ok(())
  }
  #[test]
+ fn history_oversized_browse_retains_only_fresh_cursor_and_rechecks_digest()->Result<()>{
+  use super::history_page_meter as meter;
+  let raw=records()?;
+  let mut oversized=Vec::with_capacity(HistoryMetadataSnapshot::MAX_METADATA_BYTES/std::mem::size_of::<ArchivedVersion>()+1);
+  oversized.extend(raw.iter().cloned());
+  let inventory=HistoryInventory::from_complete_observation([41;32],[42;32],6001,oversized,true)?;
+  assert!(!HistoryMetadataSnapshot::can_retain(&inventory));
+  let subject=blake3::hash(b"fresh fallback owner").to_hex().to_string();
+  let now=Instant::now();meter::reset();
+  let(mut session,first)=HistoryFreshBrowse::begin(&inventory,&subject,100,None,32,now)?;
+  assert_eq!(meter::read().digests,1);
+  let cursor=first.next_cursor.as_deref().context("fresh cursor missing")?;
+  // Explicit fresh observation; the session itself retains no original rows.
+  drop(inventory);
+  let current=HistoryInventory::from_complete_observation([41;32],[42;32],6001,raw.clone(),true)?;
+  meter::reset();let page=session.page_fresh(&current,&subject,None,cursor,32,101,now)?;
+  assert_eq!(meter::read().digests,1);assert_eq!(page.inventory_digest,first.inventory_digest);
+  assert_ne!(page.rows,first.rows);assert_eq!(session.observed_unix_ms(),101);
+  let mut changed=raw;changed[0].object_version="actual changed version".into();
+  let changed=HistoryInventory::from_complete_observation([41;32],[42;32],6001,changed,true)?;
+  assert!(session.page_fresh(&changed,&subject,None,cursor,32,102,now).is_err());
+  assert!(session.page_fresh(&current,&subject,Some([12;32]),cursor,32,102,now).is_err());
+  assert!(session.require_current(&subject,6002,now).is_err());
+  assert!(session.require_current(&subject,6001,now+HistoryFreshBrowse::TTL).is_err());
+  // A refresh of an oversized observation cannot resurrect a prior cursor.
+  let mut large=Vec::with_capacity(HistoryMetadataSnapshot::MAX_METADATA_BYTES/std::mem::size_of::<ArchivedVersion>()+1);
+  large.extend(current.versions.iter().cloned());
+  let fresh=HistoryInventory::from_complete_observation([41;32],[42;32],6001,large,true)?;
+  let(mut refreshed,_)=HistoryFreshBrowse::begin(&fresh,&subject,103,None,32,now)?;
+  assert!(refreshed.page_fresh(&current,&subject,None,cursor,32,103,now).is_err());
+  Ok(())
+ }
+ #[test]
  fn history_streamed_canonical_digest_matches_previous_bytes_and_cursor()->Result<()>{
   let mut versions=records()?;
   // Object version is ordinary provider metadata, not a raw exposed token.
