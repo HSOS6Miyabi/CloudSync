@@ -33,6 +33,30 @@ pub struct Session {
     pub key: String,
     pub created: u64,
     pub remote: Option<String>,
+    scheme: PartScheme,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PartScheme { Blake3, LegacyMd5, Upstream }
+impl PartScheme {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "blake3-v1"=>Ok(Self::Blake3),"legacy-md5-v1"=>Ok(Self::LegacyMd5),
+            "upstream-opaque-v1"=>Ok(Self::Upstream),_=>anyhow::bail!("unknown multipart checksum scheme; retain"),
+        }
+    }
+    fn wire(self)-> &'static str { match self {Self::Blake3=>"blake3-v1",Self::LegacyMd5=>"legacy-md5-v1",Self::Upstream=>"upstream-opaque-v1"} }
+    fn local_hash(self)->Result<PartHash>{
+        match self {Self::Blake3=>Ok(PartHash::B3(blake3::Hasher::new())),Self::LegacyMd5=>Ok(PartHash::Md5(Md5::new())),Self::Upstream=>anyhow::bail!("upstream has no local checksum")}
+    }
+}
+enum PartHash { B3(blake3::Hasher), Md5(Md5) }
+impl PartHash {
+    fn update(&mut self,b:&[u8]) {match self {Self::B3(h)=>{h.update(b);},Self::Md5(h)=>h.update(b)}}
+    fn finish(self)->Vec<u8>{match self {Self::B3(h)=>h.finalize().as_bytes().to_vec(),Self::Md5(h)=>h.finalize().to_vec()}}
+}
+fn read_scheme(row:&rusqlite::Row<'_>,column:usize)->rusqlite::Result<PartScheme>{
+    let value:String=row.get(column)?;
+    PartScheme::parse(&value).map_err(|_|rusqlite::Error::InvalidQuery)
 }
 pub struct Part {
     pub tag: String,
@@ -139,9 +163,34 @@ impl Journal {
         }
         db.execute_batch("PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS pending(key TEXT,remote TEXT,PRIMARY KEY(key,remote));
- CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY,key TEXT NOT NULL,created INTEGER NOT NULL,touched INTEGER NOT NULL,remote TEXT);
+ CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY,key TEXT NOT NULL,created INTEGER NOT NULL,touched INTEGER NOT NULL,remote TEXT,digest_scheme TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS parts(id TEXT REFERENCES uploads(id) ON DELETE CASCADE,n INTEGER,tag TEXT,len INTEGER,file TEXT,PRIMARY KEY(id,n));
  CREATE UNIQUE INDEX IF NOT EXISTS part_file ON parts(file);")?;
+        // Explicit migration of exactly the historical five-column upload
+        // schema. Never infer an algorithm by digest length or retry another
+        // hash on mismatch. New insertions always specify their scheme.
+        {
+            let columns:Vec<String>={
+                let mut q=db.prepare("SELECT name FROM pragma_table_info('uploads') ORDER BY cid")?;
+                let rows=q.query_map([],|r|r.get::<_,String>(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let prior=["id","key","created","touched","remote"];
+            if columns.iter().map(String::as_str).eq(prior){
+                let tx=db.transaction()?;
+                tx.execute_batch("ALTER TABLE uploads ADD COLUMN digest_scheme TEXT;
+                    UPDATE uploads SET digest_scheme=CASE WHEN remote IS NULL THEN 'legacy-md5-v1' ELSE 'upstream-opaque-v1' END;")?;
+                tx.commit()?;
+            }else{
+                ensure!(columns.iter().map(String::as_str).eq(prior.into_iter().chain(["digest_scheme"])),
+                    "unknown multipart checksum schema; retain");
+            }
+            let invalid:i64=db.query_row("SELECT count(*) FROM uploads u WHERE
+                digest_scheme IS NULL OR
+                (remote IS NULL AND digest_scheme NOT IN ('legacy-md5-v1','blake3-v1')) OR
+                (remote IS NOT NULL AND digest_scheme<>'upstream-opaque-v1')",[],|r|r.get(0))?;
+            ensure!(invalid==0,"unknown multipart checksum scheme; retain");
+        }
         // Receipts can outlive a missing or truncated staging file. Reconcile
         // the journal before advertising resumable parts. Quota reservations
         // and releases must use the same length, including after a crash.
@@ -208,7 +257,7 @@ impl Journal {
     pub fn sessions(&self, expired: bool) -> Result<Vec<Session>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut q = conn.prepare(
-            "SELECT id,key,created,remote FROM uploads WHERE touched<=? ORDER BY key,id",
+            "SELECT id,key,created,remote,digest_scheme FROM uploads WHERE touched<=? ORDER BY key,id",
         )?;
         let rows = q.query_map(
             [if expired {
@@ -222,6 +271,7 @@ impl Journal {
                     key: r.get(1)?,
                     created: r.get(2)?,
                     remote: r.get(3)?,
+                    scheme: read_scheme(r,4)?,
                 })
             },
         )?;
@@ -230,7 +280,7 @@ impl Journal {
     pub fn get(&self, id: &str, key: &str) -> Result<Session> {
         let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let (u, touched) = c.query_row(
-            "SELECT created,remote,touched FROM uploads WHERE id=? AND key=?",
+            "SELECT created,remote,touched,digest_scheme FROM uploads WHERE id=? AND key=?",
             params![id, key],
             |r| {
                 Ok((Session {
@@ -238,6 +288,7 @@ impl Journal {
                     key: key.into(),
                     created: r.get(0)?,
                     remote: r.get(1)?,
+                    scheme: read_scheme(r,3)?,
                 }, r.get::<_,u64>(2)?))
             },
         )?;
@@ -339,7 +390,13 @@ impl Journal {
             .tempfile_in(&self.root)?
             .into_parts();
         let mut file = cloudsync_transfer_io::file::StageWriter::new(file)?;
-        let mut hash = Md5::new();
+        let scheme={
+            let c=self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            c.query_row("SELECT digest_scheme FROM uploads WHERE id=? AND remote IS NULL",[id],|r|read_scheme(r,0))?
+        };
+        let mut hash=scheme.local_hash()?;
+        // Explicit Content-MD5 is checked separately only for new B3 sessions.
+        let mut request_md5=(md5.is_some()&&scheme==PartScheme::Blake3).then(Md5::new);
         if let Some(mut stream) = body {
             while let Some(data) = stream.next().await {
                 let b = data.map_err(|_| anyhow::anyhow!("incomplete part"))?;
@@ -358,14 +415,18 @@ impl Journal {
                     .map_err(|_| anyhow::anyhow!("multipart staging quota exhausted"))?;
                 reservation.1 += size;
                 hash.update(&b);
+                if let Some(h)=request_md5.as_mut(){h.update(&b);}
                 file.write_all(&b).await?;
             }
         }
-        let digest = hash.finalize();
+        let digest=hash.finish();
+        let explicit=request_md5.map(|h|h.finalize());
         ensure!(
             expected.is_none_or(|n| n == reservation.1)
-                && md5
-                    .is_none_or(|m| m == base64::engine::general_purpose::STANDARD.encode(digest)),
+                && md5.is_none_or(|m| {
+                    let bytes=explicit.as_ref().map(|h|h.as_slice()).unwrap_or(digest.as_slice());
+                    m==base64::engine::general_purpose::STANDARD.encode(bytes)
+                }),
             "invalid upload"
         );
         file.finish()?;
@@ -400,8 +461,8 @@ impl Backend {
             _ => None,
         };
         let result = journal.conn.lock().unwrap_or_else(|e| e.into_inner()).execute(
-            "INSERT INTO uploads SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM uploads)<1024",
-            params![id, key, now(), now(), remote],
+            "INSERT INTO uploads(id,key,created,touched,remote,digest_scheme) SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM uploads)<1024",
+            params![id, key, now(), now(), remote, if remote.is_some(){PartScheme::Upstream.wire()}else{PartScheme::Blake3.wire()}],
         );
         if !matches!(result, Ok(1)) {
             if let (Some(native), Some(up)) = (&self.3.native, &remote) {
@@ -512,7 +573,7 @@ impl Backend {
                 .await?
         } else {
             let mut pipe = Pipe::start(self.clone(), p, Some(total), rule);
-            let mut combined = Md5::new();
+            let mut combined = u.scheme.local_hash()?;
             for (n, _) in selected {
                 let part = &parts[n];
                 let name = part.file.as_deref().context("missing file")?;
@@ -521,7 +582,7 @@ impl Backend {
                     "invalid part path"
                 );
                 let file = cloudsync_transfer_io::file::Reader::new(&File::open(j.root.join(name))?,0)?;
-                let mut hash = Md5::new();
+                let mut hash = u.scheme.local_hash()?;
                 let mut length = 0;
                 loop {
                     let buf = file.read_at(length,128*1024).await?;
@@ -534,15 +595,15 @@ impl Backend {
                     length += n as u64;
                     pipe.push(&buf[..n]).await?;
                 }
-                let digest = hash.finalize();
+                let digest = hash.finish();
                 ensure!(
-                    length == part.len && ::hex::encode(digest) == part.tag,
+                    length == part.len && ::hex::encode(&digest) == part.tag,
                     "damaged part"
                 );
-                combined.update(digest);
+                combined.update(&digest);
             }
             let (rev, _) = pipe.finish(None).await?;
-            (format!("{}-{}", ::hex::encode(combined.finalize()), selected.len()), rev)
+            (format!("{}-{}", ::hex::encode(combined.finish()), selected.len()), rev)
         };
         j.remove(&u.id)?;
         Ok(tag)
@@ -626,17 +687,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multipart_hash_scheme_migration_and_content_md5_gate() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().to_path_buf();
+        let db=Connection::open(root.join("uploads.db"))?;
+        db.execute_batch("CREATE TABLE pending(key TEXT,remote TEXT,PRIMARY KEY(key,remote));
+          CREATE TABLE uploads(id TEXT PRIMARY KEY,key TEXT NOT NULL,created INTEGER NOT NULL,touched INTEGER NOT NULL,remote TEXT);
+          CREATE TABLE parts(id TEXT REFERENCES uploads(id) ON DELETE CASCADE,n INTEGER,tag TEXT,len INTEGER,file TEXT,PRIMARY KEY(id,n));
+          INSERT INTO uploads VALUES('old','target',0,0,NULL),('remote','other',0,0,'provider');
+          INSERT INTO parts VALUES('old',1,'900150983cd24fb0d6963f7d28e17f72',3,'serve-part-old');")?;
+        drop(db);std::fs::write(root.join("serve-part-old"),b"abc")?;
+        let journal=Journal::open(root.clone(),8,64)?;
+        assert_eq!(journal.get("old","target")?.scheme,PartScheme::LegacyMd5);
+        assert_eq!(journal.get("remote","other")?.scheme,PartScheme::Upstream);
+        assert_eq!(std::fs::read(root.join("serve-part-old"))?,b"abc");
+        journal.conn.lock().unwrap().execute("INSERT INTO uploads VALUES('new','new',0,0,NULL,'blake3-v1')",[])?;
+        let body=||StreamingBlob::from_bytes(bytes::Bytes::from_static(b"abc"));
+        assert_eq!(journal.local("new",1,Some(body()),Some(3),None).await?,blake3::hash(b"abc").to_hex().to_string());
+        assert_eq!(journal.local("new",2,Some(body()),Some(3),Some("kAFQmDzST7DWlj99KOF/cg==")).await?,blake3::hash(b"abc").to_hex().to_string());
+        assert!(journal.local("new",3,Some(body()),Some(3),Some("1B2M2Y8AsgTpgAmY7PhCfg==")).await.is_err());
+        assert!(!journal.parts("new")?.contains_key(&3));
+        assert_eq!(journal.local("old",2,Some(body()),Some(3),None).await?,"900150983cd24fb0d6963f7d28e17f72");
+        drop(journal);
+        let journal=Journal::open(root,8,64)?;
+        assert_eq!(journal.get("new","new")?.scheme,PartScheme::Blake3);
+        assert_eq!(journal.get("old","target")?.scheme,PartScheme::LegacyMd5);
+        Ok(())
+    }
+    #[tokio::test]
     async fn restart_reconciles_partial_files_and_releases_exact_quota() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().to_path_buf();
         let journal = Journal::open(root.clone(), 8, 12)?;
         journal.conn.lock().unwrap().execute_batch(
-            "INSERT INTO uploads VALUES('local','target',0,0,NULL),('native','other',0,0,'upstream');",
+            "INSERT INTO uploads VALUES('local','target',0,0,NULL,'blake3-v1'),('native','other',0,0,'upstream','upstream-opaque-v1');",
         )?;
         journal.record("native", 1, "remote", 4, None)?;
         for n in 1..=3 {
             let body = StreamingBlob::from_bytes(bytes::Bytes::from_static(b"data"));
-            journal.local("local", n, Some(body), Some(4), None).await?;
+            assert_eq!(journal.local("local", n, Some(body), Some(4), None).await?,blake3::hash(b"data").to_hex().to_string());
         }
         assert_eq!(journal.used.load(Ordering::Acquire), 12);
         let parts = journal.parts("local")?;
