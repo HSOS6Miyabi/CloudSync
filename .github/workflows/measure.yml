@@ -43,7 +43,7 @@ jobs:
         run: cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --no-run
       - name: Names in wps_mock
         if: ${{ !cancelled() && !inputs.short && steps.compile.outcome == 'success' }}
-        run: cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock -- renamed_folders a_folder_renamed an_emptied an_unclear a_refused a_folder_move exclusions_written
+        run: cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock -- renamed_folders a_folder_renamed an_emptied an_unclear a_refused a_folder_move exclusions_written renames_and_moves_keep_remote_id
       - name: Files on demand
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
@@ -57,6 +57,10 @@ jobs:
           $names = ($short ? $short : $all) | ForEach-Object { "windows_cloud::$_" }
           cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_cloud_files -- --ignored --exact --nocapture --test-threads=1 @names
           exit $LASTEXITCODE
+      - name: Restic reconnect
+        if: ${{ !cancelled() && !inputs.short && steps.compile.outcome == 'success' }}
+        shell: pwsh
+        run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
       - name: Configure the desktop
         id: configure
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}

@@ -400,7 +400,7 @@ impl std::error::Error for DesktopStopRequested{}
 #[cfg(windows)]
 fn inherited_stop_status(raw:usize)->Result<bool>{
     use windows_sys::Win32::{Foundation::{GetHandleInformation,HANDLE_FLAG_INHERIT},
-        Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},System::Pipes::{GetNamedPipeInfo,PIPE_SERVER_END,PeekNamedPipe}};
+        Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},System::Pipes::{GetNamedPipeInfo,PIPE_REJECT_REMOTE_CLIENTS,PIPE_SERVER_END,PeekNamedPipe}};
     anyhow::ensure!(raw!=0&&raw!=usize::MAX,"invalid WPS desktop stop channel");
     let handle=raw as windows_sys::Win32::Foundation::HANDLE;
     let mut flags=0;
@@ -408,7 +408,8 @@ fn inherited_stop_status(raw:usize)->Result<bool>{
         &&unsafe{GetFileType(handle)}==FILE_TYPE_PIPE,"WPS desktop stop channel is not an inherited pipe");
     let mut mode=0;
     anyhow::ensure!(unsafe{GetNamedPipeInfo(handle,&mut mode,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut())}!=0
-        &&mode&!PIPE_SERVER_END==0,"WPS desktop stop pipe type unavailable");
+        // A byte pipe. The desktop creates it for this computer only.
+        &&mode&!(PIPE_SERVER_END|PIPE_REJECT_REMOTE_CLIENTS)==0,"WPS desktop stop pipe type unavailable");
     // Peek requires the read endpoint and does not consume data. A wrong
     // endpoint or lost parent is rejected; no unsafe continuation.
     let mut ready=0u32;

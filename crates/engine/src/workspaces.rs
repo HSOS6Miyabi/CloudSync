@@ -102,6 +102,13 @@ pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded
 /// Report only committed rule state and requested (not acknowledged) refresh.
 #[derive(Debug,Serialize)]
 pub struct ExclusionReport{pub schema:u8,pub rule_committed:bool,pub refresh_requested:bool,pub effective_excluded:Option<bool>}
+#[cfg(all(not(test),feature="test-fixtures"))]
+thread_local!{static LEGACY_PROJECTION_IN_TEST:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}}
+/// Lets a unit test of a crate above write legacy projections from its own
+/// thread, as the unit tests here can. The feature alone opens nothing: Cargo
+/// also turns it on for programs that it builds next to those tests.
+#[cfg(all(not(test),feature="test-fixtures"))] #[doc(hidden)]
+pub fn allow_legacy_projection_in_this_test(){LEGACY_PROJECTION_IN_TEST.set(true);}
 #[derive(Clone)]
 pub struct Registry{#[doc(hidden)] pub directory:PathBuf,#[doc(hidden)] pub user_scope:Option<PathBuf>}
 #[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
@@ -515,6 +522,8 @@ impl Registry{
     /// No production/debug Registry::user path can use this to create owner.
     fn require_legacy_fixture_projection(&self)->Result<()>{
         #[cfg(test)]{let _=self;return Ok(())}
+        #[cfg(all(not(test),feature="test-fixtures"))]
+        if LEGACY_PROJECTION_IN_TEST.get(){return Ok(())}
         #[cfg(all(not(test),debug_assertions,feature="owned-workspace-family-fixture"))]{
             let fixtures=fixture_registries().lock().map_err(|_|anyhow::anyhow!("fixture registry guard unavailable"))?;
             let witness=fixtures.get(&self.directory).context("legacy registry projection requires an owned fixture")?;
@@ -1103,7 +1112,8 @@ impl Registry{
         match fs::symlink_metadata(state){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Ok(m)=>{
-                ensure!(m.is_dir()&&!m.file_type().is_symlink()&&fs::read_dir(state)?.next().transpose()?.is_none(),"index directory is not fresh; retained");
+                ensure!(m.is_dir()&&!m.file_type().is_symlink(),"index directory is not fresh; retained");
+                for entry in fs::read_dir(state)?{ensure!(cloudsync_base::model::prepared_exclusions(&entry?)?,"index directory is not fresh; retained");}
                 #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"fresh index reparse rejected");}
             }
             Err(e)=>return Err(e.into()),

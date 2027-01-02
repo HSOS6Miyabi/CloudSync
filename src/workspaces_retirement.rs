@@ -8,6 +8,12 @@ use std::fs;
 #[cfg(all(test,windows))]
 use std::path::PathBuf;
 
+#[cfg(test)]
+fn legacy_registry(directory:std::path::PathBuf)->Registry{
+    allow_legacy_projection_in_this_test();
+    Registry{directory,user_scope:None}
+}
+
 /// Retirement and removal of registered workspaces.
 #[cfg(windows)]
 pub trait RegistryRetirement{
@@ -184,7 +190,7 @@ mod retirement_tests{
     #[test]
     fn detached_workspace_preserves_binding_until_both_live_locks_release()->Result<()>{
         let t=tempfile::tempdir()?;
-        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
+        let reg=legacy_registry(t.path().join("registry"));
         let root=t.path().join("root");
         let state=t.path().join("state");
         let work=root.join(crate::model::WORK);
@@ -224,7 +230,7 @@ mod retirement_existing_lock_tests{
     #[test]
     fn uninstall_handles_unstarted_plain_workspace_without_creating_locks()->Result<()>{
         let temp=tempfile::tempdir()?;
-        let reg=Registry{directory:temp.path().join("registry"),user_scope:None};
+        let reg=legacy_registry(temp.path().join("registry"));
         let root=temp.path().join("plain");
         let state=temp.path().join("state");
         fs::create_dir(&root)?;
@@ -240,7 +246,7 @@ mod retirement_existing_lock_tests{
     #[test]
     fn uninstall_preflights_every_workspace_before_clearing_plain_registrations()->Result<()>{
         let temp=tempfile::tempdir()?;
-        let reg=Registry{directory:temp.path().join("registry"),user_scope:None};
+        let reg=legacy_registry(temp.path().join("registry"));
         for name in ["first","second"]{
             let root=temp.path().join(name);
             let state=temp.path().join(format!("{name}-index"));
@@ -278,7 +284,7 @@ mod retirement_existing_lock_tests{
     #[test]
     fn existing_workspace_lock_qualification_retains_and_rejects_hardlink(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
+        let reg=legacy_registry(t.path().join("registry"));
         let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();reg.register("fixture",&root,&state,"wps",false).unwrap();
         let record=reg.list().unwrap().pop().unwrap();
@@ -313,12 +319,12 @@ mod retirement_cloud_pending_tests{
     use super::*;
     #[test]
     fn retired_cloud_pending_cannot_start_or_be_adopted(){
-        let t=tempfile::tempdir().unwrap();let reg=Registry{directory:t.path().join("registry"),user_scope:None};
+        let t=tempfile::tempdir().unwrap();let reg=legacy_registry(t.path().join("registry"));
         let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();
         reg.register("fixture",&root,&state,"wps",true).unwrap();
         fs::write(root.join("ordinary"),b"retained").unwrap();
         reg.retire_with_policy("fixture",&root,&state,true,|_|Ok(())).unwrap();
-        let reopened=Registry{directory:reg.directory.clone(),user_scope:None};
+        let reopened=legacy_registry(reg.directory.clone());
         assert_eq!(reopened.retirement_status("fixture").unwrap(),"retired_pending");
         assert!(reopened.admit_desktop_profile("fixture").is_err());
         assert!(reopened.admit_desktop_auxiliary("fixture").is_err());
