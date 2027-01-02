@@ -839,6 +839,19 @@ where
     }))
 }
 
+// Explicit opt-in to the separately qualified asynchronous read-only
+// endpoint. Never infer owner/epoch authority from the old refresh hint.
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopBrowseObserve{
+    workspace_generation:u64,
+    snapshot_epoch:u64,
+    refresh:bool,
+    #[serde(default)]
+    history_metadata_binding:Option<String>,
+}
+
 #[derive(Deserialize)]
 struct ProcessorPolicyRequest {
     action: String,
@@ -901,11 +914,15 @@ struct ProcessorPolicyRequest {
     #[cfg(windows)] #[serde(default)] recycle_preview_token:Option<String>,
     #[cfg(windows)] #[serde(default)] recycle_restore_preflight:Option<String>,
     #[cfg(windows)] #[serde(default)] confirm_irreversible:bool,
+    #[cfg(windows)] #[serde(default)] browse_observe:Option<DesktopBrowseObserve>,
+    #[cfg(windows)] #[serde(default)] refresh:Option<bool>,
+    #[cfg(windows)] #[serde(default)] history_refresh:Option<bool>,
+    #[cfg(windows)] #[serde(default)] recycle_refresh:Option<bool>,
 }
 
 #[cfg(windows)]
-fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)->Result<crate::owner_control_ipc::PolicyClientOutcome>{
-    use crate::{owner_control_ipc::{self as ipc,PolicyEditCommand,PolicyEditWire,HistoryEditWire,RecycleEditWire,QualificationEditWire,ManagementPolicyEditWire},processor_family::ProcessorFamily};
+fn open_owner_management_observation(req:&ProcessorPolicyRequest)->Result<crate::processor_family_gate::OwnerControlObservation>{
+    use crate::processor_family::ProcessorFamily;
     let root=Path::new(req.root.trim());let state=Path::new(req.state.trim());
     ensure!(req.target.as_deref().is_none_or(|v|v.trim().is_empty()||Path::new(v.trim())==root),"management operation must name whole workspace");
     let storage=req.storage.as_deref().and_then(opt_path).context("verified workspace owner requires storage configuration")?;
@@ -914,7 +931,13 @@ fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)
     let (profile,mode)=registry.locate_ordinary_policy_profile(root,state)?;
     ensure!(mode=="direct"||config.backend==mode,"policy transport differs from registered workspace owner");
     let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_shared_existing(&profile,root,state,&mode,ProcessorFamily::CloudSync,&config)?;
-    let observation=route.open_control_observation(&config)?;
+    route.open_control_observation(&config)
+}
+
+#[cfg(windows)]
+fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)->Result<crate::owner_control_ipc::PolicyClientOutcome>{
+    use crate::owner_control_ipc::{self as ipc,PolicyEditCommand,PolicyEditWire,HistoryEditWire,RecycleEditWire,QualificationEditWire,ManagementPolicyEditWire};
+    let observation=open_owner_management_observation(req)?;
     let origin=||req.recycle_origin.context("explicit recycle origin required");
     let group=||req.recycle_group_token.clone().context("exact recycle group token required");
     let token=||req.recycle_preview_token.clone().context("exact recycle preview token required");
@@ -950,6 +973,104 @@ fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)
         _=>anyhow::bail!("owner operation not connected"),
     };
     ipc::call_policy(&observation,PolicyEditCommand{expected_control_generation:req.expected_control_generation.context("current generation required")?,expected_revision:req.expected_revision.context("current revision required")?,expected_split_revision:req.expected_split_revision.context("current split revision required")?,target:None,edit})
+}
+
+#[cfg(windows)]
+fn owner_browse_request(req:&ProcessorPolicyRequest,action:&str)->Result<crate::owner_control_ipc::BrowseObserveRequest>{
+    use crate::owner_control_ipc::{BrowseObserveCommand as Command,BrowseObserveRequest};
+    const MAX_EXACT_JSON_INTEGER:u64=9_007_199_254_740_991;
+    let flags=req.browse_observe.as_ref().context("explicit browse endpoint request required")?;
+    ensure!((1..=MAX_EXACT_JSON_INTEGER).contains(&flags.workspace_generation)&&
+        (1..=MAX_EXACT_JSON_INTEGER).contains(&flags.snapshot_epoch),"invalid browse generation or epoch");
+    ensure!(req.refresh.is_none_or(|flag|flag==flags.refresh),"conflicting browse refresh flags");
+    ensure!(!req.confirm_irreversible&&!req.confirm_synthetic_probe&&!req.confirm_management_policy_change&&
+        !req.confirm_management_native_warning&&req.history_preview_token.is_none()&&req.history_version_token.is_none()&&
+        req.recycle_group_token.is_none()&&req.recycle_preview_token.is_none()&&req.recycle_restore_preflight.is_none()&&
+        req.alternate_restore_relative.is_none()&&req.management_policy_change.is_none()&&req.management_preview_token.is_none()&&
+        req.qualification_preview_token.is_none()&&req.qualification_purpose.is_none(),"browse observe cannot authorize mutations or previews");
+    let command=match action{
+        "history-list-versions"=>{
+            let metadata=flags.history_metadata_binding.as_deref().context("ordinary archive metadata binding required")?;
+            ensure!(crate::model::valid_hash(metadata)&&metadata.bytes().any(|b|b!=b'0'),"invalid archive metadata binding");
+            ensure!(req.history_refresh.is_none_or(|flag|flag==flags.refresh)&&req.recycle_refresh.is_none()&&
+                req.recycle_origin.is_none()&&req.recycle_cursor.is_none()&&req.recycle_page_limit.is_none(),"mixed or conflicting history browse request");
+            Command::HistoryListVersions{logical_id:req.history_logical_id.clone(),cursor:req.history_cursor.clone(),
+                limit:req.history_page_limit.context("history page limit required")?,refresh:flags.refresh}
+        }
+        "recycle-observe"|"recycle-list"=>{
+            ensure!(flags.history_metadata_binding.is_none()&&req.history_refresh.is_none()&&
+                req.recycle_refresh.is_none_or(|flag|flag==flags.refresh)&&req.history_logical_id.is_none()&&
+                req.history_cursor.is_none()&&req.history_page_limit.is_none(),"mixed or conflicting recycle browse request");
+            if action=="recycle-observe"{
+                ensure!(req.recycle_origin.is_none()&&req.recycle_cursor.is_none()&&req.recycle_page_limit.is_none(),"recycle status cannot name a page");
+                Command::RecycleObserve{refresh:flags.refresh}
+            }else{
+                Command::RecycleList{origin:req.recycle_origin.context("explicit recycle origin required")?,
+                    cursor:req.recycle_cursor.clone(),limit:req.recycle_page_limit.context("recycle page limit required")?,refresh:flags.refresh}
+            }
+        }
+        _=>bail!("only read-only ordinary history and recycle browse requests accepted"),
+    };
+    let request=BrowseObserveRequest{
+        expected_control_generation:req.expected_control_generation.context("current generation required")?,
+        expected_revision:req.expected_revision.context("current revision required")?,
+        expected_split_revision:req.expected_split_revision.context("current split revision required")?,
+        workspace_generation:flags.workspace_generation,snapshot_epoch:flags.snapshot_epoch,command,
+    };
+    request.validate_wire()?;
+    Ok(request)
+}
+
+#[cfg(windows)]
+fn bind_owner_browse_snapshot(snapshot:&mut serde_json::Value,request:&crate::owner_control_ipc::BrowseObserveRequest,flags:&DesktopBrowseObserve)->Result<()> {
+    let snapshot=snapshot.as_object_mut().context("owner browse observation must be an object")?;
+    for (key,expected) in [
+        ("expected_control_generation",request.expected_control_generation),
+        ("expected_revision",request.expected_revision),
+        ("expected_split_revision",request.expected_split_revision),
+        ("snapshot_epoch",request.snapshot_epoch),
+    ]{
+        ensure!(snapshot.get(key).and_then(serde_json::Value::as_u64)==Some(expected),"owner browse response revision or epoch differs");
+    }
+    if let Some(ref subject)=flags.history_metadata_binding{
+        ensure!(snapshot.get("ordinary_history_metadata_binding").and_then(serde_json::Value::as_str)==Some(subject.as_str())&&
+            snapshot.get("ordinary_history_metadata_origin").and_then(serde_json::Value::as_str)==Some("cloudsync_owned_archive")&&
+            snapshot.get("ordinary_history_metadata_readonly").and_then(serde_json::Value::as_bool)==Some(true)&&
+            snapshot.get("ordinary_history_metadata_supported").and_then(serde_json::Value::as_bool)==Some(true)&&
+            !snapshot.contains_key("reference_inventory_origin"),"ordinary history owner metadata binding differs");
+    }
+    ensure!(snapshot.get("browse_workspace_generation").is_none_or(|v|v.as_u64()==Some(request.workspace_generation)),"owner browse workspace generation differs");
+    snapshot.insert("browse_workspace_generation".into(),request.workspace_generation.into());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn dispatch_owner_browse(req:&ProcessorPolicyRequest,action:&str)->Response{
+    use crate::owner_control_ipc::{self as ipc,BrowseObserveClientOutcome as Outcome,BrowseObserveDisposition as Disposition};
+    let request=match owner_browse_request(req,action){
+        Ok(request)=>request,
+        Err(e)=>return error(STATUS_BAD_REQUEST,format!("invalid owner browse request: {e}")),
+    };
+    let flags=req.browse_observe.as_ref().expect("validated browse flags");
+    let observation=match open_owner_management_observation(req){
+        Ok(observation)=>observation,
+        Err(_)=>return error(STATUS_ERROR,"verified live browse owner unavailable"),
+    };
+    match ipc::call_browse_observe(&observation,request.clone(),None){
+        Ok(Outcome::Reply(Disposition::Observed{mut snapshot}))=>{
+            if bind_owner_browse_snapshot(&mut snapshot,&request,flags).is_err(){
+                return error(STATUS_ERROR,"owner browse observation scope or epoch changed");
+            }
+            serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner browse observation unavailable"))
+        }
+        Ok(Outcome::Reply(Disposition::StaleEpoch|Disposition::StaleWorkspaceGeneration))=>
+            error(STATUS_ERROR,"owner browse generation changed; reopen and refresh"),
+        Ok(Outcome::Reply(Disposition::SupersededOrCancelled)|Outcome::Cancelled)=>
+            error(STATUS_ERROR,"owner browse observation superseded or cancelled"),
+        Ok(Outcome::UnknownAfterDispatch)=>
+            error(STATUS_ERROR,"owner browse observation interrupted; reopen and inspect"),
+        _=>error(STATUS_ERROR,"owner asynchronous browse observation unavailable; no synchronous fallback"),
+    }
 }
 
 fn dispatch_processor_policy(payload: &[u8]) -> Response {
@@ -990,6 +1111,11 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         let storage = req.storage.as_deref().and_then(opt_path);
         let target = req.target.as_deref().and_then(opt_non_empty);
         let action = req.action.trim().to_ascii_lowercase();
+        if req.browse_observe.is_some(){
+            // Explicit new-contract traffic is never retried on the legacy
+            // synchronous policy/mutation endpoint, including on HOLD.
+            return dispatch_owner_browse(&req,&action);
+        }
         // This process is a standalone desktop IPC server, not the actual
         // provider Workspace writer. Root/state/path strings are not owner
         // authority. Keep inspection available; mutations must be handed to
@@ -2326,6 +2452,51 @@ mod tests {
             dispatch(OP_CLI_JSON_RPC, br#"{"op":"arbitrary-shell-exec"}"#).status,
             STATUS_BAD_REQUEST
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn processor_policy_explicit_browse_envelope_rejects_mutation_stale_and_mixed_requests(){
+        let subject="ab".repeat(32);
+        let valid=json!({
+            "action":"history-list-versions","root":"C:/isolated/root","state":"C:/isolated/state",
+            "storage":"C:/isolated/config.json","expected_control_generation":3,"expected_revision":4,
+            "expected_split_revision":5,"history_page_limit":32,
+            "browse_observe":{"workspace_generation":1,"snapshot_epoch":10,"refresh":true,"history_metadata_binding":subject}
+        });
+        let parse=|body:&serde_json::Value|serde_json::from_value::<ProcessorPolicyRequest>(body.clone()).unwrap();
+        let req=parse(&valid);
+        let parsed=owner_browse_request(&req,&req.action).unwrap();
+        assert_eq!(parsed.workspace_generation,1);
+        assert_eq!(parsed.snapshot_epoch,10);
+        assert!(matches!(&parsed.command,crate::owner_control_ipc::BrowseObserveCommand::HistoryListVersions{refresh:true,..}));
+        let flags=req.browse_observe.as_ref().unwrap();
+        let mut snapshot=json!({"expected_control_generation":3,"expected_revision":4,"expected_split_revision":5,
+            "snapshot_epoch":10,"ordinary_history_metadata_binding":subject,"ordinary_history_metadata_origin":"cloudsync_owned_archive",
+            "ordinary_history_metadata_supported":true,"ordinary_history_metadata_readonly":true});
+        bind_owner_browse_snapshot(&mut snapshot,&parsed,flags).unwrap();
+        assert_eq!(snapshot["browse_workspace_generation"],1);
+        snapshot["snapshot_epoch"]=json!(9);assert!(bind_owner_browse_snapshot(&mut snapshot,&parsed,flags).is_err());
+        snapshot["snapshot_epoch"]=json!(10);snapshot["ordinary_history_metadata_binding"]=json!("cd".repeat(32));
+        assert!(bind_owner_browse_snapshot(&mut snapshot,&parsed,flags).is_err());
+        for (key,value) in [
+            ("action",json!("history-purge")),("confirm_irreversible",json!(true)),
+            ("history_refresh",json!(false)),("history_cursor",json!(format!("32:{}",subject))),
+            ("recycle_origin",json!("managed")),
+        ]{
+            let mut malformed=valid.clone();malformed[key]=value;
+            let req=parse(&malformed);assert!(owner_browse_request(&req,&req.action).is_err(),"{key}");
+            assert_eq!(dispatch(OP_PROCESSOR_POLICY,&serde_json::to_vec(&malformed).unwrap()).status,STATUS_BAD_REQUEST);
+        }
+        let mut malformed=valid.clone();malformed["browse_observe"]["workspace_generation"]=json!(0);
+        let req=parse(&malformed);assert!(owner_browse_request(&req,&req.action).is_err());
+        let recycle=json!({"action":"recycle-list","root":"C:/isolated/root","state":"C:/isolated/state",
+            "expected_control_generation":3,"expected_revision":4,"expected_split_revision":5,
+            "recycle_origin":"managed","recycle_page_limit":32,
+            "browse_observe":{"workspace_generation":1,"snapshot_epoch":11,"refresh":false}});
+        let req=parse(&recycle);
+        assert!(matches!(owner_browse_request(&req,&req.action).unwrap().command,
+            crate::owner_control_ipc::BrowseObserveCommand::RecycleList{..}));
     }
 
     #[cfg(windows)]
