@@ -37,6 +37,12 @@ jobs:
         key: [dev, release-h3]
         include:
           - os: ubuntu-latest
+            key: ci
+          - os: windows-latest
+            key: ci
+          - os: windows-11-arm
+            key: ci
+          - os: ubuntu-latest
             key: check
           - os: macos-latest
             key: check

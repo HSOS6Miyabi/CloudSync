@@ -372,6 +372,18 @@ jobs:
         with:
           path: target/native-cache
           key: ${{ steps.deps.outputs.native-key }}
+      - name: Check that the parts of library are complete
+        shell: pwsh
+        env:
+          CLOUDSYNC_TEST_PROGRAMS: '1'
+        run: ./tests/gated-fixtures.ps1 -Parts
+      # A working agent for the desktop checks, which need not wait for the shipping one.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-agent-${{ matrix.os }}
+          path: target/debug/cloudsync.exe
+          retention-days: 1
+          if-no-files-found: error
       - run: node scripts/test-programs.mjs pack library-tests.tar.zst
       - uses: actions/upload-artifact@v4
         with:
@@ -522,17 +534,15 @@ jobs:
           name: cloudsync-core-ubuntu-latest
           path: target/release/cloudsync
           if-no-files-found: error
-  # Not part of linux-release: the storage protocols need only the program, so a
-  # failure here must not skip them.
   linux-interop:
-    needs: linux-release
+    needs: linux-agent
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: cloudsync-core-ubuntu-latest
+          name: linux-agent
           path: target/release
       - name: Start every mode as the README shows
         run: |
@@ -649,7 +659,7 @@ jobs:
         run: cmake --build windows/build --config Release --parallel
       # The installer starts from these files, whatever the tests below say. They
       # still block a release.
-      - name: Build the binary IPC client for desktop-behavior
+      - name: Build the binary IPC client for installer-smoke
         if: needs.tracked-sources.outputs.full == 'true'
         run: cmake --build windows/build --config Release --target CloudSyncIpcTest
       - uses: actions/upload-artifact@v4
@@ -908,13 +918,26 @@ jobs:
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           $evidence = Join-Path $env:RUNNER_TEMP 'installer-smoke-evidence'
           ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupBLAKE3 $sha -EvidenceDirectory $evidence -RequireSigning:$sign
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          pattern: cloudsync-{agent,ipc-test}-${{ matrix.arch }}
+          merge-multiple: true
+          path: ipc-test
+      - name: Verify the binary IPC client against the shipping agent
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: ./ipc-test/CloudSyncIpcTest.exe (Resolve-Path ipc-test/cloudsync.exe).Path
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: installer-smoke-evidence-${{ matrix.arch }}
           path: ${{ runner.temp }}/installer-smoke-evidence
           if-no-files-found: warn
-  storage-mutex-build:
+  # Cargo builds the program for the lock test anyway. Both go to the jobs that need a
+  # working agent, which then wait two minutes instead of six for the shipping one.
+  linux-agent:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -925,19 +948,23 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-      - name: Build the lock exclusion test once for every protocol
+      - name: Build an agent and the lock exclusion test
         run: |
           set -o pipefail
           exe=$(cargo test --locked --workspace --test storage_mutex --no-run --message-format=json-render-diagnostics |
             jq -er 'select(.reason == "compiler-artifact" and .target.name == "storage_mutex") | .executable')
           cp "$exe" storage_mutex
+          cp target/debug/cloudsync cloudsync
       - uses: actions/upload-artifact@v4
         with:
-          name: storage-mutex-test
-          path: storage_mutex
+          name: linux-agent
+          path: |
+            cloudsync
+            storage_mutex
+          retention-days: 1
           if-no-files-found: error
   storage-protocols:
-    needs: [linux-release, storage-mutex-build]
+    needs: linux-agent
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -948,18 +975,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: cloudsync-core-ubuntu-latest
+          name: linux-agent
           path: target/release
-      - uses: actions/download-artifact@v4
-        with:
-          name: storage-mutex-test
-      - run: chmod +x target/release/cloudsync storage_mutex
+      - run: chmod +x target/release/cloudsync target/release/storage_mutex
       - run: |
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y rclone python3-venv
           python3 -m venv "$RUNNER_TEMP/protocol-tests"
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
-      - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ./storage_mutex ${{ matrix.backend }}'
+      - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync target/release/storage_mutex ${{ matrix.backend }}'
   nightly:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
@@ -1003,12 +1027,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/captcha"
           "$RUNNER_TEMP/captcha/bin/pip" install --quiet -r sdk/captcha-yolo/requirements.txt
           "$RUNNER_TEMP/captcha/bin/python" sdk/captcha-yolo/tests/test_recognizer.py
-  # Uses the portable package, so a failure here does not skip the installer jobs.
-  # A signed release still needs this job.
+  # Starts as soon as the desktop is built and uses the agent of library-build. The
+  # shipping agent and the package are checked by installer and installer-smoke.
   desktop-behavior:
-    needs: [desktop, library-build]
-    # The Explorer part needs the test programs of ARM64, the other parts do not.
-    if: ${{ !cancelled() && needs.desktop.result == 'success' }}
+    needs: [tracked-sources, desktop-build, library-build]
+    if: ${{ !cancelled() && needs.tracked-sources.outputs.full == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1028,21 +1051,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        id: package
         with:
-          name: cloudsync-desktop-${{ matrix.arch }}
+          name: desktop-files-${{ matrix.arch }}
           path: windows/build/Release
       - uses: actions/download-artifact@v4
-        id: ipc
-        if: matrix.part == 'desktop'
         with:
-          name: cloudsync-ipc-test-${{ matrix.arch }}
-          path: ipc-test
-      - name: Verify the binary IPC client against the shipping agent
-        if: ${{ !cancelled() && steps.package.outcome == 'success' && steps.ipc.outcome == 'success' }}
-        timeout-minutes: 2
+          name: test-agent-${{ matrix.os }}
+          path: windows/build/Release
+      # The portable package has these two scripts beside the programs.
+      - id: package
         shell: pwsh
-        run: ./ipc-test/CloudSyncIpcTest.exe (Resolve-Path windows/build/Release/cloudsync.exe).Path
+        run: Copy-Item windows/installer/register-shell.ps1, windows/installer/register-thumbnail-class.ps1 windows/build/Release/
       - name: Launch WinUI 3 and validate the settings and activity center
         id: screenshots
         if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.part == 'desktop' }}

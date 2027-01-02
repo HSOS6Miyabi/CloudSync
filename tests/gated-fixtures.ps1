@@ -7,16 +7,17 @@
 #   -Suite  the listed tests only, one process each or one for a Batch entry.
 #           Required coverage: a renamed, ignored or filtered-out test fails here
 #           instead of passing with zero tests run
+#   -Parts  checks on the built library that lib, managed and sync together run every
+#           test that has no exact run, each of them once, and notes how many each
+#           part has to start. A module that moved to another crate fails here
 #   -List   prints the names that -Core skips, or that -Suite runs, and stops
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','managed','sync','integration')][string]$Core,
     [Parameter(Mandatory, ParameterSetName = 'Suite')][string]$Suite,
-    # The optimized profile and features of the shipping agent, in the directory
-    # of its explicit target. Everything else uses the host build, so that one
-    # job never compiles the same crates into two directories.
+    [Parameter(Mandatory, ParameterSetName = 'Parts')][switch]$Parts,
+    # Without debug assertions and with the features of the shipping agent.
     [Parameter(ParameterSetName = 'Suite')][switch]$Shipping,
-    [Parameter(ParameterSetName = 'Suite')][string]$Target,
     [switch]$List
 )
 $ErrorActionPreference = 'Stop'
@@ -46,19 +47,53 @@ $active = @($table | Where-Object { $_.Platform -cin $platforms })
 
 # --workspace finds a test in whichever member its module or file lives.
 $options = @('test', '--locked', '--workspace')
-if ($Target) { $options += @('--target', $Target) }
+$skips = @($active | Where-Object { $_.Skip -ne $false -and $_.Tests } | ForEach-Object { $_.Tests })
+# Windows runs the slow modules of the library beside the rest of it. $least is the
+# smallest believable number of tests for each part.
+$slow = [ordered]@{
+    managed = @('local_managed_repository::', 'managed_local_profile::managed_preview_sync::')
+    sync = @('managed_local_profile::managed_sync_tests::')
+}
+$least = @{ lib = 1500; managed = 80; sync = 30 }
+function Get-CoreFilter([string]$Part) {
+    $skips | ForEach-Object { '--skip'; $_ }
+    if ($Part -ceq 'lib' -and $IsWindows) { $slow.Values | ForEach-Object { $_ } | ForEach-Object { '--skip'; $_ } }
+    if ($slow.Contains($Part)) { $slow[$Part] }
+}
+# The names of the library tests that these filters leave, with their program.
+function Get-LibraryTest([string[]]$Filters) {
+    $program = ''
+    Invoke-CargoTest ($options + '--lib' + '--' + $Filters + '--list') 2>&1 | ForEach-Object {
+        if ("$_" -cmatch '^\s*Running unittests .*[\\/]([^\\/]+?)(-[0-9a-f]+)?(\.exe)?\)$') { $program = $Matches[1] }
+        elseif ("$_" -cmatch '^(\S+): test$') { "$program $($Matches[1])" }
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'The library tests cannot be listed' }
+}
+$partsFile = Join-Path $PSScriptRoot '../target/test-parts.json'
+if ($Parts) {
+    $all = @(Get-LibraryTest @($skips | ForEach-Object { '--skip'; $_ }))
+    $counts = [ordered]@{}
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    $twice = [Collections.Generic.List[string]]::new()
+    foreach ($part in @('lib') + $slow.Keys) {
+        $tests = @(Get-LibraryTest @(Get-CoreFilter $part))
+        if ($tests.Count -lt $least[$part]) { throw "$part has only $($tests.Count) tests, at least $($least[$part]) are expected. Did its modules move?" }
+        foreach ($test in $tests) { if (!$seen.Add($test)) { $twice.Add($test) } }
+        $counts[$part] = $tests.Count
+    }
+    $missing = @($all | Where-Object { !$seen.Contains($_) })
+    if ($twice.Count -or $missing.Count -or $seen.Count -ne $all.Count) {
+        throw "The parts do not add up to $($all.Count) tests. In no part: $($missing -join ', '). In two: $($twice -join ', ')"
+    }
+    $counts | ConvertTo-Json | Set-Content -LiteralPath $partsFile
+    Write-Output "$($all.Count) library tests: $(($counts.Keys | ForEach-Object { "$_ $($counts[$_])" }) -join ', ')"
+    exit 0
+}
 if ($Core) {
-    $skips = @($active | Where-Object { $_.Skip -ne $false -and $_.Tests } | ForEach-Object { $_.Tests })
     if ($List) { return $skips }
     if ($IsWindows) { & "$PSScriptRoot/hosted-core-temp.ps1" }
-    $filters = @($skips | ForEach-Object { '--skip'; $_ })
+    $filters = @(Get-CoreFilter $Core)
     # One failing binary must not hide the results of the others.
-    $slow = @{
-        managed = @('local_managed_repository::', 'managed_local_profile::managed_preview_sync::')
-        sync = @('managed_local_profile::managed_sync_tests::')
-    }
-    if ($Core -ceq 'lib' -and $IsWindows) { $filters += $slow.Values | ForEach-Object { $_ } | ForEach-Object { '--skip'; $_ } }
-    if ($slow.ContainsKey($Core)) { $filters += $slow[$Core] }
     $targets = @(switch ($Core) {
         'all' { '--all-targets' }
         { $_ -cin 'lib', 'managed', 'sync' } { '--lib' }
@@ -95,6 +130,11 @@ if ($Core) {
             @($slowest | ForEach-Object { '| {0:n1} | {1} | `{2}` |' -f $_.Seconds, $_.Binary, $_.Test }) >> $env:GITHUB_STEP_SUMMARY
     }
     if (!$started) { throw "No test ran for $Core" }
+    if ($env:CLOUDSYNC_TEST_PROGRAMS) {
+        $expected = (Get-Content -LiteralPath $partsFile -Raw | ConvertFrom-Json).$Core
+        if ($started -ne $expected) { throw "$Core started $started tests instead of $expected" }
+        Write-Output "All $expected tests of $Core were started."
+    }
     exit $code
 }
 
@@ -106,7 +146,7 @@ if (!$entries) {
 }
 if ($hosted -and $env:RUNNER_ARCH -cnotin 'X64','ARM64') { throw 'Unexpected hosted fixture architecture' }
 if ($List) { return @($entries | ForEach-Object { $_.Tests ?? $_.Filter ?? $_.Except }) }
-if ($Shipping) { $options += @('--release', '--features', 'cloudsync/webdav-http3') }
+if ($Shipping) { $options += @('--profile', 'ci', '--features', 'cloudsync/webdav-http3') }
 
 # The restored owner must come from one of the two reviewed ACL outcomes.
 function Test-FreshOwnerEvidence([string[]]$Output, [string]$Test) {

@@ -24,8 +24,8 @@ jobs:
       large_file: 'true'
       components: 'true'
       code: 'true'
-      library_os: '["windows-11-arm"]'
-      library: '[]'
+      library_os: '["windows-latest","windows-11-arm"]'
+      library: '[{"os":"windows-latest","part":"lib"},{"os":"windows-latest","part":"managed"},{"os":"windows-latest","part":"sync"}]'
     steps:
       - run: 'true'
   library-build:
@@ -60,6 +60,18 @@ jobs:
         with:
           path: target/native-cache
           key: ${{ steps.deps.outputs.native-key }}
+      - name: Check that the parts of library are complete
+        shell: pwsh
+        env:
+          CLOUDSYNC_TEST_PROGRAMS: '1'
+        run: ./tests/gated-fixtures.ps1 -Parts
+      # A working agent for the desktop checks, which need not wait for the shipping one.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-agent-${{ matrix.os }}
+          path: target/debug/cloudsync.exe
+          retention-days: 1
+          if-no-files-found: error
       - run: node scripts/test-programs.mjs pack library-tests.tar.zst
       - uses: actions/upload-artifact@v4
         with:
@@ -68,49 +80,207 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-  desktop-agent:
-    needs: tracked-sources
-    if: needs.tracked-sources.outputs.full == 'true'
+  library:
+    needs: [tracked-sources, library-build]
+    # A failed build of one system must not hide the results of the other.
+    if: ${{ !cancelled() && needs.library-build.result != 'skipped' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            arch: x64
-            target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            arch: arm64
-            target: aarch64-pc-windows-msvc
+        include: ${{ fromJSON(needs.tracked-sources.outputs.library) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 45
+    env:
+      CLOUDSYNC_TEST_PROGRAMS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: library-tests-${{ matrix.os }}
+      - id: programs
+        run: node scripts/test-programs.mjs unpack library-tests.tar.zst
+      - if: matrix.part == 'extra' || matrix.part == 'large-file'
+        uses: ./.github/actions/install-rclone
+      - name: Qualify Cloud Filter absence on hosted core retirement volumes
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
+      - name: Core tests except separately gated owned fixtures
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && contains(fromJSON('["lib","managed","sync"]'), matrix.part) }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
+      # Uses real Registry::register instead of malformed Native CLI startup.
+      - name: Verify legitimate pre-open registrations retain and retire actual local data
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
+      - name: Verify owned fixtures with explicit USN-off
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite usn-off
+      - name: Verify exact owned WPS private child, history and recovery
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-private
+      - name: Verify exact owned preview plaintext and WPS upload archive
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite preview-archive
+      - name: Collect owned current-user creation diagnostic (not business acceptance)
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/hosted-owner-diagnostic.ps1
+      - name: Verify NTFS journal replay of the library with volume access
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite usn-journal-library
+        env:
+          CLOUDSYNC_REQUIRE_USN_TEST: '1'
+      # These stream more than 1 GiB and compare the result with rclone, which takes
+      # minutes. The push tier has this part only when the large-file code changed.
+      - name: Verify large-file streaming against rclone
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'large-file' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file
+      - name: Verify 512 MiB transfers and backups of the library
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.large_file == 'true' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file-library
+      # The test itself is ignored: the driver starts the S3 server, runs it and checks the requests.
+      - name: Split and pack large files on a standard S3 server
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP/p6-s3"
+          $python = "$env:RUNNER_TEMP/p6-s3/Scripts/python.exe"
+          & $python -m pip install --quiet 'moto[server]==5.2.2' boto3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $program = node scripts/test-programs.mjs path p6_direct_pack_split_acceptance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python tests/p6_direct_pack_split_live_driver.py $program "$env:RUNNER_TEMP/p6-s3.json"
+          exit $LASTEXITCODE
+      - name: Verify standalone WPS SDK state and one-attempt deletion
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-sdk
+      - name: Verify local recycle journal guards without invoking the Windows Shell
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-recycle
+      # The Rust side starts the service and runs the Go side against it, so neither
+      # cargo test nor go test covers this protocol alone.
+      - uses: actions/setup-go@v5
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' && needs.tracked-sources.outputs.components == 'true' }}
+        with:
+          go-version-file: mount-helper/go.mod
+          cache: false
+      - name: Write through the mount helper into the Rust service
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' && needs.tracked-sources.outputs.components == 'true' }}
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $env:CLOUDSYNC_OWNED_VFS_GO_TEST_EXE = "$env:RUNNER_TEMP/mount-helper.test.exe"
+          go test -C mount-helper -c -o $env:CLOUDSYNC_OWNED_VFS_GO_TEST_EXE .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/hosted-core-temp.ps1
+          ./tests/gated-fixtures.ps1 -Suite mount-helper
+      - name: Keep the icon of the registered index folder
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'ARM64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite shell-lifetime-library
+      - name: Verify Restic Hydration on native Windows Cloud Files
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.full == 'true' }}
+        shell: pwsh
+        run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
+      - name: Publish and remove many preview packs
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.full == 'true' }}
+        shell: pwsh
+        run: |
+          ./tests/hosted-core-temp.ps1
+          ./tests/gated-fixtures.ps1 -Suite managed-preview
+  linux-agent:
+    needs: tracked-sources
+    if: needs.tracked-sources.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      # A signed release is built without restored artifacts.
       - uses: ./.github/actions/rust-deps
-        id: deps
-        if: ${{ !inputs.sign_release }}
         with:
-          key: release-h3
-      - name: Build shipping agent with WebDAV H3
-        run: cargo build --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3
-      - if: github.ref == 'refs/heads/main' && steps.deps.outputs.native-key != ''
-        uses: actions/cache/save@v4
-        with:
-          path: target/native-cache
-          key: ${{ steps.deps.outputs.native-key }}
-      - name: Require shipping transport capabilities
-        shell: pwsh
+          key: dev
+      - name: Build an agent and the lock exclusion test
         run: |
-          . ./windows/installer/Assert-TransportCapabilities.ps1
-          Assert-ShippingTransportAgent (Resolve-Path target/${{ matrix.target }}/release/cloudsync.exe).Path
+          set -o pipefail
+          exe=$(cargo test --locked --workspace --test storage_mutex --no-run --message-format=json-render-diagnostics |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "storage_mutex") | .executable')
+          cp "$exe" storage_mutex
+          cp target/debug/cloudsync cloudsync
       - uses: actions/upload-artifact@v4
         with:
-          name: cloudsync-agent-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release/cloudsync.exe
+          name: linux-agent
+          path: |
+            cloudsync
+            storage_mutex
+          retention-days: 1
           if-no-files-found: error
+  linux-interop:
+    needs: linux-agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-agent
+          path: target/release
+      - name: Start every mode as the README shows
+        run: |
+          chmod +x target/release/cloudsync
+          python3 tests/readme_start.py target/release/cloudsync
+      - name: Install nginx and Restic
+        id: tools
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y nginx restic
+      - name: Share files with browsers, WebDAV and S3
+        if: ${{ !cancelled() }}
+        run: |
+          failed=
+          for test in src/serve/blake3.test tests/serve tests/serve_stream tests/serve_ui tests/serve_sync_drive; do
+            echo "== $test"
+            timeout 120 node "$test.cjs" target/release/cloudsync || failed="$failed $test"
+          done
+          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
+      - name: Serve through nginx and a Unix socket
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: bash tests/nginx-unix.sh
+      - name: Exchange repositories with Restic
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: bash tests/restic-compat.sh target/release/cloudsync
+  storage-protocols:
+    needs: linux-agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [s3, webdav, sftp, ftp, ftps]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-agent
+          path: target/release
+      - run: chmod +x target/release/cloudsync target/release/storage_mutex
+      - run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y rclone python3-venv
+          python3 -m venv "$RUNNER_TEMP/protocol-tests"
+          "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
+      - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync target/release/storage_mutex ${{ matrix.backend }}'
   desktop-build:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.desktop == 'true' || needs.tracked-sources.outputs.full == 'true'
@@ -133,7 +303,7 @@ jobs:
         run: cmake --build windows/build --config Release --parallel
       # The installer starts from these files, whatever the tests below say. They
       # still block a release.
-      - name: Build the binary IPC client for desktop-behavior
+      - name: Build the binary IPC client for installer-smoke
         if: needs.tracked-sources.outputs.full == 'true'
         run: cmake --build windows/build --config Release --target CloudSyncIpcTest
       - uses: actions/upload-artifact@v4
@@ -189,218 +359,9 @@ jobs:
           path: target/${{ matrix.target }}/release/nwafu-captcha.exe
           retention-days: 1
           if-no-files-found: error
-  desktop:
-    needs: [tracked-sources, desktop-agent, desktop-build]
-    if: ${{ !cancelled() && needs.desktop-agent.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            arch: x64
-            target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            arch: arm64
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: desktop-files-${{ matrix.arch }}
-          path: windows/build/Release
-      - uses: actions/download-artifact@v4
-        with:
-          name: cloudsync-agent-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release
-      - uses: actions/download-artifact@v4
-        with:
-          name: captcha-helper-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release
-      - shell: pwsh
-        run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Restore exact WPS helper lockfile dependencies in isolated build input
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . ./windows/installer/normal-machine-package-stage-guard.ps1
-          $helper = (Resolve-Path -LiteralPath tools/wps-email-login).Path
-          $modules = (Assert-NormalPackageOrdinary (Join-Path $helper 'node_modules') $true).FullName
-          $restore = (New-NormalPackageDirectory (Join-Path $env:RUNNER_TEMP 'wps-runtime-locked-restore')).FullName
-          foreach ($name in 'package.json','package-lock.json') {
-            Copy-NormalPackageFile (Join-Path $helper $name) (Join-Path $restore $name)
-          }
-          $lock = Get-Content -LiteralPath (Join-Path $helper 'package-lock.json') -Raw | ConvertFrom-Json -AsHashtable
-          $names = @($lock.packages.Keys | Where-Object { $_ })
-          if ($lock.lockfileVersion -ne 3 -or $names.Count -ne 18 -or @($names | Where-Object { $_ -cnotmatch '^node_modules/[a-z0-9][a-z0-9-]*$' }).Count -ne 0) { throw 'Unexpected approved runtime lock topology' }
-          foreach ($key in $names) {
-            if ($lock.packages[$key].resolved -cnotmatch '^https://mirrors\.tencent\.com/npm/' -or $lock.packages[$key].integrity -cnotmatch '^sha512-[A-Za-z0-9+/]+={0,2}$') { throw 'Unpinned runtime package' }
-          }
-          Push-Location $restore
-          try {
-            npm ci --omit=dev --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { throw 'Locked WPS runtime restore failed' }
-          } finally { Pop-Location }
-          foreach ($key in $names) {
-            $leaf = $key.Substring('node_modules/'.Length)
-            $source = Join-Path $restore $key
-            if ($leaf -ceq 'playwright-core') { continue }
-            Copy-NormalPackageTree $source (Join-Path $modules $leaf)
-          }
-      - name: Build offline Windows installer
-        shell: pwsh
-        env:
-          CLOUDSYNC_SIGNING_PFX_BASE64: ${{ inputs.sign_release && secrets.CLOUDSYNC_SIGNING_PFX_BASE64 || '' }}
-          CLOUDSYNC_SIGNING_PASSWORD: ${{ inputs.sign_release && secrets.CLOUDSYNC_SIGNING_PASSWORD || '' }}
-        run: |
-          $sign = '${{ inputs.sign_release }}' -eq 'true'
-          ./windows/installer/build.ps1 -Architecture ${{ matrix.arch }} -AgentPath target/${{ matrix.target }}/release/cloudsync.exe -RequireSigning:$sign
-      - name: Stage portable executables and app-local runtime
-        shell: pwsh
-        run: |
-          Copy-Item windows/build/installer-stage/CloudSyncDesktop.exe windows/build/Release/ -Force
-          Copy-Item windows/build/installer-stage/cloudsync.exe windows/build/Release/ -Force
-          Copy-Item windows/build/installer-stage/CloudSyncShell.dll windows/build/Release/ -Force
-          Copy-Item windows/build/installer-stage/CloudSyncShellHost.exe windows/build/Release/ -Force
-          Copy-Item windows/build/installer-stage/register-shell.ps1 windows/build/Release/ -Force
-          Copy-Item windows/build/installer-stage/register-thumbnail-class.ps1 windows/build/Release/ -Force
-          if (Test-Path windows/build/installer-stage/CloudSync.Shell.msix) {
-            Copy-Item windows/build/installer-stage/CloudSync.Shell.msix windows/build/Release/ -Force
-          }
-          Copy-Item windows/build/installer-stage/crt/*.dll windows/build/Release/ -Force
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cloudsync-desktop-${{ matrix.arch }}
-          path: |
-            windows/build/Release/CloudSyncDesktop.exe
-            windows/build/Release/cloudsync.exe
-            windows/build/Release/CloudSyncShellHost.exe
-            windows/build/Release/register-shell.ps1
-            windows/build/Release/register-thumbnail-class.ps1
-            windows/build/Release/CloudSync.Shell.msix
-            windows/build/Release/*.dll
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cloudsync-installer-${{ matrix.arch }}
-          path: |
-            dist/installer/CloudSync-Setup-*.exe
-            dist/installer/CloudSync-Setup-*.exe.blake3
-          if-no-files-found: error
-  installer-smoke:
-    needs: desktop
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            arch: x64
-          - os: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: cloudsync-installer-${{ matrix.arch }}
-          path: dist/installer
-      - name: Pure admission, stage and signer metadata fixture tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          ./tests/windows-machine-installer-smoke.ps1 -SelfTest
-          ./tests/windows-normal-package-stage-gate.ps1 -FixtureRoot (Join-Path $env:RUNNER_TEMP 'machine-package-stage-fixture')
-          ./tests/windows-package-signer-preservation.ps1
-      - name: Verify exact single installer and run basic machine smoke
-        shell: pwsh
-        run: |
-          . ./scripts/Get-ReleaseBlake3.ps1
-          $ErrorActionPreference = 'Stop'
-          $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
-          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.blake3')
-          if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
-          $setup = $setups[0]
-          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.blake3')) { throw 'Wrong setup architecture/name' }
-          $record = (Get-Content -LiteralPath $sidecars[0].FullName -Raw).TrimEnd("`r", "`n")
-          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name) { throw 'Invalid digest sidecar' }
-          $sha = $Matches[1]
-          if ((Get-ReleaseBlake3 -LiteralPath $setup.FullName) -cne $sha) { throw 'Setup digest mismatch' }
-          $sign = '${{ inputs.sign_release }}' -eq 'true'
-          $evidence = Join-Path $env:RUNNER_TEMP 'installer-smoke-evidence'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupBLAKE3 $sha -EvidenceDirectory $evidence -RequireSigning:$sign
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: installer-smoke-evidence-${{ matrix.arch }}
-          path: ${{ runner.temp }}/installer-smoke-evidence
-          if-no-files-found: warn
-  installer:
-    needs: desktop
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            arch: x64
-          - os: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: cloudsync-installer-${{ matrix.arch }}
-          path: dist/installer
-      - name: Build only native disposable test-owned console controller
-        shell: pwsh
-        run: |
-          . ./scripts/Get-ReleaseBlake3.ps1
-          $ErrorActionPreference='Stop'
-          if($env:RUNNER_ENVIRONMENT-cne'github-hosted'){throw 'Disposable hosted helper only'}
-          $arch=if($env:RUNNER_ARCH-ceq'X64'){'x64'}elseif($env:RUNNER_ARCH-ceq'ARM64'){'ARM64'}else{throw 'Unsupported controller architecture'}
-          $out=Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console'
-          if(Test-Path -LiteralPath $out){throw 'Fresh controller build directory required'}
-          cmake -S tests/windows-machine-owned-console -B $out -A $arch
-          if($LASTEXITCODE-ne0){throw 'Test controller configure failed'}
-          cmake --build $out --config Release --target CloudSyncMachineOwnedConsole
-          if($LASTEXITCODE-ne0){throw 'Test controller build failed'}
-          $exe=Join-Path $out 'Release\CloudSyncMachineOwnedConsole.exe'
-          $stream=[IO.File]::OpenRead($exe);$reader=[IO.BinaryReader]::new($stream)
-          try{if($reader.ReadUInt16()-ne0x5A4D){throw 'Controller DOS header'};$stream.Position=0x3c;$pe=$reader.ReadInt32();if($pe-lt64-or$pe-gt$stream.Length-6){throw 'Controller PE offset'};$stream.Position=$pe;if($reader.ReadUInt32()-ne0x4550){throw 'Controller PE header'};$machine=$reader.ReadUInt16();$expected=if($arch-ceq'ARM64'){0xAA64}else{0x8664};if($machine-ne$expected){throw 'Native controller PE architecture differs'}}finally{$reader.Dispose();$stream.Dispose()}
-          "CF_TEST_CONTROLLER_BLAKE3=$((Get-ReleaseBlake3 -LiteralPath $exe))" >> $env:GITHUB_ENV
-      - name: Verify exact single installer and run machine lifecycle
-        shell: pwsh
-        run: |
-          . ./scripts/Get-ReleaseBlake3.ps1
-          $ErrorActionPreference = 'Stop'
-          $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
-          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.blake3')
-          if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
-          $setup = $setups[0]
-          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.blake3')) { throw 'Wrong setup architecture/name' }
-          $record = (Get-Content -LiteralPath $sidecars[0].FullName -Raw).TrimEnd("`r", "`n")
-          if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name) { throw 'Invalid digest sidecar' }
-          $sha = $Matches[1]
-          if ((Get-ReleaseBlake3 -LiteralPath $setup.FullName) -cne $sha) { throw 'Setup digest mismatch' }
-          $sign = '${{ inputs.sign_release }}' -eq 'true'
-          $evidence = Join-Path $env:RUNNER_TEMP 'installer-cf-lifecycle-evidence'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupBLAKE3 $sha -EvidenceDirectory $evidence -RequireSigning:$sign -CloudFilesLifecycle -CloudFilesController (Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe') -CloudFilesControllerBLAKE3 $env:CF_TEST_CONTROLLER_BLAKE3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: installer-cf-lifecycle-evidence-${{ matrix.arch }}
-          path: ${{ runner.temp }}/installer-cf-lifecycle-evidence
-          if-no-files-found: warn
   desktop-behavior:
-    needs: [desktop, library-build]
-    # The Explorer part needs the test programs of ARM64, the other parts do not.
-    if: ${{ !cancelled() && needs.desktop.result == 'success' }}
+    needs: [tracked-sources, desktop-build, library-build]
+    if: ${{ !cancelled() && needs.tracked-sources.outputs.full == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -420,21 +381,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        id: package
         with:
-          name: cloudsync-desktop-${{ matrix.arch }}
+          name: desktop-files-${{ matrix.arch }}
           path: windows/build/Release
       - uses: actions/download-artifact@v4
-        id: ipc
-        if: matrix.part == 'desktop'
         with:
-          name: cloudsync-ipc-test-${{ matrix.arch }}
-          path: ipc-test
-      - name: Verify the binary IPC client against the shipping agent
-        if: ${{ !cancelled() && steps.package.outcome == 'success' && steps.ipc.outcome == 'success' }}
-        timeout-minutes: 2
+          name: test-agent-${{ matrix.os }}
+          path: windows/build/Release
+      # The portable package has these two scripts beside the programs.
+      - id: package
         shell: pwsh
-        run: ./ipc-test/CloudSyncIpcTest.exe (Resolve-Path windows/build/Release/cloudsync.exe).Path
+        run: Copy-Item windows/installer/register-shell.ps1, windows/installer/register-thumbnail-class.ps1 windows/build/Release/
       - name: Launch WinUI 3 and validate the settings and activity center
         id: screenshots
         if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.part == 'desktop' }}

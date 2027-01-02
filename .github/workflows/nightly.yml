@@ -23,20 +23,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-deps
         with:
-          key: release-h3
-      - run: cargo test --locked --release --features cloudsync/webdav-http3 --test scale --test client_scale --no-run
+          key: ci
+      - run: cargo test --locked --profile ci --features cloudsync/webdav-http3 --test scale --test client_scale --no-run
       - name: Million-record index benchmark
-        run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test scale million_record_streaming_index -- --ignored --nocapture
+        run: /usr/bin/time -v cargo test --locked --profile ci --features cloudsync/webdav-http3 --test scale million_record_streaming_index -- --ignored --nocapture
       - name: Physical file-tree benchmark
         if: ${{ !cancelled() }}
         env:
           CLOUDSYNC_BENCH_FILES: '1000000'
-        run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test scale physical_file_tree -- --ignored --nocapture
+        run: /usr/bin/time -v cargo test --locked --profile ci --features cloudsync/webdav-http3 --test scale physical_file_tree -- --ignored --nocapture
       - name: Million-file client initial and incremental synchronization
         if: ${{ !cancelled() }}
         env:
           CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
-        run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
+        run: /usr/bin/time -v cargo test --locked --profile ci --features cloudsync/webdav-http3 --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
   # The workspace leaves rustic_core out, so no other job runs its tests. Without a
   # lockfile of its own it gets the versions that CloudSync ships.
   vendored:
@@ -49,33 +49,29 @@ jobs:
         run: |
           cp Cargo.lock crates/vendor/rustic_core/
           cargo test --lib --manifest-path crates/vendor/rustic_core/Cargo.toml --target-dir target
-  # Every push runs these two fixtures in the dev profile, in the core job.
+  # Every push runs the first two fixtures in the dev profile, in the library job.
   retirement-release:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
+        os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: ./.github/actions/rust-deps
         with:
-          key: release-h3
+          key: ci
+      # One build for the three steps below.
+      - run: cargo test --locked --workspace --profile ci --features cloudsync/webdav-http3 --lib --test scale_10m_stress --no-run
       - name: Qualify Cloud Filter absence on the retirement volume
         shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume -Shipping -Target ${{ matrix.target }}
+        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume -Shipping
       - name: Verify legitimate pre-open registrations retain and retire actual local data
         shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement -Shipping -Target ${{ matrix.target }}
+        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement -Shipping
       - name: Synchronize 5000 small files
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite small-files -Shipping -Target ${{ matrix.target }}
+        run: ./tests/gated-fixtures.ps1 -Suite small-files -Shipping

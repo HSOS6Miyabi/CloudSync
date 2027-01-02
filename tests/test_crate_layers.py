@@ -66,6 +66,9 @@ class FamilyProof(unittest.TestCase):
         for path in ("src/processor_family_gate.rs", "src/wps.rs", "tests/x.rs"):
             forged = {**allowed, path: allowed.get(path, "") + seal + "Forged{}"}
             self.assertEqual(list(forged_proofs(forged)), [path])
+        tested = "#[cfg(test)]\nmod tests {\n    " + seal + "Refusing{}\n}\n"
+        self.assertEqual(list(forged_proofs({**allowed, "src/wps.rs": tested})), [])
+        self.assertEqual(list(forged_proofs({**allowed, "src/wps.rs": tested + seal + "Forged{}"})), ["src/wps.rs"])
 
 
 if __name__ == "__main__":

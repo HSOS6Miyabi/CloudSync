@@ -5,8 +5,9 @@ description: >-
 inputs:
   key:
     description: >-
-      check (cargo check), dev (dev and test builds) or release-h3 (the shipping
-      agent). Each key stands for one set of build arguments, listed below.
+      check (cargo check), dev (dev and test builds), ci (optimized tests) or
+      release-h3 (the shipping agent). Each key stands for one set of build
+      arguments, listed below.
     required: true
   warm:
     description: "'true' only in warm-cache.yml: do nothing when the exact entry exists."
@@ -28,6 +29,7 @@ runs:
         case '${{ inputs.key }}' in
           check) args='--check --tests --features=' ;;
           dev) args='--tests --features=' ;;
+          ci) args='--profile ci --tests --features webdav-http3' ;;
           release-h3) args='--profile release --features webdav-http3' ;;
           *) echo 'Unknown dependency key: ${{ inputs.key }}' >&2; exit 1 ;;
         esac

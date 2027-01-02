@@ -98,7 +98,9 @@ function tool(program, ...parameters) {
 // zstd runs on its own, because not every tar on a Windows runner knows it.
 function pack() {
   const names = 'target/test-programs.txt';
-  writeFileSync(join(root, names), ['target/test-programs.json', ...programs().map(program => program.file)].join('\n') + '\n');
+  // tests/gated-fixtures.ps1 -Parts notes there how many tests each part has to start.
+  const notes = ['target/test-programs.json', 'target/test-parts.json'].filter(file => existsSync(join(root, file)));
+  writeFileSync(join(root, names), [...notes, ...programs().map(program => program.file)].join('\n') + '\n');
   tool('tar', '-cf', 'target/test-programs.tar', '-T', names);
   tool('zstd', '-q', '-f', '-T0', '-3', '--rm', 'target/test-programs.tar', '-o', args[0] ?? fail('Name the archive'));
 }

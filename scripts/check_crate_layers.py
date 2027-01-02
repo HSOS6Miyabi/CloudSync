@@ -88,8 +88,12 @@ def orphans(sources):
 
 
 def forged_proofs(sources):
-    """Files that name the seal, other than its definition and its one implementation."""
+    """Files that name the seal, other than its definition and its one implementation.
+
+    A test module at the end of a source is not part of the program.
+    """
     for path, text in sorted(sources.items()):
+        text = re.sub(r"(?ms)^#\[cfg\(test\)\]\r?\nmod \w+ \{.*?^\}", "", text)
         uses = len(re.findall(rf"\b{SEAL}\b", text))
         if path == SEAL_PROOF:
             uses -= len(re.findall(rf"\b{SEAL}\s+for\s+VerifiedProcessorFamily\b", text))

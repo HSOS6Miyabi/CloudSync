@@ -179,6 +179,17 @@ opt-level = 1
 lto = "thin"
 codegen-units = 16
 
+# Optimized programs for CI jobs that do not check the shipped binary. Linking with
+# ThinLTO takes longer there than compiling, for each test program anew.
+[profile.ci]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+opt-level = 1
+
+[profile.ci.package."*"]
+opt-level = 3
+
 # Fast local optimized profile for rapid iteration without touching [profile.release].
 # Usage: cargo build --profile release-fast --features webdav-http3
 [profile.release-fast]
