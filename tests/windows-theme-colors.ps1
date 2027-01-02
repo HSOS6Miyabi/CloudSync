@@ -14,7 +14,8 @@ $deferredFiles = @(
 
 # Canonical shared helper and pure unit-test files excluded from runtime UI checks.
 $excludedFiles = @(
-    'windows/theme_brushes.h'
+    'windows/theme_brushes.h',
+    'windows/theme_brush_real_ui_fixture.h'
 )
 
 $bareBrushLookupPattern = [regex]::new(
