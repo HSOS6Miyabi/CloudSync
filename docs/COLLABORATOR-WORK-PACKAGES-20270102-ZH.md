@@ -18,7 +18,7 @@
 | OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | PARTIAL | `4fb88e7d`（源码 + `ISCC.exe` 隔离编译 + 隔离 NTFS/ACL/native file ID fixture 204/204；真实主机交互安装未执行） |
 | OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `src/remote_recycle_flow.rs` 阻塞） |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | OPEN | — |
-| OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | OPEN | — |
+| OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | PARTIAL | `fe2a8587`（Google Drive 受限原生回收站原语 + 共享组合防护 + 4s 防抖 / 3600s SQLite 近期删除轮转 + loopback HTTP 与临时 `state.db` fixture 通过；真实供应商账号资格仍为 HOLD） |
 | OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | OPEN | — |
 | OUT-07 | P1 | 跨存储驱动下载与前处理哈希/重复复制收尾，完整组合实测 | PARTIAL | `4fde7d27`（OneDrive 预发布双读移除 + LegacyBoth `#[cfg(test)]` 门控 + 512 MiB 冷文件流式证据；3 项既有 onedrive 测试失败与真实账号验证待后续） |
 
@@ -207,6 +207,23 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `cargo cached-build --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03` → exit `0`（4 个所属文件 0 错误）
   - `cargo cached-test --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03 -- remote_data_pack` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；4 个所属文件 0 错误）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — WPS OpenAPI v5 缺乏已证明的原子 conditional move / CAS，因此 writer 与 GC 保持显式禁用 / HOLD；`--lib` loopback 测试（含 544 MiB 2-client 语料）待 `src/remote_recycle_flow.rs` 编译恢复后补跑；真实隔离 WPS 账户资格验证仍为 HOLD。
+
+### OUT-05 完成记录
+- ID / status / date / 开发者（可选）：`OUT-05` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`fe2a8587` — `feat(recycle): add scoped Google Drive native trash primitives and shared combo guards (OUT-05) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；隔离本机 loopback HTTP mock server + 临时 SQLite `state.db` fixture（**非**真实云供应商账号）
+- 涉及文件（精确 6 个文件）：
+  - `src/remote_recycle_transport.rs` / `src/remote_recycle_flow.rs` / `src/drive_owner_policy.rs` / `src/wps/recycle.rs` / `crates/drives/src/google_drive/trash_observation.rs` / `crates/drives/src/google_drive/mod.rs`
+  - 主要改动：`forbid_account_wide_empty_trash_locator`、`RecycleCombinationPolicy`、`HistoryPruneContract` + `prune_old_history_versions_one_click`、`PackedReferenceClosure`、4s 可调快速防抖（所有路由 Tier 1）+ 3600s SQLite 近期删除查找/轮转（仅限 `CS-own + history ON`）、受限 Google Drive 原生回收站 list/restore/permanent-delete（含 `If-Match` + 反向祖先链回读 + 404 不存在证明 + Workspace A/B 隔离 fixture）、WPS 企业列表 purge 拒绝、OneDrive `DeletedFacetOnly` 审计、`drive_owner_policy` 只读门控及 observe JSON 契约字段（`native_recycle_observation_mode`、`native_recycle_write_qualified`、`account_wide_empty_trash_forbidden`、`selected_scope_native_trash_observe_available`、`deleted_facet_only_not_restorable_proof`、`packed_management_disposition`）。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（全部隔离 `target/seat5-out05`）：
+  - `cargo test --locked -p cloudsync-drives --target-dir target/seat5-out05 -- trash` → exit `0`（`7 passed; 0 failed`）
+  - `cargo test --locked -p cloudsync-drives --target-dir target/seat5-out05 -- selected_native_trash_member_requires_exact_direct_or_inherited_parent_chain` → exit `0`（`1 passed`）
+  - `cargo test --locked -p cloudsync-drives --target-dir target/seat5-out05 -- native_recycle_advertisement_cannot_authorize_workspace_empty_trash` → exit `0`（`1 passed`）
+  - `cargo test --locked -p cloudsync-drives --target-dir target/seat5-out05 -- workspace_a_and_b_same_account_scoped_native_recycle_restore_and_permanent_delete` → exit `0`（`1 passed`）
+  - `cargo test --locked --lib --features webdav-http3 --target-dir target/seat5-out05 -- remote_recycle` → exit `0`（`cloudsync` 2/2 + `cloudsync-base` 7/7 = `9 passed; 0 failed`）
+  - `cargo test --locked --lib --features webdav-http3 --target-dir target/seat5-out05 -- wps::recycle` → exit `0`（`3 passed; 0 failed`）
+  - `cargo test --locked --lib --features webdav-http3 --target-dir target/seat5-out05 -- drive_owner_policy` → exit `0`（`1 passed; 0 failed`）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 Google Drive / OneDrive / WPS 供应商账号资格验收仍为 `HOLD`（生产环境 `native_recycle_write_qualified: false`）；`windows/recycle_settings_page.h` 接入上述 6 个新增 observe JSON 字段的 UI 接线留作后续工作。
 
 ## 3. Neon（Antigravity Gemini）追加交付任务（2027-01-02 13:52）
 
