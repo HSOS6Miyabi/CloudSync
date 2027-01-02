@@ -215,6 +215,10 @@ english.CensusOwner=Pending registration owner records: %1. The owning users sho
 chinesesimplified.CensusOwner=仍有 %1 个待处理的注册所有者记录。请由原用户完成断开或恢复，不要删除未知工作区。
 english.CensusBusy=CloudSync processes are still running. Exit the application, sync and mount processes normally.
 chinesesimplified.CensusBusy=仍有 CloudSync 进程运行。请正常退出应用、同步和挂载进程。
+english.RepairEvidenceHold=Existing or unverifiable CloudSync machine registration evidence was detected. Setup paused without deleting or overwriting existing records. Keep existing workspaces and resolve or complete the prior installation before retrying.
+chinesesimplified.RepairEvidenceHold=检测到现有或无法核实的 CloudSync 计算机级注册证据。安装已暂停，未删除或覆盖任何现有记录。请保留现有工作区，并在处理或完成原有安装后重试。
+english.RepairCleanupFailed=Legacy installation cleanup could not be verified. Setup paused without modifying machine registration state.
+chinesesimplified.RepairCleanupFailed=无法核实旧版安装清理结果，安装已暂停，未修改计算机级注册状态。
 english.DesktopShortcut=Create a desktop shortcut for all users
 chinesesimplified.DesktopShortcut=为所有用户创建桌面快捷方式
 english.LaunchAfterInstall=Launch CloudSync
@@ -322,6 +326,9 @@ var
 
 function CSGetCurrentProcessId(): DWORD;
 external 'GetCurrentProcessId@kernel32.dll stdcall';
+
+function CSGetFileAttributes(Name: String): DWORD;
+external 'GetFileAttributesW@kernel32.dll stdcall';
 
 function CSCreateFile(Name: String; DesiredAccess, ShareMode: DWORD; SecurityAttributes: THandle; CreationDisposition, Flags: DWORD; TemplateFile: THandle): THandle;
 external 'CreateFileW@kernel32.dll stdcall';
@@ -1105,231 +1112,267 @@ function WriteCleanPriorInstallHelperScript(ScriptPath: String): Boolean;
 var
   S: String;
 begin
+  { Strictly fresh/legacy Program Files cleanup ONLY.
+    Before any mutation (process stop, registry delete, shortcut delete, or
+    Program Files delete), strictly verify that BOTH HKLM64 machine authority
+    (Software\CloudSync\MachineInstallV1 and Software\CloudSync) AND
+    ProgramData\CloudSync are genuinely absent. Any existing item, reparse
+    point, non-directory, or read/enumeration/security failure emits
+    HOLD|<reason> and exits 41 with zero mutations. ProgramData\CloudSync is
+    NEVER deleted here; absence is re-verified right before RESET_OK. }
   S :=
-    'param([string]$InstallDir="",[string]$WitnessBackupPath="")' + #13#10 +
+    'param(' + #13#10 +
+    '  [string]$InstallDir="",' + #13#10 +
+    '  [switch]$FixtureMode,' + #13#10 +
+    '  [string]$FixtureRoot="",' + #13#10 +
+    '  [string]$FixtureProgramDataRoot="",' + #13#10 +
+    '  [string]$FixtureRegistryParentPath="",' + #13#10 +
+    '  [string]$FixtureRaceCreateProgramData=""' + #13#10 +
+    ')' + #13#10 +
     '$ErrorActionPreference="Stop"' + #13#10 +
+    'function Emit-Hold([string]$Reason){' + #13#10 +
+    '  Write-Output ("HOLD|" + $Reason)' + #13#10 +
+    '  exit 41' + #13#10 +
+    '}' + #13#10 +
+    'if(-not $InstallDir){ Emit-Hold "install_dir_missing" }' + #13#10 +
     '$base=[IO.Path]::GetFullPath($InstallDir).TrimEnd("\")' + #13#10 +
-    '$expected=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) "CloudSync"' + #13#10 +
-    'if(-not [string]::Equals($base,$expected,[StringComparison]::OrdinalIgnoreCase)){ throw "Refusing cleanup outside Program Files CloudSync" }' + #13#10 +
-    'foreach($pn in @("CloudSyncDesktop","CloudSyncShellHost","cloudsync","cloudsync-mount-helper","CloudSyncSelectionSettings","CloudSyncResidentWorker")){' + #13#10 +
-    '  Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue' + #13#10 +
+    'if($FixtureMode){' + #13#10 +
+    '  if(-not $FixtureRoot -or -not $FixtureProgramDataRoot -or -not $FixtureRegistryParentPath){ Emit-Hold "fixture_args_missing" }' + #13#10 +
+    '  $tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd("\") + "\"' + #13#10 +
+    '  $fixRoot=[IO.Path]::GetFullPath($FixtureRoot).TrimEnd("\")' + #13#10 +
+    '  if(-not $fixRoot.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase)){ Emit-Hold "fixture_root_outside_temp" }' + #13#10 +
+    '  $fixItem=Get-Item -LiteralPath $fixRoot -Force -ErrorAction Stop' + #13#10 +
+    '  if(-not $fixItem.PSIsContainer -or ($fixItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){ Emit-Hold "fixture_root_invalid" }' + #13#10 +
+    '  $fixPrefix=$fixRoot + "\"' + #13#10 +
+    '  $pd=[IO.Path]::GetFullPath($FixtureProgramDataRoot).TrimEnd("\")' + #13#10 +
+    '  if(-not $base.StartsWith($fixPrefix,[StringComparison]::OrdinalIgnoreCase) -or -not $pd.StartsWith($fixPrefix,[StringComparison]::OrdinalIgnoreCase)){ Emit-Hold "fixture_path_outside_root" }' + #13#10 +
+    '  $authorityParentPath=$FixtureRegistryParentPath.Trim().Trim("\")' + #13#10 +
+    '  if(-not $authorityParentPath.StartsWith("Software\CloudSyncRepairTest\",[StringComparison]::OrdinalIgnoreCase) -or $authorityParentPath.Contains("..")){ Emit-Hold "fixture_registry_outside_sandbox" }' + #13#10 +
+    '  $authorityKeyPath=$authorityParentPath + "\MachineInstallV1"' + #13#10 +
+    '  $regHive=[Microsoft.Win32.RegistryHive]::CurrentUser' + #13#10 +
+    '  $expected=$base' + #13#10 +
+    '}else{' + #13#10 +
+    '  if($FixtureRoot -or $FixtureProgramDataRoot -or $FixtureRegistryParentPath -or $FixtureRaceCreateProgramData){ Emit-Hold "unexpected_fixture_args" }' + #13#10 +
+    '  $expected=[IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) "CloudSync")).TrimEnd("\")' + #13#10 +
+    '  if(-not [string]::Equals($base,$expected,[StringComparison]::OrdinalIgnoreCase)){ Emit-Hold "install_dir_outside_program_files" }' + #13#10 +
+    '  $pd=[IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "CloudSync")).TrimEnd("\")' + #13#10 +
+    '  $regHive=[Microsoft.Win32.RegistryHive]::LocalMachine' + #13#10 +
+    '  $authorityParentPath="Software\CloudSync"' + #13#10 +
+    '  $authorityKeyPath="Software\CloudSync\MachineInstallV1"' + #13#10 +
     '}' + #13#10 +
-    '$reg=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)' + #13#10 +
-    'try{' + #13#10 +
-    '  foreach($s in @("40","41","42","43","44","45","46","47","48","50")){ $reg.DeleteSubKeyTree("Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a"+$s+"}",$false) }' + #13#10 +
-    '  foreach($t in @("*","Directory","Drive","lnkfile")){ $reg.DeleteSubKeyTree("Software\Classes\"+$t+"\shell\CloudSync",$false) }' + #13#10 +
-    '  $clsyKey=$reg.OpenSubKey("Software\Classes\.clsy",$false); if($clsyKey){ try{ if($clsyKey.GetValue("") -ieq "CloudSync.MappedFile"){ $reg.DeleteSubKeyTree("Software\Classes\.clsy",$false) } }finally{ $clsyKey.Dispose() } }' + #13#10 +
-    '  $reg.DeleteSubKeyTree("Software\Classes\CloudSync.MappedFile",$false)' + #13#10 +
-    '  $verbs=@{Exclude=@("*","Directory");Include=@("*","Directory");History=@("*");Mount=@("*","Directory");Unmount=@("Drive","Directory");Open=@("*","Directory","Drive");Pin=@("Directory","Drive");ProcessorPolicy=@("*","Directory")}' + #13#10 +
-    '  foreach($vn in $verbs.Keys){ foreach($vt in $verbs[$vn]){ $reg.DeleteSubKeyTree("Software\Classes\"+$vt+"\shell\CloudSync."+$vn,$false) } }' + #13#10 +
-    '  $reg.DeleteSubKeyTree("Software\CloudSync",$false)' + #13#10 +
-    '  $reg.DeleteSubKeyTree("Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1",$false)' + #13#10 +
-    '}finally{ $reg.Dispose() }' + #13#10 +
-    'foreach($sp in @((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) "CloudSync.lnk"),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) "CloudSync.lnk"))){' + #13#10 +
-    '  if(Test-Path -LiteralPath $sp){ try{ Remove-Item -LiteralPath $sp -Force -ErrorAction Stop }catch{} }' + #13#10 +
+    'function Assert-AuthorityAbsent([string]$Phase){' + #13#10 +
+    '  $hiveKey=$null' + #13#10 +
+    '  try{' + #13#10 +
+    '    $hiveKey=[Microsoft.Win32.RegistryKey]::OpenBaseKey($regHive,[Microsoft.Win32.RegistryView]::Registry64)' + #13#10 +
+    '  }catch{' + #13#10 +
+    '    Emit-Hold ($Phase + "_registry_hive_unreadable")' + #13#10 +
+    '  }' + #13#10 +
+    '  try{' + #13#10 +
+    '    $ak=$null' + #13#10 +
+    '    try{' + #13#10 +
+    '      $ak=$hiveKey.OpenSubKey($authorityKeyPath,$false)' + #13#10 +
+    '    }catch{' + #13#10 +
+    '      Emit-Hold ($Phase + "_machine_authority_unreadable")' + #13#10 +
+    '    }' + #13#10 +
+    '    if($null -ne $ak){' + #13#10 +
+    '      $ak.Dispose()' + #13#10 +
+    '      Emit-Hold ($Phase + "_machine_authority_exists")' + #13#10 +
+    '    }' + #13#10 +
+    '    $pk=$null' + #13#10 +
+    '    try{' + #13#10 +
+    '      $pk=$hiveKey.OpenSubKey($authorityParentPath,$false)' + #13#10 +
+    '    }catch{' + #13#10 +
+    '      Emit-Hold ($Phase + "_machine_authority_parent_unreadable")' + #13#10 +
+    '    }' + #13#10 +
+    '    if($null -ne $pk){' + #13#10 +
+    '      $pk.Dispose()' + #13#10 +
+    '      Emit-Hold ($Phase + "_machine_authority_parent_exists")' + #13#10 +
+    '    }' + #13#10 +
+    '  }finally{' + #13#10 +
+    '    if($null -ne $hiveKey){ $hiveKey.Dispose() }' + #13#10 +
+    '  }' + #13#10 +
     '}' + #13#10 +
-    '$pd=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "CloudSync"' + #13#10 +
-    'if($WitnessBackupPath){' + #13#10 +
-    '  $witnessLines=[Collections.Generic.List[string]]::new()' + #13#10 +
-    '  $regRoot=Join-Path $pd "MachineRegistrationV1"' + #13#10 +
-    '  if(Test-Path -LiteralPath $regRoot -PathType Container){' + #13#10 +
-    '    $regItem=Get-Item -LiteralPath $regRoot -Force -ErrorAction SilentlyContinue' + #13#10 +
-    '    if($regItem -and -not ($regItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){' + #13#10 +
-    '      foreach($od in @(Get-ChildItem -LiteralPath $regRoot -Directory -Force -ErrorAction SilentlyContinue)){' + #13#10 +
-    '        if($od.Attributes -band [IO.FileAttributes]::ReparsePoint){ continue }' + #13#10 +
-    '        if($od.Name -cnotmatch "^S-1-[0-9]+(?:-[0-9]+){1,15}$" -or $od.Name -in @("S-1-5-18","S-1-5-32-544")){ continue }' + #13#10 +
-    '        $sidValid=$false' + #13#10 +
-    '        try{ $sidObj=[Security.Principal.SecurityIdentifier]::new($od.Name); $sidValid=($sidObj.Value -ceq $od.Name) }catch{}' + #13#10 +
-    '        if(-not $sidValid){ continue }' + #13#10 +
-    '        foreach($pf in @(Get-ChildItem -LiteralPath $od.FullName -File -Force -ErrorAction SilentlyContinue)){' + #13#10 +
-    '          if($pf.Attributes -band [IO.FileAttributes]::ReparsePoint){ continue }' + #13#10 +
-    '          if($pf.Name -cmatch "^[0-9a-f]{64}\.pending$"){ $witnessLines.Add(($od.Name + "|" + $pf.Name)) }' + #13#10 +
-    '        }' + #13#10 +
-    '      }' + #13#10 +
+    'function Assert-ProgramDataAbsent([string]$Phase){' + #13#10 +
+    '  $pdParent=[IO.Path]::GetDirectoryName($pd)' + #13#10 +
+    '  $pdLeaf=[IO.Path]::GetFileName($pd)' + #13#10 +
+    '  if(-not $pdParent -or -not $pdLeaf){ Emit-Hold ($Phase + "_programdata_path_invalid") }' + #13#10 +
+    '  $parentItem=$null' + #13#10 +
+    '  try{' + #13#10 +
+    '    $parentItem=Get-Item -LiteralPath $pdParent -Force -ErrorAction Stop' + #13#10 +
+    '  }catch{' + #13#10 +
+    '    Emit-Hold ($Phase + "_programdata_parent_unreadable")' + #13#10 +
+    '  }' + #13#10 +
+    '  if(-not $parentItem.PSIsContainer -or ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){' + #13#10 +
+    '    Emit-Hold ($Phase + "_programdata_parent_invalid")' + #13#10 +
+    '  }' + #13#10 +
+    '  try{' + #13#10 +
+    '    $parentEntries=@(Get-ChildItem -LiteralPath $pdParent -Force -ErrorAction Stop)' + #13#10 +
+    '  }catch{' + #13#10 +
+    '    Emit-Hold ($Phase + "_programdata_parent_unenumerable")' + #13#10 +
+    '  }' + #13#10 +
+    '  foreach($pe in $parentEntries){' + #13#10 +
+    '    if([string]::Equals($pe.Name,$pdLeaf,[StringComparison]::OrdinalIgnoreCase)){' + #13#10 +
+    '      if($pe.Attributes -band [IO.FileAttributes]::ReparsePoint){ Emit-Hold ($Phase + "_programdata_reparse_point") }' + #13#10 +
+    '      if(-not $pe.PSIsContainer){ Emit-Hold ($Phase + "_programdata_not_directory") }' + #13#10 +
+    '      Emit-Hold ($Phase + "_programdata_exists")' + #13#10 +
     '    }' + #13#10 +
     '  }' + #13#10 +
-    '  if($witnessLines.Count -gt 0){' + #13#10 +
-    '    [IO.File]::WriteAllLines($WitnessBackupPath,$witnessLines,[Text.UTF8Encoding]::new($false))' + #13#10 +
-    '  }elseif(Test-Path -LiteralPath $WitnessBackupPath){' + #13#10 +
-    '    Remove-Item -LiteralPath $WitnessBackupPath -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '  $pdItem=$null' + #13#10 +
+    '  try{' + #13#10 +
+    '    $pdItem=Get-Item -LiteralPath $pd -Force -ErrorAction Stop' + #13#10 +
+    '  }catch [System.Management.Automation.ItemNotFoundException]{' + #13#10 +
+    '    return' + #13#10 +
+    '  }catch{' + #13#10 +
+    '    Emit-Hold ($Phase + "_programdata_unreadable")' + #13#10 +
+    '  }' + #13#10 +
+    '  if($null -ne $pdItem){' + #13#10 +
+    '    if($pdItem.Attributes -band [IO.FileAttributes]::ReparsePoint){ Emit-Hold ($Phase + "_programdata_reparse_point") }' + #13#10 +
+    '    if(-not $pdItem.PSIsContainer){ Emit-Hold ($Phase + "_programdata_not_directory") }' + #13#10 +
+    '    Emit-Hold ($Phase + "_programdata_exists")' + #13#10 +
     '  }' + #13#10 +
     '}' + #13#10 +
-    'if(Test-Path -LiteralPath $pd){ Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction Stop }' + #13#10 +
-    'if(Test-Path -LiteralPath $base){' + #13#10 +
+    'Assert-AuthorityAbsent "precheck"' + #13#10 +
+    'Assert-ProgramDataAbsent "precheck"' + #13#10 +
+    '$baseItem=$null' + #13#10 +
+    'try{' + #13#10 +
+    '  $baseItem=Get-Item -LiteralPath $base -Force -ErrorAction Stop' + #13#10 +
+    '}catch [System.Management.Automation.ItemNotFoundException]{' + #13#10 +
+    '  $baseItem=$null' + #13#10 +
+    '}catch{' + #13#10 +
+    '  Emit-Hold "install_dir_unreadable"' + #13#10 +
+    '}' + #13#10 +
+    'if($null -ne $baseItem -and ($baseItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){' + #13#10 +
+    '  Emit-Hold "install_dir_reparse_point"' + #13#10 +
+    '}' + #13#10 +
+    'if(-not $FixtureMode){' + #13#10 +
+    '  foreach($pn in @("CloudSyncDesktop","CloudSyncShellHost","cloudsync","cloudsync-mount-helper","CloudSyncSelectionSettings","CloudSyncResidentWorker")){' + #13#10 +
+    '    Get-Process -Name $pn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '  }' + #13#10 +
+    '  $reg=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)' + #13#10 +
     '  try{' + #13#10 +
+    '    foreach($s in @("40","41","42","43","44","45","46","47","48","50")){ $reg.DeleteSubKeyTree("Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a"+$s+"}",$false) }' + #13#10 +
+    '    foreach($t in @("*","Directory","Drive","lnkfile")){ $reg.DeleteSubKeyTree("Software\Classes\"+$t+"\shell\CloudSync",$false) }' + #13#10 +
+    '    $clsyKey=$reg.OpenSubKey("Software\Classes\.clsy",$false); if($clsyKey){ try{ if($clsyKey.GetValue("") -ieq "CloudSync.MappedFile"){ $reg.DeleteSubKeyTree("Software\Classes\.clsy",$false) } }finally{ $clsyKey.Dispose() } }' + #13#10 +
+    '    $reg.DeleteSubKeyTree("Software\Classes\CloudSync.MappedFile",$false)' + #13#10 +
+    '    $verbs=@{Exclude=@("*","Directory");Include=@("*","Directory");History=@("*");Mount=@("*","Directory");Unmount=@("Drive","Directory");Open=@("*","Directory","Drive");Pin=@("Directory","Drive");ProcessorPolicy=@("*","Directory")}' + #13#10 +
+    '    foreach($vn in $verbs.Keys){ foreach($vt in $verbs[$vn]){ $reg.DeleteSubKeyTree("Software\Classes\"+$vt+"\shell\CloudSync."+$vn,$false) } }' + #13#10 +
+    '    $reg.DeleteSubKeyTree("Software\Microsoft\Windows\CurrentVersion\Uninstall\{649CE53D-E7A9-4555-A2E9-7C18DD7C64E8}_is1",$false)' + #13#10 +
+    '  }finally{ $reg.Dispose() }' + #13#10 +
+    '  foreach($sp in @((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)) "CloudSync.lnk"),(Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)) "CloudSync.lnk"))){' + #13#10 +
+    '    if(Test-Path -LiteralPath $sp){ try{ Remove-Item -LiteralPath $sp -Force -ErrorAction Stop }catch{} }' + #13#10 +
+    '  }' + #13#10 +
+    '}' + #13#10 +
+    'if($null -ne $baseItem){' + #13#10 +
+    '  if($FixtureMode){' + #13#10 +
     '    Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop' + #13#10 +
-    '  }catch{' + #13#10 +
-    '    Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue' + #13#10 +
-    '    if(Test-Path -LiteralPath $base){' + #13#10 +
-    '      $delaySrc=@"' + #13#10 +
+    '  }else{' + #13#10 +
+    '    try{' + #13#10 +
+    '      Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop' + #13#10 +
+    '    }catch{' + #13#10 +
+    '      Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '      if(Test-Path -LiteralPath $base){' + #13#10 +
+    '        $delaySrc=@"' + #13#10 +
     'using System; using System.Runtime.InteropServices;' + #13#10 +
     'public static class CsDelayDelete {' + #13#10 +
     '  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool MoveFileExW(string src, string dst, uint flags);' + #13#10 +
     '}' + #13#10 +
     '"@' + #13#10 +
-    '      Add-Type -TypeDefinition $delaySrc -ErrorAction Stop' + #13#10 +
-    '      $winTemp=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)) "Temp"' + #13#10 +
-    '      $retireDir=Join-Path $winTemp ("cs-retired-" + [Guid]::NewGuid().ToString("N"))' + #13#10 +
-    '      $retireSec=[Security.AccessControl.DirectorySecurity]::new()' + #13#10 +
-    '      $retireSec.SetAccessRuleProtection($true,$false)' + #13#10 +
-    '      $oiCi=[Security.AccessControl.InheritanceFlags]::ObjectInherit -bor [Security.AccessControl.InheritanceFlags]::ContainerInherit' + #13#10 +
-    '      foreach($s in @("S-1-5-18","S-1-5-32-544")){' + #13#10 +
-    '        $retireSec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s),[Security.AccessControl.FileSystemRights]::FullControl,$oiCi,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))' + #13#10 +
-    '      }' + #13#10 +
-    '      [void][IO.Directory]::CreateDirectory($retireDir,$retireSec)' + #13#10 +
-    '      $idx=0' + #13#10 +
-    '      foreach($lf in @(Get-ChildItem -LiteralPath $base -File -Recurse -Force -ErrorAction SilentlyContinue)){' + #13#10 +
-    '        $idx++' + #13#10 +
-    '        $dest=Join-Path $retireDir ("{0}-{1}" -f $idx,$lf.Name)' + #13#10 +
-    '        [IO.File]::Move($lf.FullName,$dest)' + #13#10 +
-    '        [void][CsDelayDelete]::MoveFileExW($dest,$null,4)' + #13#10 +
-    '      }' + #13#10 +
-    '      if(Test-Path -LiteralPath $base){' + #13#10 +
-    '        try{' + #13#10 +
-    '          Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop' + #13#10 +
-    '        }catch{' + #13#10 +
-    '          $fallbackDir=Join-Path $retireDir "dir"' + #13#10 +
-    '          [IO.Directory]::Move($base,$fallbackDir)' + #13#10 +
-    '          foreach($rf in @(Get-ChildItem -LiteralPath $fallbackDir -File -Recurse -Force -ErrorAction SilentlyContinue)){' + #13#10 +
-    '            [void][CsDelayDelete]::MoveFileExW($rf.FullName,$null,4)' + #13#10 +
-    '          }' + #13#10 +
-    '          foreach($rd in @(Get-ChildItem -LiteralPath $fallbackDir -Directory -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)){' + #13#10 +
-    '            [void][CsDelayDelete]::MoveFileExW($rd.FullName,$null,4)' + #13#10 +
-    '          }' + #13#10 +
-    '          [void][CsDelayDelete]::MoveFileExW($fallbackDir,$null,4)' + #13#10 +
+    '        Add-Type -TypeDefinition $delaySrc -ErrorAction Stop' + #13#10 +
+    '        $winTemp=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)) "Temp"' + #13#10 +
+    '        $retireDir=Join-Path $winTemp ("cs-retired-" + [Guid]::NewGuid().ToString("N"))' + #13#10 +
+    '        $retireSec=[Security.AccessControl.DirectorySecurity]::new()' + #13#10 +
+    '        $retireSec.SetAccessRuleProtection($true,$false)' + #13#10 +
+    '        $oiCi=[Security.AccessControl.InheritanceFlags]::ObjectInherit -bor [Security.AccessControl.InheritanceFlags]::ContainerInherit' + #13#10 +
+    '        foreach($s in @("S-1-5-18","S-1-5-32-544")){' + #13#10 +
+    '          $retireSec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s),[Security.AccessControl.FileSystemRights]::FullControl,$oiCi,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))' + #13#10 +
     '        }' + #13#10 +
+    '        [void][IO.Directory]::CreateDirectory($retireDir,$retireSec)' + #13#10 +
+    '        $idx=0' + #13#10 +
+    '        foreach($lf in @(Get-ChildItem -LiteralPath $base -File -Recurse -Force -ErrorAction SilentlyContinue)){' + #13#10 +
+    '          $idx++' + #13#10 +
+    '          $dest=Join-Path $retireDir ("{0}-{1}" -f $idx,$lf.Name)' + #13#10 +
+    '          [IO.File]::Move($lf.FullName,$dest)' + #13#10 +
+    '          [void][CsDelayDelete]::MoveFileExW($dest,$null,4)' + #13#10 +
+    '        }' + #13#10 +
+    '        if(Test-Path -LiteralPath $base){' + #13#10 +
+    '          try{' + #13#10 +
+    '            Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction Stop' + #13#10 +
+    '          }catch{' + #13#10 +
+    '            $fallbackDir=Join-Path $retireDir "dir"' + #13#10 +
+    '            [IO.Directory]::Move($base,$fallbackDir)' + #13#10 +
+    '            foreach($rf in @(Get-ChildItem -LiteralPath $fallbackDir -File -Recurse -Force -ErrorAction SilentlyContinue)){' + #13#10 +
+    '              [void][CsDelayDelete]::MoveFileExW($rf.FullName,$null,4)' + #13#10 +
+    '            }' + #13#10 +
+    '            foreach($rd in @(Get-ChildItem -LiteralPath $fallbackDir -Directory -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)){' + #13#10 +
+    '              [void][CsDelayDelete]::MoveFileExW($rd.FullName,$null,4)' + #13#10 +
+    '            }' + #13#10 +
+    '            [void][CsDelayDelete]::MoveFileExW($fallbackDir,$null,4)' + #13#10 +
+    '          }' + #13#10 +
+    '        }' + #13#10 +
+    '        [void][CsDelayDelete]::MoveFileExW($retireDir,$null,4)' + #13#10 +
     '      }' + #13#10 +
-    '      [void][CsDelayDelete]::MoveFileExW($retireDir,$null,4)' + #13#10 +
     '    }' + #13#10 +
     '  }' + #13#10 +
     '}' + #13#10 +
+    'if($FixtureMode -and $FixtureRaceCreateProgramData -eq "1"){' + #13#10 +
+    '  [void][IO.Directory]::CreateDirectory($pd)' + #13#10 +
+    '  [IO.File]::WriteAllText((Join-Path $pd "race-sentinel.txt"),"concurrent-evidence",[Text.UTF8Encoding]::new($false))' + #13#10 +
+    '}' + #13#10 +
+    'Assert-AuthorityAbsent "concurrent"' + #13#10 +
+    'Assert-ProgramDataAbsent "concurrent"' + #13#10 +
     'Write-Output "RESET_OK"' + #13#10 +
     'exit 0' + #13#10;
   Result := SaveStringToFile(ScriptPath, S, False);
 end;
 
-function WriteRestoreWitnessHelperScript(ScriptPath: String): Boolean;
+function CheckProgramDataCloudSyncAbsence(var HoldCode: String): Boolean;
 var
-  S: String;
+  PdPath: String;
+  Attrs: DWORD;
+  LastErr: LongInt;
 begin
-  S :=
-    'param([string]$BackupPath="")' + #13#10 +
-    '$ErrorActionPreference="Stop"' + #13#10 +
-    'if(-not $BackupPath -or -not (Test-Path -LiteralPath $BackupPath -PathType Leaf)){ exit 0 }' + #13#10 +
-    '$privSrc=@"' + #13#10 +
-    'using System; using System.Runtime.InteropServices;' + #13#10 +
-    'public static class CsWitnessPriv {' + #13#10 +
-    '  [StructLayout(LayoutKind.Sequential, Pack=1)] struct LUID { public uint Low; public int High; }' + #13#10 +
-    '  [StructLayout(LayoutKind.Sequential, Pack=1)] struct TP { public int Count; public LUID Luid; public int Attr; }' + #13#10 +
-    '  [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr p, uint acc, out IntPtr tok);' + #13#10 +
-    '  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LookupPrivilegeValue(string host, string name, out LUID luid);' + #13#10 +
-    '  [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr tok, bool dis, ref TP tp, int len, IntPtr prev, IntPtr ret);' + #13#10 +
-    '  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();' + #13#10 +
-    '  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);' + #13#10 +
-    '  public static void Enable(string name){' + #13#10 +
-    '    IntPtr tok; if(!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) return;' + #13#10 +
-    '    try { LUID l; if(!LookupPrivilegeValue(null, name, out l)) return; TP tp = new TP{ Count=1, Luid=l, Attr=2 }; AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero); }' + #13#10 +
-    '    finally { CloseHandle(tok); }' + #13#10 +
-    '  }' + #13#10 +
-    '}' + #13#10 +
-    '"@' + #13#10 +
-    'Add-Type -TypeDefinition $privSrc -ErrorAction Stop' + #13#10 +
-    '[CsWitnessPriv]::Enable("SeTakeOwnershipPrivilege")' + #13#10 +
-    '[CsWitnessPriv]::Enable("SeRestorePrivilege")' + #13#10 +
-    '$regRoot=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "CloudSync\MachineRegistrationV1"' + #13#10 +
-    '$regItem=Get-Item -LiteralPath $regRoot -Force -ErrorAction Stop' + #13#10 +
-    'if(-not $regItem.PSIsContainer -or ($regItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){ throw "MachineRegistrationV1 unavailable" }' + #13#10 +
-    '$adminSid=[Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")' + #13#10 +
-    '$systemSid=[Security.Principal.SecurityIdentifier]::new("S-1-5-18")' + #13#10 +
-    '$oiCi=[Security.AccessControl.InheritanceFlags]::ObjectInherit -bor [Security.AccessControl.InheritanceFlags]::ContainerInherit' + #13#10 +
-    '$noInh=[Security.AccessControl.InheritanceFlags]::None' + #13#10 +
-    '$noProp=[Security.AccessControl.PropagationFlags]::None' + #13#10 +
-    '$full=[Security.AccessControl.FileSystemRights]::FullControl' + #13#10 +
-    '$allow=[Security.AccessControl.AccessControlType]::Allow' + #13#10 +
-    '$pendingBytes=[Text.Encoding]::ASCII.GetBytes("CloudSync machine registration pending v1" + [char]10)' + #13#10 +
-    'function Set-ObjAcl($item,$acl){' + #13#10 +
-    '  if($PSVersionTable.PSEdition -eq "Desktop"){ $item.SetAccessControl($acl) }' + #13#10 +
-    '  else{ [IO.FileSystemAclExtensions]::SetAccessControl($item,$acl) }' + #13#10 +
-    '}' + #13#10 +
-    '$restored=0' + #13#10 +
-    'foreach($rawLine in [IO.File]::ReadAllLines($BackupPath)){' + #13#10 +
-    '  $line=$rawLine.Trim()' + #13#10 +
-    '  if(-not $line){ continue }' + #13#10 +
-    '  $parts=$line.Split("|")' + #13#10 +
-    '  if($parts.Length -ne 2){ continue }' + #13#10 +
-    '  $sidStr=$parts[0]; $fileName=$parts[1]' + #13#10 +
-    '  if($sidStr -cnotmatch "^S-1-[0-9]+(?:-[0-9]+){1,15}$" -or $sidStr -in @("S-1-5-18","S-1-5-32-544")){ continue }' + #13#10 +
-    '  if($fileName -cnotmatch "^[0-9a-f]{64}\.pending$"){ continue }' + #13#10 +
-    '  try{' + #13#10 +
-    '    $ownerSid=[Security.Principal.SecurityIdentifier]::new($sidStr)' + #13#10 +
-    '    if($ownerSid.Value -cne $sidStr){ continue }' + #13#10 +
-    '    $ownerDir=Join-Path $regRoot $sidStr' + #13#10 +
-    '    if(-not (Test-Path -LiteralPath $ownerDir)){' + #13#10 +
-    '      $daclSec=[Security.AccessControl.DirectorySecurity]::new()' + #13#10 +
-    '      $daclSec.SetAccessRuleProtection($true,$false)' + #13#10 +
-    '      foreach($s in @($ownerSid,$systemSid,$adminSid)){' + #13#10 +
-    '        $daclSec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s,$full,$oiCi,$noProp,$allow))' + #13#10 +
-    '      }' + #13#10 +
-    '      [void][IO.Directory]::CreateDirectory($ownerDir,$daclSec)' + #13#10 +
-    '    }' + #13#10 +
-    '    $di=Get-Item -LiteralPath $ownerDir -Force -ErrorAction Stop' + #13#10 +
-    '    if(-not $di.PSIsContainer -or ($di.Attributes -band [IO.FileAttributes]::ReparsePoint)){ continue }' + #13#10 +
-    '    $dirSec=[Security.AccessControl.DirectorySecurity]::new()' + #13#10 +
-    '    $dirSec.SetOwner($ownerSid)' + #13#10 +
-    '    $dirSec.SetAccessRuleProtection($true,$false)' + #13#10 +
-    '    foreach($s in @($ownerSid,$systemSid,$adminSid)){' + #13#10 +
-    '      $dirSec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s,$full,$oiCi,$noProp,$allow))' + #13#10 +
-    '    }' + #13#10 +
-    '    Set-ObjAcl $di $dirSec' + #13#10 +
-    '    $markerPath=Join-Path $ownerDir $fileName' + #13#10 +
-    '    if(-not (Test-Path -LiteralPath $markerPath)){' + #13#10 +
-    '      $fs=[IO.File]::Open($markerPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)' + #13#10 +
-    '      try{ $fs.Write($pendingBytes,0,$pendingBytes.Length); $fs.Flush($true) }finally{ $fs.Dispose() }' + #13#10 +
-    '      $fi=Get-Item -LiteralPath $markerPath -Force -ErrorAction Stop' + #13#10 +
-    '      $fileSec=[Security.AccessControl.FileSecurity]::new()' + #13#10 +
-    '      $fileSec.SetOwner($ownerSid)' + #13#10 +
-    '      $fileSec.SetAccessRuleProtection($true,$false)' + #13#10 +
-    '      foreach($s in @($ownerSid,$systemSid,$adminSid)){' + #13#10 +
-    '        $fileSec.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($s,$full,$noInh,$noProp,$allow))' + #13#10 +
-    '      }' + #13#10 +
-    '      Set-ObjAcl $fi $fileSec' + #13#10 +
-    '      $restored++' + #13#10 +
-    '    }' + #13#10 +
-    '  }catch{}' + #13#10 +
-    '}' + #13#10 +
-    'Write-Output ("WITNESS_RESTORED|" + $restored)' + #13#10 +
-    'exit 0' + #13#10;
-  Result := SaveStringToFile(ScriptPath, S, False);
+  Result := False;
+  HoldCode := '';
+  PdPath := ExpandConstant('{commonappdata}\CloudSync');
+  Attrs := CSGetFileAttributes(PdPath);
+  if Attrs <> $FFFFFFFF then
+  begin
+    if (Attrs and $400) <> 0 then
+      HoldCode := 'outer_programdata_reparse_point'
+    else if (Attrs and $10) = 0 then
+      HoldCode := 'outer_programdata_not_directory'
+    else
+      HoldCode := 'outer_programdata_exists';
+    exit;
+  end;
+  LastErr := DLLGetLastError();
+  if (LastErr <> 2) and (LastErr <> 3) then
+  begin
+    HoldCode := 'outer_programdata_unreadable_' + IntToStr(LastErr);
+    exit;
+  end;
+  Result := True;
 end;
 
-procedure RestoreWitnessBackupInteractive();
+procedure ParseResetPriorOutput(const Lines: TArrayOfString; var HasResetOk, HasHold: Boolean; var HoldReason: String);
 var
-  BackupPath, ScriptPath, Args: String;
-  ExitCode: Integer;
-  Output: TExecOutput;
+  I: Integer;
+  Line: String;
 begin
-  if WizardSilent then exit;
-  BackupPath := ExpandConstant('{tmp}\cs-witness-backup.txt');
-  if not FileExists(BackupPath) then exit;
-  ScriptPath := ExpandConstant('{tmp}\cs-restore-witness.ps1');
-  try
-    if WriteRestoreWitnessHelperScript(ScriptPath) then
+  HasResetOk := False;
+  HasHold := False;
+  HoldReason := '';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    if Line = '' then continue;
+    if Pos('HOLD|', Line) = 1 then
     begin
-      try
-        Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
-          '" -BackupPath "' + BackupPath + '"';
-        ExitCode := -1;
-        if ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-          ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) then
-          Log('CS_WITNESS restore exit=' + IntToStr(ExitCode))
-        else
-          Log('CS_WITNESS restore start_failed');
-      finally
-        DeleteFile(ScriptPath);
-      end;
-    end;
-  finally
-    DeleteFile(BackupPath);
+      HasHold := True;
+      if HoldReason = '' then
+        HoldReason := Copy(Line, 6, Length(Line));
+    end else if Line = 'RESET_OK' then
+      HasResetOk := True;
   end;
 end;
 
@@ -1524,8 +1567,9 @@ end;
 
 function PrepareInteractiveInstallEnvironment(var AbortReason: String): Boolean;
 var
-  ResetScript, Args, IgnoredAclAbort: String;
+  ResetScript, Args, IgnoredAclAbort, OuterHoldReason, HelperHoldReason: String;
   ExitCode: Integer;
+  Started, HasResetOk, HasHold: Boolean;
   Output: TExecOutput;
 begin
   Result := True;
@@ -1540,26 +1584,99 @@ begin
     ResetSetupFailure();
     exit;
   end;
-  { Any stale/corrupted prior installation (DLL byte mismatch, leftover files,
-    old CRT mismatch, stale shortcuts/COM keys, partial markers) is cleaned
-    automatically in interactive mode without touching HKCU or user workspaces. }
+  { Never invoke destructive fallback cleanup when machine registry authority or
+    ProgramData\CloudSync exists or cannot be verified absent. Existing owned
+    installations stay on the normal Probe/AcquireAdmission/BeginUpgrade path;
+    damaged, unknown, or unreadable registration evidence must HOLD in-place. }
+  if (SetupFailureHelper = 'generation_verify') and (SetupFailureChildExit = 23) then
+  begin
+    Log('CS_SETUP interactive_repair_hold reason=root_crt_transition');
+    AbortReason := CustomMessage('RootCrtTransition');
+    Result := False;
+    exit;
+  end;
+  OuterHoldReason := '';
+  if RegKeyExists(HKLM64, 'Software\CloudSync\MachineInstallV1') then
+    OuterHoldReason := 'outer_machine_authority_exists'
+  else if RegKeyExists(HKLM64, 'Software\CloudSync') then
+    OuterHoldReason := 'outer_machine_authority_parent_exists'
+  else if not CheckProgramDataCloudSyncAbsence(OuterHoldReason) then
+  begin
+    if OuterHoldReason = '' then
+      OuterHoldReason := 'outer_programdata_unverifiable';
+  end;
+  if OuterHoldReason <> '' then
+  begin
+    Log('CS_SETUP interactive_repair_hold reason=' + OuterHoldReason);
+    AbortReason := CustomMessage('RepairEvidenceHold') + #13#10#13#10 +
+      CustomMessage('PreflightDetailPrefix') + ' ' + OuterHoldReason;
+    if SetupFailureDetail <> '' then
+      AbortReason := AbortReason + #13#10 + SetupFailureDetail;
+    Result := False;
+    exit;
+  end;
+  { Only when both HKLM machine authority and ProgramData\CloudSync are absent
+    may interactive mode clean legacy Program Files / COM / shortcut residue. }
   ResetSetupFailure();
   SetPreflightStatus('PreflightCleanup');
   ResetScript := ExpandConstant('{tmp}\cs-reset-prior.ps1');
-  if WriteCleanPriorInstallHelperScript(ResetScript) then
+  if not WriteCleanPriorInstallHelperScript(ResetScript) then
   begin
-    try
-      Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ResetScript +
-        '" -InstallDir "' + ExpandConstant('{app}') +
-        '" -WitnessBackupPath "' + ExpandConstant('{tmp}\cs-witness-backup.txt') + '"';
-      ExitCode := -1;
-      ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
-        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
-    finally
-      DeleteFile(ResetScript);
-    end;
+    Log('CS_SETUP interactive_repair_hold reason=helper_write_failed');
+    AbortReason := CustomMessage('RepairCleanupFailed') + #13#10#13#10 +
+      CustomMessage('PreflightDetailPrefix') + ' helper_write_failed';
+    Result := False;
+    exit;
   end;
-  AutoTightenMachineAclsSilent(AbortReason);
+  Started := False;
+  ExitCode := -1;
+  HasResetOk := False;
+  HasHold := False;
+  HelperHoldReason := '';
+  try
+    Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ResetScript +
+      '" -InstallDir "' + ExpandConstant('{app}') + '"';
+    try
+      Started := ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
+        ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+    except
+      Started := False;
+    end;
+  finally
+    DeleteFile(ResetScript);
+  end;
+  if not Started then
+  begin
+    Log('CS_SETUP interactive_repair_hold reason=helper_start_failed');
+    AbortReason := CustomMessage('RepairCleanupFailed') + #13#10#13#10 +
+      CustomMessage('PreflightDetailPrefix') + ' helper_start_failed';
+    Result := False;
+    exit;
+  end;
+  if not Output.Error then
+    ParseResetPriorOutput(Output.StdOut, HasResetOk, HasHold, HelperHoldReason);
+  if (ExitCode <> 0) or Output.Error or HasHold or (not HasResetOk) then
+  begin
+    if HelperHoldReason <> '' then
+    begin
+      Log('CS_SETUP interactive_repair_hold reason=' + HelperHoldReason + ' exit=' + IntToStr(ExitCode));
+      AbortReason := CustomMessage('RepairEvidenceHold') + #13#10#13#10 +
+        CustomMessage('PreflightDetailPrefix') + ' ' + HelperHoldReason;
+    end else begin
+      Log('CS_SETUP interactive_repair_hold reason=helper_failed exit=' + IntToStr(ExitCode));
+      AbortReason := CustomMessage('RepairCleanupFailed') + #13#10#13#10 +
+        CustomMessage('PreflightDetailPrefix') + ' exit=' + IntToStr(ExitCode);
+    end;
+    Result := False;
+    exit;
+  end;
+  if not AutoTightenMachineAclsSilent(AbortReason) then
+  begin
+    if AbortReason = '' then
+      AbortReason := CustomMessage('RepairCleanupFailed');
+    Result := False;
+    exit;
+  end;
   ResetSetupFailure();
 end;
 
@@ -1829,8 +1946,6 @@ begin
 #ifdef ModernMenuPackageAvailable
     ModernMenuRegistered := ConfigureModernMenu(False);
 #endif
-    if (not WizardSilent) and FileExists(ExpandConstant('{tmp}\cs-witness-backup.txt')) then
-      RestoreWitnessBackupInteractive();
   end;
 end;
 
