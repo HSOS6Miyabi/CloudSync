@@ -35,6 +35,7 @@ pub mod processor_family;
 pub mod extension_rules;
 pub mod links;
 #[doc(hidden)] pub mod storage_transforms;
+#[doc(hidden)] pub mod content_key_check;
 #[doc(hidden)] pub mod store_stream_decode;
 pub mod logical_object;
 #[cfg(windows)] #[doc(hidden)] pub mod managed_local_security;
