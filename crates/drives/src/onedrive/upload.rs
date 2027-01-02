@@ -573,10 +573,13 @@ mod tests {
         };
         let calls = Arc::new(Mutex::new(0));
         let received = calls.clone();
+        // The positive create receipt is derived from its actual accepted body.
+        let observed = Arc::new(Mutex::new(super::super::hashes::QuickXorHash::new()));
         let router = Router::new()
             .fallback(
                 move |method: Method, uri: Uri, headers: HeaderMap, data: Bytes| {
                     let received = received.clone();
+                    let observed = observed.clone();
                     let signed = format!("{origin}/upload?token=private");
                     async move {
                         let mut count = received.lock().unwrap();
@@ -617,6 +620,7 @@ mod tests {
                                 assert_eq!(headers[header::CONTENT_LENGTH], "10485760");
                                 assert_eq!(data.len(), CHUNK as usize);
                                 assert!(data.iter().all(|b| *b == 0));
+                                if *count == 2 { observed.lock().unwrap().update(&data); }
                                 (
                                     StatusCode::ACCEPTED,
                                     json!({"nextExpectedRanges":["10485760-"]}),
@@ -631,7 +635,12 @@ mod tests {
                                 );
                                 assert_eq!(headers[header::CONTENT_LENGTH], "1");
                                 assert_eq!(data.as_ref(), b"!");
-                                (StatusCode::CREATED, fixture_item("\"v1\""))
+                                let mut held = observed.lock().unwrap();
+                                held.update(&data);
+                                let digest = std::mem::take(&mut *held).finalize_base64();
+                                let mut item = fixture_item("\"v1\"");
+                                item["file"]["hashes"] = json!({"quickXorHash": digest});
+                                (StatusCode::CREATED, item)
                             }
                             4 | 7 | 9 => {
                                 assert_eq!(method, Method::GET);
