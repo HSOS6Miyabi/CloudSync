@@ -3593,6 +3593,30 @@ impl DirectS3DataPackSession {
         ensure!(self.observe_remote_head_readonly()?.is_some_and(|(actual,actual_wire)|actual==head&&actual_wire==wire),"Data Pack reference head changed during cold projection");
         Ok(result)
     }
+    /// Exact terminal group-restore selector. The current logical name can
+    /// differ from the original authenticated physical placement. The recovery
+    /// branch observes metadata only; never rerange a successfully hydrated file.
+    pub(crate) fn read_restored_reference_member(&self,terminal:&Head,id:&str,revision:u64,target:&str,b3:&str,codec:&impl RecordCodec,body_required:impl FnOnce(&Entry)->Result<bool>)->Result<(Entry,BTreeMap<String,String>,Option<ColdRecordReadReceipt>)>{
+        let(head,wire)=self.observe_remote_head_readonly()?.context("reference restore head absent")?;
+        ensure!(&head==terminal&&wire.reference_schema==Some(2),"reference restore exact terminal head changed");
+        let(op,runtime)=self.s3_parts()?;
+        let scope=self.build_scope(Some(head.clone()))?;
+        let key=scope.historical_key(&head.manifest)?;
+        let body=s3_conditional_get_full_once(op,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
+            .map_err(|e|anyhow::anyhow!("read restored reference manifest failed: {e}"))?;
+        let combined=s3_data_pack_scope::verify_reference_manifest(&scope,&head.manifest,&body,codec)?;
+        wire.require_manifest_pack_closure(combined.manifest())?;
+        let(current,_)=combined.catalog().select(id,revision,&combined.manifest().packs)?;
+        ensure!(current.class==crate::immutable_pack::reference_lifecycle::ReferenceClass::Live&&current.relative==target
+            &&current.member.identity.plain_digest==b3&&current.member.identity.plain_len<=immutable_pack::MAX_RECORD as u64,
+            "reference restored member differs from terminal action");
+        let record=current.member.clone();
+        let cold=if body_required(&record)?{
+            Some(self.cold_read_with_verified_manifest_kind(&scope,&head,&head.manifest,&body,combined.manifest(),&wire.pack_etags,id,codec,true)?)
+        }else{None};
+        ensure!(self.observe_remote_head_readonly()?.is_some_and(|(actual,actual_wire)|actual==head&&actual_wire==wire),"reference restore terminal head changed during selection");
+        Ok((record,wire.pack_etags,cold))
+    }
     pub fn cold_read_historical_record(
         &self,
         historical_seal: &HistoricalSeal,
