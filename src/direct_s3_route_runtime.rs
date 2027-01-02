@@ -2148,14 +2148,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     threshold_bytes,
                     part_bytes,
                 } => {
-                    let ext_fmt = match format {
-                        SplitFormatV2::OpenListFolder => {
-                            ExternalChunkFormat::openlist_default(".part", true)
-                        }
-                        SplitFormatV2::RcloneSimpleJson => {
-                            ExternalChunkFormat::rclone_default(None)
-                        }
-                    };
+                    let ext_fmt = ExternalChunkFormat::cloudsync_default(format);
                     LargeSplitMode::Explicit(LargeSplitConfig {
                         format: ext_fmt,
                         threshold_bytes,

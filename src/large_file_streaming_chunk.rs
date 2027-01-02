@@ -145,6 +145,15 @@ pub enum ExternalChunkFormat {
 }
 
 impl ExternalChunkFormat {
+    /// CloudSync's own integrity is BLAKE3. External checksum markers are
+    /// an explicit compatibility feature, not implied by external layout.
+    pub fn cloudsync_default(format:crate::large_file_chunk_policy::SplitFormatV2)->Self{
+        use crate::large_file_chunk_policy::SplitFormatV2;
+        match format{
+            SplitFormatV2::RcloneSimpleJson=>Self::rclone_default(None),
+            SplitFormatV2::OpenListFolder=>Self::openlist_default(".part",false),
+        }
+    }
     pub fn rclone_default(txn: Option<String>) -> Self {
         Self::RcloneChunker {
             pattern: "*.rclone_chunk.###".into(),
@@ -4148,6 +4157,36 @@ mod tests {
                 let meta = chunk::RcloneMetadata::parse(&group.markers[0].raw_bytes)?;
                 assert_eq!(meta.blake3, Some(group.wire_blake3));
                 assert!(meta.md5.is_none() && meta.sha1.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cloudsync_default_openlist_and_rclone_owned_parts_have_no_legacy_hashes()->Result<()>{
+        use crate::large_file_chunk_policy::SplitFormatV2;
+        let limits=LargeScaleLimits::custom_bounded(4*1024*1024,5*1024*1024,4096,1024*1024,64,1024*1024)?;
+        let data=vec![0x51u8;12345];
+        for format in [SplitFormatV2::OpenListFolder,SplitFormatV2::RcloneSimpleJson]{
+            let temp=tempfile::tempdir()?;
+            let split=LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::cloudsync_default(format),threshold_bytes:4096,part_bytes:4096});
+            let mut slicer=StreamingPartSlicer::new(temp.path(),"data","sample.bin".into(),data.len() as u64,&split,limits)?;
+            // Direct S3 writes its own authenticated manifest, not standalone
+            // Rclone's optional extra wire BLAKE3 field.
+            assert!(!slicer.standalone);
+            for part in data.chunks(997){slicer.write_all(part)?;}
+            let(group,_)=slicer.finish()?;
+            assert_eq!(group.wire_blake3,blake3::hash(&data).to_hex().as_str());
+            assert!(group.wire_md5.is_empty()&&group.wire_sha1.is_empty());
+            assert_eq!(group.parts.len(),4);
+            for(part,bytes)in group.parts.iter().zip(data.chunks(4096)){assert_eq!(part.blake3,blake3::hash(bytes).to_hex().as_str());}
+            match format{
+                SplitFormatV2::OpenListFolder=>assert!(group.markers.is_empty(),"default OpenList must not compute/publish auxiliary hash markers"),
+                SplitFormatV2::RcloneSimpleJson=>{
+                    assert_eq!(group.markers.len(),1);
+                    let meta=chunk::RcloneMetadata::parse(&group.markers[0].raw_bytes)?;
+                    assert!(meta.md5.is_none()&&meta.sha1.is_none()&&meta.blake3.is_none());
+                }
             }
         }
         Ok(())
