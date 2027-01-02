@@ -36,6 +36,8 @@ pub use cloudsync_base::allow_roots;
 pub mod selection_tree;
 #[cfg(windows)]
 pub mod direct_selection;
+#[cfg(windows)]
+pub(crate) mod direct_initial_layout;
 pub mod direct_remote_selection;
 pub use cloudsync_base::processor_policy;
 pub use cloudsync_base::processor_family;
