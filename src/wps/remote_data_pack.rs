@@ -1713,6 +1713,8 @@ mod tests {
         origin: &str,
         head_folder_id: i64,
     ) -> Result<()> {
+        // On Windows the accepted connection inherits the mode of the listener.
+        sock.set_nonblocking(false)?;
         sock.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut reader = BufReader::new(sock.try_clone()?);
         let mut req_line = String::new();

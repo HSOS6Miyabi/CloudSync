@@ -103,6 +103,8 @@ fn s3_management_observation_head_only_exact_selected_prefix_and_native_version(
   while calls<6{
    let(mut sock,_)=match listener.accept(){Ok(pair)=>pair,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>{
     std::thread::sleep(Duration::from_millis(5));continue},Err(e)=>return Err(e.into())};
+   // On Windows the accepted connection inherits the mode of the listener.
+   sock.set_nonblocking(false)?;
    sock.set_read_timeout(Some(Duration::from_secs(2)))?;
    let mut input=BufReader::new(&sock);let mut line=String::new();input.read_line(&mut line)?;
    let mut request=line.split_ascii_whitespace();ensure!(request.next()==Some("HEAD"),"S3 observation body/list/mutation requested");

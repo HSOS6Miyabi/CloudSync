@@ -130,6 +130,8 @@ fn management_wps_actual_loopback_is_get_only_and_refuses_native_version_or_acco
                         std::thread::sleep(Duration::from_millis(5));continue},
                     Err(e)=>return Err(e.into()),
                 };
+                // On Windows the accepted connection inherits the mode of the listener.
+                sock.set_nonblocking(false)?;
                 sock.set_read_timeout(Some(Duration::from_secs(2)))?;
                 let mut input=BufReader::new(&sock);let mut line=String::new();input.read_line(&mut line)?;
                 let mut request=line.split_ascii_whitespace();ensure!(request.next()==Some("GET"),"non-GET management request");
