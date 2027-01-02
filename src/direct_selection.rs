@@ -49,7 +49,7 @@ fn same(a:&Registration,b:&Registration)->bool{a.profile==b.profile&&a.root==b.r
 // An immutable read-only SQLite URI avoids creating WAL/SHM files while a
 // disconnected editor reads the prior index. Only ordinary local drive paths
 // are supported by this first Windows adapter, never an arbitrary URI.
-fn immutable_uri(path:&Path)->Result<String>{
+pub(crate) fn immutable_uri(path:&Path)->Result<String>{
     use std::path::{Component,Prefix};use std::fmt::Write as _;
     let mut parts=path.components();
     let Some(Component::Prefix(prefix))=parts.next() else{anyhow::bail!("invalid local index path")};
