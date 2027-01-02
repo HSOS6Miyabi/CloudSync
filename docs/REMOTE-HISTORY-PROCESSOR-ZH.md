@@ -9,3 +9,13 @@
 - 删除当前文件时，所有属于同一实际逻辑文件的 CS 自有旧版本随当前文件一起进入回收站，恢复时一起恢复，永久删除回收站项目时一起清除；没有回收站时按原明确的永久删除语义一并处理。不能把同一个当前文件又归档历史又送回收站，不能复制任何完整旧内容。共同层保存当前和历史对象确切身份、关联组和每成员实际阶段于既有 state.db；组提交/恢复结果不明保留证据/HOLD，不以部分成功宣称全部完成。旧历史单独超限或一键清理仍直接永久删除，不经过回收站，不影响当前文件或供应商原生版本。
 - 列举、恢复和保留回收共用同一历史根与精确记录。只能操作已核实原相对路径、实际远端对象 ID/版本及归档记录，不能仅按文件名后缀判为自有历史。恢复使用原生安全 move（当前目标已占用时明确 HOLD 或由用户选择另存/受保护的替换流程）；不能偷偷复制。用户设置每个逻辑文件的最大 CS 自有历史版本数（启用必须给出明确正整数；不擅自推定保留数量）。成功归档并确认新操作后，超过上限才按真实归档毫秒时间顺序永久删除最旧的 CS 自有历史版本；仅处理确切 owned scope、原逻辑路径、对象 ID/版本及无活动事务的记录。供应商原生版本和垃圾桶不属于此范围，普通 remove 或移至垃圾桶不是永久删除证明；无可靠永久删除能力或结果不明则 HOLD、保留已归档数据，不软删冒充成功。未知、外部改动、正在恢复或记录失配保留，不自动清空历史树。面板允许随时降低上限，保存后只对该 remote/workspace 的已核实 CS 历史按新上限清理，不改变当前文件。另提供“一键删除旧版本”（永久删除全部该范围 CS 自有历史，不触及供应商原生历史、当前文件或垃圾桶）；先预览实时核实数量，字节大小仅可靠时显示，二次确认不可恢复并绑定预览范围/版本，执行前重核对象和归属。未知/HOLD 不静默软删或扩大范围。
 - 普通明文命名单物理对象历史按上述原生 move；Data Pack/Split 使用现有共同 immutable manifest/引用及 GC，不得伪装普通独立文件，不复制整包或邻居成员。历史与回收站组合（支持 native 时允许用户选 native 默认或 CS 自管；仅 CS 自管启用时允许第二层 SQLite 近期回收自动迁入历史，native 仅同一 4 秒第一层；选择 native 时 Packed 文件禁用历史/回收站，仅引用 unlist 与安全 GC，选择 CS 自管时才启用 Packed 引用式历史/回收）、压缩/加密 stored representation 和引用 GC 的完整规则见 [公共回收站与前处理器组合](REMOTE-RECYCLE-PROCESSOR-ZH.md)。具体能力和跨驱动接线验收以实际证据为准。
+
+## 历史/回收站只读分页快照（性能设计，尚待实现验收）
+
+Local 6000 版本实际 owned fixture 的既有单轮结果：db9a 298.50s，36f 308.07s，单页可达约 40s；大部分耗时来自每页重新完整原生 inventory census，而不是页内排序或序列化。不能把减少分配或遍历次数等同于端到端加速；当前数据不证明新机制已经提速。
+
+- 首屏在真实当前 owner/已注册 workspace、相同物理根、选中原来源与有效策略/权限下，用既有真正只读 SQLite 事务与完整 native/remote metadata census 创建不可变 **as-of 元数据快照**。真实完整性不明或首次观察失败时 HOLD，不能返回伪空。快照不含文件内容/秘密，不下载或复制 payload，不跨 IPC 持有数据库事务或文件独占锁。
+- 快照由实际存在的 owner mailbox 托管，按 owner incarnation/根物理身份/epoch、policy/config digest、origin、selection/query、state generation、census digest 与随机 opaque snapshot ID 隔离。规定短单调钟 TTL、每 owner 同 scope 有界快照数与 metadata bytes/records 硬上限；超限明示 HOLD/缩小查询，不建立无界缓存。分页 cursor 绑定全部上述信息与精确 keyset，拒绝更换来源、查询、workspace、owner 或过期/未知 token。
+- 后页在同一确切快照上有界 keyset 查找，不重新完整 NTFS/provider census；UI 明示「快照时间 / 刷新」，不宣称每页代表此刻未受控外部文件写入。已知 owner/策略/状态序列变化、写入确认、重新绑定、退出或 TTL 到期使旧 cursor 失效并明确要求刷新。未知/未监测外部写入可以使快照变旧，这不是对当前对象存在或安全操作的证明。刷新重新执行首屏真实完整 census，不从旧快照猜结果。
+- 内容预览、实际恢复、永久删除、降低保留量、清空及其确认均继续执行真实 fresh scope/qualification、确切 selected object/revision/receipt、相关完整 inventory 和现有 durable CAS。快照 cursor 仅浏览元数据，不授予任何 mutation 权限；变化/未知时 HOLD/stale 并重取预览，而非静默使用旧内容或删除。
+- 独立验收同 6000 真实 owned records，测首屏和深页、同 logical ID filter、并发变化后 stale、跨 scope/owner 拒绝、expiry 与内存上限；记实际 NTFS census 次数、provider 请求、CPU/wall/peak metadata 分配。后续页完整 census 次数应为 0，但确认操作仍 fresh，并验证无重复/漏项、无额外普通健康路径开销。Packed 6256 fixture 另测，不把它当 Local 结果。
