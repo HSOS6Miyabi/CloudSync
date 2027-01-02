@@ -33,8 +33,7 @@ impl Merger<'_,'_> {
         let mut folded=BTreeSet::new();
         for name in nodes.keys(){ensure!(folded.insert(name.to_lowercase()),"case collision in repository tree: {name}");}
         let tree=Tree{nodes:nodes.into_values().collect()};
-        let (_,id)=tree.serialize()?;
-        if Some(id)==old||Some(id)==new{Ok(id)}else{self.writer.add(&tree)}
+        self.writer.add_if_new(&tree,old,new)
     }
     fn directory(&mut self,old:Option<TreeId>,new:Option<TreeId>,plan:&Plan,prefix:&str)->Result<TreeId> {
         let mut before=self.nodes(old)?;
@@ -178,6 +177,39 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature="owned-restic-hash-fixture")]
+    #[test]
+    fn native_blake3_delta_has_no_legacy_tree_address_calls()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir_all(root.join("dir"))?;
+        fs::write(root.join("dir/edit"),b"old")?;
+        fs::write(root.join("retained"),b"unchanged")?;
+        let cfg:Config=serde_json::from_value(serde_json::json!({
+            "backend":"local","processor_family":"restic","restic_repository_format":"native_blake3",
+            "options":{"root":t.path().join("repo").to_str().unwrap()}
+        }))?;
+        let pw="owned-native-delta-address-fixture";
+        init(&cfg,pw)?;
+        let a=backup(&root,&state,&cfg,pw,"native-delta")?.context("missing initial snapshot")?;
+        let session=Arc::new(Mutex::new(Session::open(&cfg,pw,None)?));
+        let w=Workspace::open(&root,&state)?;
+        fs::write(root.join("dir/edit"),b"new")?;
+        rc::reset_repository_hash_audit();
+        let b=backup_changed(&w,&cfg,"native-delta",session,&a.id,&BTreeMap::from([("dir/edit".into(),false)]))?.context("missing changed snapshot")?;
+        acknowledge_publication(&w,&b.id)?;
+        drop(w);
+        let s=Session::open(&cfg,pw,None)?;
+        assert_eq!(s.read_range(&b.id,"workspace/dir/edit",0,3)?,b"new");
+        assert_eq!(s.read_range(&b.id,"workspace/retained",0,9)?,b"unchanged");
+        drop(s);
+        check(&cfg,pw,true)?;
+        let audit=rc::repository_hash_audit();
+        assert_eq!((audit.sha256_oneshot,audit.sha256_stream,audit.sha256_bytes),(0,0,0));
+        assert!(audit.blake3_oneshot>0&&audit.blake3_bytes>0);
+        println!("RESTIC-NATIVE-DELTA-HASH sha256=0 b3_oneshot={} b3_stream={} b3_bytes={}",audit.blake3_oneshot,audit.blake3_stream,audit.blake3_bytes);
+        Ok(())
+    }
     #[test]
     fn incremental_changes_preserve_unobserved_files_and_exclusions(){
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");let state=temp.path().join("state");

@@ -20,8 +20,16 @@ impl<'a> TreeWriter<'a> {
     pub(super) fn new(store:&'a Store,key:crypto::Key,version:u32,algorithm:rustic_core::RepositoryHashAlgorithm)->Self {
         Self{store,key,compress:version>=2,algorithm,data:Vec::new(),header:Vec::new(),blobs:Vec::new(),packs:Vec::new()}
     }
-    pub(super) fn add(&mut self,tree:&Tree)->Result<TreeId> {
+    #[cfg(test)]
+    pub(super) fn add(&mut self,tree:&Tree)->Result<TreeId>{
+        self.add_if_new(tree,None,None)
+    }
+    /// Serialize/hash the exact selected tree once, using the repository's
+    /// immutable address algorithm both for reuse and any new publication.
+    /// The bytes/ID never come from a caller-supplied digest.
+    pub(super) fn add_if_new(&mut self,tree:&Tree,old:Option<TreeId>,new:Option<TreeId>)->Result<TreeId>{
         let (plain,id)=tree.serialize_for(self.algorithm)?;
+        if Some(id)==old||Some(id)==new{return Ok(id)}
         let hash=id.to_hex().as_str().to_owned();
         let compressed=if self.compress&&plain.len()>=256 { Some(zstd::bulk::compress(&plain,3)?) } else {None};
         let compressed=compressed.filter(|bytes|bytes.len()+32<plain.len());
