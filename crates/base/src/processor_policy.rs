@@ -81,6 +81,16 @@ impl Rule {
  }
 }
 impl Policy{
+ /// Compare the whole policy payload while preserving independently verified
+ /// workspace and catalog Binding identities. Not a rebinding or write grant.
+ #[doc(hidden)] pub fn same_projected_policy(&self,other:&Self)->bool{
+  let Self{binding:_,revision,default,rules,history_enabled,history_max_versions,history_strategy,history_recent_delete_seconds,recycle_enabled,recycle_strategy,recycle_retention,recycle_delete_delay_seconds,levels,level_only_since}=self;
+  *revision==other.revision&&*default==other.default&&rules==&other.rules&&*history_enabled==other.history_enabled&&*history_max_versions==other.history_max_versions
+   &&*history_strategy==other.history_strategy&&*history_recent_delete_seconds==other.history_recent_delete_seconds&&*recycle_enabled==other.recycle_enabled
+   &&*recycle_strategy==other.recycle_strategy&&*recycle_retention==other.recycle_retention&&*recycle_delete_delay_seconds==other.recycle_delete_delay_seconds
+   &&levels==&other.levels&&*level_only_since==other.level_only_since
+ }
+
  pub fn revision(&self)->u64{self.revision}
  pub fn binding(&self)->&Binding{&self.binding}
  pub fn default_effective(&self)->Effective{self.default}

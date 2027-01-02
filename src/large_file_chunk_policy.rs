@@ -136,6 +136,13 @@
     root==path||path.strip_prefix(root).is_some_and(|s|s.starts_with('/'))
  }
  impl LargeFileSplitPolicyV2{
+   /// Whole split payload incl revision and checksum selection. Binding stays
+   /// separately verified; no conversion or permission is imparted.
+   pub(crate) fn same_projected_policy(&self,other:&Self)->bool{
+      let Self{schema,binding:_,revision,default,rules,checksum_compatibility}=self;
+      *schema==other.schema&&*revision==other.revision&&*default==other.default&&rules==&other.rules&&*checksum_compatibility==other.checksum_compatibility
+   }
+
    pub fn off(binding:Binding)->Self{Self{schema:SCHEMA,binding,revision:0,default:SplitSettingV2::Off,rules:vec![],checksum_compatibility:ExternalHashCompatibility::Off}}
    pub fn new(binding:Binding,revision:u64,default:SplitSettingV2,rules:Vec<SplitRuleV2>)->Result<Self>{
       Self{schema:SCHEMA,binding,revision,default,rules,checksum_compatibility:ExternalHashCompatibility::Off}.checked()
