@@ -317,6 +317,9 @@ pub fn audit_pending_generic(
             }
             if !meta.is_file(){continue;}
             if !probe_pending_status(&path,false).is_pending(){continue;}
+            if matches!(shell_read_sync_flags(&path),Ok(Some(flags)) if flags&0x10!=0){
+                continue;
+            }
             let Some(base)=lookup_baseline(&rel).filter(|b|b.kind=="file") else{
                 outcome.needs_resync=true;
                 mark_ancestors_blocked(&rel,&mut blocked_dirs);

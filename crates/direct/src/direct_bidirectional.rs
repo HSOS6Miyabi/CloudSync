@@ -2248,6 +2248,12 @@ impl Direct {
 
         let local_scan = self.scan_local_bidirectional(rules)?;
         let mut source_deferred=local_scan.source_deferred;
+        if !source_deferred {
+            self.empty_file_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prune_absent(|rel| local_scan.files.contains_key(rel));
+        }
 
         // Load baseline rows
         let mut base_files = BTreeMap::<String, BaselineRow>::new();
@@ -2731,6 +2737,22 @@ impl Direct {
                     ..
                 } => {
                     let l = &local_scan.files[&p];
+                    let wire_size = if self.transforms.as_ref().is_some_and(|tx| tx.active_for_path(&p).unwrap_or(true)) {
+                        1
+                    } else {
+                        l.identity.size
+                    };
+                    if let Ok(fp) = self.w.path(&p) {
+                        if self.empty_file_guard.lock().unwrap_or_else(|e| e.into_inner()).should_skip_zero_byte_upload(
+                            &p,
+                            &fp,
+                            l.file_id.as_deref().unwrap_or(""),
+                            wire_size,
+                            cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+                        ) {
+                            continue;
+                        }
+                    }
                     let sftp_donor = if expected.is_none() {
                         remote_by_digest
                             .get(&(l.identity.size, l.identity.digest.clone()))
@@ -2746,12 +2768,27 @@ impl Direct {
                         Err(error) if self.bidir_source_wait(&p,&error)?=>{
                             source_deferred=true;deferred_prefixes.insert(p.clone());continue
                         }
+                        Err(error) if !self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM direct_bidirectional_journal_v1 WHERE path=?1 AND state='PENDING')",[&p],|row|row.get::<_,bool>(0)).unwrap_or(true)
+                            && self.w.path(&p).ok().is_some_and(|fp|
+                                self.empty_file_guard.lock().unwrap_or_else(|e| e.into_inner()).handle_upload_error(
+                                    &p,
+                                    &fp,
+                                    l.file_id.as_deref().unwrap_or(""),
+                                    wire_size,
+                                    &error,
+                                )
+                            ) => {
+                            continue
+                        }
                         Err(error)=>return Err(error)
                     };
                     if sftp_copied {
                         sftp_server_copies += 1;
                     }
                     if ok {
+                        if let Ok(fp) = self.w.path(&p) {
+                            self.empty_file_guard.lock().unwrap_or_else(|e| e.into_inner()).clear_on_success(&p, &fp);
+                        }
                         applied += 1;
                         remote_by_digest
                             .entry((l.identity.size, l.identity.digest.clone()))

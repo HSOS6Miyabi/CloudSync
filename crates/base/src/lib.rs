@@ -3,6 +3,7 @@
 //! nor a sync driver. Items hidden from the documentation serve the engine crates
 //! and are not part of the public interface of `cloudsync`.
 #[doc(hidden)] pub mod deferred_scan_paths;
+pub mod empty_file_policy;
 pub mod large_file_chunk;
 pub mod snapshot_policy;
 pub mod storage_capability;

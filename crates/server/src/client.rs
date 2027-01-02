@@ -743,6 +743,7 @@ pub struct Client{
     advisory:Option<client_native_progress::Session>,
     cloud_progress:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>>,
     joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagnostic>>,
+    empty_file_guard:cloudsync_base::empty_file_policy::EmptyFileUploadGuard,
     #[cfg(windows)]
     joint:Option<cloudsync_engine::cloud::JointWorkspacePublisher>,
 }
@@ -896,6 +897,7 @@ impl Client{
             idle:None,exclusions:cloudsync_base::exclusions::Rules::default(),pause_hydration,advisory:None,
             cloud_progress:std::sync::Arc::new(std::sync::Mutex::new(None)),
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
+            empty_file_guard:cloudsync_base::empty_file_policy::EmptyFileUploadGuard::new(),
             #[cfg(windows)]
             joint,
         };
@@ -1323,6 +1325,19 @@ impl Client{
             if r.kind=="file"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Download,advisory_pass);}
             action=self.pull(p,&r,&l,progress.as_ref(),interrupt)?;r}
         else if r.same(&b){
+            if l.kind=="file" && l.size==0 {
+                if let Ok(fp)=self.w.path(p) {
+                    if self.empty_file_guard.should_skip_zero_byte_upload(
+                        p,
+                        &fp,
+                        &l.file_key,
+                        0,
+                        cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+                    ) {
+                        return Ok(false);
+                    }
+                }
+            }
             action=if l.exists(){"uploaded"}else{"removed"};
             if r.kind!="dir"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Upload,advisory_pass);}
             let e=self.push(s,p,p,&l,&r,progress.as_ref(),interrupt)?;
@@ -1816,6 +1831,13 @@ impl Client{
                 match outcome{
                     Err(e)=>{
                         if is_watch_interrupted(&e){interrupted=true;break;}
+                        if let Ok(fp)=self.w.path(&p) {
+                            let local_wire_size=fs::symlink_metadata(&fp).ok().filter(|m|m.is_file()).map_or(1,|m|m.len());
+                            if self.empty_file_guard.handle_upload_error(&p,&fp,&observed_file_key,local_wire_size,&e) {
+                                d::done(&self.db,&p)?;
+                                continue;
+                            }
+                        }
                         if self.cloud.is_some()&&is_upload_source_busy(&e){
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
                                 let current=current_joint_file_id(&self.w,&p);
@@ -1841,6 +1863,11 @@ impl Client{
                         errors.push((p.clone(),e));
                     }
                     Ok(pushed)=>{
+                        if pushed {
+                            if let Ok(fp)=self.w.path(&p) {
+                                self.empty_file_guard.clear_on_success(&p,&fp);
+                            }
+                        }
                         #[cfg(windows)]
                         if pushed{pushed_paths.insert(p.clone());}
                         #[cfg(not(windows))]

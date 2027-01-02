@@ -46,6 +46,7 @@ pub struct Sync {
     delete_local: bool,
     delete_remote: bool,
     key_gate: KeyGate,
+    empty_file_guard: cloudsync_base::empty_file_policy::EmptyFileUploadGuard,
 }
 
 /// OneDrive side of the shared encryption key check. The items are needed only
@@ -385,6 +386,7 @@ impl Sync {
             delete_local: false,
             delete_remote: false,
             key_gate: KeyGate::default(),
+            empty_file_guard: cloudsync_base::empty_file_policy::EmptyFileUploadGuard::new(),
         })
     }
 
@@ -909,6 +911,9 @@ impl Sync {
             }
         }
         let held_by_scan = |path: &str| scan_holds.related(path);
+        if !scan_incomplete {
+            self.empty_file_guard.prune_absent(|rel| local.contains_key(rel));
+        }
         if snapshot.resync_upload {
             // Graph requests that all divergent local copies be preserved,
             // even those equal to the previously committed baseline.
@@ -1286,11 +1291,40 @@ impl Sync {
                     batch.push((candidate,send));
                     remaining.next();
                 }
+                let mut active_batch = Vec::with_capacity(batch.len());
+                for (p, send) in batch {
+                    if send {
+                        let entry = &local[p];
+                        let wire_size = if self.transforms.as_ref().is_some_and(|tx| tx.active_for_path(p).unwrap_or(true)) {
+                            1
+                        } else {
+                            entry.size
+                        };
+                        if let Ok(fp) = self.state.workspace.path(p) {
+                            if self.empty_file_guard.should_skip_zero_byte_upload(
+                                p,
+                                &fp,
+                                &entry.local_id,
+                                wire_size,
+                                cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+                            ) {
+                                if let Some(prev) = baseline.get(p) {
+                                    next.insert(p.to_owned(), prev.clone());
+                                    if let (Some(_), Some(prior_item)) = (remote.get(p), old.get(p)) {
+                                        snapshot.review_base.insert(p.to_owned(), prior_item.clone());
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    active_batch.push((p, send));
+                }
                 let disk=&self.local;
                 let drive=&self.drive;
                 let work=&self.state.workspace.work;
                 let transforms=self.transforms.as_ref();
-                let results=workers.run(batch,|(p,send)| -> Result<(&str, Result<(Entry, Option<Item>)>)> {
+                let results=workers.run(active_batch,|(p,send)| -> Result<(&str, bool, Result<(Entry, Option<Item>)>)> {
                     let outcome = if send{
                         let mut entry=local[p].clone();
                         match upload_file(disk,drive,&remote,work,transforms,p,&entry) {
@@ -1307,13 +1341,16 @@ impl Sync {
                         receive_file(disk,drive,transforms,recorded_codec,p,local.get(p),item)
                             .map(|entry| (entry, None))
                     };
-                    Ok((p, outcome))
+                    Ok((p, send, outcome))
                 })?;
                 for result in results{
-                    let (p, outcome) = result?;
+                    let (p, was_upload, outcome) = result?;
                     match outcome {
                         Ok((entry,uploaded)) => {
                             let action=if let Some(item)=uploaded{
+                                if let Ok(fp) = self.state.workspace.path(p) {
+                                    self.empty_file_guard.clear_on_success(p, &fp);
+                                }
                                 remote.insert(p.to_owned(),item);
                                 "upload"
                             }else{"download"};
@@ -1330,6 +1367,24 @@ impl Sync {
                                 } else if let Some(prior_item) = old.get(p) {
                                     // Same size is not same remote revision.
                                     // Keep the actual comparison base for retry.
+                                    snapshot.review_base.insert(p.to_owned(), prior_item.clone());
+                                }
+                            }
+                        }
+                        Err(e) if was_upload && {
+                            let entry = &local[p];
+                            let wire_size = if self.transforms.as_ref().is_some_and(|tx| tx.active_for_path(p).unwrap_or(true)) {
+                                1
+                            } else {
+                                entry.size
+                            };
+                            self.state.workspace.path(p).ok().is_some_and(|fp| {
+                                self.empty_file_guard.handle_upload_error(p, &fp, &entry.local_id, wire_size, &e)
+                            })
+                        } => {
+                            if let Some(prev) = baseline.get(p) {
+                                next.insert(p.to_owned(), prev.clone());
+                                if let (Some(_), Some(prior_item)) = (remote.get(p), old.get(p)) {
                                     snapshot.review_base.insert(p.to_owned(), prior_item.clone());
                                 }
                             }
@@ -1457,6 +1512,27 @@ impl Sync {
                     previous.cloned().unwrap_or_else(|| entry.clone())
                 }
                 (Some(entry), _) if r.is_none() || unchanged || choice==Some(Choice::Local) => {
+                    let wire_size = if self.transforms.as_ref().is_some_and(|tx| tx.active_for_path(path).unwrap_or(true)) {
+                        1
+                    } else {
+                        entry.size
+                    };
+                    let fp = self.state.workspace.path(path)?;
+                    if self.empty_file_guard.should_skip_zero_byte_upload(
+                        path,
+                        &fp,
+                        &entry.local_id,
+                        wire_size,
+                        cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+                    ) {
+                        if let Some(prev) = previous {
+                            next.insert(path.clone(), prev.clone());
+                            if let (Some(_), Some(prior_item)) = (remote.get(path), old.get(path)) {
+                                snapshot.review_base.insert(path.clone(), prior_item.clone());
+                            }
+                        }
+                        continue;
+                    }
                     let result = upload_file(
                         &self.local,
                         &self.drive,
@@ -1467,7 +1543,10 @@ impl Sync {
                         entry,
                     );
                     let (item, codec, wire_size) = match result {
-                        Ok(value) => value,
+                        Ok(value) => {
+                            self.empty_file_guard.clear_on_success(path, &fp);
+                            value
+                        }
                         Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref()) => {
                             if first_deferred.is_none() { first_deferred = Some(e); }
                             if let Some(prev) = previous {
@@ -1475,6 +1554,15 @@ impl Sync {
                                 if remote.get(path).is_none() {
                                     persisted_retained_remote_missing.insert(path.clone());
                                 } else if let Some(prior_item) = old.get(path) {
+                                    snapshot.review_base.insert(path.clone(), prior_item.clone());
+                                }
+                            }
+                            continue;
+                        }
+                        Err(e) if self.empty_file_guard.handle_upload_error(path, &fp, &entry.local_id, wire_size, &e) => {
+                            if let Some(prev) = previous {
+                                next.insert(path.clone(), prev.clone());
+                                if let (Some(_), Some(prior_item)) = (remote.get(path), old.get(path)) {
                                     snapshot.review_base.insert(path.clone(), prior_item.clone());
                                 }
                             }
