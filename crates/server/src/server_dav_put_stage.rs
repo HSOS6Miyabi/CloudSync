@@ -23,7 +23,7 @@ struct StageInner {
 fn verify_private_stage(w: &Workspace, stage: &ScopedUploadStage) -> Result<()> {
     stage.verify(w)?;
     #[cfg(windows)]
-    crate::managed_local_security::private_file_locked(&stage.file)?;
+    cloudsync_base::managed_local_security::private_file_locked(&stage.file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -38,7 +38,7 @@ fn verify_private_stage(w: &Workspace, stage: &ScopedUploadStage) -> Result<()> 
 fn verify_predecessor_writable(p: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        crate::managed_local_security::verify_existing_file_writable(p)
+        cloudsync_base::managed_local_security::verify_existing_file_writable(p)
     }
     #[cfg(unix)]
     {
@@ -69,7 +69,7 @@ fn verify_parent_creatable(parent: &Path) -> FsResult<()> {
     }
     #[cfg(windows)]
     {
-        crate::managed_local_security::verify_parent_dir_creatable(parent)
+        cloudsync_base::managed_local_security::verify_parent_dir_creatable(parent)
             .map_err(|_| FsError::Forbidden)?;
     }
     #[cfg(unix)]
@@ -200,7 +200,7 @@ impl DavPutStage {
         let s = self.scope.clone();
         Box::pin(async move {
             let file_scope = s.clone();
-            crate::transfer::dispatch::indexed(move || -> FsResult<()> {
+            cloudsync_base::transfer::dispatch::indexed(move || -> FsResult<()> {
                 if !o.write || o.read || o.append {
                     return Err(FsError::NotImplemented);
                 }
@@ -325,7 +325,7 @@ impl DavStagedFile {
     fn write_owned(&self, mut data: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
         let s = self.scope.clone();
         Box::pin(async move {
-            crate::transfer::dispatch::indexed(move || {
+            cloudsync_base::transfer::dispatch::indexed(move || {
                 s.mutation(|stage, body_bytes| {
                     let _reserve = s.gate.lock().map_err(|_| FsError::GeneralFailure)?;
                     verify_private_stage(&s.w, stage).map_err(|_| FsError::Forbidden)?;
@@ -387,7 +387,7 @@ impl DavFile for DavStagedFile {
     fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
         let s = self.scope.clone();
         Box::pin(async move {
-            crate::transfer::dispatch::indexed(move || {
+            cloudsync_base::transfer::dispatch::indexed(move || {
                 s.mutation(|stage, _| stage.file.seek(pos).map_err(FsError::from))
             })
             .await
@@ -397,7 +397,7 @@ impl DavFile for DavStagedFile {
     fn flush(&mut self) -> FsFuture<'_, ()> {
         let s = self.scope.clone();
         Box::pin(async move {
-            crate::transfer::dispatch::indexed(move || {
+            cloudsync_base::transfer::dispatch::indexed(move || {
                 let mut i = s.inner.lock().map_err(|_| FsError::GeneralFailure)?;
                 if i.failed || i.flushed {
                     return Err(FsError::GeneralFailure);
@@ -427,7 +427,7 @@ impl DavFile for DavStagedFile {
 // redirect this request's exact selected writable regular-file open.
 #[derive(Clone)]
 struct DavPutFs {
-    ordinary: crate::davfs::WorkspaceFs,
+    ordinary: cloudsync_engine::davfs::WorkspaceFs,
     stage: Arc<DavPutScope>,
 }
 
@@ -482,7 +482,7 @@ impl DavPutStage {
             "staged DAV PUT handler only accepts PUT"
         );
         let fs = DavPutFs {
-            ordinary: crate::davfs::WorkspaceFs::new(self.scope.w.clone()),
+            ordinary: cloudsync_engine::davfs::WorkspaceFs::new(self.scope.w.clone()),
             stage: self.scope.clone(),
         };
         let response = dav
@@ -493,7 +493,7 @@ impl DavPutStage {
             return Ok(DavPutHandled::Rejected(response));
         }
         let status = response.status();
-        let stage = crate::transfer::dispatch::indexed(move || self.finish_after_handler(status)).await??;
+        let stage = cloudsync_base::transfer::dispatch::indexed(move || self.finish_after_handler(status)).await??;
         let mut response = response;
         response.headers_mut().remove(axum::http::header::ETAG);
         response
@@ -701,7 +701,7 @@ fn prepare_dav_publish_candidate(
     let target_path = s.w.path(&stage.name)?;
     #[cfg(windows)]
     let (out, expected_security) = {
-        use crate::managed_local_security as sec;
+        use cloudsync_base::managed_local_security as sec;
         if stage.old.exists() {
             let old_file = open_live_readonly_nofollow(&target_path)?;
             let old_meta = old_file.metadata()?;
@@ -816,9 +816,9 @@ fn prepare_dav_publish_candidate(
         #[cfg(windows)]
         {
             let DavTargetSecurity::Windows { ref sddl } = expected_security;
-            crate::managed_local_security::locked_id(&out)?;
+            cloudsync_base::managed_local_security::locked_id(&out)?;
             ensure!(
-                crate::managed_local_security::security_descriptor_sddl_handle(&out)? == *sddl,
+                cloudsync_base::managed_local_security::security_descriptor_sddl_handle(&out)? == *sddl,
                 "DAV publish candidate security descriptor drifted"
             );
         }
@@ -826,7 +826,7 @@ fn prepare_dav_publish_candidate(
     })();
     if let Err(err) = copied {
         #[cfg(windows)]
-        let _ = crate::managed_local_security::delete_locked(&out);
+        let _ = cloudsync_base::managed_local_security::delete_locked(&out);
         #[cfg(not(windows))]
         let _ = fs::remove_file(&candidate_path);
         return Err(err);
@@ -883,7 +883,7 @@ fn commit_dav_put_stage(
         "DAV PUT operation identifier reused"
     );
     let (candidate_name, expected_security) = prepare_dav_publish_candidate(s, &mut stage)?;
-    crate::catalog::store(&db.db, std::slice::from_ref(&stage.manifest))?;
+    cloudsync_engine::catalog::store(&db.db, std::slice::from_ref(&stage.manifest))?;
     let pending = Pending {
         apply: Apply {
             path: mutation.path.clone(),
@@ -952,7 +952,7 @@ fn commit_dav_put_stage(
         #[cfg(windows)]
         DavTargetSecurity::Windows { sddl } => {
             ensure!(
-                crate::managed_local_security::security_descriptor_sddl_handle(&live_file)?
+                cloudsync_base::managed_local_security::security_descriptor_sddl_handle(&live_file)?
                     == sddl,
                 "DAV PUT live published ACL differs from expected security descriptor"
             );
@@ -1024,7 +1024,7 @@ pub(super) async fn handle_dav_put(
     let target_name = name.clone();
     let preflight = blocking(move || -> Result<PutPreflight> {
         v.refresh_scan(
-            crate::observer::Scan::Paths(BTreeMap::from([(target_name.clone(), true)])),
+            cloudsync_base::observer::Scan::Paths(BTreeMap::from([(target_name.clone(), true)])),
             true,
         )?;
         let db = v.db.lock().unwrap();
@@ -1077,7 +1077,7 @@ pub(super) async fn handle_dav_put(
 
     // Construction rehashes the live predecessor, just like open and finish.
     let owner = s.clone();
-    let prepare = crate::transfer::dispatch::indexed(move || {
+    let prepare = cloudsync_base::transfer::dispatch::indexed(move || {
         DavPutStage::new(
             owner.w.clone(),
             owner.storage.clone(),
@@ -1114,7 +1114,7 @@ pub(super) async fn handle_dav_put(
         DavPutHandled::Staged { stage, response } => (stage, response),
     };
 
-    let committed = crate::transfer::dispatch::indexed(move || {
+    let committed = cloudsync_base::transfer::dispatch::indexed(move || {
         let _guard = guard;
         commit_dav_put_stage(&s, completed, &epoch, &old_indexed)
     })
@@ -1248,7 +1248,7 @@ mod tests {
         let policy = Arc::new(crate::storage::Policy::default());
         let gate = Arc::new(Mutex::new(()));
         let dav = DavHandler::builder()
-            .filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone())))
+            .filesystem(Box::new(cloudsync_engine::davfs::WorkspaceFs::new(w.clone())))
             .locksystem(MemLs::new())
             .strip_prefix("/dav")
             .hide_symlinks(true)
@@ -1322,7 +1322,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dav_publish_candidate_preserves_custom_replace_acl_and_parent_inheritance() -> Result<()> {
-        use crate::managed_local_security as sec;
+        use cloudsync_base::managed_local_security as sec;
         let t = tempfile::tempdir()?;
         let root = t.path().canonicalize()?.join("root");
         let state = t.path().canonicalize()?.join("state");

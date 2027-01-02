@@ -19,6 +19,7 @@
  pub use managed_selection_preview::{ManagedSelectionContext,ManagedSelectionDraft,ManagedSelectionPreview,SelectionCounts};
  #[path="managed_selection_draft_store.rs"] mod managed_selection_draft_store;
  pub use managed_selection_draft_store::{ManagedStoredSelectionDraft,ManagedSelectionDraftStatus};
+use cloudsync_engine::thumbnail_source::ThumbnailServer;
  const CONFIG_LIMIT:usize=64*1024;
  const DATA_LIMIT:u64=1024*1024*1024;
  const STORED_LIMIT:u64=DATA_LIMIT+64*1024*1024;
@@ -1067,17 +1068,17 @@ impl<W:ManagedPreviewHttpSessionAuthority> crate::local_managed_repository::Auth
 /// A cancelled run, startup failure or Drop revokes all router clones. In-flight
 /// blocking reads can retain key material until their observed final check,
 /// which is not atomic backend revocation or immediate memory erasure.
-pub struct ManagedPreviewHttpHost{
- server:crate::server::Server,lifetime:crate::local_managed_repository::ManagedThumbnailOwnerLifetime,
+pub struct ManagedPreviewHttpHost<S>{
+ server:S,lifetime:crate::local_managed_repository::ManagedThumbnailOwnerLifetime,
 }
-impl ManagedPreviewHttpHost{
+impl<S:ThumbnailServer> ManagedPreviewHttpHost<S>{
  // Retain before moving the host into run. Logout never retains derived keys.
  pub fn logout_handle(&self)->crate::local_managed_repository::ManagedThumbnailLogout{
   self.lifetime.logout_handle()
  }
  pub fn revoke(&self){self.lifetime.revoke();}
  pub fn router(&self)->axum::Router{self.server.router()}
- pub fn server(&self)->&crate::server::Server{&self.server}
+ pub fn server(&self)->&S{&self.server}
  pub async fn run(self,options:crate::listener::ListenOptions,interval:std::time::Duration)->Result<()>{
   let Self{server,lifetime}=self;
   let result=server.run(options,interval).await;
@@ -1088,14 +1089,14 @@ impl ManagedSession{
  /// Consumes derived keys exactly once; no new master input, cloning, env
  /// lookup, raw key export or implicit fallback. A changed catalog generation
  /// remains denied until a newly authenticated attachment is made.
- pub(crate) fn into_authorized_thumbnail_host<W:ManagedPreviewHttpSessionAuthority>(
-   self,server:crate::server::Server,owner:W)->Result<ManagedPreviewHttpHost>{
+ pub(crate) fn into_authorized_thumbnail_host<S:ThumbnailServer,W:ManagedPreviewHttpSessionAuthority>(
+   self,server:S,owner:W)->Result<ManagedPreviewHttpHost<S>>{
   use crate::local_managed_repository::ManagedThumbnailHttpOwner;
   let facts=self.current_preview_session_facts()?;
   let scope=owner.current_scope(&facts).context("managed thumbnail owner has no active scope")?;
-  ensure!(matching_preview_scope(&facts,&scope)&&server.w.root==self.profile.workspace,
+  ensure!(matching_preview_scope(&facts,&scope)&&server.workspace().root==self.profile.workspace,
     "managed thumbnail authenticated scope or server workspace mismatch");
-  server.w.verify()?;
+  server.workspace().verify()?;
   // Keep the same registered owner lease for subsequent HTTP scope checks.
   let family=self.authority.family.as_ref().context("registered CloudSync family route required")?.clone();
   let witness=SessionBoundHttpWitness{state:self.state,profile:self.profile,
@@ -1106,8 +1107,8 @@ impl ManagedSession{
     "managed thumbnail key binding changed");
   drop(content); // HTTP preview need not keep the separate logical content key.
   let repo=witness.profile.repository.clone();let repo_id=witness.profile.public.repo_id.clone();
-  let typed=ManagedThumbnailHttpOwner::new(&server.w,repo,binding,repo_id,scope,self.authority,witness,catalog,manifest)?;
-  let (server,lifetime)=server.with_live_managed_thumbnail_owner(typed)?;
+  let typed=ManagedThumbnailHttpOwner::new(server.workspace(),repo,binding,repo_id,scope,self.authority,witness,catalog,manifest)?;
+  let (source,lifetime)=typed.into_lifetime();let server=server.attach(source)?;
   Ok(ManagedPreviewHttpHost{server,lifetime})
  }
 }

@@ -1,4 +1,5 @@
-use crate::{index::*,model::*};
+use cloudsync_engine::index::*;
+use cloudsync_base::model::*;
 #[cfg(windows)] #[path="server_management_metadata.rs"] mod management_metadata;
 use anyhow::{ensure,Context,Result};
 use axum::{body::{Body,Bytes},extract::{DefaultBodyLimit,Query,State,WebSocketUpgrade},extract::ws::Message,http::{HeaderMap,StatusCode,Request},middleware::{self,Next},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}},routing::{get,post,put,any},Json,Router};
@@ -18,7 +19,7 @@ pub use crate::wps::sync::media_observation::WpsMediaHold;
 // permit a replaced or growing source to write more than this reservation.
 fn copy_restore_stage(source:&mut impl std::io::Read,dest:&mut impl std::io::Write,e:&Entry)->Result<()>{
     ensure!(e.kind=="file"&&e.valid(),"invalid restore version");
-    let actual=crate::ordinary_file::copy_checked(source,dest,e.size)?;
+    let actual=cloudsync_base::ordinary_file::copy_checked(source,dest,e.size)?;
     ensure!(actual.size==e.size&&actual.digest==e.hash,"restore source content changed");
     Ok(())
 }
@@ -28,7 +29,7 @@ fn copy_restore_stage(source:&mut impl std::io::Read,dest:&mut impl std::io::Wri
 fn copy_restore_stage_file(w:&Workspace,target:&Path,source:&mut impl std::io::Read,e:&Entry,allow_optional_delete:bool)->Result<()>{
     #[cfg(windows)]
     if allow_optional_delete{
-        if let Some((mut file,proof))=crate::managed_local_security::try_create_restore_stage(w,target){
+        if let Some((mut file,proof))=cloudsync_base::managed_local_security::try_create_restore_stage(w,target){
             let result=copy_restore_stage(source,&mut file,e).and_then(|_|Ok(file.sync_all()?));
             if result.is_err(){
                 if let Some(proof)=proof.as_ref(){let _=proof.clear_failed_copy(w,&file);}
@@ -54,7 +55,7 @@ impl ManagedThumbnailJob{
     }
     pub(crate) async fn run<T:Send+'static>(&self,work:impl FnOnce()->T+Send+'static)->Result<T,tokio::task::JoinError>{
         let permit=self.permit.clone();
-        crate::transfer::dispatch::indexed(move||{let _permit=permit;work()}).await
+        cloudsync_base::transfer::dispatch::indexed(move||{let _permit=permit;work()}).await
     }
 }
 #[cfg(test)]
@@ -122,7 +123,7 @@ impl SharedIndexLease{
         let named=fs::symlink_metadata(path)?;
         ensure!(named.is_file()&&!named.file_type().is_symlink(),"shared index requires existing ordinary file");
         let file=options.open(path)?;
-        #[cfg(windows)] let id=crate::managed_local_security::locked_id(&file)?;
+        #[cfg(windows)] let id=cloudsync_base::managed_local_security::locked_id(&file)?;
         #[cfg(not(windows))] let id=file_key(path,&file.metadata()?);
         let out=Self{path:path.to_owned(),file,id};out.verify()?;Ok(out)
     }
@@ -140,7 +141,7 @@ impl SharedIndexLease{
             let exists=match fs::symlink_metadata(&p){Ok(_)=>true,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
                 Err(e)=>return Err(e.into())};
             let expected=header[18]==2&&suffix!="-journal";
-            ensure!(exists==expected,crate::index::SharedOwnerPending);
+            ensure!(exists==expected,cloudsync_engine::index::SharedOwnerPending);
             if exists{held.push(Self::open(&p)?);}
         }
         self.verify()?;Ok(held)
@@ -151,9 +152,9 @@ impl SharedIndexLease{
         #[cfg(windows)]{
             use std::os::windows::fs::MetadataExt;
             ensure!((named.file_attributes()|held.file_attributes())&(0x400|0x1000|0x40000|0x400000)==0,"shared index not ordinary resident");
-            ensure!(crate::managed_local_security::locked_id(&self.file)?==self.id
-                &&crate::managed_local_security::identity(&self.path,false)?==self.id,"shared index physical identity changed");
-            crate::managed_local_security::locked_path_matches(&self.file,&self.path)?;
+            ensure!(cloudsync_base::managed_local_security::locked_id(&self.file)?==self.id
+                &&cloudsync_base::managed_local_security::identity(&self.path,false)?==self.id,"shared index physical identity changed");
+            cloudsync_base::managed_local_security::locked_path_matches(&self.file,&self.path)?;
         }
         #[cfg(not(windows))]
         ensure!(file_key(&self.path,&named)==self.id&&file_key(&self.path,&held)==self.id,"shared index physical identity changed");
@@ -270,7 +271,7 @@ impl WpsMemoryView{
         let obs=view.observe(w)?;let seal=obs.baseline_digest().to_owned();
         let mut db=Index::memory_observation(&w.root)?;
         db.observe_scan(obs.into_entries())?;
-        crate::range_tree::server_summary(&db)?; // only process-local derived groups
+        cloudsync_engine::range_tree::server_summary(&db)?; // only process-local derived groups
         db.db.execute_batch("PRAGMA query_only=ON;")?;
         view.verify_seal(w,&seal)?;*view.seal.lock().unwrap()=seal;view.valid.store(true,std::sync::atomic::Ordering::Release);
         Ok((db,view))
@@ -281,7 +282,7 @@ pub struct Server{
     pub w:Workspace,
     // Retain the actual registration admission only; legacy/shared companions
     // must not become management owner observations. No extra startup I/O.
-    #[cfg(windows)] management_family:Option<Arc<crate::processor_family_gate::VerifiedProcessorFamily>>,
+    #[cfg(windows)] management_family:Option<Arc<cloudsync_engine::processor_family_gate::VerifiedProcessorFamily>>,
     /// Opened next to an exclusive workspace owner (desktop WPS cloud-media
     /// server). Stop through `cloud-media.stop.request` or process shutdown.
     shared_workspace:bool,
@@ -294,7 +295,7 @@ pub struct Server{
     pub(crate) wps_media:Option<Arc<crate::wps::media::WpsMediaService>>,
     // Explicit already-authorized Managed owner only; never inferred from a
     // request path or installed worker. Legacy construction remains None.
-    managed_preview:Option<Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>>,
+    managed_preview:Option<Arc<dyn cloudsync_engine::thumbnail_source::ManagedThumbnailHttpSource>>,
     managed_thumbnail_budget:Option<Arc<tokio::sync::Semaphore>>,
     pub db:Arc<Mutex<Index>>,
     token:Arc<String>,
@@ -306,15 +307,15 @@ pub struct Server{
     manifests:Arc<Mutex<HashMap<String,Manifest>>>,
     upload_manifests:Arc<Mutex<HashMap<String,(String,i64,Arc<Upload>)>>>,
     upload_state:Option<Arc<server_upload_state::UploadState>>,
-    sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
+    sketch:Arc<Mutex<Option<cloudsync_engine::sketch::SketchCache>>>,
     storage:Arc<crate::storage::Policy>,
     history_list_plan:crate::storage::HistoryListPlan,
     staging_gate:Arc<Mutex<()>>,
-    startup_observer:Arc<Mutex<Option<(crate::observer::Observer,tokio::sync::mpsc::Receiver<()>)>>>,
+    startup_observer:Arc<Mutex<Option<(cloudsync_base::observer::Observer,tokio::sync::mpsc::Receiver<()>)>>>,
 }
  // Both attachment orders are closed. Legacy WPS replacement on an unbound
  // Server keeps its existing behavior.
- pub(crate) fn check_thumbnail_source_attachment(managed:bool,wps:bool,want_managed:bool)->Result<()>{
+ #[doc(hidden)] pub fn check_thumbnail_source_attachment(managed:bool,wps:bool,want_managed:bool)->Result<()>{
     ensure!(!managed&&(!want_managed||!wps),"thumbnail source attachment conflicts");
     Ok(())
  }
@@ -365,8 +366,8 @@ fn download_manifest_cache_bounds_aggregate_and_replaces_without_unrelated_evict
 fn bad(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::CONFLICT,e.to_string())}
 fn internal(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string())}
 async fn blocking<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->Api<T>{
-    crate::transfer::dispatch::indexed(f).await.map_err(internal)?.map_err(|e|{
-        if e.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some(){ApiError(StatusCode::SERVICE_UNAVAILABLE,crate::index::SharedIndexUnavailable.to_string())}
+    cloudsync_base::transfer::dispatch::indexed(f).await.map_err(internal)?.map_err(|e|{
+        if e.downcast_ref::<cloudsync_engine::index::SharedIndexUnavailable>().is_some(){ApiError(StatusCode::SERVICE_UNAVAILABLE,cloudsync_engine::index::SharedIndexUnavailable.to_string())}
         else{bad(e)}
     })
 }
@@ -582,8 +583,8 @@ fn shared_companion_existing_readonly_snapshot_never_recovers_owner_pending()->R
     fs::create_dir(&root)?;fs::write(root.join("owner.txt"),b"owner prior")?;
     let unavailable=Server::open_with_policy_mode(&root,&state,"owned-shared-reader-fixture".into(),crate::storage::Policy::default(),true).err()
         .context("shared missing snapshot unexpectedly initialized")?;
-    ensure!(unavailable.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some()
-        &&!state.exists()&&!root.join(crate::model::WORK).exists(),"shared unavailable changed missing metadata");
+    ensure!(unavailable.downcast_ref::<cloudsync_engine::index::SharedIndexUnavailable>().is_some()
+        &&!state.exists()&&!root.join(cloudsync_base::model::WORK).exists(),"shared unavailable changed missing metadata");
     let owner=Server::open(&root,&state,"owned-exclusive-fixture".into())?;
     let shared=Server::open_with_policy_mode(&root,&state,"owned-shared-reader-fixture".into(),crate::storage::Policy::default(),true)?;
     ensure!(shared.shared_workspace&&shared.read_index(|db|db.entry("owner.txt"))?.hash==digest(b"owner prior"),
@@ -602,8 +603,8 @@ fn shared_companion_existing_readonly_snapshot_never_recovers_owner_pending()->R
         let db=owner.db.lock().unwrap();db.prepare(&pending)?;
         db.db.query_row("SELECT value FROM meta WHERE key='pending'",[],|r|r.get::<_,String>(0))?
     };
-    ensure!(shared.refresh(true).err().is_some_and(|e|e.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some())
-        &&shared.read_index(|db|db.snapshot()).err().is_some_and(|e|e.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some()),
+    ensure!(shared.refresh(true).err().is_some_and(|e|e.downcast_ref::<cloudsync_engine::index::SharedIndexUnavailable>().is_some())
+        &&shared.read_index(|db|db.snapshot()).err().is_some_and(|e|e.downcast_ref::<cloudsync_engine::index::SharedIndexUnavailable>().is_some()),
         "shared pending must be unavailable, not recovered");
     let second=Server::open_with_policy_mode(&root,&state,"owned-second-shared-fixture".into(),crate::storage::Policy::default(),true)?;
     ensure!(second.refresh(false).is_err()&&!root.join("recovered.bin").exists()&&fs::read(&staged)?==bytes,
@@ -814,7 +815,7 @@ fn shared_full_refresh_does_not_prune_owner_history(){
     let old=b"ordinary retained owner history";let new=b"ordinary current visible content";
     let adjacent=b"ordinary untouched neighbor";
     #[cfg(windows)]
-    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    cloudsync_base::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
     #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old).unwrap();
     fs::write(root.join("neighbor.bin"),adjacent).unwrap();
@@ -858,7 +859,7 @@ fn shared_full_refresh_does_not_prune_owner_history(){
 }
 
  // Future test-only companion to the independently reviewed shared GC guard.
- // Insert in src/server.rs test scope; no production change in this file.
+ // Insert in crates/server/src/server.rs test scope; no production change in this file.
 #[cfg(test)]
 #[test]
 fn shared_full_refresh_preserves_owner_expired_uploads(){
@@ -934,7 +935,7 @@ fn expired_upload_cleanup_rechecks_pending_after_upload_lock_before_expiry_remov
     let root=t.path().join("files");let state=t.path().join("state");
     fs::create_dir(&root).unwrap();
     #[cfg(windows)]
-    crate::managed_local_security::fixture_create_owned_server_expiry_import(&t,b"ordinary old contents").unwrap();
+    cloudsync_base::managed_local_security::fixture_create_owned_server_expiry_import(&t,b"ordinary old contents").unwrap();
     #[cfg(not(windows))]
     fs::write(root.join("recover.bin"),b"ordinary old contents").unwrap();
     fs::write(root.join("expire.bin"),b"ordinary adjacent").unwrap();
@@ -1032,6 +1033,17 @@ impl UploadInfoFixture{
 fn publish_upload_description(_work:&Path,info:&UploadInfoFixture,write:impl FnOnce(&mut Vec<u8>)->Result<()>)->Result<()>{
     let mut raw=Vec::new();write(&mut raw)?;info.create(&raw)
 }
+impl cloudsync_engine::thumbnail_source::ThumbnailServer for Server{
+    fn workspace(&self)->&Workspace{&self.w}
+    fn observe(&self,entries:BTreeMap<String,Entry>)->Result<()>{
+        self.db.lock().map_err(|_|anyhow::anyhow!("server index lock unavailable"))?.observe_scan(entries).map(|_|())
+    }
+    /// Only an already constructed, trusted owner may attach, and the caller keeps its
+    /// lifecycle for the session. An ordinary server is opened without one.
+    fn attach(self,source:Arc<dyn cloudsync_engine::thumbnail_source::ManagedThumbnailHttpSource>)->Result<Self>{self.with_managed_preview_owner(source)}
+    fn router(&self)->Router{self.router()}
+    fn run(self,options:cloudsync_engine::listener::ListenOptions,interval:Duration)->impl std::future::Future<Output=Result<()>>+Send{self.run(options,interval)}
+}
 impl Server{
     pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{Self::open_with_policy(root,state,token,crate::storage::Policy::default())}
     pub fn open_with_policy(root:&Path,state:&Path,token:String,storage:crate::storage::Policy)->Result<Self>{
@@ -1043,7 +1055,7 @@ impl Server{
     pub fn open_with_policy_mode(root:&Path,state:&Path,token:String,storage:crate::storage::Policy,shared_workspace:bool)->Result<Self>{
         let wps=shared_workspace&&std::env::var_os("CLOUDSYNC_WPS_STORAGE").is_some_and(|p|!p.is_empty());
         Self::open_with_policy_mode_inner(root,state,token,storage,shared_workspace,wps,true).map_err(|e|{
-            if wps&&e.is::<crate::index::SharedIndexUnavailable>(){
+            if wps&&e.is::<cloudsync_engine::index::SharedIndexUnavailable>(){
                 let reason=WpsMediaHold::classify(&e);
                 e.context(reason)
             }else{e}
@@ -1054,10 +1066,10 @@ impl Server{
         storage.validate()?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let startup=std::time::Instant::now();
-        let w=if shared_workspace{Workspace::open_shared(root,state).context(crate::index::SharedIndexUnavailable)?}else{Workspace::open(root,state)?};
+        let w=if shared_workspace{Workspace::open_shared(root,state).context(cloudsync_engine::index::SharedIndexUnavailable)?}else{Workspace::open(root,state)?};
         Self::open_with_owned_workspace(w,token,storage,shared_workspace,wps_memory_mode,retry,startup)
     }
-    pub fn open_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,token:String,storage:crate::storage::Policy)->Result<Self>{
+    pub fn open_registered(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,token:String,storage:crate::storage::Policy)->Result<Self>{
         storage.validate()?;ensure!(token.len()>=16,"token must contain at least 16 characters");
         let startup=std::time::Instant::now();
         let (w,verified)=route.open_native_server()?;
@@ -1069,12 +1081,12 @@ impl Server{
     }
     /// Existing WPS media companion: the common gate returns read-only
     /// shared Workspace admission, not an exclusive writer/family token.
-    pub fn open_shared_registered_wps(route:crate::processor_family_gate::RegisteredWorkspaceRoute,storage_config:&Path,config:&crate::remote_store::Config,token:String,storage:crate::storage::Policy)->Result<Self>{
+    pub fn open_shared_registered_wps(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,storage_config:&Path,config:&cloudsync_store::remote_store::Config,token:String,storage:crate::storage::Policy)->Result<Self>{
         storage.validate()?;ensure!(token.len()>=16&&config.backend=="wps","qualified WPS media companion required");
         let startup=std::time::Instant::now();
-        let w=route.open_shared_existing(config).context(crate::index::SharedIndexUnavailable)?;
+        let w=route.open_shared_existing(config).context(cloudsync_engine::index::SharedIndexUnavailable)?;
         Self::open_with_owned_workspace(w,token,storage,true,true,true,startup).and_then(|s|s.with_wps_cloud_media_qualified(storage_config,config)).map_err(|e|{
-            if e.is::<crate::index::SharedIndexUnavailable>(){let reason=WpsMediaHold::classify(&e);e.context(reason)}else{e}
+            if e.is::<cloudsync_engine::index::SharedIndexUnavailable>(){let reason=WpsMediaHold::classify(&e);e.context(reason)}else{e}
         })
     }
     fn open_with_owned_workspace(w:Workspace,token:String,storage:crate::storage::Policy,shared_workspace:bool,wps_memory_mode:bool,retry:bool,startup:std::time::Instant)->Result<Self>{
@@ -1084,15 +1096,15 @@ impl Server{
         let upload_state=if shared_workspace{None}else{Some(Arc::new(server_upload_state::UploadState::open(&w)?))};
         let path=w.state.join("index.db");
         let (db,shared_index,shared_sidecars,wps_memory,startup_observer)=if wps_memory_mode{
-            let (db,view)=WpsMemoryView::open(&w,retry).context(crate::index::SharedIndexUnavailable)?;
+            let (db,view)=WpsMemoryView::open(&w,retry).context(cloudsync_engine::index::SharedIndexUnavailable)?;
             (db,None,Vec::new(),Some(view),None)
         }else if shared_workspace{
             // Another process owns the instance locks and may have a
             // durable pending transaction. Never bootstrap or replay it.
-            let lease=Arc::new(SharedIndexLease::open(&path).context(crate::index::SharedIndexUnavailable)?);
-            let sidecars=lease.existing_sqlite_sidecars().context(crate::index::SharedIndexUnavailable)?;
+            let lease=Arc::new(SharedIndexLease::open(&path).context(cloudsync_engine::index::SharedIndexUnavailable)?);
+            let sidecars=lease.existing_sqlite_sidecars().context(cloudsync_engine::index::SharedIndexUnavailable)?;
             let db=Index::open_shared_readonly(&path,&w)?;
-            lease.verify().context(crate::index::SharedIndexUnavailable)?;
+            lease.verify().context(cloudsync_engine::index::SharedIndexUnavailable)?;
             (db,Some(lease),sidecars,None,None)
         }else{
             let mut db=Index::open(&path,&w.root)?;
@@ -1101,15 +1113,15 @@ impl Server{
             // Subscribe before the initial observation so that changes made
             // during startup are retained without immediate rescanning.
             let (tx,rx)=tokio::sync::mpsc::channel(1);
-            let observer=match crate::observer::Observer::start(&w.root,move||{let _=tx.try_send(());}){
+            let observer=match cloudsync_base::observer::Observer::start(&w.root,move||{let _=tx.try_send(());}){
                 Ok(observer)=>{let _=observer.take(false);Some((observer,rx))}
                 Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
             };
             eprintln!("INDEX STARTUP notifications_ready_ms={}",startup.elapsed().as_millis());
-            let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
+            let (mode,cursor)=cloudsync_engine::journal::plan_server(&w,&db,cloudsync_base::observer::Scan::Full(true),true)?;
             Self::observe_mode(&w,&mut db,mode,upload_state.as_deref().context("server upload authority missing")?)?;
-            crate::journal::save(&db,cursor.as_ref())?;
-            crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
+            cloudsync_engine::journal::save(&db,cursor.as_ref())?;
+            cloudsync_engine::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
             (db,None,Vec::new(),None,observer)
         };
         eprintln!("INDEX STARTUP ready_ms={}",startup.elapsed().as_millis());
@@ -1117,7 +1129,7 @@ impl Server{
             else{crate::storage::exclusive_history_list_plan(&db)};
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
-        let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
+        let dav=DavHandler::builder().filesystem(Box::new(cloudsync_engine::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
         Ok(Self{w,#[cfg(windows)] management_family:None,shared_workspace,shared_index,shared_sidecars:Arc::new(shared_sidecars),wps_memory,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),upload_state,sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub(crate) fn read_index<T>(&self,read:impl FnOnce(&Index)->Result<T>)->Result<T>{
@@ -1126,23 +1138,23 @@ impl Server{
             &&!(self.shared_index.is_some()&&self.wps_memory.is_some()),"shared index lease binding changed");
         if let Some(view)=&self.wps_memory{
             let seal=view.seal.lock().unwrap();
-            ensure!(view.valid.load(std::sync::atomic::Ordering::Acquire),crate::index::SharedIndexUnavailable);
-            view.verify_seal(&self.w,&seal).context(crate::index::SharedIndexUnavailable)?;
+            ensure!(view.valid.load(std::sync::atomic::Ordering::Acquire),cloudsync_engine::index::SharedIndexUnavailable);
+            view.verify_seal(&self.w,&seal).context(cloudsync_engine::index::SharedIndexUnavailable)?;
             let result=db.with_shared_snapshot(&self.w,read);
-            view.verify_seal(&self.w,&seal).context(crate::index::SharedIndexUnavailable)?;
+            view.verify_seal(&self.w,&seal).context(cloudsync_engine::index::SharedIndexUnavailable)?;
             result
         }else if let Some(lease)=&self.shared_index{
-            lease.verify().context(crate::index::SharedIndexUnavailable)?;
-            for f in self.shared_sidecars.iter(){f.verify().context(crate::index::SharedIndexUnavailable)?;}
+            lease.verify().context(cloudsync_engine::index::SharedIndexUnavailable)?;
+            for f in self.shared_sidecars.iter(){f.verify().context(cloudsync_engine::index::SharedIndexUnavailable)?;}
             let result=db.with_shared_snapshot(&self.w,read);
-            lease.verify().context(crate::index::SharedIndexUnavailable)?;
-            for f in self.shared_sidecars.iter(){f.verify().context(crate::index::SharedIndexUnavailable)?;}
+            lease.verify().context(cloudsync_engine::index::SharedIndexUnavailable)?;
+            for f in self.shared_sidecars.iter(){f.verify().context(cloudsync_engine::index::SharedIndexUnavailable)?;}
             result
         }else{read(&db)}
     }
-    pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(crate::observer::Scan::Full(force),false)}
+    pub fn refresh(&self,force:bool)->Result<()>{self.refresh_scan(cloudsync_base::observer::Scan::Full(force),false)}
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
-        self.refresh_scan(crate::observer::Scan::Paths(paths),true)
+        self.refresh_scan(cloudsync_base::observer::Scan::Paths(paths),true)
     }
     /// A fully committed old independent publication can retain its private
     /// candidate alias and original upload across a crash before cleanup.
@@ -1200,8 +1212,8 @@ impl Server{
         Ok(Some((current,u.manifest)))
     }
     /// Returns whether a complete filesystem verification was performed.
-    fn observe_mode(w:&Workspace,db:&mut Index,mode:crate::observer::Scan,state:&server_upload_state::UploadState)->Result<bool>{
-        use crate::observer::Scan;
+    fn observe_mode(w:&Workspace,db:&mut Index,mode:cloudsync_base::observer::Scan,state:&server_upload_state::UploadState)->Result<bool>{
+        use cloudsync_base::observer::Scan;
         // Removing a link outside the workspace causes no notification here.
         let held=match &mode{Scan::Full(_)=>Default::default(),_=>db.held_files()?};
         let mode=match mode{
@@ -1229,22 +1241,22 @@ impl Server{
             }
         }
     }
-    fn refresh_scan(&self,mode:crate::observer::Scan,resume:bool)->Result<()>{
+    fn refresh_scan(&self,mode:cloudsync_base::observer::Scan,resume:bool)->Result<()>{
         if let Some(view)=&self.wps_memory{
             let mut memory=self.db.lock().unwrap();let mut seal=view.seal.lock().unwrap();
             view.valid.store(false,std::sync::atomic::Ordering::Release);
-            let observed=view.observe(&self.w).context(crate::index::SharedIndexUnavailable)?;
+            let observed=view.observe(&self.w).context(cloudsync_engine::index::SharedIndexUnavailable)?;
             let fresh=observed.baseline_digest().to_owned();
             if fresh!=*seal{
                 // A changed baseline gets a fresh process-local epoch, never
                 // a fabricated continuation of an owner's durable sync index.
                 let mut next=Index::memory_observation(&self.w.root)?;
                 next.observe_scan(observed.into_entries())?;
-                crate::range_tree::server_summary(&next)?;
+                cloudsync_engine::range_tree::server_summary(&next)?;
                 next.db.execute_batch("PRAGMA query_only=ON;")?;
-                view.verify_seal(&self.w,&fresh).context(crate::index::SharedIndexUnavailable)?;
+                view.verify_seal(&self.w,&fresh).context(cloudsync_engine::index::SharedIndexUnavailable)?;
                 *memory=next;*seal=fresh;
-            }else{view.verify_seal(&self.w,&fresh).context(crate::index::SharedIndexUnavailable)?;}
+            }else{view.verify_seal(&self.w,&fresh).context(cloudsync_engine::index::SharedIndexUnavailable)?;}
             view.valid.store(true,std::sync::atomic::Ordering::Release);
             self.notice.send_replace(memory.seq()?);return Ok(())
         }
@@ -1256,20 +1268,20 @@ impl Server{
         self.w.require_exclusive_owner()?;
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
         #[cfg(windows)] server_replacement_stage::reconcile_projections(&self.w,&db)?;
-        let (mode,cursor)=crate::journal::plan_server(&self.w,&db,mode,resume)?;
+        let (mode,cursor)=cloudsync_engine::journal::plan_server(&self.w,&db,mode,resume)?;
         let scrub=Self::observe_mode(&self.w,&mut db,mode,self.upload_state()?)?;
-        crate::journal::save(&db,cursor.as_ref())?;
+        cloudsync_engine::journal::save(&db,cursor.as_ref())?;
         if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
         if scrub{
             // GC belongs to the exclusive workspace owner, not its media companion.
             // Preserve existing companion recovery, observation and summary.
-            if !self.shared_workspace{crate::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
-            crate::range_tree::summarize(&db.db,crate::range_tree::SERVER)?;
+            if !self.shared_workspace{cloudsync_engine::catalog::prune(&db.db)?;crate::storage::prune_history(&self.w,&db,&self.storage)?;}
+            cloudsync_engine::range_tree::summarize(&db.db,cloudsync_engine::range_tree::SERVER)?;
         }
         drop(db);if scrub&&!self.shared_workspace{self.cleanup_uploads()?;}
         Ok(())
     }
-    fn with_managed_preview_owner(mut self,owner:Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>)->Result<Self>{
+    fn with_managed_preview_owner(mut self,owner:Arc<dyn cloudsync_engine::thumbnail_source::ManagedThumbnailHttpSource>)->Result<Self>{
         ensure!(!self.shared_workspace,"Managed preview owner unavailable");
         check_thumbnail_source_attachment(self.managed_preview.is_some(),self.wps_media.is_some(),true)?;
         owner.check_workspace(&self.w)?;
@@ -1279,21 +1291,12 @@ impl Server{
     pub(crate) fn try_managed_thumbnail_job(&self)->Option<ManagedThumbnailJob>{
         ManagedThumbnailJob::try_new(self.managed_thumbnail_budget.as_ref()?)
     }
-    pub(crate) fn managed_preview_source(&self)->Option<Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>>{
+    #[doc(hidden)] pub fn managed_preview_source(&self)->Option<Arc<dyn cloudsync_engine::thumbnail_source::ManagedThumbnailHttpSource>>{
         self.managed_preview.clone()
     }
-    #[cfg(test)]
-    pub(crate) fn with_test_managed_preview_owner(self,owner:Arc<dyn crate::local_managed_repository::ManagedThumbnailHttpSource>)->Result<Self>{
+    #[cfg(any(test,feature="test-fixtures"))]
+    #[doc(hidden)] pub fn with_test_managed_preview_owner(self,owner:Arc<dyn cloudsync_engine::thumbnail_source::ManagedThumbnailHttpSource>)->Result<Self>{
         self.with_managed_preview_owner(owner)
-    }
-    // Only an already constructed, trusted typed owner may attach. The
-    // caller must retain the returned lifecycle capability for its session.
-    // Normal Server::open and legacy WPS construction remain unchanged.
-    pub(crate) fn with_live_managed_thumbnail_owner<A,W>(self,owner:crate::local_managed_repository::ManagedThumbnailHttpOwner<A,W>)->Result<(Self,crate::local_managed_repository::ManagedThumbnailOwnerLifetime)>
-    where A:crate::local_managed_repository::Authority+Send+'static,W:crate::local_managed_repository::AuthenticatedManagedPreviewWitness+Send+'static{
-        let (source,lifetime)=owner.into_lifetime();
-        let server=self.with_managed_preview_owner(source)?;
-        Ok((server,lifetime))
     }
     pub fn router(&self)->Router{
         Router::new()
@@ -1319,14 +1322,14 @@ impl Server{
         .layer(middleware::from_fn_with_state(self.clone(),authorize))
         .with_state(self.clone())
     }
-    pub async fn run(self,options:crate::listener::ListenOptions,interval:Duration)->Result<()>{
+    pub async fn run(self,options:cloudsync_engine::listener::ListenOptions,interval:Duration)->Result<()>{
         options.validate()?;
         ensure!(!interval.is_zero(),"invalid interval");
         let tcp=if let Some(addr)=&options.tcp{Some(tokio::net::TcpListener::bind(addr).await?)}else{None};
         #[cfg(unix)]
-        let unix=if let Some(path)=&options.unix{Some(crate::listener::bind_socket(path,options.unix_mode,&self.w.root)?)}else{None};
+        let unix=if let Some(path)=&options.unix{Some(cloudsync_engine::listener::bind_socket(path,options.unix_mode,&self.w.root)?)}else{None};
         #[cfg(windows)]
-        let pipe=if let Some(name)=&options.pipe{Some(crate::listener::bind_pipe(name)?)}else{None};
+        let pipe=if let Some(name)=&options.pipe{Some(cloudsync_engine::listener::bind_pipe(name)?)}else{None};
         let (shutdown,_) = watch::channel(false);
         let mut tasks=tokio::task::JoinSet::new();
         let app=self.router();
@@ -1335,7 +1338,7 @@ impl Server{
                 eprintln!("CloudSync listening on {}",listener.local_addr()?);
             }else{println!("CloudSync listening on {}",listener.local_addr()?);}
             let mut stop=shutdown.subscribe();let app=app.clone();
-            tasks.spawn(async move{axum::serve(crate::listener::low_latency(listener),app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
+            tasks.spawn(async move{axum::serve(cloudsync_engine::listener::low_latency(listener),app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
         }
         #[cfg(unix)]
         if let Some((listener,guard))=unix{
@@ -1373,7 +1376,7 @@ impl Server{
                 if media_failures>0&&tokio::time::Instant::now()<media_retry{continue}
                 let guard=s.writes.clone().lock_owned().await;
                 let x=s.clone();let force=last.elapsed()>Duration::from_secs(900);
-                let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(crate::observer::Scan::Full(force));
+                let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(cloudsync_base::observer::Scan::Full(force));
                 match blocking(move||{let _guard=guard;x.refresh_scan(mode,!force)}).await{
                     Ok(())=>{
                         if force{last=std::time::Instant::now();}
@@ -1402,7 +1405,7 @@ impl Server{
             }
         };
         let result=tokio::select!{
-            _=crate::listener::shutdown_signal()=>Ok(()),
+            _=cloudsync_engine::listener::shutdown_signal()=>Ok(()),
             _=parent_closed=>Ok(()),
             _=shared_stop=>Ok(()),
             result=tasks.join_next()=>match result{Some(Ok(v))=>v.map_err(anyhow::Error::from),Some(Err(e))=>Err(e.into()),None=>Ok(())},
@@ -1418,15 +1421,15 @@ impl Server{
         let e=self.read_index(|db|db.entry(path))?;
         ensure!(e.kind=="file"&&e.hash==hash,"version unavailable");
         if let Some(m)=self.manifests.lock().unwrap().get(hash).cloned(){return Ok(m);}
-        let persisted=self.read_index(|db|crate::catalog::manifest_for(&db.db,hash))?;
+        let persisted=self.read_index(|db|cloudsync_engine::catalog::manifest_for(&db.db,hash))?;
         let m=if let Some(m)=persisted{m}else{
             let physical=self.w.path(path)?;
-            let m=match crate::links::read_symlink_strm_for_rel(&self.w.root,path)?{
+            let m=match cloudsync_base::links::read_symlink_strm_for_rel(&self.w.root,path)?{
                 Some((_,_,entry))=>Manifest::for_link(&entry),
                 None=>manifest(cloudsync_transfer_io::file::input(&File::open(physical)?)?)?,
             };
             ensure!(m.hash==hash&&m.size==e.size,"file changed");
-            if !self.shared_workspace{crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;}m
+            if !self.shared_workspace{cloudsync_engine::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;}m
         };
         ensure!(m.hash==hash&&m.size==e.size,"file changed");
         let mut cache=self.manifests.lock().unwrap();remember_file_manifest(&mut cache,&m,DOWNLOAD_MANIFEST_CACHE_ENTRIES,DOWNLOAD_MANIFEST_CACHE_CHUNKS);Ok(m)
@@ -1643,8 +1646,8 @@ impl Server{
             if let (Some(source),Some(src))=(&mut basis,reused.get(&c.hash)){
                 if let Ok(data)=read_verified_chunk(source,src){stage.write_verified_chunk(&self.w,c,&data)?;continue}
             }
-            let sources=crate::catalog::candidates(&self.db.lock().unwrap().db,c)?;
-            if let Some(data)=crate::catalog::reuse_verified(&self.w,c,sources){stage.write_verified_chunk(&self.w,c,&data)?;continue}
+            let sources=cloudsync_engine::catalog::candidates(&self.db.lock().unwrap().db,c)?;
+            if let Some(data)=cloudsync_engine::catalog::reuse_verified(&self.w,c,sources){stage.write_verified_chunk(&self.w,c,&data)?;continue}
             missing.push(i);
         }
         stage.sync(&self.w)?;
@@ -1669,7 +1672,7 @@ impl Server{
         crate::storage::check_live(&db,&self.storage,old.size,u.manifest.size)?;drop(db);
         if old.kind=="file"&&old.same(&u.mutation.entry){
             // No source body, stage, history or duplicate payload.
-            let source=crate::upload_source::StableUploadSource::open(&self.w.path(&u.mutation.path)?)?;
+            let source=cloudsync_base::upload_source::StableUploadSource::open(&self.w.path(&u.mutation.path)?)?;
             ensure!(source.legacy_file_key()==old.file_key,"same-content upload identity differs");
             source.verify_expected_entry(&old)?;
             return Ok(Missing{missing:vec![],committed:None});
@@ -1717,8 +1720,8 @@ impl Server{
             if let (Some(b),Some(src))=(&mut basis,reused.get(&c.hash)){
                 if let Ok(data)=read_verified_chunk(b,src){write_verified_chunk(f,c,&data)?;continue;}
             }
-            let sources=crate::catalog::candidates(&self.db.lock().unwrap().db,c)?;
-            if let Some(data)=crate::catalog::reuse_verified(&self.w,c,sources){write_verified_chunk(f,c,&data)?;continue;}
+            let sources=cloudsync_engine::catalog::candidates(&self.db.lock().unwrap().db,c)?;
+            if let Some(data)=cloudsync_engine::catalog::reuse_verified(&self.w,c,sources){write_verified_chunk(f,c,&data)?;continue;}
             missing.push(i);
         }
         f.set_len(u.manifest.size)?;f.sync_all()?;stage.verify(&self.w)?;sync_dir(&self.w.work)?;
@@ -1837,7 +1840,7 @@ impl Server{
             };
             let p=Pending{apply:Apply{path:m.path.clone(),old:old.clone(),new:m.entry.clone(),
                 stage:format!("native-replacement-v3-{}",m.id),backup:intent.history_leaf_for_projection().into()},mutation:Some(m.clone())};
-            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            cloudsync_engine::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             db.prepare_server_replacement(&p,&intent)?;
             server_replacement_stage::settle(&self.w,&m.id,&m.path,&intent)?;
             let entry=db.finish_server_replacement(&p,&self.w)?;
@@ -1861,7 +1864,7 @@ impl Server{
             let p=Pending{apply:Apply{path:m.path.clone(),old:old.clone(),new:m.entry.clone(),
                 stage:format!("single-stage-v2-{}",m.id),backup:String::new()},mutation:Some(m.clone())};
             let intent=server_single_stage::prepare_new_create(&self.w,&p,&u.manifest,meta.owner.as_ref())?;
-            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            cloudsync_engine::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             db.prepare_server_create(&p,&intent)?;
             server_single_stage::apply_new_create(&self.w,&p,&intent)?;
             let entry=db.finish(&p,self.w.inspect(&m.path,None,true)?,&self.w)?;
@@ -1902,7 +1905,7 @@ impl Server{
             held.verify(&self.w)?;drop(held);
             verify_manifest(&path,&u.manifest)?;
             OpenOptions::new().write(true).open(&path)?.sync_all()?;
-            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            cloudsync_engine::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             self.prepare_independent_upload_publish(&u)?
         }else{String::new()};
         let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
@@ -1983,7 +1986,7 @@ async fn shared_read_only(State(s):State<Server>,req:Request<Body>,next:Next)->R
         }
         let reader=s.clone();
         if blocking(move||reader.read_index(|db|db.seq())).await.is_err(){
-            return (StatusCode::SERVICE_UNAVAILABLE,crate::index::SharedIndexUnavailable.to_string()).into_response();
+            return (StatusCode::SERVICE_UNAVAILABLE,cloudsync_engine::index::SharedIndexUnavailable.to_string()).into_response();
         }
     }
     next.run(req).await
@@ -2003,29 +2006,29 @@ async fn snapshot_page(State(s):State<Server>,Query(q):Query<SnapshotQuery>)->Ap
 async fn changes(State(s):State<Server>,Query(q):Query<ChangesQuery>)->Api<Json<Page>>{blocking(move||s.read_index(|db|db.page(&q.epoch,q.after))).await.map(Json)}
 async fn ranges(State(s):State<Server>)->Api<Json<Ranges>>{blocking(move||s.read_index(|db|if s.shared_workspace{db.shared_ranges_readonly()}else{db.ranges()})).await.map(Json)}
 async fn bucket(State(s):State<Server>,Query(q):Query<BucketQuery>)->Api<Json<Entries>>{blocking(move||s.read_index(|db|db.bucket(&q.epoch,q.seq,q.bucket))).await.map(Json)}
-async fn tree_summary(State(s):State<Server>)->Api<Json<crate::range_tree::TreeSummary>>{
-    blocking(move||s.read_index(|db|if s.shared_workspace{crate::range_tree::server_summary_shared_readonly(db)}else{crate::range_tree::server_summary(db)})).await.map(Json)
+async fn tree_summary(State(s):State<Server>)->Api<Json<cloudsync_engine::range_tree::TreeSummary>>{
+    blocking(move||s.read_index(|db|if s.shared_workspace{cloudsync_engine::range_tree::server_summary_shared_readonly(db)}else{cloudsync_engine::range_tree::server_summary(db)})).await.map(Json)
 }
-async fn tree_branches(State(s):State<Server>,Json(q):Json<crate::range_tree::BranchRequest>)->Api<Json<BTreeMap<u16,String>>>{
-    blocking(move||s.read_index(|db|if s.shared_workspace{crate::range_tree::server_branches_shared_readonly(db,&q)}else{crate::range_tree::server_branches(db,&q)})).await.map(Json)
+async fn tree_branches(State(s):State<Server>,Json(q):Json<cloudsync_engine::range_tree::BranchRequest>)->Api<Json<BTreeMap<u16,String>>>{
+    blocking(move||s.read_index(|db|if s.shared_workspace{cloudsync_engine::range_tree::server_branches_shared_readonly(db,&q)}else{cloudsync_engine::range_tree::server_branches(db,&q)})).await.map(Json)
 }
-async fn tree_entries(State(s):State<Server>,Json(q):Json<crate::range_tree::LeafRequest>)->Api<Json<Entries>>{
-    blocking(move||s.read_index(|db|crate::range_tree::server_entries(db,&q))).await.map(Json)
+async fn tree_entries(State(s):State<Server>,Json(q):Json<cloudsync_engine::range_tree::LeafRequest>)->Api<Json<Entries>>{
+    blocking(move||s.read_index(|db|cloudsync_engine::range_tree::server_entries(db,&q))).await.map(Json)
 }
-async fn sketch(State(s):State<Server>,Query(q):Query<crate::sketch::SketchQuery>)->Api<Response>{
+async fn sketch(State(s):State<Server>,Query(q):Query<cloudsync_engine::sketch::SketchQuery>)->Api<Response>{
     let b=blocking(move||{
-        ensure!(q.count>0&&q.start.checked_add(q.count).is_some_and(|n|n<=crate::sketch::MAX_CELLS),"invalid sketch range");
+        ensure!(q.count>0&&q.start.checked_add(q.count).is_some_and(|n|n<=cloudsync_engine::sketch::MAX_CELLS),"invalid sketch range");
         let mut cache=s.sketch.lock().unwrap();
         s.read_index(|db|{
             ensure!(q.epoch==db.epoch()?&&q.seq==db.seq()?,"snapshot changed");
-            if !cache.as_ref().is_some_and(|c|c.matches(&q)){*cache=Some(crate::sketch::SketchCache::new(db)?);}
+            if !cache.as_ref().is_some_and(|c|c.matches(&q)){*cache=Some(cloudsync_engine::sketch::SketchCache::new(db)?);}
             cache.as_mut().unwrap().get(&q)
         })
     }).await?;
     Ok(([("content-type","application/octet-stream"),("cache-control","no-store")],b).into_response())
 }
-async fn sketch_lookup(State(s):State<Server>,Json(q):Json<crate::sketch::Lookup>)->Api<Json<Entries>>{
-    blocking(move||s.read_index(|db|crate::sketch::lookup(db,q))).await.map(Json)
+async fn sketch_lookup(State(s):State<Server>,Json(q):Json<cloudsync_engine::sketch::Lookup>)->Api<Json<Entries>>{
+    blocking(move||s.read_index(|db|cloudsync_engine::sketch::lookup(db,q))).await.map(Json)
 }
 async fn file_manifest(State(s):State<Server>,Query(q):Query<FileQuery>)->Api<Json<Manifest>>{
     blocking(move||{
@@ -2040,7 +2043,7 @@ async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>,headers:HeaderM
         let (path,e)=s.read_index(|db|db.resolve_file(&q.path,&q.hash,q.object_id.as_deref()))?;
         ensure!(q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
         let physical=s.w.path(&path)?;
-        let b=match crate::links::read_symlink_strm_for_rel(&s.w.root,&path)?{
+        let b=match cloudsync_base::links::read_symlink_strm_for_rel(&s.w.root,&path)?{
             Some((_,text,entry))=>{
                 ensure!(entry.same(&e)&&q.offset==0&&q.len as u64==entry.size&&entry.hash==q.chunk_hash,"link changed or invalid chunk");
                 text
@@ -2075,9 +2078,9 @@ async fn commit(State(s):State<Server>,Json(m):Json<Mutation>)->Api<Json<Entry>>
     }
     blocking(move||{let _guard=guard;s.commit_mutation(m)}).await.map(Json)
 }
-async fn move_entry(State(s):State<Server>,Json(m):Json<crate::moves::MoveRequest>)->Api<Json<crate::moves::MoveReceipt>>{
+async fn move_entry(State(s):State<Server>,Json(m):Json<cloudsync_engine::moves::MoveRequest>)->Api<Json<cloudsync_engine::moves::MoveReceipt>>{
     let guard=s.writes.clone().lock_owned().await;
-    crate::moves::validate_paths(&m.source,&m.destination).map_err(bad)?;
+    cloudsync_engine::moves::validate_paths(&m.source,&m.destination).map_err(bad)?;
     for name in [&m.source,&m.destination]{
         let p=format!("/{}",name.split('/').map(url_component).collect::<Vec<_>>().join("/"));
         let p=DavPath::new(&p).map_err(|_|bad("invalid move path"))?;
@@ -2085,7 +2088,7 @@ async fn move_entry(State(s):State<Server>,Json(m):Json<crate::moves::MoveReques
     }
     blocking(move||{
         let _guard=guard;let mut db=s.db.lock().unwrap();db.recover(&s.w)?;
-        let r=crate::moves::execute(&s.w,&mut db,m)?;
+        let r=cloudsync_engine::moves::execute(&s.w,&mut db,m)?;
         s.notice.send_replace(db.seq()?);Ok(r)
     }).await.map(Json)
 }
@@ -2102,14 +2105,14 @@ async fn history_list(State(s):State<Server>,Query(q):Query<HistoryQuery>)->Api<
 async fn storage_usage(State(s):State<Server>)->Api<Json<crate::storage::Usage>>{
     blocking(move||s.read_index(|db|crate::storage::usage(&s.w,db))).await.map(Json)
 }
-async fn remote_storage_usage(State(s):State<Server>)->Api<Json<crate::vfs_mount::capacity::UsageReport>>{
+async fn remote_storage_usage(State(s):State<Server>)->Api<Json<cloudsync_engine::usage_report::UsageReport>>{
     blocking(move||{
         s.w.verify()?;
         let workspace_bytes={
             let db=s.db.lock().unwrap();
             crate::storage::live(&db).ok()
         };
-        Ok(crate::vfs_mount::capacity::report_server_volume(&s.w.root,workspace_bytes))
+        Ok(cloudsync_engine::usage_report::report_server_volume(&s.w.root,workspace_bytes))
     }).await.map(Json)
 }
 async fn history_file(State(s):State<Server>,Query(q):Query<HistoryFileQuery>)->Api<Response>{
@@ -2192,7 +2195,7 @@ async fn dav_remove_empty_collection(s:Server,name:String)->Response{
         // exact point makes remove_dir fail; both old and new data stay intact.
         match fs::remove_dir(&dest){
             Ok(())=>{
-                work.refresh_scan(crate::observer::Scan::Paths(BTreeMap::from([(name,true)])),true)?;
+                work.refresh_scan(cloudsync_base::observer::Scan::Paths(BTreeMap::from([(name,true)])),true)?;
                 Ok(StatusCode::NO_CONTENT)
             },
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(StatusCode::NO_CONTENT),
@@ -2292,7 +2295,7 @@ async fn dav(State(s):State<Server>,req:Request<Body>)->Response{
         if advertise{res.headers_mut().insert("x-cloudsync-empty-collection",axum::http::HeaderValue::from_static("1"));}
         if writable{
             let v=s.clone();
-            if let Err(e)=blocking(move||{let _guard=guard;v.refresh_scan(crate::observer::Scan::Paths(paths),true)}).await{eprintln!("WebDAV observation: {}",e.1);}
+            if let Err(e)=blocking(move||{let _guard=guard;v.refresh_scan(cloudsync_base::observer::Scan::Paths(paths),true)}).await{eprintln!("WebDAV observation: {}",e.1);}
         }
         res
     });
@@ -2324,7 +2327,7 @@ mod startup_tests{
         loop{
             while events.try_recv().is_ok(){}
             let scan=observer.take(false);
-            if !matches!(scan,crate::observer::Scan::Unchanged){
+            if !matches!(scan,cloudsync_base::observer::Scan::Unchanged){
                 server.refresh_scan(scan,false).unwrap();
                 if server.db.lock().unwrap().entry("after.txt").unwrap().exists(){break}
             }
@@ -2347,7 +2350,7 @@ fn ordinary_index_pragmas_and_reopen_preserve_committed_receipt_history(){
     let new=b"ordinary current index fixture";
     let neighbor=b"ordinary unchanged neighbor";
     #[cfg(windows)]
-    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    cloudsync_base::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
     #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old).unwrap();
     fs::write(root.join("neighbor.bin"),neighbor).unwrap();
@@ -2428,7 +2431,7 @@ fn upload_description_private_write_failure_preserves_owned_resume_and_existing_
     fs::create_dir(&root).unwrap();
     let old=b"ordinary old descriptor fixture";let new=b"ordinary new descriptor fixture";
     #[cfg(windows)]
-    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    cloudsync_base::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
     #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old).unwrap();
     let owner=Server::open(&root,&state,"isolated-upload-description-fixture".into()).unwrap();
@@ -2482,7 +2485,7 @@ fn independent_upload_publish_fault_windows_retain_original_and_refuse_replay(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
         #[cfg(windows)]
-        crate::managed_local_security::fixture_create_owned_server_publish_import(&t,b"before").unwrap();
+        cloudsync_base::managed_local_security::fixture_create_owned_server_publish_import(&t,b"before").unwrap();
         #[cfg(not(windows))]
         fs::write(root.join("item.bin"),b"before").unwrap();
         fs::write(root.join("neighbor.bin"),b"neighbor").unwrap();
@@ -2570,7 +2573,7 @@ fn committed_upload_cleanup_keeps_description_until_data_is_cleared(){
     fs::create_dir(&root).unwrap();
     let old=b"ordinary committed old";let new=b"ordinary committed new fixture";
     #[cfg(windows)]
-    crate::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
+    cloudsync_base::managed_local_security::fixture_create_owned_server_import(&t,old).unwrap();
     #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old).unwrap();
     let owner=Server::open(&root,&state,"isolated-committed-cleanup-fixture".into()).unwrap();
@@ -2652,7 +2655,7 @@ mod native_restore_bounded_stage_tests{
 #[cfg(all(test,windows))]
 mod restore_stage_owned_cleanup_candidate_tests {
     use super::*;
-    use crate::managed_local_security as security;
+    use cloudsync_base::managed_local_security as security;
     use std::io::{self,Cursor};
     #[derive(Debug,PartialEq,Eq)]
     enum Qualification { Prepared,FailedCleared,FailedRetained }
@@ -2661,7 +2664,7 @@ mod restore_stage_owned_cleanup_candidate_tests {
         w.verify()?;
         ensure!(leaf.strip_prefix("restore-").is_some_and(|id|id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())),"invalid synthetic stage leaf");
         let path=w.work.join(leaf);
-        let _parent=crate::model::ordinary_directory_lease(&w.work)?;
+        let _parent=cloudsync_base::model::ordinary_directory_lease(&w.work)?;
         let mut stage=security::open_move_locked(&path,true)?; // CREATE_NEW; no share, exact owned DELETE access
         let identity=security::locked_id(&stage)?;
         let prepared=(||->Result<()>{
@@ -2726,7 +2729,7 @@ fn restore_prejournal_production_copy_uses_optional_exact_disposition()->Result<
     // Probe the exact qualified capability on an independent new owned leaf.
     // This test is not a claim that every supported filesystem grants DELETE.
     let probe=w.work.join(format!("restore-{:032x}",2));
-    let (file,proof)=crate::managed_local_security::try_create_restore_stage(&w,&probe).context("owned NTFS test capability")?;
+    let (file,proof)=cloudsync_base::managed_local_security::try_create_restore_stage(&w,&probe).context("owned NTFS test capability")?;
     let proof=proof.context("owned NTFS stage identity")?;
     proof.clear_failed_copy(&w,&file)?;drop(file);drop(proof);
     assert!(!probe.exists());
@@ -3161,7 +3164,7 @@ fn ordinary_pending_history_metadata_collision_prevents_acknowledgement()->Resul
         let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
         let before=b"owned prior history metadata";let desired=b"owned new history metadata";
         #[cfg(windows)]
-        crate::managed_local_security::fixture_create_owned_server_import(&t,before)?;
+        cloudsync_base::managed_local_security::fixture_create_owned_server_import(&t,before)?;
         #[cfg(not(windows))]
         fs::write(root.join("item.bin"),before)?;
         let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");
@@ -3216,7 +3219,7 @@ fn ordinary_pending_history_metadata_collision_prevents_acknowledgement()->Resul
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_server_fresh_tombstone_preserves_owned_history_and_collision()->Result<()>{
-    use crate::managed_local_security as security;
+    use cloudsync_base::managed_local_security as security;
     use std::io::Write;
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
     for collision in [false,true]{
@@ -3274,7 +3277,7 @@ fn ordinary_server_fresh_tombstone_preserves_owned_history_and_collision()->Resu
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_server_fresh_private_history_preserves_owned_old_and_collision()->Result<()>{
-    use crate::managed_local_security as security;
+    use cloudsync_base::managed_local_security as security;
     use std::io::{Read,Write};
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
     // Test the dedicated new-file wrapper with a genuinely private same
@@ -3355,7 +3358,7 @@ fn ordinary_server_fresh_private_history_preserves_owned_old_and_collision()->Re
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>{
-    use crate::managed_local_security as security;
+    use cloudsync_base::managed_local_security as security;
     use std::io::Read;
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
     let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
@@ -3409,7 +3412,7 @@ fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original()->Result<()>{
-    use crate::managed_local_security as security;
+    use cloudsync_base::managed_local_security as security;
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
     let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
     let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
@@ -3518,7 +3521,7 @@ fn ordinary_server_tagged_restore_corrupt_stage_retains_pending_and_original()->
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_server_tagged_restore_restart_before_private_history()->Result<()>{
-    use crate::managed_local_security as security;
+    use cloudsync_base::managed_local_security as security;
     use std::io::Read;
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
     let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
@@ -3635,7 +3638,7 @@ fn ordinary_server_tagged_restore_restart_before_private_history()->Result<()>{
 #[cfg(all(test,windows))]
 #[test]
 fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Result<()>{
-    use crate::managed_local_security as secure;
+    use cloudsync_base::managed_local_security as secure;
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
     let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
     let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
@@ -3677,7 +3680,7 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
     // original, if that native ACL qualification failure exists.
     let mut legacy_refusal_exercised=false;
     if !ordinary_qualified{
-        let manifest=crate::model::manifest(&payload[..])?;
+        let manifest=cloudsync_base::model::manifest(&payload[..])?;
         let m=Mutation{id:digest(b"owned legacy stage refusal"),path:"legacy.bin".into(),epoch:u.mutation.epoch.clone(),basis:0,entry:manifest.entry()};
         let legacy=Upload{mutation:m.clone(),manifest};
         let stage=server.upload_path(&m.id)?;let dest=server.upload_publish_path(&m.id)?;
@@ -3864,7 +3867,7 @@ fn ordinary_quota_accounting_mismatch_rejects_before_reservation()->Result<()>{
     fs::create_dir(&root)?;
     let old=b"existing ordinary version";
     #[cfg(windows)]
-    crate::managed_local_security::fixture_create_owned_server_import(&t,old)?;
+    cloudsync_base::managed_local_security::fixture_create_owned_server_import(&t,old)?;
     #[cfg(not(windows))]
     fs::write(root.join("item.bin"),old)?;
     let neighbor=root.join("neighbor.bin");fs::write(&neighbor,b"keep")?;
@@ -3925,16 +3928,16 @@ fn server_v2_absent_create_commit_and_fault_recovery_never_copy_or_adopt()->Resu
         let original=server.upload_path(&m.id)?;
         let candidate=server.upload_publish_path(&m.id)?;
         let target=root.join("new.bin");
-        let physical=crate::managed_local_security::identity(&original,false)?;
-        let acl=crate::managed_local_security::acl_fingerprint(&original)?;
+        let physical=cloudsync_base::managed_local_security::identity(&original,false)?;
+        let acl=cloudsync_base::managed_local_security::acl_fingerprint(&original)?;
         if mode==0{
             let committed=server.commit_mutation(m.clone())?;
             let db=server.db.lock().unwrap();
             assert_eq!(db.receipt(&m)?,Some(committed));assert!(db.server_create_receipt(&m.id)?);
             assert!(db.pending()?.is_none());assert_eq!(db.seq()?,seq+1);
             assert!(!original.exists()&&!candidate.exists());
-            assert_eq!(crate::managed_local_security::identity(&target,false)?,physical);
-            assert_eq!(crate::managed_local_security::acl_fingerprint(&target)?,acl);
+            assert_eq!(cloudsync_base::managed_local_security::identity(&target,false)?,physical);
+            assert_eq!(cloudsync_base::managed_local_security::acl_fingerprint(&target)?,acl);
             assert_eq!(fs::read(&target)?,desired);
             continue
         }
@@ -3950,19 +3953,19 @@ fn server_v2_absent_create_commit_and_fault_recovery_never_copy_or_adopt()->Resu
         if mode==2{
             server_single_stage::apply_new_create(&server.w,&p,&intent)?;
             assert!(!original.exists()&&!candidate.exists());
-            assert_eq!(crate::managed_local_security::identity(&target,false)?,physical);
+            assert_eq!(cloudsync_base::managed_local_security::identity(&target,false)?,physical);
         }
         if mode==3{
             // Same bytes at a different physical generation cannot authorize
             // a receipt or overwrite. The original upload stays present.
-            crate::managed_local_security::fixture_write_owned_file(&target,desired)?;
-            let foreign=crate::managed_local_security::identity(&target,false)?;
+            cloudsync_base::managed_local_security::fixture_write_owned_file(&target,desired)?;
+            let foreign=cloudsync_base::managed_local_security::identity(&target,false)?;
             assert_ne!(foreign,physical);
             let mut db=server.db.lock().unwrap();
             assert!(db.recover(&server.w).is_err());
             assert!(db.pending()?.is_some());assert!(db.receipt(&m)?.is_none());
-            assert_eq!(crate::managed_local_security::identity(&target,false)?,foreign);
-            assert_eq!(crate::managed_local_security::identity(&original,false)?,physical);
+            assert_eq!(cloudsync_base::managed_local_security::identity(&target,false)?,foreign);
+            assert_eq!(cloudsync_base::managed_local_security::identity(&original,false)?,physical);
             assert_eq!(fs::read(&original)?,desired);assert!(!candidate.exists());
             continue
         }
@@ -3973,8 +3976,8 @@ fn server_v2_absent_create_commit_and_fault_recovery_never_copy_or_adopt()->Resu
         let db=reopened.db.lock().unwrap();
         assert!(db.pending()?.is_none());assert!(db.receipt(&m)?.is_some());assert!(db.server_create_receipt(&m.id)?);
         assert_eq!(db.seq()?,seq+1);assert!(!original.exists()&&!candidate.exists());
-        assert_eq!(crate::managed_local_security::identity(&target,false)?,physical);
-        assert_eq!(crate::managed_local_security::acl_fingerprint(&target)?,acl);
+        assert_eq!(cloudsync_base::managed_local_security::identity(&target,false)?,physical);
+        assert_eq!(cloudsync_base::managed_local_security::acl_fingerprint(&target)?,acl);
         assert_eq!(fs::read(&target)?,desired);
     }
     Ok(())
@@ -4010,13 +4013,13 @@ fn server_v2_fresh_create_64mib_exact_quota_same_inode()->Result<()>{
     }
     drop(client);
     let stage=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
-    let id=crate::managed_local_security::identity(&stage,false)?;
-    let acl=crate::managed_local_security::acl_fingerprint(&stage)?;
+    let id=cloudsync_base::managed_local_security::identity(&stage,false)?;
+    let acl=cloudsync_base::managed_local_security::acl_fingerprint(&stage)?;
     let ack=server.commit_mutation(m.clone())?;
     assert_eq!(ack.hash,u.manifest.hash);
     let target=root.join("new.bin");
-    assert_eq!(crate::managed_local_security::identity(&target,false)?,id);
-    assert_eq!(crate::managed_local_security::acl_fingerprint(&target)?,acl);
+    assert_eq!(cloudsync_base::managed_local_security::identity(&target,false)?,id);
+    assert_eq!(cloudsync_base::managed_local_security::acl_fingerprint(&target)?,acl);
     verify_manifest(&target,&u.manifest)?;
     assert!(!stage.exists()&&!candidate.exists());
     let db=server.db.lock().unwrap();
@@ -4091,7 +4094,7 @@ fn server_v3_live_prepare_chunk_commit_512mib_keeps_exact_native_inodes()->Resul
     let old_block=vec![0x29;MAX_CHUNK];
     for _ in 0..512{old_writer.write_all(&old_block)?;}
     old_writer.sync_all()?;drop(old_writer);
-    let prior=crate::managed_local_security::full_file_identity_handle(&File::open(&active)?)?;
+    let prior=cloudsync_base::managed_local_security::full_file_identity_handle(&File::open(&active)?)?;
     let policy=crate::storage::Policy{staging_bytes:(512*MAX_CHUNK) as u64,..Default::default()};
     let server=Server::open_with_policy(&root,&state,"owned-server-v3-live-fixture".into(),policy)?;
     let(epoch,old)={let db=server.db.lock().unwrap();(db.epoch()?,db.entry("item.bin")?)};
@@ -4104,21 +4107,21 @@ fn server_v3_live_prepare_chunk_commit_512mib_keeps_exact_native_inodes()->Resul
     let missing=server.prepare_upload(upload.clone())?;
     assert_eq!(missing.missing.len(),512);
     let stage=root.join(format!(".cloudsync-localapply-stage-{}.tmp",mutation.id));
-    let native=crate::managed_local_security::full_file_identity_handle(&File::open(&stage)?)?;
+    let native=cloudsync_base::managed_local_security::full_file_identity_handle(&File::open(&stage)?)?;
     assert_ne!(native,prior);
     assert!(!server.upload_path(&mutation.id)?.exists());assert!(!server.upload_publish_path(&mutation.id)?.exists());
     assert_eq!(crate::storage::staging(&server.w)?,manifest.size);
     for i in &missing.missing[..3]{server.accept_chunk(&mutation.id,*i,&block,false)?;}
     let missing=server.prepare_upload(upload)?;
     assert_eq!(missing.missing.len(),509);
-    assert_eq!(crate::managed_local_security::full_file_identity_handle(&File::open(&stage)?)?,native);
+    assert_eq!(cloudsync_base::managed_local_security::full_file_identity_handle(&File::open(&stage)?)?,native);
     for i in missing.missing{server.accept_chunk(&mutation.id,i,&block,false)?;}
     let result=server.commit_mutation(mutation.clone())?;
     assert_eq!(result.hash,manifest.hash);
-    assert_eq!(crate::managed_local_security::full_file_identity_handle(&File::open(&active)?)?,native);
+    assert_eq!(cloudsync_base::managed_local_security::full_file_identity_handle(&File::open(&active)?)?,native);
     let history=crate::storage::list(&server.db.lock().unwrap(),Some("item.bin"),None,10)?;
     assert_eq!(history.len(),1);
-    assert_eq!(crate::managed_local_security::full_file_identity_handle(&File::open(server.w.work.join(format!("retired-{}",history[0].id)))?)?,prior);
+    assert_eq!(cloudsync_base::managed_local_security::full_file_identity_handle(&File::open(server.w.work.join(format!("retired-{}",history[0].id)))?)?,prior);
     assert!(!stage.exists());assert!(!server.upload_path(&mutation.id)?.exists());assert!(!server.upload_publish_path(&mutation.id)?.exists());
     assert_eq!(crate::storage::staging(&server.w)?,0);
     assert_eq!(server.commit_mutation(mutation)?.hash,manifest.hash);
@@ -4265,7 +4268,7 @@ fn server_unix_single_stage_real_restart_before_and_after_rename_and_foreign_hol
             let p=Pending{apply:Apply{path:"item.bin".into(),old,new:u.mutation.entry.clone(),
                 stage:format!("single-stage-v2-{}",u.mutation.id),backup:String::new()},mutation:Some(u.mutation.clone())};
             let intent=server_single_stage::prepare_new_create(&server.w,&p,&u.manifest,metadata.owner.as_ref())?;
-            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            cloudsync_engine::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             db.prepare_server_create(&p,&intent)?;
             if mode==1{server_single_stage::apply_new_create(&server.w,&p,&intent)?;}
             if mode>=3{

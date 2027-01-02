@@ -8,7 +8,7 @@ type Interrupt<'a> = Option<&'a (dyn Fn() -> bool + Sync)>;
 /// independent per-chunk hashes are not a complete ordered logical BLAKE3
 /// receipt. Verify actual current complete source before dispatching commit.
 /// Known prior committed results bypass this helper in finish_push.
-fn dispatch_verified_source<T>(source:Option<&crate::upload_source::StableUploadSource>,
+fn dispatch_verified_source<T>(source:Option<&cloudsync_base::upload_source::StableUploadSource>,
     expected:&Entry,dispatch:impl FnOnce()->Result<T>)->Result<T>{
     if let Some(source)=source{source.verify_expected_entry(expected)?;}
     dispatch()
@@ -20,7 +20,7 @@ enum Plan {
         m: Mutation,
         source: PathBuf,
         projected: Option<Vec<u8>>,
-        held: Option<crate::upload_source::StableUploadSource>,
+        held: Option<cloudsync_base::upload_source::StableUploadSource>,
         mf: Manifest,
         missing: Vec<usize>,
         cloud_batch: Option<Arc<CloudTransferBatch>>,
@@ -36,7 +36,7 @@ enum Plan {
     },
     #[cfg(windows)]
     ReceiveNativeReplace {
-        prepared: crate::model::native_client_replacement::PreparedClientStage,
+        prepared: cloudsync_base::model::native_client_replacement::PreparedClientStage,
         mf: Manifest,
         missing: Vec<usize>,
         target_path: Option<PathBuf>,
@@ -280,16 +280,16 @@ impl Client {
             return Ok(Plan::Metadata(m));
         }
         let physical = self.w.path(source)?;
-        let link = crate::links::read_symlink_strm_for_rel(&self.w.root, source)?;
+        let link = cloudsync_base::links::read_symlink_strm_for_rel(&self.w.root, source)?;
         let source = physical;
         check_watch_interrupt(interrupt)?;
         let (mf, projected, held) = match link {
             Some((_, bytes, entry)) => (Manifest::for_link(&entry), Some(bytes), None),
             None => {
-                let held=crate::upload_source::StableUploadSource::open_workspace(&source,&self.w.root,
-                    crate::upload_source::WorkspaceSourcePolicy{resident_cloud:self.cloud.is_some(),approved_hardlinks:true})?;
+                let held=cloudsync_base::upload_source::StableUploadSource::open_workspace(&source,&self.w.root,
+                    cloudsync_base::upload_source::WorkspaceSourcePolicy{resident_cloud:self.cloud.is_some(),approved_hardlinks:true})?;
                 ensure!(held.len()==e.size,"local file changed");
-                let mf = match crate::catalog::manifest_for(&self.db.db, &e.hash)? {
+                let mf = match cloudsync_engine::catalog::manifest_for(&self.db.db, &e.hash)? {
                     Some(m) => m,
                     None => manifest(cloudsync_transfer_io::file::input(&held.open_reader()?)?)?,
                 };
@@ -298,7 +298,7 @@ impl Client {
             }
         };
         ensure!(mf.entry().same(e), "local file changed");
-        crate::catalog::store(&self.db.db, std::slice::from_ref(&mf))?;
+        cloudsync_engine::catalog::store(&self.db.db, std::slice::from_ref(&mf))?;
         check_watch_interrupt(interrupt)?;
         let missing: Missing = self.post(
             "/v1/upload",
@@ -354,7 +354,7 @@ impl Client {
     #[cfg(windows)]
     fn reconcile_client_replacement_projections(&self) -> Result<usize> {
         let has_pending = self.db.pending()?.is_some();
-        crate::model::native_client_replacement::reconcile_committed_projections(
+        cloudsync_base::model::native_client_replacement::reconcile_committed_projections(
             &self.w,
             has_pending,
             |history_id, basis| match crate::storage::version(&self.db, history_id) {
@@ -370,7 +370,7 @@ impl Client {
     fn discard_unpublished_plan(&self, plan: Plan) -> Result<()> {
         #[cfg(windows)]
         if let Plan::ReceiveNativeReplace { prepared, .. } = plan {
-            return crate::model::native_client_replacement::discard_unpublished(&self.w, prepared);
+            return cloudsync_base::model::native_client_replacement::discard_unpublished(&self.w, prepared);
         }
         #[cfg(not(windows))]
         let _ = plan;
@@ -415,14 +415,14 @@ impl Client {
                         .w
                         .path(p)
                         .ok()
-                        .is_some_and(|tp| crate::cloud::is_placeholder(&tp)));
+                        .is_some_and(|tp| cloudsync_engine::cloud::is_placeholder(&tp)));
             if replace_existing_ordinary {
                 // Single-inode Windows fast path: reserve & bind the final
                 // candidate directly in TargetParent under the shared state.db
                 // ReplacementJournal. Qualification failures (cross-volume,
                 // reparse, wrong ACL/owner, Busy/DELETE-denied, pending
                 // overlap) HOLD explicitly without falling back to full copy.
-                let prepared = crate::model::native_client_replacement::prepare_candidate(
+                let prepared = cloudsync_base::model::native_client_replacement::prepare_candidate(
                     &self.w,
                     p,
                     l,
@@ -434,7 +434,7 @@ impl Client {
                     check_watch_interrupt(interrupt)?;
                     let path = self.w.path(p)?;
                     let mut local = {
-                        let m = match crate::catalog::manifest_for(&self.db.db, &l.hash)? {
+                        let m = match cloudsync_engine::catalog::manifest_for(&self.db.db, &l.hash)? {
                             Some(m) => m,
                             None => manifest(cloudsync_transfer_io::file::input(&File::open(
                                 &path,
@@ -461,8 +461,8 @@ impl Client {
                                 return Ok(());
                             }
                         }
-                        let sources = crate::catalog::candidates(&self.db.db, c)?;
-                        if let Some(data) = crate::catalog::reuse_verified(&self.w, c, sources) {
+                        let sources = cloudsync_engine::catalog::candidates(&self.db.db, c)?;
+                        if let Some(data) = cloudsync_engine::catalog::reuse_verified(&self.w, c, sources) {
                             prepared
                                 .exclusive
                                 .writer_at(c.offset)
@@ -480,7 +480,7 @@ impl Client {
                 let missing = match populate {
                     Ok(m) => m,
                     Err(err) => {
-                        let _ = crate::model::native_client_replacement::discard_unpublished(
+                        let _ = cloudsync_base::model::native_client_replacement::discard_unpublished(
                             &self.w, prepared,
                         );
                         return Err(err);
@@ -506,7 +506,7 @@ impl Client {
         }
         let stage = format!("download-{}", digest(format!("{p}\0{}", e.hash).as_bytes()));
         #[cfg(windows)]
-        let mut out = crate::managed_local_security::open_native_download_stage(
+        let mut out = cloudsync_base::managed_local_security::open_native_download_stage(
             &self.w,
             &self.w.work.join(&stage),
         )?;
@@ -516,7 +516,7 @@ impl Client {
         check_watch_interrupt(interrupt)?;
         let mut local = if l.kind == "file" {
             let path = self.w.path(p)?;
-            let m = match crate::catalog::manifest_for(&self.db.db, &l.hash)? {
+            let m = match cloudsync_engine::catalog::manifest_for(&self.db.db, &l.hash)? {
                 Some(m) => m,
                 None => manifest(cloudsync_transfer_io::file::input(&File::open(&path)?)?)?,
             };
@@ -542,8 +542,8 @@ impl Client {
                     return Ok(());
                 }
             }
-            let sources = crate::catalog::candidates(&self.db.db, c)?;
-            if let Some(data) = crate::catalog::reuse_verified(&self.w, c, sources) {
+            let sources = cloudsync_engine::catalog::candidates(&self.db.db, c)?;
+            if let Some(data) = cloudsync_engine::catalog::reuse_verified(&self.w, c, sources) {
                 write_verified_chunk(&mut out, c, &data)?;
                 return Ok(());
             }
@@ -578,7 +578,7 @@ impl Client {
         match plan {
             Plan::Receive { stage, mf, out, .. } => {
                 drop(out);
-                crate::catalog::store(&self.db.db, std::slice::from_ref(&mf))?;
+                cloudsync_engine::catalog::store(&self.db.db, std::slice::from_ref(&mf))?;
                 sync_dir(&self.w.work)?;
                 check_watch_interrupt(interrupt)?;
                 Ok(stage)
@@ -586,16 +586,16 @@ impl Client {
             #[cfg(windows)]
             Plan::ReceiveNativeReplace { prepared, mf, .. } => {
                 if interrupt.is_some_and(|f| f()) {
-                    let _ = crate::model::native_client_replacement::discard_unpublished(
+                    let _ = cloudsync_base::model::native_client_replacement::discard_unpublished(
                         &self.w, prepared,
                     );
                     return Err(WatchInterrupted.into());
                 }
                 let (stage_token, _intent) =
-                    crate::model::native_client_replacement::seal_candidate(
+                    cloudsync_base::model::native_client_replacement::seal_candidate(
                         &self.w, prepared, &mf,
                     )?;
-                crate::catalog::store(&self.db.db, std::slice::from_ref(&mf))?;
+                cloudsync_engine::catalog::store(&self.db.db, std::slice::from_ref(&mf))?;
                 sync_dir(&self.w.work)?;
                 check_watch_interrupt(interrupt)?;
                 Ok(stage_token)
@@ -661,7 +661,7 @@ impl Client {
             // Unix user directories cannot prove OS-enforced atomic target CAS
             // or writer/mmap isolation and remain PARTIAL/HOLD until validated
             // on real Linux/macOS runtimes.
-            use crate::model::unix_native_retirement::{
+            use cloudsync_base::model::unix_native_retirement::{
                 qualify_unix_in_place_retirement, UnixOverwriteHoldError,
                 UnixOverwriteQualification, UnixTargetIsolation,
             };
@@ -689,10 +689,10 @@ impl Client {
     ) -> Result<()> {
         check_watch_interrupt(interrupt)?;
         #[cfg(windows)]
-        if let Some(op_id) = crate::history_id::native_client_replacement_op(&stage) {
+        if let Some(op_id) = cloudsync_base::history_id::native_client_replacement_op(&stage) {
             let op_id = op_id.to_owned();
             let (basis, _intent, _phase) =
-                crate::model::native_client_replacement::load_prepared_basis_and_intent(
+                cloudsync_base::model::native_client_replacement::load_prepared_basis_and_intent(
                     &self.w, &op_id, p,
                 )?;
             ensure!(
@@ -739,7 +739,7 @@ impl Client {
                 hold.previous(),
             ))?);
             drop(hold);
-            crate::model::native_client_replacement::mark_projected_and_finalize(
+            cloudsync_base::model::native_client_replacement::mark_projected_and_finalize(
                 &self.w,
                 &op_id,
                 p,
@@ -812,7 +812,7 @@ impl Client {
     // row's old index and preconditions are captured on the pass thread.
     pub(super) fn transfer_window(
         &mut self,
-        rows: &[(String, Option<crate::reconcile::Side>)],
+        rows: &[(String, Option<cloudsync_base::reconcile::Side>)],
         epoch: &str,
         seq: u64,
         advisory: Option<&client_native_progress::PassGuard>,
@@ -830,7 +830,7 @@ impl Client {
             if side.is_some() || self.exclusions.excludes(p) || interrupt.is_some_and(|f| f()) {
                 break;
             }
-            let (state, local) = crate::clientdb::path_state(&self.db, epoch, seq, p)?;
+            let (state, local) = cloudsync_engine::clientdb::path_state(&self.db, epoch, seq, p)?;
             let base = state.base.get(p).cloned().unwrap_or_default();
             let remote = state.remote.get(p).cloned().unwrap_or_default();
             if local.same(&remote)
@@ -952,7 +952,7 @@ fn actual_same_native_stamp_mmap_no_body_commit_never_dispatches()->Result<()>{
  unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'B',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture initial flush");}
  b.fill(b'B');let mut h=blake3::Hasher::new();for _ in 0..64{h.update(&b);}
  let expected=Entry{kind:"file".into(),size:LEN as u64,hash:h.finalize().to_hex().to_string(),..Default::default()};
- let source=crate::upload_source::StableUploadSource::open_workspace(&path,d.path(),crate::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?;
+ let source=cloudsync_base::upload_source::StableUploadSource::open_workspace(&path,d.path(),cloudsync_base::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?;
  let before=fs::metadata(&path)?.modified()?;
  let listener=TcpListener::bind("127.0.0.1:0")?;listener.set_nonblocking(true)?;let addr=listener.local_addr()?;
  let mut sent=0u32;
@@ -974,12 +974,12 @@ fn actual_same_native_stamp_mmap_no_body_commit_never_dispatches()->Result<()>{
 #[cfg(all(windows, test))]
 mod out20_single_inode_tests {
     use super::*;
-    use crate::managed_local_security as security;
-    use crate::model::native_client_replacement::{
+    use cloudsync_base::managed_local_security as security;
+    use cloudsync_base::model::native_client_replacement::{
         self, ClientReplacementHoldError, ClientReplacementHoldReason,
     };
-    use crate::native_replacement::{NativeReplacementIntent, NativeReplacementReceipt};
-    use crate::native_replacement_journal::Phase;
+    use cloudsync_base::native_replacement::{NativeReplacementIntent, NativeReplacementReceipt};
+    use cloudsync_base::native_replacement_journal::Phase;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1139,7 +1139,7 @@ mod out20_single_inode_tests {
         target: &str,
     ) -> Result<Vec<(String, Phase, NativeReplacementReceipt)>> {
         let scope = native_client_replacement::scope(w)?;
-        let conn = crate::workspace_policy_state::open_owned_workspace_state(w, false)?
+        let conn = cloudsync_engine::workspace_policy_state::open_owned_workspace_state(w, false)?
             .context("shared state.db missing")?;
         let mut stmt = conn.prepare(
             "SELECT op FROM native_replacement_intent WHERE scope=?1 AND target=?2 ORDER BY op",
@@ -1148,7 +1148,7 @@ mod out20_single_inode_tests {
             .query_map(rusqlite::params![scope, target], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
-        let journal = crate::native_replacement_journal::ReplacementJournal::open_existing_module(
+        let journal = cloudsync_base::native_replacement_journal::ReplacementJournal::open_existing_module(
             conn, &scope,
         )?
         .context("replacement journal module missing")?;
@@ -1515,7 +1515,7 @@ mod out20_single_inode_tests {
             let stage_token = client.finish_download(plan, None)?;
             let (basis, _, _) = native_client_replacement::load_prepared_basis_and_intent(
                 &client.w,
-                crate::history_id::native_client_replacement_op(&stage_token).unwrap(),
+                cloudsync_base::history_id::native_client_replacement_op(&stage_token).unwrap(),
                 "item.bin",
             )?;
             let op_apply = Apply {
@@ -1537,7 +1537,7 @@ mod out20_single_inode_tests {
             reader_across_move.read_to_end(&mut moved_buf)?;
             assert_eq!(moved_buf, b"old1", "concurrent reader lost bytes across single-inode move");
             drop(reader_across_move);
-            let op_id = crate::history_id::native_client_replacement_op(&op_apply.stage).unwrap();
+            let op_id = cloudsync_base::history_id::native_client_replacement_op(&op_apply.stage).unwrap();
             let proj = digest(b"out20-concurrent-reader-proj");
             native_client_replacement::mark_projected_and_finalize(
                 &client.w, op_id, "item.bin", &receipt, &proj, false,
@@ -1872,7 +1872,7 @@ mod out20_single_inode_tests {
             .context("competing replacement during Phase -1 must HOLD")?;
             assert!(
                 overlap
-                    .downcast_ref::<crate::native_replacement_journal::PendingReplacementOverlap>()
+                    .downcast_ref::<cloudsync_base::native_replacement_journal::PendingReplacementOverlap>()
                     .is_some(),
                 "expected PendingReplacementOverlap, got {overlap:#}"
             );

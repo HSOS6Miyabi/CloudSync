@@ -1,14 +1,17 @@
-use crate::{cloud::Provider,index::*,model::*,server::{Missing,Upload},observer::{Observer,Scan},transfer};
+use cloudsync_engine::{cloud::Provider,index::*};
+use cloudsync_base::{model::*,observer::{Observer,Scan},transfer};
+use crate::server::{Missing,Upload};
 use anyhow::{ensure,Context,Result};
-use crate::transfer::explorer::{display as display_transfer, DisplayPhase};
+use cloudsync_base::transfer::explorer::{display as display_transfer, DisplayPhase};
 use reqwest::Client as Http;
 use cloudsync_transfer_io::http::{Response, RequestIo};
 use cloudsync_transfer_io::http_security::{reqwest12_builder,send_read12};
-use crate::storage_config::ConnectionSecurity;
+use cloudsync_base::storage_config::ConnectionSecurity;
 
-pub use crate::pause_hydration::pause_active;
-use crate::{pause_hydration::unix_seconds,transfer::{bounded_chunk,native_http_read,native_terminal_response}};
-#[cfg(test)] use crate::pause_hydration::pause_value_active_at;
+pub use cloudsync_engine::pause_hydration::pause_active;
+use cloudsync_engine::pause_hydration::unix_seconds;
+use cloudsync_base::transfer::{bounded_chunk,native_http_read,native_terminal_response};
+#[cfg(test)] use cloudsync_engine::pause_hydration::pause_value_active_at;
 fn native_http_once(request:reqwest::RequestBuilder)->Result<Response>{
     native_terminal_response(request.send_io()?)
 }
@@ -282,7 +285,7 @@ pub fn qualify_desktop_advisory_v2(raw:usize,generation_hex:&str)->Result<Deskto
             "native desktop advisory channel is not an inherited pipe");
         // SAFETY: GetHandleInformation above proved it open, and only this function uses it.
         let endpoint=unsafe{std::os::windows::io::BorrowedHandle::borrow_raw(handle)};
-        let overlapped=crate::windows_pipe::is_overlapped(endpoint,true)?;
+        let overlapped=cloudsync_base::windows_pipe::is_overlapped(endpoint,true)?;
         ensure!(unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)}!=0,"cannot disarm advisory inheritance");
         let file=unsafe{File::from_raw_handle(handle as std::os::windows::io::RawHandle)};
         Ok(DesktopAdvisoryPipe{generation,file,overlapped})
@@ -411,7 +414,7 @@ fn joint_diagnostic_identity(observed:&str,current:Option<String>)->Option<Strin
 
 #[cfg(windows)]
 fn current_joint_file_id(w:&Workspace,p:&str)->Option<String>{
-    crate::cloud::file_id(&w.path(p).ok()?).ok()
+    cloudsync_engine::cloud::file_id(&w.path(p).ok()?).ok()
 }
 #[cfg(not(windows))]
 fn current_joint_file_id(_:&Workspace,_:&str)->Option<String>{None}
@@ -426,8 +429,8 @@ impl JointDiagnostic{
 }
 
 #[cfg(windows)]
-fn joint_badge_for_observation(record:Option<&JointDiagnostic>,current:Option<&str>)->Option<crate::cloud::JointBadgeEvidence>{
-    use crate::cloud::JointBadgeEvidence as Badge;
+fn joint_badge_for_observation(record:Option<&JointDiagnostic>,current:Option<&str>)->Option<cloudsync_engine::cloud::JointBadgeEvidence>{
+    use cloudsync_engine::cloud::JointBadgeEvidence as Badge;
     match record{
         None=>Some(Badge::KnownAbsent),
         Some(record) if record.matches_id(current)=>Some(match &record.kind{
@@ -479,15 +482,15 @@ fn joint_scope_query_unknown_does_not_become_included(){
 #[test]
 fn joint_index_query_unknown_does_not_become_filesystem_source(){
     let db=rusqlite::Connection::open_in_memory().unwrap();
-    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10),None);
+    assert_eq!(joint_index_source(cloudsync_engine::clientdb::entry(&db,0,"a"),false,10),None);
     db.execute_batch("CREATE TABLE client_entries(scope INTEGER,path TEXT,entry TEXT);").unwrap();
-    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10).as_deref(),Some("fs:file:10"));
-    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),true,0).as_deref(),Some("fs:dir:0"));
+    assert_eq!(joint_index_source(cloudsync_engine::clientdb::entry(&db,0,"a"),false,10).as_deref(),Some("fs:file:10"));
+    assert_eq!(joint_index_source(cloudsync_engine::clientdb::entry(&db,0,"a"),true,0).as_deref(),Some("fs:dir:0"));
     db.execute("INSERT INTO client_entries VALUES(0,'a','invalid JSON')",[]).unwrap();
-    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10),None);
+    assert_eq!(joint_index_source(cloudsync_engine::clientdb::entry(&db,0,"a"),false,10),None);
     let entry=Entry{kind:"file".into(),hash:digest(b"abc"),size:3,..Entry::default()};
     db.execute("UPDATE client_entries SET entry=?1",[serde_json::to_string(&entry).unwrap()]).unwrap();
-    assert_eq!(joint_index_source(crate::clientdb::entry(&db,0,"a"),false,10),Some(format!("file:3:{}",entry.hash)));
+    assert_eq!(joint_index_source(cloudsync_engine::clientdb::entry(&db,0,"a"),false,10),Some(format!("file:3:{}",entry.hash)));
 }
 // Independent positive item updates are advisory. An unreadable walk entry
 // does not prove absence, and it cannot suppress an unrelated later entry.
@@ -537,7 +540,7 @@ fn joint_diagnostic_snapshot_never_defaults_poisoned_map_to_absence(){
 #[cfg(all(test,windows))]
 #[test]
 fn joint_diagnostic_cause_never_follows_a_same_path_replacement(){
-    use crate::cloud::JointBadgeEvidence as Badge;
+    use cloudsync_engine::cloud::JointBadgeEvidence as Badge;
     let observed=JointDiagnostic::at_event(JointDiagKind::Failure("failure".into()),"1:2",Some("1:2".into()));
     let conflict=JointDiagnostic::at_event(JointDiagKind::Conflict("conflict".into()),"1:3",Some("1:3".into()));
     let unknown=JointDiagnostic::at_event(JointDiagKind::Failure("uncertain".into()),"1:4",None);
@@ -557,7 +560,7 @@ fn joint_diagnostic_cause_never_follows_a_same_path_replacement(){
 #[cfg(all(test,windows))]
 #[test]
 fn joint_conflict_binds_post_pull_resident_identity_and_still_rejects_later_replacement(){
-    use crate::cloud::JointBadgeEvidence as Badge;
+    use cloudsync_engine::cloud::JointBadgeEvidence as Badge;
     // Before pull: pre_pull_id ("50a529f8:0001"). After apply_fresh_client_download: post_pull_id ("50a529f8:000a").
     let post_pull_id="50a529f8:000a0000004d556e";
     let diag=JointDiagnostic::at_event(JointDiagKind::Conflict("a.txt.conflict-1".into()),post_pull_id,Some(post_pull_id.into()));
@@ -703,17 +706,17 @@ fn is_permanent_sync_error(err:&anyhow::Error)->bool{
     false
 }
 fn is_upload_source_busy(err:&anyhow::Error)->bool{
-    err.chain().any(|cause|matches!(cause.downcast_ref::<crate::upload_source::UploadSourceError>(),Some(crate::upload_source::UploadSourceError::Busy)))
+    err.chain().any(|cause|matches!(cause.downcast_ref::<cloudsync_base::upload_source::UploadSourceError>(),Some(cloudsync_base::upload_source::UploadSourceError::Busy)))
 }
 fn only_source_deferred(err:&anyhow::Error)->bool{
     if let Some(batch)=err.downcast_ref::<SyncFailures>(){
-        !batch.failures.is_empty()&&batch.errors().all(|(_,cause)|crate::upload_source::is_deferred(cause.as_ref()))
-    }else{crate::upload_source::is_deferred(err.as_ref())}
+        !batch.failures.is_empty()&&batch.errors().all(|(_,cause)|cloudsync_base::upload_source::is_deferred(cause.as_ref()))
+    }else{cloudsync_base::upload_source::is_deferred(err.as_ref())}
 }
 #[cfg(test)]
 #[test]
 fn source_deferred_batch_does_not_hide_real_failure(){
-    use crate::upload_source::UploadSourceError;
+    use cloudsync_base::upload_source::UploadSourceError;
     let busy=anyhow::Error::new(UploadSourceError::Busy);
     assert!(only_source_deferred(&busy));
     let deferred=anyhow::Error::new(SyncFailures{failures:vec![("a".into(),busy),("b".into(),UploadSourceError::Changed.into())]});
@@ -723,9 +726,9 @@ fn source_deferred_batch_does_not_hide_real_failure(){
 }
 
 pub struct Client{
-    review:crate::sync_decision::Review,
+    review:cloudsync_base::sync_decision::Review,
     pub w:Workspace,
-    registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,
+    registered_family:Option<cloudsync_engine::processor_family_gate::VerifiedProcessorFamily>,
     pub db:Index,
     http:Http,
     security:ConnectionSecurity,
@@ -735,17 +738,21 @@ pub struct Client{
     cloud:Option<Provider>,
     parallelism:usize,
     idle:Option<(String,u64,u64,u64)>,
-    exclusions:crate::exclusions::Rules,
-    pause_hydration:crate::pause_hydration::Policy,
+    exclusions:cloudsync_base::exclusions::Rules,
+    pause_hydration:cloudsync_engine::pause_hydration::Policy,
     advisory:Option<client_native_progress::Session>,
     cloud_progress:std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<CloudTransferBatch>>>>,
     joint_diagnostics:std::sync::Mutex<HashMap<String,JointDiagnostic>>,
     #[cfg(windows)]
-    joint:Option<crate::cloud::JointWorkspacePublisher>,
+    joint:Option<cloudsync_engine::cloud::JointWorkspacePublisher>,
+}
+impl cloudsync_engine::thumbnail_source::NativePreviewClient for Client{
+    fn workspace(&self)->&Workspace{&self.w}
+    fn native_preview_indexed_observation(&self,path:&str)->Result<NativeIndexedPreview>{self.native_preview_indexed_observation(path)}
 }
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
-        Self::open_with_pause_hydration(root,state,endpoint,token,cloud,crate::pause_hydration::Policy::Allow)
+        Self::open_with_pause_hydration(root,state,endpoint,token,cloud,cloudsync_engine::pause_hydration::Policy::Allow)
     }
     /// Read-only validation shared by the desktop CLI and the actual client.
     /// Reject malformed startup values before publishing a workspace record.
@@ -765,14 +772,14 @@ impl Client{
         ensure!(root_meta.is_dir()&&!root_meta.file_type().is_symlink(),"workspace must be a directory");
         let root=root.canonicalize().context("open workspace")?;
         let state_abs=std::path::absolute(state)?;
-        let intended_internal=state_abs.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(crate::model::INTERNAL_INDEX))
-            &&state_abs.parent().and_then(Path::file_name).is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK))
+        let intended_internal=state_abs.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(cloudsync_base::model::INTERNAL_INDEX))
+            &&state_abs.parent().and_then(Path::file_name).is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(cloudsync_base::model::WORK))
             &&state_abs.parent().and_then(Path::parent).and_then(|p|p.canonicalize().ok()).is_some_and(|p|p==root);
         if let Ok(state_meta)=std::fs::symlink_metadata(&state_abs){
             ensure!(state_meta.is_dir()&&!state_meta.file_type().is_symlink(),"state must be a directory");
         }
         if !intended_internal{
-            let proposed=crate::model::proposed_path(&state_abs)?;
+            let proposed=cloudsync_base::model::proposed_path(&state_abs)?;
             let overlaps=|a:&Path,b:&Path|->bool{
                 #[cfg(windows)]
                 {let a=a.to_string_lossy().to_lowercase();let b=b.to_string_lossy().to_lowercase();let a=Path::new(&a);let b=Path::new(&b);a.starts_with(b)||b.starts_with(a)}
@@ -786,19 +793,19 @@ impl Client{
         }
         Ok(())
     }
-    pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:cloudsync_engine::pause_hydration::Policy)->Result<Self>{
         Self::open_with_pause_hydration_and_security(root,state,endpoint,token,cloud,pause_hydration,ConnectionSecurity::default())
     }
-    pub fn open_with_pause_hydration_and_security(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
+    pub fn open_with_pause_hydration_and_security(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:cloudsync_engine::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         Self::validate_connection_options(&endpoint,&token)?;
         Self::open_with_owned_workspace(Workspace::open(root,state)?,endpoint,token,cloud,pause_hydration,security)
     }
     /// Qualified production startup retains the actual family owner and exact
     /// canonical transport route. The bearer token is never part of its seal.
-    pub fn open_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    pub fn open_registered(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,cloud:bool,pause_hydration:cloudsync_engine::pause_hydration::Policy)->Result<Self>{
         Self::open_registered_with_security(route,endpoint,token,cloud,pause_hydration,ConnectionSecurity::default())
     }
-    pub fn open_registered_with_security(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
+    pub fn open_registered_with_security(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,cloud:bool,pause_hydration:cloudsync_engine::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         Self::validate_connection_options(&endpoint,&token)?;
         let (w,verified)=route.open_native_client(&endpoint)?;
         verified.verify_native_client_workspace(&w,&endpoint)?;
@@ -811,10 +818,10 @@ impl Client{
     /// Explicit existing Native online-only mode change, never an automatic
     /// reconnect. Keep the exact exclusive owner through provider transition,
     /// final physical readback and the registry CAS.
-    pub fn open_registered_cloud_mode_transition(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,target_cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    pub fn open_registered_cloud_mode_transition(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,target_cloud:bool,pause_hydration:cloudsync_engine::pause_hydration::Policy)->Result<Self>{
         Self::open_registered_cloud_mode_transition_with_security(route,endpoint,token,target_cloud,pause_hydration,ConnectionSecurity::default())
     }
-    pub fn open_registered_cloud_mode_transition_with_security(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,target_cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
+    pub fn open_registered_cloud_mode_transition_with_security(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,target_cloud:bool,pause_hydration:cloudsync_engine::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         Self::validate_connection_options(&endpoint,&token)?;
         let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
         let (w,verified,transition)=route.open_native_client_for_runtime_transition(&endpoint,target_cloud)?;
@@ -828,7 +835,7 @@ impl Client{
             // Hydration/reversion remains under the same held Workspace.
             // The existing cloud operation refuses dehydrated data if it
             // cannot actually fetch it. CAS only after positive plain readback.
-            crate::cloud::detach_with_security(&w.root,Some(endpoint.clone()),Some(token.clone()),security)?;
+            cloudsync_engine::cloud::detach_with_security(&w.root,Some(endpoint.clone()),Some(token.clone()),security)?;
             transition.commit_native_client(&w,&verified,&endpoint)?;
             let mut c=Self::open_with_owned_workspace(w,endpoint,token,false,pause_hydration,security)?;
             c.registered_family=Some(verified);Ok(c)
@@ -837,26 +844,26 @@ impl Client{
     /// Explicit detach command, authenticated endpoint identity supplied even
     /// for local-only reversion. Existing plain mode is idempotent; cloud
     /// mode requires same-owner transition and real absence before CAS.
-    pub fn detach_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:Option<String>,transition_needed:bool)->Result<()>{
+    pub fn detach_registered(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:Option<String>,transition_needed:bool)->Result<()>{
         Self::detach_registered_with_security(route,endpoint,token,transition_needed,ConnectionSecurity::default())
     }
-    pub fn detach_registered_with_security(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:Option<String>,transition_needed:bool,security:ConnectionSecurity)->Result<()>{
+    pub fn detach_registered_with_security(route:cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:Option<String>,transition_needed:bool,security:ConnectionSecurity)->Result<()>{
         let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
         if let Some(token)=token.as_deref(){Self::validate_connection_options(&endpoint,token)?;}
         if transition_needed{
             let (w,verified,transition)=route.open_native_client_for_runtime_transition(&endpoint,false)?;
             verified.verify_native_client_workspace(&w,&endpoint)?;
-            crate::cloud::detach_with_security(&w.root,token.as_ref().map(|_|endpoint.clone()),token,security)?;
+            cloudsync_engine::cloud::detach_with_security(&w.root,token.as_ref().map(|_|endpoint.clone()),token,security)?;
             transition.commit_native_client(&w,&verified,&endpoint)?;
         }else{
             let (w,verified)=route.open_native_client(&endpoint)?;
             verified.verify_native_client_workspace(&w,&endpoint)?;
-            #[cfg(windows)] crate::cloud::ensure_retirement_unregistered_root(&w.root)?;
-            crate::cloud::detach(&w.root,None,None)?;
+            #[cfg(windows)] cloudsync_engine::cloud::ensure_retirement_unregistered_root(&w.root)?;
+            cloudsync_engine::cloud::detach(&w.root,None,None)?;
         }
         Ok(())
     }
-    fn open_with_owned_workspace(w:Workspace,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
+    fn open_with_owned_workspace(w:Workspace,endpoint:String,token:String,cloud:bool,pause_hydration:cloudsync_engine::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         w.require_exclusive_owner()?;w.verify()?;
         Self::validate_connection_options(&endpoint,&token)?;
         let endpoint=endpoint.trim_end_matches('/').to_string();
@@ -869,12 +876,12 @@ impl Client{
         #[cfg(not(windows))]
         let want_joint=false;
         let provider=if cloud{
-            let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+            let initial=cloudsync_engine::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
             Some(Provider::start_with_connection_security(&w.root,endpoint.clone(),token.clone(),initial,want_joint,security)?)
         }else{None};
         #[cfg(windows)]
         let joint=if want_joint{
-            crate::cloud::JointWorkspacePublisher::open_fresh_if_configured(&w.root,&w.state).ok().flatten()
+            cloudsync_engine::cloud::JointWorkspacePublisher::open_fresh_if_configured(&w.root,&w.state).ok().flatten()
         }else{None};
         #[cfg(windows)]
         let tagged=conflict_repin::read(&db)?.is_some();
@@ -886,7 +893,7 @@ impl Client{
         let mut client=Self{
             review:Default::default(),
             w,registered_family:None,db,http,security,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
-            idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,advisory:None,
+            idle:None,exclusions:cloudsync_base::exclusions::Rules::default(),pause_hydration,advisory:None,
             cloud_progress:std::sync::Arc::new(std::sync::Mutex::new(None)),
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
             #[cfg(windows)]
@@ -930,9 +937,9 @@ impl Client{
     // Owner-only Native indexed metadata observation. Bind to the already
     // verified client cursor; no full snapshot, original read, or hydration.
     pub(crate) fn native_preview_indexed_observation(&self,path:&str)->Result<NativeIndexedPreview>{
-        use crate::clientdb as d;
+        use cloudsync_engine::clientdb as d;
         self.w.verify()?;
-        ensure!(crate::desktop_preview::valid_path(path)&&!self.exclusions.excludes(path),"preview path unavailable");
+        ensure!(cloudsync_formats::desktop_preview::valid_path(path)&&!self.exclusions.excludes(path),"preview path unavailable");
         ensure!(!d::recovery_scan_pending(&self.db)?&&!d::has_pending(&self.db)?&&
             self.db.pending()?.is_none()&&self.db.pending_move()?.is_none(),"Native preview owner work unresolved");
         let (dir,_)=path.rsplit_once('/').context("explicit preview directory unavailable")?;
@@ -956,8 +963,8 @@ impl Client{
         Ok(response)
     }
     fn mutation_request(&self,request:reqwest::RequestBuilder)->Result<reqwest::RequestBuilder>{
-        if let Some(checkpoint)=crate::clientdb::checkpoint(&self.db)?{
-            let (epoch,seq)=crate::clientdb::cursor(&self.db)?;
+        if let Some(checkpoint)=cloudsync_engine::clientdb::checkpoint(&self.db)?{
+            let (epoch,seq)=cloudsync_engine::clientdb::cursor(&self.db)?;
             return Ok(request.header("x-cloudsync-history",format!("{epoch}:{seq}:{checkpoint}")));
         }
         Ok(request)
@@ -968,7 +975,7 @@ impl Client{
         Ok(native_http_once(request)?.error_for_status()?.json()?)
     }
     pub fn fetch(&self,s:&mut ClientState)->Result<()>{
-        ensure!(crate::clientdb::cursor(&self.db)?==(s.epoch.clone(),s.seq),"remote cursor changed");
+        ensure!(cloudsync_engine::clientdb::cursor(&self.db)?==(s.epoch.clone(),s.seq),"remote cursor changed");
         self.fetch_index()?;*s=self.db.client_state()?;Ok(())
     }
     fn verify_history(&self,epoch:&str,seq:u64,expected:Option<&str>)->Result<()>{
@@ -979,8 +986,8 @@ impl Client{
         Ok(())
     }
     fn verify_current_history(&self)->Result<()>{
-        let (epoch,seq)=crate::clientdb::cursor(&self.db)?;
-        self.verify_history(&epoch,seq,crate::clientdb::checkpoint(&self.db)?.as_deref())
+        let (epoch,seq)=cloudsync_engine::clientdb::cursor(&self.db)?;
+        self.verify_history(&epoch,seq,cloudsync_engine::clientdb::checkpoint(&self.db)?.as_deref())
     }
     fn stream_snapshot(&self,epoch:&str,seq:u64,visit:&mut dyn FnMut(String,Entry)->Result<()>)->Result<()>{
         let mut after=String::new();
@@ -1005,7 +1012,7 @@ impl Client{
         }
     }
     fn fetch_index(&self)->Result<(String,u64)>{
-        use crate::clientdb as d;
+        use cloudsync_engine::clientdb as d;
         let (mut epoch,mut seq)=d::cursor(&self.db)?;
         loop{
             let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
@@ -1071,7 +1078,7 @@ impl Client{
         }
     }
     fn try_range_recovery(&self,epoch:&str,seq:u64)->Result<Option<(String,u64)>>{
-        use crate::range_tree as tree;
+        use cloudsync_engine::range_tree as tree;
         let response=self.read_request(self.req(reqwest::Method::GET,"/v1/tree"))?;
         if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(None);}
         let summary:tree::TreeSummary=response.error_for_status()?.json()?;
@@ -1093,12 +1100,12 @@ impl Client{
             self.post("/v1/tree/leaves",&tree::LeafRequest{epoch:summary.epoch.clone(),seq:summary.seq,leaves:selected.iter().copied().collect()})?
         };
         self.verify_current_history()?;self.verify_history(&summary.epoch,summary.seq,summary.checkpoint.as_deref())?;
-        crate::clientdb::replace_range_leaves(&self.db,&summary,&selected,entries)?;
+        cloudsync_engine::clientdb::replace_range_leaves(&self.db,&summary,&selected,entries)?;
         Ok(Some((summary.epoch,summary.seq)))
     }
     fn sketch_recover_index(&self,summary:&Ranges)->Result<()>{
         use std::io::Read;
-        use crate::sketch::{DiskRecovery,Lookup,CELL_BYTES,MAX_CELLS};
+        use cloudsync_engine::sketch::{DiskRecovery,Lookup,CELL_BYTES,MAX_CELLS};
         let mut dec=DiskRecovery::new(&self.db)?;
         let mut start=0usize;let mut count=64usize;
         while start<MAX_CELLS{
@@ -1110,9 +1117,9 @@ impl Client{
             if dec.add(&bytes,count)?{
                 let (removed,ids)=dec.finish(&self.db)?;
                 let received=if ids.is_empty(){Entries::new()}else{self.post("/v1/sketch/lookup",&Lookup{epoch:summary.epoch.clone(),seq:summary.seq,tokens:ids.clone()})?};
-                crate::sketch::verify_lookup(&ids,&received)?;
+                cloudsync_engine::sketch::verify_lookup(&ids,&received)?;
                 self.verify_current_history()?;self.verify_history(&summary.epoch,summary.seq,summary.checkpoint.as_deref())?;
-                return crate::clientdb::apply_sketch_checked(&self.db,&summary.epoch,summary.seq,&removed,&received,&summary.groups,summary.checkpoint.as_deref());
+                return cloudsync_engine::clientdb::apply_sketch_checked(&self.db,&summary.epoch,summary.seq,&removed,&received,&summary.groups,summary.checkpoint.as_deref());
             }
             count*=2;
         }
@@ -1134,10 +1141,10 @@ impl Client{
             if l.kind=="dir"&&e.kind=="file"{
                 fs::remove_dir(self.w.path(p)?)?;
                 ensure!(c.install(&self.w.root,p,&Entry::default(),e)?,"could not create placeholder");
-                return Ok(crate::sync_protocol::CLOUD_ENTRY_SYNCED);
+                return Ok(cloudsync_base::sync_protocol::CLOUD_ENTRY_SYNCED);
             }
             if c.install(&self.w.root,p,l,e)?{
-                return Ok(if e.kind=="file"{crate::sync_protocol::CLOUD_ENTRY_SYNCED}else{action});
+                return Ok(if e.kind=="file"{cloudsync_base::sync_protocol::CLOUD_ENTRY_SYNCED}else{action});
             }
         }
         let stage=if e.kind=="file"{self.download(p,e,l,progress,interrupt)?}else{String::new()};
@@ -1145,7 +1152,7 @@ impl Client{
         Ok(action)
     }
     fn preserve_tree_indexed(&self,epoch:&str,root:&str)->Result<()>{
-        use crate::clientdb as d;
+        use cloudsync_engine::clientdb as d;
         let mut h=blake3::Hasher::new();h.update(self.id.as_bytes());h.update(root.as_bytes());
         let mut after=String::new();let mut found=false;
         loop{
@@ -1181,15 +1188,15 @@ impl Client{
                     ensure!(!remote.exists()||remote.same(&e),"conflict destination occupied: {dest}");
                     if !remote.same(&e){
                         self.push(&state,&dest,&p,&e,&remote,None,None)?;
-                        self.activity(&dest,"conflict",crate::sync_protocol::ItemKind::File,e.size);
+                        self.activity(&dest,"conflict",cloudsync_base::sync_protocol::ItemKind::File,e.size);
                         if self.cloud.is_some(){
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
                                 insert_joint_diagnostic_bounded(&mut map,p.clone(),JointDiagnostic::at_event(JointDiagKind::Conflict(dest.clone()),&e.file_key,current_joint_file_id(&self.w,&p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
                             }
                             if let Ok(fp)=self.w.path(&p){
                                 if fp.exists(){
-                                    crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
-                                    crate::platform::refresh_file(&fp);
+                                    cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::Conflict);
+                                    cloudsync_base::platform::refresh_file(&fp);
                                 }
                             }
                         }
@@ -1206,21 +1213,21 @@ impl Client{
         if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
         if !action.is_empty(){
             if result.kind=="file"{
-                self.activity(p,action,crate::sync_protocol::ItemKind::File,result.size);
+                self.activity(p,action,cloudsync_base::sync_protocol::ItemKind::File,result.size);
             }else if result.kind=="dir"{
-                self.activity(p,action,crate::sync_protocol::ItemKind::Dir,0);
+                self.activity(p,action,cloudsync_base::sync_protocol::ItemKind::Dir,0);
             }else if l.kind=="file"||b.kind=="file"{
-                self.activity(p,action,crate::sync_protocol::ItemKind::File,l.size.max(b.size));
+                self.activity(p,action,cloudsync_base::sync_protocol::ItemKind::File,l.size.max(b.size));
             }else if l.kind=="dir"||b.kind=="dir"{
-                self.activity(p,action,crate::sync_protocol::ItemKind::Dir,0);
+                self.activity(p,action,cloudsync_base::sync_protocol::ItemKind::Dir,0);
             }
         }
         if result.exists(){s.base.insert(p.into(),result);}else{s.base.remove(p);}Ok(())
     }
-    fn reconcile_forced(&mut self,s:&mut ClientState,p:&str,l:Entry,side:crate::reconcile::Side,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
+    fn reconcile_forced(&mut self,s:&mut ClientState,p:&str,l:Entry,side:cloudsync_base::reconcile::Side,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
         let b=s.base.get(p).cloned().unwrap_or_default();
         let r=s.remote.get(p).cloned().unwrap_or_default();
-        use crate::reconcile::Side;
+        use cloudsync_base::reconcile::Side;
         if !l.same(&r)&&((side==Side::Remote&&r.kind=="file"&&l.kind!="dir"&&l.same(&b))
             ||(side==Side::Local&&l.kind=="file"&&r.kind!="dir"&&r.same(&b))){
             return self.reconcile(s,p,l,advisory_pass,interrupt)
@@ -1239,7 +1246,7 @@ impl Client{
             }else{false};
             let action=self.pull(p,&r,&l,None,interrupt)?;
             #[cfg(windows)]
-            if repin{crate::cloud::keep_local(&self.w.path(p)?)?;}
+            if repin{cloudsync_engine::cloud::keep_local(&self.w.path(p)?)?;}
             (r,action)
         }else{
             let e=self.push(s,p,p,&l,&r,None,interrupt)?;
@@ -1250,24 +1257,24 @@ impl Client{
         self.finish_reconcile(s,p,&l,&b,result,action)?;
         if self.review.active()&&self.cloud.is_some()&&l.kind=="file"&&b.kind!="dir"{
             let fp=self.w.path(p)?;
-            crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
-            crate::platform::refresh_file(&fp);
+            cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::ResolvedWarning);
+            cloudsync_base::platform::refresh_file(&fp);
         }
         Ok(pushed)
     }
     fn explorer_shell_sink(&self,target:&Path,upload:bool)->Option<client_native_progress::ShellCallback>{
         #[cfg(windows)]
         {
-            if self.cloud.is_none()||!crate::cloud::explorer_registered(&self.w.root).unwrap_or(false){return None}
+            if self.cloud.is_none()||!cloudsync_engine::cloud::explorer_registered(&self.w.root).unwrap_or(false){return None}
             let root=self.w.root.clone();
-            let root_id=crate::cloud::file_id(&root).ok().filter(|s|!s.is_empty())?;
+            let root_id=cloudsync_engine::cloud::file_id(&root).ok().filter(|s|!s.is_empty())?;
             let target_path=target.to_path_buf();
-            let target_id=crate::cloud::file_id(&target_path).ok().filter(|s|!s.is_empty())?;
+            let target_id=cloudsync_engine::cloud::file_id(&target_path).ok().filter(|s|!s.is_empty())?;
             let invalidated=std::sync::atomic::AtomicBool::new(false);
             Some(Box::new(move|done,total,active|{
                 if invalidated.load(std::sync::atomic::Ordering::Acquire){return;}
-                let ok=crate::cloud::file_id(&root).ok().as_deref()==Some(root_id.as_str())
-                    &&crate::cloud::file_id(&target_path).ok().as_deref()==Some(target_id.as_str());
+                let ok=cloudsync_engine::cloud::file_id(&root).ok().as_deref()==Some(root_id.as_str())
+                    &&cloudsync_engine::cloud::file_id(&target_path).ok().as_deref()==Some(target_id.as_str());
                 if !ok{
                     invalidated.store(true,std::sync::atomic::Ordering::Release);
                     return;
@@ -1293,7 +1300,7 @@ impl Client{
         {
             use std::os::windows::fs::MetadataExt;
             if meta.file_attributes()&0x400!=0{
-                if self.cloud.is_none()||!crate::cloud::is_placeholder(&path)||!crate::cloud::local_thumbnail_available(&path).unwrap_or(false){
+                if self.cloud.is_none()||!cloudsync_engine::cloud::is_placeholder(&path)||!cloudsync_engine::cloud::local_thumbnail_available(&path).unwrap_or(false){
                     return None
                 }
             }
@@ -1326,14 +1333,14 @@ impl Client{
             if l.kind=="file"{
                 let (parent,name)=p.rsplit_once('/').map_or(("",p),|(a,b)|(a,b));
                 let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id.chars().take(8).collect::<String>(),&l.hash.chars().take(12).collect::<String>());
-                let prior=crate::clientdb::entry(&self.db.db,1,&cp)?;
+                let prior=cloudsync_engine::clientdb::entry(&self.db.db,1,&cp)?;
                 ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
                 let committed=if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None,interrupt)?}else{prior};
                 #[cfg(windows)]
                 {conflict_commit=Some((cp.clone(),committed));}
                 #[cfg(not(windows))]
                 let _=committed;
-                self.activity(&cp,"conflict",crate::sync_protocol::ItemKind::File,l.size);
+                self.activity(&cp,"conflict",cloudsync_base::sync_protocol::ItemKind::File,l.size);
                 eprintln!("Preserved concurrent version: {cp}");
                 preserved_conflict=Some(cp);
             }
@@ -1354,7 +1361,7 @@ impl Client{
                 }else{false};
                 action=self.pull(p,&r,&l,None,interrupt)?;
                 #[cfg(windows)]
-                if repin&&r.kind=="file"{crate::cloud::keep_local(&self.w.path(p)?)?;}
+                if repin&&r.kind=="file"{cloudsync_engine::cloud::keep_local(&self.w.path(p)?)?;}
             }
             if self.cloud.is_some()&&l.kind=="file"{
                 if let Ok(fp)=self.w.path(p){
@@ -1365,8 +1372,8 @@ impl Client{
                                 insert_joint_diagnostic_bounded(&mut map,p.to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict(cp),&post_key,current_joint_file_id(&self.w,p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
                             }
                         }
-                        crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
-                        crate::platform::refresh_file(&fp);
+                        cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::Conflict);
+                        cloudsync_base::platform::refresh_file(&fp);
                     }
                 }
             }
@@ -1377,7 +1384,7 @@ impl Client{
             let verified=s.base.get(p).zip(s.observed.get(p)).is_some_and(|(base,actual)|base.same(actual));
             attempt.finish(verified);
             #[cfg(windows)]
-            if verified&&matches!(action,"downloaded"|crate::sync_protocol::CLOUD_ENTRY_SYNCED)&&self.cloud.is_some()&&crate::cloud::explorer_registered(&self.w.root).unwrap_or(false){
+            if verified&&matches!(action,"downloaded"|cloudsync_base::sync_protocol::CLOUD_ENTRY_SYNCED)&&self.cloud.is_some()&&cloudsync_engine::cloud::explorer_registered(&self.w.root).unwrap_or(false){
                 if let Ok(tp)=self.w.path(p){display_transfer(&tp,0,0,DisplayPhase::Clear);}
             }
         }
@@ -1418,17 +1425,17 @@ impl Client{
     }
     #[cfg(windows)]
     fn settle_directory_feedback(&self,changed:Option<BTreeSet<String>>,just_pushed:Option<&BTreeSet<String>>)->Result<()>{
-        if self.cloud.is_none() || !crate::cloud::owned_root(&self.w.root)?{return Ok(());}
+        if self.cloud.is_none() || !cloudsync_engine::cloud::owned_root(&self.w.root)?{return Ok(());}
         self.w.verify()?;
         let mark=|name:&str|->Result<()>{
-            if !valid_path(name)||self.exclusions.excludes(name)||crate::clientdb::source_deferral_related(&self.db,name)?{return Ok(());}
-            let local=crate::clientdb::entry(&self.db.db,2,name)?;
+            if !valid_path(name)||self.exclusions.excludes(name)||cloudsync_engine::clientdb::source_deferral_related(&self.db,name)?{return Ok(());}
+            let local=cloudsync_engine::clientdb::entry(&self.db.db,2,name)?;
             if local.kind!="dir"||local.file_key.is_empty(){return Ok(());}
-            let base=crate::clientdb::entry(&self.db.db,0,name)?;
+            let base=cloudsync_engine::clientdb::entry(&self.db.db,0,name)?;
             if !local.same(&base){return Ok(());}
             let pushed_here=just_pushed.is_some_and(|s|s.contains(name));
             if !pushed_here{
-                let remote=crate::clientdb::entry(&self.db.db,1,name)?;
+                let remote=cloudsync_engine::clientdb::entry(&self.db.db,1,name)?;
                 if !base.same(&remote)||base.revision!=remote.revision||base.object_id!=remote.object_id{return Ok(());}
             }else if base.revision==0{
                 return Ok(());
@@ -1467,10 +1474,10 @@ impl Client{
                 let meta=fs::symlink_metadata(&path).ok()?;
                 if meta.file_type().is_symlink(){return None;}
                 let excluded=joint_scope_observation(self.exclusions.excludes(&rel),
-                    ||crate::cloud::joint_scope_pin_observation(&path))?;
-                let current_id=crate::cloud::file_id(&path).ok()?;
+                    ||cloudsync_engine::cloud::joint_scope_pin_observation(&path))?;
+                let current_id=cloudsync_engine::cloud::file_id(&path).ok()?;
                 let badge=joint_badge_for_observation(diag_snapshot.get(&rel),Some(&current_id))?;
-                let source_tag=joint_index_source(crate::clientdb::entry(&self.db.db,0,&rel),
+                let source_tag=joint_index_source(cloudsync_engine::clientdb::entry(&self.db.db,0,&rel),
                     meta.is_dir(),meta.len())?;
                 Some((excluded,current_id,badge,source_tag))
             })();
@@ -1494,7 +1501,7 @@ impl Client{
         let mut it=walkdir::WalkDir::new(&self.w.root).min_depth(1).into_iter();
         let mut incomplete=false;
         while let Some(entry)=next_joint_walk_entry(&mut it,&mut incomplete){
-            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){
+            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(cloudsync_base::model::WORK){
                 if entry.file_type().is_dir(){it.skip_current_dir();}
                 continue;
             }
@@ -1505,15 +1512,15 @@ impl Client{
             if !valid_path(&rel){continue;}
             let Ok(meta)=fs::symlink_metadata(path) else{incomplete=true;continue};
             if meta.file_type().is_symlink(){continue;}
-            let Some(excluded)=joint_scope_observation(self.exclusions.excludes(&rel),||crate::cloud::joint_scope_pin_observation(path)) else{
+            let Some(excluded)=joint_scope_observation(self.exclusions.excludes(&rel),||cloudsync_engine::cloud::joint_scope_pin_observation(path)) else{
                 incomplete=true;continue;
             };
             let record=diag_snapshot.get(&rel);
-            let current_id=crate::cloud::file_id(path).ok();
+            let current_id=cloudsync_engine::cloud::file_id(path).ok();
             let Some(badge)=joint_badge_for_observation(record,current_id.as_deref()) else{
                 incomplete=true;continue;
             };
-            let Some(source_tag)=joint_index_source(crate::clientdb::entry(&self.db.db,0,&rel),meta.is_dir(),meta.len()) else{
+            let Some(source_tag)=joint_index_source(cloudsync_engine::clientdb::entry(&self.db.db,0,&rel),meta.is_dir(),meta.len()) else{
                 incomplete=true;continue;
             };
             if joint.publish_item_for_observed_id(&self.w.root,&self.w.state,owner_epoch,&rel,&source_tag,excluded,&badge,current_id.as_deref()).is_err(){
@@ -1527,15 +1534,15 @@ impl Client{
             eprintln!("Explorer joint item observation incomplete; unobserved status retained");
         }
     }
-    fn activity(&self,p:&str,action:&str,kind:crate::sync_protocol::ItemKind,size:u64){
+    fn activity(&self,p:&str,action:&str,kind:cloudsync_base::sync_protocol::ItemKind,size:u64){
         let time=unix_seconds();
         let kind_str=match kind{
-            crate::sync_protocol::ItemKind::File=>"file",
-            crate::sync_protocol::ItemKind::Dir=>"dir",
+            cloudsync_base::sync_protocol::ItemKind::File=>"file",
+            cloudsync_base::sync_protocol::ItemKind::Dir=>"dir",
         };
         let a=Activity{path:p.into(),action:action.into(),kind:Some(kind_str.into()),size,time};
         if let Err(e)=self.db.record_activity(&a){eprintln!("Activity history: {e:#}");}
-        crate::sync_protocol::emit_activity(&a.path,&a.action,kind,a.size,a.time);
+        cloudsync_base::sync_protocol::emit_activity(&a.path,&a.action,kind,a.size,a.time);
     }
     pub fn sync_once(&mut self,force:bool)->Result<()>{self.sync_scan(Scan::Full(force),None,false)}
     /// Process an explicit batch of filesystem notifications and remote changes.
@@ -1545,8 +1552,8 @@ impl Client{
     /// Refresh the persisted remote index without changing local files.
     pub fn fetch_persisted(&self)->Result<(String,u64)>{self.fetch_index()}
     fn reconcile_moves_indexed(&self,mut epoch:String,mut seq:u64)->Result<(String,u64)>{
-        use crate::clientdb as d;
-        use crate::moves::{MoveRequest,MoveReceipt};
+        use cloudsync_engine::clientdb as d;
+        use cloudsync_engine::moves::{MoveRequest,MoveReceipt};
         let mut pushed=false;
         let mut after=String::new();
         d::begin_moves(&self.db)?;
@@ -1582,7 +1589,7 @@ impl Client{
                 if !d::clean_move(&self.db,2,1,&from,&to)?{continue;}
                 if let Some((p,_))=to.rsplit_once('/'){if d::entry(&self.db.db,2,p)?.kind!="dir"{continue;}}
                 if !d::verify_tree(&self.w,&self.db,&from)?{continue;}
-                crate::moves::rename_no_replace(&self.w.path(&from)?,&self.w.path(&to)?)?;
+                cloudsync_engine::moves::rename_no_replace(&self.w.path(&from)?,&self.w.path(&to)?)?;
                 d::observe_filtered(&self.w,&self.db,Scan::Paths(std::collections::BTreeMap::from([(from.clone(),true),(to,true)])),&self.exclusions)?;
                 d::mark_move_handled(&self.db,&from)?;
             }
@@ -1592,8 +1599,8 @@ impl Client{
     /// Change only the temporary execution plan. An unanswered row stays in
     /// client_pending and retains its common baseline across watcher restarts.
     fn review_native_plan(&mut self,epoch:&str)->Result<()> {
-        use crate::clientdb as d;
-        use crate::sync_decision::{Choice,Item,MissingChoice};
+        use cloudsync_engine::clientdb as d;
+        use cloudsync_base::sync_decision::{Choice,Item,MissingChoice};
         let rows={
             let mut q=self.db.db.prepare("SELECT path,lk='' FROM sync_plan WHERE
                 (lk='' AND bk<>'' AND rk<>'') OR
@@ -1635,8 +1642,8 @@ impl Client{
                 let Some(choice)=self.review.file(&path,item)? else {
                     d::done(&self.db,&path)?;
                     if self.cloud.is_some() {
-                        crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
-                        crate::platform::refresh_file(&fp);
+                        cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::Conflict);
+                        cloudsync_base::platform::refresh_file(&fp);
                     }
                     continue;
                 };
@@ -1654,15 +1661,15 @@ impl Client{
         Ok(())
     }
     fn sync_scan_with_interrupt(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
-        use crate::clientdb as d;
+        use cloudsync_engine::clientdb as d;
         #[cfg(windows)]
         let mode=if self.recover_conflict_repin()? {Scan::Full(true)} else {mode};
-        self.exclusions=crate::exclusions::Rules::read(&self.w.state)?;
+        self.exclusions=cloudsync_base::exclusions::Rules::read(&self.w.state)?;
         let _shell_results=self.exclusions.publish_shell_scope(&self.w.state,None);
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
         let mode=if scope_changed{Scan::Full(true)}else{mode};
         let resume=resume&&!scope_changed;
-        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&!d::source_deferrals(&self.db)?&&!d::cache_pending(&self.db)?&&crate::journal::idle(&self.w,&self.db)?{
+        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&!d::source_deferrals(&self.db)?&&!d::cache_pending(&self.db)?&&cloudsync_engine::journal::idle(&self.w,&self.db)?{
             if let Some((epoch,seq,count,bytes))=&self.idle{
                 self.w.verify()?;
                 let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
@@ -1683,7 +1690,7 @@ impl Client{
         let recovered=self.db.pending()?.is_some();
         self.db.recover(&self.w)?;
         let mode=if recovered{Scan::Full(true)}else{mode};
-        let (mode,cursor)=crate::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
+        let (mode,cursor)=cloudsync_engine::journal::plan_client(&self.w,&self.db,mode,resume&&!recovered)?;
         #[cfg(windows)]
         let sparse_feedback=had_idle_checkpoint&&!matches!(mode,Scan::Full(_));
         let scrub=matches!(mode,Scan::Full(true));
@@ -1691,9 +1698,9 @@ impl Client{
         let mut scan_deferred=match d::observe_filtered_deferred(&self.w,&self.db,mode,&self.exclusions){
             Ok(held)=>held,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}
         };
-        crate::journal::save(&self.db,cursor.as_ref())?;
+        cloudsync_engine::journal::save(&self.db,cursor.as_ref())?;
         if scope_changed&&!d::source_deferrals(&self.db)?{d::finish_rules_scan(&self.db)?;}
-        if scrub{crate::catalog::prune(&self.db.db)?;crate::storage::cleanup_client(&self.w,&self.db,&crate::storage::Policy::default())?;}
+        if scrub{cloudsync_engine::catalog::prune(&self.db.db)?;crate::storage::cleanup_client(&self.w,&self.db,&crate::storage::Policy::default())?;}
         let (epoch,seq)=self.fetch_index()?;
         if d::recovery_scan_pending(&self.db)?{
             scan_deferred=d::observe_filtered_deferred(&self.w,&self.db,Scan::Full(true),&self.exclusions)?;
@@ -1704,7 +1711,7 @@ impl Client{
         };
         d::prepare(&self.db)?;
         if self.review.active(){
-            crate::sync_protocol::emit_sync_start();
+            cloudsync_base::sync_protocol::emit_sync_start();
             self.review_native_plan(&epoch)?;
         }
         let mut after=String::new();
@@ -1727,10 +1734,10 @@ impl Client{
         // subsequently replaced pathname belongs to that same file.
         if self.cloud.is_some(){
             for (rel,error) in &scan_deferred{
-                if !matches!(error,crate::upload_source::UploadSourceError::Busy){continue}
+                if !matches!(error,cloudsync_base::upload_source::UploadSourceError::Busy){continue}
                 let Ok(path)=self.w.path(rel)else{continue};
                 let Some(id)=current_joint_file_id(&self.w,rel)else{continue};
-                if !matches!(crate::upload_source::StableUploadSource::open(&path),Err(crate::upload_source::UploadSourceError::Busy)){continue}
+                if !matches!(cloudsync_base::upload_source::StableUploadSource::open(&path),Err(cloudsync_base::upload_source::UploadSourceError::Busy)){continue}
                 let diagnostic=JointDiagnostic::at_event(JointDiagKind::WaitingUpload,&id,current_joint_file_id(&self.w,rel));
                 if diagnostic.physical.is_none(){continue}
                 if let Ok(mut map)=self.joint_diagnostics.lock(){
@@ -1741,7 +1748,7 @@ impl Client{
             }
         }
         let mut errors=scan_deferred.into_iter().map(|(path,error)|(path,anyhow::Error::new(error))).collect::<Vec<_>>();
-        if errors.is_empty()&&d::source_deferrals(&self.db)?{errors.push((String::new(),crate::upload_source::UploadSourceError::Unknown("source scan deferred".into()).into()));}
+        if errors.is_empty()&&d::source_deferrals(&self.db)?{errors.push((String::new(),cloudsync_base::upload_source::UploadSourceError::Unknown("source scan deferred".into()).into()));}
         let mut started=false;let mut advisory_pass=None;let mut interrupted=false;
         #[cfg(windows)]
         let mut pushed_paths=BTreeSet::<String>::new();
@@ -1756,10 +1763,10 @@ impl Client{
                         let r=st.remote.get(p).cloned().unwrap_or_default();
                         if !loc.same(&r){
                             let size=match side{
-                                Some(crate::reconcile::Side::Local)=>if loc.kind=="file"{loc.size}else{0},
-                                Some(crate::reconcile::Side::Remote)=>if r.kind=="file"&&loc.kind=="file"&&self.w.path(p).ok().is_some_and(|fp|fp.exists()&&!crate::cloud::is_placeholder(&fp)){r.size}else{0},
+                                Some(cloudsync_base::reconcile::Side::Local)=>if loc.kind=="file"{loc.size}else{0},
+                                Some(cloudsync_base::reconcile::Side::Remote)=>if r.kind=="file"&&loc.kind=="file"&&self.w.path(p).ok().is_some_and(|fp|fp.exists()&&!cloudsync_engine::cloud::is_placeholder(&fp)){r.size}else{0},
                                 None=>if r.same(&b)&&loc.kind=="file"{loc.size}
-                                      else if loc.same(&b)&&r.kind=="file"&&loc.kind=="file"&&self.w.path(p).ok().is_some_and(|fp|fp.exists()&&!crate::cloud::is_placeholder(&fp)){r.size}
+                                      else if loc.same(&b)&&r.kind=="file"&&loc.kind=="file"&&self.w.path(p).ok().is_some_and(|fp|fp.exists()&&!cloudsync_engine::cloud::is_placeholder(&fp)){r.size}
                                       else if r.kind=="file"&&loc.kind=="file"{loc.size.max(r.size)}
                                       else{0},
                             };
@@ -1778,7 +1785,7 @@ impl Client{
                 if completed.is_empty(){
                     if interrupt.is_some_and(|f|f()){interrupted=true;break;}
                     if !started{
-                        if !self.review.active(){crate::sync_protocol::emit_sync_start();}started=true;
+                        if !self.review.active(){cloudsync_base::sync_protocol::emit_sync_start();}started=true;
                         if let Some(session)=self.advisory.as_mut(){
                             advisory_pass=session.open_pass();
                         }
@@ -1804,7 +1811,7 @@ impl Client{
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
                                 let current=current_joint_file_id(&self.w,&p);
                                 let diagnostic=JointDiagnostic::at_event(JointDiagKind::WaitingUpload,&observed_file_key,current);
-                                if diagnostic.physical.is_some(){crate::upload_source::mark_waiting(&self.w.root.join(&p));}
+                                if diagnostic.physical.is_some(){cloudsync_base::upload_source::mark_waiting(&self.w.root.join(&p));}
                                 // Waiting is a transient cause and must never
                                 // displace a previously qualified terminal issue.
                                 if diagnostic.physical.is_some()&&!map.get(&p).is_some_and(|r|r.matches_id(diagnostic.physical.as_deref())&&matches!(&r.kind,JointDiagKind::Failure(_)|JointDiagKind::Conflict(_))){
@@ -1817,8 +1824,8 @@ impl Client{
                             }
                             if let Ok(fp)=self.w.path(&p){
                                 if fp.exists(){
-                                    crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::PermanentError);
-                                    crate::platform::refresh_file(&fp);
+                                    cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::PermanentError);
+                                    cloudsync_base::platform::refresh_file(&fp);
                                 }
                             }
                         }
@@ -1921,21 +1928,21 @@ impl Client{
                 }
             })))
         } else { None };
-        let wait_event=|rx:&mut tokio::sync::mpsc::Receiver<()>| crate::observer::wait_event(rx,Duration::from_millis(250));
+        let wait_event=|rx:&mut tokio::sync::mpsc::Receiver<()>| cloudsync_base::observer::wait_event(rx,Duration::from_millis(250));
         let mut last=std::time::Instant::now();let mut first=true;
-        let controls=crate::sync_runtime::ControlFiles::new(&self.w.state);
+        let controls=cloudsync_base::sync_runtime::ControlFiles::new(&self.w.state);
         for a in self.db.recent_activity()?{
             let kind=match a.kind.as_deref(){
-                Some("dir")=>crate::sync_protocol::ItemKind::Dir,
-                _=>crate::sync_protocol::ItemKind::File,
+                Some("dir")=>cloudsync_base::sync_protocol::ItemKind::Dir,
+                _=>cloudsync_base::sync_protocol::ItemKind::File,
             };
-            crate::sync_protocol::emit_activity(&a.path,&a.action,kind,a.size,a.time);
+            cloudsync_base::sync_protocol::emit_activity(&a.path,&a.action,kind,a.size,a.time);
         }
         let mut paused=false;
-        let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
-        let mut auto_repair=crate::sync_autorepair::AutoRepair::new("native",self.w.state.clone());
-        let mut backoff=crate::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
-        let mut pending_audit=crate::cloud::PendingAuditScheduler::new();
+        let mut hydration=cloudsync_engine::pause_hydration::Controller::new(self.pause_hydration);
+        let mut auto_repair=cloudsync_base::sync_autorepair::AutoRepair::new("native",self.w.state.clone());
+        let mut backoff=cloudsync_base::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
+        let mut pending_audit=cloudsync_engine::cloud::PendingAuditScheduler::new();
         let mut audit_startup_done=false;
         loop{
             if controls.take_stop()?{return Ok(());}
@@ -1949,32 +1956,32 @@ impl Client{
                         Some(v)=>v.begin_native_client_detach(&self.w,&self.endpoint)?,
                         None=>None, // genuine isolated native fixtures
                     };
-                    crate::sync_protocol::emit_detach_start();
-                    match crate::cloud::hydrate_tree(&self.w.root).map_err(|e|if observation.reject_new_fetch{e.context("Could not download files while pause hydration is rejected; resume syncing before detaching")}else{e}).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
+                    cloudsync_base::sync_protocol::emit_detach_start();
+                    match cloudsync_engine::cloud::hydrate_tree(&self.w.root).map_err(|e|if observation.reject_new_fetch{e.context("Could not download files while pause hydration is rejected; resume syncing before detaching")}else{e}).and_then(|_|self.cloud.as_mut().expect("connected provider").disconnect()){
                         Ok(())=>{
                             drop(self.cloud.take());
-                            match crate::cloud::revert_tree(&self.w.root,false).and_then(|_|crate::cloud::ensure_plain_tree(&self.w.root)).and_then(|_|crate::cloud::unregister(&self.w.root)){
+                            match cloudsync_engine::cloud::revert_tree(&self.w.root,false).and_then(|_|cloudsync_engine::cloud::ensure_plain_tree(&self.w.root)).and_then(|_|cloudsync_engine::cloud::unregister(&self.w.root)){
                                 Ok(())=>{
                                     if let Some(pending)=transition{
                                         let verified=self.registered_family.as_ref().context("Native detach owner vanished")?;
                                         if let Err(e)=pending.commit_native_client(&self.w,verified,&self.endpoint){
-                                            crate::sync_protocol::emit_detach_error(&format!("{e:#}"));return Err(e);
+                                            cloudsync_base::sync_protocol::emit_detach_error(&format!("{e:#}"));return Err(e);
                                         }
                                     }
-                                    crate::sync_protocol::emit_detach_ok();return Ok(());
+                                    cloudsync_base::sync_protocol::emit_detach_ok();return Ok(());
                                 }
-                                Err(e)=>{crate::sync_protocol::emit_detach_error(&format!("{e:#}"));return Err(e);}
+                                Err(e)=>{cloudsync_base::sync_protocol::emit_detach_error(&format!("{e:#}"));return Err(e);}
                             }
                         }
-                        Err(e)=>crate::sync_protocol::emit_detach_error(&format!("{e:#}")),
+                        Err(e)=>cloudsync_base::sync_protocol::emit_detach_error(&format!("{e:#}")),
                     }
-                }else{crate::sync_protocol::emit_detach_error("Cloud Filter is not connected");}
+                }else{cloudsync_base::sync_protocol::emit_detach_error("Cloud Filter is not connected");}
             }
             if observation.paused{
-                if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
+                if observation.paused!=paused{cloudsync_base::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
                 let _=wait_event(&mut rx);continue;
             }
-            if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
+            if observation.paused!=paused{cloudsync_base::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
             #[cfg(windows)]
             if let Some(provider)=&self.cloud{provider.maintain_search_index();}
             let manual=controls.take_sync(observation.paused)?;
@@ -1991,32 +1998,32 @@ impl Client{
             while let Err(ref e)=outcome{
                 if only_source_deferred(e)||auto_retries>=3||should_interrupt(){break;}
                 match auto_repair.plan(e){
-                    crate::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
+                    cloudsync_base::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
                         first=true;
-                        if matches!(kind,crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift|crate::sync_autorepair::ErrorKind::StaleRemoteCursor){self.idle=None;}
-                        if kind==crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
+                        if matches!(kind,cloudsync_base::sync_autorepair::ErrorKind::CloudProviderOrShellDrift|cloudsync_base::sync_autorepair::ErrorKind::StaleRemoteCursor){self.idle=None;}
+                        if kind==cloudsync_base::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
                         auto_retries+=1;
                         cloudsync_transfer_io::sleep(delay);
                         if should_interrupt(){break;}
                         let retry_mode=observer.as_ref().map(|o|o.take(true)).unwrap_or(Scan::Full(true));
                         outcome=self.sync_scan_with_interrupt(retry_mode,observer.as_ref(),false,Some(&should_interrupt));
                     }
-                    crate::sync_autorepair::RepairDecision::BackoffWithPressure{..}=>{first=true;break;}
-                    crate::sync_autorepair::RepairDecision::Escalate{..}=>{break;}
+                    cloudsync_base::sync_autorepair::RepairDecision::BackoffWithPressure{..}=>{first=true;break;}
+                    cloudsync_base::sync_autorepair::RepairDecision::Escalate{..}=>{break;}
                 }
             }
             match outcome{
                 Ok(true)=>{
                     auto_repair.record_ok();
                     backoff.record_ok();
-                    crate::sync_protocol::emit_sync_ok();
+                    cloudsync_base::sync_protocol::emit_sync_ok();
                     #[cfg(windows)]
                     if let Some(provider)=&self.cloud{
                         if !audit_startup_done{
                             audit_startup_done=true;
-                            let _=crate::cloud::audit_pending_generic(
+                            let _=cloudsync_engine::cloud::audit_pending_generic(
                                 "cloudsync",&self.w.root,&self.exclusions,&mut pending_audit,true,
-                                |rel|crate::clientdb::entry(&self.db.db,0,rel).ok().filter(|e|e.exists()),
+                                |rel|cloudsync_engine::clientdb::entry(&self.db.db,0,rel).ok().filter(|e|e.exists()),
                                 |_|0,|_|0,
                                 |name,path,key|provider.directories.force_settle(name,path,key),
                             );
@@ -2030,12 +2037,12 @@ impl Client{
                     // not interpret source contention as an error or run
                     // automatic repair, nor emit a false complete status.
                     first=true;self.idle=None;backoff.record_ok();
-                    crate::upload_source::emit_sync_deferred();
+                    cloudsync_base::upload_source::emit_sync_deferred();
                 },
                 Err(e)=>{
                     backoff.record_err();
                     if let Some(c)=&self.cloud{c.status(2);}
-                    crate::sync_protocol::emit_sync_error(&format!("{e:#}"));
+                    cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));
                 },
             }
             let deadline=std::time::Instant::now()+backoff.next_wait(interval);
@@ -2043,9 +2050,9 @@ impl Client{
                 #[cfg(windows)]
                 if let Some(provider)=&self.cloud{
                     if pending_audit.should_run(std::time::Instant::now()){
-                        if crate::cloud::audit_pending_generic(
+                        if cloudsync_engine::cloud::audit_pending_generic(
                             "cloudsync",&self.w.root,&self.exclusions,&mut pending_audit,false,
-                            |rel|crate::clientdb::entry(&self.db.db,0,rel).ok().filter(|e|e.exists()),
+                            |rel|cloudsync_engine::clientdb::entry(&self.db.db,0,rel).ok().filter(|e|e.exists()),
                             |_|0,|_|0,
                             |name,path,key|provider.directories.force_settle(name,path,key),
                         ).needs_resync{break;}
@@ -2256,7 +2263,8 @@ mod pause_expiry_tests{
 // real workspace/profile/generation/remote-epoch binding. This is not auth.
 #[cfg(test)]
 mod history_ui_binding_contract {
-    use crate::{model::{digest, valid_path, Entry}, storage::Version};
+    use cloudsync_base::model::{digest, valid_path, Entry};
+    use crate::storage::Version;
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Stamp {
         profile: String,
@@ -2353,7 +2361,8 @@ mod history_ui_binding_contract {
 // credentials, network, filesystem access, or production scope decisions.
 #[cfg(test)]
 mod native_history_selection_contract {
-    use crate::{desktop_ipc::ShellSelectionWire, model::valid_path, processor_family::ProcessorFamily};
+    use cloudsync_engine::desktop_ipc_frame::ShellSelectionWire;
+    use cloudsync_base::{model::valid_path,processor_family::ProcessorFamily};
     #[derive(Clone)]
     struct LiveBinding {
         profile: String,

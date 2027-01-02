@@ -44,7 +44,7 @@ pub(super) fn read(db:&Index)->Result<Option<Tagged>>{
 fn resident_ordinary_id(path:&Path)->Result<String>{
     let m=fs::symlink_metadata(path)?;
     ensure!(m.is_file()&&m.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"conflict stage is not ordinary resident");
-    crate::cloud::file_id(path)
+    cloudsync_engine::cloud::file_id(path)
 }
 fn check_stage(path:&Path,id:&str,e:&Entry)->Result<()> {
     use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
@@ -87,7 +87,7 @@ impl Client {
         // failure leaves its original pin untouched and ordinary stage reusable.
         let stage=self.download(path,new,old,None,interrupt)?;
         let stage_id=resident_ordinary_id(&self.w.work.join(&stage))?;
-        let root_id=crate::cloud::file_id(&self.w.root)?;
+        let root_id=cloudsync_engine::cloud::file_id(&self.w.root)?;
         ensure!(self.cloud.as_ref().context("provider disappeared")?.pinned_conflict_identity(&self.w.root,path,old)?.as_deref()==Some(identity.as_slice()),"pinned conflict changed during staging");
         let t=Tagged{conflict_repin_v1:Record{pending:Pending{apply:Apply{path:path.into(),old:old.clone(),new:new.clone(),stage,backup:format!("retired-{}",new_id())},mutation:None},root_id,stage_id,prior_cf_identity:identity,conflict_path:conflict_path.into(),conflict_observed:committed.clone()}};
         arm(&self.db,&t,interrupt)?;
@@ -100,10 +100,10 @@ impl Client {
         let r=&t.conflict_repin_v1;let a=&r.pending.apply;
         ensure!(self.db.pending_move()?.is_none(),"pending move overlaps conflict repin");
         let provider=self.cloud.as_ref().context("pending pinned conflict requires Native CF provider")?;
-        self.w.verify()?;ensure!(crate::cloud::file_id(&self.w.root)?==r.root_id,"conflict repin root changed");
+        self.w.verify()?;ensure!(cloudsync_engine::cloud::file_id(&self.w.root)?==r.root_id,"conflict repin root changed");
         let target=self.w.path(&a.path)?;let stage=self.w.work.join(&a.stage);let backup=self.w.work.join(&a.backup);
-        let exists=target.try_exists()?;let placeholder=exists&&crate::cloud::is_placeholder(&target);
-        if placeholder{ensure!(crate::cloud::local_thumbnail_available(&target)?,"conflict pending target nonresident");}else if exists{let _=resident_ordinary_id(&target)?;}
+        let exists=target.try_exists()?;let placeholder=exists&&cloudsync_engine::cloud::is_placeholder(&target);
+        if placeholder{ensure!(cloudsync_engine::cloud::local_thumbnail_available(&target)?,"conflict pending target nonresident");}else if exists{let _=resident_ordinary_id(&target)?;}
         let current=self.w.inspect(&a.path,None,true)?;
         let backup_exact=if !current.exists()&&backup.try_exists()?{check_stage(&backup,&a.old.file_key,&a.old)?;true}else{false};
         let action=classify(a,&current,&r.stage_id,placeholder,backup_exact)?;
@@ -116,8 +116,8 @@ impl Client {
         // The existing history/apply protocol accepts only the exact old
         // source or retained backup and verifies the already-visible history.
         self.w.apply_fresh_client_download(a)?;
-        ensure!(crate::cloud::file_id(&target)?==r.stage_id,"conflict replacement is not the admitted staged object");
-        ensure!(crate::cloud::local_thumbnail_available(&target)?,"conflict replacement not fully resident");verify_file(&target,&a.new)?;
+        ensure!(cloudsync_engine::cloud::file_id(&target)?==r.stage_id,"conflict replacement is not the admitted staged object");
+        ensure!(cloudsync_engine::cloud::local_thumbnail_available(&target)?,"conflict replacement not fully resident");verify_file(&target,&a.new)?;
         if stage.try_exists()?{
             // The normal apply hard-links stage to target. Unlink the exact
             // retained staging name before converting to a placeholder.
@@ -131,10 +131,10 @@ impl Client {
             ensure!(unsafe{GetFileInformationByHandle(f.as_raw_handle() as _,&mut m)}!=0&&m.nNumberOfLinks==2
                 &&m.dwFileAttributes&(0x400|0x1000|0x40000|0x400000)==0
                 &&format!("{:x}:{:x}",m.dwVolumeSerialNumber,(u64::from(m.nFileIndexHigh)<<32)|u64::from(m.nFileIndexLow))==r.stage_id,"conflict stage changed before unlink");
-            crate::managed_local_security::locked_path_matches(&f,&stage)?;
-            crate::managed_local_security::delete_locked(&f)?;drop(f);
+            cloudsync_base::managed_local_security::locked_path_matches(&f,&stage)?;
+            cloudsync_base::managed_local_security::delete_locked(&f)?;drop(f);
         }
-        ensure!(!stage.try_exists()?&&crate::cloud::file_id(&target)?==r.stage_id,"conflict stage unlink uncertain");
+        ensure!(!stage.try_exists()?&&cloudsync_engine::cloud::file_id(&target)?==r.stage_id,"conflict stage unlink uncertain");
         let held=provider.mark_and_pin_conflict_exact(&self.w.root,&a.path,&a.new,&r.root_id,&r.stage_id)?;
         let raw=serde_json::to_string(&t)?;
         let tx=self.db.db.unchecked_transaction()?;
@@ -166,12 +166,12 @@ mod tests{
         assert_eq!(serde_json::to_string(&retained)?,serialized);
         // Reject a stale CAS atomically. Metadata requeue survives cold open
         // only after the exact tagged operation is settled by the caller.
-        let prior_scan=crate::clientdb::recovery_scan_pending(&db)?;
+        let prior_scan=cloudsync_engine::clientdb::recovery_scan_pending(&db)?;
         {let tx=db.db.unchecked_transaction()?;assert!(settle_metadata(&tx,"stale",&a.path).is_err());}
-        assert!(read(&db)?.is_some());assert_eq!(crate::clientdb::recovery_scan_pending(&db)?,prior_scan);
+        assert!(read(&db)?.is_some());assert_eq!(cloudsync_engine::clientdb::recovery_scan_pending(&db)?,prior_scan);
         {let tx=db.db.unchecked_transaction()?;settle_metadata(&tx,&serialized,&a.path)?;tx.commit()?;}
         drop(db);let db=Index::open(&w.state.join("index.sqlite"),&w.root)?;
-        assert!(read(&db)?.is_none()&&crate::clientdb::recovery_scan_pending(&db)?);
+        assert!(read(&db)?.is_none()&&cloudsync_engine::clientdb::recovery_scan_pending(&db)?);
         assert_eq!(db.db.query_row("SELECT COUNT(*) FROM client_pending WHERE path='a'",[],|r|r.get::<_,i64>(0))?,1);Ok(())
     }
 }

@@ -23,7 +23,7 @@ pub(crate) enum Event{Hello,Start{direction:Direction,path:String,total:Option<u
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct Frame{pub(crate) generation:Generation,pub(crate) pass:u64,pub(crate) attempt:u64,pub(crate) seq:u64,pub(crate) event:Event}
 fn logical_path(path:&str)->bool{
-    !path.is_empty()&&path.len()<=MAX_PATH&&crate::model::valid_path(path)
+    !path.is_empty()&&path.len()<=MAX_PATH&&cloudsync_base::model::valid_path(path)
 }
 fn get<const N:usize>(b:&[u8],at:usize)->Option<[u8;N]>{b.get(at..at.checked_add(N)?)?.try_into().ok()}
 fn u64_at(b:&[u8],at:usize)->Option<u64>{Some(u64::from_le_bytes(get(b,at)?))}

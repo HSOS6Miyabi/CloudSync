@@ -39,6 +39,8 @@ pub mod range_tree;
 pub mod selection_tree;
 pub mod sketch;
 pub mod storage;
+#[doc(hidden)] pub mod thumbnail_source;
+#[doc(hidden)] pub mod usage_report;
 #[doc(hidden)] pub mod workspace_policy_binding;
 #[doc(hidden)] pub mod workspace_policy_state;
 pub mod workspaces;

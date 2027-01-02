@@ -7,6 +7,9 @@ use std::{fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf}};
 use serde::{Serialize,Deserialize};
 use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},logical_object::ObjectRef,streaming_object::StreamingObjectStore,model::valid_path};
 pub(crate) use crate::explorer_processor_policy_vector::{ProcessorConfigWitness,ProcessorCurrentOutcome,ProcessorCompressionObserved};
+pub use cloudsync_engine::thumbnail_source::ManagedThumbnailLogout;
+pub(crate) use cloudsync_engine::thumbnail_source::{ManagedPreviewScope,ManagedThumbnailHttpRead,ManagedThumbnailHttpSource,ManagedThumbnailOwnerLifetime,NativePreviewClient};
+use cloudsync_engine::thumbnail_source::{opaque,RevocableManagedThumbnailSource};
  #[cfg(windows)]
  #[path="large_file_chunk_local_admission_v2.rs"] mod local_chunk_admission_v2;
  #[cfg(windows)]
@@ -331,7 +334,6 @@ pub trait Authority{
 }
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]#[serde(deny_unknown_fields)]
 struct Marker{format:u32,binding:Binding,repo_id:String}
-fn opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
 fn ordinary(p:&Path,dir:bool)->Result<fs::Metadata>{let m=fs::symlink_metadata(p)?;ensure!((if dir{m.is_dir()}else{m.is_file()})&&!m.file_type().is_symlink(),"unexpected file type");#[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"reparse point");}Ok(m)}
 #[cfg(windows)]
 fn id(p:&Path)->Result<String>{Ok(identity(p)?.0)}
@@ -1550,22 +1552,6 @@ mod preview_explicit_path_witness_contract_tests {
  }
 }
 
-// Partial production seam. Only a trusted active owner implementation may
-// supply a freshly authenticated item/policy observation. No default grant,
-// provider implementation, or request-selected witness source is installed.
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct ManagedPreviewScope{
- pub profile:crate::desktop_preview::ProfileBinding,
- pub owner_session:String,pub owner_epoch:String,pub owner_generation:u64,
- pub active_policy_generation:u64,pub active_policy_revision:u64,pub key_version:u32,
-}
-impl ManagedPreviewScope{
- pub(crate) fn valid(&self)->bool{
-  !self.profile.profile.is_empty()&&!self.profile.root_identity.is_empty()&&
-  opaque(&self.owner_session)&&opaque(&self.owner_epoch)&&self.owner_generation>0&&
-  self.active_policy_generation>0&&self.active_policy_revision>0&&self.key_version>0
- }
-}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct ManagedPreviewWitness{
  pub scope:ManagedPreviewScope,pub repo_id:String,pub catalog_generation:u64,
@@ -1688,68 +1674,6 @@ impl<A:Authority,W:AuthenticatedManagedPreviewWitness> crate::preview_pack::Auth
  }
 }
 
-// Private owner-bound HTTP source. The real owner must provide current
-// authenticated witness/key/catalog authority; no configuration or UI path
-// attaches this by default. Keep original bytes opener out of this interface.
-pub(crate) struct ManagedThumbnailHttpRead{
- ticket:crate::preview_pack::PreviewTicket,generation:u64,manifest_digest:[u8;32],reference:Option<[u8;32]>,
- scope:ManagedPreviewScope,catalog_generation:u64,request:crate::desktop_preview::Request,preview:crate::desktop_preview::Preview,
-}
-pub(crate) trait ManagedThumbnailHttpSource:Send+Sync{
- fn profile(&self)->crate::desktop_preview::ProfileBinding;
- fn check_workspace(&self,w:&crate::model::Workspace)->Result<()>;
- fn read(&self,w:&crate::model::Workspace,q:&crate::desktop_preview::Request)->Result<ManagedThumbnailHttpRead>;
- fn finish(&self,w:&crate::model::Workspace,read:ManagedThumbnailHttpRead)->Result<crate::desktop_preview::Preview>;
-}
-// The authenticated session owner keeps this non-clone capability. Router clones
-// keep only a deny-on-revocation source. Drop/logout never switches to another
-// thumbnail source. In-flight operations retain their own reference until the
-// observed final check; this is not an atomic backend lease.
-type ThumbnailSlot=std::sync::Mutex<Option<std::sync::Arc<dyn ManagedThumbnailHttpSource>>>;
-pub(crate) struct ManagedThumbnailOwnerLifetime{
- source:std::sync::Arc<ThumbnailSlot>,
-}
-pub struct ManagedThumbnailLogout(std::sync::Weak<ThumbnailSlot>);
-impl ManagedThumbnailLogout{
- pub fn revoke(&self){
-  if let Some(source)=self.0.upgrade(){
-   let mut slot=source.lock().unwrap_or_else(|poison|poison.into_inner());
-   let retired=slot.take();drop(slot);drop(retired);
-  }
- }
-}
-impl ManagedThumbnailOwnerLifetime{
- pub(crate) fn logout_handle(&self)->ManagedThumbnailLogout{
-  ManagedThumbnailLogout(std::sync::Arc::downgrade(&self.source))
- }
- pub(crate) fn revoke(&self){self.logout_handle().revoke();}
-}
-impl Drop for ManagedThumbnailOwnerLifetime{fn drop(&mut self){self.revoke();}}
-struct RevocableManagedThumbnailSource{
- profile:crate::desktop_preview::ProfileBinding,
- source:std::sync::Arc<ThumbnailSlot>,
-}
-impl RevocableManagedThumbnailSource{
- fn current(&self)->Result<std::sync::Arc<dyn ManagedThumbnailHttpSource>>{
-  self.source.lock().map_err(|_|anyhow::anyhow!("Managed owner lifecycle unavailable"))?
-   .as_ref().cloned().context("Managed owner lifecycle revoked")
- }
- fn recheck(&self,expected:&std::sync::Arc<dyn ManagedThumbnailHttpSource>)->Result<()>{
-  ensure!(std::sync::Arc::ptr_eq(&self.current()?,expected),"Managed owner lifecycle changed");Ok(())
- }
-}
-impl ManagedThumbnailHttpSource for RevocableManagedThumbnailSource{
- fn profile(&self)->crate::desktop_preview::ProfileBinding{self.profile.clone()}
- fn check_workspace(&self,w:&crate::model::Workspace)->Result<()>{
-  let source=self.current()?;source.check_workspace(w)?;self.recheck(&source)
- }
- fn read(&self,w:&crate::model::Workspace,q:&crate::desktop_preview::Request)->Result<ManagedThumbnailHttpRead>{
-  let source=self.current()?;let read=source.read(w,q)?;self.recheck(&source)?;Ok(read)
- }
- fn finish(&self,w:&crate::model::Workspace,read:ManagedThumbnailHttpRead)->Result<crate::desktop_preview::Preview>{
-  let source=self.current()?;let preview=source.finish(w,read)?;self.recheck(&source)?;Ok(preview)
- }
-}
 impl<A:Authority+Send+'static,W:AuthenticatedManagedPreviewWitness+Send+'static> ManagedThumbnailHttpOwner<A,W>{
  // Consumes the already verified typed owner. There is no unauthenticated
  // config deserialization or path-to-authority conversion here.
@@ -2128,7 +2052,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
    let owner=ManagedThumbnailHttpOwner::new(&server.w,repo_path.clone(),binding.clone(),repo_id.clone(),w_b.scope.clone(),
     authority,HttpWitness{w:witness_state.clone(),g:grant_state.clone()},reader_key,reader_codec)?;
    if lifecycle_only{
-    let (server,lifetime)=server.with_live_managed_thumbnail_owner(owner)?;
+    let (source,lifetime)=owner.into_lifetime();let server=server.with_test_managed_preview_owner(source)?;
     let source=server.managed_preview_source().context("fixture live attached owner")?;
     let request=crate::desktop_preview::Request{profile:w_b.scope.profile.profile.clone(),path:path.into(),version:w_b.current.source.clone(),max_edge:64};
     let pending=source.read(&server.w,&request)?;
@@ -2414,11 +2338,11 @@ pub(crate) struct NativeManagedPreviewBinding{
  pub managed:ManagedPreviewWitness,
 }
 pub(crate) trait AuthenticatedNativeManagedPreviewBinding{
- fn current_native_worker_grant(&self,_client:&crate::client::Client,_w:&ManagedPreviewWitness)->Result<Option<ManagedNativePreviewWorkerGrant>>{Ok(None)}
+ fn current_native_worker_grant(&self,_client:&dyn NativePreviewClient,_w:&ManagedPreviewWitness)->Result<Option<ManagedNativePreviewWorkerGrant>>{Ok(None)}
  // The owner must authenticate the exact Native client/session and its separate
  // explicit ID/epoch mapping to the current Managed root/catalog/policy/key.
  // No implementation is installed by default, and no wire/UI record grants it.
- fn current_binding(&self,_client:&crate::client::Client,_scope:&ManagedPreviewScope,_path:&str)->Result<Option<NativeManagedPreviewBinding>>{Ok(None)}
+ fn current_binding(&self,_client:&dyn NativePreviewClient,_scope:&ManagedPreviewScope,_path:&str)->Result<Option<NativeManagedPreviewBinding>>{Ok(None)}
 }
 fn checked_native_managed_binding(binding:&NativeManagedPreviewBinding,scope:&ManagedPreviewScope,path:&str,
  root_identity:&str,observed:&crate::index::NativeIndexedPreview)->Result<ManagedPreviewWitness>{
@@ -2442,16 +2366,16 @@ fn checked_native_managed_binding(binding:&NativeManagedPreviewBinding,scope:&Ma
  Ok(binding.managed.clone())
 }
 pub(crate) struct NativeManagedPreviewWitness<'a,O:AuthenticatedNativeManagedPreviewBinding>{
- client:&'a crate::client::Client,owner:&'a O,
+ client:&'a dyn NativePreviewClient,owner:&'a O,
 }
 impl<'a,O:AuthenticatedNativeManagedPreviewBinding> NativeManagedPreviewWitness<'a,O>{
- pub(crate) fn new(client:&'a crate::client::Client,owner:&'a O)->Self{Self{client,owner}}
+ pub(crate) fn new(client:&'a dyn NativePreviewClient,owner:&'a O)->Self{Self{client,owner}}
  fn root_identity(&self)->Result<String>{
-  self.client.w.verify()?;
-  let m=std::fs::metadata(&self.client.w.root)?;
-  let identity=crate::model::file_key(&self.client.w.root,&m);
+  self.client.workspace().verify()?;
+  let m=std::fs::metadata(&self.client.workspace().root)?;
+  let identity=crate::model::file_key(&self.client.workspace().root,&m);
   ensure!(m.is_dir()&&!identity.is_empty(),"Native preview root identity unavailable");
-  self.client.w.verify()?;Ok(identity)
+  self.client.workspace().verify()?;Ok(identity)
  }
  fn observe(&self,scope:&ManagedPreviewScope,path:&str)->Result<ManagedPreviewWitness>{
   ensure!(scope.valid()&&crate::desktop_preview::valid_path(path),"Native preview scope unavailable");
@@ -2634,16 +2558,16 @@ pub(crate) trait NativeManagedBindingRecordSource{
  // A separately authenticated current owner grant, not an inference from
  // possession of the sealed mapping or local worker install. Implementations
  // must check the exact client/session and authoritative current shared epoch.
- fn current_native_worker_grant(&self,_client:&crate::client::Client,_w:&ManagedPreviewWitness,_r:&NativeManagedBindingRecordRef)->Result<Option<ManagedNativePreviewWorkerGrant>>{Ok(None)}
- fn current_reference(&self,_client:&crate::client::Client,_scope:&ManagedPreviewScope,_path:&str)->Result<Option<NativeManagedBindingRecordRef>>{Ok(None)}
- fn read_sealed_record(&self,_client:&crate::client::Client,_r:&NativeManagedBindingRecordRef,_out:&mut dyn Write)->Result<()>{anyhow::bail!("Native preview owner record source unsupported")}
+ fn current_native_worker_grant(&self,_client:&dyn NativePreviewClient,_w:&ManagedPreviewWitness,_r:&NativeManagedBindingRecordRef)->Result<Option<ManagedNativePreviewWorkerGrant>>{Ok(None)}
+ fn current_reference(&self,_client:&dyn NativePreviewClient,_scope:&ManagedPreviewScope,_path:&str)->Result<Option<NativeManagedBindingRecordRef>>{Ok(None)}
+ fn read_sealed_record(&self,_client:&dyn NativePreviewClient,_r:&NativeManagedBindingRecordRef,_out:&mut dyn Write)->Result<()>{anyhow::bail!("Native preview owner record source unsupported")}
 }
 pub(crate) struct StoredNativeManagedBindingOwner<'a,S:NativeManagedBindingRecordSource>{key:&'a NativeManagedBindingRecordKey,source:&'a S}
 impl<'a,S:NativeManagedBindingRecordSource> StoredNativeManagedBindingOwner<'a,S>{
  pub(crate) fn new(key:&'a NativeManagedBindingRecordKey,source:&'a S)->Self{Self{key,source}}
 }
 impl<S:NativeManagedBindingRecordSource> AuthenticatedNativeManagedPreviewBinding for StoredNativeManagedBindingOwner<'_,S>{
- fn current_native_worker_grant(&self,client:&crate::client::Client,w:&ManagedPreviewWitness)->Result<Option<ManagedNativePreviewWorkerGrant>>{
+ fn current_native_worker_grant(&self,client:&dyn NativePreviewClient,w:&ManagedPreviewWitness)->Result<Option<ManagedNativePreviewWorkerGrant>>{
   let path=&w.current.relative_path;
   let Some(r)=self.source.current_reference(client,&w.scope,path)? else{return Ok(None)};
   ensure!(r.valid(),"Native preview owner reference invalid");
@@ -2658,7 +2582,7 @@ impl<S:NativeManagedBindingRecordSource> AuthenticatedNativeManagedPreviewBindin
    "Native preview owner mapping or shared grant changed");
   Ok(Some(grant))
  }
- fn current_binding(&self,client:&crate::client::Client,scope:&ManagedPreviewScope,path:&str)->Result<Option<NativeManagedPreviewBinding>>{
+ fn current_binding(&self,client:&dyn NativePreviewClient,scope:&ManagedPreviewScope,path:&str)->Result<Option<NativeManagedPreviewBinding>>{
   ensure!(scope.valid()&&crate::desktop_preview::valid_path(path),"Native preview owner record scope invalid");
   let Some(r)=self.source.current_reference(client,scope,path)? else{return Ok(None)};
   ensure!(r.valid(),"Native preview owner reference invalid");

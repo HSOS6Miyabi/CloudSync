@@ -538,7 +538,7 @@ cargo test --test wps_mock
 
 | File | Contents |
 | --- | --- |
-| `src/client.rs` | `WpsClient`, types, upload/download/history/file operations, session renewal |
+| `crates/server/src/client.rs` | `WpsClient`, types, upload/download/history/file operations, session renewal |
 | `src/cookie.rs` | Cookie header merge/rotation helpers |
 | `src/cloudpush.rs` | Native TCP cloudpush Auth probe |
 | `src/ops.rs` | Setup-wizard inspection and connection test |

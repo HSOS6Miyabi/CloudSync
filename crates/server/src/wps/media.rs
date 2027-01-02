@@ -30,8 +30,8 @@
 //! when the exact persisted sync transform marker proves `off`.
 
 use crate::document_indexer::{local_thumbnail, resolve_thumbnail, version_is_current, version_and_identity_are_current, Thumbnail, Version};
-use crate::model::Entry;
-use crate::remote_store::Config as StorageConfig;
+use cloudsync_base::model::Entry;
+use cloudsync_store::remote_store::Config as StorageConfig;
 use crate::server::Server;
 use anyhow::{ensure, Context, Result};
 use axum::body::Body;
@@ -118,15 +118,15 @@ impl BaselineRow {
 fn physical_mapping_is_current(path:&Path,relative:&str,entry:&Entry,mapping:&WpsMapping)->bool{
     let Ok(m)=std::fs::symlink_metadata(path) else{return false};
     if entry.kind!="file"||m.file_type().is_symlink()||m.is_dir(){return false}
-    if !same_file_key(&entry.file_key,&crate::model::file_key(path,&m)){return false}
-    let current=if crate::cloud::is_placeholder(path)&&!crate::cloud::is_resident_placeholder(path){
-        crate::cloud::wps_placeholder_at(path,relative).ok().flatten().is_some_and(|id|
+    if !same_file_key(&entry.file_key,&cloudsync_base::model::file_key(path,&m)){return false}
+    let current=if cloudsync_engine::cloud::is_placeholder(path)&&!cloudsync_engine::cloud::is_resident_placeholder(path){
+        cloudsync_engine::cloud::wps_placeholder_at(path,relative).ok().flatten().is_some_and(|id|
             id.group_id==mapping.group_id&&id.file_id==mapping.file_id&&id.fver==mapping.fver&&
             id.size==mapping.remote_size&&id.fsha==mapping.fsha&&id.hash()==entry.hash&&
             id.size==entry.size&&id.modified_nanos()==entry.modified)
     }else{
         #[cfg(windows)]
-        let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0&&!crate::cloud::is_resident_placeholder(path)};
+        let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0&&!cloudsync_engine::cloud::is_resident_placeholder(path)};
         #[cfg(not(windows))]
         let reparse=false;
         let modified=m.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok())
@@ -135,7 +135,7 @@ fn physical_mapping_is_current(path:&Path,relative:&str,entry:&Entry,mapping:&Wp
     };
     current&&std::fs::symlink_metadata(path).ok().is_some_and(|after|
         !after.file_type().is_symlink()&&!after.is_dir()&&after.len()==m.len()&&
-        after.modified().ok()==m.modified().ok()&&same_file_key(&entry.file_key,&crate::model::file_key(path,&after)))
+        after.modified().ok()==m.modified().ok()&&same_file_key(&entry.file_key,&cloudsync_base::model::file_key(path,&after)))
 }
 
 /// Cloud thumbnail/properties service attached to the HTTP [`Server`].
@@ -161,11 +161,11 @@ impl WpsMediaService {
         Self::open_qualified_config(storage_config,&config,state,false)
     }
     fn open_qualified_config(storage_config:&Path,config:&StorageConfig,state:&Path,readonly_cache:bool)->Result<Self>{
-        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
         ensure!(config.backend == "wps", "cloud thumbnail service requires a WPS storage configuration (backend 'wps')");
         let policy = ThumbnailPolicy::from_config(config).context("resolve WPS thumbnail_policy")?;
         let options = CloudMediaOptions::from_config(config).context("resolve WPS cloud thumbnail media options")?;
-        let resolve=|cred_key:&str,env_name:&str|crate::storage_transforms::resolve_storage_secret(
+        let resolve=|cred_key:&str,env_name:&str|cloudsync_base::storage_transforms::resolve_storage_secret(
             Some(storage_config),&config.backend,&config.credentials,cred_key,env_name);
         let client=if readonly_cache{
             // Shared companion may read a positively qualified cached session,
@@ -250,7 +250,7 @@ impl WpsMediaService {
 
     // An observed current physical file + exact baseline row + transform marker.
     // This is not an atomic remote version or owner lease.
-    fn thumbnail_mapping_is_current(&self,workspace:&crate::model::Workspace,relative:&str,entry:&Entry,mapping:&WpsMapping)->bool{
+    fn thumbnail_mapping_is_current(&self,workspace:&cloudsync_base::model::Workspace,relative:&str,entry:&Entry,mapping:&WpsMapping)->bool{
         workspace.path(relative).ok().is_some_and(|path|
             physical_mapping_is_current(&path,relative,entry,mapping))&&
         self.lookup_untransformed_thumbnail(relative,entry).as_ref()==Some(mapping)
@@ -343,8 +343,8 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
     if let Some(owner)=server.managed_preview_source(){
         let Some(hash)=q.hash.as_ref() else{return StatusCode::BAD_REQUEST.into_response()};
         if q.modified!=version.modified||hash!=&before.hash{return stale();}
-        let request=crate::desktop_preview::Request{profile:owner.profile().profile,path:version.path.clone(),
-          version:crate::desktop_preview::Version{modified:version.modified.clone(),size:version.size,hash:hash.clone()},max_edge};
+        let request=cloudsync_formats::desktop_preview::Request{profile:owner.profile().profile,path:version.path.clone(),
+          version:cloudsync_formats::desktop_preview::Version{modified:version.modified.clone(),size:version.size,hash:hash.clone()},max_edge};
         // Busy is unavailable, never a vendor/local fallback for this owner.
         // Preserve admission through both phases, including any blocking work
         // that naturally completes after the caller's HTTP future is dropped.
@@ -361,8 +361,8 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
         // Expensive validation and final owner observation were done in finish.
         // No authority await or image decode after that observation.
         let mime=match preview.mime.as_str(){"image/png"=>"image/png","image/jpeg"=>"image/jpeg",_=>return StatusCode::NOT_FOUND.into_response()};
-        if preview.source!=crate::desktop_preview::Source::Cloud||preview.bytes.is_empty()||
-          preview.bytes.len()>crate::desktop_preview::MAX_PREVIEW_BYTES{return StatusCode::NOT_FOUND.into_response();}
+        if preview.source!=cloudsync_formats::desktop_preview::Source::Cloud||preview.bytes.is_empty()||
+          preview.bytes.len()>cloudsync_formats::desktop_preview::MAX_PREVIEW_BYTES{return StatusCode::NOT_FOUND.into_response();}
         return with_source(([(header::CONTENT_TYPE,mime),(header::CACHE_CONTROL,"private, no-store"),
           (header::X_CONTENT_TYPE_OPTIONS,"nosniff")],Body::from(preview.bytes)).into_response(),"managed");
     }
@@ -382,7 +382,7 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
             ThumbnailSource::Local => {
                 // An offline/partially hydrated placeholder must not be opened
                 // by the local indexer, even as a fallback after cloud failure.
-                if !server.w.path(&version.path).ok().is_some_and(|p|crate::cloud::local_thumbnail_available(&p).unwrap_or(false)){
+                if !server.w.path(&version.path).ok().is_some_and(|p|cloudsync_engine::cloud::local_thumbnail_available(&p).unwrap_or(false)){
                     continue;
                 }
                 let response = local_thumbnail(&server, &version, &before, max_edge).await;
@@ -405,7 +405,7 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                 let worker_mapping=(*mapping).clone();
                 let file_id=mapping.file_id;
                 let workspace=server.w.clone();let relative=version.path.clone();let expected_entry=before.clone();
-                let task=crate::transfer::dispatch::spawn(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
+                let task=cloudsync_base::transfer::dispatch::spawn(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
                     let current=||worker.thumbnail_mapping_is_current(&workspace,&relative,&expected_entry,&worker_mapping);
                     job.admit()?;
                     if !current(){return Ok(None)}
@@ -483,7 +483,7 @@ async fn properties_with(server: Server, q: Thumbnail) -> Response {
     let worker = service.clone();
     let group_id = mapping.group_id;
     let file_id = mapping.file_id;
-    let outcome = crate::transfer::dispatch::spawn(move || worker.fetch_properties(group_id, file_id)).await;
+    let outcome = cloudsync_base::transfer::dispatch::spawn(move || worker.fetch_properties(group_id, file_id)).await;
     match outcome {
         Ok(Ok(props)) => {
             if !version_is_current(&server, &version, &before).await {
@@ -602,14 +602,14 @@ mod tests {
         let m=std::fs::symlink_metadata(&path).unwrap();
         let e=Entry{kind:"file".into(),size:m.len(),hash:"a".repeat(64),
             modified:m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().min(u64::MAX as u128) as u64,
-            file_key:crate::model::file_key(&path,&m),..Entry::default()};
+            file_key:cloudsync_base::model::file_key(&path,&m),..Entry::default()};
         let map=WpsMapping{group_id:1,file_id:2,fver:3,remote_size:123,remote_mtime:123,fsha:"synthetic".into(),baseline_hash:e.hash.clone(),
             baseline_size:e.size,baseline_file_key:e.file_key.clone(),baseline_mtime:e.modified};
         assert!(!e.file_key.is_empty());assert!(physical_mapping_is_current(&path,"owned.pdf",&e,&map));
         std::fs::rename(&path,dir.path().join("held-old.pdf")).unwrap();
         std::fs::write(&path,b"synthetic media fixture").unwrap();
         let fresh=std::fs::symlink_metadata(&path).unwrap();
-        let fresh_id=crate::model::file_key(&path,&fresh);
+        let fresh_id=cloudsync_base::model::file_key(&path,&fresh);
         assert_ne!(fresh_id,e.file_key);
         let mut old_id=e.clone();
         old_id.modified=fresh.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().min(u64::MAX as u128) as u64;

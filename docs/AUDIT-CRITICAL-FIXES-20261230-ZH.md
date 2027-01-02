@@ -246,7 +246,7 @@ Rust 测试数从 979 到 1046 的增长里，除了新增用例，还包括基�
 
 | 任务 | 文件 | 改动 |
 |---|---|---|
-| f09 | `src/client.rs` | 下载收尾处原来是 `#[cfg(windows)] {out.sync_all()?;drop(out);}`，现在两个平台共用同一条语句。Windows 上语义不变，打开暂存文件仍走原来的 `open_native_download_stage` |
+| f09 | `crates/server/src/client.rs` | 下载收尾处原来是 `#[cfg(windows)] {out.sync_all()?;drop(out);}`，现在两个平台共用同一条语句。Windows 上语义不变，打开暂存文件仍走原来的 `open_native_download_stage` |
 | f01 | `crates/store/src/remote_store.rs` | `delete_direct_bidirectional_file` 返回类型从 `Result<()>` 改为 `Result<bool>`；Windows 分支本身没改，但要确认其返回值仍然类型正确 |
 | f06 | `crates/store/src/remote_store.rs` | `direct_local_publish_new`、`direct_local_publish_replacement`、`direct_local_peer_delete`、原生 `sftp_owned_replace` 代码块：各多一个 `dispatch` 参数，并在首次变更前调用 `dispatch.begin()` |
 | f06 | `crates/direct/src/direct_bidirectional.rs` | 上述函数的 4 个 Windows 调用点 |
@@ -278,19 +278,19 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | 挂载的 `localBackend` 跟随符号链接和联结，可以读写挂载根之外的文件 | `mount-helper/local_backend.go:57-316` | 已核对。`Store::Local` 拒绝符号链接，挂载的本地后端没有。加固项 |
 | HIGH | 前台 `Ctrl+C` 卸载时，Rust 桥先于 Go helper 退出，脏的写回会话来不及刷出 | `src/vfs_mount/mod.rs`；`mount-helper/main.go:296-312` | 仅静态，需要在 Windows 上验证 |
 | HIGH | 大小写不敏感的后端（`wps_bridge`、Windows `localBackend`）绕过 VFS 路径规范化，写会话被拆开，缓存块最长 24 小时不失效 | `mount-helper/vfs.go` | 仅静态 |
-| HIGH | 有一行过期的历史记录时，WebDAV 删除之前的归档被跳过，删除后没有可用的历史副本 | `src/server.rs:1762-1779`；`crates/engine/src/storage.rs:369-395,721-759` | 仅静态。需要引入回滚状态 |
-| HIGH | WebDAV `Content-Range` PUT：稀疏文件放大、在异步线程里做阻塞哈希、暂存配额永久被占 | `src/server_dav_put_stage.rs:277-403` | 仅静态。需要已认证的客户端，属于可用性问题 |
+| HIGH | 有一行过期的历史记录时，WebDAV 删除之前的归档被跳过，删除后没有可用的历史副本 | `crates/server/src/server.rs:1762-1779`；`crates/engine/src/storage.rs:369-395,721-759` | 仅静态。需要引入回滚状态 |
+| HIGH | WebDAV `Content-Range` PUT：稀疏文件放大、在异步线程里做阻塞哈希、暂存配额永久被占 | `crates/server/src/server_dav_put_stage.rs:277-403` | 仅静态。需要已认证的客户端，属于可用性问题 |
 
 ### 6.2 跨平台，中等
 
 | 问题 | 位置 | 状态 |
 |---|---|---|
 | `Rules::intersects` 忽略通配符规则。远端删除目录时，如果本地有被排除的子文件（默认排除 `*.tmp`），每一轮都以 `DirectoryNotEmpty` 失败 | `crates/base/src/exclusions.rs:102-112` | 已核对 |
-| 非 PUT 的 WebDAV 变更绕过待定日志的 HOLD 保护，并吞掉变更后的索引刷新错误 | `src/server.rs:1666-1779` | 仅静态 |
-| Web 门户的 `?path=` 检查会对整个文件做哈希，并强制水合 Cloud Filter 占位符 | `src/web_portal.rs:64-70` | 仅静态 |
-| 失败的 WebDAV PUT 暂存文件永不过期，一直占用共享配额 | `src/server_dav_put_stage.rs` | 仅静态 |
+| 非 PUT 的 WebDAV 变更绕过待定日志的 HOLD 保护，并吞掉变更后的索引刷新错误 | `crates/server/src/server.rs:1666-1779` | 仅静态 |
+| Web 门户的 `?path=` 检查会对整个文件做哈希，并强制水合 Cloud Filter 占位符 | `crates/server/src/web_portal.rs:64-70` | 仅静态 |
+| 失败的 WebDAV PUT 暂存文件永不过期，一直占用共享配额 | `crates/server/src/server_dav_put_stage.rs` | 仅静态 |
 | 成功替换后保留的 `retired-<id>` 旧文件没有上限（服务端和客户端各一处） | `crates/base/src/model.rs:849-1025`；`crates/engine/src/storage.rs` | 已核对，保留策略见 7.2 |
-| 重复冲突时，报告里引用的冲突副本可能已经不存在 | `src/client.rs:829-851,1121-1169` | 仅静态 |
+| 重复冲突时，报告里引用的冲突副本可能已经不存在 | `crates/server/src/client.rs:829-851,1121-1169` | 仅静态 |
 | SFTP 列表用 `Path::file_name()` 取名字，含 `\`（Windows 上）或 `/` 的 POSIX 文件名被截断，不同对象被混为一个 | `crates/store/src/remote_store.rs`（`list`、`list_with_stat`、`list_typed`） | 已核对 |
 | `direct-select` 在连接和发送凭据之前不检查工作区固定的 TLS CA（`direct_ca_trust`） | `crates/direct/src/direct_remote_selection.rs:149-195` | 已核对 |
 | `Ftp::stat_native` 每次 stat 都重新解析父目录的整个 `LIST`：前导空格的文件名、无法解析的兄弟条目会让同步失败；超过 6 个月的 mtime 会误判 | `crates/store/src/remote_store.rs:3136-3157` | 仅静态 |
@@ -330,7 +330,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | MEDIUM | Explorer / IPC：每次转发「文件版本历史」都留下一个 IPC 服务进程；盘符被复用后，Explorer 可能断开另一个网络驱动器；机器级自动更新在持有安装程序所需的锁时启动安装程序；推迟的自动更新每次下载都留下一个安装包 | `windows/shell_command.cpp`；`windows/main.cpp`；`src/update.rs` |
 | MEDIUM | 桌面程序：长时间的 WPS 保留本地下载让恢复窗口一直显示忙；停用提交之后被中断会隐藏工作区并阻止名字复用；WPS 移除成功后残留的注册字段让「清除设置」失效；首次运行的 WPS 设置在拒绝一个外部配置之前先改写了它；Marker2 在状态轮询仍是 pending 时报告暂停或停止已确认 | `windows/main.cpp`；`windows/setup_wizard.h`；`windows/managed_packed_desktop_app.h` |
 | MEDIUM | Explorer joint：停用时忽略显式传入的 generation 和 epoch；成功 stop 之后可能留下一个既不能重新启用也不能停用的根；状态和预检看不到被中断的磁盘投影；合法的 Cloud Filter 根属性会破坏状态检查和 witness 接纳；V2 监视发布器的跟踪表无限增长；WPS 进度写入失败时可能在 Drop 里二次 panic，导致进程中止 | `src/explorer_joint_v3_cli.rs`；`src/explorer_joint_v3_publisher.rs`；`crates/engine/src/cloud_joint_publisher.rs`；`crates/wps/src/wps/explorer_progress.rs` |
-| MEDIUM | 客户端：Windows Explorer 状态表随着每个见过的文件或重命名无限增长 | `src/client.rs`；`crates/engine/src/cloud_joint_publisher.rs` |
+| MEDIUM | 客户端：Windows Explorer 状态表随着每个见过的文件或重命名无限增长 | `crates/server/src/client.rs`；`crates/engine/src/cloud_joint_publisher.rs` |
 
 ## 7. 需要维护者处理的事项
 

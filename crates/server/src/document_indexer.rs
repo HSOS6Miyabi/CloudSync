@@ -1,5 +1,6 @@
 //! Versioned document index and thumbnail access for the native workspace.
-use crate::{indexer_pipe::{Pipe, Reply}, model::{Entry, valid_hash, valid_path}, server::Server};
+use crate::{indexer_pipe::{Pipe, Reply},server::Server};
+use cloudsync_base::model::{Entry, valid_hash, valid_path};
 use anyhow::{Context, Result, ensure};
 use axum::{body::Body, extract::{Query, State}, http::{StatusCode, header},
     response::{IntoResponse, Response}, Json};
@@ -236,7 +237,7 @@ fn in_scope(path: &str, directory: Option<&str>, recursive: bool) -> bool {
 async fn entry(server: &Server, v: &Version) -> Option<Entry> {
     let server = server.clone();
     let v = v.clone();
-    crate::transfer::dispatch::indexed(move || {
+    cloudsync_base::transfer::dispatch::indexed(move || {
         let e = server.read_index(|db|db.entry(&v.path)).ok()?;
         v.matches(&e).then_some(e)
     }).await.ok().flatten()
@@ -249,7 +250,7 @@ async fn entry(server: &Server, v: &Version) -> Option<Entry> {
 async fn resolve(server: &Server, version: Version, hash: Option<String>) -> Option<(Version, Entry)> {
     if !version.valid() || hash.as_ref().is_some_and(|h| !valid_hash(h)) { return None; }
     let server = server.clone();
-    crate::transfer::dispatch::indexed(move || {
+    cloudsync_base::transfer::dispatch::indexed(move || {
         let e = server.read_index(|db|db.entry(&version.path)).ok()?;
         if e.kind != "file" || e.size != version.size ||
             !hash.as_ref().map_or_else(|| version.matches(&e), |h| h == &e.hash) {
@@ -272,7 +273,7 @@ pub(crate) async fn search(State(server): State<Server>, Json(q): Json<Search>) 
     let Ok(response) = response else { return unavailable() };
     if !response.status.is_success() { return unavailable() }
     let Ok(mut hits) = serde_json::from_slice::<Hits>(&response.bytes) else { return unavailable() };
-    let result = crate::transfer::dispatch::indexed(move || -> Result<Hits> {
+    let result = cloudsync_base::transfer::dispatch::indexed(move || -> Result<Hits> {
         server.read_index(|db|{
         hits.hits.retain(|h| h.version.valid() && valid_hash(&h.hash)
             && in_scope(&h.version.path, q.directory.as_deref(), q.recursive)
@@ -333,7 +334,7 @@ pub(crate) struct ThumbnailVersionQuery { path: String }
 
 pub(crate) async fn thumbnail_version(State(server): State<Server>, Query(q): Query<ThumbnailVersionQuery>) -> Response {
     if !valid_path(&q.path) { return document_no_store(invalid()); }
-    let result=crate::transfer::dispatch::indexed(move || -> Result<Entry> {
+    let result=cloudsync_base::transfer::dispatch::indexed(move || -> Result<Entry> {
         server.read_index(|db|db.entry(&q.path))
     }).await;
     let response=match result {
@@ -402,10 +403,10 @@ fn preview_residency(kind:LocalPreviewMetadata,available:bool)->LocalPreviewMeta
 fn preview_residency_if_needed(kind:LocalPreviewMetadata,decode:bool,available:impl FnOnce()->bool)->LocalPreviewMetadata{
     if decode{preview_residency(kind,available())}else{kind}
 }
-fn ordinary_preview_metadata(w:&crate::model::Workspace,v:&Version,before:&Entry)->LocalPreviewMetadata{
+fn ordinary_preview_metadata(w:&cloudsync_base::model::Workspace,v:&Version,before:&Entry)->LocalPreviewMetadata{
     local_version_metadata(w,v,before,true)
 }
-fn local_version_metadata(w:&crate::model::Workspace,v:&Version,before:&Entry,decode:bool)->LocalPreviewMetadata{
+fn local_version_metadata(w:&cloudsync_base::model::Workspace,v:&Version,before:&Entry,decode:bool)->LocalPreviewMetadata{
     use LocalPreviewMetadata::*;
     let Ok(path)=w.path(&v.path) else{return Unverified};
     let m=match std::fs::symlink_metadata(&path){
@@ -418,7 +419,7 @@ fn local_version_metadata(w:&crate::model::Workspace,v:&Version,before:&Entry,de
     let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0};
     #[cfg(not(windows))]
     let reparse=false;
-    let kind=preview_file_kind(false,false,m.is_file(),reparse,crate::cloud::is_placeholder(&path));
+    let kind=preview_file_kind(false,false,m.is_file(),reparse,cloudsync_engine::cloud::is_placeholder(&path));
     if !matches!(kind,Current|CloudPlaceholder){return kind}
     // Fresh metadata-only residency check immediately before permitting
     // the local indexer route, including a verified CF placeholder. This
@@ -426,13 +427,13 @@ fn local_version_metadata(w:&crate::model::Workspace,v:&Version,before:&Entry,de
     // Indexed document retrieval consumes an existing indexed page, not
     // a file decode. Keep the legitimate offline CF index route without
     // requiring local data residency or probing the original data.
-    let kind=preview_residency_if_needed(kind,decode,||matches!(crate::cloud::local_thumbnail_available(&path),Ok(true)));
+    let kind=preview_residency_if_needed(kind,decode,||matches!(cloudsync_engine::cloud::local_thumbnail_available(&path),Ok(true)));
     if kind!=Current{return kind}
     // Unknown ordinary filesystem identity cannot prove a current preview.
     let Ok(modified)=m.modified() else{return Unverified};
     let Ok(modified)=modified.duration_since(std::time::UNIX_EPOCH) else{return Unverified};
     let modified=modified.as_nanos().min(u64::MAX as u128) as u64;
-    let key=crate::model::file_key(&path,&m);
+    let key=cloudsync_base::model::file_key(&path,&m);
     if key.is_empty()||before.file_key.is_empty(){return Unverified}
     if before.kind!="file"||m.len()!=before.size||modified!=before.modified||key!=before.file_key{return Changed}
     Current
@@ -455,7 +456,7 @@ fn clean_placeholder_thumbnail_observation(before:&Entry,identity:Option<Entry>,
     if identity.kind!="file"||identity.size!=before.size||identity.hash!=before.hash||identity.modified!=before.modified{return Err(Changed)}
     Ok(LocalThumbnailObservation::CleanPlaceholder{identity,file_key:physical_key.to_owned()})
 }
-fn local_thumbnail_observation(w:&crate::model::Workspace,v:&Version,before:&Entry)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
+fn local_thumbnail_observation(w:&cloudsync_base::model::Workspace,v:&Version,before:&Entry)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
     use LocalPreviewMetadata::*;
     match ordinary_preview_metadata(w,v,before){
         Current=>return Ok(LocalThumbnailObservation::Ordinary),
@@ -466,20 +467,20 @@ fn local_thumbnail_observation(w:&crate::model::Workspace,v:&Version,before:&Ent
     // this check. Dirty/unknown provider identities do not qualify for decode.
     let path=w.path(&v.path).map_err(|_|Unverified)?;
     let metadata=std::fs::symlink_metadata(&path).map_err(|e|if e.kind()==std::io::ErrorKind::NotFound{Changed}else{Unverified})?;
-    if metadata.file_type().is_symlink()||metadata.is_dir()||!crate::cloud::is_placeholder(&path){return Err(Changed)}
-    let key=crate::model::file_key(&path,&metadata);
+    if metadata.file_type().is_symlink()||metadata.is_dir()||!cloudsync_engine::cloud::is_placeholder(&path){return Err(Changed)}
+    let key=cloudsync_base::model::file_key(&path,&metadata);
     // An empty comparison name deliberately disables the sync scanner's
     // same-length namespace-only rename exception. Decode only state-clean
     // provider identities; the requested path itself remains checked above.
-    let identity=crate::cloud::placeholder_at(&path,"").map_err(|_|Unverified)?;
-    let observation=clean_placeholder_thumbnail_observation(before,identity,&key,metadata.len(),crate::cloud::local_thumbnail_available(&path).unwrap_or(false))?;
+    let identity=cloudsync_engine::cloud::placeholder_at(&path,"").map_err(|_|Unverified)?;
+    let observation=clean_placeholder_thumbnail_observation(before,identity,&key,metadata.len(),cloudsync_engine::cloud::local_thumbnail_available(&path).unwrap_or(false))?;
     // Reobserve identity and physical object around the residency query. This
     // is a bounded observation, not an atomic CF lease or an original data read.
     let fresh=std::fs::symlink_metadata(&path).map_err(|e|if e.kind()==std::io::ErrorKind::NotFound{Changed}else{Unverified})?;
-    if fresh.file_type().is_symlink()||fresh.is_dir()||!crate::cloud::is_placeholder(&path){return Err(Changed)}
-    let fresh_key=crate::model::file_key(&path,&fresh);
-    let fresh_identity=crate::cloud::placeholder_at(&path,"").map_err(|_|Unverified)?;
-    let fresh_observation=clean_placeholder_thumbnail_observation(before,fresh_identity,&fresh_key,fresh.len(),crate::cloud::local_thumbnail_available(&path).unwrap_or(false))?;
+    if fresh.file_type().is_symlink()||fresh.is_dir()||!cloudsync_engine::cloud::is_placeholder(&path){return Err(Changed)}
+    let fresh_key=cloudsync_base::model::file_key(&path,&fresh);
+    let fresh_identity=cloudsync_engine::cloud::placeholder_at(&path,"").map_err(|_|Unverified)?;
+    let fresh_observation=clean_placeholder_thumbnail_observation(before,fresh_identity,&fresh_key,fresh.len(),cloudsync_engine::cloud::local_thumbnail_available(&path).unwrap_or(false))?;
     recheck_thumbnail_observation(&observation,Ok(fresh_observation))?;
     Ok(observation)
 }
@@ -488,7 +489,7 @@ fn recheck_thumbnail_observation(initial:&LocalThumbnailObservation,current:Resu
 }
 async fn thumbnail_blocking<T:Send+'static>(permit:&Arc<tokio::sync::OwnedSemaphorePermit>,work:impl FnOnce()->T+Send+'static)->Result<T,tokio::task::JoinError>{
     let permit=permit.clone();
-    crate::transfer::dispatch::indexed(move||{let _permit=permit;work()}).await
+    cloudsync_base::transfer::dispatch::indexed(move||{let _permit=permit;work()}).await
 }
 async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry,permit:&Arc<tokio::sync::OwnedSemaphorePermit>)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
     let w=server.w.clone();let v=v.clone();let before=before.clone();
@@ -501,7 +502,7 @@ fn thumbnail_observation_error(error:LocalPreviewMetadata)->Response{
 
 async fn local_document_metadata(server:&Server,v:&Version,before:&Entry)->LocalPreviewMetadata{
     let w=server.w.clone();let v=v.clone();let before=before.clone();
-    crate::transfer::dispatch::indexed(move||local_version_metadata(&w,&v,&before,false))
+    cloudsync_base::transfer::dispatch::indexed(move||local_version_metadata(&w,&v,&before,false))
         .await.unwrap_or(LocalPreviewMetadata::Unverified)
 }
 
@@ -574,7 +575,7 @@ mod tests {
         // which must run on the synchronous owner boundary (matching main.rs).
         let server=Server::open(&root,&state,token.into())?;
         let expected=server.db.lock().unwrap().entry("nested/item space.jpg")?;
-        assert_eq!(expected.hash,crate::model::digest(b"synthetic indexed bytes"));
+        assert_eq!(expected.hash,cloudsync_base::model::digest(b"synthetic indexed bytes"));
         let app=server.router();
         cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?, async move {
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -703,7 +704,7 @@ mod tests {
         let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("state");
         std::fs::create_dir(&root).unwrap();
         let path=root.join("picture.txt");std::fs::write(&path,b"ordinary preview fixture").unwrap();
-        let w=crate::model::Workspace::open(&root,&state).unwrap();
+        let w=cloudsync_base::model::Workspace::open(&root,&state).unwrap();
         let old=w.inspect("picture.txt",None,true).unwrap();
         assert!(!old.file_key.is_empty());
         let version=Version{path:"picture.txt".into(),modified:old.modified.to_string(),size:old.size};
@@ -739,7 +740,7 @@ mod tests {
         let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("state");
         std::fs::create_dir(&root).unwrap();
         let path=root.join("document.txt");std::fs::write(&path,b"synthetic indexed source").unwrap();
-        let w=crate::model::Workspace::open(&root,&state).unwrap();
+        let w=cloudsync_base::model::Workspace::open(&root,&state).unwrap();
         let old=w.inspect("document.txt",None,true).unwrap();
         let v=Version{path:"document.txt".into(),modified:old.modified.to_string(),size:old.size};
         assert_eq!(local_version_metadata(&w,&v,&old,false),LocalPreviewMetadata::Current);

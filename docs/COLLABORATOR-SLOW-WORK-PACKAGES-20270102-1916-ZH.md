@@ -46,7 +46,7 @@
 ## C. OUT-01A、OUT-01B、OUT-12、OUT-18、OUT-20 Unix — 原生事务及真正 Unix 平台验证（P0）
 
 现有多项 Windows 实际证据、Unix 源码和 cfg gate 已在主线。新 peer 6be2c005 提供 POSIX fcntl/SQLite 重开锁保护及跨进程 fixture 源码；0652ecb5 提供已存在 Restic 仓库 linked folder 处理及只读测试。**这些不等于实际 Linux/macOS 测试。** WVM 当前不是合适 Unix 运行主机，不私自改变其系统配置。请在已有授权的独立 Linux/macOS 主机/虚拟机/CI sandbox 做以下：
-- 真实 native server 新文件：唯一 stage 原子发布、512 MiB raw+变换、实际 IO、同卷、设备/文件 inode、长度/摘要、异常 crash 与重启；旧 version 替换/删除/历史沿用原 inode，不独立复制，原子 no-clobber/旧证据证明失败则 HOLD。定位 `crates/base/src/native_replacement.rs`、`model.rs`、`src/server.rs`、`server_single_stage.rs`、`client_transfers.rs`。
+- 真实 native server 新文件：唯一 stage 原子发布、512 MiB raw+变换、实际 IO、同卷、设备/文件 inode、长度/摘要、异常 crash 与重启；旧 version 替换/删除/历史沿用原 inode，不独立复制，原子 no-clobber/旧证据证明失败则 HOLD。定位 `crates/base/src/native_replacement.rs`、`model.rs`、`crates/server/src/server.rs`、`server_single_stage.rs`、`client_transfers.rs`。
 - Unix 原子源文件身份 CAS 并非通用 POSIX rename；不能靠先 stat 再无条件 path rename 伪造安全。若缺真实能力保护竞争者，明确 HOLD，原始对象保持；不要伪加排他源锁，Windows 快路径丝毫不增加开销。Dot 已将普通 Client Windows 替换与未知 generic copy fallback 修复推进到主线 2f77a35c；仅补 Unix真实能力和缺失路径，保现有 receipt。
 - Unix SQLite authority：真实 WAL/SHM 消失/被替换、并行开闭连接不释放 fcntl 锁、进程崩溃重启、pending/unknown、与共享 state.db schema，至少实际有两个独立进程验证锁、数据库文件 native IDs 和不造 sidecar/fake empty。真实 Unix source mutation/NOFOLLOW/身份校验。仅元数据 index复制不同于用户 payload，说明磁盘预算。
 - 同时实测 Restic linked folder 仅已有 canonical target 格式证明及缺失不得创建，避免将源路径重新解析作为写入 authority。核对挂载、FS/capability实际证据、macOS/arm64与Linux区别。

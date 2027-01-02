@@ -40,21 +40,21 @@ fn owned_native_pinned_conflict_pause_and_cold_repin_actual()->Result<()>{
         &&!parent.components().any(|c|["appdata","program files","program files (x86)"].iter().any(|s|c.as_os_str().to_string_lossy().eq_ignore_ascii_case(s))),"owned fixture parent must equal empty approved TEMP");
     let mut temp=tempfile::Builder::new().prefix("native-repin-").tempdir_in(&parent)?;temp.disable_cleanup(true);
     let outer=temp.path().canonicalize()?;ensure!(outer.parent()==Some(parent.as_path()),"fixture escaped parent");
-    let base=outer.join("private");crate::explorer_joint_v3_publisher::create_private_dir(&base)?;let base=base.canonicalize()?;
+    let base=outer.join("private");cloudsync_base::managed_local_security::create_private(&base)?;let base=base.canonicalize()?;
     let remote=base.join("remote");let server_state=base.join("server-state");let peer=base.join("peer");let peer_state=base.join("peer-state");let root=base.join("display");let state=base.join("client-state");
-    for p in [&remote,&server_state,&peer,&peer_state,&root,&state]{crate::explorer_joint_v3_publisher::create_private_dir(p)?;}
+    for p in [&remote,&server_state,&peer,&peer_state,&root,&state]{cloudsync_base::managed_local_security::create_private(p)?;}
     let token=format!("owned-native-repin-{}",new_id());let server=crate::server::Server::open(&remote,&server_state,token.clone())?;let mut loopback=Loopback::start(&server)?;
     let path="item.bin";let target=root.join(path);let baseline=b"owned baseline generation";let local=b"owned locally changed pinned conflict bytes";let incoming=b"owned remotely changed replacement bytes";
     let mut other=Client::open(&peer,&peer_state,loopback.endpoint.clone(),token.clone(),false)?;
     fs::write(peer.join(path),baseline)?;other.sync_once(true)?;
     ensure!(fs::read(remote.join(path))?==baseline,"initial real server bytes differ");
-    let root_id=crate::cloud::file_id(&root)?;ensure!(!crate::cloud::owned_root(&root)?,"fresh fixture unexpectedly registered");
+    let root_id=cloudsync_engine::cloud::file_id(&root)?;ensure!(!cloudsync_engine::cloud::owned_root(&root)?,"fresh fixture unexpectedly registered");
     let mut client=Client::open(&root,&state,loopback.endpoint.clone(),token.clone(),true)?;
-    ensure!(crate::cloud::owned_root(&root)?&&crate::cloud::file_id(&root)?==root_id,"exact Native root admission failed");
+    ensure!(cloudsync_engine::cloud::owned_root(&root)?&&cloudsync_engine::cloud::file_id(&root)?==root_id,"exact Native root admission failed");
     println!("OWNED_NATIVE_CONFLICT_ROOT root={} state={} root_id={root_id}",root.display(),state.display());
-    client.sync_once(true)?;crate::cloud::keep_local(&target)?;
-    let old_id=crate::cloud::file_id(&target)?;ensure!(crate::cloud::placeholder_is_pinned(&target)?==Some(true)&&fs::read(&target)?==baseline,"initial pinned bytes/identity differ");
-    fs::write(&target,local)?;ensure!(crate::cloud::file_id(&target)?==old_id&&crate::cloud::placeholder_is_pinned(&target)?==Some(true)&&crate::cloud::local_thumbnail_available(&target)?,"local pinned dirty file not retained");
+    client.sync_once(true)?;cloudsync_engine::cloud::keep_local(&target)?;
+    let old_id=cloudsync_engine::cloud::file_id(&target)?;ensure!(cloudsync_engine::cloud::placeholder_is_pinned(&target)?==Some(true)&&fs::read(&target)?==baseline,"initial pinned bytes/identity differ");
+    fs::write(&target,local)?;ensure!(cloudsync_engine::cloud::file_id(&target)?==old_id&&cloudsync_engine::cloud::placeholder_is_pinned(&target)?==Some(true)&&cloudsync_engine::cloud::local_thumbnail_available(&target)?,"local pinned dirty file not retained");
     let observed=client.w.inspect(path,None,true)?;ensure!(observed.file_key==old_id&&observed.hash==digest(local),"local dirty observation differs");
     fs::write(peer.join(path),incoming)?;other.sync_once(true)?;drop(other);
     ensure!(fs::read(remote.join(path))?==incoming,"second real server bytes differ");
@@ -68,8 +68,8 @@ fn owned_native_pinned_conflict_pause_and_cold_repin_actual()->Result<()>{
         if committed {let _=fs::write(&marker,b"0\n");true}else{false}
     };
     ensure!(!client.sync_scan_with_interrupt(Scan::Full(true),None,false,Some(&stop_after_exact_commit))?,"owned pause did not interrupt before next admitted work");
-    ensure!(fs::read(&marker)?==b"0\n"&&read(&client.db)?.is_none()&&crate::cloud::file_id(&target)?==old_id
-        &&crate::cloud::placeholder_is_pinned(&target)?==Some(true)&&fs::read(&target)?==local,"pause before tag did not preserve original pin/bytes");
+    ensure!(fs::read(&marker)?==b"0\n"&&read(&client.db)?.is_none()&&cloudsync_engine::cloud::file_id(&target)?==old_id
+        &&cloudsync_engine::cloud::placeholder_is_pinned(&target)?==Some(true)&&fs::read(&target)?==local,"pause before tag did not preserve original pin/bytes");
     let seq_committed={let db=server.db.lock().map_err(|_|anyhow::anyhow!("owned server lock poisoned"))?;let e=db.entry(&cp)?;ensure!(e.same(&observed)&&db.seq()?==seq_before+1,"exact one conflict commit required");db.seq()?};
     ensure!(fs::read(remote.join(&cp))?==local,"actual preserved conflict bytes differ");
     fs::remove_file(&marker)?;
@@ -80,27 +80,27 @@ fn owned_native_pinned_conflict_pause_and_cold_repin_actual()->Result<()>{
     let stage_id=record.stage_id.clone();let backup=record.pending.apply.backup.clone();
     ensure!(record.root_id==root_id&&record.pending.apply.old.file_key==old_id&&record.conflict_path==cp
         &&record.conflict_observed.same(&observed)&&record.pending.apply.new.hash==digest(incoming)
-        &&crate::cloud::file_id(&target)?==old_id&&!crate::cloud::is_placeholder(&target)&&fs::read(&target)?==local,"post-revert owned checkpoint differs");
+        &&cloudsync_engine::cloud::file_id(&target)?==old_id&&!cloudsync_engine::cloud::is_placeholder(&target)&&fs::read(&target)?==local,"post-revert owned checkpoint differs");
     check_stage(&client.w.work.join(&record.pending.apply.stage),&stage_id,&record.pending.apply.new)?;
     ensure!(server.db.lock().map_err(|_|anyhow::anyhow!("owned server lock poisoned"))?.seq()?==seq_committed,"conflict committed twice before restart");
     client.cloud.as_mut().context("owned provider missing")?.disconnect()?;drop(client.cloud.take());drop(client);
     let requests_before=loopback.requests.load(Ordering::SeqCst);
     let mut client=Client::open(&root,&state,loopback.endpoint.clone(),token,true)?;
     ensure!(loopback.requests.load(Ordering::SeqCst)==requests_before,"cold local recovery contacted server");
-    ensure!(read(&client.db)?.is_none()&&crate::clientdb::recovery_scan_pending(&client.db)?&&crate::cloud::file_id(&root)?==root_id
-        &&crate::cloud::file_id(&target)?==stage_id&&stage_id!=old_id&&crate::cloud::placeholder_is_pinned(&target)?==Some(true)
-        &&crate::cloud::local_thumbnail_available(&target)?&&fs::read(&target)?==incoming,"cold exact replacement/pin did not settle");
+    ensure!(read(&client.db)?.is_none()&&cloudsync_engine::clientdb::recovery_scan_pending(&client.db)?&&cloudsync_engine::cloud::file_id(&root)?==root_id
+        &&cloudsync_engine::cloud::file_id(&target)?==stage_id&&stage_id!=old_id&&cloudsync_engine::cloud::placeholder_is_pinned(&target)?==Some(true)
+        &&cloudsync_engine::cloud::local_thumbnail_available(&target)?&&fs::read(&target)?==incoming,"cold exact replacement/pin did not settle");
     let history=crate::storage::independent_history_id(&backup).context("owned history id")?;
-    ensure!(fs::read(client.w.work.join(&backup))?==local&&crate::cloud::file_id(&client.w.work.join(&backup))?==old_id
+    ensure!(fs::read(client.w.work.join(&backup))?==local&&cloudsync_engine::cloud::file_id(&client.w.work.join(&backup))?==old_id
         &&fs::read(client.w.work.join(format!("retired-{history}")))?==local,"old rollback/history bytes/identity differ");
     println!("OWNED_NATIVE_CONFLICT_COLD root_id={root_id} old_id={old_id} new_stage_id={stage_id} no_recovery_request=true pinned=true");
     client.sync_once(true)?;
     ensure!(server.db.lock().map_err(|_|anyhow::anyhow!("owned server lock poisoned"))?.seq()?==seq_committed
         &&fs::read(remote.join(&cp))?==local&&fs::read(remote.join(path))?==incoming,"reconcile replayed conflict or changed server bytes");
-    crate::cloud::hydrate_tree(&root)?;client.cloud.as_mut().context("owned provider missing")?.disconnect()?;drop(client.cloud.take());
-    crate::cloud::revert_tree(&root,false)?;crate::cloud::ensure_plain_tree(&root)?;crate::cloud::unregister(&root)?;
-    ensure!(!crate::cloud::owned_root(&root)?&&!crate::cloud::explorer_registered(&root)?&&crate::cloud::file_id(&root)?==root_id
-        &&crate::cloud::file_id(&target)?==stage_id&&fs::read(&target)?==incoming&&fs::read(remote.join(&cp))?==local,"owned Native retirement/data readback differs");
+    cloudsync_engine::cloud::hydrate_tree(&root)?;client.cloud.as_mut().context("owned provider missing")?.disconnect()?;drop(client.cloud.take());
+    cloudsync_engine::cloud::revert_tree(&root,false)?;cloudsync_engine::cloud::ensure_plain_tree(&root)?;cloudsync_engine::cloud::unregister(&root)?;
+    ensure!(!cloudsync_engine::cloud::owned_root(&root)?&&!cloudsync_engine::cloud::explorer_registered(&root)?&&cloudsync_engine::cloud::file_id(&root)?==root_id
+        &&cloudsync_engine::cloud::file_id(&target)?==stage_id&&fs::read(&target)?==incoming&&fs::read(remote.join(&cp))?==local,"owned Native retirement/data readback differs");
     drop(client);loopback.close()?;
     println!("OWNED_NATIVE_CONFLICT_RETIRED root_id={root_id} one_conflict_commit=true exact_plain_bytes=true");Ok(())
 }

@@ -280,7 +280,7 @@ mod legacy {
     fn qualify(handle: HANDLE, write: bool) -> Result<u32> {
         // SAFETY: both callers hold the handle open during this call.
         let endpoint = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
-        ensure!(!crate::windows_pipe::is_overlapped(endpoint, write)?,
+        ensure!(!cloudsync_base::windows_pipe::is_overlapped(endpoint, write)?,
             "PIPE=1 expects synchronous child stdio");
         let mut pid = 0;
         // SAFETY: both handles are owned for this handshake.
@@ -297,7 +297,7 @@ mod legacy {
         Ok(())
     }
 
-    pub(super) fn open() -> Result<(Lease, ReaderEnd, WriterEnd)> {
+    pub fn open() -> Result<(Lease, ReaderEnd, WriterEnd)> {
         ensure!(CLAIMED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok(),
             "DocumentIndexer stdio is already in use");
         let lease = Lease;

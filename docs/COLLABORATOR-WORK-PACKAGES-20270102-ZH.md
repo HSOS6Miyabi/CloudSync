@@ -27,7 +27,7 @@
 ## OUT-01A、OUT-01B：Unix Native Server 单阶段无复制
 
 ### 真实问题和实现入口
-上游 `e4d0321210eef8380bfb1dd46065786574e61221` 为恢复非 Windows 上传恢复完整 `publish-<id>` 临时副本；`src/server.rs::prepare_independent_upload_publish` 处需要替换。已有目标替换/删除历史可能在 `crates/base/src/model.rs::apply_inner` 经 `independent_history_copy` 复制旧文件。参考 [Server 单阶段设计](CS-SERVER-SINGLE-STAGE-UPLOAD-DESIGN-ZH.md)、[共享状态库](SERVER-UPLOAD-STATE-DB-V2-ZH.md)、[平台执行层](PLATFORM-EXECUTION-LAYER-ZH.md)。随交接包附五份 test-only 候选（共享 intent、Unix 持有 parent 的 no-clobber rename、actor、wiring R2、fixture），可以直接核验、修改、集成，无需原作者审批。WVM 未安装 WSL；Unix 真实运行请在独立 Linux/macOS 环境，不修改共享机器配置。
+上游 `e4d0321210eef8380bfb1dd46065786574e61221` 为恢复非 Windows 上传恢复完整 `publish-<id>` 临时副本；`crates/server/src/server.rs::prepare_independent_upload_publish` 处需要替换。已有目标替换/删除历史可能在 `crates/base/src/model.rs::apply_inner` 经 `independent_history_copy` 复制旧文件。参考 [Server 单阶段设计](CS-SERVER-SINGLE-STAGE-UPLOAD-DESIGN-ZH.md)、[共享状态库](SERVER-UPLOAD-STATE-DB-V2-ZH.md)、[平台执行层](PLATFORM-EXECUTION-LAYER-ZH.md)。随交接包附五份 test-only 候选（共享 intent、Unix 持有 parent 的 no-clobber rename、actor、wiring R2、fixture），可以直接核验、修改、集成，无需原作者审批。WVM 未安装 WSL；Unix 真实运行请在独立 Linux/macOS 环境，不修改共享机器配置。
 
 ### OUT-01A 完整交付
 - Linux 通过支持的 no-clobber 原生重命名、macOS 通过对应系统原语，从接收阶段的同卷 owned inode 原子发布到缺失目标；持有目录与对象身份、校验路径范围、持久化 intent、同步文件和父目录、完成和恢复只允许精确对象。不要给不存在的能力伪造 fallback。
@@ -167,7 +167,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `crates/engine/src/owned_removal.rs`：委托至公共无覆盖重命名原语
   - `crates/engine/src/server_single_stage_intent.rs`：共享持久化 intent
   - `crates/engine/src/server_single_stage_unix.rs`：Unix actor（持有父目录 dirfd + `O_NOFOLLOW` + 精确 `(dev, ino)` + `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` + `sync_all` + 发布后读回租约）
-  - `crates/engine/src/server_single_stage.rs`、`crates/engine/src/index.rs`、`src/server.rs`：生产路径接入与 512 MiB 及故障/竞态 fixture
+  - `crates/engine/src/server_single_stage.rs`、`crates/engine/src/index.rs`、`crates/server/src/server.rs`：生产路径接入与 512 MiB 及故障/竞态 fixture
 - 运行过的确切命令、自然退出码、实际测试数量与通过数：
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
   - `rustfmt --edition 2021 --emit stdout <file>`（全部 8 个文件）→ exit `0`（仅语法解析）
@@ -183,7 +183,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1；无 WSL、无 `x86_64-linux-gnu-gcc`、无 macOS 运行时）
 - 涉及文件（与 OUT-01A 同次提交，共 8 个文件）：
   - `crates/base/src/model.rs`：新增 `unix_native_retirement` 类型化资格门控，在 `OrdinarySharedUid` 与 `NoAtomicTargetIdentityCas` 条件下显式拒绝复制 fallback
-  - `crates/engine/src/server_single_stage.rs` / `crates/engine/src/server_single_stage_intent.rs` / `crates/engine/src/server_single_stage_unix.rs` / `crates/engine/src/index.rs` / `src/server.rs`：持久化 `ReplacementJournal` 分阶段原位覆盖/删除/历史状态机及 512 MiB fixture
+  - `crates/engine/src/server_single_stage.rs` / `crates/engine/src/server_single_stage_intent.rs` / `crates/engine/src/server_single_stage_unix.rs` / `crates/engine/src/index.rs` / `crates/server/src/server.rs`：持久化 `ReplacementJournal` 分阶段原位覆盖/删除/历史状态机及 512 MiB fixture
   - `crates/base/src/rename.rs` / `crates/engine/src/owned_removal.rs`：底层共享重命名与移除原语支撑
 - 运行过的确切命令、自然退出码、实际测试数量与通过数：
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
@@ -443,7 +443,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 涉及文件（精确 5 个文件，`227 → 228r2 → 229 → 245`，保留 `0f81c0d1` Unix `ServerCreateV2` 扩宽；修复 2 处候选编译错误：`crates/engine/src/index.rs:1057` `E0599` 与 `crates/engine/src/server_replacement_stage.rs:404` `E0382`）：
   - `crates/base/src/native_replacement.rs`
   - `crates/engine/src/index.rs`
-  - `src/server.rs`
+  - `crates/server/src/server.rs`
   - `crates/engine/src/server_replacement_stage.rs`
   - `crates/engine/src/server_single_stage_unix.rs`
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat10-out12`）：
@@ -627,7 +627,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 
 ### OUT-20 — Native Client 普通下载替换中旧历史不再复制（P0）
 
-与 OUT-01B/12 的 **Server** 端 Unix retirement 不同，本包处理 **Native Client** 及其共享 `Workspace::apply_inner` 路由。2027-01-02 17:12 在实际主线 `bd74142d` / `eda046b0` 的横向静态审计发现：`src/client_transfers.rs:407–443`（`retired-{new_id}`，批次调用约 `536–545`）进入 `crates/base/src/model.rs::apply_fresh_client_download` / `apply`（约 1586–1595）。`crates/base/src/history_id.rs:2–7` 为该 ID 派生独立历史；`model.rs::apply_inner` 约 1761–1818 对旧文件存在且内容变化没有用户历史开关前置约束，先 `independent_history_copy[_inner]`（约 1493、1566）全读旧内容并创建新历史 inode，然后又将原旧 inode 移至 backup。新下载 stage 通过 hardlink 发布，本身无第二份新内容；**问题是完整旧历史数据形成两份物理副本**。Windows ordinary 与 Unix ordinary 均可达；Unix 仅显式 `CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2` 时限制此路径，CF-only hydration 另有路径，不能混称。以上是实际源码证据，不是已运行用户数据的证明。原始内容和回滚/历史证据不可删除以“消除复制”。
+与 OUT-01B/12 的 **Server** 端 Unix retirement 不同，本包处理 **Native Client** 及其共享 `Workspace::apply_inner` 路由。2027-01-02 17:12 在实际主线 `bd74142d` / `eda046b0` 的横向静态审计发现：`crates/server/src/client_transfers.rs:407–443`（`retired-{new_id}`，批次调用约 `536–545`）进入 `crates/base/src/model.rs::apply_fresh_client_download` / `apply`（约 1586–1595）。`crates/base/src/history_id.rs:2–7` 为该 ID 派生独立历史；`model.rs::apply_inner` 约 1761–1818 对旧文件存在且内容变化没有用户历史开关前置约束，先 `independent_history_copy[_inner]`（约 1493、1566）全读旧内容并创建新历史 inode，然后又将原旧 inode 移至 backup。新下载 stage 通过 hardlink 发布，本身无第二份新内容；**问题是完整旧历史数据形成两份物理副本**。Windows ordinary 与 Unix ordinary 均可达；Unix 仅显式 `CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2` 时限制此路径，CF-only hydration 另有路径，不能混称。以上是实际源码证据，不是已运行用户数据的证明。原始内容和回滚/历史证据不可删除以“消除复制”。
 
 交付目标：
 
@@ -647,7 +647,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 涉及文件（精确 3 个文件）：
   - `crates/base/src/history_id.rs`
   - `crates/base/src/model.rs`（`native_client_replacement` 复用 `state.db` 共享 `ReplacementJournal`；零改动 `native_replacement.rs` / `native_replacement_journal.rs`，保留 `OUT-01B`）
-  - `src/client_transfers.rs`（ordinary + batch `Plan::ReceiveNativeReplace` + 5 项真实 NTFS 测试）
+  - `crates/server/src/client_transfers.rs`（ordinary + batch `Plan::ReceiveNativeReplace` + 5 项真实 NTFS 测试）
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat27-out20`，`-j 128`）：
   - `tests/transfer-io-policy.ps1` → exit `0`
   - `rustfmt --edition 2021 --emit stdout`（上述 3 个文件）→ exit `0,0,0`

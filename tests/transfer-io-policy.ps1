@@ -7,7 +7,7 @@ $failures = [Collections.Generic.List[string]]::new()
 
 # The cfg for these external test modules lives on their parent declaration.
 $fixtures = @{
-    'src/client_conflict_repin_owned_actual.rs' = 'src/client_conflict_repin.rs'
+    'crates/server/src/client_conflict_repin_owned_actual.rs' = 'crates/server/src/client_conflict_repin.rs'
     'crates/direct/src/direct_shard_parallel_model.rs' = 'crates/direct/src/direct.rs'
     'crates/formats/src/large_file_chunk_writer_official_oracle.rs' = 'crates/formats/src/large_file_chunk_local.rs'
     'src/preview_http_viewport_fixture.rs' = 'src/preview_pack_repository_tests.rs'
@@ -123,7 +123,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
         }
         $rules = $general.Clone()
         if ($path -cmatch $payload) { $rules += $dataRules }
-        if ($path -eq 'src/client_transfers.rs') {
+        if ($path -eq 'crates/server/src/client_transfers.rs') {
             $rules['raw manifest input'] = '\bmanifest\s*\(\s*(?:std::fs::)?File::open\s*\('
         }
         if ($path -eq 'crates/drives/src/onedrive/upload.rs') {

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 mod managed_preview_pass;
 use managed_preview_pass::{Counts, PassAuthority};
 
+use cloudsync_engine::thumbnail_source::ThumbnailServer;
 #[cfg(test)]
 thread_local!{static FIXTURE_SCOPE_PREVIEW:std::cell::RefCell<Option<(crate::managed_scope_gate::ManagedScopeGate,Vec<String>,&'static str,Vec<serde_json::Value>)>>=const{std::cell::RefCell::new(None)};}
 #[cfg(test)]
@@ -430,23 +431,19 @@ impl ManagedSession {
             }
         }))
     }
-    pub fn into_resident_thumbnail_http_host(
+    pub fn into_resident_thumbnail_http_host<S: ThumbnailServer>(
         mut self,
-        server: crate::server::Server,
+        server: S,
         profile_name: Option<&str>,
         gate: resident_owner::RevocationGate,
-    ) -> Result<ManagedPreviewHttpHost> {
+    ) -> Result<ManagedPreviewHttpHost<S>> {
         ensure!(gate.is_active(), "resident thumbnail HTTP gate already revoked");
         ensure!(
-            server.w.root == self.profile.workspace,
+            server.workspace().root == self.profile.workspace,
             "resident thumbnail server workspace mismatch"
         );
         let (entries, scope, items) = self.collect_stamped_http_items(profile_name)?;
-        server
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("server index lock unavailable"))?
-            .observe_scan(entries)?;
+        server.observe(entries)?;
         let host = self.preview_worker.take();
         let repo_id = self.profile.public.repo_id.clone();
         let catalog_generation = scope.owner_generation;

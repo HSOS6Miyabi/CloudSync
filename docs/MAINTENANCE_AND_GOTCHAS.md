@@ -64,7 +64,7 @@
   - `Activity` **必须**携带显式 `"kind": "file" | "dir"` 以及删除前的真实文件大小（`l.size.max(b.size)`），否则桌面端会把无扩展名已删文件误渲染成文件夹、把带点目录误渲染成文件。
   - WPS 的 `wps-pending-upload` 记录本轮失败后仍有未确认上传的路径，`wps-upload-verified` 表示该路径已通过独立核对。后者仅撤销同路径的旧待确认提示。完整同步通过后才能发 `SYNC OK`。不要把活动记录中的最后一个路径套到另一个错误上。
   - **`stderr` 只做人类可读诊断日志**；**全面禁止回退 `stdout`**——只要设置了 `CLOUDSYNC_EVENT_PIPE`，管道连接或写入失败必须 fail-closed 直接报错（记录诊断日志至 `stderr` 并保持断开失败态），严禁静默降级打印协议行到 `stdout`。仅未设置 `CLOUDSYNC_EVENT_PIPE` 的独立终端 CLI 才打印人类可读 `stdout`。禁止把 `SYNC STATUS` / `SYNC ERROR` 分开写到 `stdout` 和 `stderr`。
-- **`CSAP` v2**：独立传输进度建议管道（`src/transfer_advisory_v2_writer.rs` <-> `windows/transfer_advisory_v2/`），不阻塞 `CSAE` 控制事件。
+- **`CSAP` v2**：独立传输进度建议管道（`crates/server/src/transfer_advisory_v2_writer.rs` <-> `windows/transfer_advisory_v2/`），不阻塞 `CSAE` 控制事件。
 
 ### 2.3 隔离短生命周期子进程（`windows/process_runner.h`）
 
@@ -82,7 +82,7 @@
 - **`CloudSyncShell.dll::GetState`**：直读 `HKCU\Software\CloudSync\Desktop` 与本地状态文件（~0.2 ms，零 Desktop/Agent 往返）；本地路径使用零 I/O 规范化。
 - **`CloudSyncShell.dll::Invoke`**：仅在用户点击菜单时通过 `CloudSyncDesktop.exe --shell-*` 唤醒现有实例（`WM_COPYDATA`）并中转。
 - **`CloudSyncThumbnail.dll`（`native/shell_thumbnail.cpp`）**：
-  - 优先连接命名管道 `\\.\pipe\cloudsync-media-<32hex>`（`crates/engine/src/listener.rs` / `src/server.rs` `--pipe` 与 `--listen` 可同时运行）：同用户 + `SYSTEM` 受保护 DACL、低完整性标签 `S:(ML;;NW;;;LW)`（允许低权限 COM Surrogate 连接）、`reject_remote_clients(true)`、客户端验证 `GetNamedPipeServerProcessId == endpoint.pid` + DPAPI `CloudMediaToken` Bearer 头。
+  - 优先连接命名管道 `\\.\pipe\cloudsync-media-<32hex>`（`crates/engine/src/listener.rs` / `crates/server/src/server.rs` `--pipe` 与 `--listen` 可同时运行）：同用户 + `SYSTEM` 受保护 DACL、低完整性标签 `S:(ML;;NW;;;LW)`（允许低权限 COM Surrogate 连接）、`reject_remote_clients(true)`、客户端验证 `GetNamedPipeServerProcessId == endpoint.pid` + DPAPI `CloudMediaToken` Bearer 头。
   - **Fail-Closed**：只要 `cloud-media.endpoint.json` 含 `"pipe"` 字段，管道连接或 PID 校验失败必须直接报错，严禁静默回退到 WinHTTP `127.0.0.1`（TCP 仅在旧版桌面端完全不含 `"pipe"` 字段时兼容使用）。
   - 回环 TCP `127.0.0.1` **仅**留给需要 HTTP URL 与 `Range` 的 WebView2 / 媒体预览面板。
   - 纯云端占位符在远端缩略图失败时**严禁**打开本地文件解码（会意外触发 CFAPI 水化下载）。

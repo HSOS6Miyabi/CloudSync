@@ -7,7 +7,8 @@ use {anyhow::{ensure,Context,Result},cloudsync_base::model::{digest,file_key,man
 #[cfg(all(test,windows))]
 #[tokio::test]
 async fn history_prune_four_classes_verify_originals_quota_index_and_restart()->Result<()>{
-    use crate::{index::Mutation,server::{Missing,Server,Upload}};
+    use cloudsync_engine::index::Mutation;
+    use crate::server::{Missing,Server,Upload};
     use axum::{body::{to_bytes,Body},http::{Method,Request,StatusCode},Router};
     use std::io::{Read,Seek,SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;

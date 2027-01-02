@@ -1,5 +1,5 @@
 use super::{blocking, Api, Server};
-use crate::model::{valid_path, Entry};
+use cloudsync_base::model::{valid_path, Entry};
 use anyhow::{ensure, Result};
 use axum::{extract::{Query, State}, response::{IntoResponse, Response}};
 use rusqlite::{Connection, OptionalExtension};

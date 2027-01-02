@@ -5,7 +5,7 @@
 //! server preparation response; ordinary downloads supply indices after
 //! validated stage/local reuse. An acknowledgement means a successful chunk
 //! response (upload) or validated stage write (download), never bytes read.
-use crate::model::Manifest;
+use cloudsync_base::model::Manifest;
 use super::transfer_advisory_v2_model::{self as v2,writer};
 use std::sync::Arc;
 
@@ -30,10 +30,10 @@ impl Session {
         let announced=if self.event_anchor{
             // CSAE orders the authority stamp after SYNC START. CSAP data
             // remains independent of the bounded control queue.
-            if crate::sync_protocol::is_event_pipe_connected(){
-                crate::sync_protocol::emit_provider_notice("cloudsync","advisory-pass-v2",
+            if cloudsync_base::sync_protocol::is_event_pipe_connected(){
+                cloudsync_base::sync_protocol::emit_provider_notice("cloudsync","advisory-pass-v2",
                     &serde_json::json!({"generation":generation_hex(self.generation),"pass":next.to_string()}));
-                !crate::sync_protocol::is_event_pipe_failed()
+                !cloudsync_base::sync_protocol::is_event_pipe_failed()
             }else{false}
         }else{legacy(self.generation,next)};
         if !announced{
@@ -196,7 +196,7 @@ impl<'a> Attempt<'a> {
         attempt
     }
     fn emit(&self,phase:&str,s:Snapshot,reused:u64){
-        crate::sync_protocol::emit_transfer(self.path,phase,Some(self.direction.key()),s.completed,Some(s.total),Some(reused));
+        cloudsync_base::sync_protocol::emit_transfer(self.path,phase,Some(self.direction.key()),s.completed,Some(s.total),Some(reused));
     }
     fn publish_shell(&self,completed:u64,total:u64,active:bool){
         if let Some(cb)=&self.shell{cb(completed,total,active);}
@@ -258,7 +258,7 @@ impl Drop for Attempt<'_>{fn drop(&mut self){self.finish(false)}}
 // EventState independently ignores regressive/coalesced snapshots. The
 // existing legacy sink may still block a publisher; never hold the accounting
 // mutex while invoking that sink. A dedicated transport is a separate change.
-pub(super) fn begin<'a>(attempt:Option<&Attempt<'_>>,manifest:&'a Manifest,missing:&[usize])->Option<std::sync::Mutex<Accounting<'a>>>{
+#[doc(hidden)] pub fn begin<'a>(attempt:Option<&Attempt<'_>>,manifest:&'a Manifest,missing:&[usize])->Option<std::sync::Mutex<Accounting<'a>>>{
     let attempt=attempt?;let accounting=Accounting::new(manifest,missing)?;
     attempt.start(accounting.snapshot());Some(std::sync::Mutex::new(accounting))
 }
@@ -276,7 +276,7 @@ pub(super) fn acknowledge(attempt:Option<&Attempt<'_>>,ledger:&Option<std::sync:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Chunk, digest};
+    use cloudsync_base::model::{Chunk, digest};
 
     fn sample() -> Manifest {
         Manifest { size: 10, hash: digest(b"0123456789"), chunks: vec![

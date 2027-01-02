@@ -1,6 +1,6 @@
 # 普通同步 watch 暂停准入边界专项实际验收（2026-12-29，Windows x64）
 
-- 源码 c173188e168467bd8a19a2eab60978808cbdd83c，tree 2c6e7b84bc8af41da27c2cf5b865a222418bd0bf；直接基于 E 已验收文档 998b3c5ae5826d948668505c598e07427505fb02，产品变动仅 src/client.rs。
+- 源码 c173188e168467bd8a19a2eab60978808cbdd83c，tree 2c6e7b84bc8af41da27c2cf5b865a222418bd0bf；直接基于 E 已验收文档 998b3c5ae5826d948668505c598e07427505fb02，产品变动仅 crates/server/src/client.rs。
 - 常规 watch 已有 WatchInterrupted 取消边界扩展至上传新 prepare/commit 前、下载 manifest 及本地复用每个 chunk 的准入和最终阶段边界，保留部分下载 stage 供正常摘要复验。已经进入的单次 hash/read/write/RPC 不强杀、不承诺即时停止；远端明确已提交的 prepare/commit 结果保持原成功回执，正常 reconcile 不因为之后观察到的暂停而改报失败。已准入的本地 Pending prepare/apply/finish 仍完成原事务。本次未改变 CF placeholder、冲突处理或 SDK/Provider 协议。
 - 长 watch pass 中暂停标记读取错误不再当成“已恢复”，只有明确 Ok(false) 允许继续准入。外层现有 hydration controller 仍负责重新观察、错误处理和状态，不产生虚假的暂停/恢复 ACK，不删除标记。
 
