@@ -9,11 +9,11 @@ pub const HISTORY_ROOT:&str=".cloudsync-history";
 mod history_page_meter{
  use std::cell::Cell;
  #[derive(Clone,Copy,Debug,Default)]
- pub(super) struct Counts{pub digests:usize,pub serialized_bytes:usize,pub full_vec_bytes:usize,pub visited:usize}
+ pub(super) struct Counts{pub digests:usize,pub serialized_bytes:usize,pub full_vec_bytes:usize,pub bounded_buffer_bytes:usize,pub visited:usize}
  thread_local!{static COUNTS:Cell<Counts>=Cell::new(Counts::default());}
  pub(super) fn reset(){COUNTS.with(|c|c.set(Counts::default()))}
  pub(super) fn read()->Counts{COUNTS.with(Cell::get)}
- pub(super) fn digest(bytes:usize,full_vec:usize){COUNTS.with(|c|{let mut v=c.get();v.digests+=1;v.serialized_bytes+=bytes;v.full_vec_bytes=v.full_vec_bytes.max(full_vec);c.set(v)})}
+ pub(super) fn digest(bytes:usize,full_vec:usize,buffer:usize){COUNTS.with(|c|{let mut v=c.get();v.digests+=1;v.serialized_bytes+=bytes;v.full_vec_bytes=v.full_vec_bytes.max(full_vec);v.bounded_buffer_bytes=v.bounded_buffer_bytes.max(buffer);c.set(v)})}
  pub(super) fn visit(){COUNTS.with(|c|{let mut v=c.get();v.visited+=1;c.set(v)})}
 }
 
@@ -212,11 +212,30 @@ impl HistoryInventory{
  /// Exact count, optional reliable bytes; digest binds whole immutable
  /// observation to a scope/owner/sequence. It is confirmation correlation,
  /// not a credential, permission or proof of permanent deletion.
+ /// Preserve the exact existing canonical serialization domain and bytes,
+ /// but never allocate a second full inventory-sized JSON buffer. This is
+ /// deliberately fresh per observed inventory/request, with no cross-IPC
+ /// cache or retained SQLite transaction.
+ fn canonical_inventory_digest(&self)->Result<String>{
+  use std::io::{Write,BufWriter};
+  struct Sink{hasher:blake3::Hasher,#[cfg(test)] bytes:usize}
+  impl Write for Sink{
+   fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+    self.hasher.update(bytes);
+    #[cfg(test)]{self.bytes=self.bytes.checked_add(bytes.len()).expect("history fixture canonical extent overflow");}
+    Ok(bytes.len())
+   }
+   fn flush(&mut self)->std::io::Result<()>{Ok(())}
+  }
+  let mut out=BufWriter::with_capacity(64*1024,Sink{hasher:blake3::Hasher::new(),#[cfg(test)] bytes:0});
+  serde_json::to_writer(&mut out,&("CS/remote-history-purge/v1",self.scope,self.owner,self.sequence,&self.versions))?;
+  out.flush()?;
+  #[cfg(test)] history_page_meter::digest(out.get_ref().bytes,0,out.capacity());
+  Ok(out.get_ref().hasher.finalize().to_hex().to_string())
+ }
  pub fn purge_preview(&self)->Result<PurgePreview>{
   let bytes=self.versions.iter().try_fold(0u64,|sum,v|sum.checked_add(v.stored_bytes?));
-  let raw=serde_json::to_vec(&("CS/remote-history-purge/v1",self.scope,self.owner,self.sequence,&self.versions))?;
-  #[cfg(test)] history_page_meter::digest(raw.len(),raw.capacity());
-  let digest=blake3::hash(&raw).to_hex().to_string();
+  let digest=self.canonical_inventory_digest()?;
   Ok(PurgePreview{count:self.versions.len(),stored_bytes:bytes,digest})
  }
  /// Recreate inventory from fresh live exact observations before accepting a
@@ -243,6 +262,21 @@ pub struct HistoryVersionPage {
  pub complete_owned_inventory:bool,
 }
 impl HistoryInventory {
+ // from_complete_observation sorts by (logical ID, timestamp) and
+ // validates unique chronology, so exact filtered range and offset can be
+ // selected without a linear scan of the preceding rows.
+ fn logical_versions(&self,logical:Option<[u8;32]>)->&[ArchivedVersion]{
+  let Some(id)=logical else{return &self.versions};
+  let start=self.versions.partition_point(|v|{
+   #[cfg(test)] history_page_meter::visit();
+   v.logical_id<id
+  });
+  let end=start+self.versions[start..].partition_point(|v|{
+   #[cfg(test)] history_page_meter::visit();
+   v.logical_id==id
+  });
+  &self.versions[start..end]
+ }
  fn version_row(&self,v:&ArchivedVersion)->Result<HistoryVersionRow>{
   let token=blake3::hash(&serde_json::to_vec(&("CS/owned-history-version/v1",self.scope,self.owner,v))?).to_hex().to_string();
   Ok(HistoryVersionRow{logical_id:blake3::Hash::from_bytes(v.logical_id).to_hex().to_string(),
@@ -257,11 +291,9 @@ impl HistoryInventory {
  /// filter, or scope invalidates pagination rather than skipping unseen rows.
  pub fn list_versions(&self,logical:Option<[u8;32]>,cursor:Option<&str>,limit:u16)->Result<HistoryVersionPage>{
   ensure!((1..=32).contains(&limit)&&logical!=Some([0;32]),"history page request invalid");
-  ensure!(logical.is_none_or(|id|self.versions.iter().any(|v|{
-   #[cfg(test)] history_page_meter::visit();
-   v.logical_id==id
-  })),"selected logical history not established by actual archive census");
-  let digest=self.purge_preview()?.digest;
+  let matched=self.logical_versions(logical);
+  ensure!(logical.is_none()||!matched.is_empty(),"selected logical history not established by actual archive census");
+  let digest=self.canonical_inventory_digest()?;
   let offset=if let Some(c)=cursor{
    ensure!(c.len()<=85,"history cursor extent");
    let(n,_)=c.split_once(':').context("history cursor invalid")?;
@@ -270,12 +302,9 @@ impl HistoryInventory {
    n
   }else{0};
   let mut rows=Vec::new();let mut bytes=0usize;let mut next_cursor=None;
-  let mut matched=self.versions.iter().filter(|v|{
+  let remaining=matched.get(offset..).context("history cursor beyond complete inventory")?;
+  for v in remaining{
    #[cfg(test)] history_page_meter::visit();
-   logical.is_none_or(|id|v.logical_id==id)
-  });
-  for _ in 0..offset{ensure!(matched.next().is_some(),"history cursor beyond complete inventory");}
-  for v in matched{
    let row=self.version_row(v)?;
    let extent=serde_json::to_vec(&row)?.len();
    // Leave ample room under the bounded owner IPC envelope, including JSON
@@ -292,7 +321,7 @@ impl HistoryInventory {
  /// logical file. Never follows a raw provider locator or reads payload.
  pub fn preview_version(&self,logical:[u8;32],version_token:&str)->Result<HistoryVersionRow>{
   ensure!(logical!=[0;32]&&version_token.len()==64&&version_token.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),"history version identity invalid");
-  for v in self.versions.iter().filter(|v|v.logical_id==logical){
+  for v in self.logical_versions(Some(logical)){
    let row=self.version_row(v)?;if row.version_token==version_token{return Ok(row)}
   }
   anyhow::bail!("exact owned historical version no longer present")
@@ -732,6 +761,19 @@ mod history_page_scale_fixture{
   out.reverse();Ok(out)
  }
  #[test]
+ fn history_streamed_canonical_digest_matches_previous_bytes_and_cursor()->Result<()>{
+  let mut versions=records()?;
+  // Object version is ordinary provider metadata, not a raw exposed token.
+  // JSON escaping/UTF-8 must remain identical to canonical to_vec.
+  versions[0].object_version="rev-\"-\\-历史".into();
+  let inventory=HistoryInventory::from_complete_observation([41;32],[42;32],6001,versions,true)?;
+  let old=blake3::hash(&serde_json::to_vec(&("CS/remote-history-purge/v1",inventory.scope,inventory.owner,inventory.sequence,&inventory.versions))?).to_hex().to_string();
+  assert_eq!(inventory.purge_preview()?.digest,old);assert_eq!(inventory.canonical_inventory_digest()?,old);
+  let first=inventory.list_versions(None,None,32)?;
+  assert_eq!(first.next_cursor.as_deref(),Some(inventory.page_cursor(&old,None,32)?.as_str()));
+  Ok(())
+ }
+ #[test]
  fn history_6000_same_second_pagination_exactness_and_work_profile()->Result<()>{
   let raw=records()?;let inventory=HistoryInventory::from_complete_observation([41;32],[42;32],6001,raw.clone(),true)?;
   use super::history_page_meter as meter;
@@ -749,8 +791,10 @@ mod history_page_scale_fixture{
   assert_eq!(seen,exact);assert_eq!(page_count,188);assert!(largest_reply<1024*1024);
   let first=first_stats.context("first page stats")?;let late=late_stats.context("late page stats")?;
   assert_eq!(first.digests,1);assert_eq!(late.digests,1);
-  assert!(first.full_vec_bytes>=first.serialized_bytes&&first.serialized_bytes>6000);
-  assert!(late.visited>=6000);
+  assert_eq!(first.full_vec_bytes,0);assert_eq!(late.full_vec_bytes,0);
+  assert!(first.bounded_buffer_bytes<=64*1024&&late.bounded_buffer_bytes<=64*1024);
+  assert!(first.serialized_bytes>6000);assert_eq!(first.serialized_bytes,late.serialized_bytes);
+  assert!(first.visited<=33&&late.visited<=33);
   let elapsed=now.elapsed();
   let mut cursor=None;let mut selected=BTreeSet::new();let mut selected_first=None;let mut selected_late=None;
   loop{
@@ -760,6 +804,16 @@ mod history_page_scale_fixture{
    cursor=page.next_cursor;if cursor.is_none(){break}
   }
   assert_eq!(selected,(1_700_000_000_000..1_700_000_000_500).collect::<BTreeSet<_>>());
+  assert!(selected_first.context("filtered first stats")?.visited<=64);
+  assert!(selected_late.context("filtered late stats")?.visited<=64);
+  // Exact byte domain and old cursor tokens must remain unchanged.
+  let canonical=serde_json::to_vec(&("CS/remote-history-purge/v1",inventory.scope,inventory.owner,inventory.sequence,&inventory.versions))?;
+  let old_digest=blake3::hash(&canonical).to_hex().to_string();
+  assert_eq!(inventory.canonical_inventory_digest()?,old_digest);
+  assert_eq!(inventory.purge_preview()?.digest,old_digest);
+  assert_eq!(first.serialized_bytes,canonical.len());
+  assert_eq!(inventory.page_cursor(&old_digest,None,187*32)?,late_cursor.as_ref().unwrap().as_str());
+
   let late_cursor=late_cursor.context("late cursor")?;
   let mut changed=raw.clone();changed[0].object_version="same sequence but changed object generation".into();
   let changed=HistoryInventory::from_complete_observation([41;32],[42;32],6001,changed,true)?;
@@ -767,7 +821,7 @@ mod history_page_scale_fixture{
   assert!(inventory.list_versions(Some([12;32]),Some(&late_cursor),32).is_err());
   let other=HistoryInventory::from_complete_observation([41;32],[43;32],6001,raw,true)?;
   assert!(other.list_versions(None,Some(&late_cursor),32).is_err());
-  eprintln!("history-page baseline count=6000 pages={page_count} elapsed_ms={} largest_reply={largest_reply} first={first:?} late={late:?} logical_first={selected_first:?} logical_late={selected_late:?} provider_requests=0 (pure metadata fixture)",elapsed.as_millis());
+  eprintln!("history-page streamed count=6000 pages={page_count} elapsed_ms={} largest_reply={largest_reply} first={first:?} late={late:?} logical_first={selected_first:?} logical_late={selected_late:?} provider_requests=0 (pure metadata fixture)",elapsed.as_millis());
   Ok(())
  }
 }
