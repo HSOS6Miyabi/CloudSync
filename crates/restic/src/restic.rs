@@ -1769,7 +1769,7 @@ mod format_proof_tests{
         let d=tempfile::tempdir()?;let base=d.path().canonicalize()?;
         let (root,state,repository)=(base.join("files"),base.join("index"),base.join("repository"));
         fs::create_dir(&root)?;fs::write(root.join("a.txt"),b"kept")?;
-        let storage=config(&repository)?;init(&storage,PASSWORD)?;
+        let storage=config(&repository)?;init_with_cheap_key(&storage,PASSWORD)?;
         let registry=Registry::owned_fixture(&d)?;
         let route=|config:&Config,password:&str,enroll|RegisteredWorkspaceRoute::preflight_in(registry.clone(),"old",&root,&state,config,password,false,enroll);
         let w=route(&storage,PASSWORD,true)?.open(&storage,PASSWORD)?;
@@ -1790,12 +1790,12 @@ mod format_proof_tests{
         }
         // Another password, repository or format leaves the registration as it is.
         assert!(route(&storage,"another password",false).is_err());
-        let other=config(&base.join("other"))?;init(&other,PASSWORD)?;
+        let other=config(&base.join("other"))?;init_with_cheap_key(&other,PASSWORD)?;
         assert!(route(&other,PASSWORD,false).is_err());
         let kept=base.join("kept");fs::rename(&repository,&kept)?;
         // Same address, same password, same standard format: different actual
         // authenticated repository identity. Must not migrate the scope.
-        init(&storage,PASSWORD)?;
+        init_with_cheap_key(&storage,PASSWORD)?;
         let foreign=prove_standard_format(&storage,PASSWORD)?.repository;
         assert_ne!(foreign,original);
         let snapshot=|dir:&Path|->Result<Vec<(PathBuf,Option<String>)>>{
@@ -1929,7 +1929,7 @@ mod format_proof_tests{
         let d=tempfile::tempdir()?;let base=d.path().canonicalize()?;
         let (root,state,repository)=(base.join("files"),base.join("index"),base.join("repository"));
         fs::create_dir(&root)?;fs::write(root.join("a.txt"),b"kept")?;
-        let storage=config(&repository)?;init(&storage,PASSWORD)?;
+        let storage=config(&repository)?;init_with_cheap_key(&storage,PASSWORD)?;
         let original=prove_standard_format(&storage,PASSWORD)?.repository;
         // Private / unset format configs are rejected directly without mutation.
         let mut native_cfg=storage.clone();
