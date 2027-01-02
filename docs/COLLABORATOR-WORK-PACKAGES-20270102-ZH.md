@@ -327,7 +327,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | ID | 优先级 | 指派 | 完整交付范围 | 状态 | 预计工作量 |
 |---|---|---|---|---|---|
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | OPEN | 1–3h |
-| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | OPEN | 1–3h+ / 有真实隔离供应商资格才测 |
+| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A` 已本地提交，待 `OUT-15B` 外部调用方接线与真实隔离供应商账户资格验收） |
 | OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | OPEN | 1–3h+ / 取决隔离账户可用性 |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
@@ -451,3 +451,17 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
   - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib --tests` → exit `101`（全部 5 个所属文件 0 错误；仅受 1 处同级席位测试行 `src/wps/remote_preview_pack.rs:1647` 阻塞）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — root `server_replacement` 单元测试执行已排队，待 `src/wps/remote_preview_pack.rs:1647` 清除后补跑；`245` Unix post-rename 恢复实机运行及 modes `3..=5` 仍为 `HOLD`，待真实 Linux/macOS 主机验收。
+
+### OUT-15A 完成记录
+- ID / status / date / 开发者（可选）：`OUT-15A`（`OUT-15` 子项） / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`847230722317890826f8eb985d42276b5fba9550`（`84723072`）— `feat(recycle): enforce single-use RecycleMutationPermit and durable unknown-commit fence (OUT-15A) [skip ci]`（本地提交，待与上游 `19fdf60b` 语义合并后一并推送）
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；本地单元测试 + 隔离临时 SQLite `state.db` fixture（**非**真实云存储供应商账户）
+- 涉及文件（精确 2 个文件，保留 Dot 的 `b858b795`）：
+  - `src/remote_recycle_transport.rs`（`+758/-40`）
+  - `src/remote_recycle_flow.rs`（`+996/-27`）
+  - 主要改动：opaque、不可克隆、单次消费 `RecycleMutationPermit`；`VerifiedRecycleOwnerContext`；`AuthenticatedNativeTrashCensus`（拒绝 `DeletedFacetOnly`）；`ConditionalObjectPrecondition`（强单 ETag，leaf-only）；`IrreversiblePurgeApproval`；`preflight_recycle_mutation_batch`；SQLite `remote_recycle_mutation_fence` v1 表（`ArmedUnknown` / `ConfirmedSettled` / `ReconciledHeld`）；`PackedReferenceClosure` 与策略切换原 origin 保留语义。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat14-out15a`）：
+  - `cargo check -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat14-out15a` → exit `0`
+  - `cargo test -j 128 --locked --lib --features webdav-http3 --target-dir target/seat14-out15a -- remote_recycle` → exit `0`（`cloudsync` 8/8 + `cloudsync-base` 8/8 = `16 passed; 0 failed`）
+  - `cargo test -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat14-out15a -- local_owned_purge` → exit `0`（`2 passed; 0 failed`）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 将外部调用方（`direct_management_{purge,restore}.rs`、`drive_owner_policy.rs`、`remote_history_journal.rs`）接线到 `*_with_permit` 入口（`OUT-15B`）以及真实隔离供应商账户资格验收仍为 `HOLD`；当前本地提交等待与上游 `19fdf60b` 语义合并后推送。
