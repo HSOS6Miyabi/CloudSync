@@ -340,6 +340,15 @@ impl<R:Serialize> NativeReplacementReservation<R>{
             reserved_b3:self.digest()?,old_native:self.old.full_id.clone()})
     }
     pub fn reserve_name(&self,journal:&mut ReplacementJournal)->Result<()>{journal.reserve_name(&self.op,&self.target,self)}
+    /// The actual candidate returned by create/open_bound_candidate is in
+    /// this exact target parent. Expose its companion quarantine locator to
+    /// the caller's metadata owner without a second ancestry scan or copied
+    /// driver-specific naming rules. No namespace operation occurs here.
+    pub fn bound_quarantine_path(&self,stage:&Path)->Result<PathBuf>{
+        let parent=Path::new(&self.parents.last().context("replacement candidate parent absent")?.path);
+        ensure!(stage.parent()==Some(parent)&&stage.file_name().and_then(|n|n.to_str())==Some(self.stage_leaf.as_str()),"replacement candidate locator differs");
+        Ok(parent.join(&self.quarantine_leaf))
+    }
     pub fn op(&self)->&str{&self.op}
     fn digest(&self)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(self)?).to_hex().to_string())}
     fn qualified_paths(&self,owner:&dyn Fn()->Result<()>)->Result<ReplacementPaths>{

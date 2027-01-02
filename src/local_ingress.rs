@@ -171,15 +171,20 @@ impl LocalIngress{
    return Ok(PreparedMountedWire::PromoteOriginal(self))
   };
   let wire_len=plan.wire_len();let codec=plan.codec().to_owned();
-  let (candidate,bound,_path)=reservation.create_candidate(journal,owner)?;
+  let (candidate,bound,path)=reservation.create_candidate(journal,owner)?;
+  let wire_native=crate::remote_store::direct_local_file_id(&candidate)?;
+  let quarantine=reservation.bound_quarantine_path(&path)?;
+  self.journal.bind_mounted_replacement_candidate(&self.op,&self.native_id,admission,&path,&quarantine,&wire_native)?;
   let mut reader=plan.start()?;let mut writer=candidate.writer();
   let measured=crate::ordinary_file::copy_checked(&mut reader,&mut writer,wire_len)?;
   ensure!(measured.size==wire_len,"mounted replacement wire extent differs");
   writer.flush()?;drop(writer);drop(reader);cloudsync_transfer_io::file::sync(&candidate)?;
   self.verify_sealed_source()?;
   let intent=reservation.seal_candidate(journal,&bound,&candidate,&measured.digest,wire_len,owner)?;
+  ensure!(crate::remote_store::direct_local_file_id(&candidate)?==wire_native,"mounted prepared candidate identity changed");
+  self.journal.bind_mounted_replacement_prepared(&self.op,&self.native_id,admission,&wire_native,wire_len,&measured.digest,&codec)?;
   drop(candidate);
-  Ok(PreparedMountedWire::Wire{source:self,intent,codec,wire:measured})
+  Ok(PreparedMountedWire::Wire{source:self,intent,codec,wire:measured,wire_native})
  }
 
  /// Stage content verification occurs before the short parent leases; only
@@ -240,7 +245,7 @@ impl LocalIngress{
 /// receipt is durably projected. No-op has no additional wire candidate.
 pub(crate) enum PreparedMountedWire{
  PromoteOriginal(LocalIngress),
- Wire{source:LocalIngress,intent:crate::native_replacement::NativeReplacementIntent,codec:String,wire:crate::ordinary_file::Identity},
+ Wire{source:LocalIngress,intent:crate::native_replacement::NativeReplacementIntent,codec:String,wire:crate::ordinary_file::Identity,wire_native:String},
 }
 
 /// Actual native actor event, while the original new logical source remains
@@ -256,11 +261,12 @@ pub(crate) struct CommittedMountedWire{
 impl PreparedMountedWire{
  pub(crate) fn commit_wire(self,journal:&mut crate::native_replacement_journal::ReplacementJournal,
   proof:&crate::native_replacement::NativeStandaloneControlProof,owner:&dyn Fn()->Result<()>)->Result<CommittedMountedWire>{
-  let Self::Wire{source,intent,codec,wire}=self else{anyhow::bail!("raw/no-op mounted replacement must use exact native source handoff")};
+  let Self::Wire{source,intent,codec,wire,wire_native}=self else{anyhow::bail!("raw/no-op mounted replacement must use exact native source handoff")};
   intent.require_standalone_control(proof)?;source.verify_sealed_source()?;
+  source.journal.require_mounted_replacement_prepared(&source.op,&source.native_id,&wire_native,wire.size,&wire.digest,&codec)?;
   let positive=intent.recover(journal,owner,&mut |_|Ok(()))?;
   let (actual,receipt)=intent.standalone_committed_wire_receipt(journal,proof)?;
-  ensure!(receipt==positive&&actual.wire_len()==wire.size&&actual.wire_b3()==wire.digest,"mounted native terminal wire receipt differs");
+  ensure!(receipt==positive&&actual.wire_len()==wire.size&&actual.wire_b3()==wire.digest&&actual.wire_native()==wire_native,"mounted native terminal wire receipt differs");
   Ok(CommittedMountedWire{source,intent,receipt,actual,codec})
  }
 }

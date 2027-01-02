@@ -109,6 +109,20 @@ impl RawJournal{
     ALTER TABLE local_ingress_intent ADD COLUMN mount_projection TEXT;
     CREATE UNIQUE INDEX local_ingress_mount_current ON local_ingress_intent(scope,target_guard) WHERE mount_current=1;")?;Ok(())
   })?;
+  // Prepared wire proof before the first native rename. Codec, stored B3
+  // and native final-stage locator are durable, never guessed on restart.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_mount_prepared",1,|tx|{
+   tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_prepared_codec TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_prepared_native TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_prepared_len INTEGER;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_prepared_b3 TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_prepared_stage TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_prepared_guard TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_quarantine_stage TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_quarantine_guard TEXT;
+    CREATE INDEX local_ingress_mount_prepared_stage ON local_ingress_intent(scope,mount_prepared_guard) WHERE mount_prepared_guard IS NOT NULL;
+    CREATE INDEX local_ingress_mount_quarantine ON local_ingress_intent(scope,mount_quarantine_guard) WHERE mount_quarantine_guard IS NOT NULL;")?;Ok(())
+  })?;
   let journal=Arc::new(Self{conn:Mutex::new(conn),scope:scope.into(),root,root_id});
   journal.recover()?;Ok(journal)
  }
@@ -275,6 +289,46 @@ impl RawJournal{
  }
 
 
+ fn exact_relative_locator(&self,path:&Path)->Result<String>{
+  let relative=path.strip_prefix(&self.root)?.to_str().context("mounted candidate locator not Unicode")?.replace(std::path::MAIN_SEPARATOR,"/");
+  ensure!(crate::model::valid_path(&relative)&&crate::remote_store::local_path(&self.root,&relative)?==path,"mounted candidate locator outside exact root");Ok(relative)
+ }
+ /// Bind the exact native candidate locator BEFORE any wire body bytes.
+ /// Its authoritative native reservation is already phase CandidateBound;
+ /// the mount may hide only this native inode, never a same-name stranger.
+ pub(crate) fn bind_mounted_replacement_candidate(&self,op:&str,source_native:&str,
+  admission:&crate::native_replacement::NativeReplacementSourceAdmission,stage:&Path,quarantine:&Path,
+  wire_native:&str)->Result<()>{
+  ensure!(wire_native!=source_native,"mounted transformed candidate aliases logical source");
+  let relative=self.exact_relative_locator(stage)?;let quarantine_relative=self.exact_relative_locator(quarantine)?;
+  let target=crate::remote_store::local_path(&self.root,admission.target())?;
+  ensure!(stage!=quarantine&&stage.parent()==target.parent()&&quarantine.parent()==target.parent()&&stage!=target&&quarantine!=target,"mounted prepared native locators differ");
+  self.cas("UPDATE local_ingress_intent SET mount_prepared_native=?4,mount_prepared_stage=?5,mount_prepared_guard=?6,mount_quarantine_stage=?7,mount_quarantine_guard=?8
+   WHERE scope=?1 AND op=?2 AND native=?3 AND phase=2 AND retained_mount_source=1 AND mount_replacement_op=?9 AND mount_replacement_b3=?10
+   AND mount_prepared_stage IS NULL AND mount_projection IS NULL
+   AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=?9 AND r.target=local_ingress_intent.target AND r.phase=-1 AND r.reserved_b3=?10 AND r.bound IS NOT NULL)",
+   params![self.scope,op,source_native,wire_native,relative,relative.to_lowercase(),quarantine_relative,quarantine_relative.to_lowercase(),admission.op(),admission.reservation_b3()])
+ }
+ /// Complete actual prepared wire digest/recipe after native seal and
+ /// before the first old/new rename. A restart never guesses this codec.
+ pub(crate) fn bind_mounted_replacement_prepared(&self,op:&str,source_native:&str,
+  admission:&crate::native_replacement::NativeReplacementSourceAdmission,wire_native:&str,wire_len:u64,wire_b3:&str,codec:&str)->Result<()>{
+  ensure!(wire_native!=source_native&&crate::model::valid_hash(wire_b3)&&matches!(codec,"gzip"|"zstd"|"crypt"|"gzip+crypt"|"zstd+crypt"),"mounted prepared wire proof invalid");
+  self.cas("UPDATE local_ingress_intent SET mount_prepared_codec=?4,mount_prepared_len=?6,mount_prepared_b3=?7
+   WHERE scope=?1 AND op=?2 AND native=?3 AND phase=2 AND retained_mount_source=1 AND mount_prepared_native=?5 AND mount_prepared_stage IS NOT NULL AND mount_quarantine_stage IS NOT NULL
+   AND mount_replacement_op=?8 AND mount_replacement_b3=?9 AND mount_prepared_codec IS NULL AND mount_projection IS NULL
+   AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=?8 AND r.target=local_ingress_intent.target AND r.phase=0 AND r.reserved_b3=?9 AND r.bound IS NOT NULL)",
+   params![self.scope,op,source_native,codec,wire_native,wire_len,wire_b3,admission.op(),admission.reservation_b3()])
+ }
+ pub(crate) fn require_mounted_replacement_prepared(&self,op:&str,source_native:&str,wire_native:&str,wire_len:u64,wire_b3:&str,codec:&str)->Result<()>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let ok:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent i JOIN native_replacement_intent r ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target
+    WHERE i.scope=?1 AND i.op=?2 AND i.native=?3 AND i.phase=2 AND i.mount_prepared_native=?4 AND i.mount_prepared_len=?5 AND i.mount_prepared_b3=?6 AND i.mount_prepared_codec=?7
+      AND i.mount_prepared_stage IS NOT NULL AND i.mount_quarantine_stage IS NOT NULL AND r.reserved_b3=i.mount_replacement_b3 AND r.phase BETWEEN 0 AND 8)",
+   params![self.scope,op,source_native,wire_native,wire_len,wire_b3,codec],|r|r.get(0))?;
+  ensure!(ok,"mounted prepared wire recipe/terminal authority absent or differs");Ok(())
+ }
+
  /// First known existing mounted generation only. Unknown/foreign or a
  /// second independent positive prior is not a replacement admission. Later
  /// replacement projection must update a single authoritative current basis,
@@ -327,8 +381,9 @@ impl RawJournal{
   ensure!(receipt_ok,"mounted replacement native terminal receipt unavailable");
   let source:(String,String,Option<String>,Option<String>)=tx.query_row("SELECT mount_logical,mount_recipe,mount_projection,mount_prior_op FROM local_ingress_intent WHERE scope=?1 AND op=?2 AND native=?3 AND len=?4 AND b3=?5
    AND root_id=?6 AND target=?7 AND mount_replacement_op=?8 AND mount_prior_native=?9 AND phase IN(2,5,6) AND retained_mount_source=1
+   AND mount_prepared_native=?10 AND mount_prepared_len=?11 AND mount_prepared_b3=?12 AND mount_prepared_codec=?13
    AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=local_ingress_intent.mount_replacement_op AND r.target=local_ingress_intent.target AND r.reserved_b3=local_ingress_intent.mount_replacement_b3)",
-   params![self.scope,source_op,native,len,b3,self.root_id,actual.target(),actual.op(),actual.prior_native()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("mounted replacement retained logical source differs")?;
+   params![self.scope,source_op,native,len,b3,self.root_id,actual.target(),actual.op(),actual.prior_native(),actual.wire_native(),actual.wire_len(),actual.wire_b3(),codec],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("mounted replacement retained logical source differs")?;
   ensure!(source.0==prior.logical&&crate::model::valid_hash(&source.1),"mounted replacement logical binding differs");
   let digest=blake3::hash(&serde_json::to_vec(&("mounted-native-replacement-projection-v1",&self.scope,source_op,&prior.op,&source.0,&source.1,native,len,b3,
    actual.op(),actual.receipt_b3(),actual.wire_native(),actual.wire_len(),actual.wire_b3(),codec))?).to_hex().to_string();
@@ -432,7 +487,14 @@ impl RawJournal{
  fn cas(&self,sql:&str,args:impl rusqlite::Params)->Result<()>{let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;ensure!(tx.execute(sql,args)?==1,"raw ingress durable phase/receipt mismatch");tx.commit()?;Ok(())}
  pub(crate) fn owns_exact_pending(&self,relative:&str)->Result<bool>{
    let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let native:Option<String>=c.query_row("SELECT native FROM local_ingress_intent WHERE scope=?1 AND stage_guard=?2 AND phase IN(1,2,3,6) AND native IS NOT NULL",params![self.scope,relative.to_lowercase()],|r|r.get(0)).optional()?;drop(c);
-   let Some(native)=native else{return Ok(false)};let path=crate::remote_store::local_path(&self.root,relative)?;if !present(&path)?{return Ok(false)}
+   let native=if let Some(native)=native{native}else{
+    if !crate::native_replacement::is_target_parent_candidate_name(Path::new(relative)){return Ok(false)}
+    let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let guard=relative.to_lowercase();
+    let match_stage:Option<(String,String)>=c.query_row("SELECT mount_prepared_stage,mount_prepared_native FROM local_ingress_intent WHERE scope=?1 AND mount_prepared_guard=?2 AND phase IN(2,6) AND mount_prepared_stage IS NOT NULL",params![self.scope,guard],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let matched=if match_stage.is_some(){match_stage}else{c.query_row("SELECT mount_quarantine_stage,mount_prior_native FROM local_ingress_intent WHERE scope=?1 AND mount_quarantine_guard=?2 AND phase IN(2,6) AND mount_quarantine_stage IS NOT NULL",params![self.scope,guard],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
+    let Some((exact,native))=matched else{return Ok(false)};
+    ensure!(exact==relative,"replacement candidate path spelling differs");native
+   };let path=crate::remote_store::local_path(&self.root,relative)?;if !present(&path)?{return Ok(false)}
    self.verify_root(&self.root)?;Ok(same_native(&open_attributes(&path)?,&native)?)
  }
  fn recover(&self)->Result<()>{
