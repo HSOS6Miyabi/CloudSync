@@ -938,6 +938,8 @@ pub(crate) fn inspect_direct_local_ordinary_member(observed:&crate::direct::Dire
  let baseline=observed.ordinary_plain_baseline(logical)?;
  qualify_local_plain_member(&root,&root_id,scope,owner,&baseline)
 }
+#[cfg(test)]
+#[path="local_retained_history_fixture.rs"] mod local_retained_history_fixture;
 /// Single current ordinary member. Construct only from actual held B3 and
 /// persisted exact committed identity; this is not a group policy or grant.
 #[derive(Clone)]
