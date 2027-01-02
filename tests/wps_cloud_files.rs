@@ -11,6 +11,10 @@
 #[path = "support/wps_repair_pipe.rs"]
 mod wps_repair_pipe;
 
+#[cfg(windows)]
+#[path = "support/wps_custom_owned_replacement_512.rs"]
+mod wps_custom_owned_replacement_512;
+
 use cloudsync::remote_store::Config;
 use cloudsync::wps::{WpsClient, WpsSync, WpsSyncOptions};
 use serde_json::{json, Value};
@@ -778,6 +782,16 @@ fn write_response_paced(stream: &mut TcpStream, response: HttpResponse, body_pac
             }
         }
         return Ok(());
+    }
+    // Independently paced full body for native replacement (explicit test opt-in only).
+    if body_pace_ms > 0 && response.status == 200 && declared == response.body.len()
+        && response.body.len() == 512 * 1024 * 1024 {
+        stream.write_all(&out)?;
+        for chunk in response.body.chunks(1024 * 1024) {
+            stream.write_all(chunk)?;
+            thread::sleep(Duration::from_millis(body_pace_ms));
+        }
+        return stream.flush();
     }
     out.extend_from_slice(&response.body);
     stream.write_all(&out)?;
