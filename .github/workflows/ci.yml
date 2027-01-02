@@ -321,7 +321,10 @@ jobs:
       - name: Verify WPS files on demand
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && (matrix.part == 'wps-extra' || (matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'ARM64')) }}
         shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite wps-cloud-files
+        run: |
+          # Explorer accepts no sync folder below AppData, where TEMP is.
+          ./tests/hosted-core-temp.ps1
+          ./tests/gated-fixtures.ps1 -Suite wps-cloud-files
       - name: Upload 512 MiB to the WPS loopback service without a copy
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
         shell: pwsh
