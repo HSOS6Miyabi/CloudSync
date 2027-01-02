@@ -1,75 +1,44 @@
-//! Checks the encryption key of a Direct workspace before anything is
-//! uploaded, deleted or downloaded. A second key in one workspace leaves files
-//! that neither key can read alone.
+//! Direct side of the shared encryption key check.
 use super::*;
 use crate::storage_transforms::WorkspaceTransforms;
-use crate::workspace_policy_state::open_owned_workspace_state;
-use wps365_sdk::transform::{CRYPT_BLOCK_SIZE,CRYPT_HEADER_SIZE};
+use cloudsync_base::content_key_check::{self as check,EncryptedFiles,KeyGate};
 
-const MODULE:&str="content_key";
-const VERSION:i64=1;
-const SHOWN_FILES:usize=10;
 const LEDGERS:[&str;2]=["direct_oneway_transform_v1","direct_bidirectional_transform_v1"];
 
-#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub(super) enum KeyGate{
-    #[default]Unchecked,
-    /// The user continues with the configured key although stored files use another.
-    Accept,
-    Checked,
-}
-
-#[derive(Debug,PartialEq,Eq)]
-struct KeyRecord{identity:Option<String>,encrypts:bool}
-
-fn read_record(w:&Workspace)->Result<Option<KeyRecord>>{
-    let Some(db)=open_owned_workspace_state(w,false)? else{return Ok(None)};
-    let version:Option<i64>=db.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
-    let Some(version)=version else{return Ok(None)};
-    ensure!(version==VERSION,"Direct encryption key record has an unsupported version");
-    Ok(db.query_row("SELECT identity,encrypts FROM content_key WHERE id=1",[],
-        |r|Ok(KeyRecord{identity:r.get(0)?,encrypts:r.get(1)?})).optional()?)
-}
-fn write_record(w:&Workspace,record:&KeyRecord)->Result<()>{
-    let mut db=open_owned_workspace_state(w,true)?.context("workspace state unavailable")?;
-    cloudsync_workspace_state::ensure_schema(&mut db,MODULE,VERSION,|tx|{
-        tx.execute_batch("CREATE TABLE content_key(id INTEGER PRIMARY KEY CHECK(id=1),identity TEXT,encrypts INTEGER NOT NULL)")?;
-        Ok(())
-    })?;
-    db.execute("INSERT INTO content_key VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET identity=excluded.identity,encrypts=excluded.encrypts",
-        params![record.identity,record.encrypts])?;
-    Ok(())
-}
-
-/// Query for the files stored encrypted. The two-way ledger exists only after
-/// the first two-way start.
-fn encrypted_rows(db:&Connection)->Result<String>{
-    let mut parts=Vec::new();
-    for ledger in LEDGERS{
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1)",[ledger],|r|r.get(0))?{
-            parts.push(format!("SELECT path FROM {ledger} WHERE codec LIKE '%crypt%'"));
+struct Stored<'a>{db:&'a Connection,store:&'a Store}
+impl Stored<'_>{
+    /// The two-way ledger exists only after the first two-way start.
+    fn rows(&self)->Result<String>{
+        let mut parts=Vec::new();
+        for ledger in LEDGERS{
+            if self.db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1)",[ledger],|r|r.get(0))?{
+                parts.push(format!("SELECT path FROM {ledger} WHERE codec LIKE '%crypt%'"));
+            }
         }
+        ensure!(!parts.is_empty(),"Direct transform ledger missing");
+        Ok(parts.join(" UNION "))
     }
-    ensure!(!parts.is_empty(),"Direct transform ledger missing");
-    Ok(parts.join(" UNION "))
 }
-fn paths(db:&Connection,sql:&str)->Result<Vec<String>>{
-    Ok(db.prepare(sql)?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+impl EncryptedFiles for Stored<'_>{
+    /// A bounded sample cannot show that every file uses the same key. Only a
+    /// workspace without a recorded key pays for this.
+    fn every_file_must_prove(&self)->bool{true}
+    fn count(&self)->Result<usize>{
+        Ok(self.db.query_row(&format!("SELECT COUNT(*) FROM ({})",self.rows()?),[],|r|r.get(0))?)
+    }
+    fn each(&self,visit:&mut dyn FnMut(&str,i64)->Result<()>)->Result<()>{
+        let mut query=self.db.prepare(&format!("SELECT e.path,CASE WHEN json_valid(f.entry) THEN json_extract(f.entry,'$.modified') END
+            FROM ({}) e LEFT JOIN direct_files f ON f.path=e.path ORDER BY e.path",self.rows()?))?;
+        let mut rows=query.query([])?;
+        while let Some(row)=rows.next()?{visit(&row.get::<_,String>(0)?,row.get::<_,Option<i64>>(1)?.unwrap_or(0))?;}
+        Ok(())
+    }
+    fn read_start(&self,path:&str,limit:u64)->Result<Option<Vec<u8>>>{
+        let remote=Direct::remote_path(path);
+        let Some(stat)=self.store.stat(&remote)?.filter(|s|s.file) else{return Ok(None)};
+        self.store.read(&remote,0,stat.size.min(limit)).map(Some)
+    }
 }
-fn shown(files:&[String])->String{
-    let mut text=files.iter().take(SHOWN_FILES).map(|p|format!("{p:?}")).collect::<Vec<_>>().join(", ");
-    if files.len()>SHOWN_FILES{text.push_str(&format!(" and {} more",files.len()-SHOWN_FILES));}
-    text
-}
-pub(super) fn is_mismatch(error:&anyhow::Error)->bool{
-    matches!(error.downcast_ref::<StartupIssue>(),Some(StartupIssue::EncryptionKeyMismatch))
-}
-fn refused(detail:String)->anyhow::Error{
-    anyhow::anyhow!("{detail} Nothing was uploaded, downloaded or deleted.").context(StartupIssue::EncryptionKeyMismatch)
-}
-
-#[derive(Default)]
-struct Proof{fits:usize,other:Vec<String>,unreadable:usize}
 
 impl Direct{
     /// Keep the configured key even when stored files need another one. The
@@ -79,116 +48,25 @@ impl Direct{
     /// Opening the workspace already attached the Pack/Split route. It stores
     /// nothing with this key, but has a master key of its own.
     pub(super) fn encryption_key_admitted(&self)->bool{
-        self.key_gate==KeyGate::Checked||self.s3_processor_route.is_some()
+        self.key_gate.checked()||self.s3_processor_route.is_some()
     }
     pub(super) fn check_encryption_key(&mut self)->Result<()>{
         if self.encryption_key_admitted(){return Ok(())}
-        self.admit_encryption_key(self.transforms.as_ref(),self.key_gate==KeyGate::Accept)?;
-        self.key_gate=KeyGate::Checked;
-        Ok(())
+        self.key_gate.check(&self.w,"Direct",&Stored{db:&self.db.db,store:&self.store},self.transforms.as_ref())
     }
-
-    pub(super) fn admit_encryption_key(&self,next:Option<&WorkspaceTransforms>,accept:bool)->Result<()>{
-        let identity=match next{Some(t)=>t.crypt_key_identity()?.map(|k|k.to_hex().to_string()),None=>None};
-        let encrypts=next.is_some_and(|t|t.policy().base().encrypt||t.policy().rules().iter().any(|r|r.patch.encrypt==Some(true)));
-        let db=&self.db.db;
-        let rows=encrypted_rows(db)?;
-        let stored_encrypted=||db.query_row(&format!("SELECT EXISTS({rows})"),[],|r|r.get::<_,bool>(0));
-        if identity.is_none()&&!stored_encrypted()?{return Ok(())}
-
-        let recorded=read_record(&self.w)?;
-        let record=KeyRecord{identity,encrypts};
-        if let Some(old)=recorded.as_ref().filter(|old|old.identity==record.identity){
-            if old.encrypts&&!encrypts{
-                eprintln!("Direct encryption is switched off: new and changed files are stored unencrypted from now on.");
-            }
-            return if *old==record{Ok(())}else{write_record(&self.w,&record)};
-        }
-        let total:usize=db.query_row(&format!("SELECT COUNT(*) FROM ({rows})"),[],|r|r.get(0))?;
-        // No stored file depends on a key, so a new or corrected one is harmless.
-        if total==0{return write_record(&self.w,&record)}
-
-        let key=next.filter(|_|record.identity.is_some());
-        if accept{
-            if let Some(key)=key{
-                let proof=self.prove_key(key,&paths(db,&rows)?)?;
-                for path in &proof.other{eprintln!("Direct encryption key does not read: {path}");}
-                eprintln!("Direct encryption key accepted. Encrypted files: {total}, readable: {}, not readable with this key: {}, not checked because of read errors: {}. Save the unreadable files again to upload them with this key.",
-                    proof.fits,proof.other.len(),proof.unreadable);
-            }else{
-                eprintln!("Direct continues without an encryption key. Files that stay encrypted in the storage: {total}.");
-            }
-            return write_record(&self.w,&record);
-        }
-        let Some(key)=key else{
-            return Err(refused(format!("The storage holds {total} encrypted files of this workspace, but no encryption password is configured. Restore the original password and salt.")));
-        };
-        if recorded.is_some_and(|old|old.identity.is_some()){
-            return Err(refused(format!("The encryption password or salt changed, but the storage holds {total} files encrypted with the original one. Restore the original password and salt, or use a new workspace for the new key.")));
-        }
-
-        // No existing durable key identity: every recorded encrypted member must
-        // affirmatively authenticate. A bounded sample cannot establish a uniform
-        // workspace key. This runs only on adoption, not recorded-key starts.
-        let members=paths(db,&rows)?;
-        ensure!(members.len()==total,"Direct encrypted membership changed during key adoption");
-        let proof=self.prove_key(key,&members)?;
-        if !proof.other.is_empty(){
-            return Err(refused(if proof.fits==0{
-                format!("The configured encryption password or salt does not read the files already stored by this workspace, for example {}. Restore the original password and salt.",shown(&proof.other))
-            }else{
-                format!("The configured encryption password and salt read {} of {} checked files, but not: {}. Those were stored with another key or are damaged. Restore the original password and salt if this is the wrong one. To keep it, run the same command once with --once --accept-encryption-key, which lists every affected file.",
-                    proof.fits,proof.fits+proof.other.len(),shown(&proof.other))
-            }));
-        }
-        if proof.unreadable!=0 {
-            anyhow::bail!("the encryption key could not be checked because stored files could not be read; nothing was changed");
-        }
-        if proof.fits!=total {
-            return Err(refused(format!("Only {} of {total} recorded encrypted files positively authenticate the configured key. Empty, missing or replaced files are not proof. Restore the missing evidence or use --once --accept-encryption-key to explicitly keep the configured key.",proof.fits)));
-        }
-        write_record(&self.w,&record)?;
-        eprintln!("Direct encryption key confirmed with {} of {total} encrypted files and recorded.",proof.fits);
-        Ok(())
-    }
-
-    /// Reads at most one cipher block of each file.
-    fn prove_key(&self,key:&WorkspaceTransforms,files:&[String])->Result<Proof>{
-        use crate::sync_autorepair::{classify_error,ErrorKind};
-        const UNPROVEN:&str="the encryption key could not be checked because stored files could not be read; nothing was changed";
-        let mut proof=Proof::default();
-        let mut failed=None;
-        for path in files{
-            let checked=(||->Result<Option<bool>>{
-                let remote=Self::remote_path(path);
-                let Some(stat)=self.store.stat(&remote)?.filter(|s|s.file) else{return Ok(None)};
-                let wire=self.store.read(&remote,0,stat.size.min((CRYPT_HEADER_SIZE+CRYPT_BLOCK_SIZE) as u64))?;
-                key.opens_crypt_prefix(&wire)
-            })();
-            match checked{
-                Ok(Some(true))=>proof.fits+=1,
-                Ok(Some(false))=>proof.other.push(path.clone()),
-                Ok(None)=>{}
-                Err(error)=>{
-                    // An offline storage fails for every file; one broken file does not.
-                    if matches!(classify_error(&error),ErrorKind::NetworkOrTransport|ErrorKind::RateLimitOrService){
-                        return Err(error.context(UNPROVEN));
-                    }
-                    proof.unreadable+=1;failed=Some(error);
-                }
-            }
-        }
-        match failed{
-            Some(error) if proof.fits==0&&proof.other.is_empty()=>Err(error.context(UNPROVEN)),
-            _=>Ok(proof),
-        }
+    pub(super) fn admit_encryption_key(&self,next:Option<&WorkspaceTransforms>)->Result<()>{
+        check::admit(&self.w,"Direct",&Stored{db:&self.db.db,store:&self.store},next,false)
     }
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    use crate::workspace_policy_state::open_owned_workspace_state;
+    use cloudsync_base::content_key_check::{is_mismatch,read_record,KeyRecord};
     use std::collections::BTreeMap;
+
+    const MODULE:&str="content_key";
 
     const PASSWORD:&str="owned-direct-key-fixture";
     const SALT:&str="owned-direct-salt-fixture";
@@ -258,7 +136,9 @@ mod tests{
             let mut files=BTreeMap::new();walk(&self.root,&mut files)?;walk(&self.remote,&mut files)?;
             let db=Connection::open(self.state.join("direct.db"))?;
             let mut index=Vec::new();
-            for table in paths(&db,"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?{
+            let tables:Vec<String>=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")?
+                .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for table in tables{
                 let mut query=db.prepare(&format!("SELECT * FROM \"{table}\""))?;
                 let columns=query.column_count();
                 let mut rows=query.query([])?;
@@ -284,24 +164,27 @@ mod tests{
             ("missing salt",right[..2].to_vec()),
             ("encryption removed",Vec::new()),
         ];
-        for two_way in [false,true]{for recorded in [false,true]{for (name,options) in &bad{
-            let case=format!("{name}, two-way {two_way}, recorded {recorded}");
+        for two_way in [false,true]{for recorded in [false,true]{
             let f=Fixture::new(two_way)?;
             for file in ["a.txt","b.txt"]{f.write(file,file)?;}
             f.start(&right,false)?;
             if !recorded{f.forget_record()?;}
             f.write("a.txt","changed while stopped")?;f.write("new.txt","new")?;fs::remove_file(f.root.join("b.txt"))?;
             let before=f.snapshot()?;
-            let error=f.start(options,false).expect_err(&case);
-            assert!(is_mismatch(&error),"{case}: {error:#}");
-            // A caller that never loads the settings file is stopped as well.
-            assert!(is_mismatch(&f.open(options)?.sync(true).expect_err(&case)),"{case}");
-            assert!(f.snapshot()?==before,"{case}: a refused start changed something");
+            for (name,options) in &bad{
+                let case=format!("{name}, two-way {two_way}, recorded {recorded}");
+                let error=f.start(options,false).expect_err(&case);
+                assert!(is_mismatch(&error),"{case}: {error:#}");
+                // A caller that never loads the settings file is stopped as well.
+                assert!(is_mismatch(&f.open(options)?.sync(true).expect_err(&case)),"{case}");
+                assert!(f.snapshot()?==before,"{case}: a refused start changed something");
+            }
 
+            let case=format!("right key, two-way {two_way}, recorded {recorded}");
             f.start(&right,false).with_context(||case.clone())?;
             assert!(f.record()?.is_some_and(|r|r.identity.is_some()&&r.encrypts),"{case}");
             for file in ["a.txt","new.txt"]{assert!(f.readable(file,&right),"{case}: {file}");}
-        }}}
+        }}
         Ok(())
     }
 
@@ -470,15 +353,14 @@ mod tests{
         db.execute_batch("CREATE TABLE direct_files(path TEXT PRIMARY KEY,entry TEXT);
             CREATE TABLE direct_oneway_transform_v1(path TEXT PRIMARY KEY,codec TEXT);
             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9999)
-            INSERT INTO direct_oneway_transform_v1 SELECT printf('%05d',i),'crypt' FROM n;
-            INSERT INTO direct_files SELECT path,json_object('modified',CASE WHEN path='04999' THEN 2 ELSE 1 END) FROM direct_oneway_transform_v1;")?;
-        // Every member of the original 10k ledger is required on first
-        // adoption, including the old newest item and every path range.
-        let members=paths(&db,&encrypted_rows(&db)?)?;
-        assert_eq!(members.len(),10_000);
-        let actual=members.into_iter().collect::<std::collections::BTreeSet<_>>();
-        let expected=(0..10_000).map(|i|format!("{i:05}")).collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(actual,expected);
+            INSERT INTO direct_oneway_transform_v1 SELECT printf('%05d',i),'crypt' FROM n;")?;
+        // Every member of the original 10k ledger is required on first adoption.
+        let temp=tempfile::tempdir()?;
+        let stored=Stored{db:&db,store:&Store::Local(temp.path().to_owned())};
+        assert!(stored.every_file_must_prove());
+        let mut members=Vec::new();
+        stored.each(&mut |path,_|{members.push(path.to_owned());Ok(())})?;
+        assert!(members.into_iter().eq((0..10_000).map(|i|format!("{i:05}"))));
         Ok(())
     }
 }

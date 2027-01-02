@@ -551,6 +551,55 @@ fn processed(f: &mut Fixture) -> Result<wps365_sdk::transform::TransformV2> {
         crypt_password: "synthetic-graph-password".into(), ..TransformConfigV2::default() })
 }
 
+/// A changed key stops the workspace before anything is transferred.
+#[test]
+fn a_changed_encryption_key_is_refused_before_any_transfer() -> Result<()> {
+    use cloudsync_base::content_key_check::is_mismatch;
+    let mut f = Fixture::new("personal")?;
+    let codec = processed(&mut f)?;
+    let right = f.config.clone();
+    fs::write(f.root.join("edited.txt"), b"first version ".repeat(2000))?;
+    fs::write(f.root.join("kept.txt"), b"kept ".repeat(2000))?;
+    f.open(true)?.sync_once()?;
+    fs::write(f.root.join("edited.txt"), b"second version, longer ".repeat(2000))?;
+    fs::write(f.root.join("new.txt"), b"new ".repeat(2000))?;
+    for recorded in [true, false] {
+        if !recorded {
+            // The state after an upgrade: encrypted files, but no record.
+            let db = rusqlite::Connection::open(f.state.join("state.db"))?;
+            db.execute_batch("DROP TABLE content_key; DELETE FROM schema_versions WHERE module='content_key'")?;
+        }
+        let before = f.remote().files.clone();
+        for (option, value) in [
+            ("transform_crypt_password", "another-password"),
+            ("transform_crypt_password2", "another-salt"),
+            ("removed", ""),
+        ] {
+            if option == "removed" {
+                f.config.options.retain(|key, _| !key.starts_with("transform_"));
+            } else {
+                f.config.options.insert(option.into(), value.into());
+            }
+            // Continuous synchronization ends as well, instead of retrying.
+            let error = f.open(false)?.run(false, 1).expect_err(option);
+            assert!(is_mismatch(&error), "{option}, recorded {recorded}: {error:#}");
+            assert!(f.remote().files == before, "{option}, recorded {recorded}: the service changed");
+            f.config = right.clone();
+        }
+    }
+    f.open(false)?.run(true, 1)?;
+    for (name, text) in [("edited.txt", &b"second version, longer "[..]), ("new.txt", b"new "), ("kept.txt", b"kept ")] {
+        let graph = f.remote();
+        let item = graph.child("root", name).expect(name);
+        assert_eq!(codec.decode_bytes(&graph.files[item["id"].as_str().unwrap()].1)?, text.repeat(2000));
+    }
+    f.config.options.insert("transform_crypt_password".into(), "another-password".into());
+    let mut sync = f.open(false)?;
+    sync.accept_encryption_key();
+    sync.run(true, 1)?;
+    Ok(())
+}
+
 /// The limit leaves room for the decoded file and nothing else: not for the
 /// stored bytes, not for a second decoded copy.
 #[cfg(debug_assertions)]
