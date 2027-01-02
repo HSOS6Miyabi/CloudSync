@@ -31,6 +31,9 @@ impl Drop for ActiveRegistration{fn drop(&mut self){ACTIVE.lock().unwrap_or_else
 pub(crate) struct LocalIngress{stage:Option<Exclusive>,journal:Arc<RawJournal>,op:String,path:PathBuf,target:PathBuf,parent_id:String,native_id:String,registration:ActiveRegistration,seen:u64,hash:blake3::Hasher,sealed:bool,dispatched:bool}
 impl LocalIngress{
  pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
+  Self::begin_inner(root,relative,journal,None)
+ }
+ fn begin_inner(root:&Path,relative:&str,journal:Arc<RawJournal>,source:Option<&LocalIngress>)->Result<Self>{
   let(target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent absent")?;
   ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");
   let parent_id=crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent absent")?,true)?;
@@ -39,7 +42,11 @@ impl LocalIngress{
   let path=target.parent().context("local ingress parent")?.join(&name);
   drop(parents);
   // Persist intent before CREATE_NEW, with no parent lease across DB I/O.
-  let op=journal.reserve(root,relative,&stage_rel,&parent_id)?;
+  let op=if let Some(source)=source{
+   source.verify_sealed_source()?;
+   ensure!(Arc::ptr_eq(&source.journal,&journal)&&source.target==target&&source.parent_id==parent_id,"transformed ingress source scope or parent differs");
+   journal.reserve_transform_successor(root,&source.op,&source.native_id,source.seen,&source.hash.finalize().to_hex().to_string(),relative,&stage_rel,&parent_id)?
+  }else{journal.reserve(root,relative,&stage_rel,&parent_id)?};
   let (now_target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent changed")?;
   ensure!(now_target==target&&crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent")?,true)?==parent_id,"local ingress create parent changed");
   // Only the exact stage name registry mutex and actual parent leases while
@@ -63,6 +70,58 @@ impl LocalIngress{
  pub(crate) async fn append(&mut self,mut b:&[u8],expected:Option<u64>)->Result<()>{
   ensure!(!self.sealed,"local ingress already sealed");ensure!(self.seen.checked_add(b.len()as u64).is_some_and(|end|expected.is_none_or(|n|end<=n)),"local ingress exceeds declared length");
   let writer=self.stage()?.writer();while !b.is_empty(){let amount=b.len().min(CHUNK);let n=writer.write_at(self.seen,b[..amount].to_vec()).await?;ensure!(n>0&&n<=amount,"local ingress write count");self.hash.update(&b[..n]);self.seen+=n as u64;b=&b[n..];}Ok(())
+ }
+ fn verify_sealed_source(&self)->Result<()>{
+  ensure!(self.sealed&&!self.dispatched&&self.stage()?.metadata()?.len()==self.seen
+   &&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"sealed ingress source identity changed");
+  security::locked_path_matches(self.stage()?,&self.path)
+ }
+ /// Consume the bounded encoded producer into this exact fresh native
+ /// final candidate. Synchronous on the existing storage worker, not on
+ /// the HTTP network thread. No intermediate wire file or retry spool.
+ fn append_reader(&mut self,reader:&mut dyn std::io::Read,len:u64)->Result<()>{
+  use std::io::Write;
+  ensure!(!self.sealed&&self.seen==0,"ingress final wire candidate not fresh");
+  let mut writer=self.stage()?.writer();let mut buf=[0u8;CHUNK];let mut remaining=len;
+  while remaining>0{
+   let count=remaining.min(buf.len() as u64)as usize;
+   let n=reader.read(&mut buf[..count])?;
+   ensure!(n>0&&n<=count,"ingress encoded producer short");
+   writer.write_all(&buf[..n])?;self.hash.update(&buf[..n]);self.seen+=n as u64;remaining-=n as u64;
+  }
+  let mut eof=[0u8;1];ensure!(reader.read(&mut eof)?==0,"ingress encoded producer exceeds exact extent");
+  writer.flush()?;Ok(())
+ }
+ /// Actual sealed HTTP logical source already is the first owned ingress
+ /// inode. A compression no-op publishes THIS inode, while a real transform
+ /// streams once into the one separately journal-owned final wire inode.
+ /// A final unknown outcome retains original sealed logical source until
+ /// the exact successor becomes terminal; neither payload is copied again.
+ pub(crate) fn publish_transformed_new(self,root:&Path,relative:&str,logical_path:&str,transforms:&crate::storage_transforms::WorkspaceTransforms,
+  revalidate:impl FnOnce()->Result<()>)->Result<crate::remote_store::Stat>{
+  self.verify_sealed_source()?;
+  let logical_b3=self.hash.finalize().to_hex().to_string();
+  let path=self.path.clone();let native=self.native_id.clone();let len=self.seen;
+  let source=self.stage()?.checked_read_lease(move|file|{
+   let checked=(||->Result<()>{ensure!(file.metadata()?.len()==len&&crate::remote_store::direct_local_file_id(file)?==native,"held ingress source extent or identity differs");
+    security::locked_path_matches(file,&path)})();
+   checked.map_err(std::io::Error::other)
+  });
+  let plan=transforms.plan_held_ingress_for_path(logical_path,len,&logical_b3,move|offset|{
+   ensure!(offset<=len,"held ingress positional read outside sealed extent");
+   Ok(Box::new(source.reader_at(offset)?))
+  })?;
+  self.verify_sealed_source()?;
+  let Some(plan)=plan else{revalidate()?;return self.publish_new(root,relative)};
+  let wire_len=plan.wire_len();
+  // Transfer the one active target reservation only after actual adaptive
+  // plan selected a transform. A no-op never allocates a second inode.
+  let mut final_stage=Self::begin_inner(root,relative,self.journal.clone(),Some(&self))?;
+  let mut reader=plan.start()?;final_stage.append_reader(&mut *reader,wire_len)?;drop(reader);
+  self.verify_sealed_source()?;
+  let final_stage=final_stage.seal(Some(wire_len))?;
+  revalidate()?;
+  final_stage.publish_new(root,relative)
  }
  /// Stage content verification occurs before the short parent leases; only
  /// native handle rename and exact postconditions happen under those leases.

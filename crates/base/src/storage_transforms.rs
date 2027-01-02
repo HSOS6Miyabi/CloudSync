@@ -196,6 +196,18 @@ impl WorkspaceTransforms {
         })
     }
 
+    /// Existing adaptive plan for an actually held, already sealed
+    /// ingress source whose native name cannot be reopened. The owner
+    /// supplies independent positional readers and validates its identity.
+    /// The consuming final sink performs actual stored B3 and EOF proof
+    /// without a complete encoded temporary file.
+    #[doc(hidden)]
+    pub fn plan_held_ingress_for_path(&self,relative_path:&str,len:u64,logical_b3:&str,
+        open_at:impl Fn(u64)->Result<Box<dyn std::io::Read+Send>>+Send+Sync+'static)
+        ->Result<Option<wps365_sdk::transform::StreamingUploadPlan>>{
+        let Some(tx)=self.policy.transform_for_path(relative_path)? else{return Ok(None)};
+        tx.plan_streaming_upload_held(Some(relative_path),len,logical_b3,open_at)
+    }
     pub fn encode_generated_for_path(&self, relative_path: &str, bytes: &[u8]) -> Result<Option<(Vec<u8>, &'static str)>> {
         ensure!(bytes.len() <= 64 * 1024, "generated projection exceeds 64 KiB");
         let Some(tx) = self.policy.transform_for_path(relative_path)? else { return Ok(None); };

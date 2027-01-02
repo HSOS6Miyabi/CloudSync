@@ -74,6 +74,11 @@ impl Exclusive {
     pub unsafe fn from_overlapped(file: File) -> io::Result<Self> {
         platform::Port::bind(file).map(Self)
     }
+    /// A read-only owned positional factory for this already-associated
+    /// exclusive native file. Clones the existing port Arc only when asked;
+    /// no second bind/open, no extra allocation on healthy ordinary writes.
+    #[inline]
+    pub fn checked_read_lease<F:Fn(&File)->io::Result<()>>(&self,check:F)->ExclusiveReadLease<F>{ExclusiveReadLease{port:self.0.clone(),check}}
     pub fn reader(&self) -> Reader {
         self.reader_at(0)
     }
@@ -99,6 +104,18 @@ impl std::ops::Deref for Exclusive {
     type Target = File;
     fn deref(&self) -> &File {
         self.0.handle()
+    }
+}
+
+/// Read-only lease of an already held exclusive native handle.
+#[cfg(windows)]
+pub struct ExclusiveReadLease<F>{port:Arc<platform::Port>,check:F}
+#[cfg(windows)]
+impl<F:Fn(&File)->io::Result<()>> ExclusiveReadLease<F>{
+    #[inline]
+    pub fn reader_at(&self,at:u64)->io::Result<Reader>{
+        (self.check)(self.port.handle())?;
+        Ok(Reader{port:self.port.clone(),at})
     }
 }
 
