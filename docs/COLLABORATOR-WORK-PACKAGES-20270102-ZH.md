@@ -207,3 +207,54 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `cargo cached-build --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03` → exit `0`（4 个所属文件 0 错误）
   - `cargo cached-test --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03 -- remote_data_pack` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；4 个所属文件 0 错误）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — WPS OpenAPI v5 缺乏已证明的原子 conditional move / CAS，因此 writer 与 GC 保持显式禁用 / HOLD；`--lib` loopback 测试（含 544 MiB 2-client 语料）待 `src/remote_recycle_flow.rs` 编译恢复后补跑；真实隔离 WPS 账户资格验证仍为 HOLD。
+
+## 3. Neon（Antigravity Gemini）追加交付任务（2027-01-02 13:52）
+
+用户明确继续向 Neon 分派较大工作量。下列六组有实际源码候选、精确依赖及验收入口，均可由 Neon 直接主库完成、验收、标记状态；不需要 Dot 审批或排他领取。可将机械编译/验收分给 Helium。指派方向不表示对方已接单。先核最新 main 与现有同级提交，已完成的阶段不重复应用。候选的应用检查/语法解析不能算正式运行验收；小步编译通过即正常 [skip ci] 推送，保留实际失败、未知证据及其他同级的改动。
+
+| ID | 优先级 | 指派 | 完整交付 | 状态 | 实际基线 |
+|---|---|---|---|---|---|
+| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | OPEN | F6 已隔离全目标编译0，正在合入；Fresh16 源码检查0 |
+| OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | OPEN | 依赖 OUT-08；已有候选，D191 界面另有实际验收 |
+| OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | OPEN | SDK202 已真实3/3入主；Host 链待编译 |
+| OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | OPEN | 新建 CLI16/16/真实向导20/20已过；旧注册升级另验 |
+| OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | OPEN | OUT01 已部分合入；四候选当前源码顺序检查0 |
+| OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | OPEN | base keyed helper已入主；三候选应用检查0 |
+
+### OUT-08：公共 Direct S3 active owner、注册目录/catalog
+
+附件顺序 F6（F90→89EC→704→D2D6→236→DD4），Fresh16（F58→A460→47F1→EDBD→EFA5→9D249→A550→C7AE→B58→AFA→FAE21→F3BB→3CEC→F586→E8D8→C38C）。D2D6 取代旧1C6D，新 Fresh15 E8D8 取代旧1413。F6 通过了隔离的全目标编译，Dot 正在提交，先检查 main，已经存在的分段不要重放；Fresh16 由 Neon 自主完成编译、验收及直接推送。 preserve 同级 Direct encryption_key_admitted 与当前 owner scope。
+
+实际共享 state.db owner CAS、精确 root/index/catalog native ID+ACL，CREATE_NEW canonical catalog、fsync、missing catalog HOLD，registered no recreate，无假空目录。失败的 activation 原对象也禁止 Raw fallback。测试实际 Windows owned synthetic 首次注册默认/兼容、错误目录/同 bytes foreign inode、丢失 catalog/root、durable collision/pending restart、同对象失败后不能触发 Raw、WAL status 不创建新文件。真实 S3 写入仅实际已授权隔离 scope，mock 不冒称生产账户资格。所有通用 owner/事务留公共层。先编译通过逐段提交。
+
+### OUT-09：后续启用真正未使用的原始 owner、只读状态 API/GUI
+
+依赖 OUT-08。240r2→65DA：在线仅真实既有已认证 owner/head/catalog/selection 的只读证明，不能运行写删 qualification probe；Local 或 offline 不打开会创建目录的 Store。已保存实际 workspace root/state/config path/profile/generation，UI status --offline 严格作用域，标注远端未检查，未知 HOLD。Split/stale session 不假装 ready。
+
+原始 pristine 后续启用组 4B61→748E(r4取代E742)→1EA8→8D91→4AEC：持久原始 index native128/epoch/remote scope，第一次实际普通派发前消费资格，promotion 同一 authority CAS。旧空目录、替身 inode、未知旧标记均不能自动启用。真实 empty scan/reopen、first ordinary upload、same epoch different inode、foreign scope、phase1消费后不能复活。D191 兼容偏好界面另有实际 synthetic UI32/32；仅真实 common OP11 同 scope/generation，active route需F6，WPS OP11的SDK证据另有测试，不能在未授权下启用 packing。真正 GUI later enable 尚无当前调用，补已拥有 live writer 的显式操作及端到端证据，而不是另启 shell enable 或自动 enrollment；禁凭证原文和普通 per-file 开销。
+
+### OUT-10：V4 keyed BLAKE3 / rclone/OpenList 兼容实证
+
+SDK200/201/202r2 已在 main（202提交4428b6b0），勿重复。Host 235 取代旧6CA/9DC；后续 AEB2→4620→F7EE→80761→8EF1→E81→4B927→EC454→50C1（8EF1 取代旧A0C2）。双快照逐个 source apply0；235 物理 mixed CRLF，Git archive LF 可能造成上下文差异，勿改实际保护语义。旧 encrypted durable intent未知 HOLD、标准 cipher/wire 不变、显式兼容只算需要的一种摘要，Off 不做 legacy marker IO；F7EE 仅确证实际声明的兼容 marker small conditional GET+B3，未核实 marker不能算已验证。AEB2 仅去 one-shot 冗余 B3，实际 pre-network gate wrong B3 must send0、multipart及独立远端读回保持。4620 旧 fixed V2 显式 ON 早拒绝是未来防线，不是当前已发生降级。
+
+真实正式编译和测试：V4 chain selector streaming_v4_chain_requires_versioned_derived_encrypted_content_identity，gen1→5 p4_marker4_combined_zstd_gzip_crypt_split_4mib_and_8mib_gen1_to_gen5_cold_reads_and_p2_layout_proof，真实 managed encrypted 512 MiB torn/restart；direct_s3_cold_v4_receipts_verify_actual_selected_markers_and_hold_missing_or_foreign；wrong one-shot B3 zero requests/multipart perpart actual、Off/RC/OL compat各自正确单摘要。SHA/MD 协议强制除外，禁止以 signing HMAC-SHA256 冒充第二内容hash。实际 header/key/wire 保留，不新增完整副本。
+
+### OUT-11：Restic 旧注册升级（与新建验收独立）
+
+新建 CLI16/16、真实向导20/20 已通过，不重做这些充当升级结果。242→247：既有 Local root only，不 mkdir、不通过 snapshots 获取会产生写删的 operation lock，而是 dedicated prove-format 只读认证的标准格式。旧 authority migration 必须在 CAS前核实当前 actual repository ID 与已有可靠 durable 原绑定（mounted root-bound meta 或既有 TLS/account/destination backup trust），无原始 ID 不能同地址/密码猜。旧格式不自动转成 private 或重置仓库。
+
+两个真实 owned 标准 repo A/B，same address/password but different IDs：旧注册 A 路由指向 B 必须在 authority/repo 文件发生任何改变之前拒绝；A 返回同一位置后成功迁移并重开。缺 Local root 不能创建、wrong password/private format/unknown receipt拒绝；真实持有 operation lock 时专用只读证明亦不增删锁。242 C++候选实际20/20 已有，Rust proof 未验；247 未正式编译。新建模式、兼容选择和配套程序资格不改，无真实用户仓库。
+
+### OUT-12：Server 真实最终收据及 Unix post-rename 恢复
+
+已有 peer 0f81c0d1 OUT01A/B PARTIAL，勿重造现有工作。227→228r2→229→245 当前正式源码累计应用0、解析5/5。Windows synchronous replacement 移除多余 full intermediate B3 read，保 phase7 独立物理证据与阶段8 final held actual Entry/B3/native ID/mtime through Index transaction；不能把 provisional expected entry 当真实。保 peer Unix broadened ServerCreateV2 scope/platform。真实 same-length tamper 前后、reopen Index、old inode/history保全负例。
+
+245 Unix 狭窄恢复修复：Dot 已启动独立 Windows 全目标编译检查（待终态），不重复此 Windows 检查；Neon 优先真实 Unix 实测。source absent/target exact 的 post-rename recovery，在索引确认前对实际 held target B3/extent核对、held file 与双目录同步并复核；故障注入 actual rename 后 sync 前、retry同步失败、同inode同长改写、foreign same bytes拒绝，必须保pending。no-clobber不证明 shared UID source inode CAS，未证明隔离或existing target retirement依旧 HOLD；默认旧整副本问题仍另属 OUT01。Windows 仅编译不能当 Linux/macOS实际运行，必须真平台。不可重复创建真实整文件副本。
+
+### OUT-13：Serve/VFS 持久 recipe 版本化 keyed BLAKE3
+
+232→233→234。base/OD helper 已入主0ab00656，GD peer有独立更改，不是依赖。使用既有 scrypt derived subkey、独立 domain、canonical logical/stored path/actual codec/level 一次 keyed B3。state.db named module nullable version，known legacy null 只有 actual positive durable owner/ACK 及精确 scope/native binding 才能按V1复核，不更新旧记录。RPC fresh V2、旧版从实际有资格 journal metadata 决定，不信任 IPC caller版本、未知HOLD。普通 write-at/truncate/raw 无额外 per-file I/O。
+
+tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1、vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool。真实 512 MiB Go/Rust、fault/reopen/legacy ack/foreign/missing/version negative，旧兼容独立明确，实际无新完整副本。
+
+**分派建议**：OUT-08、11、12优先并行，09依赖08，10和13可独立。OUT-11/12约30–90分钟工作量，OUT-08/09/10约1–3小时，OUT-13约45–120分钟，仅粗略任务规模，不能承诺 Neon/Helium 的实际耗时。各执行者在本表或任务备注注明预计完成度与预计剩余时间、真实通过数及实际 commit。证据充分就继续开发、直接推 main、自行销项。
