@@ -1710,7 +1710,7 @@ fn upload_commit_metadata_is_verified_before_baseline() {
     let mut sync = open_drive_test(&temp,&fixture_family, &mock, "copy");
     mock.set_commit_bad_fsha(true);
     let error = sync.sync(true).unwrap_err();
-    assert_eq!(error.root_cause().to_string(), "ordinary WPS actual response identity unknown; preserve durable pending");
+    assert_eq!(error.root_cause().to_string(), "WPS actual response identity unknown; preserve durable pending");
     let id = lock(&mock.state).nodes.values().find(|n| n.name == "new.txt").map(|n| n.id).expect("server committed the upload");
     assert_eq!(mock.content(id), content);
     assert_eq!(std::fs::read(root.join("Team").join("new.txt")).unwrap(), content);

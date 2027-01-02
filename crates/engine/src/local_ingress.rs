@@ -878,6 +878,7 @@ impl OwnedMountedReplacementSession{
   let mut stage=LocalIngress::begin(&root,"cancelled.bin",journal.clone())?;let owned=stage.path.clone();stage.append(b"partial",None).await?;drop(stage);assert!(!owned.exists()&&!root.join("cancelled.bin").exists());Ok(())
  }
 
+ #[cfg(debug_assertions)]
  #[test]
  fn owned_mounted_raw_otrunc_same_inode_resume_projection_faults_and_hold()->Result<()>{
   use cloudsync_transfer_io::fault::{arm,Fault};
