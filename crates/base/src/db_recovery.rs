@@ -144,12 +144,14 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// a rollback-mode database, or one with a `-wal`, is opened normally.
 pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    // Header byte 19 is the file format read version; 2 means WAL.
-    let mut header = [0u8; 20];
-    let wal_mode = File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok() && header[19] == 2;
     let no_wal = matches!(fs::symlink_metadata(with_suffix(path, "-wal")),
         Err(e) if e.kind() == ErrorKind::NotFound);
-    if !(wal_mode && no_wal) {
+    // Header byte 19 is the file format read version; 2 means WAL. With a `-wal`
+    // this process may have the database open, and on POSIX closing the file here
+    // would drop the locks of that connection.
+    let mut header = [0u8; 20];
+    let mut wal_mode = || File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok() && header[19] == 2;
+    if !(no_wal && wal_mode()) {
         return Connection::open_with_flags(path, flags);
     }
     Connection::open_with_flags(immutable_sqlite_uri(path), flags | OpenFlags::SQLITE_OPEN_URI)

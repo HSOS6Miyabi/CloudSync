@@ -353,7 +353,7 @@ fn prove_checkpointed_main(pinned: &PinnedDir) -> Result<CheckpointedProof> {
     })
 }
 
-fn build_file_uri(canon_main: &Path, query: &str) -> Result<String> {
+pub(super) fn build_file_uri(canon_main: &Path, query: &str) -> Result<String> {
     let bytes = canon_main.as_os_str().as_bytes();
     ensure!(
         bytes.starts_with(b"/") && !bytes.starts_with(b"//") && !bytes.contains(&0),
@@ -1897,6 +1897,45 @@ mod tests {
         opening.join().unwrap()?;
         assert_eq!(observe()?.1, 2);
         assert!(sidecar_names(&dir_census(dir)?).is_empty());
+        Ok(())
+    }
+
+    /// The second process of the test below: one normal opening and closing.
+    #[test]
+    fn unix_second_process_worker() -> Result<()> {
+        let Some(dir) = std::env::var_os("CS_UNIX_SECOND_PROCESS") else {
+            return Ok(());
+        };
+        let conn = open_existing(Path::new(&dir))?;
+        let rows: i64 = conn.query_row("SELECT count(*) FROM fixture", [], |r| r.get(0))?;
+        println!("ROWS {rows}");
+        Ok(())
+    }
+
+    /// Closing any descriptor of a file drops all POSIX locks of the process on it. A
+    /// second process then takes itself for the last one and removes the WAL in use.
+    #[test]
+    fn unix_opening_again_keeps_the_locks_of_an_open_connection() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let rows_elsewhere = || -> Result<String> {
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "unix_ro_vfs::tests::unix_second_process_worker", "--nocapture"])
+                .env("CS_UNIX_SECOND_PROCESS", d.path())
+                .output()?;
+            ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let text = String::from_utf8(out.stdout)?;
+            let rows = text.split("ROWS ").nth(1).context("no row count")?;
+            Ok(rows.lines().next().unwrap_or_default().to_owned())
+        };
+        let mut conn = open(d.path())?;
+        ensure_schema(&mut conn, "fixture", 1, |tx| {
+            tx.execute_batch("CREATE TABLE fixture(v INTEGER); INSERT INTO fixture VALUES(1);")?;
+            Ok(())
+        })?;
+        drop(open_existing(d.path())?);
+        assert_eq!(rows_elsewhere()?, "1");
+        conn.execute("INSERT INTO fixture VALUES(2)", [])?;
+        assert_eq!(rows_elsewhere()?, "2");
         Ok(())
     }
 
