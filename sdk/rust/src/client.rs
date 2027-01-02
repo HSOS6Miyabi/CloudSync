@@ -2204,7 +2204,48 @@ impl LogicalUploadIdentity{
     pub fn bytes(self)->u64{self.bytes}
     pub fn blake3(self)->blake3::Hash{self.digest}
 }
-enum UploadSource<'a>{GuardedHeldStage(&'a dyn HeldInput),PreparedStream(crate::transform::PreparedStreamingUpload,&'a dyn HeldInput),QualifiedHeldStage(&'a dyn HeldInput,&'a str,Option<&'a str>),Memory(Vec<u8>),GeneratedMemory(Vec<u8>,&'a dyn Fn()->Result<()>),SeedOnly(Vec<u8>)}
+/// An actual raw WPS wire observation from the admitted stable source. Only
+/// the SDK can construct it, by reading the held source once, not by accepting
+/// a caller-provided SHA string. Its exact file handle and source generation
+/// remain attached until consumption; the wire pass still proves actual B3.
+pub struct ObservedRawWireSha1{
+    held:File,
+    generation:cloudsync_transfer_io::source::SourceGenerationToken,
+    logical:LogicalUploadIdentity,
+    sha1:String,
+}
+impl ObservedRawWireSha1{
+    pub fn observe(source:&cloudsync_transfer_io::source::StableSource)->Result<Self>{
+        let generation=source.generation_token()?;
+        let held=source.open_reader()?;
+        let size=source.len();
+        let (sha1,_,_,b3)=hash_held_reader_exact(&held,payload::Reader::new(&held,0)?,size,None,false,false)?;
+        source.verify_generation_token(&generation)?;
+        Ok(Self{held,generation,logical:LogicalUploadIdentity::new(size,b3),sha1})
+    }
+    pub fn logical(&self)->LogicalUploadIdentity{self.logical}
+    pub fn sha1(&self)->&str{&self.sha1}
+    pub fn held_file(&self)->&File{&self.held}
+}
+/// A bounded generated projection has no filesystem generation. Construct
+/// its wire evidence only from the actual immutable bytes; recheck B3+extent
+/// of that same memory at dispatch, and never reuse for transformed wire.
+pub struct ObservedRawGeneratedSha1{
+    logical:LogicalUploadIdentity,
+    sha1:String,
+}
+impl ObservedRawGeneratedSha1{
+    pub fn observe(bytes:&[u8])->Result<Self>{
+        ensure!(bytes.len()<=64*1024,"WPS generated raw observation exceeds bound");
+        Ok(Self{logical:LogicalUploadIdentity::new(bytes.len() as u64,blake3::hash(bytes)),
+            sha1:hex(&protocol_digest::Sha1::digest(bytes))})
+    }
+    pub fn logical(&self)->LogicalUploadIdentity{self.logical}
+    pub fn sha1(&self)->&str{&self.sha1}
+}
+#[derive(Clone,Copy)]
+enum HeldWireSha1<'a>{Compute(Option<&'a str>),ReuseObserved(&'a str)}
+enum UploadSource<'a>{GuardedHeldStage(&'a dyn HeldInput),PreparedStream(crate::transform::PreparedStreamingUpload,&'a dyn HeldInput),QualifiedHeldStage(&'a dyn HeldInput,&'a str,HeldWireSha1<'a>),Memory(Vec<u8>),GeneratedMemory(Vec<u8>,&'a dyn Fn()->Result<()>,Option<&'a str>),SeedOnly(Vec<u8>)}
 // Prepared encrypted/compressed wire: one consuming replay. The calling job
 // reads and encodes one chunk at a time while it drives the request, so the
 // I/O reactor never runs the codec. EOF is proven before the last declared
@@ -2350,7 +2391,7 @@ fn hash_held_direct_file_exact(file:&mut File,size:u64,expected:Option<(&str,&st
 #[cfg(test)]
 fn hash_held_file_for_upload(file:&mut File,size:u64,expected:Option<(&str,&str)>,need_md5:bool,need_sha256:bool)->Result<(String,Option<String>,Option<String>,blake3::Hash)>{
     file.seek(SeekFrom::Start(0))?;
-    hash_held_reader_exact(file,payload::Reader::new(file,0)?,size,expected.map(|(h,s)|(h,Some(s))),need_md5,need_sha256)
+    hash_held_reader_exact(file,payload::Reader::new(file,0)?,size,expected.map(|(h,s)|(h,HeldWireSha1::Compute(Some(s)))),need_md5,need_sha256)
 }
 // A logical-only readback never creates a protocol hash engine. Use the
 // same bounded actual-byte observer as the other no-body source proofs.
@@ -2369,28 +2410,34 @@ fn hash_held_logical_b3_exact(file:&File,mut source:payload::Reader,size:u64)->R
 }
 #[cfg(test)]
 thread_local!{static HELD_WIRE_PREHASHES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
-fn hash_held_reader_exact(file:&File,mut source:payload::Reader,size:u64,expected:Option<(&str,Option<&str>)>,need_md5:bool,need_sha256:bool)->Result<(String,Option<String>,Option<String>,blake3::Hash)>{
+fn hash_held_reader_exact(file:&File,mut source:payload::Reader,size:u64,expected:Option<(&str,HeldWireSha1<'_>)>,need_md5:bool,need_sha256:bool)->Result<(String,Option<String>,Option<String>,blake3::Hash)>{
     if let Some((hash,sha1))=expected{
-        if let Some(sha1)=sha1{ordinary_expected_plain_identity(hash,sha1)?;}else{ordinary_expected_logical_identity(hash)?;}
+        match sha1{
+            HeldWireSha1::Compute(None)=>ordinary_expected_logical_identity(hash)?,
+            HeldWireSha1::Compute(Some(value))|HeldWireSha1::ReuseObserved(value)=>ordinary_expected_plain_identity(hash,value)?,
+        }
     }
+    let reused=expected.and_then(|(_,sha1)|if let HeldWireSha1::ReuseObserved(value)=sha1{Some(value)}else{None});
     #[cfg(test)]
-    HELD_WIRE_PREHASHES.with(|n|n.set(n.get()+1));
+    if reused.is_none(){HELD_WIRE_PREHASHES.with(|n|n.set(n.get()+1));}
     let mut b3=blake3::Hasher::new();
-    let mut sha1=protocol_digest::Sha1::new();let mut sha256=need_sha256.then(protocol_digest::Sha256::new);let mut md5=need_md5.then(protocol_digest::Md5::new);
+    let mut sha1=reused.is_none().then(protocol_digest::Sha1::new);let mut sha256=need_sha256.then(protocol_digest::Sha256::new);let mut md5=need_md5.then(protocol_digest::Md5::new);
     let mut left=size;let mut buffer=vec![0u8;held_direct_prehash_scratch_len(size)];
     loop{
         let want=left.saturating_add(1).min(buffer.len() as u64) as usize;
         let n=source.read(&mut buffer[..want])?;
         if n==0{break}ensure!(n as u64<=left,"WPS direct source exceeds size");
-        sha1.update(&buffer[..n]);if let Some(h)=&mut sha256{h.update(&buffer[..n]);}
+        if let Some(h)=&mut sha1{h.update(&buffer[..n]);}if let Some(h)=&mut sha256{h.update(&buffer[..n]);}
         if let Some(md5)=&mut md5{md5.update(&buffer[..n]);}
         b3.update(&buffer[..n]);
         left-=n as u64;
     }
     ensure!(left==0&&file.metadata()?.len()==size,"WPS direct source length changed");
-    let actual_sha1=hex(&sha1.finalize());let body_hash=b3.finalize();
+    let actual_sha1=sha1.map(|h|hex(&h.finalize())).or_else(||reused.map(str::to_owned)).context("WPS wire SHA1 unavailable")?;
+    let body_hash=b3.finalize();
     if let Some((expected_hash,expected_sha1))=expected{
-        ensure!(expected_sha1.is_none_or(|v|actual_sha1.eq_ignore_ascii_case(v))&&body_hash.to_hex().as_str().eq_ignore_ascii_case(expected_hash),"WPS held plaintext identity differs");
+        let legacy=if let HeldWireSha1::Compute(Some(value))=expected_sha1{Some(value)}else{None};
+        ensure!(legacy.is_none_or(|v|actual_sha1.eq_ignore_ascii_case(v))&&body_hash.to_hex().as_str().eq_ignore_ascii_case(expected_hash),"WPS held plaintext identity differs");
     }
     Ok((actual_sha1,sha256.map(|h|hex(&h.finalize())),md5.map(|h|hex(&h.finalize())),body_hash))
 }
@@ -2795,7 +2842,7 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
     use std::net::TcpListener;
     let data=b"owned fixture repeated source bytes, compressible\n".repeat(2048);
     let raw_sha1=hex(&protocol_digest::Sha1::digest(&data));
-    for (compress,name,transformed) in [(false,"a.txt",false),(true,"a.txt",true),(true,"a.zip",false)]{
+    for (compress,name,transformed,reuse) in [(false,"a.txt",false,false),(true,"a.txt",true,false),(true,"a.zip",false,false),(false,"a.txt",false,true)]{
         let socket=TcpListener::bind(("127.0.0.1",0)).unwrap();socket.set_nonblocking(true).unwrap();
         let config=crate::config::Config::wps().with_option("transform_compress",if compress{"gzip"}else{"off"});
         let client=WpsClient::from_owned_transformed_fixture(&socket,&config).unwrap();
@@ -2803,6 +2850,7 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
         source.as_file().set_len(0).unwrap();
         let mut writer=source.as_file().try_clone().unwrap();writer.write_all(&data).unwrap();writer.flush().unwrap();drop(writer);
         let owner=source.path().to_owned();let file=File::open(&owner).unwrap();
+        let stable=cloudsync_transfer_io::source::StableSource::open_caller_path(&owner).unwrap();
         let identity=LogicalUploadIdentity::new(data.len() as u64,blake3::hash(&data));
         // Owned synthetic rapid-hit protocol: capture actual first request,
         // then independently check the exact stored digest sent on ticket
@@ -2861,7 +2909,14 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
         HELD_WIRE_PREHASHES.with(|n|n.set(0));
         let guard=||->Result<()>{Ok(())};
         let reopen=std::sync::Arc::new(move||Ok(File::open(&owner)?));
-        let (outcome,codec)=client.upload_ordinary_live_source_b3_observed_with_codec(1,7,name,name,&file,identity,None,None,false,&guard,reopen,false).unwrap();
+        let (outcome,codec)=if reuse{
+            let observed=ObservedRawWireSha1::observe(&stable).unwrap();
+            assert_eq!(observed.logical(),identity);
+            assert_eq!(observed.sha1(),raw_sha1);
+            client.upload_ordinary_live_source_b3_with_raw_observation(1,7,name,name,&stable,&observed,None,None,false,&guard,reopen,false).unwrap()
+        }else{
+            client.upload_ordinary_live_source_b3_observed_with_codec(1,7,name,name,&file,identity,None,None,false,&guard,reopen,false).unwrap()
+        };
         let query=server.join().unwrap().unwrap();
         let actual=outcome.commit_identity_hint.as_ref().unwrap();
         assert_eq!((actual.file_id,actual.version),(71,2));
@@ -2890,6 +2945,23 @@ fn b3_live_upload_rejects_changed_logical_bytes_before_any_transport(){
     let guard=||->Result<()>{Ok(())};
     let reopen=std::sync::Arc::new(||->Result<File>{panic!("raw preflight must not request another named source")});
     let failure=client.upload_ordinary_live_source_b3_observed_with_codec(1,7,"a.bin","a.bin",&file,identity,None,None,false,&guard,reopen,false).unwrap_err();
+    assert!(is_unpublished_upload_error(&failure));
+    assert!(matches!(socket.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+}
+#[cfg(all(test,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn raw_wire_observation_rejects_foreign_same_bytes_source_generation(){
+    let socket=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();socket.set_nonblocking(true).unwrap();
+    let client=WpsClient::from_owned_loopback_fixture(&socket).unwrap();
+    let temp=tempfile::tempdir().unwrap();
+    let a=temp.path().join("a");let b=temp.path().join("b");
+    fs::write(&a,b"same").unwrap();fs::write(&b,b"same").unwrap();
+    let a=cloudsync_transfer_io::source::StableSource::open_caller_path(&a).unwrap();
+    let b=cloudsync_transfer_io::source::StableSource::open_caller_path(&b).unwrap();
+    let observed=ObservedRawWireSha1::observe(&a).unwrap();
+    let guard=||->Result<()>{Ok(())};
+    let reopen=std::sync::Arc::new(||->Result<File>{panic!("foreign observation must not open reader")});
+    let failure=client.upload_ordinary_live_source_b3_with_raw_observation(1,7,"b","b",&b,&observed,None,None,false,&guard,reopen,false).unwrap_err();
     assert!(is_unpublished_upload_error(&failure));
     assert!(matches!(socket.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
@@ -6346,7 +6418,7 @@ impl WpsClient {
         if let Some(cb)=progress{cb(0,expected_size);}
         let source_guard=match &source{UploadSource::QualifiedHeldStage(s,..)|UploadSource::GuardedHeldStage(s)|UploadSource::PreparedStream(_,s)=>Some(*s),_=>None};
         let needs_independent_plain_readback=matches!(&source,UploadSource::GuardedHeldStage(_));
-        let generated_guard=match &source{UploadSource::GeneratedMemory(_,verify)=>Some(*verify),_=>None};
+        let generated_guard=match &source{UploadSource::GeneratedMemory(_,verify,_)=>Some(*verify),_=>None};
         if let Some(verify)=generated_guard{verify()?;}
 
         if let Some(s)=source_guard{s.verify_source()?;}
@@ -6368,7 +6440,8 @@ impl WpsClient {
             UploadSource::QualifiedHeldStage(_,hash,sha1)=>hash_held_reader_exact(direct_file.as_ref().context("WPS held source unavailable")?,qualified_reader.as_ref().context("WPS held reader unavailable")?.clone(),expected_size,Some((*hash,*sha1)),need_md5,need_sha256)?,
             UploadSource::GuardedHeldStage(_)=>hash_held_reader_exact(direct_file.as_ref().context("WPS held source unavailable")?,qualified_reader.as_ref().context("WPS held reader unavailable")?.clone(),expected_size,None,need_md5,need_sha256)?,
             UploadSource::PreparedStream(prepared,_)=>{ensure!(prepared.wire_len()==expected_size,"WPS prepared wire length differs");(prepared.wire_sha1().into(),prepared.wire_sha256().map(str::to_owned),prepared.wire_md5().map(str::to_owned),prepared.wire_blake3())},
-            UploadSource::Memory(bytes)|UploadSource::GeneratedMemory(bytes,_)|UploadSource::SeedOnly(bytes)=>(hex(&protocol_digest::Sha1::digest(bytes)),need_sha256.then(||hex(&protocol_digest::Sha256::digest(bytes))),need_md5.then(||hex(&protocol_digest::Md5::digest(bytes))),blake3::hash(bytes)),
+            UploadSource::Memory(bytes)|UploadSource::SeedOnly(bytes)=>(hex(&protocol_digest::Sha1::digest(bytes)),need_sha256.then(||hex(&protocol_digest::Sha256::digest(bytes))),need_md5.then(||hex(&protocol_digest::Md5::digest(bytes))),blake3::hash(bytes)),
+            UploadSource::GeneratedMemory(bytes,_,reused)=>(reused.map(str::to_owned).unwrap_or_else(||hex(&protocol_digest::Sha1::digest(bytes))),need_sha256.then(||hex(&protocol_digest::Sha256::digest(bytes))),need_md5.then(||hex(&protocol_digest::Md5::digest(bytes))),blake3::hash(bytes)),
         };
         let ticket_sha256=||sha256_hex.as_deref().context("WPS ticket SHA-256 unavailable");
         let required_md5=||md5_hex.as_deref().context("WPS local MD5 unavailable");
@@ -6521,7 +6594,7 @@ impl WpsClient {
                 let (body,producer)=prepared_wire_body(prepared.start()?,expected_size,observe);
                 produce=Some(producer);reqwest::Body::wrap_stream(body)
             }
-            UploadSource::Memory(bytes)|UploadSource::GeneratedMemory(bytes,_)|UploadSource::SeedOnly(bytes)=>reqwest::Body::wrap_stream(cloudsync_transfer_io::file::Source::bytes(bytes).stream(expected_size,observe)),
+            UploadSource::Memory(bytes)|UploadSource::GeneratedMemory(bytes,_,_)|UploadSource::SeedOnly(bytes)=>reqwest::Body::wrap_stream(cloudsync_transfer_io::file::Source::bytes(bytes).stream(expected_size,observe)),
             UploadSource::QualifiedHeldStage(..)|UploadSource::GuardedHeldStage(..)=>reqwest::Body::wrap_stream(payload::Source::Held(qualified_reader.context("WPS held reader unavailable")?,direct_file.take().context("WPS direct held file unavailable")?).stream(expected_size,observe)),
         };
         if multipart {
@@ -7003,7 +7076,7 @@ impl WpsClient {
                 live.verify_source()?;
                 (self.upload_data_inner(group_id,parent_id,name,UploadSource::PreparedStream(prepared,&live),wire_len,existing,progress,&mut hint,&mut stored_sha1,None,false)?,wire_len,true)
             }else{
-                (self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(&live,&hash,None),size,existing,progress,&mut hint,&mut stored_sha1,None,false)?,size,false)
+                (self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(&live,&hash,HeldWireSha1::Compute(None)),size,existing,progress,&mut hint,&mut stored_sha1,None,false)?,size,false)
             }
         }else{
             // One normal protocol prehash pass and proof of actual transmitted
@@ -7057,22 +7130,37 @@ impl WpsClient {
     #[doc(hidden)]
     pub fn upload_ordinary_live_source_observed_with_codec(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool,verify:&dyn Fn()->Result<()>,open:std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>,qualified_placeholder:bool)->Result<(ObservedUploadOutcome,&'static str)>{
         // Preserve the historical SDK paired-input/raw empty result contract.
-        self.upload_ordinary_live_source_codec_inner(group_id,parent_id,relative_path,name,source,expected_size,expected_hash,Some(expected_sha1),existing,progress,block_transport_display,verify,open,qualified_placeholder)
+        self.upload_ordinary_live_source_codec_inner(group_id,parent_id,relative_path,name,source,expected_size,expected_hash,Some(expected_sha1),None,existing,progress,block_transport_display,verify,open,qualified_placeholder)
     }
     /// BLAKE3-only logical identity, with actual stored WPS SHA1 returned even
     /// for plain/raw fallback. No clear SHA1, payload stage or extra read pass.
     #[doc(hidden)]
     pub fn upload_ordinary_live_source_b3_observed_with_codec(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&File,identity:LogicalUploadIdentity,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool,verify:&dyn Fn()->Result<()>,open:std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>,qualified_placeholder:bool)->Result<(ObservedUploadOutcome,&'static str)>{
         let hash=identity.digest.to_hex().to_string();
-        self.upload_ordinary_live_source_codec_inner(group_id,parent_id,relative_path,name,source,identity.bytes,&hash,None,existing,progress,block_transport_display,verify,open,qualified_placeholder)
+        self.upload_ordinary_live_source_codec_inner(group_id,parent_id,relative_path,name,source,identity.bytes,&hash,None,None,existing,progress,block_transport_display,verify,open,qualified_placeholder)
     }
-    fn upload_ordinary_live_source_codec_inner(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:Option<&str>,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool,verify:&dyn Fn()->Result<()>,open:std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>,qualified_placeholder:bool)->Result<(ObservedUploadOutcome,&'static str)>{
+    /// Reuse a required prior raw WPS SHA1 observation (for example, the
+    /// same-size update equality check). The SDK verifies the original
+    /// stable source generation itself, consumes the original held object,
+    /// and independently rechecks B3 in the existing ticket prehash pass.
+    #[doc(hidden)]
+    pub fn upload_ordinary_live_source_b3_with_raw_observation(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,
+        source:&cloudsync_transfer_io::source::StableSource,observed:&ObservedRawWireSha1,existing:Option<&WpsFile>,
+        progress:Option<&TransferProgress>,block_transport_display:bool,verify:&dyn Fn()->Result<()>,
+        open:std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>,qualified_placeholder:bool)->Result<(ObservedUploadOutcome,&'static str)>{
+        let fence=||->Result<()>{source.verify_generation_token(&observed.generation)?;verify()?;Ok(())};
+        fence().context(UnpublishedUpload)?;
+        let hash=observed.logical.digest.to_hex().to_string();
+        self.upload_ordinary_live_source_codec_inner(group_id,parent_id,relative_path,name,&observed.held,observed.logical.bytes,&hash,None,Some(&observed.sha1),existing,progress,block_transport_display,&fence,open,qualified_placeholder)
+    }
+    fn upload_ordinary_live_source_codec_inner(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:Option<&str>,observed_raw_sha1:Option<&str>,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool,verify:&dyn Fn()->Result<()>,open:std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>,qualified_placeholder:bool)->Result<(ObservedUploadOutcome,&'static str)>{
         ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!crate::model::is_reserved_dot_segment(name),"WPS ordinary live source unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
         if let Some(sha1)=expected_sha1{ordinary_expected_plain_identity(expected_hash,sha1)?;}else{ordinary_expected_logical_identity(expected_hash)?;}
         let live=LiveHeldInput{file:source,verify,qualified_placeholder};
         live.verify_source().context(UnpublishedUpload)?;
         if let Some(transform)=self.select_transform_for_path(Some(relative_path)).context(UnpublishedUpload)?{
+            ensure!(observed_raw_sha1.is_none(),UnpublishedUpload);
             let planning_start=Instant::now();
             if let Some(plan)=transform.plan_streaming_upload(Some(relative_path),expected_size,expected_hash,move||open()).context(UnpublishedUpload)?{
                 if self.is_owned_loopback_fixture(){eprintln!("WPS_FIXTURE_PHASE logical_plan_ms={}",planning_start.elapsed().as_millis());}
@@ -7092,7 +7180,8 @@ impl WpsClient {
         // No transform emitted, including an entropy/expansion skip. Do not
         // call the old staging adapter again for such a live source.
         let mut hint=None;let mut stored_sha1=String::new();
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(&live,expected_hash,expected_sha1),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,block_transport_display)?;
+        let expected_wire=observed_raw_sha1.map_or(HeldWireSha1::Compute(expected_sha1),HeldWireSha1::ReuseObserved);
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(&live,expected_hash,expected_wire),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,block_transport_display)?;
         Ok((upload_outcome_from_held_digest(file,hint,expected_size,stored_sha1,expected_sha1.is_none()),"plain"))
     }
     /// A bounded generated projection is not a filesystem upload source.
@@ -7104,17 +7193,24 @@ impl WpsClient {
         plain:&[u8],expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,
         progress:Option<&TransferProgress>,verify:&dyn Fn()->Result<()>,
     )->Result<(ObservedUploadOutcome,&'static str)>{
-        self.upload_generated_memory_codec_inner(group_id,parent_id,relative_path,name,plain,expected_hash,Some(expected_sha1),existing,progress,verify)
+        self.upload_generated_memory_codec_inner(group_id,parent_id,relative_path,name,plain,expected_hash,Some(expected_sha1),None,existing,progress,verify)
     }
     #[doc(hidden)]
     pub fn upload_generated_memory_b3_observed_with_codec(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,plain:&[u8],
         identity:LogicalUploadIdentity,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,verify:&dyn Fn()->Result<()>)->Result<(ObservedUploadOutcome,&'static str)>{
         ensure!(plain.len() as u64==identity.bytes,"WPS generated logical extent differs");
         let hash=identity.digest.to_hex().to_string();
-        self.upload_generated_memory_codec_inner(group_id,parent_id,relative_path,name,plain,&hash,None,existing,progress,verify)
+        self.upload_generated_memory_codec_inner(group_id,parent_id,relative_path,name,plain,&hash,None,None,existing,progress,verify)
+    }
+    #[doc(hidden)]
+    pub fn upload_generated_memory_b3_with_raw_observation(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,plain:&[u8],
+        observed:&ObservedRawGeneratedSha1,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,verify:&dyn Fn()->Result<()>)->Result<(ObservedUploadOutcome,&'static str)>{
+        ensure!(plain.len() as u64==observed.logical.bytes,"WPS generated logical extent differs");
+        let hash=observed.logical.digest.to_hex().to_string();
+        self.upload_generated_memory_codec_inner(group_id,parent_id,relative_path,name,plain,&hash,None,Some(&observed.sha1),existing,progress,verify)
     }
     fn upload_generated_memory_codec_inner(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,plain:&[u8],
-        expected_hash:&str,expected_sha1:Option<&str>,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,verify:&dyn Fn()->Result<()>)->Result<(ObservedUploadOutcome,&'static str)>{
+        expected_hash:&str,expected_sha1:Option<&str>,observed_raw_sha1:Option<&str>,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,verify:&dyn Fn()->Result<()>)->Result<(ObservedUploadOutcome,&'static str)>{
         ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!crate::model::is_reserved_dot_segment(name)&&plain.len()<=64*1024,
             "WPS generated memory source unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
@@ -7122,11 +7218,13 @@ impl WpsClient {
         ensure!(blake3::hash(plain).to_hex().as_str().eq_ignore_ascii_case(expected_hash)
             &&expected_sha1.is_none_or(|v|hex(&protocol_digest::Sha1::digest(plain)).eq_ignore_ascii_case(v)),"WPS generated source identity changed");
         verify().context(UnpublishedUpload)?;
-        let transformed=self.select_transform_for_path(Some(relative_path)).context(UnpublishedUpload)?.as_ref()
+        let transform=self.select_transform_for_path(Some(relative_path)).context(UnpublishedUpload)?;
+        ensure!(observed_raw_sha1.is_none()||transform.is_none(),UnpublishedUpload);
+        let transformed=transform.as_ref()
             .map(|t| t.encode_adaptive_generated_bytes(Some(relative_path),plain)).transpose().context(UnpublishedUpload)?.flatten();
         let (stored,codec)=transformed.unwrap_or_else(||(plain.to_vec(),"plain"));
         let size=stored.len() as u64;let mut hint=None;let mut stored_sha1=String::new();
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::GeneratedMemory(stored,verify),size,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::GeneratedMemory(stored,verify,observed_raw_sha1),size,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
         Ok((upload_outcome_from_held_digest(file,hint,size,stored_sha1,codec!="plain"||expected_sha1.is_none()),codec))
     }
     /// Raw controlled-policy writer: the host owns the strict codec plan and
@@ -7162,7 +7260,7 @@ impl WpsClient {
             // original immutable stage and its lifecycle.
             // Preserve the old caller's paired SHA-1/BLAKE3 identity
             // contract before entering strict replay; hashing is not copying.
-            hash_held_reader_exact(source.held_file(),source.open_reader().context(UnpublishedUpload)?,expected_size,Some((expected_hash,Some(expected_sha1))),false,false).context(UnpublishedUpload)?;
+            hash_held_reader_exact(source.held_file(),source.open_reader().context(UnpublishedUpload)?,expected_size,Some((expected_hash,HeldWireSha1::Compute(Some(expected_sha1)))),false,false).context(UnpublishedUpload)?;
             let held=std::sync::Arc::new(source.held_file().try_clone().context(UnpublishedUpload)?);
             source.verify_source().context(UnpublishedUpload)?;
             if let Some(plan)=transform.plan_streaming_upload(relative_path.or(Some(name)),expected_size,expected_hash,move||Ok(held.try_clone()?)).context(UnpublishedUpload)?{
@@ -7177,7 +7275,7 @@ impl WpsClient {
             }
         }
         let mut hint=None;let mut stored_sha1=String::new();
-        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(source,expected_hash,Some(expected_sha1)),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,block_transport_display)?;
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(source,expected_hash,HeldWireSha1::Compute(Some(expected_sha1))),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,block_transport_display)?;
         Ok((upload_outcome_from_held_digest(file,hint,expected_size,stored_sha1,false),"plain"))
     }
 
