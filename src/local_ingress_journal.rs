@@ -123,6 +123,12 @@ impl RawJournal{
  /// generation is retained; no bytes are copied/decoded by an O_TRUNC open.
  /// The actual native replacement reservation already exists in this exact
  /// state.db. A crash in the gap is HOLD and cannot be treated as fresh.
+ pub(crate) fn verify_replacement_target(&self,root:&Path,target:&str,admission:&crate::native_replacement::NativeReplacementSourceAdmission)->Result<()>{
+  self.verify_root(root)?;
+  ensure!(admission.scope()==self.scope&&admission.target()==target,"mounted existing target scope differs");
+  let path=crate::remote_store::local_path(&self.root,target)?;
+  ensure!(same_native(&open_attributes(&path)?,admission.old_native())?,"mounted replacement old native generation changed");Ok(())
+ }
  pub(crate) fn reserve_retained_replacement_source(&self,root:&Path,stage:&str,parent_id:&str,admission:&crate::native_replacement::NativeReplacementSourceAdmission)->Result<String>{
   self.verify_root(root)?;ensure!(admission.scope()==self.scope,"mounted replacement scope differs");
   let target=admission.target();let target_path=crate::remote_store::local_path(&self.root,target)?;let stage_path=crate::remote_store::local_path(&self.root,stage)?;

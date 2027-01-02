@@ -28,14 +28,20 @@ pub(crate) fn is_active(path:&Path)->Result<bool>{
 pub(crate) fn has_active_descendant(dir:&Path)->Result<bool>{let active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());if active.is_empty(){return Ok(false)};let dir=std::fs::canonicalize(dir)?;Ok(active.keys().any(|(parent,_)|parent.starts_with(&dir)))}
 struct ActiveRegistration(StageKey);
 impl Drop for ActiveRegistration{fn drop(&mut self){ACTIVE.lock().unwrap_or_else(|e|e.into_inner()).remove(&self.0);}}
-pub(crate) struct LocalIngress{stage:Option<Exclusive>,journal:Arc<RawJournal>,op:String,path:PathBuf,target:PathBuf,parent_id:String,native_id:String,registration:ActiveRegistration,seen:u64,hash:blake3::Hasher,sealed:bool,dispatched:bool,retained_mount_source:bool}
+pub(crate) struct LocalIngress{stage:Option<Exclusive>,journal:Arc<RawJournal>,op:String,path:PathBuf,target:PathBuf,parent_id:String,native_id:String,registration:ActiveRegistration,seen:u64,hash:blake3::Hasher,sealed:bool,dispatched:bool,retained_mount_source:bool,replacement_source:bool}
 impl LocalIngress{
  pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
-  Self::begin_inner(root,relative,journal,None,false)
+  Self::begin_inner(root,relative,journal,None,false,None)
  }
- fn begin_inner(root:&Path,relative:&str,journal:Arc<RawJournal>,source:Option<&LocalIngress>,retained_mount_source:bool)->Result<Self>{
+ fn begin_inner(root:&Path,relative:&str,journal:Arc<RawJournal>,source:Option<&LocalIngress>,retained_mount_source:bool,
+  replacement:Option<&crate::native_replacement::NativeReplacementSourceAdmission>)->Result<Self>{
   let(target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent absent")?;
-  ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");
+  if let Some(admission)=replacement{
+   ensure!(retained_mount_source&&source.is_none(),"existing mounted source cannot be a fresh transform successor");
+   journal.verify_replacement_target(root,relative,admission)?;
+  }else{
+   ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");
+  }
   let parent_id=crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent absent")?,true)?;
   if retained_mount_source{
    // Only the exact existing private destination parent is qualified. Never
@@ -47,7 +53,9 @@ impl LocalIngress{
   let path=target.parent().context("local ingress parent")?.join(&name);
   drop(parents);
   // Persist intent before CREATE_NEW, with no parent lease across DB I/O.
-  let op=if let Some(source)=source{
+  let op=if let Some(admission)=replacement{
+   journal.reserve_retained_replacement_source(root,&stage_rel,&parent_id,admission)?
+  }else if let Some(source)=source{
    source.verify_sealed_source()?;
    ensure!(Arc::ptr_eq(&source.journal,&journal)&&source.target==target&&source.parent_id==parent_id,"transformed ingress source scope or parent differs");
    journal.reserve_transform_successor(root,&source.op,&source.native_id,source.seen,&source.hash.finalize().to_hex().to_string(),relative,&stage_rel,&parent_id)?
@@ -56,6 +64,7 @@ impl LocalIngress{
   ensure!(now_target==target&&crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent")?,true)?==parent_id,"local ingress create parent changed");
   if retained_mount_source{
    ensure!(security::private_dir_identity(target.parent().context("mount source parent")?)?==parent_id,"mounted source parent private authority changed");
+   if let Some(admission)=replacement{journal.verify_replacement_target(root,relative,admission)?;}
   }
   // Only the exact stage name registry mutex and actual parent leases while
   // creating the private inode; release both before waiting on any body I/O.
@@ -72,7 +81,7 @@ impl LocalIngress{
    // the actual held stage; uncertain metadata keeps its existing row.
    let _=security::delete_locked(&stage);drop(stage);drop(registration);return Err(e)
   }
-  Ok(Self{stage:Some(stage),journal,op,path,target,parent_id,native_id,registration,seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false,retained_mount_source})
+  Ok(Self{stage:Some(stage),journal,op,path,target,parent_id,native_id,registration,seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false,retained_mount_source,replacement_source:replacement.is_some()})
  }
  fn stage(&self)->Result<&Exclusive>{self.stage.as_ref().context("local ingress stage unavailable")}
  pub(crate) async fn append(&mut self,mut b:&[u8],expected:Option<u64>)->Result<()>{
@@ -106,8 +115,7 @@ impl LocalIngress{
  /// streams once into the one separately journal-owned final wire inode.
  /// A final unknown outcome retains original sealed logical source until
  /// the exact successor becomes terminal; neither payload is copied again.
- pub(crate) fn publish_transformed_new(self,root:&Path,relative:&str,logical_path:&str,transforms:&crate::storage_transforms::WorkspaceTransforms,
-  revalidate:impl FnOnce()->Result<()>)->Result<crate::remote_store::Stat>{
+ fn plan_held_wire(&self,logical_path:&str,transforms:&crate::storage_transforms::WorkspaceTransforms)->Result<Option<wps365_sdk::transform::StreamingUploadPlan>>{
   self.verify_sealed_source()?;
   let logical_b3=self.hash.finalize().to_hex().to_string();
   let path=self.path.clone();let native=self.native_id.clone();let len=self.seen;
@@ -120,12 +128,21 @@ impl LocalIngress{
    ensure!(offset<=len,"held ingress positional read outside sealed extent");
    Ok(Box::new(source.reader_at(offset)?))
   })?;
-  self.verify_sealed_source()?;
+  self.verify_sealed_source()?;Ok(plan)
+ }
+ pub(crate) fn plan_replacement_wire(&self,logical_path:&str,transforms:&crate::storage_transforms::WorkspaceTransforms)->Result<Option<wps365_sdk::transform::StreamingUploadPlan>>{
+  ensure!(self.replacement_source,"ordinary fresh ingress is not an existing-target source");
+  self.plan_held_wire(logical_path,transforms)
+ }
+ pub(crate) fn publish_transformed_new(self,root:&Path,relative:&str,logical_path:&str,transforms:&crate::storage_transforms::WorkspaceTransforms,
+  revalidate:impl FnOnce()->Result<()>)->Result<crate::remote_store::Stat>{
+  ensure!(!self.replacement_source,"existing mounted source requires native replacement actor");
+  let plan=self.plan_held_wire(logical_path,transforms)?;
   let Some(plan)=plan else{revalidate()?;return self.publish_new(root,relative)};
   let wire_len=plan.wire_len();
   // Transfer the one active target reservation only after actual adaptive
   // plan selected a transform. A no-op never allocates a second inode.
-  let mut final_stage=Self::begin_inner(root,relative,self.journal.clone(),Some(&self),false)?;
+  let mut final_stage=Self::begin_inner(root,relative,self.journal.clone(),Some(&self),false,None)?;
   let mut reader=plan.start()?;final_stage.append_reader(&mut *reader,wire_len)?;drop(reader);
   self.verify_sealed_source()?;
   let final_stage=final_stage.seal(Some(wire_len))?;
@@ -153,6 +170,7 @@ impl LocalIngress{
   if result.is_ok(){self.dispatched=false;}
  }
  pub(crate) fn publish_new(mut self,root:&Path,relative:&str)->Result<crate::remote_store::Stat>{
+  ensure!(!self.replacement_source,"existing mounted source requires native replacement actor; never fresh publish");
   ensure!(self.sealed&&self.stage()?.metadata()?.len()==self.seen&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress not sealed or native identity changed");
   if self.retained_mount_source{
    security::private_file_locked(self.stage()?)?;
@@ -192,7 +210,13 @@ impl LocalIngress{
 pub(crate) struct RandomLocalIngress{inner:LocalIngress}
 impl RandomLocalIngress{
  pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
-  Ok(Self{inner:LocalIngress::begin_inner(root,relative,journal,None,true)?})
+  Ok(Self{inner:LocalIngress::begin_inner(root,relative,journal,None,true,None)?})
+ }
+ /// O_TRUNC existing target only. The complete NEW logical source starts
+ /// empty, and the actual old wire inode remains untouched in its namespace.
+ /// No prior logical body is read/decoded/copied during this admission.
+ pub(crate) fn begin_replacement(root:&Path,relative:&str,journal:Arc<RawJournal>,admission:&crate::native_replacement::NativeReplacementSourceAdmission)->Result<Self>{
+  Ok(Self{inner:LocalIngress::begin_inner(root,relative,journal,None,true,Some(admission))?})
  }
  pub(crate) fn resume(root:&Path,relative:&str,journal:Arc<RawJournal>,op:&str)->Result<Self>{
   let saved=journal.resume_retained_mounted_source(root,relative,op)?;
@@ -207,7 +231,7 @@ impl RandomLocalIngress{
   let registration=ActiveRegistration(registration_key);
   Ok(Self{inner:LocalIngress{stage:Some(saved.stage),journal,op:op.to_owned(),path:saved.path,
    target:saved.target,parent_id:saved.parent_id,native_id:saved.native,registration,
-   seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false,retained_mount_source:true}})
+   seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false,retained_mount_source:true,replacement_source:false}})
  }
  /// The opaque ID names the durable scope-bound existing intent, not a path.
  pub(crate) fn session_id(&self)->&str{&self.inner.op}
@@ -279,6 +303,45 @@ impl Drop for LocalIngress{fn drop(&mut self){
 }}
 #[cfg(test)] mod tests{
  use super::*;
+ #[test]
+ fn owned_mounted_otrunc_existing_keeps_old_native_wire_and_new_exact_source()->Result<()>{
+  let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;let root=base.join("storage");
+  security::create_private(&root)?;security::create_private(&root.join("files"))?;
+  let config=crate::remote_store::Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,
+   options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned())]),credentials:Default::default()};
+  let state=base.join("owned-state");
+  let owner=crate::processor_family_gate::StandaloneLocalProcessorOwner::enroll_vfs(&config,"files",&state)?;
+  let scope=owner.ingress_scope()?;let journal=RawJournal::open(&state,&root,"files",&scope)?;
+  let mut old=RandomLocalIngress::begin(&root,"files/file.bin",journal.clone())?;
+  let old_id=old.inner.native_id.clone();let op=old.session_id().to_owned();
+  let recipe=blake3::hash(b"fixture plain").to_hex().to_string();
+  journal.bind_mounted_recipe("files/file.bin",&op,"file.bin",&recipe)?;
+  old.write_at(0,b"exact old wire")?;old.seal(14)?.publish_new(&root,"files/file.bin")?;
+  let basis=journal.committed_mounted_basis("files/file.bin","file.bin")?;
+  assert_eq!(basis.wire_native(),old_id);assert_eq!(basis.logical_b3(),blake3::hash(b"exact old wire").to_hex().as_str());
+  let entry=basis.observe_old_entry(&root,"files/file.bin")?;
+  let proof=owner.replacement_control_proof()?;
+  let authority=||owner.verify_current(&config,"files");
+  let replace_op=blake3::hash(b"fixture O_TRUNC replacement").to_hex().to_string();
+  let reservation=crate::native_replacement::NativeReplacementReservation::capture_standalone_exact_old(&root,&scope,&replace_op,"files/file.bin",&crate::model::new_id(),
+   &entry,basis.wire_native(),&basis,&proof,&authority)?;
+  let conn=cloudsync_workspace_state::open_existing(&state)?;
+  let mut replacements=crate::native_replacement_journal::ReplacementJournal::open(conn,&scope)?;
+  reservation.reserve_name(&mut replacements)?;
+  let admission=reservation.standalone_source_admission(&proof,basis.wire_native())?;
+  let mut new=RandomLocalIngress::begin_replacement(&root,"files/file.bin",journal.clone(),&admission)?;
+  assert_eq!(new.len()?,0);assert_eq!(std::fs::read(root.join("files/file.bin"))?,b"exact old wire");
+  let new_path=new.inner.path.clone();let new_id=new.inner.native_id.clone();assert_ne!(new_id,old_id);
+  new.write_at(5,b"tail")?;new.write_at(0,b"new!!")?;new.truncate(8)?;new.sync()?;
+  let sealed=new.seal(8)?;
+  assert_eq!(sealed.hash.finalize().to_hex().as_str(),blake3::hash(b"new!!tai").to_hex().as_str());
+  assert!(sealed.publish_new(&root,"files/file.bin").is_err()); // fresh primitive cannot adopt existing target
+  assert_eq!(std::fs::read(&new_path)?,b"new!!tai");assert_eq!(std::fs::read(root.join("files/file.bin"))?,b"exact old wire");
+  assert_eq!(crate::remote_store::direct_local_file_id(&std::fs::File::open(root.join("files/file.bin"))?)?,old_id);
+  assert_eq!(crate::remote_store::direct_local_file_id(&std::fs::File::open(&new_path)?)?,new_id);
+  Ok(())
+ }
+
  #[test]
  fn retained_mounted_known_prearm_rejection_retries_same_raw_inode_once()->Result<()>{
   let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?.join("owned");security::create_private(&root)?;let state=tempfile::tempdir()?;
