@@ -347,6 +347,21 @@ pub enum MountTopologyMechanism {
     Unavailable,
 }
 
+// Ordinary file observation is a wake hint only; it does not intercept file
+// reads and must not be used as placeholder hydration or deletion authority.
+/// Selected ordinary non-blocking observation for the mini monitor/worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrdinaryObservationMechanism {
+    /// A qualified and actually started ordinary FID notification group.
+    FanotifyFid,
+    /// Existing ordinary worker's successfully started Linux inotify watcher.
+    Inotify,
+    /// Existing ordinary worker's configured periodic scan scheduler.
+    PeriodicScan,
+    /// No ordinary observation mechanism is currently available.
+    Unavailable,
+}
+
 /// Selected on-demand placeholder hydration mechanism based on runtime probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HydrationMechanism {
@@ -380,6 +395,31 @@ impl RuntimeFanotifyCapabilities {
     #[inline]
     pub const fn ordinary_fid_supported(&self) -> bool {
         self.fid_change_events.is_supported() && self.fs_supports_fid
+    }
+    /// Describe the actually available ordinary observation mechanism.
+    ///
+    /// A successful capability probe alone does not prove an active event
+    /// group. If the group could not be started (including older kernels),
+    /// reuse the ordinary worker's existing inotify watcher, then its
+    /// periodic scan scheduler. These readiness arguments describe already
+    /// started worker mechanisms; this function never starts a watcher.
+    /// This selection is independent of mount topology and hydration.
+    #[inline]
+    pub const fn ordinary_observation_mechanism(
+        &self,
+        fanotify_group_active: bool,
+        inotify_watcher_active: bool,
+        periodic_scan_available: bool,
+    ) -> OrdinaryObservationMechanism {
+        if self.ordinary_fid_supported() && fanotify_group_active {
+            OrdinaryObservationMechanism::FanotifyFid
+        } else if inotify_watcher_active {
+            OrdinaryObservationMechanism::Inotify
+        } else if periodic_scan_available {
+            OrdinaryObservationMechanism::PeriodicScan
+        } else {
+            OrdinaryObservationMechanism::Unavailable
+        }
     }
 }
 
@@ -1695,6 +1735,51 @@ mod tests {
         assert_eq!(
             validate_event_group(&bad_ordinary_perm),
             Err(EventGroupValidationError::OrdinaryGroupMustNotBlockOrMixMount)
+        );
+    }
+
+    #[test]
+    fn ordinary_observation_legacy_kernel_uses_existing_worker_fallbacks() {
+        let caps = RuntimeFanotifyCapabilities {
+            fid_change_events: ProbeOutcome::Unsupported(38),
+            ..RuntimeFanotifyCapabilities::default()
+        };
+        assert_eq!(
+            caps.ordinary_observation_mechanism(false, true, true),
+            OrdinaryObservationMechanism::Inotify,
+        );
+        assert_eq!(
+            caps.ordinary_observation_mechanism(false, false, true),
+            OrdinaryObservationMechanism::PeriodicScan,
+        );
+        assert_eq!(
+            caps.ordinary_observation_mechanism(false, false, false),
+            OrdinaryObservationMechanism::Unavailable,
+        );
+    }
+
+    #[test]
+    fn ordinary_observation_requires_active_group_and_accepted_filesystem() {
+        let caps = RuntimeFanotifyCapabilities {
+            fid_change_events: ProbeOutcome::Supported,
+            fs_supports_fid: true,
+            ..RuntimeFanotifyCapabilities::default()
+        };
+        assert_eq!(
+            caps.ordinary_observation_mechanism(true, true, true),
+            OrdinaryObservationMechanism::FanotifyFid,
+        );
+        assert_eq!(
+            caps.ordinary_observation_mechanism(false, true, true),
+            OrdinaryObservationMechanism::Inotify,
+        );
+        let rejected_fs = RuntimeFanotifyCapabilities {
+            fs_supports_fid: false,
+            ..caps
+        };
+        assert_eq!(
+            rejected_fs.ordinary_observation_mechanism(true, true, true),
+            OrdinaryObservationMechanism::Inotify,
         );
     }
 
