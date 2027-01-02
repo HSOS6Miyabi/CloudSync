@@ -152,16 +152,67 @@ pub(crate) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     if !(wal_mode && no_wal) {
         return Connection::open_with_flags(path, flags);
     }
+    Connection::open_with_flags(immutable_sqlite_uri(path), flags | OpenFlags::SQLITE_OPEN_URI)
+}
+fn immutable_sqlite_uri(path:&Path)->String{
     let mut uri = String::from("file:");
     for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() {
-            uri.push(byte as char);
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
+        if byte.is_ascii_alphanumeric() {uri.push(byte as char);}
+        else {uri.push_str(&format!("%{byte:02X}"));}
     }
-    uri.push_str("?immutable=1");
-    Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+    uri.push_str("?immutable=1");uri
+}
+/// Read one existing derived index snapshot without schema changes, recovery,
+/// WAL/SHM creation or a new writer. The actual workspace owner remains held.
+/// Unlike the general LKG reader, this observation rejects all sidecar or
+/// unknown file evidence, never falls back to a stale checkpoint.
+#[doc(hidden)]
+pub fn inspect_checkpointed_owned_index<T>(w:&crate::model::Workspace,leaf:&str,read:impl FnOnce(&Connection)->Result<T>)->Result<T>{
+    #[cfg(not(windows))]
+    {let _=(w,leaf,read);bail!("noncreating derived-index physical-name lease unavailable")}
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
+        w.require_exclusive_owner()?;w.verify()?;
+        ensure!(!leaf.is_empty()&&leaf.ends_with(".db")&&leaf.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))&&leaf!="state.db",
+            "derived index leaf unqualified");
+        let parent=crate::model::ordinary_directory_lease(&w.state)?;
+        let parent_id=crate::model::ordinary_directory_full_identity_handle(&parent)?;
+        let path=w.state.join(leaf);
+        let absent_sidecars=||->Result<()>{
+            for suffix in ["-journal","-wal","-shm"]{
+                match fs::symlink_metadata(with_suffix(&path,suffix)){
+                    Err(e) if e.kind()==ErrorKind::NotFound=>{},Ok(_)=>bail!("derived index sidecar retained; observation HOLD"),Err(e)=>return Err(e.into())
+                }
+            }Ok(())
+        };
+        let open=||->Result<File>{
+            let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(&path)?;
+            let m=f.metadata()?;
+            ensure!(m.is_file()&&m.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"derived index not ordinary resident");
+            Ok(f)
+        };
+        // Only the tiny internal DB is pinned against writer/deletion; no
+        // user payload handle or ordinary healthy sync pass is affected.
+        let mut file=open()?;
+        let id=crate::managed_local_security::full_file_identity_handle(&file)?;
+        let before=file.metadata()?;
+        absent_sidecars()?;
+        let mut header=[0u8;100];file.read_exact(&mut header)?;
+        ensure!(&header[..16]==b"SQLite format 3\0"&&matches!((header[18],header[19]),(1,1)|(2,2)),"derived index header unavailable");
+        let db=Connection::open_with_flags(immutable_sqlite_uri(&path),OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX|OpenFlags::SQLITE_OPEN_URI|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        ensure!(db.is_readonly(rusqlite::DatabaseName::Main)?,"derived index not readonly");
+        db.pragma_update(None,"query_only",true)?;db.pragma_update(None,"trusted_schema",false)?;
+        let result=read(&db)?;drop(db);
+        absent_sidecars()?;
+        let after=open()?;let meta=after.metadata()?;
+        ensure!(crate::managed_local_security::full_file_identity_handle(&after)?==id&&meta.len()==before.len()
+            &&meta.last_write_time()==before.last_write_time(),"derived index changed during observation");
+        ensure!(crate::model::ordinary_directory_full_identity_handle(&parent)?==parent_id,"derived index parent changed");
+        w.verify()?;Ok(result)
+    }
 }
 
 fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
