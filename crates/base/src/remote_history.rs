@@ -262,16 +262,19 @@ impl HistoryMetadataSnapshot{
  pub const MAX_RECORDS:usize=20_000;
  pub const MAX_METADATA_BYTES:usize=32*1024*1024;
  pub const TTL:std::time::Duration=std::time::Duration::from_secs(120);
+ pub fn can_retain(inventory:&HistoryInventory)->bool{
+  let bytes=(||->Option<usize>{
+   let mut retained=inventory.versions.capacity().checked_mul(std::mem::size_of::<ArchivedVersion>())?;
+   for v in &inventory.versions{
+    for s in [&v.original_relative,&v.archive_relative,&v.object_id,&v.object_version]{retained=retained.checked_add(s.capacity())?;}
+   }
+   Some(retained)
+  })();
+  inventory.versions.len()<=Self::MAX_RECORDS&&bytes.is_some_and(|n|n<=Self::MAX_METADATA_BYTES)
+ }
  pub fn new(inventory:HistoryInventory,subject:&str,observed_unix_ms:u64,now:std::time::Instant)->Result<Self>{
   ensure!(subject.len()==64&&subject.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&subject.bytes().any(|b|b!=b'0')&&observed_unix_ms<=i64::MAX as u64,"history browse snapshot subject/time invalid");
-  ensure!(inventory.versions.len()<=Self::MAX_RECORDS,"history browse snapshot exceeds metadata record bound");
-  let mut retained=inventory.versions.capacity().checked_mul(std::mem::size_of::<ArchivedVersion>()).context("history browse metadata extent overflow")?;
-  for v in &inventory.versions{
-   for s in [&v.original_relative,&v.archive_relative,&v.object_id,&v.object_version]{
-    retained=retained.checked_add(s.capacity()).context("history browse metadata extent overflow")?;
-   }
-  }
-  ensure!(retained<=Self::MAX_METADATA_BYTES,"history browse snapshot exceeds metadata byte bound");
+  ensure!(Self::can_retain(&inventory),"history browse snapshot exceeds retained metadata bound");
   let digest=inventory.canonical_inventory_digest()?;
   let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|e|anyhow::anyhow!("history browse snapshot nonce: {e}"))?;
   ensure!(nonce!=[0;32],"history browse snapshot nonce invalid");
@@ -290,6 +293,43 @@ impl HistoryMetadataSnapshot{
  pub fn page(&self,subject:&str,sequence:u64,logical:Option<[u8;32]>,cursor:Option<&str>,limit:u16,now:std::time::Instant)->Result<HistoryVersionPage>{
   ensure!(self.subject==subject&&sequence==self.inventory.sequence&&self.remaining_ms(now).is_some(),"history browse snapshot stale; refresh required");
   self.inventory.list_versions_with_digest(logical,cursor,limit,&self.digest,&self.cursor_digest)
+ }
+}
+
+/// Oversized inventory fallback: only a small owner/cursor session is
+/// retained. Each page requires a new actual complete census with the same
+/// digest/sequence; the UI must disclose that this is a fresh read per page.
+/// No old cursor survives refresh even when a fresh census is identical.
+pub struct HistoryFreshBrowse{
+ subject:String,digest:String,cursor_digest:String,sequence:u64,
+ observed_unix_ms:u64,deadline:std::time::Instant,
+}
+impl HistoryFreshBrowse{
+ pub const TTL:std::time::Duration=std::time::Duration::from_secs(600);
+ pub fn begin(inventory:&HistoryInventory,subject:&str,observed_unix_ms:u64,logical:Option<[u8;32]>,limit:u16,now:std::time::Instant)->Result<(Self,HistoryVersionPage)>{
+  ensure!(subject.len()==64&&subject.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&subject.bytes().any(|b|b!=b'0')&&observed_unix_ms<=i64::MAX as u64,"fresh history browse subject/time invalid");
+  ensure!(!HistoryMetadataSnapshot::can_retain(inventory),"fresh per-page fallback requires oversized retained metadata");
+  let digest=inventory.canonical_inventory_digest()?;
+  let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|e|anyhow::anyhow!("fresh history browse nonce: {e}"))?;
+  ensure!(nonce!=[0;32],"fresh history browse nonce invalid");
+  let cursor_digest=blake3::hash(&serde_json::to_vec(&("CS/owned-history-fresh-browse/v1",subject,nonce,&digest,inventory.scope,inventory.owner,inventory.sequence))?).to_hex().to_string();
+  let deadline=now.checked_add(Self::TTL).context("fresh history browse deadline overflow")?;
+  let page=inventory.list_versions_with_digest(logical,None,limit,&digest,&cursor_digest)?;
+  Ok((Self{subject:subject.into(),digest,cursor_digest,sequence:inventory.sequence,observed_unix_ms,deadline},page))
+ }
+ pub fn observed_unix_ms(&self)->u64{self.observed_unix_ms}
+ pub fn remaining_ms(&self,now:std::time::Instant)->Option<u64>{(now<self.deadline).then(||self.deadline.duration_since(now).as_millis() as u64)}
+ pub fn require_current(&self,subject:&str,sequence:u64,now:std::time::Instant)->Result<()>{
+  ensure!(self.subject==subject&&sequence==self.sequence&&self.remaining_ms(now).is_some(),"fresh history browse stale; refresh required");Ok(())
+ }
+ pub fn page_fresh(&mut self,inventory:&HistoryInventory,subject:&str,logical:Option<[u8;32]>,cursor:&str,limit:u16,observed_unix_ms:u64,now:std::time::Instant)->Result<HistoryVersionPage>{
+  ensure!(observed_unix_ms<=i64::MAX as u64,"fresh history browse timestamp invalid");
+  self.require_current(subject,inventory.sequence,now)?;
+  let digest=inventory.canonical_inventory_digest()?;
+  ensure!(digest==self.digest,"fresh history browse inventory changed; refresh required");
+  let page=inventory.list_versions_with_digest(logical,Some(cursor),limit,&self.digest,&self.cursor_digest)?;
+  self.observed_unix_ms=observed_unix_ms;self.deadline=now.checked_add(Self::TTL).context("fresh history browse deadline overflow")?;
+  Ok(page)
  }
 }
 
