@@ -3567,7 +3567,7 @@ impl DirectS3DataPackSession {
         ensure!(actual==baseline&&actual_pin==pin,"reference observer local baseline changed");
         Ok(result)
     }
-    fn read_reference_manifest_for_head(&self,head:&Head,wire:&RemoteDataPackHeadWire,codec:&impl RecordCodec)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
+    pub(crate) fn read_reference_manifest_for_head(&self,head:&Head,wire:&RemoteDataPackHeadWire,codec:&impl RecordCodec)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
         ensure!(wire.reference_schema==Some(2)&&wire.manifest==head.manifest,"Data Pack reference head discriminator/seal differs");
         let (op,runtime)=self.s3_parts()?;
         let scope=self.build_scope(Some(head.clone()))?;

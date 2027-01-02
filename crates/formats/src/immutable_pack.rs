@@ -655,7 +655,7 @@ fn gc_witness_digest<T:Serialize>(value:&T)->Result<[u8;32]>{Ok(*blake3::hash(&s
 
 /// Condition 1: Authenticated exact head / version / CAS witness.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct AuthenticatedHeadWitness{
+#[doc(hidden)] pub struct AuthenticatedHeadWitness{
  binding_id:String,
  head_generation:u64,
  catalog_generation:u64,
@@ -664,12 +664,12 @@ pub(crate) struct AuthenticatedHeadWitness{
  verified_cas_exact:bool,
 }
 impl AuthenticatedHeadWitness{
- pub(crate) fn new(binding_id:String,head_generation:u64,catalog_generation:u64,
+ #[doc(hidden)] pub fn new(binding_id:String,head_generation:u64,catalog_generation:u64,
   manifest_seal_digest:String,head_version_token:String,verified_cas_exact:bool)->Result<Self>{
   let w=Self{binding_id,head_generation,catalog_generation,manifest_seal_digest,head_version_token,verified_cas_exact};
   w.validate()?;Ok(w)
  }
- pub(crate) fn validate(&self)->Result<()>{
+ #[doc(hidden)] pub fn validate(&self)->Result<()>{
   ensure!(opaque_lower64(&self.binding_id),"pack GC head witness invalid binding_id");
   ensure!(self.head_generation>0&&self.catalog_generation>0,"pack GC head witness generation must be positive");
   ensure!(opaque_lower64(&self.manifest_seal_digest),"pack GC head witness invalid manifest_seal_digest");
@@ -677,18 +677,18 @@ impl AuthenticatedHeadWitness{
   ensure!(self.verified_cas_exact,"pack GC head witness CAS/head authenticity not verified");
   Ok(())
  }
- pub(crate) fn binding_id(&self)->&str{&self.binding_id}
- pub(crate) fn head_generation(&self)->u64{self.head_generation}
- pub(crate) fn catalog_generation(&self)->u64{self.catalog_generation}
- pub(crate) fn manifest_seal_digest(&self)->&str{&self.manifest_seal_digest}
- pub(crate) fn head_version_token(&self)->&str{&self.head_version_token}
+ #[doc(hidden)] pub fn binding_id(&self)->&str{&self.binding_id}
+ #[doc(hidden)] pub fn head_generation(&self)->u64{self.head_generation}
+ #[doc(hidden)] pub fn catalog_generation(&self)->u64{self.catalog_generation}
+ #[doc(hidden)] pub fn manifest_seal_digest(&self)->&str{&self.manifest_seal_digest}
+ #[doc(hidden)] pub fn head_version_token(&self)->&str{&self.head_version_token}
 }
 
 /// Condition 2: Complete reference closure across live, history, trash,
 /// retained generations, and unknown refs. Any unknown head, pending intent,
 /// unrecognized/legacy schema, or external scope fails closed.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct CompleteClosureWitness{
+#[doc(hidden)] pub struct CompleteClosureWitness{
  binding_id:String,
  head_generation:u64,
  catalog_generation:u64,
@@ -727,7 +727,7 @@ impl CompleteClosureWitness{
   gc_witness_digest(&("pack-gc-complete-closure-v1",binding_id,head_generation,catalog_generation,
    reference_schema_version,live,history,trash,retained,unknown,dead))
  }
- pub(crate) fn validate(&self)->Result<()>{
+ #[doc(hidden)] pub fn validate(&self)->Result<()>{
   ensure!(opaque_lower64(&self.binding_id),"pack GC closure invalid binding_id");
   ensure!(self.head_generation>0&&self.catalog_generation>0,"pack GC closure generation must be positive");
   ensure!(self.reference_schema_version==2,"pack GC HOLD: legacy or unrecognized reference schema version {}",self.reference_schema_version);
@@ -750,14 +750,14 @@ impl CompleteClosureWitness{
   ensure!(self.closure_digest==expected&&self.closure_digest!=[0;32],"pack GC closure digest mismatch");
   Ok(())
  }
- pub(crate) fn dead_pack_ids(&self)->&BTreeSet<String>{&self.dead_pack_ids}
- pub(crate) fn closure_digest(&self)->[u8;32]{self.closure_digest}
+ #[doc(hidden)] pub fn dead_pack_ids(&self)->&BTreeSet<String>{&self.dead_pack_ids}
+ #[doc(hidden)] pub fn closure_digest(&self)->[u8;32]{self.closure_digest}
 }
 
 /// Condition 3: Explicit user-confirmed permanent-delete scope witness binding
 /// exact workspace scope, owner, authenticated head, and dead pack IDs.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct UserPermanentDeleteScopeWitness{
+#[doc(hidden)] pub struct UserPermanentDeleteScopeWitness{
  workspace_scope:[u8;32],
  owner_id:[u8;32],
  binding_id:String,
@@ -768,7 +768,7 @@ pub(crate) struct UserPermanentDeleteScopeWitness{
  confirmation_digest:[u8;32],
 }
 impl UserPermanentDeleteScopeWitness{
- pub(crate) fn confirm(workspace_scope:[u8;32],owner_id:[u8;32],binding_id:String,
+ #[doc(hidden)] pub fn confirm(workspace_scope:[u8;32],owner_id:[u8;32],binding_id:String,
   head_generation:u64,manifest_seal_digest:String,confirmed_dead_pack_ids:BTreeSet<String>,
   explicit_user_confirmation:bool)->Result<Self>{
   let confirmation_digest=Self::compute_digest(workspace_scope,owner_id,&binding_id,
@@ -782,7 +782,7 @@ impl UserPermanentDeleteScopeWitness{
   gc_witness_digest(&("pack-gc-user-permanent-delete-scope-v1",workspace_scope,owner_id,
    binding_id,head_generation,manifest_seal_digest,confirmed))
  }
- pub(crate) fn validate(&self)->Result<()>{
+ #[doc(hidden)] pub fn validate(&self)->Result<()>{
   ensure!(self.workspace_scope!=[0;32]&&self.owner_id!=[0;32],"pack GC user witness missing workspace/owner scope");
   ensure!(opaque_lower64(&self.binding_id)&&self.head_generation>0&&opaque_lower64(&self.manifest_seal_digest),"pack GC user witness invalid head binding");
   ensure!(self.explicit_user_confirmation,"pack GC HOLD: explicit user confirmation for permanent delete is required");
@@ -792,16 +792,16 @@ impl UserPermanentDeleteScopeWitness{
   ensure!(self.confirmation_digest==expected&&self.confirmation_digest!=[0;32],"pack GC user confirmation digest mismatch");
   Ok(())
  }
- pub(crate) fn workspace_scope(&self)->[u8;32]{self.workspace_scope}
- pub(crate) fn owner_id(&self)->[u8;32]{self.owner_id}
- pub(crate) fn confirmed_dead_pack_ids(&self)->&BTreeSet<String>{&self.confirmed_dead_pack_ids}
- pub(crate) fn confirmation_digest(&self)->[u8;32]{self.confirmation_digest}
+ #[doc(hidden)] pub fn workspace_scope(&self)->[u8;32]{self.workspace_scope}
+ #[doc(hidden)] pub fn owner_id(&self)->[u8;32]{self.owner_id}
+ #[doc(hidden)] pub fn confirmed_dead_pack_ids(&self)->&BTreeSet<String>{&self.confirmed_dead_pack_ids}
+ #[doc(hidden)] pub fn confirmation_digest(&self)->[u8;32]{self.confirmation_digest}
 }
 
 /// Condition 4: Persisted durable intent witness written BEFORE any physical
 /// permanent delete is dispatched.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct DurableIntentWitness{
+#[doc(hidden)] pub struct DurableIntentWitness{
  intent_id:String,
  workspace_scope:[u8;32],
  owner_id:[u8;32],
@@ -840,7 +840,7 @@ impl DurableIntentWitness{
 /// plain path remove, and account-level or soft delete.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(crate) enum PermanentDeletePrimitive{
+#[doc(hidden)] pub enum PermanentDeletePrimitive{
  LocalNativeExactHandle,
  S3VersionedExactPermanentDelete,
  S3DeleteMarker,
@@ -849,12 +849,12 @@ pub(crate) enum PermanentDeletePrimitive{
  AccountLevelOrSoftDelete,
 }
 impl PermanentDeletePrimitive{
- pub(crate) fn is_qualified_permanent(self)->bool{
+ #[doc(hidden)] pub fn is_qualified_permanent(self)->bool{
   matches!(self,Self::LocalNativeExactHandle|Self::S3VersionedExactPermanentDelete)
  }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct PermanentDeleteBackendWitness{
+#[doc(hidden)] pub struct PermanentDeleteBackendWitness{
  primitive:PermanentDeletePrimitive,
  backend_scope_id:String,
  positive_absence_readback_supported:bool,
@@ -863,14 +863,14 @@ pub(crate) struct PermanentDeleteBackendWitness{
  qualification_digest:[u8;32],
 }
 impl PermanentDeleteBackendWitness{
- pub(crate) fn new(primitive:PermanentDeletePrimitive,backend_scope_id:String,
+ #[doc(hidden)] pub fn new(primitive:PermanentDeletePrimitive,backend_scope_id:String,
   positive_absence_readback_supported:bool,owner_binding_verified:bool,
   rejects_soft_delete_and_delete_markers:bool,qualification_digest:[u8;32])->Result<Self>{
   let w=Self{primitive,backend_scope_id,positive_absence_readback_supported,
    owner_binding_verified,rejects_soft_delete_and_delete_markers,qualification_digest};
   w.validate()?;Ok(w)
  }
- pub(crate) fn validate(&self)->Result<()>{
+ #[doc(hidden)] pub fn validate(&self)->Result<()>{
   ensure!(self.primitive.is_qualified_permanent(),
    "pack GC HOLD: backend delete primitive {:?} is not a qualified exact permanent delete",self.primitive);
   ensure!(bounded_gc_token(&self.backend_scope_id),"pack GC backend witness invalid backend_scope_id");
@@ -880,9 +880,9 @@ impl PermanentDeleteBackendWitness{
   ensure!(self.qualification_digest!=[0;32],"pack GC backend qualification digest missing");
   Ok(())
  }
- pub(crate) fn primitive(&self)->PermanentDeletePrimitive{self.primitive}
- pub(crate) fn backend_scope_id(&self)->&str{&self.backend_scope_id}
- pub(crate) fn qualification_digest(&self)->[u8;32]{self.qualification_digest}
+ #[doc(hidden)] pub fn primitive(&self)->PermanentDeletePrimitive{self.primitive}
+ #[doc(hidden)] pub fn backend_scope_id(&self)->&str{&self.backend_scope_id}
+ #[doc(hidden)] pub fn qualification_digest(&self)->[u8;32]{self.qualification_digest}
 }
 
 /// Sealed capability authorizing physical whole-pack permanent deletion ONLY
@@ -960,7 +960,7 @@ impl QualifiedPackGc{
    qualification_digest:backend.qualification_digest,
   })
  }
- pub(crate) fn verify(&self)->Result<()>{
+ #[doc(hidden)] pub fn verify(&self)->Result<()>{
   ensure!(self.sealed,"pack GC HOLD: unsealed authority");
   self.head.validate()?;
   self.closure.validate()?;
@@ -989,7 +989,7 @@ impl QualifiedPackGc{
   ensure!(self.authority_digest==expected&&self.authority_digest!=[0;32],"pack GC HOLD: sealed authority digest mismatch");
   Ok(())
  }
- pub(crate) fn permits_pack_delete(&self,pack_id:&str,binding_id:&str,workspace_scope:[u8;32],
+ #[doc(hidden)] pub fn permits_pack_delete(&self,pack_id:&str,binding_id:&str,workspace_scope:[u8;32],
   owner_id:[u8;32],intent_id:&str,primitive:PermanentDeletePrimitive,backend_scope_id:&str)->Result<()>{
   self.verify()?;
   ensure!(opaque_lower64(pack_id),"pack GC HOLD: invalid target pack_id");
@@ -1008,16 +1008,16 @@ impl QualifiedPackGc{
    "pack GC HOLD: pack {pack_id} is not an authorized dead target");
   Ok(())
  }
- pub(crate) fn binding_id(&self)->&str{&self.head.binding_id}
- pub(crate) fn workspace_scope(&self)->[u8;32]{self.user_scope.workspace_scope}
- pub(crate) fn owner_id(&self)->[u8;32]{self.user_scope.owner_id}
- pub(crate) fn head_generation(&self)->u64{self.head.head_generation}
- pub(crate) fn catalog_generation(&self)->u64{self.head.catalog_generation}
- pub(crate) fn manifest_seal_digest(&self)->&str{&self.head.manifest_seal_digest}
- pub(crate) fn intent_id(&self)->&str{&self.durable_intent.intent_id}
- pub(crate) fn dead_pack_ids(&self)->&BTreeSet<String>{&self.closure.dead_pack_ids}
- pub(crate) fn backend_scope_id(&self)->&str{&self.backend.backend_scope_id}
- pub(crate) fn authority_digest(&self)->[u8;32]{self.authority_digest}
+ #[doc(hidden)] pub fn binding_id(&self)->&str{&self.head.binding_id}
+ #[doc(hidden)] pub fn workspace_scope(&self)->[u8;32]{self.user_scope.workspace_scope}
+ #[doc(hidden)] pub fn owner_id(&self)->[u8;32]{self.user_scope.owner_id}
+ #[doc(hidden)] pub fn head_generation(&self)->u64{self.head.head_generation}
+ #[doc(hidden)] pub fn catalog_generation(&self)->u64{self.head.catalog_generation}
+ #[doc(hidden)] pub fn manifest_seal_digest(&self)->&str{&self.head.manifest_seal_digest}
+ #[doc(hidden)] pub fn intent_id(&self)->&str{&self.durable_intent.intent_id}
+ #[doc(hidden)] pub fn dead_pack_ids(&self)->&BTreeSet<String>{&self.closure.dead_pack_ids}
+ #[doc(hidden)] pub fn backend_scope_id(&self)->&str{&self.backend.backend_scope_id}
+ #[doc(hidden)] pub fn authority_digest(&self)->[u8;32]{self.authority_digest}
 }
 /// This legacy mutation wire has path-derived member IDs and no authenticated
 /// history/trash reference closure. It may continue ordinary Pack/unlist,

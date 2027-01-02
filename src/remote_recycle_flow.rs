@@ -15,6 +15,7 @@ use cloudsync_base::remote_history::{CurrentFileVersion,HistoryInventory,History
 use cloudsync_base::remote_recycle::{RecycleStatus,RecycleRoute,RecycleStrategy,RecycledGroupOrigin,RecycleGroupInventory,RecyclePurgeSelection,RecyclePurgePreview,RecycleOpEvidence,RecentReactivationStatus,SettledGroupActionReceipt,recent_reactivation_status};
 use super::flow::{ReplacementSourcePlan,VerifiedReplacement};
 #[path="remote_recycle_positive_recovery.rs"] pub(super) mod positive_recovery;
+#[cfg(test)] #[path="remote_recycle_combo_tests.rs"] mod combo_tests;
 const RECYCLE_FENCE_MODULE:&str="remote_recycle_mutation_fence";
 const RECYCLE_FENCE_SQL:&str="CREATE TABLE remote_recycle_mutation_fence(
  scope TEXT NOT NULL,owner TEXT NOT NULL,fence_id TEXT NOT NULL,group_op TEXT NOT NULL,

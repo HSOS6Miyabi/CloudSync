@@ -1873,6 +1873,78 @@ impl P6SessionCatalogAdapter {
         }
         session.prune(&PruneScope { current: &current, cited: &cited, keep, now }, codec, apply, check)
     }
+
+    /// Qualified V2 S3 physical whole-pack permanent GC (`OUT-04`).
+    ///
+    /// Unlike legacy V1 `prune_packs(..., apply=true)` (which stays `PACK_GC_HOLD`),
+    /// this entry point routes exclusively through the shared `QualifiedPackGc` +
+    /// `PackGcJournal` + `S3VersionedPhysicalPackGcAdapter` pipeline:
+    /// - Refuses while any active upload/split journal exists.
+    /// - Requires authenticated V2 `ReferenceManifest` head + complete closure +
+    ///   explicit `UserPermanentDeleteScopeWitness` + durable `state.db` intent +
+    ///   versioned S3 exact-`VersionId` permanent delete + positive absence readback.
+    pub(crate) fn execute_qualified_s3_pack_gc(
+        &self,
+        workspace_scope: [u8; 32],
+        owner_id: [u8; 32],
+        reference_manifest: &crate::immutable_pack::reference_lifecycle::ReferenceManifest,
+        all_packs: &BTreeMap<String, crate::immutable_pack::PackInfo>,
+        pinned_manifests: &[crate::immutable_pack::Manifest],
+        pins_complete: bool,
+        unknown_exact_pack_ids: Option<&BTreeSet<String>>,
+        unknown_head_present: bool,
+        intent_id: &str,
+        user_confirmation: &crate::immutable_pack::UserPermanentDeleteScopeWitness,
+    ) -> Result<crate::immutable_pack::reference_lifecycle::PackGcReceipt> {
+        ensure!(self.store.is_s3(), "qualified S3 pack GC requires S3 store");
+        ensure!(
+            active_journal_files_present(&self.state_root)?.is_empty(),
+            "{}: an upload is unresolved; synchronize first before pack GC",
+            crate::immutable_pack::PACK_GC_HOLD
+        );
+        let Store::Remote { op, runtime, .. } = &self.store else {
+            bail!("S3 Remote Store required");
+        };
+        let codec = self.pack_codec()?;
+        let session = self.open_pack_session()?;
+        let scope = crate::remote_store::s3_data_pack_scope::Scope {
+            repo_id: self.config.repo_id.clone(),
+            binding_id: pack_binding(&self.config.binding)?,
+            owner_incarnation: self.config.owner_incarnation.clone(),
+            remote_epoch: self.config.remote_epoch.clone(),
+            operator_name: op.info().name().to_owned(),
+            operator_root: op.info().root().to_owned(),
+            head: None,
+        };
+        let mut journal = crate::immutable_pack::reference_lifecycle::PackGcJournal::open(
+            cloudsync_workspace_state::open(&self.state_root)?,
+            workspace_scope,
+            owner_id,
+        )?;
+        let obs = crate::remote_store::s3_qualified_pack_gc::S3QualifiedPackGcObservation {
+            workspace_scope,
+            owner_id,
+            reference_manifest,
+            all_packs,
+            pinned_manifests,
+            pins_complete,
+            unknown_exact_pack_ids,
+            unknown_head_present,
+            intent_id,
+            user_confirmation,
+        };
+        let (receipt, _adapter) =
+            crate::remote_store::s3_qualified_pack_gc::execute_s3_qualified_pack_gc(
+                &session,
+                op.clone(),
+                runtime.clone(),
+                scope,
+                &mut journal,
+                &obs,
+                codec,
+            )?;
+        Ok(receipt)
+    }
 }
 
 fn active_journal_files_present(state_root:&Path)->Result<Vec<&'static str>>{
