@@ -81,42 +81,52 @@ function Repair-CloudEdgeMatte([Drawing.Bitmap]$Bitmap) {
         }
     }
 }
-$script:CloudAlphaBoundsCache=@{}
-function Get-CloudDrawRect([Drawing.Bitmap]$Source,[int]$Size){
-    # The small original is already tight. For larger frames use the actual
-    # source alpha support (including faint shadow, not a thresholded contour)
-    # rather than an arbitrary inset. Scale uniformly: a square icon retains
-    # the cloud's inherent vertical transparency.
-    if($Size -le 24){return [Drawing.RectangleF]::new(0,0,$Size,$Size)}
-    $key=$Source.Width.ToString()+'x'+$Source.Height.ToString()
-    if(!$script:CloudAlphaBoundsCache.ContainsKey($key)){
+$script:CloudCropCache=@{}
+function Get-CloudCropRect([Drawing.Bitmap]$Source){
+    if(!$script:CloudCropCache.ContainsKey($Source)){
+        # Fit to the effective shadow support rather than alpha=1 tails:
+        # alpha < 4/255 alone may quantize to a blank whole column at native
+        # size. Preserve the full visible contour and uniform source scale.
         $l=$Source.Width;$r=-1;$t=$Source.Height;$b=-1
         for($y=0;$y -lt $Source.Height;$y++){
             for($x=0;$x -lt $Source.Width;$x++){
-                if($Source.GetPixel($x,$y).A -gt 0){
+                if($Source.GetPixel($x,$y).A -ge 4){
                     $l=[Math]::Min($l,$x);$r=[Math]::Max($r,$x)
                     $t=[Math]::Min($t,$y);$b=[Math]::Max($b,$y)
                 }
             }
         }
-        if($r -lt $l -or $b -lt $t){throw 'Empty original cloud alpha'}
-        $script:CloudAlphaBoundsCache[$key]=@($l,$r,$t,$b)
+        if($r -lt $l -or $b -lt $t){throw 'Empty effective original cloud alpha'}
+        $extent=[int][Math]::Max($r-$l+1,$b-$t+1)
+        $x=[int][Math]::Floor(($l+$r+1-$extent)/2.0)
+        # Preserve the optical vertical placement, with the cloud's natural
+        # top/bottom transparency, not a distorted square silhouette.
+        $y=[int][Math]::Floor(($Source.Height-$extent)/2.0)
+        if($x -lt 0 -or $y -lt 0 -or $x+$extent -gt $Source.Width -or $y+$extent -gt $Source.Height -or
+           $x -gt $l -or $x+$extent-1 -lt $r -or $y -gt $t -or $y+$extent-1 -lt $b){
+            throw 'Cloud crop would clip the effective visible contour'
+        }
+        $script:CloudCropCache[$Source]=[Drawing.Rectangle]::new($x,$y,$extent,$extent)
     }
-    $l,$r,$t,$b=$script:CloudAlphaBoundsCache[$key]
-    $fit=[single](($Size-1.0)/[Math]::Max($r-$l+1,$b-$t+1))
-    $width=[single]($Source.Width*$fit);$height=[single]($Source.Height*$fit)
-    # Retain the original vertical optical placement; horizontal alpha
-    # support is exactly centred, with half a native pixel on either side.
-    $x=[single]($Size/2.0-($l+$r+1)*$fit/2.0)
-    $y=[single](($Size-$height)/2.0)
-    return [Drawing.RectangleF]::new($x,$y,$width,$height)
+    return $script:CloudCropCache[$Source]
 }
-function Draw-CloudRect([Drawing.Graphics]$Graphics,[Drawing.Bitmap]$Source,[Drawing.RectangleF]$Rect,[Drawing.Imaging.ImageAttributes]$Attributes){
-    $pts=[Drawing.PointF[]]@(
-        [Drawing.PointF]::new($Rect.X,$Rect.Y),
-        [Drawing.PointF]::new($Rect.Right,$Rect.Y),
-        [Drawing.PointF]::new($Rect.X,$Rect.Bottom))
-    $Graphics.DrawImage($Source,$pts,[Drawing.RectangleF]::new(0,0,$Source.Width,$Source.Height),[Drawing.GraphicsUnit]::Pixel,$Attributes)
+function Get-CloudDrawRect([Drawing.Bitmap]$Source,[int]$Size){
+    # The small original is already fitted and its established optical
+    # placement/anti-aliasing must remain byte-identical.
+    if($Size -le 24){return [Drawing.RectangleF]::new(0,0,$Size,$Size)}
+    $crop=Get-CloudCropRect $Source
+    $fit=[single]($Size/[double]$crop.Width)
+    # The matching transform used by the state glyph's optical placement
+    # maps original full-canvas coordinates to this exact source crop.
+    return [Drawing.RectangleF]::new(-$crop.X*$fit,-$crop.Y*$fit,$Source.Width*$fit,$Source.Height*$fit)
+}
+function Draw-CloudRect([Drawing.Graphics]$Graphics,[Drawing.Bitmap]$Source,[int]$Size,[Drawing.Imaging.ImageAttributes]$Attributes){
+    $crop=Get-CloudCropRect $Source
+    # Render the source crop directly into the integer native-sized target.
+    # GDI+'s fractional three-point destination can round/shift small
+    # rasters asymmetrically. Never resize an already-rendered icon or add
+    # artificial edge pixels to make the bounds assertion pass.
+    $Graphics.DrawImage($Source,[Drawing.Rectangle]::new(0,0,$Size,$Size),$crop.X,$crop.Y,$crop.Width,$crop.Height,[Drawing.GraphicsUnit]::Pixel,$Attributes)
 }
 function New-CloudIcon([int]$Size) {
     $srcKind = if ($Size -le 24) { 'small' } else { 'master' }
@@ -134,7 +144,7 @@ function New-CloudIcon([int]$Size) {
             $ia.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
             if($Size -le 24){
                 $tg.DrawImage($src,[Drawing.Rectangle]::new(0,0,$Size,$Size),0,0,$src.Width,$src.Height,[Drawing.GraphicsUnit]::Pixel,$ia)
-            }else{Draw-CloudRect $tg $src (Get-CloudDrawRect $src $Size) $ia}
+            }else{Draw-CloudRect $tg $src $Size $ia}
         } finally {
             $ia.Dispose()
             $tg.Dispose()
@@ -439,7 +449,7 @@ function New-StateIcon([string]$State,[int]$Size){
         $rect=if($ownSource){[Drawing.RectangleF]::new(0,0,$c,$c)}else{Get-CloudDrawRect $source $Size}
         if($Size -le 24 -or $ownSource){
             $g.DrawImage($source,[Drawing.Rectangle]::new(0,0,$c,$c),0,0,$source.Width,$source.Height,[Drawing.GraphicsUnit]::Pixel,$attributes)
-        }else{Draw-CloudRect $g $source $rect $attributes}
+        }else{Draw-CloudRect $g $source $Size $attributes}
         $viewScale=[single]($rect.Width/24.0)
         $g.TranslateTransform($rect.X,$rect.Y)
         $g.ScaleTransform($viewScale,$viewScale)
@@ -687,6 +697,25 @@ function Assert-ExplorerBounds([Drawing.Bitmap]$Image,[string]$Name){
     }
 }
 
+function Assert-CloudBounds([Drawing.Bitmap]$Image,[string]$Name){
+    $last=$Image.Width-1
+    $left=$right=0
+    for($i=0;$i -le $last;$i++){
+        $left=[Math]::Max($left,$Image.GetPixel(0,$i).A)
+        $right=[Math]::Max($right,$Image.GetPixel($last,$i).A)
+    }
+    if(!$left -or !$right){throw "Empty cloud icon lateral edge in $Name at $($Image.Width) px"}
+    if($Image.GetPixel(0,0).A -or $Image.GetPixel($last,0).A -or
+       $Image.GetPixel(0,$last).A -or $Image.GetPixel($last,$last).A){
+        throw "Nontransparent cloud icon corner in $Name at $($Image.Width) px"
+    }
+    # For the master-rendered sizes only, the outermost columns are soft
+    # shadow, never a crop through the opaque cloud shape. Keep the existing
+    # small icon artwork and assert its lateral fit/corners independently.
+    if($Image.Width -gt 24 -and ($left -gt 32 -or $right -gt 32)){
+        throw "Hard cropped cloud icon edge in $Name at $($Image.Width) px"
+    }
+}
 function Write-IconSet([string]$Name,[string]$Kind) {
     $sizes=@(16,20,24,28,32,40,48,64,128,256)
     $images=@()
@@ -694,7 +723,9 @@ function Write-IconSet([string]$Name,[string]$Kind) {
         $bitmap=if($Kind -eq 'app'){New-CloudIcon $size}elseif($Kind.StartsWith('state:')){New-StateIcon $Kind.Substring(6) $size}elseif($Kind.StartsWith('explorer:upload-')){New-UploadProgressIcon ([int]$Kind.Substring(16)) $size}elseif($Kind.StartsWith('explorer:')){New-ExplorerStateIcon $Kind.Substring(9) $size}elseif($Kind.StartsWith('processor:')){New-ProcessorIcon $Kind.Substring(10) $size}else{$verb=$Kind.Split(':');New-VerbIcon $size $verb[0] $verb[1]}
         $ms=[IO.MemoryStream]::new()
         try{
-            if($Kind -match '^(explorer:|processor:)|:(light|dark)$'){
+            if($Kind -eq 'app' -or $Kind.StartsWith('state:')){
+                Assert-CloudBounds $bitmap $Name
+            }elseif($Kind -match '^(explorer:|processor:)|:(light|dark)$'){
                 Assert-ExplorerBounds $bitmap $Name
             }
             $bitmap.Save($ms,[Drawing.Imaging.ImageFormat]::Png);$images+=,$ms.ToArray()}finally{$ms.Dispose();$bitmap.Dispose()}
