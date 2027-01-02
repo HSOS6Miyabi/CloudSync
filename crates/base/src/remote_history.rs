@@ -169,6 +169,15 @@ pub struct HistoryInventory{
 }
 impl HistoryInventory{
  pub fn require_binding(&self,scope:[u8;32],owner:[u8;32])->Result<()>{ensure!(scope!=[0;32]&&owner!=[0;32]&&self.scope==scope&&self.owner==owner,"history inventory owner/scope changed");Ok(())}
+ /// Actual retained inventory heap extent, not the returned page's row count
+ /// and not its serialized size. Includes spare Vec/String capacity.
+ pub fn retained_metadata_extent(&self)->(usize,usize){
+  let mut bytes=self.versions.capacity().saturating_mul(std::mem::size_of::<ArchivedVersion>());
+  for v in &self.versions{
+   for s in [&v.original_relative,&v.archive_relative,&v.object_id,&v.object_version]{bytes=bytes.saturating_add(s.capacity());}
+  }
+  (self.versions.len(),bytes)
+ }
  /// Caller has actually verified owned marker+remote root, complete listing,
  /// state receipts and each object's current exact identity/version, with no
  /// unresolved pending mutation. Unknown is not a verified empty census.
@@ -263,14 +272,13 @@ impl HistoryMetadataSnapshot{
  pub const MAX_METADATA_BYTES:usize=32*1024*1024;
  pub const TTL:std::time::Duration=std::time::Duration::from_secs(120);
  pub fn can_retain(inventory:&HistoryInventory)->bool{
-  let bytes=(||->Option<usize>{
-   let mut retained=inventory.versions.capacity().checked_mul(std::mem::size_of::<ArchivedVersion>())?;
-   for v in &inventory.versions{
-    for s in [&v.original_relative,&v.archive_relative,&v.object_id,&v.object_version]{retained=retained.checked_add(s.capacity())?;}
-   }
-   Some(retained)
-  })();
-  inventory.versions.len()<=Self::MAX_RECORDS&&bytes.is_some_and(|n|n<=Self::MAX_METADATA_BYTES)
+  let(rows,bytes)=inventory.retained_metadata_extent();
+  rows<=Self::MAX_RECORDS&&bytes<=Self::MAX_METADATA_BYTES
+ }
+ /// Extra owned strings in the immutable snapshot, excluding the inventory
+ /// and inline object. The cache charges both independently.
+ pub fn retained_identity_bytes(&self)->usize{
+  self.subject.capacity().saturating_add(self.digest.capacity()).saturating_add(self.cursor_digest.capacity())
  }
  pub fn new(inventory:HistoryInventory,subject:&str,observed_unix_ms:u64,now:std::time::Instant)->Result<Self>{
   ensure!(subject.len()==64&&subject.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&subject.bytes().any(|b|b!=b'0')&&observed_unix_ms<=i64::MAX as u64,"history browse snapshot subject/time invalid");
@@ -987,6 +995,25 @@ mod history_page_scale_fixture{
   let other=HistoryInventory::from_complete_observation([41;32],[43;32],6001,raw,true)?;
   assert!(other.list_versions(None,Some(&late_cursor),32).is_err());
   eprintln!("history-page streamed count=6000 pages={page_count} elapsed_ms={} largest_reply={largest_reply} first={first:?} late={late:?} logical_first={selected_first:?} logical_late={selected_late:?} provider_requests=0 (pure metadata fixture)",elapsed.as_millis());
+  Ok(())
+ }
+ #[test]
+ fn retained_metadata_extent_charges_spare_vec_and_string_capacity()->Result<()>{
+  let mut rows=Vec::with_capacity(64);
+  let mut oid=String::with_capacity(4096);
+  oid.push_str("obj-1");
+  let mut ver=String::with_capacity(2048);
+  ver.push_str("v-1");
+  rows.push(ArchivedVersion{
+   logical_id:[7;32],original_relative:"doc.bin".into(),
+   archive_relative:archive_path("doc.bin",1_700_000_000_000)?,
+   unix_ms:1_700_000_000_000,object_id:oid,object_version:ver,stored_bytes:Some(12),
+  });
+  let inv=HistoryInventory::from_complete_observation([41;32],[42;32],1,rows,true)?;
+  let (count,bytes)=inv.retained_metadata_extent();
+  assert_eq!(count,1);
+  assert!(bytes>=64*std::mem::size_of::<ArchivedVersion>()+4096+2048);
+  assert!(HistoryMetadataSnapshot::can_retain(&inv));
   Ok(())
  }
 }

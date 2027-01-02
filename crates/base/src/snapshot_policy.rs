@@ -301,6 +301,17 @@ impl<T> BrowseSnapshotCache<T>{
         true
     }
 
+    /// Reject a delayed lower epoch while a later scope snapshot is retained.
+    /// Call before refresh invalidation as well as insertion; this is not a
+    /// replacement for the owner's current job-generation fence at completion.
+    pub fn require_not_older_epoch(&mut self,key:&BrowseSnapshotKey,now:Instant)->Result<()>{
+        key.validate()?;
+        self.purge_expired(now);
+        ensure!(!self.entries.keys().any(|k|k.same_scope_identity(key)&&k.epoch>key.epoch),
+            "browse snapshot epoch superseded; refresh required");
+        Ok(())
+    }
+
     /// Admit a bounded as-of snapshot bound to `key` and `cursor_digest`.
     /// Any previous epoch for the same `(owner, workspace, scope)` is evicted so
     /// stale epochs never linger in memory.
@@ -322,10 +333,10 @@ impl<T> BrowseSnapshotCache<T>{
         ensure!(as_of_unix_ms<=i64::MAX as u64,"browse snapshot timestamp out of range");
         ensure!(truncated||degraded_reason.is_none(),"non-truncated browse snapshot cannot carry degraded_reason");
 
-        self.purge_expired(now);
+        self.require_not_older_epoch(&key,now)?;
 
-        // Evict any existing entry for the same (owner, workspace, scope) — including
-        // older or equal epochs — so only the newest as-of view survives per scope.
+        // Only replace equal or older epochs. A delayed lower-epoch result
+        // must never invalidate the retained newer snapshot.
         let same_scope_keys:Vec<BrowseSnapshotKey>=self
             .entries
             .keys()
@@ -628,6 +639,10 @@ mod tests{
         assert!(cache.insert(k_new,digest('c'),1_700_000_000_500,12,1500,false,None,"ep11",t0).unwrap().is_cached());
         assert!(cache.get(&k,Some(&d),t0).is_none());
         assert_eq!(cache.len(),1);
+        assert_eq!(cache.total_bytes(),1500);
+        assert_eq!(cache.stats().epoch_replacements,1);
+        assert!(cache.insert(k,d,1_700_000_000_100,10,1024,false,None,"late ep10",t0).is_err());
+        assert_eq!(*cache.get(&k_new,Some(&digest('c')),t0).unwrap().payload(),"ep11");
         assert_eq!(cache.total_bytes(),1500);
         assert_eq!(cache.stats().epoch_replacements,1);
     }

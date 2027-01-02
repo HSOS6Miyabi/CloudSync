@@ -10,8 +10,8 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     std::shared_ptr<reference_page_ui::View> referencePage;
     std::shared_ptr<ordinary_history_page_ui::View> ordinaryPage;
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
-    bool editorBusy=false,closed=false;
-    uint64_t generation=0;
+    bool editorBusy=false,closed=false,pendingObserveRefresh=false;
+    uint64_t generation=0,highestSnapshotEpoch=0;
     ordinary_history_page_ui::CancelToken activeCancel;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
     bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
@@ -67,6 +67,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         self->seedPolicy.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->seedAvailable&&live->requestSeed)live->requestSeed();});
         self->observe.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&!live->closed&&live->observationAvailable&&live->requestObserve){
             live->begin_request();
+            live->pendingObserveRefresh=true;
             if(live->ordinaryPage)live->ordinaryPage->cancel_inflight();
             live->requestObserve();
         }});
@@ -99,10 +100,21 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     bool is_request_current(uint64_t gen,ordinary_history_page_ui::CancelToken const& token) const noexcept{
         return !closed&&gen!=0&&gen==generation&&!token.is_cancelled();
     }
+    bool consume_observe_refresh() noexcept{
+        const bool requested=pendingObserveRefresh;
+        pendingObserveRefresh=false;
+        return requested;
+    }
+    bool accept_snapshot_epoch(std::optional<uint64_t> epoch) noexcept{
+        if(!ordinary_history_page_ui::epoch_accepted(epoch,highestSnapshotEpoch))return false;
+        if(epoch&&*epoch>highestSnapshotEpoch)highestSnapshotEpoch=*epoch;
+        return true;
+    }
     void cancel_inflight(){
         activeCancel.cancel();
         activeCancel=ordinary_history_page_ui::CancelToken{};
         ++generation;
+        pendingObserveRefresh=false;
         busy=false;
         if(ordinaryPage)ordinaryPage->cancel_inflight();
         refresh();
@@ -111,6 +123,8 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         closed=true;
         activeCancel.cancel();
         ++generation;
+        highestSnapshotEpoch=0;
+        pendingObserveRefresh=false;
         busy=false;
         if(ordinaryPage)ordinaryPage->close();
     }
@@ -118,6 +132,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         committed=current;facts=observed;ownerQualified=qualified;loading=true;
         if(!observed.observed){
             activeCancel.cancel();activeCancel=ordinary_history_page_ui::CancelToken{};++generation;
+            highestSnapshotEpoch=0;pendingObserveRefresh=false;
             load_recent({},L"unqualified");load_reference_inventory({});if(ordinaryPage)ordinaryPage->bind({});
         }
         enable.IsOn(current.enabled);strategy.SelectedIndex(current.strategy?0:-1);

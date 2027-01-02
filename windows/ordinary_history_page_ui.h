@@ -67,10 +67,13 @@ struct Row{
 struct Page{
     std::vector<Row> rows;
     std::wstring nextCursor,inventoryDigest;
-    std::optional<uint64_t> asOfUnixMs,snapshotEpoch,snapshotTtlMs;
+    std::optional<uint64_t> asOfUnixMs,snapshotEpoch,snapshotTtlMs,snapshotRows,snapshotEstimatedBytes;
     bool snapshotCached=false,snapshotHit=false,truncated=false;
     std::wstring degradedReason;
 };
+inline bool epoch_accepted(std::optional<uint64_t> responseEpoch,uint64_t highestSeenEpoch) noexcept{
+    return !responseEpoch||*responseEpoch>=highestSeenEpoch;
+}
 inline bool valid_degraded_reason(std::wstring_view reason) noexcept{
     return reason.empty()||reason==L"row_cap_exceeded"||reason==L"memory_cap_exceeded"||reason==L"low_memory_fallback";
 }
@@ -106,7 +109,10 @@ inline J request(Scope const& scope,Query const& q){
         put(L"action",L"history-list-versions");j.Insert(L"history_page_limit",V::CreateNumberValue(32));
         if(!q.logicalId.empty())put(L"history_logical_id",q.logicalId);
         if(!q.cursor.empty())put(L"history_cursor",q.cursor);
-        if(q.refresh)j.Insert(L"history_refresh",V::CreateBooleanValue(true));
+        if(q.refresh){
+            j.Insert(L"refresh",V::CreateBooleanValue(true));
+            j.Insert(L"history_refresh",V::CreateBooleanValue(true));
+        }
     }else{
         put(L"action",L"history-preview-version");put(L"history_logical_id",q.logicalId);put(L"history_version_token",q.versionToken);
     }
@@ -140,7 +146,8 @@ inline bool decode_snapshot_meta(J const& response,Page& out) noexcept{
             dst=response.GetNamedBoolean(key);return true;
         };
         if(!optU64(L"as_of_unix_ms",out.asOfUnixMs)||!optU64(L"snapshot_epoch",out.snapshotEpoch)||
-           !optU64(L"snapshot_ttl_ms",out.snapshotTtlMs)||!optBool(L"snapshot_cached",out.snapshotCached)||
+           !optU64(L"snapshot_ttl_ms",out.snapshotTtlMs)||!optU64(L"snapshot_rows",out.snapshotRows)||
+           !optU64(L"snapshot_estimated_bytes",out.snapshotEstimatedBytes)||!optBool(L"snapshot_cached",out.snapshotCached)||
            !optBool(L"snapshot_hit",out.snapshotHit)||!optBool(L"truncated",out.truncated))return false;
         if(response.HasKey(L"degraded_reason")){
             auto val=response.GetNamedValue(L"degraded_reason");
@@ -149,6 +156,7 @@ inline bool decode_snapshot_meta(J const& response,Page& out) noexcept{
                 if(!valid_degraded_reason(out.degradedReason))return false;
             }else if(val.ValueType()!=T::Null)return false;
         }
+        if(!out.truncated&&!out.degradedReason.empty())return false;
         return true;
     }catch(...){return false;}
 }
@@ -170,6 +178,8 @@ inline std::optional<Page> decode(J const& response,Scope const& scope,Query con
         if(next.ValueType()==T::String)out.nextCursor=std::wstring(next.GetString());
         else if(next.ValueType()!=T::Null)return {};
         if(!valid_cursor(out.nextCursor)||(!out.nextCursor.empty()&&out.nextCursor==q.cursor))return {};
+        // An uncached over-budget degraded response must clear next_cursor to null.
+        if(out.truncated&&!out.snapshotCached&&!out.nextCursor.empty())return {};
         auto rows=response.GetNamedArray(L"rows");if(rows.Size()>32)return {};
         std::set<std::wstring> tokens;
         std::optional<std::pair<std::wstring,uint64_t>> previous;

@@ -32,7 +32,7 @@ struct View:std::enable_shared_from_this<View>{
     C::ProgressBar loadingBar{nullptr};C::ListView rows{nullptr};
     C::Button load{nullptr},refresh{nullptr},next{nullptr},details{nullptr},filter{nullptr},back{nullptr};
     Scope scope;Query current;std::optional<Page> page;
-    uint64_t serial=0;bool zh=false,busy=false,outerBusy=false,closed=false;
+    uint64_t serial=0,highestSnapshotEpoch=0;bool zh=false,busy=false,outerBusy=false,closed=false;
     CancelToken activeToken;
     std::function<void(Query,Scope,uint64_t)> requestPage;
     static std::shared_ptr<View> create(bool zh){
@@ -87,6 +87,7 @@ struct View:std::enable_shared_from_this<View>{
         closed=true;
         activeToken.cancel();
         ++serial;
+        highestSnapshotEpoch=0;
         busy=false;scope={};current={};
         clear_rows();
         refresh_controls();
@@ -94,7 +95,7 @@ struct View:std::enable_shared_from_this<View>{
     void bind(Scope const& observed){
         activeToken.cancel();
         activeToken=CancelToken{};
-        ++serial;scope=observed;busy=false;current={};clear_rows();
+        ++serial;highestSnapshotEpoch=0;scope=observed;busy=false;current={};clear_rows();
         status.Text(hstring(available()?
             (zh?L"已核验普通归档读取范围；按需读取只读元数据，不代表已获得清理权限。":L"Verified ordinary archive read scope. Read metadata on demand; this grants no cleanup permission."):
             (zh?L"普通历史清单尚未核验，数量未知。请刷新历史能力。":L"Ordinary history inventory unverified, count unknown. Refresh history capability.")));
@@ -143,11 +144,14 @@ struct View:std::enable_shared_from_this<View>{
     }
     void finish(uint64_t attempt,std::optional<Page> result){
         if(closed||attempt!=serial||!busy||activeToken.is_cancelled())return;
+        // Never overwrite UI with an older-epoch snapshot after a newer epoch was observed.
+        if(result&&!epoch_accepted(result->snapshotEpoch,highestSnapshotEpoch))return;
         busy=false;clear_rows();
         if(!result){
             scope={};current={};status.Text(hstring(zh?L"普通历史清单已失效或未核验，数量未知；请刷新历史能力。":
                 L"Ordinary inventory changed or is unverified, count unknown. Refresh history capability."));refresh_controls();return;
         }
+        if(result->snapshotEpoch&&*result->snapshotEpoch>highestSnapshotEpoch)highestSnapshotEpoch=*result->snapshotEpoch;
         page=std::move(result);
         for(auto const& row:page->rows){
             C::TextBlock text;text.Text(hstring(display(row,zh)));text.TextWrapping(X::TextWrapping::Wrap);rows.Items().Append(text);

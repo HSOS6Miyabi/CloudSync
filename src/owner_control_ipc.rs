@@ -5,6 +5,8 @@
 use crate::{desktop_ipc as frame,processor_family_gate::{OwnerControlEndpoint,OwnerControlHost,OwnerControlObservation}};
 use anyhow::{ensure,Context,Result};
 pub use crate::processor_family_gate::OwnerControlRole;
+use std::collections::BTreeMap;
+use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
 use std::time::{Duration,Instant};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{ClientOptions,NamedPipeServer,ServerOptions},sync::{mpsc,oneshot}};
 const SLOTS:usize=4;
@@ -848,38 +850,6 @@ struct RecycleBrowsePayload{
  cursor_digest:String,
 }
 impl RecycleBrowsePayload{
- fn estimate_bytes(inventory:&cloudsync_base::remote_recycle::RecycleGroupInventory)->usize{
-  use cloudsync_base::remote_history::{HistoryGroupLocation,HistoryGroupMember};
-  let mut total=inventory.records().len().saturating_mul(std::mem::size_of::<cloudsync_base::remote_recycle::RecycledGroupRecord>());
-  for r in inventory.records(){
-   total=total.saturating_add(r.group_op.capacity());
-   total=total.saturating_add(r.plan.members.len().saturating_mul(std::mem::size_of::<HistoryGroupMember>()));
-   for m in &r.plan.members{
-    match m{
-     HistoryGroupMember::Current(v)=>{
-      total=total.saturating_add(v.relative.capacity()+v.object_id.capacity()+v.object_version.capacity());
-     }
-     HistoryGroupMember::Archived(v)=>{
-      total=total.saturating_add(v.original_relative.capacity()+v.archive_relative.capacity()+v.object_id.capacity()+v.object_version.capacity());
-     }
-    }
-   }
-   total=total.saturating_add(r.receipts.len().saturating_mul(std::mem::size_of::<cloudsync_base::remote_history::HistoryGroupReceipt>()));
-   for rec in &r.receipts{
-    total=total.saturating_add(rec.source_id.capacity()+rec.source_version.capacity());
-    match &rec.location{
-     HistoryGroupLocation::Recycled{locator,object_id,object_version}=>{
-      total=total.saturating_add(locator.capacity()+object_id.capacity()+object_version.capacity());
-     }
-     HistoryGroupLocation::Restored{relative,object_id,object_version,..}=>{
-      total=total.saturating_add(relative.capacity()+object_id.capacity()+object_version.capacity());
-     }
-     HistoryGroupLocation::PermanentlyAbsent=>{}
-    }
-   }
-  }
-  total
- }
  fn correlate_group(&self,record:&cloudsync_base::remote_recycle::RecycledGroupRecord)->Result<String>{
   Ok(blake3::hash(&serde_json::to_vec(&(
    "CS/recycle-owner-group/v1",self.scope,self.owner,self.revisions,self.origin,self.all.digest.as_str(),&record.group_op
@@ -931,6 +901,13 @@ impl RecycleBrowsePayload{
  }
 }
 
+struct RecycleStatusBrowsePayload{
+ snapshot_json:Vec<u8>,
+ revisions:(u64,u64,u64),
+ binding:String,
+ origin_label:String,
+}
+
 /// Bounded per-owner as-of browse snapshot manager for history and recycle
 /// paged browsing.
 ///
@@ -951,12 +928,14 @@ impl RecycleBrowsePayload{
 pub(crate) struct BrowseSnapshotManager{
  history:cloudsync_base::snapshot_policy::BrowseSnapshotCache<HistoryBrowsePayload>,
  recycle:cloudsync_base::snapshot_policy::BrowseSnapshotCache<RecycleBrowsePayload>,
+ recycle_status:cloudsync_base::snapshot_policy::BrowseSnapshotCache<RecycleStatusBrowsePayload>,
 }
 impl Default for BrowseSnapshotManager{
  fn default()->Self{
   Self{
    history:cloudsync_base::snapshot_policy::BrowseSnapshotCache::with_defaults(),
    recycle:cloudsync_base::snapshot_policy::BrowseSnapshotCache::with_defaults(),
+   recycle_status:cloudsync_base::snapshot_policy::BrowseSnapshotCache::with_defaults(),
   }
  }
 }
@@ -965,16 +944,25 @@ impl BrowseSnapshotManager{
   Ok(Self{
    history:cloudsync_base::snapshot_policy::BrowseSnapshotCache::new(limits)?,
    recycle:cloudsync_base::snapshot_policy::BrowseSnapshotCache::new(limits)?,
+   recycle_status:cloudsync_base::snapshot_policy::BrowseSnapshotCache::new(limits)?,
   })
  }
  pub(crate) fn history_stats(&self)->cloudsync_base::snapshot_policy::BrowseSnapshotStats{self.history.stats()}
  pub(crate) fn recycle_stats(&self)->cloudsync_base::snapshot_policy::BrowseSnapshotStats{self.recycle.stats()}
+ pub(crate) fn recycle_status_stats(&self)->cloudsync_base::snapshot_policy::BrowseSnapshotStats{self.recycle_status.stats()}
  pub(crate) fn history_len(&self)->usize{self.history.len()}
  pub(crate) fn recycle_len(&self)->usize{self.recycle.len()}
+ pub(crate) fn recycle_status_len(&self)->usize{self.recycle_status.len()}
  pub(crate) fn history_total_bytes(&self)->usize{self.history.total_bytes()}
  pub(crate) fn recycle_total_bytes(&self)->usize{self.recycle.total_bytes()}
+ pub(crate) fn recycle_status_total_bytes(&self)->usize{self.recycle_status.total_bytes()}
+ pub(crate) fn clear(&mut self){
+  self.history.clear();
+  self.recycle.clear();
+  self.recycle_status.clear();
+ }
  pub(crate) fn purge_expired(&mut self,now:Instant)->usize{
-  self.history.purge_expired(now)+self.recycle.purge_expired(now)
+  self.history.purge_expired(now)+self.recycle.purge_expired(now)+self.recycle_status.purge_expired(now)
  }
  fn recycle_scope_domain(scope:[u8;32],origin:cloudsync_base::remote_recycle::RecycledGroupOrigin)->[u8;32]{
   let tag=match origin{
@@ -985,14 +973,15 @@ impl BrowseSnapshotManager{
   h.update(&scope);h.update(&[tag]);
   *h.finalize().as_bytes()
  }
+ fn recycle_status_scope_domain(scope:[u8;32])->[u8;32]{
+  let mut h=blake3::Hasher::new_derive_key("CS/recycle-observe-status-scope/v1");
+  h.update(&scope);
+  *h.finalize().as_bytes()
+ }
  fn history_subject(key:&cloudsync_base::snapshot_policy::BrowseSnapshotKey,revisions:(u64,u64,u64))->Result<String>{
   Ok(blake3::hash(&serde_json::to_vec(&(
    "CS/history-browse-subject/v1",key.owner,key.workspace,key.scope,key.epoch,revisions
   ))?).to_hex().to_string())
- }
- fn estimate_history_bytes(row_count:usize)->usize{
-  // ArchivedVersion struct (~152 B) + 4 owned Strings (typical ~232 B) = ~384 B/row.
-  row_count.saturating_mul(384)
  }
  fn attach_snapshot_meta(
   reply:&mut serde_json::Map<String,serde_json::Value>,
@@ -1024,13 +1013,117 @@ impl BrowseSnapshotManager{
   let mut removed=self.history.invalidate_scope(owner,workspace,scope);
   removed+=self.recycle.invalidate_scope(owner,workspace,Self::recycle_scope_domain(scope,O::Native));
   removed+=self.recycle.invalidate_scope(owner,workspace,Self::recycle_scope_domain(scope,O::Managed));
+  removed+=self.recycle_status.invalidate_scope(owner,workspace,Self::recycle_status_scope_domain(scope));
   removed
  }
 
  /// Invalidate all cached browse snapshots belonging to `(owner, workspace)`
  /// (for example on workspace switch `A -> B` or disconnect).
  pub(crate) fn invalidate_workspace(&mut self,owner:[u8;32],workspace:[u8;32])->usize{
-  self.history.invalidate_workspace(owner,workspace)+self.recycle.invalidate_workspace(owner,workspace)
+  self.history.invalidate_workspace(owner,workspace)
+   +self.recycle.invalidate_workspace(owner,workspace)
+   +self.recycle_status.invalidate_workspace(owner,workspace)
+ }
+
+ pub(crate) fn require_history_not_older_epoch(
+  &mut self,key:&cloudsync_base::snapshot_policy::BrowseSnapshotKey,now:Instant,
+ )->Result<()>{
+  self.history.require_not_older_epoch(key,now)
+ }
+ pub(crate) fn require_recycle_not_older_epoch(
+  &mut self,owner:[u8;32],workspace:[u8;32],scope:[u8;32],
+  origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,epoch:u64,now:Instant,
+ )->Result<()>{
+  let key=cloudsync_base::snapshot_policy::BrowseSnapshotKey::new(owner,workspace,Self::recycle_scope_domain(scope,origin),epoch)?;
+  self.recycle.require_not_older_epoch(&key,now)
+ }
+ pub(crate) fn require_recycle_status_not_older_epoch(
+  &mut self,owner:[u8;32],workspace:[u8;32],scope:[u8;32],epoch:u64,now:Instant,
+ )->Result<()>{
+  let key=cloudsync_base::snapshot_policy::BrowseSnapshotKey::new(owner,workspace,Self::recycle_status_scope_domain(scope),epoch)?;
+  self.recycle_status.require_not_older_epoch(&key,now)
+ }
+ pub(crate) fn try_get_history_versions_page(
+  &mut self,command:&PolicyEditCommand,key:cloudsync_base::snapshot_policy::BrowseSnapshotKey,now:Instant,
+ )->Result<Option<serde_json::Value>>{
+  command.validate_wire()?;
+  key.validate()?;
+  let PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id,cursor,limit}}=&command.edit else{
+   anyhow::bail!("history list versions command expected")
+  };
+  let parse_logical=|v:&str|->Result<[u8;32]>{::hex::decode(v)?.try_into().map_err(|_|anyhow::anyhow!("history logical identity extent"))};
+  let logical=logical_id.as_deref().map(parse_logical).transpose()?;
+  let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+  let subject=Self::history_subject(&key,revisions)?;
+  if let Some(entry)=self.history.get(&key,None,now){
+   if entry.payload().revisions==revisions&&entry.payload().subject==subject{
+    let page=entry.payload().snapshot.page(&subject,entry.payload().sequence,logical,cursor.as_deref(),*limit,now)?;
+    let mut result=serde_json::to_value(page)?;
+    let reply=result.as_object_mut().context("history metadata response shape")?;
+    reply.insert("expected_control_generation".into(),revisions.0.into());
+    reply.insert("expected_revision".into(),revisions.1.into());
+    reply.insert("expected_split_revision".into(),revisions.2.into());
+    Self::attach_snapshot_meta(
+     reply,entry.as_of_unix_ms(),key.epoch,entry.ttl_ms(),true,true,
+     entry.truncated(),entry.degraded_reason(),Some(entry.row_count()),entry.estimated_bytes(),
+    );
+    return Ok(Some(result));
+   }
+  }
+  Ok(None)
+ }
+ pub(crate) fn try_get_recycle_list_page(
+  &mut self,command:&PolicyEditCommand,owner:[u8;32],workspace:[u8;32],scope:[u8;32],
+  epoch:u64,view:cloudsync_base::remote_recycle::RecycleViewOrigin,now:Instant,
+ )->Result<Option<serde_json::Value>>{
+  use cloudsync_base::{remote_recycle::RecycleViewOrigin,snapshot_policy::BrowseSnapshotKey};
+  command.validate_wire()?;
+  let PolicyEditWire::Recycle{request:RecycleEditWire::List{origin,..}}=&command.edit else{
+   anyhow::bail!("recycle list command expected")
+  };
+  ensure!(view!=RecycleViewOrigin::Unavailable,"recycle browse view unavailable");
+  let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+  let domain_scope=Self::recycle_scope_domain(scope,*origin);
+  let key=BrowseSnapshotKey::new(owner,workspace,domain_scope,epoch)?;
+  let origin_label=recycle_origin_label(*origin);
+  let binding=recycle_browse_metadata_binding(owner,workspace,scope,revisions,origin_label)?;
+  if let Some(entry)=self.recycle.get(&key,None,now){
+   if entry.payload().revisions==revisions&&entry.payload().origin==*origin&&entry.payload().view==view{
+    let mut result=entry.payload().list_page(command)?;
+    decorate_recycle_browse_metadata(&mut result,&binding,origin_label)?;
+    let reply=result.as_object_mut().context("recycle browse response shape")?;
+    Self::attach_snapshot_meta(
+     reply,entry.as_of_unix_ms(),key.epoch,entry.ttl_ms(),true,true,
+     entry.truncated(),entry.degraded_reason(),Some(entry.row_count()),entry.estimated_bytes(),
+    );
+    return Ok(Some(result));
+   }
+  }
+  Ok(None)
+ }
+ pub(crate) fn try_get_recycle_status(
+  &mut self,owner:[u8;32],workspace:[u8;32],scope:[u8;32],epoch:u64,
+  revisions:(u64,u64,u64),origin_label:&str,now:Instant,
+ )->Result<Option<serde_json::Value>>{
+  use cloudsync_base::snapshot_policy::BrowseSnapshotKey;
+  let key=BrowseSnapshotKey::new(owner,workspace,Self::recycle_status_scope_domain(scope),epoch)?;
+  let binding=recycle_browse_metadata_binding(owner,workspace,scope,revisions,origin_label)?;
+  if let Some(entry)=self.recycle_status.get(&key,None,now){
+   if entry.payload().revisions==revisions&&entry.payload().binding==binding&&entry.payload().origin_label==origin_label{
+    let mut result:serde_json::Value=serde_json::from_slice(&entry.payload().snapshot_json)?;
+    decorate_recycle_browse_metadata(&mut result,&binding,origin_label)?;
+    let reply=result.as_object_mut().context("recycle observe response shape")?;
+    reply.insert("expected_control_generation".into(),revisions.0.into());
+    reply.insert("expected_revision".into(),revisions.1.into());
+    reply.insert("expected_split_revision".into(),revisions.2.into());
+    Self::attach_snapshot_meta(
+     reply,entry.as_of_unix_ms(),key.epoch,entry.ttl_ms(),true,true,
+     entry.truncated(),entry.degraded_reason(),Some(entry.row_count()),entry.estimated_bytes(),
+    );
+    return Ok(Some(result));
+   }
+  }
+  Ok(None)
  }
 
  /// Serve a bounded as-of history versions page.
@@ -1064,6 +1157,7 @@ impl BrowseSnapshotManager{
   let logical=logical_id.as_deref().map(parse_logical).transpose()?;
   let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
   let subject=Self::history_subject(&key,revisions)?;
+  self.history.require_not_older_epoch(&key,now)?;
 
   if options.refresh{
    ensure!(cursor.is_none(),"explicit history refresh cannot reuse previous cursor");
@@ -1098,45 +1192,48 @@ impl BrowseSnapshotManager{
   let limits=self.history.limits();
   let ttl_ms=u64::try_from(limits.ttl.as_millis()).unwrap_or(u64::MAX);
 
-  // Oversized beyond HistoryMetadataSnapshot's hard ceiling -> degrade without retaining.
-  if !HistoryMetadataSnapshot::can_retain(&inventory){
+  // Charge actual complete inventory, even if a filter returns one row.
+  // No purge_preview, second digest or full serialization is used to count.
+  let(row_count,inventory_bytes)=inventory.retained_metadata_extent();
+  let hard_reason=if row_count>HistoryMetadataSnapshot::MAX_RECORDS{
+   Some(BrowseDegradedReason::RowCapExceeded)
+  }else if inventory_bytes>HistoryMetadataSnapshot::MAX_METADATA_BYTES{
+   Some(BrowseDegradedReason::MemoryCapExceeded)
+  }else{None};
+  if let Some(reason)=hard_reason{
    self.history.invalidate_scope(key.owner,key.workspace,key.scope);
    let page=inventory.list_versions(logical,None,*limit)?;
    let mut result=serde_json::to_value(&page)?;
    let reply=result.as_object_mut().context("history metadata response shape")?;
+   // No supported continuation exists in this manager for an uncached
+   // inventory. Do not return a raw census cursor which it will reject.
+   reply.insert("next_cursor".into(),serde_json::Value::Null);
    reply.insert("expected_control_generation".into(),revisions.0.into());
    reply.insert("expected_revision".into(),revisions.1.into());
    reply.insert("expected_split_revision".into(),revisions.2.into());
    Self::attach_snapshot_meta(
     reply,as_of_unix_ms,key.epoch,ttl_ms,false,false,true,
-    Some(BrowseDegradedReason::MemoryCapExceeded),None,HistoryMetadataSnapshot::MAX_METADATA_BYTES+1,
+    Some(reason),Some(row_count),inventory_bytes,
    );
    return Ok(result);
   }
 
-  // When tighter/low-memory limits are active, measure exact row count & estimate
-  // bytes before deciding whether to retain in RAM.
-  let tighter_limits=limits.max_rows_per_snapshot<HistoryMetadataSnapshot::MAX_RECORDS
-   ||limits.max_bytes_per_snapshot<HistoryMetadataSnapshot::MAX_METADATA_BYTES;
-  let exact_count=if tighter_limits{Some(inventory.purge_preview()?.count)}else{None};
-
   let snapshot=HistoryMetadataSnapshot::new(inventory,&subject,as_of_unix_ms,now)?;
   let sequence=snapshot.sequence();
   let page=snapshot.page(&subject,sequence,logical,None,*limit,now)?;
-
-  let row_count=exact_count.unwrap_or_else(||if page.next_cursor.is_none(){page.rows.len()}else{page.rows.len().max(1)});
-  let estimated_bytes=if let Some(n)=exact_count{
-   Self::estimate_history_bytes(n)
-  }else if page.next_cursor.is_none(){
-   Self::estimate_history_bytes(page.rows.len())
-  }else{
-   // Conservative bounded estimate when exact full count was avoided to prevent a second digest pass.
-   Self::estimate_history_bytes(page.rows.len().max(1024))
-  };
-
+  let cursor_digest=page.inventory_digest.clone();
+  // Count actual inventory plus its retained snapshot identity and inline
+  // payload / cache metadata. Allocator/B-tree bookkeeping remains bounded
+  // separately by the entry count.
+  let estimated_bytes=inventory_bytes
+   .saturating_add(snapshot.retained_identity_bytes())
+   .saturating_add(subject.capacity())
+   .saturating_add(cursor_digest.capacity())
+   .saturating_add(std::mem::size_of::<HistoryBrowsePayload>())
+   .saturating_add(std::mem::size_of::<cloudsync_base::snapshot_policy::BrowseSnapshotMeta>());
   let payload=HistoryBrowsePayload{snapshot,subject,sequence,revisions};
   let outcome=self.history.insert(
-   key,page.inventory_digest.clone(),as_of_unix_ms,row_count,estimated_bytes,false,None,payload,now,
+   key,cursor_digest,as_of_unix_ms,row_count,estimated_bytes,false,None,payload,now,
   )?;
 
   let mut result=serde_json::to_value(&page)?;
@@ -1148,7 +1245,7 @@ impl BrowseSnapshotManager{
    BrowseInsertOutcome::Cached(meta)=>{
     Self::attach_snapshot_meta(
      reply,meta.as_of_unix_ms,key.epoch,meta.ttl_ms,true,false,
-     meta.truncated,meta.degraded_reason,exact_count.or_else(||page.next_cursor.is_none().then_some(page.rows.len())),meta.estimated_bytes,
+     meta.truncated,meta.degraded_reason,Some(meta.row_count),meta.estimated_bytes,
     );
    }
    BrowseInsertOutcome::BypassedOverBudget{reason,meta}=>{
@@ -1192,6 +1289,7 @@ impl BrowseSnapshotManager{
   let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
   let domain_scope=Self::recycle_scope_domain(scope,*origin);
   let key=BrowseSnapshotKey::new(owner,workspace,domain_scope,epoch)?;
+  self.recycle.require_not_older_epoch(&key,now)?;
 
   if options.refresh{
    ensure!(cursor.is_none(),"explicit recycle refresh cannot reuse previous cursor");
@@ -1201,7 +1299,10 @@ impl BrowseSnapshotManager{
   if !options.refresh{
    if let Some(entry)=self.recycle.get(&key,None,now){
     if entry.payload().revisions==revisions&&entry.payload().origin==*origin&&entry.payload().view==view{
+     let origin_label=recycle_origin_label(*origin);
+     let binding=recycle_browse_metadata_binding(owner,workspace,scope,revisions,origin_label)?;
      let mut result=entry.payload().list_page(command)?;
+     decorate_recycle_browse_metadata(&mut result,&binding,origin_label)?;
      let reply=result.as_object_mut().context("recycle browse response shape")?;
      Self::attach_snapshot_meta(
       reply,entry.as_of_unix_ms(),key.epoch,entry.ttl_ms(),true,true,
@@ -1222,12 +1323,21 @@ impl BrowseSnapshotManager{
   let cursor_digest=blake3::hash(&serde_json::to_vec(&(
    "CS/recycle-browse-snapshot/v1",owner,workspace,scope,epoch,revisions,*origin,nonce,&all.digest
   ))?).to_hex().to_string();
-  let row_count=inventory.records().len();
-  let estimated_bytes=RecycleBrowsePayload::estimate_bytes(&inventory);
+  let(row_count,inventory_bytes)=inventory.retained_metadata_extent();
+  let retained_cursor=cursor_digest.clone();
+  let estimated_bytes=inventory_bytes
+   .saturating_add(all.digest.capacity())
+   .saturating_add(cursor_digest.capacity())
+   .saturating_add(retained_cursor.capacity())
+   .saturating_add(std::mem::size_of::<RecycleBrowsePayload>())
+   .saturating_add(std::mem::size_of::<cloudsync_base::snapshot_policy::BrowseSnapshotMeta>());
   let payload=RecycleBrowsePayload{
-   inventory,scope,owner,revisions,origin:*origin,view,all,cursor_digest:cursor_digest.clone(),
+   inventory,scope,owner,revisions,origin:*origin,view,all,cursor_digest:retained_cursor,
   };
+  let origin_label=recycle_origin_label(*origin);
+  let binding=recycle_browse_metadata_binding(owner,workspace,scope,revisions,origin_label)?;
   let mut result=payload.list_page(command)?;
+  decorate_recycle_browse_metadata(&mut result,&binding,origin_label)?;
   let outcome=self.recycle.insert(
    key,cursor_digest,as_of_unix_ms,row_count,estimated_bytes,false,None,payload,now,
   )?;
@@ -1249,6 +1359,890 @@ impl BrowseSnapshotManager{
   }
   Ok(result)
  }
+
+ /// Serve a bounded as-of `recycle-observe` status observation with canonical
+ /// snapshot envelope and exact readonly/origin/binding owner metadata.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn observe_recycle_status(
+  &mut self,
+  owner:[u8;32],
+  workspace:[u8;32],
+  scope:[u8;32],
+  epoch:u64,
+  revisions:(u64,u64,u64),
+  origin_label:&str,
+  options:BrowsePageOptions,
+  as_of_unix_ms:u64,
+  now:Instant,
+  observe_status:impl FnOnce()->Result<serde_json::Value>,
+ )->Result<serde_json::Value>{
+  use cloudsync_base::snapshot_policy::{BrowseInsertOutcome,BrowseSnapshotKey};
+  let domain_scope=Self::recycle_status_scope_domain(scope);
+  let key=BrowseSnapshotKey::new(owner,workspace,domain_scope,epoch)?;
+  let binding=recycle_browse_metadata_binding(owner,workspace,scope,revisions,origin_label)?;
+  self.recycle_status.require_not_older_epoch(&key,now)?;
+
+  if options.refresh{
+   self.recycle_status.invalidate_scope(owner,workspace,domain_scope);
+  }else if let Some(cached)=self.try_get_recycle_status(owner,workspace,scope,epoch,revisions,origin_label,now)?{
+   return Ok(cached);
+  }
+
+  let mut result=observe_status()?;
+  ensure!(result.is_object(),"recycle observe status response must be JSON object");
+  decorate_recycle_browse_metadata(&mut result,&binding,origin_label)?;
+  {
+   let reply=result.as_object_mut().context("recycle observe response shape")?;
+   reply.insert("expected_control_generation".into(),revisions.0.into());
+   reply.insert("expected_revision".into(),revisions.1.into());
+   reply.insert("expected_split_revision".into(),revisions.2.into());
+  }
+  let snapshot_json=serde_json::to_vec(&result)?;
+  let mut nonce=[0u8;32];
+  getrandom::fill(&mut nonce).map_err(|_|anyhow::anyhow!("recycle observe nonce unavailable"))?;
+  ensure!(nonce!=[0;32],"recycle observe nonce invalid");
+  let cursor_digest=blake3::hash(&serde_json::to_vec(&(
+   "CS/recycle-observe-snapshot/v1",owner,workspace,scope,epoch,revisions,origin_label,nonce
+  ))?).to_hex().to_string();
+  let owned_origin=origin_label.to_owned();
+  let estimated_bytes=snapshot_json.capacity()
+   .saturating_add(binding.capacity())
+   .saturating_add(owned_origin.capacity())
+   .saturating_add(cursor_digest.capacity())
+   .saturating_add(std::mem::size_of::<RecycleStatusBrowsePayload>())
+   .saturating_add(std::mem::size_of::<cloudsync_base::snapshot_policy::BrowseSnapshotMeta>());
+  let payload=RecycleStatusBrowsePayload{
+   snapshot_json,revisions,binding,origin_label:owned_origin,
+  };
+  let outcome=self.recycle_status.insert(
+   key,cursor_digest,as_of_unix_ms,1,estimated_bytes,false,None,payload,now,
+  )?;
+  let reply=result.as_object_mut().context("recycle observe response shape")?;
+  match outcome{
+   BrowseInsertOutcome::Cached(meta)=>{
+    Self::attach_snapshot_meta(
+     reply,meta.as_of_unix_ms,key.epoch,meta.ttl_ms,true,false,
+     meta.truncated,meta.degraded_reason,Some(meta.row_count),meta.estimated_bytes,
+    );
+   }
+   BrowseInsertOutcome::BypassedOverBudget{reason,meta}=>{
+    Self::attach_snapshot_meta(
+     reply,meta.as_of_unix_ms,key.epoch,meta.ttl_ms,false,false,true,
+     Some(reason),Some(meta.row_count),meta.estimated_bytes,
+    );
+   }
+  }
+  Ok(result)
+ }
+}
+
+pub(crate) fn recycle_origin_label(origin:cloudsync_base::remote_recycle::RecycledGroupOrigin)->&'static str{
+ match origin{
+  cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed=>"managed",
+  cloudsync_base::remote_recycle::RecycledGroupOrigin::Native=>"native",
+ }
+}
+pub(crate) fn recycle_browse_metadata_binding(
+ owner:[u8;32],workspace:[u8;32],scope:[u8;32],revisions:(u64,u64,u64),origin_label:&str,
+)->Result<String>{
+ ensure!(
+  owner!=[0;32]&&workspace!=[0;32]&&scope!=[0;32]&&matches!(origin_label,"managed"|"native"|"unselected"),
+  "recycle browse owner binding unavailable"
+ );
+ Ok(blake3::hash(&serde_json::to_vec(&(
+  "CS/recycle-browse-owner-binding/v1",owner,workspace,scope,revisions,origin_label
+ ))?).to_hex().to_string())
+}
+pub(crate) fn decorate_recycle_browse_metadata(
+ snapshot:&mut serde_json::Value,binding:&str,origin_label:&str,
+)->Result<()>{
+ ensure!(
+  crate::model::valid_hash(binding)&&binding.bytes().any(|b|b!=b'0')
+   &&matches!(origin_label,"managed"|"native"|"unselected")&&snapshot.is_object(),
+  "recycle browse metadata correlation unavailable"
+ );
+ snapshot["recycle_browse_readonly"]=serde_json::json!(true);
+ snapshot["recycle_browse_origin"]=serde_json::json!(origin_label);
+ snapshot["recycle_browse_binding"]=serde_json::json!(binding);
+ Ok(())
+}
+
+/// Cooperative cancellation token for owner-scoped asynchronous browse observe jobs.
+/// Checked before admission, during bounded scope census, and at completion fencing.
+#[derive(Clone,Debug)]
+pub(crate) struct BrowseCancelToken{
+ cancelled:Arc<AtomicBool>,
+ notify:Arc<tokio::sync::Notify>,
+}
+impl Default for BrowseCancelToken{
+ fn default()->Self{Self::new()}
+}
+impl BrowseCancelToken{
+ pub(crate) fn new()->Self{
+  Self{cancelled:Arc::new(AtomicBool::new(false)),notify:Arc::new(tokio::sync::Notify::new())}
+ }
+ pub(crate) fn cancel(&self){
+  self.cancelled.store(true,Ordering::Release);
+  self.notify.notify_waiters();
+ }
+ pub(crate) fn is_cancelled(&self)->bool{self.cancelled.load(Ordering::Acquire)}
+ pub(crate) async fn cancelled(&self){
+  if self.is_cancelled(){return;}
+  let notified=self.notify.notified();
+  if self.is_cancelled(){return;}
+  notified.await;
+ }
+}
+
+/// Typed read-only browse observe commands accepted by the owner-scoped
+/// asynchronous observe endpoint. Never carries mutation or preview-confirm
+/// authority; write/delete/restore/purge paths remain strictly separate.
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(tag="action",rename_all="kebab-case",deny_unknown_fields)]
+pub(crate) enum BrowseObserveCommand{
+ HistoryListVersions{
+  #[serde(default)]
+  logical_id:Option<String>,
+  #[serde(default)]
+  cursor:Option<String>,
+  limit:u16,
+  #[serde(default,alias="history_refresh")]
+  refresh:bool,
+ },
+ RecycleObserve{
+  #[serde(default,alias="recycle_refresh")]
+  refresh:bool,
+ },
+ RecycleList{
+  origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,
+  #[serde(default)]
+  cursor:Option<String>,
+  limit:u16,
+  #[serde(default,alias="recycle_refresh")]
+  refresh:bool,
+ },
+}
+
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BrowseObserveRequest{
+ pub expected_control_generation:u64,
+ pub expected_revision:u64,
+ pub expected_split_revision:u64,
+ pub workspace_generation:u64,
+ pub snapshot_epoch:u64,
+ pub command:BrowseObserveCommand,
+}
+impl BrowseObserveRequest{
+ pub(crate) fn validate_wire(&self)->Result<()>{
+  ensure!(self.workspace_generation>0&&self.snapshot_epoch>0,"browse observe requires positive workspace generation and snapshot epoch");
+  let hex_id=|s:&str|crate::model::valid_hash(s)&&s.bytes().any(|b|b!=b'0');
+  match &self.command{
+   BrowseObserveCommand::HistoryListVersions{logical_id,cursor,limit,refresh}=>{
+    ensure!(self.expected_control_generation>0&&self.expected_revision>0,"history browse requires current positive owner policy");
+    ensure!((1..=32).contains(limit)&&logical_id.as_deref().is_none_or(hex_id)&&cursor.as_ref().is_none_or(|c|!c.is_empty()&&c.len()<=85),"history browse page request invalid");
+    ensure!(!(*refresh&&cursor.is_some()),"explicit history refresh cannot reuse previous cursor");
+   }
+   BrowseObserveCommand::RecycleObserve{..}=>{}
+   BrowseObserveCommand::RecycleList{cursor,limit,refresh,..}=>{
+    ensure!(self.expected_control_generation>0&&self.expected_revision>0,"recycle browse requires current positive owner policy");
+    ensure!((1..=128).contains(limit),"recycle browse page limit out of bounds");
+    if let Some(c)=cursor{recycle_cursor_parts(c)?;}
+    ensure!(!(*refresh&&cursor.is_some()),"explicit recycle refresh cannot reuse previous cursor");
+   }
+  }
+  Ok(())
+ }
+ fn to_policy_command(&self)->PolicyEditCommand{
+  let edit=match &self.command{
+   BrowseObserveCommand::HistoryListVersions{logical_id,cursor,limit,..}=>PolicyEditWire::History{
+    request:HistoryEditWire::ListVersions{logical_id:logical_id.clone(),cursor:cursor.clone(),limit:*limit},
+   },
+   BrowseObserveCommand::RecycleObserve{..}=>PolicyEditWire::Recycle{request:RecycleEditWire::Observe},
+   BrowseObserveCommand::RecycleList{origin,cursor,limit,..}=>PolicyEditWire::Recycle{
+    request:RecycleEditWire::List{origin:*origin,cursor:cursor.clone(),limit:*limit},
+   },
+  };
+  PolicyEditCommand{
+   expected_control_generation:self.expected_control_generation,
+   expected_revision:self.expected_revision,
+   expected_split_revision:self.expected_split_revision,
+   target:None,
+   edit,
+  }
+ }
+}
+
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum BrowseObserveDisposition{
+ Observed{snapshot:serde_json::Value},
+ SupersededOrCancelled,
+ StaleEpoch,
+ StaleWorkspaceGeneration,
+ HeldBeforeAttempt,
+}
+
+#[derive(Clone,Debug)]
+pub(crate) struct HistoryObserveContext{
+ pub owner:[u8;32],
+ pub workspace:[u8;32],
+ pub scope:[u8;32],
+ pub revisions:(u64,u64,u64),
+ pub metadata_subject:String,
+ pub as_of_unix_ms:u64,
+}
+#[derive(Clone,Debug)]
+pub(crate) struct RecycleObserveContext{
+ pub owner:[u8;32],
+ pub workspace:[u8;32],
+ pub scope:[u8;32],
+ pub revisions:(u64,u64,u64),
+ pub view:cloudsync_base::remote_recycle::RecycleViewOrigin,
+ pub origin_label:String,
+ pub as_of_unix_ms:u64,
+}
+
+pub(crate) type BrowseObserveFuture<T>=std::pin::Pin<Box<dyn std::future::Future<Output=Result<T>>+Send+'static>>;
+
+/// Strictly read-only async owner observation backend plugged into
+/// [`BrowseObserveCoordinator`] and [`OwnerBrowseObserveServer`].
+/// Implementations run as bounded async tasks on the shared Tokio runtime
+/// (never Tokio's blocking pool or ad-hoc OS threads), MUST NOT acquire write
+/// locks, mutate state, or issue destructive preview/confirmation
+/// authorizations from cached snapshots.
+pub(crate) trait BrowseObserveProvider:Send+Sync+'static{
+ fn history_context(&self,request:&BrowseObserveRequest)->Result<HistoryObserveContext>;
+ fn observe_history_inventory(
+  &self,ctx:&HistoryObserveContext,cancel:&BrowseCancelToken,
+ )->BrowseObserveFuture<cloudsync_base::remote_history::HistoryInventory>;
+ fn recycle_context(&self,request:&BrowseObserveRequest)->Result<RecycleObserveContext>;
+ fn observe_recycle_status(
+  &self,ctx:&RecycleObserveContext,cancel:&BrowseCancelToken,
+ )->BrowseObserveFuture<serde_json::Value>;
+ fn observe_recycle_inventory(
+  &self,ctx:&RecycleObserveContext,origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,cancel:&BrowseCancelToken,
+ )->BrowseObserveFuture<cloudsync_base::remote_recycle::RecycleGroupInventory>;
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct BrowseCoordinatorStats{
+ pub workspace_generation:u64,
+ pub history_entries:usize,
+ pub history_bytes:usize,
+ pub recycle_entries:usize,
+ pub recycle_bytes:usize,
+ pub recycle_status_entries:usize,
+ pub recycle_status_bytes:usize,
+ pub fenced_completions:u64,
+ pub stale_epoch_rejects:u64,
+ pub stale_workspace_rejects:u64,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+enum BrowseScopeKind{History,RecycleStatus,RecycleNative,RecycleManaged}
+
+#[derive(Default)]
+struct ScopeJobFence{
+ highest_epoch:u64,
+ latest_job_id:u64,
+ mutation_seq:u64,
+ active_cancel:Option<BrowseCancelToken>,
+}
+
+struct BrowseObserveCoordinatorInner{
+ manager:BrowseSnapshotManager,
+ active_workspace:Option<([u8;32],[u8;32])>,
+ workspace_generation:u64,
+ next_job_id:u64,
+ shutting_down:bool,
+ fences:BTreeMap<([u8;32],[u8;32],[u8;32],BrowseScopeKind),ScopeJobFence>,
+ fenced_completions:u64,
+ stale_epoch_rejects:u64,
+ stale_workspace_rejects:u64,
+}
+
+/// Production owner-scoped asynchronous browse observe coordinator.
+///
+/// Connects [`BrowseSnapshotManager`] to asynchronous history/recycle paging
+/// with monotonic workspace generation & epoch admission, cooperative
+/// cancellation, and strict result fencing at completion. Zero scans, locks,
+/// allocations, or hashes are added to normal file sync paths.
+pub(crate) struct BrowseObserveCoordinator{
+ inner:Mutex<BrowseObserveCoordinatorInner>,
+}
+impl Default for BrowseObserveCoordinator{
+ fn default()->Self{
+  Self::from_manager(BrowseSnapshotManager::default())
+ }
+}
+impl BrowseObserveCoordinator{
+ pub(crate) fn new(limits:cloudsync_base::snapshot_policy::BrowseSnapshotLimits)->Result<Self>{
+  Ok(Self::from_manager(BrowseSnapshotManager::new(limits)?))
+ }
+ fn from_manager(manager:BrowseSnapshotManager)->Self{
+  Self{
+   inner:Mutex::new(BrowseObserveCoordinatorInner{
+    manager,
+    active_workspace:None,
+    workspace_generation:0,
+    next_job_id:0,
+    shutting_down:false,
+    fences:BTreeMap::new(),
+    fenced_completions:0,
+    stale_epoch_rejects:0,
+    stale_workspace_rejects:0,
+   }),
+  }
+ }
+ /// Switch the active `(owner, workspace)` view, monotonically advancing
+ /// `workspace_generation`, cancelling all in-flight jobs for the previous
+ /// workspace, and immediately releasing the previous workspace's cached bytes.
+ pub(crate) fn activate_workspace(&self,owner:[u8;32],workspace:[u8;32])->Result<u64>{
+  ensure!(owner!=[0;32]&&workspace!=[0;32],"active browse workspace requires non-zero owner and workspace");
+  let mut guard=self.inner.lock().map_err(|_|anyhow::anyhow!("browse coordinator lock poisoned"))?;
+  ensure!(!guard.shutting_down,"browse coordinator shut down");
+  if let Some((prev_owner,prev_ws))=guard.active_workspace{
+   for ((o,w,_,_),fence) in guard.fences.iter_mut(){
+    if *o==prev_owner&&*w==prev_ws{
+     if let Some(tok)=fence.active_cancel.take(){tok.cancel();}
+    }
+   }
+   guard.fences.retain(|(o,w,_,_),_|!(*o==prev_owner&&*w==prev_ws));
+   let _=guard.manager.invalidate_workspace(prev_owner,prev_ws);
+  }
+  guard.workspace_generation=guard.workspace_generation.checked_add(1).context("workspace generation overflow")?;
+  guard.active_workspace=Some((owner,workspace));
+  Ok(guard.workspace_generation)
+ }
+ pub(crate) fn current_workspace_generation(&self)->u64{
+  self.inner.lock().map(|g|g.workspace_generation).unwrap_or(0)
+ }
+ pub(crate) fn cancel_inflight(&self){
+  if let Ok(mut guard)=self.inner.lock(){
+   for fence in guard.fences.values_mut(){
+    if let Some(tok)=fence.active_cancel.take(){tok.cancel();}
+    fence.latest_job_id=fence.latest_job_id.saturating_add(1);
+   }
+  }
+ }
+ /// Called by write/delete/restore/purge paths so cached snapshots AND any
+ /// in-flight pre-mutation observe jobs for `(owner, workspace, scope)` are
+ /// immediately invalidated and fenced from committing stale data.
+ pub(crate) fn invalidate_for_mutation(&self,owner:[u8;32],workspace:[u8;32],scope:[u8;32])->usize{
+  let Ok(mut guard)=self.inner.lock() else{return 0};
+  for kind in [BrowseScopeKind::History,BrowseScopeKind::RecycleStatus,BrowseScopeKind::RecycleNative,BrowseScopeKind::RecycleManaged]{
+   let fence=guard.fences.entry((owner,workspace,scope,kind)).or_default();
+   fence.mutation_seq=fence.mutation_seq.saturating_add(1);
+   fence.latest_job_id=fence.latest_job_id.saturating_add(1);
+   if let Some(tok)=fence.active_cancel.take(){tok.cancel();}
+  }
+  guard.manager.invalidate_for_mutation(owner,workspace,scope)
+ }
+ pub(crate) fn shutdown(&self){
+  if let Ok(mut guard)=self.inner.lock(){
+   guard.shutting_down=true;
+   for fence in guard.fences.values_mut(){
+    if let Some(tok)=fence.active_cancel.take(){tok.cancel();}
+    fence.latest_job_id=fence.latest_job_id.saturating_add(1);
+   }
+   guard.fences.clear();
+   guard.manager.clear();
+  }
+ }
+ pub(crate) fn stats_snapshot(&self)->BrowseCoordinatorStats{
+  let Ok(guard)=self.inner.lock() else{return BrowseCoordinatorStats::default()};
+  BrowseCoordinatorStats{
+   workspace_generation:guard.workspace_generation,
+   history_entries:guard.manager.history_len(),
+   history_bytes:guard.manager.history_total_bytes(),
+   recycle_entries:guard.manager.recycle_len(),
+   recycle_bytes:guard.manager.recycle_total_bytes(),
+   recycle_status_entries:guard.manager.recycle_status_len(),
+   recycle_status_bytes:guard.manager.recycle_status_total_bytes(),
+   fenced_completions:guard.fenced_completions,
+   stale_epoch_rejects:guard.stale_epoch_rejects,
+   stale_workspace_rejects:guard.stale_workspace_rejects,
+  }
+ }
+ /// Execute one read-only browse observe request asynchronously with:
+ /// 1. Monotonic workspace-generation & epoch admission checks
+ /// 2. Lock-free bounded I/O execution with cooperative cancellation
+ /// 3. Strict completion fencing (never commits stale/cancelled/older-epoch results)
+ pub(crate) async fn execute(
+  &self,request:BrowseObserveRequest,provider:Arc<dyn BrowseObserveProvider>,
+ )->BrowseObserveDisposition{
+  if request.validate_wire().is_err(){return BrowseObserveDisposition::HeldBeforeAttempt;}
+  let policy_cmd=request.to_policy_command();
+  match &request.command{
+   BrowseObserveCommand::HistoryListVersions{cursor,refresh,..}=>{
+    let Ok(ctx)=provider.history_context(&request) else{return BrowseObserveDisposition::HeldBeforeAttempt;};
+    if ctx.revisions!=(request.expected_control_generation,request.expected_revision,request.expected_split_revision)
+     ||!crate::model::valid_hash(&ctx.metadata_subject)||ctx.metadata_subject.bytes().all(|b|b==b'0'){
+     return BrowseObserveDisposition::HeldBeforeAttempt;
+    }
+    let Ok(key)=cloudsync_base::snapshot_policy::BrowseSnapshotKey::new(ctx.owner,ctx.workspace,ctx.scope,request.snapshot_epoch) else{
+     return BrowseObserveDisposition::HeldBeforeAttempt;
+    };
+    let fence_key=(ctx.owner,ctx.workspace,ctx.scope,BrowseScopeKind::History);
+    let now=Instant::now();
+    let (job_id,mutation_seq,cancel)=match self.inner.lock(){
+     Err(_)=>return BrowseObserveDisposition::HeldBeforeAttempt,
+     Ok(mut guard)=>{
+      if guard.shutting_down{return BrowseObserveDisposition::SupersededOrCancelled;}
+      if guard.active_workspace!=Some((ctx.owner,ctx.workspace))||guard.workspace_generation!=request.workspace_generation{
+       guard.stale_workspace_rejects=guard.stale_workspace_rejects.saturating_add(1);
+       return BrowseObserveDisposition::StaleWorkspaceGeneration;
+      }
+      let prior_highest=guard.fences.get(&fence_key).map(|f|f.highest_epoch).unwrap_or(0);
+      if request.snapshot_epoch<prior_highest||guard.manager.require_history_not_older_epoch(&key,now).is_err(){
+       guard.stale_epoch_rejects=guard.stale_epoch_rejects.saturating_add(1);
+       return BrowseObserveDisposition::StaleEpoch;
+      }
+      if !*refresh{
+       match guard.manager.try_get_history_versions_page(&policy_cmd,key,now){
+        Ok(Some(mut snapshot))=>{
+         if decorate_ordinary_history_metadata(&mut snapshot,&ctx.metadata_subject).is_err(){
+          return BrowseObserveDisposition::HeldBeforeAttempt;
+         }
+         return BrowseObserveDisposition::Observed{snapshot};
+        }
+        Ok(None) if cursor.is_some()=>return BrowseObserveDisposition::HeldBeforeAttempt,
+        Ok(None)=>{}
+        Err(_)=>return BrowseObserveDisposition::HeldBeforeAttempt,
+       }
+      }
+      guard.next_job_id=guard.next_job_id.saturating_add(1);
+      let job_id=guard.next_job_id;
+      let cancel=BrowseCancelToken::new();
+      let fence=guard.fences.entry(fence_key).or_default();
+      if let Some(prev)=fence.active_cancel.take(){prev.cancel();}
+      fence.highest_epoch=fence.highest_epoch.max(request.snapshot_epoch);
+      fence.latest_job_id=job_id;
+      fence.active_cancel=Some(cancel.clone());
+      let mutation_seq=fence.mutation_seq;
+      if *refresh{
+       let _=guard.manager.history.invalidate_scope(ctx.owner,ctx.workspace,ctx.scope);
+      }
+      (job_id,mutation_seq,cancel)
+     }
+    };
+
+    let observed=if cancel.is_cancelled(){
+     Err(anyhow::anyhow!("browse observe cancelled before sweep"))
+    }else{
+     provider.observe_history_inventory(&ctx,&cancel).await
+    };
+
+    let inventory=match observed{
+     Ok(inv)=>inv,
+     Err(_)=>{
+      if let Ok(mut guard)=self.inner.lock(){
+       if let Some(fence)=guard.fences.get_mut(&fence_key){
+        if fence.latest_job_id==job_id{fence.active_cancel=None;}
+       }
+      }
+      return if cancel.is_cancelled(){BrowseObserveDisposition::SupersededOrCancelled}else{BrowseObserveDisposition::HeldBeforeAttempt};
+     }
+    };
+
+    let finish_now=Instant::now();
+    let Ok(mut guard)=self.inner.lock() else{return BrowseObserveDisposition::HeldBeforeAttempt;};
+    let fenced=guard.shutting_down
+     ||cancel.is_cancelled()
+     ||guard.active_workspace!=Some((ctx.owner,ctx.workspace))
+     ||guard.workspace_generation!=request.workspace_generation
+     ||guard.fences.get(&fence_key).is_none_or(|f|
+        f.latest_job_id!=job_id||f.highest_epoch!=request.snapshot_epoch||f.mutation_seq!=mutation_seq);
+    if fenced{
+     guard.fenced_completions=guard.fenced_completions.saturating_add(1);
+     return BrowseObserveDisposition::SupersededOrCancelled;
+    }
+    if let Some(fence)=guard.fences.get_mut(&fence_key){fence.active_cancel=None;}
+    let opts=if *refresh{BrowsePageOptions::refresh()}else{BrowsePageOptions::cached()};
+    let mut inv_slot=Some(inventory);
+    match guard.manager.observe_history_versions_page(
+     &policy_cmd,key,opts,ctx.as_of_unix_ms,finish_now,
+     ||inv_slot.take().context("history inventory already consumed"),
+    ){
+     Ok(mut snapshot)=>{
+      if decorate_ordinary_history_metadata(&mut snapshot,&ctx.metadata_subject).is_err(){
+       return BrowseObserveDisposition::HeldBeforeAttempt;
+      }
+      BrowseObserveDisposition::Observed{snapshot}
+     }
+     Err(_)=>BrowseObserveDisposition::HeldBeforeAttempt,
+    }
+   }
+   BrowseObserveCommand::RecycleObserve{refresh}=>{
+    let Ok(ctx)=provider.recycle_context(&request) else{return BrowseObserveDisposition::HeldBeforeAttempt;};
+    if ctx.revisions!=(request.expected_control_generation,request.expected_revision,request.expected_split_revision)
+     ||!matches!(ctx.origin_label.as_str(),"managed"|"native"|"unselected"){
+     return BrowseObserveDisposition::HeldBeforeAttempt;
+    }
+    let fence_key=(ctx.owner,ctx.workspace,ctx.scope,BrowseScopeKind::RecycleStatus);
+    let now=Instant::now();
+    let (job_id,mutation_seq,cancel)=match self.inner.lock(){
+     Err(_)=>return BrowseObserveDisposition::HeldBeforeAttempt,
+     Ok(mut guard)=>{
+      if guard.shutting_down{return BrowseObserveDisposition::SupersededOrCancelled;}
+      if guard.active_workspace!=Some((ctx.owner,ctx.workspace))||guard.workspace_generation!=request.workspace_generation{
+       guard.stale_workspace_rejects=guard.stale_workspace_rejects.saturating_add(1);
+       return BrowseObserveDisposition::StaleWorkspaceGeneration;
+      }
+      let prior_highest=guard.fences.get(&fence_key).map(|f|f.highest_epoch).unwrap_or(0);
+      if request.snapshot_epoch<prior_highest
+       ||guard.manager.require_recycle_status_not_older_epoch(ctx.owner,ctx.workspace,ctx.scope,request.snapshot_epoch,now).is_err(){
+       guard.stale_epoch_rejects=guard.stale_epoch_rejects.saturating_add(1);
+       return BrowseObserveDisposition::StaleEpoch;
+      }
+      if !*refresh{
+       match guard.manager.try_get_recycle_status(ctx.owner,ctx.workspace,ctx.scope,request.snapshot_epoch,ctx.revisions,&ctx.origin_label,now){
+        Ok(Some(snapshot))=>return BrowseObserveDisposition::Observed{snapshot},
+        Ok(None)=>{}
+        Err(_)=>return BrowseObserveDisposition::HeldBeforeAttempt,
+       }
+      }
+      guard.next_job_id=guard.next_job_id.saturating_add(1);
+      let job_id=guard.next_job_id;
+      let cancel=BrowseCancelToken::new();
+      let fence=guard.fences.entry(fence_key).or_default();
+      if let Some(prev)=fence.active_cancel.take(){prev.cancel();}
+      fence.highest_epoch=fence.highest_epoch.max(request.snapshot_epoch);
+      fence.latest_job_id=job_id;
+      fence.active_cancel=Some(cancel.clone());
+      let mutation_seq=fence.mutation_seq;
+      if *refresh{
+       let domain=BrowseSnapshotManager::recycle_status_scope_domain(ctx.scope);
+       let _=guard.manager.recycle_status.invalidate_scope(ctx.owner,ctx.workspace,domain);
+      }
+      (job_id,mutation_seq,cancel)
+     }
+    };
+
+    let observed=if cancel.is_cancelled(){
+     Err(anyhow::anyhow!("recycle observe cancelled before sweep"))
+    }else{
+     provider.observe_recycle_status(&ctx,&cancel).await
+    };
+
+    let status_val=match observed{
+     Ok(val)=>val,
+     Err(_)=>{
+      if let Ok(mut guard)=self.inner.lock(){
+       if let Some(fence)=guard.fences.get_mut(&fence_key){
+        if fence.latest_job_id==job_id{fence.active_cancel=None;}
+       }
+      }
+      return if cancel.is_cancelled(){BrowseObserveDisposition::SupersededOrCancelled}else{BrowseObserveDisposition::HeldBeforeAttempt};
+     }
+    };
+
+    let finish_now=Instant::now();
+    let Ok(mut guard)=self.inner.lock() else{return BrowseObserveDisposition::HeldBeforeAttempt;};
+    let fenced=guard.shutting_down
+     ||cancel.is_cancelled()
+     ||guard.active_workspace!=Some((ctx.owner,ctx.workspace))
+     ||guard.workspace_generation!=request.workspace_generation
+     ||guard.fences.get(&fence_key).is_none_or(|f|
+        f.latest_job_id!=job_id||f.highest_epoch!=request.snapshot_epoch||f.mutation_seq!=mutation_seq);
+    if fenced{
+     guard.fenced_completions=guard.fenced_completions.saturating_add(1);
+     return BrowseObserveDisposition::SupersededOrCancelled;
+    }
+    if let Some(fence)=guard.fences.get_mut(&fence_key){fence.active_cancel=None;}
+    let opts=if *refresh{BrowsePageOptions::refresh()}else{BrowsePageOptions::cached()};
+    let mut val_slot=Some(status_val);
+    match guard.manager.observe_recycle_status(
+     ctx.owner,ctx.workspace,ctx.scope,request.snapshot_epoch,ctx.revisions,&ctx.origin_label,
+     opts,ctx.as_of_unix_ms,finish_now,
+     ||val_slot.take().context("recycle status already consumed"),
+    ){
+     Ok(snapshot)=>BrowseObserveDisposition::Observed{snapshot},
+     Err(_)=>BrowseObserveDisposition::HeldBeforeAttempt,
+    }
+   }
+   BrowseObserveCommand::RecycleList{origin,cursor,refresh,..}=>{
+    let Ok(ctx)=provider.recycle_context(&request) else{return BrowseObserveDisposition::HeldBeforeAttempt;};
+    if ctx.revisions!=(request.expected_control_generation,request.expected_revision,request.expected_split_revision){
+     return BrowseObserveDisposition::HeldBeforeAttempt;
+    }
+    let scope_kind=match origin{
+     cloudsync_base::remote_recycle::RecycledGroupOrigin::Native=>BrowseScopeKind::RecycleNative,
+     cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed=>BrowseScopeKind::RecycleManaged,
+    };
+    let fence_key=(ctx.owner,ctx.workspace,ctx.scope,scope_kind);
+    let now=Instant::now();
+    let (job_id,mutation_seq,cancel)=match self.inner.lock(){
+     Err(_)=>return BrowseObserveDisposition::HeldBeforeAttempt,
+     Ok(mut guard)=>{
+      if guard.shutting_down{return BrowseObserveDisposition::SupersededOrCancelled;}
+      if guard.active_workspace!=Some((ctx.owner,ctx.workspace))||guard.workspace_generation!=request.workspace_generation{
+       guard.stale_workspace_rejects=guard.stale_workspace_rejects.saturating_add(1);
+       return BrowseObserveDisposition::StaleWorkspaceGeneration;
+      }
+      let prior_highest=guard.fences.get(&fence_key).map(|f|f.highest_epoch).unwrap_or(0);
+      if request.snapshot_epoch<prior_highest
+       ||guard.manager.require_recycle_not_older_epoch(ctx.owner,ctx.workspace,ctx.scope,*origin,request.snapshot_epoch,now).is_err(){
+       guard.stale_epoch_rejects=guard.stale_epoch_rejects.saturating_add(1);
+       return BrowseObserveDisposition::StaleEpoch;
+      }
+      if !*refresh{
+       match guard.manager.try_get_recycle_list_page(&policy_cmd,ctx.owner,ctx.workspace,ctx.scope,request.snapshot_epoch,ctx.view,now){
+        Ok(Some(snapshot))=>return BrowseObserveDisposition::Observed{snapshot},
+        Ok(None) if cursor.is_some()=>return BrowseObserveDisposition::HeldBeforeAttempt,
+        Ok(None)=>{}
+        Err(_)=>return BrowseObserveDisposition::HeldBeforeAttempt,
+       }
+      }
+      guard.next_job_id=guard.next_job_id.saturating_add(1);
+      let job_id=guard.next_job_id;
+      let cancel=BrowseCancelToken::new();
+      let fence=guard.fences.entry(fence_key).or_default();
+      if let Some(prev)=fence.active_cancel.take(){prev.cancel();}
+      fence.highest_epoch=fence.highest_epoch.max(request.snapshot_epoch);
+      fence.latest_job_id=job_id;
+      fence.active_cancel=Some(cancel.clone());
+      let mutation_seq=fence.mutation_seq;
+      if *refresh{
+       let domain=BrowseSnapshotManager::recycle_scope_domain(ctx.scope,*origin);
+       let _=guard.manager.recycle.invalidate_scope(ctx.owner,ctx.workspace,domain);
+      }
+      (job_id,mutation_seq,cancel)
+     }
+    };
+
+    let observed=if cancel.is_cancelled(){
+     Err(anyhow::anyhow!("recycle list cancelled before sweep"))
+    }else{
+     provider.observe_recycle_inventory(&ctx,*origin,&cancel).await
+    };
+
+    let inventory=match observed{
+     Ok(inv)=>inv,
+     Err(_)=>{
+      if let Ok(mut guard)=self.inner.lock(){
+       if let Some(fence)=guard.fences.get_mut(&fence_key){
+        if fence.latest_job_id==job_id{fence.active_cancel=None;}
+       }
+      }
+      return if cancel.is_cancelled(){BrowseObserveDisposition::SupersededOrCancelled}else{BrowseObserveDisposition::HeldBeforeAttempt};
+     }
+    };
+
+    let finish_now=Instant::now();
+    let Ok(mut guard)=self.inner.lock() else{return BrowseObserveDisposition::HeldBeforeAttempt;};
+    let fenced=guard.shutting_down
+     ||cancel.is_cancelled()
+     ||guard.active_workspace!=Some((ctx.owner,ctx.workspace))
+     ||guard.workspace_generation!=request.workspace_generation
+     ||guard.fences.get(&fence_key).is_none_or(|f|
+        f.latest_job_id!=job_id||f.highest_epoch!=request.snapshot_epoch||f.mutation_seq!=mutation_seq);
+    if fenced{
+     guard.fenced_completions=guard.fenced_completions.saturating_add(1);
+     return BrowseObserveDisposition::SupersededOrCancelled;
+    }
+    if let Some(fence)=guard.fences.get_mut(&fence_key){fence.active_cancel=None;}
+    let opts=if *refresh{BrowsePageOptions::refresh()}else{BrowsePageOptions::cached()};
+    let mut inv_slot=Some(inventory);
+    match guard.manager.observe_recycle_list_page(
+     &policy_cmd,ctx.owner,ctx.workspace,ctx.scope,request.snapshot_epoch,ctx.view,opts,ctx.as_of_unix_ms,finish_now,
+     ||inv_slot.take().context("recycle inventory already consumed"),
+    ){
+     Ok(snapshot)=>BrowseObserveDisposition::Observed{snapshot},
+     Err(_)=>BrowseObserveDisposition::HeldBeforeAttempt,
+    }
+   }
+  }
+ }
+}
+
+fn browse_observe_pipe_name(policy_endpoint:[u8;32])->String{
+ let mut h=blake3::Hasher::new_derive_key("CS/owner-browse-observe-v1");
+ h.update(&policy_endpoint);
+ format!(r"\\.\pipe\CloudSync!OwnerBrowseObserveV1!{}",h.finalize().to_hex())
+}
+
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowseObserveWireRequest{
+ endpoint:[u8;32],
+ id:[u8;16],
+ request:BrowseObserveRequest,
+}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowseObserveWireReply{
+ endpoint:[u8;32],
+ id:[u8;16],
+ disposition:BrowseObserveDisposition,
+}
+
+/// Real production owner-scoped asynchronous named-pipe endpoint for read-only
+/// history/recycle paged browsing. Runs on the shared Tokio runtime without
+/// blocking the owner's synchronous mutation safe-boundary queue. Dropping the
+/// server immediately aborts listeners and cancels all in-flight browse jobs.
+pub(crate) struct OwnerBrowseObserveServer{
+ _host:Option<OwnerControlHost>,
+ coordinator:Arc<BrowseObserveCoordinator>,
+ tasks:Vec<tokio::task::JoinHandle<()>>,
+}
+impl Drop for OwnerBrowseObserveServer{
+ fn drop(&mut self){
+  self.coordinator.shutdown();
+  for task in &self.tasks{task.abort();}
+ }
+}
+impl OwnerBrowseObserveServer{
+ pub(crate) fn start(
+  host:OwnerControlHost,
+  coordinator:Arc<BrowseObserveCoordinator>,
+  provider:Arc<dyn BrowseObserveProvider>,
+ )->Result<Self>{
+  let policy_endpoint=host.endpoint().with_role(OwnerControlRole::OrdinaryPolicy).bytes();
+  Self::start_for_policy_endpoint(policy_endpoint,Some(host),coordinator,provider)
+ }
+ fn start_for_policy_endpoint(
+  policy_endpoint:[u8;32],
+  host:Option<OwnerControlHost>,
+  coordinator:Arc<BrowseObserveCoordinator>,
+  provider:Arc<dyn BrowseObserveProvider>,
+ )->Result<Self>{
+  ensure!(policy_endpoint!=[0;32],"owner browse observe endpoint invalid");
+  let name=browse_observe_pipe_name(policy_endpoint);
+  let runtime=cloudsync_transfer_io::runtime()?;
+  let mut pipes=Vec::with_capacity(SLOTS);
+  let _enter=runtime.enter();
+  for slot in 0..SLOTS{
+   pipes.push(ServerOptions::new().first_pipe_instance(slot==0).reject_remote_clients(true).create(&name)?);
+  }
+  let tasks=pipes.into_iter().map(|pipe|{
+   let coord=Arc::clone(&coordinator);
+   let prov=Arc::clone(&provider);
+   runtime.spawn(browse_observe_listener(pipe,policy_endpoint,coord,prov))
+  }).collect();
+  Ok(Self{_host:host,coordinator,tasks})
+ }
+}
+
+async fn browse_observe_listener(
+ mut pipe:NamedPipeServer,
+ endpoint:[u8;32],
+ coordinator:Arc<BrowseObserveCoordinator>,
+ provider:Arc<dyn BrowseObserveProvider>,
+){
+ loop{
+  if pipe.connect().await.is_err(){break}
+  let _=browse_observe_serve_one(&mut pipe,endpoint,&coordinator,&provider).await;
+  if pipe.disconnect().is_err(){break}
+ }
+}
+
+async fn browse_observe_serve_one(
+ pipe:&mut NamedPipeServer,
+ endpoint:[u8;32],
+ coordinator:&Arc<BrowseObserveCoordinator>,
+ provider:&Arc<dyn BrowseObserveProvider>,
+)->Result<()>{
+ let mut head=[0u8;frame::HEADER_LEN];
+ tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut head)).await??;
+ let head=frame::decode_request_header(&head)?;
+ ensure!(head.op==frame::OP_OWNER_POLICY_EDIT&&head.payload_len>0&&head.payload_len<=POLICY_REQUEST_CAP,"invalid owner browse observe frame");
+ let mut payload=vec![0u8;head.payload_len];
+ tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut payload)).await??;
+ let wire_req:BrowseObserveWireRequest=serde_json::from_slice(&payload)?;
+ ensure!(wire_req.endpoint==endpoint&&wire_req.id!=[0;16],"owner browse observe endpoint/correlation differs");
+ let id=wire_req.id;
+ let disposition=match tokio::time::timeout(CONTROL_TIMEOUT,coordinator.execute(wire_req.request,Arc::clone(provider))).await{
+  Ok(d)=>d,
+  Err(_)=>BrowseObserveDisposition::SupersededOrCancelled,
+ };
+ let mut raw=serde_json::to_vec(&BrowseObserveWireReply{endpoint,id,disposition})?;
+ if raw.len()>POLICY_REPLY_CAP{
+  raw=serde_json::to_vec(&BrowseObserveWireReply{
+   endpoint,id,disposition:BrowseObserveDisposition::HeldBeforeAttempt,
+  })?;
+ }
+ let wire=frame::encode_response_frame(frame::OP_OWNER_POLICY_EDIT,&frame::Response{status:frame::STATUS_OK,payload:raw})?;
+ tokio::time::timeout(FRAME_TIMEOUT,pipe.write_all(&wire)).await??;
+ let _=tokio::time::timeout(FRAME_TIMEOUT,pipe.flush()).await;
+ // Wait for the client to drain the response and close its pipe handle before
+ // DisconnectNamedPipe tears down the server end and discards unread bytes.
+ let mut eof=[0u8;1];
+ let _=tokio::time::timeout(Duration::from_secs(2),pipe.read(&mut eof)).await;
+ Ok(())
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum BrowseObserveClientOutcome{
+ Reply(BrowseObserveDisposition),
+ UnavailableBeforeDispatch,
+ UnknownAfterDispatch,
+ Cancelled,
+}
+
+async fn call_browse_observe_policy_endpoint_async(
+ policy_endpoint:[u8;32],
+ request:BrowseObserveRequest,
+ cancel:Option<&BrowseCancelToken>,
+)->Result<BrowseObserveClientOutcome>{
+ ensure!(policy_endpoint!=[0;32],"owner browse observe endpoint invalid");
+ request.validate_wire()?;
+ if cancel.is_some_and(BrowseCancelToken::is_cancelled){return Ok(BrowseObserveClientOutcome::Cancelled);}
+ let mut id=[0u8;16];
+ getrandom::fill(&mut id).map_err(|_|anyhow::anyhow!("owner browse observe correlation unavailable"))?;
+ let raw=serde_json::to_vec(&BrowseObserveWireRequest{endpoint:policy_endpoint,id,request})?;
+ ensure!(raw.len()<=POLICY_REQUEST_CAP,"owner browse observe request exceeds bound");
+ let wire=frame::encode_request(frame::OP_OWNER_POLICY_EDIT,&raw)?;
+ let mut pipe=match ClientOptions::new().open(browse_observe_pipe_name(policy_endpoint)){
+  Ok(p)=>p,
+  Err(_)=>return Ok(BrowseObserveClientOutcome::UnavailableBeforeDispatch),
+ };
+ if cancel.is_some_and(BrowseCancelToken::is_cancelled){return Ok(BrowseObserveClientOutcome::Cancelled);}
+ if !matches!(tokio::time::timeout(FRAME_TIMEOUT,pipe.write_all(&wire)).await,Ok(Ok(()))){
+  return Ok(BrowseObserveClientOutcome::UnknownAfterDispatch);
+ }
+ let _=tokio::time::timeout(FRAME_TIMEOUT,pipe.flush()).await;
+ let mut head=[0u8;frame::HEADER_LEN];
+ if !matches!(tokio::time::timeout(CONTROL_TIMEOUT+FRAME_TIMEOUT,pipe.read_exact(&mut head)).await,Ok(Ok(_))){
+  return Ok(BrowseObserveClientOutcome::UnknownAfterDispatch);
+ }
+ if cancel.is_some_and(BrowseCancelToken::is_cancelled){return Ok(BrowseObserveClientOutcome::Cancelled);}
+ let head=match frame::decode_response_header(&head){Ok(h)=>h,Err(_)=>return Ok(BrowseObserveClientOutcome::UnknownAfterDispatch)};
+ if head.status!=frame::STATUS_OK||head.op!=frame::OP_OWNER_POLICY_EDIT||head.payload_len==0||head.payload_len>POLICY_REPLY_CAP{
+  return Ok(BrowseObserveClientOutcome::UnknownAfterDispatch);
+ }
+ let mut payload=vec![0u8;head.payload_len];
+ if !matches!(tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut payload)).await,Ok(Ok(_))){
+  return Ok(BrowseObserveClientOutcome::UnknownAfterDispatch);
+ }
+ if cancel.is_some_and(BrowseCancelToken::is_cancelled){return Ok(BrowseObserveClientOutcome::Cancelled);}
+ match serde_json::from_slice::<BrowseObserveWireReply>(&payload){
+  Ok(reply) if reply.endpoint==policy_endpoint&&reply.id==id=>Ok(BrowseObserveClientOutcome::Reply(reply.disposition)),
+  _=>Ok(BrowseObserveClientOutcome::UnknownAfterDispatch),
+ }
+}
+
+/// Verified read-only owner-scoped client call to the async browse observe
+/// named-pipe endpoint. Verifies the current owner registration both before
+/// and after IPC dispatch.
+pub(crate) fn call_browse_observe(
+ observation:&OwnerControlObservation,
+ request:BrowseObserveRequest,
+ cancel:Option<&BrowseCancelToken>,
+)->Result<BrowseObserveClientOutcome>{
+ observation.verify_current()?;
+ request.validate_wire()?;
+ let policy_endpoint=observation.endpoint().with_role(OwnerControlRole::OrdinaryPolicy).bytes();
+ let runtime=cloudsync_transfer_io::runtime()?;
+ let result=cloudsync_transfer_io::wait_on(runtime,call_browse_observe_policy_endpoint_async(policy_endpoint,request,cancel))?;
+ if observation.verify_current().is_err(){
+  return Ok(match result{
+   BrowseObserveClientOutcome::UnavailableBeforeDispatch|BrowseObserveClientOutcome::Cancelled=>result,
+   _=>BrowseObserveClientOutcome::UnknownAfterDispatch,
+  });
+ }
+ Ok(result)
 }
 /// Read-only ordinary history route correlation, not an operation capability.
  /// Actual owner derives this from its positive native root/receipt and full
@@ -1563,6 +2557,70 @@ mod tests{
  }
 
  #[test]
+ fn browse_snapshot_manager_charges_full_filtered_inventory_and_refuses_late_epoch_or_raw_oversize_cursor()->Result<()>{
+  use cloudsync_base::{
+   remote_history::{ArchivedVersion,HistoryInventory,archive_path,HistoryMetadataSnapshot},
+   snapshot_policy::{BrowseDegradedReason,BrowseSnapshotKey,BrowseSnapshotLimits},
+  };
+  let owner=[11;32];let workspace=[21;32];let scope=[31;32];let now=Instant::now();
+  let make=|n:usize,oversize:bool|->Result<HistoryInventory>{
+   let mut rows=Vec::with_capacity(n.saturating_add(4));
+   for i in 0..n{
+    let unix_ms=1_700_000_000_000+i as u64;
+    let name="doc.bin".to_owned();
+    let mut identity=String::with_capacity(if oversize&&i==0{HistoryMetadataSnapshot::MAX_METADATA_BYTES+1}else{128});
+    identity.push_str(&format!("object-{i}"));
+    rows.push(ArchivedVersion{logical_id:if i==0{[2;32]}else{[1;32]},
+     original_relative:name.clone(),archive_relative:archive_path(&name,unix_ms)?,unix_ms,
+     object_id:identity,object_version:format!("v-{i}"),stored_bytes:Some(64)});
+   }
+   HistoryInventory::from_complete_observation(scope,owner,1,rows,true)
+  };
+  let command=|logical_id:Option<String>|PolicyEditCommand{
+   expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,
+   edit:PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id,cursor:None,limit:32}},
+  };
+  let k2=BrowseSnapshotKey::new(owner,workspace,scope,2)?;
+  let k1=BrowseSnapshotKey::new(owner,workspace,scope,1)?;
+  let inventory=make(6000,false)?;
+  let(n,bytes)=inventory.retained_metadata_extent();
+  let mut mgr=BrowseSnapshotManager::default();
+  let filtered=mgr.observe_history_versions_page(&command(Some(::hex::encode([2;32]))),k2,
+   BrowsePageOptions::cached(),1,now,||Ok(inventory))?;
+  assert_eq!(filtered["rows"].as_array().unwrap().len(),1);
+  assert_eq!(filtered["snapshot_rows"],serde_json::json!(n));
+  assert!(mgr.history_total_bytes()>=bytes);
+  assert_eq!(mgr.history_len(),1);
+  let mut swept=false;
+  assert!(mgr.observe_history_versions_page(&command(None),k1,BrowsePageOptions::refresh(),2,now,||{
+   swept=true;make(70,false)
+  }).is_err());
+  assert!(!swept&&mgr.history_len()==1);
+  assert!(mgr.observe_history_versions_page(&command(Some(::hex::encode([2;32]))),k2,
+   BrowsePageOptions::cached(),3,now,||anyhow::bail!("unexpected retained census"))?["snapshot_hit"]==true);
+
+  let mut tight=BrowseSnapshotManager::new(BrowseSnapshotLimits{max_bytes_per_snapshot:bytes/2,
+    max_total_bytes:bytes,..BrowseSnapshotLimits::default()})?;
+  let degraded=tight.observe_history_versions_page(&command(Some(::hex::encode([2;32]))),k2,
+   BrowsePageOptions::cached(),4,now,||make(6000,false))?;
+  assert_eq!(degraded["snapshot_rows"],6000);
+  assert_eq!(degraded["snapshot_cached"],false);
+  assert!(degraded["next_cursor"].is_null()&&tight.history_total_bytes()==0);
+
+  for (inventory,reason) in [(make(33,true)?,BrowseDegradedReason::MemoryCapExceeded),
+    (make(HistoryMetadataSnapshot::MAX_RECORDS+1,false)?,BrowseDegradedReason::RowCapExceeded)]{
+   let count=inventory.retained_metadata_extent().0;
+   let mut fresh=BrowseSnapshotManager::default();
+   let page=fresh.observe_history_versions_page(&command(None),k2,BrowsePageOptions::cached(),5,now,||Ok(inventory))?;
+   assert_eq!(page["rows"].as_array().unwrap().len(),32);
+   assert_eq!(page["snapshot_rows"],serde_json::json!(count));
+   assert_eq!(page["degraded_reason"],serde_json::to_value(reason)?);
+   assert!(page["next_cursor"].is_null()&&fresh.history_total_bytes()==0);
+  }
+  Ok(())
+ }
+
+ #[test]
  fn browse_snapshot_manager_caches_subsequent_pages_and_enforces_refresh_and_isolation()->Result<()>{
   use cloudsync_base::{
    remote_history::{ArchivedVersion,HistoryInventory,archive_path},
@@ -1697,6 +2755,566 @@ mod tests{
   assert!(mgr.observe_recycle_list_page(&rec_cmd(Some(rc2)),owner,ws_a,scope,1,RecycleViewOrigin::ManagedScopedInventory,BrowsePageOptions::cached(),1_700_000_502_000,t0+Duration::from_secs(2),||{
    rec_sweeps+=1;make_recycle()
   }).is_err());
+  Ok(())
+ }
+
+ #[test]
+ fn async_observe_job_cancellation_workspace_switch_rapid_refresh_and_mutation_fence()->Result<()>{
+  use cloudsync_base::{
+   remote_history::{ArchivedVersion,HistoryAvailability,HistoryInventory,HistoryStatus,HistoryStrategy,MoveEvidence,ProviderHistory,archive_path},
+   remote_recycle::{RecycleGroupInventory,RecycleViewOrigin,RecycledGroupOrigin,RecycledGroupRecord},
+  };
+  use std::sync::{Mutex as StdMutex,atomic::AtomicUsize};
+
+  struct AsyncGate{
+   entered:AtomicBool,
+   release:AtomicBool,
+   entered_notify:tokio::sync::Notify,
+   release_notify:tokio::sync::Notify,
+  }
+  impl AsyncGate{
+   fn new()->Self{
+    Self{
+     entered:AtomicBool::new(false),release:AtomicBool::new(false),
+     entered_notify:tokio::sync::Notify::new(),release_notify:tokio::sync::Notify::new(),
+    }
+   }
+   async fn enter_and_wait(&self){
+    self.entered.store(true,Ordering::Release);
+    self.entered_notify.notify_waiters();
+    while !self.release.load(Ordering::Acquire){
+     let n=self.release_notify.notified();
+     if self.release.load(Ordering::Acquire){break;}
+     n.await;
+    }
+   }
+   async fn wait_entered(&self){
+    while !self.entered.load(Ordering::Acquire){
+     let n=self.entered_notify.notified();
+     if self.entered.load(Ordering::Acquire){break;}
+     n.await;
+    }
+   }
+   fn open(&self){
+    self.release.store(true,Ordering::Release);
+    self.release_notify.notify_waiters();
+   }
+  }
+
+  struct RaceProvider{
+   owner:[u8;32],
+   workspace:StdMutex<[u8;32]>,
+   scope:[u8;32],
+   subject:String,
+   gate:StdMutex<Option<Arc<AsyncGate>>>,
+   sweeps:Arc<AtomicUsize>,
+   observed_cancel_flags:Arc<StdMutex<Vec<bool>>>,
+   version_tag:Arc<StdMutex<String>>,
+  }
+  fn make_race_history(scope:[u8;32],owner:[u8;32],tag:&str,seq:u64)->Result<HistoryInventory>{
+   let mut rows=Vec::with_capacity(40);
+   for i in 0..40u64{
+    let unix_ms=1_700_000_000_000+i;
+    let name="doc.txt".to_owned();
+    rows.push(ArchivedVersion{
+     logical_id:[1;32],original_relative:name.clone(),archive_relative:archive_path(&name,unix_ms)?,unix_ms,
+     object_id:format!("obj-{tag}-{i}"),object_version:format!("ver-{tag}-{i}"),stored_bytes:Some(32),
+    });
+   }
+   HistoryInventory::from_complete_observation(scope,owner,seq,rows,true)
+  }
+  impl BrowseObserveProvider for RaceProvider{
+   fn history_context(&self,_:&BrowseObserveRequest)->Result<HistoryObserveContext>{
+    Ok(HistoryObserveContext{
+     owner:self.owner,workspace:*self.workspace.lock().unwrap(),scope:self.scope,
+     revisions:(1,1,0),metadata_subject:self.subject.clone(),as_of_unix_ms:1_700_100_000_000,
+    })
+   }
+   fn observe_history_inventory(&self,_:&HistoryObserveContext,cancel:&BrowseCancelToken)->BrowseObserveFuture<HistoryInventory>{
+    let sweeps=Arc::clone(&self.sweeps);
+    let gate=self.gate.lock().unwrap().take();
+    let flags=Arc::clone(&self.observed_cancel_flags);
+    let tag_lock=Arc::clone(&self.version_tag);
+    let scope=self.scope;let owner=self.owner;
+    let cancel=cancel.clone();
+    Box::pin(async move{
+     sweeps.fetch_add(1,Ordering::SeqCst);
+     if let Some(g)=gate{g.enter_and_wait().await;}
+     flags.lock().unwrap().push(cancel.is_cancelled());
+     let tag=tag_lock.lock().unwrap().clone();
+     // Intentionally return a valid inventory even if cancelled so completion fencing is exercised!
+     make_race_history(scope,owner,&tag,1)
+    })
+   }
+   fn recycle_context(&self,_:&BrowseObserveRequest)->Result<RecycleObserveContext>{
+    Ok(RecycleObserveContext{
+     owner:self.owner,workspace:*self.workspace.lock().unwrap(),scope:self.scope,
+     revisions:(1,1,0),view:RecycleViewOrigin::ManagedScopedInventory,
+     origin_label:"managed".into(),as_of_unix_ms:1_700_100_000_000,
+    })
+   }
+   fn observe_recycle_status(&self,_:&RecycleObserveContext,_:&BrowseCancelToken)->BrowseObserveFuture<serde_json::Value>{
+    Box::pin(async{Ok(serde_json::json!({"ok":true}))})
+   }
+   fn observe_recycle_inventory(&self,_:&RecycleObserveContext,origin:RecycledGroupOrigin,_:&BrowseCancelToken)->BrowseObserveFuture<RecycleGroupInventory>{
+    let scope=self.scope;let owner=self.owner;
+    Box::pin(async move{
+     RecycleGroupInventory::from_complete_observation(scope,owner,1,origin,Vec::<RecycledGroupRecord>::new(),true)
+    })
+   }
+  }
+
+  let owner=[41;32];let ws_a=[51;32];let ws_b=[52;32];let scope=[61;32];
+  let subject="b".repeat(64);
+  let coord=Arc::new(BrowseObserveCoordinator::default());
+  let prov=Arc::new(RaceProvider{
+   owner,workspace:StdMutex::new(ws_a),scope,subject:subject.clone(),
+   gate:StdMutex::new(None),sweeps:Arc::new(AtomicUsize::new(0)),
+   observed_cancel_flags:Arc::new(StdMutex::new(Vec::new())),
+   version_tag:Arc::new(StdMutex::new("v1".into())),
+  });
+
+  let runtime=cloudsync_transfer_io::runtime()?;
+  cloudsync_transfer_io::wait_on(runtime,async{
+   tokio::time::timeout(Duration::from_secs(15),async{
+    // 1) A -> B workspace switch race: slow Job A starts on ws_a (gen 1),
+    //    then workspace switches to ws_b (gen 2) before Job A completes.
+    let gen_a=coord.activate_workspace(owner,ws_a)?;
+    assert_eq!(gen_a,1);
+    let gate_ab=Arc::new(AsyncGate::new());
+    *prov.gate.lock().unwrap()=Some(Arc::clone(&gate_ab));
+    let req_a=BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_a,snapshot_epoch:2,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:false},
+    };
+    let c1=Arc::clone(&coord);let p1=Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>;
+    let task_a=tokio::spawn(async move{c1.execute(req_a,p1).await});
+    gate_ab.wait_entered().await;
+
+    // Switch A -> B while Job A is suspended inside its async sweep!
+    *prov.workspace.lock().unwrap()=ws_b;
+    let gen_b=coord.activate_workspace(owner,ws_b)?;
+    assert_eq!(gen_b,2);
+    gate_ab.open();
+    let disp_a=task_a.await?;
+    assert_eq!(disp_a,BrowseObserveDisposition::SupersededOrCancelled);
+    assert_eq!(coord.stats_snapshot().history_entries,0,"fenced ws_a job must NOT pollute cache");
+    assert!(coord.stats_snapshot().fenced_completions>=1);
+    assert_eq!(prov.observed_cancel_flags.lock().unwrap().last().copied(),Some(true));
+
+    // Stale workspace generation (gen_a=1) rejected at admission with zero sweep!
+    let sweeps_before=prov.sweeps.load(Ordering::SeqCst);
+    let stale_ws_disp=coord.execute(BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_a,snapshot_epoch:2,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:false},
+    },Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>).await;
+    assert_eq!(stale_ws_disp,BrowseObserveDisposition::StaleWorkspaceGeneration);
+    assert_eq!(prov.sweeps.load(Ordering::SeqCst),sweeps_before);
+
+    // 2) Rapid refresh race on ws_b (gen 2): Job 1 (refresh=true) pauses in sweep,
+    //    Job 2 (refresh=true) supersedes it and completes first, then Job 1 finishes late.
+    let gate_ref=Arc::new(AsyncGate::new());
+    *prov.gate.lock().unwrap()=Some(Arc::clone(&gate_ref));
+    let req_ref1=BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_b,snapshot_epoch:5,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:true},
+    };
+    let c2=Arc::clone(&coord);let p2=Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>;
+    let task_ref1=tokio::spawn(async move{c2.execute(req_ref1,p2).await});
+    gate_ref.wait_entered().await;
+
+    // Job 2 arrives while Job 1 is still sweeping (no gate -> completes immediately).
+    *prov.version_tag.lock().unwrap()="v2".into();
+    let disp_ref2=coord.execute(BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_b,snapshot_epoch:5,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:true},
+    },Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>).await;
+    let snap_ref2=match disp_ref2{
+     BrowseObserveDisposition::Observed{snapshot}=>snapshot,
+     other=>anyhow::bail!("expected refresh 2 observed, got {other:?}"),
+    };
+    assert_eq!(snap_ref2["snapshot_epoch"],5);
+    assert_eq!(snap_ref2["snapshot_cached"],true);
+    let cursor_ref2=snap_ref2["next_cursor"].as_str().unwrap().to_owned();
+
+    // Now let Job 1 finish late -> MUST be fenced and MUST NOT overwrite Job 2's snapshot!
+    gate_ref.open();
+    assert_eq!(task_ref1.await?,BrowseObserveDisposition::SupersededOrCancelled);
+    // Job 2's continuation cursor still hits with ZERO extra sweep!
+    let sweeps_before_p2=prov.sweeps.load(Ordering::SeqCst);
+    let disp_p2=coord.execute(BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_b,snapshot_epoch:5,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:Some(cursor_ref2),limit:32,refresh:false},
+    },Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>).await;
+    match disp_p2{
+     BrowseObserveDisposition::Observed{snapshot}=>{
+      assert_eq!(snapshot["snapshot_hit"],true);
+      assert_eq!(snapshot["rows"].as_array().unwrap().len(),8);
+     }
+     other=>anyhow::bail!("expected cached page 2 hit, got {other:?}"),
+    }
+    assert_eq!(prov.sweeps.load(Ordering::SeqCst),sweeps_before_p2);
+
+    // 3) Older epoch (4 < 5) rejected without evicting epoch 5 or running sweep!
+    let disp_old=coord.execute(BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_b,snapshot_epoch:4,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:true},
+    },Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>).await;
+    assert_eq!(disp_old,BrowseObserveDisposition::StaleEpoch);
+    assert_eq!(prov.sweeps.load(Ordering::SeqCst),sweeps_before_p2);
+    assert_eq!(coord.stats_snapshot().history_entries,1);
+
+    // 4) Mutation invalidation during an in-flight sweep fences stale pre-mutation rows,
+    //    and write authorization strictly verifies fresh actual receipts (never browse cache).
+    let gate_mut=Arc::new(AsyncGate::new());
+    *prov.gate.lock().unwrap()=Some(Arc::clone(&gate_mut));
+    let req_pre_mut=BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_b,snapshot_epoch:6,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:true},
+    };
+    let c3=Arc::clone(&coord);let p3=Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>;
+    let task_pre_mut=tokio::spawn(async move{c3.execute(req_pre_mut,p3).await});
+    gate_mut.wait_entered().await;
+
+    let live_before=make_race_history(scope,owner,&prov.version_tag.lock().unwrap().clone(),1)?;
+    let status=HistoryStatus{
+     native_history:ProviderHistory::Unsupported,native_move:MoveEvidence::Qualified,
+     availability:HistoryAvailability::Optional,requested:true,enabled:true,max_versions:Some(10),
+     history_strategy:HistoryStrategy::MoveAndArchive,native_duplicate_confirmation_required:false,
+    };
+    let preview_cmd=PolicyEditCommand{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,
+     edit:PolicyEditWire::History{request:HistoryEditWire::PreviewPurge},
+    };
+    let old_preview=HistoryPurgeOwnerPreview::from_actual_owner(&preview_cmd,scope,owner,&status,&live_before)?;
+    // Mutate live state + notify coordinator before pre-mutation sweep returns.
+    *prov.version_tag.lock().unwrap()="v3-mutated".into();
+    let _=coord.invalidate_for_mutation(owner,ws_b,scope);
+    gate_mut.open();
+    assert_eq!(task_pre_mut.await?,BrowseObserveDisposition::SupersededOrCancelled);
+    assert_eq!(coord.stats_snapshot().history_entries,0);
+    assert_eq!(coord.stats_snapshot().history_bytes,0);
+
+    // Fresh-receipt write isolation: stale purge preview token MUST fail against live_after.
+    let live_after=make_race_history(scope,owner,&prov.version_tag.lock().unwrap().clone(),1)?;
+    let stale_purge=PolicyEditCommand{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,
+     edit:PolicyEditWire::History{request:HistoryEditWire::Purge{preview_token:old_preview.preview_token,confirm_irreversible:true}},
+    };
+    assert!(HistoryPurgeOwnerPreview::from_actual_owner(&stale_purge,scope,owner,&status,&live_after).is_err());
+    Ok::<(),anyhow::Error>(())
+   }).await.context("async observe test timed out")?
+  })
+ }
+
+ #[test]
+ fn owner_browse_observe_named_pipe_canonical_envelope_roundtrip_and_overbudget_degradation()->Result<()>{
+  use cloudsync_base::{
+   remote_history::{ArchivedVersion,CurrentFileVersion,GroupDeleteKind,HistoryDeleteGroup,HistoryGroupAction,HistoryGroupLocation,HistoryGroupMember,HistoryGroupReceipt,HistoryInventory,archive_path},
+   remote_recycle::{RecycleGroupInventory,RecycleViewOrigin,RecycledGroupOrigin,RecycledGroupRecord},
+   snapshot_policy::{BrowseDegradedReason,BrowseSnapshotLimits},
+  };
+  use std::sync::atomic::AtomicUsize;
+
+  struct PipeFixtureProvider{
+   owner:[u8;32],workspace:[u8;32],scope:[u8;32],subject:String,
+   history_sweeps:Arc<AtomicUsize>,recycle_status_sweeps:Arc<AtomicUsize>,recycle_list_sweeps:Arc<AtomicUsize>,
+   recycle_count:usize,recycle_oversize_locator:bool,
+  }
+  impl BrowseObserveProvider for PipeFixtureProvider{
+   fn history_context(&self,_:&BrowseObserveRequest)->Result<HistoryObserveContext>{
+    Ok(HistoryObserveContext{
+     owner:self.owner,workspace:self.workspace,scope:self.scope,
+     revisions:(3,4,5),metadata_subject:self.subject.clone(),as_of_unix_ms:1_700_200_000_000,
+    })
+   }
+   fn observe_history_inventory(&self,_:&HistoryObserveContext,_:&BrowseCancelToken)->BrowseObserveFuture<HistoryInventory>{
+    let sweeps=Arc::clone(&self.history_sweeps);
+    let scope=self.scope;let owner=self.owner;
+    Box::pin(async move{
+     sweeps.fetch_add(1,Ordering::SeqCst);
+     let mut rows=Vec::with_capacity(50);
+     for i in 0..50u64{
+      let unix_ms=1_700_200_000_000+i;
+      rows.push(ArchivedVersion{
+       logical_id:[9;32],original_relative:"report.bin".into(),
+       archive_relative:archive_path("report.bin",unix_ms)?,unix_ms,
+       object_id:format!("ho-{i}"),object_version:format!("hv-{i}"),stored_bytes:Some(128),
+      });
+     }
+     HistoryInventory::from_complete_observation(scope,owner,1,rows,true)
+    })
+   }
+   fn recycle_context(&self,_:&BrowseObserveRequest)->Result<RecycleObserveContext>{
+    Ok(RecycleObserveContext{
+     owner:self.owner,workspace:self.workspace,scope:self.scope,
+     revisions:(3,4,5),view:RecycleViewOrigin::ManagedScopedInventory,
+     origin_label:"managed".into(),as_of_unix_ms:1_700_200_000_500,
+    })
+   }
+   fn observe_recycle_status(&self,_:&RecycleObserveContext,_:&BrowseCancelToken)->BrowseObserveFuture<serde_json::Value>{
+    let sweeps=Arc::clone(&self.recycle_status_sweeps);
+    Box::pin(async move{
+     sweeps.fetch_add(1,Ordering::SeqCst);
+     Ok(serde_json::json!({
+      "current":{"recycle_enabled":true,"recycle_strategy":"move_to_owned_trash","recycle_retention":{},"recycle_delete_delay_seconds":4},
+      "status":{"route":"managed_enabled","native_presence":"absent","effective_enabled":true}
+     }))
+    })
+   }
+   fn observe_recycle_inventory(&self,_:&RecycleObserveContext,origin:RecycledGroupOrigin,_:&BrowseCancelToken)->BrowseObserveFuture<RecycleGroupInventory>{
+    let sweeps=Arc::clone(&self.recycle_list_sweeps);
+    let scope=self.scope;let owner=self.owner;
+    let count=self.recycle_count;let oversize=self.recycle_oversize_locator;
+    Box::pin(async move{
+     sweeps.fetch_add(1,Ordering::SeqCst);
+     let mut recs=Vec::with_capacity(count);
+     for i in 1..=count{
+      let mut logical=[0u8;32];
+      logical[..8].copy_from_slice(&(i as u64).to_le_bytes());
+      let mut locator=if oversize&&i==1{String::with_capacity(128*1024)}else{String::new()};
+      locator.push_str(&format!("managed-loc-{i}"));
+      recs.push(RecycledGroupRecord{
+       group_op:format!("{i:032x}"),origin,confirmed_unix_ms:1_700_200_000_000+i as u64,
+       plan:HistoryDeleteGroup{
+        scope,owner,logical_id:logical,inventory_sequence:1,kind:GroupDeleteKind::Recycle,
+        members:vec![HistoryGroupMember::Current(CurrentFileVersion{
+         logical_id:logical,relative:format!("f-{i}.bin"),object_id:format!("s-{i}"),object_version:"v1".into(),stored_bytes:Some(64),
+        })],
+       },
+       receipts:vec![HistoryGroupReceipt{
+        action:HistoryGroupAction::Recycle,source_id:format!("s-{i}"),source_version:"v1".into(),
+        location:HistoryGroupLocation::Recycled{locator,object_id:format!("t-{i}"),object_version:"v2".into()},proof:[7;32],
+       }],
+      });
+     }
+     RecycleGroupInventory::from_complete_observation(scope,owner,1,origin,recs,true)
+    })
+   }
+  }
+
+  let owner=[71;32];let workspace=[72;32];let scope=[73;32];
+  let subject="f".repeat(64);
+  let mut endpoint=[0u8;32];
+  getrandom::fill(&mut endpoint).map_err(|_|anyhow::anyhow!("test endpoint nonce"))?;
+  let coord=Arc::new(BrowseObserveCoordinator::default());
+  let ws_gen=coord.activate_workspace(owner,workspace)?;
+  let prov=Arc::new(PipeFixtureProvider{
+   owner,workspace,scope,subject:subject.clone(),
+   history_sweeps:Arc::new(AtomicUsize::new(0)),recycle_status_sweeps:Arc::new(AtomicUsize::new(0)),recycle_list_sweeps:Arc::new(AtomicUsize::new(0)),
+   recycle_count:5,recycle_oversize_locator:false,
+  });
+  let server=OwnerBrowseObserveServer::start_for_policy_endpoint(
+   endpoint,None,Arc::clone(&coord),Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>,
+  )?;
+
+  let runtime=cloudsync_transfer_io::runtime()?;
+  cloudsync_transfer_io::wait_on(runtime,async{
+   tokio::time::timeout(Duration::from_secs(15),async{
+    // 1) history-list-versions page 1 -> canonical envelope over real Windows named pipe.
+    let h1=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:false},
+    },None).await?;
+    let snap_h1=match h1{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected history page 1 outcome: {other:?}"),
+    };
+    assert_eq!(prov.history_sweeps.load(Ordering::SeqCst),1);
+    assert_eq!(snap_h1["rows"].as_array().unwrap().len(),32);
+    assert_eq!(snap_h1["as_of_unix_ms"],1_700_200_000_000u64);
+    assert_eq!(snap_h1["snapshot_epoch"],10);
+    assert_eq!(snap_h1["snapshot_ttl_ms"],120_000);
+    assert_eq!(snap_h1["snapshot_cached"],true);
+    assert_eq!(snap_h1["snapshot_hit"],false);
+    assert_eq!(snap_h1["truncated"],false);
+    assert!(snap_h1["degraded_reason"].is_null());
+    assert_eq!(snap_h1["ordinary_history_metadata_supported"],true);
+    assert_eq!(snap_h1["ordinary_history_metadata_readonly"],true);
+    assert_eq!(snap_h1["ordinary_history_metadata_origin"],"cloudsync_owned_archive");
+    assert_eq!(snap_h1["ordinary_history_metadata_binding"],subject);
+    let c2=snap_h1["next_cursor"].as_str().unwrap().to_owned();
+
+    // Page 2 over named pipe hits bound snapshot with ZERO additional sweeps.
+    let h2=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:Some(c2.clone()),limit:32,refresh:false},
+    },None).await?;
+    let snap_h2=match h2{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected history page 2 outcome: {other:?}"),
+    };
+    assert_eq!(prov.history_sweeps.load(Ordering::SeqCst),1);
+    assert_eq!(snap_h2["snapshot_hit"],true);
+    assert_eq!(snap_h2["rows"].as_array().unwrap().len(),18);
+    assert!(snap_h2["next_cursor"].is_null());
+
+    // Explicit refresh with cursor rejected by wire validation; refresh without cursor re-sweeps.
+    assert!(call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:Some(c2.clone()),limit:32,refresh:true},
+    },None).await.is_err());
+    let hr=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:true},
+    },None).await?;
+    let snap_hr=match hr{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected history refresh outcome: {other:?}"),
+    };
+    assert_eq!(prov.history_sweeps.load(Ordering::SeqCst),2);
+    assert_eq!(snap_hr["snapshot_hit"],false);
+
+    // Pre-cancelled client token short-circuits without contacting server.
+    let cancelled=BrowseCancelToken::new();
+    cancelled.cancel();
+    assert_eq!(call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::RecycleObserve{refresh:false},
+    },Some(&cancelled)).await?,BrowseObserveClientOutcome::Cancelled);
+
+    // 2) recycle-observe round-trip over named pipe: cached + hit + explicit refresh.
+    let ro1=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::RecycleObserve{refresh:false},
+    },None).await?;
+    let snap_ro1=match ro1{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected recycle-observe outcome: {other:?}"),
+    };
+    let expected_binding=recycle_browse_metadata_binding(owner,workspace,scope,(3,4,5),"managed")?;
+    assert_eq!(prov.recycle_status_sweeps.load(Ordering::SeqCst),1);
+    assert_eq!(snap_ro1["as_of_unix_ms"],1_700_200_000_500u64);
+    assert_eq!(snap_ro1["snapshot_epoch"],10);
+    assert_eq!(snap_ro1["snapshot_ttl_ms"],120_000);
+    assert_eq!(snap_ro1["snapshot_cached"],true);
+    assert_eq!(snap_ro1["snapshot_hit"],false);
+    assert_eq!(snap_ro1["truncated"],false);
+    assert!(snap_ro1["degraded_reason"].is_null());
+    assert_eq!(snap_ro1["recycle_browse_readonly"],true);
+    assert_eq!(snap_ro1["recycle_browse_origin"],"managed");
+    assert_eq!(snap_ro1["recycle_browse_binding"],expected_binding);
+
+    let ro2=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::RecycleObserve{refresh:false},
+    },None).await?;
+    let snap_ro2=match ro2{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected recycle-observe hit outcome: {other:?}"),
+    };
+    assert_eq!(prov.recycle_status_sweeps.load(Ordering::SeqCst),1);
+    assert_eq!(snap_ro2["snapshot_hit"],true);
+
+    let ro3=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::RecycleObserve{refresh:true},
+    },None).await?;
+    let snap_ro3=match ro3{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected recycle-observe refresh outcome: {other:?}"),
+    };
+    assert_eq!(prov.recycle_status_sweeps.load(Ordering::SeqCst),2);
+    assert_eq!(snap_ro3["snapshot_hit"],false);
+
+    // 3) recycle-list paged round-trip over named pipe.
+    let rl1=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::RecycleList{origin:RecycledGroupOrigin::Managed,cursor:None,limit:2,refresh:false},
+    },None).await?;
+    let snap_rl1=match rl1{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected recycle-list page 1 outcome: {other:?}"),
+    };
+    assert_eq!(prov.recycle_list_sweeps.load(Ordering::SeqCst),1);
+    assert_eq!(snap_rl1["rows"].as_array().unwrap().len(),2);
+    assert_eq!(snap_rl1["recycle_browse_readonly"],true);
+    assert_eq!(snap_rl1["recycle_browse_origin"],"managed");
+    assert_eq!(snap_rl1["recycle_browse_binding"],expected_binding);
+    let rc2=snap_rl1["next_cursor"].as_str().unwrap().to_owned();
+    let rl2=call_browse_observe_policy_endpoint_async(endpoint,BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:ws_gen,snapshot_epoch:10,
+     command:BrowseObserveCommand::RecycleList{origin:RecycledGroupOrigin::Managed,cursor:Some(rc2),limit:2,refresh:false},
+    },None).await?;
+    let snap_rl2=match rl2{
+     BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{snapshot})=>snapshot,
+     other=>anyhow::bail!("unexpected recycle-list page 2 outcome: {other:?}"),
+    };
+    assert_eq!(prov.recycle_list_sweeps.load(Ordering::SeqCst),1);
+    assert_eq!(snap_rl2["snapshot_hit"],true);
+
+    // 4) Over-budget recycle snapshots clear next_cursor to null and distinguish RowCap vs MemoryCap.
+    let tight_rows_coord=Arc::new(BrowseObserveCoordinator::new(BrowseSnapshotLimits{
+     max_rows_per_snapshot:3,..BrowseSnapshotLimits::default()
+    })?);
+    let wg_r=tight_rows_coord.activate_workspace(owner,workspace)?;
+    let deg_row=tight_rows_coord.execute(BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:wg_r,snapshot_epoch:1,
+     command:BrowseObserveCommand::RecycleList{origin:RecycledGroupOrigin::Managed,cursor:None,limit:2,refresh:false},
+    },Arc::clone(&prov) as Arc<dyn BrowseObserveProvider>).await;
+    match deg_row{
+     BrowseObserveDisposition::Observed{snapshot}=>{
+      assert_eq!(snapshot["snapshot_cached"],false);
+      assert_eq!(snapshot["truncated"],true);
+      assert_eq!(snapshot["degraded_reason"],serde_json::to_value(BrowseDegradedReason::RowCapExceeded)?);
+      assert!(snapshot["next_cursor"].is_null());
+      assert_eq!(tight_rows_coord.stats_snapshot().recycle_bytes,0);
+     }
+     other=>anyhow::bail!("expected recycle row-cap degraded snapshot, got {other:?}"),
+    }
+
+    let mem_prov=Arc::new(PipeFixtureProvider{
+     owner,workspace,scope,subject:subject.clone(),
+     history_sweeps:Arc::new(AtomicUsize::new(0)),recycle_status_sweeps:Arc::new(AtomicUsize::new(0)),recycle_list_sweeps:Arc::new(AtomicUsize::new(0)),
+     recycle_count:3,recycle_oversize_locator:true,
+    });
+    let tight_mem_coord=Arc::new(BrowseObserveCoordinator::new(BrowseSnapshotLimits{
+     max_bytes_per_snapshot:32*1024,max_total_bytes:64*1024,..BrowseSnapshotLimits::default()
+    })?);
+    let wg_m=tight_mem_coord.activate_workspace(owner,workspace)?;
+    let deg_mem=tight_mem_coord.execute(BrowseObserveRequest{
+     expected_control_generation:3,expected_revision:4,expected_split_revision:5,
+     workspace_generation:wg_m,snapshot_epoch:1,
+     command:BrowseObserveCommand::RecycleList{origin:RecycledGroupOrigin::Managed,cursor:None,limit:2,refresh:false},
+    },mem_prov as Arc<dyn BrowseObserveProvider>).await;
+    match deg_mem{
+     BrowseObserveDisposition::Observed{snapshot}=>{
+      assert_eq!(snapshot["snapshot_cached"],false);
+      assert_eq!(snapshot["truncated"],true);
+      assert_eq!(snapshot["degraded_reason"],serde_json::to_value(BrowseDegradedReason::MemoryCapExceeded)?);
+      assert!(snapshot["next_cursor"].is_null());
+      assert_eq!(tight_mem_coord.stats_snapshot().recycle_bytes,0);
+     }
+     other=>anyhow::bail!("expected recycle memory-cap degraded snapshot, got {other:?}"),
+    }
+    Ok::<(),anyhow::Error>(())
+   }).await.context("named pipe browse observe test timed out")?
+  })?;
+
+  // Dropping the server shuts down the coordinator and frees 100% of retained cache bytes.
+  drop(server);
+  let final_stats=coord.stats_snapshot();
+  assert_eq!(final_stats.history_bytes,0);
+  assert_eq!(final_stats.recycle_bytes,0);
+  assert_eq!(final_stats.recycle_status_bytes,0);
   Ok(())
  }
 }

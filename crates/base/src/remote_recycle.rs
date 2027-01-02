@@ -396,6 +396,34 @@ pub enum RecyclePurgeSelection{All,Group{group_op:String}}
 pub struct RecyclePurgePreview{pub groups:usize,pub members:usize,pub stored_bytes:Option<u64>,pub digest:String}
 pub struct RecycleGroupInventory{scope:[u8;32],owner:[u8;32],sequence:u64,origin:RecycledGroupOrigin,records:Vec<RecycledGroupRecord>}
 impl RecycleGroupInventory{
+ /// Actual retained heap extent: nested vectors and every owned string;
+ /// spare capacities must count even when the visible page is very small.
+ pub fn retained_metadata_extent(&self)->(usize,usize){
+  use crate::remote_history::{HistoryGroupLocation,HistoryGroupMember,HistoryGroupReceipt};
+  let mut total=self.records.capacity().saturating_mul(std::mem::size_of::<RecycledGroupRecord>());
+  for r in &self.records{
+   total=total.saturating_add(r.group_op.capacity())
+       .saturating_add(r.plan.members.capacity().saturating_mul(std::mem::size_of::<HistoryGroupMember>()))
+       .saturating_add(r.receipts.capacity().saturating_mul(std::mem::size_of::<HistoryGroupReceipt>()));
+   for m in &r.plan.members{
+    match m{
+     HistoryGroupMember::Current(v)=>for x in [&v.relative,&v.object_id,&v.object_version]{total=total.saturating_add(x.capacity());},
+     HistoryGroupMember::Archived(v)=>for x in [&v.original_relative,&v.archive_relative,&v.object_id,&v.object_version]{total=total.saturating_add(x.capacity());},
+    }
+   }
+   for r in &r.receipts{
+    for x in [&r.source_id,&r.source_version]{total=total.saturating_add(x.capacity());}
+    match &r.location{
+     HistoryGroupLocation::Recycled{locator,object_id,object_version}=>for x in [locator,object_id,object_version]{total=total.saturating_add(x.capacity());},
+     HistoryGroupLocation::Restored{relative,object_id,object_version,..}=>for x in [relative,object_id,object_version]{total=total.saturating_add(x.capacity());},
+     HistoryGroupLocation::PermanentlyAbsent=>{}
+    }
+   }
+  }
+  (self.records.len(),total)
+ }
+}
+impl RecycleGroupInventory{
  /// Caller must have independently observed actual exact receipts, not
  /// merely read metadata. Native receipts can be complete for CS-owned index
  /// only; never assert full provider system trash enumeration.
@@ -502,6 +530,34 @@ mod group_alias_tests{
   let inv=RecycleGroupInventory::from_complete_observation(scope,owner,2,managed,vec![make(3,"one",managed),make(4,"two",managed)],true)?;
   assert_eq!(inv.retention_excess(RecycleRetention{days:None,max_bytes:Some(10)},10000)?[0].plan.logical_id,[3;32]);
   assert_eq!(inv.retention_preview(RecycleRetention::default(),10000)?.groups,0);
+  Ok(())
+ }
+ #[test]fn recycle_retained_metadata_extent_charges_spare_vec_and_string_capacity()->anyhow::Result<()>{
+  let scope=[1;32];let owner=[2;32];let managed=RecycledGroupOrigin::Managed;
+  let mut recs=Vec::with_capacity(32);
+  let mut group_op=String::with_capacity(512);group_op.push_str(&format!("{:032x}",1u8));
+  let mut locator=String::with_capacity(4096);locator.push_str("managed-loc-1");
+  let mut members=Vec::with_capacity(16);
+  members.push(HistoryGroupMember::Current(CurrentFileVersion{
+   logical_id:[1;32],relative:"a.txt".into(),object_id:"s1".into(),object_version:"v1".into(),stored_bytes:Some(10),
+  }));
+  let mut receipts=Vec::with_capacity(16);
+  receipts.push(HistoryGroupReceipt{
+   action:HistoryGroupAction::Recycle,source_id:"s1".into(),source_version:"v1".into(),
+   location:HistoryGroupLocation::Recycled{locator,object_id:"t1".into(),object_version:"v2".into()},proof:[8;32],
+  });
+  recs.push(RecycledGroupRecord{
+   group_op,origin:managed,confirmed_unix_ms:1001,
+   plan:HistoryDeleteGroup{scope,owner,logical_id:[1;32],inventory_sequence:1,kind:GroupDeleteKind::Recycle,members},
+   receipts,
+  });
+  let inv=RecycleGroupInventory::from_complete_observation(scope,owner,1,managed,recs,true)?;
+  let (count,bytes)=inv.retained_metadata_extent();
+  assert_eq!(count,1);
+  assert!(bytes>=32*std::mem::size_of::<RecycledGroupRecord>()
+   +16*std::mem::size_of::<HistoryGroupMember>()
+   +16*std::mem::size_of::<HistoryGroupReceipt>()
+   +512+4096);
   Ok(())
  }
 }
