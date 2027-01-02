@@ -412,48 +412,40 @@ pub fn shannon_entropy_bits(sample: &[u8]) -> f64 {
     entropy
 }
 
-fn read_sample_slice(file: &File, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<()> {
-    let mut reader = payload::Reader::new(file, offset)?;
-    let start = out.len();
-    out.resize(start + len, 0);
-    let got = read_full(&mut reader, &mut out[start..])?;
-    out.truncate(start + got);
-    Ok(())
+fn read_sample_slice<R:Read>(mut reader:R,len:usize,out:&mut Vec<u8>)->Result<()> {
+    let start=out.len();out.resize(start+len,0);
+    let got=read_full(&mut reader,&mut out[start..])?;
+    out.truncate(start+got);Ok(())
 }
-
-/// Sample up to 64 KiB of `file` via IOCP (head 32 KiB + mid 16 KiB + tail 16 KiB)
-/// and return its Shannon entropy in bits/byte.
-pub fn sample_file_entropy(file: &File, file_len: u64) -> Result<f64> {
-    if file_len == 0 {
-        return Ok(0.0);
-    }
-    let mut sample = Vec::with_capacity((file_len as usize).min(64 * 1024));
-    if file_len <= 64 * 1024 {
-        read_sample_slice(file, 0, file_len as usize, &mut sample)?;
-    } else {
-        read_sample_slice(file, 0, 32 * 1024, &mut sample)?;
-        let mid = (file_len / 2).saturating_sub(8 * 1024);
-        read_sample_slice(file, mid, 16 * 1024, &mut sample)?;
-        let tail = file_len.saturating_sub(16 * 1024);
-        read_sample_slice(file, tail, 16 * 1024, &mut sample)?;
+/// Same bounded sampling geometry for an actual already-held positional
+/// source. Offset openers must supply independent readers, never seek a
+/// shared mutable cursor or reopen an exclusively-held native name.
+pub(crate) fn sample_positional_entropy<R:Read>(file_len:u64,mut open:impl FnMut(u64)->Result<R>)->Result<f64>{
+    if file_len==0{return Ok(0.0)}
+    let mut sample=Vec::with_capacity((file_len as usize).min(64*1024));
+    if file_len<=64*1024{
+        read_sample_slice(open(0)?,file_len as usize,&mut sample)?;
+    }else{
+        read_sample_slice(open(0)?,32*1024,&mut sample)?;
+        read_sample_slice(open((file_len/2).saturating_sub(8*1024))?,16*1024,&mut sample)?;
+        read_sample_slice(open(file_len.saturating_sub(16*1024))?,16*1024,&mut sample)?;
     }
     Ok(shannon_entropy_bits(&sample))
+}
+/// Sample up to 64 KiB of an ordinary native file using the existing
+/// platform-selected positional reader. No extra file open or allocation.
+pub fn sample_file_entropy(file:&File,file_len:u64)->Result<f64>{
+    sample_positional_entropy(file_len,|offset|Ok(payload::Reader::new(file,offset)?))
+}
+pub(crate) fn should_attempt_compression_for_positional<R:Read>(relative_path:Option<&str>,file_len:u64,open:impl FnMut(u64)->Result<R>)->Result<bool>{
+    if relative_path.is_some_and(is_high_entropy_extension)||file_len<COMPRESS_MIN_BYTES{return Ok(false)}
+    Ok(sample_positional_entropy(file_len,open)?<=SHANNON_ENTROPY_MAX_BITS)
 }
 
 /// Return true only if `file` is NOT blacklisted, is at least `COMPRESS_MIN_BYTES`,
 /// and has sampled Shannon entropy `<= SHANNON_ENTROPY_MAX_BITS`.
-pub fn should_attempt_compression_for_file(
-    relative_path: Option<&str>,
-    file: &File,
-    file_len: u64,
-) -> Result<bool> {
-    if relative_path.is_some_and(is_high_entropy_extension) {
-        return Ok(false);
-    }
-    if file_len < COMPRESS_MIN_BYTES {
-        return Ok(false);
-    }
-    Ok(sample_file_entropy(file, file_len)? <= SHANNON_ENTROPY_MAX_BITS)
+pub fn should_attempt_compression_for_file(relative_path:Option<&str>,file:&File,file_len:u64)->Result<bool>{
+    should_attempt_compression_for_positional(relative_path,file_len,|offset|Ok(payload::Reader::new(file,offset)?))
 }
 
 /// In-memory counterpart to [`should_attempt_compression_for_file`].

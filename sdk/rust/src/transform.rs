@@ -1197,12 +1197,22 @@ impl TransformV2 {
         &self, relative_path:Option<&str>, plain_len:u64, expected_plain_blake3:&str,
         open:impl Fn()->Result<File>+Send+Sync+'static,
     )->Result<Option<StreamingUploadPlan>>{
-        self.engine.plan_streaming_upload(relative_path,plain_len,expected_plain_blake3,std::sync::Arc::new(open))
+        self.engine.plan_streaming_upload(relative_path,plain_len,expected_plain_blake3,PlanStreamOpener::File(std::sync::Arc::new(open)))
+    }
+    /// Same adaptive wire plan for an actual exclusively-held ingress or
+    /// other positional reader factory. Never reopens the protected name.
+    /// The caller validates native source identity and exact extent at each
+    /// open and retains ownership until the verified final sink settles.
+    /// Every complete pass independently verifies plaintext BLAKE3/EOF.
+    #[doc(hidden)]
+    pub fn plan_streaming_upload_held(&self,relative_path:Option<&str>,plain_len:u64,expected_plain_blake3:&str,
+        open_at:impl Fn(u64)->Result<Box<dyn Read+Send>>+Send+Sync+'static)->Result<Option<StreamingUploadPlan>>{
+        self.engine.plan_streaming_upload(relative_path,plain_len,expected_plain_blake3,PlanStreamOpener::Held(std::sync::Arc::new(open_at)))
     }
     /// Explicit controlled policy (not adaptive): always use the configured
     /// codec, even for incompressible input. No change to the envelope format.
     pub fn plan_streaming_upload_exact(&self,plain_len:u64,expected_plain_blake3:&str,open:impl Fn()->Result<File>+Send+Sync+'static)->Result<Option<StreamingUploadPlan>>{
-        self.engine.plan_streaming_upload_mode(None,plain_len,expected_plain_blake3,std::sync::Arc::new(open),false)
+        self.engine.plan_streaming_upload_mode(None,plain_len,expected_plain_blake3,PlanStreamOpener::File(std::sync::Arc::new(open)),false)
     }
     /// Bounded generated metadata (e.g. link projection), not a user file.
     /// Produces the final tiny wire object directly in memory without staging.
@@ -1231,9 +1241,14 @@ pub(crate) struct TransformEngine{compress:CompressModeV2,level:u32,crypt:Option
 // This upload API is additive: legacy callers retain their exact API/format.
 // Neither preparation nor consumption of the new plan creates a payload file.
 pub(crate) type StreamOpener=std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>;
+#[derive(Clone)]
+enum PlanStreamOpener{
+    File(std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>),
+    Held(std::sync::Arc<dyn Fn(u64)->Result<Box<dyn Read+Send>>+Send+Sync>),
+}
 type UploadReader=Box<dyn Read+Send>;
 pub struct StreamingUploadPlan{
-    open:StreamOpener, plain_len:u64, digest:blake3::Hash,
+    open:PlanStreamOpener, plain_len:u64, digest:blake3::Hash,
     compression:CompressModeV2, level:u32, crypt:Option<RcloneCrypt>,
     precrypt_len:u64, len:u64, tag:&'static str,
 }
@@ -1367,8 +1382,8 @@ fn logical_source_changed()->std::io::Error{cloudsync_transfer_io::source::Uploa
 /// Check the bytes that actually flow into the encoder; metadata checks alone
 /// cannot prove a concurrently edited file's content. Never yield success at
 /// EOF until exact expected count and digest have been verified.
-struct ExactPlainReader{inner:payload::Reader,remaining:u64,digest:blake3::Hash,hash:blake3::Hasher,finished:bool,failed:bool}
-impl Read for ExactPlainReader{
+struct ExactPlainReader<R>{inner:R,remaining:u64,digest:blake3::Hash,hash:blake3::Hasher,finished:bool,failed:bool}
+impl<R:Read> Read for ExactPlainReader<R>{
     fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
         if out.is_empty(){return Ok(0)}
         if self.failed{return Err(stream_error("upload source already failed"))}
@@ -1388,9 +1403,15 @@ impl Read for ExactPlainReader{
         if result.is_err(){self.failed=true}result
     }
 }
-fn plain_reader(open:&StreamOpener,len:u64,digest:blake3::Hash)->Result<UploadReader>{
-    let f=open()?;if f.metadata()?.len()!=len{return Err(cloudsync_transfer_io::source::UploadSourceError::Changed.into())}
-    Ok(Box::new(ExactPlainReader{inner:payload::Reader::new(&f,0)?,remaining:len,digest,hash:blake3::Hasher::new(),finished:false,failed:false}))
+fn plain_reader(open:&PlanStreamOpener,len:u64,digest:blake3::Hash)->Result<UploadReader>{
+    fn exact<R:Read+Send+'static>(inner:R,len:u64,digest:blake3::Hash)->UploadReader{
+        Box::new(ExactPlainReader{inner,remaining:len,digest,hash:blake3::Hasher::new(),finished:false,failed:false})
+    }
+    match open{
+        PlanStreamOpener::File(open)=>{let f=open()?;if f.metadata()?.len()!=len{return Err(cloudsync_transfer_io::source::UploadSourceError::Changed.into())}
+            Ok(exact(payload::Reader::new(&f,0)?,len,digest))},
+        PlanStreamOpener::Held(open)=>Ok(exact(open(0)?,len,digest)),
+    }
 }
 
 // The gzip framing is identical to gzip_compress: bounded 1MiB independent
@@ -1428,7 +1449,7 @@ impl Read for ZstdUploadReader{
         }
     }
 }
-fn stream_compressed(open:&StreamOpener,len:u64,digest:blake3::Hash,mode:CompressModeV2,level:u32)->Result<UploadReader>{
+fn stream_compressed(open:&PlanStreamOpener,len:u64,digest:blake3::Hash,mode:CompressModeV2,level:u32)->Result<UploadReader>{
     let plain=plain_reader(open,len,digest)?;
     let body:UploadReader=match mode{
         CompressModeV2::Off=>return Ok(plain),
@@ -1632,17 +1653,19 @@ impl TransformEngine{
             writer.finish()
         }else{write_known_compression(self.compress,self.level,input,len,output)}
     }
-    pub(crate) fn plan_streaming_upload(&self,path:Option<&str>,plain_len:u64,expected:&str,open:StreamOpener)->Result<Option<StreamingUploadPlan>>{
+    pub(crate) fn plan_streaming_upload(&self,path:Option<&str>,plain_len:u64,expected:&str,open:PlanStreamOpener)->Result<Option<StreamingUploadPlan>>{
         self.plan_streaming_upload_mode(path,plain_len,expected,open,true)
     }
-    fn plan_streaming_upload_mode(&self,path:Option<&str>,plain_len:u64,expected:&str,open:StreamOpener,adaptive:bool)->Result<Option<StreamingUploadPlan>>{
+    fn plan_streaming_upload_mode(&self,path:Option<&str>,plain_len:u64,expected:&str,open:PlanStreamOpener,adaptive:bool)->Result<Option<StreamingUploadPlan>>{
         if !self.active(){return Ok(None)}
         let digest=blake3::Hash::from_hex(expected).context("invalid expected upload BLAKE3")?;
         let mut mode=CompressModeV2::Off;let mut len=plain_len;
         if self.compress!=CompressModeV2::Off{
-            let f=open()?;ensure!(f.metadata()?.len()==plain_len,"upload source size changed");
-            if !adaptive||should_attempt_compression_for_file(path,&f,plain_len)?{
-                drop(f);
+            let attempt=match &open{
+                PlanStreamOpener::File(open)=>{let f=open()?;ensure!(f.metadata()?.len()==plain_len,"upload source size changed");!adaptive||should_attempt_compression_for_file(path,&f,plain_len)?},
+                PlanStreamOpener::Held(open)=>!adaptive||should_attempt_compression_for_positional(path,plain_len,|offset|open(offset))?,
+            };
+            if attempt{
                 let mut reader=stream_compressed(&open,plain_len,digest,self.compress,self.level)?;
                 let compressed=std::io::copy(&mut reader,&mut std::io::sink())?;
                 if !adaptive||(compressed<plain_len&&(compressed as f64)<=plain_len as f64*COMPRESS_MAX_RATIO){mode=self.compress;len=compressed;}
@@ -1816,7 +1839,7 @@ impl TransformEngine{
         stable.verify_consumed_content(ContentProofMode::ExpectedContentDigest(actual.digest()),actual)?;
         let digest=blake3::Hash::from_bytes(actual.digest().blake3).to_hex().to_string();
         let opener=stable.clone();
-        let Some(plan)=self.plan_streaming_upload(relative_path,len,&digest,std::sync::Arc::new(move||Ok(opener.open_reader()?)))? else{
+        let Some(plan)=self.plan_streaming_upload(relative_path,len,&digest,PlanStreamOpener::File(std::sync::Arc::new(move||Ok(opener.open_reader()?))))? else{
             stable.verify_no_body_content(actual.digest())?;return Ok(None);
         };
         let len=plan.wire_len();let tag=plan.codec();
@@ -2842,4 +2865,23 @@ mod gzip_complete_flush_tests{
         let mut clear=Vec::new();gzip_decompress(&old[..],&mut clear)?;assert_eq!(clear,data);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn actual_owned_positional_plan_reuses_shared_adaptive_codec_and_exact_logical_eof()->Result<()>{
+    use std::io::Read;
+    let plain:std::sync::Arc<[u8]>=vec![0x6au8;4*1024*1024].into();
+    let digest=blake3::hash(&plain).to_hex().to_string();
+    let tx=TransformV2::new(TransformConfigV2{compress:CompressModeV2::Zstd,encrypt:true,crypt_password:"fixture-positional".into(),..Default::default()})?;
+    let plan=tx.plan_streaming_upload_held(Some("fixture.bin"),plain.len() as u64,&digest,{
+        let plain=plain.clone();move|at|{let mut r=std::io::Cursor::new(plain.clone());r.set_position(at);Ok(Box::new(r))}
+    })?.context("compressible held fixture must transform")?;
+    assert_eq!(plan.codec(),"zstd+crypt");
+    let mut wire=Vec::new();plan.start()?.read_to_end(&mut wire)?;
+    let mut decoded=Vec::new();tx.decode_reader(wire.as_slice(),&mut decoded)?;assert_eq!(decoded.as_slice(),plain.as_ref());
+    let raw=TransformV2::new(TransformConfigV2{compress:CompressModeV2::Zstd,..Default::default()})?;
+    // A blacklisted extension declines compression before any body replay.
+    assert!(raw.plan_streaming_upload_held(Some("fixture.zip"),plain.len() as u64,&digest,|_|anyhow::bail!("blacklisted sample must not read"))?.is_none());
+    Ok(())
 }
