@@ -129,3 +129,6 @@
    ensure!(self.conn.execute("UPDATE remote_history_restore_projection SET phase=7,index_proof=?4 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=6 AND terminal=?5",params![hex(self.scope),hex(self.owner),ticket.plan.group_op,hex(index_proof),hex(ticket.terminal)])?==1,"local restore index CAS refused");Ok(())
   }
  }
+#[cfg(windows)]
+#[path="remote_history_restore_local.rs"]
+pub(crate) mod local;
