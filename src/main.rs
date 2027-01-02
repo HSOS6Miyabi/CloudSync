@@ -1210,6 +1210,13 @@ fn run()->Result<()>{
         if cloudsync::wps::startup::desktop_stop_requested()?{return Ok(())}
     }
 
+    // Before any workspace check: Windows hides placeholder marks from a process
+    // that has not asked for them, and the index inside the folder carries one.
+    if matches!(&a.command,Command::Wps{..}){
+        use cloudsync::wps::startup::{self,Stage};
+        startup::step(Stage::Environment,cloudsync::cloud::expose_placeholders).map_err(startup::report_failure)?;
+    }else{cloudsync::cloud::expose_placeholders()?;}
+
     // The first registered-family runtime layer is Restic. Other adapters
     // gain the same explicit flags only with their actual owned entrypoints.
     let (restic_config,native_restic_secret,restic_workspace_route)=if let Command::Restic{storage,command}=&a.command{
@@ -1816,10 +1823,6 @@ fn run()->Result<()>{
         ensure!(result.get("status").and_then(serde_json::Value::as_str)==Some("clear"),"machine removal is blocked; all owning users must disconnect first");
         return Ok(())
     }
-    if matches!(&a.command,Command::Wps{..}){
-        use cloudsync::wps::startup::{self,Stage};
-        startup::step(Stage::Environment,cloudsync::cloud::expose_placeholders).map_err(startup::report_failure)?;
-    }else{cloudsync::cloud::expose_placeholders()?;}
     #[cfg(windows)]
     if let Some(profile)=&a.desktop_profile{
         let target=match &a.command{
