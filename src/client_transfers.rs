@@ -398,6 +398,10 @@ impl Client {
         #[cfg(not(windows))]
         let _ = keep_history;
         check_watch_interrupt(interrupt)?;
+        // No unqualified Unix full-file replacement downloads: ordinary shared-UID
+        // namespaces cannot supply the atomic native target-identity authority.
+        #[cfg(unix)]
+        self.qualify_unix_client_replacement_hold(p, l, e)?;
         let mf = self.manifest(p, e)?;
         check_watch_interrupt(interrupt)?;
         #[cfg(windows)]
@@ -661,18 +665,14 @@ impl Client {
                 qualify_unix_in_place_retirement, UnixOverwriteHoldError,
                 UnixOverwriteQualification, UnixTargetIsolation,
             };
-            if std::env::var_os("CLOUDSYNC_CLIENT_REQUIRE_SINGLE_INODE").is_some()
-                || std::env::var_os("CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2").is_some()
-            {
-                if let UnixOverwriteQualification::Hold(reason) =
-                    qualify_unix_in_place_retirement(
-                        &self.w,
-                        p,
-                        l,
-                        UnixTargetIsolation::OrdinarySharedUid,
-                    )?
-                {
+            match qualify_unix_in_place_retirement(
+                &self.w, p, l, UnixTargetIsolation::OrdinarySharedUid,
+            )? {
+                UnixOverwriteQualification::Hold(reason) => {
                     return Err(UnixOverwriteHoldError(reason).into());
+                }
+                UnixOverwriteQualification::Qualified { .. } => {
+                    anyhow::bail!("Unix client single-inode publication adapter not qualified; HOLD")
                 }
             }
         }
@@ -756,6 +756,12 @@ impl Client {
         }
         #[cfg(unix)]
         self.qualify_unix_client_replacement_hold(p, l, e)?;
+        // The only qualified Windows file-to-file replacement is the typed
+        // native token handled above. A legacy stage (including a CF fallback)
+        // is not authority to reintroduce independent full-history copies.
+        #[cfg(windows)]
+        ensure!(l.kind != "file" || e.kind != "file" || l.same(e),
+            "unqualified legacy client file replacement; HOLD without full-copy fallback");
         let op = Pending {
             apply: Apply {
                 path: p.into(),
@@ -1955,7 +1961,15 @@ mod out20_single_inode_tests {
                 assert_eq!(fs::read(&target)?, b"USR-u3");
                 assert_eq!(fs::read(&archive)?, b"old-u1");
                 assert_eq!(native_id_of(&archive)?, old_inode);
-                assert!(db.pending()?.is_some());
+                // Real production cold recovery must not use the generic competing
+                // settlement, acknowledge the edited inode, or clear the pending.
+                assert!(db.recover(&w).is_err());
+                assert_eq!(serde_json::to_string(&db.pending()?.context("native pending lost")?)?,
+                    serde_json::to_string(&pending_op)?);
+                assert!(crate::storage::list(&db, Some("unknown.bin"), None, 16)?.is_empty());
+                assert_eq!(fs::read(&target)?, b"USR-u3");
+                assert_eq!(fs::read(&archive)?, b"old-u1");
+                assert_eq!(native_id_of(&archive)?, old_inode);
                 let (_, _, still_phase) = native_client_replacement::load_prepared_basis_and_intent(
                     &w,
                     &op_id,

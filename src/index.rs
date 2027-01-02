@@ -1281,6 +1281,35 @@ impl Index{
             let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let(current_raw,_)=Self::pending_binding_at_finish(&t,&p,restore.as_ref())?;
             ensure!(current_raw==raw,"pending recovery journal changed before replay");
+            if restore.is_none()&&p.mutation.is_none(){
+                if p.apply.stage.starts_with(crate::history_id::NATIVE_CLIENT_REPLACEMENT_STAGE_PREFIX){
+                    // A durable native Client receipt is the only publication authority.
+                    // Neither a generic rollback copy nor competing-writer settlement
+                    // is permitted on any replay/held projection failure.
+                    #[cfg(windows)]
+                    {
+                        ensure!(crate::history_id::native_client_replacement_op(&p.apply.stage).is_some()
+                            &&p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&!p.apply.old.same(&p.apply.new),
+                            "invalid native Client replacement pending; HOLD");
+                        let(intent,receipt,_)=w.apply_native_client_replacement(&p.apply,&mut |_|Ok(()))?;
+                        let owner=||->Result<()>{w.require_exclusive_owner()?;w.verify()};
+                        let hold=intent.hold_projection_current(&receipt,w,&p.apply.old,&p.apply.new,&owner)?;
+                        ensure!(hold.current().same(&p.apply.new),"native Client projection differs; HOLD");
+                        t.commit()?;
+                        self.finish_pending(&p,Some(p.apply.new.clone()),w,None,Some(&raw))?;
+                        drop(hold);
+                        // Existing Phase 7 reconciliation handles exact index commit ->
+                        // Phase 8 separately, including a crash between these steps.
+                        return Ok(())
+                    }
+                    #[cfg(not(windows))]
+                    anyhow::bail!("native Client replacement pending is not qualified on this platform; HOLD");
+                }
+                if p.apply.old.kind=="file"&&p.apply.new.kind=="file"&&!p.apply.old.same(&p.apply.new)
+                    &&p.apply.stage==format!("download-{}",digest(format!("{}\0{}",p.apply.path,p.apply.new.hash).as_bytes())){
+                    anyhow::bail!("legacy Client replacement pending has no single-inode receipt; HOLD without full-copy replay");
+                }
+            }
             let applied={
                 #[cfg(windows)]
                 if let Some(q)=restore.as_ref(){
@@ -2767,4 +2796,33 @@ mod corrupt_index_tests{
         assert!(w.work.join(".tmpAbC123").exists());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_client_replacement_recovery_holds_without_copy_or_settlement()->Result<()>{
+    // Both a still-live source and an already-retired original must be retained
+    // byte-for-byte along with the unqualified legacy pending/stage.
+    for retired in [false,true]{
+        let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?.join("root");
+        let state=tmp.path().canonicalize()?.join("state");std::fs::create_dir(&root)?;
+        let target=root.join("owned.bin");std::fs::write(&target,b"owned old bytes")?;
+        let w=Workspace::open(&root,&state)?;let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        let old=w.inspect("owned.bin",None,true)?;let new=manifest(&b"owned new bytes"[..])?.entry();
+        let stage=format!("download-{}",digest(format!("owned.bin\0{}",new.hash).as_bytes()));
+        let backup=format!("retired-{}",new_id());let history_id=crate::history_id::independent_history_id(&backup).context("history ID")?;
+        let staged=w.work.join(&stage);let backed=w.work.join(&backup);let archive=w.work.join(format!("retired-{history_id}"));
+        std::fs::write(&staged,b"owned new bytes")?;
+        let p=Pending{apply:Apply{path:"owned.bin".into(),old,new,stage,backup},mutation:None};
+        db.prepare(&p)?;
+        if retired{std::fs::rename(&target,&backed)?;}
+        let err=db.recover(&w).expect_err("legacy Client replacement must HOLD");
+        assert!(format!("{err:#}").contains("legacy Client replacement pending"));
+        assert_eq!(serde_json::to_string(&db.pending()?.context("pending lost")?)?,serde_json::to_string(&p)?);
+        assert_eq!(std::fs::read(&staged)?,b"owned new bytes");assert!(!archive.exists());
+        if retired{assert!(!target.exists());assert_eq!(std::fs::read(&backed)?,b"owned old bytes");}
+        else{assert_eq!(std::fs::read(&target)?,b"owned old bytes");assert!(!backed.exists());}
+        assert!(crate::storage::list(&db,Some("owned.bin"),None,16)?.is_empty());
+    }
+    Ok(())
 }
