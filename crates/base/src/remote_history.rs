@@ -656,3 +656,38 @@ mod tests{
   assert!(!status(HistoryFamily::CloudSync,ProviderHistory::Unsupported,[4;32],Some(&proof),true).enabled);Ok(())
  }
 }
+
+#[cfg(test)]
+mod owned_version_presentation_tests {
+ use super::*;
+ fn version(id:u8,name:&str,unix_ms:u64)->ArchivedVersion{
+  ArchivedVersion{logical_id:[id;32],original_relative:name.into(),archive_relative:archive_path(name,unix_ms).unwrap(),unix_ms,
+   object_id:format!("provider-id-{id}-{unix_ms}"),object_version:format!("opaque-generation-{id}-{unix_ms}"),stored_bytes:Some(10+unix_ms)}
+ }
+ #[test]
+ fn exact_logical_version_metadata_complete_cursor_and_stale_reject(){
+  let records=vec![version(2,"b.bin",2),version(1,"a.bin",1),version(1,"a.bin",3)];
+  let a=HistoryInventory::from_complete_observation([4;32],[5;32],1,records.clone(),true).unwrap();
+  let p=a.list_versions(None,None,1).unwrap();assert!(p.complete_owned_inventory);
+  assert_eq!(p.rows[0].logical_id,blake3::Hash::from_bytes([1;32]).to_hex().to_string());
+  assert_eq!(p.rows[0].stored_bytes,Some(11));
+  let token=p.rows[0].version_token.clone();
+  assert_eq!(a.preview_version([1;32],&token).unwrap(),p.rows[0]);
+  assert!(a.preview_version([2;32],&token).is_err());
+  assert!(!serde_json::to_string(&p).unwrap().contains("provider-id"));
+  let cursor=p.next_cursor.as_deref().unwrap();
+  assert_eq!(a.list_versions(None,Some(cursor),1).unwrap().rows[0].unix_ms,3);
+  assert!(a.list_versions(Some([1;32]),Some(cursor),1).is_err());
+  assert!(a.list_versions(Some([9;32]),None,1).is_err());
+  assert!(a.list_versions(None,None,33).is_err());
+  let changed=HistoryInventory::from_complete_observation([4;32],[5;32],2,records.clone(),true).unwrap();
+  assert!(changed.list_versions(None,Some(cursor),1).is_err());
+  assert_eq!(changed.preview_version([1;32],&token).unwrap(),p.rows[0]);
+  let mut changed_record=records;changed_record[1].object_version="different actual generation".into();
+  let changed=HistoryInventory::from_complete_observation([4;32],[5;32],3,changed_record,true).unwrap();
+  assert!(changed.preview_version([1;32],&token).is_err());
+  assert!(HistoryInventory::from_complete_observation([4;32],[5;32],1,vec![],false).is_err());
+  let empty=HistoryInventory::from_complete_observation([4;32],[5;32],4,vec![],true).unwrap().list_versions(None,None,32).unwrap();
+  assert!(empty.rows.is_empty()&&empty.next_cursor.is_none()&&empty.complete_owned_inventory);
+ }
+}
