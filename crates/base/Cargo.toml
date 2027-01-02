@@ -60,3 +60,4 @@ tempfile.workspace = true
 [build-dependencies]
 cc = "1"
 blake3 = "1.8"
+tempfile.workspace = true

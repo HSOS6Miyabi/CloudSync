@@ -88,7 +88,7 @@ runs:
       if: inputs.warm != 'true' && runner.os == 'Windows'
       shell: bash
       run: |
-        sources=$({ git ls-files -s -- native windows/modern_dialog.h crates/base/build.rs; echo "$ImageVersion"; } | git hash-object --stdin | cut -c1-12)
+        sources=$({ git ls-files -s -- native windows/modern_dialog.h crates/base/build.rs crates/base/native_archive_cache.rs; echo "$ImageVersion"; } | git hash-object --stdin | cut -c1-12)
         key='${{ steps.key.outputs.prefix }}'
         echo "key=native-${key#deps-}$sources" >> "$GITHUB_OUTPUT"
         echo "CLOUDSYNC_NATIVE_CACHE=$(cygpath -w "$GITHUB_WORKSPACE/target/native-cache")" >> "$GITHUB_ENV"

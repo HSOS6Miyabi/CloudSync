@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::ffi::OsStr;
+mod native_archive_cache;
 
 fn framed(h:&mut blake3::Hasher,bytes:&[u8]){
     h.update(&(bytes.len() as u64).to_le_bytes());
@@ -87,16 +88,16 @@ fn archive_up_to_date(out_dir:&Path,lib_name:&str,key:&str)->bool{
         _=>false,
     }
 }
-fn write_native_stamp(out_dir:&Path,lib_name:&str,key:&str){
-    let Some(digest)=archive_digest(out_dir,lib_name) else{return};
+fn write_native_stamp(out_dir:&Path,lib_name:&str,key:&str)->Option<String>{
+    let digest=archive_digest(out_dir,lib_name)?;
     // Written only after successful compilation. A missing or torn receipt
     // causes a safe rebuild next time, never reuse by mtime.
-    let _=std::fs::write(native_stamp(out_dir,lib_name),format!("{key} {digest}\n"));
+    std::fs::write(native_stamp(out_dir,lib_name),format!("{key} {digest}\n")).ok()?;
+    Some(digest)
 }
-/// CI keeps finished archives between machines in this directory. The name holds
-/// the key of every input, so a file of other sources or tools is never found.
+/// Optional trusted native cache. Bare legacy archives are not receipts.
 fn shared_archive(lib_name:&str,key:&str)->Option<PathBuf>{
-    std::env::var_os("CLOUDSYNC_NATIVE_CACHE").map(|dir|PathBuf::from(dir).join(format!("{lib_name}-{key}.lib")))
+    std::env::var_os("CLOUDSYNC_NATIVE_CACHE").map(|dir|PathBuf::from(dir).join(format!("{lib_name}-{key}.archive-v2")))
 }
 fn base_build() -> cc::Build {
     let mut build = cc::Build::new();
@@ -139,6 +140,7 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
     all_inputs.extend_from_slice(sources);
     all_inputs.extend_from_slice(deps);
     all_inputs.push("build.rs");
+    all_inputs.push("native_archive_cache.rs");
     for input in &all_inputs {
         println!("cargo:rerun-if-changed={input}");
     }
@@ -148,12 +150,18 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
     }
     let key=native_input_key(&build,lib_name,&all_inputs);
     let shared=key.as_deref().and_then(|key|shared_archive(lib_name,key));
-    if let (Some(key),Some(shared))=(key.as_deref(),shared.as_deref()){
-        if shared.is_file()&&std::fs::copy(shared,out_dir.join(format!("{lib_name}.lib"))).is_ok(){
-            write_native_stamp(out_dir,lib_name,key);
+    let mut ready=key.as_deref().is_some_and(|key|archive_up_to_date(out_dir,lib_name,key));
+    if !ready {
+        if let (Some(key),Some(shared))=(key.as_deref(),shared.as_deref()){
+            if let Ok(digest)=native_archive_cache::restore(shared,&out_dir.join(format!("{lib_name}.lib")),key){
+                // Preserve the producer's verified receipt, never self-stamp
+                // the contents of an unqualified shared file.
+                ready=std::fs::write(native_stamp(out_dir,lib_name),format!("{key} {digest}\n")).is_ok()
+                    &&archive_up_to_date(out_dir,lib_name,key);
+            }
         }
     }
-    if key.as_deref().is_some_and(|key|archive_up_to_date(out_dir,lib_name,key)) {
+    if ready {
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static={lib_name}");
         return;
@@ -165,10 +173,12 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
         // fence the inputs after compilation before publishing its receipt.
         assert_eq!(native_input_key(&build,lib_name,&all_inputs).as_deref(),Some(key),
             "native inputs changed during compilation of {lib_name}; rerun the build");
-        write_native_stamp(out_dir,lib_name,key);
-        if let (Some(shared),Some(archive))=(shared,archive_path(out_dir,lib_name)){
-            let _=shared.parent().map(std::fs::create_dir_all);
-            let _=std::fs::copy(archive,shared);
+        if let Some(digest)=write_native_stamp(out_dir,lib_name,key){
+            if let (Some(shared),Some(archive))=(shared,archive_path(out_dir,lib_name)){
+                // A finished one-file artifact+receipt is published without
+                // replacing an incumbent. An unavailable cache is just a miss.
+                let _=native_archive_cache::publish(&shared,&archive,key,&digest);
+            }
         }
     }
 }
@@ -201,6 +211,7 @@ fn native_blake3() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CLOUDSYNC_NATIVE_CACHE");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
 
