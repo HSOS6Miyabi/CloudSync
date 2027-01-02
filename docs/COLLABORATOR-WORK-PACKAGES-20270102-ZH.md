@@ -1,0 +1,116 @@
+# CloudSync 同级协作工作包与任务账本（2027-01-02）
+
+仓库：[HSOS6Miyabi/CloudSync](https://github.com/HSOS6Miyabi/CloudSync) · 主线：`main`。编制依据：2027-01-02 12:30 时点源码 `c306376270b37714d7cf3cdbd1e88eb5ac1ba65e`；主线持续推进，执行前请核对更新后的实际代码、文档、提交与测试，不把旧候选当成当前缺陷。
+
+## 0. 协作授权（用户已明确）
+
+**本包面向同级开发协作者，不是只读评审或代写补丁。** Dot、Codex GPT、Antigravity Gemini 的协作者具有同等任务交付权限；可以自主实施、测试、直接提交并推送主库 main、更新本账本并标记任务完成。无需等待 Dot 的二次审批、代合并或代验收；不创建分支，不强推，不中断已运行的 CI，不覆盖他人的未提交修改。每个小的有意义进展，实际编译通过即提交 `[skip ci]` 推送，功能未全闭合亦可分段提交。冲突按语义合并；不引入领取锁或把领取变成排他权。
+
+如果在执行时发现另一位已真实完成同一项，直接核查其证据、更新条目，不重新造轮子。如只完成子项，明确标记部分完成。**完成状态由实际实施者直接写入主库本表**，同时填入 commit、平台/环境、测试命令与通过证据；不需要指定负责人签字。源码、编译、模拟 fixture、真实 OS/协议验收必须区分。未经实测的能力仍 HOLD；不能用文档、空跑、弱化安全或假装 provider 支持冒充完成。
+
+遵守根 [AGENTS.md](../AGENTS.md) 与专项文档：CloudSync 的 P0 无整文件二次复制（包括前处理）、不干扰源文件正常打开、默认 BLAKE3 / keyed BLAKE3、仅协议强制或显式兼容才用旧摘要、避免重复哈希；必要独立落盘/重开/发布读回不可省。公共中间层处理策略和事务，驱动只报告能力并提供原语；平台执行层编译期静态分派，Windows 快路径不增加开销。所有新测试使用自己拥有的临时数据/账户范围；禁止读取真实用户文件、凭据或私自修改部署。必要真实供应商能力用已授权的隔离测试账户，不得自行获取账户。
+
+## 1. 可独立领取并闭合的任务清单
+| ID | 优先级 | 完整交付目标 | 状态 | 完成提交 / 验收证据 |
+|---|---|---|---|---|
+| OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | OPEN | — |
+| OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | OPEN | — |
+| OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | OPEN | — |
+| OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | OPEN | — |
+| OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | OPEN | — |
+| OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | OPEN | — |
+| OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | OPEN | — |
+| OUT-07 | P1 | 跨存储驱动下载与前处理哈希/重复复制收尾，完整组合实测 | OPEN | — |
+
+建议多人并行：01A/01B 是同一主题的两个子包；02、03、04、05、06、07 可独立推进。04 的实际物理 GC 依赖已经具备精确对象版本与引用闭包的驱动，非必依赖 WPS 03；05 仅采用实际供应商原语。任意任务若现有 provider 固有限制无法支持完整变更，应提交真实可用子项和明确能力限制，不伪造功能；未满足验收项标记 PARTIAL/HOLD、注明原因及可进一步工作，不能一律 DONE。
+
+## OUT-01A、OUT-01B：Unix Native Server 单阶段无复制
+
+### 真实问题和实现入口
+上游 `e4d0321210eef8380bfb1dd46065786574e61221` 为恢复非 Windows 上传恢复完整 `publish-<id>` 临时副本；`src/server.rs::prepare_independent_upload_publish` 处需要替换。已有目标替换/删除历史可能在 `crates/base/src/model.rs::apply_inner` 经 `independent_history_copy` 复制旧文件。参考 [Server 单阶段设计](CS-SERVER-SINGLE-STAGE-UPLOAD-DESIGN-ZH.md)、[共享状态库](SERVER-UPLOAD-STATE-DB-V2-ZH.md)、[平台执行层](PLATFORM-EXECUTION-LAYER-ZH.md)。随交接包附五份 test-only 候选（共享 intent、Unix 持有 parent 的 no-clobber rename、actor、wiring R2、fixture），可以直接核验、修改、集成，无需原作者审批。WVM 未安装 WSL；Unix 真实运行请在独立 Linux/macOS 环境，不修改共享机器配置。
+
+### OUT-01A 完整交付
+- Linux 通过支持的 no-clobber 原生重命名、macOS 通过对应系统原语，从接收阶段的同卷 owned inode 原子发布到缺失目标；持有目录与对象身份、校验路径范围、持久化 intent、同步文件和父目录、完成和恢复只允许精确对象。不要给不存在的能力伪造 fallback。
+- 实际注册/启动流程接入，而非只让 isolated test 能运行；Windows 原有路径完全不变。保留传输及原有原生恢复兼容边界；不新增锁阻碍其他程序读取用户源。
+- Linux/macOS 各自运行真实 512 MiB 不可压缩 fixture，源/接收/最终 native inode、BLAKE3、阶段生命周期和每个实际文件可观测；除单个接收→最终对象外无完整 publish 临时副本。测试失败/重启、并发创建、同内容 foreign inode、替换目录、未知提交均不得覆盖或重放。
+
+### OUT-01B 完整交付
+- 已有目标与历史/删除用公共 durable intent + 确切原生身份原位退休/恢复，不能另复制旧文件；证明真实目标版本条件和实际操作系统写入隔离是否具备，不把 advisory lock、同 UID、路径 rename、CoW 当成原子身份 CAS。并发程序保留原有可访问性。
+- 在真实环境完成已有目标多次 512 MiB 覆盖和历史回读、删除入历史/回收、故障注入各阶段重启；无额外整文件副本；旧 native inode 与内容可验证、外部修改/替换必须保留并正确 HOLD。
+- 若目标平台无法在现有能力上同时满足安全与无副本，应给出原生能力资格与明确限制，不能默默继续旧 copy 路径称已完成；可独立提交安全的 01A，不阻塞。
+
+## OUT-02：Windows 安装器 repair 的未知证据保护
+
+### 已有证据
+`windows/installer/CloudSyncMachine.iss`（基于 1fda4558 的源码审计，最新行号以实际源码为准）旧 interactive fallback 先停止进程、删除注册和快捷方式（约 1104–1131），按 marker 名称保存 SID|name，后递归删除 ProgramData/CloudSync（1138–1157）；恢复固定 PENDING 字符串、吞异常、清除 backup（1249–1332），外层未检查 helper 真正执行/exit，且在恢复前开放 admission（1548–1563、1817–1833）。这是真实源码的数据丢失风险，未在用户机器运行或声称发生数据丢失。正常 native 同一 owner 的资格见 `windows/installer/Initialize-MachineRegistration.ps1` 234–252、290–304、443 附近。便携交接包附完整审计说明。
+
+### 交付与验收
+1. 机器权威存在或不明时，fallback 在首个可变动作前清晰 HOLD；正常 owned Probe/AcquireAdmission/BeginUpgrade 原地保全，严格区分不存在和访问失败。禁止以名称重建 unknown marker；不递归删除未知 store，不在检查之后误删并发出现内容；保留实际 bytes/native ID/ACL。
+2. Outer helper 生成、执行、exact exit、预期状态全部验证，失败不得开放 admission 或删除证据。避免再造备份/迁移协议；现有 native finalizer 只能清除实际有资格的空状态。
+3. 真实 Inno 编译、独立 PowerShell/NTFS fixture：未知叶、异常载荷、不可枚举、假的 SID、替身 native ID、竞态新目录、进程退出异常、真正空的 fresh path、已有 owner 升级各自验证。隔离环境保存原始证据和退出码；不运行真实用户机器 install/uninstall/repair 或触碰实际 ProgramData/HKLM（除另获明确授权）。不要与独立 marker SHA 清理混成一笔。
+
+## OUT-03：WPS 普通数据 Packing 接入共享层
+
+### 已核实的当前缺口
+`src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `src/immutable_pack.rs::PackStore`、`src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
+
+### 交付与验收
+- 抽取普通 Data 路径在公共 PackStore 中的目录索引、成员 range 读取/更新/删除、版本发布和生命周期。WPS 驱动仅负责真实 selected folder/account、authenticated head/manifest/object binding、严格 range 206/长度/B3、不可变对象传输原语；Data 成员读取可复用 `immutable_pack.rs::read_bound_data_record`、参考 `managed_packed_catalog_successor.rs::read_selected_packed_data`，不要使用 Preview reader。不下载整 pack 读取一个成员，不制作整源二次副本。
+- 先真实普通 sync/hydrate/read-only 组合可独立提交；有真实唯一 tip、并发两个 tip/未知版本回读与发布证明，才启用 writer。供应商若无可用强发布语义，writer/GC 保持明确禁用，不把 append-only 观察伪装成原子 CAS。包装/转码统一使用公共层，不新增 WPS 独有处理器。
+- 复用测试入口：`wps::remote_preview_pack` 的 `preview_upload_staging_moves_generated_pack_without_payload_copy`、`the_tip_resolves_packs_of_every_earlier_generation`；`wps::append_only_heads::tests::wps_append_only_heads_detect_concurrency_drift_and_no_rollback`；`wps::sync::management_metadata::tests::management_wps_ordinary_exact_folder_chain_and_leaf_version`。这些是入口和局部证据，不是 ordinary Data 生产通过。
+- 构建自有 HTTP/protocol fixture，两个独立客户端/同 owner 模拟、>=512 MiB 逻辑小文件语料，明文/压缩/加密组合，单成员选中范围≤4 MiB、无整包/整源复制，restart/foreign/duplicate/short range/unknown拒绝；涉及真实 WPS 强能力的主张必须有已授权真实隔离账户证据。UI 标注 Packing 实验性并按实际能力启用。
+
+## OUT-04：公共物理 Pack GC
+
+### 当前真实边界
+`src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
+
+### 交付与验收
+- 选择 Local 或确有条件操作的 S3 首个资格后端。现有 immutable_pack.rs 中 Local PackStore 是测试模块而非生产；可参考 Windows 真实 ordinary primitive `remote_history_transport/local.rs::purge_version` 与 `common_native_permanent_leaf_stale_refuses_unrelated_survives`，S3 才间接需实际 versioning/exact-version permanent delete 或可证的无版本条件，通用层维护 authenticated exact head/version/CAS、live/history/trash/retained/unknown 完整闭包、精确 owned permanent delete authorization、durable intent 和正向 absence 回读；未证明 provider 原语的能力 HOLD。不能以 S3 delete marker、普通 remove、account delete 或元数据不见冒充永久删除。
+- 无需重新打包或复制，只有没有任何引用且确实为本库拥有的完整 pack 才能物理回收。未知 head、pending、旧 schema 不可辨明、外部 scope 一律保留；每个永久删除必须符合用户明确的操作范围和 UI 确认（不使用实时用户数据测试）。
+- 现有入口：`pack_reference_lifecycle::{gc_keeps_reference_only_retained_generation_descriptor,lifecycle_group_changes_only_metadata_and_gc_respects_all_pins,singleton_replacement_encodes_only_new_member_and_preserves_old_pack_refs}` 与 `direct_s3_maintenance_tests::legacy_pack_reference_request_is_held_before_any_head_or_unlist`。新增真实 owned fixture：仅 dead pack 实际对象消失，所有 live/history/trash/unknown refs 对象不变；竞态新引用/重启/异主/伪收据/错误版本不得调用删除；验证请求、返回版本、真实文件/对象 census 与 durable receipt。
+
+## OUT-05：原生供应商回收站及历史/前处理组合
+
+### 当前真实边界与入口
+公共 `src/remote_recycle_transport.rs::RecycleTransport`、`remote_recycle_flow.rs`；已有本地组恢复和本地真实 inode 实测。Google Drive `crates/drives/src/google_drive/trash_observation.rs:29` 有 selected native prior-id parent metadata；`src/drive_owner_policy.rs:32/39` 仅能力广告，尚非完整 native transaction。OD deletedFacet、WPS `src/wps/recycle.rs:6` 的实际约束不能拿来授权 restore/purge。参考 [公共回收站](REMOTE-RECYCLE-PROCESSOR-ZH.md)、[历史](REMOTE-HISTORY-PROCESSOR-ZH.md)、[组合验收](PROCESSOR-INTERACTION-ACCEPTANCE-ZH.md)。
+
+### 完整交付
+- 同一公共面板和路由实现有证据的 native or CS-own 选择、浏览、预览、还原、永久删除/清空（限定 workspace scope）；原生能力不足时仍能选择 CS own，不能冒称 provider 执行了不支持的操作。
+- 配置/决策遵用户：native provider 默认可切 CS own；不支持默认关闭 CS own；版本控制可开关、可配置数量且旧版本可一键移除。历史+回收站组合删除当前与历史一起移动/恢复/永久清理。4s 可调快速消抖同名出现归为覆盖，native 只有第一层；仅 CS own+history 用 SQLite 3600s 可调近期删除表、过期 lookup 轮转不删数据组，明确 owner/group 后才继承原 ID。Packing 在 native recycle route 的成员不支持历史/回收站，只解除逻辑引用并由合格 GC 处理；CS own 的完整引用闭包保护版本。
+- 原生协议测试用隔离 A/B 两个工作区，同账户不同 scope；A 已鉴定的原生对象可按实际条件恢复/永久删除，B 一律不变；异常旧 origin、foreign ID、重复/未知操作、授权范围漂移时拒绝，禁止账户级 emptyTrash。若供应商仅支持只读库存则只读部分可独立交付，写能力保留 HOLD。
+- 现有 GD 测试 `selected_native_trash_member_requires_exact_direct_or_inherited_parent_chain`、`native_recycle_advertisement_cannot_authorize_workspace_empty_trash`；新增真实 provider 请求/响应和共同 UI 动作测试。明确 fixture 向真实账号资格的区别。
+
+## OUT-06：大目录历史/回收浏览的真 UI 与性能闭合
+
+### 真实基线
+本地 6000 项历史实测初次页约 43s，逐页重复约 40s，主要成本为完整 scope census；纯 bounded metadata snapshot 0d19748f 实测 6000/188 页约 418ms（元数据遍历部分，非真 NTFS 初次打开或 UI）。不把纯测试结果当作真用户端速度。真实 Packed 分页对比小幅改善，不能宣称巨大真实提速。入口 `src/remote_history_transport/local_history_page_scale_fixture.rs`、`crates/base/src/snapshot_policy.rs`、`windows/ordinary_history_page_ui.h`、`ordinary_history_page_controls.h`、`processor_history_panel.h`、`recycle_settings_page.h`。
+
+### 交付与验收
+- 公共有界 as-of metadata snapshot，owner/workspace/scope/epoch、cursor digest/TTL 与分页绑定，首轮只做确实必要的范围读取，后续页不重复 sweep；限制内存行数、释放或失效旧快照，超界使用明确有界退化方案。页面异步/可取消；切换工作区、刷新、快速调页或关闭 UI 后不得对旧窗口写入结果。禁止页面显示导致 payload 水合、后台同步路径额外读写。
+- 真正 WinUI 设置历史/回收页使用同一公共 snapshot；页面准确显示快照/刷新语义与 loading，不破坏所有写操作的最新实际 owner/版本确认。禁止拿快照给删除、覆盖授权。
+- 提供同输入同环境真实 NTFS 6000 项首屏、后续多页、重复刷新/取消、A→B workspace 夹击、权限/变更/丢失、低内存/超限的实测时间和 CPU/I/O/内存。至少 3～5 次基准，报告 median/p95、输入文件及机器信息；实际 UI 可见结果与日志独立验证。常规文件同步不应增加扫描、锁或哈希。
+
+## OUT-07：跨驱动下载及前处理完整性/复制审计收尾
+
+### 已知与剩余
+OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entry hash/modified/file_key），但随后独立完整扫描会再次读内容；在不能证实 unchanged generation 时必须保留完整扫描，不能弱化为单纯 mtime/size（编辑后恢复旧 mtime、活动 mmap 等）。同一传输/发布操作的中间重复计算应删除，最终有资格独立读回必须保留，已提交修复不重做。当前 WPS SDK 真实 5/5、OD/GD selected protocol hash 12/12，512 MiB 部分已过；不能推断所有驱动、所有变换与链路均已通过。正在进行的 Restic、WPS 生产和 active owner 变更由其他协作者同时推进，先查看最新 main。
+
+### 交付与验收
+- 从共同传输层到每种驱动列出真实字节域和摘要消费者：raw、压缩、加密、chunk、packing、历史、回收与 Serve，清理不必要 SHA/MD 和重复 B3/XXH3；既有协议强制 SHA1/MD5/QX/SHA256 按协议实际需要保留，不改外部 SDK/协议语义。默认没有无意义预读和整文件 source/wire spill。
+- 优先校验 Direct Local/S3/WebDAV/FTP 服务与 OD/GD、Server 的下载最终 inode、index receipt、独立回读、失败/取消/重开；必要时公共层保存已验证 B3/长度并沿路复用，不用旧mtime冒充当前内容。若已完成相同路径，以实际提交与验收销项即可。
+- 同一环境、相同 512 MiB 冷文件/小文件组合进行有/无变换实测，收集文件原生 ID、内容 B3/长度、真实 stage 文件 census、I/O 数与 CPU/wall；目录/只读打开不阻断普通上传，实际共享冲突/变更须延期/中止；不持有阻碍其他程序的源排他锁。模拟与真实 provider 资格分开；输出 per-driver/pass/fail/HOLD，缺项明确原因。
+- 对交叉功能新增真实组合回归：CloudSync family 下 compress/crypt（兼容 On/Off）、chunk、实验 packing、history/recycle（fast debounce 与 SQLite 次级窗口、native vs CS own）组合；不重加 Restic 私有变换；Windows 图标/设置能力与真实后端一致。至少覆盖正向、负向、重启、并发、错误版本、未确认结果。禁止在没有证据的情况下标记全体通过。
+
+## 2. 完成记录模板（直接修改本文件）
+
+在顶部表内把对应 ID 改为 DONE / PARTIAL / HOLD，附实际提交及证据位置；必要新增分项，不需要由 Dot 代确认。补充以下字段：
+
+- ID / status / date / 开发者（可选）：
+- main 提交 SHA（多段可列）： 
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+- 关键数据安全、性能、可用性证据（可公开且去敏；不要提交真实凭据、用户路径或数据）：
+- 尚未覆盖、失败的真实情况及后续变更：
+
+以实际主线提交和可核对证据为准。任务完成后无需额外批准，直接推进下一未完成项。
