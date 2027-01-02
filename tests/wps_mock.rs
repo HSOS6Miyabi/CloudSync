@@ -6294,14 +6294,15 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
         db.query_row("SELECT phase,source,outcome,projection FROM transfer_intent WHERE op=?1",[&old.0],
             |r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Option<String>>(3)?))).unwrap()
     };
-    let (phase,source,outcome,projection)=durable();
-    let source:Value=serde_json::from_slice(&source).unwrap();
-    let outcome:Value=serde_json::from_slice(&outcome).unwrap();
+    let (phase,source_raw,outcome_raw,projection)=durable();
+    let source:Value=serde_json::from_slice(&source_raw).unwrap();
+    let outcome:Value=serde_json::from_slice(&outcome_raw).unwrap();
     assert_eq!(phase,2,"actual durable positive response, not unknown");
     assert!(projection.is_none());
     assert_eq!(source["revision"]["id"],old.0);assert_eq!(source["revision"]["hash"],hash);
     assert_eq!(source["revision"]["size"],data.len() as u64);
-    assert_eq!(source["sha1"],digest);
+    assert_eq!(source["schema"],2);
+    assert!(source.get("sha1").is_none(),"new logical source must not retain a legacy SHA1");
     assert!(source["prior_baseline_b3"].is_null());
     let admitted=cloudsync_transfer_io::source::StableSource::open(&h.root.join(path)).unwrap();
     assert_eq!(source["native_generation"].as_str(),Some(admitted.generation_fingerprint().unwrap().as_str()));
@@ -6309,7 +6310,9 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     drop(admitted);
     assert_eq!(outcome["kind"],"positive-response");
     assert_eq!(outcome["file_id"],actual.id);assert_eq!(outcome["version"],actual.fver);
+    assert_eq!(outcome["size"],data.len() as u64);
     assert_eq!(outcome["stored_sha1"],digest);assert_eq!(outcome["codec"],"plain");
+    assert_eq!(h.server.commit_bodies()[prior_bodies]["sha1"],digest);
     assert_eq!((old.1,old.2,old.3.as_str(),old.4,old.5),(GROUP_ID,ROOT_ID,name,0,0));
     assert_eq!((old.8,old.9),(None,None));
     assert_eq!(old.6,hash);assert_eq!(old.7,data.len() as u64);
@@ -6321,7 +6324,9 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     let mut still_pending=open_fixed_owned_deletion_fixture(&h);
     assert!(still_pending.sync(false).is_err());
     drop(still_pending);
-    assert_eq!(pending(),old);assert_eq!(durable().0,2);
+    assert_eq!(pending(),old);
+    let (phase,source_after,outcome_after,projection_after)=durable();
+    assert_eq!(phase,2);assert_eq!(source_after,source_raw);assert_eq!(outcome_after,outcome_raw);assert!(projection_after.is_none());
     assert!(!baseline_rows(&h.state).contains_key(path));
     assert_eq!(h.server.commits().len(),prior_commits+1);
     assert_eq!(h.server.commit_bodies().len(),prior_bodies+1);
@@ -6334,9 +6339,10 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     assert_eq!(m.name.as_deref(),Some(name));assert_eq!(m.size,Some(data.len() as u64));
     assert_eq!(m.sha1.as_deref(),Some(""));assert_eq!(m.kind.as_deref(),Some("file"));assert_eq!(m.deleted,Some(false));
     let readback=tempfile::tempdir_in(h.temp.path()).unwrap();
-    let downloaded=observer.download_to(GROUP_ID,actual.id,readback.path()).unwrap();
+    let downloaded=observer.download_ordinary_b3_with_listing_progress(GROUP_ID,actual.id,readback.path(),data.len() as u64,None).unwrap();
     assert_eq!(downloaded.size,data.len() as u64);assert_eq!(downloaded.hash,hash);
-    assert_eq!(downloaded.sha1,digest);assert_eq!(fs::read(downloaded.file.path()).unwrap(),data);
+    assert_eq!(downloaded.stored_size,data.len() as u64);assert_eq!(downloaded.stored_sha1,digest);
+    assert_eq!(fs::read(downloaded.file.path()).unwrap(),data);
     assert_eq!(&h.server.blob_downloads()[prior_blobs..],&[actual.id]);
     assert_eq!(observer.observe_commit_metadata_exact(GROUP_ID,actual.id).unwrap(),m);
     drop(downloaded);drop(observer);
@@ -6353,7 +6359,8 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
         (&old.0,old.1,old.2,&old.3,old.4,old.5,&old.6,old.7));
     assert_eq!((after.8,after.9),(Some(actual.id),Some(actual.fver)));
     assert_eq!(baseline_rows(&h.state)[path]["upload_revision"]["id"],old.0);
-    let (phase,_,_,projection)=durable();assert_eq!(phase,5);
+    let (phase,final_source,final_outcome,projection)=durable();assert_eq!(phase,5);
+    assert_eq!(final_source,source_raw);assert_eq!(final_outcome,outcome_raw);
     assert!(projection.is_some_and(|s|s.len()==64));
     assert_eq!(h.read_local(path),data);assert_upload_recorded(&h.state,&old.0,&data);
     let final_node=h.server.node(actual.id).unwrap();
