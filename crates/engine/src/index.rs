@@ -157,7 +157,7 @@ std::thread_local! {
     static TEST_ORDINARY_PUBLISH_PRECOMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn json<T:Serialize>(x:&T)->Result<String>{Ok(serde_json::to_string(x)?)}
-#[doc(hidden)] pub fn meta(c:&Connection,k:&str)->Result<Option<String>>{Ok(c.prepare_cached("SELECT value FROM meta WHERE key=?1")?.query_row([k],|r|r.get(0)).optional()?)}
+fn meta(c:&Connection,k:&str)->Result<Option<String>>{Ok(c.prepare_cached("SELECT value FROM meta WHERE key=?1")?.query_row([k],|r|r.get(0)).optional()?)}
 fn set(c:&Connection,k:&str,v:&str)->Result<()>{c.prepare_cached("INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?.execute(params![k,v])?;Ok(())}
 fn number(c:&Connection,k:&str)->Result<u64>{Ok(meta(c,k)?.unwrap_or_default().parse().unwrap_or_default())}
 fn get_entry(c:&Connection,p:&str)->Result<Entry>{
@@ -229,13 +229,13 @@ fn save_held(c:&Connection,held:&BTreeSet<String>)->Result<()>{
     for p in before.difference(held){eprintln!("FILE NO LONGER ON HOLD {p}");}
     c.execute("INSERT INTO meta VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![HELD_FILES,json(held)?])?;Ok(())
 }
-#[doc(hidden)] pub fn entries(c:&Connection)->Result<Entries>{
+fn entries(c:&Connection)->Result<Entries>{
     let mut stmt=c.prepare("SELECT path, entry FROM entries ORDER BY path")?;
     let mut rows=stmt.query([])?;let mut out=Entries::new();
     while let Some(r)=rows.next()?{let p:String=r.get(0)?;let s:String=r.get(1)?;out.insert(p,serde_json::from_str(&s)?);}
     Ok(out)
 }
-#[doc(hidden)] pub fn checkpoint(c:&Connection,seq:u64)->Result<Option<String>>{
+fn checkpoint(c:&Connection,seq:u64)->Result<Option<String>>{
     if seq>i64::MAX as u64{return Ok(None);}
     Ok(c.prepare_cached("SELECT hash FROM history_checkpoints WHERE seq=?1")?.query_row([seq as i64],|r|r.get(0)).optional()?)
 }

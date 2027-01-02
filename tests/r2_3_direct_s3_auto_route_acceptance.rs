@@ -2603,6 +2603,9 @@ fn r2_3_enabling_again_continues_the_same_packs() -> Result<()> {
     let w = PackedWorkspace::new()?;
     let (route, packs) = (fs::read(w.route_file())?, w.packs());
     w.refuses(w.enable(&[]), "already enabled here with other rules");
+    let status = parse_json_from_stdout(&w.run("direct-s3-route", &["status"])?)?;
+    assert_eq!((status["enrolled"].as_bool(), status["unresolved_hold"].is_null()), (Some(true), true), "{status}");
+    assert_eq!(status["committed_count"].as_u64(), Some(2), "{status}");
 
     w.run("direct-s3-route", &["disable"])?;
     assert!(w.restore().is_err());
@@ -2629,4 +2632,82 @@ fn r2_3_enabling_again_continues_the_same_packs() -> Result<()> {
     fs::remove_file(w.route_file())?;
     w.refuses(w.enable(&["--default-pack"]), "its identity is no longer stored");
     Ok(())
+}
+
+/// Content, length and time of every file below the state folder. The shared
+/// memory of a live database also holds the marks of its readers, and a lock
+/// file cannot be read on Windows.
+fn state_files(dir: &Path, out: &mut BTreeMap<PathBuf, Option<(u64, std::time::SystemTime, Option<Vec<u8>>)>>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            state_files(&path, out)?;
+            out.insert(path, None);
+        } else if path.to_string_lossy().ends_with("-shm") {
+            out.insert(path, None);
+        } else {
+            let m = fs::metadata(&path)?;
+            let content = fs::read(&path).ok();
+            out.insert(path, Some((m.len(), m.modified()?, content)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn r2_3_status_next_to_a_running_sync_changes_nothing() -> Result<()> {
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let w = PackedWorkspace::new()?;
+    let (root, state, storage) = (w.path("root"), w.path("state"), w.path("storage.json"));
+    let args = ["direct", "--root", root.to_str().unwrap(), "--state", state.to_str().unwrap(), "--storage", storage.to_str().unwrap()];
+    let mut sync = Running(registered_cli(env!("CARGO_BIN_EXE_cloudsync"), &w.path("app"), &args)
+        .envs([("R23_PACKED_AK", "ak"), ("R23_PACKED_SK", "sk"), ("R23_PACKED_KEY", "packed master key")])
+        .stdout(std::process::Stdio::null())
+        .spawn()?);
+    let status = || parse_json_from_stdout(&w.run("direct-s3-route", &["status"])?);
+
+    // While files are being uploaded.
+    for i in 0..40 {
+        write_file_checked(&root, &format!("d{i:02}/a.txt"), format!("a{i}").as_bytes())?;
+        write_file_checked(&root, &format!("d{i:02}/b.txt"), format!("b{i}").as_bytes())?;
+    }
+    let (start, mut seen) = (std::time::Instant::now(), BTreeSet::new());
+    loop {
+        match status() {
+            Ok(s) if s["committed_count"].as_u64() == Some(82) => break,
+            Ok(s) => seen.insert(format!("{} committed, hold {}", s["committed_count"], s["unresolved_hold"])),
+            Err(e) => seen.insert(format!("{e:#}")),
+        };
+        ensure!(sync.0.try_wait()?.is_none(), "the sync stopped: {seen:?}");
+        ensure!(start.elapsed().as_secs() < 90, "the upload did not finish: {seen:?}");
+    }
+    eprintln!("status during the upload: {seen:?}");
+
+    // While the sync waits for changes. It may still write something itself, so
+    // one undisturbed comparison is enough.
+    let files = || -> Result<_> {
+        let mut out = BTreeMap::new();
+        state_files(&state, &mut out)?;
+        Ok(out)
+    };
+    let mut changed = Vec::new();
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Ok(before) = files() else { continue };
+        status()?;
+        let after = files()?;
+        ensure!(sync.0.try_wait()?.is_none(), "the sync stopped");
+        if before == after {
+            drop(sync);
+            return w.restore();
+        }
+        changed = before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p)).cloned().collect();
+    }
+    panic!("status changed the state folder: {changed:?}")
 }

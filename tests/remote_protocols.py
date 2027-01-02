@@ -36,8 +36,54 @@ def selected_backends(arguments):
         raise SystemExit("Duplicate protocol fixture backend")
     return selected
 
-def run(*args, **kw):
-    subprocess.run([str(a) for a in args], env=ENV, check=True, timeout=180, **kw)
+def run(*args, env=ENV, **kw):
+    subprocess.run([str(a) for a in args], env=env, check=True, timeout=180, **kw)
+
+def fixture_owner_environment(directory, role):
+    # Each family has its own freshly created profile/registry. Neither a
+    # different fixture family nor a real user's desktop registry is visible.
+    owner = directory / (role + "-owner-environment")
+    owner.mkdir(mode=0o700)
+    env = ENV.copy()
+    env.pop("CLOUDSYNC_DESKTOP_PROFILE", None)
+    for variable, leaf in {
+        "HOME": "home", "USERPROFILE": "userprofile",
+        "LOCALAPPDATA": "local-appdata", "APPDATA": "appdata",
+        "XDG_STATE_HOME": "xdg-state", "XDG_CACHE_HOME": "xdg-cache",
+        "XDG_CONFIG_HOME": "xdg-config", "TEMP": "temp",
+        "TMP": "tmp", "TMPDIR": "tmpdir",
+    }.items():
+        path = owner / leaf
+        path.mkdir(mode=0o700)
+        env[variable] = str(path.resolve())
+    return env
+
+
+def direct_fixture_invocation(directory, backend, source, storage):
+    env = fixture_owner_environment(directory, "direct")
+    args = (EXE, "--desktop-profile", f"protocol-{backend}-direct",
+            "--processor-family", "cloudsync", "direct", "--root", source,
+            "--state", directory / "state", "--storage", storage, "--once")
+    return args, env
+
+
+def fixture_storage_config(directory, backend, options, name, family, root=None):
+    path = directory / (name + ".json")
+    value = {"backend": backend, "processor_family": family,
+             "options": dict(options, root="/" + name if root is None else str(root))}
+    if family == "restic":
+        # This protocol interop fixture intentionally selects the standard
+        # Restic-compatible repository format; do not infer it from backend.
+        value["restic_repository_format"] = "restic_sha256"
+    path.write_text(json.dumps(value))
+    return path
+
+
+def restic_fixture_invocation(directory, backend, storage):
+    env = fixture_owner_environment(directory, "restic")
+    base = (EXE, "--processor-family", "restic", "restic", "--storage", storage)
+    registered = (EXE, "--desktop-profile", f"protocol-{backend}-restic", *base[1:])
+    return base, registered, env
 
 def port():
     with socket.socket() as s:
@@ -72,8 +118,9 @@ def serve(directory, args, p):
                 proc.kill()
                 proc.wait()
 
-def exercise_direct(directory, backend, args, source, f, read, head):
-    run(*args, "--initialize", "--delete-remote")
+def exercise_direct(directory, backend, args, source, f, read, head, env):
+    # Fresh enrollment is an explicit one-shot operation, not a reconnect flag.
+    run(*args, "--enroll-processor-family", "--initialize", "--delete-remote", env=env)
     assert read("direct/files/sample") == b"version one"
     assert read("direct/files/skip.tmp") is None
     large = None
@@ -83,11 +130,11 @@ def exercise_direct(directory, backend, args, source, f, read, head):
         payload = os.urandom(12 * 1024 * 1024 + 13)
         large = source / "large.bin"
         large.write_bytes(payload)
-        run(*args, "--delete-remote")
+        run(*args, "--delete-remote", env=env)
         assert read("direct/files/large.bin") == payload
         assert head("direct/files/large.bin")["ETag"].strip('"').endswith("-3")
     f.write_bytes(b"version two")
-    run(*args, "--delete-remote")
+    run(*args, "--delete-remote", env=env)
     assert read("direct/files/sample") == b"version two"
     @contextlib.contextmanager
     def direct_snapshot():
@@ -164,7 +211,7 @@ def exercise_direct(directory, backend, args, source, f, read, head):
         return [json.loads(line.removeprefix(prefix)) for line in text.splitlines() if line.startswith(prefix)]
     for attempt in range(2):
         result = subprocess.run([str(a) for a in (*args, "--delete-remote")],
-                                env=ENV, capture_output=True, text=True, timeout=180)
+                                env=env, capture_output=True, text=True, timeout=180)
         assert result.returncode == 0, result.stderr
         notices = [n for n in records(result.stdout, "PROVIDER NOTICE ") if n["code"] == "remote_delete_retained"]
         expected = sorted(removed) if attempt == 0 else []
@@ -182,29 +229,83 @@ def exercise_direct(directory, backend, args, source, f, read, head):
             assert {row[0] for row in db.execute("SELECT path FROM direct_protected_missing")} == removed
     print("RETAINED: identity-bound remote deletion is not qualified for this remote provider", backend, flush=True)
 
+def exercise_restic(directory, backend, storage):
+    # Never attach Restic to Direct's previously registered local root/state.
+    source = directory / "restic-source"
+    source.mkdir()
+    (source / "sample").write_bytes(b"restic payload")
+    restic_state = directory / "restic-state"
+    assert not os.path.lexists(restic_state)
+    base, registered, env = restic_fixture_invocation(directory, backend, storage)
+    run(*base, "init", env=env)
+    if backend == "ftps":
+        # The repository was just created in this owned loopback fixture.
+        # TLS backup deliberately refuses an unbound state, so perform its
+        # normal explicit first-time binding, never legacy revalidation.
+        assert not os.path.lexists(restic_state)
+        def profile(invocation, *args):
+            result = subprocess.run([str(a) for a in (*invocation, *args)], env=env,
+                                    check=True, timeout=180, stdout=subprocess.PIPE)
+            value = json.loads(result.stdout)
+            assert isinstance(value, dict) and set(value) == {
+                "repository", "destination", "trust", "version", "compression", "repository_format"
+            }
+            assert type(value["version"]) is int and value["version"] == 2
+            assert value["compression"] is None  # fixture selected native default
+            assert value["repository_format"] == "restic_sha256"
+            def hex64(v):
+                return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+            assert hex64(value["repository"]) and hex64(value["destination"])
+            trust = value["trust"]
+            assert isinstance(trust, str) and trust.startswith("cs-trust-v1:") and hex64(trust.removeprefix("cs-trust-v1:"))
+            return value
+        observed = profile(base, "backup-profile-inspect")
+        bound = profile((*registered, "--enroll-processor-family"), "bind-backup-profile",
+                        "--root", source, "--state", restic_state,
+                        "--expected-repository", observed["repository"])
+        assert bound == observed
+        marker = restic_state / "restic-backup-trust.v1"
+        expected_marker = ("version=1\ndestination={destination}\nrepository={repository}\ntrust={trust}\n"
+                           .format(**observed).encode("ascii"))
+        def verify_marker():
+            meta = marker.lstat()
+            assert stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+            assert not getattr(meta, "st_file_attributes", 0) & 0x400
+            assert meta.st_size == len(expected_marker)
+            assert marker.read_bytes() == expected_marker
+        verify_marker()
+        print("FTPS BACKUP PROFILE BOUND: exact authenticated repository and TLS trust", flush=True)
+    # FTPS was already enrolled when the verified TLS trust marker was bound.
+    # Other backends perform the one explicit enrollment in their first backup.
+    backup = registered if backend == "ftps" else (*registered, "--enroll-processor-family")
+    run(*backup, "backup", "--root", source, "--state", restic_state, "--label", "integration", env=env)
+    if backend == "ftps":
+        verify_marker()
+    for _ in range(3 if backend in ("ftp", "ftps") else 1):
+        run(*base, "check", "--read-data", env=env)
+    output = directory / "export"
+    run(*base, "export", "--snapshot", "latest", "--path", "workspace/sample", "--output", output, env=env)
+    assert output.read_bytes() == b"restic payload"
+
 def exercise(directory, backend, options, read, head=None):
     def config(name):
-        path = directory / (name + ".json")
-        path.write_text(json.dumps({"backend": backend,
-            "processor_family":"cloudsync",
-            "options": dict(options, root="/" + name)}))
-        return path
+        return fixture_storage_config(directory, backend, options, name, "cloudsync")
     source = directory / "source"
     source.mkdir()
     f = source / "sample"
     f.write_bytes(b"version one")
     (source / "skip.tmp").write_text("temporary")
-    run(EXE, "storage-test", "--storage", config("direct"), "--write")
+    direct_config = config("direct")
+    args, direct_env = direct_fixture_invocation(directory, backend, source, direct_config)
+    run(EXE, "storage-test", "--storage", direct_config, "--write", env=direct_env)
 
     def direct():
-        args = (EXE, "direct", "--root", source, "--state", directory / "state",
-                "--storage", config("direct"), "--once")
         if backend == "sftp":
             # Held until a server can prove path confinement: refused before any
             # workspace, credential or transfer work. See
             # docs/DIRECT-SFTP-CONFINEMENT-HOLD-20261229-ZH.md.
-            result = subprocess.run([str(a) for a in (*args, "--initialize", "--delete-remote")],
-                                    env=ENV, capture_output=True, text=True, timeout=180)
+            result = subprocess.run([str(a) for a in (*args, "--enroll-processor-family", "--initialize", "--delete-remote")],
+                                    env=direct_env, capture_output=True, text=True, timeout=180)
             assert result.returncode == 1
             assert any(line.startswith("Error: SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: ")
                        for line in result.stderr.splitlines()), result.stderr
@@ -213,52 +314,11 @@ def exercise(directory, backend, options, read, head=None):
             assert f.read_bytes() == b"version one"
             print("EXPECTED HOLD: Direct over SFTP is refused without proven path confinement", flush=True)
         else:
-            exercise_direct(directory, backend, args, source, f, read, head)
+            exercise_direct(directory, backend, args, source, f, read, head, direct_env)
 
     def restic():
-        f.write_bytes(b"restic payload")
-        base = (EXE, "restic", "--storage", config("repository"))
-        run(*base, "init")
-        restic_state = directory / "restic-state"
-        if backend == "ftps":
-            # The repository was just created in this owned loopback fixture.
-            # TLS backup deliberately refuses an unbound state, so perform its
-            # normal explicit first-time binding, never legacy revalidation.
-            assert not os.path.lexists(restic_state)
-            def profile(*args):
-                result = subprocess.run([str(a) for a in (*base, *args)], env=ENV,
-                                        check=True, timeout=180, stdout=subprocess.PIPE)
-                value = json.loads(result.stdout)
-                assert isinstance(value, dict) and set(value) == {"repository", "destination", "trust"}
-                def hex64(v):
-                    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
-                assert hex64(value["repository"]) and hex64(value["destination"])
-                trust = value["trust"]
-                assert isinstance(trust, str) and trust.startswith("cs-trust-v1:") and hex64(trust.removeprefix("cs-trust-v1:"))
-                return value
-            observed = profile("backup-profile-inspect")
-            bound = profile("bind-backup-profile", "--root", source, "--state", restic_state,
-                            "--expected-repository", observed["repository"])
-            assert bound == observed
-            marker = restic_state / "restic-backup-trust.v1"
-            expected_marker = ("version=1\ndestination={destination}\nrepository={repository}\ntrust={trust}\n"
-                               .format(**observed).encode("ascii"))
-            def verify_marker():
-                meta = marker.lstat()
-                assert stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
-                assert not getattr(meta, "st_file_attributes", 0) & 0x400
-                assert meta.st_size == len(expected_marker)
-                assert marker.read_bytes() == expected_marker
-            verify_marker()
-            print("FTPS BACKUP PROFILE BOUND: exact authenticated repository and TLS trust", flush=True)
-        run(*base, "backup", "--root", source, "--state", restic_state, "--label", "integration")
-        if backend == "ftps":
-            verify_marker()
-        for _ in range(3 if backend in ("ftp", "ftps") else 1):
-            run(*base, "check", "--read-data")
-        output = directory / "export"
-        run(*base, "export", "--snapshot", "latest", "--path", "workspace/sample", "--output", output)
-        assert output.read_bytes() == b"restic payload"
+        exercise_restic(directory, backend, fixture_storage_config(
+            directory, backend, options, "repository", "restic"))
 
     def locks():
         # The Rust test sets this child-only mode itself. An inherited mode would

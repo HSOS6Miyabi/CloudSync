@@ -136,6 +136,9 @@ pub(crate) fn public_watch_failure(stage:Stage,error:&Error)->String{
     let fault=classify(stage,error);
     // Names a workspace file and contains no provider text.
     if let Some(kept)=error.downcast_ref::<super::sync::OwnUploadKept>(){return kept.to_string();}
+    if let Some(folder)=error.downcast_ref::<super::sync::FolderMoveUnconfirmed>(){
+        return format!("WPS watch stage {} ({}): {folder}",fault.stage.key(),fault.code.key());
+    }
     if let Some(diag)=wps365_sdk::client::upload_ticket_fault_diagnostic(error){
         return format!("WPS watch stage {} ({}): {diag}",fault.stage.key(),fault.code.key());
     }

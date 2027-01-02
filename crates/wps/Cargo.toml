@@ -49,4 +49,4 @@ windows-sys.workspace = true
 cloudsync-base = { workspace = true, features = ["test-fixtures"] }
 cloudsync-formats = { workspace = true, features = ["test-fixtures"] }
 cloudsync-store = { workspace = true, features = ["test-fixtures"] }
-cloudsync-engine = { workspace = true, features = ["test-fixtures"] }
+cloudsync-engine = { workspace = true, features = ["test-fixtures", "owned-workspace-family-fixture"] }

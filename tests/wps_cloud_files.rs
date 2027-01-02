@@ -2309,18 +2309,10 @@ mod windows_cloud {
             node.name = name.into();
             node.mtime += 5;
         }
-        // The emptied old folder is kept and reported. This test is about the files.
-        if let Err(error) = sync.sync(true) {
-            let error = format!("{error:#}");
-            assert!(error.contains("DeleteLocalDir") && error.contains("local item retained"), "{error}");
-        }
+        sync.sync(true).unwrap();
         online(["cloud.bin", "cloud/inside.zip", "other/inside.zip"]);
-        // The same for a folder renamed here: its files may wait, but stay online.
         fs::rename(team.join("other"), team.join("local")).unwrap();
-        if let Err(error) = sync.sync(true) {
-            let error = format!("{error:#}");
-            assert!(error.contains("upload deferred") || error.contains("local item retained"), "{error}");
-        }
+        sync.sync(true).unwrap();
         online(["cloud.bin", "cloud/inside.zip", "local/inside.zip"]);
         assert!(content_requests(&mock).is_empty(), "{:?}", content_requests(&mock));
         assert!(mock.commits().is_empty());
@@ -2340,6 +2332,8 @@ mod windows_cloud {
         let mock = MockWps::start();
         let [pinned, unused, edited, open] = ["pinned.bin", "unused.bin", "edited.bin", "open.bin"]
             .map(|name| mock.add_file(0, name, &data(7, 300_000)));
+        let folder = mock.add_folder(0, "folder");
+        for name in ["also open.bin", "beside.bin"] { mock.add_file(folder, name, &data(7, 300_000)); }
         let temp = tempfile::tempdir().unwrap();
         let family = cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, _) = upload_root(&temp);
@@ -2360,20 +2354,23 @@ mod windows_cloud {
         assert_eq!(fs::read(team.join("pinned.bin")).unwrap(), newer);
         assert_ne!(fs::metadata(team.join("pinned.bin")).unwrap().file_attributes() & PINNED, 0);
 
-        // The cloud deletes three files; only the unused one may go.
+        // The cloud deletes three files and a folder. What is open waits with
+        // the folder around it. Everything else goes in the same pass.
         fs::write(team.join("edited.bin"), b"my edit").unwrap();
         // Downloaded first: what was never here cannot be read after the deletion.
         assert_eq!(fs::read(team.join("open.bin")).unwrap(), data(7, 300_000));
-        let reader = fs::File::open(team.join("open.bin")).unwrap();
-        for id in [unused, edited, open] { mock.fixture_delete(id); }
+        assert_eq!(fs::read(team.join("folder/also open.bin")).unwrap(), data(7, 300_000));
+        let readers = ["open.bin", "folder/also open.bin"].map(|name| fs::File::open(team.join(name)).unwrap());
+        for id in [unused, edited, open, folder] { mock.fixture_delete(id); }
         let refused = format!("{:#}", sync.sync(true).expect_err("an open file cannot follow the cloud yet"));
         assert!(refused.contains("open.bin") && refused.contains("0x80070020"), "{refused}");
+        assert!(!team.join("unused.bin").exists() && !team.join("folder/beside.bin").exists());
+        assert_eq!(fs::read(team.join("folder/also open.bin")).unwrap(), data(7, 300_000));
         assert_eq!(fs::read(team.join("edited.bin")).unwrap(), b"my edit");
         assert_eq!(fs::read(team.join("open.bin")).unwrap(), data(7, 300_000));
-        drop(reader);
+        drop(readers);
         sync.sync(true).unwrap();
-        assert!(!team.join("unused.bin").exists());
-        assert!(!team.join("open.bin").exists(), "a file that is no longer open must follow the cloud");
+        assert!(!team.join("open.bin").exists() && !team.join("folder").exists(), "what is no longer open must follow the cloud");
         assert_eq!(fs::read(team.join("edited.bin")).unwrap(), b"my edit");
         sync.detach().unwrap();
     }
@@ -2411,6 +2408,184 @@ mod windows_cloud {
         assert_eq!(fs::read(&file).unwrap(), b"stays online until detach");
         assert!(!cloudsync::cloud::is_placeholder(&state) && state.join("wps-sync.db").is_file());
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+    }
+
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn wps_program_turns_on_demand_on_again_after_a_detach() {
+        require_cloud_files();
+        let mock = MockWps::start();
+        mock.add_file(0, "online.txt", b"kept by the detach");
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = new_root(&temp, "again");
+        let _cleanup = Cleanup { root: root.clone() };
+        let storage = temp.path().join("wps-config.json");
+        fs::write(&storage, serde_json::to_vec(&config(&mock, true)).unwrap()).unwrap();
+        let app = temp.path().join("app");
+        first_pass(&app, "again", &root, &state, &storage);
+        let run = |command: &str, extra: &[&str]| cli(&app, "again", false).arg(command).arg("--root").arg(&root)
+            .arg("--state").arg(&state).arg("--storage").arg(&storage).args(extra).output().unwrap();
+        let succeeds = |command: &str, extra: &[&str]| {
+            let output = run(command, extra);
+            assert!(output.status.success(), "{command} {extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        // What the desktop asks before it connects.
+        let reconnect = |cloud: &str| {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync")).env("LOCALAPPDATA", &app)
+                .args(["workspace-check-reconnect", "--profile", "again", "--root"]).arg(&root).arg("--state").arg(&state).args(["--cloud-files", cloud]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!([reconnect("true"), reconnect("false")], ["workspace-reconnect-ok-v1", "workspace-reconnect-changes-cloud-v1"]);
+        succeeds("wps-detach", &[]);
+        assert_eq!([reconnect("true"), reconnect("false")], ["workspace-reconnect-changes-cloud-v1", "workspace-reconnect-ok-v1"]);
+
+        // A start by itself, such as a scheduled one, leaves the files ordinary.
+        let refused = run("wps", &["--once"]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--transition-cloud-mode"), "{}", String::from_utf8_lossy(&refused.stderr));
+        let file = root.join("Team").join("online.txt");
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap() && !cloudsync::cloud::is_placeholder(&file));
+
+        succeeds("wps", &["--once", "--transition-cloud-mode"]);
+        assert!(cloudsync::cloud::owned_root(&root).unwrap() && cloudsync::cloud::is_placeholder(&file));
+        succeeds("wps", &["--once"]);
+        assert_eq!(fs::read(&file).unwrap(), b"kept by the detach");
+        succeeds("wps-detach", &[]);
+        assert!(mock.commits().is_empty() && mock.errors().is_empty(), "{:?}", mock.errors());
+    }
+
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn native_program_turns_on_demand_on_again_after_a_detach() {
+        require_cloud_files();
+        let temp = tempfile::tempdir().unwrap();
+        let [served, served_state, root, app] = ["server", "server-state", "workspace", "app"].map(|name| {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+        let _cleanup = Cleanup { root: root.clone() };
+        fs::write(served.join("online.txt"), b"native").unwrap();
+        let token = "native-reconnect-fixture-token";
+        let server = cloudsync::server::Server::open(&served, &served_state, token.into()).unwrap();
+        let (sender, address) = std::sync::mpsc::channel();
+        thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            sender.send(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            axum::serve(cloudsync::listener::low_latency(listener), server.router()).await.unwrap();
+        }));
+        let address = address.recv().unwrap();
+        cloudsync::cloud::expose_placeholders().unwrap();
+        let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let run = |command: &str, first: bool, extra: &[&str]| {
+            let output = cli(&app, "native", first).env("CLOUDSYNC_TOKEN", token).arg(command).arg("--root").arg(&root)
+                .arg("--state").arg(&state).arg("--server").arg(&address).args(extra).output().unwrap();
+            (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+        };
+        let on = || cloudsync::cloud::owned_root(&root).unwrap();
+        let (ok, error) = run("client", true, &["--cloud-files", "--once"]);
+        assert!(ok && on(), "{error}");
+        let (ok, error) = run("detach", false, &[]);
+        assert!(ok && !on(), "{error}");
+        let (ok, error) = run("client", false, &["--cloud-files", "--once"]);
+        assert!(!ok && !on() && error.contains("--transition-cloud-mode"), "{error}");
+        for extra in [&["--cloud-files", "--once", "--transition-cloud-mode"][..], &["--cloud-files", "--once"]] {
+            let (ok, error) = run("client", false, extra);
+            assert!(ok && on(), "{extra:?}: {error}");
+        }
+        let (ok, error) = run("detach", false, &[]);
+        assert!(ok && !on(), "{error}");
+        assert_eq!(fs::read(root.join("online.txt")).unwrap(), b"native");
+    }
+
+    /// Everything a renamed folder can hold, renamed here or in the cloud.
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn wps_folder_renames_carry_everything_inside() {
+        require_cloud_files();
+        use std::os::windows::fs::OpenOptionsExt;
+        let content = data(7, 300_000);
+        for here in [true, false] {
+            for state in ["online", "downloaded", "mixed", "edited", "open", "extra", "nested", "empty", "case", "moved", "reused"] {
+                let mock = MockWps::start();
+                let folder = mock.add_folder(0, "folder");
+                let target = mock.add_folder(0, "target");
+                let (mut a, mut sub, mut b) = (0, 0, 0);
+                if state != "empty" {
+                    a = mock.add_file(folder, "a.bin", &content);
+                    sub = mock.add_folder(folder, "sub");
+                    b = mock.add_file(sub, "b.bin", &content);
+                }
+                let temp = tempfile::tempdir().unwrap();
+                let family = cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
+                let (root, _) = upload_root(&temp);
+                let _cleanup = Cleanup { root: root.clone() };
+                let team = root.join("Team");
+                let mut sync = open_upload(&temp, &family, &mock, true);
+                sync.sync(true).unwrap();
+                let inside = team.join("folder");
+                let read: &[&str] = match state { "online" | "nested" | "empty" | "case" | "moved" | "reused" => &[], "mixed" | "edited" => &["a.bin"], _ => &["a.bin", "sub/b.bin"] };
+                for name in read { assert_eq!(fs::read(inside.join(name)).unwrap(), content); }
+                sync.sync(true).unwrap();
+                if state == "edited" { fs::write(inside.join("a.bin"), b"my edit").unwrap(); }
+                if state == "extra" { fs::write(inside.join("mine.txt"), b"not synced yet").unwrap(); }
+                let new = match state { "case" => "Folder", "moved" => "target/new", _ => "new" };
+                let new_sub = if state == "nested" { "newsub" } else { "sub" };
+                let open = |path: PathBuf| fs::OpenOptions::new().read(true).share_mode(3).open(path).unwrap();
+                let mut holder = None;
+                if here {
+                    // Right after a download Windows can refuse this for a moment.
+                    let started = std::time::Instant::now();
+                    while let Err(error) = fs::rename(&inside, team.join(new)) {
+                        assert!(started.elapsed().as_secs() < 10, "{state}: {error}");
+                        thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    if state == "nested" { fs::rename(team.join(new).join("sub"), team.join(new).join(new_sub)).unwrap(); }
+                    if state == "reused" { fs::create_dir(&inside).unwrap(); }
+                    if state == "open" { holder = Some(open(team.join(new).join("a.bin"))); }
+                } else {
+                    if state == "moved" { lock(&mock.state).nodes.get_mut(&folder).unwrap().parent_id = target; }
+                    mock.fixture_rename(folder, new.rsplit('/').next().unwrap());
+                    if state == "nested" { mock.fixture_rename(sub, new_sub); }
+                    if state == "reused" { mock.add_folder(0, "folder"); }
+                    if state == "open" { holder = Some(open(inside.join("a.bin"))); }
+                }
+                let requests = content_requests(&mock).len();
+                let commits = mock.commits().len();
+                let mut passes = Vec::new();
+                for pass in 0..5 {
+                    if pass == 2 { holder = None; }
+                    passes.push(sync.sync(true).err().map(|e| { let e = format!("{e:#}"); e.chars().take(170).collect::<String>() }));
+                }
+                drop(holder);
+                let mut local: Vec<String> = walkdir::WalkDir::new(&team).min_depth(1).into_iter().flatten()
+                    .map(|e| e.path().strip_prefix(&team).unwrap().display().to_string().replace('\\', "/")).collect();
+                local.sort();
+                let (mut cloud, same) = {
+                    let st = lock(&mock.state);
+                    let name = |mut id: i64| { let mut out = Vec::new(); while let Some(n) = st.nodes.get(&id) { out.push(n.name.clone()); id = n.parent_id; } out.reverse(); out.join("/") };
+                    (st.nodes.keys().map(|id| name(*id)).collect::<Vec<_>>(), [folder, a, sub, b].iter().all(|id| *id == 0 || st.nodes.contains_key(id)))
+                };
+                cloud.sort();
+                let edit = (state == "edited").then(|| fs::read(team.join(new).join("a.bin")).ok().as_deref() == Some(b"my edit"));
+                let requests = content_requests(&mock).len() - requests;
+                let commits = mock.commits().len() - commits;
+                let mut expected = vec![new.to_owned(), "target".into()];
+                if state != "empty" { expected.extend([format!("{new}/a.bin"), format!("{new}/{new_sub}"), format!("{new}/{new_sub}/b.bin")]); }
+                if state == "extra" { expected.push(format!("{new}/mine.txt")); }
+                if state == "reused" { expected.push("folder".into()); }
+                expected.sort();
+                assert_eq!((&local, &cloud), (&expected, &expected), "{here} {state}");
+                assert!(same && passes[4].is_none() && mock.errors().is_empty(), "{here} {state}: {passes:?} {:?}", mock.errors());
+                assert_eq!((requests, commits), (0, usize::from(matches!(state, "edited" | "extra"))), "{here} {state}");
+                assert_ne!(edit, Some(false), "{here} {state}");
+                let waited = passes[0].as_ref().is_some_and(|error| error.contains("WPS folder Team/folder keeps its name for now"));
+                assert_eq!(waited, !here && state == "open", "{here} {state}: {passes:?}");
+                sync.detach().unwrap();
+            }
+        }
     }
 
     #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]

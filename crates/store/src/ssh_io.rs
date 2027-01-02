@@ -215,7 +215,7 @@ impl Sftp {
             closed: false,
         }
     }
-    pub fn open(&self, path: &Path) -> Result<Remote<'_>, Error> {
+    pub(crate) fn open(&self, path: &Path) -> Result<Remote<'_>, Error> {
         self.io
             .call(|| self.client.open(path))
             .map(|f| self.wrap(f))

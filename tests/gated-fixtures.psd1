@@ -357,8 +357,9 @@
             Skip = $false
             Ignored = $true
             Tests = @(
-                'desktop_first_use_wps_loopback_uploads_real_bytes'
+                'desktop_first_use_wps_loopback_downloads_real_bytes'
                 'desktop_wps_diagnostic_preserves_invalid_pending_scope_and_local_bytes'
+                'desktop_connects_again_after_keeping_wps_files_locally'
             )
         }
         # The caller names the desktop program whose icons Explorer shows:
@@ -438,6 +439,9 @@
             Batch = $true
             Tests = @(
                 'windows_cloud::wps_fod_internal_index_rechecks_receipt_and_finishes_siblings'
+                'windows_cloud::wps_program_turns_on_demand_on_again_after_a_detach'
+                'windows_cloud::native_program_turns_on_demand_on_again_after_a_detach'
+                'windows_cloud::wps_folder_renames_carry_everything_inside'
                 'windows_cloud::a_newer_version_of_an_own_upload_arrives_in_an_on_demand_folder'
                 'windows_cloud::wps_fod_batch_conflict_keep_remote_replaces_only_after_choice'
                 'windows_cloud::wps_fod_batch_conflict_keep_both_preserves_local_edit'

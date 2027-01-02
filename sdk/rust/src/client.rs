@@ -3127,6 +3127,18 @@ fn postcommit_source_uncertainty_is_never_unpublished(){
 pub fn is_unpublished_upload_error(error:&anyhow::Error)->bool {
     error.is::<UnpublishedUpload>()
 }
+#[derive(Debug)]
+struct NamespaceUnchanged;
+impl std::fmt::Display for NamespaceUnchanged {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("WPS has not carried out the rename or move")
+    }
+}
+/// A rename or move that was never sent, or that WPS answered with a refusal.
+/// A lost or unclear answer is neither.
+pub fn is_namespace_unchanged_error(error:&anyhow::Error)->bool {
+    error.is::<NamespaceUnchanged>()
+}
 /// Only a known-unpublished allocation cooldown is a file-local deferral.
 /// A raw retry clock error after ambiguous commit is not replay authorization.
 pub fn is_allocation_retry_deferred(error:&anyhow::Error)->bool{
@@ -6460,17 +6472,36 @@ impl WpsClient {
     }
 
     fn namespace_mutation_once_raw(&self, method:Method, path:String, body:Value)->Result<Vec<u8>> {
-        self.ordinary_control_origin()?;
-        self.ensure_fresh()?;
-        self.check_bound_sync_session()?;
-        let cookie=self.cookie_header();
-        ensure!(!cookie.trim().is_empty(),"WPS namespace session unavailable");
-        let client=self.strict_control_client()?;
-        let response=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
-            .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
-            .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
-            .json(&body).send_io().map_err(|_|anyhow!("WPS namespace submission outcome unverified"))?;
-        ensure!(response.status()==reqwest::StatusCode::OK,"WPS namespace acknowledgement unverified");
+        let request=(||{
+            self.ordinary_control_origin()?;
+            self.ensure_fresh()?;
+            self.check_bound_sync_session()?;
+            let cookie=self.cookie_header();
+            ensure!(!cookie.trim().is_empty(),"WPS namespace session unavailable");
+            Ok(self.strict_control_client()?.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
+                .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
+                .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
+                .json(&body))
+        })().context(NamespaceUnchanged)?;
+        let response=request.send_io().map_err(|error|{
+            let unsent=error.is_connect();
+            let error=anyhow!("WPS namespace submission outcome unverified");
+            if unsent{error.context(NamespaceUnchanged)}else{error}
+        })?;
+        let status=response.status();
+        if status.is_client_error()&&status!=reqwest::StatusCode::REQUEST_TIMEOUT{
+            // WPS gives its reason with a refusal. These reasons are none: an
+            // equal request can still be running, or may be carried out later.
+            let reason=read_seed_only_metadata_body(response,None).ok()
+                .and_then(|body|serde_json::from_slice::<Value>(&body).ok())
+                .and_then(|body|body.get("result").and_then(Value::as_str).map(str::to_owned))
+                .filter(|reason|!matches!(reason.as_str(),"ok"|"fileTaskDuplicated"|"serviceUnavailable"|"tryLate"));
+            return Err(match reason{
+                Some(result)=>anyhow::Error::from(ApiError{status:status.as_u16(),result,message:String::new()}).context(NamespaceUnchanged),
+                None=>anyhow!("WPS namespace acknowledgement unverified"),
+            });
+        }
+        ensure!(status==reqwest::StatusCode::OK,"WPS namespace acknowledgement unverified");
         let bounds=response.headers().get_all(CONTENT_LENGTH);let mut lens=bounds.iter();
         let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS namespace acknowledgement length invalid")).transpose()?;
         ensure!(lens.next().is_none(),"WPS namespace acknowledgement length ambiguous");

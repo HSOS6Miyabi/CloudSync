@@ -726,7 +726,7 @@ impl RecycleMutationPermit{
  pub(crate) fn account_id(&self)->&str{&self.account_id}
  pub(crate) fn selected_root_id(&self)->&str{&self.selected_root_id}
  pub(crate) fn prior_origin(&self)->RecycledGroupOrigin{self.prior_origin}
- pub fn group_op(&self)->&str{&self.group_op}
+ pub(crate) fn group_op(&self)->&str{&self.group_op}
  pub(crate) fn ordinal(&self)->usize{self.ordinal}
  pub(crate) fn action(&self)->HistoryGroupAction{self.action}
  pub(crate) fn precondition(&self)->&ConditionalObjectPrecondition{&self.precondition}

@@ -81,7 +81,7 @@ impl Batch {
     previous: Option<Batch>,
     _local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
-#[doc(hidden)] pub fn start(rules: &Rules, epoch: blake3::Hash, changed: bool) -> Capture {
+pub(super) fn start(rules: &Rules, epoch: blake3::Hash, changed: bool) -> Capture {
     if changed {
         LAST_SENT.set(None);
     }
@@ -121,7 +121,7 @@ impl Drop for Capture {
     }
 }
 
-#[doc(hidden)] pub fn observe(rules: &Rules, path: &str, scope: Scope) {
+pub(super) fn observe(rules: &Rules, path: &str, scope: Scope) {
     ACTIVE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(batch) = slot.as_mut() else { return };

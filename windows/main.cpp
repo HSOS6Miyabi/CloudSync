@@ -5500,7 +5500,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             L"无法核实工作区与索引的绑定。请恢复原目录和索引，或为新工作区选择两个独立目录。":
             L"Cannot verify the workspace and index. Restore the original folders or choose two independent folders for a new workspace."))){}
     };
-    void launch(bool preserveFirstWizardHold=false,bool enrollProcessorFamily=false){
+    void launch(bool preserveFirstWizardHold=false,bool enrollProcessorFamily=false,bool automatic=false){
         if(launchBusy)return;
         struct LaunchBusyGuard{bool& flag;~LaunchBusyGuard() noexcept{flag=false;}} launchGuard{launchBusy};
         launchBusy=true;
@@ -5580,8 +5580,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // Do not create an index or clear a stop/detach marker in a replacement
         // directory. The agent repeats this check under the registration lock.
         auto binding=retirement_command(L"workspace-check-reconnect --profile "+quote(profileId)+
-            L" --root "+quote(folder)+L" --state "+quote(db),false);
-        if(!binding.terminal||binding.output!="workspace-reconnect-ok-v1")throw ReconnectBindingError();
+            L" --root "+quote(folder)+L" --state "+quote(db)+(wantsHydration?L" --cloud-files true":L" --cloud-files false"),false);
+        const bool changesCloud=binding.terminal&&binding.output=="workspace-reconnect-changes-cloud-v1";
+        if(!changesCloud&&(!binding.terminal||binding.output!="workspace-reconnect-ok-v1"))throw ReconnectBindingError();
+        // A finished detach or an interrupted change leaves Files On-Demand off
+        // while the settings still want it. Connecting turns it on again, an
+        // automatic start does not. Turning it off needs the user's own change.
+        const bool transition=changesCloud&&(explicitTransition||(wantsHydration&&!automatic));
         activeRoot=fs::canonical(folder);
         if(setup_ui::exact_internal_index_path(folder,db)){
             // The exclusive agent creates, hides, marks and locks this
@@ -5605,7 +5610,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         int mode=std::clamp(transport.SelectedIndex(),0,2);
         auto locations=L" --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring());std::wstring cmd=quote(exe.wstring())+L" --processor-family "+std::wstring(processor_family_ui::key(processorFamily));
         if(enrollProcessorFamily)cmd+=L" --enroll-processor-family";
-        if(explicitTransition)cmd+=L" --transition-cloud-mode";
+        if(transition)cmd+=L" --transition-cloud-mode";
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);
             // Freeze the exact policy sent to the running Native child. A
             // subsequent unsaved/applied draft is not its active authority.
@@ -6500,6 +6505,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings_message(message,2);
         }
     }
+    static std::wstring wps_reconcile_detail(std::string const& line){
+        if(auto folder=wps_watch_ui::unconfirmed_folder(line)){
+            const std::wstring from(to_hstring(folder->from)),to(to_hstring(folder->to));
+            return ui::chinese()
+                ?L"WPS 没有确认文件夹“"+from+L"”已变为“"+to+L"”，因此同步已停止。请在 WPS 中将该文件夹改名或移动到这个位置，同步会自动继续。本机文件没有变化，请勿删除索引。"
+                :L"Synchronization has stopped because WPS did not confirm that the folder \""+from+L"\" is now \""+to+L"\". Rename or move the folder to this place in WPS, and synchronization continues by itself. Nothing was changed on this computer. Keep the index.";
+        }
+        auto copy=wps_watch_ui::attention_copy(wps_watch_ui::Attention::Reconcile);
+        return std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
+    }
     void log_wps_child_line(std::string const& line,bool detach=false){
         if(!current_wps_diagnostic_child()){
             if(line.starts_with("Error: ")&&line.size()>7){
@@ -6517,7 +6532,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto reason=wps_startup_ui::code_text(fault->code);
             std::wstring message=ui::chinese()?L"WPS 诊断：":L"WPS diagnostic: ";
             message+=ui::tr(phase);message+=L" — ";
-            if(fault->code==L"reconciliation-required"&&fault->stage==L"synchronization"){auto copy=wps_watch_ui::attention_copy(wps_watch_ui::Attention::Reconcile);message+=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);}
+            if(fault->code==L"reconciliation-required"&&fault->stage==L"synchronization")message+=wps_reconcile_detail(line);
             else message+=ui::tr(reason);
             message+=L" ["+fault->stage+L"/"+fault->code+L"]";
             if(!detach&&line.starts_with("SYNC ERROR"))show_wps_pass_error(message);
@@ -6739,6 +6754,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void handle_line(std::string const& line,std::optional<transfer_advisory_v2_receiver::AuthorityStamp> const& advisoryAuthority={},
                      sync_recovery::Issue frameIssue=sync_recovery::Issue::Unknown){
+#if defined(CLOUDSYNC_FIRST_USE_TESTS)&&!defined(CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER)
+        // Synthetic accounts and temporary folders only.
+        if(!line.starts_with("TRANSFER "))trace("agent: "+line);
+#endif
         // An internal SFTP reconnect does not re-emit statvfs. Do not keep
         // presenting the previous connection's snapshot after a sync failure.
         if(child&&connectedWorkspaceMode==1&&capacityConnection.kind==CapacityConnection::Kind::SftpVolume&&line.starts_with("SYNC ERROR"))clear_sftp_volume_capacity();
@@ -7104,7 +7123,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(wpsAttention!=wps_watch_ui::Attention::None){
                 auto copy=wps_watch_ui::attention_copy(wpsAttention);
                 auto title=std::wstring(ui::chinese()?copy.title.zh:copy.title.en);
-                auto detail=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
+                auto detail=wpsAttention==wps_watch_ui::Attention::Reconcile?wps_reconcile_detail(line):std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
                 // Activity is historical; a typed reconciliation fault may
                 // concern a rename, local replacement or another item.
                 // Never substitute an unrelated pending upload path.
@@ -17891,7 +17910,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(load_setting(L"ManualDisconnectV1")==L"1"){trace_startup_gate(StartupGateTrace::ManualDisconnect);if(!workspaceBackgroundRequested)show_settings(0);if(!historySelection.empty())show_history(historySelection);return;}
         bool providerAuto=false;
         if(mode()==3||is_drive_mode(mode())){std::error_code ec;providerAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
-        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||providerAuto)){trace_startup_gate(StartupGateTrace::AutomaticConnect);safe([this]{launch();},true);}
+        if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||providerAuto)){trace_startup_gate(StartupGateTrace::AutomaticConnect);safe([this]{launch(false,false,true);},true);}
         else{trace_startup_gate(StartupGateTrace::NoConfiguredWorkspace);show_settings(1);}
         if(historySelection.empty()&&child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
         if(!trayAdded&&!settingsVisible)show_settings();

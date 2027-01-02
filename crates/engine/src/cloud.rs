@@ -46,7 +46,7 @@ impl WpsCloud{
     pub fn set_pause_hydration_reject(&self,_:bool)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn status(&self,_:i32){}
     pub fn reconcile_exclusions(&self,_:&cloudsync_base::model::Workspace,_:&[String],_:&cloudsync_base::exclusions::Rules)->Result<()>{Ok(())}
-    #[doc(hidden)] pub fn force_refresh_exclusions(&self){}
+    pub(crate) fn force_refresh_exclusions(&self){}
     pub fn create(&self,_:&Path,_:&wps365_sdk::client::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn reidentify(&self,_:&Path,_:&wps365_sdk::client::WpsIdentity,_:&wps365_sdk::client::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn update(&self,_:&Path,_:&wps365_sdk::client::WpsIdentity,_:&wps365_sdk::client::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}

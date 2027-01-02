@@ -210,7 +210,7 @@ impl BoundStage{
     pub fn sync(&self,w:&Workspace)->Result<()>{
         self.verify(w)?;self.file.sync_all()?;self.verify(w)
     }
-    pub fn history_leaf(&self)->&str{self.reservation.history_leaf()}
+    pub(super) fn history_leaf(&self)->&str{self.reservation.history_leaf()}
     /// Caller verifies current Index predecessor immediately before this
     /// seal. Shared proof validates all chunks and whole B3 in one read,
     /// rechecks old physical identity/ACL, then freezes exact final ACL.
@@ -260,7 +260,7 @@ pub(crate) fn project_index_receipt(w:&Workspace,op:&str,target:&str,intent:&Nat
     projected(w,op,target,&receipt,projection)
 }
 /// Only called after the actual Index receipt/history projection committed.
-pub fn projected(w:&Workspace,op:&str,target:&str,receipt:&NativeReplacementReceipt,projection:&str)->Result<()>{
+pub(super) fn projected(w:&Workspace,op:&str,target:&str,receipt:&NativeReplacementReceipt,projection:&str)->Result<()>{
     let mut journal=journal(w,false)?;
     let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
     ensure!(record.receipt.as_ref()==Some(receipt),"Server replacement receipt differs");

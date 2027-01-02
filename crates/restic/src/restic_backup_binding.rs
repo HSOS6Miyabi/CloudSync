@@ -1,6 +1,9 @@
 //! Detached local-only backup trust binding contract. No remote actions.
 use anyhow::{ensure,Context,Result};
 use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
+use cloudsync_base::model::Workspace;
+use cloudsync_engine::processor_family_gate::VerifiedProcessorFamily;
+use cloudsync_store::remote_store::Config;
 const NAME:&str="restic-backup-trust.v1";
 const MAX_BYTES:u64=512;
 fn hex(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
@@ -77,6 +80,31 @@ impl Ledger{
      #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"backup metadata reparse rejected");}
    }
    Ok(())
+ }
+ /// Registered setup uses the SAME opaque fresh-family authority as the
+ /// other processor routes. A filename, successful SQLite open, prior
+ /// registration or a caller's explicit-fresh boolean is never sufficient.
+ /// Bind the actual authority before/after the exact namespace census.
+ pub(super) fn registered_fresh_seal(&self,w:&Workspace,family:&VerifiedProcessorFamily,config:&Config)->Result<impl Eq>{
+   w.require_exclusive_owner()?;
+   family.restic()?;
+   ensure!(self.root==w.state,"backup trust ledger belongs to another workspace");
+   let before=family.verify_fresh_authority_only(w,config)?;
+   ensure!(self.current()?.is_none(),"backup trust is already bound");
+   // This existing common physical-layout check has a historical Direct
+   // name. It validates the exact internal index marker, real instance lock,
+   // absence of historical artifacts, and returns ordinary external
+   // neighbors. Unlike ordinary Direct, backup binding accepts NONE.
+   let neighbors=cloudsync_base::model::verify_direct_fresh_state_with_family(&w.root,&w.state)
+       .context("backup state is not fresh; legacy workspaces must remain unchanged")?;
+   ensure!(neighbors.is_empty(),"backup state is not fresh; legacy workspaces must remain unchanged");
+   let after=family.verify_fresh_authority_only(w,config)?;
+   ensure!(before==after,"fresh backup authority changed during state qualification");
+   Ok(after)
+ }
+ pub(super) fn begin_verified_registered_profile(&self,w:&Workspace,family:&VerifiedProcessorFamily,config:&Config,destination:&str,marker:&str)->Result<Decision>{
+   self.registered_fresh_seal(w,family,config)?;
+   self.prepare(destination,marker,true)
  }
  /// Prepare an explicit CA rotation, tied to known previous authenticated repo
  /// and current destination/account. Legacy/malformed state never rotates here.

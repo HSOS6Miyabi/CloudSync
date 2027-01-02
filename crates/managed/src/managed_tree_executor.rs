@@ -57,7 +57,7 @@ impl RemoteExecutor{
    if stop_after_commit{return Ok(Apply::Pending)}
    let proof=c.recover_receipt(&self.scope,&self.owner,r,&provider,authority)?.context("commit receipt not confirmed")?;self.set_result(r,proof)
  }
- pub fn resume(&self,c:&mut Coordinator,store:Store,a:&impl CatalogAuthority)->Result<Vec<Apply>>{if self.paused()?{return Ok(vec![Apply::Paused])}self.pending()?.iter().map(|p|self.run_pending(c,store.clone(),a,p,false)).collect()}
+ pub(crate) fn resume(&self,c:&mut Coordinator,store:Store,a:&impl CatalogAuthority)->Result<Vec<Apply>>{if self.paused()?{return Ok(vec![Apply::Paused])}self.pending()?.iter().map(|p|self.run_pending(c,store.clone(),a,p,false)).collect()}
  pub(crate) fn execute(&self,c:&mut Coordinator,lease:&Lease,store:Store,a:&impl CatalogAuthority,policy:u64,action:&TreeAction,stop_after_commit:bool)->Result<Apply>{
    if self.paused()?{return Ok(Apply::Paused)}if policy==0||a.policy_revision(&self.scope,&self.owner)!=Some(policy){return Ok(Apply::Deferred)}ensure!(self.pending()?.is_empty(),"recover pending action before new mutation");ensure!(lease.scope==self.scope&&lease.owner==self.owner,"executor lease belongs to another device");
    let(id,path,expected,intent,content)=match action{

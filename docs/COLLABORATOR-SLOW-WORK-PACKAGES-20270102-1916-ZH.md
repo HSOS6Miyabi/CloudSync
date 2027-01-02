@@ -136,3 +136,9 @@ OUT-21 可复用现有独立受控 S3 fault fixture tests/w29_s3_conditional.rs:
 ### 20:12 追加 A：已验旧 Store/Direct S3 基线（非新 Serve Native 资格）
 
 详见 [既有 Store/Direct S3 条件上传真实基线](SERVE-REMOTE-S3-BASELINE-ACCEPTANCE-20270102-ZH.md)：f57aa2d6 独立实际 1/1（2.97s），5 MiB 与 5 MiB+1 分段、Complete 内嵌 200 错误及 409 条件冲突保留 PENDING/旧基线/实际数据，实际脱敏 wire 证据。A 不必重复该旧 fixture；新 Serve Native transport、持久 MPU/未知状态/条件提交仍需独立实现和真实资格，不可替代 OUT-21。
+
+### 21:40 追加 A / OUT-21：Complete 已发布但响应丢失的严格恢复尚未实证
+
+Seat A 已实测 5/5 multipart authority、Serve 12/12、512 MiB 与官方 rclone S3 等已记录范围不重复。当前 `crates/serve/src/serve/stream.rs:1776–1819` mock 的 HTTP503/InvalidXml200 在移除 upload、创建/发布 destination object 之前直接返回；:2136–2159 只验证 Unknown、未 Abort、upload ID 受启动 sweep 保护，且解除 fault 同 target 仍 HOLD。该回执不是服务端已成功提交但客户端未收到响应的真实资格。
+
+**新增实测 DoD（当前尚无独立达到此条件的真实已声明回执，OUT-21 PARTIAL）：** 在严格 owned 隔离 S3 fixture，服务器实际先完成条件 Complete、发布精确目标版本并真实丢失客户端响应（不可用仅在提交之前返回的503或bad XML代替）；记录服务器实际版本/目标身份/owner与源流摘要和请求序列。客户端必须保留 durable Unknown，重启应用，复开同一 state.db 及同一个注册 owner/recipe/target/operation；实际确认零第二次 Complete、零 Abort、零覆盖目标或重建同一事务。只有独立的、与该次 operation/owner绑定的精确提交版本/identity证据（而非仅MD5、长度、ETag或相同B3字节）才能本地结算；同名同字节异对象、foreign/unknown identity、缺失或不一致证据一概HOLD，不自动结算/覆盖/重试或清理。实际证明正向exact版本恢复和独立同字节异对象拒绝负例，同时保既有条件冲突和未知语义。保存服务器真实已经提交的持久证据、重启前后数据库receipt与完整 wire census，实际两分支自然退出及被保全的旧目标/版本。不得用已验的512MiB/rclone写入、别的Direct catalog lost-response或单次mock Unknown替代此新增验收。

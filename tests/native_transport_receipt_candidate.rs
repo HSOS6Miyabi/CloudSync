@@ -493,7 +493,7 @@ fn two_client_conflict_category(body:&[u8])->&'static str{
         b"upload stage has no qualified description; retained"|b"upload stage description absent; retain"=>"stage_description",
         b"upload stage length changed; retain"=>"stage_length",
         b"upload differs from mutation"=>"upload_mismatch",
-        b"unsupported owner or ACL"=>"owner_or_acl",
+        body if body.starts_with(b"unsupported owner or ACL")=>"owner_or_acl",
         b"managed directory must be owned by current user"|b"managed ACL not protected"|b"managed directory ACL grants another principal"=>"private_acl",
         b"ordinary restore ACL cannot be preserved"|b"ordinary restore ACL changed"=>"acl_preservation",
         b"private child qualification failed"=>"private_child_qualification",

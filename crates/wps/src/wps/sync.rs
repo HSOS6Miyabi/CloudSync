@@ -16,6 +16,8 @@
 mod remote_delete;
 mod remote_original_receipt;
 mod remote_namespace;
+mod folder_moves;
+pub(super) use remote_namespace::FolderMoveUnconfirmed;
 mod management_metadata;
 mod replaced_versions;
 pub use replaced_versions::{replaced_versions, ReplacedVersion};
@@ -509,6 +511,22 @@ impl RemoteNode {
             is_root,
         }
     }
+    /// A folder that this pass has just created.
+    fn created(path: &str, base: &Baseline) -> Self {
+        Self {
+            path: path.to_owned(),
+            group_id: base.group_id,
+            id: base.remote_id,
+            parent_id: base.parent_id,
+            kind: "dir".into(),
+            remote_name: base.remote_name.clone(),
+            size: 0,
+            mtime: base.remote_mtime,
+            fver: base.fver,
+            fsha: String::new(),
+            is_root: false,
+        }
+    }
     fn as_file(&self) -> WpsFile {
         WpsFile {
             id: self.id,
@@ -553,6 +571,13 @@ struct PassReport {
 impl PassReport {
     fn retain_missing(&mut self, path: &str, target: retained::Target) {
         self.missing_items.insert(path.to_owned(), target);
+        self.protect_ancestors(path);
+    }
+
+    /// Nothing at or below this path may be changed by this pass.
+    fn hold(&mut self, path: &str) {
+        self.scan_deferred_paths.insert(path.to_owned());
+        self.retry_paths.insert(path.to_owned());
         self.protect_ancestors(path);
     }
 
@@ -3459,7 +3484,7 @@ impl WpsSync {
              CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
         )?;
         let tx=db.transaction()?;
-        remote_namespace::require_clear(&tx)?;
+        remote_namespace::require_clear_or_folder(&tx)?;
         let _pending_delete = remote_delete::Intent::load(&tx)?;
         let previous: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous {
@@ -4402,8 +4427,10 @@ impl WpsSync {
         local: &mut BTreeMap<String, Entry>,
         remote: &mut BTreeMap<String, RemoteNode>,
         recycle:&mut LocalRecycleShield,
-        review_absences:bool,
-    ) -> Result<()> {
+        report:&mut PassReport,
+    ) -> Result<Option<anyhow::Error>> {
+        let review_absences=report.ask_missing;
+        let mut waiting=None;
         let root_display: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
         let parent_ready_local = |parent: &str, local: &BTreeMap<String, Entry>| {
             parent.is_empty() || root_display.iter().any(|r| r == parent) || local.get(parent).is_some_and(|e| e.kind == "dir")
@@ -4441,7 +4468,8 @@ impl WpsSync {
                 continue;
             };
             let Some(local_old) = local.get(old).cloned() else { continue };
-            if local_old.kind != "file" || local.contains_key(&new_path) {
+            if local_old.kind != "file" || local.contains_key(&new_path)
+                || scan_hold_intersects(&report.scan_deferred_paths, old) || scan_hold_intersects(&report.scan_deferred_paths, &new_path) {
                 continue;
             }
             if recycle.target(old,base.group_id,base.parent_id,&base.remote_name,base.remote_id)||
@@ -4547,6 +4575,7 @@ impl WpsSync {
             }
             let old = old_paths[0].clone();
             let new_path = candidates[0].clone();
+            if scan_hold_intersects(&report.scan_deferred_paths, &old) || scan_hold_intersects(&report.scan_deferred_paths, &new_path) { continue; }
             let Some(base) = self.baseline.get(&old).cloned() else { continue };
             let Some(entry) = local.get(&new_path).cloned() else { continue };
             if review_absences && (base.local_file_key.is_empty() || base.local_file_key != entry.file_key) {
@@ -4611,20 +4640,47 @@ impl WpsSync {
                 #[cfg(feature="owned-wps-loopback-fixture")]
                 let fail_arm=self.take_namespace_fixture_fault(NamespaceFixtureFault::Arm);
                 #[cfg(feature="owned-wps-loopback-fixture")]
-                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,fail_arm)?;
+                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,false,fail_arm)?;
                 #[cfg(not(feature="owned-wps-loopback-fixture"))]
-                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment)?;
+                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,false)?;
             }
-            if renamed {
-                self.client.rename_node_once(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
-                if moved {
-                    let intermediate=self.confirm_rename_move(base.remote_id,new_segment,base.parent_id,base.group_id)?;
-                    let observed=RemoteNode::from_file(old.clone(),&intermediate,base.parent_id,false);
-                    ensure!(rename_content_unchanged(&base,&observed),"WPS rename intermediate content unproved; move held");
+            // Where a refused second request has left the file in the cloud.
+            let mut reached=None;
+            let mut submit=||->Result<()>{
+                if renamed {
+                    self.client.rename_node_once(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
+                    if moved {
+                        let intermediate=self.confirm_rename_move(base.remote_id,new_segment,base.parent_id,base.group_id)?;
+                        let observed=RemoteNode::from_file(old.clone(),&intermediate,base.parent_id,false);
+                        ensure!(rename_content_unchanged(&base,&observed),"WPS rename intermediate content unproved; move held");
+                        reached=Some(observed);
+                    }
                 }
-            }
-            if moved {
-                self.client.move_node_once(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
+                if moved {
+                    self.client.move_node_once(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
+                }
+                Ok(())
+            };
+            if let Err(error)=submit() {
+                // Never sent or refused is a known result. Only this file waits,
+                // and the next pass looks at the cloud before it asks again.
+                if !wps365_sdk::client::is_namespace_unchanged_error(&error){return Err(error);}
+                let renamed_only=format!("{}/{}",split_parent(&old).0,split_parent(&new_path).1);
+                match reached.filter(|_|!self.baseline.contains_key(&renamed_only)) {
+                    Some(node)=>{
+                        let (updated,_)=rebind_rename_baseline(&base,&node,&entry)?;
+                        #[cfg(feature="owned-wps-loopback-fixture")]
+                        remote_namespace::settle(&mut self.db,&old,&renamed_only,&updated,false)?;
+                        #[cfg(not(feature="owned-wps-loopback-fixture"))]
+                        remote_namespace::settle(&mut self.db,&old,&renamed_only,&updated)?;
+                        self.baseline.remove(&old);
+                        self.baseline.insert(renamed_only.clone(),updated);
+                    }
+                    None=>remote_namespace::clear(&self.db)?,
+                }
+                for path in [&old,&new_path,&renamed_only]{report.hold(path);}
+                waiting.get_or_insert(error);
+                continue;
             }
             if renamed || moved {
                 let metadata = self.confirm_rename_move(base.remote_id, &new_segment, target_parent, target_group)?;
@@ -4664,7 +4720,7 @@ impl WpsSync {
                 }
             }
         }
-        Ok(())
+        Ok(waiting)
     }
 
     /// Rename/move API calls may be eventually consistent. Require metadata to
@@ -7673,6 +7729,7 @@ impl WpsSync {
         cloudsync_base::sync_protocol::emit_sync_start();
         self.client.check_bound_sync_session()?;
         self.w.verify()?;
+        if self.seed_only_scope.is_none(){self.settle_observed_folder_move()?;}
         remote_namespace::require_clear(&self.db)?;
         // Before the scan, so that the plan sees the finished file.
         #[cfg(windows)]
@@ -7770,10 +7827,17 @@ impl WpsSync {
             report.refresh_after_repair = true;
             return Ok(());
         }
+        // Something here is open in another program. Only what depends on it waits too.
+        let mut in_use:Option<anyhow::Error>=None;
         let recheck_failure=if complete_scan&&self.seed_only_scope.is_none() {
             let failure=self.recheck_pending_uploads(&mut local,&remote,&recycle,&requested.uploads)?;
             if recovering.is_empty() {
-                self.reconcile_file_renames(&mut local,&mut remote,&mut recycle,report.ask_missing).context("reconcile WPS renames")?;
+                if !recycle.active() && !delete_pending && delete_intent.is_none() && !original_tombstones {
+                    in_use=self.reconcile_folder_moves(&mut local,&mut remote,report).context("reconcile WPS folder moves")?;
+                }
+                observed.retain(|path|!scan_hold_intersects(&report.scan_deferred_paths,path));
+                let waiting=self.reconcile_file_renames(&mut local,&mut remote,&mut recycle,report).context("reconcile WPS renames")?;
+                in_use=in_use.or(waiting);
             }
             failure
         }else{None};
@@ -7836,6 +7900,7 @@ impl WpsSync {
         }
         let mut failed: Option<anyhow::Error> = None;
         let mut first_deferred:Option<anyhow::Error>=scan_error;
+        let mut waiting:BTreeSet<String>=BTreeSet::new();
         let mut isolated_file_errors = 0usize;
         const MAX_ISOLATED_FILE_ERRORS: usize = 64;
         // File transport is independent. Namespace, reviewed decisions and
@@ -7877,7 +7942,11 @@ impl WpsSync {
             // A file-scoped upload error must not starve the
             // independent file transfers in this plan. Stop destructive or
             // topology-changing work until the next full snapshot.
-            if (failed.is_some()||first_deferred.is_some()) && !matches!(action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}) {
+            // A file in use here does not hold back what the cloud has deleted elsewhere.
+            let local_removal=matches!(action,Action::DeleteLocalFile{..}|Action::DeleteLocalPlaceholder{..}|Action::DeleteLocalDir{..});
+            let blocked=if local_removal&&complete_scan{failed.is_some()||scan_hold_intersects(&waiting,action.path())}
+                else{failed.is_some()||first_deferred.is_some()};
+            if blocked && !matches!(action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}) {
                 continue;
             }
             ensure!(!recycle.retain_baseline(action.path()),"WPS recycle shield rejected stale planned action");
@@ -7956,12 +8025,14 @@ impl WpsSync {
                 if error.downcast_ref::<cloudsync_base::upload_source::UploadSourceError>().is_some_and(|e|matches!(e,cloudsync_base::upload_source::UploadSourceError::Busy)){
                     cloudsync_base::upload_source::mark_waiting(&target);
                 }
+                waiting.insert(action_path.clone());
                 if first_deferred.is_none(){first_deferred=Some(error.context(format!("WPS source upload deferred: {action_path}")));}
                 continue;
             }
             if result.as_ref().err().is_some_and(|e|e.is::<cloudsync_workspace_state::transfer_intent::PendingTransferOverlap>()){
                 explorer.finish(&target,false,None);
                 report.retry_paths.insert(action_path.clone());report.protect_ancestors(&action_path);
+                waiting.insert(action_path.clone());
                 if first_deferred.is_none(){first_deferred=result.err().map(|e|e.context(format!("WPS durable target pending: {action_path}")));}
                 continue;
             }
@@ -7975,19 +8046,7 @@ impl WpsSync {
                 }
                 if created_remote_dir {
                     if let Some(base) = self.baseline.get(&action_path).filter(|b| b.kind == "dir") {
-                        remote.insert(action_path.clone(), RemoteNode {
-                            path: action_path.clone(),
-                            group_id: base.group_id,
-                            id: base.remote_id,
-                            parent_id: base.parent_id,
-                            kind: "dir".into(),
-                            remote_name: base.remote_name.clone(),
-                            size: 0,
-                            mtime: base.remote_mtime,
-                            fver: base.fver,
-                            fsha: String::new(),
-                            is_root: false,
-                        });
+                        remote.insert(action_path.clone(), RemoteNode::created(&action_path, base));
                     }
                 } else if created_local_dir {
                     if let Some(base) = self.baseline.get(&action_path).filter(|b| b.kind == "dir") {
@@ -8070,6 +8129,12 @@ impl WpsSync {
                             failure_witness.as_ref(),planned_file_key.as_deref(),
                             held_upload || is_permanent);
                     }
+                    if local_removal && is_open_elsewhere(&error) {
+                        report.retry_paths.insert(action_path.clone());report.protect_ancestors(&action_path);
+                        in_use.get_or_insert(error.context(format!("WPS sync action {label} waits until no other program uses the file")));
+                        waiting.insert(action_path);
+                        continue;
+                    }
                     let file_failure=unchanged_upload_path.is_some() && self.seed_only_scope.is_none()
                         && (held_upload || wps365_sdk::client::is_unpublished_upload_error(&error))
                         && !wps365_sdk::client::is_auth_error(&error);
@@ -8097,7 +8162,7 @@ impl WpsSync {
         if pass_mutated || !self.active_reconcile_jobs.is_empty() {
             self.badges_dirty = true;
         }
-        if let Some(error) = failed.or(first_deferred) {
+        if let Some(error) = failed.or(first_deferred).or(in_use) {
             #[cfg(windows)]
             {
                 for remaining in queue {
@@ -8496,7 +8561,7 @@ impl WpsSync {
                         let state = super::explorer_progress::failure_state(&error);
                         let msg = if !startup_succeeded {
                             let fault=super::startup::retry_failure(&error);
-                            if error.is::<OwnUploadKept>(){super::startup::public_watch_failure(fault.stage,&error)}else{fault.to_string()}
+                            if error.is::<OwnUploadKept>()||error.is::<FolderMoveUnconfirmed>(){super::startup::public_watch_failure(fault.stage,&error)}else{fault.to_string()}
                         } else {
                             super::startup::public_watch_failure(super::startup::Stage::Synchronization, &error)
                         };
@@ -8661,6 +8726,14 @@ impl std::fmt::Display for OwnUploadKept{
     }
 }
 impl std::error::Error for OwnUploadKept{}
+
+/// Sharing or lock violation, from a file call or from Cloud Filter.
+fn is_open_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| match cause.downcast_ref::<std::io::Error>() {
+        Some(io) => cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)),
+        None => { let text = cause.to_string(); text.contains("0x80070020") || text.contains("0x80070021") }
+    })
+}
 
 fn is_transient_local_race(error: &anyhow::Error) -> bool {
     for cause in error.chain() {

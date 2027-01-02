@@ -115,7 +115,7 @@ pub(crate) struct S3PreviewReadBridge<A:S3PreviewReadOwner>{
  op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,authority:ObservedPreviewAuthority,security:cloudsync_base::storage_config::ConnectionSecurity,
 }
 impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
- #[doc(hidden)] pub fn open(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
+ pub(crate) fn open(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
   Self::open_with_security(op,runtime,owner,cloudsync_base::storage_config::ConnectionSecurity::default())
  }
  pub(crate) fn open_with_security(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,security:cloudsync_base::storage_config::ConnectionSecurity)->Result<Self>{

@@ -5,7 +5,7 @@ on:
     inputs:
       what:
         type: choice
-        options: [wps, client]
+        options: [wps, client, storage, serve]
       short:
         description: only the files on demand named here and the desktop
         default: ''
@@ -122,3 +122,81 @@ jobs:
       - if: ${{ !cancelled() }}
         run: |
           cargo test --locked -p cloudsync-engine --lib -- legacy_client_replacement index:: storage::
+  # The first test of a process is the one whose files belonged to Administrators.
+  storage:
+    if: inputs.what == 'storage'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - id: compile
+        run: cargo test --locked -p cloudsync --test storage --no-run
+      - run: cargo test --locked -p cloudsync --test storage -- --exact history_restore_and_quotas
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync --test storage -- --exact historical_restore_ack_replay_preserves_renamed_deleted_and_recreated_destination
+  # Uploads without a direct way: the tests, then the real programs.
+  serve:
+    if: inputs.what == 'serve'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - run: |
+          python3 -c "import base64,json,lzma,os; open(os.environ['RUNNER_TEMP']+'/change.patch','wb').write(lzma.decompress(base64.b64decode(json.load(open(os.environ['GITHUB_EVENT_PATH'],encoding='utf-8'))['inputs']['patch'])))"
+          git apply --stat --apply "$env:RUNNER_TEMP/change.patch"
+          exit $LASTEXITCODE
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - id: programs
+        run: |
+          cargo test --locked -p cloudsync-serve --lib --no-run && cargo build --locked -p cloudsync --bin cloudsync
+      - name: Tests of cloudsync-serve
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync-serve --lib
+      - name: Round trips
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: cargo test --locked --no-fail-fast -p cloudsync --test serve_roundtrip --test audit_core_perf_defects
+      - name: Serve with real programs
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          python3 -m venv "$env:RUNNER_TEMP/v"
+          $python = if ($IsWindows) { "$env:RUNNER_TEMP/v/Scripts/python.exe" } else { "$env:RUNNER_TEMP/v/bin/python" }
+          & $python -m pip install -q boto3
+          if ($IsLinux) { sudo apt-get install -y -q rclone fuse3 | Select-Object -Last 1 }
+          & $python proof_serve.py ($IsWindows ? 'target/debug/cloudsync.exe' : 'target/debug/cloudsync') serve
+          exit $LASTEXITCODE
+      - uses: actions/setup-go@v5
+        if: ${{ !cancelled() && runner.os == 'Windows' && runner.arch == 'X64' }}
+        with:
+          go-version-file: mount-helper/go.mod
+          cache: false
+      - name: Save on a WinFsp drive
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          choco install winfsp -y --no-progress | Select-Object -Last 3
+          go build -C mount-helper -o "$env:RUNNER_TEMP/cloudsync-mount-helper.exe" ./cmd/cloudsync-mount-helper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CLOUDSYNC_MOUNT_HELPER = "$env:RUNNER_TEMP/cloudsync-mount-helper.exe"
+          & "$env:RUNNER_TEMP/v/Scripts/python.exe" proof_serve.py target/debug/cloudsync.exe mount
+          exit $LASTEXITCODE

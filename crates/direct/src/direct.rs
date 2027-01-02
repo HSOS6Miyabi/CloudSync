@@ -1178,7 +1178,13 @@ impl Direct{
             if store.is_none()&&status.unresolved_hold.is_none(){status.unresolved_hold=Some("offline local catalog snapshot; live Direct owner not observed".into());}
             let _=master_key;w.verify()?;return Ok(status)
         }
-        #[cfg(not(windows))]{let _=(w,config,store,master_key);anyhow::bail!("registered native route status unavailable")}
+        // The index cannot be read here without creating sidecars, so only the
+        // stored route, its catalog and the last pass are reported.
+        #[cfg(not(windows))]{
+            use crate::direct_s3_processor_route::{DirectS3RouteConfig,inspect_workspace_route_status_with_config};
+            let _=(config,master_key);w.verify()?;
+            inspect_workspace_route_status_with_config(&w.state,store,DirectS3RouteConfig::load_if_present(&w.state)?,false)
+        }
     }
     pub fn s3_processor_route_status(&self)->Result<crate::direct_s3_processor_route::DirectS3RouteRuntimeStatus>{
         ensure!(!self.registered_route_activation_hold.load(Ordering::Relaxed),"registered Direct route activation held; status unknown until owner reopen");

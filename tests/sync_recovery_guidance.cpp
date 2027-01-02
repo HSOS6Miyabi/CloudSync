@@ -64,6 +64,14 @@ int main() {
     const auto fault=wps_watch_ui::parse("SYNC ERROR: WPS startup stage synchronization (reconciliation-required)");
     require(fault&&wps_watch_ui::attention_kind(fault->operation,fault->stage,fault->code)==
         wps_watch_ui::Attention::Reconcile,"public reconciliation gate lost");
+    // The same text as in crates/wps/src/wps/sync/remote_namespace.rs.
+    const std::string longName(900,'x');
+    const auto moved="SYNC ERROR: WPS watch stage synchronization (reconciliation-required): folder Team/"+longName+
+        " -> Team/new is not confirmed by WPS; rename or move the folder";
+    const auto stopped=wps_watch_ui::parse(moved);
+    const auto folder=wps_watch_ui::unconfirmed_folder(moved);
+    require(stopped&&stopped->code==L"reconciliation-required"&&folder&&folder->from=="Team/"+longName&&folder->to=="Team/new",
+        "unconfirmed folder is not named");
     RestoreOffer offer;
     require(offer.assign(L"0123456789abcdef0123456789abcdef",2),"valid offer rejected");
     require(offer.event_name()==LR"(Local\CloudSync-Restore-0123456789abcdef0123456789abcdef)","signal changed");
