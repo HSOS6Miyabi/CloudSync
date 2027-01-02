@@ -266,6 +266,19 @@ fn fixture_open(state:&Path)->anyhow::Result<ManagedSession>{ManagedSession::ope
  "hold-excluded-upload-a"=>{let s=fixture_open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","excluded").unwrap()},
  "hold-identity-upload-a"=>{let s=fixture_open(&a).unwrap();s.fixture_hold_new_upload_observation("course/file.txt","identity").unwrap()},
  "reserved-put"=>{let s=fixture_open(&a).unwrap();let current=s.execute(Action::List).unwrap();serde_json::json!({"rejected":s.execute(Action::Put{path:".cloudsync-managed-state/index.sqlite".into(),expected:current["profile"]["generation"].as_u64().unwrap()}).is_err()})},
+ "reserved-owner-a"|"reserved-owner-b"=>{
+  // Use the real fixture-local registered lease in the worker's isolated
+  // LOCALAPPDATA. A parent test must not inspect the user's registry.
+  let (state,folder)=if mode=="reserved-owner-a"{(&a,"workspace-a")}else{(&b,"workspace-b")};
+  let lease=fixture_lease(state).unwrap();lease.verify_owner().unwrap();let work=&lease.workspace().work;
+  let expected=r.join(folder).canonicalize().unwrap().join(".cloudsync-work");assert_eq!(work,&expected);managed_local_security::ordinary(work,true).unwrap();
+  serde_json::json!({"owner_verified":true,"work_id":managed_local_security::identity(work,true).unwrap()})
+ },
+ "reserved-nested-hold-a"=>{
+  let error=run(&a,Action::SyncOnce).expect_err("registered scan must retain unexpected nested work and hold the pass");
+  let reason=format!("{error:#}");assert!(reason.contains("unexpected .cloudsync-work directory; retain and inspect"),"must reach the registered work guard: {reason}");
+  serde_json::json!({"held":true,"reason":reason})
+ },
  "interrupt-legacy-b"=>{let s=fixture_open(&b).unwrap();s.fixture_interrupt_legacy_update("course/file.txt").unwrap();serde_json::json!({"interrupted":true})},
  "unknown-recovery-restore-b"=>{let s=fixture_open(&b).unwrap();s.fixture_sync_recovery_rename_unknown("course/file.txt").unwrap()},
  "unknown-old-moved-b"|"unknown-new-published-b"=>{let s=fixture_open(&b).unwrap();s.fixture_sync_post_rename_unknown("course/file.txt",mode=="unknown-new-published-b").unwrap()},
@@ -994,31 +1007,78 @@ fn managed_sync_legacy_recipe_absent_without_candidate_holds(){check_legacy_reci
    let final_state=inspect();assert!(final_state.1.is_empty());assert_eq!(final_state.0.0,blake3::hash(&newer).to_hex().to_string());assert_eq!(final_state.0.1,newer.len() as i64);let final_id=managed_local_security::identity(&b,false).unwrap();assert_eq!(final_state.0.2.as_deref(),Some(final_id.as_str()));let final_history=own_inventory(&history);assert!(history_before.iter().all(|x|final_history.contains(x)));let final_history_ids:Vec<_>=final_history.iter().map(|(p,_)|managed_local_security::identity(Path::new(p),false).unwrap()).collect();let again=worker(&r,"sync-b");for field in ["uploaded","downloaded","local_updates"]{assert_eq!(again[field],0);}for field in ["conflicts","deferred"]{assert!(!again[field].as_array().unwrap().iter().any(|x|x=="course/file.txt"));}assert_eq!(worker(&r,"list-a")["profile"]["generation"],gen);assert_eq!(own_inventory(&r.join("repo/logical")),objects);assert_eq!(inspect(),final_state);assert_eq!(managed_local_security::identity(&b,false).unwrap(),final_id);assert_eq!(fs::read(&b).unwrap(),newer);assert_eq!(own_inventory(&history),final_history);assert_eq!(final_history.iter().map(|(p,_)|managed_local_security::identity(Path::new(p),false).unwrap()).collect::<Vec<_>>(),final_history_ids);
  }
 
+// The old fixture assumed the managed registration did not yet have a work
+// directory. Verify the *existing* owner-qualified root, never recreate it or
+// treat a nested reserved-looking path as a second legitimate work directory.
+fn reserved_fixture_new_sentinel(path:&Path,bytes:&[u8])->String{
+ use std::io::Write;
+ assert!(fs::symlink_metadata(path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+ let mut f=fs::OpenOptions::new().create_new(true).write(true).open(path).unwrap();f.write_all(bytes).unwrap();f.sync_all().unwrap();drop(f);
+ managed_local_security::ordinary(path,false).unwrap();managed_local_security::identity(path,false).unwrap()
+}
+fn reserved_fixture_assert_no_change(before:&serde_json::Value,after:&serde_json::Value){
+ assert_eq!(after["profile"]["generation"],before["profile"]["generation"]);
+ assert_eq!(after["files"],before["files"]);assert_eq!(after["directories"],before["directories"]);
+}
+// The logical baseline/outbox state, not raw SQLite WAL file bytes, must be
+// unchanged on the rejected pass. No repair or writes through this connection.
+fn reserved_fixture_baseline(root:&Path)->serde_json::Value{
+ let db=rusqlite::Connection::open_with_flags(root.join(".cloudsync-managed-state/index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+ let files:Vec<(String,String,String,String,i64,Option<String>)>=db.prepare("SELECT k,path,logical_id,digest,size,local_id FROM baseline ORDER BY k").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+ let dirs:Vec<(String,String,Option<String>,Option<String>)>=db.prepare("SELECT k,path,logical_id,local_id FROM dir_baseline ORDER BY k").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+ let pending:Vec<(String,String)>=db.prepare("SELECT k,body FROM pending ORDER BY k").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+ let outbox:Vec<(String,String,String)>=db.prepare("SELECT k,body,status FROM upload_outbox ORDER BY k").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+ serde_json::json!({"files":files,"directories":dirs,"pending":pending,"outbox":outbox})
+}
 #[test]
 fn managed_sync_skips_reserved_work_components_without_losing_valid_paths(){
  let r=root();worker(&r,"init-a");
  assert!(super::reserved_index(".cloudsync-work"));
  assert!(super::reserved_index("nested/.CLOUDSYNC-WORK/index.bin"));
  assert!(!super::reserved_index("nested/.cloudsync-work-near/index.bin"));
- let a=r.join("workspace-a");let b=r.join("workspace-b");
- let old=bytes("already published ordinary",256);write_owned(a.join("ordinary.txt"),&old).unwrap();
+ let a=r.join("workspace-a");let b=r.join("workspace-b");let a_owner=worker(&r,"reserved-owner-a");assert_eq!(a_owner["owner_verified"],true);
+ let a_work=a.join(".cloudsync-work");assert_eq!(managed_local_security::identity(&a_work,true).unwrap(),a_owner["work_id"].as_str().unwrap());
+ let old=bytes("already published ordinary",256);reserved_fixture_new_sentinel(&a.join("ordinary.txt"),&old);
  assert_eq!(worker(&r,"sync-a")["uploaded"],1);
  let before=worker(&r,"list-a");let original=&before["files"].as_array().unwrap()[0];let original_id=original["id"].clone();
- let protected=a.join("nested/.CLOUDSYNC-WORK/keep.bin");fs::create_dir_all(protected.parent().unwrap()).unwrap();
- let sentinel=bytes("private synthetic reserved component",83);write_owned(&protected,&sentinel).unwrap();
- let root_private=a.join(".cloudsync-work/root.bin");fs::create_dir(root_private.parent().unwrap()).unwrap();write_owned(&root_private,&sentinel).unwrap();
- let near=a.join("nested/.cloudsync-work-near/near.txt");fs::create_dir_all(near.parent().unwrap()).unwrap();let near_bytes=bytes("legitimate near name",64);write_owned(&near,&near_bytes).unwrap();
- let later=bytes("ordinary next",128);write_owned(a.join("later.txt"),&later).unwrap();
+ let sentinel=bytes("private synthetic reserved component",83);let root_private=a_work.join("fixture-reserved-root-sentinel.bin");let sentinel_id=reserved_fixture_new_sentinel(&root_private,&sentinel);
+ let near=a.join("nested/.cloudsync-work-near/near.txt");fs::create_dir_all(near.parent().unwrap()).unwrap();let near_bytes=bytes("legitimate near name",64);reserved_fixture_new_sentinel(&near,&near_bytes);
+ let later=bytes("ordinary next",128);reserved_fixture_new_sentinel(&a.join("later.txt"),&later);
  let synced=worker(&r,"sync-a");assert_eq!(synced["uploaded"],2);assert!(synced["conflicts"].as_array().unwrap().is_empty());assert!(synced["deferred"].as_array().unwrap().is_empty());
  let catalog=worker(&r,"list-a");let files=catalog["files"].as_array().unwrap();
  assert_eq!(files.len(),3);assert!(files.iter().any(|v|v["path"]=="ordinary.txt"&&v["id"]==original_id));assert!(files.iter().any(|v|v["path"]=="later.txt"));assert!(files.iter().any(|v|v["path"]=="nested/.cloudsync-work-near/near.txt"));
  for row in files.iter().chain(catalog["directories"].as_array().unwrap().iter()){assert!(!super::reserved_index(row["path"].as_str().unwrap()));}
- assert_eq!(fs::read(&protected).unwrap(),sentinel);assert_eq!(fs::read(&root_private).unwrap(),sentinel);assert_eq!(fs::read(a.join("ordinary.txt")).unwrap(),old);
- worker(&r,"attach-b");let downloaded=worker(&r,"sync-b");assert_eq!(downloaded["downloaded"],3);
+ assert_eq!(worker(&r,"reserved-owner-a"),a_owner);assert_eq!(fs::read(&root_private).unwrap(),sentinel);assert_eq!(managed_local_security::identity(&root_private,false).unwrap(),sentinel_id);assert_eq!(fs::read(a.join("ordinary.txt")).unwrap(),old);
+ worker(&r,"attach-b");let b_owner=worker(&r,"reserved-owner-b");assert_eq!(b_owner["owner_verified"],true);let b_work=b.join(".cloudsync-work");assert_eq!(managed_local_security::identity(&b_work,true).unwrap(),b_owner["work_id"].as_str().unwrap());assert_ne!(a_owner["work_id"],b_owner["work_id"]);
+ let downloaded=worker(&r,"sync-b");assert_eq!(downloaded["downloaded"],3);assert!(downloaded["conflicts"].as_array().unwrap().is_empty());
  assert_eq!(fs::read(b.join("ordinary.txt")).unwrap(),old);assert_eq!(fs::read(b.join("later.txt")).unwrap(),later);assert_eq!(fs::read(b.join("nested/.cloudsync-work-near/near.txt")).unwrap(),near_bytes);
- assert!(!b.join(".cloudsync-work").exists());assert!(!b.join("nested/.CLOUDSYNC-WORK").exists());
- assert_eq!(fs::read(&protected).unwrap(),sentinel);assert_eq!(fs::read(&root_private).unwrap(),sentinel);
- println!("MANAGED_RESERVED_SKIP root={}",r.display());
+ // B owns its own work directory; only A's private sentinel must not arrive.
+ assert_eq!(worker(&r,"reserved-owner-b"),b_owner);assert!(fs::symlink_metadata(b_work.join("fixture-reserved-root-sentinel.bin")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));assert!(fs::symlink_metadata(b.join("nested/.CLOUDSYNC-WORK")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+ let again=worker(&r,"sync-a");assert_eq!(again["uploaded"],0);assert_eq!(again["downloaded"],0);assert_eq!(again["local_updates"],0);let again_b=worker(&r,"sync-b");assert_eq!(again_b["uploaded"],0);assert_eq!(again_b["downloaded"],0);assert_eq!(again_b["local_updates"],0);reserved_fixture_assert_no_change(&catalog,&worker(&r,"list-a"));
+ assert_eq!(worker(&r,"reserved-owner-a"),a_owner);assert_eq!(worker(&r,"reserved-owner-b"),b_owner);assert_eq!(fs::read(&root_private).unwrap(),sentinel);assert_eq!(managed_local_security::identity(&root_private,false).unwrap(),sentinel_id);
+ println!("MANAGED_RESERVED_OWNER_ROOT_SKIP a={} b={} root={}",a_owner["work_id"],b_owner["work_id"],r.display());
+}
+#[test]
+fn managed_sync_unexpected_nested_reserved_work_holds_without_writes_then_recovers(){
+ let r=root();worker(&r,"init-a");let a=r.join("workspace-a");let owner=worker(&r,"reserved-owner-a");assert_eq!(owner["owner_verified"],true);
+ let old=bytes("existing ordinary generation",256);let old_path=a.join("ordinary.txt");let old_id=reserved_fixture_new_sentinel(&old_path,&old);assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ let before=worker(&r,"list-a");let baseline=reserved_fixture_baseline(&a);assert_eq!(baseline["files"].as_array().unwrap().len(),1);assert_eq!(baseline["pending"],serde_json::json!([]));assert_eq!(baseline["outbox"],serde_json::json!([]));
+ let root_work=a.join(".cloudsync-work");let root_private=root_work.join("fixture-reserved-negative-root-sentinel.bin");let root_bytes:&[u8]=b"owned real work survives rejected pass";let root_id=reserved_fixture_new_sentinel(&root_private,root_bytes);
+ let nested=a.join("nested");fs::create_dir(&nested).unwrap();let unexpected=nested.join(".CLOUDSYNC-WORK");fs::create_dir(&unexpected).unwrap();let unexpected_id=managed_local_security::identity(&unexpected,true).unwrap();let protected=unexpected.join("keep.bin");let sentinel=bytes("unexpected synthetic nested work: retain",83);let protected_id=reserved_fixture_new_sentinel(&protected,&sentinel);
+ let near=nested.join(".cloudsync-work-near");fs::create_dir(&near).unwrap();let near_file=near.join("near.txt");let near_bytes=bytes("legitimate near name",64);let near_id=reserved_fixture_new_sentinel(&near_file,&near_bytes);let later_path=a.join("later.txt");let later=bytes("ordinary next",128);let later_id=reserved_fixture_new_sentinel(&later_path,&later);
+ let repo_before=own_inventory(&r.join("repo"));let hold=worker(&r,"reserved-nested-hold-a");assert_eq!(hold["held"],true);assert!(hold["reason"].as_str().unwrap().contains("unexpected .cloudsync-work directory; retain and inspect"));
+ reserved_fixture_assert_no_change(&before,&worker(&r,"list-a"));assert_eq!(own_inventory(&r.join("repo")),repo_before);assert_eq!(reserved_fixture_baseline(&a),baseline);
+ assert_eq!(worker(&r,"reserved-owner-a"),owner);assert_eq!(managed_local_security::identity(&root_work,true).unwrap(),owner["work_id"].as_str().unwrap());assert_eq!(managed_local_security::identity(&unexpected,true).unwrap(),unexpected_id);
+ for (p,id,expected) in [(&old_path,&old_id,old.as_slice()),(&root_private,&root_id,root_bytes),(&protected,&protected_id,sentinel.as_slice()),(&near_file,&near_id,near_bytes.as_slice()),(&later_path,&later_id,later.as_slice())]{assert_eq!(fs::read(p).unwrap(),expected);assert_eq!(managed_local_security::identity(p,false).unwrap(),*id);}
+ // Neither new valid sibling was uploaded before the guard returned. The
+ // test owner explicitly moves only its exact synthetic conflict out of the
+ // owned workspace (same volume, no overwrite), preserving the sentinel.
+ let retained=r.join("fixture-retained-nested-work");assert!(fs::symlink_metadata(&retained).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+ fs::rename(&unexpected,&retained).unwrap();assert!(fs::symlink_metadata(&unexpected).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));assert_eq!(managed_local_security::identity(&retained,true).unwrap(),unexpected_id);assert_eq!(managed_local_security::identity(&retained.join("keep.bin"),false).unwrap(),protected_id);assert_eq!(fs::read(retained.join("keep.bin")).unwrap(),sentinel);
+ let healthy=worker(&r,"sync-a");assert_eq!(healthy["uploaded"],2);assert!(healthy["conflicts"].as_array().unwrap().is_empty());assert!(healthy["deferred"].as_array().unwrap().is_empty());let after=worker(&r,"list-a");let files=after["files"].as_array().unwrap();assert_eq!(files.len(),3);assert!(files.iter().any(|v|v["path"]=="ordinary.txt"&&v["id"]==before["files"][0]["id"]));assert!(files.iter().any(|v|v["path"]=="later.txt"));assert!(files.iter().any(|v|v["path"]=="nested/.cloudsync-work-near/near.txt"));
+ for row in files.iter().chain(after["directories"].as_array().unwrap().iter()){assert!(!super::reserved_index(row["path"].as_str().unwrap()));}
+ assert_eq!(reserved_fixture_baseline(&a)["files"].as_array().unwrap().len(),3);assert_eq!(worker(&r,"reserved-owner-a"),owner);assert_eq!(fs::read(&root_private).unwrap(),root_bytes);assert_eq!(fs::read(retained.join("keep.bin")).unwrap(),sentinel);assert_eq!(managed_local_security::identity(&retained.join("keep.bin"),false).unwrap(),protected_id);
+ println!("MANAGED_UNEXPECTED_NESTED_WORK_HOLD_AND_EXPLICIT_RECOVERY root={}",r.display());
 }
 
 #[test]
