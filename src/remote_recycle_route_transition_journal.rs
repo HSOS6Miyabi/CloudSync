@@ -94,6 +94,17 @@ impl PreparedSwitchReceipt<'_,'_>{
  /// Called only from future qualified policy/root CAS wrapper. Receipt
  /// existence alone is not a capability; actual current root dispositions
  /// and route adapter must also independently qualify before dispatch.
+ /// Consumes one exact same-transaction switch receipt plus independently
+ /// observed existing root set. Neither receipt nor root restamp can be
+ /// committed through this API separately.
+ pub(crate) fn finish_with_root_restamp(self,roots:&super::VerifiedRecycleSwitchRoots<'_>,
+  writer:&crate::remote_store::StorageLock)->Result<RecycleSwitchReceipt>{
+  writer.verify()?;
+  let tx=self.tx;
+  let receipt=self.record_after_policy_cas()?;
+  super::restamp_recycle_switch_roots_in_tx(tx,&receipt,roots)?;
+  writer.verify()?;Ok(receipt)
+ }
  fn record_after_policy_cas(self)->Result<RecycleSwitchReceipt>{
   let Self{tx,receipt}=self;
   let policy=crate::workspace_policy_state::require_recycle_switch_policy_stamp(tx,receipt.new())?;

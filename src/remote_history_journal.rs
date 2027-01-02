@@ -871,6 +871,63 @@ pub(crate) fn require_retained_trash_binding(conn:&Connection,scope:[u8;32],owne
  }
  Ok(result)
 }
+/// Existing actual root-set adapter for the switch commit. The original
+/// native readiness object retains its actual root/marker/parent leases
+/// through the same policy/receipt/root transaction. Other providers must
+/// supply their independently qualified owner adapter; no constructor from
+/// arbitrary scope IDs or advertisements.
+#[cfg(windows)]
+pub(crate) struct VerifiedRecycleSwitchRoots<'a>{ready:&'a crate::remote_history_transport::local::DirectLocalProbeReadiness}
+#[cfg(windows)]
+impl<'a> VerifiedRecycleSwitchRoots<'a>{
+ pub(crate) fn from_local_ready(ready:&'a crate::remote_history_transport::local::DirectLocalProbeReadiness,
+  old:&ActiveManagementPolicyStamp,scope:[u8;32],owner:[u8;32])->Result<Self>{
+  ensure!(ready.scope()==scope&&ready.owner()==owner&&ready.binding_proof()==old.readiness,"actual recycle switch root readiness differs");Ok(Self{ready})
+ }
+}
+#[cfg(windows)]
+fn restamp_recycle_switch_roots_in_tx(tx:&rusqlite::Transaction<'_>,receipt:&recycle_switch::RecycleSwitchReceipt,
+ roots:&VerifiedRecycleSwitchRoots<'_>)->Result<()>{
+ use cloudsync_base::remote_recycle::RecycleStrategy;
+ use cloudsync_base::remote_recycle_transition::RecycleRouteTarget;
+ let scope=receipt.scope();let owner=receipt.owner();let old=receipt.old();let new=receipt.new();let ready=roots.ready;
+ ensure!(ready.scope()==scope&&ready.owner()==owner&&ready.binding_proof()==old.readiness&&ready.binding_proof()==new.readiness,"actual existing root set changed at switch commit");
+ // This first authority transition only retains previously active Managed
+ // trash while recording explicit DisabledManaged metadata. No target
+ // activation, native-provider operation or future permanent group grant.
+ ensure!(receipt.target()==RecycleRouteTarget::DisabledManaged,"new selected route activation not qualified");
+ let records=bound_root_records(tx,scope,owner,old)?;
+ let mut has_history=false;let mut has_trash=false;let mut active_trash=false;
+ for(binding,root)in &records{
+  match root{
+   EnrolledManagementRoot::History(h)=>{ensure!(ready.roots().history()==Some(h)&&!has_history,"actual switch history root differs");has_history=true;},
+   EnrolledManagementRoot::Trash(t)=>{ensure!(ready.roots().trash()==Some(t)&&!has_trash,"actual switch trash root differs");has_trash=true;active_trash=binding.disposition.is_active();}
+  }
+ }
+ ensure!(has_history==ready.roots().history().is_some()&&has_trash==ready.roots().trash().is_some(),"actual unmanaged root evidence; recycle switch held");
+ ensure!(has_trash&&active_trash&&receipt.old_selected()==RecycleStrategy::MoveToOwnedTrash,"old actual active managed send disposition differs");
+ let proof=receipt.proof()?;
+ for(mut binding,root)in records{
+  let(raw,b3)=canonical(&binding)?;
+  if matches!(root,EnrolledManagementRoot::Trash(_)){
+   if binding.disposition.is_active(){
+    binding.disposition=BoundRootDisposition::RetainedTrash{retained_from:old.clone(),retained_at:new.clone(),transition_receipt:proof};
+   }
+  }
+  binding.stamp=new.clone();let(next,next_b3)=canonical(&binding)?;
+  ensure!(tx.execute("UPDATE remote_owned_capability_probe_activation SET active=?6,active_b3=?7 WHERE scope=?1 AND owner=?2 AND probe=?3 AND phase=2 AND active=?4 AND active_b3=?5",
+   params![hex(scope),hex(owner),hex(binding.probe),raw,b3,next,next_b3])?==1,"recycle switch existing-root CAS refused");
+ }
+ let result=bound_root_records(tx,scope,owner,new)?;
+ ensure!(result.len()==usize::from(has_history)+usize::from(has_trash),"recycle switch existing root set lost");
+ for(binding,root)in result{
+  match root{
+   EnrolledManagementRoot::History(h)=>ensure!(ready.roots().history()==Some(&h),"recycle switch altered history root"),
+   EnrolledManagementRoot::Trash(t)=>ensure!(ready.roots().trash()==Some(&t)&&!binding.disposition.is_active(),"recycle switch trash disposition readback differs"),
+  }
+ }
+ Ok(())
+}
 pub(crate) fn require_active_management_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<([u8;32],EnrolledManagementRoot,bool)>>{
  Ok(active_root_bindings(conn,scope,owner,stamp)?.into_iter().map(|(b,r)|(b.probe,r,b.native_warning_confirmed)).collect())
 }
