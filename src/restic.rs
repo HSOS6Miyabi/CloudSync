@@ -1744,6 +1744,17 @@ mod format_proof_tests{
         }
         assert!(prove_standard_format(&standard,PASSWORD)?.require(&config(&private)?).is_err());Ok(())
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_below_a_linked_folder_proves_its_format()->Result<()>{
+        let d=tempfile::tempdir()?;let base=d.path().canonicalize()?;
+        let disk=base.join("disk");fs::create_dir(&disk)?;std::os::unix::fs::symlink(&disk,base.join("link"))?;
+        let linked=config(&base.join("link/repository"))?;
+        assert!(prove_standard_format(&linked,PASSWORD).is_err());assert!(names(&disk)?.is_empty(),"a proof creates nothing");
+        init(&config(&disk.join("repository"))?,PASSWORD)?;let before=names(&disk.join("repository"))?;
+        prove_standard_format(&linked,PASSWORD)?.require(&linked)?;
+        assert_eq!(names(&disk.join("repository"))?,before);Ok(())
+    }
     #[test]
     fn registration_without_format_continues_only_with_its_proven_repository()->Result<()>{
         let d=tempfile::tempdir()?;let base=d.path().canonicalize()?;
