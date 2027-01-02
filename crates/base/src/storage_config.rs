@@ -2,6 +2,8 @@
 //! store is `remote_store::OpenStore`, so that drivers can read a configuration
 //! without depending on every network client.
 use anyhow::{ensure,Context,Result};
+pub use cloudsync_transfer_io::connection_security::ConnectionSecurity;
+use cloudsync_transfer_io::connection_security::CONNECTION_SECURITY_OPTION_KEYS;
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs::{self,File},io::Read,path::Path};
 /// Index file of a OneDrive workspace. Startup repair looks for it by name.
@@ -102,6 +104,54 @@ fn deserialize_native_compression<'de,D:serde::Deserializer<'de>>(d:D)->std::res
     assert!(Config::read(&p).is_err());Ok(())
 }
 #[cfg(test)]
+#[test] fn connection_security_is_explicit_typed_and_bound_to_current_config()->Result<()>{
+    let dir=tempfile::tempdir()?;let path=dir.path().join("storage.json");
+    let legacy=br#"{"backend":"webdav","processor_family":"cloudsync","options":{"endpoint":"https://fixture.invalid/dav"}}"#;
+    fs::write(&path,legacy)?;
+    let mut cfg=Config::read(&path)?;
+    let safe=ConnectionSecurity::default();
+    assert!(safe.follow_redirects&&!safe.ignore_tls_certificate_errors&&!safe.allow_cross_domain_redirects&&!safe.allow_credential_forwarding);
+    assert_eq!(cfg.connection_security()?,safe);
+    assert_eq!(serde_json::from_str::<ConnectionSecurity>("{}")?,safe);
+    assert_eq!(serde_json::from_str::<ConnectionSecurity>(r#"{"follow_redirects":false}"#)?,ConnectionSecurity{follow_redirects:false,..safe});
+    let original=cfg.fingerprint()?;let destination=cfg.destination_fingerprint()?;
+    safe.write_options(&mut cfg.options);
+    assert_eq!(cfg.fingerprint()?,original);
+    let disabled=ConnectionSecurity{follow_redirects:false,..safe};
+    disabled.write_options(&mut cfg.options);
+    assert_eq!(cfg.connection_security()?,disabled);
+    assert_ne!(cfg.fingerprint()?,original);
+    assert_eq!(cfg.destination_fingerprint()?,destination);
+    let policy=ConnectionSecurity{ignore_tls_certificate_errors:true,follow_redirects:true,allow_cross_domain_redirects:true,allow_credential_forwarding:true};
+    policy.write_options(&mut cfg.options);
+    fs::write(&path,serde_json::to_vec(&cfg)?)?;
+    assert_eq!(Config::read(&path)?.connection_security()?,policy);
+    assert_eq!(serde_json::from_slice::<ConnectionSecurity>(&serde_json::to_vec(&policy)?)?,policy);
+    assert!(serde_json::from_str::<ConnectionSecurity>(r#"{"follow_redirects":"true"}"#).is_err());
+    assert!(serde_json::from_str::<ConnectionSecurity>(r#"{"unknown":true}"#).is_err());
+    assert_ne!(cfg.fingerprint()?,original);
+    assert_eq!(cfg.destination_fingerprint()?,destination);
+
+    // A valid but relaxed old backup cannot revive settings omitted or denied
+    // by a broken current config. Invalid values are not normalized into opt-in.
+    fs::write(dir.path().join("last-known-good-config.json"),serde_json::to_vec(&cfg)?)?;
+    for invalid in [
+        br#"{"backend":"webdav","processor_family":"cloudsync","options":{"follow_redirects":"1"}}"#.as_slice(),
+        br#"{"backend":"webdav","processor_family":"cloudsync","options":{"allow_credential_forwarding":true}}"#.as_slice(),
+        br#"{"backend":"webdav","processor_family":"cloudsync","credentials":{"follow_redirects":"dummy"}}"#.as_slice(),
+        br#"{"backend":"webdav","processor_family":"cloudsync","connection_security":{"follow_redirects":true}}"#.as_slice(),
+        br#"{"backend":"webdav","processor_family":"cloudsync","options":{"allow_credential_forwarding":"true"},"unexpected":1}"#.as_slice(),
+        br#"{"backend":"webdav","processor_family":"cloudsync","options":{"follow_redirects":"false"},"unexpected":1}"#.as_slice(),
+        br#"{"processor_family":"cloudsync","options":{}}"#.as_slice(),
+    ]{
+        fs::write(&path,invalid)?;
+        assert!(Config::read(&path).is_err());
+        assert!(Config::read_or_recover(&path,Some(dir.path())).is_err());
+        assert_eq!(fs::read(&path)?,invalid);
+    }
+    Ok(())
+}
+#[cfg(test)]
 #[test] fn only_an_absent_restic_format_is_left_to_the_repository()->Result<()>{
     let dir=tempfile::tempdir()?;let p=dir.path().join("storage.json");
     let old=br#"{"backend":"local","processor_family":"restic","options":{"root":"/r"}}"#;
@@ -127,9 +177,16 @@ fn deserialize_native_compression<'de,D:serde::Deserializer<'de>>(d:D)->std::res
 // witness for ordinary Direct sync. Protocol metadata alone is insufficient.
 pub const DIRECT_SFTP_CONFINEMENT_HOLD:&str="SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: remote endpoint cannot prove safe path confinement for Direct sync; no data transfer or state change";
 impl Config{
+    /// Unified connection security policy, independent of driver or processor.
+    pub fn connection_security(&self)->Result<ConnectionSecurity>{
+        ensure!(!CONNECTION_SECURITY_OPTION_KEYS.iter().any(|key|self.credentials.contains_key(*key)),
+            "connection security choices belong to non-secret storage options");
+        Ok(ConnectionSecurity::from_options(&self.options)?)
+    }
     /// Family is persisted explicitly; the underlying transport is not the
     /// processor. Validate before any workspace, credential or network access.
     pub fn validate_processor_family(&self)->Result<()>{
+        self.connection_security()?;
         use crate::processor_family::ProcessorFamily;
         ensure!(self.backend!="restic","Restic is a processor family, not a storage driver");
         if self.processor_family==ProcessorFamily::Restic{
@@ -221,6 +278,26 @@ impl Config{
                     ||original.contains_key("restic_repository_format")
                     ||original.contains_key("cloudsync_checksum_compatibility_seed")
                     ||original.get("backend").and_then(serde_json::Value::as_str)==Some("restic"){return Err(orig_err)}
+                // Never salvage malformed security choices, or restore a backup
+                // with different relaxations. This would revive opt-ins without
+                // the current configuration's explicit authority.
+                if original.contains_key("connection_security")||CONNECTION_SECURITY_OPTION_KEYS.iter().any(|key|
+                    original.contains_key(*key)||original.get("credentials").and_then(|v|v.as_object()).is_some_and(|m|m.contains_key(*key))){
+                    return Err(orig_err);
+                }
+                let mut security_options=BTreeMap::new();
+                if let Some(opts)=original.get("options").and_then(|v|v.as_object()){
+                    for key in CONNECTION_SECURITY_OPTION_KEYS{
+                        if let Some(value)=opts.get(key){
+                            let Some(value)=value.as_str()else{return Err(orig_err)};
+                            security_options.insert(key.to_owned(),value.to_owned());
+                        }
+                    }
+                }
+                let Ok(original_security)=ConnectionSecurity::from_options(&security_options)else{return Err(orig_err)};
+                // Do not infer a nondefault choice (including explicit
+                // redirect disablement) from a malformed/ambiguous document.
+                if original_security!=ConnectionSecurity::default(){return Err(orig_err)}
                 if let Some(dir)=state_dir{
                     let _=crate::db_recovery::quarantine_file(dir,p,false);
                 }
@@ -254,7 +331,7 @@ impl Config{
                         if creds_ok{
                             let mut cfg=Config{backend:backend.to_owned(),processor_family:family,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,options,credentials};
                             let within_limit=serde_json::to_vec(&cfg).is_ok_and(|b|b.len()<=1024*1024);
-                            if within_limit&&cfg.validate_processor_family().is_ok(){
+                            if within_limit&&cfg.validate_processor_family().is_ok()&&cfg.connection_security().is_ok_and(|p|p==original_security){
                                 let _=crate::sync_autorepair::auto_repair_storage_config(p,state_dir,&mut cfg);
                                 crate::sync_protocol::emit_auto_repair("config-recovery","salvaged-config-json",true,&cfg.backend);
                                 return Ok(cfg);
@@ -267,7 +344,7 @@ impl Config{
                     candidates.extend(crate::sync_autorepair::config_backups(dir).into_iter().rev());
                     for cand in candidates{
                         if let Ok(cfg)=Self::read(&cand){
-                            if cfg.processor_family!=family{continue}
+                            if cfg.processor_family!=family||!cfg.connection_security().is_ok_and(|p|p==original_security){continue}
                             crate::sync_protocol::emit_auto_repair("config-recovery","restored-lkg-config",true,&cfg.backend);
                             return Ok(cfg);
                         }
@@ -278,7 +355,14 @@ impl Config{
         }
     }
     pub fn fingerprint(&self)->Result<String>{
+        self.connection_security()?;
         let mut identity=self.clone();
+        // Absent and explicit default values have identical authority. Any
+        // nondefault choice changes the transport binding, including disabling
+        // redirects. Derive defaults from the one common policy.
+        let mut default_options=BTreeMap::new();
+        ConnectionSecurity::default().write_options(&mut default_options);
+        identity.options.retain(|k,v|default_options.get(k).map(String::as_str)!=Some(v.as_str()));
         // Repository creation policy does not change the transport identity.
         identity.restic_native_compression=None;
         identity.restic_repository_format=None;

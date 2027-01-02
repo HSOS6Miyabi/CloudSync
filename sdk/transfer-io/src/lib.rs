@@ -1,6 +1,7 @@
 //! Shared transport I/O. Network jobs borrow the same reactor irrespective
 //! of part count. Blocking Shell/UI work stays with the coordinator.
 pub mod child;
+pub mod connection_security;
 mod coop;
 #[cfg(all(windows, any(target_arch = "aarch64", feature = "windows-fibers")))]
 #[path = "fiber.rs"]
