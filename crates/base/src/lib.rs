@@ -18,6 +18,7 @@ pub mod sync_protocol;
 #[doc(hidden)] pub mod windows_pipe;
 pub mod model;
 #[doc(hidden)] pub mod cloud_native;
+#[doc(hidden)] pub mod linux_mount_monitor;
 #[doc(hidden)] pub mod platform;
 #[doc(hidden)] pub mod owned_workspace_state;
 #[doc(hidden)] pub mod native_replacement_journal;
