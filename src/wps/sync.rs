@@ -5897,7 +5897,13 @@ impl WpsSync {
         let prefix=format!("{path}/");let upper=format!("{path}0");
         ensure!(!self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_base WHERE path>=?1 AND path<?2 AND substr(path,1,length(?1)) COLLATE BINARY=?1)",params![prefix,upper],|r|r.get::<_,bool>(0))?,
             "replacement file baseline contains child rows");
-        let observed=self.client.observe_download_metadata_exact(node.group_id,node.id)?;
+        let client=self.client.clone();
+        let exact=client.exact_download_supported();
+        let observe=||{
+            if exact{client.observe_download_metadata_exact(node.group_id,node.id)}
+            else{client.observe_configured_download_metadata(node.group_id,node.parent_id,node.id)}
+        };
+        let observed=observe()?;
         ensure!(observed.group_id==node.group_id&&observed.file_id==node.id&&observed.version==node.fver
             &&observed.parent_id==Some(node.parent_id)&&observed.name.as_deref()==Some(node.remote_name.as_str())
             &&observed.size==Some(node.size)&&observed.kind.as_deref()==Some("file")&&observed.deleted==Some(false)
@@ -5932,7 +5938,7 @@ impl WpsSync {
         let op=format!("{}{}",model::new_id(),model::new_id());let history=model::new_id();
         let conn=crate::workspace_policy_state::open_owned_workspace_state(&self.w,true)?.context("replacement shared state authority unavailable")?;
         let mut journal=ReplacementJournal::open(conn,&scope)?;
-        let client=self.client.clone();let w=&self.w;
+        let w=&self.w;
         let authority=||{w.verify()?;client.check_bound_sync_session()};
         let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,path,&history,expected,basis,&authority)?;
         // Check ordinary capacity before durable reservation/CreateNew; a
@@ -5945,8 +5951,18 @@ impl WpsSync {
         let verify=|p:&Path,f:&fs::File|reservation.verify_private_candidate(&bound,p,f,&authority);
         let mut stage_owner=Some(crate::owned_native_final_stage::NativeOwnedFinalStage::bind_created(file,stage.clone(),cap,&verify)?);
         let discard=stage_owner.as_ref().context("replacement stage owner missing")?.discard_witness();
-        let owned=match client.download_owned_b3_exact_for_path(&observed,path,recorded_codec,Duration::from_secs(86400),
-            |_|stage_owner.take().context("replacement stage owner already consumed"),progress){
+        let download=if exact{
+            client.download_owned_b3_exact_for_path(&observed,path,recorded_codec,Duration::from_secs(86400),
+                |_|stage_owner.take().context("replacement stage owner already consumed"),progress)
+        }else{
+            // A custom endpoint cannot claim the official signed-version
+            // readback route. The complete configured listing + metadata
+            // supplied a protocol digest: verify exactly that stored byte
+            // stream and decode into the existing common owned candidate.
+            client.download_owned_b3_for_path(node.group_id,node.id,path,recorded_codec,Some(node.size),observed.sha1.as_deref(),
+                |_|stage_owner.take().context("replacement stage owner already consumed"),progress)
+        };
+        let owned=match download{
             Ok(value)=>value,
             Err(error)=>{
                 if let Some(owner)=stage_owner.take(){
@@ -5993,7 +6009,7 @@ impl WpsSync {
             if !native_retains_prior{self.preserve_upload_revision(path,base,remote,Some(&receipt.hash))?;}
         }
         self.ensure_local_unchanged(path,Some(expected))?;
-        ensure!(client.observe_download_metadata_exact(node.group_id,node.id)?==observed,"replacement remote revision changed before publication");
+        ensure!(observe()?==observed,"replacement remote revision changed before publication");
         Ok(())
         })();
         if let Err(error)=checked{
@@ -6139,9 +6155,12 @@ impl WpsSync {
             return self.apply_seed_only_owned_download(path,&node,progress,
                 seed_parent_lease.context("saved-seed held download parent unavailable")?)
         }
-        // A custom WPS address has no exact metadata: use the held replacement below.
+        // All existing ordinary Windows replacements use the shared owned
+        // candidate. A configured custom WPS address requires corroborated
+        // exact metadata/listing + stored digest; never fall back to copying
+        // a complete intermediate file when that authority cannot be proved.
         #[cfg(windows)]
-        if !seed_only&&!(reviewed&&self.provider.is_some())&&self.client.exact_download_supported(){
+        if !seed_only&&!(reviewed&&self.provider.is_some()){
             if let Some(expected)=expected_local{
                 ensure!(prefetched.is_none(),"existing replacement cannot consume an intermediate download");
                 return self.apply_owned_existing_download(path,&node,expected,remote,progress)
@@ -6204,46 +6223,6 @@ impl WpsSync {
                 now.size==node.size&&now.fsha==node.fsha,"saved-seed remote download identity changed");
         }else if let Some(base)=self.baseline.get(path){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}
         self.ensure_local_unchanged(path, expected_local)?;
-        // On Windows, an existing ordinary file requires a recoverable
-        // handle-bound no-replace transaction rather than pathname overwrite.
-        // The old and stage remain held until exact baseline commit.
-        #[cfg(windows)]
-        if !seed_only && !(reviewed && self.provider.is_some()) {
-            if let Some(expected)=expected_local {
-                let client=self.client.clone();
-                let authority=||client.check_bound_sync_session();
-                let remote_revision=local_replace::RemoteRevision{group:node.group_id,file:node.id,parent:node.parent_id,
-                    version:node.fver,stored_size:node.size,stored_sha1:node.fsha.clone(),name:node.remote_name.clone(),mtime:node.mtime};
-                let downloaded_size=download.size;
-                let mut replacement=local_replace::publish(&self.w,&mut self.db,&self.baseline,path,expected,
-                    download.file,&download.hash,downloaded_size,remote_revision,&authority,|_|Ok(()))?;
-                let result=(||->Result<()>{
-                    let local=replacement.entry(&self.w,&authority)?;
-                    let mut base=Baseline::from_parts(&local,&node.as_file(),node.parent_id);
-                    base.stored_codec=Some(decoded_codec.to_owned());
-                    if let Some(old)=self.baseline.get(path){
-                        if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){
-                            base.upload_revision=old.upload_revision.clone();
-                        }
-                    }
-                    if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,&node)?;}
-                    replacement.commit(&self.w,&mut self.db,&mut self.baseline,base,&authority)?;
-                    let _ = crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state, path);
-                    self.discovered_codecs.remove(&path.replace('\\', "/").to_lowercase());
-                    if self.provider.is_some() && Self::placeholder_eligible(path) {
-                        if decoded_codec == "plain" && self.placeholder_identity(path, &node).is_some_and(|id| id.size == local.size) {
-                            let mut pending_mark = false;
-                            let _ = self.mark_observed_file(path, &local, &node, &mut pending_mark);
-                        } else {
-                            let _ = cloud::mark_resident_synced(&dest, &local);
-                        }
-                    }
-                    Self::activity(path,"downloaded",crate::sync_protocol::ItemKind::File,downloaded_size);
-                    Ok(())
-                })();
-                return result.map_err(local_replace::retained_error);
-            }
-        }
         let expected_hash = download.hash.clone();
         let downloaded_size = download.size;
         let mut created_stage_id=None;
