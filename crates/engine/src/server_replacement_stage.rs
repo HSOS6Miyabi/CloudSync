@@ -11,6 +11,27 @@ use super::{Upload,server_upload_state::StageOwner};
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RestoreDescriptor {
+    restore_version_id:String, restore_operation:String, epoch:String, basis:u64, source_b3:String, bytes:u64,
+}
+impl RestoreDescriptor {
+    fn qualified(q:&crate::index::RestoreQuery,version:&crate::storage::Version,target:&str)->Result<Self>{
+        q.validate(&q.epoch)?;
+        ensure!(model::valid_path(target)&&q.path.as_deref().is_none_or(|p|p==target)
+            &&version.id==q.id&&version.entry.kind=="file"&&version.entry.valid(),
+            "unqualified Server restore replacement descriptor");
+        Ok(Self{
+            restore_version_id:q.id.clone(),
+            restore_operation:q.operation.clone(),
+            epoch:q.epoch.clone(),
+            basis:q.basis,
+            source_b3:version.entry.hash.clone(),
+            bytes:version.entry.size,
+        })
+    }
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UploadDescriptor {
     upload_b3:String, epoch:String, basis:u64, manifest_b3:String, bytes:u64,
 }
@@ -21,6 +42,33 @@ impl UploadDescriptor {
             "unqualified Server replacement descriptor");
         Ok(Self{upload_b3:descriptor.into(),epoch:u.mutation.epoch.clone(),basis:u.mutation.basis,
             manifest_b3:u.manifest.hash.clone(),bytes:u.manifest.size})
+    }
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(untagged)]
+enum StageDescriptor {
+    Restore(RestoreDescriptor),
+    Upload(UploadDescriptor),
+}
+impl StageDescriptor {
+    fn validate(&self)->Result<()>{
+        match self{
+            Self::Restore(d)=>{
+                ensure!(model::valid_hash(&d.restore_operation)&&model::valid_hash(&d.source_b3)
+                    &&d.restore_version_id.len()==32
+                    &&d.restore_version_id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()),
+                    "invalid restore replacement quota descriptor");
+                Ok(())
+            }
+            Self::Upload(d)=>{
+                ensure!(model::valid_hash(&d.upload_b3)&&model::valid_hash(&d.manifest_b3),
+                    "invalid replacement quota descriptor");
+                Ok(())
+            }
+        }
+    }
+    fn bytes(&self)->u64{
+        match self{Self::Restore(d)=>d.bytes,Self::Upload(d)=>d.bytes}
     }
 }
 fn owner(w:&Workspace)->Result<()>{
@@ -75,12 +123,12 @@ pub(crate) fn charged_bytes(w:&Workspace)->Result<u64>{
         if page.is_empty(){break}
         for (op,target) in page{
             let (reservation,_,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(&op,&target)?;
-            let descriptor:UploadDescriptor=serde_json::from_value(reservation.remote_basis().clone())?;
-            ensure!(model::valid_hash(&descriptor.upload_b3)&&model::valid_hash(&descriptor.manifest_b3),"invalid replacement quota descriptor");
+            let descriptor:StageDescriptor=serde_json::from_value(reservation.remote_basis().clone())?;
+            descriptor.validate()?;
             if let Some(actual)=reservation.candidate_extent(&journal,w,phase,&||owner(w))?{
-                ensure!(actual<=descriptor.bytes,"replacement stage exceeds reserved extent; retain");
+                ensure!(actual<=descriptor.bytes(),"replacement stage exceeds reserved extent; retain");
             }
-            total=total.checked_add(descriptor.bytes).context("replacement staging quota overflow")?;
+            total=total.checked_add(descriptor.bytes()).context("replacement staging quota overflow")?;
             after=op;
         }
     }
@@ -222,15 +270,99 @@ impl BoundStage{
         drop(self.file);Ok(intent)
     }
 }
+#[doc(hidden)] pub struct BoundRestoreStage{
+    journal:ReplacementJournal,
+    reservation:NativeReplacementReservation<serde_json::Value>,
+    bound:NativeBoundCandidate,
+    file:cloudsync_transfer_io::file::Exclusive,
+    path:PathBuf,
+    descriptor:RestoreDescriptor,
+}
+impl BoundRestoreStage{
+    pub fn create(w:&Workspace,q:&crate::index::RestoreQuery,version:&crate::storage::Version,old:&Entry)->Result<Self>{
+        ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()!=Ok("off"),
+            "native restore replacement HOLD: CLOUDSYNC_USN_ACCESS=off");
+        let target=q.path.as_deref().unwrap_or(version.path.as_str());
+        let expected=RestoreDescriptor::qualified(q,version,target)?;
+        ensure!(old.kind=="file"&&!old.same(&version.entry)&&old.revision==q.basis,
+            "new Server restore replacement requires exact admitted previous generation");
+        let canonical=serde_json::to_value(&expected)?;
+        let scope=scope(w)?;let mut journal=journal(w,true)?;
+        let op=&q.operation;
+        let authority=||owner(w);
+        ensure!(!journal.operation_present(op,target)?,"fresh Server restore cannot reuse existing replacement intent");
+        let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,op,target,&model::new_id(),
+            old,canonical,&authority)?;
+        reservation.reserve_name(&mut journal)?;
+        let (file,bound,path)=reservation.create_candidate(&mut journal,&authority)?;
+        let result=Self{journal,reservation,bound,file,path,descriptor:expected};
+        result.verify(w)?;
+        Ok(result)
+    }
+    pub fn verify(&self,w:&Workspace)->Result<()>{
+        self.reservation.verify_private_candidate(&self.bound,&self.path,&self.file,&||owner(w))
+    }
+    pub fn stage_path(&self)->&std::path::Path{&self.path}
+    pub fn bound_physical(&self)->&str{self.bound.physical()}
+    pub fn history_leaf(&self)->&str{self.reservation.history_leaf()}
+    pub fn write_from_source(&self,w:&Workspace,source:&mut impl Read,expected:&Entry)->Result<()>{
+        self.verify(w)?;
+        ensure!(expected.kind=="file"&&expected.valid()
+            &&expected.hash==self.descriptor.source_b3&&expected.size==self.descriptor.bytes,
+            "restore replacement source descriptor changed");
+        let actual=cloudsync_base::ordinary_file::copy_checked(source,&mut self.file.writer_at(0),expected.size)?;
+        ensure!(actual.size==expected.size&&actual.digest==expected.hash,"restore source content changed");
+        ensure!(self.file.metadata()?.len()==expected.size,"restore replacement stage extent differs");
+        self.file.sync_all()?;
+        self.verify(w)
+    }
+    pub fn abandon(mut self,w:&Workspace)->Result<()>{
+        let physical=cloudsync_base::managed_local_security::full_file_identity_handle(&self.file)?;
+        let private_acl=cloudsync_base::managed_local_security::acl_fingerprint_handle(&self.file)?;
+        ensure!(self.bound.matches_bound_identity(&physical,&private_acl),"unpublished restore stage identity changed");
+        drop(self.file);
+        self.reservation.discard_bound_unpublished(&mut self.journal,&physical,&private_acl,&||owner(w))
+    }
+    pub fn seal(mut self,w:&Workspace,expected:&Entry)->Result<NativeReplacementIntent>{
+        ensure!(expected.kind=="file"&&expected.valid()
+            &&expected.hash==self.descriptor.source_b3&&expected.size==self.descriptor.bytes,
+            "restore replacement seal descriptor changed");
+        let physical=cloudsync_base::managed_local_security::full_file_identity_handle(&self.file)?;
+        let private_acl=cloudsync_base::managed_local_security::acl_fingerprint_handle(&self.file)?;
+        if let Err(err)=self.verify(w).and_then(|_|{self.file.sync_all()?;self.verify(w)}){
+            drop(self.file);
+            let _=self.reservation.discard_bound_unpublished(&mut self.journal,&physical,&private_acl,&||owner(w));
+            return Err(err);
+        }
+        match self.reservation.seal_candidate(&mut self.journal,&self.bound,&self.file,&expected.hash,expected.size,&||owner(w)){
+            Ok(intent)=>{drop(self.file);Ok(intent)}
+            Err(err)=>{
+                drop(self.file);
+                let _=self.reservation.discard_bound_unpublished(&mut self.journal,&physical,&private_acl,&||owner(w));
+                Err(err)
+            }
+        }
+    }
+}
 /// Reopen actual durable prepared/advanced intent; no filesystem mutation
 /// before caller also qualifies its typed Index pending predecessor.
 #[doc(hidden)] pub fn settle(w:&Workspace,op:&str,target:&str,intent:&NativeReplacementIntent)->Result<NativeReplacementReceipt>{
+    settle_with_hook(w,op,target,intent,&mut |_|Ok(()))
+}
+#[doc(hidden)] pub fn settle_with_hook(w:&Workspace,op:&str,target:&str,intent:&NativeReplacementIntent,
+    after_phase:&mut dyn FnMut(Phase)->Result<()>)->Result<NativeReplacementReceipt>{
     let mut journal=journal(w,false)?;
     let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
     ensure!(&record.intent==intent,"Server replacement durable intent differs");
     // A phase7 receipt is historical positive physical evidence, NOT a
     // current Entry. The Index transaction obtains one actual held readback.
-    intent.recover(&mut journal,&||owner(w),&mut |_|Ok(()))
+    intent.recover(&mut journal,&||owner(w),after_phase)
+}
+#[doc(hidden)] pub fn bound_stage_physical(w:&Workspace,op:&str,target:&str)->Result<Option<String>>{
+    let Some(journal)=existing_journal(w)? else{return Ok(None)};
+    if !journal.operation_present(op,target)?{return Ok(None)}
+    let (_,bound,_)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(op,target)?;
+    Ok(bound.map(|b|b.physical().to_owned()))
 }
 pub(crate) fn hold_index_projection(w:&Workspace,p:&crate::index::Pending,
     intent:&NativeReplacementIntent)->Result<(NativeReplacementReceipt,NativeReplacementProjectionHold)>{

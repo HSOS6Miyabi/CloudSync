@@ -93,6 +93,14 @@ struct ServerReplacementPendingV3{intent:cloudsync_base::native_replacement::Nat
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaggedServerReplacementPending{server_replacement_single_stage_v3:ServerReplacementPendingV3}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreReplacementPendingV2{request:RestoreQuery,intent:cloudsync_base::native_replacement::NativeReplacementIntent,pending:Pending}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedRestoreReplacementPending{restore_replacement_v2:RestoreReplacementPendingV2}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PendingRecord{
@@ -100,6 +108,8 @@ enum PendingRecord{
     ServerCreate(TaggedServerCreatePending),
     #[cfg(windows)]
     ServerReplacement(TaggedServerReplacementPending),
+    #[cfg(windows)]
+    RestoreReplacement(TaggedRestoreReplacementPending),
     Restore(TaggedRestorePending),Ordinary(Pending)
 }
 #[cfg(any(windows,target_os="linux",target_os="macos"))]
@@ -118,6 +128,14 @@ struct ServerReplacementReceiptV3{intent:cloudsync_base::native_replacement::Nat
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaggedServerReplacementReceipt{server_replacement_single_stage_v3:ServerReplacementReceiptV3}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreReplacementReceiptV2{request:RestoreQuery,intent:cloudsync_base::native_replacement::NativeReplacementIntent,mutation:Mutation}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedRestoreReplacementReceipt{restore_receipt_v2:RestoreReplacementReceiptV2}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestoreReceiptV1{request:RestoreQuery,mutation:Mutation}
@@ -873,7 +891,12 @@ impl Index{
             .is_some_and(|m|m.id==id&&json(&m).ok().as_deref()==Some(row.as_str()));
         let restore=serde_json::from_str::<TaggedRestoreReceipt>(&row).ok()
             .is_some_and(|tag|tag.restore_receipt_v1.mutation.id==id&&json(&tag).ok().as_deref()==Some(row.as_str()));
-        ensure!(ordinary||restore,"unrecognized receipt; preserve possibly recreated upload stage");
+        #[cfg(windows)]
+        let restore_v2=serde_json::from_str::<TaggedRestoreReplacementReceipt>(&row).ok()
+            .is_some_and(|tag|tag.restore_receipt_v2.mutation.id==id&&json(&tag).ok().as_deref()==Some(row.as_str()));
+        #[cfg(not(windows))]
+        let restore_v2=false;
+        ensure!(ordinary||restore||restore_v2,"unrecognized receipt; preserve possibly recreated upload stage");
         Ok(false)
     }
     #[cfg(windows)]
@@ -887,14 +910,24 @@ impl Index{
         crate::server::server_replacement_stage::project_index_receipt(w,&m.id,&m.path,&saved.intent,&projection)
     }
     #[cfg(windows)]
-    pub(crate) fn settle_server_replacement_projection_by_id(&self,w:&Workspace,op:&str,target:&str)->Result<()>{
-        let raw:String=self.db.query_row("SELECT mutation FROM receipts WHERE id=?1",[op],|r|r.get(0))
+    #[doc(hidden)] pub fn settle_server_replacement_projection_by_id(&self,w:&Workspace,op:&str,target:&str)->Result<()>{
+        let (raw,entry):(String,String)=self.db.query_row("SELECT mutation,entry FROM receipts WHERE id=?1",[op],|r|Ok((r.get(0)?,r.get(1)?)))
             .context("Server native committed but Index receipt absent; retain")?;
-        let tag:TaggedServerReplacementReceipt=serde_json::from_str(&raw)?;
-        ensure!(json(&tag)?==raw,"Server replacement Index receipt encoding differs");
-        let m=tag.server_replacement_single_stage_v3.mutation;
-        ensure!(m.id==op&&m.path==target,"Server replacement projection target differs");
-        self.settle_server_replacement_projection(w,&m)
+        if let Ok(tag)=serde_json::from_str::<TaggedServerReplacementReceipt>(&raw){
+            ensure!(json(&tag)?==raw,"Server replacement Index receipt encoding differs");
+            let m=tag.server_replacement_single_stage_v3.mutation;
+            ensure!(m.id==op&&m.path==target,"Server replacement projection target differs");
+            return self.settle_server_replacement_projection(w,&m);
+        }
+        if let Ok(tag)=serde_json::from_str::<TaggedRestoreReplacementReceipt>(&raw){
+            ensure!(json(&tag)?==raw,"Server restore replacement Index receipt encoding differs");
+            let saved=tag.restore_receipt_v2;
+            ensure!(saved.mutation.id==op&&saved.mutation.path==target,"Server restore replacement projection target differs");
+            ensure!(self.restore_receipt(&saved.request)?.is_some(),"Server restore replacement Index receipt differs");
+            let projection=digest(&serde_json::to_vec(&(raw,entry))?);
+            return crate::server::server_replacement_stage::project_index_receipt(w,&saved.mutation.id,&saved.mutation.path,&saved.intent,&projection);
+        }
+        anyhow::bail!("Server replacement Index receipt encoding differs")
     }
     // Tagged restore receipts inhabit the existing namespace. Ordinary receipt()
     // accepts only the exact native mutation or its explicit verified v2-create envelope.
@@ -903,6 +936,18 @@ impl Index{
         let row:Option<(String,String)>=self.db.query_row(
             "SELECT mutation,entry FROM receipts WHERE id=?1",[&q.operation],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((stored,ack))=row else{return Ok(None)};
+        #[cfg(windows)]
+        if let Ok(tagged)=serde_json::from_str::<TaggedRestoreReplacementReceipt>(&stored){
+            ensure!(json(&tagged)?==stored,"unrecognized restore replacement receipt encoding");
+            let saved=tagged.restore_receipt_v2;
+            ensure!(saved.request==*q,"restore operation identifier reused");
+            saved.request.verify_mutation(&saved.mutation)?;
+            saved.intent.validate_receipt_entry(&saved.mutation.id,&saved.mutation.path,&saved.mutation.entry)?;
+            let entry:Entry=serde_json::from_str(&ack)?;
+            ensure!(json(&entry)?==ack&&entry.file_key.is_empty()&&entry.valid()&&entry.same(&saved.mutation.entry)&&entry.revision>=saved.mutation.basis&&entry.revision<=self.seq()?,
+                "restore acknowledgement does not match its recorded mutation");
+            return Ok(Some((saved.mutation.path,entry)));
+        }
         let tagged:TaggedRestoreReceipt=serde_json::from_str(&stored)
             .context("operation has no verified restore request binding")?;
         ensure!(json(&tagged)?==stored,"unrecognized restore receipt encoding");
@@ -931,7 +976,7 @@ impl Index{
         Ok(())
     }
     pub fn prepare(&self,p:&Pending)->Result<()>{
-        ensure!(!p.apply.stage.starts_with("single-stage-v2-")&&!p.apply.stage.starts_with("native-replacement-v3-"),"native publication requires typed pending binding");
+        ensure!(!p.apply.stage.starts_with("single-stage-v2-")&&!p.apply.stage.starts_with("native-replacement-v3-")&&!p.apply.stage.starts_with("native-restore-v2-"),"native publication requires typed pending binding");
         let t=self.db.unchecked_transaction()?;
         Self::verify_ordinary_pending(&t,p)?;
         Self::create_pending(&t,&json(p)?)?;
@@ -970,6 +1015,27 @@ impl Index{
         Self::verify_ordinary_pending(&t,p)?;
         Self::create_pending(&t,&json(&TaggedServerReplacementPending{
             server_replacement_single_stage_v3:ServerReplacementPendingV3{intent:intent.clone(),pending:p.clone()}})?)?;
+        t.commit()?;Ok(())
+    }
+    #[cfg(windows)]
+    fn validate_restore_replacement_pending(p:&Pending,q:&RestoreQuery,intent:&cloudsync_base::native_replacement::NativeReplacementIntent)->Result<()>{
+        let m=q.verify_pending(p)?;
+        ensure!(p.apply.stage==format!("native-restore-v2-{}",q.operation),"Server restore replacement marker differs");
+        intent.validate_projection(&m.id,&m.path,&p.apply.backup,&p.apply.old,&p.apply.new)
+    }
+    #[cfg(windows)]
+    #[doc(hidden)] pub fn prepare_server_restore_replacement(&self,p:&Pending,q:&RestoreQuery,intent:&cloudsync_base::native_replacement::NativeReplacementIntent)->Result<()>{
+        let mode:String=self.db.query_row("PRAGMA journal_mode",[],|r|r.get(0))?;
+        let synchronous:i64=self.db.query_row("PRAGMA synchronous",[],|r|r.get(0))?;
+        ensure!(self.db.path().is_some_and(|path|!path.is_empty())&&self.db.is_autocommit()&&synchronous>=2
+            &&matches!(mode.as_str(),"delete"|"truncate"|"persist"|"wal"),"Server restore replacement requires durable FULL Index journal");
+        let t=self.db.unchecked_transaction()?;
+        q.validate(&meta(&t,"epoch")?.context("missing epoch")?)?;
+        Self::validate_restore_replacement_pending(p,q,intent)?;
+        Self::verify_ordinary_pending(&t,p)?;
+        ensure!(self.restore_receipt(q)?.is_none(),"restore operation already completed");
+        Self::create_pending(&t,&json(&TaggedRestoreReplacementPending{
+            restore_replacement_v2:RestoreReplacementPendingV2{request:q.clone(),intent:intent.clone(),pending:p.clone()}})?)?;
         t.commit()?;Ok(())
     }
     #[doc(hidden)] pub fn prepare_restore(&self,p:&Pending,q:&RestoreQuery)->Result<()>{
@@ -1013,6 +1079,14 @@ impl Index{
                 Self::verify_ordinary_pending(db,&v.pending)?;
                 Self::validate_server_replacement_pending(&v.pending,&v.intent)?;
             }
+            #[cfg(windows)]
+            PendingRecord::RestoreReplacement(tag)=>{
+                ensure!(json(tag)?==raw,"unrecognized restore replacement journal encoding; preserve staged data");
+                let v=&tag.restore_replacement_v2;
+                v.request.validate(&meta(db,"epoch")?.context("missing epoch")?)?;
+                Self::verify_ordinary_pending(db,&v.pending)?;
+                Self::validate_restore_replacement_pending(&v.pending,&v.request,&v.intent)?;
+            }
             PendingRecord::Restore(tag)=>{
                 ensure!(json(tag)?==raw,"unrecognized restore journal encoding; preserve staged data");
                 let v=&tag.restore_pending_v1;
@@ -1020,7 +1094,7 @@ impl Index{
                 v.request.verify_pending(&v.pending)?;
             }
             PendingRecord::Ordinary(p)=>{
-                ensure!(!p.apply.stage.starts_with("single-stage-v2-")&&!p.apply.stage.starts_with("native-replacement-v3-"),"unbound native pending; preserve stage");
+                ensure!(!p.apply.stage.starts_with("single-stage-v2-")&&!p.apply.stage.starts_with("native-replacement-v3-")&&!p.apply.stage.starts_with("native-restore-v2-"),"unbound native pending; preserve stage");
                 Self::verify_ordinary_pending(db,p)?
             },
         }
@@ -1032,6 +1106,8 @@ impl Index{
             PendingRecord::ServerCreate(v)=>v.server_create_single_stage_v2.pending,
             #[cfg(windows)]
             PendingRecord::ServerReplacement(v)=>v.server_replacement_single_stage_v3.pending,
+            #[cfg(windows)]
+            PendingRecord::RestoreReplacement(v)=>v.restore_replacement_v2.pending,
             PendingRecord::Restore(v)=>v.restore_pending_v1.pending,
             PendingRecord::Ordinary(p)=>p,
         }))
@@ -1061,6 +1137,17 @@ impl Index{
                 Self::validate_server_replacement_pending(p,&v.intent)?;
                 let mutation=p.mutation.as_ref().context("Server replacement mutation absent")?.clone();
                 Some(json(&TaggedServerReplacementReceipt{server_replacement_single_stage_v3:ServerReplacementReceiptV3{intent:v.intent,mutation}})?)
+            }
+            #[cfg(windows)]
+            PendingRecord::RestoreReplacement(v)=>{
+                let v=v.restore_replacement_v2;
+                let q=expected.context("ordinary commit cannot finish a tagged restore replacement")?;
+                ensure!(*q==v.request&&json(&v.pending)?==json(p)?,"restore replacement journal changed before commit");
+                Self::validate_restore_replacement_pending(p,q,&v.intent)?;
+                let mutation=q.verify_pending(p)?.clone();
+                Some(json(&TaggedRestoreReplacementReceipt{restore_receipt_v2:RestoreReplacementReceiptV2{
+                    request:v.request,intent:v.intent,mutation,
+                }})?)
             }
             PendingRecord::Restore(v)=>{
                 let v=v.restore_pending_v1;
@@ -1099,6 +1186,10 @@ impl Index{
     #[doc(hidden)] pub fn finish_server_replacement(&mut self,p:&Pending,w:&Workspace)->Result<Entry>{
         self.finish_pending(p,None,w,None,None)
     }
+    #[cfg(windows)]
+    #[doc(hidden)] pub fn finish_server_restore_replacement(&mut self,p:&Pending,w:&Workspace,q:&RestoreQuery)->Result<Entry>{
+        self.finish_pending(p,None,w,Some(q),None)
+    }
     fn finish_pending(&mut self,p:&Pending,e:Option<Entry>,w:&Workspace,q:Option<&RestoreQuery>,expected_raw:Option<&str>)->Result<Entry>{
         let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Read the durable exact typed identity in the same SQLite transaction
@@ -1117,6 +1208,10 @@ impl Index{
         let server_replacement=match Self::pending_record(&t)?.context("pending journal missing before commit")?.1{
             PendingRecord::ServerReplacement(tag)=>{
                 let v=tag.server_replacement_single_stage_v3;
+                Some((v.intent.clone(),crate::server::server_replacement_stage::hold_index_projection(w,p,&v.intent)?))
+            }
+            PendingRecord::RestoreReplacement(tag)=>{
+                let v=tag.restore_replacement_v2;
                 Some((v.intent.clone(),crate::server::server_replacement_stage::hold_index_projection(w,p,&v.intent)?))
             }
             _=>None
@@ -1144,7 +1239,7 @@ impl Index{
         // the pending journal and independent recovery bytes survive.
         // Do not pretend Unix advisory sharing excludes external writers.
         #[cfg(windows)]
-        let _ordinary_publish_lease=if p.apply.new.kind=="file"&&
+        let _ordinary_publish_lease=if server_replacement.is_none()&&p.apply.new.kind=="file"&&
             (q.is_some()||p.mutation.as_ref().is_some_and(|m|p.apply.stage==format!("publish-{}",m.id))){
             Some(w.hold_ordinary_publish_readback(&p.apply.path,&p.apply.new,&e)
                 .with_context(||if q.is_some(){"restored content differs before acknowledgement"}else{"published content differs before ordinary acknowledgement"})?)
@@ -1194,7 +1289,7 @@ impl Index{
         if server_replacement.is_some(){
             drop(server_replacement);
             let m=p.mutation.as_ref().context("Server replacement mutation absent")?;
-            self.settle_server_replacement_projection(w,m)?;
+            self.settle_server_replacement_projection_by_id(w,&m.id,&m.path)?;
         }
         Ok(e)
     }
@@ -1265,6 +1360,18 @@ impl Index{
                     self.finish_pending(&p,None,w,None,Some(&raw))?;
                     return Ok(())
                 }
+                #[cfg(windows)]
+                PendingRecord::RestoreReplacement(tag)=>{
+                    let v=tag.restore_replacement_v2;
+                    let p=v.pending;
+                    let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let(saved,_)=Self::pending_binding_at_finish(&t,&p,Some(&v.request))?;
+                    ensure!(saved==raw,"Server restore replacement pending changed before recovery");
+                    crate::server::server_replacement_stage::recover_pending(w,&p,&v.intent)?;
+                    t.commit()?;
+                    self.finish_pending(&p,None,w,Some(&v.request),Some(&raw))?;
+                    return Ok(())
+                }
                 other=>other
             };
             let (p,restore)=match record{
@@ -1272,6 +1379,8 @@ impl Index{
                 PendingRecord::ServerCreate(_)=>unreachable!("handled v2 creation above"),
                 #[cfg(windows)]
                 PendingRecord::ServerReplacement(_)=>unreachable!("handled v3 replacement above"),
+                #[cfg(windows)]
+                PendingRecord::RestoreReplacement(_)=>unreachable!("handled v2 restore replacement above"),
                 PendingRecord::Restore(r)=>(r.restore_pending_v1.pending,Some(r.restore_pending_v1.request)),
                 PendingRecord::Ordinary(p)=>(p,None),
             };
