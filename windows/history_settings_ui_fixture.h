@@ -29,6 +29,31 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 require(panel->maximum.Text().empty()&&!panel->maximum.IsEnabled());
                 require(!panel->manage.IsEnabled()&&!panel->qualify.IsEnabled()&&!panel->qualificationMaximum.IsEnabled());
                 require(panel->seedPolicy&&!panel->seedPolicy.IsEnabled());
+                // OP11 wire/controls stay entirely synthetic; do not invoke
+                // the real activate button on the test workspace.
+                namespace IR=initial_route_owner_ui;
+                require(state->initialRouteEnable&&!state->initialRouteEnable.IsEnabled()&&state->initialRouteEnable.Visibility()==Visibility::Collapsed);
+                state->modeLabel=ui::tr(L"Standard storage (one-way)");state->storageConfig=L"owned-synthetic-config";state->isConnected=true;state->update_initial_route_controls();
+                auto initialScope=state->initial_route_binding();require(IR::bound(initialScope)&&state->initialRouteEnable.IsEnabled()&&state->initialRouteEnable.Visibility()==Visibility::Visible);
+                require(Automation::AutomationProperties::GetAutomationId(state->initialRouteEnable)==L"InitialRouteActivate");
+                auto observe=IR::observe_request(initialScope);require(observe.GetNamedString(L"action")==L"initial-route-observe"&&observe.GetNamedNumber(L"expected_control_generation")==0&&!observe.HasKey(L"initial_route_selection")&&!observe.HasKey(L"confirm_initial_route_activation"));
+                auto response=IR::J::Parse(LR"({"eligible":true,"workspace_key_required":true,"workspace_key_ready":true,"qualification_still_required":true,"experimental_packing":true,"layout_irreversible":true,"expected_control_generation":2,"expected_revision":1,"expected_split_revision":1})");
+                auto observed=IR::observed(response,initialScope);require(observed&&observed->revision.control==2);
+                response.Insert(L"workspace_key_ready",IR::V::CreateBooleanValue(false));require(!IR::observed(response,initialScope));
+                IR::Selection selection{true,IR::Format::Rclone,1024*IR::mib,256*IR::mib,16*IR::mib};
+                require(IR::valid(selection)&&!IR::valid(IR::Selection{})&&!IR::positive_mib(L"257",256)&&IR::positive_mib(L"256",256)==256*IR::mib);
+                auto previewRequest=IR::preview_request(*observed,selection);
+                require(previewRequest.GetNamedString(L"action")==L"initial-route-preview"&&IR::same_selection(previewRequest.GetNamedObject(L"initial_route_selection"),selection)&&!previewRequest.HasKey(L"confirm_initial_route_activation"));
+                auto previewReply=IR::J::Parse(LR"({"preview_token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","confirmation_required":true,"qualification_writes_after_confirm":true,"layout_irreversible":true,"experimental_packing":true,"expires_seconds":120,"expected_control_generation":2,"expected_revision":1,"expected_split_revision":1})");
+                previewReply.Insert(L"selection",IR::selection_json(selection));auto preview=IR::decoded_preview(previewReply,*observed,selection,1000,1200);require(preview.has_value());
+                auto confirm=IR::confirm_request(*preview,*observed,selection,true,1300);require(confirm&&confirm->GetNamedString(L"action")==L"initial-route-confirm"&&confirm->GetNamedBoolean(L"confirm_initial_route_activation")&&IR::same_selection(confirm->GetNamedObject(L"initial_route_selection"),selection));
+                auto other=*observed;other.root=L"another-synthetic-root";auto changedSelection=selection;changedSelection.packTarget=8*IR::mib;
+                require(!IR::confirm_request(*preview,*observed,selection,false,1300)&&!IR::confirm_request(*preview,other,selection,true,1300)&&!IR::confirm_request(*preview,*observed,changedSelection,true,1300)&&!IR::confirm_request(*preview,*observed,selection,true,121000));
+                auto activated=IR::J::Parse(LR"({"activated":true,"phase":2,"experimental_packing":true,"expected_control_generation":3,"expected_revision":2,"expected_split_revision":1})");
+                require(IR::applied(activated,*preview));activated.Insert(L"expected_control_generation",IR::V::CreateNumberValue(2));require(!IR::applied(activated,*preview));
+                state->initialRouteAttemptScope=initialScope;state->update_initial_route_controls();require(!state->initialRouteEnable.IsEnabled());
+                state->initialRouteAttemptScope.reset();state->storageConfig.clear();state->modeLabel.clear();state->isConnected=false;state->update_initial_route_controls();
+                require(!state->initialRouteEnable.IsEnabled()&&state->initialRouteEnable.Visibility()==Visibility::Collapsed);
                 auto inventory=std::wstring(panel->inventoryStatus.Text());
                 require(inventory.find(ui::chinese()?L"不表示归档为零":L"does not mean there are zero")!=std::wstring::npos);
                 require(state->splitChecksumEnabled&&!state->splitChecksumEnabled.IsChecked().Value()&&!state->splitChecksumEnabled.IsEnabled());
