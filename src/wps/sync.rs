@@ -16,6 +16,7 @@ pub(crate) mod media_observation;
 mod remote_delete;
 mod remote_original_receipt;
 mod remote_namespace;
+mod management_metadata;
 mod upload_confirmation;
 mod transfer_intent;
 mod retained;

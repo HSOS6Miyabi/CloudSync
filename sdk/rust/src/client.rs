@@ -869,6 +869,25 @@ impl FreshCodecReadOnlyOwnerV2 {
             &&login.is_company_account==ended.is_company_account,"fresh codec account changed");
         Ok((login,before,listing.files))
     }
+    /// Re-observe the native version from an already obtained terminal live
+    /// directory row, using the same fixed GET-only account transport. The row
+    /// is not an authorization ticket and this is not a conditional operation.
+    #[doc(hidden)]
+    pub fn corroborate_existing_file_metadata_v2(&self,listed:&WpsFile)->Result<CommitMetadataObservation>{
+        ensure!(listed.groupid>0&&listed.parentid>=0&&listed.id>0&&listed.fver>0&&listed.fsize>=0
+            &&listed.ftype=="file"&&!listed.deleted&&!listed.fname.is_empty(),"invalid WPS live file observation");
+        let raw=self.get(FreshCodecRead::FolderMetadata(listed.id))?;
+        let meta=decode_commit_metadata_exact(&raw,listed.groupid,listed.id)?;
+        ensure!(meta.version==listed.fver&&meta.parent_id.is_none_or(|p|p==listed.parentid)
+            &&meta.name.as_deref().is_none_or(|n|n==listed.fname)
+            &&meta.size.is_none_or(|size|size==listed.fsize as u64)
+            &&meta.mtime.is_none_or(|mtime|mtime==listed.mtime)
+            &&meta.deleted!=Some(true)&&meta.kind.as_deref().is_none_or(|kind|kind=="file")
+            &&meta.sha1.as_deref().is_none_or(|sha|listed.fsha.is_empty()||sha.eq_ignore_ascii_case(&listed.fsha)),
+            "WPS live file metadata contradicts terminal listing");
+        Ok(meta)
+    }
+
     /// Resolve and pin the signed HTTPS public storage authority for an object
     /// using the read-only control plane (`DownloadTicket` + public DNS filter).
     pub fn resolve_approved_storage_v2(&self,group_id:i64,file_id:i64,valid_for:Duration)->Result<ApprovedRawStorageV2>{
