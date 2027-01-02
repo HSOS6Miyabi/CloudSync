@@ -1291,27 +1291,32 @@ fn seed_only_hold_archive_parent(path:&Path)->Result<fs::File>{
     let file=cloudsync_base::model::ordinary_directory_lease(path)?;
     seed_only_verify_parent(&file,path,true)?;Ok(file)
 }
-struct SeedOnlyHeldOriginal{file:fs::File,_parent:fs::File,path:PathBuf,entry:Entry,physical:String}
+struct SeedOnlyHeldOriginal{
+    stable:Arc<cloudsync_base::upload_source::StableUploadSource>,
+    _parent:fs::File,
+    path:PathBuf,
+    entry:Entry,
+}
 impl SeedOnlyHeldOriginal{
     #[cfg(windows)]
-    fn verify(&mut self,path:&Path,expected_hash:&str,expected_size:u64)->Result<()>{
-        use std::os::windows::fs::MetadataExt;
-        use std::io::{Seek,SeekFrom};
+    fn verify_identity(&self,path:&Path,expected_hash:&str,expected_size:u64)->Result<()>{
         ensure!(path==self.path&&self.entry.hash==expected_hash&&self.entry.size==expected_size,"saved-seed original expected identity changed");
-        let expected_key=&self.entry.file_key;let expected_physical=&self.physical;
         let parent=path.parent().context("saved-seed original parent unavailable")?;
-        let parent_handle=&self._parent;
-        let check=|file:&fs::File|->Result<()>{
-            seed_only_verify_parent(parent_handle,parent,false)?;
-            seed_only_held_path_matches(file,path)?;
-            let meta=fs::symlink_metadata(path)?;let (legacy,physical)=seed_only_source_identity(file)?;
-            ensure!(meta.is_file()&&meta.file_attributes()&0x400==0&&legacy.as_str()==expected_key.as_str()&&physical.as_str()==expected_physical.as_str()&&
-                model::file_key(path,&meta)==legacy&&file.metadata()?.len()==expected_size,"saved-seed original physical identity changed");Ok(())
-        };
-        check(&self.file)?;
-        let got=cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&self.file)?,&mut std::io::sink(),expected_size)?;
-        ensure!(got.size==expected_size&&got.digest==expected_hash,"saved-seed original held bytes changed");
-        check(&self.file)?;Ok(())
+        seed_only_verify_parent(&self._parent,parent,false)?;
+        let reader=self.stable.open_reader()?;
+        seed_only_held_path_matches(&reader,path)?;
+        self.stable.verify_unchanged()?;
+        ensure!(self.stable.legacy_file_key()==self.entry.file_key&&self.stable.len()==expected_size,
+            "saved-seed original physical identity changed");
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn verify(&mut self,path:&Path,expected_hash:&str,expected_size:u64)->Result<()>{
+        self.verify_identity(path,expected_hash,expected_size)?;
+        let digest=cloudsync_transfer_io::source::ContentDigest::new(expected_size,blake3::Hash::from_hex(expected_hash)?);
+        self.stable.verify_no_body_content(digest)?;
+        self.verify_identity(path,expected_hash,expected_size)?;
+        Ok(())
     }
     #[cfg(not(windows))]
     fn verify(&mut self,_:&Path,_:&str,_:u64)->Result<()>{bail!("saved-seed original handle unsupported")}
@@ -1414,7 +1419,9 @@ fn saved_seed_only_download_held_publication_retains_no_clobber_identity()->Resu
     drop(held);assert_eq!(fs::read(&absent)?,data);
     assert_eq!(fs::read(&occupied)?,b"synthetic sentinel");Ok(())
 }
+#[cfg(test)]
 struct SeedOnlyHeldArchive{file:ExclusiveStage,parent:fs::File,path:PathBuf,physical:String}
+#[cfg(test)]
 impl SeedOnlyHeldArchive{
     #[cfg(windows)]
     fn verify(&mut self,expected:&Path,hash:&str,size:u64)->Result<()>{
@@ -1434,7 +1441,7 @@ impl SeedOnlyHeldArchive{
     #[cfg(not(windows))]
     fn verify(&mut self,_:&Path,_:&str,_:u64)->Result<()>{bail!("saved-seed held archive unsupported")}
 }
-#[cfg(windows)]
+#[cfg(all(test,windows))]
 fn seed_only_publish_held_archive(input:&mut fs::File,expected:&Path,hash:&str,size:u64)->Result<SeedOnlyHeldArchive>{
     use std::io::Seek;
     let dir=expected.parent().context("saved-seed archive parent unavailable")?;
@@ -1512,7 +1519,7 @@ fn saved_seed_only_archive_holds_private_parent_and_final_identity()->Result<()>
 }
 // Closed diagnostic state for a dedicated one-shot; never format an error chain.
 #[derive(Clone,Copy)]
-enum SeedOnlyDiagnosticPhase{Open,Admission,OriginalStaging,ArchivePublication,ArchiveInsert,UploadRequest,UploadRemoteConfirm,UploadLocalConfirm,UploadBaseline,DownloadRequest,DownloadPublication,DownloadBaseline,FinalVerify}
+enum SeedOnlyDiagnosticPhase{Open,Admission,OriginalStaging,#[allow(dead_code)] ArchivePublication,ArchiveInsert,UploadRequest,UploadRemoteConfirm,UploadLocalConfirm,UploadBaseline,DownloadRequest,DownloadPublication,DownloadBaseline,FinalVerify}
 impl SeedOnlyDiagnosticPhase{fn key(self)->&'static str{match self{
  Self::Open=>"host-open",Self::Admission=>"admission",Self::OriginalStaging=>"original-staging",Self::ArchivePublication=>"archive-publication",
  Self::ArchiveInsert=>"archive-insert",Self::UploadRequest=>"upload-request",Self::UploadRemoteConfirm=>"upload-remote-confirm",
@@ -1593,7 +1600,6 @@ pub struct WpsSync {
     seed_only_download_witness:Option<(u64,String)>,
     seed_only_download_held:Option<SeedOnlyHeldDownload>,
     seed_only_upload_original:Option<SeedOnlyHeldOriginal>,
-    seed_only_upload_archive:Option<SeedOnlyHeldArchive>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     namespace_fixture_fault:Option<NamespaceFixtureFault>,
 }
@@ -3641,7 +3647,7 @@ impl WpsSync {
             wire_names: Default::default(),
             file_parallelism: cloudsync_base::transfer::limits().files,
             announced_serial_parts: false,
-            #[cfg(windows)] automatic_readbacks:BTreeSet::new(), #[cfg(windows)] startup_refresh:None, #[cfg(windows)] issue_tree:None, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, #[cfg(windows)] original_restore_lease:None, #[cfg(windows)] original_tracking_lease:None, roots, baseline, pending_replaced_paths:std::cell::RefCell::new(BTreeSet::new()), provider, pin_errors_active: false, pending_audit: cloud::PendingAuditScheduler::new(), pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None };
+            #[cfg(windows)] automatic_readbacks:BTreeSet::new(), #[cfg(windows)] startup_refresh:None, #[cfg(windows)] issue_tree:None, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, #[cfg(windows)] original_restore_lease:None, #[cfg(windows)] original_tracking_lease:None, roots, baseline, pending_replaced_paths:std::cell::RefCell::new(BTreeSet::new()), provider, pin_errors_active: false, pending_audit: cloud::PendingAuditScheduler::new(), pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None };
         #[cfg(windows)]
         if track_original_recovery||startup_original_receipts{
             use std::os::windows::fs::OpenOptionsExt;
@@ -3865,7 +3871,15 @@ impl WpsSync {
                 hash=?6 AND size=?7 AND confirmed_id=?8 AND confirmed_ver=?9)",
                 params![revision.id,expected,root.group_id,root.folder_id,scope.name,revision.hash,revision.size,base.remote_id,base.fver],|r|r.get(0))?;
             ensure!(exact,"saved-seed confirmed prior upload identity unavailable");
-            self.read_upload_revision(revision,&mut std::io::sink())?;
+            if metadata_only_upload_revision(&self.db,&revision.id)?{
+                let raw:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{}",revision.id)],|r|r.get(0))?;
+                let src:transfer_intent::Source=serde_json::from_str(&raw)?;
+                src.validate_schema()?;
+                ensure!(src.revision==*revision&&src.path==expected&&src.group_id==root.group_id&&src.parent_id==root.folder_id&&src.remote_name==scope.name,
+                    "saved-seed metadata-only prior upload witness mismatch");
+            }else{
+                self.read_upload_revision(revision,&mut std::io::sink())?;
+            }
         }else{
             ensure!(local_present,"saved-seed initial upload requires the authorized synthetic local file");
             let prior:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4)",
@@ -5225,58 +5239,55 @@ impl WpsSync {
         cloudsync_base::sync_protocol::emit_activity(path, action, kind, size, now);
     }
 
-    /// Copy a local file to a temporary upload source and return its actual
-    /// BLAKE3 hash. Clean WPS placeholders carry a synthetic entry hash, so the
-    /// real content is computed while the read callback hydrates the file.
-    fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, String, u64,Option<SeedOnlyHeldOriginal>)> {
-        use protocol_digest::Digest;
-        ensure!(self.seed_only_scope.is_some(),"ordinary WPS upload may not create a full-source snapshot");
+    /// Open and verify a bounded (<20 MiB) saved-seed local source directly
+    /// via the shared non-interfering `StableUploadSource` handle. No temporary
+    /// full-source snapshot or physical archive copy is created.
+    fn open_seed_only_upload_source(&self, path: &str, entry: &Entry) -> Result<(Arc<cloudsync_base::upload_source::StableUploadSource>, fs::File, String, u64, SeedOnlyHeldOriginal)> {
+        ensure!(self.seed_only_scope.is_some(),"saved-seed source helper requires seed-only scope");
         let source = self.w.path(path)?;
         let placeholder = entry.kind == "file"
             && wps_placeholder_at(&source, path).ok().flatten().is_some_and(|id| id.hash() == entry.hash && id.size == entry.size);
-        let seed_only=self.seed_only_scope.is_some();
-        ensure!(!seed_only||(!placeholder&&entry.size<20*1024*1024),"saved-seed staging requires small ordinary file");
+        ensure!(!placeholder&&entry.size<20*1024*1024,"saved-seed staging requires small ordinary file");
         #[cfg(windows)]
-        let (mut file,held)=if seed_only{
+        let (stable, reader, parent_lease) = {
             let selected=self.roots.first().context("saved-seed root unavailable")?;
             let parent=self.w.path(&selected.display)?;
             ensure!(source.parent()==Some(parent.as_path()),"saved-seed original outside selected child");
             let parent_lease=self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(&parent)?;
-            let (file,id)=seed_only_open_original(&source,entry)?;
-            (file,Some((parent_lease,id)))
-        }else{(fs::File::open(&source)?,None)};
+            let stable=Arc::new(cloudsync_base::upload_source::StableUploadSource::open(&source)?);
+            let reader=stable.open_reader()?;
+            seed_only_held_path_matches(&reader,&source)?;
+            ensure!(entry.kind=="file"&&!entry.file_key.is_empty()&&stable.legacy_file_key()==entry.file_key&&stable.len()==entry.size,
+                "saved-seed original identity changed before staging");
+            (stable, reader, parent_lease)
+        };
         #[cfg(not(windows))]
-        let (mut file,held):(fs::File,Option<(fs::File,String)>)={ensure!(!seed_only,"saved-seed source handle unsupported");(fs::File::open(&source)?,None)};
-        let mut temp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-        let mut input=cloudsync_transfer_io::file::Reader::new(&file,0)?;
-        let mut output=cloudsync_transfer_io::file::Writer::new(temp.as_file(),0)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut sha1 = protocol_digest::Sha1::new();
-        let mut size = 0u64;
+        let (stable, reader, parent_lease):(Arc<cloudsync_base::upload_source::StableUploadSource>, fs::File, fs::File) = {
+            let _ = (&source, entry);
+            bail!("saved-seed source handle unsupported");
+        };
+        let mut input=cloudsync_transfer_io::file::Reader::new(&reader,0)?;
+        let mut proof=cloudsync_transfer_io::source::ContentProofObserver::new(entry.size);
         let mut buffer = vec![0u8; 1024 * 1024];
-        use std::io::{Read, Write};
+        use std::io::Read;
+        let mut size = 0u64;
         loop {
-            let limit=if seed_only{entry.size.checked_sub(size).context("saved-seed staging exceeds expected length")?.saturating_add(1).min(buffer.len() as u64) as usize}else{buffer.len()};
+            let limit=entry.size.checked_sub(size).context("saved-seed staging exceeds expected length")?.saturating_add(1).min(buffer.len() as u64) as usize;
             let count = input.read(&mut buffer[..limit])?;
             if count == 0 {break;}
             let next=size.checked_add(count as u64).context("WPS staging byte count overflow")?;
-            ensure!(!seed_only||next<=entry.size,"saved-seed staging exceeds expected length");
-            hasher.update(&buffer[..count]);
-            sha1.update(&buffer[..count]);
-            output.write_all(&buffer[..count])?;
+            ensure!(next<=entry.size,"saved-seed staging exceeds expected length");
+            proof.observe(&buffer[..count])?;
             size=next;
         }
-        temp.flush()?;
-        let hash = hasher.finalize().to_hex().to_string();
-        if placeholder {
-            ensure!(size == entry.size, "placeholder changed while staging: {path}");
-        } else {
-            ensure!(size == entry.size && hash == entry.hash, "local file changed while staging: {path}");
-        }
-        let sha1 = sha1.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let mut held=held.map(|(parent,physical)|SeedOnlyHeldOriginal{file,_parent:parent,path:source.clone(),entry:entry.clone(),physical});
-        if let Some(original)=held.as_mut(){original.verify(&source,&hash,size)?;}
-        Ok((temp, hash, sha1, size,held))
+        drop(input);
+        let digest = proof.finish()?.digest();
+        let hash = blake3::Hash::from_bytes(digest.blake3).to_hex().to_string();
+        ensure!(size == entry.size && digest.bytes == entry.size && hash == entry.hash, "local file changed while staging: {path}");
+        let held = SeedOnlyHeldOriginal{stable:stable.clone(),_parent:parent_lease,path:source.clone(),entry:entry.clone()};
+        #[cfg(windows)]
+        held.verify_identity(&source,&hash,size)?;
+        Ok((stable, reader, hash, size, held))
     }
 
     // Exact local candidate retained before mutation in the bound private index.
@@ -5296,14 +5307,19 @@ impl WpsSync {
         #[cfg(windows)] let mut f=cloudsync_base::managed_local_security::private_archive_io(&p)?.reader();
         #[cfg(not(windows))] let mut f={let md=fs::symlink_metadata(&p)?;ensure!(md.is_file()&&!md.file_type().is_symlink(),"unsafe upload archive");cloudsync_transfer_io::file::input(&fs::File::open(&p)?)?};
         let got=cloudsync_base::ordinary_file::copy_checked(&mut f,out,r.size)?;ensure!(got.digest==r.hash&&got.size==r.size,"upload archive changed");Ok(())}
-    // Ordinary writes retain the small attempt metadata, not a local copy of
-    // uploaded plaintext. The immutable v1 archive is available only to old
-    // revisions and the narrowly scoped synthetic seed-only fixture.
+    // Both ordinary and saved-seed writes retain the small attempt metadata in
+    // state.db/wps_upload_revision, never a local full-source copy or physical
+    // v1 archive. Existing legacy .revision files remain readable for recovery.
     fn stage_metadata_upload_revision(&mut self,path:&str,file_key:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,hash:&str,size:u64,native_generation:Option<String>,generated_link:bool,local_modified:u64)->Result<(UploadRevision,transfer_intent::Journal,transfer_intent::Source)>{
-        ensure!(self.seed_only_scope.is_none()&&size<=i64::MAX as u64,"invalid metadata-only upload revision");
+        ensure!(size<=i64::MAX as u64,"invalid metadata-only upload revision");
         let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
         ensure!(pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?.is_none(),"A previous upload remains unconfirmed. Reconcile its stored revision before any retry; pending evidence preserved.");
         self.w.verify()?;
+        if self.seed_only_scope.is_some(){
+            #[cfg(windows)] self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
+            self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchiveInsert;
+            self.seed_only_diag_revision=SeedOnlyRevisionObservation::Unknown;
+        }
         let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};
         let prior_baseline_b3=exact_baseline_raw(&self.db,path)?.map(|raw|model::digest(raw.as_bytes()));
         let evidence=transfer_intent::Source::new(&r,path,file_key,group_id,parent_id,remote_name,expected_id,expected_ver,native_generation,generated_link,local_modified,prior_baseline_b3)?;
@@ -5316,30 +5332,18 @@ impl WpsSync {
         tx.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![r.id,path,group_id,parent_id,remote_name,expected_id,expected_ver,r.hash,r.size])?;
         tx.execute("INSERT INTO wps_meta(key,value) VALUES(?1,?2)",params![format!("upload_source_v2_{}",r.id),serde_json::to_string(&evidence)?])?;
         UploadAttempt::stage(&tx,&r,file_key)?;tx.commit()?;
+        if self.seed_only_scope.is_some(){
+            self.seed_only_diag_revision=SeedOnlyRevisionObservation::Pending;
+        }
         Ok((r,journal,evidence))
     }
-    fn stage_seed_upload_revision(&mut self,path:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,input:&mut fs::File,hash:&str,size:u64)->Result<UploadRevision>{
-        ensure!(self.seed_only_scope.is_some()&&model::valid_path(path)&&cloudsync_base::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64,"invalid saved-seed revision");
-        let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
-        ensure!(pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?.is_none(),"A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved.");
-        self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchivePublication;
-        let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};let p=self.upload_archive_path(&r)?;
-        ensure!(input.metadata()?.len()==size&&self.seed_only_upload_archive.is_none(),"saved-seed held archive stage unavailable");
-        #[cfg(windows)] {
-            self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
-            self.seed_only_upload_archive=Some(seed_only_publish_held_archive(input,&p,hash,size)?);
-        }
-        #[cfg(not(windows))] bail!("saved-seed held archive unsupported");
-        self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchiveInsert;self.seed_only_diag_revision=SeedOnlyRevisionObservation::Unknown;
-        let tx=self.db.transaction()?;
-        tx.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![r.id,path,group_id,parent_id,remote_name,expected_id,expected_ver,r.hash,r.size])?;
-        tx.commit()?;self.seed_only_diag_revision=SeedOnlyRevisionObservation::Pending;
-        Ok(r)
-    }
-    fn verify_seed_only_upload_archive(&mut self,r:&UploadRevision)->Result<()>{
-        let p=self.upload_archive_path(r)?;
+    fn verify_seed_only_metadata_revision(&self,r:&UploadRevision)->Result<()>{
         #[cfg(windows)] self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
-        self.seed_only_upload_archive.as_mut().context("saved-seed held upload archive unavailable")?.verify(&p,&r.hash,r.size)
+        ensure!(metadata_only_upload_revision(&self.db,&r.id)?,"saved-seed upload revision is not metadata-only");
+        let physical=self.w.state.join("wps-upload-history-v1").join(format!("{}.revision",r.id));
+        ensure!(fs::symlink_metadata(&physical).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+            "saved-seed upload unexpectedly created a physical archive copy");
+        Ok(())
     }
     // Retire only this new private *metadata* witness after a known-unpublished
     // transaction or baseline publication. No old .revision file is touched.
@@ -8151,9 +8155,7 @@ impl WpsSync {
                 original.verify(&self.w.path(&path)?,&baseline.hash,baseline.size)?;
                 let revision=baseline.upload_revision.as_ref().context("saved-seed final upload revision unavailable")?;
                 ensure!(revision.hash==baseline.hash&&revision.size==baseline.size,"saved-seed final upload revision mismatch");
-                let p=self.w.state.join("wps-upload-history-v1").join(format!("{}.revision",revision.id));
-                #[cfg(windows)] self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
-                self.seed_only_upload_archive.as_mut().context("saved-seed final held upload archive unavailable")?.verify(&p,&revision.hash,revision.size)?;
+                self.verify_seed_only_metadata_revision(revision)?;
                 None
             };
             println!("WPS SEED ONLY RESULT {}",serde_json::json!({"remote_count":1,"file_id":baseline.remote_id,"version":baseline.fver,
@@ -10893,6 +10895,138 @@ fn saved_seed_only_original_same_bytes_replaced_after_scan_is_refused()->Result<
     assert_eq!(model::file_key(&path,&fs::symlink_metadata(&path)?),new_key);
     assert_eq!(fs::read(&retained)?.as_slice(),bytes);
     assert_eq!(fs::read(&path)?.as_slice(),bytes);
+    Ok(())
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn saved_seed_only_upload_no_copy_held_source_and_metadata_only_revision()->Result<()>{
+    use std::io::{Read,Write};
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir()?;
+    let root=t.path().join("root");
+    let state=t.path().join("state");
+    cloudsync_base::managed_local_security::create_private(&root)?;
+    cloudsync_base::managed_local_security::create_private(&state)?;
+    let selected=root.join("SeedFolder");
+    cloudsync_base::managed_local_security::create_private(&selected)?;
+    let work_dir=root.join(model::WORK);
+    cloudsync_base::managed_local_security::create_private(&work_dir)?;
+    let file_name="synthetic-seed-nocopy.bin";
+    let file_path=selected.join(file_name);
+    // 256 KiB synthetic payload (< 20 MiB saved-seed bound).
+    let payload:Vec<u8>=(0..262_144u32).map(|i|((i.wrapping_mul(31))&0xff) as u8).collect();
+    fs::write(&file_path,&payload)?;
+    let expected_hash=blake3::hash(&payload).to_hex().to_string();
+    let expected_size=payload.len() as u64;
+    let meta=fs::symlink_metadata(&file_path)?;
+    let entry=Entry{
+        kind:"file".into(),
+        size:expected_size,
+        hash:expected_hash.clone(),
+        modified:meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64,
+        file_key:model::file_key(&file_path,&meta),
+        ..Entry::default()
+    };
+
+    // Open owned saved-seed workspace + DB + transfer_intent authority.
+    let (w,owner)=Workspace::open_existing_wps_seed_only(&root,&state)?;
+    let db_path=w.state.join("wps-sync.db");
+    let mut db=Connection::open(&db_path)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS wps_upload_revision(
+             id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,
+             parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,
+             expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,
+             hash TEXT NOT NULL,size INTEGER NOT NULL,
+             confirmed_id INTEGER,confirmed_ver INTEGER
+         );"
+    )?;
+    let binding=blake3::hash(b"synthetic-seed-binding").to_hex().to_string();
+    db.execute("INSERT INTO wps_meta(key,value) VALUES('binding',?1)",[&binding])?;
+
+    let scope=SeedOnlyScope::new(file_name.into(),None,None,None,vec![])?;
+    let selected_root=Root{display:"SeedFolder".into(),group_id:101,folder_id:202};
+    let rel_path=format!("{}/{}",selected_root.display,file_name);
+
+    // Count files in .cloudsync-work and state before opening source.
+    let work_entries_before:Vec<_>=fs::read_dir(&w.work)?.filter_map(|e|e.ok()).map(|e|e.file_name()).collect();
+    let archive_dir=w.state.join("wps-upload-history-v1");
+    assert!(!archive_dir.exists());
+
+    // 1. Open via shared non-interfering StableUploadSource + seed-only parent lease (no snapshot_local copy).
+    let parent_lease=owner.hold_seed_only_child_directory(&w.path(&selected_root.display)?)?;
+    let canonical_source=w.path(&rel_path)?;
+    let stable=Arc::new(cloudsync_base::upload_source::StableUploadSource::open(&canonical_source)?);
+    let mut reader=stable.open_reader()?;
+    seed_only_held_path_matches(&reader,&canonical_source)?;
+    assert_eq!(stable.legacy_file_key(),entry.file_key);
+    assert_eq!(stable.len(),expected_size);
+
+    // Bounded read directly from the held source handle (no temp file written).
+    let mut input=cloudsync_transfer_io::file::Reader::new(&reader,0)?;
+    let mut proof=cloudsync_transfer_io::source::ContentProofObserver::new(expected_size);
+    let mut buf=vec![0u8;64*1024];
+    loop{
+        let n=input.read(&mut buf)?;
+        if n==0{break;}
+        proof.observe(&buf[..n])?;
+    }
+    drop(input);
+    let digest=proof.finish()?.digest();
+    assert_eq!(digest.bytes,expected_size);
+    assert_eq!(blake3::Hash::from_bytes(digest.blake3).to_hex().as_str(),expected_hash);
+
+    // Verify zero extra files in .cloudsync-work and zero physical archive dir!
+    let work_entries_after:Vec<_>=fs::read_dir(&w.work)?.filter_map(|e|e.ok()).map(|e|e.file_name()).collect();
+    assert_eq!(work_entries_before,work_entries_after,"saved-seed upload must not write a full-source snapshot in .cloudsync-work");
+    assert!(!archive_dir.exists(),"saved-seed upload must not create wps-upload-history-v1 physical archive");
+
+    // 2. Non-interfering shared read: another handle can still open and read the source file.
+    {
+        let mut concurrent_reader=fs::File::open(&file_path)?;
+        let mut first_byte=[0u8;1];
+        concurrent_reader.read_exact(&mut first_byte)?;
+        assert_eq!(first_byte[0],payload[0]);
+    }
+
+    // 3. SeedOnlyHeldOriginal verifies intact source AND metadata-only transfer_intent::Journal works without physical .revision.
+    let mut held=SeedOnlyHeldOriginal{stable:stable.clone(),_parent:parent_lease,path:canonical_source.clone(),entry:entry.clone()};
+    held.verify(&canonical_source,&expected_hash,expected_size)?;
+
+    let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:expected_hash.clone(),size:expected_size};
+    let generation=Some(stable.generation_fingerprint()?);
+    let evidence=transfer_intent::Source::new(&r,&rel_path,&entry.file_key,selected_root.group_id,selected_root.folder_id,file_name,0,0,generation,false,entry.modified,None)?;
+    let mut journal=transfer_intent::Journal::open(&w,&db,true)?.context("journal unavailable")?;
+    journal.prepare(&evidence)?;
+    let tx=db.transaction()?;
+    tx.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![r.id,rel_path,selected_root.group_id,selected_root.folder_id,file_name,0i64,0i64,r.hash,r.size])?;
+    tx.execute("INSERT INTO wps_meta(key,value) VALUES(?1,?2)",params![format!("upload_source_v2_{}",r.id),serde_json::to_string(&evidence)?])?;
+    tx.commit()?;
+    assert!(metadata_only_upload_revision(&db,&r.id)?);
+    assert!(!archive_dir.exists(),"staging metadata-only saved-seed revision must not create physical .revision archive");
+
+    // 4. Verify the held reader can be read from offset 0 again (as upload_seed_only_observed_exact does).
+    let mut sdk_reader=cloudsync_transfer_io::file::Reader::new(&reader,0)?;
+    let mut again=Vec::new();
+    sdk_reader.read_to_end(&mut again)?;
+    drop(sdk_reader);
+    assert_eq!(again.len() as u64,expected_size);
+    assert_eq!(blake3::hash(&again).to_hex().as_str(),expected_hash);
+    let _=&mut reader;
+
+    // 5. Concurrent modification is detected and fails closed!
+    {
+        let mut f=fs::OpenOptions::new().write(true).open(&file_path)?;
+        f.write_all(&[payload[0]^0xff])?;
+        f.sync_all()?;
+    }
+    assert!(stable.verify_unchanged().is_err(),"concurrent source mutation must fail closed");
+    assert!(held.verify(&canonical_source,&expected_hash,expected_size).is_err(),"SeedOnlyHeldOriginal must reject mutated source");
+    let _=scope;
     Ok(())
 }
 

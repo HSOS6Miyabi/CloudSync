@@ -24,12 +24,12 @@ enum HeldLiveInput{
     Raw(wps365_sdk::client::ObservedRawWireSha1),
 }
 enum UploadSource {
-    SeedOnly(tempfile::NamedTempFile),
+    SeedOnlyHeld(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>,fs::File),
     Live(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>,HeldLiveInput),
     Projection{root:PathBuf,path:String,bytes:Vec<u8>,file_key:String,raw:Option<wps365_sdk::client::ObservedRawGeneratedSha1>},
 }
 impl UploadSource {
-    fn file(&self)->Result<&fs::File> {match self{Self::SeedOnly(t)=>Ok(t.as_file()),Self::Live(_,HeldLiveInput::Logical(f))=>Ok(f),
+    fn file(&self)->Result<&fs::File> {match self{Self::SeedOnlyHeld(_,f)=>Ok(f),Self::Live(_,HeldLiveInput::Logical(f))=>Ok(f),
         Self::Live(_,HeldLiveInput::Raw(raw))=>Ok(raw.held_file()),Self::Projection{..}=>bail!("projection is an in-memory generated source")}}
     fn raw_sha1_for_equal_update(&self)->Option<&str>{match self{
         Self::Live(_,HeldLiveInput::Raw(raw))=>Some(raw.sha1()),
@@ -37,17 +37,16 @@ impl UploadSource {
     }}
     fn verify(&self)->Result<()> {
         match self{
-            Self::Live(s,_)=>s.verify_unchanged()?,
+            Self::Live(s,_)|Self::SeedOnlyHeld(s,_)=>s.verify_unchanged()?,
             Self::Projection{root,path,bytes,file_key,..}=>{
                 let Some((_,current,entry))=cloudsync_base::links::read_symlink_strm_for_rel(root,path)? else{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())};
                 if current!=*bytes||entry.file_key!=*file_key{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
             },
-            Self::SeedOnly(_)=>{}
         }
         Ok(())
     }
     fn verify_current_content(&self,size:u64,hash:&str)->Result<()>{
-        if let Self::Live(stable,_)=self{
+        if let Self::Live(stable,_)|Self::SeedOnlyHeld(stable,_)=self{
             stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(size,blake3::Hash::from_hex(hash)?))?;
         }else{self.verify()?;}
         Ok(())
@@ -56,7 +55,7 @@ impl UploadSource {
         let key=match self{
             Self::Live(stable,_)=>stable.legacy_file_key(),
             Self::Projection{file_key,..}=>file_key.as_str(),
-            Self::SeedOnly(_)=>return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into()),
+            Self::SeedOnlyHeld(..)=>return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into()),
         };
         if entry.kind!="file"||entry.size!=size||entry.hash!=hash||entry.file_key.is_empty()||key!=entry.file_key{
             return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
@@ -65,13 +64,12 @@ impl UploadSource {
     }
     fn opener(&self)->Result<std::sync::Arc<dyn Fn()->Result<fs::File>+Send+Sync>>{
         Ok(match self{
-            Self::Live(s,_)=>{let s=s.clone();std::sync::Arc::new(move||Ok(s.open_reader()?))},
-            Self::SeedOnly(t)=>{let path=t.path().to_owned();std::sync::Arc::new(move||Ok(fs::File::open(&path)?))},
+            Self::Live(s,_)|Self::SeedOnlyHeld(s,_)=>{let s=s.clone();std::sync::Arc::new(move||Ok(s.open_reader()?))},
             Self::Projection{..}=>bail!("projection is an in-memory generated source"),
         })
     }
     fn seed_file_mut(&mut self)->Result<&mut fs::File>{
-        match self{Self::SeedOnly(t)=>Ok(t.as_file_mut()),_=>bail!("saved-seed upload source mismatch")}
+        match self{Self::SeedOnlyHeld(_,f)=>Ok(f),_=>bail!("saved-seed upload source mismatch")}
     }
 }
 #[derive(Debug)]
@@ -466,11 +464,6 @@ impl WpsSync {
         {
             check_ordinary_data_pack_write_policy(&cfg.policy, &path)?;
         }
-        // The specialized saved-seed test writer has not yet adopted the
-        // shared no-copy source/receipt protocol. Refuse new uploads rather
-        // than falling back to its former full snapshots/physical archives.
-        // Existing historical recovery and download paths are independent.
-        ensure!(self.seed_only_scope.is_none(),"saved-seed upload HOLD: no-copy source protocol not yet qualified");
         let source_path = self.w.path(&path)?;
         // A WPS placeholder (clean or locally edited/dirty) may become a
         // clean placeholder again after its content is uploaded. An
@@ -508,8 +501,8 @@ impl WpsSync {
             &&!self.client.resolve_transform_for_path(&path)?.active();
         let mut equal_probe=None;
         let (mut source,actual_hash,actual_size,held_original)=if self.seed_only_scope.is_some(){
-            let (t,h,_old_seed_sha,n,held)=self.snapshot_local(&path,&le)?;
-            (UploadSource::SeedOnly(t),h,n,held)
+            let (stable,reader,h,n,held)=self.open_seed_only_upload_source(&path,&le)?;
+            (UploadSource::SeedOnlyHeld(stable,reader),h,n,Some(held))
         }else if let Some((_,bytes,strm_entry))=cloudsync_base::links::read_symlink_strm_for_rel(&self.w.root,&path)?{
             if strm_entry.size!=le.size||strm_entry.hash!=le.hash||strm_entry.file_key!=le.file_key{
                 return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())
@@ -573,17 +566,12 @@ impl WpsSync {
             )?;
         }
         source.verify()?;
-        let (upload_revision,transfer)=if self.seed_only_scope.is_some(){
-            (self.stage_seed_upload_revision(&path,group_id,parent_id,&remote_name,existing.as_ref(),source.seed_file_mut()?,&actual_hash,actual_size)?,None)
-        }else{
-            let (generation,generated)=match &source{
-                UploadSource::Live(stable,_) => (Some(stable.generation_fingerprint()?),false),
-                UploadSource::Projection{..}=>(None,true),
-                _=>bail!("ordinary WPS source admission changed"),
-            };
-            let (r,journal,evidence)=self.stage_metadata_upload_revision(&path,&le.file_key,group_id,parent_id,&remote_name,existing.as_ref(),&actual_hash,actual_size,generation,generated,le.modified)?;
-            (r,Some((journal,evidence)))
+        let (generation,generated)=match &source{
+            UploadSource::Live(stable,_)|UploadSource::SeedOnlyHeld(stable,_) => (Some(stable.generation_fingerprint()?),false),
+            UploadSource::Projection{..}=>(None,true),
         };
+        let (upload_revision,journal,evidence)=self.stage_metadata_upload_revision(&path,&le.file_key,group_id,parent_id,&remote_name,existing.as_ref(),&actual_hash,actual_size,generation,generated,le.modified)?;
+        let transfer=Some((journal,evidence));
         if let Some(original) = self.seed_only_upload_original.as_mut() {
             original.verify(&source_path, &actual_hash, actual_size)?;
         }
@@ -631,10 +619,17 @@ impl WpsSync {
                 stage.existing.is_none(),
                 "saved-seed upload cannot replace an object"
             );
-            self.verify_seed_only_upload_archive(&stage.upload_revision)?;
+            self.verify_seed_only_metadata_revision(&stage.upload_revision)?;
             self.seed_only_snapshot()?;
+            if let Some((journal,source))=stage.transfer.as_mut(){
+                if let Err(error)=stage.source.verify(){
+                    journal.abandon_prepared(source)?;
+                    return self.finish_upload(stage, Err(error).context(PreSendSourceUnavailable), None, representation_pending);
+                }
+                journal.arm(source)?;
+            }
             self.seed_only_diag_phase = SeedOnlyDiagnosticPhase::UploadRequest;
-            self.client.upload_seed_only_observed_exact(
+            let sent = self.client.upload_seed_only_observed_exact(
                 stage.group_id,
                 stage.parent_id,
                 &stage.remote_name,
@@ -642,7 +637,11 @@ impl WpsSync {
                 stage.actual_size,
                 &stage.actual_hash,
                 progress,
-            ).map(|outcome| (outcome, "plain"))
+            ).map(|outcome| (outcome, "plain"));
+            if let Some((journal,source))=stage.transfer.as_mut(){
+                journal.record_transport(source,&sent)?;
+            }
+            sent
         } else {
             stage.send(&self.client, progress)
         };
@@ -689,8 +688,7 @@ impl WpsSync {
                         }
                     }
                 }
-                if self.seed_only_scope.is_none()
-                    && transfer.as_ref().is_some_and(|(j,s)|j.phase(s).is_ok_and(|p|
+                if transfer.as_ref().is_some_and(|(j,s)|j.phase(s).is_ok_and(|p|
                         p==cloudsync_workspace_state::transfer_intent::TransferPhase::KnownUnpublished))
                 {
                     // The SDK has not sent a file commit. No visible
@@ -700,10 +698,10 @@ impl WpsSync {
                 return Err(error);
             }
         };
-        if !self.seed_only_scope.is_some(){
-            let (journal,evidence)=transfer.as_ref().context("ordinary WPS transfer authority absent")?;
+        {
+            let (journal,evidence)=transfer.as_ref().context("WPS transfer authority absent")?;
             ensure!(journal.phase(evidence)?==cloudsync_workspace_state::transfer_intent::TransferPhase::Positive,
-                "ordinary WPS actual response identity unknown; preserve durable pending");
+                "WPS actual response identity unknown; preserve durable pending");
         }
         self.client.check_bound_sync_session()?;
         // WPS listings and the baseline describe the stored bytes
@@ -712,7 +710,7 @@ impl WpsSync {
         let stored_size = outcome.stored_size;
         let stored_sha1 = outcome.stored_sha1.clone();
         ensure!(stored_sha1.len()==40&&stored_sha1.bytes().all(|b|b.is_ascii_hexdigit()),"actual WPS stored-wire SHA1 unavailable; retain unconfirmed upload");
-        if self.seed_only_scope.is_none(){
+        {
             // Positive observed response is a separate durable stored-wire
             // witness. Logical BLAKE3/size and stored SHA-1/size are distinct;
             // recovery must never compare a transformed body in the wrong domain.
@@ -728,7 +726,7 @@ impl WpsSync {
             });
             // Preserve an actual SDK response before HOLD, but the normal
             // strict confirmation below arms it itself (only once).
-            if stable.is_err() || !self.client.ordinary_commit_metadata_supported(){
+            if stable.is_err() || self.seed_only_scope.is_some() || !self.client.ordinary_commit_metadata_supported(){
                 if let Some(hint)=outcome.commit_identity_hint.as_ref(){
                     validate_observed_commit_hint(hint,group_id,parent_id,&remote_name,stored_size,&stored_sha1)?;
                     UploadAttempt::track_receipt(&self.db,&upload_revision,&le.file_key,hint,&stored_sha1,true)?;
@@ -834,7 +832,7 @@ impl WpsSync {
         }
         if self.seed_only_scope.is_some() {
             self.seed_only_diag_phase = SeedOnlyDiagnosticPhase::UploadLocalConfirm;
-            self.verify_seed_only_upload_archive(&upload_revision)?;
+            self.verify_seed_only_metadata_revision(&upload_revision)?;
             self.seed_only_diag_revision = SeedOnlyRevisionObservation::Unknown;
         }
         if let Some(held) = ordinary_commit_hold.as_mut() {
@@ -843,14 +841,8 @@ impl WpsSync {
             source.verify_current_content(actual.size,&actual.hash)?;
             if matches!(&source,UploadSource::Projection{..}){self.ensure_local_unchanged(&path,Some(&le))?;}
         }
-        if self.seed_only_scope.is_some(){
-            self.confirm_upload_revision(&upload_revision, group_id, uploaded.id, uploaded.fver)?;
-        }
         // Shared source lease has completed; CFAPI representation work must not compete with our own read handle.
         drop(source);
-        if self.seed_only_scope.is_some() {
-            self.seed_only_diag_revision = SeedOnlyRevisionObservation::Confirmed;
-        }
         let mut base = Baseline::from_parts(&actual, &uploaded, parent_id);
         base.stored_codec = Some(match actual_codec {
             Some(c) => c.to_owned(),
@@ -931,7 +923,7 @@ impl WpsSync {
                 .upload_revision
                 .as_ref()
                 .context("saved-seed upload baseline revision unavailable")?;
-            self.verify_seed_only_upload_archive(revision)?;
+            self.verify_seed_only_metadata_revision(revision)?;
         }
         if let Some(held) = ordinary_commit_hold.as_mut() {
             held.verify()?;
@@ -944,19 +936,22 @@ impl WpsSync {
                 "baseline":base});
             journal.verified(evidence,&confirmation)?;
             self.confirm_upload_revision(base.upload_revision.as_ref().context("verified upload revision missing")?,group_id,uploaded.id,uploaded.fver)?;
+            if self.seed_only_scope.is_some() {
+                self.seed_only_diag_revision = SeedOnlyRevisionObservation::Confirmed;
+            }
             Some(confirmation)
         }else{None};
         replace_baseline_tree_atomic(&mut self.db, &mut self.baseline, &path, base.clone())?;
         if let Some((journal,evidence))=transfer.as_mut(){
             ensure!(exact_baseline_raw(&self.db,&path)?.as_deref()==Some(serde_json::to_string(&base)?.as_str()),"WPS baseline readback differs before native settlement");
-            self.client.settle_confirmed_block_receipt(group_id,parent_id,&remote_name,stored_size,&stored_sha1,uploaded.id,uploaded.fver)?;
+            if self.seed_only_scope.is_none(){
+                self.client.settle_confirmed_block_receipt(group_id,parent_id,&remote_name,stored_size,&stored_sha1,uploaded.id,uploaded.fver)?;
+            }
             // Verified remains durable if native settlement or projection
             // fails. Re-running SDK settlement is idempotent, not a replay.
             journal.projected(&self.db,evidence,durable_verification.as_ref().context("verification missing")?,&base)?;
         }
-        if self.seed_only_scope.is_none(){
-            if let Err(e)=self.retire_metadata_upload_source_journal(&completed_revision_id){eprintln!("WPS metadata witness retained: {e:#}");}
-        }
+        if let Err(e)=self.retire_metadata_upload_source_journal(&completed_revision_id){eprintln!("WPS metadata witness retained: {e:#}");}
         Self::activity(
             &path,
             "uploaded",
