@@ -4,7 +4,7 @@ on:
     inputs:
       what:
         type: choice
-        options: [link, mac]
+        options: [link, desktop]
 permissions:
   contents: read
 jobs:
@@ -15,6 +15,26 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - run: cargo test --locked --workspace --test recovery --no-run
+      - shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($i in 1..40) {
+            $out = cargo test -q --locked --workspace --test recovery -- --exact a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { $failed++; "round $i"; $out | Select-Object -Last 15 }
+          }
+          "40 rounds, $failed failed"
+          exit $failed
+  desktop:
+    if: inputs.what == 'desktop'
+    runs-on: windows-11-arm
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -22,26 +42,17 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-      - shell: bash
-        run: |
-          sed -i 's|^fn bad(e:impl std::fmt::Display)->ApiError{|&eprintln!("BAD {e:#}");|' src/server.rs
-          grep -c 'BAD {e' src/server.rs
-      - run: cargo test --locked --workspace --test recovery --no-run
+      - uses: ./.github/actions/configure-desktop
+        with:
+          arch: ARM64
+      - run: cmake --build windows/build --config Release --parallel --target CloudSyncDesktop
+      - run: cmake --build windows/build --config Release --parallel --target CloudSyncDesktopWpsTest
+      - run: cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --no-run
       - shell: pwsh
         run: |
-          $failed = 0
-          foreach ($i in 1..3) {
-            $out = cargo test -q --locked --workspace --test recovery -- --exact a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link --nocapture 2>&1 | ForEach-Object { "$_" }
-            if ($LASTEXITCODE -ne 0) { $failed++; "round $i"; $out | Select-String 'BAD|panicked|: |left|right' | ForEach-Object { "$_" } }
-          }
-          "3 rounds, $failed failed"
-          exit 0
-  format-proof:
-    if: inputs.what == 'mac'
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p cloudsync-workspace-state
-      - run: cargo test --locked -p cloudsync --lib -- format_proof_tests
+          New-Item windows/build/wps-desktop -ItemType Directory | Out-Null
+          Copy-Item windows/build/Release/* windows/build/wps-desktop -Exclude CloudSyncDesktop.exe -Recurse
+          Copy-Item target/debug/cloudsync.exe, windows/build/developer-wps/Release/CloudSyncDesktop.exe windows/build/wps-desktop
+          $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/wps-desktop/CloudSyncDesktop.exe).Path
+          $env:CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE = $env:CLOUDSYNC_DESKTOP_TEST_EXE
+          ./tests/gated-fixtures.ps1 -Suite desktop-wps

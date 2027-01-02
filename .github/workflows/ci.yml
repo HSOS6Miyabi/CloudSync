@@ -98,6 +98,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./tests/no-classic-messageboxes.ps1
+      - name: Check the colours of both themes
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/windows-theme-colors.ps1
       - name: Check the installer launch entries
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -742,6 +746,18 @@ jobs:
           path: target/${{ matrix.target }}/release/nwafu-captcha.exe
           retention-days: 1
           if-no-files-found: error
+      # Only ARM64 runs the suite desktop-wps, see desktop-behavior.
+      - name: Build the desktop with its first-use tests
+        id: wps-desktop
+        if: ${{ !cancelled() && needs.tracked-sources.outputs.full == 'true' && matrix.arch == 'arm64' }}
+        run: cmake --build windows/build --config Release --parallel --target CloudSyncDesktopWpsTest
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.wps-desktop.outcome == 'success' }}
+        with:
+          name: desktop-wps-test
+          path: windows/build/developer-wps/Release/CloudSyncDesktop.exe
+          retention-days: 1
+          if-no-files-found: error
   # Packs what the two jobs above built.
   desktop:
     needs: [tracked-sources, desktop-agent, desktop-build]
@@ -1152,12 +1168,20 @@ jobs:
         run: |
           $env:CLOUDSYNC_DESKTOP_ICON_EXE = (Resolve-Path windows/build/Release/CloudSyncDesktop.exe).Path
           ./tests/gated-fixtures.ps1 -Suite explorer-icons
-      - name: Set up WPS synchronization in the desktop program
+      - uses: actions/download-artifact@v4
+        id: wps-desktop
         if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        with:
+          name: desktop-wps-test
+          path: windows/build/wps-desktop
+      # The same files beside a desktop that has the first-use tests.
+      - name: Set up WPS synchronization in the desktop program
+        if: ${{ !cancelled() && steps.wps-desktop.outcome == 'success' }}
         timeout-minutes: 15
         shell: pwsh
         run: |
-          $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/Release/CloudSyncDesktop.exe).Path
+          Copy-Item windows/build/Release/* windows/build/wps-desktop -Exclude CloudSyncDesktop.exe -Recurse
+          $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/wps-desktop/CloudSyncDesktop.exe).Path
           $env:CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE = $env:CLOUDSYNC_DESKTOP_TEST_EXE
           ./tests/gated-fixtures.ps1 -Suite desktop-wps
       - name: Upload rendered Windows screenshots

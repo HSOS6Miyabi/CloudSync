@@ -396,6 +396,9 @@ fn a_held_file_that_was_moved_keeps_its_old_name_until_it_is_released(){
 /// and its neighbour goes on. Deletions wait for a complete view of the folder.
 #[test]
 fn a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link(){
+    // As the program does first: an elevated process would give these files to
+    // Administrators, and the server does not replace files of another owner.
+    #[cfg(windows)] cloudsync::own_created_objects().unwrap();
     let t=tempfile::tempdir().unwrap();let root=t.path().join("server");let local=t.path().join("client");
     fs::create_dir(&root).unwrap();fs::create_dir(&local).unwrap();
     for name in ["linked","beside","gone"]{fs::write(root.join(name),b"first").unwrap();}

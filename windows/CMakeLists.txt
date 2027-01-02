@@ -296,6 +296,21 @@ foreach(FIRST_USE_DLL "${WEBVIEW2_CORE_DLL}" "${WEBVIEW2_LOADER_DLL}")
     endif()
 endforeach()
 
+# The desktop with its first-use tests, for the suite desktop-wps. It keeps the
+# name of the desktop, which starts itself by that name, in a folder of its own.
+# Never default-build, install or package.
+add_executable(CloudSyncDesktopWpsTest WIN32 EXCLUDE_FROM_ALL main.cpp ui_language.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+set_target_properties(CloudSyncDesktopWpsTest PROPERTIES OUTPUT_NAME "CloudSyncDesktop"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-wps/$<CONFIG>")
+target_compile_definitions(CloudSyncDesktopWpsTest PRIVATE ${FIRST_USE_DEFS} CLOUDSYNC_FIRST_USE_TESTS=1)
+target_compile_options(CloudSyncDesktopWpsTest PRIVATE ${FIRST_USE_OPTIONS})
+target_include_directories(CloudSyncDesktopWpsTest PRIVATE ${FIRST_USE_INCLUDES})
+target_link_directories(CloudSyncDesktopWpsTest PRIVATE ${FIRST_USE_LINK_DIRS})
+target_link_libraries(CloudSyncDesktopWpsTest PRIVATE ${FIRST_USE_LIBRARIES} uuid)
+if(MSVC AND (CLOUDSYNC_USE_PCH OR CLOUDSYNC_FAST_DEBUG))
+    target_precompile_headers(CloudSyncDesktopWpsTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/pch.h")
+endif()
+
 # Explicit developer-only seed-only GUI. Never normal-build, install or package.
 # A fresh owned build directory and exact x64 companion are required by the
 # launch owner. Outputs cannot overwrite the normal Desktop or FirstUseTest.
