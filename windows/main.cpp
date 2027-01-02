@@ -15184,8 +15184,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                     ~RegistryBackup(){try{if(existed)save_setting(name,value);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name);}catch(...){}}
                 };
+                RegistryBackup backupLanguage(L"UiLanguage");
+                {
+                // The deliberately synthetic WPS registration is valid only
+                // for the guard checks below. Restore it before any fresh
+                // profile admission or full language rebuild reads Mode/family.
                 RegistryBackup backupRoot(L"RegisteredRoot"),backupEndpoint(L"RegisteredEndpoint"),backupMode(L"RegisteredMode"),
-                    backupLabel(L"RegisteredLabel"),backupState(L"RegisteredState"),backupCloud(L"Cloud"),backupLanguage(L"UiLanguage");
+                    backupLabel(L"RegisteredLabel"),backupState(L"RegisteredState"),backupCloud(L"Cloud");
                 auto oldStorage=std::wstring(storageConfig.Text()),oldRootText=std::wstring(root.Text()),oldStateText=std::wstring(state.Text());
                 auto cloudPath=managed_storage_directory()/(L"smoke-cloud-"+storage_id()+L".json");
                 auto cloudOffPath=managed_storage_directory()/(L"smoke-cloud-off-"+storage_id()+L".json");
@@ -15218,8 +15223,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("WPS Files-On-Demand disable was not guarded by the registered workspace");
                 fs::remove(cloudPath,smokeEc);fs::remove(cloudOffPath,smokeEc);fs::remove_all(smokeRoot,smokeEc);fs::remove_all(smokeState,smokeEc);
                 storageConfig.Text(hstring(oldStorage));root.Text(hstring(oldRootText));state.Text(hstring(oldStateText));storageMode.SelectedIndex(0);
+                }
+                if(!read_checked_profile_mode()||!registered_root().empty())
+                    throw std::runtime_error("Synthetic WPS registration was not restored before the language test");
+                update_mode_cards();
+                if(!nativeSecurity)throw std::runtime_error("Native connection security controls unavailable for language test");
+                auto priorSecurity=nativeSecurity->value();
+                auto languageSecurity=priorSecurity;
+                languageSecurity.flags[1]=!priorSecurity.flags[1];
+                nativeSecurity->set(languageSecurity);
                 auto languageApplied=[&](bool chinese,const wchar_t* titlePart){
                     if(ui::chinese()!=chinese||!languagePicker||languagePicker.SelectedIndex()!=(chinese?1:0))return false;
+                    if(!nativeSecurity||nativeSecurity->value()!=languageSecurity)return false;
                     if(std::wstring(unbox_value<hstring>(languagePicker.Header())).find(chinese?L"显示语言":L"Display language")==std::wstring::npos)return false;
                     return std::wstring(settings.Title()).find(titlePart)!=std::wstring::npos;
                 };
@@ -15242,7 +15257,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     languagePicker.SelectedIndex(0);
                     for(int i=0;i<50&&!languageApplied(false,L"Settings");++i){co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;}
                     if(!languageApplied(false,L"Settings"))throw std::runtime_error(languageState("Switching back to English did not rebuild the UI"));
-            }
+                }
+                nativeSecurity->set(priorSecurity);
             }
             // OneDrive-style storage capacity + Cloud drive (WinFsp mount) state.
             {
@@ -16183,7 +16199,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 {
                     auto env=child_environment(testToken);
                     STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION info{};
-                    auto command=quote(serverExe)+L" server --root "+quote(serverRoot.wstring())+L" --state "+quote(serverState.wstring())+L" --listen 127.0.0.1:"+std::to_wstring(port);
+                    // The synthetic server and the desktop client are different
+                    // newly enrolled workspace owners, even on one test machine.
+                    // The real client wizard will enroll its own family through
+                    // the ordinary fresh-profile admission path.
+                    auto serverProfile=profileId+L"-server";
+                    auto command=quote(serverExe)+L" --desktop-profile "+quote(serverProfile)+L" --processor-family cloudsync --enroll-processor-family server --root "+quote(serverRoot.wstring())+L" --state "+quote(serverState.wstring())+L" --listen 127.0.0.1:"+std::to_wstring(port);
                     if(!CreateProcessW(serverExe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&startup,&info))
                         throw std::runtime_error("wizard smoke could not start the local CloudSync server");
                     if(!env.empty())SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));
