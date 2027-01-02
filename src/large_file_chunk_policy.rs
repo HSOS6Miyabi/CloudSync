@@ -170,6 +170,8 @@
    pub fn default_setting(&self)->SplitSettingV2{self.default}
    pub fn rules(&self)->&[SplitRuleV2]{&self.rules}
    pub fn checksum_compatibility(&self)->ExternalHashCompatibility{self.checksum_compatibility}
+   /// See `Policy::for_owner`.
+   pub(crate) fn for_owner(&self,binding:Binding)->Self{let mut own=self.project_for_binding(&binding);own.revision=own.revision.max(1);own}
    /// Draft only: actual owner CAS assigns a new split revision when changed.
    /// Pure route configuration projection to its independently verified
    /// selection/catalog binding. Does not mutate policy authority.

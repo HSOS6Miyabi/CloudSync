@@ -204,7 +204,7 @@ pub(crate) fn publish_owned_route_checksum(w:&model::Workspace,verified:&Verifie
  requested:crate::large_file_chunk_policy::ExternalHashCompatibility,current:impl Fn()->Result<()>)->Result<crate::direct_s3_processor_route::DirectS3RouteConfig>{
     use crate::direct_s3_processor_route::DirectS3RouteConfig;
     w.require_exclusive_owner()?;verified.verify_workspace(w,config)?;
-    ensure!(model::valid_hash(authenticated_scope)&&before.enabled&&before.policy.same_projected_policy(&old.policy)&&before.split.same_projected_policy(split),
+    ensure!(model::valid_hash(authenticated_scope)&&before.enabled&&before.matches_stored(&old.policy,Some(split)),
         "actual route/current full owner projection differs");
     before.validate()?;current()?;
     let(binding_state,binding)=(w.state.clone(),crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?);
@@ -254,7 +254,7 @@ pub(crate) fn publish_owned_route_checksum(w:&model::Workspace,verified:&Verifie
     check()?;verified.verify_workspace_readonly(w,config)?;
     let(p,s)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
     let p=p.context("settled route policy absent")?;let s=s.context("settled route split absent")?;
-    ensure!(after.policy.same_projected_policy(&p.policy)&&after.split.same_projected_policy(&s),"settled route projection readback differs");
+    ensure!(after.matches_stored(&p.policy,Some(&s)),"settled route projection readback differs");
     Ok(after)
 }
 
