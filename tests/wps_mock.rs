@@ -3578,6 +3578,76 @@ fn a_change_refused_by_another_program_arrives_once_it_closes_the_file() {
     });
 }
 
+/// What another computer stores for these bytes.
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn stored_gzip(key: &str, plain: &[u8]) -> Vec<u8> {
+    use wps365_sdk::transform::{CompressMode, TransformConfig};
+    wps365_sdk::Transform::new(TransformConfig {
+        compress: CompressMode::Gzip, encrypt: !key.is_empty(), crypt_password: key.into(), ..Default::default()
+    }).unwrap().encode_bytes(plain).unwrap()
+}
+
+/// Another computer encrypted the change. It arrives decoded, and with a
+/// different key the local file stays as it is.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn changed_cloud_file_is_decrypted_and_a_wrong_key_keeps_the_local_file() {
+    let h = Harness::new();
+    for id in [201, 203] { h.server.fixture_update(id, &stored_gzip("shared-key", b"first version")); }
+    let mut config = h.config.clone();
+    config.options.insert("transform_encrypt".into(), "true".into());
+    config.options.insert("transform_crypt_password".into(), "shared-key".into());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Transform(&config)).unwrap();
+    sync_ok(&h, &mut sync);
+    let plain = b"changed on another computer; ".repeat(400);
+    h.server.fixture_update(203, &stored_gzip("shared-key", &plain));
+    sync_ok(&h, &mut sync);
+    assert!(h.read_local("Root/docs/nested.txt") == plain, "not decrypted");
+
+    let before = local_files(&h.root);
+    h.server.fixture_update(203, &stored_gzip("other-key", b"not readable here"));
+    let error = format!("{:#}", sync.sync(false).expect_err("a wrong key must be refused"));
+    assert!(error.contains("nested.txt"), "{error}");
+    assert!(local_files(&h.root) == before, "the local files changed: {error}");
+    assert_no_remote_write(&h);
+}
+
+/// A custom WPS address has no exact metadata and uses the other replacement.
+#[test]
+fn a_changed_cloud_file_arrives_from_a_custom_address() {
+    let h = Harness::new();
+    let mut sync = h.open();
+    sync_ok(&h, &mut sync);
+    h.server.fixture_update(201, b"second version, longer");
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.read_local("Root/hello.txt"), b"second version, longer");
+    assert_no_remote_write(&h);
+}
+
+/// A compression rule for one folder must not stop changes in any folder.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn changed_cloud_files_arrive_while_a_transform_rule_is_active() {
+    let h = Harness::new();
+    let files = [(201, "Root/hello.txt"), (203, "Root/docs/nested.txt")];
+    let mut sync = h.open_upload();
+    let config = h.temp.path().join("rules.json");
+    let mut rules = h.config.clone();
+    rules.options.insert("transform_rules".into(), json!([{"kind":"directory","path":"Root/docs","patch":{"compress":"zstd"}}]).to_string());
+    write_storage_json(&config, &rules);
+    sync.set_storage_config_path(config);
+    fs::write(h.state.join("policy.reload"), b"1").unwrap();
+    sync_ok(&h, &mut sync);
+    h.server.fixture_update(201, b"second version, longer");
+    h.server.fixture_update(203, &stored_gzip("", b"second version, longer"));
+    sync_ok(&h, &mut sync);
+    for (_, path) in files { assert_eq!(h.read_local(path), b"second version, longer", "{path}"); }
+    assert_no_remote_write(&h);
+    let names: Vec<_> = local_files(&h.root).into_keys().filter(|name| name.contains("localapply") || name.contains("wps-replace")).collect();
+    assert!(names.is_empty(), "left behind: {names:?}");
+}
+
 #[cfg(feature="owned-wps-loopback-fixture")]
 /// `fail` keeps the change from being stored until its result is called.
 fn same_size_change_fails(fail: impl Fn(&Harness) -> Box<dyn FnOnce()>) {

@@ -5887,7 +5887,7 @@ impl WpsSync {
         let prefix=format!("{path}/");let upper=format!("{path}0");
         ensure!(!self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_base WHERE path>=?1 AND path<?2 AND substr(path,1,length(?1)) COLLATE BINARY=?1)",params![prefix,upper],|r|r.get::<_,bool>(0))?,
             "replacement file baseline contains child rows");
-        let observed=self.client.observe_commit_metadata_exact(node.group_id,node.id)?;
+        let observed=self.client.observe_download_metadata_exact(node.group_id,node.id)?;
         ensure!(observed.group_id==node.group_id&&observed.file_id==node.id&&observed.version==node.fver
             &&observed.parent_id==Some(node.parent_id)&&observed.name.as_deref()==Some(node.remote_name.as_str())
             &&observed.size==Some(node.size)&&observed.kind.as_deref()==Some("file")&&observed.deleted==Some(false)
@@ -5982,7 +5982,7 @@ impl WpsSync {
             if !native_retains_prior{self.preserve_upload_revision(path,base,remote,Some(&receipt.hash))?;}
         }
         self.ensure_local_unchanged(path,Some(expected))?;
-        ensure!(client.observe_commit_metadata_exact(node.group_id,node.id)?==observed,"replacement remote revision changed before publication");
+        ensure!(client.observe_download_metadata_exact(node.group_id,node.id)?==observed,"replacement remote revision changed before publication");
         Ok(())
         })();
         if let Err(error)=checked{
@@ -6143,8 +6143,9 @@ impl WpsSync {
             return self.apply_seed_only_owned_download(path,&node,progress,
                 seed_parent_lease.context("saved-seed held download parent unavailable")?)
         }
+        // A custom WPS address has no exact metadata: use the held replacement below.
         #[cfg(windows)]
-        if !seed_only&&!(reviewed&&self.provider.is_some()){
+        if !seed_only&&!(reviewed&&self.provider.is_some())&&self.client.exact_download_supported(){
             if let Some(expected)=expected_local{
                 ensure!(prefetched.is_none(),"existing replacement cannot consume an intermediate download");
                 return self.apply_owned_existing_download(path,&node,expected,remote,progress)
