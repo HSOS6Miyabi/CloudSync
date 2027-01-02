@@ -53,8 +53,8 @@ if ($Core) {
     if ($IsWindows) { & "$PSScriptRoot/hosted-core-temp.ps1" }
     $filters = @($skips | ForEach-Object { '--skip'; $_ })
     # One failing binary must not hide the results of the others.
-    $managed = 'local_managed_repository::'
-    if ($Core -ceq 'lib' -and $IsWindows) { $filters += '--skip', $managed }
+    $managed = 'local_managed_repository::', 'managed_local_profile::managed_preview_sync::'
+    if ($Core -ceq 'lib' -and $IsWindows) { $filters += $managed | ForEach-Object { '--skip'; $_ } }
     if ($Core -ceq 'managed') { $filters += $managed }
     $targets = @(switch ($Core) {
         'all' { '--all-targets' }
