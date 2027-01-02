@@ -31,9 +31,9 @@ impl Drop for ActiveRegistration{fn drop(&mut self){ACTIVE.lock().unwrap_or_else
 pub(crate) struct LocalIngress{stage:Option<Exclusive>,journal:Arc<RawJournal>,op:String,path:PathBuf,target:PathBuf,parent_id:String,native_id:String,registration:ActiveRegistration,seen:u64,hash:blake3::Hasher,sealed:bool,dispatched:bool}
 impl LocalIngress{
  pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
-  Self::begin_inner(root,relative,journal,None)
+  Self::begin_inner(root,relative,journal,None,false)
  }
- fn begin_inner(root:&Path,relative:&str,journal:Arc<RawJournal>,source:Option<&LocalIngress>)->Result<Self>{
+ fn begin_inner(root:&Path,relative:&str,journal:Arc<RawJournal>,source:Option<&LocalIngress>,retained_mount_source:bool)->Result<Self>{
   let(target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent absent")?;
   ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");
   let parent_id=crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent absent")?,true)?;
@@ -46,7 +46,7 @@ impl LocalIngress{
    source.verify_sealed_source()?;
    ensure!(Arc::ptr_eq(&source.journal,&journal)&&source.target==target&&source.parent_id==parent_id,"transformed ingress source scope or parent differs");
    journal.reserve_transform_successor(root,&source.op,&source.native_id,source.seen,&source.hash.finalize().to_hex().to_string(),relative,&stage_rel,&parent_id)?
-  }else{journal.reserve(root,relative,&stage_rel,&parent_id)?};
+  }else if retained_mount_source{journal.reserve_retained_mount_source(root,relative,&stage_rel,&parent_id)?}else{journal.reserve(root,relative,&stage_rel,&parent_id)?};
   let (now_target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent changed")?;
   ensure!(now_target==target&&crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent")?,true)?==parent_id,"local ingress create parent changed");
   // Only the exact stage name registry mutex and actual parent leases while
@@ -116,7 +116,7 @@ impl LocalIngress{
   let wire_len=plan.wire_len();
   // Transfer the one active target reservation only after actual adaptive
   // plan selected a transform. A no-op never allocates a second inode.
-  let mut final_stage=Self::begin_inner(root,relative,self.journal.clone(),Some(&self))?;
+  let mut final_stage=Self::begin_inner(root,relative,self.journal.clone(),Some(&self),false)?;
   let mut reader=plan.start()?;final_stage.append_reader(&mut *reader,wire_len)?;drop(reader);
   self.verify_sealed_source()?;
   let final_stage=final_stage.seal(Some(wire_len))?;
@@ -160,6 +160,63 @@ impl LocalIngress{
   Ok(crate::remote_store::Stat{file:true,size:self.seen,modified})
  }
 }
+
+/// Fresh native mounted write session. It owns the same LocalIngress inode
+/// and reservation as sequential HTTP ingress, but writes may be acknowledged
+/// to another process before publication; the journal must retain this source.
+/// No filesystem pathname is exposed as a write capability.
+pub(crate) struct RandomLocalIngress{inner:LocalIngress}
+impl RandomLocalIngress{
+ pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
+  Ok(Self{inner:LocalIngress::begin_inner(root,relative,journal,None,true)?})
+ }
+ /// The opaque ID names the durable scope-bound existing intent, not a path.
+ pub(crate) fn session_id(&self)->&str{&self.inner.op}
+ pub(crate) fn len(&self)->Result<u64>{Ok(self.inner.stage()?.metadata()?.len())}
+ /// Caller confines these requests to a serialized authenticated write session.
+ /// The native moving/ownership handle denies external writes; no second file
+ /// or change journal payload is allocated for overwriting a range.
+ pub(crate) fn write_at(&mut self,offset:u64,bytes:&[u8])->Result<()>{
+  use std::io::Write;
+  ensure!(offset.checked_add(bytes.len()as u64).is_some_and(|end|end<=i64::MAX as u64),"mounted write extent invalid");
+  if bytes.is_empty(){return Ok(())}
+  self.inner.stage()?.writer_at(offset).write_all(bytes)?;Ok(())
+ }
+ pub(crate) fn read_at(&self,offset:u64,output:&mut [u8])->Result<usize>{
+  use std::io::Read;
+  ensure!(offset<=i64::MAX as u64,"mounted read offset invalid");
+  let size=self.len()?;
+  if offset>=size{return Ok(0)}
+  let count=(size-offset).min(output.len()as u64)as usize;
+  self.inner.stage()?.reader_at(offset).read_exact(&mut output[..count])?;
+  Ok(count)
+ }
+ pub(crate) fn truncate(&mut self,len:u64)->Result<()>{
+  ensure!(len<=i64::MAX as u64,"mounted truncate extent invalid");
+  // No asynchronous operation is outstanding while this serialized owner
+  // adjusts the already-held inode's EOF. The application sees ordinary holes.
+  self.inner.stage()?.set_len(len)?;Ok(())
+ }
+ pub(crate) fn sync(&self)->Result<()>{
+  cloudsync_transfer_io::file::sync(self.inner.stage()?)?;Ok(())
+ }
+ /// Random writes invalidate any incremental append-order digest. At commit,
+ /// read the held final logical extent once, independent of request ordering.
+ /// This is verification only, not a logical copy. The existing transform
+ /// plan can then use the same verified inode via its positional read lease.
+ pub(crate) fn seal(mut self,expected:u64)->Result<LocalIngress>{
+  use std::io::Read;
+  self.sync()?;ensure!(self.len()?==expected,"mounted source extent changed");
+  let mut reader=self.inner.stage()?.reader();let mut hash=blake3::Hasher::new();let mut buf=[0u8;CHUNK];let mut rem=expected;
+  while rem>0{let need=rem.min(buf.len()as u64)as usize;let n=reader.read(&mut buf[..need])?;ensure!(n>0&&n<=need,"mounted source short");hash.update(&buf[..n]);rem-=n as u64;}
+  let mut eof=[0u8;1];ensure!(reader.read(&mut eof)?==0,"mounted source exceeds sealed extent");drop(reader);
+  ensure!(self.len()?==expected&&crate::remote_store::direct_local_file_id(self.inner.stage()?)?==self.inner.native_id,"mounted source identity changed");
+  security::locked_path_matches(self.inner.stage()?,&self.inner.path)?;
+  self.inner.journal.seal(&self.inner.op,&self.inner.native_id,expected,&hash.finalize().to_hex().to_string())?;
+  self.inner.seen=expected;self.inner.hash=hash;self.inner.sealed=true;Ok(self.inner)
+ }
+}
+
 impl Drop for LocalIngress{fn drop(&mut self){
  if !self.dispatched{if let Some(stage)=self.stage.take(){
   if self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,false).is_ok(){
@@ -170,6 +227,34 @@ impl Drop for LocalIngress{fn drop(&mut self){
 }}
 #[cfg(test)] mod tests{
  use super::*;
+ #[test]
+ fn real_retained_mounted_random_writes_truncate_promotes_one_512m_inode()->Result<()>{
+  let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;let state=tempfile::tempdir()?;
+  let journal=RawJournal::open(state.path(),&root,"",&blake3::hash(b"fixture-owned-mounted-random").to_hex().to_string())?;
+  let mut stage=RandomLocalIngress::begin(&root,"final.bin",journal.clone())?;
+  let native=stage.inner.native_id.clone();let path=stage.inner.path.clone();let session=stage.session_id().to_owned();
+  let block=vec![0x71;1024*1024];let n=512*1024*1024u64;
+  // Write out of order, overlap an already written range, then truncate an
+  // acknowledged extension. The final native inode is the original source.
+  for i in (0..512u64).rev(){stage.write_at(i*block.len()as u64,&block)?;}
+  stage.write_at(3,b"overwrite")?;stage.write_at(n,b"truncated tail")?;stage.truncate(n)?;stage.sync()?;
+  let mut readback=[0;9];assert_eq!(stage.read_at(3,&mut readback)?,9);assert_eq!(&readback,b"overwrite");
+  assert_eq!(stage.read_at(n,&mut readback)?,0);assert_eq!(stage.len()?,n);
+  assert!(!root.join("final.bin").exists());assert!(path.exists());
+  let sealed=stage.seal(n)?;
+  let mut expected=blake3::Hasher::new();let mut head=block.clone();head[3..12].copy_from_slice(b"overwrite");expected.update(&head);
+  for _ in 1..512{expected.update(&block);}
+  assert_eq!(sealed.hash.finalize(),expected.finalize());sealed.publish_new(&root,"final.bin")?;
+  assert!(!path.exists());assert_eq!(std::fs::read_dir(&root)?.count(),1);let file=std::fs::File::open(root.join("final.bin"))?;
+  assert_eq!(crate::remote_store::direct_local_file_id(&file)?,native);
+  let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),n)?;
+  assert_eq!(actual.digest,expected.finalize().to_hex().as_str());
+  let db=cloudsync_workspace_state::open(state.path())?;
+  let (phase,id):(i64,String)=db.query_row("SELECT phase,native FROM local_ingress_intent WHERE op=?1 AND retained_mount_source=1",[session],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  assert_eq!((phase,id),(4,native));assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,1);
+  Ok(())
+ }
+
  #[tokio::test]
  async fn real_fresh_local_ingress_single_native_stage_512m()->Result<()>{
   let root=tempfile::tempdir()?;let root=root.path().canonicalize()?;let target=root.join("final.bin");let state=tempfile::tempdir()?;let journal=RawJournal::open(state.path(),&root,"",&blake3::hash(b"fixture-local-root").to_hex().to_string())?;let mut stage=LocalIngress::begin(&root,"final.bin",journal.clone())?;
