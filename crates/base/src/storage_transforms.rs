@@ -323,14 +323,16 @@ pub struct UploadWire {
 /// (S3 multipart, FTP/SFTP/WebDAV and Serve). Never emit a successful final
 /// read until exact byte count, producer EOF and predeclared BLAKE3 are
 /// verified. A reader failure poisons this consuming producer.
-pub(crate) struct SequentialUploadWire {
+#[doc(hidden)]
+pub struct SequentialUploadWire {
     wire: UploadWire,
     offset: u64,
     failed: bool,
 }
 impl SequentialUploadWire {
-    pub(crate) fn len(&self)->u64 {self.wire.len()}
-    pub(crate) fn verify_complete(&self)->Result<blake3::Hash>{
+    #[inline]
+    pub fn len(&self)->u64 {self.wire.len()}
+    pub fn verify_complete(&self)->Result<blake3::Hash>{
         ensure!(!self.failed&&self.offset==self.wire.len(),"wire stream not completed");
         self.wire.verified_blake3()
     }
@@ -356,7 +358,8 @@ impl UploadWire {
     pub(crate) fn from_predeclared_reader(reader:Box<dyn std::io::Read+Send>,len:u64,planned:blake3::Hash)->Self{
         Self::new(reader,len).with_expected_blake3(planned)
     }
-    pub(crate) fn into_sequential_reader(mut self)->SequentialUploadWire{
+    #[doc(hidden)]
+    pub fn into_sequential_reader(mut self)->SequentialUploadWire{
         let failed=self.position!=0||self.finished;
         self.retain_retry_window=false;
         self.last.clear();

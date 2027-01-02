@@ -270,18 +270,7 @@ fn selected_protected_missing_count(db:&Connection)->Option<u64>{
 struct DirectUploadInput {
     held:std::sync::Arc<crate::upload_source::StableUploadSource>,
     _generated:Option<tempfile::NamedTempFile>,
-    wire:Option<DirectWireReader>,
-}
-struct DirectWireReader{wire:crate::storage_transforms::UploadWire,offset:u64}
-impl std::io::Read for DirectWireReader{
-    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
-        let count=(self.wire.len()-self.offset).min(out.len() as u64).min(1024*1024) as usize;
-        if count==0&&self.offset!=self.wire.len(){return Ok(0)}
-        self.wire.read_at(self.offset,&mut out[..count]).map_err(std::io::Error::other)?;
-        self.offset+=count as u64;
-        if self.offset==self.wire.len(){self.wire.verify_complete().map_err(std::io::Error::other)?;}
-        Ok(count)
-    }
+    wire:Option<crate::storage_transforms::SequentialUploadWire>,
 }
 impl DirectUploadInput {
     fn ordinary(path:&Path,root:&Path)->Result<Self>{
@@ -297,7 +286,7 @@ impl DirectUploadInput {
     fn prepare_wire(&mut self,tx:&crate::storage_transforms::WorkspaceTransforms,path:&str,entry:&Entry)->Result<Option<(String,crate::ordinary_file::Identity)>>{
         let Some((wire,size,codec,digest))=tx.prepare_upload_for_path(path,self.held.clone(),&entry.hash)? else{return Ok(None)};
         self.held.verify_unchanged()?;
-        self.wire=Some(DirectWireReader{wire,offset:0});
+        self.wire=Some(wire.into_sequential_reader());
         Ok(Some((codec.into(),crate::ordinary_file::Identity{size,digest})))
     }
 }
