@@ -1752,6 +1752,9 @@ mod out20_single_inode_tests {
     #[test]
     fn out20_fault_injection_crash_restart_every_phase_and_unknown_commit_preservation(
     ) -> Result<()> {
+        // As the program does first. Files of an elevated test belong to
+        // Administrators otherwise, and those are never replaced.
+        security::own_created_objects()?;
         // Part A: Crash after every phase (Prepared .. Archived), drop all state,
         // reopen cold, run real Index::recover + reconcile_committed_projections.
         for stop_phase in [
