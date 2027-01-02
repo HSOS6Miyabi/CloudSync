@@ -275,6 +275,13 @@
                 'wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib'
             )
         }
+        # Exists only on x64. The feature is the one that its job builds everything with.
+        @{
+            Name = 'native-archives'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'native_archive_cache')
+            Tests = @('real_two_output_qualification::native_cache_real_isolated_two_output_qualification')
+        }
         # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
         # holds instead of overwriting: docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md, line 13.
         # Without the feature these tests belong to the core run.

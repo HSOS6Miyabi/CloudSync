@@ -216,7 +216,7 @@ jobs:
           switch ('${{ matrix.part }}') {
             lib { cargo test --locked --workspace --lib --no-run }
             integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
-            wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --no-run }
+            wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --test native_archive_cache --no-run }
           }
       - name: Wait for the OpenSSH server
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && env.OPENSSH_INSTALL }}
@@ -286,6 +286,12 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-large
+      # Not a WPS test. It compiles the native sources several times, which takes more
+      # than a minute, and integration is the longest part without it.
+      - name: Reuse compiled native archives only for the same inputs
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite native-archives
       # Only the Windows 11 desktop image on ARM64 can prove Explorer registration.
       - name: Verify native Cloud Filter synchronization
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
