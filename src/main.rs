@@ -71,6 +71,8 @@ enum Command{
     },
     /// Report the transport protocols implemented by this binary, with no connections or profile access.
     TransportCapabilities,
+    /// Report compiled Restic format writers; no configuration, credentials or repository access.
+    ResticFormatCapabilities,
     /// Elevated one-shot ACL repair for this application's own SyncRootManager key.
     #[cfg(windows)]
     #[command(hide=true)]
@@ -1192,6 +1194,14 @@ fn run()->Result<()>{
     #[cfg(windows)] cloudsync::own_created_objects()?;
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
+    if matches!(&a.command,Command::ResticFormatCapabilities){
+        use cloudsync::remote_store::ResticRepositoryFormat::{NativeBlake3,ResticSha256};
+        println!("{}",serde_json::json!({
+            "restic_native_blake3_repository_v1":cloudsync::restic::repository_format_writer_ready(NativeBlake3),
+            "restic_standard_sha256_repository_v1":cloudsync::restic::repository_format_writer_ready(ResticSha256)
+        }));
+        return Ok(());
+    }
     // A pre-signalled paired desktop stop exits before profile admission,
     // configuration reads or provider activity; ordinary callers cannot opt in.
     if let Command::Wps{desktop_startup_stop_pipe_handle:Some(handle),once,seed_only_ephemeral,..}=&a.command{
@@ -1815,7 +1825,7 @@ fn run()->Result<()>{
 
 
     match a.command{
-        Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
+        Command::TransportCapabilities|Command::ResticFormatCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::RepairSyncRootAcl{..}=>unreachable!("handled before backend initialization"),
         Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
@@ -2734,6 +2744,8 @@ fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
  assert!(matches!(cap.command,Command::ProcessorPolicyCapabilities));
  let old=Args::try_parse_from(["cloudsync","transport-capabilities"]).unwrap();
  assert!(matches!(old.command,Command::TransportCapabilities));
+ let restic=Args::try_parse_from(["cloudsync","restic-format-capabilities"]).unwrap();
+ assert!(matches!(restic.command,Command::ResticFormatCapabilities));
  let get=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","processor-policy-get","--target","Docs/item.bin"]).unwrap();
  assert!(matches!(get.command,Command::ManagedLocal{command:ManagedLocalCommand::ProcessorPolicyGet{target:Some(path)},..}if path=="Docs/item.bin"));
  let set=Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","processor-policy-set-rule","--expected-revision","3","--expected-split-revision","1","--kind","file","--path","Docs/item.bin","--compression","zstd","--content-crypt","on","--split","inherit"]).unwrap();
