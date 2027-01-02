@@ -171,6 +171,11 @@
    pub fn rules(&self)->&[SplitRuleV2]{&self.rules}
    pub fn checksum_compatibility(&self)->ExternalHashCompatibility{self.checksum_compatibility}
    /// Draft only: actual owner CAS assigns a new split revision when changed.
+   /// Pure route configuration projection to its independently verified
+   /// selection/catalog binding. Does not mutate policy authority.
+   pub(crate) fn project_for_binding(&self,binding:&Binding)->Self{
+      let mut projected=self.clone();projected.binding=binding.clone();projected
+   }
    pub fn with_checksum_compatibility_draft(mut self,mode:ExternalHashCompatibility)->Self{self.checksum_compatibility=mode;self}
    /// Explicit owner-only draft of a compatibility checksum change. Existing
    /// committed bytes retain their actual format; new writes use next mode.

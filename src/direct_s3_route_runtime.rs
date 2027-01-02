@@ -827,6 +827,13 @@ pub trait DirectS3DurableCatalogAdapter: Send + Sync {
     fn observe_reference_inventory(&self,_config:&DirectS3RouteConfig,_selection:&crate::allow_roots::Selection)->Result<Option<ReferenceInventoryObservation>>{Ok(None)}
 
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()>;
+    /// Explicit checksum preference editing only. No adapter may infer a
+    /// safe catalog from backend name or an absent cache entry.
+    #[cfg(windows)]
+    fn checksum_projection_readiness(&self,_config:&DirectS3RouteConfig)->Result<[u8;32]>{
+        bail!("actual route checksum projection proof unavailable")
+    }
+
     fn inspect_unresolved_hold(&self) -> Result<Option<String>>;
     /// Called at the start of a pass: ends an interrupted publication whose
     /// outcome the remote head proves, and reports a hold for any other.
@@ -1138,7 +1145,20 @@ impl P6SessionCatalogAdapter {
         config.validate()?;
         let state_root = workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
         fs::create_dir_all(&state_root)?;
-        Ok(Self {
+        Ok(Self::from_validated_root(store,config,state_root,master_key,prequalified))
+    }
+    #[cfg(windows)]
+    pub(crate) fn reopen_checksum_projection(store:Store,config:DirectS3RouteConfig,workspace_state_dir:&Path,
+       master_key:Option<String>,prequalified:bool,readiness:[u8;32])->Result<Self>{
+        config.validate()?;let state_root=workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+        let adapter=Self::from_validated_root(store,config,state_root,master_key,prequalified);
+        // No mkdir/recovery or replacing catalog. Existing actual native
+        // directory and bounded catalog proof must still match postcommit.
+        ensure!(adapter.checksum_projection_readiness(&adapter.config)?==readiness,"settled P6 actual catalog proof changed");
+        Ok(adapter)
+    }
+    fn from_validated_root(store:Store,config:DirectS3RouteConfig,state_root:PathBuf,master_key:Option<String>,prequalified:bool)->Self{
+        Self {
             store,
             config,
             state_root,
@@ -1147,7 +1167,7 @@ impl P6SessionCatalogAdapter {
             catalog_cache: Mutex::new(None),
             recovered: Mutex::new(None),
             pack_keys: std::sync::OnceLock::new(),
-        })
+        }
     }
 
     fn catalog_path(&self) -> PathBuf {
@@ -1807,6 +1827,55 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         ensure!(is_hex64(actual_owner_scope)&&actual_owner_scope!="0".repeat(64),"actual reference page owner scope required");
         query.validate()?;
         self.with_reference_view_page(config,selection,actual_owner_scope,Some((query,cursor)),|view,_|Ok(Some(view.page(query,cursor,limit)?)))
+    }
+
+    #[cfg(windows)]
+    fn checksum_projection_readiness(&self,config:&DirectS3RouteConfig)->Result<[u8;32]>{
+        use crate::managed_local_security as security;
+        use std::os::windows::fs::MetadataExt;
+        ensure!(self.store.is_s3()&&self.config==*config&&config.enabled,"actual P6 route/config differs");
+        let root=self.state_root.canonicalize()?;
+        ensure!(root==self.state_root&&security::ordinary(&root,true)?.file_attributes()&0x400==0,"P6 actual state root not ordinary");
+        let root_id=crate::model::ordinary_directory_full_identity(&root)?;
+        // Existing journals: any file/type/error or unsafe ancestor is HOLD.
+        // Missing only at a verified ordinary parent is positive absence.
+        let require_absent=|relative:&str|->Result<()>{
+            let mut path=root.clone();let mut pieces=relative.split('/').peekable();
+            while let Some(piece)=pieces.next(){
+                path.push(piece);
+                match fs::symlink_metadata(&path){
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),
+                    Err(e)=>return Err(e.into()),
+                    Ok(m)=>{
+                        ensure!(pieces.peek().is_some(),"actual P6 operation journal exists; HOLD");
+                        ensure!(m.is_dir()&&!m.file_type().is_symlink()&&m.file_attributes()&0x400==0&&path.canonicalize()?==path,"P6 journal parent is unsafe");
+                    }
+                }
+            }bail!("invalid P6 journal path")
+        };
+        require_absent("pack-session/s3-data-pack-journal/active-intent.json")?;
+        require_absent("split-session/s3-data-split-journal/active-split-intent.json")?;
+        let path=self.catalog_path();
+        let before=fs::symlink_metadata(&path)?;
+        ensure!(before.is_file()&&!before.file_type().is_symlink()&&before.file_attributes()&0x400==0&&before.len()>0&&before.len()<=MAX_JSON_FILE_BYTES,"actual existing P6 catalog unavailable");
+        // Reuse the actual short metadata lease; no user payload lock.
+        let mut file=security::open_preview_metadata_read(&root,&path)?;
+        let id=security::full_file_identity_handle(file.file())?;
+        let mut raw=Vec::new();file.file().take(MAX_JSON_FILE_BYTES+1).read_to_end(&mut raw)?;
+        let after=file.file().metadata()?;file.verify()?;
+        ensure!(raw.len()as u64==before.len()&&after.len()==before.len()&&after.modified()?==before.modified()?
+            &&security::full_file_identity_handle(file.file())?==id,
+            "actual P6 catalog changed during readiness observation");
+        let cat:PersistedAdapterCatalog=serde_json::from_slice(&raw)?;
+        ensure!(cat.schema==ROUTE_CATALOG_SCHEMA&&cat.binding_digest==pack_binding(&config.binding)?&&cat.repo_id==config.repo_id
+            &&cat.reference_restore_pending.is_none(),"P6 catalog owner or retained operation differs");
+        require_absent("pack-session/s3-data-pack-journal/active-intent.json")?;
+        require_absent("split-session/s3-data-split-journal/active-split-intent.json")?;
+        ensure!(crate::model::ordinary_directory_full_identity(&root)?==root_id,"P6 state root changed");
+        let mut h=blake3::Hasher::new_derive_key("CS/P6/checksum-reprojection-readiness/v1");
+        for value in [root_id.as_bytes(),id.as_bytes(),blake3::hash(&raw).as_bytes(),config.repo_id.as_bytes()]{
+            h.update(&(value.len()as u64).to_le_bytes());h.update(value);
+        }Ok(*h.finalize().as_bytes())
     }
 
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()> {

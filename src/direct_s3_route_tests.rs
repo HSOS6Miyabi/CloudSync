@@ -770,6 +770,38 @@ fn pack_source_path_replacement_is_held() -> Result<()> {
     Ok(())
 }
 
+/// Actual loopback S3 pack publication, unchanged source fast path and
+/// no-create adapter reprojection. No actual repository/account is involved.
+#[cfg(windows)]
+#[test]
+fn actual_p6_checksum_only_reprojection_keeps_committed_pack_and_rejects_pending()->Result<()>{
+    use crate::large_file_chunk_policy::ExternalHashCompatibility;
+    let dir=tempfile::tempdir()?;let parent=dir.path().canonicalize()?;
+    let root=parent.join("workspace");let state=parent.join("state");fs::create_dir(&root)?;fs::create_dir(&state)?;
+    let(mut adapter,oracle)=fixture(&state)?;
+    adapter.config.split=LargeFileSplitPolicyV2::new(adapter.config.binding.clone(),1,SplitSettingV2::Off,vec![])?;
+    adapter.config.expected_split_revision=1;
+    let adapter=Arc::new(adapter);let files=vec!["a".into(),"b".into()];
+    fs::write(root.join("a"),b"fixture owned A")?;fs::write(root.join("b"),b"fixture owned B")?;
+    assert_eq!(pass(&adapter,&root,&files)?.packed_files,2);
+    let old=adapter.list_committed()?;assert_eq!(old.len(),2);
+    let readiness=adapter.checksum_projection_readiness(&adapter.config)?;
+    let before=oracle.lock().unwrap().pack_puts;
+    let mut next=adapter.config.clone();
+    next.split=next.split.checksum_change_draft(ExternalHashCompatibility::RcloneSha1OpenListSha256)?;
+    next.expected_split_revision=next.split.revision();assert_eq!(next.expected_split_revision,2);
+    let changed=Arc::new(P6SessionCatalogAdapter::reopen_checksum_projection(adapter.store.clone(),next.clone(),&state,adapter.master_key.clone(),true,readiness)?);
+    let report=pass(&changed,&root,&files)?;
+    assert_eq!(report.already_committed_files,2);assert_eq!(report.packed_files,0);assert_eq!(report.split_files,0);
+    assert_eq!(changed.list_committed()?,old);assert_eq!(oracle.lock().unwrap().pack_puts,before,"checksum-only edit must not republish existing physical pack");
+    let journal=changed.state_root.join("pack-session/s3-data-pack-journal/active-intent.json");
+    fs::create_dir_all(journal.parent().unwrap())?;fs::write(&journal,b"unknown fixture intent")?;
+    assert!(changed.checksum_projection_readiness(&next).is_err());
+    assert!(P6SessionCatalogAdapter::reopen_checksum_projection(changed.store.clone(),next,&state,changed.master_key.clone(),true,readiness).is_err());
+    assert_eq!(fs::read(&journal)?,b"unknown fixture intent");
+    assert_eq!(oracle.lock().unwrap().pack_puts,before);Ok(())
+}
+
 fn reopen(adapter: &P6SessionCatalogAdapter) -> Result<P6SessionCatalogAdapter> {
     P6SessionCatalogAdapter::new_with_qualified(adapter.store.clone(), adapter.config.clone(),
         adapter.state_root.parent().unwrap(), adapter.master_key.clone(), true)

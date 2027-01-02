@@ -195,6 +195,69 @@ pub(crate) fn publish_owned(path:&Path,w:&model::Workspace,verified:&VerifiedPro
     Ok(())
 }
 
+/// Actual active route checksum-only projection publication. The caller must
+/// retain the already existing actual Direct workspace/remote writer owner
+/// and revalidate its P6 catalog readiness throughout; no generic raw editor.
+pub(crate) fn publish_owned_route_checksum(w:&model::Workspace,verified:&VerifiedProcessorFamily,
+ storage_path:&Path,config:&Config,authenticated_scope:&str,before:&crate::direct_s3_processor_route::DirectS3RouteConfig,
+ old:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split:&crate::large_file_chunk_policy::LargeFileSplitPolicyV2,
+ requested:crate::large_file_chunk_policy::ExternalHashCompatibility,current:impl Fn()->Result<()>)->Result<crate::direct_s3_processor_route::DirectS3RouteConfig>{
+    use crate::direct_s3_processor_route::DirectS3RouteConfig;
+    w.require_exclusive_owner()?;verified.verify_workspace(w,config)?;
+    ensure!(model::valid_hash(authenticated_scope)&&before.enabled&&before.policy.same_projected_policy(&old.policy)&&before.split.same_projected_policy(split),
+        "actual route/current full owner projection differs");
+    before.validate()?;current()?;
+    let(binding_state,binding)=(w.state.clone(),crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?);
+    ensure!(old.policy.binding()==&binding&&split.binding()==&binding,"actual physical workspace policy owner differs");
+    let(change,next)=crate::workspace_policy_state::prepare_external_checksum_projection(old,split,requested)?;
+    let mut after=before.clone();after.expected_split_revision=next.revision();after.split=next.project_for_binding(&before.binding);after.validate()?;
+    ensure!(after.split.same_projected_policy(&next),"new exact projected split differs");
+    // Pin actual storage config separately; it is not the file being edited.
+    let storage=canonical_target(storage_path)?;
+    ensure!(!storage.starts_with(&w.root),"storage config aliases workspace payload");
+    let storage_folder=storage.parent().context("actual storage config parent")?;
+    let storage_parent=parent(storage_folder)?;let storage_parent_id=physical(&storage_parent,true)?;let storage_parent_acl=parent_acl(&storage_parent)?;
+    let(storage_held,storage_seal,storage_raw)=capture(&storage,false)?;
+    ensure!(same(&parse(&storage_raw)?,config),"actual storage config changed");
+    let check=||->Result<()>{
+        w.require_exclusive_owner()?;w.verify()?;current()?;
+        let fresh_parent=parent(storage_folder)?;
+        let(_,seen,raw)=capture(&storage,false)?;
+        ensure!(seen==storage_seal&&physical(&storage_held,false)?==seen.native_id&&same(&parse(&raw)?,config)
+            &&physical(&fresh_parent,true)?==storage_parent_id&&physical(&storage_parent,true)?==storage_parent_id
+            &&parent_acl(&fresh_parent)?==storage_parent_acl&&parent_acl(&storage_parent)?==storage_parent_acl,"actual storage config/parent changed");
+        Ok(())
+    };
+    let target=canonical_target(&DirectS3RouteConfig::config_path(&binding_state))?;
+    ensure!(target.parent()==Some(w.state.as_path())&&target!=storage,"checksum projection target is not actual route metadata");
+    let folder=target.parent().context("actual route metadata parent")?;
+    let lease=parent(folder)?;let parent_native=physical(&lease,true)?;let parent_acl=parent_acl(&lease)?;
+    let(_,old_file,old_raw)=capture(&target,false)?;
+    ensure!(serde_json::from_slice::<DirectS3RouteConfig>(&old_raw)?==*before,"actual route metadata differs");
+    let next_raw=zeroize::Zeroizing::new(serde_json::to_vec_pretty(&after)?);
+    ensure!(serde_json::from_slice::<DirectS3RouteConfig>(&next_raw)?==after,"new route projection differs");
+    let owner_digest=b3(&serde_json::to_vec(&("CS/P6/checksum-reprojection/v1",model::ordinary_directory_full_identity(&w.root)?,
+        model::ordinary_directory_full_identity(&w.state)?,authenticated_scope,before.binding.clone(),before.repo_id.as_str(),before.owner_incarnation.as_str(),before.remote_epoch.as_str()))?);
+    let r=Reservation{operation:model::new_id(),owner_digest,path_digest:b3(target.as_os_str().as_encoded_bytes()),
+        parent_native,parent_acl,old:old_file,new_len:next_raw.len()as u64,new_b3:b3(&next_raw)};
+    let mut c=crate::workspace_policy_state::open_owned_workspace_state(w,false)?.context("actual route state authority absent")?;
+    check()?;journal::reserve_with_checksum_projection(&mut c,&r,Some(change))?;
+    // Generic readers now HOLD. Continue only the exact existing native
+    // reservation and already-held actual Direct writer owner.
+    check()?;let prepared=stage(&target,&lease,&r,&next_raw)?;journal::prepare(&mut c,&prepared)?;
+    let(pending,retired)=names(&target,&r)?;
+    check()?;rename_exact(&target,&retired,&r.old,&lease,&r)?;rename_exact(&pending,&target,&prepared.next,&lease,&r)?;
+    let(_,new_seal,raw)=capture(&target,false)?;let(_,retired_seal,_)=capture(&retired,false)?;
+    ensure!(serde_json::from_slice::<DirectS3RouteConfig>(&raw)?==after&&!present(&pending)?,"route projection physical readback differs");
+    exact_parent(folder,&lease,&r)?;check()?;
+    journal::settle(&mut c,&prepared,&new_seal,&retired_seal)?;drop(c);
+    check()?;verified.verify_workspace_readonly(w,config)?;
+    let(p,s)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
+    let p=p.context("settled route policy absent")?;let s=s.context("settled route split absent")?;
+    ensure!(after.policy.same_projected_policy(&p.policy)&&after.split.same_projected_policy(&s),"settled route projection readback differs");
+    Ok(after)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

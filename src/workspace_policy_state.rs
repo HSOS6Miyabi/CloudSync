@@ -622,6 +622,22 @@ pub(crate) fn commit_inactive_checksum_preference(w:&crate::model::Workspace,
     require_route_absent()?;check()?;w.verify()?;Ok((next,split))
 }
 
+/// Existing active route read-only policy evidence. Actual P6 catalog and
+/// exact route/file/remote owner proof are independently held by caller.
+#[cfg(windows)]
+pub(crate) fn inspect_active_checksum_projection_evidence(w:&crate::model::Workspace,old:&ExplorerProcessorPolicyConfig,split:&LargeFileSplitPolicyV2)->Result<()>{
+    ensure!(!old.policy.history_enabled()&&old.policy.recycle_enabled()!=Some(true),"active management stamps require exact restatement");
+    with_owned_state_scope(w,|dir,scope|{
+        let(_,())=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
+            require_no_seed_evidence(tx,&w.state)?;
+            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"legacy policy evidence requires migration");
+            let current=read_bundle(tx)?;
+            ensure!(serde_json::to_vec(&(current.0.as_ref(),current.1.as_ref()))?==serde_json::to_vec(&(Some(old),Some(split)))?,"current active checksum projection observation changed");
+            Ok(())
+        })?;
+        Ok(())
+    })
+}
 fn checksum_projection_digest(p:&ExplorerProcessorPolicyConfig,s:&LargeFileSplitPolicyV2)->Result<String>{
     Ok(blake3::hash(&serde_json::to_vec(&(p,s))?).to_hex().to_string())
 }

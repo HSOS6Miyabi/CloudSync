@@ -1465,6 +1465,7 @@ impl Direct{
         let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         let changed=clientdb::configure_rules(&self.db,&rules)?;
         if self.s3_processor_route.is_some(){
+            self.require_current_s3_checksum_projection()?;
             crate::direct_s3_processor_route::remove_stale_stages(&self.w.state);
             let (scan_mode,cursor)=journal::plan_client(&self.w,&self.db,Scan::Full(force||changed),!force&&!changed)?;
             let scan_mode=if verify_boundary&&cursor.is_none(){Scan::Full(true)}else{scan_mode};
@@ -1491,7 +1492,6 @@ impl Direct{
                 rules:&rules,
                 observed_files:&observed_files,
             };
-            self.require_current_s3_checksum_projection()?;
             let report=crate::direct_s3_processor_route::execute_opted_in_direct_s3_pass(
                 self.s3_processor_route.as_mut().unwrap(),
                 &pass_inputs,
@@ -2040,7 +2040,77 @@ impl Direct{
     }
 
     #[cfg(windows)]
-    fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
+    fn service_active_checksum_projection(&mut self,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
+        use crate::owner_control_ipc::{PolicyEditWire,PolicyResult};
+        use crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot;
+        use crate::direct_s3_processor_route::{DirectS3RouteAttachment,P6SessionCatalogAdapter};
+        let requested=match &command.edit{
+            PolicyEditWire::ObserveChecksumCompatibility=>None,
+            PolicyEditWire::SetChecksumCompatibility{requested}=>Some(*requested),
+            _=>return PolicyResult::HeldBeforeAttempt,
+        };
+        if command.validate_wire().is_err()||self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}
+        let observe=|this:&Self|->Result<(crate::managed_local_profile::processor_policy_control::OwnedManagementPolicySnapshot,[u8;32])>{
+            let actual=this.observe_actual_direct_owner()?;
+            let route=this.s3_processor_route.as_ref().context("actual active route absent")?;
+            let state=observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())?;
+            ensure!(state.revisions()==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"actual active checksum owner generation changed");
+            let split=state.split().context("actual active split policy absent")?;
+            Self::require_exact_s3_policy_projection(&route.config,state.policy(),split)?;
+            let persisted=crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(&this.w.state)?.context("actual persisted route absent")?;
+            ensure!(persisted==route.config&&persisted.binding==this.selection_binding,"actual route owner projection changed");
+            crate::workspace_policy_state::inspect_active_checksum_projection_evidence(actual.workspace(),state.policy(),split)?;
+            let readiness=route.adapter.checksum_projection_readiness(&route.config)?;
+            Ok((state,readiness))
+        };
+        let snapshot=|state:&crate::managed_local_profile::processor_policy_control::OwnedManagementPolicySnapshot,editable:bool|serde_json::json!({
+            "expected_control_generation":state.revisions().0,"expected_revision":state.revisions().1,"expected_split_revision":state.revisions().2,
+            "split_checksum_compatibility":state.split().map(|s|s.checksum_compatibility()),
+            "split_checksum_compatibility_editable":editable,"split_checksum_preference_only":false});
+        let Some(requested)=requested else{
+            return match observe(self){Ok((state,_))=>PolicyResult::ChecksumCompatibilityObserved{snapshot:snapshot(&state,true)},
+                Err(_)=>PolicyResult::HeldBeforeAttempt};
+        };
+        // Same existing Direct writer scope, only this explicit policy
+        // operation; never acquire it during ordinary read-only observation.
+        let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
+        let prepared=observe(self);
+        let result=match prepared{
+            Err(_)=>PolicyResult::HeldBeforeAttempt,
+            Ok((state,readiness))=>{
+                let attempt=(||->Result<_>{
+                    let actual=self.observe_actual_direct_owner()?;
+                    let route=self.s3_processor_route.as_ref().context("actual active route absent")?;
+                    let split=state.split().context("current actual split absent")?;
+                    if split.checksum_compatibility()==requested{return Ok(None)}
+                    let check=||->Result<()>{
+                        writer.verify()?;self.w.verify()?;
+                        ensure!(self.store.direct_owner_marker_matches(OWNER,&self.owner)?&&route.adapter.checksum_projection_readiness(&route.config)?==readiness,
+                            "actual P6 catalog/owner changed during checksum projection");
+                        Ok(())
+                    };
+                    check()?;
+                    let next=crate::external_config_edit_native::publish_owned_route_checksum(
+                       actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&route.config,state.policy(),split,requested,check)?;
+                    let key=route.master_key.clone();
+                    let qualification=route.cached_qualification.clone();
+                    let prequalified=qualification.as_ref().is_some_and(|q|q.support.remote_pack_split_enabled());
+                    let adapter=std::sync::Arc::new(P6SessionCatalogAdapter::reopen_checksum_projection(self.store.clone(),next.clone(),&self.w.state,key.clone(),prequalified,readiness)?);
+                    let current=observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())?;
+                    Self::require_exact_s3_policy_projection(&next,current.policy(),current.split().context("settled split absent")?)?;
+                    Ok(Some((DirectS3RouteAttachment{config:next,master_key:key,adapter,cached_qualification:qualification,last_report:None},snapshot(&current,true))))
+                })();
+                match attempt{
+                    Ok(Some((attachment,receipt)))=>{self.s3_processor_route=Some(attachment);PolicyResult::Applied{snapshot:receipt}},
+                    Ok(None)=>PolicyResult::Applied{snapshot:snapshot(&state,true)},
+                    Err(_)=>PolicyResult::UnknownAfterAttempt,
+                }
+            }
+        };
+        if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
+    }
+    #[cfg(windows)]
+    fn service_remote_management_owner(&mut self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
         if !self.encryption_key_admitted(){return false}
         let mut refresh=false;
@@ -2048,6 +2118,7 @@ impl Direct{
             let may_change=command.edit.may_change_durable_management_state();
             let result=(||{
             if matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){
+                if self.s3_processor_route.is_some(){return self.service_active_checksum_projection(&command)}
                 if self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}
                 let Ok(actual)=self.observe_actual_direct_owner()else{return PolicyResult::HeldBeforeAttempt};
                 return crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command)
