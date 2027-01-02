@@ -8,7 +8,7 @@ const RESERVED:i64=0;const CREATED:i64=1;const SEALED:i64=2;const ARMED:i64=3;co
 pub(crate) struct RawJournal{conn:Mutex<Connection>,scope:String,root:PathBuf,root_id:String}
 pub(crate) struct CreatedReceipt{stage_relative:String,native:String,root_full:String,parent_full:String,acl:String}
 impl CreatedReceipt{pub(crate) fn native(&self)->&str{&self.native}}
-struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>}
+struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn same_native(f:&File,id:&str)->Result<bool>{Ok(crate::remote_store::direct_local_file_id(f)?==id)}
 impl RawJournal{
@@ -27,6 +27,15 @@ impl RawJournal{
   cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_owner",1,|tx|{
    tx.execute_batch("CREATE TABLE local_ingress_owned_receipt(op TEXT PRIMARY KEY,scope TEXT NOT NULL,native TEXT NOT NULL,root_full TEXT NOT NULL,parent_full TEXT NOT NULL,acl TEXT NOT NULL); CREATE INDEX local_ingress_pending_scope ON local_ingress_intent(scope,op) WHERE phase NOT IN(4,5);")?;Ok(())
   })?;
+  // Same existing state authority. A sealed logical ingress may hand its
+  // exact target reservation to ONE separately owned final wire candidate.
+  // Its original native receipt remains until that successor is terminal.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_transform",1,|tx|{
+   tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN successor TEXT;
+    DROP INDEX local_ingress_active_target;
+    CREATE UNIQUE INDEX local_ingress_active_target ON local_ingress_intent(scope,target_guard) WHERE phase NOT IN(4,5) AND successor IS NULL;
+    CREATE UNIQUE INDEX local_ingress_transform_successor ON local_ingress_intent(scope,successor) WHERE successor IS NOT NULL;")?;Ok(())
+  })?;
   let journal=Arc::new(Self{conn:Mutex::new(conn),scope:scope.into(),root,root_id});
   journal.recover()?;Ok(journal)
  }
@@ -35,7 +44,26 @@ impl RawJournal{
   self.verify_root(root)?;let target_path=crate::remote_store::local_path(&self.root,target)?;let stage_path=crate::remote_store::local_path(&self.root,stage)?;
   ensure!(target_path!=stage_path&&target_path.parent()==stage_path.parent()&&!present(&stage_path)?&&!present(&target_path)?,"raw ingress exact namespace occupied");
   let op=crate::model::new_id();let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-  tx.execute("INSERT INTO local_ingress_intent VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,0)",params![op,self.scope,self.root_id,parent_id,target,target.to_lowercase(),stage,stage.to_lowercase()])?;tx.commit()?;Ok(op)
+  tx.execute("INSERT INTO local_ingress_intent(op,scope,root_id,parent_id,target,target_guard,stage,stage_guard,native,len,b3,phase) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,0)",params![op,self.scope,self.root_id,parent_id,target,target.to_lowercase(),stage,stage.to_lowercase()])?;tx.commit()?;Ok(op)
+ }
+ /// Exact sealed logical source transfers its existing target reservation
+ /// to the actual final wire inode in the same metadata transaction. Never
+ /// exposes a window for another ingress to claim the final target, and
+ /// never treats the old logical stage as disposable while outcome unknown.
+ pub(crate) fn reserve_transform_successor(&self,root:&Path,source_op:&str,source_native:&str,source_len:u64,source_b3:&str,
+  target:&str,stage:&str,parent_id:&str)->Result<String>{
+  self.verify_root(root)?;
+  let target_path=crate::remote_store::local_path(&self.root,target)?;
+  let stage_path=crate::remote_store::local_path(&self.root,stage)?;
+  ensure!(target_path!=stage_path&&target_path.parent()==stage_path.parent()&&!present(&stage_path)?&&!present(&target_path)?,"transformed ingress exact target or stage occupied");
+  ensure!(crate::model::valid_hash(source_b3),"transformed ingress sealed digest invalid");
+  let op=crate::model::new_id();let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent i JOIN local_ingress_owned_receipt o ON o.op=i.op AND o.scope=i.scope AND o.native=i.native WHERE i.op=?1 AND i.scope=?2 AND i.root_id=?3 AND i.parent_id=?4 AND i.target=?5 AND i.native=?6 AND i.len=?7 AND i.b3=?8 AND i.phase=2 AND i.successor IS NULL)",
+   params![source_op,self.scope,self.root_id,parent_id,target,source_native,source_len,source_b3],|r|r.get(0))?;
+  ensure!(owned,"transformed ingress exact sealed source reservation differs");
+  ensure!(tx.execute("UPDATE local_ingress_intent SET successor=?3 WHERE op=?1 AND scope=?2 AND phase=2 AND successor IS NULL",params![source_op,self.scope,op])?==1,"transformed ingress one-use successor reservation refused");
+  tx.execute("INSERT INTO local_ingress_intent(op,scope,root_id,parent_id,target,target_guard,stage,stage_guard,native,len,b3,phase) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,0)",params![op,self.scope,self.root_id,parent_id,target,target.to_lowercase(),stage,stage.to_lowercase()])?;
+  tx.commit()?;Ok(op)
  }
  /// Called only with the original CREATE_NEW handle and the already-held
  /// actual ancestor chain, before any body I/O. No path reopening or guessing.
@@ -65,11 +93,11 @@ impl RawJournal{
  }
 
  pub(crate) fn seal(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET len=?4,b3=?5,phase=2 WHERE op=?1 AND scope=?2 AND phase=1 AND native=?3",params![op,self.scope,native,len,b3])}
- pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
+ pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5 AND successor IS NULL",params![op,self.scope,native,len,b3])}
  pub(crate) fn commit(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=4 WHERE op=?1 AND scope=?2 AND phase=3 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
  /// Local caller positively knows the held native stage has never published
  /// (or a typed syscall rejection). Recovery never assumes that from phase 3.
- pub(crate) fn arm_cleanup_known_unpublished(&self,op:&str,native:&str,rejected_dispatch:bool)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=6 WHERE op=?1 AND scope=?2 AND native=?3 AND (phase IN (1,2,6) OR (phase=3 AND ?4))",params![op,self.scope,native,rejected_dispatch])}
+ pub(crate) fn arm_cleanup_known_unpublished(&self,op:&str,native:&str,rejected_dispatch:bool)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=6 WHERE op=?1 AND scope=?2 AND native=?3 AND (phase IN (1,2,6) OR (phase=3 AND ?4)) AND (successor IS NULL OR EXISTS(SELECT 1 FROM local_ingress_intent s WHERE s.op=local_ingress_intent.successor AND s.scope=local_ingress_intent.scope AND s.target=local_ingress_intent.target AND s.root_id=local_ingress_intent.root_id AND s.parent_id=local_ingress_intent.parent_id AND s.phase IN(4,5)))",params![op,self.scope,native,rejected_dispatch])}
  pub(crate) fn cleanup_done(&self,op:&str,native:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=5 WHERE op=?1 AND scope=?2 AND native=?3 AND phase=6",params![op,self.scope,native])}
  pub(crate) fn cancel_uncreated(&self,op:&str,stage:&str)->Result<()>{ensure!(!present(&crate::remote_store::local_path(&self.root,stage)?)?,"uncreated stage occupied; intent held");self.cas("UPDATE local_ingress_intent SET phase=5 WHERE op=?1 AND scope=?2 AND phase=0 AND stage=?3",params![op,self.scope,stage])}
  fn cas(&self,sql:&str,args:impl rusqlite::Params)->Result<()>{let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;ensure!(tx.execute(sql,args)?==1,"raw ingress durable phase/receipt mismatch");tx.commit()?;Ok(())}
@@ -79,7 +107,7 @@ impl RawJournal{
    self.verify_root(&self.root)?;Ok(same_native(&open_attributes(&path)?,&native)?)
  }
  fn recover(&self)->Result<()>{
-  let rows=(||->Result<Vec<Row>>{let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3 FROM local_ingress_intent WHERE scope=?1 AND phase NOT IN(4,5)")?;let it=q.query_map([&self.scope],|r|Ok(Row{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?}))?;Ok(it.collect::<rusqlite::Result<_>>()?)})();
+  let rows=(||->Result<Vec<Row>>{let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor FROM local_ingress_intent WHERE scope=?1 AND phase NOT IN(4,5) ORDER BY successor IS NOT NULL,op")?;let it=q.query_map([&self.scope],|r|Ok(Row{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?}))?;Ok(it.collect::<rusqlite::Result<_>>()?)})();
   for row in rows?{if let Err(e)=self.recover_one(&row){eprintln!("raw ingress {} retained for verification: {e:#}",row.op);}}Ok(())
  }
  fn recover_one(&self,row:&Row)->Result<()>{
@@ -90,6 +118,11 @@ impl RawJournal{
   // opened a stage. Absence is not evidence that another owner is gone.
   // Only that original caller can cancel a known-uncreated attempt.
   if row.phase==RESERVED {anyhow::bail!("raw ingress reserve without native receipt held; original owner may still be active")}
+  if let Some(successor)=&row.successor{
+   let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+   let settled:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE op=?1 AND scope=?2 AND target=?3 AND root_id=?4 AND parent_id=?5 AND phase IN(4,5))",params![successor,self.scope,row.target,row.root_id,row.parent_id],|r|r.get(0))?;
+   ensure!(settled&&matches!(row.phase,SEALED|CLEANUP_ARMED),"transformed ingress final outcome unresolved; retain logical source");
+  }
   let native=row.native.as_deref().context("raw ingress native receipt missing")?;
   if row.phase==ARMED{
    ensure!(!present(&stage)?&&present(&target)?,"raw ingress armed outcome unknown; preserve candidates");
@@ -162,6 +195,39 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
    assert_eq!(crate::remote_store::direct_local_file_id(&File::open(root.join("stage"))?)?,native);
    assert_eq!(std::fs::read(root.join("stage"))?,b"owned body");assert!(!root.join("target").exists());
   }Ok(())
+ }
+
+ #[test]fn actual_linked_transform_source_retained_until_exact_successor_terminal()->Result<()>{
+  for committed in [false,true]{
+   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
+   let source=j.reserve(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;
+   let raw_id=crate::remote_store::direct_local_file_id(&f)?;record_created(&j,&source,&f)?;
+   f.writer().write_all(b"logical ingress")?;f.sync_all()?;let lh=blake3::hash(b"logical ingress").to_hex().to_string();
+   j.seal(&source,&raw_id,15,&lh)?;
+   let wire=j.reserve_transform_successor(&root,&source,&raw_id,15,&lh,"target","wire",&parent)?;
+   assert!(j.arm(&source,&raw_id,15,&lh).is_err());assert!(j.arm_cleanup_known_unpublished(&source,&raw_id,false).is_err());
+   assert!(j.reserve(&root,"target","foreign",&parent).is_err());
+   let w=security::open_move_io(&root.join("wire"),true)?;let wire_id=crate::remote_store::direct_local_file_id(&w)?;
+   let(path,parents)=crate::remote_store::direct_local_path_lease(&root,"wire")?.context("fixture held final parent")?;
+   let receipt=j.capture_created("wire",&path,&w,&parents)?;drop(parents);j.created(&wire,&receipt)?;
+   w.writer().write_all(b"actual stored wire")?;w.sync_all()?;let wh=blake3::hash(b"actual stored wire").to_hex().to_string();
+   j.seal(&wire,&wire_id,18,&wh)?;j.arm(&wire,&wire_id,18,&wh)?;
+   if committed{security::rename_locked(&w,&root.join("target"))?;}
+   drop(w);drop(f);drop(j);
+   let recovered=RawJournal::open(&state,&root,"",&scope)?;
+   if committed{
+    assert_eq!(phase(&recovered,&wire)?,COMMITTED);assert_eq!(phase(&recovered,&source)?,ABANDONED);
+    assert!(!root.join("stage").exists()&&!root.join("wire").exists());
+    assert_eq!(crate::remote_store::direct_local_file_id(&File::open(root.join("target"))?)?,wire_id);
+    assert_eq!(std::fs::read(root.join("target"))?,b"actual stored wire");
+   }else{
+    assert_eq!(phase(&recovered,&wire)?,ARMED);assert_eq!(phase(&recovered,&source)?,SEALED);
+    assert_eq!(crate::remote_store::direct_local_file_id(&File::open(root.join("stage"))?)?,raw_id);
+    assert_eq!(std::fs::read(root.join("stage"))?,b"logical ingress");
+    assert_eq!(std::fs::read(root.join("wire"))?,b"actual stored wire");assert!(!root.join("target").exists());
+   }
+  }
+  Ok(())
  }
 
 }
