@@ -1824,11 +1824,18 @@ pub(crate) struct ReferenceUnlistIntent{
     // never a provider trash object or a second physical payload.
     #[serde(default,skip_serializing_if="Option::is_none")]
     owned_group_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    restore_choice:Option<cloudsync_base::remote_history::GroupRestoreChoice>,
 }
 impl ReferenceUnlistIntent{
     pub(crate) fn logical_id(&self)->&str{&self.logical_id}
     pub(crate) fn revision(&self)->u64{self.revision}
     pub(crate) fn owned_group_id(&self)->Option<&str>{self.owned_group_id.as_deref()}
+    pub(crate) fn restore_choice(&self)->Option<&cloudsync_base::remote_history::GroupRestoreChoice>{self.restore_choice.as_ref()}
+    pub(crate) fn restore_target(&self)->Option<&str>{
+        use cloudsync_base::remote_history::GroupRestoreChoice;
+        self.restore_choice.as_ref().map(|choice|match choice{GroupRestoreChoice::Original=>self.relative.as_str(),GroupRestoreChoice::Alternate{relative,..}=>relative.as_str()})
+    }
     pub(crate) fn relative(&self)->&str{&self.relative}
     pub(crate) fn logical_b3(&self)->&str{&self.logical_b3}
     pub(crate) fn prior_projection_b3(&self)->&str{&self.prior_projection_b3}
@@ -1842,7 +1849,13 @@ impl ReferenceUnlistIntent{
         use immutable_pack::reference_lifecycle::{PackedCurrentManagement,ReferenceClass};
         ensure!(valid_hex64(&self.prior_projection_b3)&&self.prior_projection_b3!="0".repeat(64),"exact prior Pack projection digest required");
         let(member,_)=prior.catalog().select(&self.logical_id,self.revision,&prior.manifest().packs)?;
-        ensure!(member.class==ReferenceClass::Live&&member.relative==self.relative&&member.member.identity.plain_digest==self.logical_b3,"exact live Pack reference predecessor changed");
+        ensure!(member.relative==self.relative&&member.member.identity.plain_digest==self.logical_b3,"exact Pack reference predecessor changed");
+        if let Some(choice)=&self.restore_choice{
+            let group=self.owned_group_id.as_deref().context("owned Pack restore group absent")?;
+            ensure!(matches!(&member.class,ReferenceClass::Trash{group_id,was_current:true} if group_id==group),"exact CS-owned group current reference changed");
+            return prior.plan_owned_group_restore(prior.catalog().generation(),&self.logical_id,group,choice)
+        }
+        ensure!(member.class==ReferenceClass::Live,"exact live Pack reference predecessor changed");
         let mode=if let Some(group)=&self.owned_group_id{
             ensure!(valid_hex64(group)&&group!="0".repeat(64).as_str(),"invalid CS-owned Pack group ID");
             PackedCurrentManagement::Owned{capture_history:false,recycle:true}
@@ -2815,7 +2828,7 @@ impl DirectS3DataPackSession {
     )->Result<PackPublishOutcome>{
         use immutable_pack::reference_lifecycle::{PackedCurrentManagement,packed_current_management};
         ensure!(packed_current_management(history,recycle)?==PackedCurrentManagement::NativeUnlist,"native selected Pack reference unlist not qualified");
-        self.publish_reference_current_removal(None,logical_id,revision,relative,logical_b3,prior_projection_b3,codec,fault,source_fence,settle)
+        self.publish_reference_current_removal(None,None,logical_id,revision,relative,logical_b3,prior_projection_b3,codec,fault,source_fence,settle)
     }
     /// Actual selected CS-owned recycle moves every current/history logical
     /// ref into one authenticated group. No provider object trash call.
@@ -2828,9 +2841,24 @@ impl DirectS3DataPackSession {
     )->Result<PackPublishOutcome>{
         use immutable_pack::reference_lifecycle::{PackedCurrentManagement,packed_current_management};
         ensure!(matches!(packed_current_management(history,recycle)?,PackedCurrentManagement::Owned{recycle:true,..}),"CS-owned Pack reference recycle not qualified");
-        self.publish_reference_current_removal(Some(random_hex32()?),logical_id,revision,relative,logical_b3,prior_projection_b3,codec,fault,source_fence,settle)
+        self.publish_reference_current_removal(Some(random_hex32()?),None,logical_id,revision,relative,logical_b3,prior_projection_b3,codec,fault,source_fence,settle)
     }
-    fn publish_reference_current_removal(&self,owned_group_id:Option<String>,
+    /// Restore an exact historical CS-owned group even when new recycle
+    /// operations are disabled/changed. Its original origin is immutable;
+    /// actual owned restore qualification and target absence must be proven.
+    /// No payload read, hydration, native trash call or implicit alternate.
+    pub(crate) fn publish_reference_group_restore(&self,
+        recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+        logical_id:&str,revision:u64,original_relative:&str,logical_b3:&str,group_id:&str,
+        choice:cloudsync_base::remote_history::GroupRestoreChoice,target_absence_proof:&str,
+        codec:&impl RecordCodec,fault:PackFaultBoundary,target_fence:&dyn Fn()->Result<()>,
+        settle:&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>,
+    )->Result<PackPublishOutcome>{
+        use cloudsync_base::remote_recycle::{RecycleRoute,RecycleOpEvidence};
+        ensure!(recycle.route!=RecycleRoute::ResticQualificationHold&&recycle.managed_operations.restore==RecycleOpEvidence::Qualified,"actual owned Pack group restore capability not qualified");
+        self.publish_reference_current_removal(Some(group_id.into()),Some(choice),logical_id,revision,original_relative,logical_b3,target_absence_proof,codec,fault,target_fence,settle)
+    }
+    fn publish_reference_current_removal(&self,owned_group_id:Option<String>,restore_choice:Option<cloudsync_base::remote_history::GroupRestoreChoice>,
         logical_id:&str,revision:u64,relative:&str,logical_b3:&str,prior_projection_b3:&str,
         codec:&impl RecordCodec,fault:PackFaultBoundary,source_fence:&dyn Fn()->Result<()>,
         settle:&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>,
@@ -2841,7 +2869,7 @@ impl DirectS3DataPackSession {
         source_fence()?;
         let(head,wire)=self.observe_remote_head_readonly()?.context("Pack reference current head absent")?;
         let prior=self.read_reference_manifest_for_head(&head,&wire,codec)?;
-        let unlist=ReferenceUnlistIntent{logical_id:logical_id.into(),revision,relative:relative.into(),logical_b3:logical_b3.into(),prior_projection_b3:prior_projection_b3.into(),owned_group_id};
+        let unlist=ReferenceUnlistIntent{logical_id:logical_id.into(),revision,relative:relative.into(),logical_b3:logical_b3.into(),prior_projection_b3:prior_projection_b3.into(),owned_group_id,restore_choice};
         let next=unlist.plan(&prior)?;
         let mut mutation=P6Mutation::legacy();
         mutation.reference_schema=Some(2);
