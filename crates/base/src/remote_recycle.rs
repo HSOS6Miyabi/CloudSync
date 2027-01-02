@@ -56,6 +56,24 @@ pub enum RecycleViewOrigin{
  /// Positive CS-owned remote trash inventory; never called provider native.
  ManagedScopedInventory,
 }
+/// A narrowly observed native member, NOT a complete scoped census, logical
+/// group receipt, provider permission, or mutation grant. A host may display
+/// this only alongside its own independently admitted prior membership.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct UnqualifiedNativeTrashMember{
+ pub root_id:String,
+ /// Stable provider-ID chain from the selected root (inclusive) to the
+ /// observed trashed member. Names are display metadata, never identity.
+ pub chain:Vec<NativeTrashPathSegment>,
+ /// First ancestor whose native trash state is direct, not inherited.
+ pub first_explicit_trash_id:String,
+ pub stored_bytes:Option<u64>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct NativeTrashPathSegment{
+ pub object_id:String,pub object_version:String,pub display_name:String,
+ pub directory:bool,pub trashed:bool,pub explicitly_trashed:bool,
+}
 pub const RECYCLE_ROOT:&str=".cloudsync-trash";
 pub const DEFAULT_RECYCLE_DELETE_DELAY_SECONDS:u32=4;
 pub const MAX_RECYCLE_DELETE_DELAY_SECONDS:u32=300;

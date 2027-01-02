@@ -65,6 +65,7 @@ struct Drive {
     lose_reply: bool,
     rate_limit_writes: usize,
     move_on_get: Option<String>,
+    move_on_nth_get: Option<(String,usize)>,
     edit_on_get: Option<String>,
     storage_quota: Option<Value>,
     expected_token: Option<String>,
@@ -477,6 +478,10 @@ async fn drive_api(
                 return Json(result).into_response();
             }
             _ => {
+                let move_now=if let Some((wanted,remaining))=d.move_on_nth_get.as_mut(){
+                    if wanted.as_str()==id{*remaining-=1;*remaining==0}else{false}
+                }else{false};
+                if move_now{d.move_on_nth_get=None;d.bump(id)["parents"]=json!(["outside"]);}
                 if d.move_on_get.as_deref() == Some(id) {
                     d.move_on_get = None;
                     d.bump(id)["parents"] = json!(["outside"]);
@@ -653,6 +658,44 @@ impl Fixture {
         }
         Ok(())
     }
+}
+
+#[test]
+fn selected_native_trash_member_requires_exact_direct_or_inherited_parent_chain()->Result<()>{
+ let f=Fixture::new();
+ {
+  let mut d=f.drive();
+  d.insert("workspace_a",ROOT,"A",None);d.insert("workspace_b",ROOT,"B",None);
+  d.insert("deleted_dir","workspace_a","old",None);
+  d.insert("inherited","deleted_dir","same.txt",Some(b"nested"));
+  d.insert("direct","workspace_a","same.txt",Some(b"direct"));
+  d.insert("foreign","workspace_b","same.txt",Some(b"foreign"));
+  for id in ["workspace_a","workspace_b"]{d.files.get_mut(id).unwrap()["explicitlyTrashed"]=json!(false);}
+  for id in ["deleted_dir","direct","foreign"]{let item=d.bump(id);item["trashed"]=json!(true);item["explicitlyTrashed"]=json!(true);}
+  {let item=d.bump("inherited");item["trashed"]=json!(true);item["explicitlyTrashed"]=json!(false);}
+ }
+ let scope=Scope{root_id:"workspace_a".into(),drive_id:None};
+ let version=|id:&str|f.drive().files[id]["version"].as_str().unwrap().to_owned();
+ let observed=f.client.observe_native_trash_member(&scope,ACCOUNT,"inherited",&version("inherited"),"deleted_dir")?;
+ assert_eq!(observed.first_explicit_trash_id,"deleted_dir");assert_eq!(observed.stored_bytes,Some(6));
+ assert_eq!(observed.chain.iter().map(|x|x.object_id.as_str()).collect::<Vec<_>>(),["workspace_a","deleted_dir","inherited"]);
+ assert!(!observed.chain[2].explicitly_trashed&&observed.chain[2].trashed);
+ let direct=f.client.observe_native_trash_member(&scope,ACCOUNT,"direct",&version("direct"),"workspace_a")?;
+ assert_eq!(direct.first_explicit_trash_id,"direct");
+ assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"foreign",&version("foreign"),"workspace_b").is_err());
+ assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"direct","999","workspace_a").is_err());
+ assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"direct",&version("direct"),"workspace_b").is_err());
+ assert!(f.client.observe_native_trash_member(&scope,"other-account","direct",&version("direct"),"workspace_a").is_err());
+ // Missing explicit/inherited field must HOLD, never infer direct trash.
+ f.drive().files.get_mut("inherited").unwrap().as_object_mut().unwrap().remove("explicitlyTrashed");
+ assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"inherited",&version("inherited"),"deleted_dir").is_err());
+ f.drive().files.get_mut("inherited").unwrap()["explicitlyTrashed"]=json!(false);
+ // Change the actual ancestor during the bracketed readback.
+ f.drive().move_on_nth_get=Some(("deleted_dir".into(),2));
+ assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"inherited",&version("inherited"),"deleted_dir").is_err());
+ let d=f.drive();assert_eq!(d.writes,0);assert_eq!(d.media_calls,0);assert_eq!(d.list_calls,0);
+ assert_eq!(d.content["inherited"],b"nested");assert_eq!(d.content["direct"],b"direct");assert_eq!(d.content["foreign"],b"foreign");
+ Ok(())
 }
 
 /// Same account/drive, two distinct selected ordinary workspace roots.

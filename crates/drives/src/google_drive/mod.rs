@@ -26,6 +26,7 @@ mod media;
 mod native_replace;
 mod store;
 mod sync;
+mod trash_observation;
 #[cfg(test)]
 mod tests;
 mod writes;
@@ -77,6 +78,17 @@ impl OwnerObservation<'_>{
 
     #[doc(hidden)] #[inline]
     pub fn owner_recycle_advertisement(&self)->cloudsync_base::remote_recycle::RecycleAdvertisement{self.client.recycle_advertisement()}
+    /// Exact metadata-only native trash observation for a previously
+    /// recorded object ID/version/parent. The app must separately match the
+    /// prior durable logical/recycle membership; no group or lifecycle grant.
+    #[doc(hidden)]
+    pub fn observe_native_trash_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
+        object_id:&str,object_version:&str,parent_id:&str)->Result<cloudsync_base::remote_recycle::UnqualifiedNativeTrashMember>{
+        self.authenticated_owner_observation(verified,config)?;
+        let observed=self.client.observe_native_trash_member(self.scope,self.account,object_id,object_version,parent_id)?;
+        verified.verify_workspace(self.workspace,config)?;
+        Ok(observed)
+    }
     #[doc(hidden)]
     pub fn authenticated_owner_observation(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<(&Workspace,String)>{
         verified.require_cloudsync()?;verified.verify_workspace(self.workspace,config)?;
