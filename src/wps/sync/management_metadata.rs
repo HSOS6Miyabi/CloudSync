@@ -107,3 +107,63 @@ mod tests {
         for fault in 1..=4{assert!(run(fault).is_err());}
     }
 }
+
+#[cfg(all(test, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn management_wps_actual_loopback_is_get_only_and_refuses_native_version_or_account_drift()->Result<()> {
+    use std::io::{BufRead,BufReader,Write};
+    use std::time::{Duration,Instant};
+    use serde_json::json;
+    for fault in 0..=2{
+        let listener=std::net::TcpListener::bind("127.0.0.1:0")?;
+        let reader=FreshCodecReadOnlyOwnerV2::from_owned_loopback_fixture(&listener,"wps_sid=synthetic-management")?;
+        listener.set_nonblocking(true)?;
+        let server=std::thread::spawn(move||->Result<usize>{
+            let deadline=Instant::now()+Duration::from_secs(10);
+            let expected=if fault==1{6}else{7};
+            let paths=["/api/v3/islogin","/api/v5/files/1/metadata","/api/v5/groups/7/files","/api/v5/files/1/metadata","/api/v3/islogin","/api/v5/files/3/metadata","/api/v3/islogin"];
+            let mut calls=0;
+            while calls<expected {
+                let (mut sock,_)=match listener.accept(){
+                    Ok(pair)=>pair,
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>{
+                        std::thread::sleep(Duration::from_millis(5));continue},
+                    Err(e)=>return Err(e.into()),
+                };
+                sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut input=BufReader::new(&sock);let mut line=String::new();input.read_line(&mut line)?;
+                let mut request=line.split_ascii_whitespace();ensure!(request.next()==Some("GET"),"non-GET management request");
+                let target=request.next().context("missing fixture target")?;
+                ensure!(target.split('?').next()==Some(paths[calls]),"unexpected WPS observation path");
+                if calls==2{ensure!(target.contains("parentid=1")&&target.contains("offset=0"),"wrong selected directory query");}
+                let mut cookie=false;loop{line.clear();input.read_line(&mut line)?;if line=="\r\n"||line.is_empty(){break}
+                    if line.to_ascii_lowercase().starts_with("cookie:"){cookie=line.contains("wps_sid=synthetic-management");}}
+                ensure!(cookie,"fixture saved-session binding absent");drop(input);
+                let body=match calls {
+                    0|4|6=>json!({"result":"ok","userid":if fault==2&&calls==6{10}else{9},"companyid":0,"is_company_account":false}),
+                    1|3=>json!({"result":"ok","fileinfo":{"id":1,"groupid":7,"parentid":0,"fver":4,"fname":"selected","ftype":"folder","deleted":false}}),
+                    2=>json!({"result":"ok","next_offset":-1,"files":[{"id":3,"groupid":7,"parentid":1,"fver":9,"fname":"leaf.txt","ftype":"file","fsize":12,"mtime":21,"deleted":false}]}),
+                    5=>json!({"result":"ok","fileinfo":{"id":3,"groupid":7,"parentid":1,"fver":if fault==1{10}else{9},"fname":"leaf.txt","ftype":"file","fsize":12,"mtime":21,"deleted":false}}),
+                    _=>unreachable!(),
+                }.to_string();
+                write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body)?;
+                sock.flush()?;calls+=1;
+            }
+            Ok(calls)
+        });
+        let root=Root{display:"selected".into(),group_id:7,folder_id:1};
+        let check_account=|login:&LoginInfo|->Result<()>{ensure!(login.userid==9&&login.companyid==0,"fixture account changed");Ok(())};
+        let actual=(||->Result<UnqualifiedStoredObjectMetadata>{
+            let value=observe_existing(&root,"leaf.txt",|folder|{
+                let (login,meta,rows)=reader.observe_directory_children_v2(7,folder)?;
+                check_account(&login)?;Ok((meta,rows))
+            },|row|reader.corroborate_existing_file_metadata_v2(row))?;
+            check_account(&reader.authenticate_readonly_v2()?)?;Ok(value)
+        })();
+        let calls=server.join().expect("WPS fixture thread")?;
+        assert_eq!(calls,if fault==1{6}else{7});
+        if fault==0{let value=actual?;assert_eq!(value.object_id,"wps:7:3");assert_eq!(value.version,"9");assert_eq!(value.stored_bytes,12);assert!(value.condition.is_none());}
+        else{assert!(actual.is_err());}
+    }
+    Ok(())
+}
