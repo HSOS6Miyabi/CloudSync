@@ -10815,9 +10815,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("Explicit repository format is required for initialization");
                 if(final.processor_family==processor_family_ui::Family::Restic&&!final.restic_initialize&&!storage_format_field(json,L"restic_repository_format")&&
                     final.fresh_compatibility_config&&enrollProcessorFamily&&wizard_fresh_compatibility_config(final.storage_config,final.processor_family)){
-                    // New workspace on an existing repository. The agent opens a repository without a recorded
-                    // format only after that repository has proven the standard one, so success is the proof.
-                    run_agent(L"--processor-family restic restic --storage "+quote(final.storage_config)+L" snapshots",final.restic_password,final.storage_config);
+                    // Existing legacy repository: authenticate its exact standard config only.
+                    // Do not acquire a native repository lock or enumerate snapshots as a format proof.
+                    ResticCompanionHandle proofImage(executable_dir()/L"cloudsync.exe");
+                    auto before=ResticCompanionImage::read(proofImage.value);
+                    if(!before.valid)throw std::runtime_error("Legacy repository format proof companion unavailable");
+                    auto proven=run_agent(L"--processor-family restic restic --storage "+quote(final.storage_config)+L" prove-format",final.restic_password,final.storage_config,nullptr,false,true);
+                    if((proven!="restic_sha256\n"&&proven!="restic_sha256\r\n")||!before.same(ResticCompanionImage::read(proofImage.value)))
+                        throw std::runtime_error("Legacy repository format could not be authenticated");
                     json.Insert(L"restic_repository_format",StorageValue::CreateStringValue(L"restic_sha256"));
                     compatibilitySeed=true;save=true;
                 }

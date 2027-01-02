@@ -346,10 +346,15 @@ pub(crate) fn restic_scope_lacks_format(registry:&crate::workspaces::Registry,pr
 /// Moves such a row to the current scope, under the exclusive workspace lock.
 /// Only a repository that has proven the standard format can lead here.
 pub(crate) fn add_proven_format_to_restic_scope(registry:&crate::workspaces::Registry,profile:&str,root:&std::path::Path,state:&std::path::Path,
- config:&crate::remote_store::Config,proof:&crate::restic::StandardFormatProof)->Result<()>{
- proof.require(config)?;
+ config:&crate::remote_store::Config,password:&str)->Result<()>{
  let workspace=crate::model::Workspace::open(root,state)?;
  let (old,new)=restic_scopes(registry,profile,&workspace,config)?;
+ // Existing exact old scope, read-only, then authenticate while holding the
+ // owner. No state authority write until prior immutable repository ID agrees.
+ inspect_existing_bound_owner(&workspace,&old,ProcessorFamily::Restic,ProcessorFamily::Restic)?;
+ let proof=crate::restic::prove_standard_format(config,password)?;
+ proof.require_original_repository(&workspace,config)?;
+ registry.registered_family_owner(profile,&workspace,ProcessorFamily::Restic)?.verify_current()?;
  replace_restic_scope(&mut open_authority(&workspace,false)?,&old,&new)?;
  registry.registered_family_owner(profile,&workspace,ProcessorFamily::Restic)?.verify_current()?;Ok(())
 }

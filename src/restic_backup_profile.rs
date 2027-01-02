@@ -87,6 +87,17 @@ fn bind_backup_workspace(w:Workspace,config:&Config,password:&str,expected_repos
     };
     Ok(BackupProfileIdentity{repository:info.repository,destination,trust:trust.into(),version:info.version,compression:info.compression,repository_format:info.repository_format})
 }
+/// Existing durable backup trust is independent prior repository-ID evidence.
+/// Never create it for legacy migration or infer an ID from the destination.
+pub(super) fn verify_legacy_backup_binding(w:&Workspace,config:&Config,repository:&str,trust:Option<&str>)->Result<bool>{
+    let ledger=BackupLedger::open(&w.state)?;
+    let Some(prior)=ledger.current()? else{return Ok(false)};
+    let (_,destination)=freeze_backup_scope(config)?.context("prior backup TLS scope unavailable")?;
+    prior.verify_destination(&destination)?;
+    let bound=ledger.check_existing(&destination,trust.context("prior backup TLS trust unavailable")?)?;
+    ensure!(bound==prior,"prior backup trust binding changed");
+    bound.verify_repository(repository)?;Ok(true)
+}
 /// Read persistent binding before remote locks; legacy TLS and downgrades
 /// are rejected. All subsequent operations use this immutable Store.
 pub(super) fn ready_backup_store(w:&Workspace,config:&Config)->Result<(Config,Store,Option<BackupBinding>)>{

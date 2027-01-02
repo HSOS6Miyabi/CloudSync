@@ -164,23 +164,71 @@ pub(crate) fn require_restic_password(config:&Config,password:&str)->Result<()>{
 }
 /// A repository that has proven the standard Restic format. Only
 /// `prove_standard_format` creates it.
-pub struct StandardFormatProof{destination:String}
+pub struct StandardFormatProof{destination:String,repository:String,trust:Option<String>}
 impl StandardFormatProof{
     pub(crate) fn require(&self,config:&Config)->Result<()>{
         ensure!(config.require_restic_repository_format()?==crate::remote_store::ResticRepositoryFormat::ResticSha256
             &&config.destination_fingerprint()?==self.destination,"the format proof belongs to another repository");
+        ensure!(model::valid_hash(&self.repository),"authenticated Restic repository ID unavailable");
         Ok(())
     }
+    /// Old family rows identified a destination, not an immutable repository.
+    /// Only independent prior durable repository-ID evidence of this exact
+    /// locked workspace can authorize moving its existing registration scope.
+    pub(crate) fn require_original_repository(&self,w:&Workspace,config:&Config)->Result<()>{
+        self.require(config)?;w.require_exclusive_owner()?;w.verify()?;
+        let mut known=backup_profile::verify_legacy_backup_binding(w,config,&self.repository,self.trust.as_deref())?;
+        let path=w.state.join("restic-workspace.db");
+        match fs::symlink_metadata(&path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+            Ok(_)=>{
+                use rusqlite::OptionalExtension;
+                // Existing root-bound index only. Never initialize, repair or
+                // infer an old mounted repository from current remote data.
+                let db=crate::index::Index::open_shared_readonly(&path,w)?;
+                let binding=db.with_shared_snapshot(w,|index|{
+                    ensure!(!index.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('restic_refresh_pending','restic_publish_pending'))",[],|r|r.get::<_,bool>(0))?,"previous Restic mount has unresolved evidence");
+                    let read=|key:&str|->Result<Option<String>>{Ok(index.db.query_row("SELECT value FROM meta WHERE key=?1",[key],|r|r.get(0)).optional()?)};
+                    let raw=read("restic_binding")?;let trust=read("restic_ca_trust")?;
+                    let Some(raw)=raw else{ensure!(trust.is_none(),"legacy mounted trust has no repository binding");return Ok(None)};
+                    let (repository,label):(String,String)=serde_json::from_str(&raw)?;
+                    ensure!(model::valid_hash(&repository)&&!label.is_empty()&&label.len()<=256
+                        &&serde_json::to_string(&(&repository,&label))?==raw,"invalid durable prior mounted repository binding");
+                    ensure!(trust.as_deref()==self.trust.as_deref(),"prior mounted repository trust differs; explicit revalidation required");
+                    Ok(Some(repository))
+                })?;
+                if let Some(prior)=binding{ensure!(prior==self.repository,"legacy mounted repository ID changed");known=true;}
+            }
+        }
+        ensure!(known,"legacy registered Restic repository ID is unproven; retain prior registration and establish its original identity explicitly (a new workspace may be connected separately)");
+        w.verify()?;Ok(())
+    }
+}
+/// Persist the exact authenticated mounted repository ID using the existing
+/// root-bound Index transaction. Registration repair never creates this row.
+/// Ordinary mounted startup already writes the same fields.
+pub(crate) fn persist_mounted_repository_binding(db:&crate::index::Index,repository:&str,label:&str,trust:Option<(&str,bool)>,previous_binding:Option<&str>)->Result<()>{
+    let binding=serde_json::to_string(&(repository,label))?;
+    ensure!(previous_binding.is_none_or(|v|v==binding),"workspace belongs to a different repository or label");
+    let recorded=db.db.unchecked_transaction()?;
+    recorded.execute("INSERT OR IGNORE INTO meta VALUES('restic_binding',?1)",[binding])?;
+    if let Some((marker,_))=trust{recorded.execute("INSERT OR IGNORE INTO meta VALUES('restic_ca_trust',?1)",[marker])?;}
+    recorded.commit()?;Ok(())
 }
 /// Opens an existing repository with the standard engine, read-only and before
 /// any lock. Its authenticated configuration names every other format, and the
 /// engine refuses those, so success is the proof. Nothing is created.
 pub fn prove_standard_format(config:&Config,password:&str)->Result<StandardFormatProof>{
     require_restic_password(config,password)?;
-    let proof=StandardFormatProof{destination:config.destination_fingerprint()?};
-    proof.require(config)?;
-    backup_identity_read(config,&config.open()?,password)?;
-    Ok(proof)
+    ensure!(config.require_restic_repository_format()?==crate::remote_store::ResticRepositoryFormat::ResticSha256,"standard Restic format required; no fallback");
+    let destination=config.destination_fingerprint()?;
+    let proof=crate::remote_store::inspect_existing_store(config,|store|{
+        let repository=backup_identity_read(config,store,password)?;
+        let trust=store.tls_trust_binding().map(|(marker,_)|marker.to_owned());
+        Ok(StandardFormatProof{destination,repository,trust})
+    })?;
+    proof.require(config)?;Ok(proof)
 }
 /// CLI workspace admission is distinct from authenticated standalone
 /// repository administration. The existing proof is read-only; a writer must
@@ -200,9 +248,8 @@ impl RegisteredWorkspaceRoute{
     /// repository has to prove it here, even if the configuration names it.
     fn record_proven_format(registry:&crate::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<()>{
         if !crate::processor_family_gate::restic_scope_lacks_format(registry,profile,root,state,config)?{return Ok(())}
-        let proof=prove_standard_format(config,password)
-            .context("this workspace was registered without a repository format, and the repository did not confirm the standard one; nothing was changed")?;
-        crate::processor_family_gate::add_proven_format_to_restic_scope(registry,profile,root,state,config,&proof)
+        crate::processor_family_gate::add_proven_format_to_restic_scope(registry,profile,root,state,config,password)
+            .context("legacy Restic registration migration requires the actual original repository ID and authenticated standard format; no scope changed on failed proof")
     }
     pub(super) fn open(self,config:&Config,password:&str)->Result<Workspace>{
         Ok(self.open_verified(config,password)?.0)
@@ -1648,12 +1695,22 @@ mod format_proof_tests{
     fn only_the_repository_proves_the_standard_format()->Result<()>{
         let d=tempfile::tempdir()?;let repository=d.path().join("standard");let standard=config(&repository)?;
         init(&standard,PASSWORD)?;
+        // Hold a real exclusive operation lock. The legacy authentication is
+        // not an ordinary snapshot session and must not attempt a shared lock.
+        let held=repository_lock(&Store::Local(repository.canonicalize()?),"operation.lock",true)?.context("actual local test lock")?;
         let before=names(&repository)?;
+        let locks=repository.join("locks");
+        let lock_mtime=fs::metadata(&locks)?.modified()?;
         prove_standard_format(&standard,PASSWORD)?.require(&standard)?;
         assert!(prove_standard_format(&standard,"another password").is_err());
         assert_eq!(names(&repository)?,before);
+        assert_eq!(fs::metadata(&locks)?.modified()?,lock_mtime,"format proof must not create/remove a native repository lock");
+        drop(held);
         let private=d.path().join("private");private_repository(&private)?;
         let empty=d.path().join("empty");fs::create_dir(&empty)?;
+        let missing=d.path().join("absent-parent").join("repository");
+        assert!(prove_standard_format(&config(&missing)?,PASSWORD).is_err());
+        assert!(!missing.parent().unwrap().exists(),"legacy proof must not create an absent Local storage root");
         for path in [&private,&empty]{
             let before=names(path)?;
             assert!(prove_standard_format(&config(path)?,PASSWORD).is_err());
@@ -1673,11 +1730,41 @@ mod format_proof_tests{
         gate::forget_restic_format(&registry,"old",&w,&storage)?;drop(w);
         let lacks=||gate::restic_scope_lacks_format(&registry,"old",&root,&state,&storage);
         assert!(lacks()?);
+        // Ordinary old Local backup rows did not persist a repository ID.
+        let before=names(&repository)?;
+        assert!(route(&storage,PASSWORD,false).is_err());assert!(lacks()?);
+        assert_eq!(names(&repository)?,before);
+        // A previously mounted workspace uses the actual authenticated A ID
+        // and the same root-bound durable Index binding writer as production.
+        let original=prove_standard_format(&storage,PASSWORD)?.repository;
+        {
+            let w=Workspace::open(&root,&state)?;
+            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            persist_mounted_repository_binding(&db,&original,"old",None,None)?;
+        }
         // Another password, repository or format leaves the registration as it is.
         assert!(route(&storage,"another password",false).is_err());
         let other=config(&base.join("other"))?;init(&other,PASSWORD)?;
         assert!(route(&other,PASSWORD,false).is_err());
-        let kept=base.join("kept");fs::rename(&repository,&kept)?;private_repository(&repository)?;
+        let kept=base.join("kept");fs::rename(&repository,&kept)?;
+        // Same address, same password, same standard format: different actual
+        // authenticated repository identity. Must not migrate the scope.
+        init(&storage,PASSWORD)?;
+        let foreign=prove_standard_format(&storage,PASSWORD)?.repository;
+        assert_ne!(foreign,original);
+        let snapshot=|dir:&Path|->Result<Vec<(PathBuf,Option<String>)>>{
+            names(dir)?.into_iter().map(|p|Ok((p.clone(),if p.is_file(){Some(model::digest(&fs::read(&p)?))}else{None}))).collect()
+        };
+        let prior_row=||->Result<(Vec<u8>,String,String)>{
+            let conn=rusqlite::Connection::open_with_flags(state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Ok(conn.query_row("SELECT owner,owner_b3,family FROM processor_family_binding WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        };
+        let before=snapshot(&repository)?;let original_row=prior_row()?;
+        let error=route(&storage,PASSWORD,false).err().context("foreign standard repository accepted")?;
+        assert!(format!("{error:#}").contains("legacy mounted repository ID changed"));
+        assert!(lacks()?);assert_eq!(snapshot(&repository)?,before);assert_eq!(prior_row()?,original_row);
+        fs::rename(&repository,base.join("foreign-standard"))?;
+        private_repository(&repository)?;
         assert!(route(&storage,PASSWORD,false).is_err());
         assert!(lacks()?);
         fs::rename(&repository,base.join("private"))?;fs::rename(&kept,&repository)?;
@@ -1686,6 +1773,60 @@ mod format_proof_tests{
         assert!(!lacks()?);
         route(&storage,PASSWORD,false)?.open(&storage,PASSWORD)?;
         assert!(route(&other,PASSWORD,false).is_err());Ok(())
+    }
+    #[test]
+    fn legacy_upgrade_rejects_unresolved_evidence_and_missing_local_root()->Result<()>{
+        let d=tempfile::tempdir()?;let base=d.path().canonicalize()?;
+        let (root,state,repository)=(base.join("files"),base.join("index"),base.join("repository"));
+        fs::create_dir(&root)?;fs::write(root.join("a.txt"),b"kept")?;
+        let storage=config(&repository)?;init(&storage,PASSWORD)?;
+        let original=prove_standard_format(&storage,PASSWORD)?.repository;
+        // Private / unset format configs are rejected directly without mutation.
+        let mut native_cfg=storage.clone();
+        native_cfg.restic_repository_format=Some(crate::remote_store::ResticRepositoryFormat::NativeBlake3);
+        assert!(prove_standard_format(&native_cfg,PASSWORD).is_err());
+        let mut unset_cfg=storage.clone();unset_cfg.restic_repository_format=None;
+        assert!(prove_standard_format(&unset_cfg,PASSWORD).is_err());
+        // Register workspace, persist durable mounted binding, then regress to legacy scope.
+        let registry=Registry::owned_fixture(&d)?;
+        let route=|cfg:&Config,pw:&str,enroll|RegisteredWorkspaceRoute::preflight_in(registry.clone(),"old",&root,&state,cfg,pw,false,enroll);
+        let w=route(&storage,PASSWORD,true)?.open(&storage,PASSWORD)?;
+        {
+            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            persist_mounted_repository_binding(&db,&original,"old",None,None)?;
+        }
+        gate::forget_restic_format(&registry,"old",&w,&storage)?;drop(w);
+        let lacks=||gate::restic_scope_lacks_format(&registry,"old",&root,&state,&storage);
+        let prior_row=||->Result<(Vec<u8>,String,String)>{
+            let conn=rusqlite::Connection::open_with_flags(state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Ok(conn.query_row("SELECT owner,owner_b3,family FROM processor_family_binding WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        };
+        let original_row=prior_row()?;
+        // Unresolved mount receipt (`restic_publish_pending`) must block migration without touching authority.
+        {
+            let w=Workspace::open(&root,&state)?;
+            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            db.db.execute("INSERT OR REPLACE INTO meta VALUES('restic_publish_pending','unknown-receipt')",[])?;
+        }
+        let err=route(&storage,PASSWORD,false).err().context("unresolved mount receipt accepted")?;
+        assert!(format!("{err:#}").contains("previous Restic mount has unresolved evidence"));
+        assert!(lacks()?);assert_eq!(prior_row()?,original_row);
+        // Clear unresolved receipt, then verify missing Local root refuses without creating directory.
+        {
+            let w=Workspace::open(&root,&state)?;
+            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            db.db.execute("DELETE FROM meta WHERE key='restic_publish_pending'",[])?;
+        }
+        let kept=base.join("kept");fs::rename(&repository,&kept)?;
+        assert!(!repository.exists());
+        assert!(route(&storage,PASSWORD,false).is_err());
+        assert!(!repository.exists(),"legacy upgrade must not recreate absent Local root");
+        assert!(lacks()?);assert_eq!(prior_row()?,original_row);
+        // Restore original repository A: migration succeeds and reopens cleanly.
+        fs::rename(&kept,&repository)?;
+        let w=route(&storage,PASSWORD,false)?.open(&storage,PASSWORD)?;drop(w);
+        assert!(!lacks()?);
+        route(&storage,PASSWORD,false)?.open(&storage,PASSWORD)?;Ok(())
     }
 }
 

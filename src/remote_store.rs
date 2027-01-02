@@ -25,6 +25,48 @@ pub trait OpenStore{
 impl OpenStore for Config{
     fn open(&self)->Result<Store>{open_store(self,false,true,None)}
 }
+/// Existing destination inspection only. The normal Store opener may create
+/// a missing Local root; an authority proof must never perform that creation.
+/// Keep ordinary Windows ancestor handles during the read. On Unix reobserve
+/// the actual held directory identities after the read; this is not a writer
+/// lease or a claim that external namespace writers are excluded.
+pub(crate) fn inspect_existing_store<T>(config:&Config,inspect:impl FnOnce(&Store)->Result<T>)->Result<T>{
+    config.validate_processor_family()?;
+    if config.backend!="local"{return inspect(&config.open()?)}
+    let value=if let Some(reference)=config.credentials.get("root"){
+        std::env::var(reference).context("missing configured Local root")?
+    }else{config.options.get("root").context("local storage requires root")?.clone()};
+    let root=PathBuf::from(value);
+    ensure!(root.is_absolute()&&!root.components().any(|c|matches!(c,std::path::Component::ParentDir)),"existing Local proof requires an absolute ordinary path");
+    let ancestors=root.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
+    ensure!(!ancestors.is_empty()&&ancestors.len()<=128,"existing Local root ancestry unavailable");
+    #[cfg(windows)]
+    let leases=ancestors.iter().rev().map(|p|crate::model::ordinary_directory_lease(p)).collect::<Result<Vec<_>>>()?;
+    #[cfg(unix)]
+    let leases={
+        use std::os::unix::fs::OpenOptionsExt;
+        ancestors.iter().rev().map(|p|Ok(fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC).open(p)?)).collect::<Result<Vec<_>>>()?
+    };
+    #[cfg(not(any(windows,unix)))]
+    anyhow::bail!("existing Local root proof unavailable on this platform");
+    #[cfg(any(windows,unix))]{
+        let verify=||->Result<()>{
+            for (path,held) in ancestors.iter().rev().zip(&leases){
+                #[cfg(windows)]
+                ensure!(crate::model::ordinary_directory_full_identity_handle(held)?==crate::model::ordinary_directory_full_identity(path)?,"existing Local directory identity changed");
+                #[cfg(unix)]{
+                    use std::os::unix::fs::MetadataExt;
+                    let a=held.metadata()?;let b=fs::symlink_metadata(path)?;
+                    ensure!(a.is_dir()&&b.is_dir()&&a.dev()==b.dev()&&a.ino()==b.ino(),"existing Local directory identity changed");
+                }
+            }
+            Ok(())
+        };
+        verify()?;
+        let result=inspect(&Store::Local(root.canonicalize()?))?;
+        verify()?;Ok(result)
+    }
+}
 pub(crate) trait OpenDirectStore{
     fn open_direct(&self)->Result<Store>;
     fn reopen_sftp_direct(&self,previous:&Store)->Result<Store>;

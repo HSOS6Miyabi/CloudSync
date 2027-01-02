@@ -189,12 +189,7 @@ impl Mounted{
                 UPDATE restic_statistics SET files=files+(NEW.kind='file')-(OLD.kind='file'),
                 bytes=bytes+CASE WHEN NEW.kind='file' THEN CAST(json_extract(NEW.reference,'$.size') AS INTEGER) ELSE 0 END-CASE WHEN OLD.kind='file' THEN CAST(json_extract(OLD.reference,'$.size') AS INTEGER) ELSE 0 END WHERE id=1;END;")?;
         crate::backup_changes::initialize(&db)?;
-        let binding=serde_json::to_string(&(&repository,label))?;
-        ensure!(previous_binding.as_deref().is_none_or(|v|v==binding),"workspace belongs to a different repository or label");
-        let recorded=db.db.unchecked_transaction()?;
-        recorded.execute("INSERT OR IGNORE INTO meta VALUES('restic_binding',?1)",[binding])?;
-        if let Some((marker,_))=trust{recorded.execute("INSERT OR IGNORE INTO meta VALUES('restic_ca_trust',?1)",[marker])?;}
-        recorded.commit()?;
+        restic::persist_mounted_repository_binding(&db,&repository,label,trust,previous_binding.as_deref())?;
         let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
         let provider=ResticCloud::start_with_pause_hydration(&w.root,session.clone(),initial)?;
         Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository,pause_hydration,registered_family,pending_cloud_transition,startup_attach_deferred:std::sync::atomic::AtomicBool::new(false)})

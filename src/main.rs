@@ -811,6 +811,8 @@ enum ResticCommand{
     /// Recover abandoned CloudSync locks after stopping every repository client.
     Unlock{#[arg(long)]all_clients_stopped:bool},
     Snapshots,
+    /// Read-only authentication of a legacy existing standard repository format.
+    ProveFormat,
     Tree{#[arg(long,default_value="latest")]snapshot:String,#[arg(long,default_value="")]path:String},
     History{#[arg(long)]path:String,#[arg(long)]label:Option<String>},
     Export{#[arg(long)]snapshot:String,#[arg(long)]path:String,#[arg(long)]output:PathBuf},
@@ -1229,6 +1231,14 @@ fn run()->Result<()>{
         ensure!(!prove||!matches!(command,ResticCommand::Init),
             "a new repository needs \"restic_repository_format\" in the storage configuration, \"restic_sha256\" for the format of the official Restic tools");
         let password=restic_native_password()?;
+        if matches!(command,ResticCommand::ProveFormat){
+            ensure!(prove&&!a.enroll_processor_family&&a.processor_family.as_deref()==Some("restic"),
+                "format proof requires an existing legacy Restic configuration without a recorded format; no enrollment");
+            cloudsync::restic::prove_standard_format(&config,&password)?;
+            // Exactly one authenticated existing-config read; no snapshot list,
+            // operation/native lock, family migration or repository mutation.
+            println!("restic_sha256");return Ok(())
+        }
         if prove{
             cloudsync::restic::prove_standard_format(&config,&password).context(
                 "the storage configuration names no \"restic_repository_format\", and the repository did not confirm the standard one; nothing was changed")?;
@@ -2040,6 +2050,7 @@ fn run()->Result<()>{
             config.require_processor_family(ProcessorFamily::Restic)?;
             let password=native_restic_secret.as_ref().ok_or_else(||anyhow::anyhow!("native Restic password admission absent"))?.as_str();
             match command{
+                ResticCommand::ProveFormat=>unreachable!("legacy format proof handled before repository administration"),
                 ResticCommand::Init=>r::init(&config,&password),
                 ResticCommand::Unlock{all_clients_stopped}=>r::unlock(&config,&password,all_clients_stopped),
                 ResticCommand::Snapshots=>{println!("{}",serde_json::to_string(&r::snapshots(&config,&password)?)?);Ok(())}
