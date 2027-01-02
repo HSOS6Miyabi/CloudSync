@@ -1883,8 +1883,8 @@ impl Server{
                 stage:format!("native-replacement-v3-{}",m.id),backup:intent.history_leaf_for_projection().into()},mutation:Some(m.clone())};
             crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             db.prepare_server_replacement(&p,&intent)?;
-            let (_,observed)=server_replacement_stage::settle(&self.w,&m.id,&m.path,&intent)?;
-            let entry=db.finish(&p,observed,&self.w)?;
+            server_replacement_stage::settle(&self.w,&m.id,&m.path,&intent)?;
+            let entry=db.finish_server_replacement(&p,&self.w)?;
             // Only a positively projected exact receipt may release the
             // metadata. The journal owns native identity; never unlink by name.
             db.settle_server_replacement_projection(&self.w,&m)?;
@@ -4309,7 +4309,8 @@ fn server_unix_single_stage_real_512mib_new_inode_without_publish_copy()->Result
 #[test]
 fn server_unix_single_stage_real_restart_before_and_after_rename_and_foreign_hold()->Result<()>{
     use std::os::unix::fs::{MetadataExt,PermissionsExt};
-    for mode in [0,1,2]{
+    use server_single_stage::{arm_test_unix_create_cut,TestUnixCreateCut};
+    for mode in [0,1,2,3,4,5]{
         let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root)?;
         fs::set_permissions(&root,fs::Permissions::from_mode(0o755))?;
@@ -4326,6 +4327,20 @@ fn server_unix_single_stage_real_restart_before_and_after_rename_and_foreign_hol
             crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             db.prepare_server_create(&p,&intent)?;
             if mode==1{server_single_stage::apply_new_create(&server.w,&p,&intent)?;}
+            if mode>=3{
+                // Dispatch the real same-volume rename then stop before either
+                // parent fsync. Not a power-loss simulation or durability claim.
+                arm_test_unix_create_cut(TestUnixCreateCut::AfterRename);
+                let error=server_single_stage::apply_new_create(&server.w,&p,&intent).unwrap_err();
+                assert!(format!("{error:#}").contains("fixture simulated interruption"));
+                assert!(!stage.exists()&&fs::metadata(&target)?.ino()==native.ino());
+                assert!(db.receipt(&u.mutation)?.is_none()&&db.pending()?.is_some());
+                if mode==4{fs::write(&target,b"other bytes")?;}
+                if mode==5{
+                    fs::rename(&target,root.join("kept-original"))?;
+                    fs::write(&target,b"owned bytes")?;
+                }
+            }
             if mode==2{
                 fs::write(&target,b"owned bytes")?;
                 assert!(server_single_stage::apply_new_create(&server.w,&p,&intent).is_err());
@@ -4335,6 +4350,29 @@ fn server_unix_single_stage_real_restart_before_and_after_rename_and_foreign_hol
             }
         }
         drop(server);
+        if mode>=3{
+            if mode==3{
+                arm_test_unix_create_cut(TestUnixCreateCut::BeforeRecoveryTargetSync);
+                let error=Server::open(&root,&state,"owned-unix-single-stage-restart".into()).err().context("recovery unexpectedly acknowledged unsynced target")?;
+                assert!(format!("{error:#}").contains("fixture simulated interruption"));
+            }else{
+                assert!(Server::open(&root,&state,"owned-unix-single-stage-restart".into()).is_err());
+            }
+            // Read only actual durable index state after failed reopen. No
+            // receipt may authorize a later mutation or clean retained names.
+            let db=rusqlite::Connection::open_with_flags(state.join("index.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM receipts WHERE id=?1)",[&u.mutation.id],|r|r.get::<_,bool>(0))?);
+            assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='pending')",[],|r|r.get::<_,bool>(0))?);
+            drop(db);
+            assert!(!stage.exists());
+            if mode==4{assert_eq!(fs::read(&target)?,b"other bytes");assert_eq!(fs::metadata(&target)?.ino(),native.ino());continue;}
+            if mode==5{
+                assert_eq!(fs::read(&target)?,b"owned bytes");assert_ne!(fs::metadata(&target)?.ino(),native.ino());
+                assert_eq!(fs::metadata(root.join("kept-original"))?.ino(),native.ino());continue;
+            }
+            // Mode 3 now retries normally: both real held directory syncs
+            // and actual final B3/identity must precede a durable receipt.
+        }
         if mode==2{
             assert!(Server::open(&root,&state,"owned-unix-single-stage-restart".into()).is_err());
             assert_eq!(fs::read(&stage)?,b"owned bytes");assert_eq!(fs::read(&target)?,b"owned bytes");

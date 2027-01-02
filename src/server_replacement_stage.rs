@@ -6,7 +6,7 @@
 use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{io::{Read,Write},path::PathBuf};
-use crate::{model::{self,Workspace,Entry,Chunk,Manifest},native_replacement::{NativeReplacementReservation,NativeBoundCandidate,NativeReplacementIntent,NativeReplacementReceipt},native_replacement_journal::{ReplacementJournal,Phase}};
+use crate::{model::{self,Workspace,Entry,Chunk,Manifest},native_replacement::{NativeReplacementReservation,NativeBoundCandidate,NativeReplacementIntent,NativeReplacementReceipt,NativeReplacementProjectionHold},native_replacement_journal::{ReplacementJournal,Phase}};
 use super::{Upload,server_upload_state::StageOwner};
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -224,30 +224,30 @@ impl BoundStage{
 }
 /// Reopen actual durable prepared/advanced intent; no filesystem mutation
 /// before caller also qualifies its typed Index pending predecessor.
-pub(super) fn settle(w:&Workspace,op:&str,target:&str,intent:&NativeReplacementIntent)->Result<(NativeReplacementReceipt,Entry)>{
+pub(super) fn settle(w:&Workspace,op:&str,target:&str,intent:&NativeReplacementIntent)->Result<NativeReplacementReceipt>{
     let mut journal=journal(w,false)?;
     let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
     ensure!(&record.intent==intent,"Server replacement durable intent differs");
-    let receipt=intent.recover(&mut journal,&||owner(w),&mut |_|Ok(()))?;
-    let entry=intent.verify_visible_entry(&receipt,w,&||owner(w))?;
-    Ok((receipt,entry))
+    // A phase7 receipt is historical positive physical evidence, NOT a
+    // current Entry. The Index transaction obtains one actual held readback.
+    intent.recover(&mut journal,&||owner(w),&mut |_|Ok(()))
 }
 pub(crate) fn hold_index_projection(w:&Workspace,p:&crate::index::Pending,
-    intent:&NativeReplacementIntent,entry:&Entry)->Result<(NativeReplacementReceipt,(std::fs::File,std::fs::File))>{
+    intent:&NativeReplacementIntent)->Result<(NativeReplacementReceipt,NativeReplacementProjectionHold)>{
     let m=p.mutation.as_ref().context("Server replacement mutation absent")?;
     intent.validate_projection(&m.id,&m.path,&p.apply.backup,&p.apply.old,&p.apply.new)?;
     let journal=journal(w,false)?;
     let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&m.id,&m.path)?;
     ensure!(&record.intent==intent&&record.phase==Phase::Committed,"Server replacement not committed for Index projection");
     let receipt=record.receipt.context("Server native replacement receipt absent")?;
-    let lease=intent.hold_projection(&receipt,w,&p.apply.old,&p.apply.new,entry,&||owner(w))?;
+    let lease=intent.hold_projection_current(&receipt,w,&p.apply.old,&p.apply.new,&||owner(w))?;
     Ok((receipt,lease))
 }
-pub(crate) fn recover_pending(w:&Workspace,p:&crate::index::Pending,intent:&NativeReplacementIntent)->Result<Entry>{
+pub(crate) fn recover_pending(w:&Workspace,p:&crate::index::Pending,intent:&NativeReplacementIntent)->Result<()>{
     let m=p.mutation.as_ref().context("Server replacement mutation absent")?;
     intent.validate_projection(&m.id,&m.path,&p.apply.backup,&p.apply.old,&p.apply.new)?;
-    let (_,entry)=settle(w,&m.id,&m.path,intent)?;
-    Ok(entry)
+    settle(w,&m.id,&m.path,intent)?;
+    Ok(())
 }
 /// Positive derivative evidence only. Retry is a metadata settlement, never
 /// a second native publication. The native receipt must still exist.
@@ -304,7 +304,9 @@ fn server_replacement_adapter_resumes_actual_same_stage_and_retires_old_inode()-
     assert_eq!(stage.chunk(&upload.manifest.chunks[0])?,&bytes[..5]);
     stage.write_chunk(&w,&upload.manifest.chunks[1],&bytes[5..])?;
     let intent=stage.seal(&w,&upload.manifest)?;
-    let(receipt,entry)=settle(&w,&upload.mutation.id,&upload.mutation.path,&intent)?;
+    let receipt=settle(&w,&upload.mutation.id,&upload.mutation.path,&intent)?;
+    // Explicit fixture readback, not a production intermediate Entry.
+    let entry=intent.verify_visible_entry(&receipt,&w,&||owner(&w))?;
     assert_eq!(entry.hash,upload.manifest.hash);
     assert_eq!(crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(&active)?)?,first.physical);
     assert_eq!(crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(w.work.join(history))?)?,old_id);
@@ -345,5 +347,67 @@ fn expired_server_replacement_discards_only_exact_unpublished_native_stage()->Re
     assert!(discard_expired(&w,&u,&descriptor,&owner).is_err());
     assert_eq!(std::fs::read(&path)?,b"foreign");assert!(unrelated.exists());
     assert_eq!(operation_phase(&w,&u.mutation.id,&u.mutation.path)?,Some(-1));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn server_native_projection_reuses_receipt_without_intermediate_scan_and_holds_real_bytes()->Result<()>{
+    use crate::index::{Index,Mutation,Pending};
+    for (changed,reopen_index) in [(false,false),(true,false),(false,true),(true,true)]{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        std::fs::create_dir(&root)?;
+        let w=Workspace::open(&root,&state)?;
+        let target=w.root.join("file.bin");
+        std::fs::write(&target,b"old")?;
+        let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+        db.observe_filesystem(&w,true)?;
+        let old=db.entry("file.bin")?;
+        let bytes=b"new";
+        let manifest=Manifest{size:3,hash:model::digest(bytes),chunks:vec![Chunk{offset:0,len:3,hash:model::digest(bytes)}]};
+        let mutation=Mutation{id:model::digest(b"owned replacement projection fixture"),path:"file.bin".into(),epoch:db.epoch()?,basis:old.revision,entry:manifest.entry()};
+        let upload=Upload{mutation:mutation.clone(),manifest};
+        let descriptor=model::digest(&serde_json::to_vec(&upload)?);
+        let stage=BoundStage::open(&w,&upload,&descriptor,&old,true)?;
+        stage.resize(&w,3)?;stage.write_chunk(&w,&upload.manifest.chunks[0],bytes)?;
+        let intent=stage.seal(&w,&upload.manifest)?;
+        let p=Pending{apply:model::Apply{path:"file.bin".into(),old:old.clone(),new:mutation.entry.clone(),stage:format!("native-replacement-v3-{}",mutation.id),backup:intent.history_leaf_for_projection().into()},mutation:Some(mutation.clone())};
+        crate::catalog::store(&db.db,std::slice::from_ref(&upload.manifest))?;
+        db.prepare_server_replacement(&p,&intent)?;
+        w.take_files_read();
+        settle(&w,&mutation.id,"file.bin",&intent)?;
+        assert_eq!(w.take_files_read(),0,"phase7 must not add an intermediate full workspace inspection");
+        let archive=w.work.join(intent.history_leaf_for_projection());
+        let native_id=|path:&std::path::Path|crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(path)?);
+        let (visible_id,archive_id)=(native_id(&target)?,native_id(&archive)?);
+        if changed{std::fs::write(&target,b"bad")?;}
+        assert_eq!(operation_phase(&w,&mutation.id,"file.bin")?,Some(Phase::Committed as i64));
+        let result=if reopen_index{
+            // Actual persistent Index reopen at the phase7/8 cut point.
+            // The native operation must not be dispatched a second time.
+            drop(db);db=Index::open(&w.state.join("index.db"),&w.root)?;
+            w.take_files_read();
+            let recovered=db.recover(&w).and_then(|_|db.entry("file.bin"));
+            assert_eq!(w.take_files_read(),0,"recovery must not add an intermediate scanner read");
+            recovered
+        }else{db.finish_server_replacement(&p,&w)};
+        if changed{
+            assert!(result.is_err(),"phase7 receipt cannot authorize changed actual visible bytes");
+            assert!(db.receipt(&mutation)?.is_none());
+            assert!(db.pending()?.is_some());
+            assert_eq!(operation_phase(&w,&mutation.id,"file.bin")?,Some(Phase::Committed as i64));
+            assert_eq!(std::fs::read(&target)?,b"bad");
+        }else{
+            let entry=result?;
+            assert_eq!(entry.hash,upload.manifest.hash);
+            let actual=w.inspect("file.bin",None,true)?;
+            assert_eq!((&entry.file_key,entry.modified),(&actual.file_key,actual.modified));
+            assert_eq!(db.receipt(&mutation)?,Some(entry.wire()));
+            assert!(db.pending()?.is_none());
+            assert_eq!(operation_phase(&w,&mutation.id,"file.bin")?,Some(Phase::Projected as i64));
+        }
+        assert_eq!(std::fs::read(&archive)?,b"old");
+        assert_eq!((native_id(&target)?,native_id(&archive)?),(visible_id,archive_id));
+    }
     Ok(())
 }

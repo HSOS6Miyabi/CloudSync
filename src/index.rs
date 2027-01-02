@@ -1020,12 +1020,18 @@ impl Index{
             "pending journal delete CAS refused");Ok(())
     }
     pub(crate) fn finish_restore(&mut self,p:&Pending,e:Entry,w:&Workspace,q:&RestoreQuery)->Result<Entry>{
-        self.finish_pending(p,e,w,Some(q),None)
+        self.finish_pending(p,Some(e),w,Some(q),None)
     }
     pub fn finish(&mut self,p:&Pending,e:Entry,w:&Workspace)->Result<Entry>{
-        self.finish_pending(p,e,w,None,None)
+        self.finish_pending(p,Some(e),w,None,None)
     }
-    fn finish_pending(&mut self,p:&Pending,e:Entry,w:&Workspace,q:Option<&RestoreQuery>,expected_raw:Option<&str>)->Result<Entry>{
+    /// Native replacement has no intermediate observed Entry. Its current
+    /// metadata and B3 are derived only by the final protected projection.
+    #[cfg(windows)]
+    pub(crate) fn finish_server_replacement(&mut self,p:&Pending,w:&Workspace)->Result<Entry>{
+        self.finish_pending(p,None,w,None,None)
+    }
+    fn finish_pending(&mut self,p:&Pending,e:Option<Entry>,w:&Workspace,q:Option<&RestoreQuery>,expected_raw:Option<&str>)->Result<Entry>{
         let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Read the durable exact typed identity in the same SQLite transaction
         // that publishes index/receipt changes. For recovery also preserve
@@ -1035,7 +1041,7 @@ impl Index{
         #[cfg(any(windows,target_os="linux",target_os="macos"))]
         let server_create_lease=match Self::pending_record(&t)?.context("pending journal missing before commit")?.1{
             PendingRecord::ServerCreate(v)=>{
-                Some(crate::server::server_single_stage::verify_new_create(w,p,&v.server_create_single_stage_v2.intent,&e)?)
+                Some(crate::server::server_single_stage::verify_new_create(w,p,&v.server_create_single_stage_v2.intent,e.as_ref().context("Server creation actual observation absent")?)?)
             }
             _=>None
         };
@@ -1043,10 +1049,17 @@ impl Index{
         let server_replacement=match Self::pending_record(&t)?.context("pending journal missing before commit")?.1{
             PendingRecord::ServerReplacement(tag)=>{
                 let v=tag.server_replacement_single_stage_v3;
-                Some((v.intent.clone(),crate::server::server_replacement_stage::hold_index_projection(w,p,&v.intent,&e)?))
+                Some((v.intent.clone(),crate::server::server_replacement_stage::hold_index_projection(w,p,&v.intent)?))
             }
             _=>None
         };
+        #[cfg(windows)]
+        let e=if let Some((_,(_,hold)))=&server_replacement{
+            ensure!(e.is_none(),"native replacement requires actual held projection, not an intermediate observation");
+            hold.current().clone()
+        }else{e.context("ordinary publication actual observation absent")?};
+        #[cfg(not(windows))]
+        let e=e.context("ordinary publication actual observation absent")?;
         if let Some(q)=q{
             ensure!(e.same(&q.verify_pending(p)?.entry),"restored content differs before acknowledgement");
         }else if let Some(m)=&p.mutation{
@@ -1169,7 +1182,7 @@ impl Index{
                     ensure!(saved==raw,"v2 creation journal changed before recovery");
                     crate::server::server_single_stage::apply_new_create(w,&p,&v.intent)?;
                     t.commit()?;
-                    self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,None,Some(&raw))?;
+                    self.finish_pending(&p,Some(w.inspect(&p.apply.path,None,true)?),w,None,Some(&raw))?;
                     return Ok(())
                 }
                 #[cfg(windows)]
@@ -1179,9 +1192,9 @@ impl Index{
                     let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     let(saved,_)=Self::pending_binding_at_finish(&t,&p,None)?;
                     ensure!(saved==raw,"Server replacement pending changed before recovery");
-                    let entry=crate::server::server_replacement_stage::recover_pending(w,&p,&v.intent)?;
+                    crate::server::server_replacement_stage::recover_pending(w,&p,&v.intent)?;
                     t.commit()?;
-                    self.finish_pending(&p,entry,w,None,Some(&raw))?;
+                    self.finish_pending(&p,None,w,None,Some(&raw))?;
                     return Ok(())
                 }
                 other=>other
@@ -1289,7 +1302,7 @@ impl Index{
             // finish transaction, which independently rechecks exact raw
             // identity and content before acknowledging; no blind clearing.
             t.commit()?;
-            self.finish_pending(&p,w.inspect_apply_destination(&p.apply)?,w,restore.as_ref(),Some(&raw))?;
+            self.finish_pending(&p,Some(w.inspect_apply_destination(&p.apply)?),w,restore.as_ref(),Some(&raw))?;
             // A restarted native independent publication has no durable
             // physical identity for its stage. In particular apply's
             // already-visible fast path need not inspect that pathname.

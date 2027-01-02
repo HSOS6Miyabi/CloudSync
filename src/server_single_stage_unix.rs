@@ -145,18 +145,50 @@ pub(super) fn prepare_new_create(w:&Workspace,p:&Pending,manifest:&Manifest,expe
     ensure!(parents.target_file()?.is_none(),"Unix creation target appeared");
     Ok(intent)
 }
+#[cfg(test)]
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(super) enum TestUnixCreateCut{AfterRename,BeforeRecoveryTargetSync}
+#[cfg(test)]
+thread_local!{static TEST_UNIX_CREATE_CUT:std::cell::Cell<Option<TestUnixCreateCut>>=const{std::cell::Cell::new(None)};}
+#[cfg(test)]
+pub(super) fn arm_test_unix_create_cut(cut:TestUnixCreateCut){
+    TEST_UNIX_CREATE_CUT.with(|c|{assert!(c.replace(Some(cut)).is_none());});
+}
+#[cfg(test)]
+fn check_test_unix_create_cut(cut:TestUnixCreateCut)->Result<()>{
+    if TEST_UNIX_CREATE_CUT.with(|c|if c.get()==Some(cut){c.set(None);true}else{false}){
+        anyhow::bail!("owned fixture simulated interruption before Unix directory sync");
+    }
+    Ok(())
+}
 pub(crate) fn apply_new_create(w:&Workspace,p:&Pending,i:&NewCreateIntent)->Result<()>{
     i.validate(p)?;
     let parents=Parents::capture(w,&i.target,&i.upload_name())?;
     parents.check(w,i)?;
     match (parents.source_file()?,parents.target_file()?){
-        (None,Some(target))=>{require_source(&target,i)?;parents.check(w,i)?;return Ok(())}
+        (None,Some(target))=>{
+            // A visible exact inode is not evidence that a prior process
+            // completed both directory fsyncs. Recover only this verified
+            // moved file, and repeat durability before the Index receipt.
+            verify_body(&target,i)?;
+            target.sync_all()?;
+            parents.work.sync_all()?;
+            #[cfg(test)] check_test_unix_create_cut(TestUnixCreateCut::BeforeRecoveryTargetSync)?;
+            parents.destination()?.sync_all()?;
+            parents.check(w,i)?;
+            ensure!(parents.source_file()?.is_none(),"Unix source name unexpectedly recreated");
+            require_source(&target,i)?;
+            require_source(&parents.target_file()?.context("Unix recovered publication target absent")?,i)?;
+            // Index's actual final held content proof and receipt still follow.
+            Ok(())
+        }
         (Some(source),None)=>{
             verify_body(&source,i)?;source.sync_all()?;
             parents.check(w,i)?;
             require_source(&parents.source_file()?.context("Unix upload leaf lost")?,i)?;
             ensure!(parents.target_file()?.is_none(),"Unix destination occupied");
             cloudsync_base::rename::rename_no_replace_at(parents.work.as_raw_fd(),&parents.source,parents.destination()?.as_raw_fd(),&parents.target)?;
+            #[cfg(test)] check_test_unix_create_cut(TestUnixCreateCut::AfterRename)?;
             // A foreign source-name race is never acknowledged or deleted.
             // Directory sharing is not excluded by an advisory file lock.
             parents.work.sync_all()?;parents.destination()?.sync_all()?;

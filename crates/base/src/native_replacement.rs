@@ -635,13 +635,20 @@ pub fn recognize_target_parent_candidate(journal:&ReplacementJournal,w:&model::W
 /// Both exact native file generations remain held only through the short
 /// derived baseline/index commit. This is not an upload/source lock, and
 /// dropping it cannot remove either published file or archive.
-pub struct NativeDownloadProjectionHold{
-    previous:model::Entry,current:model::Entry,metadata:NativeDownloadProjection,
+pub struct NativeReplacementProjectionHold{
+    previous:model::Entry,current:model::Entry,
     _visible:File,_archive:File,
 }
-impl NativeDownloadProjectionHold{
+impl NativeReplacementProjectionHold{
     pub fn previous(&self)->&model::Entry{&self.previous}
     pub fn current(&self)->&model::Entry{&self.current}
+}
+pub struct NativeDownloadProjectionHold{
+    files:NativeReplacementProjectionHold,metadata:NativeDownloadProjection,
+}
+impl NativeDownloadProjectionHold{
+    pub fn previous(&self)->&model::Entry{self.files.previous()}
+    pub fn current(&self)->&model::Entry{self.files.current()}
     pub fn metadata(&self)->&NativeDownloadProjection{&self.metadata}
 }
 fn projection_readback(witness:&FileWitness,path:&Path,acl:&str)->Result<(File,model::Entry)>{
@@ -715,18 +722,25 @@ impl NativeReplacementIntent{
     /// short publication fence; no extra scan or pathname-only receipt.
     pub fn hold_download_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
         remote:&impl Serialize,owner:&dyn Fn()->Result<()>)->Result<NativeDownloadProjectionHold>{
-        w.require_exclusive_owner()?;
         ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
             &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
             &&receipt.old_history_leaf==self.history_leaf,"native download projection receipt differs");
         let (metadata,_,_)=self.download_projection_for_remote(remote)?;
+        let files=self.hold_projection_files(w,owner)?;
+        Ok(NativeDownloadProjectionHold{files,metadata:metadata.clone()})
+    }
+    /// One independent actual visible/archive readback at the projection
+    /// boundary, retaining the exact read-deny-write/delete handles until
+    /// the caller's derived index transaction has committed.
+    fn hold_projection_files(&self,w:&model::Workspace,owner:&dyn Fn()->Result<()>)->Result<NativeReplacementProjectionHold>{
+        w.require_exclusive_owner()?;
         let paths=self.paths(owner)?;
-        ensure!(self.root.path==utf8(&w.root)?&&self.work.path==utf8(&w.work)?,"native download projection owner differs");
+        ensure!(self.root.path==utf8(&w.root)?&&self.work.path==utf8(&w.work)?,"native replacement projection owner differs");
         let (visible,current)=projection_readback(&self.new,&paths.target,&self.new.acl)?;
         let(archive,previous)=projection_readback(&self.old,&paths.archive,&self.old_acl.archive_acl)?;
         security::history_acl_verify(&archive,&self.old_acl)?;
         self.paths(owner)?;w.verify()?;
-        Ok(NativeDownloadProjectionHold{previous,current,metadata:metadata.clone(),_visible:visible,_archive:archive})
+        Ok(NativeReplacementProjectionHold{previous,current,_visible:visible,_archive:archive})
     }
     fn paths(&self,owner:&dyn Fn()->Result<()>)->Result<ReplacementPaths>{
         owner()?;
@@ -815,22 +829,25 @@ impl NativeReplacementIntent{
     /// publication. No independent history copy or generic path recovery.
     pub fn hold_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
         old:&model::Entry,new:&model::Entry,observed:&model::Entry,owner:&dyn Fn()->Result<()>)->Result<(File,File)>{
+        let held=self.hold_projection_current(receipt,w,old,new,owner)?;
+        ensure!(observed.same(held.current())&&observed.file_key==held.current().file_key
+            &&observed.modified==held.current().modified,"replacement final observed generation differs");
+        Ok((held._visible,held._archive))
+    }
+    /// The only actual current entry is derived from the held final readback,
+    /// never from a historical phase7 receipt or an intermediate scan.
+    /// Caller must keep the opaque hold through its Index transaction.
+    pub fn hold_projection_current(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+        old:&model::Entry,new:&model::Entry,owner:&dyn Fn()->Result<()>)->Result<NativeReplacementProjectionHold>{
         ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
             &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
             &&receipt.old_history_leaf==self.history_leaf,"replacement projection receipt differs");
         self.validate_projection(&self.op,&self.target,&self.history_leaf,old,new)?;
-        let paths=self.paths(owner)?;
-        let active=w.hold_ordinary_publish_readback(&self.target,new,observed)?;
-        self.new.verify_handle(&active,&self.new.acl)?;
-        security::locked_path_matches(&active,&paths.target)?;
-        let archive=model::open_history_read(&paths.archive)?;
-        self.old.verify_handle(&archive,&self.old_acl.archive_acl)?;
-        security::locked_path_matches(&archive,&paths.archive)?;
-        security::history_acl_verify(&archive,&self.old_acl)?;
-        let measured=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&archive)?,&mut std::io::sink(),self.old.bytes)?;
-        ensure!(measured.size==self.old.bytes&&measured.digest==self.old.b3,"replacement archived generation differs");
-        self.paths(owner)?;
-        Ok((active,archive))
+        let held=self.hold_projection_files(w,owner)?;
+        ensure!(held.current().same(new)&&held.previous().same(old)
+            &&held.current().file_key==self.new.legacy_key&&held.previous().file_key==self.old.legacy_key,
+            "replacement actual projection differs");
+        Ok(held)
     }
     /// After native receipt commit, qualify actual final bytes/identity for
     /// the caller's derived index projection. A later user edit is never
