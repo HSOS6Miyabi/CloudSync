@@ -211,7 +211,26 @@ pub(crate) fn observe_history_inventory<T:HistoryTransport>(journal:&HistoryJour
  #[cfg(test)] history_read_meter::db();
  let(seq,records)=journal.archive_metadata_census(proof)?;
  #[cfg(test)] history_read_meter::transport();
- let actual=transport.list_complete(journal)?;ensure!(actual.len()==records.len(),"owned archive census count differs");
+ let actual=transport.list_complete(journal)?;
+ finish_owned_history_inventory(transport.scope(),transport.owner(),seq,records,actual,||journal.archive_metadata_census(proof))
+}
+/// Existing qualified local read-only owner borrows one SDK snapshot.
+/// The same complete native double census and exact record matcher is used;
+/// no writer/root creation or nested SQLite transaction, no payload read.
+#[cfg(windows)]
+pub(crate) fn observe_history_inventory_readonly(journal:&HistoryReadView<'_>,
+ transport:&crate::remote_history_transport::local::LocalHistoryTransport)->Result<HistoryInventory>{
+ ensure!(journal.scope()==transport.scope()&&journal.owner()==transport.owner(),"history readonly inventory owner/scope differs");
+ let proof=transport.root();
+ #[cfg(test)] history_read_meter::db();
+ let(seq,records)=journal.archive_metadata_census(proof)?;
+ #[cfg(test)] history_read_meter::transport();
+ let actual=transport.list_complete_readonly(journal)?;
+ finish_owned_history_inventory(transport.scope(),transport.owner(),seq,records,actual,||journal.archive_metadata_census(proof))
+}
+fn finish_owned_history_inventory(scope:[u8;32],owner:[u8;32],seq:u64,records:Vec<ArchivedVersion>,actual:Vec<HistoryObjectReceipt>,
+ again:impl FnOnce()->Result<(u64,Vec<ArchivedVersion>)>)->Result<HistoryInventory>{
+ ensure!(actual.len()==records.len(),"owned archive census count differs");
  let mut by_path=std::collections::BTreeMap::new();for item in &actual{item.validate()?;ensure!(by_path.insert(item.relative.as_str(),item).is_none(),"archive duplicate exact path")}
  for record in &records{let item=by_path.remove(record.archive_relative.as_str()).context("recorded archive missing")?;exact(item,&record.archive_relative,&record.object_id,&record.object_version,record.stored_bytes)?;}
  ensure!(by_path.is_empty(),"archive inventory changed during observation");
@@ -220,10 +239,10 @@ pub(crate) fn observe_history_inventory<T:HistoryTransport>(journal:&HistoryJour
  // vectors, not a third clone of every metadata record.
  drop(by_path);drop(actual);
  #[cfg(test)] history_read_meter::db();
- let(after_sequence,after_records)=journal.archive_metadata_census(proof)?;
+ let(after_sequence,after_records)=again()?;
  ensure!(after_sequence==seq&&after_records==records,"archive inventory changed during observation");
  drop(after_records);
- HistoryInventory::from_complete_observation(transport.scope(),transport.owner(),seq,records,true)
+ HistoryInventory::from_complete_observation(scope,owner,seq,records,true)
 }
 pub(crate) enum HistoryPurgeAction<'a>{AutomaticRetention{logical_id:[u8;32],max_versions:u32},ConfirmedRetention{max_versions:u32,preview:&'a PurgePreview,irreversible_confirmed:bool},ConfirmedAll{preview:&'a PurgePreview,irreversible_confirmed:bool}}
 /// Automatic cap targets the exact logical file that just settled. Avoid
