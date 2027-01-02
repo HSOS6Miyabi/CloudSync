@@ -30,10 +30,17 @@ impl RemoteAccess {
     }
 }
 
-pub fn unlock(config:&Config,all_clients_stopped:bool)->Result<()> {
-    require_restic_family(config)?;
+pub fn unlock(config:&Config,password:&str,all_clients_stopped:bool)->Result<()> {
+    require_restic_password(config,password)?;
     ensure!(all_clients_stopped,"--all-clients-stopped is required before removing repository locks");
     let store=config.open()?;
+    // Explicit maintenance still needs an authenticated matching repository
+    // format/identity before removing any coordination metadata.
+    backup_identity_read(config,&store,password)?;
+    unlock_store(store,all_clients_stopped)
+}
+fn unlock_store(store:Store,all_clients_stopped:bool)->Result<()> {
+    ensure!(all_clients_stopped,"--all-clients-stopped is required before removing repository locks");
     if matches!(store,Store::Local(_)) {
         let _access=operation_lock(&store,true)?;
         let _writer=store.lock("cloudsync/writer.lock")?;
@@ -88,7 +95,7 @@ mod tests {
         assert_eq!(error.to_string(),"repository has active or unrecovered readers");
         store.put_bytes(READER,b"reader")?;
         store.put_bytes(MAINTENANCE,b"maintenance")?;
-        unlock(&config,true)?;
+        unlock_store(store.clone(),true)?;
         assert!(store.list("cloudsync/readers")?.is_empty());
         assert!(store.stat(MAINTENANCE)?.is_none());
         RemoteAccess::acquire(&store,true)?.release()
@@ -107,7 +114,7 @@ mod tests {
             let store=config.open()?;
             for path in records{store.put_bytes(path,b"claim")?;}
             if dir{store.mkdir(unexpected)?;}else{store.put_bytes(unexpected,b"keep")?;}
-            let error=unlock(&config,true).unwrap_err();
+            let error=unlock_store(store.clone(),true).unwrap_err();
             for path in records{assert!(store.stat(path)?.is_some(),"unlock deleted {path}");}
             assert_eq!(error.to_string(),format!("unexpected repository access record: {unexpected}"));
             assert!(store.list("cloudsync/readers")?.iter().any(|p|p==unexpected));

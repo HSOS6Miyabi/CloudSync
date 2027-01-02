@@ -2021,7 +2021,7 @@ fn run()->Result<()>{
             let password=native_restic_secret.as_ref().ok_or_else(||anyhow::anyhow!("native Restic password admission absent"))?.as_str();
             match command{
                 ResticCommand::Init=>r::init(&config,&password),
-                ResticCommand::Unlock{all_clients_stopped}=>r::unlock(&config,all_clients_stopped),
+                ResticCommand::Unlock{all_clients_stopped}=>r::unlock(&config,&password,all_clients_stopped),
                 ResticCommand::Snapshots=>{println!("{}",serde_json::to_string(&r::snapshots(&config,&password)?)?);Ok(())}
                 ResticCommand::Tree{snapshot,path}=>r::Session::open(&config,&password,None)?.tree(&snapshot,&path,|v|{println!("{}",serde_json::to_string(&v)?);Ok(())}),
                 ResticCommand::History{path,label}=>{println!("{}",serde_json::to_string(&r::Session::open(&config,&password,None)?.history(&path,label.as_deref())?)?);Ok(())}

@@ -750,6 +750,20 @@ impl<S: Open> Repository<S> {
         &self.status.open_status().config
     }
 
+    /// Revalidate the actual authenticated config after acquiring the
+    /// operation lock. The config is not cacheable; no second KDF or payload
+    /// access. Reject an intervening format/repository/config replacement.
+    pub fn verify_current_config(&self)->RusticResult<()>{
+        let id=self.config_id()?.ok_or_else(||RusticError::new(ErrorKind::Configuration,
+            "Authenticated repository config disappeared"))?;
+        let current:ConfigFile=self.dbe().get_file(&id)?;
+        if current.repository_hash_algorithm()?!=self.hash_algorithm||&current!=self.config(){
+            return Err(RusticError::new(ErrorKind::Configuration,
+                "Repository configuration changed before operation admission"));
+        }
+        Ok(())
+    }
+
     /// Set the repository configuration
     pub(crate) fn set_config(&mut self, config: ConfigFile) {
         self.status.open_status_mut().config = config;

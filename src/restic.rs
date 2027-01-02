@@ -215,12 +215,9 @@ fn credentials(password:&str)->Result<Credentials>{
     ensure!(!password.is_empty(),"repository password must not be empty");
     Ok(Credentials::password(password))
 }
-pub fn init(config:&Config,password:&str)->Result<()>{
-    require_restic_password(config,password)?;
-    restic_lock::check_context()?;
-    let store=config.open()?;
-    let _lock=operation_lock(&store,true)?;
+fn require_empty_repository_destination(store:&Store)->Result<()>{
     let items=store.list("")?;
+    if items.is_empty(){return Ok(())}
     let empty=if matches!(&store,Store::Local(_)){
         items.iter().all(|p|p=="cloudsync")&&store.list("cloudsync")?.iter().all(|p|p=="cloudsync/operation.lock"||p=="cloudsync/writer.lock")
     }else{
@@ -228,7 +225,15 @@ pub fn init(config:&Config,password:&str)->Result<()>{
         items.iter().all(|p|p=="cloudsync")&&management.iter().all(|p|p=="cloudsync/maintenance.json"||p=="cloudsync/coordination.lock")&&
             (!management.iter().any(|p|p=="cloudsync/coordination.lock")||store.list("cloudsync/coordination.lock")?.is_empty())
     };
-    ensure!(empty,"repository initialization requires an empty destination");
+    ensure!(empty,"repository initialization requires an empty destination");Ok(())
+}
+pub fn init(config:&Config,password:&str)->Result<()>{
+    require_restic_password(config,password)?;
+    restic_lock::check_context()?;
+    let store=config.open()?;
+    require_empty_repository_destination(&store)?;
+    let _lock=operation_lock(&store,true)?;
+    require_empty_repository_destination(&store)?;
     let repo=repository(backend(config,store)?,None)?;
     let mut opts=ConfigOptions::default();opts.set_version=Some(2);
     // Native compression is a repository creation setting, not a Store
@@ -258,9 +263,10 @@ fn open_credentials(config:&Config,credentials:&Credentials,cache:Option<&Path>)
 }
 fn open_credentials_on_store(config:&Config,store:Store,credentials:&Credentials,cache:Option<&Path>)->Result<(Repository<OpenStatus>,RepositoryLocks)>{
     require_restic_family(config)?;
-    let lock=operation_lock(&store,false)?;
     let be=backend(config,store.clone())?;let health=be.health.clone();
     let repo=repository(be,cache)?.open(credentials)?;
+    let lock=operation_lock(&store,false)?;
+    repo.verify_current_config()?;
     let native=restic_lock::Lock::acquire_with(store,repo.key(),repo.repository_hash_algorithm(),false,health,lock,None)?;
     Ok((repo,native))
 }
@@ -569,11 +575,12 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     restic_lock::check_context()?;
     let store=config.open()?;
     ensure!(!apply||exclusive,"stop all repository clients before applying retention");
-    let _lock=operation_lock(&store,apply)?;
     let mut be=backend(config,store.clone())?;
     be.remove_allowed=apply;
     let health=be.health.clone();
     let repo=repository(be,None)?.open(&credentials(password)?)?;
+    let _lock=operation_lock(&store,apply)?;
+    repo.verify_current_config()?;
     let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),repo.repository_hash_algorithm(),apply,health,_lock,None)?;
     let repository=repo.config().id.to_hex().as_str().to_owned();
     let protected=protected_snapshots(&store,&repository)?;
@@ -1039,8 +1046,6 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let config=&scoped;
     store.check_disjoint(&w.root,&w.state)?;
     if let Some(bound)=binding.as_ref(){bound.verify_repository(&backup_identity_read(config,&store,password)?)?;}
-    let _lock=operation_lock(&store,false)?;
-    let _writer=store.lock("cloudsync/writer.lock")?;
     let mounted=session.is_some();
     let expected=base.map(|(snapshot,_)|snapshot);
     let rules=Rules::read(&w.state)?;
@@ -1054,6 +1059,9 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let authentication=cached.as_ref().map(|value|&value.0).or(password_credentials.as_ref()).context("missing repository credentials")?;
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(authentication)?;
     if let Some(bound)=binding.as_ref(){bound.verify_repository(repo.config().id.to_hex().as_str())?;}
+    let _lock=operation_lock(&store,false)?;
+    repo.verify_current_config()?;
+    let _writer=store.lock("cloudsync/writer.lock")?;
     let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),repo.repository_hash_algorithm(),false,health,_lock,Some(_writer))?;
     let recovered=publication::resume_locked(w,&store,repo.repository_hash_algorithm(),repo.config().id.to_hex().as_str(),label,||Ok(repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned())))?;
     if let Some(snapshot)=&recovered{

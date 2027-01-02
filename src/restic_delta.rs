@@ -107,14 +107,15 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     }
     if selected.is_empty(){return Ok(None)}
     let store=checked_session_store(config,&session)?;store.check_disjoint(&w.root,&w.state)?;
-    let _access=operation_lock(&store,false)?;
-    let writer_lock=store.lock("cloudsync/writer.lock")?;
     let (authentication,repository_id)={let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;(CachedCredentials::new(session.repo.key()),session.repository_id())};
     let pending=Arc::new(Mutex::new(None));
     let mut be=backend(config,store.clone())?;be.pending=Some(pending.clone());
     let health=be.health.clone();
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(&authentication.0)?;
     ensure!(repo.config().id.to_hex().as_str()==repository_id,"repository replaced");
+    let _access=operation_lock(&store,false)?;
+    repo.verify_current_config()?;
+    let writer_lock=store.lock("cloudsync/writer.lock")?;
     let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),repo.repository_hash_algorithm(),false,health,_access,Some(writer_lock))?;
     let repo=repo.to_indexed()?;
     let original=repo.get_snapshot_from_str(base,|_|true)?;
