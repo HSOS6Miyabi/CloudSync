@@ -207,15 +207,34 @@ impl LocalIngress{
   };
   if result.is_ok(){self.dispatched=false;}
  }
- pub(crate) fn publish_new(mut self,root:&Path,relative:&str)->Result<crate::remote_store::Stat>{
+ /// An already authenticated bounded immutable record has been decoded
+ /// by the shared reader. Write it once into its single final native stage;
+ /// independent disk B3/extent proof is still required. No second complete
+ /// copy or redundant in-memory hashing on this operation-specific route.
+ pub(crate) fn publish_verified_member(mut self,root:&Path,relative:&str,bytes:&[u8],expected_b3:&str,fence:impl FnOnce()->Result<()>)->Result<crate::remote_store::Stat>{
+  use std::io::Write;
+  ensure!(!self.sealed&&self.seen==0&&!self.retained_mount_source&&!self.replacement_source&&bytes.len()<=crate::immutable_pack::MAX_RECORD&&crate::model::valid_hash(expected_b3),"verified fresh ingress member invalid");
+  self.stage()?.writer().write_all(bytes)?;
+  self.seen=bytes.len() as u64;
+  cloudsync_transfer_io::file::sync(self.stage()?)?;
+  let actual=crate::ordinary_file::copy_checked(&mut self.stage()?.reader(),&mut std::io::sink(),self.seen)?;
+  ensure!(actual.size==self.seen&&actual.digest==expected_b3&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"verified ingress member disk proof differs");
+  self.journal.seal(&self.op,&self.native_id,self.seen,expected_b3)?;self.sealed=true;
+  fence()?;
+  self.publish_new_with_digest(root,relative,expected_b3)
+ }
+ pub(crate) fn publish_new(self,root:&Path,relative:&str)->Result<crate::remote_store::Stat>{
+  let digest=self.hash.finalize().to_hex().to_string();
+  self.publish_new_with_digest(root,relative,&digest)
+ }
+ fn publish_new_with_digest(mut self,root:&Path,relative:&str,digest:&str)->Result<crate::remote_store::Stat>{
   ensure!(!self.replacement_source,"existing mounted source requires native replacement actor; never fresh publish");
   ensure!(self.sealed&&self.stage()?.metadata()?.len()==self.seen&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress not sealed or native identity changed");
   if self.retained_mount_source{
    security::private_file_locked(self.stage()?)?;
    ensure!(security::private_dir_identity(self.target.parent().context("mounted publication parent")?)?==self.parent_id,"mounted publication private parent changed");
   }
-  let digest=self.hash.finalize().to_hex().to_string();
-  self.journal.arm(&self.op,&self.native_id,self.seen,&digest)?;
+  self.journal.arm(&self.op,&self.native_id,self.seen,digest)?;
   self.dispatched=true;
   // No journal wait under parent leases. A positive pre-dispatch rejection
   // may return this held unpublished stage to exact owned cleanup.
@@ -226,16 +245,16 @@ impl LocalIngress{
     ensure!(security::private_dir_identity(target.parent().context("mounted publication parent")?)?==self.parent_id,"mounted publication private parent changed");
    }
    ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");Ok((target,parents))})();
-  let(target,parents)=match qualified{Ok(v)=>v,Err(e)=>{self.handle_known_unpublished_rejection(&digest);return Err(e)}};
+  let(target,parents)=match qualified{Ok(v)=>v,Err(e)=>{self.handle_known_unpublished_rejection(digest);return Err(e)}};
   if let Err(e)=security::rename_locked(self.stage()?,&target){
    drop(parents);
-   if matches!(e.downcast_ref::<security::LockedRenameIssue>(),Some(security::LockedRenameIssue::BeforeCall|security::LockedRenameIssue::SystemCallRejected)){self.handle_known_unpublished_rejection(&digest);}
+   if matches!(e.downcast_ref::<security::LockedRenameIssue>(),Some(security::LockedRenameIssue::BeforeCall|security::LockedRenameIssue::SystemCallRejected)){self.handle_known_unpublished_rejection(digest);}
    return Err(e)
   }
   ensure!(crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress final native identity differs");
   crate::model::sync_dir(target.parent().context("local ingress sync parent")?)?;
   let m=self.stage()?.metadata()?;ensure!(m.len()==self.seen,"local ingress final size differs");drop(parents);
-  self.journal.commit(&self.op,&self.native_id,self.seen,&digest)?;
+  self.journal.commit(&self.op,&self.native_id,self.seen,digest)?;
   let modified=m.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
   Ok(crate::remote_store::Stat{file:true,size:self.seen,modified})
  }
