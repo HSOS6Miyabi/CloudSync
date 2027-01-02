@@ -265,6 +265,28 @@ impl PreparedMountedWire{
  }
 }
 
+impl CommittedMountedWire{
+ /// Native event first, same authoritative state.db current logical/stored
+ /// projection second, exact journal Projected CAS last. Only then does
+ /// Drop qualify the distinct retained logical source for native disposal.
+ pub(crate) fn project(self,prior:&crate::local_ingress_journal::MountedPublishedBasis,
+  journal:&mut crate::native_replacement_journal::ReplacementJournal,
+  proof:&crate::native_replacement::NativeStandaloneControlProof)->Result<crate::native_replacement::NativeStandaloneWireReceipt>{
+  self.intent.require_standalone_control(proof)?;self.source.verify_sealed_source()?;
+  let digest=self.source.hash.finalize().to_hex().to_string();
+  let projection=self.source.journal.project_mounted_replacement(&self.source.op,&self.source.native_id,self.source.seen,&digest,prior,&self.actual,&self.codec)?;
+  let record=journal.load::<crate::native_replacement::NativeReplacementIntent,crate::native_replacement::NativeReplacementReceipt>(self.actual.op(),self.actual.target())?;
+  ensure!(record.intent==self.intent&&record.receipt.as_ref()==Some(&self.receipt),"mounted native receipt changed before projection");
+  if record.phase==crate::native_replacement_journal::Phase::Projected{
+   ensure!(record.projection.as_deref()==Some(&projection),"mounted native projection differs");
+  }else{
+   ensure!(record.phase==crate::native_replacement_journal::Phase::Committed,"mounted native event no longer committed");
+   journal.projected(self.actual.op(),&self.receipt,&projection)?;
+  }
+  Ok(self.actual)
+ }
+}
+
 /// Fresh native mounted write session. It owns the same LocalIngress inode
 /// and reservation as sequential HTTP ingress, but writes may be acknowledged
 /// to another process before publication; the journal must retain this source.
@@ -357,7 +379,8 @@ impl RandomLocalIngress{
 
 impl Drop for LocalIngress{fn drop(&mut self){
  if !self.dispatched{if let Some(stage)=self.stage.take(){
-  if self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,false).is_ok(){
+  let cleanup=if self.replacement_source{self.journal.arm_projected_replacement_source_cleanup(&self.op,&self.native_id)}else{self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,false)};
+  if cleanup.is_ok(){
    if security::delete_locked(&stage).is_ok(){drop(stage);if self.path.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound){let _=self.journal.cleanup_done(&self.op,&self.native_id);}}
    else{eprintln!("owned local ingress stage retained after cleanup failure");}
   }

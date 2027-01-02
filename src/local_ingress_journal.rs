@@ -46,7 +46,7 @@ impl MountedPublishedBasis{
   source.verify_unchanged()?;Ok(entry)
  }
 }
-struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool}
+struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool,replacement:Option<String>}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn same_native(f:&File,id:&str)->Result<bool>{Ok(crate::remote_store::direct_local_file_id(f)?==id)}
 impl RawJournal{
@@ -95,6 +95,19 @@ impl RawJournal{
       ALTER TABLE local_ingress_intent ADD COLUMN mount_replacement_b3 TEXT;
       ALTER TABLE local_ingress_intent ADD COLUMN mount_prior_native TEXT;
       CREATE UNIQUE INDEX local_ingress_mount_replacement ON local_ingress_intent(scope,mount_replacement_op) WHERE mount_replacement_op IS NOT NULL;")?;Ok(())
+  })?;
+  // One existing mounted row projects the actual current logical/stored
+  // basis; native replacement receipts stay authoritative for publication.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_mount_projection",1,|tx|{
+   tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_current INTEGER NOT NULL DEFAULT 0 CHECK(mount_current IN(0,1));
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_prior_op TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_final_native TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_final_len INTEGER;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_final_b3 TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_final_codec TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_result_receipt TEXT;
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_projection TEXT;
+    CREATE UNIQUE INDEX local_ingress_mount_current ON local_ingress_intent(scope,target_guard) WHERE mount_current=1;")?;Ok(())
   })?;
   let journal=Arc::new(Self{conn:Mutex::new(conn),scope:scope.into(),root,root_id});
   journal.recover()?;Ok(journal)
@@ -268,6 +281,21 @@ impl RawJournal{
  /// not guess "latest" from timestamps or operation IDs.
  pub(crate) fn committed_mounted_basis(&self,target:&str,logical:&str)->Result<MountedPublishedBasis>{
   let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  self.current_mounted_basis(&c,target,logical)
+ }
+ fn current_mounted_basis(&self,c:&Connection,target:&str,logical:&str)->Result<MountedPublishedBasis>{
+  let current:Option<String>=c.query_row("SELECT op FROM local_ingress_intent WHERE scope=?1 AND target_guard=?2 AND mount_current=1",params![self.scope,target.to_lowercase()],|r|r.get(0)).optional()?;
+  if let Some(op)=current{
+   let basis=c.query_row("SELECT i.mount_recipe,i.len,i.b3,i.mount_final_len,i.mount_final_b3,i.mount_final_native
+     FROM local_ingress_intent i JOIN native_replacement_intent r ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target
+     WHERE i.op=?1 AND i.scope=?2 AND i.root_id=?3 AND i.target=?4 AND i.mount_logical=?5 AND i.mount_current=1 AND i.phase IN(2,5,6)
+      AND r.phase=8 AND r.reserved_b3=i.mount_replacement_b3 AND r.receipt_b3=i.mount_result_receipt AND r.projection=i.mount_projection",
+     params![op,self.scope,self.root_id,target,logical],|row|Ok(MountedPublishedBasis{op:op.clone(),target:target.to_owned(),logical:logical.to_owned(),recipe:row.get(0)?,
+      logical_len:row.get(1)?,logical_b3:row.get(2)?,wire_len:row.get(3)?,wire_b3:row.get(4)?,wire_native:row.get(5)?}))
+      .optional()?.context("mounted current replacement projection not settled; no fallback to prior")?;
+   ensure!(crate::model::valid_hash(&basis.recipe)&&crate::model::valid_hash(&basis.logical_b3)&&crate::model::valid_hash(&basis.wire_b3)&&!basis.wire_native.is_empty(),"mounted current basis incomplete");
+   return Ok(basis)
+  }
   let mut q=c.prepare("SELECT i.op,i.mount_recipe,i.len,i.b3,
     CASE WHEN i.successor IS NULL THEN i.len ELSE s.len END,
     CASE WHEN i.successor IS NULL THEN i.b3 ELSE s.b3 END,
@@ -282,6 +310,54 @@ impl RawJournal{
   ensure!(rows.next()?.is_none()&&crate::model::valid_hash(&basis.recipe)&&crate::model::valid_hash(&basis.logical_b3)
     &&crate::model::valid_hash(&basis.wire_b3)&&!basis.wire_native.is_empty(),"prior mounted basis ambiguous or incomplete");
   Ok(basis)
+ }
+
+ /// Project the exact positive native replacement event and original
+ /// logical source together. No current-pointer inference or native commit
+ /// replay; prior and resulting representations are separate typed receipts.
+ pub(crate) fn project_mounted_replacement(&self,source_op:&str,native:&str,len:u64,b3:&str,prior:&MountedPublishedBasis,
+  actual:&crate::native_replacement::NativeStandaloneWireReceipt,codec:&str)->Result<String>{
+  ensure!(actual.scope()==self.scope&&actual.target()==prior.target&&actual.prior_native()==prior.wire_native
+    &&actual.prior_wire_len()==prior.wire_len&&actual.prior_wire_b3()==prior.wire_b3
+    &&actual.wire_native()!=native&&crate::model::valid_hash(b3)&&crate::model::valid_hash(actual.wire_b3())
+    &&matches!(codec,"gzip"|"zstd"|"crypt"|"gzip+crypt"|"zstd+crypt"),"mounted replacement prior/new wire receipt differs");
+  let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let receipt_ok:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_replacement_intent WHERE scope=?1 AND op=?2 AND target=?3 AND phase IN(7,8) AND receipt_b3=?4)",
+   params![self.scope,actual.op(),actual.target(),actual.receipt_b3()],|r|r.get(0))?;
+  ensure!(receipt_ok,"mounted replacement native terminal receipt unavailable");
+  let source:(String,String,Option<String>,Option<String>)=tx.query_row("SELECT mount_logical,mount_recipe,mount_projection,mount_prior_op FROM local_ingress_intent WHERE scope=?1 AND op=?2 AND native=?3 AND len=?4 AND b3=?5
+   AND root_id=?6 AND target=?7 AND mount_replacement_op=?8 AND mount_prior_native=?9 AND phase IN(2,5,6) AND retained_mount_source=1
+   AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=local_ingress_intent.mount_replacement_op AND r.target=local_ingress_intent.target AND r.reserved_b3=local_ingress_intent.mount_replacement_b3)",
+   params![self.scope,source_op,native,len,b3,self.root_id,actual.target(),actual.op(),actual.prior_native()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("mounted replacement retained logical source differs")?;
+  ensure!(source.0==prior.logical&&crate::model::valid_hash(&source.1),"mounted replacement logical binding differs");
+  let digest=blake3::hash(&serde_json::to_vec(&("mounted-native-replacement-projection-v1",&self.scope,source_op,&prior.op,&source.0,&source.1,native,len,b3,
+   actual.op(),actual.receipt_b3(),actual.wire_native(),actual.wire_len(),actual.wire_b3(),codec))?).to_hex().to_string();
+  if let Some(existing)=source.2{
+   ensure!(existing==digest&&source.3.as_deref()==Some(prior.op.as_str()),"mounted replacement projection retry differs");
+   let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE scope=?1 AND op=?2 AND mount_current=1 AND mount_final_native=?3 AND mount_final_len=?4 AND mount_final_b3=?5 AND mount_final_codec=?6 AND mount_result_receipt=?7)",
+    params![self.scope,source_op,actual.wire_native(),actual.wire_len(),actual.wire_b3(),codec,actual.receipt_b3()],|r|r.get(0))?;
+   ensure!(matches,"mounted existing projection receipt differs");tx.commit()?;return Ok(digest)
+  }
+  ensure!(self.current_mounted_basis(&tx,&prior.target,&prior.logical)?==*prior,"mounted replacement prior projection changed");
+  ensure!(tx.execute("UPDATE local_ingress_intent SET mount_current=0 WHERE scope=?1 AND op=?2 AND target=?3 AND retained_mount_source=1",params![self.scope,prior.op,prior.target])?==1,"mounted old current projection absent");
+  ensure!(tx.execute("UPDATE local_ingress_intent SET mount_current=1,mount_prior_op=?3,mount_final_native=?4,mount_final_len=?5,mount_final_b3=?6,mount_final_codec=?7,mount_result_receipt=?8,mount_projection=?9
+   WHERE scope=?1 AND op=?2 AND phase=2 AND mount_projection IS NULL",params![self.scope,source_op,prior.op,actual.wire_native(),actual.wire_len(),actual.wire_b3(),codec,actual.receipt_b3(),digest])?==1,"mounted new current projection CAS failed");
+  tx.commit()?;Ok(digest)
+ }
+ fn replacement_source_projected(&self,op:&str,native:&str)->Result<bool>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent i JOIN native_replacement_intent r ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target
+   WHERE i.scope=?1 AND i.op=?2 AND i.native=?3 AND i.mount_final_native!=i.native AND i.mount_projection IS NOT NULL
+     AND r.phase=8 AND r.reserved_b3=i.mount_replacement_b3 AND r.receipt_b3=i.mount_result_receipt AND r.projection=i.mount_projection)",params![self.scope,op,native],|r|r.get(0))?)
+ }
+ /// Raw logical source is still a distinct inode. Only its exact positive
+ /// native projected result allows disposal, never an unprojected new wire
+ /// or unknown abandoned replacement. No-op handoff uses separate proof.
+ pub(crate) fn arm_projected_replacement_source_cleanup(&self,op:&str,native:&str)->Result<()>{
+  self.cas("UPDATE local_ingress_intent SET phase=6 WHERE scope=?1 AND op=?2 AND native=?3 AND retained_mount_source=1 AND phase IN(2,6)
+    AND mount_replacement_op IS NOT NULL AND mount_final_native!=native AND mount_projection IS NOT NULL
+    AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=local_ingress_intent.mount_replacement_op
+     AND r.target=local_ingress_intent.target AND r.phase=8 AND r.reserved_b3=local_ingress_intent.mount_replacement_b3 AND r.receipt_b3=local_ingress_intent.mount_result_receipt AND r.projection=local_ingress_intent.mount_projection)",params![self.scope,op,native])
  }
 
  /// Bind actual caller-resolved logical name and effective nonsecret recipe
@@ -360,7 +436,7 @@ impl RawJournal{
    self.verify_root(&self.root)?;Ok(same_native(&open_attributes(&path)?,&native)?)
  }
  fn recover(&self)->Result<()>{
-  let rows=(||->Result<Vec<Row>>{let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source FROM local_ingress_intent WHERE scope=?1 AND phase NOT IN(4,5) ORDER BY successor IS NOT NULL,op")?;let it=q.query_map([&self.scope],|r|Ok(Row{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?}))?;Ok(it.collect::<rusqlite::Result<_>>()?)})();
+  let rows=(||->Result<Vec<Row>>{let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,mount_replacement_op FROM local_ingress_intent WHERE scope=?1 AND phase NOT IN(4,5) ORDER BY successor IS NOT NULL,op")?;let it=q.query_map([&self.scope],|r|Ok(Row{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?,replacement:r.get(11)?}))?;Ok(it.collect::<rusqlite::Result<_>>()?)})();
   for row in rows?{if let Err(e)=self.recover_one(&row){eprintln!("raw ingress {} retained for verification: {e:#}",row.op);}}Ok(())
  }
  fn recover_one(&self,row:&Row)->Result<()>{
@@ -387,7 +463,8 @@ impl RawJournal{
   // above. A retained acknowledged source without a committed successor is
   // never a cleanup candidate; its exact receipt remains available for a
   // qualified explicit resume, not inferred from its filename.
-  ensure!(!row.retained_mount_source||row.successor.is_some(),"retained mounted source awaits qualified resume");
+  let projected_replacement=if row.replacement.is_some(){self.replacement_source_projected(&row.op,native)?}else{false};
+  ensure!(!row.retained_mount_source||row.successor.is_some()||projected_replacement,"retained mounted source awaits qualified resume");
   let ownership=self.owned_receipt(&row.op,native,&row.stage)?;
   if row.phase==CLEANUP_ARMED&&!present(&stage)?{
    let(_,parents)=crate::remote_store::direct_local_path_lease(&self.root,&row.stage)?.context("raw ingress cleanup parent missing")?;
@@ -401,7 +478,7 @@ impl RawJournal{
   let mut owned=security::open_move_locked(&stage,false)?;ensure!(same_native(&owned,native)?&&security::acl_fingerprint_handle(&owned)?==ownership.acl,"raw ingress stage identity or ACL differs; do not delete");security::locked_path_matches(&owned,&stage)?;
   if let(Some(len),Some(b3))=(row.len,row.b3.as_deref()){let actual=crate::ordinary_file::copy_checked(&mut owned,&mut std::io::sink(),len)?;ensure!(actual.digest==b3,"raw ingress sealed candidate differs");}
   {let(_,parents)=crate::remote_store::direct_local_path_lease(&self.root,&row.stage)?.context("raw ingress cleanup parent missing")?;let(root_full,parent_full)=self.held_directory_ids(&stage,&parents)?;ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full,"raw ingress cleanup ownership scope differs");security::locked_path_matches(&owned,&stage)?;}
-  self.arm_cleanup_known_unpublished(&row.op,native,false)?;
+  if projected_replacement{self.arm_projected_replacement_source_cleanup(&row.op,native)?;}else{self.arm_cleanup_known_unpublished(&row.op,native,false)?;}
   let(_,parents)=crate::remote_store::direct_local_path_lease(&self.root,&row.stage)?.context("raw ingress cleanup parent missing")?;
   let(root_full,parent_full)=self.held_directory_ids(&stage,&parents)?;ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full&&crate::model::ordinary_handle_identity(parents.last().context("raw ingress cleanup parent")?,true)?==row.parent_id&&same_native(&owned,native)?&&security::acl_fingerprint_handle(&owned)?==ownership.acl,"raw ingress cleanup generation changed");security::locked_path_matches(&owned,&stage)?;
   security::delete_locked(&owned)?;drop(owned);drop(parents);ensure!(!present(&stage)?,"raw ingress cleanup result unknown");self.cleanup_done(&row.op,native)
