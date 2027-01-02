@@ -251,6 +251,14 @@ pub(crate) fn inspect_runtime_persisted_management_roots(conn:&Connection,scope:
 impl HistoryJournal{
  /// Use a real application-scoped state.db connection only. Opening does
  /// not create/adopt the remote .cloudsync-history folder.
+ /// Noncreating explicit owner command route. Active owner has already
+ /// installed schema. No recovery, CREATE, or migrations during preview.
+ pub(crate) fn open_for_settled_command(conn:Connection,scope:[u8;32],owner:[u8;32])->Result<Self>{
+  ensure!(scope!=[0;32]&&owner!=[0;32],"history owner scope absent");
+  require_history_policy_transition_settled(&conn,scope,owner)?;
+  let present:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module=?1 AND version=1)",[MODULE],|r|r.get(0))?;
+  ensure!(present,"active history command schema absent");Ok(Self{conn,scope,owner})
+ }
  pub(crate) fn open(mut conn:Connection,scope:[u8;32],owner:[u8;32])->Result<Self>{
   ensure!(scope!=[0;32]&&owner!=[0;32],"history owner/scope missing");
   cloudsync_workspace_state::ensure_schema(&mut conn,MODULE,1,|tx|{

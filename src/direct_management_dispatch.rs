@@ -182,7 +182,7 @@ impl ActiveDirectManagementRoutes{
  pub(super) struct DirectManagementPass{
   ready:crate::remote_history_transport::local::DirectLocalProbeReadiness,
   active:ActiveDirectManagementRoutes,
-  journal:HistoryJournal,delay:RemoteDeleteDelay,policy:crate::processor_policy::Policy,pub(super) recovered:bool,
+  journal:HistoryJournal,delay:RemoteDeleteDelay,policy:crate::processor_policy::Policy,revisions:(u64,u64,u64),pub(super) recovered:bool,
  }
  impl Direct{
   /// Initial registered owner load and real served policy/config changes only.
@@ -200,6 +200,12 @@ impl ActiveDirectManagementRoutes{
    self.management_requested=Some(evidence);Ok(())
   }
   pub(super) fn prepare_management_pass(&self,writer:&crate::remote_store::StorageLock)->Result<Option<DirectManagementPass>>{
+   self.prepare_management_owner(writer,true)
+  }
+  fn prepare_management_command(&self,writer:&crate::remote_store::StorageLock)->Result<Option<DirectManagementPass>>{
+   self.prepare_management_owner(writer,false)
+  }
+  fn prepare_management_owner(&self,writer:&crate::remote_store::StorageLock,recover:bool)->Result<Option<DirectManagementPass>>{
    if self.registered_family.is_none(){return Ok(None)}
    let requested=self.management_requested.context("registered Direct management policy not admitted")?;
    if !requested{return Ok(None)}
@@ -226,17 +232,23 @@ impl ActiveDirectManagementRoutes{
     ensure!(target.is_none(),"duplicate active management root");*target=Some(route);
    }
    ensure!(active.history.is_some()==policy.history_enabled()&&active.trash.is_some()==(policy.recycle_enabled()==Some(true)),"actual active roots differ from requested policy");
-   let journal=HistoryJournal::open(conn,active.scope(),active.owner())?;
-   let delay=RemoteDeleteDelay::open(crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?.context("active delete delay authority absent")?,active.scope(),active.owner())?;
-   let mut pass=DirectManagementPass{ready,active,journal,delay,policy,recovered:false};
+   let delay_conn=crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?.context("active delete delay authority absent")?;
+   let(journal,delay)=if recover{
+    (HistoryJournal::open(conn,active.scope(),active.owner())?,RemoteDeleteDelay::open(delay_conn,active.scope(),active.owner())?)
+   }else{
+    (HistoryJournal::open_for_settled_command(conn,active.scope(),active.owner())?,RemoteDeleteDelay::open_for_settled_command(delay_conn,active.scope(),active.owner())?)
+   };
+   let mut pass=DirectManagementPass{ready,active,journal,delay,policy,revisions:snapshot.revisions(),recovered:false};
    let hstatus=pass.history_status(&self.store);let rstatus=pass.recycle_status(&self.store);
    ensure!(!pass.policy.history_enabled()||hstatus.enabled,"requested actual history status not qualified");
    ensure!(pass.policy.recycle_enabled()!=Some(true)||rstatus.effective_enabled==Some(true),"requested actual recycle status not qualified");
    let _=pass.active.qualify_recent(&pass.journal,&hstatus,&rstatus)?;
-   pass.recover_confirmed_projections(self,writer)?;
-   pass.recover_recent_projections(self,writer)?;
-   pass.recover_confirmed_new_projections(self,writer)?;
-   pass.recover_local_restore_projections(self,writer)?;
+   if recover{
+    pass.recover_confirmed_projections(self,writer)?;
+    pass.recover_recent_projections(self,writer)?;
+    pass.recover_confirmed_new_projections(self,writer)?;
+    pass.recover_local_restore_projections(self,writer)?;
+   }
    pass.delay.require_runtime_management_settled()?;
    Ok(Some(pass))
   }

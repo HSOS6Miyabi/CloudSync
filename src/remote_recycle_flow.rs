@@ -103,6 +103,13 @@ pub(crate) fn restore_group_from_observed<T:RecycleTransport>(
 /// Owner-qualified local projection plan is bound BEFORE any remote member
 /// is dispatched. Remote group terminal and local projection phase1 are
 /// written in the same authority transaction, never two separate journals.
+/// One deterministic confirmation subject for both actual destinations.
+/// If local materialization is requested, a remote-only preview cannot
+/// authorize it. The same local target proof is persisted with remote arm.
+pub(crate) fn local_and_remote_restore_preflight(remote:[u8;32],local:Option<&super::restore_projection::LocalRestorePlan>)->Result<[u8;32]>{
+ ensure!(remote!=[0;32],"remote restore preflight absent");
+ if let Some(local)=local{local.validate()?;Ok(*blake3::hash(&serde_json::to_vec(&("CS/remote-and-local-restore-preflight/v1",remote,local))?).as_bytes())}else{Ok(remote)}
+}
 pub(crate) fn restore_group_from_observed_with_local_projection<T:RecycleTransport>(
  journal:&mut HistoryJournal,observed:ObservedRecycleInventory<'_,T>,cap:&QualifiedHistoryGroup,
  group_op:&str,expected_inventory_digest:&str,expected_preflight:[u8;32],choice:GroupRestoreChoice,confirmed_now_ms:impl FnOnce()->Result<u64>,window_seconds:u32,
@@ -114,8 +121,9 @@ pub(crate) fn restore_group_from_observed_with_local_projection<T:RecycleTranspo
  let record=inventory.select_group(group_op)?.clone();
  let authority=journal.resume_group_history_authority(group_op,transport.root_id(),transport.history_proof())?;
  let plan=record.plan.restore_plan(choice)?;
- let(preflight,layout)=transport.restore_preflight_bound(journal,&record,&plan)?;
- ensure!(preflight!=[0;32]&&preflight==expected_preflight,"restore preflight changed from confirmed exact absent target/parent proof");
+ let(remote_preflight,layout)=transport.restore_preflight_bound(journal,&record,&plan)?;
+ let preflight=local_and_remote_restore_preflight(remote_preflight,local.as_ref())?;
+ ensure!(preflight==expected_preflight,"restore preflight changed from confirmed exact absent target/parent proof");
  journal.begin_group_restore_with_local_projection(&authority,cap,group_op,&record.plan,&plan,preflight,layout,local)?;
  execute_members(journal,transport,&authority,cap,group_op,&record.plan)?;
  journal.finish_group_phase(&authority,group_op,&record.plan,confirmed_now_ms()?,window_seconds,None)?;
