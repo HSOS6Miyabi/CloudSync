@@ -2866,3 +2866,20 @@ fn stale_uncreated_reservation_and_local_retained_keep_or_exclude() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn management_metadata_observation_rejects_duplicate_name_and_stale_version()->Result<()> {
+    let f=Fixture::new();
+    {let mut d=f.drive();d.insert("nest",ROOT,"nest",None);d.insert("inside","nest","item",Some(b"body"));}
+    let drive=super::Drive{client:Client::for_test(&f.base),account:ACCOUNT.into(),scope:Scope{root_id:ROOT.into(),drive_id:None},transforms:None};
+    let observed=drive.store_observe_existing_object("nest/item")?;
+    assert_eq!(observed.root_id,ROOT);assert_eq!(observed.parent_id,"nest");assert_eq!(observed.object_id,"inside");assert_eq!(observed.stored_bytes,4);
+    {let d=f.drive();assert_eq!(observed.version,d.files["inside"]["version"].as_str().unwrap());}
+    f.drive().edit_on_get=Some("inside".into());
+    assert!(drive.store_observe_existing_object("nest/item").is_err());
+    f.drive().insert("duplicate","nest","ITEM",Some(b"foreign"));
+    assert!(drive.store_observe_existing_object("nest/item").is_err());
+    let d=f.drive();assert_eq!(d.writes,0);assert_eq!(d.media_calls,0);
+    assert_eq!(d.content["duplicate"],b"foreign");assert_eq!(d.content["inside"],b"external update");
+    Ok(())
+}

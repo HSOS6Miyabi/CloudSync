@@ -2299,3 +2299,26 @@ fn existing_graph_replacement_512mib_projects_native_receipt_and_keeps_old_inode
     assert_eq!(digest(&local)?,new_digest);
     Ok(())
 }
+
+#[test]
+fn management_metadata_observation_is_scoped_and_never_downloads_or_writes()->Result<()> {
+    let mut f=Fixture::new("business")?;
+    f.config.options.insert("drive_id".into(),"drive".into());
+    f.config.options.insert("root".into(),"selected".into());
+    let expected={let mut g=f.remote();g.folder("root","selected-id","selected");
+        g.put("outside","outside.txt",b"foreign");g.put_in("selected-id","inside","inside.txt",b"payload")};
+    let drive=super::Drive::open(&f.config)?;
+    let actual=drive.store_observe_existing_object("inside.txt")?;
+    assert_eq!(actual.root_id,"selected-id");assert_eq!(actual.parent_id,"selected-id");
+    assert_eq!(actual.object_id,"inside");assert_eq!(actual.stored_bytes,7);
+    assert_eq!(actual.version,expected["eTag"].as_str().unwrap());
+    assert_eq!(actual.condition.as_deref(),expected["eTag"].as_str());
+    assert!(drive.store_observe_existing_object("outside.txt").is_err());
+    assert!(drive.store_observe_existing_object("selected").is_err());
+    f.remote().deny_metadata_id=Some("inside".into());
+    assert!(drive.store_observe_existing_object("inside.txt").is_err());
+    let g=f.remote();assert_eq!(g.downloads,0);assert_eq!(g.delete_requests,0);
+    assert_eq!(g.files.len(),3);assert_eq!(g.files["inside"].1,b"payload");
+    assert_eq!(g.files["outside"].1,b"foreign");assert_eq!(g.files["inside"].0,expected);
+    Ok(())
+}
