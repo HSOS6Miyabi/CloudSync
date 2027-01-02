@@ -274,7 +274,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 
 | ID | 优先级 | 指派 | 完整交付 | 状态 | 实际基线 |
 |---|---|---|---|---|---|
-| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | F6 已隔离全目标编译0，active-owner checksum policy 部分 `086ceebc` 已在主线；同级 `a64fdec8` / `f50e046c` 推进实际 Pack/Split 重启与策略缺失处理。`eda046b0` 已实测并合入：小文件源内容变化在任何远端请求或 journal 建立前拒绝（3 个 pre-dispatch 分支均 0 requests/0 journal；正向与读回异常/HOLD 保护仍通过）。Fresh16 完整首次注册、真实供应商资格仍待闭合，不以该窄修复冒称 OUT-08 完成。 |
+| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | `8ae56ee7`（Fresh16 已合入 & Windows x64 owned synthetic 全量验证通过；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10`、`OUT-12` `finish_server_replacement`；真实 S3 生产账户资格仍 `HOLD`） |
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 兼容偏好界面已实际 synthetic UI 32/32；同级 `f50e046c` / `d7b4e28e` 已在主线，已有 Pack/Split 旧策略缺失处理及 CLI 测试源码推进（不冒称本次新增测试已执行）。pristine 原始 owner 后续启用、只读完整资格、真实 GUI later-enable 仍依赖 OUT-08，未闭合。 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb`（Windows x64 26 文件合入；core、512 MiB torn crypt、OpenList >1 GiB 及实机官方 `rclone v1.76.1` 双向 >1 GiB 全部通过；`p5_02`/`p5_04`/`p5_06`/`p6_live_s3` 未运行） |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；外部 Go `restic.exe` 交叉互操作与完整 WinUI GUI 向导 EXE 链接运行仍 `HOLD`） |
@@ -595,6 +595,37 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `tests/transfer-io-policy.ps1`、`tests/no-classic-messageboxes.ps1`、`tests/no-classic-notifications.ps1` → 全部 exit `0`
   - MSVC C++20 `/std:c++20 /EHsc /utf-8 /W4 /WX /Zs` 独立检查 `ordinary_history_page_ui.h` + `ordinary_history_page_controls.h` → exit `0`（0 errors, 0 warnings）；完整 `main.cpp` 包含上下文 → 全部 4 个头文件 0 errors
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — `src/desktop_ipc.rs` 转发与实机 WinUI `CloudSyncDesktop.exe` 截图验收待 `windows/main.cpp` / `OUT-09` 稳定后跟进。
+
+### OUT-08 完成记录
+- ID / status / date / 开发者（可选）：`OUT-08` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`8ae56ee7`（`8ae56ee723b021376ec567995069baca56d48c44`）— `feat(direct): integrate Fresh16 active owner, fresh catalog enrollment, and non-creating WAL status (OUT-08) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；mock/synthetic/local Windows NTFS fixtures（**非**真实 S3 生产账户）
+- 涉及文件（精确 10 个文件；应用 `08-owner/07..22` Fresh16，跳过已在 `086ceebc` 入主的 F6 `01..06`；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10` 及 `OUT-12` `finish_server_replacement`）：
+  - `crates/base/src/processor_policy.rs`
+  - `src/direct.rs`
+  - `src/direct_s3_maintenance_tests.rs`
+  - `src/direct_s3_route_cli.rs`
+  - `src/direct_s3_route_runtime.rs`
+  - `src/direct_selection.rs`
+  - `src/external_config_edit.rs`
+  - `src/external_config_edit_native.rs`
+  - `src/index.rs`
+  - `src/workspace_policy_state.rs`
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat23-out08`，`-j 128`）：
+  - `cargo check -j 128 --locked -p cloudsync --lib --tests` → exit `0`
+  - `direct_s3_processor_route::` → exit `0`（`43 passed; 0 failed`）
+  - `external_config_edit::` → exit `0`（`2 passed; 0 failed`）
+  - `external_config_edit_native::` → exit `0`（`4 passed; 0 failed`）
+  - `workspace_policy_state::` → exit `0`（`7 passed; 0 failed`）
+  - `direct_s3_route_cli::` → exit `0`（`4 passed; 0 failed`）
+  - `direct_selection::` → exit `0`（`5 passed; 0 failed; 1 ignored`）
+  - `actual_direct_status_live_wal_checkpointed_and_orphan_holds_without_sidecar_create` → exit `0`（`1 passed; 0 failed`）
+  - `real_registered_direct_activation_failure_holds_same_live_object_no_raw_fallback` → exit `0`（`1 passed; 0 failed`）
+  - `direct::` → `135 passed` + 3 child-fixture tests with `CLOUDSYNC_USN_ACCESS=off` → exit `0`（`138 passed; 0 failed`）
+  - `cloudsync-base -- processor_policy::` → exit `0`（`11 passed; 0 failed`）
+  - `tests/transfer-io-policy.ps1` → exit `0`
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 S3 生产账户资格验收仍保持 `HOLD`。
+
 ### OUT-20 — Native Client 普通下载替换中旧历史不再复制（P0）
 
 与 OUT-01B/12 的 **Server** 端 Unix retirement 不同，本包处理 **Native Client** 及其共享 `Workspace::apply_inner` 路由。2027-01-02 17:12 在实际主线 `bd74142d` / `eda046b0` 的横向静态审计发现：`src/client_transfers.rs:407–443`（`retired-{new_id}`，批次调用约 `536–545`）进入 `crates/base/src/model.rs::apply_fresh_client_download` / `apply`（约 1586–1595）。`crates/base/src/history_id.rs:2–7` 为该 ID 派生独立历史；`model.rs::apply_inner` 约 1761–1818 对旧文件存在且内容变化没有用户历史开关前置约束，先 `independent_history_copy[_inner]`（约 1493、1566）全读旧内容并创建新历史 inode，然后又将原旧 inode 移至 backup。新下载 stage 通过 hardlink 发布，本身无第二份新内容；**问题是完整旧历史数据形成两份物理副本**。Windows ordinary 与 Unix ordinary 均可达；Unix 仅显式 `CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2` 时限制此路径，CF-only hydration 另有路径，不能混称。以上是实际源码证据，不是已运行用户数据的证明。原始内容和回滚/历史证据不可删除以“消除复制”。
