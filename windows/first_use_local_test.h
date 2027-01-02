@@ -137,12 +137,16 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
             if(!profileId.starts_with(L"dot-first-use-test-wps-")||
                 setupWizard->step()!=setup_ui::Step::Configure||setupWizard->mode()!=setup_ui::Mode::Wps)
                 throw std::runtime_error("WPS loopback test requires an isolated pending setup");
+            const bool onDemand=profileId.starts_with(L"dot-first-use-test-wps-ondemand-");
+            // A loopback service never receives an upload from this program.
+            const auto prepared=fs::path(setupWizard->local_folder())/L"Root"/L"first-wps-upload.bin",
+                received=prepared.parent_path()/L"first-wps-download.bin";
             auto path=fs::path(setupWizard->storage_config());
             auto local=fs::path(setupWizard->local_folder()),index=fs::path(setupWizard->state_folder());
             auto temporary=fs::temp_directory_path().wstring();
             if(!fs::equivalent(path.parent_path(),managed_storage_directory())||
                 !setup_ui::path_within(local.wstring(),temporary)||!setup_ui::exact_internal_index_path(local.wstring(),index.wstring())||
-                fs::exists(index)||!fs::is_regular_file(local/L"Root"/L"first-wps-upload.bin"))
+                fs::exists(index)||fs::is_regular_file(prepared)!=wpsDiagnostic||fs::exists(received))
                 throw std::runtime_error("WPS loopback fixture paths are not isolated");
             auto json=read_storage_json(path);auto options=storage_map(json,L"options");
             auto drive=options.at(L"drive_base");
@@ -150,13 +154,12 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
                 drive.substr(17).find_first_not_of(L"0123456789")!=std::wstring::npos||
                 options.at(L"account_base")!=drive||options.at(L"plus_base")!=drive||
                 options.at(L"scope")!=L"folders"||wps_ui::split_folders(options.at(L"folders")).size()!=1||
-                options.at(L"delete_remote")!=L"false"||options.at(L"delete_local")!=L"false"||options.at(L"cloud_files")!=L"false")
+                options.at(L"delete_remote")!=L"false"||options.at(L"delete_local")!=L"false"||options.at(L"cloud_files")!=(onDemand?L"true":L"false"))
                 throw std::runtime_error("WPS loopback test config is not the restricted local fixture");
             std::wstring expectedDiagnostic;
             if(wpsDiagnostic){wchar_t value[96]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_WPS_DIAGNOSTIC_EXPECT",value,96);if(n&&n<96)expectedDiagnostic.assign(value,n);
                 if(expectedDiagnostic!=L"selection-not-folder"&&expectedDiagnostic!=L"selection-group-mismatch")throw std::runtime_error("diagnostic test code must be a fixed synthetic scope error");}
-            auto expectedBytes=fs::file_size(local/L"Root"/L"first-wps-upload.bin");
-            if(expectedBytes<1024*1024)throw std::runtime_error("WPS fixture must transfer real bytes");
+            const auto preparedBytes=wpsDiagnostic?fs::file_size(prepared):0;
             // Control the unknown-length presentation independently; actual
             // known-length behavior below comes from the real CLI transfer.
             if(!wpsDiagnostic)read_transfer_event(Windows::Data::Json::JsonObject::Parse(LR"({"path":"synthetic-unknown","phase":"start","completed_bytes":0,"total_bytes":null})"));
@@ -165,7 +168,7 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
             clear_current_transfers();
             setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Encryption)throw std::runtime_error("WPS encryption step unavailable");
             setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Folder)throw std::runtime_error("WPS folder step unavailable");
-            setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Safety||setupWizard->delete_toggle().IsOn()||setupWizard->on_demand_toggle().IsOn())throw std::runtime_error("unsafe WPS synthetic fixture options");
+            setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Safety||setupWizard->delete_toggle().IsOn()||setupWizard->on_demand_toggle().IsOn()!=onDemand)throw std::runtime_error("unsafe WPS synthetic fixture options");
             setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Review)throw std::runtime_error("WPS Review unavailable");
             setupWizard->next();if(setupWizard->connected()||!load_setting(L"SetupWizardCompleted").empty())throw std::runtime_error("WPS completed before real first sync");
             for(int i=0;i<600&&(setupWizard->connecting()&&!setupWizard->connected()||(wpsDiagnostic&&child));++i){
@@ -175,7 +178,7 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
                 if(setupWizard->connected()||child||setupWizard->connecting()||!load_setting(L"SetupWizardCompleted").empty()||
                     load_setting(L"SetupWizardPendingWps").empty()||!wpsStartup.terminal||wpsStartup.stage!=L"scope"||
                     wpsStartup.code!=expectedDiagnostic||setupWizard->error().find(expectedDiagnostic)==std::wstring::npos||
-                    fs::exists(index/L"wps-sync.db")||fs::file_size(local/L"Root"/L"first-wps-upload.bin")!=expectedBytes)
+                    fs::exists(index/L"wps-sync.db")||fs::file_size(prepared)!=preparedBytes)
                     throw std::runtime_error("WPS diagnostic did not preserve a failed recoverable first setup");
                 report("PASS: normal WPS first setup rejected synthetic scope; exact safe UI code "+to_string(hstring(expectedDiagnostic))+"; no completion, pending preserved, agent stopped");
                 quit();co_return;
@@ -184,13 +187,30 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
                 throw std::runtime_error("WPS loopback first real sync did not complete");
             if(!fs::is_regular_file(index/L".cloudsync-index-v1")||!isHiddenDirectory(index)||!isHiddenDirectory(index.parent_path()))
                 throw std::runtime_error("WPS default internal index was not created and hidden by the real agent");
-            if(!testTransferStartZero||testTransferIncreases==0||testTransferMaxDone==0||testTransferMaxDone>expectedBytes||
+            if(onDemand){
+                if(!activeCloud||registered_root().empty())throw std::runtime_error("WPS first use did not turn on Files On-Demand");
+                for(bool again:{true,false}){
+                    start_detach();
+                    for(int i=0;i<600&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;}
+                    if(child||!registered_root().empty()||load_setting(L"ManualDisconnectV1")!=L"1")
+                        throw std::runtime_error("keeping the WPS files locally did not finish: "+to_string(panelStatusTitle));
+                    if(!again)break;
+                    launch(); // the Connect button
+                    for(int i=0;i<600&&child&&panelStatusState!=state_synced;++i){co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;}
+                    if(!child||panelStatusState!=state_synced||!activeCloud||registered_root().empty())
+                        throw std::runtime_error("WPS did not connect again after keeping files locally: "+to_string(panelStatusTitle)+"; "+to_string(panelStatusDetail));
+                }
+                report("PASS: WPS Files On-Demand kept locally, connected again with unchanged settings, kept locally again");
+                quit();co_return;
+            }
+            const auto expectedBytes=fs::is_regular_file(received)?fs::file_size(received):0;
+            if(!testTransferStartZero||testTransferIncreases==0||testTransferMaxDone==0||testTransferMaxDone>expectedBytes||expectedBytes<1024*1024||
                 !testTaskbarIntermediateApplied||!testTaskbarCleared||current_transfer_progress().active)
                 throw std::runtime_error("WPS real transfer did not deliver increasing bytes/taskbar progress/clear");
             stop_agent(false);
             for(int i=0;i<150&&child;++i){co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;}
             if(child)throw std::runtime_error("WPS test agent did not stop");
-            report("PASS: local WPS real first upload; observed start zero and "+std::to_string(testTransferIncreases)+" increasing byte updates, max "+std::to_string(testTransferMaxDone)+"; actual taskbar HWND intermediate known progress/clear; separate synthetic unknown control passed");
+            report("PASS: local WPS real first download; observed start zero and "+std::to_string(testTransferIncreases)+" increasing byte updates, max "+std::to_string(testTransferMaxDone)+"; actual taskbar HWND intermediate known progress/clear; separate synthetic unknown control passed");
             quit();co_return;
         }
         if(resumeOnly){

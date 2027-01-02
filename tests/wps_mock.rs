@@ -481,7 +481,7 @@ struct MockState {
     body_selector_fixture:bool,
     known_header_selector_fixture:bool,
     contradictory_selector_fixture:bool,
-    upload_read_delay_ms:u64,
+    transfer_delay_ms:u64,
     chunked_blob_fixture:Option<(i64,bool)>, // exact owned blob id, optionally short
     interrupt_chunked_once: Option<i64>,
     corrupt_blob_once: Option<i64>,
@@ -615,7 +615,7 @@ impl MockState {
             body_selector_fixture:false,
             known_header_selector_fixture:false,
             contradictory_selector_fixture:false,
-            upload_read_delay_ms:0,
+            transfer_delay_ms:0,
             chunked_blob_fixture:None,
             interrupt_chunked_once: None,
             corrupt_blob_once: None,
@@ -1067,7 +1067,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_request(stream: &mut TcpStream,upload_read_delay_ms:u64) -> std::io::Result<Option<HttpRequest>> {
+fn read_request(stream: &mut TcpStream,transfer_delay_ms:u64) -> std::io::Result<Option<HttpRequest>> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -1121,7 +1121,7 @@ fn read_request(stream: &mut TcpStream,upload_read_delay_ms:u64) -> std::io::Res
         .unwrap_or(0);
     let mut body = buffer[header_end..].to_vec();
     while body.len() < content_length {
-        if method=="PUT"&&upload_read_delay_ms>0{thread::sleep(Duration::from_millis(upload_read_delay_ms));}
+        if method=="PUT"&&transfer_delay_ms>0{thread::sleep(Duration::from_millis(transfer_delay_ms));}
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "request body ended early"));
@@ -1132,7 +1132,7 @@ fn read_request(stream: &mut TcpStream,upload_read_delay_ms:u64) -> std::io::Res
     Ok(Some(HttpRequest { method, path, query, headers, body }))
 }
 
-fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Result<()> {
+fn write_response(stream: &mut TcpStream, response: HttpResponse, pause: Duration) -> std::io::Result<()> {
     // The handler has consumed the request and applied its synthetic mutation.
     // Close the owned TCP stream before any status line or response bytes.
     if response.disconnect_before_response{
@@ -1169,13 +1169,16 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
             stream.write_all(b"0\r\n\r\n")?;
         }
         return stream.flush();
-    }else{out.extend_from_slice(&response.body);}
+    }else if pause.is_zero(){out.extend_from_slice(&response.body);}
     stream.write_all(&out)?;
+    if !response.chunked&&!pause.is_zero(){
+        for part in response.body.chunks(64*1024){stream.write_all(part)?;stream.flush()?;thread::sleep(pause);}
+    }
     stream.flush()
 }
 
 fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std::io::Result<()> {
-    let delay=state_lock(&state).upload_read_delay_ms;
+    let delay=state_lock(&state).transfer_delay_ms;
     let request = match read_request(&mut stream,delay)? {
         Some(request) => request,
         None => return Ok(()),
@@ -1199,6 +1202,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std:
         }
     }
     let mut response = handle_request(&state, addr, &request);
+    let pause=if request.method=="GET"&&request.path.starts_with("/blob/"){Duration::from_millis(delay)}else{Duration::ZERO};
     if let Some(gate)=&race{
         let target=format!("/api/v5/files/{}/metadata",gate.file_id);
         let requester=cookie_value(request.cookie().unwrap_or(""),"kso_sid");
@@ -1255,7 +1259,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std:
     }
     #[cfg(feature="owned-wps-loopback-fixture")]
     let range_ignored = request.header("range").is_some() && response.status == 200;
-    let result = write_response(&mut stream, response);
+    let result = write_response(&mut stream, response, pause);
     // A client that asked for a range drops a whole-object reply unread.
     #[cfg(feature="owned-wps-loopback-fixture")]
     let result = result.or_else(|error| match error.kind() {
@@ -2650,25 +2654,41 @@ fn owned_connection_test_repeated_raw_body_selectors_and_ambiguous_cleanup(){
 #[cfg(windows)]
 #[ignore = "needs the desktop program: CLOUDSYNC_DESKTOP_TEST_EXE"]
 #[test]
-fn desktop_first_use_wps_loopback_uploads_real_bytes() {
+fn desktop_first_use_wps_loopback_downloads_real_bytes() {
+    desktop_first_use_wps(false);
+}
+
+/// The same first use with Files On-Demand. The desktop then keeps the files
+/// locally and connects again without any change of the settings.
+#[cfg(windows)]
+#[ignore = "needs the desktop program: CLOUDSYNC_DESKTOP_TEST_EXE"]
+#[test]
+fn desktop_connects_again_after_keeping_wps_files_locally() {
+    desktop_first_use_wps(true);
+}
+
+#[cfg(windows)]
+fn desktop_first_use_wps(on_demand: bool) {
     use std::process::{Command, Stdio};
     use std::time::Instant;
     let exe = std::env::var_os("CLOUDSYNC_DESKTOP_TEST_EXE").expect("CLOUDSYNC_DESKTOP_TEST_EXE");
     let exe = PathBuf::from(exe);
     assert!(exe.is_absolute() && exe.is_file());
     let h = Harness::empty();
-    {let mut state=state_lock(&h.server.state);state.upload_read_delay_ms=4;state.alias_folder_metadata=true;} // only this synthetic real GUI fixture
-    let profile = format!("dot-first-use-test-wps-{}", h.temp.path().file_name().unwrap().to_string_lossy().trim_start_matches('.').to_ascii_lowercase());
+    {let mut state=state_lock(&h.server.state);state.transfer_delay_ms=4;state.alias_folder_metadata=true;} // only this synthetic real GUI fixture
+    let profile = format!("dot-first-use-test-wps-{}{}", if on_demand { "ondemand-" } else { "" }, h.temp.path().file_name().unwrap().to_string_lossy().trim_start_matches('.').to_ascii_lowercase());
     assert!(profile.len() <= 64 && profile.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
     let appdata = h.temp.path().join("appdata");
     let storage = appdata.join("CloudSync").join("Storage").join(&profile);
     fs::create_dir_all(&storage).unwrap();
     let config_path = storage.join("wps-fixture.json");
     let mut config = h.config.clone();
-    for name in ["delete_remote", "delete_local", "cloud_files"] { config.options.insert(name.into(), "false".into()); }
+    for name in ["delete_remote", "delete_local"] { config.options.insert(name.into(), "false".into()); }
+    config.options.insert("cloud_files".into(), on_demand.to_string());
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    // The program sends uploads to the real service only, so this one downloads.
     let bytes: Vec<u8> = (0..8*1024*1024).map(|i| ((i*31usize+i/251)%256) as u8).collect();
-    h.write_local("Root/first-wps-upload.bin", &bytes);
+    h.server.fixture_add_file(ROOT_ID, "first-wps-download.bin", &bytes);
     let index = h.root.join(".cloudsync-work/index");
     assert!(!index.exists());
     let pending = json!({"config":config_path,"root":h.root,"state":index,"polling":"60"}).to_string();
@@ -2705,8 +2725,8 @@ fn desktop_first_use_wps_loopback_uploads_real_bytes() {
     assert!(status.success() && report.starts_with("PASS:"), "{report}
 {trace}");
     eprintln!("{report}");
-    assert_eq!(h.server.child(ROOT_ID,"first-wps-upload.bin").unwrap().content, bytes);
-    assert_eq!(h.read_local("Root/first-wps-upload.bin"), bytes);
+    assert_eq!(h.read_local("Root/first-wps-download.bin"), bytes);
+    assert!(h.server.mutations().is_empty() && h.server.commits().is_empty(), "connecting must not change the cloud");
     let errors=h.server.protocol_errors();assert!(errors.is_empty(),"synthetic protocol errors: {errors:#?}");
     assert!(index.is_dir());
 }
@@ -8035,7 +8055,7 @@ fn owned_loopback_parallel_block_409_reports_partial_bytes_and_commits_once() {
         let mut state = state_lock(&h.server.state);
         state.block_max_parts = 3;
         state.block_part_409_once = Some((NAME.into(), 1));
-        state.upload_read_delay_ms = 1;
+        state.transfer_delay_ms = 1;
     }
     let probe = install_transfer_probe(&h, TransferRoute::BlockPart, 2, 2, None);
 

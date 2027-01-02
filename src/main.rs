@@ -206,7 +206,9 @@ enum Command{
     MachineUninstallCensus{#[arg(long)]closed_removal_generation:Option<String>},
     /// Validate a desktop directory pair before saving settings or clearing markers.
     #[cfg(windows)]
-    WorkspaceCheckReconnect{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
+    WorkspaceCheckReconnect{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,
+        /// Also tell whether starting with (true) or without Files On-Demand changes the registered mode
+        #[arg(long)]cloud_files:Option<bool>},
     /// Diagnose existing Explorer schema without changing the registration or local files.
     #[cfg(windows)]
     ExplorerSchemaStatus{#[arg(long)]root:PathBuf},
@@ -1498,9 +1500,11 @@ fn run()->Result<()>{
         return cloudsync::direct_selection::serve(profile)
     }
     #[cfg(windows)]
-    if let Command::WorkspaceCheckReconnect{profile,root,state}=&a.command{
-        cloudsync::workspaces::Registry::user()?.check_reconnect(profile,root,state)?;
-        print!("workspace-reconnect-ok-v1");return Ok(())
+    if let Command::WorkspaceCheckReconnect{profile,root,state,cloud_files}=&a.command{
+        let registry=cloudsync::workspaces::Registry::user()?;
+        registry.check_reconnect(profile,root,state)?;
+        let changes=match cloud_files{Some(cloud)=>registry.reconnect_changes_cloud(profile,root,state,*cloud)?,None=>false};
+        print!("{}",if changes{"workspace-reconnect-changes-cloud-v1"}else{"workspace-reconnect-ok-v1"});return Ok(())
     }
     #[cfg(windows)]
     if let Command::ExplorerSchemaStatus{root}=&a.command{

@@ -133,10 +133,11 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
         .unwrap()
         .unwrap();
     let home = base.join("home");
-    let launch = |enroll: bool| {
+    let launch_with = |enroll: bool, extra: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
         watch::registered(&mut cmd, &home, enroll);
         cmd.env("RESTIC_PASSWORD", password)
+            .args(extra)
             .args(["restic", "--storage"])
             .arg(&storage)
             .args(["mount", "--root"])
@@ -159,6 +160,7 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
             ]);
         watch::Watch::launch(&mut cmd, &state)
     };
+    let launch = |enroll: bool| launch_with(enroll, &[]);
     let pause = state.join("pause.request");
     let refresh = state.join("sync.request");
     let original = root.join("original.bin");
@@ -255,6 +257,21 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
             fs::read(root.join(name)).unwrap()
         );
     }
+    drop(session);
+    // Connecting again with unchanged settings turns the mount on again.
+    let mut child = launch_with(false, &["--transition-cloud-mode"]);
+    child.wait_for("SYNC OK", timeout);
+    assert!(cloud::owned_root(&root).unwrap());
+    assert!(child.stop());
+    drop(child);
+    let mut child = launch(false);
+    child.wait_for("SYNC OK", timeout);
+    fs::write(&detach, b"1\n").unwrap();
+    child.wait_for("DETACH OK", timeout);
+    assert!(child.wait_exit(Duration::from_secs(15)));
+    drop(child);
+    assert!(!cloud::owned_root(&root).unwrap());
+    assert_eq!(fs::read(&original).unwrap(), bytes);
     temp.disable_cleanup(false);
     println!("RESTIC_CF_COMPLETE mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit");
 }

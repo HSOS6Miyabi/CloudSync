@@ -2415,6 +2415,95 @@ mod windows_cloud {
 
     #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
+    fn wps_program_turns_on_demand_on_again_after_a_detach() {
+        require_cloud_files();
+        let mock = MockWps::start();
+        mock.add_file(0, "online.txt", b"kept by the detach");
+        let temp = tempfile::tempdir().unwrap();
+        let (root, state) = new_root(&temp, "again");
+        let _cleanup = Cleanup { root: root.clone() };
+        let storage = temp.path().join("wps-config.json");
+        fs::write(&storage, serde_json::to_vec(&config(&mock, true)).unwrap()).unwrap();
+        let app = temp.path().join("app");
+        first_pass(&app, "again", &root, &state, &storage);
+        let run = |command: &str, extra: &[&str]| cli(&app, "again", false).arg(command).arg("--root").arg(&root)
+            .arg("--state").arg(&state).arg("--storage").arg(&storage).args(extra).output().unwrap();
+        let succeeds = |command: &str, extra: &[&str]| {
+            let output = run(command, extra);
+            assert!(output.status.success(), "{command} {extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        // What the desktop asks before it connects.
+        let reconnect = |cloud: &str| {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync")).env("LOCALAPPDATA", &app)
+                .args(["workspace-check-reconnect", "--profile", "again", "--root"]).arg(&root).arg("--state").arg(&state).args(["--cloud-files", cloud]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!([reconnect("true"), reconnect("false")], ["workspace-reconnect-ok-v1", "workspace-reconnect-changes-cloud-v1"]);
+        succeeds("wps-detach", &[]);
+        assert_eq!([reconnect("true"), reconnect("false")], ["workspace-reconnect-changes-cloud-v1", "workspace-reconnect-ok-v1"]);
+
+        // A start by itself, such as a scheduled one, leaves the files ordinary.
+        let refused = run("wps", &["--once"]);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--transition-cloud-mode"), "{}", String::from_utf8_lossy(&refused.stderr));
+        let file = root.join("Team").join("online.txt");
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap() && !cloudsync::cloud::is_placeholder(&file));
+
+        succeeds("wps", &["--once", "--transition-cloud-mode"]);
+        assert!(cloudsync::cloud::owned_root(&root).unwrap() && cloudsync::cloud::is_placeholder(&file));
+        succeeds("wps", &["--once"]);
+        assert_eq!(fs::read(&file).unwrap(), b"kept by the detach");
+        succeeds("wps-detach", &[]);
+        assert!(mock.commits().is_empty() && mock.errors().is_empty(), "{:?}", mock.errors());
+    }
+
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn native_program_turns_on_demand_on_again_after_a_detach() {
+        require_cloud_files();
+        let temp = tempfile::tempdir().unwrap();
+        let [served, served_state, root, app] = ["server", "server-state", "workspace", "app"].map(|name| {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+        let _cleanup = Cleanup { root: root.clone() };
+        fs::write(served.join("online.txt"), b"native").unwrap();
+        let token = "native-reconnect-fixture-token";
+        let server = cloudsync::server::Server::open(&served, &served_state, token.into()).unwrap();
+        let (sender, address) = std::sync::mpsc::channel();
+        thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            sender.send(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            axum::serve(cloudsync::listener::low_latency(listener), server.router()).await.unwrap();
+        }));
+        let address = address.recv().unwrap();
+        cloudsync::cloud::expose_placeholders().unwrap();
+        let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let run = |command: &str, first: bool, extra: &[&str]| {
+            let output = cli(&app, "native", first).env("CLOUDSYNC_TOKEN", token).arg(command).arg("--root").arg(&root)
+                .arg("--state").arg(&state).arg("--server").arg(&address).args(extra).output().unwrap();
+            (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+        };
+        let on = || cloudsync::cloud::owned_root(&root).unwrap();
+        let (ok, error) = run("client", true, &["--cloud-files", "--once"]);
+        assert!(ok && on(), "{error}");
+        let (ok, error) = run("detach", false, &[]);
+        assert!(ok && !on(), "{error}");
+        let (ok, error) = run("client", false, &["--cloud-files", "--once"]);
+        assert!(!ok && !on() && error.contains("--transition-cloud-mode"), "{error}");
+        for extra in [&["--cloud-files", "--once", "--transition-cloud-mode"][..], &["--cloud-files", "--once"]] {
+            let (ok, error) = run("client", false, extra);
+            assert!(ok && on(), "{extra:?}: {error}");
+        }
+        let (ok, error) = run("detach", false, &[]);
+        assert!(ok && !on(), "{error}");
+        assert_eq!(fs::read(root.join("online.txt")).unwrap(), b"native");
+    }
+
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
     fn uninstall_preflights_offline_files_before_any_detach() {
         require_cloud_files();
         // Never point the registry at the signed-in desktop. Run this single

@@ -166,7 +166,7 @@ impl FreshRegisteredOwner<'_>{
     pub fn workspace(&self)->&cloudsync_base::model::Workspace{&self.pending.workspace}
     pub(crate) fn registry(&self)->&Registry{&self.pending.registry}
     pub fn verify_runtime_mode(&self,mode:&str,cloud:bool)->Result<()>{
-        ensure!(self.pending.record.mode==mode&&self.pending.record.cloud==cloud,"registered runtime mode differs");Ok(())
+        self.pending.record.require_runtime_mode(mode,cloud)
     }
 }
 /// Actual existing registration and live writer owner. Construction compares
@@ -184,7 +184,7 @@ impl RegisteredFamilyOwner<'_>{
     pub fn workspace(&self)->&cloudsync_base::model::Workspace{self.workspace}
     pub(crate) fn registry(&self)->&Registry{self.registry}
     pub fn verify_runtime_mode(&self,mode:&str,cloud:bool)->Result<()>{
-        ensure!(self.record.mode==mode&&self.record.cloud==cloud,"registered runtime mode differs");Ok(())
+        self.record.require_runtime_mode(mode,cloud)
     }
     pub fn verify_current(&self)->Result<()>{
         self.workspace.require_exclusive_owner()?;
@@ -208,7 +208,7 @@ impl RegisteredFamilyInspection<'_>{
     pub fn runtime_mode(&self)->&str{&self.record.mode}
     pub fn cloud_enabled(&self)->bool{self.record.cloud}
     pub fn verify_runtime_mode(&self,mode:&str,cloud:bool)->Result<()>{
-        ensure!(self.record.mode==mode&&self.record.cloud==cloud,"registered runtime mode differs");Ok(())
+        self.record.require_runtime_mode(mode,cloud)
     }
     pub fn verify_current(&self)->Result<()>{
         verify_current_family_record(self.registry,&self.record,&self.workspace)
@@ -298,6 +298,15 @@ impl Registration{
     pub fn state_id(&self)->&str{&self.state_id}
     pub fn is_retired(&self)->bool{self.retired}
     pub fn cleanup_pending(&self)->bool{self.cleanup_pending}
+    /// An ordinary start never changes the mode, also not after a detach.
+    fn require_runtime_mode(&self,mode:&str,cloud:bool)->Result<()>{
+        ensure!(self.mode==mode,"registered runtime mode differs: this workspace is registered as {}",self.mode);
+        ensure!(self.cloud||!cloud,"registered runtime mode differs: Files On-Demand is off for this workspace, for example after a detach. \
+            Connect it in the desktop program, or start it once with --transition-cloud-mode, to turn it on again");
+        ensure!(!self.cloud||cloud,"registered runtime mode differs: Files On-Demand is still on for this workspace. \
+            Keep the files locally and disconnect first, then start it without Files On-Demand");
+        Ok(())
+    }
 }
 fn is_false(value:&bool)->bool{!*value}
 fn valid_profile(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')}
@@ -836,6 +845,13 @@ impl Registry{
         let records=self.read_registry_snapshot()?;
         let root=root.canonicalize()?;
         Self::check_pair(&records,profile,&root,state)
+    }
+    /// After `check_reconnect`: whether this registered workspace has to change
+    /// its mode explicitly before it can start with or without Files On-Demand.
+    pub fn reconnect_changes_cloud(&self,profile:&str,root:&Path,state:&Path,cloud:bool)->Result<bool>{
+        let records=self.read_registry_snapshot()?;
+        let Some(old)=records.find(profile)?.filter(|old|old.cloud!=cloud)else{return Ok(false)};
+        Ok(identity(&root.canonicalize()?)?==old.root_id&&state.try_exists()?&&identity(&state.canonicalize()?)?==old.state_id)
     }
     fn check_pair(
         records: &Records,
