@@ -77,10 +77,10 @@ pub use cloudsync_formats::large_file_chunk_manifest_v2;
 #[cfg(windows)] pub use cloudsync_formats::large_file_chunk_local;
 #[cfg(windows)] pub use cloudsync_formats::large_file_streaming_chunk;
 #[cfg(windows)] pub(crate) use cloudsync_formats::managed_streaming_catalog_v4_model;
-#[cfg(windows)] pub(crate) mod managed_streaming_catalog_v4_explorer_bridge;
+#[cfg(windows)] pub(crate) use cloudsync_managed::managed_streaming_catalog_v4_explorer_bridge;
 #[cfg(windows)] pub mod explorer_joint_v3_publisher;
 #[cfg(windows)] pub mod explorer_joint_v3_cli;
-pub mod local_managed_repository;
+pub use cloudsync_managed::local_managed_repository;
 #[cfg(windows)]
 pub(crate) use cloudsync_base::managed_local_security;
 #[cfg(windows)]
@@ -95,15 +95,13 @@ compile_error!("owned WPS recycle fixture requires an explicit Windows debug tes
 #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] pub(crate) use cloudsync_wps::wps_local_recycle_host_adapter;
 #[cfg(windows)] pub(crate) use cloudsync_engine::os_recycle_lookup;
 pub(crate) use cloudsync_base::local_apply_contract;
-#[cfg(windows)]
-pub mod managed_local_profile;
-#[cfg(windows)]
-mod managed_active_selection_contract;
+#[cfg(windows)] pub use cloudsync_managed::managed_local_profile;
+#[cfg(windows)] pub(crate) use cloudsync_managed::managed_active_selection_contract;
 pub use cloudsync_base::storage_capability;
 pub(crate) use cloudsync_formats::pack_maintenance;
 pub(crate) use cloudsync_formats::stale_stages;
 pub(crate) use cloudsync_formats::s3_data_pack_head;
-#[path="immutable_pack_store_tests.rs"] pub mod immutable_pack;
+pub use cloudsync_managed::immutable_pack;
 pub use cloudsync_formats::repository_key_codec;
 pub use cloudsync_base::sync_coordinator;
 #[path="workspaces_retirement.rs"] pub mod workspaces;
@@ -132,7 +130,7 @@ pub mod restic_workspace;
 pub use cloudsync_engine::backup_changes;
 pub use cloudsync_server::document_indexer;
 pub use cloudsync_formats::desktop_preview;
-#[path="preview_pack_repository_tests.rs"] pub mod preview_pack;
+pub use cloudsync_managed::preview_pack;
 pub mod vfs_mount;
 #[cfg(windows)]
 pub(crate) use cloudsync_base::windows_pipe;
@@ -141,14 +139,12 @@ pub(crate) use cloudsync_server::indexer_shared_memory;
 #[cfg(unix)] pub(crate) use cloudsync_engine::owned_removal;
 pub use cloudsync_base::ordinary_file;
 pub use cloudsync_base::ordinary_reconcile;
-#[cfg(test)] mod managed_packed_sync_admission;
 pub(crate) mod ordinary_local_pair;
 pub use ordinary_local_pair::{run_ordinary_local,OrdinaryLocalOptions};
 pub(crate) mod ordinary_visible;
-pub(crate) mod managed_store;
-pub(crate) mod managed_tree_plan;
-pub(crate) mod managed_tree_executor;
-#[cfg(test)] mod managed_authority_http;
+pub(crate) use cloudsync_managed::managed_store;
+pub(crate) use cloudsync_managed::managed_tree_plan;
+pub(crate) use cloudsync_managed::managed_tree_executor;
 
 #[cfg(windows)] pub(crate) use cloudsync_store::sftp_native;
 pub(crate) use cloudsync_base::trust_binding;

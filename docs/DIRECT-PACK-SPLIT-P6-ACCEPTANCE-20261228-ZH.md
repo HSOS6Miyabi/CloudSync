@@ -267,4 +267,4 @@
 - 仅在实测具备完整条件创建（`If-None-Match: *`）、强引号 `ETag` 条件更新/读取（`If-Match`）及有界 `206 Content-Range` 的标准 S3 Direct 后端启用独立 Pack/Split 会话 API（`DirectS3DataPackSession` / `DirectS3SplitV4Session`）。
 - 标准 S3（Moto 5.2.2）与官方 `rclone v1.76.1 serve s3` 均通过全部 6 步线上条件能力实测（`If-None-Match: *`、`If-Match` 强引号 `ETag`、并发冲突 `412`、`206 Content-Range`），判定为 `supported_remote_conditional`；Direct SFTP（Windows OpenSSH 实测）与 Direct WebDAV（标准 HTTP WebDAV 实测）明确判定为不支持（`explicitly_unsupported`），保持既有普通 Direct 同步行为不变且 `0` 静默回退。
 - ARM64 与 FTP/FTPS 按外包总说明暂不纳入本次实测验收。
-- 未自动接管既有普通 Direct 全量目录后台自动同步入口，未修改 `src/main.rs`、`src/local_managed_repository.rs`、`windows/` 及 Rust/Java SDK 公共接口。
+- 未自动接管既有普通 Direct 全量目录后台自动同步入口，未修改 `src/main.rs`、`crates/managed/src/local_managed_repository.rs`、`windows/` 及 Rust/Java SDK 公共接口。

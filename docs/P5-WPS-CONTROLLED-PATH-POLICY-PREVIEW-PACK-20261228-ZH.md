@@ -96,7 +96,7 @@
 ## 四、统一合并冲突面说明与尚未解决的边界事项
 
 1. **与其他工作包的合并冲突点（极小增量面）**：
-   - 未修改 `Cargo.toml`、`Cargo.lock`、`native/`、`windows/`、`crates/wps/src/wps/sync.rs`、`src/local_managed_repository.rs`。
+   - 未修改 `Cargo.toml`、`Cargo.lock`、`native/`、`windows/`、`crates/wps/src/wps/sync.rs`、`crates/managed/src/local_managed_repository.rs`。
    - `crates/wps/src/wps/mod.rs` 仅新增 2 行模块导出（`pub mod controlled_path_policy;`、`pub mod remote_preview_pack;`）。
    - `src/main.rs` 仅在 `Command` 枚举与 `match` 分发处新增隐藏受控子命令 `WpsControlledP5`（共 12 行）；若其他工作包同样在 `src/main.rs` 增补子命令，合并时保留双方枚举分支即可。
    - 预览合包严格限定于 `Domain::Preview` / `Namespace::Preview` / `cs-preview-pack-v1`，与 P6 的 `Domain::Data` 完全正交无交叉。

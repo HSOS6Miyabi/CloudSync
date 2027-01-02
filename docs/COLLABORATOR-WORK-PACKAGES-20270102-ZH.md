@@ -52,7 +52,7 @@
 ## OUT-03：WPS 普通数据 Packing 接入共享层
 
 ### 已核实的当前缺口
-`crates/wps/src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`crates/wps/src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`crates/wps/src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
+`crates/wps/src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`crates/managed/src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`crates/wps/src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`crates/wps/src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
 
 ### 交付与验收
 - 抽取普通 Data 路径在公共 PackStore 中的目录索引、成员 range 读取/更新/删除、版本发布和生命周期。WPS 驱动仅负责真实 selected folder/account、authenticated head/manifest/object binding、严格 range 206/长度/B3、不可变对象传输原语；Data 成员读取可复用 `immutable_pack.rs::read_bound_data_record`、参考 `managed_packed_catalog_successor.rs::read_selected_packed_data`，不要使用 Preview reader。不下载整 pack 读取一个成员，不制作整源二次副本。
@@ -202,7 +202,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `crates/wps/src/wps/remote_data_pack.rs`（新增）：`WpsOrdinaryDataPackStore` 实现共享 `immutable_pack::PackStore`，严格限定 `Domain::Data` 并拒绝 `Domain::Preview`；通过 `append_only_heads` 执行两轮鉴权头普查；通过 `read_bound_data_record` / `read_selected_packed_data` 执行严格 HTTP 206 `<= 4 MiB` Range 读取，零整包下载、零二次整源复制；复用共享 `WorkspaceTransforms` + `DataPackKeySuite`；含 5 项 loopback 测试（含 544 MiB 2-client 语料）。
   - `crates/wps/src/wps/mod.rs`：声明并导出 `remote_data_pack` 模块。
   - `crates/wps/src/wps/sync/transfers.rs`：普通 Data pack 读取/水合分派及 writer HOLD 防护。
-  - `src/managed_processor_policy_control.rs`：如实暴露 `ordinary_data_pack` 读/水合与 writer/GC HOLD 能力元数据（`pack_experimental: true`、`processor_mask: 3`、Split 仅全局）。
+  - `crates/managed/src/managed_processor_policy_control.rs`：如实暴露 `ordinary_data_pack` 读/水合与 writer/GC HOLD 能力元数据（`pack_experimental: true`、`processor_mask: 3`、Split 仅全局）。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数：
   - `cargo cached-build --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03` → exit `0`（4 个所属文件 0 错误）
   - `cargo cached-test --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03 -- remote_data_pack` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；4 个所属文件 0 错误）
@@ -487,7 +487,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - ID / status / date / 开发者（可选）：`OUT-14` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`b7c4000f` — `feat(wps): wire production DataPack caller, full ancestor fence, scrypt KDF, and durable state.db anchor (OUT-14) [skip ci]`（合并上游 `3fedd55a` 形成 `ea30ca39`，`19fdf60b` 的阻塞 socket 修正保留单份无重复）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 IPv4 `127.0.0.1` loopback HTTP/protocol fixture（含 544 MiB 2-client 语料测试，**非**真实 WPS 账户）
-- 涉及文件（精确 2 个文件；`src/managed_processor_policy_control.rs` 未改动，保留 Dot 的 `e33d8c5c`）：
+- 涉及文件（精确 2 个文件；`crates/managed/src/managed_processor_policy_control.rs` 未改动，保留 Dot 的 `e33d8c5c`）：
   - `crates/wps/src/wps/remote_data_pack.rs`
   - `crates/wps/src/wps/sync/transfers.rs`
   - 主要改动：range 读取及最终交付前后的完整祖先链校验；接入真实生产普通 WPS sync/hydrate 调用方并绑定 catalog/node/path/entry/version/native target；`RcloneCrypt` scrypt KDF + 域分离 keyed BLAKE3（`scrypt-datapack-v2`）；共享 `state.db` 中的持久化 `WpsDataPackAnchorStore`（区分 `InitialRegistration` 与 `RequireExisting`，无 `None` 绕过）；类型化收据复用 + 交付后独立磁盘/inode 回读；writer 与 GC 严格保持 `HOLD`。

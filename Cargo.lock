@@ -643,6 +643,7 @@ dependencies = [
  "cloudsync-drives",
  "cloudsync-engine",
  "cloudsync-formats",
+ "cloudsync-managed",
  "cloudsync-server",
  "cloudsync-store",
  "cloudsync-transfer-io",
@@ -873,6 +874,45 @@ dependencies = [
  "windows-sys 0.59.0",
  "wps365-sdk",
  "zstd",
+]
+
+[[package]]
+name = "cloudsync-managed"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "blake3",
+ "cloudsync-base",
+ "cloudsync-engine",
+ "cloudsync-formats",
+ "cloudsync-server",
+ "cloudsync-store",
+ "cloudsync-transfer-io",
+ "cloudsync-workspace-state",
+ "crc32fast",
+ "fs2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "image",
+ "opendal",
+ "opendal-http-transport-reqwest",
+ "protocol-digest",
+ "reqwest 0.12.28",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "time",
+ "tokio",
+ "uuid",
+ "windows-sys 0.59.0",
+ "wps365-sdk",
+ "zeroize",
 ]
 
 [[package]]

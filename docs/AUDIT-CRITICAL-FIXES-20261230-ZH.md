@@ -317,8 +317,8 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | Restic `--snapshot-path` 子目录挂载的提交会用子目录替换整个工作区快照 | `src/restic_workspace.rs:233-595`；`src/restic.rs:625-825` |
 | HIGH | 恢复中断的流式导出会先销毁一个更新的已提交分片组，然后才报告冲突（目前没有生产调用方走 resume） | `crates/formats/src/large_file_streaming_chunk.rs` |
 | HIGH | 失败的直通导出在最终文件名处留下截断文件，原始导入会接受它 | `crates/formats/src/large_file_streaming_chunk.rs` |
-| HIGH | managed Desktop：批准跨目录移动可以为同一个目标路径提交两条有效记录 | `src/managed_packed_catalog_desktop.rs:3448-3629` |
-| HIGH | managed Desktop：两个不同目录各自凑满一个新的 pack 组时，整轮失败 | `src/managed_packed_catalog_desktop.rs:1272-1314,2708-3067` |
+| HIGH | managed Desktop：批准跨目录移动可以为同一个目标路径提交两条有效记录 | `crates/managed/src/managed_packed_catalog_desktop.rs:3448-3629` |
+| HIGH | managed Desktop：两个不同目录各自凑满一个新的 pack 组时，整轮失败 | `crates/managed/src/managed_packed_catalog_desktop.rs:1272-1314,2708-3067` |
 | HIGH | WPS P5：跨策略移动在并发编辑之后按过期 ID 删除源文件 | `crates/wps/src/wps/remote_preview_pack.rs`；`crates/wps/src/wps/controlled_path_policy.rs` |
 | HIGH | WPS P5：上传期间源文件变化，可能提交互不匹配的明文和压缩数据 | `crates/wps/src/wps/controlled_path_policy.rs:793-1054` |
 | HIGH | 桌面程序：OneDrive 冲突的「保留本地副本」用截断到 90 个字符的前缀去匹配文件，可能替换一个不相关的文件 | `windows/conflict_pending_decision_route.h:1515-1555,1810-1834` |
@@ -326,7 +326,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | MEDIUM | 仅大小写的目录重命名让 Windows 上的 Restic 刷新在重启后仍然卡住 | `src/restic_changes.rs:11-45`；`src/restic_workspace.rs` |
 | MEDIUM | 标准的 4096 分片 V4 清单装不进 512 KiB 的预算，但导出会先发布标记再检查 | `crates/formats/src/large_file_streaming_chunk.rs` |
 | MEDIUM | Split 分片大小允许配置到 256 MiB，而 S3 发布端的上限是 64 MiB | `crates/direct/src/direct_s3_route_runtime.rs:245-303,1342-1377` |
-| MEDIUM | managed：恢复时对合法的 packed 文件套用 4 MiB + 64 K 的元数据大小上限；V4 在第一次 runner 认领之前停止后没有可用的重启路径；V4 后台启动在 worker 已经失败后仍然报告 running；有手动同步在进行时就确认了暂停；每次成功的 Split V3 冷读都在持久状态里多留一份完整副本；并发的策略编辑会丢失其中一个 | `src/managed_packed_catalog_desktop.rs`；`src/managed_streaming_catalog_v4_*.rs`；`src/managed_split_catalog_v3_cold.rs`；`src/managed_processor_policy_control.rs` |
+| MEDIUM | managed：恢复时对合法的 packed 文件套用 4 MiB + 64 K 的元数据大小上限；V4 在第一次 runner 认领之前停止后没有可用的重启路径；V4 后台启动在 worker 已经失败后仍然报告 running；有手动同步在进行时就确认了暂停；每次成功的 Split V3 冷读都在持久状态里多留一份完整副本；并发的策略编辑会丢失其中一个 | `crates/managed/src/managed_packed_catalog_desktop.rs`；`src/managed_streaming_catalog_v4_*.rs`；`crates/managed/src/managed_split_catalog_v3_cold.rs`；`crates/managed/src/managed_processor_policy_control.rs` |
 | MEDIUM | Explorer / IPC：每次转发「文件版本历史」都留下一个 IPC 服务进程；盘符被复用后，Explorer 可能断开另一个网络驱动器；机器级自动更新在持有安装程序所需的锁时启动安装程序；推迟的自动更新每次下载都留下一个安装包 | `windows/shell_command.cpp`；`windows/main.cpp`；`src/update.rs` |
 | MEDIUM | 桌面程序：长时间的 WPS 保留本地下载让恢复窗口一直显示忙；停用提交之后被中断会隐藏工作区并阻止名字复用；WPS 移除成功后残留的注册字段让「清除设置」失效；首次运行的 WPS 设置在拒绝一个外部配置之前先改写了它；Marker2 在状态轮询仍是 pending 时报告暂停或停止已确认 | `windows/main.cpp`；`windows/setup_wizard.h`；`windows/managed_packed_desktop_app.h` |
 | MEDIUM | Explorer joint：停用时忽略显式传入的 generation 和 epoch；成功 stop 之后可能留下一个既不能重新启用也不能停用的根；状态和预检看不到被中断的磁盘投影；合法的 Cloud Filter 根属性会破坏状态检查和 witness 接纳；V2 监视发布器的跟踪表无限增长；WPS 进度写入失败时可能在 Drop 里二次 panic，导致进程中止 | `src/explorer_joint_v3_cli.rs`；`src/explorer_joint_v3_publisher.rs`；`crates/engine/src/cloud_joint_publisher.rs`；`crates/wps/src/wps/explorer_progress.rs` |
