@@ -897,8 +897,8 @@ fn shared_full_refresh_preserves_owner_expired_uploads(){
         verify_manifest(&data,&u.manifest).unwrap();
         (m,data,info)
     };
-    let (expired,data,info)=prepare("item.bin",b"ordinary uncommitted expired bytes",b"fixture expired upload");
-    let (fresh,fresh_data,fresh_info)=prepare("neighbor.bin",b"ordinary uncommitted fresh bytes",b"fixture fresh upload");
+    let (expired,data,info)=prepare("new-item.bin",b"ordinary uncommitted expired bytes",b"fixture expired upload");
+    let (fresh,fresh_data,fresh_info)=prepare("new-neighbor.bin",b"ordinary uncommitted fresh bytes",b"fixture fresh upload");
     let aged=SystemTime::now().checked_sub(Duration::from_secs(2*86400)).unwrap();
     assert!(data.parent()==Some(owner.w.work.as_path()));
     let m=fs::symlink_metadata(&data).unwrap();assert!(m.is_file()&&!m.file_type().is_symlink());
@@ -957,12 +957,17 @@ fn expired_upload_cleanup_rechecks_pending_after_upload_lock_before_expiry_remov
             Mutation{id:digest(label),path:name.into(),epoch:db.epoch().unwrap(),basis:old.revision,entry:manifest.entry()}
         };
         let upload=Upload{mutation:mutation.clone(),manifest};
-        let missing=server.prepare_upload(upload.clone()).unwrap();
-        assert!(missing.committed.is_none());
-        for i in missing.missing{
-            let chunk=&upload.manifest.chunks[i];
-            let start=chunk.offset as usize;let end=start+chunk.len as usize;
-            server.accept_chunk(&mutation.id,i,&bytes[start..end],false).unwrap();
+        #[cfg(windows)]
+        server.seed_legacy_work_upload(&upload,bytes).unwrap();
+        #[cfg(not(windows))]
+        {
+            let missing=server.prepare_upload(upload.clone()).unwrap();
+            assert!(missing.committed.is_none());
+            for i in missing.missing{
+                let chunk=&upload.manifest.chunks[i];
+                let start=chunk.offset as usize;let end=start+chunk.len as usize;
+                server.accept_chunk(&mutation.id,i,&bytes[start..end],false).unwrap();
+            }
         }
         let data=server.upload_path(&mutation.id).unwrap();
         let info=server.upload_info(&mutation.id).unwrap();
@@ -1495,6 +1500,26 @@ impl Server{
         #[cfg(not(windows))] self.w.independent_history_copy(&source,&candidate,&u.manifest.entry().wire(),false,false)?;
         drop(reservation);
         Ok(format!("publish-{id}"))
+    }
+    #[cfg(test)]
+    fn seed_legacy_work_upload(&self,u:&Upload,bytes:&[u8])->Result<()>{
+        self.w.require_exclusive_owner()?;
+        let _upload=self.upload_lock(&u.mutation.id)?.write().unwrap();
+        let stage_path=self.upload_path(&u.mutation.id)?;
+        let state=self.upload_state()?;
+        let meta=state.reserve(u)?;
+        let mut stage=ScopedUploadStage::open(&self.w,&stage_path,true,true)?;
+        let owner=server_upload_state::StageOwner::from_handle(&stage.file)?;
+        state.bind(&u.mutation.id,&meta.digest,&owner)?;
+        stage.verify(&self.w)?;
+        std::io::Write::write_all(&mut stage.file,bytes)?;
+        stage.file.sync_all()?;
+        stage.verify(&self.w)?;
+        sync_dir(&self.w.work)?;
+        owner.verify(&stage.file)?;
+        state.ready(&u.mutation.id,&meta.digest,&owner)?;
+        self.remember_upload(Arc::new(u.clone()),meta.digest,meta.data_version);
+        Ok(())
     }
     fn upload_lock(&self,id:&str)->Result<&RwLock<()>>{
         ensure!(valid_hash(id),"invalid upload ID");
@@ -2504,28 +2529,41 @@ fn independent_upload_publish_fault_windows_retain_original_and_refuse_replay(){
         let server=Server::open_with_policy(&root,&state,"owned-publish-fixture".into(),policy).unwrap();
         let (old,seq,epoch)={let db=server.db.lock().unwrap();(db.entry("item.bin").unwrap(),db.seq().unwrap(),db.epoch().unwrap())};
         let m=Mutation{id:digest(b"independent ordinary upload fault"),path:"item.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
-        let u=Upload{mutation:m.clone(),manifest};let missing=server.prepare_upload(u.clone()).unwrap();
-        for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();}
+        let u=Upload{mutation:m.clone(),manifest};
+        let old_live_id=file_key(&root.join("item.bin"),&fs::metadata(root.join("item.bin")).unwrap());assert!(!old_live_id.is_empty());
         let original=server.upload_path(&m.id).unwrap();let candidate=server.upload_publish_path(&m.id).unwrap();
-        let description=server.upload_info(&m.id).unwrap();let info=description.read().unwrap();
-        let original_id=file_key(&original,&fs::metadata(&original).unwrap());assert!(!original_id.is_empty());
-        if quota_only{
-            assert!(server.commit_mutation(m.clone()).is_err());
-            assert!(!candidate.exists());assert_eq!(fs::read(&original).unwrap(),desired);
-            assert_eq!(fs::read(root.join("item.bin")).unwrap(),b"before");
-            let db=server.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq);assert!(db.pending().unwrap().is_none());assert!(db.receipt(&m).unwrap().is_none());
-            continue
-        }
+        let description=server.upload_info(&m.id).unwrap();
         if mode==2{
+            let missing=server.prepare_upload(u.clone()).unwrap();
+            for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();}
             let committed=server.commit_mutation(m.clone()).unwrap();
             let db=server.db.lock().unwrap();assert_eq!(db.receipt(&m).unwrap(),Some(committed));
             assert!(db.pending().unwrap().is_none());assert_eq!(db.seq().unwrap(),seq+1);
             assert_eq!(fs::read(root.join("item.bin")).unwrap(),desired);
-            assert_ne!(file_key(&root.join("item.bin"),&fs::metadata(root.join("item.bin")).unwrap()),original_id);
+            assert_ne!(file_key(&root.join("item.bin"),&fs::metadata(root.join("item.bin")).unwrap()),old_live_id);
             assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),b"neighbor");
             assert!(!original.exists()&&!candidate.exists()&&!description.exists());
             let history=crate::storage::list(&db,Some("item.bin"),None,16).unwrap();
             assert_eq!(history.len(),1);assert_eq!(history[0].entry.hash,old.hash);
+            continue
+        }
+        #[cfg(windows)]
+        server.seed_legacy_work_upload(&u,desired).unwrap();
+        #[cfg(not(windows))]
+        {
+            let missing=server.prepare_upload(u.clone()).unwrap();
+            for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();}
+        }
+        let info=description.read().unwrap();
+        let original_id=file_key(&original,&fs::metadata(&original).unwrap());assert!(!original_id.is_empty());
+        if quota_only{
+            #[cfg(windows)]
+            assert!(server.prepare_independent_upload_publish(&u).is_err());
+            #[cfg(not(windows))]
+            assert!(server.commit_mutation(m.clone()).is_err());
+            assert!(!candidate.exists());assert_eq!(fs::read(&original).unwrap(),desired);
+            assert_eq!(fs::read(root.join("item.bin")).unwrap(),b"before");
+            let db=server.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq);assert!(db.pending().unwrap().is_none());assert!(db.receipt(&m).unwrap().is_none());
             continue
         }
         let pending={
@@ -2922,10 +2960,15 @@ fn ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_e
         };
         let mutation=Mutation{id:digest(b"owned preapply failure"),path:"file.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
         let u=Upload{mutation:mutation.clone(),manifest};
-        let missing=server.prepare_upload(u.clone())?;
-        for i in missing.missing{
-            let c=&u.manifest.chunks[i];
-            server.accept_chunk(&mutation.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;
+        #[cfg(windows)]
+        server.seed_legacy_work_upload(&u,desired)?;
+        #[cfg(not(windows))]
+        {
+            let missing=server.prepare_upload(u.clone())?;
+            for i in missing.missing{
+                let c=&u.manifest.chunks[i];
+                server.accept_chunk(&mutation.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;
+            }
         }
         let original=server.upload_path(&mutation.id)?;let info=server.upload_info(&mutation.id)?;
         verify_manifest(&original,&u.manifest)?;
@@ -3184,8 +3227,13 @@ fn ordinary_pending_history_metadata_collision_prevents_acknowledgement()->Resul
         let manifest=manifest(&desired[..])?;
         let m=Mutation{id:digest(b"owned history metadata fixture"),path:"item.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
         let u=Upload{mutation:m.clone(),manifest};
-        let missing=server.prepare_upload(u.clone())?;
-        for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+        #[cfg(windows)]
+        server.seed_legacy_work_upload(&u,desired)?;
+        #[cfg(not(windows))]
+        {
+            let missing=server.prepare_upload(u.clone())?;
+            for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+        }
         let original=server.upload_path(&m.id)?;let info=server.upload_info(&m.id)?;let info_raw=info.read()?;
         let _upload=server.upload_lock(&m.id)?.write().unwrap();
         let mut db=server.db.lock().unwrap();
@@ -3324,21 +3372,21 @@ fn ordinary_server_fresh_private_history_preserves_owned_old_and_collision()->Re
         let manifest=manifest(&desired[..])?;
         let m=Mutation{id:digest(b"fresh private history fixture"),path:"item.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
         let u=Upload{mutation:m.clone(),manifest};
-        let missing=server.prepare_upload(u.clone())?;
-        for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
         if !collision{
-            // The real ordinary commit path opts in only for this new server
-            // file replacement. The original file and history are distinct.
-            let upload_acl=security::acl_fingerprint(&server.upload_path(&m.id)?)?;
+            let missing=server.prepare_upload(u.clone())?;
+            for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
+            // Single-stage native replacement moves the original inode into
+            // private history and restores the original ACL on live.
             let committed=server.commit_mutation(m.clone())?;
             let db=server.db.lock().unwrap();
             let history=crate::storage::list(&db,Some("item.bin"),None,16)?;
             ensure!(history.len()==1&&history[0].entry.hash==digest(before)&&db.seq()?==seq+1&&db.pending()?.is_none()&&db.receipt(&m)?==Some(committed),"fresh committed history receipt differs");
             let archive=server.w.work.join(format!("retired-{}",history[0].id));
-            ensure!(fs::read(&archive)?==before&&security::identity(&archive,false)?!=old_id&&fs::read(&live)?==desired,"fresh history or visible bytes differ");
+            ensure!(fs::read(&archive)?==before&&security::identity(&archive,false)?==old_id&&fs::read(&live)?==desired,"fresh history or visible bytes differ");
             security::private_file(&archive)?;
-            ensure!(security::acl_fingerprint(&live)?==upload_acl,"ordinary visible upload ACL differs");
+            ensure!(security::acl_fingerprint(&live)?==old_acl,"ordinary visible upload ACL differs");
         }else{
+            server.seed_legacy_work_upload(&u,desired)?;
             // An exact deterministic history name is already occupied.
             // Original live object, pending and staged candidate must remain.
             let _upload=server.upload_lock(&m.id)?.write().unwrap();
@@ -3823,29 +3871,62 @@ fn ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change()->
     fill(&seed,initial)?;
     server.commit_mutation(seed.mutation.clone())?;
     let winner_bytes=b"owned winning replacement";
-    let winner=make_upload(b"basis race winner",winner_bytes)?;
-    fill(&winner,winner_bytes)?;
     let loser=make_upload(b"basis race loser",b"owned losing candidate")?;
-    assert_eq!(winner.mutation.basis,loser.mutation.basis);
     let (epoch,seq)={let db=server.db.lock().unwrap();(db.epoch()?,db.seq()?)};
-    let stage=server.upload_path(&loser.mutation.id)?;let info=server.upload_info(&loser.mutation.id)?;
-    let mut witness=None;
-    let err=server.prepare_upload_with_basis_hook(loser.clone(),||{
-        witness=Some((file_key(&stage,&fs::symlink_metadata(&stage)?),fs::read(&stage)?,info.read()?));
-        server.commit_mutation(winner.mutation.clone())?;
-        Ok(())
-    }).err().context("stale basis unexpectedly prepared")?;
-    assert_eq!(err.to_string(),"stale revision");
-    let (stage_id,stage_bytes,info_bytes)=witness.context("race hook not reached")?;
-    assert!(!stage_id.is_empty());
-    assert_eq!(file_key(&stage,&fs::symlink_metadata(&stage)?),stage_id);
-    assert_eq!(fs::read(&stage)?,stage_bytes);assert_eq!(info.read()?,info_bytes);
-    assert_eq!(fs::read(&live)?,winner_bytes);
+    let info=server.upload_info(&loser.mutation.id)?;
+    #[cfg(windows)]
     {
-        let db=server.db.lock().unwrap();
-        assert_eq!(db.epoch()?,epoch);assert_eq!(db.seq()?,seq+1);
-        assert!(db.pending()?.is_none()&&db.receipt(&loser.mutation)?.is_none());
-        assert!(db.receipt(&winner.mutation)?.is_some());
+        // On Windows, native_replacement_intent enforces a single active
+        // replacement reservation per target. Exercise a competing delete
+        // commit in the basis-read window, verify stale-revision classification
+        // and loser stage retention, then expire loser and seed winner_bytes.
+        let delete_winner=Mutation{id:digest(b"basis race delete winner"),path:"file.bin".into(),epoch:epoch.clone(),basis:loser.mutation.basis,entry:Entry::default()};
+        let mut info_witness=None;
+        let err=server.prepare_upload_with_basis_hook(loser.clone(),||{
+            info_witness=Some(info.read()?);
+            server.commit_mutation(delete_winner.clone())?;
+            Ok(())
+        }).err().context("stale basis unexpectedly prepared")?;
+        assert_eq!(err.to_string(),"stale revision");
+        let info_bytes=info_witness.context("race hook not reached")?;
+        assert_eq!(info.read()?,info_bytes);
+        assert_eq!(server_replacement_stage::operation_phase(&server.w,&loser.mutation.id,"file.bin")?,Some(-1));
+        assert!(fs::symlink_metadata(&live).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound));
+        {
+            let db=server.db.lock().unwrap();
+            assert_eq!(db.epoch()?,epoch);assert_eq!(db.seq()?,seq+1);
+            assert!(db.pending()?.is_none()&&db.receipt(&loser.mutation)?.is_none());
+            assert!(db.receipt(&delete_winner)?.is_some());
+        }
+        server.cleanup_expired_upload(&loser.mutation.id,0)?;
+        let winner=make_upload(b"basis race winner",winner_bytes)?;
+        fill(&winner,winner_bytes)?;
+        server.commit_mutation(winner.mutation.clone())?;
+    }
+    #[cfg(not(windows))]
+    {
+        let winner=make_upload(b"basis race winner",winner_bytes)?;
+        fill(&winner,winner_bytes)?;
+        assert_eq!(winner.mutation.basis,loser.mutation.basis);
+        let stage=server.upload_path(&loser.mutation.id)?;
+        let mut witness=None;
+        let err=server.prepare_upload_with_basis_hook(loser.clone(),||{
+            witness=Some((file_key(&stage,&fs::symlink_metadata(&stage)?),fs::read(&stage)?,info.read()?));
+            server.commit_mutation(winner.mutation.clone())?;
+            Ok(())
+        }).err().context("stale basis unexpectedly prepared")?;
+        assert_eq!(err.to_string(),"stale revision");
+        let (stage_id,stage_bytes,info_bytes)=witness.context("race hook not reached")?;
+        assert!(!stage_id.is_empty());
+        assert_eq!(file_key(&stage,&fs::symlink_metadata(&stage)?),stage_id);
+        assert_eq!(fs::read(&stage)?,stage_bytes);assert_eq!(info.read()?,info_bytes);
+        assert_eq!(fs::read(&live)?,winner_bytes);
+        {
+            let db=server.db.lock().unwrap();
+            assert_eq!(db.epoch()?,epoch);assert_eq!(db.seq()?,seq+1);
+            assert!(db.pending()?.is_none()&&db.receipt(&loser.mutation)?.is_none());
+            assert!(db.receipt(&winner.mutation)?.is_some());
+        }
     }
     // A same-revision ordinary open error must remain the original I/O
     // error, not an invented competing-client conflict. No external root.
@@ -3858,7 +3939,9 @@ fn ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change()->
     assert_eq!(err.downcast_ref::<std::io::Error>().map(|e|e.kind()),Some(std::io::ErrorKind::NotFound));
     fs::rename(&saved,&live)?;
     let db=server.db.lock().unwrap();
-    assert_eq!(db.epoch()?,epoch);assert_eq!(db.seq()?,seq+1);
+    #[cfg(windows)] let expected_seq=seq+2;
+    #[cfg(not(windows))] let expected_seq=seq+1;
+    assert_eq!(db.epoch()?,epoch);assert_eq!(db.seq()?,expected_seq);
     assert_eq!(db.entry("file.bin")?,current);
     assert!(db.pending()?.is_none()&&db.receipt(&same.mutation)?.is_none());
     assert_eq!(fs::read(&live)?,winner_bytes);assert_eq!(fs::read(&neighbor)?,b"neighbor retained");
