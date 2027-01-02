@@ -379,6 +379,7 @@ impl std::io::Read for SequentialUploadWire {
     }
 }
 enum DriveWireHashes{
+    #[cfg(test)]
     LegacyBoth(protocol_digest::Sha256,protocol_digest::Md5),
     Md5(protocol_digest::Md5),
 }impl UploadWire {
@@ -425,6 +426,7 @@ enum DriveWireHashes{
         self.expected_blake3 = Some(expected);
         self
     }
+    #[cfg(test)]
     pub fn with_drive_hashes(mut self) -> Self {
         use protocol_digest::Digest;
         self.drive_hashes = Some(DriveWireHashes::LegacyBoth(protocol_digest::Sha256::new(), protocol_digest::Md5::new()));
@@ -454,6 +456,7 @@ enum DriveWireHashes{
             self.reader.read_exact(&mut out[existing..])?;
             if self.expected_blake3.is_some() { self.actual_blake3.update(&out[existing..]); }
             match &mut self.drive_hashes{
+                #[cfg(test)]
                 Some(DriveWireHashes::LegacyBoth(sha256,md5))=>{sha256.update(&out[existing..]);md5.update(&out[existing..]);}
                 Some(DriveWireHashes::Md5(md5))=>md5.update(&out[existing..]),
                 None=>{}
@@ -499,7 +502,8 @@ enum DriveWireHashes{
         let Some(DriveWireHashes::Md5(sent))=&self.drive_hashes else{anyhow::bail!("Google Drive selected MD5 wire receipt was not enabled")};
         ensure!(hex::encode(sent.clone().finalize()).eq_ignore_ascii_case(expected),"Google Drive wire MD5 mismatch");
         Ok(())
-    }    pub fn verify_drive_hashes(&self, sha256: Option<&str>, md5: Option<&str>) -> Result<()> {
+    }    #[cfg(test)]
+    pub fn verify_drive_hashes(&self, sha256: Option<&str>, md5: Option<&str>) -> Result<()> {
         use protocol_digest::Digest;
         self.verify_complete()?;
         ensure!(sha256.is_some() || md5.is_some(), "Google Drive upload returned no content checksum");
@@ -1688,4 +1692,434 @@ fn desktop_secret_purpose_policy_remains_exact_without_native_secret_reads(){
     assert!(!desktop_secret_label_matches(Some(path),"s3",&credentials,"transform_crypt_password",env,"profile",Some(label)));
     assert!(!desktop_secret_label_matches(None,"wps",&credentials,"transform_crypt_password",env,"profile",Some(label)));
     assert!(desktop_secret_label_matches(None,"s3",&credentials,"transform_crypt_password","CLOUDSYNC_UI_STORAGE_regular","profile",None));
+}
+
+#[cfg(test)]
+mod out07_combo_and_scale_tests {
+    use super::*;
+    use crate::large_file_chunk::ExternalHashCompatibility;
+    use crate::processor_family::ProcessorFamily;
+    use crate::storage_config::{Config, ResticRepositoryFormat};
+    use crate::upload_source::{StableUploadSource, WorkspaceSourcePolicy};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    struct HashSink {
+        hasher: blake3::Hasher,
+        bytes: u64,
+    }
+    impl HashSink {
+        fn new() -> Self {
+            Self { hasher: blake3::Hasher::new(), bytes: 0 }
+        }
+        fn finish(self) -> (String, u64) {
+            (self.hasher.finalize().to_hex().to_string(), self.bytes)
+        }
+    }
+    impl Write for HashSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.hasher.update(buf);
+            self.bytes += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn process_cpu_ms() -> Option<f64> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
+            if ok != 0 {
+                let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+                let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+                return Some(((k + u) as f64) / 10_000.0);
+            }
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    #[test]
+    fn out07_cloudsync_transform_combo_matrix_and_restic_separation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&work)?;
+
+        // 1. Plaintext config returns Ok(None) (no transforms active).
+        let plain_opts = BTreeMap::from([
+            ("transform_encrypt".into(), "false".into()),
+            ("transform_compress".into(), "off".into()),
+        ]);
+        assert!(WorkspaceTransforms::from_config(&plain_opts, &BTreeMap::new())?.is_none());
+
+        // 2. CloudSync family accepts all ExternalHashCompatibility seeds;
+        // Restic family strictly rejects both CloudSync transform_* options
+        // and cloudsync_checksum_compatibility_seed.
+        for compat in [
+            ExternalHashCompatibility::Off,
+            ExternalHashCompatibility::RcloneMd5OpenListSha256,
+            ExternalHashCompatibility::RcloneSha1OpenListSha256,
+        ] {
+            let cs_cfg = Config {
+                backend: "local".into(),
+                processor_family: ProcessorFamily::CloudSync,
+                restic_native_compression: None,
+                restic_repository_format: None,
+                cloudsync_checksum_compatibility_seed: Some(compat),
+                options: BTreeMap::from([
+                    ("transform_compress".into(), "zstd".into()),
+                    ("transform_encrypt".into(), "true".into()),
+                    ("transform_crypt_password".into(), "secret-pw".into()),
+                ]),
+                credentials: BTreeMap::new(),
+            };
+            cs_cfg.validate_processor_family()?;
+            cs_cfg.require_processor_family(ProcessorFamily::CloudSync)?;
+            assert!(cs_cfg.require_processor_family(ProcessorFamily::Restic).is_err());
+
+            let restic_with_seed = Config {
+                backend: "local".into(),
+                processor_family: ProcessorFamily::Restic,
+                restic_native_compression: Some(3),
+                restic_repository_format: Some(ResticRepositoryFormat::NativeBlake3),
+                cloudsync_checksum_compatibility_seed: Some(compat),
+                options: BTreeMap::new(),
+                credentials: BTreeMap::new(),
+            };
+            assert!(restic_with_seed.validate_processor_family().is_err());
+        }
+        let restic_with_transform = Config {
+            backend: "local".into(),
+            processor_family: ProcessorFamily::Restic,
+            restic_native_compression: None,
+            restic_repository_format: Some(ResticRepositoryFormat::ResticSha256),
+            cloudsync_checksum_compatibility_seed: None,
+            options: BTreeMap::from([("transform_compress".into(), "zstd".into())]),
+            credentials: BTreeMap::new(),
+        };
+        assert!(restic_with_transform.validate_processor_family().is_err());
+
+        // 3. Cross-feature transform combinations across small-file boundaries
+        // (0 B, 1 B, 4096 B, 64 KiB + 1 B) and high-entropy extension skip.
+        let combos: &[(&str, BTreeMap<String, String>)] = &[
+            ("zstd", BTreeMap::from([
+                ("transform_compress".into(), "zstd".into()),
+                ("transform_encrypt".into(), "false".into()),
+            ])),
+            ("gzip", BTreeMap::from([
+                ("transform_compress".into(), "gzip".into()),
+                ("transform_encrypt".into(), "false".into()),
+            ])),
+            ("crypt", BTreeMap::from([
+                ("transform_compress".into(), "off".into()),
+                ("transform_encrypt".into(), "true".into()),
+                ("transform_crypt_password".into(), "combo-pass-1".into()),
+                ("transform_crypt_password2".into(), "combo-salt-2".into()),
+            ])),
+            ("zstd+crypt", BTreeMap::from([
+                ("transform_compress".into(), "zstd".into()),
+                ("transform_encrypt".into(), "true".into()),
+                ("transform_crypt_password".into(), "combo-pass-1".into()),
+                ("transform_crypt_password2".into(), "combo-salt-2".into()),
+            ])),
+            ("gzip+crypt", BTreeMap::from([
+                ("transform_compress".into(), "gzip".into()),
+                ("transform_encrypt".into(), "true".into()),
+                ("transform_crypt_password".into(), "combo-pass-1".into()),
+                ("transform_crypt_password2".into(), "combo-salt-2".into()),
+            ])),
+        ];
+
+        let sizes = [0usize, 1, 4096, 64 * 1024 + 1];
+        for (label, opts) in combos {
+            let tx = WorkspaceTransforms::from_config(opts, &BTreeMap::new())?
+                .with_context(|| format!("expected active transforms for {label}"))?;
+            for &sz in &sizes {
+                let name = format!("{label}_{sz}.txt").replace('+', "_");
+                let file_path = root.join(&name);
+                let data: Vec<u8> = (0..sz).map(|i| b"CloudSync-OUT07-pattern-0123456789\n"[i % 35]).collect();
+                fs::write(&file_path, &data)?;
+                let expected_b3 = blake3::hash(&data).to_hex().to_string();
+
+                // Hold an external read-only handle during source admission & streaming.
+                let external_ro = fs::File::open(&file_path)?;
+                let held = Arc::new(StableUploadSource::open_workspace(
+                    &file_path,
+                    &root,
+                    WorkspaceSourcePolicy { resident_cloud: false, approved_hardlinks: false },
+                )?);
+                assert!(!held.legacy_file_key().is_empty());
+                assert_eq!(held.len(), sz as u64);
+
+                // External readers must still be able to open and read the source file.
+                let mut verify_ext = fs::File::open(&file_path)?;
+                let mut probe = [0u8; 16];
+                let _ = verify_ext.read(&mut probe)?;
+                drop(verify_ext);
+
+                if let Some((wire, wire_len, codec, wire_b3)) =
+                    tx.prepare_upload_for_path(&name, held.clone(), &expected_b3)?
+                {
+                    let mut seq = wire.into_sequential_reader();
+                    let mut wire_bytes = Vec::new();
+                    seq.read_to_end(&mut wire_bytes)?;
+                    let verified_wire_b3 = seq.verify_complete()?;
+                    assert_eq!(wire_bytes.len() as u64, wire_len);
+                    assert_eq!(verified_wire_b3.to_hex().to_string(), wire_b3);
+                    if codec.contains("crypt") {
+                        assert!(is_rclone_crypt_magic(&wire_bytes), "expected RCLONE magic for {label}/{sz}");
+                    } else {
+                        assert!(wire_bytes.starts_with(b"CSCOMP\0\x01"), "expected CSCOMP magic for {label}/{sz}");
+                    }
+
+                    // Decode via LogicalDownloadWriter directly into HashSink.
+                    let mut sink = HashSink::new();
+                    let mut dec = LogicalDownloadWriter::new(
+                        Some(&tx), Some(codec), None, &name, wire_len, &mut sink,
+                    )?;
+                    dec.write_all(&wire_bytes)?;
+                    let detected = dec.finish()?;
+                    let (decoded_b3, decoded_len) = sink.finish();
+                    assert_eq!(decoded_len, sz as u64, "decoded len mismatch for {label}/{sz}");
+                    assert_eq!(decoded_b3, expected_b3, "decoded BLAKE3 mismatch for {label}/{sz}");
+                    assert_eq!(detected, codec, "detected codec mismatch for {label}/{sz}");
+
+                    // Negative checks on crypt & compressed payloads.
+                    if codec.contains("crypt") {
+                        // Missing key fails closed.
+                        let mut no_key_out = Vec::new();
+                        let err = decode_any_reader_bounded(None, &name, Some(codec), &wire_bytes[..], wire_len, &mut no_key_out)
+                            .expect_err("missing key must fail closed");
+                        assert_eq!(classify_decrypt_failure(&err), Some(DecryptFailureKind::MissingKey));
+
+                        // Wrong key fails closed on any non-empty payload (at least one Poly1305 AEAD block;
+                        // a 0-byte rclone crypt file contains only the 32-byte magic+nonce header and 0 blocks).
+                        if sz > 0 {
+                            let wrong_opts = BTreeMap::from([
+                                ("transform_encrypt".into(), "true".into()),
+                                ("transform_crypt_password".into(), "definitely-wrong-key".into()),
+                            ]);
+                            let wrong_tx = WorkspaceTransforms::from_config(&wrong_opts, &BTreeMap::new())?.unwrap();
+                            let mut wrong_out = Vec::new();
+                            let err = decode_any_reader_bounded(Some(&wrong_tx), &name, Some(codec), &wire_bytes[..], wire_len, &mut wrong_out)
+                                .expect_err("wrong key must fail closed");
+                            assert_eq!(classify_decrypt_failure(&err), Some(DecryptFailureKind::WrongKey));
+                        }
+
+                        // Truncated crypt stream fails closed.
+                        if wire_bytes.len() > 8 {
+                            let truncated = &wire_bytes[..wire_bytes.len() - 4];
+                            let mut trunc_out = Vec::new();
+                            assert!(decode_any_reader_bounded(
+                                Some(&tx), &name, Some(codec), truncated, truncated.len() as u64, &mut trunc_out
+                            ).is_err());
+                        }
+                        // Corrupt magic fails closed when codec is recorded as crypt.
+                        let mut bad_magic = wire_bytes.clone();
+                        bad_magic[0] ^= 0xFF;
+                        let mut bad_out = Vec::new();
+                        assert!(decode_any_reader_bounded(
+                            Some(&tx), &name, Some(codec), &bad_magic[..], bad_magic.len() as u64, &mut bad_out
+                        ).is_err());
+                    } else {
+                        // Unencrypted CSCOMP decompresses even with transforms = None.
+                        let mut plain_out = Vec::new();
+                        let (dec_len, _) = decode_any_reader_bounded(
+                            None, &name, None, &wire_bytes[..], wire_len, &mut plain_out
+                        )?;
+                        assert_eq!(dec_len, sz as u64);
+                        assert_eq!(plain_out, data);
+
+                        // Truncated CSCOMP fails closed.
+                        if wire_bytes.len() > 16 {
+                            let truncated = &wire_bytes[..wire_bytes.len() - 2];
+                            let mut trunc_out = Vec::new();
+                            assert!(decode_any_reader_bounded(
+                                None, &name, None, truncated, truncated.len() as u64, &mut trunc_out
+                            ).is_err());
+                        }
+                    }
+                } else {
+                    // Only compression-only on tiny/incompressible inputs may skip encoding.
+                    assert!(!label.contains("crypt"), "encrypted combo {label} must never fall back to plaintext");
+                }
+                drop(external_ro);
+                assert_eq!(fs::read_dir(&work)?.count(), 0, "streaming upload must leave 0 stage files in work dir");
+            }
+
+            // High-entropy extension (.mp4) skips compression even in zstd+crypt.
+            let mp4 = root.join("clip.mp4");
+            let mp4_bytes = vec![0xA5u8; 8192];
+            fs::write(&mp4, &mp4_bytes)?;
+            let mp4_b3 = blake3::hash(&mp4_bytes).to_hex().to_string();
+            let held = Arc::new(StableUploadSource::open_workspace(
+                &mp4, &root, WorkspaceSourcePolicy { resident_cloud: false, approved_hardlinks: false },
+            )?);
+            let planned = tx.prepare_upload_for_path("clip.mp4", held, &mp4_b3)?;
+            if label.contains("crypt") {
+                let (_, _, codec, _) = planned.expect("encrypted mp4 must still encrypt");
+                assert_eq!(codec, "crypt", "mp4 must skip compression and stay crypt-only");
+            } else {
+                assert!(planned.is_none(), "unencrypted mp4 must skip compression completely");
+            }
+        }
+        Ok(())
+    }
+
+    /// Heavy real 512 MiB cold-file (raw & transformed) streaming verification.
+    /// Run explicitly with:
+    /// `cargo cached-test -p cloudsync-base --target-dir target/seat8-out07 -- out07_cold_512mib_raw_and_transformed_streaming_evidence --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn out07_cold_512mib_raw_and_transformed_streaming_evidence() -> Result<()> {
+        const TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+        const BLOCK_LEN: usize = 1024 * 1024;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&work)?;
+
+        let file_path = root.join("cold-512mib.log");
+        // Write 512 MiB deterministically with compressible structured blocks
+        // while computing the reference BLAKE3 once during fixture generation.
+        let mut expected_hasher = blake3::Hasher::new();
+        {
+            let mut f = fs::File::create(&file_path)?;
+            let mut block = vec![0u8; BLOCK_LEN];
+            for idx in 0..(TOTAL_BYTES / BLOCK_LEN as u64) {
+                let tag = format!("CLOUDSYNC-OUT07-512MIB-BLOCK-{idx:04}-PAYLOAD-LINE\n");
+                let tag_bytes = tag.as_bytes();
+                for chunk in block.chunks_mut(tag_bytes.len()) {
+                    let n = chunk.len();
+                    chunk.copy_from_slice(&tag_bytes[..n]);
+                }
+                expected_hasher.update(&block);
+                f.write_all(&block)?;
+            }
+            f.sync_all()?;
+        }
+        let expected_b3 = expected_hasher.finalize().to_hex().to_string();
+
+        // Open BOTH an external read-only file handle and a parent directory
+        // handle BEFORE admission to prove neither blocks source streaming.
+        let external_ro = fs::File::open(&file_path)?;
+        #[cfg(windows)]
+        let _dir_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            fs::OpenOptions::new()
+                .access_mode(0x0080)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&root)?
+        };
+
+        // --- Pass 1: Raw 512 MiB streaming read ---
+        let raw_cpu_start = process_cpu_ms();
+        let raw_wall_start = Instant::now();
+        let held_raw = Arc::new(StableUploadSource::open_workspace(
+            &file_path,
+            &root,
+            WorkspaceSourcePolicy { resident_cloud: false, approved_hardlinks: false },
+        )?);
+        let native_file_id = held_raw.legacy_file_key().to_owned();
+        assert!(!native_file_id.is_empty());
+        assert_eq!(held_raw.len(), TOTAL_BYTES);
+
+        // Prove no exclusive lock blocks a concurrent external reader.
+        let mut concurrent_reader = fs::File::open(&file_path)?;
+        let mut head = [0u8; 64];
+        concurrent_reader.read_exact(&mut head)?;
+        assert!(head.starts_with(b"CLOUDSYNC-OUT07-512MIB-BLOCK-0000"));
+        drop(concurrent_reader);
+
+        let mut reader = held_raw.open_reader()?;
+        let mut raw_sink = HashSink::new();
+        let copied = std::io::copy(&mut reader, &mut raw_sink)?;
+        held_raw.verify_unchanged()?;
+        let (raw_b3, raw_len) = raw_sink.finish();
+        let raw_wall_ms = raw_wall_start.elapsed().as_secs_f64() * 1000.0;
+        let raw_cpu_ms = raw_cpu_start.zip(process_cpu_ms()).map(|(a, b)| b - a);
+        let raw_stage_files = fs::read_dir(&work)?.count();
+        assert_eq!(copied, TOTAL_BYTES);
+        assert_eq!(raw_len, TOTAL_BYTES);
+        assert_eq!(raw_b3, expected_b3);
+        assert_eq!(raw_stage_files, 0);
+
+        // --- Pass 2: Transformed 512 MiB streaming (zstd+crypt) + live streaming decode ---
+        let opts = BTreeMap::from([
+            ("transform_compress".into(), "zstd".into()),
+            ("transform_encrypt".into(), "true".into()),
+            ("transform_crypt_password".into(), "out07-512mib-key".into()),
+            ("transform_crypt_password2".into(), "out07-512mib-salt".into()),
+        ]);
+        let tx = WorkspaceTransforms::from_config(&opts, &BTreeMap::new())?.unwrap();
+
+        let tx_cpu_start = process_cpu_ms();
+        let tx_wall_start = Instant::now();
+        let (wire, wire_len, codec, wire_b3) = tx
+            .prepare_upload_for_path("cold-512mib.log", held_raw.clone(), &expected_b3)?
+            .expect("zstd+crypt must activate for 512 MiB compressible log");
+        assert_eq!(codec, "zstd+crypt");
+        assert!(wire_len < TOTAL_BYTES, "zstd+crypt wire should compress structured 512 MiB log");
+
+        // Confirm external reader can still read the file while transformed wire streams.
+        let mut concurrent_reader2 = fs::File::open(&file_path)?;
+        let mut head2 = [0u8; 64];
+        concurrent_reader2.read_exact(&mut head2)?;
+        assert_eq!(head, head2);
+        drop(concurrent_reader2);
+
+        let mut seq = wire.into_sequential_reader();
+        let mut decoded_sink = HashSink::new();
+        let mut decoder = LogicalDownloadWriter::new(
+            Some(&tx),
+            Some(codec),
+            None,
+            "cold-512mib.log",
+            wire_len,
+            &mut decoded_sink,
+        )?;
+        let streamed_wire_bytes = std::io::copy(&mut seq, &mut decoder)?;
+        let verified_wire_b3 = seq.verify_complete()?;
+        let detected = decoder.finish()?;
+        let (decoded_b3, decoded_len) = decoded_sink.finish();
+        held_raw.verify_unchanged()?;
+        let tx_wall_ms = tx_wall_start.elapsed().as_secs_f64() * 1000.0;
+        let tx_cpu_ms = tx_cpu_start.zip(process_cpu_ms()).map(|(a, b)| b - a);
+        let tx_stage_files = fs::read_dir(&work)?.count();
+
+        assert_eq!(streamed_wire_bytes, wire_len);
+        assert_eq!(verified_wire_b3.to_hex().to_string(), wire_b3);
+        assert_eq!(detected, "zstd+crypt");
+        assert_eq!(decoded_len, TOTAL_BYTES);
+        assert_eq!(decoded_b3, expected_b3);
+        assert_eq!(tx_stage_files, 0);
+        drop(external_ro);
+
+        eprintln!(
+            "OUT07_512MIB_EVIDENCE native_file_id={native_file_id} length={TOTAL_BYTES} content_blake3={expected_b3} \
+             raw_stage_files={raw_stage_files} raw_wall_ms={raw_wall_ms:.2} raw_cpu_ms={raw_cpu_ms:?} \
+             tx_codec={codec} tx_wire_len={wire_len} tx_wire_blake3={wire_b3} tx_stage_files={tx_stage_files} \
+             tx_wall_ms={tx_wall_ms:.2} tx_cpu_ms={tx_cpu_ms:?}"
+        );
+        Ok(())
+    }
 }

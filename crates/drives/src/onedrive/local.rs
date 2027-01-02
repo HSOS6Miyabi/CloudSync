@@ -215,6 +215,44 @@ fn verify_stage(stage: &tempfile::NamedTempFile) -> Result<()> {
     Ok(())
 }
 
+/// Single-pass streaming stage writer: writes downloaded bytes via IOCP
+/// `Writer` while computing the exact logical BLAKE3 digest and byte count
+/// in-stream, avoiding a redundant pre-publish full-file stage readback.
+pub(super) struct StageWriter {
+    inner: Writer,
+    hasher: blake3::Hasher,
+    size: u64,
+}
+
+impl StageWriter {
+    fn new(file: &File) -> Result<Self> {
+        Ok(Self {
+            inner: Writer::new(file, 0)?,
+            hasher: blake3::Hasher::new(),
+            size: 0,
+        })
+    }
+    fn finish(mut self) -> Result<(String, u64)> {
+        self.inner.flush()?;
+        Ok((self.hasher.finalize().to_hex().to_string(), self.size))
+    }
+}
+
+impl Write for StageWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.size = self
+            .size
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("OneDrive stage size overflow"))?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 // Keep Windows parent directories pinned through child reads and moves.
 struct Target {
     path: PathBuf,
@@ -596,20 +634,48 @@ impl Local {
         Ok(super::upload::UploadSource::from_stable(held, expected.hash.clone()))
     }
 
+    fn stage_entry(file: &File, hash: String, size: u64) -> Result<Entry> {
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() == size,
+            "OneDrive download stage length changed before publish"
+        );
+        #[cfg(windows)]
+        let local_id = cloudsync_base::model::ordinary_handle_identity(file, false)?;
+        #[cfg(not(windows))]
+        let local_id = {
+            let key = file_key(Path::new(""), &meta);
+            ensure!(!key.is_empty(), "cannot verify file identity");
+            key
+        };
+        Ok(Entry {
+            local_id,
+            folder: false,
+            hash,
+            size,
+            stored_codec: None,
+            stored_size: None,
+        })
+    }
+
     pub(super) fn receive(
         &self,
         path: &str,
         expected: Option<&Entry>,
         modified: Option<i64>,
-        download: impl FnOnce(&mut Writer) -> Result<()>,
+        download: impl FnOnce(&mut StageWriter) -> Result<()>,
     ) -> Result<Entry> {
         ensure!(
             !expected.is_some_and(|e| e.folder),
             "cannot replace directory with file"
         );
         self.target(path)?;
-        let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
-        download(&mut Writer::new(stage.as_file(), 0)?)?;
+        let stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
+        let (hash, size) = {
+            let mut writer = StageWriter::new(stage.as_file())?;
+            download(&mut writer)?;
+            writer.finish()?
+        };
         cloudsync_transfer_io::file::sync(stage.as_file())?;
         if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
             stage
@@ -617,7 +683,11 @@ impl Local {
                 .set_modified(mtime)
                 .context("restore OneDrive local modification time")?;
         }
-        let entry = Entry::read(stage.as_file_mut(), &mut io::sink())?;
+        // Build the stage Entry from the single-pass download stream digest and
+        // handle identity without a redundant pre-publish full-file disk read.
+        // The independent post-publish reopen+readback below verifies the actual
+        // on-disk published bytes, length, BLAKE3 and native handle identity.
+        let entry = Self::stage_entry(stage.as_file(), hash, size)?;
         // Recheck all local preconditions after network I/O.
         let dest = self.target(path)?;
         verify_stage(&stage)?;
@@ -650,13 +720,17 @@ impl Local {
         expected: &Entry,
         conflict_path: &str,
         modified: Option<i64>,
-        download: impl FnOnce(&mut Writer) -> Result<()>,
+        download: impl FnOnce(&mut StageWriter) -> Result<()>,
     ) -> Result<Entry> {
         ensure!(!expected.folder, "cannot replace directory with file");
         self.target(path)?;
         self.target(conflict_path)?;
-        let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
-        download(&mut Writer::new(stage.as_file(), 0)?)?;
+        let stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
+        let (hash, size) = {
+            let mut writer = StageWriter::new(stage.as_file())?;
+            download(&mut writer)?;
+            writer.finish()?
+        };
         cloudsync_transfer_io::file::sync(stage.as_file())?;
         if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
             stage
@@ -664,7 +738,7 @@ impl Local {
                 .set_modified(mtime)
                 .context("restore OneDrive local modification time")?;
         }
-        let entry = Entry::read(stage.as_file_mut(), &mut io::sink())?;
+        let entry = Self::stage_entry(stage.as_file(), hash, size)?;
         if entry.hash == expected.hash && entry.size == expected.size {
             return Ok(expected.clone());
         }
@@ -997,6 +1071,32 @@ mod tests {
         // Case-only rename on Windows/Unix preserves content cleanly.
         local.rename("doc.txt", "Doc.txt", &updated)?;
         assert_eq!(local.scan()?["Doc.txt"].hash, updated.hash);
+        Ok(())
+    }
+
+    #[test]
+    fn receive_stream_digest_detects_in_place_stage_tampering_on_post_publish_readback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        let work_dir = dir.path().join(WORK);
+        // Tamper the unpublished stage file in place (same byte length, mutated
+        // byte) during download. Because StageWriter hashes the actual stream
+        // bytes instead of trusting a pre-publish stage reread, the independent
+        // post-publish readback must reject the corrupted published file.
+        let err = local.receive("tampered.bin", None, None, |writer| {
+            writer.write_all(b"authentic-payload-1234")?;
+            writer.flush()?;
+            let stage_path = fs::read_dir(&work_dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.is_file())
+                .context("expected active stage file in work dir")?;
+            let mut f = fs::OpenOptions::new().write(true).open(&stage_path)?;
+            f.write_all(b"CORRUPTED-payload-1234")?;
+            f.sync_all()?;
+            Ok(())
+        });
+        assert!(err.is_err(), "in-place same-size stage mutation must be rejected on publish readback");
         Ok(())
     }
 
