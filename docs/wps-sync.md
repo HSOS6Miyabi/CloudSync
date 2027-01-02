@@ -80,6 +80,7 @@ cloudsync.exe wps ... --once
 cloudsync.exe wps-history --storage config.json [--state D:\Sync\State] list --group 2438391622 --file 602609380873
 cloudsync.exe wps-history ... download --group ... --file ... --version <history_id> --output old.txt
 cloudsync.exe wps-history ... restore --group ... --file ... --version <history_id>
+cloudsync.exe wps-replaced --state D:\Sync\State
 cloudsync.exe wps-recycle --storage config.json [--state D:\Sync\State] list [--group 2522670793] [--parent 499070829641]
 cloudsync.exe wps-recycle --storage config.json qualify --group ... --file ... --parent ... --name doc.txt --kind file --version 2 --size 65 --sha1 <40hex>
 cloudsync.exe wps-recycle --storage config.json restore --group ... --file ... --parent ... --name doc.txt --kind file --version 2 --size 65 --sha1 <40hex> --intent-journal restore-intent.jsonl [--verify-bytes true]
@@ -92,6 +93,8 @@ cloudsync.exe wps-recycle --storage config.json restore --group ... --file ... -
 Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolderExpand-<group>:<file>`，可访问名 "Expand/Collapse subfolders of <path>"；中文“展开/折叠子文件夹”），首次验证只加载空间+第一层；展开未加载文件夹时在后台运行 `wps-inspect --storage <同验证配置> --parent-group ... --parent-id ... --parent-path ... --max-depth 1 --max-nodes 2000`（沿用已保存/候选 Cookie 配置），期间显示行内 `ProgressRing` + “正在加载文件夹…”，失败时在该行下方内联错误与“重试”按钮；成功后子行插入父行及其已有子树之后并按父级缩进。已加载子级缓存（折叠再展开不重新请求）；同一时间只允许一个展开请求；`selectedKeys`、父级覆盖后代、`missingSaved`（只按已加载节点计算，展开后自动减少）和保存前的验证状态保持；`Refresh`/重新验证会清空展开与缓存。整棵已加载树仍受 2000 节点总上限约束（超出时 `truncated=true` 并提示选择父级），第 8 层文件夹的展开按钮禁用并提示已达到最大深度。相关 UI 冒烟覆盖懒根（5 行 fixture 初始只显示 4 行）、缓存展开、注入限定子级响应、重复响应幂等、父级覆盖、missingSaved、节点上限与最大深度。
 
 `wps-history` 调用 WPS 原生文件历史接口：`list` 返回新到旧版本（当前版本 `id=0`，旧版本为不透明 `history_id`，不能用 `fver` 代替）；`download` 获取签名 URL、无 Cookie 下载并按历史 `fsize/fsha` 校验 SHA-1，写入不存在的新路径；`restore` 请求 WPS 将旧版本恢复（通常生成新 fver，当前内容未变时不递增）。实测三版文件的列表、旧版 fver2 下载字节与 SHA-1、恢复及 CLI 全部通过。历史回滚后再运行 `wps` 会把新版本作为正常远端更新同步。目前是 CLI/库层集成，桌面 GUI 尚未加专门历史浏览器。接口实测与边界见 OpenList `drivers/wps/docs/09-file-history-protocol.md`。
+
+`wps-replaced` 只读列出本机上传、之后被云端更新版本替换的文件版本：路径、时间、旧大小/修改时间/BLAKE3、WPS 版本号、WPS 历史中是否仍有该版本，以及旧文件在工作区内的位置（`kept_at`）。Windows 上旧文件保留在 `.cloudsync-work`；Linux/macOS 上若 WPS 历史仍有该版本，本机不再保留，可用 `wps-history` 取回。WPS 已没有的版本保留为 `.cloudsync-retained` 下的冲突副本，不会上传。记录和旧文件都不会自动删除。
 
 `wps-recycle` 提供受控的 WPS v5 回收站列举、Pre-flight 唯一原对象资格化与单次原对象恢复（`src/wps/recycle.rs` + `wps365_sdk`）：线上 `GET /api/v5/recycles` 返回 `ftype="delfile"`（文件）与 `"delfolder"`（目录），`POST /api/v3/recycles/batch/recover`（文件/目录恢复固定 `groupids:[]`，逐项失败由 `faillist` 返回）可按原 `fileid` 原地恢复原对象（保持原 `file_id` 与原 `fver`，目录连带恢复其原子树），但服务端无条件 CAS 参数且在父目录存在活动同名对象时会静默改名为 `<name>(1)` 并返回 HTTP 200 `result:"ok"`。因此 `wps-recycle restore` 强制执行：（1）Pre-flight 读取终态未过滤父目录，若目标 ID 已活动或存在同名占用立即拒绝且不发任何 POST；（2）按 `(group_id, file_id, parent_id, name, kind, version, size, sha1)` 在终态回收站扫描中唯一匹配目标代次（同名多代并存时精准区分）；（3）提交前以 `create_new` 落盘单次 JSONL 意图账本（拒绝重放）；（4）Post-flight 独立读取父目录与 `observe_commit_metadata_exact`（文件默认额外下载校验全量字节 SHA-1/SHA-256/BLAKE3），若遇并发 TOCTOU 静默改名立即记账 `hold-postflight-renamed` 并报错 `HOLD`。自动同步删除策略描述符 `wps_recycle_capabilities_v1` 仍保持 `explicit_off: true` / 通用主动自动恢复 `unsupported`，不虚构服务端原子 CAS。单独的 `wps-recycle restore` 是提供方对象恢复命令：它只使用自己的单次意图账本，不取得同步工作区锁，也不更新工作区 SQLite 基线或本地原对象记录。对已绑定的工作区执行该命令前，应先通过正常方式停止其自动同步并核对所有相关工作区，避免与本地同步提交并发。
 

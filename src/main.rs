@@ -295,6 +295,8 @@ enum Command{
         /// Lazy expansion: display path of the parent used to build child paths.
         #[arg(long,default_value="")]parent_path:String,
     },
+    /// List versions uploaded from here that a newer cloud version replaced, and where each one still is.
+    WpsReplaced{#[arg(long)]state:PathBuf},
     /// Inspect or restore WPS native file history (remote versions).
     WpsHistory{#[arg(long)]storage:PathBuf,#[arg(long)]state:Option<PathBuf>,#[command(subcommand)]command:WpsHistoryCommand},
     /// Inspect, qualify, or restore original WPS objects from the v5 recycle bin with pre-flight conflict refusal and post-flight readback.
@@ -1298,7 +1300,7 @@ fn run()->Result<()>{
         }else if matches!(&a.command,Command::OneDrive{..}|Command::GoogleDrive{..}){
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Drive workspace requires CloudSync family");
         }else if matches!(&a.command,Command::Wps{..}|Command::WpsDetach{..}|Command::WpsSeedOnlyReconcile{..}|
-            Command::WpsInspect{..}|Command::WpsHistory{..}|Command::WpsRecycle{..}|Command::WpsPathHistory{..}|Command::WpsCloudpushProbe{..}){
+            Command::WpsInspect{..}|Command::WpsReplaced{..}|Command::WpsHistory{..}|Command::WpsRecycle{..}|Command::WpsPathHistory{..}|Command::WpsCloudpushProbe{..}){
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"WPS requires CloudSync processor family");
             ensure!(!a.enroll_processor_family||matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}),"WPS enrollment is ordinary workspace creation only");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}),"WPS transition requires existing normal workspace");
@@ -2451,6 +2453,9 @@ fn run()->Result<()>{
         }
     }
     Ok(())
+  }
+  Command::WpsReplaced{state}=>{
+    println!("{}",serde_json::to_string_pretty(&cloudsync::wps::sync::replaced_versions(&state)?)?);Ok(())
   }
   Command::WpsHistory{storage,state,command}=>{
   let config=cloudsync::remote_store::Config::read(&storage)?;

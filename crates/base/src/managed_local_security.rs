@@ -1858,7 +1858,15 @@
    let parent=p.parent().context("fixture parent")?;ordinary(parent,true)?;local_ntfs(parent)?;ensure!(!p.exists(),"fixture path occupied");let user=sid_string()?;let sddl=format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;S-1-5-21-123456789-987654321-123456789-98765)");let w:Vec<u16>=sddl.encode_utf16().chain(Some(0)).collect();unsafe{let mut sd=null_mut();ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"fixture ACL");let _d=Local(sd);let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};ensure!(CreateDirectoryW(wide(p).as_ptr(),&attrs)!=0,"fixture create")};Ok(())
   }
   pub fn create_private(p:&Path)->Result<()>{
-   ensure!(!p.exists(),"managed path already exists");let parent=p.parent().context("new root parent")?;ordinary(parent,true)?;local_ntfs(parent)?;
+   ordinary(p.parent().context("new root parent")?,true)?;create_private_child(p)
+  }
+  /// The same directly in a workspace. With Files On-Demand its root is a
+  /// reparse point; only a sync root registered by CloudSync is accepted.
+  pub fn create_private_in_workspace(p:&Path)->Result<()>{
+   crate::model::workspace_root_full_identity(p.parent().context("workspace root")?)?;create_private_child(p)
+  }
+  fn create_private_child(p:&Path)->Result<()>{
+   ensure!(!p.exists(),"managed path already exists");local_ntfs(p.parent().context("new root parent")?)?;
    let user=sid_string()?;let sddl=format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");let sddl:Vec<u16>=sddl.encode_utf16().chain(Some(0)).collect();
    unsafe{let mut sd=null_mut();ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"cannot prepare private directory ACL");let _descriptor=Local(sd);
     let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};

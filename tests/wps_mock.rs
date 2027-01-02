@@ -469,7 +469,12 @@ impl CommitRace {
     fn release_late(&self){let mut state=self.state.lock().unwrap();state.1=true;self.changed.notify_all();}
     fn prechecks(&self)->usize{self.state.lock().unwrap().0}
 }
+/// How the server answers the question for older versions of a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum History { Complete, OnlyCurrent, NoEndpoint, Fails, Repeats }
 struct MockState {
+    history: History,
+    older: BTreeMap<i64, Vec<Node>>,
     rapid_fixture_enabled: bool,
     rapid_fixture_connection_test: bool,
     rapid_fixture_lookup_accepted:bool,
@@ -601,6 +606,8 @@ impl MockState {
         add(OTHER_ROOT_ID, GROUP_ID, 0, "Other", true, b"", 1, 1_700_000_400);
         add(211, GROUP_ID, OTHER_ROOT_ID, "outside.txt", false, b"outside the selected root\n", 1, 1_700_000_500);
         Self {
+            history: History::Complete,
+            older: BTreeMap::new(),
             addr,
             rapid_fixture_enabled:false,
             rapid_fixture_connection_test:false,
@@ -889,10 +896,13 @@ impl MockWps {
         st.clock = mtime;
         let node = st.nodes.get_mut(&id).expect("fixture update of an existing node");
         assert!(!node.is_folder, "fixture_update targets files");
+        let older = node.clone();
         node.content = bytes.to_vec();
         node.fver += 1;
         node.mtime = mtime;
-        node.fver
+        let version = node.fver;
+        st.older.entry(id).or_default().insert(0, older);
+        version
     }
 
     fn fixture_rename(&self, id: i64, new_name: &str) -> i64 {
@@ -1357,6 +1367,7 @@ fn handle_request(state: &Arc<Mutex<MockState>>, _addr: SocketAddr, req: &HttpRe
                 (Err(error), _) | (_, Err(error)) => Err(error),
             }
         }
+        ("GET", ["api", "v3", "files", file_id, "histories"]) => parse_id(file_id).and_then(|id| handle_histories(&mut st, req, id)),
         ("GET", ["blob", file_id]) => parse_id(file_id).and_then(|file_id| handle_blob(&mut st, req, file_id)),
         ("GET", ["api", "v5", "files", "rapidupload"]) => handle_rapid_lookup(&mut st, req),
         ("PUT", ["api", "v5", "files", "upload", "create_update"]) => handle_create_update(&mut st, req),
@@ -1388,6 +1399,27 @@ fn handle_request(state: &Arc<Mutex<MockState>>, _addr: SocketAddr, req: &HttpRe
             HttpResponse::json(400, json!({"result": "InvalidArgument", "msg": message}))
         }
     }
+}
+
+fn handle_histories(st: &mut MockState, req: &HttpRequest, id: i64) -> Result<HttpResponse, String> {
+    let number = |key: &str| req.query(key).and_then(|v| v.parse::<usize>().ok()).ok_or(format!("histories needs {key}"));
+    let (offset, count) = (number("offset")?, number("count")?);
+    let node = st.nodes.get(&id).ok_or("histories of an unknown file")?;
+    match st.history {
+        History::NoEndpoint => return Ok(HttpResponse::json(404, json!({"result": "NotFound", "msg": "no such endpoint"}))),
+        History::Fails => return Ok(HttpResponse::json(500, json!({"result": "InternalError", "msg": "try later"}))),
+        _ => {}
+    }
+    let mut versions = vec![node.clone()];
+    if st.history != History::OnlyCurrent { versions.extend(st.older.get(&id).into_iter().flatten().cloned()); }
+    // A server may send fewer entries than asked for.
+    let offset = if st.history == History::Repeats { 0 } else { offset };
+    let count = if st.history == History::Repeats { 1 } else { count.min(2) };
+    let list: Vec<_> = versions.iter().enumerate().skip(offset).take(count).map(|(i, v)| json!({
+        "id": if i == 0 { 0 } else { 1000 + v.fver }, "fileid": id, "groupid": v.group_id, "parentid": v.parent_id,
+        "fname": v.name, "fsize": v.fsize(), "mtime": v.mtime, "ctime": v.ctime, "fver": v.fver, "fsha": v.fsha(), "deleted": false,
+    })).collect();
+    Ok(HttpResponse::json(200, json!({"result": "ok", "histories": list})))
 }
 
 fn parse_id(text: &str) -> Result<i64, String> {
@@ -4344,7 +4376,9 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     sync_ok(&h, &mut down);
     assert_eq!(fs::read(root2.join("Root/secret.txt")).unwrap(), plain2, "remote ciphertext update must decode to new plaintext");
     assert_eq!(baseline_rows(&state2)["Root/secret.txt"]["remote_size"], stored2.len());
-    // The uploader also converges to the new remote plaintext by downloading it.
+    // The uploader also converges to the new remote plaintext by downloading
+    // it. WPS has dropped the uploaded version, so that one stays as a copy.
+    state_lock(&h.server.state).history = History::OnlyCurrent;
     sync_ok(&h, &mut up);
     assert_eq!(h.read_local("Root/secret.txt"), plain2);
     let mutations = h.server.mutations();
@@ -9322,32 +9356,142 @@ fn without_a_checksum_only_a_plain_upload_is_proved_by_reading_it_back() {
 }
 
 #[cfg(feature="owned-wps-loopback-fixture")]
+fn own_upload_then_newer(h: &Harness, sync: &mut WpsSync, history: History) -> i64 {
+    h.write_local("Root/shared.txt", b"uploaded from here");
+    sync_ok(h, sync);
+    let id = baseline_rows(&h.state)["Root/shared.txt"]["remote_id"].as_i64().unwrap();
+    h.server.fixture_update(id, b"newer version from another client");
+    state_lock(&h.server.state).history = history;
+    id
+}
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn replaced(h: &Harness) -> Vec<Value> {
+    let Value::Array(rows) = serde_json::to_value(cloudsync::wps::sync::replaced_versions(&h.state).unwrap()).unwrap() else { panic!("no list") };
+    rows
+}
+
+/// WPS still has the uploaded version: the newer one arrives, and the entry
+/// names the version in WPS.
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
-fn a_newer_version_of_an_own_upload_waits_alone_and_says_why() {
-    let h=Harness::empty();
-    let mut sync=h.open_upload();
-    h.write_local("Root/m-shared.txt",b"uploaded from here");
-    sync_ok(&h,&mut sync);
-    let id=baseline_rows(&h.state)["Root/m-shared.txt"]["remote_id"].as_i64().unwrap();
-    // Another client saves a newer version. Actions run in name order.
-    {
-        let mut st=state_lock(&h.server.state);
-        st.clock+=1;let now=st.clock;
-        let node=st.nodes.get_mut(&id).unwrap();
-        node.content=b"newer version from another client".to_vec();node.fver+=1;node.mtime=now;
+fn a_newer_version_replaces_an_own_upload_that_wps_still_has() {
+    let h = Harness::empty();
+    let mut sync = h.open_upload();
+    let id = own_upload_then_newer(&h, &mut sync, History::Complete);
+    // More versions than one page of the history.
+    for n in 0..4 { h.server.fixture_update(id, format!("edit {n}").as_bytes()); }
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.read_local("Root/shared.txt"), b"edit 3");
+    assert_eq!(local_files(&h.root).len(), 1, "no copy is needed");
+    let rows = replaced(&h);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!((&row["path"], &row["in_wps_history"], &row["finished"]), (&json!("Root/shared.txt"), &json!(true), &json!(true)));
+    assert_eq!(row["size"], b"uploaded from here".len());
+    assert_eq!(row["blake3"], blake3::hash(b"uploaded from here").to_hex().to_string());
+    assert!(row["wps_version"].as_i64().unwrap() > 0 && row["replaced_at"].as_u64().unwrap() > 0 && row["modified"].as_u64().unwrap() > 0);
+    if cfg!(windows) { assert_eq!(fs::read(h.root.join(row["kept_at"].as_str().unwrap())).unwrap(), b"uploaded from here"); }
+    sync_ok(&h, &mut sync);
+    assert_eq!(replaced(&h).len(), 1);
+}
+
+/// WPS no longer has it: the local file stays as a visible copy.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn an_own_upload_that_only_exists_here_stays_as_a_visible_copy() {
+    for history in [History::OnlyCurrent, History::NoEndpoint] {
+        let h = Harness::empty();
+        let mut sync = h.open_upload();
+        own_upload_then_newer(&h, &mut sync, history);
+        for _ in 0..2 { sync_ok(&h, &mut sync); }
+        assert_kept_copy(&h, &format!("{history:?}"));
     }
-    for name in ["a-before.txt","z-after.txt"]{h.server.fixture_add_file(ROOT_ID,name,name.as_bytes());}
-    h.write_local("Root/b-local.txt",b"local before");h.write_local("Root/y-local.txt",b"local after");
-    for _ in 0..2{
-        let error=format!("{:#}",sync.sync(false).unwrap_err());
-        assert!(error.contains("Root/m-shared.txt")&&error.contains("the local file is kept"),"{error}");
+}
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn assert_kept_copy(h: &Harness, what: &str) {
+    assert_eq!(h.read_local("Root/shared.txt"), b"newer version from another client", "{what}");
+    let rows = replaced(h);
+    assert_eq!(rows.len(), 1, "{what}: {rows:?}");
+    let copy = rows[0]["kept_at"].as_str().unwrap();
+    assert!(copy.starts_with(".cloudsync-retained/Root/shared (conflict copy upload "), "{what}: {copy}");
+    assert_eq!(rows[0]["finished"], true, "{what}");
+    let files = local_files(&h.root);
+    assert_eq!(files.len(), 2, "{what}: {:?}", files.keys());
+    assert_eq!(files[copy], b"uploaded from here", "{what}");
+    assert_eq!(h.server.commits().len(), 1, "{what}: the copy is not uploaded");
+}
+
+/// An unclear answer replaces nothing, transfers nothing, and stops only this
+/// file. The next clear answer finishes it.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn an_unclear_history_keeps_the_own_upload_and_does_not_stop_others() {
+    for history in [History::Fails, History::Repeats] {
+        let h = Harness::empty();
+        let mut sync = h.open_upload();
+        let id = own_upload_then_newer(&h, &mut sync, history);
+        let transfers = || h.server.blob_downloads().iter().filter(|blob| **blob == id).count();
+        let before = transfers();
+        // Actions run in name order.
+        for name in ["a-before.txt", "z-after.txt"] { h.server.fixture_add_file(ROOT_ID, name, name.as_bytes()); }
+        h.write_local("Root/b-local.txt", b"local before");
+        h.write_local("Root/y-local.txt", b"local after");
+        for _ in 0..2 {
+            let error = format!("{:#}", sync.sync(false).unwrap_err());
+            assert!(error.contains("Root/shared.txt") && error.contains("the local file is kept"), "{history:?}: {error}");
+        }
+        assert_eq!(h.read_local("Root/shared.txt"), b"uploaded from here");
+        assert_eq!(transfers(), before, "{history:?}: the newer version was transferred for nothing");
+        assert!(replaced(&h).is_empty());
+        for name in ["a-before.txt", "z-after.txt"] { assert_eq!(h.read_local(&format!("Root/{name}")), name.as_bytes()); }
+        let cloud = h.server.remote_tree(ROOT_ID, "Root");
+        assert_eq!(cloud["Root/b-local.txt"], b"local before");
+        assert_eq!(cloud["Root/y-local.txt"], b"local after");
+        assert!(h.server.delete_requests().is_empty());
+        state_lock(&h.server.state).history = History::Complete;
+        sync_ok(&h, &mut sync);
+        assert_eq!(h.read_local("Root/shared.txt"), b"newer version from another client");
+        assert_eq!(replaced(&h).len(), 1);
     }
-    assert_eq!(h.read_local("Root/m-shared.txt"),b"uploaded from here");
-    for name in ["a-before.txt","z-after.txt"]{assert_eq!(h.read_local(&format!("Root/{name}")),name.as_bytes());}
-    let cloud=h.server.remote_tree(ROOT_ID,"Root");
-    assert_eq!(cloud["Root/b-local.txt"],b"local before");assert_eq!(cloud["Root/y-local.txt"],b"local after");
-    assert_eq!(cloud["Root/m-shared.txt"],b"newer version from another client");
-    assert!(h.server.delete_requests().is_empty());
+}
+
+/// The program ends at every step. The next start ends with both versions and
+/// one entry, and never takes the empty place for a deletion.
+#[cfg(all(debug_assertions, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn an_interrupted_replacement_of_an_own_upload_keeps_both_versions() {
+    let steps: Vec<i64> = if cfg!(windows) { (-1..=8).chain([13]).collect() } else { vec![10, 11, 12, 13] };
+    for step in steps {
+        let h = Harness::empty();
+        let mut sync = h.open_upload();
+        own_upload_then_newer(&h, &mut sync, History::OnlyCurrent);
+        cloudsync::wps::sync::stop_replacement_after(step);
+        let error = format!("{:#}", sync.sync(false).expect_err("the replacement must stop"));
+        assert!(error.contains("stopped by the test"), "step {step}: {error}");
+        drop(sync);
+        let mut sync = h.open_upload();
+        for _ in 0..2 { sync_ok(&h, &mut sync); }
+        assert_kept_copy(&h, &format!("step {step}"));
+        assert!(h.server.delete_requests().is_empty(), "step {step}");
+    }
+}
+
+/// WPS knows the stored bytes of an encrypted file, not the local ones.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn an_encrypted_own_upload_is_found_by_its_stored_bytes() {
+    let h = Harness::empty();
+    let mut config = h.config.clone();
+    config.options.insert("transform_encrypt".into(), "true".into());
+    config.options.insert("transform_crypt_password".into(), "shared-key".into());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, OwnedSyncFixture::Transform(&config)).unwrap();
+    let id = own_upload_then_newer(&h, &mut sync, History::Complete);
+    h.server.fixture_update(id, &stored_gzip("shared-key", b"newer and encrypted"));
+    sync_ok(&h, &mut sync);
+    assert_eq!(h.read_local("Root/shared.txt"), b"newer and encrypted");
+    let rows = replaced(&h);
+    assert_eq!((rows.len(), &rows[0]["in_wps_history"]), (1, &json!(true)));
 }
 
 #[test]

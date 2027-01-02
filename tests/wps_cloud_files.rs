@@ -151,6 +151,9 @@ struct State {
     omit_current_sha1: bool,
     inconsistent_metadata_name: Option<String>,
     protocol_errors: Vec<String>,
+    /// Earlier versions, and whether the server still lists them.
+    older: BTreeMap<i64, Vec<Node>>,
+    forget_older: bool,
 }
 
 impl State {
@@ -158,6 +161,8 @@ impl State {
         Self {
             addr,
             nodes: BTreeMap::new(),
+            older: BTreeMap::new(),
+            forget_older: false,
             next_id: 1000,
             next_token: 0,
             clock: 1_700_000_000,
@@ -482,10 +487,13 @@ impl MockWps {
         st.clock = clock;
         let node = st.nodes.get_mut(&id).expect("mock update node");
         assert!(!node.is_folder);
+        let older = node.clone();
         node.content = bytes.to_vec();
         node.fver += 1;
         node.mtime = clock;
-        node.fver
+        let version = node.fver;
+        st.older.entry(id).or_default().insert(0, older);
+        version
     }
     fn fixture_rename(&self, id: i64, name: &str) -> i64 {
         let mut st = lock(&self.state);
@@ -981,6 +989,16 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
                 },
                 None => HttpResponse::json(404, json!({"error": "metadata"})),
             }
+        }
+        ("GET", ["api", "v3", "files", file_id, "histories"]) => {
+            let Some(id) = parse_file_id(file_id) else { return HttpResponse::json(400, json!({"error": "file id"})) };
+            let Some(node) = st.nodes.get(&id) else { return HttpResponse::json(404, json!({"error": "histories"})) };
+            let older = st.older.get(&id).into_iter().flatten().filter(|_| !st.forget_older);
+            let offset = req.query("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let list: Vec<_> = std::iter::once(node).chain(older).skip(offset).map(|v| json!({
+                "id": if v.fver == node.fver { 0 } else { 1000 + v.fver }, "fver": v.fver, "fsha": v.fsha(), "fsize": v.fsize(), "deleted": false,
+            })).collect();
+            HttpResponse::json(200, json!({"result": "ok", "histories": list}))
         }
         ("GET", ["api", "v5", "files", file_id, "metadata"]) => {
             let Some(id) = parse_file_id(file_id) else { return HttpResponse::json(400, json!({"error": "file id"})) };
@@ -1946,6 +1964,47 @@ mod windows_cloud {
 
     fn placeholder_clean(path: &Path, name: &str) -> bool {
         cloudsync::cloud::placeholder_at(path, name).unwrap().is_some()
+    }
+
+    /// Uploaded from here, unchanged, and newer in the cloud. With the version
+    /// in the WPS history the placeholder is updated in place; without it the
+    /// file first becomes a visible copy.
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn a_newer_version_of_an_own_upload_arrives_in_an_on_demand_folder() {
+        require_cloud_files();
+        for forget in [false, true] {
+            let mock = MockWps::start();
+            let other = mock.add_file(0, "other.txt", b"other");
+            let temp = tempfile::tempdir().unwrap();
+            let family = cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
+            let (root, state) = upload_root(&temp);
+            let _cleanup = Cleanup { root: root.clone() };
+            let mut sync = open_upload(&temp, &family, &mock, true);
+            sync.sync(true).unwrap();
+            let mine = root.join("Team/mine.txt");
+            fs::write(&mine, data(61, 900)).unwrap();
+            sync.sync(true).unwrap();
+            assert!(placeholder_clean(&mine, "Team/mine.txt"));
+            let id = mock.commits().last().unwrap().0;
+            assert_ne!(id, other);
+            mock.fixture_update(id, &data(62, 1_200));
+            lock(&mock.state).forget_older = forget;
+            for _ in 0..2 { sync.sync(true).unwrap(); }
+            assert!(placeholder_clean(&mine, "Team/mine.txt"), "forget={forget}");
+            assert_eq!(fs::read(&mine).unwrap(), data(62, 1_200), "forget={forget}");
+            let rows = serde_json::to_value(cloudsync::wps::sync::replaced_versions(&state).unwrap()).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+            assert_eq!((&rows[0]["in_wps_history"], &rows[0]["finished"]), (&json!(!forget), &json!(true)));
+            if forget {
+                assert_eq!(fs::read(root.join(rows[0]["kept_at"].as_str().unwrap())).unwrap(), data(61, 900));
+            } else {
+                assert!(rows[0]["kept_at"].is_null());
+            }
+            assert_eq!(mock.commits().len(), 1, "the copy is not uploaded");
+            assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+        }
     }
 
     #[test]

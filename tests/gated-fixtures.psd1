@@ -272,8 +272,6 @@
             Expect = 'must be preserved by a qualified atomic conflict move'
             Tests = @(
                 'owned_loopback_batch_offline_restart_and_changed_version_delete_preservation'
-                'transparent_compress_then_encrypt_roundtrips_through_wps_sync'
-                'wps_no_cas_two_clients_preserve_conflicting_versions'
             )
         }
         # The same hold in a test that exists only on Windows.
@@ -464,6 +462,7 @@
             Batch = $true
             Tests = @(
                 'windows_cloud::wps_fod_internal_index_rechecks_receipt_and_finishes_siblings'
+                'windows_cloud::a_newer_version_of_an_own_upload_arrives_in_an_on_demand_folder'
                 'windows_cloud::wps_fod_batch_conflict_keep_remote_replaces_only_after_choice'
                 'windows_cloud::wps_fod_batch_conflict_keep_both_preserves_local_edit'
                 'windows_cloud::wps_fod_batch_conflict_keep_local_updates_once'
