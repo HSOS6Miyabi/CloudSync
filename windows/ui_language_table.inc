@@ -11,6 +11,7 @@
         {L"About",L"关于"},
         {L"Help & settings",L"帮助和设置"},
         {L"Not connected",L"未连接"},
+        {L"Offline",L"离线"},
         {L"Connect to a server to start syncing.",L"连接到服务器以开始同步。"},
         {L"Connect to start syncing your files.",L"连接以开始同步你的文件。"},
         {L"Connect to start synchronizing this workspace.",L"连接以开始同步此工作区。"},

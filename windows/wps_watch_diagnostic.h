@@ -170,6 +170,24 @@ inline std::optional<Copy> auxiliary(std::string_view line){
         return Copy{L"WPS 会话自动续期失败，稍后重试。",L"WPS automatic session renewal failed; will retry."};
     if(line.starts_with("WPS local filesystem watcher unavailable"))
         return Copy{L"WPS 本地文件监听暂不可用，继续定时扫描。",L"WPS local filesystem watcher unavailable; periodic scanning continues."};
+    if(line.starts_with("WPS metadata witness retained:")||line.starts_with("WPS metadata witnesses retained:"))
+        return Copy{L"WPS 已保留本地元数据核验记录，供后续同步复核。",L"WPS retained local metadata verification witness for subsequent sync checks."};
+    if(line.starts_with("WPS controlled block receipt retained:")||line.starts_with("WPS durable block receipt retained:"))
+        return Copy{L"WPS 已保留分块上传回执记录，供后续核对。",L"WPS retained upload block receipt record for subsequent verification."};
+    if(line.starts_with("WPS startup resident mark deferred"))
+        return Copy{L"WPS 启动时常驻标记已延后刷新（不影响文件同步）。",L"WPS startup resident state mark refresh was deferred (file sync unaffected)."};
+    if(line.starts_with("WPS observed content verified but resident placeholder update failed:"))
+        return Copy{L"文件内容已核对，常驻占位状态尚未更新。关闭占用程序后可点「立即同步」。",L"File contents verified; resident placeholder state update failed. Close apps using the file and select Sync now."};
+    if(line.starts_with("WPS resident retrofit"))
+        return Copy{L"WPS 正在整理已有本地文件的常驻同步状态。",L"WPS updated resident sync state for existing local files."};
+    if(line.starts_with("WPS transform reload skipped:"))
+        return Copy{L"WPS 预处理规则热重载已跳过，继续沿用当前有效规则。",L"WPS preprocessor policy hot-reload was skipped; keeping the active policy."};
+    if(line.starts_with("WPS config repair requires owned external-config intent"))
+        return Copy{L"WPS 配置自动修复需要受管配置写入许可，已跳过旧式改写。",L"WPS config auto-repair requires owned external-config intent; legacy rewrite skipped."};
+    if(line.starts_with("WPS original tracking:"))
+        return Copy{L"WPS 原文件追踪状态已记录。",L"WPS original file tracking state recorded."};
+    if(line.starts_with("WPS: the replaced version of ")||line.starts_with("WPS: the interrupted replacement of "))
+        return Copy{L"WPS 已保留被替换文件的原始版本，供后续核对。",L"WPS preserved the replaced file version for review."};
     if(line.starts_with("WPS sync cycle error ("))
         return Copy{L"WPS 同步周期出错，请查看活动记录中的错误类别。",L"WPS sync cycle failed; review the error category in Activity."};
     return {};

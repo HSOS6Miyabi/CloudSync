@@ -822,6 +822,7 @@ impl Mounted{
         let mut last_verify=Instant::now();let mut last_remote=Instant::now();let mut last_compact=Instant::now();let mut last_pins=Instant::now();
         let mut pending_audit=cloud::PendingAuditScheduler::new();
         let mut audit_startup_done=false;
+        let mut auto_repair=cloudsync_base::sync_autorepair::AutoRepair::new("restic",self.w.state.clone());
         let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
         pending.changed(Instant::now());
         if let Some(o)=&observer{let _=o.take(false);}
@@ -937,16 +938,43 @@ impl Mounted{
             }
             if late_observation.paused!=paused{cloudsync_base::sync_protocol::emit_sync_paused(late_observation.paused);paused=late_observation.paused;}
             if !late_observation.paused&&!restic_availability_deferred(&self.db.db)?{
+                let refresh_with_retry=|this:&mut Self,auto_repair:&mut cloudsync_base::sync_autorepair::AutoRepair|->Result<()>{
+                    let mut outcome=this.refresh().map(|_|());
+                    let mut auto_retries=0u32;
+                    while let Err(ref e)=outcome{
+                        if auto_retries>=3||controls.stop_pending().unwrap_or(true){break;}
+                        match auto_repair.plan(e){
+                            cloudsync_base::sync_autorepair::RepairDecision::RetryAfter{delay,..}=>{
+                                auto_retries+=1;
+                                cloudsync_transfer_io::sleep(delay);
+                                if controls.stop_pending().unwrap_or(true){break;}
+                                outcome=this.refresh().map(|_|());
+                            }
+                            cloudsync_base::sync_autorepair::RepairDecision::BackoffWithPressure{..}
+                            |cloudsync_base::sync_autorepair::RepairDecision::Escalate{..}=>break,
+                        }
+                    }
+                    if outcome.is_ok(){auto_repair.record_ok();}
+                    outcome
+                };
+                let emit_restic_error=|e:&anyhow::Error|{
+                    if cloudsync_base::sync_autorepair::is_offline_sync_error(e){
+                        cloudsync_base::sync_protocol::emit_sync_status_error("offline",None,&format!("{e:#}"));
+                    }else{
+                        cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));
+                    }
+                };
                 let refresh_pending:bool=refresh_pending(&self.db.db)?;
                 if refresh_pending||!remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
-                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));last_remote=now;rx.wait(Duration::from_secs(1));continue}}
+                    match refresh_with_retry(self,&mut auto_repair){Ok(())=>{},Err(e)=>{self.provider().status(2);emit_restic_error(&e);last_remote=now;rx.wait(Duration::from_secs(1));continue}}
                     last_remote=now;
                 }
                 if pending.due(now){
-                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));rx.wait(Duration::from_secs(1));continue}}
+                    if !remote_check.is_zero(){if let Err(e)=refresh_with_retry(self,&mut auto_repair){self.provider().status(2);emit_restic_error(&e);rx.wait(Duration::from_secs(1));continue}}
                     pending.attempted(now);
                     match self.commit_changes(cloudsync_engine::backup_changes::pending(&self.db)?){
                         Ok(())=>{
+                            auto_repair.record_ok();
                             cloudsync_engine::backup_changes::complete(&self.db)?;
                             pending.completed();
                             fallback_dirty=false;
@@ -962,7 +990,7 @@ impl Mounted{
                         Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref())=>{
                             cloudsync_base::upload_source::emit_sync_deferred();
                         }
-                        Err(e)=>{self.provider().status(2);cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));}
+                        Err(e)=>{self.provider().status(2);emit_restic_error(&e);}
                     }
                 }
             }

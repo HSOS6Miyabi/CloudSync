@@ -8485,6 +8485,7 @@ impl WpsSync {
                                 cloudsync_base::sync_autorepair::ErrorKind::StaleRemoteCursor
                                 | cloudsync_base::sync_autorepair::ErrorKind::NetworkOrTransport
                                 | cloudsync_base::sync_autorepair::ErrorKind::RateLimitOrService
+                                | cloudsync_base::sync_autorepair::ErrorKind::TransientRemoteNotFound
                                 | cloudsync_base::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
                                     event_cursor = None;
                                 }
@@ -8572,7 +8573,14 @@ impl WpsSync {
                                 sync_error_category(&error)
                             );
                         }
-                        let state = super::explorer_progress::failure_state(&error);
+                        let base_state = super::explorer_progress::failure_state(&error);
+                        let state = if base_state == "permanent-error" {
+                            base_state
+                        } else if cloudsync_base::sync_autorepair::is_offline_sync_error(&error) {
+                            "offline"
+                        } else {
+                            base_state
+                        };
                         let msg = if !startup_succeeded {
                             let fault=super::startup::retry_failure(&error);
                             if error.is::<OwnUploadKept>()||error.is::<FolderMoveUnconfirmed>(){super::startup::public_watch_failure(fault.stage,&error)}else{fault.to_string()}

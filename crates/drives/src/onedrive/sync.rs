@@ -663,6 +663,7 @@ impl Sync {
                                 cloudsync_base::sync_autorepair::ErrorKind::StaleRemoteCursor
                                 | cloudsync_base::sync_autorepair::ErrorKind::NetworkOrTransport
                                 | cloudsync_base::sync_autorepair::ErrorKind::RateLimitOrService
+                                | cloudsync_base::sync_autorepair::ErrorKind::TransientRemoteNotFound
                                 | cloudsync_base::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
                                     self.state.snapshot = None;
                                 }
@@ -730,7 +731,11 @@ impl Sync {
                     Err(e) => {
                         last_error = true;
                         backoff.record_err();
-                        sync_protocol::emit_sync_error(&format!("{e:#}"));
+                        if cloudsync_base::sync_autorepair::is_offline_sync_error(&e) {
+                            sync_protocol::emit_sync_status_error("offline", None, &format!("{e:#}"));
+                        } else {
+                            sync_protocol::emit_sync_error(&format!("{e:#}"));
+                        }
                     }
                 }
             }

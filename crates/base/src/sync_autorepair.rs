@@ -1139,6 +1139,7 @@ pub enum ErrorKind {
     TransientLocalLockOrRace,
     NetworkOrTransport,
     RateLimitOrService,
+    TransientRemoteNotFound,
     AuthExpired,
     StaleRemoteCursor,
     IndexBusyOrDiskStaging,
@@ -1155,6 +1156,7 @@ impl ErrorKind {
             Self::TransientLocalLockOrRace => "transient-local-lock",
             Self::NetworkOrTransport => "network-transport",
             Self::RateLimitOrService => "rate-limit-service",
+            Self::TransientRemoteNotFound => "transient-remote-not-found",
             Self::AuthExpired => "auth-expired",
             Self::StaleRemoteCursor => "stale-remote-cursor",
             Self::IndexBusyOrDiskStaging => "index-busy-disk",
@@ -1165,6 +1167,18 @@ impl ErrorKind {
             Self::HoldUserAction => "hold-user-action",
         }
     }
+}
+
+/// Returns true when a sync error represents a transient remote, network, or
+/// service outage that should be classified as `"offline"` after bounded
+/// automatic retries are exhausted.
+pub fn is_offline_sync_error(error: &anyhow::Error) -> bool {
+    matches!(
+        classify_error(error),
+        ErrorKind::NetworkOrTransport
+            | ErrorKind::RateLimitOrService
+            | ErrorKind::TransientRemoteNotFound
+    )
 }
 
 /// Action returned by [`AutoRepair::classify_and_plan`].
@@ -1193,6 +1207,7 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
     let mut has_timeout_or_net = false;
     let mut has_401 = false;
     let mut has_403 = false;
+    let mut has_404 = false;
     let mut has_409 = false;
     let mut has_410 = false;
     let mut has_429_or_5xx = false;
@@ -1201,10 +1216,19 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
     let mut has_local_lock = false;
 
     for cause in error.chain() {
+        // Permanent scope/folder resolution failures MUST hold for user action
+        // and never masquerade as a transient 404.
+        if cause
+            .downcast_ref::<wps365_sdk::client::FolderResolutionError>()
+            .is_some()
+        {
+            return ErrorKind::HoldUserAction;
+        }
         if let Some(api) = cause.downcast_ref::<wps365_sdk::client::ApiError>() {
             match api.status {
                 401 => has_401 = true,
                 403 => has_403 = true,
+                404 => has_404 = true,
                 409 => has_409 = true,
                 410 => has_410 = true,
                 429 | 500..=599 => has_429_or_5xx = true,
@@ -1242,9 +1266,15 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
             if store.kind() == opendal::ErrorKind::RateLimited {
                 return ErrorKind::RateLimitOrService;
             }
+            if store.kind() == opendal::ErrorKind::NotFound {
+                has_404 = true;
+            }
             has_timeout_or_net |= store.is_temporary();
         }
         if let Some(req) = cause.downcast_ref::<reqwest::Error>() {
+            if req.status() == Some(reqwest::StatusCode::NOT_FOUND) {
+                has_404 = true;
+            }
             if req.is_timeout() || req.is_connect() || req.is_request() || req.is_body() {
                 has_timeout_or_net = true;
             }
@@ -1304,8 +1334,16 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
             || msg.contains("recursive local directory deletion")
             || msg.contains("directory conflict relocation")
             || msg.contains("state belongs to")
+            || msg.contains("local root does not match")
             || msg.contains("different account or folder selection")
             || msg.contains("different account, folder or local root")
+            || msg.contains("selection-parent-missing")
+            || msg.contains("selection-not-folder")
+            || msg.contains("selection-group-mismatch")
+            || msg.contains("scope-unavailable")
+            || msg.contains("bucket does not exist")
+            || msg.contains("nosuchbucket")
+            || msg.contains("invalid_root")
             || msg.contains("reserved local metadata name")
             || msg.contains("database disk image is malformed")
             || msg.contains("file is not a database")
@@ -1495,6 +1533,13 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
         if msg.contains("forbidden") || msg.contains("access denied") || msg.contains("http 403") {
             has_403 = true;
         }
+        if msg.contains("http 404")
+            || msg.contains("status 404")
+            || msg.contains("404 not found")
+            || msg.contains("api-error-404")
+        {
+            has_404 = true;
+        }
     }
 
     if has_local_lock {
@@ -1513,6 +1558,8 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
         ErrorKind::NetworkOrTransport
     } else if has_403 {
         ErrorKind::HoldUserAction
+    } else if has_404 {
+        ErrorKind::TransientRemoteNotFound
     } else {
         ErrorKind::HoldUserAction
     }
@@ -1546,6 +1593,7 @@ impl AutoRepair {
         self.budgets.remove(&ErrorKind::ConfigOrTransformDrift);
         self.budgets.remove(&ErrorKind::RateLimitOrService);
         self.budgets.remove(&ErrorKind::NetworkOrTransport);
+        self.budgets.remove(&ErrorKind::TransientRemoteNotFound);
     }
 
     fn take_budget(&mut self, kind: ErrorKind, max: u32, window: Duration) -> Option<u32> {
@@ -1658,16 +1706,16 @@ impl AutoRepair {
             }
             ErrorKind::RateLimitOrService => {
                 crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Files, 1);
-                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(120)) {
+                if let Some(attempt) = self.take_budget(kind, 3, Duration::from_secs(120)) {
                     sync_protocol::emit_auto_repair(
                         kind.key(),
                         "step-down-file-concurrency-retry",
                         true,
-                        &format!("{}: attempt {attempt}/2", self.backend),
+                        &format!("{}: attempt {attempt}/3", self.backend),
                     );
                     RepairDecision::RetryAfter {
                         kind,
-                        delay: Duration::from_millis(1500 * u64::from(attempt)),
+                        delay: Duration::from_millis(1500u64 << (attempt - 1)),
                     }
                 } else {
                     sync_protocol::emit_auto_repair(
@@ -1681,21 +1729,44 @@ impl AutoRepair {
             }
             ErrorKind::NetworkOrTransport => {
                 crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Files, 1);
-                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(120)) {
+                if let Some(attempt) = self.take_budget(kind, 3, Duration::from_secs(120)) {
                     sync_protocol::emit_auto_repair(
                         kind.key(),
                         "network-quick-retry",
                         true,
-                        &format!("{}: attempt {attempt}/2", self.backend),
+                        &format!("{}: attempt {attempt}/3", self.backend),
                     );
                     RepairDecision::RetryAfter {
                         kind,
-                        delay: Duration::from_millis(1000 * u64::from(attempt)),
+                        delay: Duration::from_millis(1000u64 << (attempt - 1)),
                     }
                 } else {
                     sync_protocol::emit_auto_repair(
                         kind.key(),
                         "backoff-network-retry",
+                        true,
+                        &self.backend,
+                    );
+                    RepairDecision::BackoffWithPressure { kind }
+                }
+            }
+            ErrorKind::TransientRemoteNotFound => {
+                crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Files, 1);
+                if let Some(attempt) = self.take_budget(kind, 3, Duration::from_secs(120)) {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "retry-transient-remote-not-found",
+                        true,
+                        &format!("{}: attempt {attempt}/3", self.backend),
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(1000u64 << (attempt - 1)),
+                    }
+                } else {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "backoff-transient-remote-not-found",
                         true,
                         &self.backend,
                     );
@@ -2036,11 +2107,113 @@ mod tests {
 
         // Quick retries precede outer BackoffWithPressure.
         let mut ar2 = AutoRepair::new("direct", dir.path().to_path_buf());
-        for err_msg in ["HTTP 409 conflict", "HTTP 429 too many requests", "connection reset by peer"] {
+        let err_409 = anyhow::anyhow!("HTTP 409 conflict");
+        assert!(matches!(ar2.plan(&err_409), RepairDecision::RetryAfter { .. }));
+        assert!(matches!(ar2.plan(&err_409), RepairDecision::RetryAfter { .. }));
+        assert!(matches!(ar2.plan(&err_409), RepairDecision::BackoffWithPressure { .. }));
+        for err_msg in ["HTTP 429 too many requests", "connection reset by peer"] {
             let err = anyhow::anyhow!(err_msg);
             assert!(matches!(ar2.plan(&err), RepairDecision::RetryAfter { .. }));
             assert!(matches!(ar2.plan(&err), RepairDecision::RetryAfter { .. }));
+            assert!(matches!(ar2.plan(&err), RepairDecision::RetryAfter { .. }));
             assert!(matches!(ar2.plan(&err), RepairDecision::BackoffWithPressure { .. }));
+        }
+    }
+
+    #[test]
+    fn offline_sync_errors_retry_three_times_with_exponential_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases: Vec<(anyhow::Error, ErrorKind, [u64; 3])> = vec![
+            (
+                anyhow::Error::new(wps365_sdk::client::ApiError {
+                    status: 404,
+                    result: "NotFound".into(),
+                    message: "temporary route miss".into(),
+                }),
+                ErrorKind::TransientRemoteNotFound,
+                [1000, 2000, 4000],
+            ),
+            (
+                anyhow::anyhow!("HTTP 404 not found"),
+                ErrorKind::TransientRemoteNotFound,
+                [1000, 2000, 4000],
+            ),
+            (
+                anyhow::anyhow!("HTTP 503 service unavailable"),
+                ErrorKind::RateLimitOrService,
+                [1500, 3000, 6000],
+            ),
+            (
+                anyhow::anyhow!("HTTP 429 too many requests"),
+                ErrorKind::RateLimitOrService,
+                [1500, 3000, 6000],
+            ),
+            (
+                anyhow::anyhow!("connection reset"),
+                ErrorKind::NetworkOrTransport,
+                [1000, 2000, 4000],
+            ),
+        ];
+
+        for (err, expected_kind, expected_ms) in cases {
+            assert_eq!(classify_error(&err), expected_kind);
+            assert!(is_offline_sync_error(&err));
+            let mut ar = AutoRepair::new("wps", dir.path().to_path_buf());
+            for ms in expected_ms {
+                assert_eq!(
+                    ar.plan(&err),
+                    RepairDecision::RetryAfter {
+                        kind: expected_kind,
+                        delay: Duration::from_millis(ms),
+                    }
+                );
+            }
+            assert_eq!(
+                ar.plan(&err),
+                RepairDecision::BackoffWithPressure {
+                    kind: expected_kind
+                }
+            );
+            ar.record_ok();
+            assert_eq!(
+                ar.plan(&err),
+                RepairDecision::RetryAfter {
+                    kind: expected_kind,
+                    delay: Duration::from_millis(expected_ms[0]),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn permanent_and_safety_errors_never_classify_as_transient_404_or_offline() {
+        let non_offline: Vec<anyhow::Error> = vec![
+            anyhow::anyhow!("HTTP 401 unauthorized"),
+            anyhow::anyhow!("HTTP 403 forbidden"),
+            anyhow::anyhow!("HTTP 409 conflict"),
+            anyhow::anyhow!("HTTP 507 insufficient storage"),
+            anyhow::anyhow!("Unconfirmed WPS upload"),
+            anyhow::anyhow!("reconciliation-required"),
+            anyhow::Error::new(wps365_sdk::client::FolderResolutionError::ParentMissing),
+            anyhow::anyhow!("scope-unavailable: selected folder deleted"),
+            anyhow::anyhow!("NoSuchBucket: bucket does not exist (HTTP 404)"),
+            anyhow::anyhow!("WEBDAV_MOVE_UNRESOLVED"),
+            anyhow::anyhow!("S3_PUBLICATION_UNRESOLVED"),
+            anyhow::Error::new(crate::storage_config::SftpHostIdentityError::Changed),
+            anyhow::anyhow!("encryption key changed while encrypted files exist"),
+        ];
+
+        for err in non_offline {
+            let kind = classify_error(&err);
+            assert_ne!(
+                kind,
+                ErrorKind::TransientRemoteNotFound,
+                "error {err:#} must never classify as TransientRemoteNotFound"
+            );
+            assert!(
+                !is_offline_sync_error(&err),
+                "error {err:#} must never classify as offline"
+            );
         }
     }
 
