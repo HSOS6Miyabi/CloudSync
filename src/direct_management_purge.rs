@@ -42,3 +42,40 @@ impl Direct{
   if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
  }
 }
+
+impl Direct{
+ pub(crate) fn service_direct_history_purge_owner(&self,command:&PolicyEditCommand)->PolicyResult{
+  use crate::owner_control_ipc::{HistoryEditWire,HistoryPurgeOwnerPreview,HistoryPurgeOwnerReceipt};
+  use crate::remote_history_journal::flow::{observe_history_inventory,apply_history_purge_from_observed};
+  if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
+  let preview=match &command.edit{
+   PolicyEditWire::History{request:HistoryEditWire::PreviewPurge}=>true,
+   PolicyEditWire::History{request:HistoryEditWire::Purge{confirm_irreversible:true,..}}=>false,
+   _=>return PolicyResult::HeldBeforeAttempt,
+  };
+  let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
+  let result=(||->Result<PolicyResult>{
+   let mut pass=self.prepare_management_command(&writer)?.context("actual active management owner absent")?;
+   ensure!(pass.revisions==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"actual history owner generation changed");
+   let root=pass.active.history_root().context("actual active CS owned history absent")?;
+   let(_,permanent)=pass.active.history()?;let permanent=*permanent;
+   let scope=pass.active.scope();let owner=pass.active.owner();
+   let transport=LocalHistoryTransport::open(&self.store,&pass.journal,root,scope,owner)?;
+   let inventory=observe_history_inventory(&pass.journal,&transport)?;
+   let status=pass.history_status(&self.store);
+   let envelope=HistoryPurgeOwnerPreview::from_actual_owner(command,scope,owner,&status,&inventory)?;
+   if preview{return Ok(PolicyResult::HistoryObserved{snapshot:serde_json::to_value(&envelope)?})}
+   // Exact confirmed complete owned archive inventory only, not current
+   // objects or recycled groups. Existing common executor owns all dispatch.
+   let operations:Vec<String>=(0..envelope.deletion_preview.count).map(|_|uuid::Uuid::new_v4().simple().to_string()).collect();
+   writer.verify()?;self.w.verify()?;
+   let completed=apply_history_purge_from_observed(&mut pass.journal,&transport,&permanent,&inventory,&envelope.deletion_preview,true,&operations);
+   Ok(match completed{
+    Ok(receipts)=>match HistoryPurgeOwnerReceipt::from_settled(command,scope,owner,&envelope,receipts){
+      Ok(receipt)=>PolicyResult::HistoryPurged{receipt},Err(_)=>PolicyResult::UnknownAfterAttempt},
+    Err(_)=>PolicyResult::UnknownAfterAttempt
+   })
+  })().unwrap_or(PolicyResult::HeldBeforeAttempt);
+  if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
+ }
+}
