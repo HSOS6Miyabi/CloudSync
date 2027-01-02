@@ -24,6 +24,18 @@
 # Runner    script that prepares a private volume for the test
 @{
     Suites = @(
+        # Minutes each, so two jobs share them.
+        @{
+            Name = 'large-file-rclone'
+            Platform = 'windows'
+            Select = @('--test', 'p5_large_file_streaming_acceptance')
+            Batch = $true
+            Threads = 2
+            Tests = @(
+                'p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop'
+                'p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib'
+            )
+        }
         @{
             Name = 'large-file'
             Platform = 'windows'
@@ -32,8 +44,6 @@
             Threads = 3
             Tests = @(
                 'p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order'
-                'p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop'
-                'p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib'
                 'p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race'
                 'p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge'
             )
