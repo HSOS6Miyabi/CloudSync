@@ -1904,7 +1904,7 @@ private:
         body_.Children().Append(cloudGrid);
 
         style_mode_cards();
-        body_.Children().Append(subdued(L"Not sure? CloudSync Server is for a server you or your team run. Direct storage works without a CloudSync server. WPS 365, OneDrive and Google Drive sync with your cloud drives. Restic is for existing snapshot repositories."));
+        body_.Children().Append(subdued(L"Not sure? CloudSync Server is for a server you or your team run. Direct storage works without a CloudSync server. WPS 365, OneDrive and Google Drive sync with your cloud drives."));
         append_error(body_);append_status(body_);
     }
     TextBox path_box(std::wstring const& value,std::wstring const& id,bool read_only=false){

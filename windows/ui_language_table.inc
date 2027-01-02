@@ -1379,7 +1379,7 @@
         {L"Optional. Verifies Google Drive sign-in and folder access in read-only mode without writing any files.",L"可选：仅以只读方式验证 Google Drive 登录和文件夹访问权限，不会写入任何文件。"},
         {L"OneDrive uses OAuth credentials referenced by environment variable names; secrets are never written into the JSON file.",L"OneDrive 通过环境变量名引用 OAuth 凭据，不会将密钥或令牌明文写入 JSON 配置文件。"},
         {L"Google Drive uses OAuth credentials referenced by environment variable names; secrets are never written into the JSON file.",L"Google Drive 通过环境变量名引用 OAuth 凭据，不会将密钥或令牌明文写入 JSON 配置文件。"},
-        {L"Not sure? CloudSync Server is for a server you or your team run. Direct storage works without a CloudSync server. WPS 365, OneDrive and Google Drive sync with your cloud drives. Restic is for existing snapshot repositories.",L"不确定？CloudSync 服务器适用于你自己或团队运行的服务器；直接存储无需 CloudSync 服务器；WPS 365、OneDrive 和 Google Drive 与你的云盘同步；Restic 适用于已有的快照仓库。"},
+        {L"Not sure? CloudSync Server is for a server you or your team run. Direct storage works without a CloudSync server. WPS 365, OneDrive and Google Drive sync with your cloud drives.",L"不确定？CloudSync 服务器适用于你自己或团队运行的服务器；直接存储无需 CloudSync 服务器；WPS 365、OneDrive 和 Google Drive 与你的云盘同步。"},
         {L"OneDrive JSON configuration",L"OneDrive JSON 配置"},
         {L"Microsoft OneDrive JSON configuration",L"Microsoft OneDrive JSON 配置"},
         {L"Google Drive JSON configuration",L"Google Drive JSON 配置"},
