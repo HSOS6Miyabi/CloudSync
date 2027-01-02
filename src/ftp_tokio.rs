@@ -64,6 +64,13 @@ impl NativeControl {
                 builder.add_root_certificate(ca.clone());
             }
             builder.max_protocol_version(Some(suppaftp::native_tls::Protocol::Tlsv12));
+            // The shared per-connection opt-in covers trust-chain and host
+            // certificate errors, on this FTPS connector only. Control and
+            // protected data channels use it; no cleartext fallback is added.
+            if config.security.ignore_tls_certificate_errors {
+                builder.danger_accept_invalid_certs(true);
+                builder.danger_accept_invalid_hostnames(true);
+            }
             let tls = suppaftp::async_native_tls::TlsConnector::from(builder);
             c = command(c.into_secure(AsyncNativeTlsConnector::from(tls), &config.host))?;
         }

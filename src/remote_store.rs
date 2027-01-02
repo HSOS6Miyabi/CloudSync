@@ -129,7 +129,7 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
     if config.backend=="sftp"{
         return Ok(Store::Sftp(Arc::new(Sftp::connect(&options,direct,report,previous,mapping,config.connection_security()?)?)));
     }
-    if matches!(config.backend.as_str(),"ftp"|"ftps"){return Ok(Store::Ftp(Arc::new(Ftp::new(&options,&config.backend)?)));}
+    if matches!(config.backend.as_str(),"ftp"|"ftps"){return Ok(Store::Ftp(Arc::new(Ftp::new(&options,&config.backend,security)?)));}
     // OpenDAL shares its HTTP transport across operators. Keep its executor
     // alive when one of several simultaneous storage sessions is closed.
     let runtime=cloudsync_transfer_io::runtime()?.clone();
@@ -1622,7 +1622,7 @@ fn publish_verified_ftp_stage(expected:&crate::ordinary_file::Identity,observed:
     // before publication, without claiming protection against later writers.
     publish()
 }
-pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:tokio::sync::Mutex<Option<NativeControl>>}
+pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,security:crate::storage_config::ConnectionSecurity,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:tokio::sync::Mutex<Option<NativeControl>>}
 impl Ftp{
     fn endpoint_parts(endpoint:&str,scheme:&str)->Result<(String,u16)>{
         let u=reqwest::Url::parse(endpoint)?;
@@ -1652,7 +1652,7 @@ impl Ftp{
         // address. IPv4 retains its existing PASV/NAT compatibility.
         if peer.is_ipv6(){suppaftp::Mode::ExtendedPassive}else{suppaftp::Mode::Passive}
     }
-    fn new(opts:&HashMap<String,String>,scheme:&str)->Result<Self>{
+    fn new(opts:&HashMap<String,String>,scheme:&str,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
         let (host,port)=Self::endpoint_parts(required(opts,"endpoint")?,scheme)?;
         let root=opts.get("root").cloned().unwrap_or_else(||"/".into());
         ensure!(root.starts_with('/')&&!root.chars().any(char::is_control),"FTP root must be absolute");
@@ -1669,8 +1669,8 @@ impl Ftp{
             Some(snapshot)
         }else{ensure!(!opts.contains_key("tls_ca_file"),"tls_ca_file is only valid for FTPS");None};
         let ca=trust.as_ref().map(|t|t.certificates().iter().map(|der|suppaftp::native_tls::Certificate::from_der(der).context("invalid FTPS CA DER")).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
-        let trust=trust.map(|t|(t.identity(),t.has_explicit_roots()));
-        Ok(Self{port,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",ca,trust,connection:tokio::sync::Mutex::new(None)})
+        let trust=trust.map(|t|(t.identity_for_connection_security(security),t.has_explicit_roots()||security.ignore_tls_certificate_errors));
+        Ok(Self{port,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",security,ca,trust,connection:tokio::sync::Mutex::new(None)})
     }
     fn connect(&self)->Result<NativeControl>{NativeControl::connect(self)}
     fn read(&self,path:&str,offset:u64,len:u64)->Result<Vec<u8>>{
@@ -2240,7 +2240,7 @@ impl Store{
     pub(crate) fn file_worker(&self)->Self{
         match self {
             Self::Ftp(f)=>Self::Ftp(Arc::new(Ftp{port:f.port,host:f.host.clone(),root:f.root.clone(),
-                user:f.user.clone(),password:f.password.clone(),tls:f.tls,ca:f.ca.clone(),trust:f.trust.clone(),
+                user:f.user.clone(),password:f.password.clone(),tls:f.tls,security:f.security,ca:f.ca.clone(),trust:f.trust.clone(),
                 connection:tokio::sync::Mutex::new(None)})),
             _=>self.clone(),
         }
@@ -2723,6 +2723,44 @@ mod multipart_tests{
         assert!(Ftp::endpoint_parts("ftps:///","ftps").is_err());
         assert!(matches!(Ftp::passive_mode("[::1]:2121".parse::<SocketAddr>().unwrap()),suppaftp::Mode::ExtendedPassive));
         assert!(matches!(Ftp::passive_mode("127.0.0.1:2121".parse::<SocketAddr>().unwrap()),suppaftp::Mode::Passive));
+    }
+    #[test]
+    fn ftps_shared_connection_security_binds_trust_and_file_workers(){
+        use super::{Config,OpenStore,Store};
+        use crate::storage_config::ConnectionSecurity;
+        let mut cfg:Config=serde_json::from_value(serde_json::json!({
+            "backend":"ftps","processor_family":"cloudsync",
+            "options":{"endpoint":"ftps://fixture.invalid:2121","user":"dummy","password":"dummy"}
+        })).unwrap();
+        let strict_store=cfg.open().unwrap();
+        let Store::Ftp(strict)=&strict_store else{panic!("FTPS store required")};
+        assert!(strict.tls&&strict.security==ConnectionSecurity::default());
+        let strict_trust=strict_store.tls_trust_binding().unwrap();
+        assert_eq!(strict_trust.0,crate::trust_binding::TrustSnapshot::system_only().identity());
+        assert!(!strict_trust.1);
+        cfg.options.insert("ignore_tls_certificate_errors".into(),"true".into());
+        let relaxed_store=cfg.open().unwrap();
+        let Store::Ftp(relaxed)=&relaxed_store else{panic!("FTPS store required")};
+        assert!(relaxed.tls&&relaxed.security.ignore_tls_certificate_errors);
+        let relaxed_trust=relaxed_store.tls_trust_binding().unwrap();
+        assert_ne!(relaxed_trust.0,strict_trust.0);
+        assert!(relaxed_trust.1);
+        let worker=relaxed_store.file_worker();
+        let Store::Ftp(worker_ftp)=&worker else{panic!("FTPS worker required")};
+        assert_eq!(worker_ftp.security,relaxed.security);
+        assert_eq!(worker.tls_trust_binding(),Some(relaxed_trust));
+        cfg.options.insert("ignore_tls_certificate_errors".into(),"false".into());
+        assert_eq!(cfg.open().unwrap().tls_trust_binding().unwrap().0,strict_trust.0);
+        cfg.options.insert("ignore_tls_certificate_errors".into(),"true".into());
+        let dir=tempfile::tempdir().unwrap();let ca=dir.path().join("invalid.pem");
+        std::fs::write(&ca,b"not a certificate").unwrap();
+        cfg.options.insert("tls_ca_file".into(),ca.to_string_lossy().into_owned());
+        assert!(cfg.open().is_err()); // opting out of TLS verification isn't permission to ignore a malformed configured CA.
+        cfg.options.remove("tls_ca_file");
+        cfg.backend="ftp".into();cfg.options.insert("endpoint".into(),"ftp://fixture.invalid:2121".into());
+        let plain=cfg.open().unwrap();
+        let Store::Ftp(plain_ftp)=&plain else{panic!("FTP store required")};
+        assert!(!plain_ftp.tls&&plain.tls_trust_binding().is_none());
     }
     #[test]
     fn ftp_tcp_fallback_is_pre_session_and_uses_shared_deadline(){
