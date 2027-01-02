@@ -366,6 +366,9 @@ mod tests {
             PolicyEditWire::Recycle{request:RecycleEditWire::PreviewRestore{origin:RecycledGroupOrigin::Managed,group_token:token.clone(),alternate_relative:None}},
             PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{origin:RecycledGroupOrigin::Managed,group_token:token.clone()}},
             PolicyEditWire::Recycle{request:RecycleEditWire::PreviewEmpty{origin:RecycledGroupOrigin::Managed}},
+            // Native restore has valid wire syntax but no ordinary Direct route,
+            // regardless of the echoed tokens. It must never take the writer.
+            PolicyEditWire::Recycle{request:RecycleEditWire::Restore{origin:RecycledGroupOrigin::Native,group_token:token.clone(),alternate_relative:None,preview_token:token.clone(),restore_preflight:token.clone()}},
         ];
         let try_readonly=|d:&Direct|->Result<()>{
             for edit in edits(){
@@ -376,13 +379,25 @@ mod tests {
                     PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{..}|RecycleEditWire::PreviewEmpty{..}}=>d.service_direct_purge_owner(&command),
                     _=>d.service_direct_restore_owner(&command),
                 };
-                assert!(matches!(result,PolicyResult::HeldBeforeAttempt),"unqualified readonly request must hold before writer");
+                assert!(matches!(result,PolicyResult::HeldBeforeAttempt),"readonly or unsupported-origin request must hold before writer");
             }
             Ok(())
         };
         try_readonly(&d)?;
-        assert!(!lock.exists(),"ordinary readonly Local request created destination lock");
-        assert_eq!(state_snapshot()?,before_state,"ordinary readonly Local request wrote/created state");
+        assert!(!lock.exists(),"ordinary readonly or Native restore Local request created destination lock");
+        assert_eq!(state_snapshot()?,before_state,"ordinary readonly or Native restore Local request wrote/created state");
+        // Positive route control, not a fabricated restore receipt: a Managed
+        // command with the same syntactically valid tokens must pass the new
+        // origin guard and reach the existing writer/ownership gate. This
+        // unregistered fixture cannot authorize mutation and still HOLDs.
+        let managed=PolicyEditCommand{expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,
+            edit:PolicyEditWire::Recycle{request:RecycleEditWire::Restore{origin:RecycledGroupOrigin::Managed,group_token:token.clone(),alternate_relative:None,preview_token:token.clone(),restore_preflight:token.clone()}}};
+        managed.validate_wire()?;
+        assert!(matches!(d.service_direct_restore_owner(&managed),PolicyResult::HeldBeforeAttempt));
+        let m=fs::symlink_metadata(&lock)?;
+        assert!(m.is_file()&&!m.file_type().is_symlink(),"Managed restore must reach the unchanged local writer gate");
+        assert_eq!(state_snapshot()?,before_state,"unqualified Managed control wrote/created state");
+        fs::remove_file(&lock)?; // only this isolated fixture's own lock leaf
         // Replace only the synthetic fixture Store with the actual owned
         // HTTP oracle. Unsupported S3 route must not claim a lock before HOLD.
         let(adapter,oracle)=fixture(&t.path().join("owned-s3"))?;
@@ -390,9 +405,9 @@ mod tests {
         oracle.lock().unwrap().set_lock_behavior(true);
         let before=oracle.lock().unwrap().mutation_request_counts();
         try_readonly(&d)?;
-        assert_eq!(oracle.lock().unwrap().mutation_request_counts(),before,"unsupported remote readonly request dispatched PUT/DELETE");
+        assert_eq!(oracle.lock().unwrap().mutation_request_counts(),before,"readonly or Native restore remote request dispatched PUT/DELETE");
         assert!(d.store.stat(".cloudsync-direct/write.lock")?.is_none());
-        assert_eq!(state_snapshot()?,before_state,"ordinary readonly remote request wrote state");
+        assert_eq!(state_snapshot()?,before_state,"ordinary readonly or Native restore remote request wrote state");
         Ok(())
     }
 

@@ -119,8 +119,9 @@ impl Direct{
     }))
     .unwrap_or(PolicyResult::HeldBeforeAttempt)
   }
-  // All other unsupported observations HOLD before any writer.
-  if !matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Restore{..}}){
+  // Ordinary Direct has only the Managed restore route below. Reject
+  // unsupported operations/origins before locking or preparing that owner.
+  if !matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Restore{origin:RecycledGroupOrigin::Managed,..}}){
    return PolicyResult::HeldBeforeAttempt
   }
   let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock") else{return PolicyResult::HeldBeforeAttempt};
