@@ -200,6 +200,34 @@ mod tests{
     use super::*;
     use crate::{processor_family::ProcessorFamily,processor_family_gate::RegisteredWorkspaceRoute,workspaces::Registry};
     #[test]
+    fn actual_pending_external_config_fences_family_and_generic_policy_readers()->Result<()>{
+        let t=tempfile::tempdir()?;let temp=t.path().canonicalize()?;
+        let root=temp.join("root");let remote=temp.join("remote");let config_dir=temp.join("config");
+        for p in [&root,&remote,&config_dir]{fs::create_dir(p)?;}
+        let state=temp.join("state");let registry=Registry::owned_fixture(&t)?;
+        let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync",
+         "cloudsync_checksum_compatibility_seed":"off","options":{"root":remote.to_string_lossy(),"check_seconds":"1"}}))?;
+        let route=RegisteredWorkspaceRoute::preflight_in(registry,"pending-config-fence",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,true)?;
+        let(w,verified)=route.open(&cfg)?;let path=config_dir.join("storage.json");
+        let raw=serde_json::to_vec(&cfg)?;fs::write(&path,&raw)?;
+        let(_,old,_)=capture(&path,false)?;
+        let parent=parent(&config_dir)?;let parent_native=physical(&parent,true)?;let parent_acl=parent_acl(&parent)?;
+        let mut after=cfg.clone();after.options.insert("check_seconds".into(),"10".into());let next=serde_json::to_vec(&after)?;
+        let r=Reservation{operation:model::new_id(),owner_digest:b3(b"owned fixture"),path_digest:b3(path.as_os_str().as_encoded_bytes()),
+            parent_native,parent_acl,old,new_len:next.len()as u64,new_b3:b3(&next)};
+        let binding=crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?;
+        assert!(crate::workspace_policy_state::load_pair(&w.state)?.0.is_some());
+        let mut c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.context("actual state unavailable")?;
+        journal::reserve(&mut c,&r)?;drop(c);
+        assert!(verified.verify_workspace_readonly(&w,&cfg).is_err());
+        assert!(verified.verify_workspace(&w,&cfg).is_err());
+        assert!(crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&binding).is_err());
+        assert!(crate::workspace_policy_state::load_pair(&w.state).is_err());
+        assert_eq!(fs::read(&path)?,raw);
+        let c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.context("actual state unavailable")?;
+        assert!(journal::require_settled(&c).is_err());Ok(())
+    }
+    #[test]
     fn actual_owned_config_repair_retains_exact_old_inode_and_settles_receipt()->Result<()>{
         let t=tempfile::tempdir()?;let temp=t.path().canonicalize()?;
         let root=temp.join("root");let remote=temp.join("remote");let config_dir=temp.join("config");
