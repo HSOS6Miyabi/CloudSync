@@ -416,7 +416,7 @@ impl<'a> CloudMedia<'a> {
         ];
         let value = self
             .client
-            .request_json(Method::GET, &endpoint, &query, None)
+            .request_json_exact_control(Method::GET, &endpoint, &query, None)
             .with_context(|| format!("request WPS cloud thumbnail for file {file_id}"))?;
         ensure!(
             value.get("result").and_then(Value::as_str) == Some("ok"),
@@ -509,7 +509,7 @@ impl<'a> CloudMedia<'a> {
         ];
         let value = self
             .client
-            .request_json(Method::GET, &endpoint, &query, None)
+            .request_json_exact_control(Method::GET, &endpoint, &query, None)
             .with_context(|| format!("request WPS cloud properties for file {file_id}"))?;
         parse_properties(value, group_id, file_id)
     }

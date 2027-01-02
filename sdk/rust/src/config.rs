@@ -7,6 +7,7 @@
 //! [`crate::ops::inspect`], or use the ready-made [`Config`] type.
 
 use anyhow::{ensure, Context, Result};
+use cloudsync_transfer_io::connection_security::{ConnectionSecurity, CONNECTION_SECURITY_OPTION_KEYS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -19,10 +20,20 @@ pub trait WpsConfig {
     /// Storage backend name; must be `"wps"` for WPS operations.
     fn backend(&self) -> &str;
     /// Read a non-secret option such as `drive_base`, `account_base`,
-    /// `plus_base`, `scope` or `folders`.
+    /// `plus_base`, `scope`, `folders` or the four shared connection security
+    /// options (canonical `true`/`false` strings). The ordinary HTTP connection
+    /// follows only same-origin anonymous redirects by default; TLS is verified.
     fn option(&self, key: &str) -> Option<&str>;
     /// Read the name of the environment variable holding a credential.
     fn credential(&self, key: &str) -> Option<&str>;
+}
+
+/// Shared policy admission for standalone and host-provided configurations.
+/// A policy value is never loaded from the credentials namespace.
+pub(crate) fn connection_security_for_config<C:WpsConfig+?Sized>(config:&C)->Result<ConnectionSecurity>{
+    ensure!(CONNECTION_SECURITY_OPTION_KEYS.iter().all(|key|config.credential(key).is_none()),
+        "connection security choices belong to non-secret storage options");
+    Ok(ConnectionSecurity::from_lookup(|key|config.option(key))?)
 }
 
 /// Standalone configuration for the WPS SDK.
@@ -166,6 +177,7 @@ impl Config {
         ensure!(std::fs::metadata(path)?.len() <= 1024 * 1024, "storage configuration is too large");
         let config: Self = serde_json::from_reader(File::open(path).context("open WPS configuration")?)?;
         ensure!(config.backend == "wps", "WPS configuration requires backend 'wps'");
+        connection_security_for_config(&config)?;
         Ok(config)
     }
 }

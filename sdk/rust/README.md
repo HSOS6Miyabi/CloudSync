@@ -61,6 +61,21 @@ let config = Config::wps()
 
 `credentials.cookie` names an environment variable; the SDK reads it when constructing the client, so secrets need not be stored in configuration files. The `CLOUDSYNC_WPS_COOKIE` environment variable is also accepted as a fallback.
 
+### Shared connection security
+
+These four non-secret options use the same exact `true`/`false` strings and defaults as CloudSync storage connections:
+
+| Option | Default |
+| --- | --- |
+| `ignore_tls_certificate_errors` | `false` |
+| `follow_redirects` | `true` |
+| `allow_cross_domain_redirects` | `false` |
+| `allow_credential_forwarding` | `false` |
+
+Ordinary bodyless HTTP reads use the shared per-hop policy. A redirect is anonymous unless explicitly permitted to forward credentials; credentials removed on any hop are never restored on a later hop. Changing origin (including port) requires its own opt-in. HTTPS downgrade, URL userinfo and automatic mutation replay are not permitted. WPS login identity, session renewal, signed URL issuance and storage/thumbnail requests are exact protocol routes, not generic redirects. They retain the exact provider endpoint and signed-ticket constraints. The ordinary storage TLS setting does not disable verification in the NWAFU/email credential-producing identity-provider flows; their prescribed OAuth/browser continuation is independent of generic storage HTTP redirection. Explicit isolated saved-seed/raw proof owners require verified TLS and reject an incompatible exception at admission.
+
+The four connection options bind to the client when created. The normal desktop settings workflow disconnects before editing and reconnects afterward. `WpsClient::require_connection_security_config` detects an incompatible or invalid externally edited snapshot and holds new admissions until the caller reconnects; transform-policy reloads cannot silently leave a stale, weaker HTTP connection in use.
+
 ### Transparent compression and encryption
 
 **Breaking metadata change.** CloudSync's two-object compression writers store a lowercase `blake3` digest of plaintext. `RcloneObjectMetadata` exposes `blake3` and legacy `md5` as `Option<String>`. Read exactly one declared field and verify it. Legacy MD5 pairs remain readable, including historical empty raw/gzip digests. A new sidecar does not advertise an rclone MD5. Upgrade consumers before enabling new writes. Crypt and the WPS single-object framing are unchanged.

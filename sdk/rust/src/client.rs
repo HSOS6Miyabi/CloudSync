@@ -10,13 +10,15 @@
 use super::cookie::{self, advertised_ttl_secs};
 use crate::auth::nwafu::{self, NwafuLoginRequest};
 use crate::auth::wps_email::{self, WpsEmailLoginRequest};
-use crate::config::WpsConfig;
+use crate::config::{connection_security_for_config,WpsConfig};
 use crate::model::{valid_path, Entry};
 use crate::transform::{BoundedDecodeBudget, Transform, TransformV2, TransformConfigV2, TransformEngine, TransformEffectiveV2, TransformPolicyV2};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use cloudsync_transfer_io::file as payload;
 use cloudsync_transfer_io::http::RequestIo;
+use cloudsync_transfer_io::connection_security::ConnectionSecurity;
+use cloudsync_transfer_io::http_security::{reqwest12_builder, send_read12_with_redirect_observation};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER, SET_COOKIE, USER_AGENT};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -496,7 +498,7 @@ fn seed_only_provider_public_addresses(input:&[std::net::SocketAddr])->Result<Ve
     }),SeedOnlyStorageFault::AddressUnqualified)?;
     let mut exact=input.to_vec();exact.sort();exact.dedup();Ok(exact)
 }
-fn seed_only_provider_storage_client(raw:&str)->Result<Client>{
+fn seed_only_provider_storage_client(raw:&str, connection_security:ConnectionSecurity)->Result<Client>{
 
     seed_only_dynamic_check(!raw.is_empty()&&raw.len()<=16384,SeedOnlyStorageFault::UrlUnqualified)?;
     let host=seed_only_storage_host(raw).map_err(|_|SeedOnlyStorageFault::UrlUnqualified)?;
@@ -504,10 +506,11 @@ fn seed_only_provider_storage_client(raw:&str)->Result<Client>{
         .map_err(|_|SeedOnlyStorageFault::AddressUnqualified)?.take(33).collect::<Vec<_>>();
     let exact=seed_only_provider_public_addresses(&observed)?;
     // Dedicated client has no session Cookie/Authorization/default headers,
-    // cookie store, proxy, redirect or automatic HTTP replay. Normal TLS
-    // hostname/certificate verification remains enabled for the pinned name.
-    Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
+    // cookie store, proxy, redirect or automatic HTTP replay. Its TLS setting
+    // is the owning connection's explicit policy; the DNS/ticket proof is
+    // independent. Seed-only proof clients require verified TLS at admission.
+    reqwest12_builder(connection_security).no_proxy()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300)).user_agent(DEFAULT_UA)
         .resolve_to_addrs(&host,&exact).build()
         .map_err(seed_only_dynamic_transport_error)
@@ -516,6 +519,15 @@ const DEFAULT_RETRY: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_RENEWAL: Duration = Duration::from_secs(9 * 3600);
 const MIN_RENEWAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct WpsGrantRedirect(u16);
+impl std::fmt::Display for WpsGrantRedirect {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f,"WPS session renewal redirect is not permitted (HTTP {})",self.0)
+    }
+}
+impl std::error::Error for WpsGrantRedirect {}
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -850,12 +862,17 @@ impl FreshCodecReadOnlyOwnerV2 {
         seed_reader:impl FnOnce(&str)->Result<String>)->Result<Self>{
         ensure!(config.backend()=="wps"&&config.option("wps_fresh_path_policy_readonly_v1")==Some("true"),
             "explicit fresh codec readonly mode required");
+        let connection_security=connection_security_for_config(config)?;
+        // This explicitly isolated proof owner cannot attest a provider
+        // identity from an unverified TLS peer. Never silently ignore opt-in.
+        ensure!(!connection_security.ignore_tls_certificate_errors,
+            "WPS fresh codec readonly proof requires verified TLS; the connection's TLS exception is incompatible");
         let auth=resolve_seed_only_auth(config,seed_reader).map_err(|_|anyhow!("fresh codec managed saved session unavailable"))?;
         let saved=auth.configured_cookie.context("fresh codec managed saved session unavailable")?;
         ensure!(!saved.is_empty()&&saved.len()<=32768,"fresh codec saved session extent invalid");
         let mut cookie=reqwest::header::HeaderValue::from_str(&saved).map_err(|_|anyhow!("fresh codec saved session header invalid"))?;
         cookie.set_sensitive(true);
-        let http=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+        let http=reqwest12_builder(connection_security).no_proxy()
             .no_gzip().no_brotli().no_deflate().no_zstd()
             .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(45)).user_agent(DEFAULT_UA)
             .build().map_err(|_|anyhow!("fresh codec readonly transport unavailable"))?;
@@ -3337,8 +3354,9 @@ fn block_storage_ticket<'a>(owner:&WpsClient,upload_id:&str,part:Option<u64>,tic
 }
 
 fn block_storage_request(owner:&WpsClient,upload_id:&str,part:Option<u64>,ticket:&Value,session_store:Option<&str>,method:&str,size:u64,md5_b64:&str,merge:bool)->Result<reqwest::RequestBuilder>{
+    owner.require_current_connection_policy()?;
     let (raw,headers)=block_storage_ticket(owner,upload_id,part,ticket,session_store,method,size,md5_b64,merge)?;
-    let client=if owner.is_owned_loopback_fixture(){owner.http.clone()}else{seed_only_provider_storage_client(raw)?};
+    let client=if owner.is_owned_loopback_fixture(){owner.http.clone()}else{seed_only_provider_storage_client(raw,owner.connection_security)?};
     let mut req=client.request(if merge{Method::POST}else{Method::PUT},raw);
     if !headers.iter().any(|(name,_)|name.eq_ignore_ascii_case("content-length")){
         req=req.header(reqwest::header::CONTENT_LENGTH,size);
@@ -3486,6 +3504,8 @@ mod parallel_parts;
 pub type StateJournalLocalExcludedProof=Arc<dyn Fn(&Path,&File,bool)->Result<()>+Send+Sync>;
 pub struct WpsClient {
     http: Client,
+    connection_security: ConnectionSecurity,
+    connection_config_stale: AtomicBool,
     strict_control_http: std::sync::OnceLock<Client>,
     transfer_threads: std::sync::RwLock<Arc<dyn Fn(u64) -> usize + Send + Sync>>,
     block_contention: Mutex<Option<Instant>>,
@@ -3601,6 +3621,8 @@ impl WpsClient {
             .timeout(Duration::from_secs(10)).user_agent(DEFAULT_UA).build()?;
         Ok(Self{
             http,
+            connection_security:ConnectionSecurity::default(),
+            connection_config_stale:AtomicBool::new(false),
             transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
             block_contention:Mutex::new(None),
             rejected_parallel_parts:AtomicU32::new(0),
@@ -3675,6 +3697,7 @@ impl WpsClient {
         Ok(DEFAULT_DRIVE)
     }
     fn ordinary_storage_client(&self,raw:&str)->Result<Client>{
+        self.require_current_connection_policy()?;
         if self.is_owned_loopback_fixture(){
             self.enforce_owned_fixture_url(raw)?;
             let url=reqwest::Url::parse(raw)?;
@@ -3682,7 +3705,7 @@ impl WpsClient {
                 "WPS fixture storage path unavailable");
             return Ok(self.http.clone());
         }
-        seed_only_provider_storage_client(raw)
+        seed_only_provider_storage_client(raw,self.connection_security)
     }
 
     /// Build a client from any [`WpsConfig`], e.g. the SDK's own [`crate::Config`]
@@ -3746,7 +3769,7 @@ impl WpsClient {
         let exact=seed_only_approved_authorities(input)?;
         let mut client=Self::from_config_seed_only_ephemeral(config,state_dir)?;
         if !exact.is_empty(){
-            let mut builder=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            let mut builder=reqwest12_builder(client.connection_security).no_proxy()
                 .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(300)).user_agent(DEFAULT_UA);
             for host in &exact{
                 let mut addrs=cloudsync_transfer_io::wait(tokio::net::lookup_host((host.as_str(),443))).map_err(|_|anyhow!("saved-seed approved authority DNS unavailable"))?.collect::<Vec<_>>();
@@ -3767,7 +3790,7 @@ impl WpsClient {
         seed_only_provider_signed_policy(input,allow_provider_signed_storage)?;
         if !allow_provider_signed_storage{return Self::from_config_seed_only_ephemeral_with_authorities(config,state_dir,input)}
         let mut client=Self::from_config_seed_only_ephemeral(config,state_dir)?;
-        client.http=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+        client.http=reqwest12_builder(client.connection_security).no_proxy()
             .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(300)).user_agent(DEFAULT_UA)
             .build().map_err(seed_only_safe_transport_error)?;
         client.seed_only_provider_signed_storage=true;
@@ -3834,6 +3857,11 @@ impl WpsClient {
         resolve_secret:impl Fn(&str,&str)->Result<Option<String>>,
         check:impl FnOnce(&Self)->Result<()>,persist_session:bool)->Result<Self>{
         ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
+        let connection_security=connection_security_for_config(config)?;
+        // Saved-seed proof mode is exact, authenticated storage evidence,
+        // not an ordinary connection. An insecure TLS peer cannot qualify it.
+        ensure!(!seed_only_ephemeral||!connection_security.ignore_tls_certificate_errors,
+            "WPS saved-seed proof requires verified TLS; the connection's TLS exception is incompatible");
         // Parse before credential resolution or request. Saved-seed mode always
         // suppresses rapid regardless of the ordinary configuration preference.
         let enable_rapid_upload=parse_enable_rapid_upload(config.option("enable_rapid_upload"))?;
@@ -3904,15 +3932,23 @@ impl WpsClient {
         if active_cookie.trim().is_empty() {
             ensure!(persist_session,"shared WPS companion has no qualified saved session; start owning sync first");
             ensure!(!seed_only_ephemeral,"managed saved WPS seed is unavailable");
+            // These are credential-producing identity protocols, not ordinary
+            // storage reads. Their TLS and explicit OAuth/browser continuation
+            // boundaries cannot be relaxed by the storage HTTP policy.
+            if connection_security.ignore_tls_certificate_errors {
+                eprintln!("WPS credential login still requires verified TLS; the storage TLS exception does not apply to the identity provider.");
+            }
             active_cookie=initial_login(wps_email.as_ref(),nwafu.as_ref())?;
             fresh_login=true;
         }
         let next_refresh = SystemTime::now() + ttl_or_default(&active_cookie);
-        let builder=Client::builder()
+        // All clients start with automatic redirects/retries disabled. Only
+        // ordinary replayable requests opt into the common per-hop executor.
+        let builder=reqwest12_builder(connection_security)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .user_agent(DEFAULT_UA);
-        let builder=if seed_only_ephemeral{builder.no_proxy().redirect(reqwest::redirect::Policy::none())}else{builder};
+        let builder=if seed_only_ephemeral{builder.no_proxy()}else{builder};
         let http = builder.build()
             .context("build WPS HTTP client")?;
         let (transform, transform_policy) = if seed_only_ephemeral {
@@ -3922,6 +3958,8 @@ impl WpsClient {
         };
         let mut client = Self {
             http,
+            connection_security,
+            connection_config_stale:AtomicBool::new(false),
             transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
             block_contention:Mutex::new(None),
             rejected_parallel_parts:AtomicU32::new(0),
@@ -3966,6 +4004,37 @@ impl WpsClient {
         (guard.0.clone(), guard.1.clone())
     }
 
+    /// Non-secret, effective policy of this admitted HTTP connection.
+    pub fn connection_security(&self)->ConnectionSecurity {
+        self.connection_security
+    }
+
+    fn require_current_connection_policy(&self)->Result<()> {
+        ensure!(!self.connection_config_stale.load(Ordering::Acquire),
+            "WPS connection security changed or is invalid; disconnect and reconnect to apply the saved settings");
+        Ok(())
+    }
+
+    /// Confirm a new config snapshot still describes this connection. Do not
+    /// silently retain an older, potentially weaker TLS/redirect policy after
+    /// an external edit. The UI requires disconnect before editing storage
+    /// settings; the caller must create a new client to apply changed choices.
+    /// Already admitted operations may finish; further admissions are held.
+    pub fn require_connection_security_config<C:WpsConfig+?Sized>(&self,config:&C)->Result<()> {
+        match connection_security_for_config(config) {
+            Ok(next) if next==self.connection_security => self.require_current_connection_policy(),
+            Ok(_) => {
+                self.connection_config_stale.store(true,Ordering::Release);
+                self.require_current_connection_policy()
+            },
+            Err(error) => {
+                self.connection_config_stale.store(true,Ordering::Release);
+                Err(error.context(
+                    "WPS connection security is invalid; disconnect and reconnect with valid settings"))
+            },
+        }
+    }
+
     /// Hot-reload transparent transform options/rules from `config` without
     /// rebuilding the HTTP client or dropping active CFAPI callbacks.
     /// Returns `Ok(true)` if the effective policy changed.
@@ -3984,6 +4053,7 @@ impl WpsClient {
         resolve_secret: impl Fn(&str, &str) -> Result<Option<String>>,
     ) -> Result<bool> {
         ensure!(!self.seed_only_ephemeral, "saved-seed client cannot reload transforms");
+        self.require_connection_security_config(config)?;
         let next = resolve_transform_and_policy_with_resolver(config, resolve_secret)?;
         let mut guard = self.transforms.write().unwrap_or_else(|e| e.into_inner());
         let old_fp = guard.1.as_ref().and_then(TransformPolicyV2::fingerprint)
@@ -4080,13 +4150,14 @@ impl WpsClient {
     /// Pooled no-proxy/no-redirect/no-retry HTTP client for strict control
     /// requests so repeated API calls reuse TLS sessions and keep-alive sockets.
     fn strict_control_client(&self) -> Result<&Client> {
+        self.require_current_connection_policy()?;
         if let Some(client) = self.strict_control_http.get() {
             return Ok(client);
         }
-        let built = Client::builder()
+        // A proof or mutation is tied to its exact control endpoint; the
+        // ordinary redirect settings never authorize repeating it elsewhere.
+        let built = reqwest12_builder(self.connection_security)
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(15))
             .build()
             .context("build WPS strict control HTTP client")?;
@@ -4095,12 +4166,12 @@ impl WpsClient {
 
     /// Pooled no-proxy/no-redirect HTTP client for signed thumbnail fetches.
     pub(crate) fn media_http_client(&self) -> Result<Client> {
+        self.require_current_connection_policy()?;
         if let Some(client) = self.media_http.get() {
             return Ok(client.clone());
         }
-        let built = Client::builder()
+        let built = reqwest12_builder(self.connection_security)
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .user_agent(&self.user_agent)
@@ -4140,6 +4211,7 @@ impl WpsClient {
     /// Host sync preflight for a known failed account witness, before even
     /// pruning the local baseline. This does not renew or send any request.
     pub fn check_bound_sync_session(&self)->Result<()>{
+        self.require_current_connection_policy()?;
         ensure!(!self.sync_account_unverified.load(Ordering::Acquire),
             "WPS sync session account no longer verified; stop and reopen the original workspace");
         Ok(())
@@ -4243,6 +4315,7 @@ impl WpsClient {
         // never applied concurrently and so stale waiters can skip after the
         // winner updates the cookie generation.
         let _refresh = cloudsync_transfer_io::wait(self.refresh_lock.lock());
+        self.require_current_connection_policy()?;
         ensure!(!self.sync_account_unverified.load(Ordering::Acquire),
             "WPS sync session account no longer verified; stop and reopen the original workspace");
         if self.refresh_serial.load(Ordering::Acquire) != observed {
@@ -4280,12 +4353,17 @@ impl WpsClient {
             Err(grant_error) => {
                 // A successfully issued but unqualified candidate cookie is
                 // not a failed grant that may be replaced by another login.
-                if self.sync_account_unverified.load(Ordering::Acquire) {
+                if self.sync_account_unverified.load(Ordering::Acquire)
+                    || grant_error.downcast_ref::<WpsGrantRedirect>().is_some() {
                     return Err(grant_error);
                 }
                 // Native email/password login is preferred when configured;
                 // otherwise fall back to the pure-HTTP NWAFU flow. One failed
                 // renewal triggers exactly one full login attempt.
+                if self.connection_security.ignore_tls_certificate_errors
+                    && (self.wps_email.is_some()||self.nwafu.is_some()) {
+                    eprintln!("WPS credential re-login still requires verified TLS; the storage TLS exception does not apply to the identity provider.");
+                }
                 let cookie = if let Some(request) = &self.wps_email {
                     wps_email::login(request)
                         .with_context(|| format!("WPS automatic email/password re-login after WPS renewal failure ({grant_error:#})"))?
@@ -4329,6 +4407,7 @@ impl WpsClient {
             .send_io()
             .context("request WPS session renewal")?;
         let status = response.status().as_u16();
+        if response.status().is_redirection(){return Err(WpsGrantRedirect(status).into())}
         let set_cookies: Vec<String> = response
             .headers()
             .get_all(SET_COOKIE)
@@ -4440,7 +4519,7 @@ impl WpsClient {
     }
 
     pub fn login_info(&self) -> Result<LoginInfo> {
-        let value = self.request_json(Method::GET, &format!("{}/api/v3/islogin", self.account_base), &[], None)?;
+        let value = self.request_json_exact_control(Method::GET, &format!("{}/api/v3/islogin", self.account_base), &[], None)?;
         if self.seed_only_ephemeral{
             let user=value.get("userid").and_then(json_i64).context("saved-seed authenticated user identity unavailable")?;
             let company=value.get("companyid").and_then(json_i64).context("saved-seed authenticated company identity unavailable")?;
@@ -4453,14 +4532,14 @@ impl WpsClient {
     }
 
     fn send_json(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
-        self.send_json_mode(method, url, query, body, false)
+        self.send_json_mode(method, url, query, body, false, true)
     }
 
     fn send_json_strict(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
-        self.send_json_mode(method, url, query, body, true)
+        self.send_json_mode(method, url, query, body, true, true)
     }
 
-    fn send_json_mode(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>, strict_unique_keys: bool) -> Result<Value> {
+    fn send_json_mode(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>, strict_unique_keys: bool, allow_generic_redirects: bool) -> Result<Value> {
         self.enforce_owned_fixture_url(url)?;
         self.ensure_fresh()?;
         let mut auth_retried = false;
@@ -4486,12 +4565,27 @@ impl WpsClient {
                     .header(REFERER, "https://365.kdocs.cn/")
                     .json(body);
             }
-            let response = if self.seed_only_ephemeral{
-                request.send_io().map_err(seed_only_safe_transport_error)?
+            let (response, redirect_observed) = if self.seed_only_ephemeral{
+                (request.send_io().map_err(seed_only_safe_transport_error)?, false)
+            }else if self.is_owned_loopback_fixture()||!allow_generic_redirects{
+                (request.send_io().with_context(|| format!("WPS exact control request {method} {url}"))?, false)
             }else{
-                request.send_io().with_context(|| format!("WPS request {method} {url}"))?
+                // Cookie is sent only on the initial request. The public helper
+                // rebuilds each permitted bodyless read hop from current headers,
+                // not this session's saved cookie; mutations are never replayed.
+                let request=request.build().context("build WPS ordinary request")?;
+                let (response, observed)=cloudsync_transfer_io::wait(send_read12_with_redirect_observation(
+                    &self.http, request, self.connection_security, &[]))
+                    .map_err(|error|error.without_url()).context("WPS ordinary request failed")?;
+                (cloudsync_transfer_io::http::Response::from(response),observed)
             };
             let status = response.status().as_u16();
+            // Reject stopped/unsafe hops without parsing provider error or
+            // allowing legacy auth/transient retry to restart with Cookie.
+            if response.status().is_redirection(){
+                if self.seed_only_ephemeral{return Err(seed_only_safe_api_error(status,"").into())}
+                bail!("WPS redirect not permitted for this connection or exact request (HTTP {status})");
+            }
             let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
             let value: Value = if self.seed_only_ephemeral{
                 let bounded:Result<Vec<u8>>=(||{
@@ -4553,7 +4647,7 @@ impl WpsClient {
                     message,
                 }
             };
-            if !self.is_owned_loopback_fixture() && !self.seed_only_ephemeral && !auth_retried && is_auth_error(&anyhow::Error::new(ApiError { ..error.clone() })) {
+            if !redirect_observed && !self.is_owned_loopback_fixture() && !self.seed_only_ephemeral && !auth_retried && is_auth_error(&anyhow::Error::new(ApiError { ..error.clone() })) {
                 auth_retried = true;
                 // If ensure_fresh already failed a full credential re-login
                 // just before this request, do not immediately start another
@@ -4567,7 +4661,7 @@ impl WpsClient {
                 }
             }
             let transient = matches!(error.result.as_str(), "fileTaskDuplicated" | "apiRateLimitExceede" | "serviceUnavailable" | "tryLate") || error.status == 429;
-            if !self.is_owned_loopback_fixture() && transient && transient_retries < 8 && (!self.seed_only_ephemeral||method==Method::GET&&!self.seed_only_provider_signed_storage) {
+            if !redirect_observed && !self.is_owned_loopback_fixture() && transient && transient_retries < 8 && (!self.seed_only_ephemeral||method==Method::GET&&!self.seed_only_provider_signed_storage) {
                 transient_retries += 1;
                 let delay = 400u64.saturating_mul(1u64 << transient_retries.min(5));
                 cloudsync_transfer_io::sleep(Duration::from_millis(delay.min(10_000)));
@@ -4579,6 +4673,12 @@ impl WpsClient {
 
     pub(crate) fn request_json(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
         self.send_json(method, url, query, body)
+    }
+
+    // Login identity and signed-URL issuance are provider protocol evidence,
+    // not arbitrary ordinary read redirects. Keep the original route exact.
+    pub(crate) fn request_json_exact_control(&self, method: Method, url: &str, query: &[(String, String)], body: Option<&Value>) -> Result<Value> {
+        self.send_json_mode(method, url, query, body, false, false)
     }
 
     fn drive(&self, path: &str) -> String {
@@ -5028,7 +5128,7 @@ impl WpsClient {
     fn get_download_url(&self, group_id: i64, file_id: i64) -> Result<String> {
         require_group_file(group_id,file_id)?;
         let path = format!("/api/v5/groups/{group_id}/files/{file_id}/download");
-        let value = self.request_json(Method::GET, &self.drive(&path), &[("support_checksums".into(), "sha1".into())], None)?;
+        let value = self.request_json_exact_control(Method::GET, &self.drive(&path), &[("support_checksums".into(), "sha1".into())], None)?;
         let url = value.get("url").and_then(Value::as_str).unwrap_or_default().to_owned();
         ensure!(!url.is_empty(), "WPS returned an empty download URL for file {file_id}");
         Ok(url)
@@ -5275,7 +5375,7 @@ impl WpsClient {
                 let dynamic_storage=if self.is_owned_loopback_fixture(){
                     Some(self.ordinary_storage_client(&url)?)
                 }else if self.seed_only_provider_signed_storage{
-                    Some(seed_only_provider_storage_client(&url)?)
+                    Some(seed_only_provider_storage_client(&url,self.connection_security)?)
                 }else{
                     if self.seed_only_ephemeral{seed_only_qualify_storage(&url,"download",&self.seed_only_storage_hosts)?;}
                     None
@@ -5300,6 +5400,11 @@ impl WpsClient {
                     break;
                 }
             };
+            if response.status().is_redirection(){
+                // Signed storage URLs are not generic redirect requests.
+                if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::HttpRejected.into())}
+                bail!("WPS signed storage redirect is not permitted (HTTP {})",response.status());
+            }
             if response.status() != reqwest::StatusCode::OK {
                 if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::HttpRejected.into())}
                 last_error = Some(anyhow!("WPS download HTTP {} (expected a complete 200 response)", response.status()));
@@ -6031,7 +6136,7 @@ impl WpsClient {
         ensure!(history_id > 0, "history id 0 refers to the current version, not a stored historical revision");
         require_group_file(group_id,file_id)?;
         let query = vec![("groupid".to_owned(), group_id.to_string())];
-        let value = self.request_json(Method::GET, &self.drive(&format!("/api/v3/files/{file_id}/histories/{history_id}/download")), &query, None)?;
+        let value = self.request_json_exact_control(Method::GET, &self.drive(&format!("/api/v3/files/{file_id}/histories/{history_id}/download")), &query, None)?;
         let info = value.get("fileinfo").context("WPS history download response has no fileinfo")?;
         ensure!(info.get("url").and_then(Value::as_str).is_some_and(|u| !u.is_empty()), "WPS history download response has no URL");
         Ok(info.clone())
@@ -6800,7 +6905,7 @@ impl WpsClient {
                     _=>return Err(SeedOnlyStorageFault::LocalSourceUnverified.into()),
                 };
                 if check_seed_only_provider_signed_ticket(&ticket,&method,expected_size,&md5)?{dynamic_content_md5=Some(md5);}
-                Some(seed_only_provider_storage_client(&upload_url)?)
+                Some(seed_only_provider_storage_client(&upload_url,self.connection_security)?)
             }else{
                 check_seed_only_upload_ticket(&ticket,&method)?;
                 seed_only_qualify_storage(&upload_url,"upload",&self.seed_only_storage_hosts)?;
@@ -7916,6 +8021,62 @@ pub fn parse_folders(value: &str) -> Result<Vec<(i64, i64)>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn changed_connection_policy_requires_new_session_and_does_not_reload_secrets() {
+        let original=crate::Config::wps()
+            .with_option("cookie","wps_sid=owned-policy-synthetic")
+            .with_option("ignore_tls_certificate_errors","true")
+            .with_option("drive_base","http://127.0.0.1:1")
+            .with_option("account_base","http://127.0.0.1:1")
+            .with_option("plus_base","http://127.0.0.1:1");
+        let client=super::WpsClient::from_config_policy_with_login(
+            &original,None,false,|_|panic!("must not resolve a seed"),
+            |_,_|panic!("must not perform login")).unwrap();
+        assert!(client.connection_security().ignore_tls_certificate_errors);
+        client.require_connection_security_config(&original).unwrap();
+        let changed=original.clone().with_option("ignore_tls_certificate_errors","false");
+        let error=client.reload_transform_policy_with_resolver(
+            &changed,|_,_|panic!("must not resolve transforms under a stale connection")).unwrap_err();
+        assert!(error.to_string().contains("disconnect and reconnect"));
+        assert!(client.check_bound_sync_session().is_err());
+        assert!(client.strict_control_client().is_err());
+        assert!(client.media_http_client().is_err());
+        assert!(client.require_connection_security_config(&original).is_err());
+        let reconnected=super::WpsClient::from_config_policy_with_login(
+            &changed,None,false,|_|panic!("must not resolve a seed"),
+            |_,_|panic!("must not perform login")).unwrap();
+        assert!(!reconnected.connection_security().ignore_tls_certificate_errors);
+        reconnected.require_connection_security_config(&changed).unwrap();
+    }
+
+    #[test]
+    fn invalid_connection_option_fails_before_resolving_credentials() {
+        let mut config=crate::Config::wps().with_option("follow_redirects","disabled");
+        config.credentials.insert("cookie".into(),"OWNED_SYNTHETIC_UNUSED".into());
+        let error=match super::WpsClient::from_config_with_secret_resolver(
+            &config,None,|_,_|panic!("malformed policy must fail before secret resolution")) {
+            Ok(_)=>panic!("malformed option accepted"),
+            Err(error)=>error,
+        };
+        assert!(error.to_string().contains("follow_redirects"));
+    }
+
+    #[test]
+    fn connection_policy_never_resolves_a_secret_reference_for_a_flag() {
+        let mut config=crate::Config::wps().with_option("follow_redirects","true");
+        config.credentials.insert("allow_credential_forwarding".into(),"OWNED_SYNTHETIC_UNUSED".into());
+        let error=match super::WpsClient::from_config_with_secret_resolver(
+            &config,None,|_,_|panic!("invalid policy namespace must fail before secret resolution")) {
+            Ok(_)=>panic!("policy secret reference accepted"),
+            Err(error)=>error,
+        };
+        assert!(error.to_string().contains("non-secret storage options"));
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("owned-config.json");
+        std::fs::write(&path,serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(crate::Config::read(&path).is_err());
+    }
+
+    #[test]
     fn automatic_syncer_holds_active_path_rules_before_state_or_request() {
         let legacy_cfg = crate::config::Config::wps().with_option("transform_compress", "gzip");
         let (legacy, policy) = super::resolve_transform_and_policy(&legacy_cfg).unwrap();
@@ -7934,6 +8095,8 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let cookie = "wps_sid=test-auto-policy-fixture";
         let client = super::WpsClient {
+            connection_security:ConnectionSecurity::default(),
+            connection_config_stale:AtomicBool::new(false),
             http: reqwest::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(std::time::Duration::from_secs(2)).build().unwrap(),
@@ -8001,6 +8164,8 @@ mod tests {
         let cookie = "wps_sid=test-policy-fixture";
         let (transform, transform_policy) = super::resolve_transform_and_policy(&config).unwrap();
         let client = super::WpsClient {
+            connection_security:ConnectionSecurity::default(),
+            connection_config_stale:AtomicBool::new(false),
             http: reqwest::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).build().unwrap(),
@@ -8082,6 +8247,8 @@ mod tests {
         // closures here. A request would be a fixture bug.
         let origin="http://127.0.0.1:1".to_owned();
         let client=WpsClient{
+            connection_security:ConnectionSecurity::default(),
+            connection_config_stale:AtomicBool::new(false),
             http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(Duration::from_secs(1)).build().unwrap(),
             transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
@@ -8187,6 +8354,8 @@ mod tests {
             // owned-fixture constructor or changing any production gate.
             // All fields are inert and local. No config/env/credential resolver.
             let client=WpsClient{
+            connection_security:ConnectionSecurity::default(),
+            connection_config_stale:AtomicBool::new(false),
                 http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
                     .timeout(Duration::from_secs(5)).build().unwrap(),

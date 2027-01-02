@@ -43,8 +43,8 @@ impl WpsClient {
         self.enforce_owned_fixture_url(&url)?;
         // A ticket is scoped to its exact storage request. No automatic retry
         // or redirect: the caller owns the new-attempt/revision checks.
-        let http=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
+        let http=reqwest12_builder(self.connection_security).no_proxy()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120)).build().context("WPS range client unavailable")?;
         Ok(RangeSession {url,user_agent:self.user_agent.clone(),http,size})
     }

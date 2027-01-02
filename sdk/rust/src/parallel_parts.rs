@@ -17,13 +17,13 @@ pub(super) struct Source {
 
 // Keep control cookies scoped to control requests. Each signed storage URL
 // gets an independently validated TLS authority and pinned DNS answer.
-fn strict_http() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
+fn strict_http(policy:ConnectionSecurity) -> reqwest::ClientBuilder {
+    reqwest12_builder(policy).no_proxy().connect_timeout(Duration::from_secs(15))
 }
 
 async fn storage_http(owner: &WpsClient, raw: &str) -> Result<reqwest::Client> {
-    let mut builder = strict_http().timeout(Duration::from_secs(300)).user_agent(DEFAULT_UA);
+    owner.require_current_connection_policy()?;
+    let mut builder = strict_http(owner.connection_security).timeout(Duration::from_secs(300)).user_agent(DEFAULT_UA);
     if !owner.is_owned_loopback_fixture() {
         seed_only_dynamic_check(!raw.is_empty() && raw.len() <= 16384, SeedOnlyStorageFault::UrlUnqualified)?;
         let host = seed_only_storage_host(raw).map_err(|_| SeedOnlyStorageFault::UrlUnqualified)?;
@@ -208,10 +208,11 @@ impl Session<'_> {
         bodies: Vec<Vec<u8>>,
         progress: Option<&TransferProgress>,
     ) -> Result<Vec<(u64, Value)>> {
+        self.owner.require_current_connection_policy()?;
         let parts: Vec<bytes::Bytes> = bodies.into_iter().map(bytes::Bytes::from).collect();
         let meter = cloudsync_transfer_io::PartProgress::new(parts.len());
         let run = async {
-            let control = strict_http().build().context("WPS block control transport unavailable")?;
+            let control = strict_http(self.owner.connection_security).build().context("WPS block control transport unavailable")?;
             let send = |index: usize| self.put_buffer(&control, first + index as u64,
                 index, parts[index].clone(), &meter);
             let mut rows = futures_util::future::join_all((0..parts.len()).map(send)).await;
