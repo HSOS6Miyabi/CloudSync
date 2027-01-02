@@ -2625,8 +2625,9 @@ fn r2_3_enabling_again_continues_the_same_packs() -> Result<()> {
     let changed: Value = serde_json::from_slice(&fs::read(w.route_file())?)?;
     assert_eq!(changed["expected_policy_revision"], w.stored()?.0["policy"]["revision"]);
 
-    // Older versions removed the identity of the packs when disabling.
+    // Older versions removed the identity of the packs when disabling. Without it
+    // this is an ordinary workspace, which cannot take up packs later.
     fs::remove_file(w.route_file())?;
-    w.refuses(w.enable(&["--default-pack"]), "its identity is no longer stored");
+    w.refuses(w.enable(&["--default-pack"]), "later Pack/Split activation requires");
     Ok(())
 }
