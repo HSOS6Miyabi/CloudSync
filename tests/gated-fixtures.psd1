@@ -518,6 +518,17 @@
                 'windows_cloud::wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move'
                 'windows_cloud::wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png'
                 'windows_cloud::wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes'
+            )
+        }
+        # Measures which bytes Windows asks for, so it runs in a process of its own.
+        @{
+            Name = 'wps-cloud-files'
+            Platform = 'windows-client'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_cloud_files')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_USN_ACCESS = 'off' }
+            Skip = $false
+            Ignored = $true
+            Tests = @(
                 'windows_cloud::wps_fod_online_zip_tail_then_copy_progress'
             )
         }
