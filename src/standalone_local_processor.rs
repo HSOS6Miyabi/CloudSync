@@ -203,6 +203,11 @@ impl StandaloneLocalProcessorOwner{
   })?;
   self.verify_native(config,prefix)
  }
+ /// Shared replacement control proof derived from this actual retained
+ /// immutable root marker, once for the existing-target transactional actor.
+ pub(crate) fn replacement_control_proof(&self)->Result<crate::native_replacement::NativeStandaloneControlProof>{
+  crate::native_replacement::NativeStandaloneControlProof::from_held_marker(&self.destination.root,&self._root_marker,&self.marker_receipt.digest)
+ }
  pub(crate) fn root(&self)->&Path{&self.destination.root}
  pub(crate) fn state(&self)->&Path{&self.state}
  pub(crate) fn prefix(&self)->&str{&self.destination.prefix}

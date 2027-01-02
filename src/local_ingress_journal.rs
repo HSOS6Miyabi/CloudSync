@@ -20,6 +20,32 @@ pub(crate) enum MountedSourceStatus{
  Committed{logical_len:u64},
  Hold,
 }
+/// Exact prior positively published mounted generation. Keeps stored and
+/// logical hashes distinct; replacement of a whole new O_TRUNC body never
+/// needs to decode or copy the old logical payload.
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MountedPublishedBasis{
+ op:String,target:String,logical:String,logical_len:u64,logical_b3:String,
+ wire_len:u64,wire_b3:String,wire_native:String,recipe:String,
+}
+impl MountedPublishedBasis{
+ pub(crate) fn wire_native(&self)->&str{&self.wire_native}
+ pub(crate) fn logical_len(&self)->u64{self.logical_len}
+ pub(crate) fn logical_b3(&self)->&str{&self.logical_b3}
+ /// Actual current native stored identity, not a pathname or logical digest
+ /// substitute. The shared native replacement capture subsequently verifies
+ /// the full old stored B3 and exact same full native ID before reservation.
+ pub(crate) fn observe_old_entry(&self,root:&Path,target:&str)->Result<crate::model::Entry>{
+  ensure!(self.target==target,"mounted replacement target differs");
+  let path=crate::remote_store::local_path(root,target)?;
+  let source=cloudsync_transfer_io::source::StableSource::open(&path)?;
+  let reader=source.open_reader()?;
+  ensure!(source.len()==self.wire_len&&crate::remote_store::direct_local_file_id(&reader)?==self.wire_native,"mounted existing wire object is not the confirmed native generation");
+  let entry=crate::model::Entry{kind:"file".into(),size:self.wire_len,hash:self.wire_b3.clone(),file_key:source.legacy_file_key().to_owned(),..Default::default()};
+  source.verify_unchanged()?;Ok(entry)
+ }
+}
 struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn same_native(f:&File,id:&str)->Result<bool>{Ok(crate::remote_store::direct_local_file_id(f)?==id)}
@@ -185,6 +211,28 @@ impl RawJournal{
   self.cas("UPDATE local_ingress_intent SET successor=NULL WHERE op=?1 AND scope=?2 AND native=?3 AND len=?4 AND b3=?5 AND phase=2 AND retained_mount_source=1 AND successor=?6 AND EXISTS(SELECT 1 FROM local_ingress_intent s WHERE s.op=?6 AND s.scope=local_ingress_intent.scope AND s.root_id=local_ingress_intent.root_id AND s.parent_id=local_ingress_intent.parent_id AND s.target=local_ingress_intent.target AND s.phase=5)",params![op,self.scope,native,len,b3,abandoned])
  }
 
+
+ /// First known existing mounted generation only. Unknown/foreign or a
+ /// second independent positive prior is not a replacement admission. Later
+ /// replacement projection must update a single authoritative current basis,
+ /// not guess "latest" from timestamps or operation IDs.
+ pub(crate) fn committed_mounted_basis(&self,target:&str,logical:&str)->Result<MountedPublishedBasis>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let mut q=c.prepare("SELECT i.op,i.mount_recipe,i.len,i.b3,
+    CASE WHEN i.successor IS NULL THEN i.len ELSE s.len END,
+    CASE WHEN i.successor IS NULL THEN i.b3 ELSE s.b3 END,
+    CASE WHEN i.successor IS NULL THEN i.native ELSE s.native END
+    FROM local_ingress_intent i LEFT JOIN local_ingress_intent s ON s.op=i.successor AND s.scope=i.scope AND s.root_id=i.root_id AND s.parent_id=i.parent_id AND s.target=i.target AND s.retained_mount_source=0
+    WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.mount_logical=?4 AND i.retained_mount_source=1
+      AND ((i.phase=4 AND i.successor IS NULL) OR (i.phase IN(2,5,6) AND i.successor IS NOT NULL AND s.phase=4 AND s.native!=i.native)) LIMIT 2")?;
+  let mut rows=q.query(params![self.scope,self.root_id,target,logical])?;
+  let row=rows.next()?.context("no exact committed mounted prior basis")?;
+  let basis=MountedPublishedBasis{op:row.get(0)?,target:target.to_owned(),logical:logical.to_owned(),recipe:row.get(1)?,
+   logical_len:row.get(2)?,logical_b3:row.get(3)?,wire_len:row.get(4)?,wire_b3:row.get(5)?,wire_native:row.get(6)?};
+  ensure!(rows.next()?.is_none()&&crate::model::valid_hash(&basis.recipe)&&crate::model::valid_hash(&basis.logical_b3)
+    &&crate::model::valid_hash(&basis.wire_b3)&&!basis.wire_native.is_empty(),"prior mounted basis ambiguous or incomplete");
+  Ok(basis)
+ }
 
  /// Bind actual caller-resolved logical name and effective nonsecret recipe
  /// digest immediately after the positive native create, before any write

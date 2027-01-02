@@ -260,6 +260,16 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         old:&model::Entry,remote:R,proof:&NativeStandaloneControlProof,owner:&dyn Fn()->Result<()>)->Result<Self>{
         Self::capture_control(root,&root.join(".cloudsync-direct"),scope,op,target,history_id,old,remote,ReplacementControl::Standalone(proof.clone()),owner)
     }
+    /// Standalone existing mounted admission must also match its prior
+    /// durable full native stored identity. The capture already verifies
+    /// old stored extent/B3 under a real native source guard; do not add
+    /// another whole-file proof or infer identity from a legacy key alone.
+    pub fn capture_standalone_exact_old(root:&Path,scope:&str,op:&str,target:&str,history_id:&str,
+        old:&model::Entry,expected_native:&str,remote:R,proof:&NativeStandaloneControlProof,owner:&dyn Fn()->Result<()>)->Result<Self>{
+        ensure!(native_id(expected_native),"standalone prior native identity invalid");
+        let reservation=Self::capture_standalone(root,scope,op,target,history_id,old,remote,proof,owner)?;
+        ensure!(reservation.old.full_id==expected_native,"standalone replacement prior full native identity differs");Ok(reservation)
+    }
     pub fn require_standalone_control(&self,proof:&NativeStandaloneControlProof)->Result<()>{
         ensure!(self.control==ReplacementControl::Standalone(proof.clone()),"standalone replacement owner proof differs");Ok(())
     }
