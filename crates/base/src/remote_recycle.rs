@@ -179,8 +179,11 @@ pub fn recycle_status_for_strategy(restic_family:bool,scope:[u8;32],native:Recyc
  }else{match selected{
   Some(NativeProvider)=>{ops=native_ops;
    if requested==Some(false)&&bypass{ops.send=Unsupported;(RecycleRoute::NativeDisabled,Some(false),RecycleLimitation::None,native_qualified,true)}
-   else if requested==Some(false){(RecycleRoute::NativeRequired,Some(true),RecycleLimitation::NativeCannotDisable,native_qualified,false)}
-   else{(RecycleRoute::NativeRequired,Some(true),if native_qualified{RecycleLimitation::None}else{RecycleLimitation::OperationUnqualified},native_qualified,bypass)}},
+   // The native route/default is a policy selection, not a positively
+   // operating workspace capability. An advertisement-only owner must not
+   // look enabled in the UI or be treated as actual effective state.
+   else if requested==Some(false){(RecycleRoute::NativeRequired,native_qualified.then_some(true),RecycleLimitation::NativeCannotDisable,native_qualified,false)}
+   else{(RecycleRoute::NativeRequired,native_qualified.then_some(true),if native_qualified{RecycleLimitation::None}else{RecycleLimitation::OperationUnqualified},native_qualified,bypass)}},
   Some(MoveToOwnedTrash)=>{ops=managed_ops;
    if requested!=Some(true){ops.send=Unsupported;
     if native.native_presence==Present&&!bypass{(RecycleRoute::ManagedQualificationHold,None,RecycleLimitation::NativeCannotDisable,managed_qualified,false)}
@@ -263,6 +266,24 @@ pub trait LocalRestoreHook{
 
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn native_advertisement_never_reports_effective_enable_or_scoped_actions(){
+  let scope=[7;32];
+  // Even a mistakenly elevated *static* descriptor cannot be a scoped proof.
+  let native=RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,operations:RecycleOperations::all(RecycleOpEvidence::Qualified)};
+  let foreign=ScopedRecycleCapabilities{scope:[8;32],native_presence:NativeRecyclePresence::Present,operations:RecycleOperations::all(RecycleOpEvidence::Qualified),native_permanent_bypass:RecycleOpEvidence::Qualified};
+  for actual in [None,Some(foreign)]{for requested in [None,Some(false),Some(true)]{
+   let s=recycle_status_for_strategy(false,scope,native,actual,None,RecycleStrategy::ProviderDefault,requested,RecycleViewOrigin::NativeScopedInventory);
+   assert_eq!(s.route,RecycleRoute::NativeRequired);assert_eq!(s.selected_strategy,Some(RecycleStrategy::NativeProvider));
+   assert_eq!(s.effective_enabled,None);assert_eq!(s.view,RecycleViewOrigin::Unavailable);
+   assert!(!s.can_toggle_on&&!s.can_toggle_off&&!s.can_select_native&&!s.can_select_managed);
+   assert_eq!(s.operations.send,RecycleOpEvidence::Advertised);
+   assert!(!s.native_operations.can_purge_scope(true,s.view));
+  }}
+  let actual=ScopedRecycleCapabilities{scope,..foreign};
+  let s=recycle_status_for_strategy(false,scope,native,Some(actual),None,RecycleStrategy::ProviderDefault,Some(true),RecycleViewOrigin::NativeScopedInventory);
+  assert_eq!(s.effective_enabled,Some(true));assert!(s.can_select_native);assert_eq!(s.view,RecycleViewOrigin::NativeScopedInventory);
+  assert!(s.native_operations.can_purge_scope(true,s.view));
+ }
  #[test]fn native_required_unless_explicit_qualified_permanent_bypass(){
   let scope=[7;32];let mut ops=RecycleOperations::all(RecycleOpEvidence::Qualified);ops.restore=RecycleOpEvidence::Unsupported;
   let native=RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,operations:RecycleOperations::all(RecycleOpEvidence::Advertised)};

@@ -34,3 +34,38 @@ pub mod media;
 #[doc(hidden)]
 pub mod fresh_scope_test_entry;
 pub use sync::{detach, Options as WpsSyncOptions, WpsSync};
+
+/// Static protocol advertisement, not current selected-workspace evidence.
+/// The ordinary SDK list endpoint is account/corporation scoped; client-side
+/// parent/group filtering does not qualify workspace native trash inventory.
+/// Official KSO-1 deleted-file ID reads are a different auth/ID contract and
+/// are not implemented by this ordinary session. Never send its credentials
+/// to that endpoint or infer native purge/restore from raw receipt metadata.
+pub fn provider_recycle_capability()->cloudsync_base::remote_recycle::RecycleAdvertisement{
+    use cloudsync_base::remote_recycle::{NativeRecyclePresence,RecycleOpEvidence,RecycleOperations,RecycleAdvertisement};
+    RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,operations:RecycleOperations{
+        send:RecycleOpEvidence::Advertised,list:RecycleOpEvidence::Advertised,
+        preview:RecycleOpEvidence::Unknown,restore:RecycleOpEvidence::Advertised,
+        permanent_delete:RecycleOpEvidence::Unknown,purge:RecycleOpEvidence::Unknown,
+    }}
+}
+
+#[cfg(test)]
+#[test]
+fn wps_native_recycle_protocol_is_not_selected_workspace_qualification(){
+    use cloudsync_base::remote_recycle as r;
+    let ad=provider_recycle_capability();let scope=[1;32];
+    assert_eq!(ad.native_presence,r::NativeRecyclePresence::Present);
+    assert_eq!(ad.operations.list,r::RecycleOpEvidence::Advertised);
+    // Corporate listing or a known ID alone is not a selected-workspace
+    // qualification; no remote request or fabricated empty result.
+    for strategy in [r::RecycleStrategy::ProviderDefault,r::RecycleStrategy::NativeProvider,r::RecycleStrategy::MoveToOwnedTrash]{
+        let status=r::recycle_status_for_strategy(false,scope,ad,None,None,strategy,Some(true),r::RecycleViewOrigin::NativeScopedInventory);
+        assert_eq!(status.view,r::RecycleViewOrigin::Unavailable);
+        assert_ne!(status.effective_enabled,Some(true));
+        assert!(!status.can_toggle_on&&!status.can_select_native&&!status.can_select_managed);
+        assert!(!status.native_operations.can_purge_scope(true,status.view));
+        assert_ne!(status.native_operations.restore,r::RecycleOpEvidence::Qualified);
+        assert_ne!(status.native_operations.permanent_delete,r::RecycleOpEvidence::Qualified);
+    }
+}
