@@ -664,3 +664,14 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - CS Go 备份 `snapshots`、`check --read-data`、`tree`、`export` 全 exit 0，导出 256B SHA 与原始相等；CS 标准 `init` → Go backup/check → CS check 全 exit 0。先前实际 official interop fixture 1/1（14.63s）已证 CS 写入 payload 后 Go snapshots/check/restore、Go 写入后 CS read/export，private 被 Go 拒且 270 对象不变；不与新 proof 重复计数。
 - stable wrong password exit 1、census delta0；missing parent exit1 且未创建；private native BLAKE3 init exit0，legacy proof/官方 Go snapshots 皆 exit1 且稳定前后 delta0。新 integrated `52326689` + test-only D1 fix PE `EC4445E59C6ACF1665606C41F63FBF5F1A66CD204F6BFE075B6D664D1BF7306B` 实际 `restic::format_proof_tests::` 3/3 PASS、natural0、12.78s、TEMP0（log SHA `1B25F6B6901314CABC948203A6395C8D20B3241AFA1C883B4F0DF3181451F72D`），含实际独立旧挂载注册不同 ID 拒绝/原 A 成功迁移与重开及真实持有 operation lock 的 proof。
 - **HOLD**：`windows/main.cpp` 约 10868–10880 实际 final callback `run_agent(... prove-format)` + 伴随程序身份与精确 stdout 认证 + 配置字段写回，现有 synthetic wizard-only fixture 未跑完整旧注册 GUI 最终回调。需独立真实 Go A/B + durable 旧 owner，验证同地址/密码不同 ID 拒绝、恢复 A 成功、拒绝时 config/authority/repository 不变；不把新建 GUI 或后台 ID 测试冒称旧 GUI。全部本地 owned fixture，无真实用户数据/账户。完整复现记录 SHA256 `EDC521984BF4A0E5B5556CAA9C6E98EE14003B523A9B00660C59DFA6FEF2060E`。
+
+## 19:16 慢任务追加及发包索引（2027-01-02）
+
+详见 [慢任务分发包](COLLABORATOR-SLOW-WORK-PACKAGES-20270102-1916-ZH.md)。既有工作包对应上表唯一状态；同级协作者有权直接完成真实验收、正常推送主线、修改对应行并标记 DONE，不需 Dot 二次审批。以下仅新增真正独立范围。
+
+| ID | 优先级 | 完整交付目标 | 状态 | 完成提交 / 验收证据 |
+|---|---|---|---|---|
+| OUT-21 | P0 | Serve 远端 S3 转换单程上传与公共 multipart 持久权威 | OPEN | 慢任务 A；Local fresh crypt-only 6c681aaa 实测不代表远端；Native 条件发布与未知完成待实现/资格。 |
+| OUT-22 | P0 | Serve 非 S3 远端及公共 split/pack 路径去除额外全文件暂存 | OPEN | 慢任务 B；按真实 provider capability 采用公共 pipeline 与 receipt；不重复在途 Local 与 Zstd 第一片。 |
+| OUT-23 | P1 | Linux mini monitor 挂载生命周期、按需水合停机保护和真实隔离原型 | OPEN | 慢任务 D；9c1b2c3a 文档设计，尚无实际 Linux 运行证据。 |
+| OUT-24 | P0 | 跨驱动尚未闭合的全文件复制及重复摘要真实审计与共享修正 | OPEN | 慢任务 H 第二部分；不重复已实测修复或在途 P0 源码，逐条生产路径+实际512证据。 |
