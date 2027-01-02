@@ -180,9 +180,15 @@ jobs:
         run: |
           python3 -m venv "$env:RUNNER_TEMP/v"
           $python = if ($IsWindows) { "$env:RUNNER_TEMP/v/Scripts/python.exe" } else { "$env:RUNNER_TEMP/v/bin/python" }
-          & $python -m pip install -q boto3
+          & $python -m pip install -q boto3 pyftpdlib
           if ($IsLinux) { sudo apt-get install -y -q rclone fuse3 | Select-Object -Last 1 }
           & $python proof_serve.py ($IsWindows ? 'target/debug/cloudsync.exe' : 'target/debug/cloudsync') serve
+          exit $LASTEXITCODE
+      - name: Serve in front of other storages
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          $python = if ($IsWindows) { "$env:RUNNER_TEMP/v/Scripts/python.exe" } else { "$env:RUNNER_TEMP/v/bin/python" }
+          & $python proof_serve.py ($IsWindows ? 'target/debug/cloudsync.exe' : 'target/debug/cloudsync') remote
           exit $LASTEXITCODE
       - uses: actions/setup-go@v5
         if: ${{ !cancelled() && runner.os == 'Windows' && runner.arch == 'X64' }}
