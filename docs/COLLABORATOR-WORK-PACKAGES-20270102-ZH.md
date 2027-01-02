@@ -20,7 +20,7 @@
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | OPEN | — |
 | OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | OPEN | — |
 | OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | OPEN | — |
-| OUT-07 | P1 | 跨存储驱动下载与前处理哈希/重复复制收尾，完整组合实测 | OPEN | — |
+| OUT-07 | P1 | 跨存储驱动下载与前处理哈希/重复复制收尾，完整组合实测 | PARTIAL | `4fde7d27`（OneDrive 预发布双读移除 + LegacyBoth `#[cfg(test)]` 门控 + 512 MiB 冷文件流式证据；3 项既有 onedrive 测试失败与真实账号验证待后续） |
 
 建议多人并行：01A/01B 是同一主题的两个子包；02、03、04、05、06、07 可独立推进。04 的实际物理 GC 依赖已经具备精确对象版本与引用闭包的驱动，非必依赖 WPS 03；05 仅采用实际供应商原语。任意任务若现有 provider 固有限制无法支持完整变更，应提交真实可用子项和明确能力限制，不伪造功能；未满足验收项标记 PARTIAL/HOLD、注明原因及可进一步工作，不能一律 DONE。
 
@@ -128,3 +128,32 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/windows-installer-shell-features.ps1` → exit `0`（42 assertions）
 - 关键数据安全、性能、可用性证据（可公开且去敏；不要提交真实凭据、用户路径或数据）：`windows/installer/CloudSyncMachine.iss` 的 interactive repair fallback 在机器权威存在或状态不明时于首个可变动作前清晰 HOLD；严格区分不存在与访问失败；禁止按名称重建未知 marker 或递归删除未知 store；保留实际 bytes / native file ID / ACL；outer helper 的生成、执行、exact exit 与预期状态校验通过前不得开放 admission 或删除证据。
 - 尚未覆盖、失败的真实情况及后续变更：未在一次性干净 Windows VM / hosted runner 上执行针对真实 `HKLM` / `%ProgramData%\CloudSync` 的交互式 Setup EXE 实装与修复验收，因此状态保持 `PARTIAL`（待干净环境实测后转 `DONE`）。
+
+### OUT-07 完成记录
+- ID / status / date / 开发者（可选）：`OUT-07` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`4fde7d27276f826052780ebabefe1fec8014ecb8`（`4fde7d27`）— `perf(drives): remove OneDrive pre-publish double hash and gate test-only LegacyBoth (OUT-07) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；本地单元测试 + 隔离临时 NTFS 512 MiB 冷文件 fixture（**非**真实云存储供应商账户）
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `cargo check --locked --target-dir target/seat8-out07 -p cloudsync-base --lib` → exit `0`
+  - `cargo test --locked --target-dir target/seat8-out07 -p cloudsync-base -- storage_transforms` → exit `0`（`21 passed; 0 failed; 1 ignored`）
+  - `cargo test --locked --target-dir target/seat8-out07 -p cloudsync-base -- out07_cold_512mib_raw_and_transformed_streaming_evidence --ignored --nocapture` → exit `0`（`1 passed; 0 failed`，28.08s）
+  - `cargo test --locked --target-dir target/seat8-out07 -p cloudsync-drives -- onedrive::local` → exit `0`（`8 passed; 0 failed`）
+  - `cargo test --locked --target-dir target/seat8-out07 -p cloudsync-drives -- onedrive` → exit `101`（`97 passed; 3 failed; 1 ignored` — 3 项既有失败均位于 `local.rs` 之外：`onedrive::upload::tests::upload_session_separates_credentials_and_cancels_stale_replacement`、`onedrive::upload::tests::upload_session_resumes_from_next_expected_ranges_after_503`、`onedrive::wire_tests::review_conflict_five_choices_and_cursor_hold_across_pending_decision`）
+  - `cargo test --locked --target-dir target/seat8-out07 -p cloudsync-drives -- google_drive` → exit `0`（`104 passed; 0 failed`，含两项 512 MiB Google Drive 测试）
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
+- 关键数据安全、性能、可用性证据（可公开且去敏；不要提交真实凭据、用户路径或数据）：
+  - 修改文件：
+    - `crates/drives/src/onedrive/local.rs`：单遍 `StageWriter`（IOCP `Writer` + 流式 BLAKE3）+ `Local::stage_entry()` 消除发布前整文件二次磁盘读取，同时保留 `verify_stage`、`persist_noclobber`、`sync_dir` 及单次独立发布后重开读回（新增单元测试 `receive_stream_digest_detects_in_place_stage_tampering_on_post_publish_readback`）。
+    - `crates/base/src/storage_transforms.rs`：将仅测试使用的 `DriveWireHashes::LegacyBoth`、`UploadWire::with_drive_hashes`、`UploadWire::verify_drive_hashes` 门控在 `#[cfg(test)]` 下；新增 `out07_cloudsync_transform_combo_matrix_and_restic_separation` 与 `out07_cold_512mib_raw_and_transformed_streaming_evidence`。
+  - 审计通过（无需本次修改）：
+    - `crates/drives/src/google_drive/sync.rs`：保留下载后独立读回；后续可清理候选项记于 `google_drive/index.rs:recover_apply`。
+    - `src/wps/sync.rs`：`rebind_detached_copies` 的 SHA-1 严格门控于缺乏真实内容证明的分离占位符。
+    - 基线普查确认 `src/`、`crates/base/src/`、`crates/drives/src/` 下 `XXH3` 命中为 0。
+  - 512 MiB 冷文件流式证据：native file ID `50a529f8:b0000000cedef`，大小 `536,870,912` 字节，内容 BLAKE3 `70004b53a0422935698e632390ecd4771760bb9acf946a9460d1ae2d1f8f304e`，全程保持并发外部只读句柄及父目录句柄打开；raw 路径 `raw_stage_files=0`，wall `1133.18 ms` / CPU `953.125 ms`；`zstd+crypt` 路径 `tx_wire_len=52,407` B、`tx_wire_blake3=38b3cf80ce87853d3424df7f1904abfade9bfa589ac06a61c1d1a7b893794014`、`tx_stage_files=0`，wall `24202.02 ms` / CPU `23203.125 ms`，解码后 BLAKE3 与长度精确匹配。
+  - 分驱动状态矩阵：
+    - `cloudsync-base`：PASS（unit 21/21 + 512 MiB 冷文件 fixture 1/1）
+    - `google_drive`：unit/fixture PASS（104/104）；真实账号 HOLD
+    - `onedrive`：`local` PASS（8/8）；完整 `onedrive` 97/100（3 项既有失败）；真实账号 HOLD
+    - `WPS 365`：审计 PASS；完整 `src` 与真实账号 HOLD
+    - `Direct/Serve/Restic`：基线普查 PASS；实时远端端点 HOLD
+- 尚未覆盖、失败的真实情况及后续变更：3 项既有 `onedrive` 单元测试失败（`upload` / `wire_tests`）待排查；真实云存储供应商账户（OneDrive / Google Drive / WPS 365）及 Direct/Serve/Restic 实时远端端点验收尚未执行，因此状态保持 `PARTIAL`。
