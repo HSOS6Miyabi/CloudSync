@@ -107,3 +107,5 @@ jobs:
         with:
           key: dev
       - run: cargo test --locked --no-fail-fast --workspace --test sync --test recovery --test task_e_comprehensive_acceptance
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p cloudsync-engine --lib -- legacy_client_replacement index:: storage::
