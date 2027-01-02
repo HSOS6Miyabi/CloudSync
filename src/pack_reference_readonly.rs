@@ -32,7 +32,17 @@ impl ReferencePageQuery{
  }
 }
 fn exact_token(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&s.bytes().any(|b|b!=b'0')}
-fn token(value:impl Serialize)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(&value)?).to_hex().to_string())}
+fn token(value:impl Serialize)->Result<String>{
+ let mut h=blake3::Hasher::new();serde_json::to_writer(&mut h,&value)?;Ok(h.finalize().to_hex().to_string())
+}
+// Catalog construction and authenticated wire decode canonicalize by
+// (logical_id,revision); all successor planners preserve that ordering.
+// Borrow the exact contiguous logical range, never allocate/sort a new Vec.
+fn logical_range<'a>(refs:&'a [MemberReference],id:&str)->&'a [MemberReference]{
+ let first=refs.partition_point(|r|r.member.identity.logical_id.as_str()<id);
+ let end=first+refs[first..].partition_point(|r|r.member.identity.logical_id.as_str()==id);
+ &refs[first..end]
+}
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
 #[serde(tag="kind",rename_all="snake_case")]
@@ -128,33 +138,51 @@ impl<'a> ScopedReferenceView<'a>{
   query.validate()?;ensure!((1..=REFERENCE_PAGE_ROWS).contains(&limit),"reference metadata page limit");
   #[cfg(test)] let(mut count_visits,mut projection_visits,mut candidate_rows)=(0usize,0usize,0usize);
   #[cfg(test)] self.group_token_checks.set(0);
-  // Cursor is domain separated by exact query (including group/version token).
-  let (start,total)={
-   let total=match query{
-    ReferencePageQuery::HistoryVersions{logical_id:None}=>self.history,
-    ReferencePageQuery::HistoryVersions{logical_id:Some(id)}=>{
-     let mut seen=false;let mut count=0;
-     for r in self.combined.catalog().references(){#[cfg(test)]{count_visits+=1;}if r.member.identity.logical_id==*id&&self.included(r)?{seen=true;if r.class==ReferenceClass::History{count+=1;}}}
-     ensure!(seen,"reference history logical ID absent or outside selected scope");count
-    },
-    ReferencePageQuery::HistoryMember{logical_id,version_token}=>{
-     let mut n=0;
-     for r in self.combined.catalog().references(){
-      #[cfg(test)]{count_visits+=1;}
-      if r.member.identity.logical_id==*logical_id&&r.class==ReferenceClass::History&&self.included(r)?&&self.member_token(r)?==*version_token{n+=1;}
+  // Resolve each scoped query once against the same authenticated view.
+  // Global census/live projection above remains complete, including every
+  // group; only this second-stage row projection is bounded more tightly.
+  let refs=self.combined.catalog().references();
+  let mut query_refs=refs;
+  let mut exact_history=None;
+  let mut trash_id=None;
+  let total=match query{
+   ReferencePageQuery::HistoryVersions{logical_id:None}=>self.history,
+   ReferencePageQuery::HistoryVersions{logical_id:Some(id)}=>{
+    query_refs=logical_range(refs,id);
+    let mut seen=false;let mut count=0;
+    for r in query_refs{
+     #[cfg(test)]{count_visits+=1;}
+     if self.included(r)?{seen=true;if r.class==ReferenceClass::History{count+=1;}}
+    }
+    ensure!(seen,"reference history logical ID absent or outside selected scope");count
+   },
+   ReferencePageQuery::HistoryMember{logical_id,version_token}=>{
+    query_refs=logical_range(refs,logical_id);
+    for r in query_refs{
+     #[cfg(test)]{count_visits+=1;}
+     if r.class==ReferenceClass::History&&self.included(r)?&&self.member_token(r)?==*version_token{
+      ensure!(exact_history.replace(r).is_none(),"multiple reference history member tokens");
      }
-     ensure!(n==1,"reference history member token absent or stale");1
-    },
-    ReferencePageQuery::TrashGroups=>self.selected_groups,
-    ReferencePageQuery::TrashMembers{group_token}=>self.group_for_token(group_token)?.1.total,
-   };
-   let start=if let Some(cursor)=cursor{
-    let(index,digest)=inventory_cursor_parts(cursor)?;
-    ensure!(self.correlate("CS/Pack/readonly-page/v1",(query,index))?==digest,"reference page owner/head/selection changed");
-    usize::try_from(index)?
-   }else{0};
-   ensure!(start<=total,"reference metadata page offset");(start,total)
+    }
+    ensure!(exact_history.is_some(),"reference history member token absent or stale");1
+   },
+   ReferencePageQuery::TrashGroups=>self.selected_groups,
+   ReferencePageQuery::TrashMembers{group_token}=>{
+    let(id,g)=self.group_for_token(group_token)?;
+    let current=g.current.context("reference current missing")?;
+    query_refs=logical_range(refs,&current.member.identity.logical_id);
+    trash_id=Some(id);
+    g.total
+   },
   };
+  // Existing cursor wire and digest are unchanged. No earlier or later
+  // Head, owner, selection or query can resume against this new view.
+  let start=if let Some(cursor)=cursor{
+   let(index,digest)=inventory_cursor_parts(cursor)?;
+   ensure!(self.correlate("CS/Pack/readonly-page/v1",(query,index))?==digest,"reference page owner/head/selection changed");
+   usize::try_from(index)?
+  }else{0};
+  ensure!(start<=total,"reference metadata page offset");
   let mut rows=Vec::with_capacity((limit as usize).min(total-start));
   let mut seen=0usize;let mut bytes=0usize;
   let mut push=|row:ReferenceMetadataRow|->Result<bool>{
@@ -166,17 +194,19 @@ impl<'a> ScopedReferenceView<'a>{
    bytes+=size;rows.push(row);Ok(true)
   };
   match query{
-   ReferencePageQuery::HistoryVersions{..}|ReferencePageQuery::HistoryMember{..}=>{
-    for r in self.combined.catalog().references(){
+   ReferencePageQuery::HistoryVersions{..}=>{
+    for r in query_refs{
      #[cfg(test)]{projection_visits+=1;}
      if r.class!=ReferenceClass::History||!self.included(r)?{continue}
-     match query{
-      ReferencePageQuery::HistoryVersions{logical_id:Some(id)} if r.member.identity.logical_id!=*id=>continue,
-      ReferencePageQuery::HistoryMember{logical_id,version_token} if r.member.identity.logical_id!=*logical_id||self.member_token(r)?!=*version_token=>continue,
-      _=>{}
-     }
      if seen<start{seen+=1;continue}
      if !push(self.history_row(r)?)?{break}
+    }
+   },
+   ReferencePageQuery::HistoryMember{..}=>{
+    if start==0{
+     let r=exact_history.context("reference history member missing")?;
+     #[cfg(test)]{projection_visits+=1;}
+     ensure!(push(self.history_row(r)?)?,"reference exact history row exceeds budget");
     }
    },
    ReferencePageQuery::TrashGroups=>{
@@ -188,9 +218,9 @@ impl<'a> ScopedReferenceView<'a>{
      if !push(ReferenceMetadataRow::TrashGroup{group_token:self.group_token(id,current)?,relative:current.relative.clone(),members:g.total,stored_bytes:None,recycled_unix_ms:None})?{break}
     }
    },
-   ReferencePageQuery::TrashMembers{group_token}=>{
-    let(id,_)=self.group_for_token(group_token)?;
-    for r in self.combined.catalog().references(){
+   ReferencePageQuery::TrashMembers{..}=>{
+    let id=trash_id.context("reference group selection missing")?;
+    for r in query_refs{
      #[cfg(test)]{projection_visits+=1;}
      let ReferenceClass::Trash{group_id,was_current}=&r.class else{continue};
      if group_id!=id{continue}
