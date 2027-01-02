@@ -321,8 +321,11 @@ impl UploadSource {
         use futures_util::{stream, StreamExt};
         if let Self::Projection(bytes) = &self {
             if bytes.len() as u64 != length { return Err(io::Error::other("projection size changed")); }
-            let mut sent = blake3::Hasher::new(); sent.update(bytes);
-            self.verify_sent(&sent).map_err(io::Error::other)?;
+            // The body yields this very same immutable Bytes, not a
+            // separately copied or reconstructed upload. Hashing it twice
+            // here only compares the buffer with itself. Keep verify_sent
+            // for resumable uploads, which copy blocks and track acknowledgments.
+            self.verify_held().map_err(io::Error::other)?;
             let bytes = bytes.clone();
             return Ok(stream::once(async move { Ok(bytes) }).boxed());
         }
@@ -1044,6 +1047,54 @@ impl Client {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn direct_projection_stream_preserves_exact_buffer_and_receipt_guards() -> Result<()> {
+        use futures_util::TryStreamExt;
+
+        for raw in [b"".as_slice(), b"\0\xff\r\n".as_slice()] {
+            let bytes = bytes::Bytes::copy_from_slice(raw);
+            let source = UploadSource::from_projection(bytes.clone());
+            let size = bytes.len() as u64;
+            assert!(source.clone().stream_from_zero(size + 1).is_err());
+            if size > 0 {
+                assert!(source.clone().stream_from_zero(size - 1).is_err());
+            }
+
+            let mut stream = source.clone().stream_from_zero(size)?;
+            let chunk = cloudsync_transfer_io::wait(stream.try_next())?
+                .context("missing projected body")?;
+            assert_eq!(chunk.as_ref(), raw);
+            if size > 0 {
+                assert_eq!(chunk.as_ptr(), bytes.as_ptr(), "must emit a shared, not copied buffer");
+            }
+            assert!(cloudsync_transfer_io::wait(stream.try_next())?.is_none());
+
+            // The distinct resumable path still has to prove its copied
+            // blocks against the source, even though the direct body does not.
+            let mut sent = blake3::Hasher::new();
+            sent.update(raw);
+            source.verify_sent(&sent)?;
+            sent.update(b"different");
+            assert!(source.verify_sent(&sent).is_err());
+
+            let mut item: Item = serde_json::from_value(json!({
+                "id":"fixture", "name":"projection.bin", "mimeType":"application/octet-stream",
+                "version":"1", "trashed":false, "parents":["root"], "size":size.to_string(),
+                "sha256Checksum":hex::encode(protocol_digest::Sha256::digest(raw)),
+                "md5Checksum":hex::encode(protocol_digest::Md5::digest(raw))
+            }))?;
+            source.verify_wire_receipt(&item)?;
+            item.md5_checksum = Some("0".repeat(32));
+            assert!(source.verify_wire_receipt(&item).is_err());
+            item.md5_checksum = None;
+            assert!(
+                source.verify_wire_receipt(&item).is_err(),
+                "optional SHA256 cannot substitute for mandatory MD5"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn related_body_streams_exact_bytes_from_start() -> Result<()> {
