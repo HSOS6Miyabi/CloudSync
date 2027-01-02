@@ -685,13 +685,14 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
     let raw = q.get("path").map(String::as_str).unwrap_or("").to_string();
     let overwrite = q.get("overwrite").map(|v| v == "true").unwrap_or(false);
     // Verify existence through the same provider as publication.
-    let transformed=run_store(core.clone(), {
+    let (transformed,local)=run_store(core.clone(), {
         let raw = raw.clone();
         move |core| {
             let rel=validate_rel(&raw)?;
             let full = core.full(&raw)?;
             let transformed=match core.transforms.as_ref(){Some(tx)=>tx.active_for_path(&rel).map_err(ApiError::internal)?,None=>false};
             core.with_store(|store| {
+                let local=matches!(store,Store::Local(_));
                 if let Some(existing)=store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
                     if !existing.file {
                         // S3 directories may only exist as a `dir/` marker or a
@@ -702,6 +703,13 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
                     if !overwrite {
                         return Err(ApiError::new(StatusCode::CONFLICT, format!("already exists: {raw}")));
                     }
+                    if local&&!transformed{
+                        // Legacy bridge has no registered prior-generation
+                        // owner/retention proof for a NativeReplacement actor.
+                        // Never create a whole-body spool then copy over it.
+                        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,
+                            "qualified existing Local replacement unavailable; existing generation preserved"));
+                    }
                 }
                 // Never stage a full transformed temp and then copy it again
                 // through a generic publication. Only the qualified Local fresh
@@ -709,21 +717,32 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
                 if transformed && (overwrite || !cfg!(windows) || !matches!(store,Store::Local(_))) {
                     return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified one-stage transformed publication unavailable"));
                 }
-                Ok(transformed)
+                Ok((transformed,local))
             })
         }
     })
     .await?;
     let expected=q.get("size").and_then(|v|v.parse::<u64>().ok());
+    // An overwrite-permitted upload can still be an actual fresh create.
+    // Windows Local uses the same native no-clobber final inode, never the
+    // generic spool-and-copy route. A target appearing later is a conflict.
     #[cfg(windows)]
-    if !overwrite {
+    if !overwrite||local {
         let stage=run_store(core.clone(),{let raw=raw.clone();move|core|{
             let rel=validate_rel(&raw)?;
             let full=core.full(&core.map_stored_rel(&rel)?)?;
             let (_,existing)=core.resolve_stored_full_for_read(&rel)?;
             core.with_store(|store|{
                 let Store::Local(root)=store else{return Ok(None)};
-                for p in [&existing,&full]{if store.stat_dir_or_file(p).map_err(ApiError::internal)?.is_some(){return Err(ApiError::new(StatusCode::CONFLICT,"local create target already exists"));}}
+                for p in [&existing,&full]{
+                    if let Some(prior)=store.stat_dir_or_file(p).map_err(ApiError::internal)?{
+                        if overwrite&&prior.file {
+                            return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,
+                                "qualified existing Local replacement unavailable; existing generation preserved"));
+                        }
+                        return Err(ApiError::new(StatusCode::CONFLICT,"local create target already exists"));
+                    }
+                }
                 if let Some((parent,_))=full.rsplit_once('/'){store.mkdir(parent).map_err(ApiError::internal)?;}
                 let journal=core.raw_ingress.clone().ok_or_else(||ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified durable Local create unavailable"))?;let stage=cloudsync_engine::local_ingress::LocalIngress::begin(root,&full,journal).map_err(ApiError::internal)?;Ok(Some((full,stage)))
             })
@@ -775,6 +794,11 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
         }
     }
     if transformed{return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified transformed create sink unavailable"));}
+    // On unqualified platforms this includes even an absent Local target
+    // with overwrite=true. That route would make a second complete file.
+    // Do not let a provider change or absent native stage silently fall back.
+    if local&&overwrite{return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,
+        "qualified Local overwrite/create sink unavailable; original destination preserved"));}
     let (tmp,_)=super::stage_http_body(body,expected).await.map_err(|(status,detail)|ApiError::new(status,detail))?;
     // `publish` stages and atomically replaces where the backend supports it;
     // the previous object is preserved until the new object is ready.
@@ -1158,6 +1182,197 @@ mod tests {
             ("path".into(),name.into()),("size".into(),size.to_string()),("overwrite".into(),overwrite.to_string())
         ])),body).await
     }
+    #[cfg(windows)]
+    fn owned_raw_http_fixture(root:&Path,state:&Path)->Result<AppState>{
+        let scope=blake3::hash(b"owned-vfs-legacy-raw-overwrite-fixture-v1").to_hex().to_string();
+        let journal=cloudsync_engine::local_ingress_journal::RawJournal::open(state,root,"",&scope)?;
+        Ok(Arc::new(BridgeCore{store:BridgeStore::new(Store::Local(root.to_owned())),prefix:String::new(),
+            token:"own-test".into(),read_only:false,transforms:None,ext_rules:cloudsync_base::extension_rules::SuffixRules::parse("")?,
+            decoded_sizes:std::sync::Mutex::new(HashMap::new()),raw_ingress:Some(journal),owned_writes:None}))
+    }
+    #[cfg(windows)]
+    fn raw_http_fixture_block(i:u64,domain:u8)->Vec<u8>{
+        let mut hasher=blake3::Hasher::new();hasher.update(&[domain]);hasher.update(&i.to_le_bytes());
+        let mut bytes=vec![0u8;1024*1024];hasher.finalize_xof().fill(&mut bytes);bytes
+    }
+    /// Real 512 MiB already-existing generation stays untouched and unpolled;
+    /// a different fresh object with overwrite permission uses one native
+    /// receiving/final inode. No test-generated full source copy is used.
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    #[ignore="explicit owned 512 MiB legacy raw overwrite-flag admission profile"]
+    async fn legacy_raw_local_overwrite_flag_fresh_512m_single_native_existing_hold()->Result<()>{
+        use std::io::Write;
+        let owned=tempfile::tempdir()?;let state=tempfile::tempdir()?;
+        let root=owned.path().canonicalize()?;let state=state.path().canonicalize()?;
+        let core=owned_raw_http_fixture(&root,&state)?;
+        let n=512u64<<20;
+        let old_path=root.join("old.bin");
+        let mut old=std::fs::OpenOptions::new().create_new(true).write(true).open(&old_path)?;
+        let mut old_hash=blake3::Hasher::new();
+        for i in 0..512{let block=raw_http_fixture_block(i,1);old_hash.update(&block);old.write_all(&block)?;}
+        old.sync_all()?;drop(old);
+        let old=std::fs::File::open(&old_path)?;
+        let old_id=cloudsync_store::remote_store::direct_local_file_id(&old)?;
+        let old_acl=cloudsync_base::managed_local_security::acl_fingerprint_handle(&old)?;
+        assert_eq!(old.metadata()?.len(),n);drop(old);
+        let old_expected=old_hash.finalize().to_hex().to_string();
+        let unpolled=futures_util::stream::poll_fn(|_|->std::task::Poll<Option<std::result::Result<axum::body::Bytes,std::io::Error>>>{panic!("existing raw overwrite body was polled")});
+        let err=fixture_http_put(&core,"old.bin",n,true,Body::from_stream(unpolled)).await.err().context("unowned old replacement accepted")?;
+        assert_eq!(err.status,StatusCode::SERVICE_UNAVAILABLE);
+        let c=cloudsync_workspace_state::open_existing(&state)?;
+        assert_eq!(c.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,0,"rejected old target allocated a stage");
+        drop(c);
+        assert_eq!(std::fs::read_dir(&root)?.count(),1);
+
+        let temp=std::env::temp_dir();
+        let prior_temp=std::fs::read_dir(&temp)?.filter_map(|e|e.ok().map(|v|v.file_name())).collect::<std::collections::BTreeSet<_>>();
+        let observed=Arc::new(std::sync::Mutex::new((0u64,0u64,None::<String>)));
+        let shared=observed.clone();let sample_root=root.clone();let sample_state=state.clone();
+        let stream=futures_util::stream::iter((0..512u64).map(move|i|->std::result::Result<_,std::io::Error>{
+            let sample=(||->Result<()>{
+                if i%8==0||i==511{
+                    assert!(!sample_root.join("new.bin").exists(),"native target visible before complete body");
+                    let(mut stage_count,mut extent)=(0,0u64);
+                    for e in std::fs::read_dir(&sample_root)?{
+                        let e=e?;if e.file_name()=="old.bin"{continue}
+                        assert!(e.file_name().to_string_lossy().starts_with(".cloudsync-local-ingress-"));
+                        let metadata=e.metadata()?;if metadata.is_file(){stage_count+=1;extent+=metadata.len();}
+                    }
+                    assert_eq!(stage_count,1,"exactly one receiving inode must exist, no full logical/wire/temp duplicate");
+                    for e in std::fs::read_dir(&temp)?{
+                        let e=e?;if !prior_temp.contains(&e.file_name())&&e.file_type()?.is_file(){
+                            assert!(e.metadata()?.len()<=1<<20,"unexpected OS temp full payload");
+                        }
+                    }
+                    let mut o=shared.lock().unwrap();o.0+=1;o.1=o.1.max(extent);
+                }
+                if i==256 {
+                    let c=cloudsync_workspace_state::open_existing(&sample_state)?;
+                    let native:String=c.query_row("SELECT native FROM local_ingress_intent WHERE target='new.bin' AND phase=1",[],|r|r.get(0))?;
+                    shared.lock().unwrap().2=Some(native);
+                }
+                Ok(())
+            })();sample.map_err(std::io::Error::other)?;
+            Ok(axum::body::Bytes::from(raw_http_fixture_block(i,2)))
+        }));
+        fixture_http_put(&core,"new.bin",n,true,Body::from_stream(stream)).await.map_err(|e|anyhow!(e.message))?;
+        let(samples,peak,mid)=observed.lock().unwrap().clone();assert!(samples>=64&&peak>n/2);
+        let mut new_hash=blake3::Hasher::new();for i in 0..512{new_hash.update(&raw_http_fixture_block(i,2));}
+        let new_expected=new_hash.finalize().to_hex().to_string();
+        let c=cloudsync_workspace_state::open_existing(&state)?;
+        let(stage,native,len,b3,phase):(String,String,u64,String,i64)=c.query_row("SELECT stage,native,len,b3,phase FROM local_ingress_intent WHERE target='new.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        assert_eq!((len,b3.as_str(),phase),(n,new_expected.as_str(),4));assert_eq!(mid.as_deref(),Some(native.as_str()));
+        assert!(!root.join(stage).exists());assert_eq!(std::fs::read_dir(&root)?.count(),2);
+        for (name,want_id,want_b3) in [("old.bin",old_id.as_str(),old_expected.as_str()),("new.bin",native.as_str(),new_expected.as_str())]{
+            let file=std::fs::File::open(root.join(name))?;
+            assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&file)?,want_id);
+            assert_eq!(file.metadata()?.len(),n);
+            if name=="old.bin"{assert_eq!(cloudsync_base::managed_local_security::acl_fingerprint_handle(&file)?,old_acl);}
+            let checked=cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),n)?;
+            assert_eq!(checked.digest,want_b3);
+        }
+        eprintln!("legacy raw Local overwrite flag: old_bytes={n} old_hold=true old_native_acl_b3=true fresh_bytes={n} final_native_receipt=true samples={samples} peak_owned_stage_bytes={peak}");
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    async fn legacy_raw_local_overwrite_flag_alias_race_and_disk_faults_preserve_ownership()->Result<()>{
+        use cloudsync_transfer_io::fault::{arm,Fault};
+        let owned=tempfile::tempdir()?;let state=tempfile::tempdir()?;
+        let root=owned.path().canonicalize()?;let state=state.path().canonicalize()?;
+        let mut core=owned_raw_http_fixture(&root,&state)?;
+        std::fs::write(root.join("legacy.exe.clsy"),b"untouched mapped alias")?;
+        let unpolled=futures_util::stream::poll_fn(|_|->std::task::Poll<Option<std::result::Result<axum::body::Bytes,std::io::Error>>>{panic!("alias replacement body polled")});
+        let err=fixture_http_put(&core,"legacy.exe",3,true,Body::from_stream(unpolled)).await.err().context("alias replacement accepted")?;
+        assert_eq!(err.status,StatusCode::SERVICE_UNAVAILABLE);assert_eq!(std::fs::read(root.join("legacy.exe.clsy"))?,b"untouched mapped alias");
+        let db=cloudsync_workspace_state::open_existing(&state)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,0);drop(db);
+
+        let racing=root.join("racing.bin");let competing=racing.clone();
+        let body=futures_util::stream::iter((0..2).map(move|i|->std::result::Result<_,std::io::Error>{
+            if i==1{std::fs::write(&competing,b"foreign concurrent create")?;}
+            Ok(axum::body::Bytes::from(vec![b'R';128<<10]))
+        }));
+        let err=fixture_http_put(&core,"racing.bin",256<<10,true,Body::from_stream(body)).await.err().context("concurrent create overwritten")?;
+        assert_eq!(err.status,StatusCode::CONFLICT);assert_eq!(std::fs::read(&racing)?,b"foreign concurrent create");
+        for (i,fault) in [Fault::Full(0),Fault::Full(40_000),Fault::NoProgress,Fault::Sync].into_iter().enumerate(){
+            let name=format!("fault-{i}.bin");let payload=raw_http_fixture_block(i as u64,5);
+            let disk=arm(&root,fault);
+            let result=fixture_http_put(&core,&name,payload.len() as u64,true,Body::from(payload.clone())).await;
+            assert!(result.is_err(),"actual disk fault was accepted");assert!(disk.hits()>0,"disk fault not reached");drop(disk);
+            assert!(!root.join(&name).exists());
+            drop(core);core=owned_raw_http_fixture(&root,&state)?; // actual durable journal reopen
+            fixture_http_put(&core,&name,payload.len() as u64,true,Body::from(payload.clone())).await.map_err(|e|anyhow!(e.message))?;
+            assert_eq!(std::fs::read(root.join(&name))?,payload);
+        }
+        assert_eq!(std::fs::read(&racing)?,b"foreign concurrent create");
+        assert!(std::fs::read_dir(&root)?.all(|e|!e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-local-ingress-")));
+        Ok(())
+    }
+
+    /// Child entry point only: exact dedicated parent-created temp scope,
+    /// never a user path. Its process exits after a real first body chunk
+    /// was accepted by the native ingress, before the second/commit.
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    #[ignore="internal subprocess, run legacy_raw_local_overwrite_flag_real_process_restart"]
+    async fn legacy_raw_local_overwrite_flag_process_crash_child()->Result<()>{
+        let base=std::path::PathBuf::from(std::env::var_os("CLOUDSYNC_VFS_RAW_CRASH_FIXTURE_DIR").context("owned crash fixture required")?).canonicalize()?;
+        let nonce=std::env::var("CLOUDSYNC_VFS_RAW_CRASH_FIXTURE_NONCE")?;
+        let temp=std::env::temp_dir().canonicalize()?;
+        ensure!(base.parent()==Some(temp.as_path())&&base.file_name().is_some_and(|n|n.to_string_lossy().starts_with("cs-vfs-raw-crash-")),
+            "crash fixture outside dedicated temporary scope");
+        ensure!(nonce.len()==32&&nonce.bytes().all(|b|b.is_ascii_hexdigit())&&
+            std::fs::read_to_string(base.join("fixture-nonce"))?==nonce,"crash fixture marker differs");
+        let root=base.join("storage").canonicalize()?;let state=base.join("state").canonicalize()?;
+        ensure!(root.parent()==Some(base.as_path())&&state.parent()==Some(base.as_path()),"child fixture path escaped");
+        let core=owned_raw_http_fixture(&root,&state)?;
+        let body=futures_util::stream::iter((0..2).map(|i|->std::result::Result<_,std::io::Error>{
+            if i==1{std::process::exit(73)} // only this marker-qualified child process
+            Ok(axum::body::Bytes::from(raw_http_fixture_block(i,7)))
+        }));
+        let _=fixture_http_put(&core,"crash.bin",2<<20,true,Body::from_stream(body)).await;
+        anyhow::bail!("expected actual child exit between complete HTTP body chunks")
+    }
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    async fn legacy_raw_local_overwrite_flag_real_process_restart()->Result<()>{
+        let d=tempfile::Builder::new().prefix("cs-vfs-raw-crash-").tempdir()?;
+        let base=d.path().canonicalize()?;let root=base.join("storage");let state=base.join("state");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&state)?;
+        let nonce=uuid::Uuid::new_v4().simple().to_string();
+        std::fs::write(base.join("fixture-nonce"),&nonce)?;
+        std::fs::write(root.join("unrelated.bin"),b"unrelated old generation")?;
+        let child=std::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored","--exact","vfs_mount::bridge::tests::legacy_raw_local_overwrite_flag_process_crash_child","--nocapture","--test-threads=1"])
+            .env("CLOUDSYNC_VFS_RAW_CRASH_FIXTURE_DIR",&base)
+            .env("CLOUDSYNC_VFS_RAW_CRASH_FIXTURE_NONCE",&nonce)
+            .status()?;
+        assert_eq!(child.code(),Some(73),"fixture did not actually crash with incomplete body");
+        assert!(!root.join("crash.bin").exists());
+        let c=cloudsync_workspace_state::open_existing(&state)?;
+        let(stage,native,phase):(String,String,i64)=c.query_row("SELECT stage,native,phase FROM local_ingress_intent WHERE target='crash.bin'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(phase,1);drop(c);
+        let old_stage=root.join(&stage);let file=std::fs::File::open(&old_stage)?;
+        assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&file)?,native);assert_eq!(file.metadata()?.len(),1<<20);drop(file);
+        // Reopen from a different process after the first exited without
+        // destructors. Recovery may clean only the known unpublished stage.
+        let core=owned_raw_http_fixture(&root,&state)?;
+        let c=cloudsync_workspace_state::open_existing(&state)?;
+        let phase:i64=c.query_row("SELECT phase FROM local_ingress_intent WHERE target='crash.bin' AND native=?1",[&native],|r|r.get(0))?;
+        assert_eq!(phase,5);drop(c);assert!(!old_stage.exists());
+        assert_eq!(std::fs::read(root.join("unrelated.bin"))?,b"unrelated old generation");
+        fixture_http_put(&core,"crash.bin",9,true,Body::from("new retry")).await.map_err(|e|anyhow!(e.message))?;
+        assert_eq!(std::fs::read(root.join("crash.bin"))?,b"new retry");
+        assert_eq!(std::fs::read_dir(&root)?.count(),2);
+        let c=cloudsync_workspace_state::open_existing(&state)?;
+        let counts:(u64,u64)=c.query_row("SELECT sum(CASE WHEN phase=4 THEN 1 ELSE 0 END),sum(CASE WHEN phase=5 THEN 1 ELSE 0 END) FROM local_ingress_intent WHERE target='crash.bin'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(counts,(1,1));
+        eprintln!("legacy raw Local process restart: child_exit=73 exact_unpublished_cleanup=true fresh_retry=true old_unrelated_preserved=true");
+        Ok(())
+    }
+
     #[cfg(windows)]
     fn http_fixture_block(i:u64)->Vec<u8>{
         let mut block=vec![0u8;1024*1024];
