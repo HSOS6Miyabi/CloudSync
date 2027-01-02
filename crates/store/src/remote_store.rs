@@ -49,6 +49,9 @@ impl OpenStore for Config{
     }else{config.options.get("root").context("local storage requires root")?.clone()};
     let root=PathBuf::from(value);
     ensure!(root.is_absolute()&&!root.components().any(|c|matches!(c,std::path::Component::ParentDir)),"existing Local proof requires an absolute ordinary path");
+    // The folder may be reached through a link, on macOS even /var is one. Resolve
+    // it once as open_store does; from here on no link is followed.
+    #[cfg(unix)] let root=root.canonicalize()?;
     let ancestors=root.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
     ensure!(!ancestors.is_empty()&&ancestors.len()<=128,"existing Local root ancestry unavailable");
     #[cfg(windows)]

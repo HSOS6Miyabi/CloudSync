@@ -272,6 +272,21 @@ pub fn existing_authority_present_scoped(dir:&Path,scope:Option<&LocalExcludedSc
     ensure!(!orphan,"workspace state main DB missing with surviving journal; HOLD");
     wait_for_candidate_owner(dir,scope)
 }
+#[cfg(unix)]
+fn checked_main_header(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
+    // Before READ_WRITE SQLite can recover a foreign hot journal. SQLite closes
+    // the file without dropping locks; immutable leaves everything beside it alone.
+    let id=live_identity(path,scope)?;
+    let uri=unix_ro_vfs::build_file_uri(&sqlite_path(path)?,"mode=ro&immutable=1")?;
+    let stored=Connection::open_with_flags(uri,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX
+        |OpenFlags::SQLITE_OPEN_NOFOLLOW|OpenFlags::SQLITE_OPEN_URI)
+        .and_then(|main|main.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0)))
+        .context("foreign or corrupt state main header (never rebuild)")?;
+    ensure!(stored==APPLICATION_ID,"foreign or corrupt state main header (never rebuild)");
+    ensure!(live_identity(path,scope)?==id,"state main replaced");
+    Ok(id)
+}
+#[cfg(not(unix))]
 fn checked_main_header(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
     // Read header before READ_WRITE SQLite can recover a foreign hot journal.
     let (mut file,id)=checked_open_scoped(path,false,scope)?;
@@ -293,7 +308,7 @@ pub fn adopt_existing_scoped(state_dir:&Path,expected_directory_identity:&str,
     ensure!(directory_identity_scoped(state_dir,scope)?==expected_directory_identity,"adoption directory differs");
     let path=state_dir.join(DATABASE_FILE);let (conn,id)=connect_main(&path,scope)?;
     qualify(&conn)?;
-    ensure!(checked_open_scoped(&path,false,scope)?.1==id&&directory_identity_scoped(state_dir,scope)?==expected_directory_identity,
+    ensure!(live_identity(&path,scope)?==id&&directory_identity_scoped(state_dir,scope)?==expected_directory_identity,
         "adoption owner changed");
     if !authority_witness_present_scoped(state_dir,scope)? {create_witness(state_dir,scope)?;}
     ensure!(authority_witness_present_scoped(state_dir,scope)?,"authority adoption unavailable");
@@ -307,7 +322,7 @@ fn sidecars(path: &Path,scope:Option<&LocalExcludedScope<'_>>) -> Result<()> {
         // handle is gone, Windows refuses to open such a file (access denied).
         let end=std::time::Instant::now()+Duration::from_secs(1);
         loop {
-            let opened=present(&leaf).and_then(|there|if there{checked_open_scoped(&leaf,false,scope).map(drop)}else{Ok(())});
+            let opened=present(&leaf).and_then(|there|if there{live_identity(&leaf,scope).map(drop)}else{Ok(())});
             let Err(e)=opened else{break};
             let denied=e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied);
             if cfg!(windows)&&denied&&std::time::Instant::now()<end{std::thread::sleep(Duration::from_millis(5));continue}
@@ -328,7 +343,7 @@ fn sqlite_path(path:&Path)->Result<PathBuf>{
     #[cfg(not(unix))]Ok(path.to_owned())
 }
 fn connect(path: &Path,scope:Option<&LocalExcludedScope<'_>>) -> Result<Connection> {
-    checked_open_scoped(path,false,scope)?;
+    live_identity(path,scope)?;
     sidecars(path,scope)?;
     let conn=Connection::open_with_flags(sqlite_path(path)?,OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     conn.busy_timeout(Duration::from_secs(15))?;
@@ -506,7 +521,7 @@ fn open_mode(state_dir:&Path, allow_create:bool,scope:Option<&LocalExcludedScope
     }
     ensure!(authority_witness_present_scoped(state_dir,scope)?,"existing state main lacks authority witness; qualified adoption required");
     let (conn,main_id)=connect_main(&path,scope)?;
-    ensure!(checked_open_scoped(&path,false,scope)?.1==main_id,"main replaced during open");
+    ensure!(live_identity(&path,scope)?==main_id,"main replaced during open");
     let mode:String=conn.query_row("PRAGMA journal_mode",[],|r|r.get(0))?;
     ensure!(mode.eq_ignore_ascii_case("wal"),"workspace state durable WAL unavailable");
     conn.pragma_update(None,"synchronous","FULL")?;
@@ -612,9 +627,15 @@ pub fn inspect_qualified_authority_scoped<T>(dir:&Path,scope:Option<&LocalExclud
 /// Identity of a database file that may be in use. Unix drops every lock this
 /// process holds on a file as soon as any descriptor of it is closed, and
 /// SQLite relies on those locks. Read the name there instead of opening it.
-#[cfg(not(unix))]
 fn live_identity(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
-    Ok(checked_open_scoped(path,false,scope)?.1)
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        ordinary(path,false,scope)?;
+        let m=fs::symlink_metadata(path)?;
+        ensure!(m.is_file()&&m.nlink()==1,"nonordinary state identity");
+        return Ok(format!("unix:{}:{}",m.dev(),m.ino()))
+    }
+    #[cfg(not(unix))]Ok(checked_open_scoped(path,false,scope)?.1)
 }
 /// Noncreating checkpoint or live-state observation. Existing live WAL, in use
 /// or left by a process that was killed, requires *both* ordinary sidecars.
