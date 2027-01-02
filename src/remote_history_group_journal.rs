@@ -354,6 +354,21 @@ impl HistoryJournal{
   };
   tx.commit()?;decide_recent_delete(self.scope,self.owner,relative,now_ms,window_seconds,true,true,true,false,&records)
  }
+ /// A missing recent lookup alone never authorizes a fresh identity.
+ /// Require the retained positive receipt and its exact original trash
+ /// binding, still recycled, and strictly past the current owner's window.
+ pub(super) fn require_expired_recent_receipt(&self,authority:&RecentHistoryAuthority,group:&cloudsync_base::remote_recycle::RecycledGroupRecord,relative:&str,now_ms:u64,window_seconds:u32)->Result<RecentDeletedGroup>{
+  self.require_recent_history_authority(authority)?;
+  let (raw,b3):(Vec<u8>,String)=self.conn.query_row("SELECT raw,b3 FROM remote_history_recent_receipt WHERE scope=?1 AND owner=?2 AND op=?3",params![hex(self.scope),hex(self.owner),group.group_op],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  let receipt:RecentDeletedGroup=decode(&raw,&b3)?;
+  ensure!(receipt.scope==self.scope&&receipt.owner==self.owner&&receipt.logical_id==group.plan.logical_id&&receipt.original_relative==relative&&receipt.group_op==group.group_op&&receipt.confirmed_unix_ms==group.confirmed_unix_ms
+   &&self.group_owned_trash(&group.group_op)?.as_ref()==Some(authority.trash()),"expired durable recent receipt differs");
+  let expiry=receipt.confirmed_unix_ms.checked_add(recent_window_ms(window_seconds)?).context("recent expiry overflow")?;
+  ensure!(now_ms>expiry,"recent deletion has not expired");
+  let pending:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_recent_lookup WHERE scope=?1 AND owner=?2 AND op=?3)",params![hex(self.scope),hex(self.owner),group.group_op],|r|r.get(0))?;
+  ensure!(!pending,"expired recent lookup still present");
+  Ok(receipt)
+ }
  pub(crate) fn finish_group_phase(&mut self,authority:&GroupHistoryAuthority,op:&str,plan:&HistoryDeleteGroup,confirmed_now_ms:u64,window_seconds:u32,recent:Option<&RecentHistoryAuthority>)->Result<()>{
   let phase=self.group(authority,op,plan)?;let action=phase.active_action(plan.kind)?;
   let owned_origin=self.group_owned_trash(op)?;

@@ -27,11 +27,15 @@ impl DirectManagementPass{
    let inventory=crate::remote_recycle_transport::RecycleTransport::census(&adapter,&self.journal)?;
    let matching=inventory.records().iter().any(|r|r.plan.members.iter().any(|m|matches!(m,cloudsync_base::remote_history::HistoryGroupMember::Current(v) if v.relative.eq_ignore_ascii_case(p))));
    if matching{
-    // Only actual managed recycle-only with history OFF. Combined active
-    // recent reactivation was already handled by the caller; never silently
-    // create another identity for a prior path when that authority is needed.
+    // Combined active recent reactivation was already tried. A fresh ID
+    // needs positive expiry evidence, not just absent lookup; recycle-only
+    // uses its separate actual history-OFF qualification.
     let hstatus=self.history_status(&direct.store);let rstatus=self.recycle_status(&direct.store);
-    recycled_prior=self.journal.qualify_recycle_only_new_admission(p,&hstatus,&rstatus,&inventory)?;
+    recycled_prior=if let Some((authority,_))=self.active.qualify_recent(&self.journal,&hstatus,&rstatus)?{
+     self.journal.qualify_expired_recycled_new_admission(&authority,p,&hstatus,&rstatus,&inventory,now_ms()?,self.policy.history_recent_delete_seconds())?
+    }else{
+     self.journal.qualify_recycle_only_new_admission(p,&hstatus,&rstatus,&inventory)?
+    };
     ensure!(recycled_prior.is_some(),"actual prior recycled group has no unique terminal identity; HOLD");
    }
    trash_digest=Some(inventory.purge_preview(&cloudsync_base::remote_recycle::RecyclePurgeSelection::All)?.digest);

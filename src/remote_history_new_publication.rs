@@ -78,10 +78,19 @@ impl HistoryJournal{
  /// first implementation supports first-known paths; past tombstones HOLD.
  pub(crate) fn qualify_recycle_only_new_admission(&self,relative:&str,history:&cloudsync_base::remote_history::HistoryStatus,
   recycle:&cloudsync_base::remote_recycle::RecycleStatus,inventory:&cloudsync_base::remote_recycle::RecycleGroupInventory)->Result<Option<RecycleOnlyNewAdmission>>{
-  use cloudsync_base::remote_recycle::{recent_reactivation_status,RecentReactivationStatus,RecycleRoute,RecycleStrategy,RecycledGroupOrigin,RecyclePurgeSelection};
-  use cloudsync_base::remote_history::{HistoryGroupMember,HistoryGroupAction};
+  use cloudsync_base::remote_recycle::{recent_reactivation_status,RecentReactivationStatus,RecycleRoute,RecycleStrategy,RecyclePurgeSelection};
   ensure!(!history.requested&&!history.enabled&&recycle.route==RecycleRoute::ManagedEnabled&&recycle.selected_strategy==Some(RecycleStrategy::MoveToOwnedTrash)
    &&recycle.effective_enabled==Some(true)&&recent_reactivation_status(history,recycle)==RecentReactivationStatus::NotApplicableDisabled,"actual recycle-only non-reactivating policy required");
+  let Some((prior,terminal,_))=self.observe_recycled_new_prior(relative,inventory)? else{return Ok(None)};
+  let inventory_digest=inventory.purge_preview(&RecyclePurgeSelection::All)?.digest;
+  let no_reactivation=*blake3::hash(&serde_json::to_vec(&("CS/recycle-only-new-identity/v1",self.scope,self.owner,relative,prior.logical_id,terminal,inventory_digest,history,recycle,RecentReactivationStatus::NotApplicableDisabled))?).as_bytes();
+  Ok(Some(RecycleOnlyNewAdmission{prior,settled_delete:terminal,no_reactivation}))
+ }
+ /// Actual complete census and exact terminal identity common to the
+ /// two non-reactivating managed origins. Selection remains caller-specific.
+ fn observe_recycled_new_prior<'a>(&self,relative:&str,inventory:&'a cloudsync_base::remote_recycle::RecycleGroupInventory)->Result<Option<(LogicalIdentity,[u8;32],&'a cloudsync_base::remote_recycle::RecycledGroupRecord)>>{
+  use cloudsync_base::remote_recycle::RecycledGroupOrigin;
+  use cloudsync_base::remote_history::{HistoryGroupMember,HistoryGroupAction};
   inventory.require_binding(self.scope,self.owner,RecycledGroupOrigin::Managed)?;
   let Some((prior,terminal))=logical::unique_recycled_prior(&self.conn,self.scope,self.owner,relative)? else{return Ok(None)};
   let mut groups=inventory.records().iter().filter(|g|g.plan.logical_id==prior.logical_id);
@@ -93,8 +102,19 @@ impl HistoryJournal{
   ensure!(currents.next().is_none()&&current.logical_id==prior.logical_id&&current.relative==relative&&current.object_id==*object_id&&current.object_version==*object_version&&current.stored_bytes==Some(*stored_bytes),"actual prior group member differs");
   let receipt=self.settled_group_action_receipt(&group.group_op,HistoryGroupAction::Recycle)?;
   ensure!(receipt.scope==self.scope&&receipt.owner==self.owner&&receipt.origin==Some(RecycledGroupOrigin::Managed)&&receipt.proof==terminal&&receipt.member_count==group.plan.members.len()&&receipt.confirmed_unix_ms==group.confirmed_unix_ms,"prior actual terminal group receipt differs");
+  Ok(Some((prior,terminal,group)))
+ }
+ pub(crate) fn qualify_expired_recycled_new_admission(&mut self,authority:&super::RecentHistoryAuthority,relative:&str,
+  history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+  inventory:&cloudsync_base::remote_recycle::RecycleGroupInventory,now_ms:u64,window_seconds:u32)->Result<Option<RecycleOnlyNewAdmission>>{
+  use cloudsync_base::remote_recycle::{recent_reactivation_status,RecentReactivationStatus,RecyclePurgeSelection};
+  use cloudsync_base::remote_history::RecentDeleteDecision;
+  ensure!(recent_reactivation_status(history,recycle)==RecentReactivationStatus::Active,"actual combined recent route required");
+  ensure!(self.recent_delete_decision(Some(authority),relative,now_ms,window_seconds)?==RecentDeleteDecision::NewLogical,"recent deletion is eligible or unresolved");
+  let Some((prior,terminal,group))=self.observe_recycled_new_prior(relative,inventory)? else{return Ok(None)};
+  let expired=self.require_expired_recent_receipt(authority,group,relative,now_ms,window_seconds)?;
   let inventory_digest=inventory.purge_preview(&RecyclePurgeSelection::All)?.digest;
-  let no_reactivation=*blake3::hash(&serde_json::to_vec(&("CS/recycle-only-new-identity/v1",self.scope,self.owner,relative,prior.logical_id,terminal,inventory_digest,history,recycle,RecentReactivationStatus::NotApplicableDisabled))?).as_bytes();
+  let no_reactivation=*blake3::hash(&serde_json::to_vec(&("CS/expired-recent-new-identity/v1",self.scope,self.owner,relative,prior.logical_id,terminal,inventory_digest,history,recycle,expired,now_ms,window_seconds))?).as_bytes();
   Ok(Some(RecycleOnlyNewAdmission{prior,settled_delete:terminal,no_reactivation}))
  }
  pub(crate) fn arm_first_new_publication(&mut self,op:&str,plan:NewPublicationPlan)->Result<ArmedNewPublication>{
