@@ -215,8 +215,14 @@ pub(crate) fn observe_history_inventory<T:HistoryTransport>(journal:&HistoryJour
  let mut by_path=std::collections::BTreeMap::new();for item in &actual{item.validate()?;ensure!(by_path.insert(item.relative.as_str(),item).is_none(),"archive duplicate exact path")}
  for record in &records{let item=by_path.remove(record.archive_relative.as_str()).context("recorded archive missing")?;exact(item,&record.archive_relative,&record.object_id,&record.object_version,record.stored_bytes)?;}
  ensure!(by_path.is_empty(),"archive inventory changed during observation");
+ // Native receipt rows were all matched against the first metadata census.
+ // Release them before the independent second census and compare borrowed
+ // vectors, not a third clone of every metadata record.
+ drop(by_path);drop(actual);
  #[cfg(test)] history_read_meter::db();
- ensure!(journal.archive_metadata_census(proof)?==(seq,records.clone()),"archive inventory changed during observation");
+ let(after_sequence,after_records)=journal.archive_metadata_census(proof)?;
+ ensure!(after_sequence==seq&&after_records==records,"archive inventory changed during observation");
+ drop(after_records);
  HistoryInventory::from_complete_observation(transport.scope(),transport.owner(),seq,records,true)
 }
 pub(crate) enum HistoryPurgeAction<'a>{AutomaticRetention{logical_id:[u8;32],max_versions:u32},ConfirmedRetention{max_versions:u32,preview:&'a PurgePreview,irreversible_confirmed:bool},ConfirmedAll{preview:&'a PurgePreview,irreversible_confirmed:bool}}
