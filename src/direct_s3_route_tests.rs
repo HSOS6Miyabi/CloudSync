@@ -212,6 +212,98 @@ fn pair(rev: u64) -> Vec<LogicalPackInput> {
     }).collect()
 }
 
+// Actual owned S3 conditional metadata successor over synthetic immutable
+// bytes. The native route never sends a pack to provider recycle. The
+// self-managed group is only planned here: the actual dispatcher is still
+// unqualified and must not publish it through the native unlist entry.
+#[test]
+fn packed_native_unlist_owned_loopback_preserves_crypt_zstd_history_and_peer()->Result<()>{
+    use crate::immutable_pack::{self,Manifest,Placement,GroupMode};
+    use crate::immutable_pack::reference_lifecycle::{MemberReference,ReferenceClass,ReferenceManifest,PackReferenceCatalog,PackedCurrentManagement,ReferenceEdit};
+    use crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery;
+    use crate::remote_store::s3_data_pack_scope::HistoricalSeal;
+    use cloudsync_base::remote_history::{HistoryStatus,HistoryAvailability,HistoryStrategy,MoveEvidence,ProviderHistory};
+    use cloudsync_base::remote_recycle::{RecycleAdvertisement,RecycleOperations,RecycleOpEvidence,NativeRecyclePresence,RecycleStrategy,RecycleViewOrigin,recycle_status_for_strategy,ScopedOwnedRecycleCapabilities};
+    let dir=tempfile::tempdir()?;let(adapter,oracle)=fixture(dir.path())?;
+    let session=adapter.open_pack_session()?;let codec=adapter.pack_codec()?;
+    let id=random_hex64()?;let sibling=random_hex64()?;
+    let binding=session.binding_id().to_owned();let directory=hash_b3(b"owned reference fixture dir");let parent=hash_b3(b"owned reference fixture parent");
+    let old=vec![17u8;8192];let current=vec![18u8;8192];let peer=vec![19u8;8192];
+    let encode=|id:&str,revision:u64,bytes:&[u8]|immutable_pack::prepare_scoped_at_level(id.into(),None,revision,1,binding.clone(),directory.clone(),Placement{parent_id:parent.clone(),temperature:1},Domain::Data,Format::Zstd,true,Some(1),bytes,codec,6);
+    let (mut historical_packs,mut historical_entries)=PackBuilder::build_owned_data_parts(8*1024*1024,vec![encode(&id,1,&old)?],GroupMode::Directory,codec)?;
+    let (mut current_packs,current_entries)=PackBuilder::build_owned_data_parts(8*1024*1024,vec![encode(&id,2,&current)?,encode(&sibling,1,&peer)?],GroupMode::Directory,codec)?;
+    assert_eq!((historical_packs.len(),current_packs.len(),historical_entries.len(),current_entries.len()),(1,1,1,2));
+    let historical_pack=historical_packs.pop().context("fixture history pack")?;
+    let current_pack=current_packs.pop().context("fixture shared current pack")?;
+    let historical_id=historical_pack.info().id.clone();let shared_id=current_pack.info().id.clone();
+    let historical=historical_entries.pop().context("fixture old record")?;
+    let mut refs=vec![MemberReference{relative:"docs/a".into(),member:historical,class:ReferenceClass::History}];
+    refs.extend(current_entries.iter().map(|e|MemberReference{relative:if e.identity.logical_id==id{"docs/a"}else{"docs/b"}.into(),member:e.clone(),class:ReferenceClass::Live}));
+    assert!(refs.iter().all(|r|r.member.identity.format==Format::Zstd&&r.member.identity.encrypted&&r.member.identity.key_version==Some(1)));
+    let manifest=Manifest{generation:1,binding_id:binding.clone(),entries:current_entries.into_iter().map(|e|(format!("data:{}",e.identity.logical_id),e)).collect(),
+     packs:BTreeMap::from([(historical_id.clone(),historical_pack.info().clone()),(shared_id.clone(),current_pack.info().clone())]),tombstones:BTreeMap::new()};
+    let catalog=PackReferenceCatalog::from_complete_observation(binding.clone(),1,1,refs,BTreeSet::from([id.clone(),sibling.clone()]),&manifest.packs,true)?;
+    let prior=ReferenceManifest::new(manifest,catalog)?;
+    let sealed=codec.seal_reference_manifest(&prior)?;let digest=hash_b3(&sealed);let tag=format!("\"{digest}\"");
+    let seal=HistoricalSeal{generation:1,digest:digest.clone(),bytes:sealed.len() as u64,etag:tag.clone()};
+    let namespace=format!("/fixture/route/data-pack/{binding}/{}",adapter.config.repo_id);
+    let hist_key=format!("{namespace}/packs/{historical_id}");let shared_key=format!("{namespace}/packs/{shared_id}");
+    let ht=format!("\"{historical_id}\"");let st=format!("\"{shared_id}\"");
+    let wire=RemoteDataPackHeadWire{schema:1,domain:"data-pack-v1".into(),repo_id:adapter.config.repo_id.clone(),binding_id:binding.clone(),generation:1,manifest:seal,predecessor_head_etag:None,predecessor_manifest_digest:None,
+     pack_etags:BTreeMap::from([(historical_id.clone(),ht.clone()),(shared_id.clone(),st.clone())]),reference_schema:Some(2)};
+    let head_bytes=wire.bounded_bytes()?;let head_tag=format!("\"{}\"",hash_b3(&head_bytes));
+    // Actual encoded payload and authenticated metadata seeded exclusively
+    // into the owned loopback before exercising the real successor.
+    let hist_body:Vec<u8>=historical_pack.parts().iter().flat_map(|p|p.iter().copied()).collect();
+    let shared_body:Vec<u8>=current_pack.parts().iter().flat_map(|p|p.iter().copied()).collect();
+    assert_eq!(hash_b3(&hist_body),historical_id);assert_eq!(hash_b3(&shared_body),shared_id);
+    {let mut s=oracle.lock().unwrap();
+     s.objects.insert(hist_key.clone(),(hist_body,ht));s.objects.insert(shared_key.clone(),(shared_body,st));
+     s.objects.insert(format!("{namespace}/generations/{:020}/{digest}",1),(sealed,tag));
+     s.objects.insert(format!("{namespace}/head"),(head_bytes,head_tag));}
+    let(_,actual)=session.observe_reference_head_readonly(codec)?;assert_eq!(actual,prior);
+    let history=HistoryStatus{native_history:ProviderHistory::Unsupported,native_move:MoveEvidence::Qualified,availability:HistoryAvailability::Optional,requested:true,enabled:true,max_versions:Some(3),history_strategy:HistoryStrategy::MoveAndArchive,native_duplicate_confirmation_required:false};
+    let scope=[1;32];
+    let advert=RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,operations:RecycleOperations::all(RecycleOpEvidence::Advertised)};
+    let owned=recycle_status_for_strategy(false,scope,advert,None,Some(ScopedOwnedRecycleCapabilities{scope,operations:RecycleOperations::all(RecycleOpEvidence::Qualified)}),RecycleStrategy::MoveToOwnedTrash,Some(true),RecycleViewOrigin::Unavailable);
+    // Actual authenticated predecessor -> common reference-only plan. Group
+    // retains both stable references, recipe, offsets and physical packs;
+    // permanent purge retains only the sibling's shared-pack descriptor.
+    let group=hash_b3(b"isolated managed group");
+    let planned=prior.plan_current_delete(PackedCurrentManagement::Owned{capture_history:true,recycle:true},1,&id,2,Some(&group))?;
+    assert_eq!(planned.manifest().packs,prior.manifest().packs);
+    assert_eq!(planned.catalog().references().iter().filter(|r|matches!(&r.class,ReferenceClass::Trash{group_id,..} if group_id==&group)).count(),2);
+    let restored=planned.plan_generation(2,ReferenceEdit::RestoreCsOwnedGroup{id:&id,group_id:&group},&[])?;
+    assert_eq!(restored.catalog().references(),prior.catalog().references());
+    let purged=planned.plan_generation(2,ReferenceEdit::PurgeCsOwnedGroup{id:&id,group_id:&group},&[])?;
+    assert_eq!(purged.manifest().packs.keys().collect::<Vec<_>>(),vec![&shared_id]);
+    // Before native successor verify CS-owned cannot be dispatched through
+    // the existing native-only entry. No provider capability is faked.
+    let observed_before=|s:&Oracle| (s.puts,s.reference_page_pack_gets,s.deletes.len());
+    let before={let s=oracle.lock().unwrap();observed_before(&s)};
+    let logical_b3=hash_b3(&current);let projection_b3=hash_b3(b"isolated prior row");
+    assert!(session.publish_reference_current_unlist(&history,&owned,&id,2,"docs/a",&logical_b3,&projection_b3,codec,PackFaultBoundary::None,&||Ok(()),&mut|_,_|bail!("wrong route must not project")).is_err());
+    let native=recycle_status_for_strategy(false,scope,advert,None,None,RecycleStrategy::NativeProvider,Some(true),RecycleViewOrigin::Unavailable);
+    assert!(session.publish_reference_current_unlist(&history,&native,&id,2,"docs/foreign",&logical_b3,&projection_b3,codec,PackFaultBoundary::None,&||Ok(()),&mut|_,_|bail!("wrong path must not project")).is_err());
+    assert_eq!({let s=oracle.lock().unwrap();observed_before(&s)},before);
+    let done=session.publish_reference_current_unlist(&history,&native,&id,2,"docs/a",&logical_b3,&projection_b3,codec,PackFaultBoundary::DisconnectAtHeadLostResponse,&||Ok(()),&mut|_,_|bail!("lost response must not project"))?;
+    assert!(matches!(done,PackPublishOutcome::InterruptedHold{..}));
+    let sent={let s=oracle.lock().unwrap();observed_before(&s)};assert_eq!(sent,(before.0+2,before.1,before.2));
+    let reopened=adapter.open_pack_session()?;let mut projected=false;
+    let terminal=reopened.resolve_reference_interrupted(codec,|action,combined,head|{
+     assert_eq!(action.logical_id(),id);assert_eq!(action.revision(),2);assert!(!action.projection_receipt(head)?.is_empty());
+     assert_eq!(combined.catalog().select(&id,1,&combined.manifest().packs)?.0,prior.catalog().select(&id,1,&prior.manifest().packs)?.0);
+     assert!(combined.catalog().select(&id,2,&combined.manifest().packs).is_err());
+     assert_eq!(combined.catalog().select(&sibling,1,&combined.manifest().packs)?.0,prior.catalog().select(&sibling,1,&prior.manifest().packs)?.0);
+     assert_eq!(combined.manifest().packs,prior.manifest().packs);
+     assert!(combined.catalog().references().iter().all(|r|!matches!(r.class,ReferenceClass::Trash{..})));
+     projected=true;Ok(())
+    })?;
+    assert!(matches!(terminal,ReferenceMetadataRecovery::Settled(_)));assert!(projected);
+    let s=oracle.lock().unwrap();assert_eq!(observed_before(&s),sent);assert_eq!(hash_b3(&s.objects.get(&hist_key).context("old pack lost")?.0),historical_id);assert_eq!(hash_b3(&s.objects.get(&shared_key).context("shared pack lost")?.0),shared_id);
+    Ok(())
+}
+
 #[test]
 fn pack_head_size_boundary_before_intent() -> Result<()> {
     let dir = tempfile::tempdir()?;
