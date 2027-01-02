@@ -542,7 +542,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 涉及文件（精确 7 个文件，`242 → 247` + 边界升级测试）：
   - `src/main.rs`
   - `src/processor_family_gate.rs`
-  - `src/remote_store.rs`
+  - `crates/store/src/remote_store.rs`
   - `src/restic.rs`
   - `src/restic_backup_profile.rs`
   - `src/restic_workspace.rs`

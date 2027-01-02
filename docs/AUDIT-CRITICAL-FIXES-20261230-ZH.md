@@ -247,8 +247,8 @@ Rust 测试数从 979 到 1046 的增长里，除了新增用例，还包括基�
 | 任务 | 文件 | 改动 |
 |---|---|---|
 | f09 | `src/client.rs` | 下载收尾处原来是 `#[cfg(windows)] {out.sync_all()?;drop(out);}`，现在两个平台共用同一条语句。Windows 上语义不变，打开暂存文件仍走原来的 `open_native_download_stage` |
-| f01 | `src/remote_store.rs` | `delete_direct_bidirectional_file` 返回类型从 `Result<()>` 改为 `Result<bool>`；Windows 分支本身没改，但要确认其返回值仍然类型正确 |
-| f06 | `src/remote_store.rs` | `direct_local_publish_new`、`direct_local_publish_replacement`、`direct_local_peer_delete`、原生 `sftp_owned_replace` 代码块：各多一个 `dispatch` 参数，并在首次变更前调用 `dispatch.begin()` |
+| f01 | `crates/store/src/remote_store.rs` | `delete_direct_bidirectional_file` 返回类型从 `Result<()>` 改为 `Result<bool>`；Windows 分支本身没改，但要确认其返回值仍然类型正确 |
+| f06 | `crates/store/src/remote_store.rs` | `direct_local_publish_new`、`direct_local_publish_replacement`、`direct_local_peer_delete`、原生 `sftp_owned_replace` 代码块：各多一个 `dispatch` 参数，并在首次变更前调用 `dispatch.begin()` |
 | f06 | `src/direct_bidirectional.rs` | 上述函数的 4 个 Windows 调用点 |
 | f14 | `src/direct_s3_pack_split.rs` | `publish_directory_batch_inner` 的 v2 调用点多传一个 `&mut BTreeMap::new()` |
 | f14 | `src/direct_s3_route_runtime.rs` | `publish_split_file` 的 Windows 分支改用 `reserve_catalog_update` / `update.commit` |
@@ -265,7 +265,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 
 | 级别 | 问题 | 位置 | 状态与建议 |
 |---|---|---|---|
-| HIGH | **SFTP 无法覆盖已存在的文件。** `Store::publish` 的 SFTP 分支用带 OVERWRITE 标志的 `rename`，但 libssh2 只在 SFTP v5 以上才发送标志，OpenSSH 是 v3，标准 rename 遇到已存在的目标会失败。受影响的调用：`cloudsync/refs/<epoch>.json` 的第二次写入、VFS 桥保存已有文件 | `src/remote_store.rs`（`Store::publish`、`put_bytes`）；`src/restic_workspace.rs:188,230`；`src/vfs_mount/bridge.rs:453,532` | 协议层复现：对本机 OpenSSH `sftp-server`，传统 rename 覆盖已有文件返回 Failure，`posix-rename` 成功。没有通过 CloudSync 端到端复现。失败是 fail-closed 的，不丢数据，但 Linux / macOS 上 SFTP 直连模式下「更新已有文件」可能永远不成功。`ssh2 0.9.7` 没有暴露 posix-rename，修复方式见 7.2 |
+| HIGH | **SFTP 无法覆盖已存在的文件。** `Store::publish` 的 SFTP 分支用带 OVERWRITE 标志的 `rename`，但 libssh2 只在 SFTP v5 以上才发送标志，OpenSSH 是 v3，标准 rename 遇到已存在的目标会失败。受影响的调用：`cloudsync/refs/<epoch>.json` 的第二次写入、VFS 桥保存已有文件 | `crates/store/src/remote_store.rs`（`Store::publish`、`put_bytes`）；`src/restic_workspace.rs:188,230`；`src/vfs_mount/bridge.rs:453,532` | 协议层复现：对本机 OpenSSH `sftp-server`，传统 rename 覆盖已有文件返回 Failure，`posix-rename` 成功。没有通过 CloudSync 端到端复现。失败是 fail-closed 的，不丢数据，但 Linux / macOS 上 SFTP 直连模式下「更新已有文件」可能永远不成功。`ssh2 0.9.7` 没有暴露 posix-rename，修复方式见 7.2 |
 | HIGH | **交互式安装会清空整个 `%ProgramData%\CloudSync`。** 所有权探测失败时，`WriteCleanPriorInstallHelperScript` 删除整个目录，包括不属于本次安装的数据 | `windows/installer/CloudSyncMachine.iss`（提交 `7bf43f9` 引入） | 已核对。无法在这里运行 Inno Setup。建议探测失败时中止而不是清理，或只删除本安装登记过的文件 |
 | HIGH | Restic 恢复流程在仓库回滚、树和数据包已经消失之后，仍然重新发布快照元数据 | `src/restic_publication.rs:11-75`；`src/restic.rs:766-824` | 仅静态 |
 | HIGH | OneDrive：新文件可能被上传到一个已经移出所选子树的文件夹（竞态） | `crates/drives/src/onedrive/sync.rs:364-399`；`crates/drives/src/onedrive/upload.rs:62-133` | 仅静态 |
@@ -273,7 +273,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | Rust SDK：上传成功但响应里没有文件标识时，按「同名 + 同大小」在父目录里认领条目，可能认领到别人刚写入的另一个版本 | `sdk/rust/src/client.rs:361-387,5315-5319,5455-5472`；`sdk/rust/src/sync.rs` | 已核对。需要定义「结果未知」的待定状态，属于协议设计 |
 | HIGH | S3 路由：正在运行的 Direct 代理不读取已保存的处理器策略变更 | `src/direct_s3_route_runtime.rs:1959-1987` | 仅静态 |
 | HIGH | S3 路由：对已有数据的路由重新执行 enable，会替换路由标识并报告空目录 | `src/direct_s3_route_cli.rs:608-689` | 仅静态 |
-| HIGH（MEDIUM） | 普通 WebDAV / S3 HTTP 客户端跟随重定向，且没有超时 | `src/webdav_transport.rs`（`make_client`） | 已核对。reqwest 在主机或端口变化时会去掉 `Authorization`，利用需要端点本身恶意或被攻破，所以我降为加固项。建议只允许同源重定向并加上超时；注意 S3 的区域重定向兼容性 |
+| HIGH（MEDIUM） | 普通 WebDAV / S3 HTTP 客户端跟随重定向，且没有超时 | `crates/store/src/webdav_transport.rs`（`make_client`） | 已核对。reqwest 在主机或端口变化时会去掉 `Authorization`，利用需要端点本身恶意或被攻破，所以我降为加固项。建议只允许同源重定向并加上超时；注意 S3 的区域重定向兼容性 |
 | HIGH（存疑） | Windows 目录联结绕过 `Workspace::checked_path` | `crates/base/src/model.rs:368-390`；`src/davfs.rs:33-51` | 我判断很可能是误报：Rust 标准库的 `is_symlink()` 对 name-surrogate 重解析点（包括联结）返回 true。需要在 Windows 上写一个测试确认 |
 | HIGH | 挂载的 `localBackend` 跟随符号链接和联结，可以读写挂载根之外的文件 | `mount-helper/local_backend.go:57-316` | 已核对。`Store::Local` 拒绝符号链接，挂载的本地后端没有。加固项 |
 | HIGH | 前台 `Ctrl+C` 卸载时，Rust 桥先于 Go helper 退出，脏的写回会话来不及刷出 | `src/vfs_mount/mod.rs`；`mount-helper/main.go:296-312` | 仅静态，需要在 Windows 上验证 |
@@ -291,9 +291,9 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | 失败的 WebDAV PUT 暂存文件永不过期，一直占用共享配额 | `src/server_dav_put_stage.rs` | 仅静态 |
 | 成功替换后保留的 `retired-<id>` 旧文件没有上限（服务端和客户端各一处） | `crates/base/src/model.rs:849-1025`；`src/storage.rs` | 已核对，保留策略见 7.2 |
 | 重复冲突时，报告里引用的冲突副本可能已经不存在 | `src/client.rs:829-851,1121-1169` | 仅静态 |
-| SFTP 列表用 `Path::file_name()` 取名字，含 `\`（Windows 上）或 `/` 的 POSIX 文件名被截断，不同对象被混为一个 | `src/remote_store.rs`（`list`、`list_with_stat`、`list_typed`） | 已核对 |
+| SFTP 列表用 `Path::file_name()` 取名字，含 `\`（Windows 上）或 `/` 的 POSIX 文件名被截断，不同对象被混为一个 | `crates/store/src/remote_store.rs`（`list`、`list_with_stat`、`list_typed`） | 已核对 |
 | `direct-select` 在连接和发送凭据之前不检查工作区固定的 TLS CA（`direct_ca_trust`） | `src/direct_remote_selection.rs:149-195` | 已核对 |
-| `Ftp::stat_native` 每次 stat 都重新解析父目录的整个 `LIST`：前导空格的文件名、无法解析的兄弟条目会让同步失败；超过 6 个月的 mtime 会误判 | `src/remote_store.rs:3136-3157` | 仅静态 |
+| `Ftp::stat_native` 每次 stat 都重新解析父目录的整个 `LIST`：前导空格的文件名、无法解析的兄弟条目会让同步失败；超过 6 个月的 mtime 会误判 | `crates/store/src/remote_store.rs:3136-3157` | 仅静态 |
 | 直连存储桥 `/vfs/rename` 没有检查「移入自身或子目录」，会造成 64 层递归复制（Go 侧已在 f05 拒绝，Rust 桥侧没改） | `src/vfs_mount/bridge.rs:560-665` | 已核对 |
 | `wps_bridge` 把整个读取范围缓存在内存里，没有上限，并且在全部网络 I/O 期间持有全局锁 | `src/vfs_mount/wps_bridge.rs:781-900` | 仅静态 |
 | Google Drive：不支持硬链接的卷上，原文件被移走后每一轮都失败 | `crates/drives/src/google_drive/sync.rs`；`crates/base/src/model.rs:972-1025` | 仅静态 |

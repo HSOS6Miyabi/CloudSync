@@ -22,7 +22,8 @@
 use super::s3_data_pack_scope::{
     self, Condition, Head, HistoricalSeal, Owner as DataPackScopeOwner, RangePlan, Scope, Selected,
 };
-use super::{s3_preview_strong_etag, Store, S3_PREVIEW_MANIFEST_MAX, S3_PREVIEW_PACK_MAX};
+use super::Store;
+use crate::s3_data_pack_head::{s3_preview_strong_etag, S3_PREVIEW_MANIFEST_MAX, S3_PREVIEW_PACK_MAX};
 use crate::allow_roots::Binding;
 use crate::storage_config::ConnectionSecurity;
 use crate::immutable_pack::{

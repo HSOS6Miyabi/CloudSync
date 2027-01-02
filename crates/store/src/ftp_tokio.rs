@@ -128,7 +128,7 @@ impl NativeControl {
         &mut self,
         path: &str,
         source: &mut impl Read,
-        mut progress: Option<&mut crate::transfer::FileProgress>,
+        mut progress: Option<&mut cloudsync_base::transfer::FileProgress>,
     ) -> Result<u64> {
         let mut stream = self.put_with_stream(path)?;
         // Each STOR starts at zero. FileProgress keeps the high-water

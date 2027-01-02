@@ -28,6 +28,18 @@ impl HistoryStrategy{pub fn is_default(&self)->bool{*self==Self::MoveAndArchive}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum ProviderHistory{Native,Unsupported,Unknown}
+/// Exact provider version, not an inferred hash of path/size. Size may remain
+/// absent on weak backends; such a row must not claim a reliable purge total.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[doc(hidden)] pub struct HistoryObjectReceipt{
+ pub relative:String,pub object_id:String,pub object_version:String,pub stored_bytes:Option<u64>,
+}
+impl HistoryObjectReceipt{
+ pub fn validate(&self)->Result<()>{
+  ensure!(valid_path(&self.relative)&&!self.object_id.is_empty()&&self.object_id.len()<=1024
+    &&!self.object_version.is_empty()&&self.object_version.len()<=2048,"invalid exact history object receipt");Ok(())
+ }
+}
 /// Protocol advertisement only, not proof of selected-account retention or permission.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]

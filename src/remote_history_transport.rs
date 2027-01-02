@@ -2,22 +2,11 @@
 //! advertisement. Drivers never depend on this application-level authority.
 use anyhow::{ensure,Result};
 use cloudsync_base::remote_history::{QualifiedHistoryMove,QualifiedPermanentDelete};
+pub(crate) use cloudsync_base::remote_history::HistoryObjectReceipt;
 use serde::{Deserialize,Serialize};
 
 // Root evidence has a single schema/authority, in the common durable journal.
 use crate::remote_history_journal::{ScopeProof,ArmedHistoryMove,ArmedPermanentPurge,HistoryJournal};
-/// Exact provider version, not an inferred hash of path/size. Size may remain
-/// absent on weak backends; such a row must not claim a reliable purge total.
-#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
-pub(crate) struct HistoryObjectReceipt{
- pub relative:String,pub object_id:String,pub object_version:String,pub stored_bytes:Option<u64>,
-}
-impl HistoryObjectReceipt{
- pub(crate) fn validate(&self)->Result<()>{
-  ensure!(crate::model::valid_path(&self.relative)&&!self.object_id.is_empty()&&self.object_id.len()<=1024
-    &&!self.object_version.is_empty()&&self.object_version.len()<=2048,"invalid exact history object receipt");Ok(())
- }
-}
 /// Implement only with actual owned-root and marker evidence held throughout.
 /// I/O failure, ambiguous completion, unsupported CAS and weak listing return
 /// errors; callers preserve armed durable intent, never copy/delete/replay.
@@ -57,6 +46,21 @@ pub(crate) fn inspect_direct_management_roots(observed:&crate::direct::DirectRem
 #[cfg(windows)]
 pub(crate) fn inspect_direct_local_probe_readiness(observed:&crate::direct::DirectRemoteManagementOwner<'_>)->Result<local::DirectLocalProbeReadiness>{
  match observed.store(){crate::remote_store::Store::Local(_)=>local::inspect_direct_local_probe_readiness(observed),_=>anyhow::bail!("actual Store scoped owned capability probe unavailable")}
+}
+
+/// Metadata-only provider observation for an explicit qualification request.
+/// None means no adapter, never confirmed absence; no qualification is minted.
+#[inline]
+pub(crate) fn observe_management_existing_object(store:&crate::remote_store::Store,path:&str)->Result<Option<cloudsync_base::storage_object_metadata::UnqualifiedStoredObjectObservation>>{
+ use crate::remote_store::Store;
+ match store{
+  Store::OneDrive(drive)=>drive.store_observe_existing_object(path).map(|v|Some(v.into())),
+  Store::GoogleDrive(drive)=>drive.store_observe_existing_object(path).map(|v|Some(v.into())),
+  #[cfg(windows)] Store::Local(root)=>local::observe_local_management_existing_object(root,path,None).map(|v|Some(v.into())),
+  Store::Remote{op,runtime,..} if op.info().scheme()=="s3"=>
+    cloudsync_transfer_io::wait_on(runtime,crate::storage_management_advertisement::observe_s3_key_metadata(op,path,None)).map(|v|Some(v.into())),
+  _=>Ok(None),
+ }
 }
 
 // Shared ordinary stored representation boundary. Actual driver/index adapter

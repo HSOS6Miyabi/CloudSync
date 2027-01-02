@@ -44,13 +44,13 @@ fn full_id(s:&str)->bool{
 impl Immutable{
  fn validate(&self)->Result<()>{
   ensure!(hex(&self.workspace,32)&&hex(&self.destination,64)&&hex(&self.operation,32)
-    &&crate::model::valid_path(&self.original)&&hex(&self.digest,64)
+    &&cloudsync_base::model::valid_path(&self.original)&&hex(&self.digest,64)
     &&full_id(&self.baseline.physical)&&hex(&self.acl,64),
     "invalid immutable recycle record");
-  ensure!(self.baseline.shard==crate::model::prefix(&self.original) as i64&&!self.baseline.entry.is_empty()&&
+  ensure!(self.baseline.shard==cloudsync_base::model::prefix(&self.original) as i64&&!self.baseline.entry.is_empty()&&
     !self.baseline.stamp.is_empty()&&self.baseline.entry.len()<=1024*1024&&self.baseline.stamp.len()<=64*1024,
     "invalid Direct baseline");
-  let entry:crate::model::Entry=serde_json::from_str(&self.baseline.entry)?;
+  let entry:cloudsync_base::model::Entry=serde_json::from_str(&self.baseline.entry)?;
   let stamp:crate::remote_store::Stat=serde_json::from_str(&self.baseline.stamp)?;
   ensure!(entry.valid()&&entry.kind=="file"&&entry.size==self.size&&entry.hash==self.digest
     &&entry.file_key.is_empty()&&stamp.file&&stamp.size==self.size,"baseline content/stamp mismatch");
@@ -179,7 +179,7 @@ fn restart_status(c:&mut Connection,r:&Immutable)->Result<RestartStatus>{
 mod tests{
  use super::*;
  use std::{fs,path::Path};
- pub(super) fn open(path:&Path)->Result<Connection>{
+ #[doc(hidden)] pub fn open(path:&Path)->Result<Connection>{
   let c=Connection::open(path)?;
   c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
   Ok(c)
@@ -199,9 +199,9 @@ mod tests{
    CREATE TABLE direct_protected_missing(path TEXT PRIMARY KEY) WITHOUT ROWID;")?;
   let digest="c".repeat(64);
   let physical=format!("{}:{}","0".repeat(16),"d".repeat(32));
-  let entry=crate::model::Entry{kind:"file".into(),size:3,hash:digest.clone(),..Default::default()};
+  let entry=cloudsync_base::model::Entry{kind:"file".into(),size:3,hash:digest.clone(),..Default::default()};
   let stamp=crate::remote_store::Stat{file:true,size:3,modified:None};
-  let base=Baseline{shard:crate::model::prefix("file") as i64,entry:serde_json::to_string(&entry.wire())?,
+  let base=Baseline{shard:cloudsync_base::model::prefix("file") as i64,entry:serde_json::to_string(&entry.wire())?,
    stamp:serde_json::to_string(&stamp)?,physical:physical.clone()};
   let r=Immutable{workspace:"a".repeat(32),destination:"b".repeat(64),operation:"e".repeat(32),original:"file".into(),
    baseline:base,size:3,digest,acl:"2".repeat(64),live_parents:vec![physical.clone()],tomb_parents:vec![physical]};
@@ -257,7 +257,7 @@ mod tests{
 mod actual_held_sqlite_composition{
  use super::*;
  use super::super as a;
- use crate::managed_local_security as security;
+ use cloudsync_base::managed_local_security as security;
  use std::fs;
  fn ids(chain:&[a::DirectoryId])->Vec<String>{
   chain.iter().map(|d|format!("{:016x}:{}",d.volume,d.id.iter().map(|v|format!("{v:02x}")).collect::<String>())).collect()
@@ -310,7 +310,7 @@ mod actual_held_sqlite_composition{
   let key=format!(".cloudsync-direct/{}/recycle-v1/{}/object",r.workspace,r.operation);
   let tomb_ancestors={let(_,hs)=a::direct_local_path_lease(&root,&key)?.context("fixture tomb ancestors")?;a::chain_ids(&hs)?};
   let binding=a::Binding{root,workspace:r.workspace.clone(),destination:r.destination.clone(),operation:r.operation.clone(),original:r.original.clone(),live_ancestors,tomb_ancestors};
-  let entry=crate::model::Entry{kind:"file".into(),size:3,hash:witness.content.digest.clone(),..Default::default()};
+  let entry=cloudsync_base::model::Entry{kind:"file".into(),size:3,hash:witness.content.digest.clone(),..Default::default()};
   r.baseline.entry=serde_json::to_string(&entry.wire())?;r.baseline.stamp=serde_json::to_string(&stamp)?;
   r.baseline.physical=witness.physical.clone();r.digest=witness.content.digest.clone();r.acl=witness.acl.clone();
   r.live_parents=ids(&binding.live_ancestors);r.tomb_parents=ids(&binding.tomb_ancestors);
@@ -363,7 +363,7 @@ mod actual_held_sqlite_composition{
   let key=format!(".cloudsync-direct/{}/recycle-v1/{}/object",r.workspace,r.operation);
   let tomb_ancestors={let(_,hs)=a::direct_local_path_lease(&root,&key)?.context("fixture tomb ancestors")?;a::chain_ids(&hs)?};
   let binding=a::Binding{root,workspace:r.workspace.clone(),destination:r.destination.clone(),operation:r.operation.clone(),original:r.original.clone(),live_ancestors,tomb_ancestors};
-  let entry=crate::model::Entry{kind:"file".into(),size:3,hash:witness.content.digest.clone(),..Default::default()};
+  let entry=cloudsync_base::model::Entry{kind:"file".into(),size:3,hash:witness.content.digest.clone(),..Default::default()};
   r.baseline.entry=serde_json::to_string(&entry.wire())?;r.baseline.stamp=serde_json::to_string(&stamp)?;
   r.baseline.physical=witness.physical.clone();r.digest=witness.content.digest.clone();r.acl=witness.acl.clone();
   r.live_parents=ids(&binding.live_ancestors);r.tomb_parents=ids(&binding.tomb_ancestors);

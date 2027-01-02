@@ -29,7 +29,7 @@ impl Read for PartsReader<'_>{
 }
 
 impl Ftp{
-    fn upload_parts(&self,path:&str,parts:&[bytes::Bytes],size:u64)->Result<crate::ordinary_file::Identity>{
+    fn upload_parts(&self,path:&str,parts:&[bytes::Bytes],size:u64)->Result<cloudsync_base::ordinary_file::Identity>{
         let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
         for attempt in 0..2{
             let result=(||->Result<_>{
@@ -51,22 +51,22 @@ impl Ftp{
 
 // A single proof-bound prepared wire is consumed once. Small request bodies
 // are bounded by the qualified transport threshold, never by arbitrary size.
-pub(crate) fn read_wire_small(mut reader:&mut (dyn Read+Send),expected:&crate::ordinary_file::Identity)->Result<Vec<u8>>{
+pub(crate) fn read_wire_small(mut reader:&mut (dyn Read+Send),expected:&cloudsync_base::ordinary_file::Identity)->Result<Vec<u8>>{
     let mut data=Vec::new();
-    let identity=crate::ordinary_file::copy_checked(&mut reader,&mut data,expected.size)?;
+    let identity=cloudsync_base::ordinary_file::copy_checked(&mut reader,&mut data,expected.size)?;
     ensure!(&identity==expected,"prepared wire digest mismatch");
     Ok(data)
 }
 impl Store{
-    pub(crate) fn publish_direct_wire(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,
-        mut reader:&mut (dyn Read+Send),mut progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
+    #[doc(hidden)] pub fn publish_direct_wire(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch,
+        mut reader:&mut (dyn Read+Send),mut progress:Option<&mut cloudsync_base::transfer::FileProgress>)->Result<()>{
         checked_relative(p)?;
         source.verify_unchanged()?;
         if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
         let name=match p.rsplit_once('/') {
-            Some((d,_))=>format!("{d}/.cloudsync-upload-{}",crate::model::new_id()),
-            None=>format!(".cloudsync-upload-{}",crate::model::new_id())
+            Some((d,_))=>format!("{d}/.cloudsync-upload-{}",cloudsync_base::model::new_id()),
+            None=>format!(".cloudsync-upload-{}",cloudsync_base::model::new_id())
         };
         match self{
             Self::Local(root)=>{
@@ -75,11 +75,11 @@ impl Store{
                 let tmp=tempfile::NamedTempFile::new_in(parent)?;
                 let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
                 let identity=if let Some(meter)=progress.as_deref_mut(){
-                    crate::ordinary_file::copy_checked(&mut reader,&mut meter.writer(&mut output),expected.size)?
-                }else{crate::ordinary_file::copy_checked(&mut reader,&mut output,expected.size)?};
+                    cloudsync_base::ordinary_file::copy_checked(&mut reader,&mut meter.writer(&mut output),expected.size)?
+                }else{cloudsync_base::ordinary_file::copy_checked(&mut reader,&mut output,expected.size)?};
                 ensure!(&identity==expected,"Direct prepared wire digest mismatch");
                 drop(output);cloudsync_transfer_io::file::sync(tmp.as_file())?;source.verify_unchanged()?;
-                dispatch.begin();tmp.persist(&dest).map_err(|e|e.error)?;crate::model::sync_dir(parent)
+                dispatch.begin();tmp.persist(&dest).map_err(|e|e.error)?;cloudsync_base::model::sync_dir(parent)
             }
             Self::Ftp(ftp)=>{
                 let mut guard=cloudsync_transfer_io::wait(ftp.connection.lock());
@@ -142,8 +142,8 @@ impl Store{
             _=>bail!("Direct prepared wire transport not qualified; retain original and remote baseline")
         }
     }
-    pub(crate) fn create_s3_addition_wire(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,reader:&mut(dyn Read+Send))->Result<()>{
+    #[doc(hidden)] pub fn create_s3_addition_wire(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,reader:&mut(dyn Read+Send))->Result<()>{
         self.qualify_s3_addition(expected.size)?;
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"invalid Direct S3 creation target");
@@ -157,15 +157,15 @@ impl Store{
     /// Each chunk is immutable reference-counted memory. Do NOT concatenate
     /// into a second full Vec, serialize into TEMP, or expose partial data to
     /// the final name. A Local candidate is the actual destination inode.
-    pub(crate) fn publish_parts(&self,p:&str,parts:&[bytes::Bytes])->Result<()>{
+    #[doc(hidden)] pub fn publish_parts(&self,p:&str,parts:&[bytes::Bytes])->Result<()>{
         checked_relative(p)?;
         let size=parts_size(parts)?;
         let mut hash=blake3::Hasher::new();for part in parts{hash.update(part);}
-        let expected=crate::ordinary_file::Identity{size,digest:hash.finalize().to_hex().to_string()};
+        let expected=cloudsync_base::ordinary_file::Identity{size,digest:hash.finalize().to_hex().to_string()};
         if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
         let name=match p.rsplit_once('/'){
-            Some((d,_))=>format!("{d}/.cloudsync-upload-{}",crate::model::new_id()),
-            None=>format!(".cloudsync-upload-{}",crate::model::new_id())
+            Some((d,_))=>format!("{d}/.cloudsync-upload-{}",cloudsync_base::model::new_id()),
+            None=>format!(".cloudsync-upload-{}",cloudsync_base::model::new_id())
         };
         match self{
             Self::Local(root)=>{
@@ -177,7 +177,7 @@ impl Store{
                 drop(output);
                 cloudsync_transfer_io::file::sync(tmp.as_file())?;
                 tmp.persist(&dest).map_err(|e|e.error)?;
-                crate::model::sync_dir(parent)
+                cloudsync_base::model::sync_dir(parent)
             }
             Self::Sftp(s)=>{
                 let mut remote=s.session.open_mode(&s.path(&name),
@@ -282,15 +282,15 @@ mod tests{
             output.write_all(&block)?;hash.update(&block);
         }
         output.sync_all()?;drop(output);
-        let identity=crate::ordinary_file::Identity{size,digest:hash.finalize().to_hex().to_string()};
-        let physical=crate::model::file_key(&path,&fs::symlink_metadata(&path)?);
-        let held=crate::upload_source::StableUploadSource::open(&path)?;
+        let identity=cloudsync_base::ordinary_file::Identity{size,digest:hash.finalize().to_hex().to_string()};
+        let physical=cloudsync_base::model::file_key(&path,&fs::symlink_metadata(&path)?);
+        let held=cloudsync_base::upload_source::StableUploadSource::open(&path)?;
         assert_eq!(held.len(),size);assert_eq!(fs::canonicalize(held.path())?,fs::canonicalize(&path)?);
         let store=Store::Local(destination.canonicalize()?);
         store.publish_direct_checked("file.bin",&held,&identity,&Default::default(),None)?;
         assert_eq!(store.copy_full_checked("file.bin",size,&mut std::io::sink())?,identity);
         held.verify_unchanged()?;drop(held);
-        assert_eq!(crate::model::file_key(&path,&fs::symlink_metadata(&path)?),physical);
+        assert_eq!(cloudsync_base::model::file_key(&path,&fs::symlink_metadata(&path)?),physical);
         assert_eq!(fs::read_dir(&root)?.count(),1);assert_eq!(fs::read_dir(&destination)?.count(),1);
         assert_eq!(fs::read_dir(workspace.path())?.count(),2);
         Ok(())
@@ -303,16 +303,16 @@ mod tests{
         use cloudsync_transfer_io::fault::{arm,Fault};
         let old=vec![b'o';50_000];let new=vec![b'n';300_000];
         let input=tempfile::tempdir()?;let source=input.path().join("source");fs::write(&source,&new)?;
-        let wanted=crate::ordinary_file::Identity{size:new.len() as u64,digest:blake3::hash(&new).to_hex().to_string()};
+        let wanted=cloudsync_base::ordinary_file::Identity{size:new.len() as u64,digest:blake3::hash(&new).to_hex().to_string()};
         type Publish<'a>=Box<dyn Fn(&Store)->Result<()>+'a>;
         let ways:[(&str,Publish);4]=[
             ("publish",Box::new(|s|s.publish("dir/file",&source))),
             ("publish_direct_checked",Box::new(|s|{
-                let held=crate::upload_source::StableUploadSource::open(&source)?;
+                let held=cloudsync_base::upload_source::StableUploadSource::open(&source)?;
                 s.publish_direct_checked("dir/file",&held,&wanted,&DirectDispatch::default(),None)
             })),
             ("publish_direct_wire",Box::new(|s|{
-                let held=crate::upload_source::StableUploadSource::open(&source)?;
+                let held=cloudsync_base::upload_source::StableUploadSource::open(&source)?;
                 s.publish_direct_wire("dir/file",&held,&wanted,&DirectDispatch::default(),&mut &new[..],None)
             })),
             ("publish_parts",Box::new(|s|s.publish_parts("dir/file",&[new[..100_000].to_vec().into(),new[100_000..].to_vec().into()]))),

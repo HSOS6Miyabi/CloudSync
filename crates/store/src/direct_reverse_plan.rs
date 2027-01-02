@@ -3,17 +3,17 @@
 //! A candidate is evidence for a later guarded transaction, never permission to
 //! overwrite, delete, adopt, or advance a baseline by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PullPolicy {
+pub enum PullPolicy {
     LegacyDisabled,
     ExplicitEnabled,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ContentVersion {
+pub struct ContentVersion {
     pub bytes: u64,
     pub digest: [u8; 32],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ItemScope {
+pub struct ItemScope {
     pub owner: [u8; 32],
     pub epoch: u64,
     pub item: [u8; 32],
@@ -24,7 +24,7 @@ impl ItemScope {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalIdentity {
+pub struct LocalIdentity {
     pub volume: u64,
     pub file_id: [u8; 16],
     pub parent_chain: [u8; 32],
@@ -37,7 +37,7 @@ impl LocalIdentity {
 // Verified by the eventual provider adapter, not parsed from request input.
 // A weak ETag, size or mtime alone can never produce one of these proofs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RemoteVersionProof {
+pub enum RemoteVersionProof {
     StrongConditional { token: [u8; 32] },
     AuthenticatedImmutable { generation: u64, object: [u8; 32] },
 }
@@ -52,25 +52,25 @@ impl RemoteVersionProof {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalVersion {
+pub struct LocalVersion {
     pub scope: ItemScope,
     pub identity: LocalIdentity,
     pub content: ContentVersion,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RemoteVersion {
+pub struct RemoteVersion {
     pub scope: ItemScope,
     pub proof: RemoteVersionProof,
     pub content: ContentVersion,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Observation<T> {
+pub enum Observation<T> {
     Unknown,
     Absent(ItemScope),
     Present(T),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CommonBaseline {
+pub struct CommonBaseline {
     pub scope: ItemScope,
     pub local: LocalIdentity,
     pub remote: RemoteVersionProof,
@@ -90,7 +90,7 @@ pub(crate) enum HoldReason {
     RemoteTokenChurn,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Plan {
+pub enum Plan {
     // Explicit: caller keeps original one-way implementation; this pure planner
     // is never a new gate on the current default behavior.
     LegacyUnchanged,
@@ -121,7 +121,7 @@ pub(crate) enum Plan {
         remote: RemoteVersion,
     },
 }
-pub(crate) fn plan(
+pub fn plan(
     policy: PullPolicy,
     baseline: Option<CommonBaseline>,
     local: Observation<LocalVersion>,

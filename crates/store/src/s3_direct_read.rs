@@ -58,7 +58,7 @@ impl S3DirectReadGrant {
                     && v.len() <= 1024
                     && v.bytes().all(|c| (0x21..=0x7e).contains(&c) && c != b',')
             })
-            && crate::model::valid_path(&self.logical_path)
+            && cloudsync_base::model::valid_path(&self.logical_path)
             && !self.logical_path.is_empty()
             && self.logical_path.len() <= 1024
             && self
@@ -276,17 +276,17 @@ pub(crate) struct S3DirectReader<A: S3DirectReadOwner> {
     rt: Arc<tokio::runtime::Runtime>,
     owner: Arc<A>,
     grant: S3DirectReadGrant,
-    security:crate::storage_config::ConnectionSecurity,
+    security:cloudsync_base::storage_config::ConnectionSecurity,
 }
 impl<A: S3DirectReadOwner + 'static> S3DirectReader<A> {
-    pub(crate) fn open(
+    #[doc(hidden)] pub fn open(
         op: Arc<Operator>,
         rt: Arc<tokio::runtime::Runtime>,
         owner: Arc<A>,
     ) -> Result<Self> {
-        Self::open_with_security(op,rt,owner,crate::storage_config::ConnectionSecurity::default())
+        Self::open_with_security(op,rt,owner,cloudsync_base::storage_config::ConnectionSecurity::default())
     }
-    pub(crate) fn open_with_security(op:Arc<Operator>,rt:Arc<tokio::runtime::Runtime>,owner:Arc<A>,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
+    pub(crate) fn open_with_security(op:Arc<Operator>,rt:Arc<tokio::runtime::Runtime>,owner:Arc<A>,security:cloudsync_base::storage_config::ConnectionSecurity)->Result<Self>{
         let grant = owner
             .current_direct_s3_grant(&op)?
             .context("ordinary Direct S3 owner grant absent")?;

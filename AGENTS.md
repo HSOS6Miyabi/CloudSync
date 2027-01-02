@@ -44,7 +44,7 @@
 | **目录联结、硬链接、软链接与同步区外右键菜单** | [目录联结与 `.strm` / `.strma` 软链接](docs/LINKS-AND-STRM-ZH.md) |
 | **目录蓝箭头、版本历史、压缩等级、挂载菜单和媒体服务启动** | [0.1.3–0.1.4 桌面修复与复测](docs/DESKTOP-RECOVERY-V13-ZH.md) |
 | **代码维护、模块职责与渐进重构** | [代码维护优先级](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md) |
-| **新增 Rust 源文件、选择所属 crate** | [目录与 crate 分层](docs/MAINTAINER-DETAILED-RULES-ZH.md#目录速览)：不依赖存储客户端、索引、同步驱动或桌面的协议、记录与格式放 `crates/base/src/`，OneDrive 与 Google Drive 放 `crates/drives/src/`，分包、大文件分块、预览与仓库密钥的存储格式放 `crates/formats/src/`，其余放 `src/`。新模块须由上级模块声明。提交前运行 `python3 scripts/check_crate_layers.py`，检查依赖方向和未声明的源文件 |
+| **新增 Rust 源文件、选择所属 crate** | [目录与 crate 分层](docs/MAINTAINER-DETAILED-RULES-ZH.md#目录速览)：不依赖存储客户端、索引、同步驱动或桌面的协议、记录与格式放 `crates/base/src/`，OneDrive 与 Google Drive 放 `crates/drives/src/`，分包、大文件分块、预览与仓库密钥的存储格式放 `crates/formats/src/`，存储客户端放 `crates/store/src/`，其余放 `src/`。新模块须由上级模块声明。提交前运行 `python3 scripts/check_crate_layers.py`，检查依赖方向和未声明的源文件 |
 | **应用品牌、任务栏与托盘状态云图标** | [状态云图标与 Windows 句柄契约](docs/WINDOWS-STATUS-CLOUD-ICONS-ZH.md) · [内部索引目录装饰](docs/WINDOWS-INDEX-FOLDER-PRESENTATION-ZH.md) |
 | **工作区桌面快捷方式、启动路由与任务栏入口** | [桌面快捷方式生命周期](docs/WINDOWS-WORKSPACE-DESKTOP-SHORTCUTS-ZH.md) |
 | **Rust/Java SDK 公共接口、会话缓存兼容与回归** | [Rust SDK 契约](sdk/rust/README.md) · [Java SDK 契约](sdk/java/README.md) · [本轮 SDK 回归范围](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md#sdk-单元回归与启动代码后续变化) |

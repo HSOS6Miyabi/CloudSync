@@ -2,7 +2,7 @@
 // No configuration read, new credential input, remote discovery, original
 // download, mutable operations or production owner implementation.
 use super::*;
-use crate::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,ObservedPreviewAuthority,DEFAULT_PREVIEW_HARD};
+use cloudsync_formats::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,ObservedPreviewAuthority,DEFAULT_PREVIEW_HARD};
 use std::sync::Arc;
 use reqwest013::header::{self,HeaderMap,HeaderName};
 
@@ -41,7 +41,7 @@ pub(crate) struct WebDavPreviewReadBridge<A:WebDavPreviewOwner>{
 #[derive(Clone,Copy)]
 enum Object{Head,Pack}
 impl<A:WebDavPreviewOwner> WebDavPreviewReadBridge<A>{
- pub(crate) fn open(session:Arc<EmptyCollection>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
+ #[doc(hidden)] pub fn open(session:Arc<EmptyCollection>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
   let grant=owner.current_read_grant(&session).map_err(|_|anyhow::anyhow!("WebDAV preview authority unavailable"))?.context("no authenticated WebDAV preview read grant")?;
   ensure!(grant.valid(&session),"invalid WebDAV preview grant");
   let this=Self{session,runtime,owner,grant,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)
@@ -112,7 +112,7 @@ impl<A:WebDavPreviewOwner> RemotePreviewReadTransport for WebDavPreviewReadBridg
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::immutable_pack::{Domain,PackInfo,PackClass,RemotePreviewReadStore,PackStore};
+ use cloudsync_formats::immutable_pack::{Domain,PackInfo,PackClass,RemotePreviewReadStore,PackStore};
  use std::{net::{TcpListener,TcpStream},io::{Read,Write},sync::{Mutex,atomic::{AtomicU8,AtomicBool,Ordering}}};
  const TOKEN:&str="own-synthetic-webdav-preview-only";
  struct Owner{session:Arc<EmptyCollection>,grant:WebDavPreviewReadGrant,active:Arc<AtomicBool>}

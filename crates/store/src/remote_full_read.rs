@@ -23,7 +23,7 @@ pub(super) async fn copy_version_ranges(
     const PART: u64 = 4 << 20;
     ensure!(strong_etag(tag) && op.info().capability().read_with_if_match, "read needs an unchanged strong version");
     let count = size.div_ceil(PART);
-    let threads = crate::transfer::threads_for(size).min(count as usize).max(1);
+    let threads = cloudsync_base::transfer::threads_for(size).min(count as usize).max(1);
     let reads = futures_util::stream::iter(0..count).map(|i| async move {
         let start = i * PART;
         let end = start + PART.min(size - start);
@@ -88,7 +88,7 @@ pub(super) async fn copy_observed_bound(
     let etag = before.etag();
     let hash = if let Some(tag) = etag.filter(|tag| strong_etag(tag)
         && op.info().capability().read_with_if_match && size > 4 << 20
-        && crate::transfer::threads_for(size) > 1) {
+        && cloudsync_base::transfer::threads_for(size) > 1) {
         copy_version_ranges(op, path, size, tag, out).await?
     } else {
         let request = op.reader_with(path);

@@ -2,7 +2,7 @@
 // builds: durable owner/consent journal, restart and version fence remain HOLD.
 // No Store methods or ordinary Direct semantics are changed.
 use super::{direct_local_file_id,direct_local_path_lease};
-use crate::{managed_local_security as security,ordinary_file::{self,Identity}};
+use cloudsync_base::{managed_local_security as security,ordinary_file::{self,Identity}};
 use anyhow::{ensure,Context,Result};
 use std::{fs::{self,File},io::{Seek,SeekFrom},path::{Path,PathBuf}};
 use std::os::windows::{io::AsRawHandle,fs::MetadataExt};
@@ -44,7 +44,7 @@ impl Binding{
     fn paths(&self)->Result<(String,String)>{
         ensure!(self.root.is_absolute()&&self.root.canonicalize()?==self.root&&
             exact_hex(&self.workspace,32)&&exact_hex(&self.destination,64)&&exact_hex(&self.operation,32)
-            &&crate::model::valid_path(&self.original),"invalid owner binding");
+            &&cloudsync_base::model::valid_path(&self.original),"invalid owner binding");
         Ok((format!("files/{}",self.original),
             format!(".cloudsync-direct/{}/recycle-v1/{}/object",self.workspace,self.operation)))
     }
