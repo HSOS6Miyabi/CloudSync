@@ -24,15 +24,12 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "shell_link_policy.h"
 
 namespace shell_links {
-
-namespace fs = std::filesystem;
 using winrt::com_ptr;
 
 inline constexpr char kEaName[] = "CS.LINK";
-inline constexpr wchar_t kDesktopKey[] = L"Software\\CloudSync\\Desktop";
-inline constexpr wchar_t kProfilesKey[] = L"Software\\CloudSync\\Desktop\\Profiles";
 inline constexpr wchar_t kFallbackRegistryRel[] = L"CloudSync\\linked-entities-v1.json";
 
 struct LinkTag {
@@ -65,18 +62,6 @@ struct ExistingLink {
     std::wstring linkPath;
 };
 
-inline std::wstring strip_ext_prefix(std::wstring p) {
-    if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) return L"\\\\" + p.substr(8);
-    if (p.rfind(L"\\\\?\\", 0) == 0) return p.substr(4);
-    return p;
-}
-
-inline std::wstring to_forward(std::wstring p) {
-    p = strip_ext_prefix(std::move(p));
-    for (auto& c : p) if (c == L'\\') c = L'/';
-    return p;
-}
-
 inline std::string utf8_from_wide(std::wstring const& w) {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -93,26 +78,6 @@ inline std::wstring wide_from_utf8(std::string const& s) {
     std::wstring out(n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
     return out;
-}
-
-inline std::wstring lower_w(std::wstring s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
-    return s;
-}
-
-inline bool same_prefix_ci(std::wstring const& path, std::wstring const& root, std::wstring* restOut = nullptr) {
-    auto r = root;
-    while (r.size() > 3 && r.back() == L'/') r.pop_back();
-    if (r.empty() || path.size() < r.size()) return false;
-    if (CompareStringOrdinal(path.data(), static_cast<int>(r.size()), r.data(), static_cast<int>(r.size()), TRUE) != CSTR_EQUAL)
-        return false;
-    if (path.size() == r.size()) {
-        if (restOut) restOut->clear();
-        return true;
-    }
-    if (path[r.size()] != L'/') return false;
-    if (restOut) *restOut = path.substr(r.size() + 1);
-    return true;
 }
 
 inline std::string entity_id_for_path(fs::path const& p) {
@@ -456,18 +421,7 @@ inline std::wstring format_strm_target(fs::path const& linkPath, fs::path const&
     if (ec) rootNorm = syncRoot.lexically_normal();
     auto parentNorm = fs::weakly_canonical(linkPath.parent_path(), ec);
     if (ec) parentNorm = linkPath.parent_path().lexically_normal();
-
-    auto resS = to_forward(resolved.wstring());
-    auto rootS = to_forward(rootNorm.wstring());
-    auto parentS = to_forward(parentNorm.wstring());
-    std::wstring relToRoot;
-    if (same_prefix_ci(resS, rootS, &relToRoot)) {
-        std::wstring relToParent;
-        if (same_prefix_ci(resS, parentS, &relToParent) && !relToParent.empty())
-            return relToParent;
-        return relToRoot.empty() ? L"/" : (L"/" + relToRoot);
-    }
-    return strip_ext_prefix(resolved.native());
+    return format_strm_target_from_normalized(resolved, rootNorm, parentNorm);
 }
 
 inline bool create_symlink_unscoped(
@@ -586,27 +540,19 @@ inline void add_roots_from_key(HKEY parent, wchar_t const* subkey, std::vector<f
     if (RegOpenKeyExW(parent, subkey, 0, KEY_READ, &h) != ERROR_SUCCESS) return;
     wchar_t retired[16]{};
     DWORD rbytes = sizeof(retired);
-    const bool isRetired =
-        RegGetValueW(h, nullptr, L"WorkspaceRetiredV1", RRF_RT_REG_SZ, nullptr, retired, &rbytes) == ERROR_SUCCESS &&
-        wcscmp(retired, L"1") == 0;
+    const bool isRetired = profile_is_retired(
+        RegGetValueW(h, nullptr, L"WorkspaceRetiredV1", RRF_RT_REG_SZ, nullptr, retired, &rbytes) == ERROR_SUCCESS,
+        retired);
     if (!isRetired) {
-        for (wchar_t const* valName : { L"Root", L"RegisteredRoot" }) {
+        for (wchar_t const* valName : kProfileRootValueNames) {
             wchar_t val[MAX_PATH * 2]{};
             DWORD bytes = sizeof(val);
-            if (RegGetValueW(h, nullptr, valName, RRF_RT_REG_SZ, nullptr, val, &bytes) == ERROR_SUCCESS && val[0]) {
-                std::error_code ec;
-                fs::path p(val);
-                if (!fs::is_directory(p, ec)) continue;
-                auto norm = lower_w(to_forward(p.lexically_normal().wstring()));
-                while (norm.size() > 3 && norm.back() == L'/') norm.pop_back();
-                bool dup = false;
-                for (auto const& existing : roots) {
-                    auto en = lower_w(to_forward(existing.lexically_normal().wstring()));
-                    while (en.size() > 3 && en.back() == L'/') en.pop_back();
-                    if (en == norm) { dup = true; break; }
-                }
-                if (!dup) roots.push_back(std::move(p));
-            }
+            append_profile_root(roots,
+                RegGetValueW(h, nullptr, valName, RRF_RT_REG_SZ, nullptr, val, &bytes) == ERROR_SUCCESS,
+                val, [](fs::path const& p) {
+                    std::error_code ec;
+                    return fs::is_directory(p, ec);
+                });
         }
     }
     RegCloseKey(h);
@@ -628,26 +574,6 @@ inline std::vector<fs::path> discover_sync_roots() {
         RegCloseKey(profiles);
     }
     return roots;
-}
-
-inline fs::path find_containing_sync_root(fs::path const& candidate, std::vector<fs::path> const& roots) {
-    auto cStr = to_forward(candidate.lexically_normal().wstring());
-    for (auto const& r : roots) {
-        std::wstring rest;
-        if (same_prefix_ci(cStr, to_forward(r.lexically_normal().wstring()), &rest) && !rest.empty())
-            return r;
-    }
-    return {};
-}
-
-inline fs::path default_dialog_folder(fs::path const& sourcePath, std::vector<fs::path> const& roots) {
-    if (!roots.empty()) {
-        if (!find_containing_sync_root(sourcePath, roots).empty()) {
-            return sourcePath.parent_path();
-        }
-        return roots.front();
-    }
-    return sourcePath.parent_path();
 }
 
 // Entry point for `--shell-create-entity-link` and `--shell-create-symlink`.
