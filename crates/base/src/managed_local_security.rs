@@ -1647,15 +1647,74 @@
   #[test]
   fn native_private_replacement_nested_auto_inherited_acl_restores_exact_descriptor()->Result<()>{
    use std::io::{Read,Write};
-   use windows_sys::Win32::Security::SE_DACL_AUTO_INHERITED;
-   let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?.join("workspace").join("Root");
-   fs::create_dir_all(&root)?;
+   use windows_sys::Win32::{
+    Security::{Authorization::SetSecurityInfo,INHERITED_ACE,PROTECTED_DACL_SECURITY_INFORMATION,SE_DACL_AUTO_INHERITED},
+    Storage::FileSystem::{WRITE_DAC,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE},
+   };
+   let temp=tempfile::tempdir()?;
+   let workspace=temp.path().canonicalize()?.join("workspace");
+   let root=workspace.join("Root");
+   // Control the inheritable DACL of a newly created fixture parent instead
+   // of trusting the hosted runner's ambient TEMP descriptor.
+   let user=sid_string()?;
+   let sddl:Vec<u16>=format!("O:{user}D:P(A;OICI;FA;;;{user})").encode_utf16().chain(Some(0)).collect();
+   unsafe {
+    let mut sd=null_mut();
+    ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"fixture parent ACL unavailable");
+    let _descriptor=Local(sd);
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    ensure!(CreateDirectoryW(wide(&workspace).as_ptr(),&attrs)!=0,"fixture parent create failed");
+   }
+   fs::create_dir(&root)?;
    let target=root.join("original");let stage=root.join("candidate");let old_path=root.join("retained");
-   fixture_write_owned_file(&target,b"owned inherited predecessor")?;
+   {
+    let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&target)?;
+    file.write_all(b"owned inherited predecessor")?;
+    file.sync_all()?;
+   }
+   // Normal file creation can inherit ACEs without setting AUTO_INHERITED.
+   // Reapply the exact parent DACL to this new owned tree using Windows'
+   // standard propagation, never manufacture the AI or inherited flags.
+   {
+    ordinary(&workspace,true)?;local_ntfs(&workspace)?;
+    let parent=fs::OpenOptions::new().access_mode(READ_CONTROL|WRITE_DAC|FILE_READ_ATTRIBUTES)
+     .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(&workspace)?;
+    handle_identity(&parent,&workspace,true)?;
+    unsafe {
+     let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());
+     let err=GetSecurityInfo(parent.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);
+     let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"fixture parent DACL unavailable");
+     let err=SetSecurityInfo(parent.as_raw_handle() as _,SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,null_mut(),null_mut(),acl,null_mut());
+     ensure!(err==0,"fixture parent DACL propagation failed");
+    }
+   }
    let original=open_move_locked(&target,false)?;
    let old_id=full_file_identity_handle(&original)?;let old_acl=acl_fingerprint_handle(&original)?;
    let expected_sddl=security_descriptor_sddl_handle(&original)?;
-   ensure!(dacl_control_handle(&original)?&SE_DACL_AUTO_INHERITED!=0,"fixture must positively exercise an AUTO_INHERITED original DACL");
+   let control=dacl_control_handle(&original)?;
+   ensure!(control&SE_DACL_AUTO_INHERITED!=0&&control&SE_DACL_PROTECTED==0,"fixture must positively exercise an unprotected AUTO_INHERITED original DACL");
+   let user=user_sid()?;
+   unsafe {
+    let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());
+    let err=GetSecurityInfo(original.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);
+    let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"fixture original DACL unavailable");
+    let count=(*acl).AceCount;ensure!(count>0&&count<=64,"fixture original DACL count invalid");
+    let mut inherited_user=false;
+    for index in 0..count {
+     let mut ace=null_mut();ensure!(GetAce(acl,index as u32,&mut ace)!=0&&!ace.is_null(),"fixture ACE unavailable");
+     let header=&*(ace as *const ACE_HEADER);
+     if header.AceType as u32==ACCESS_ALLOWED_ACE_TYPE&&header.AceFlags as u32&INHERITED_ACE!=0 {
+      ensure!(header.AceSize as usize>=size_of::<ACCESS_ALLOWED_ACE>(),"fixture inherited ACE truncated");
+      let allowed=&*(ace as *const ACCESS_ALLOWED_ACE);let sid=std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
+      ensure!(IsValidSid(sid)!=0&&GetLengthSid(sid) as usize+std::mem::offset_of!(ACCESS_ALLOWED_ACE,SidStart)<=header.AceSize as usize,"fixture inherited SID invalid");
+      inherited_user|=EqualSid(sid,user.sid)!=0;
+     }
+    }
+    ensure!(inherited_user,"fixture must have an actual inherited current-user allow ACE");
+   }
+   eprintln!("owned original DACL control={control:#06x}; current-user inherited allow ACE verified");
    let candidate=create_private_final_replacement_stage_io(&original,&target,&stage,&old_id,&old_acl)?;
    let new_id=full_file_identity_handle(&candidate)?;let private=acl_fingerprint_handle(&candidate)?;
    ensure!(acl_is_protected(&candidate)?&&private!=old_acl,"candidate must be private during body transfer");
