@@ -140,6 +140,7 @@ jobs:
       - run: python tests/test_crate_layers.py -v
       - run: python tests/test_workflow_calls.py -v
       - run: python tests/test_test_jobs.py -v
+      - run: node tests/with-test-times.mjs
       - run: python tests/test_package_release.py -v
       - run: python tests/test_release_transport.py -v
       - run: python tests/test_release_plan.py -v

@@ -134,15 +134,14 @@ function run() {
   const missing = wanted.tests.filter(name => name !== '*' && !named.includes(name));
   if (!chosen.size || missing.length) fail(`The archive has no such test program: ${missing.join(', ') || args.join(' ')}`);
   let failed = 0;
-  // Set by tests/gated-fixtures.ps1, which measures the time of every test.
-  const wrapper = process.env.CLOUDSYNC_TEST_RUNNER;
+  const runner = join(root, 'scripts/with-test-times.mjs');
   for (const program of chosen.values()) {
     const file = join(root, program.file);
     const source = relative(join(root, program.directory), join(root, program.source));
     console.error(`     Running ${program.kind === 'test' ? '' : 'unittests '}${source} (${relative(root, file)})`);
     const parameters = [...wanted.filter, ...wanted.libtest];
     const directory = join(root, program.directory);
-    const { status } = spawn(wrapper ? process.execPath : file, wrapper ? [wrapper, file, ...parameters] : parameters,
+    const { status } = spawn(process.execPath, [runner, file, ...parameters],
       { cwd: directory, env: { ...process.env, CARGO_MANIFEST_DIR: directory } });
     if (status === 0) continue;
     failed++;

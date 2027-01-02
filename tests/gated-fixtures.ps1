@@ -89,8 +89,15 @@ if ($Parts) {
     Write-Output "$($all.Count) library tests: $(($counts.Keys | ForEach-Object { "$_ $($counts[$_])" }) -join ', ')"
     exit 0
 }
+if ($Core -and $List) { return $skips }
+# scripts/with-test-times.mjs notices a test program that ends without all results.
+# The programs of another job always run through it.
+if (!$List -and !$env:CLOUDSYNC_TEST_PROGRAMS) {
+    $runner = Join-Path $PSScriptRoot '../scripts/with-test-times.mjs'
+    $target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+    [Environment]::SetEnvironmentVariable("CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUNNER", "node $runner")
+}
 if ($Core) {
-    if ($List) { return $skips }
     if ($IsWindows) { & "$PSScriptRoot/hosted-core-temp.ps1" }
     $filters = @(Get-CoreFilter $Core)
     # One failing binary must not hide the results of the others.
@@ -101,12 +108,6 @@ if ($Core) {
         # PowerShell on Unix expands a separate * to file names.
         'integration' { '--bins', '--examples', '--test=*' }
     })
-    $runner = Join-Path $PSScriptRoot '../scripts/with-test-times.mjs'
-    if ($env:CLOUDSYNC_TEST_PROGRAMS) { $env:CLOUDSYNC_TEST_RUNNER = $runner }
-    else {
-        $target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
-        [Environment]::SetEnvironmentVariable("CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUNNER", "node $runner")
-    }
     . "$PSScriptRoot/core-test-count.ps1"
     $counts = New-CoreTestCounts
     $times = [Collections.Generic.List[object]]::new()
