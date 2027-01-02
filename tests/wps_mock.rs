@@ -7174,7 +7174,7 @@ fn an_uncertain_upload_settles_only_when_its_exact_content_is_read_back(){
     // Reads on Windows for the two passes together; None means one or more.
     for (case,settles,reads) in [
         ("the exact upload",true,Some(1)),
-        ("the exact upload without a checksum",true,Some(2)),
+        ("the exact upload without a checksum",true,Some(1)),
         ("other bytes under the same version",false,Some(0)),
         ("other bytes under the same version without a checksum",false,None),
         ("a newer version of another client",false,Some(0)),
@@ -7186,6 +7186,29 @@ fn an_uncertain_upload_settles_only_when_its_exact_content_is_read_back(){
         h.write_local(path,DATA);
         sync.sync(false).expect_err("the result must be uncertain");drop(sync);
         let commit=h.server.commits().pop().unwrap();
+        // A raw checksumless positive result has the original stored protocol
+        // digest as authority. Read the actual state.db receipt, not just the
+        // derived baseline that could otherwise make a skipped GET look valid.
+        let durable=||{
+            let index=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let op:String=index.query_row("SELECT id FROM wps_upload_revision WHERE path=?1",[path],|r|r.get(0)).unwrap();
+            let state=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            state.query_row("SELECT phase,source,outcome,verified,projection FROM transfer_intent WHERE op=?1",[&op],|r|
+                Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Option<Vec<u8>>>(3)?,r.get::<_,Option<String>>(4)?))).unwrap()
+        };
+        let prior=if cfg!(windows)&&case=="the exact upload without a checksum"{
+            let row=durable();
+            assert_eq!(row.0,2,"original positive response, not inferred from bytes");
+            assert!(row.3.is_none()&&row.4.is_none());
+            let outcome:Value=serde_json::from_slice(&row.2).unwrap();
+            assert_eq!(outcome["kind"],"positive-response");
+            assert_eq!(outcome["file_id"],commit.id);
+            assert_eq!(outcome["version"],commit.fver);
+            assert_eq!(outcome["size"],DATA.len());
+            assert_eq!(outcome["stored_sha1"],sha1_hex(DATA));
+            assert_eq!(outcome["codec"],"plain");
+            Some(row)
+        }else{None};
         {
             let mut st=state_lock(&h.server.state);
             st.receipt_interrupted_fault=false;
@@ -7224,6 +7247,35 @@ fn an_uncertain_upload_settles_only_when_its_exact_content_is_read_back(){
         assert_eq!(now,if sent==1{Some((commit.fver+1,local.to_vec()))}else{cloud},"{case}");
         assert!(local_files(&h.root).keys().all(|p|p==path||!p.contains("receipt")),"{case}: no duplicate");
         assert!(h.server.protocol_errors().is_empty(),"{case}: {:?}",h.server.protocol_errors());
+        if let Some(prior)=prior{
+            assert_eq!(&h.server.blob_downloads()[blobs..],&[commit.id],"single complete exact-object readback");
+            let row=durable();
+            assert_eq!(row.0,5,"durable Projected receipt");
+            assert_eq!(row.1,prior.1,"original source must not change");
+            assert_eq!(row.2,prior.2,"original positive response must not change");
+            assert!(row.4.is_some());
+            let verification:Value=serde_json::from_slice(row.3.as_ref().unwrap()).unwrap();
+            assert_eq!(verification["kind"],"historical-exact-original-confirmed");
+            assert_eq!(verification["file_id"],commit.id);
+            assert_eq!(verification["version"],commit.fver);
+            assert_eq!(verification["group"],GROUP_ID);
+            assert_eq!(verification["parent"],ROOT_ID);
+            assert_eq!(verification["name"],name);
+            assert_eq!(verification["size"],DATA.len());
+            assert_eq!(verification["stored_sha1"],sha1_hex(DATA));
+            let b3=blake3::hash(DATA).to_hex().to_string();
+            assert_eq!(verification["logical_b3"],b3);
+            assert_eq!(verification["stored_b3"],b3);
+            drop(db);
+            drop(reopened);
+            let mut restart=h.open_upload();
+            sync_ok(&h,&mut restart);
+            assert_eq!(durable(),row,"reopen preserves exact source/receipt/projection bytes");
+            assert_eq!(&h.server.blob_downloads()[blobs..],&[commit.id],"verified receipt must not read the body again");
+            assert_eq!((h.server.commits().len(),h.server.commit_bodies().len(),h.server.delete_requests().len()),(commits,bodies,deletes));
+            assert_eq!(h.read_local(path),DATA);
+            assert!(h.server.protocol_errors().is_empty());
+        }
     }
 }
 #[cfg(feature="owned-wps-loopback-fixture")]
