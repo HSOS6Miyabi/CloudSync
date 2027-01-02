@@ -6,6 +6,12 @@ use std::{fs::File,path::{Path,PathBuf},sync::{Arc,Mutex}};
 use crate::managed_local_security as security;
 const RESERVED:i64=0;const CREATED:i64=1;const SEALED:i64=2;const ARMED:i64=3;const COMMITTED:i64=4;const ABANDONED:i64=5;const CLEANUP_ARMED:i64=6;
 pub(crate) struct RawJournal{conn:Mutex<Connection>,scope:String,root:PathBuf,root_id:String}
+pub(crate) struct ConfirmedIngress{native:String,source:cloudsync_transfer_io::source::StableSource}
+impl ConfirmedIngress{
+ pub(crate) fn native(&self)->&str{&self.native}
+ pub(crate) fn legacy_file_key(&self)->&str{self.source.legacy_file_key()}
+ pub(crate) fn verify(&self)->Result<()>{self.source.verify_unchanged()?;Ok(())}
+}
 pub(crate) struct CreatedReceipt{stage_relative:String,native:String,root_full:String,parent_full:String,acl:String}
 impl CreatedReceipt{pub(crate) fn native(&self)->&str{&self.native}}
 /// Constructed solely by an exact durable scope/held inode requalification.
@@ -496,6 +502,39 @@ impl RawJournal{
     ensure!(exact==relative,"replacement candidate path spelling differs");native
    };let path=crate::remote_store::local_path(&self.root,relative)?;if !present(&path)?{return Ok(false)}
    self.verify_root(&self.root)?;Ok(same_native(&open_attributes(&path)?,&native)?)
+ }
+ /// Exact single create-only terminal readback in a caller-authenticated
+ /// operation scope. A missing row permits no adoption of an existing target.
+ /// Mounted/transform successors and unknown rows are separate actors.
+ pub(crate) fn inspect_single_publication(&self,root:&Path,target:&str,len:u64,b3:&str)->Result<Option<ConfirmedIngress>>{
+  self.verify_root(root)?;
+  ensure!(crate::model::valid_hash(b3),"ingress expected content digest invalid");
+  struct TerminalRow{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool,mount_pristine:bool}
+  let rows={let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+   let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,(mount_current=0 AND mount_logical IS NULL AND mount_recipe IS NULL AND mount_replacement_op IS NULL AND mount_replacement_b3 IS NULL AND mount_prior_native IS NULL AND mount_prior_op IS NULL AND mount_final_native IS NULL AND mount_final_len IS NULL AND mount_final_b3 IS NULL AND mount_final_codec IS NULL AND mount_result_receipt IS NULL AND mount_projection IS NULL AND mount_prepared_codec IS NULL AND mount_prepared_native IS NULL AND mount_prepared_len IS NULL AND mount_prepared_b3 IS NULL AND mount_prepared_stage IS NULL AND mount_prepared_guard IS NULL AND mount_quarantine_stage IS NULL AND mount_quarantine_guard IS NULL) FROM local_ingress_intent WHERE scope=?1 LIMIT 2")?;
+   let rows=q.query_map([&self.scope],|r|Ok(TerminalRow{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?,mount_pristine:r.get(11)?}))?;
+   rows.collect::<rusqlite::Result<Vec<_>>>()?};
+  let path=crate::remote_store::local_path(&self.root,target)?;
+  let Some(row)=rows.first() else{ensure!(!present(&path)?,"ingress target occupied without exact receipt");return Ok(None)};
+  ensure!(rows.len()==1&&row.phase==COMMITTED&&row.root_id==self.root_id&&row.target==target&&row.len==Some(len)&&row.b3.as_deref()==Some(b3)&&row.successor.is_none()&&!row.retained_mount_source&&row.mount_pristine,"ingress scope has no exact single terminal create-only publication; HOLD");
+  let native=row.native.as_deref().context("ingress terminal native receipt absent")?;
+  let ownership=self.owned_receipt(&row.op,native,&row.stage)?;
+  let stage=crate::remote_store::local_path(&self.root,&row.stage)?;
+  ensure!(stage.parent()==path.parent()&&!present(&stage)?,"ingress terminal stage namespace differs");
+  let (_,parents)=crate::remote_store::direct_local_path_lease(&self.root,target)?.context("ingress terminal parent absent")?;
+  let(root_full,parent_full)=self.held_directory_ids(&path,&parents)?;
+  ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full&&crate::model::ordinary_handle_identity(parents.last().context("ingress terminal held parent")?,true)?==row.parent_id,"ingress terminal parent changed");
+  let source=cloudsync_transfer_io::source::StableSource::open(&path)?;
+  let file=source.open_reader()?;
+  ensure!(same_native(&file,native)?&&security::acl_fingerprint_handle(&file)?==ownership.acl,"ingress terminal target is a different native instance or ACL");
+  security::locked_path_matches(&file,&path)?;
+  drop(parents);
+  source.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(len,blake3::Hash::from_hex(b3)?))?;
+  let (_,parents)=crate::remote_store::direct_local_path_lease(&self.root,target)?.context("ingress terminal parent changed after content verification")?;
+  let(root_full,parent_full)=self.held_directory_ids(&path,&parents)?;
+  ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full&&security::acl_fingerprint_handle(&file)?==ownership.acl&&!present(&stage)?,"ingress terminal owner or stage changed");
+  source.verify_unchanged()?;security::locked_path_matches(&file,&path)?;
+  Ok(Some(ConfirmedIngress{native:native.to_owned(),source}))
  }
  fn recover(&self)->Result<()>{
   let rows=(||->Result<Vec<Row>>{let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,mount_replacement_op FROM local_ingress_intent WHERE scope=?1 AND phase NOT IN(4,5) ORDER BY successor IS NOT NULL,op")?;let it=q.query_map([&self.scope],|r|Ok(Row{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?,replacement:r.get(11)?}))?;Ok(it.collect::<rusqlite::Result<_>>()?)})();
