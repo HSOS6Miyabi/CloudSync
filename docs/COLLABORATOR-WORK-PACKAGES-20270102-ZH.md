@@ -674,7 +674,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 | OUT-21 | P0 | Serve 远端 S3 转换单程上传与公共 multipart 持久权威 | OPEN | 慢任务 A；Local fresh crypt-only 6c681aaa 实测不代表远端；Native 条件发布与未知完成待实现/资格。 `37be6010` 既有 Store/Direct W29 controlled S3 baseline 实测1/1（2.97s; 5 MiB/5 MiB+1 multipart 边界、Complete 内嵌200错误/409冲突保留 PENDING 与原基线），并有脱敏 wire 回执；仅复用旧基线，新 Serve Native transport/typed MPU 持久权威仍 OPEN，不得替代完整资格。 |
 | OUT-22 | P0 | Serve 非 S3 远端及公共 split/pack 路径去除额外全文件暂存 | PARTIAL | 公共 Direct Zstd Split V2 明确资格子范围已验：`0eb7b850` 单阶段真实6/6（两项512 MiB）；`482c4270` / `30eccdc1` 下游真实3/3（512 MiB、67成员重放、0本地part文件）及实际 owned Moto S3 回环11次PUT census无额外part、官方rclone独立明文和冷态只读通过，仅资格路径、非普通Direct/真实供应商或跨对象原子快照。慢任务B的Serve非S3远端、其他split/pack路径与供应商资格仍未闭合，保持OPEN/HOLD，不重复以上已验子范围。 `2c564c16` Windows raw Legacy Local VFS 已真实3/3：overwrite 标志但目标不存在时唯一接收/最终 inode；已存在512 MiB 目标保原身份、ACL、B3，且请求体不轮询；真实 alias/race/4 类磁盘故障及进程重启保护。existing overwrite 仍 HOLD；非真实 mount、Unix 或远端。 |
 | OUT-23 | P1 | Linux mini monitor 挂载生命周期、按需水合停机保护和真实隔离原型 | PARTIAL | `9ae8739d`（Windows x64 合成状态机与协议原型 `linux_mount_monitor` 10/10 + `platform::tests` 2/2 + `rustfmt` 通过；零 Windows 热路径开销；真实 Linux 内核 `fanotify` UAPI / mount namespace 实测待对应主机 `HOLD`） |
-| OUT-24 | P0 | 跨驱动尚未闭合的全文件复制及重复摘要真实审计与共享修正 | OPEN | 慢任务 H 第二部分；不重复已实测修复或在途 P0 源码，逐条生产路径+实际512证据。 已闭合部分本地范围：`c43e5074` Serve strict 默认单程压缩 SDK4/4、当前 Serve crate 5/5（真实512 MiB 单 inode；保留旧3个实际失败并纠正解码）；`b6868fc0` 本地仅压缩路径6/6，含真实 512 MiB 压缩及 raw fallback 单 inode，各约15秒。仅 >256 MiB 合法 single-object 及现有明确本地资格，小文件 pair、其他 remote/组合仍 HOLD；不关闭 OUT-21/22 或 OUT-24 全范围。 `2c564c16` raw Legacy Windows Local VFS 实际3/3（既有512 MiB 目标 body 未轮询且原 inode/ACL/B3 保持；fresh 单接收/最终 inode；alias/race、4类磁盘故障、真实重启），仅 absent target 合格，existing overwrite HOLD，非真实 mount/Unix/remote。独立 `0ec6285c` WPS saved-seed 本地6/6（身份/投影/单目标 admission、no-clobber、私有 archive、foreign拒绝）；upload 前置 gate 明确 HOLD，旧 archive copy 非 no-copy 证明。 |
+| OUT-24 | P0 | 跨驱动尚未闭合的全文件复制及重复摘要真实审计与共享修正 | PARTIAL | 慢任务 H 第二部分；不重复已实测修复或在途 P0 源码，逐条生产路径+实际512证据。 已闭合部分本地范围：`c43e5074` Serve strict 默认单程压缩 SDK4/4、当前 Serve crate 5/5（真实512 MiB 单 inode；保留旧3个实际失败并纠正解码）；`b6868fc0` 本地仅压缩路径6/6，含真实 512 MiB 压缩及 raw fallback 单 inode，各约15秒。仅 >256 MiB 合法 single-object 及现有明确本地资格，小文件 pair、其他 remote/组合仍 HOLD；不关闭 OUT-21/22 或 OUT-24 全范围。 `2c564c16` raw Legacy Windows Local VFS 实际3/3（既有512 MiB 目标 body 未轮询且原 inode/ACL/B3 保持；fresh 单接收/最终 inode；alias/race、4类磁盘故障、真实重启），仅 absent target 合格，existing overwrite HOLD，非真实 mount/Unix/remote。独立 `0ec6285c` WPS saved-seed 本地6/6（身份/投影/单目标 admission、no-clobber、私有 archive、foreign拒绝）；upload 前置 gate 明确 HOLD，旧 archive copy 非 no-copy 证明。 Seat H `35aa0b80`（合并 `8cd33a37`，语义保留 `origin/main` 的 `close()`+`NotFound` 校验）修复 `streaming_object.rs` 解码多层中间临时文件/sidecar 重复哈希与 `transform_streaming_large.rs` 回退双倍峰值；复验 `wps365-sdk transform::` 61/61、`streaming_object` 3/3、512 MiB census `live_files=1, reads=1`；剩余 `serve/backend.rs:308`、`direct_bidirectional.rs:1747/1772`、`wps` `snapshot_local` 及 VFS raw `O_TRUNC` 由 Seats I/J/K/L 推进。 |
 
 ### OUT-23 完成记录（2027-01-02，PARTIAL）
 - ID / status / date / 开发者：`OUT-23` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Seat D Neon，主线合入 `6f149520`）
@@ -716,3 +716,19 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `cloudsync-server --lib replacement` → exit `0`（4 passed; 0 failed; 0 ignored，`0.85s`）
   - 既有失败记录（未改动）：`server::independent_upload_publish_fault_windows_retain_original_and_refuse_replay` 在 `crates/server/src/server.rs:2511:69` 报 `NotFound`（`fs::metadata(&original)`），待单独排查。
 - `HOLD`：真实 Linux / macOS 内核运行与 512 MiB 实测须在对应授权主机执行 `sh scripts/verify-unix-native.sh`。
+
+### Seat H `OUT-10` P6 非 S3 矩阵 & `OUT-24` 无复制/重复摘要审计（2027-01-02，PARTIAL）
+- ID / status / date / 开发者：`OUT-10` P6 非 S3、`OUT-24` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Seat H Neon）
+- 提交 SHA：`35aa0b80`（`OUT-24` 共享层三处修复）、`f650a64b`（`OUT-10` Local+WebDAV+FTP loopback 矩阵，主线合入 `8cd33a37`）；另补齐 `origin/main` 拆分遗留的 `crates/formats/Cargo.toml` dev-dep `reqwest` `blocking` feature，并将 `sdk/rust/src/transform_streaming_large.rs` 语义合并为 `if let Some(old_stage) = stage.take()` + `close()` + `NotFound` 确认后再分配 `raw`。
+- 合并后复验（Windows x64，`--target-dir target/slow-h-p6-out24`）：
+  - `wps365-sdk --lib transform::` → exit `0`（61 passed; 0 failed; 1 ignored，`7.26s`）
+  - `cloudsync-formats --lib streaming_object` → exit `0`（3 passed; 0 failed; 1 ignored，`1.40s`）
+  - `cargo test --locked --test p6_direct_pack_split_acceptance p6_direct_non_s3_owned_loopback_matrix_local_webdav_ftp` → exit `0`（1 passed; 0 failed，`3.22s`，`local=PASS webdav=PASS ftp=PASS(port=60996,cmds=374) sftp=HOLD(no_in_process_ssh_server_crate)`）
+  - 独立 512 MiB census（Seat H，`35aa0b80`）：`streaming_object_decode_512m_census_zero_intermediate_copies_and_exact_digests` → exit `0`（`147.37s`，Raw/Crypt fallback 与 direct 均 `live_files=1, reads=1, blake3=da387339...`）。
+- `HOLD`：SFTP P6 缺乏进程内 SSH/SFTP 服务端 dev-dep（`russh`/`russh-sftp`），未触碰主机 `sshd` 或真实 `USERNAME`；剩余 `OUT-24` 条目（`serve/backend.rs:308`、`direct_bidirectional.rs:1747/1772`、`wps` `snapshot_local`）由 Seats J/K/L 独立推进。
+
+### Seat M `OUT-09` & Fluent 主题 C++20 独立资格（2027-01-02，基线 `5f7c33fa`）
+- 执行者：Antigravity Gemini（Seat M Helium，纯验证无源码改动，VS 18 x64 `cl.exe` `/std:c++20 /EHsc /utf-8 /W4 /WX /UNDEBUG /arch:AVX2 /O2`）。
+- 已通过（4/4）：`CloudSyncR27WorkspaceOptionsTest`（`0.04s`）、`CloudSyncDualCapacityViewTest`（`0.03s`）、`CloudSyncCloudDriveConfigTest`（453/453，`0.12s`）、`CloudSyncOdGdUiUxAuditTest`（`0.15s`）全 exit `0`。
+- 检出 1 处静态误报：`tests/windows-theme-colors.ps1 -IncludeDeferred` 命中 `windows/theme_brush_real_ui_fixture.h:77`（`->Windows::UI::Color{` lambda 返回类型触发 `\bColor\s*\{` 正则），其余文件 0 违规。
+- `HOLD`：完整 WinUI `--smoke-theme-brushes-only` 运行与真实桌面 Light/Dark 像素截图待授权交互式桌面会话。

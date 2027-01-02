@@ -323,19 +323,18 @@ fn encode_large_inner<R: Read + Seek>(
         }
     } else {
         if mode != CompressModeV2::Off {
-            // Drop the discarded compressed stage before allocating the raw
-            // fallback file so peak temporary disk usage never doubles.
-            drop(stage.take());
             // The compressed attempt is private and may be an incomplete
             // unrepresentable prefix. Rewind, re-read and verify the entire
             // logical source before publishing the independent raw stage.
             // Release the entire compressed attempt before allocating any
             // raw fallback. A failed/unknown cleanup cannot authorize another
             // full payload object in this private staging namespace.
-            let prior=stage.path().to_owned();
-            stage.close().context("discard compressed attempt before raw fallback")?;
-            ensure!(std::fs::symlink_metadata(&prior).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
-                "compressed attempt cleanup not confirmed; raw fallback held");
+            if let Some(old_stage) = stage.take() {
+                let prior = old_stage.path().to_owned();
+                old_stage.close().context("discard compressed attempt before raw fallback")?;
+                ensure!(std::fs::symlink_metadata(&prior).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+                    "compressed attempt cleanup not confirmed; raw fallback held");
+            }
             source.seek(SeekFrom::Start(0))?;
             let raw = tempfile::NamedTempFile::new_in(stage_dir)?;
             let mut fresh = InputDigest::with_pin(&mut source, len, pin);
