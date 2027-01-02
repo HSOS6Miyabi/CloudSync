@@ -68,8 +68,8 @@ impl EmptyCollection{
     // commits its durable intent. No MOVE is sent by this method.
     pub(super) async fn prepare_direct_move(&self,stage:&str,target:&str,overwrite:bool)->Result<PreparedDirectMove>{
         checked_relative(stage)?;checked_relative(target)?;
-        let (sp,leaf)=stage.rsplit_once('/').context("missing Direct stage parent")?;
-        let (tp,_)=target.rsplit_once('/').context("missing Direct target parent")?;
+        let (sp,leaf)=stage.rsplit_once('/').unwrap_or(("",stage));
+        let (tp,_)=target.rsplit_once('/').unwrap_or(("",target));
         let suffix=leaf.strip_prefix(".cloudsync-upload-").context("invalid Direct stage name")?;
         ensure!(stage!=target&&sp==tp&&suffix.len()==32&&suffix.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"invalid Direct WebDAV MOVE scope");
         let url=|path:&str|->Result<reqwest013::Url>{let mut u=self.base.clone();{let mut parts=u.path_segments_mut().map_err(|_|anyhow::anyhow!("invalid Direct WebDAV base"))?;parts.pop_if_empty();for part in path.split('/'){parts.push(part);}}Ok(u)};

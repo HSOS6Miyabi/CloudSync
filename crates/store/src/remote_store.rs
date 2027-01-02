@@ -275,6 +275,11 @@ const S3_USAGE_DEFAULT_TIMEOUT:Duration=Duration::from_secs(15);
 #[doc(hidden)] pub struct DirectWebdavPublished{
     pub stamp:Stat,target:String,digest:String,strong_etag:Option<String>,
 }
+impl DirectWebdavPublished{
+    #[doc(hidden)] pub fn target(&self)->&str{&self.target}
+    #[doc(hidden)] pub fn digest(&self)->&str{&self.digest}
+    #[doc(hidden)] pub fn strong_etag(&self)->Option<&str>{self.strong_etag.as_deref()}
+}
 /// Exact single-PUT body already consumed and checked against the scan.
 /// Private fields ensure the same verified buffer, held source, target and
 /// operator are used for dispatch; no reopened file or second content pass.
@@ -2286,6 +2291,124 @@ impl Store{
             _=>Unsupported,
         }
     }
+    /// Static-dispatch upload capability descriptor for shared Serve/Direct/VFS
+    /// policy gates (OUT-22). Reports factual provider primitives without
+    /// fabricating conditional rename or unbounded streaming support.
+    #[doc(hidden)] pub fn upload_capabilities(&self)->cloudsync_base::storage_capability::ProviderUploadCapabilities{
+        use cloudsync_base::storage_capability::{
+            ConditionalPublishAuthority as Auth, ProviderUploadCapabilities as Caps,
+            UploadLengthRequirement as Len, UploadMultipartCapability as Mp,
+        };
+        match self{
+            Self::Local(_)=>Caps{
+                provider:"local",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:cfg!(windows),
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ChunkedOrUnknownSupported,
+                multipart:Mp::BoundedSinglePassPut,
+                conditional_create:if cfg!(windows){Auth::QualifiedAtomicCreate}else{Auth::HoldUnprovable("Unix native local ingress requires platform qualification; HOLD")},
+                conditional_replace:Auth::HoldUnprovable("conditional local replace requires native identity CAS"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:true,
+                notes:"Local single-inode stage + atomic publish; reusable source streams directly without extra copy",
+            },
+            Self::Remote{op,webdav_empty,..} if op.info().scheme()=="webdav"=>{
+                let qualified=webdav_empty.is_some()&&op.info().capability().rename;
+                Caps{
+                    provider:"webdav",
+                    reusable_source_no_spool:qualified,
+                    one_shot_known_length_crypt_only:qualified,
+                    one_shot_unknown_length_compress:false,
+                    length_requirement:Len::ExactLengthRequired,
+                    multipart:if qualified{Mp::BoundedSinglePassPut}else{Mp::Unsupported},
+                    conditional_create:if qualified{Auth::QualifiedAtomicCreate}else{Auth::HoldUnprovable("WebDAV authenticated staging/MOVE unavailable; HOLD")},
+                    conditional_replace:Auth::HoldUnprovable("WebDAV conditional overwrite requires separately qualified If-Match authority; HOLD"),
+                    requires_protocol_legacy_hash:false,
+                    direct_wire_qualified:qualified,
+                    notes:"WebDAV known-length single-pass PUT (If-None-Match: *) + readback + durable intent + MOVE Overwrite: F; unknown-length compression gated on verified server chunked/safe publish",
+                }
+            }
+            Self::Remote{op,multipart,..} if op.info().scheme()=="s3"=>Caps{
+                provider:"s3",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:if multipart.is_some(){Mp::NativeMultipart}else{Mp::BoundedSinglePassPut},
+                conditional_create:Auth::HoldUnprovable("S3 conditional create requires runtime endpoint qualification (supports_direct_s3_conditional_publish)"),
+                conditional_replace:Auth::HoldUnprovable("S3 conditional replace requires runtime endpoint qualification (supports_direct_s3_conditional_publish)"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:true,
+                notes:"S3 native multipart / single PUT; conditional authority requires per-endpoint runtime probe",
+            },
+            Self::Ftp(_)=>Caps{
+                provider:"ftp",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ChunkedOrUnknownSupported,
+                multipart:Mp::BoundedSinglePassPut,
+                conditional_create:Auth::HoldUnprovable("FTP conditional/no-clobber/receipt unprovable; refuse fake rename success"),
+                conditional_replace:Auth::HoldUnprovable("FTP conditional replace/receipt unprovable; refuse fake rename success"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:true,
+                notes:"FTP Direct wire stages + readback; conditional/no-clobber Serve publication is explicit HOLD",
+            },
+            Self::Sftp(_)=>Caps{
+                provider:"sftp",
+                reusable_source_no_spool:false,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ChunkedOrUnknownSupported,
+                multipart:Mp::BoundedSinglePassPut,
+                conditional_create:Auth::HoldUnprovable("SFTP generic conditional/no-clobber/receipt unprovable on Serve route; refuse fake rename success"),
+                conditional_replace:Auth::HoldUnprovable("SFTP generic conditional replace/receipt unprovable on Serve route; refuse fake rename success"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:false,
+                notes:"SFTP Direct uses sftp_owned_stage/create/replace; prepared wire and generic conditional Serve rename are explicit HOLD",
+            },
+            Self::OneDrive(_)=>Caps{
+                provider:"onedrive",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:Mp::PerPartMemoryChunks,
+                conditional_create:Auth::HoldUnprovable("OneDrive per-part memory chunks and conditional CAS unqualified for unbounded Serve streaming"),
+                conditional_replace:Auth::HoldUnprovable("OneDrive conditional replace unqualified for unbounded Serve streaming"),
+                requires_protocol_legacy_hash:true,
+                direct_wire_qualified:false,
+                notes:"OneDrive QuickXorHash only where protocol-required; per-part chunks are bounded memory",
+            },
+            Self::GoogleDrive(_)=>Caps{
+                provider:"google_drive",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:Mp::PerPartMemoryChunks,
+                conditional_create:Auth::HoldUnprovable("Google Drive per-part memory chunks and conditional CAS unqualified for unbounded Serve streaming"),
+                conditional_replace:Auth::HoldUnprovable("Google Drive conditional replace unqualified for unbounded Serve streaming"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:false,
+                notes:"Google Drive per-part chunks are bounded memory; internal BLAKE3 default",
+            },
+            Self::Remote{..}=>Caps{
+                provider:"remote_other",
+                reusable_source_no_spool:false,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:Mp::Unsupported,
+                conditional_create:Auth::HoldUnprovable("remote backend conditional create unqualified; HOLD"),
+                conditional_replace:Auth::HoldUnprovable("remote backend conditional replace unqualified; HOLD"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:false,
+                notes:"Unqualified remote backend; HOLD",
+            },
+        }
+    }
     #[doc(hidden)] pub fn serve_native_move(&self,from:&str,to:&str)->Result<bool>{
         checked_relative(from)?;
         checked_relative(to)?;
@@ -2394,6 +2517,75 @@ impl Store{
     #[doc(hidden)] pub fn direct_webdav_stage_wire(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
         expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool,wire:Box<dyn Read+Send>)->Result<DirectWebdavStage>{
         self.direct_webdav_stage_inner(p,source.path(),expected,overwrite,Some(source),Some(wire))
+    }
+    /// Single-pass async streaming stage PUT for known-length Serve routes
+    /// (e.g. crypt-only fresh create). Streams bounded chunks directly to a
+    /// unique `.cloudsync-upload-<32hex>` stage with exact `Content-Length`
+    /// and `If-None-Match: *`, returning `(stage_path, wire_blake3)` without
+    /// creating any local temporary file.
+    #[doc(hidden)] pub async fn serve_webdav_stage_stream(
+        &self,
+        target: &str,
+        wire_len: u64,
+        stream: impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+    ) -> Result<(String, String)> {
+        let Self::Remote { op, webdav_empty: Some(session), .. } = self else {
+            bail!("Serve WebDAV authenticated stage unavailable")
+        };
+        ensure!(op.info().scheme() == "webdav" && op.info().capability().rename, "Serve WebDAV MOVE unavailable");
+        checked_relative(target)?;
+        let stage = match target.rsplit_once('/') {
+            Some((parent, _)) => {
+                self.mkdir(parent)?;
+                format!("{parent}/.cloudsync-upload-{}", cloudsync_base::model::new_id())
+            }
+            None => format!(".cloudsync-upload-{}", cloudsync_base::model::new_id()),
+        };
+        match op.stat(&stage).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {},
+            Ok(_) => bail!("Serve WebDAV stage already exists; preserve stage"),
+            Err(e) => return Err(e.into()),
+        }
+        let digest = session.stage_async_stream_put(&stage, stream, wire_len).await?;
+        Ok((stage, digest))
+    }
+    /// Independent full readback of an already-staged WebDAV object followed
+    /// by preparing the single `MOVE` request (before durable intent arming).
+    #[doc(hidden)] pub fn serve_webdav_prepare_stage_move(
+        &self,
+        stage: &str,
+        target: &str,
+        expected: &cloudsync_base::ordinary_file::Identity,
+        overwrite: bool,
+    ) -> Result<DirectWebdavStage> {
+        let Self::Remote { op, runtime, webdav_empty: Some(session), .. } = self else {
+            bail!("Serve WebDAV authenticated stage unavailable")
+        };
+        ensure!(op.info().scheme() == "webdav" && op.info().capability().rename, "Serve WebDAV MOVE unavailable");
+        checked_relative(stage)?;
+        checked_relative(target)?;
+        let (verified, prepared) = cloudsync_transfer_io::wait_on(runtime, async {
+            let observed = remote_full_read::copy_observed(op, stage, expected.size, &mut std::io::sink()).await?;
+            ensure!(observed.digest == expected.digest, "Serve WebDAV staged readback differs; preserve stage");
+            let prior = match op.stat(target).await {
+                Ok(m) => serde_json::json!({"exists":true,"file":m.is_file(),"size":m.content_length(),"strong_etag":m.etag().filter(|tag|remote_full_read::strong_etag(tag))}),
+                Err(e) if e.kind() == ErrorKind::NotFound => serde_json::json!({"exists":false}),
+                Err(_) => serde_json::json!({"exists":null}),
+            };
+            let prepared = session.prepare_direct_move(stage, target, overwrite).await?;
+            Ok::<_, anyhow::Error>((
+                DirectWebdavMoveWitness {
+                    stage: stage.to_owned(),
+                    target: target.to_owned(),
+                    size: expected.size,
+                    digest: observed.digest,
+                    stage_strong_etag: observed.strong_etag,
+                    prior_observation: serde_json::to_string(&prior)?,
+                },
+                prepared,
+            ))
+        })?;
+        Ok(DirectWebdavStage { verified, prepared })
     }
     fn direct_webdav_stage_inner(&self,p:&str,source:&Path,expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool,
         held_source:Option<&cloudsync_base::upload_source::StableUploadSource>,wire:Option<Box<dyn Read+Send>>)->Result<DirectWebdavStage>{

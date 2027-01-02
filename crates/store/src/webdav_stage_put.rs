@@ -43,6 +43,15 @@ impl EmptyCollection {
         self.stage_put_stream(stage,stream,size).await
     }
 
+    pub(in crate::remote_store) async fn stage_async_stream_put(
+        &self,
+        stage: &str,
+        stream: impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+        size: u64,
+    ) -> Result<String> {
+        self.stage_put_stream(stage, stream, size).await
+    }
+
     pub(in crate::remote_store) async fn stage_wire_put(&self,stage:&str,reader:Box<dyn std::io::Read+Send>,size:u64)->Result<String>{
         let stream=futures_util::stream::try_unfold((reader,size),|(mut reader,remaining)|async move{
             if remaining==0{
@@ -90,23 +99,49 @@ impl EmptyCollection {
         let witness = Arc::new(Mutex::new(TransferWitness::default()));
         let observe = witness.clone();
         // ReaderStream provides bounded buffers; the Body is not cloneable
-        // or collected into memory. Never send more than declared length.
-        let body = stream.map(move |item| {
-            let bytes = item?;
-            let mut w = observe
-                .lock()
-                .map_err(|_| std::io::Error::other("WebDAV staging witness unavailable"))?;
-            w.bytes = w
-                .bytes
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| std::io::Error::other("WebDAV staged length overflow"))?;
-            if w.bytes > size {
-                return Err(std::io::Error::other(
-                    "WebDAV staged length exceeds declaration",
-                ));
+        // or collected into memory. Never send more than declared length, and
+        // emit an explicit stream error on premature EOF so HTTP/1.1 never
+        // stalls waiting for remaining Content-Length bytes.
+        let body = futures_util::stream::unfold((Box::pin(stream), observe, false), move |(mut inner, observe, done)| async move {
+            if done {
+                return None;
             }
-            w.hash.update(&bytes);
-            Ok::<_, std::io::Error>(bytes)
+            match inner.next().await {
+                Some(Ok(bytes)) => {
+                    let check = (|| -> std::io::Result<bytes::Bytes> {
+                        let mut w = observe
+                            .lock()
+                            .map_err(|_| std::io::Error::other("WebDAV staging witness unavailable"))?;
+                        w.bytes = w
+                            .bytes
+                            .checked_add(bytes.len() as u64)
+                            .ok_or_else(|| std::io::Error::other("WebDAV staged length overflow"))?;
+                        if w.bytes > size {
+                            return Err(std::io::Error::other(
+                                "WebDAV staged length exceeds declaration",
+                            ));
+                        }
+                        w.hash.update(&bytes);
+                        Ok(bytes)
+                    })();
+                    let failed = check.is_err();
+                    Some((check, (inner, observe, failed)))
+                }
+                Some(Err(e)) => Some((Err(e), (inner, observe, true))),
+                None => {
+                    let actual = observe.lock().map(|w| w.bytes).unwrap_or(0);
+                    if actual < size {
+                        Some((
+                            Err(std::io::Error::other(
+                                "WebDAV staged PUT stream truncated before Content-Length",
+                            )),
+                            (inner, observe, true),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+            }
         });
         let request = self
             .plan

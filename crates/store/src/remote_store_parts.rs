@@ -368,4 +368,15 @@ mod tests{
         assert_eq!(fs::read_dir(root.path())?.count(),1);
         Ok(())
     }
+    #[test]
+    fn store_upload_capabilities_classify_local_and_webdav_honestly()->Result<()>{
+        let root=tempfile::tempdir()?;
+        let local=Store::Local(root.path().canonicalize()?);
+        let lcap=local.upload_capabilities();
+        assert_eq!(lcap.provider,"local");
+        assert!(lcap.reusable_source_no_spool&&lcap.direct_wire_qualified&&!lcap.one_shot_unknown_length_compress);
+        assert_eq!(lcap.one_shot_known_length_crypt_only,cfg!(windows));
+        assert!(lcap.can_stream_one_shot_compress(None).is_err());
+        Ok(())
+    }
 }

@@ -837,6 +837,26 @@ impl Preprocessor {
         Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
     }
 
+    /// Only an unambiguous fresh WebDAV single-object crypt recipe with known
+    /// logical length can stream directly into a single WebDAV stage PUT
+    /// (`Content-Length: encrypted_size(len)`, `If-None-Match: *`) + readback +
+    /// durable intent + `MOVE Overwrite: F` without any local temp file.
+    pub(super) fn webdav_fresh_crypt_ingress_target(&self,store:&Store,full_path:&str)->Result<Option<String>>{
+        if !store.direct_webdav_supported()||!self.active()||
+            cloudsync_base::links::strm_logical_name(full_path).is_some()||
+            self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
+            self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
+        let rel=self.rel_path(full_path);
+        let eff=self.effective_for_rel(rel);
+        if rel.is_empty()||!eff.encrypt||eff.compress!=CompressModeV2::Off{return Ok(None)}
+        self.require_crypt()?;
+        ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
+            "fresh WebDAV crypt ingress destination occupied; existing objects preserved");
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
+        Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
+    }
+
     /// An orphan rclone metadata or compression object may not currently
     /// resolve as a logical file. Publishing `.bin` next to it could make
     /// that foreign representation resolve as our new file. Preserve it and
@@ -865,7 +885,6 @@ impl Preprocessor {
     /// namespace changes after the final check cannot be excluded by Serve's
     /// own publication mutex. An ambiguous result is an error, not authority
     /// to undo/overwrite a positively published native generation.
-    #[cfg(windows)]
     pub(super) fn verify_fresh_encoded_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64,encrypted:bool)->Result<Stat> {
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
         self.reject_fresh_pair_aliases(store,&parent,&leaf,Some(target))?;
@@ -875,7 +894,9 @@ impl Preprocessor {
             _=>bail!("published encoded object no longer resolves as the exact single physical target; preserve generation"),
         }
     }
-    #[cfg(windows)]
+    pub(super) fn verify_fresh_crypt_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64)->Result<()> {
+        self.verify_fresh_encoded_mapping(store,full_path,target,wire_len,true).map(|_|())
+    }
     pub(super) fn encode_fresh_crypt_ingress<R:Read,W:Write>(&self,mut input:R,output:W)->Result<u64>{
         // The Serve decoder unconditionally recognizes CSCOMP after crypt.
         // With compression disabled, don't publish a raw reserved envelope as
@@ -2410,6 +2431,9 @@ impl Preprocessor {
 
     /// Publish the parts so that no interrupted state can be read: the first
     /// part goes last, and an old first part is removed before anything else.
+    /// Bounded parts (`<= 16 MiB`) publish directly via `Store::publish_parts`
+    /// from the reusable source without creating per-part `NamedTempFile` copies
+    /// on disk; part 1 is re-read from offset 0 at the end (OUT-22).
     #[cfg(test)]
     fn write_split_file(
         &self,
@@ -2419,9 +2443,11 @@ impl Preprocessor {
         src: &Path,
         plain_len: u64,
     ) -> Result<Vec<String>> {
+        const BOUNDED_MEM_PART_MAX: u64 = 16 * 1024 * 1024;
         let part_size = self.0.split_part_bytes;
+        let use_bounded_mem = part_size <= BOUNDED_MEM_PART_MAX;
         let mut published = Vec::new();
-        let mut first = None;
+        let mut first_deferred: Option<(String, u64, Option<tempfile::NamedTempFile>)> = None;
         match self.0.split_mode {
             SplitMode::Off => unreachable!(),
             SplitMode::Rclone => {
@@ -2436,26 +2462,52 @@ impl Preprocessor {
                 let mut remaining_in_file = plain_len;
                 while remaining_in_file > 0 {
                     idx += 1;
-                    let part_tmp = tempfile::NamedTempFile::new()?;
-                    let mut output = Writer::new(part_tmp.as_file(), 0)?;
-                    let mut part_left = part_size.min(remaining_in_file);
-                    while part_left > 0 {
-                        let to_read = (buf.len() as u64).min(part_left) as usize;
-                        let n = f.read(&mut buf[..to_read])?;
-                        ensure!(n > 0, "unexpected EOF splitting file");
-                        digest.update(&buf[..n]);
-                        output.write_all(&buf[..n])?;
-                        part_left -= n as u64;
-                        remaining_in_file -= n as u64;
-                    }
-                    drop(output);
+                    let this_part_len = part_size.min(remaining_in_file);
                     let part_name = format!("{logical_leaf}{RCLONE_CHUNK_INFIX}{idx:03}");
                     let part_full = join_child(phys_parent, &part_name);
                     published.push(part_full.clone());
-                    if first.is_none() {
-                        first = Some((part_full, part_tmp));
+                    if use_bounded_mem {
+                        let mut part_bytes = if idx == 1 {
+                            Vec::new()
+                        } else {
+                            Vec::with_capacity(usize::try_from(this_part_len)?)
+                        };
+                        let mut part_left = this_part_len;
+                        while part_left > 0 {
+                            let to_read = (buf.len() as u64).min(part_left) as usize;
+                            let n = f.read(&mut buf[..to_read])?;
+                            ensure!(n > 0, "unexpected EOF splitting file");
+                            digest.update(&buf[..n]);
+                            if idx > 1 {
+                                part_bytes.extend_from_slice(&buf[..n]);
+                            }
+                            part_left -= n as u64;
+                            remaining_in_file -= n as u64;
+                        }
+                        if idx == 1 {
+                            first_deferred = Some((part_full, this_part_len, None));
+                        } else {
+                            store.publish_parts(&part_full, &[Bytes::from(part_bytes)])?;
+                        }
                     } else {
-                        store.publish(&part_full, part_tmp.path())?;
+                        let part_tmp = tempfile::NamedTempFile::new()?;
+                        let mut output = Writer::new(part_tmp.as_file(), 0)?;
+                        let mut part_left = this_part_len;
+                        while part_left > 0 {
+                            let to_read = (buf.len() as u64).min(part_left) as usize;
+                            let n = f.read(&mut buf[..to_read])?;
+                            ensure!(n > 0, "unexpected EOF splitting file");
+                            digest.update(&buf[..n]);
+                            output.write_all(&buf[..n])?;
+                            part_left -= n as u64;
+                            remaining_in_file -= n as u64;
+                        }
+                        drop(output);
+                        if idx == 1 {
+                            first_deferred = Some((part_full, this_part_len, Some(part_tmp)));
+                        } else {
+                            store.publish(&part_full, part_tmp.path())?;
+                        }
                     }
                 }
                 let meta = RcloneMetadata {
@@ -2483,24 +2535,49 @@ impl Preprocessor {
                 let mut idx: u32 = 0;
                 let mut remaining_in_file = plain_len;
                 while remaining_in_file > 0 {
-                    let part_tmp = tempfile::NamedTempFile::new()?;
-                    let mut output = Writer::new(part_tmp.as_file(), 0)?;
-                    let mut part_left = part_size.min(remaining_in_file);
-                    while part_left > 0 {
-                        let to_read = (buf.len() as u64).min(part_left) as usize;
-                        let n = f.read(&mut buf[..to_read])?;
-                        ensure!(n > 0, "unexpected EOF splitting file");
-                        output.write_all(&buf[..n])?;
-                        part_left -= n as u64;
-                        remaining_in_file -= n as u64;
-                    }
-                    drop(output);
+                    let this_part_len = part_size.min(remaining_in_file);
                     let part_full = join_child(&folder, &idx.to_string());
                     published.push(part_full.clone());
-                    if first.is_none() {
-                        first = Some((part_full, part_tmp));
+                    if use_bounded_mem {
+                        let mut part_bytes = if idx == 0 {
+                            Vec::new()
+                        } else {
+                            Vec::with_capacity(usize::try_from(this_part_len)?)
+                        };
+                        let mut part_left = this_part_len;
+                        while part_left > 0 {
+                            let to_read = (buf.len() as u64).min(part_left) as usize;
+                            let n = f.read(&mut buf[..to_read])?;
+                            ensure!(n > 0, "unexpected EOF splitting file");
+                            if idx > 0 {
+                                part_bytes.extend_from_slice(&buf[..n]);
+                            }
+                            part_left -= n as u64;
+                            remaining_in_file -= n as u64;
+                        }
+                        if idx == 0 {
+                            first_deferred = Some((part_full, this_part_len, None));
+                        } else {
+                            store.publish_parts(&part_full, &[Bytes::from(part_bytes)])?;
+                        }
                     } else {
-                        store.publish(&part_full, part_tmp.path())?;
+                        let part_tmp = tempfile::NamedTempFile::new()?;
+                        let mut output = Writer::new(part_tmp.as_file(), 0)?;
+                        let mut part_left = this_part_len;
+                        while part_left > 0 {
+                            let to_read = (buf.len() as u64).min(part_left) as usize;
+                            let n = f.read(&mut buf[..to_read])?;
+                            ensure!(n > 0, "unexpected EOF splitting file");
+                            output.write_all(&buf[..n])?;
+                            part_left -= n as u64;
+                            remaining_in_file -= n as u64;
+                        }
+                        drop(output);
+                        if idx == 0 {
+                            first_deferred = Some((part_full, this_part_len, Some(part_tmp)));
+                        } else {
+                            store.publish(&part_full, part_tmp.path())?;
+                        }
                     }
                     idx += 1;
                 }
@@ -2511,8 +2588,15 @@ impl Preprocessor {
                 );
             }
         }
-        if let Some((path, part)) = first {
-            store.publish(&path, part.path())?;
+        if let Some((path, len, part_tmp)) = first_deferred {
+            if let Some(part) = part_tmp {
+                store.publish(&path, part.path())?;
+            } else {
+                let mut f = input(&std::fs::File::open(src)?)?;
+                let mut part_bytes = vec![0u8; usize::try_from(len)?];
+                f.read_exact(&mut part_bytes)?;
+                store.publish_parts(&path, &[Bytes::from(part_bytes)])?;
+            }
         }
         Ok(published)
     }
