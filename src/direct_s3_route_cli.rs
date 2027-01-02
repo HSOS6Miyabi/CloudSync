@@ -7,7 +7,7 @@ use crate::direct::{Direct,RegisteredDirectMode};
 use crate::processor_family::ProcessorFamily;
 use crate::processor_family_gate::RegisteredWorkspaceRoute;
 use crate::direct_s3_processor_route::{
-    inspect_workspace_route_status, DirectS3RouteConfig,
+    DirectS3RouteConfig,
     DirectS3RouteEnableRequest, DirectS3RouteRuntimeStatus, RouteLimitsConfig,
 };
 use crate::immutable_pack::{Domain, PackBuilder, DEFAULT_DATA_TARGET};
@@ -677,6 +677,7 @@ pub fn run_registered(args:DirectS3RouteArgs,profile:Option<&str>,explicit_enrol
             config.require_processor_family(ProcessorFamily::CloudSync)?;
             let (route,preflight)=Direct::preflight_family_route(owner()?,&root,&state,&config,initialize,explicit_enroll)?;
             let mut direct=Direct::open_registered(route,&config,initialize,false,false,preflight,RegisteredDirectMode::OneWay)?;
+            direct.load_transforms_from_storage(&storage,&config)?;
             let binding = direct.selection_binding().clone();
 
             let policy =
@@ -729,7 +730,7 @@ pub fn run_registered(args:DirectS3RouteArgs,profile:Option<&str>,explicit_enrol
                 .as_deref()
                 .map(read_master_key_env)
                 .transpose()?;
-            let status = inspect_workspace_route_status(&w.state, store.as_ref(), key_override)?;w.verify()?;
+            let status = Direct::inspect_registered_s3_route_status(&w,&config,store.as_ref(),key_override)?;w.verify()?;
             println!("{}", serde_json::to_string(&status)?);
             Ok(())
         }

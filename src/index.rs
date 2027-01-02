@@ -407,6 +407,74 @@ impl Index{
             Ok(out)
         })().context(SharedIndexUnavailable)
     }
+    /// Explicit Direct route status only. On Windows, a real existing WAL
+    /// pair is read under short native metadata-name leases. A checkpointed
+    /// index is inspected immutable only after denying write/delete access to
+    /// the actual main file; no SQLite sidecar creation or recovery.
+    #[cfg(windows)]
+    pub(crate) fn inspect_direct_status_noncreating<T>(w:&Workspace,read:impl FnOnce(&Self)->Result<T>)->Result<T>{
+        use std::{fs::{self,File,OpenOptions},os::windows::fs::OpenOptionsExt,path::PathBuf};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
+        use crate::managed_local_security as security;
+        let parent=ordinary_directory_lease(&w.state)?;
+        let parent_id=ordinary_directory_full_identity_handle(&parent)?;
+        w.verify()?;
+        let main=w.state.join("direct.db");
+        let side=|suffix:&str|->PathBuf{let mut name=main.as_os_str().to_os_string();name.push(suffix);PathBuf::from(name)};
+        let wal=side("-wal");let shm=side("-shm");let rollback=side("-journal");
+        let present=|p:&Path|->Result<bool>{match fs::symlink_metadata(p){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}};
+        ensure!(!present(&rollback)?,"Direct status rollback journal present; HOLD");
+        let (have_wal,have_shm)=(present(&wal)?,present(&shm)?);
+        ensure!(have_wal==have_shm,"Direct status incomplete WAL pair; HOLD");
+        let lease=|p:&Path,allow_write:bool|->Result<(File,String)>{
+            // Actual read access participates in Windows sharing. Attributes
+            // alone do not establish a no-delete/no-write name fence.
+            let f=OpenOptions::new().read(true).share_mode(if allow_write{FILE_SHARE_READ|FILE_SHARE_WRITE}else{FILE_SHARE_READ})
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(p)?;
+            let id=security::full_file_identity_handle(&f)?;
+            security::locked_path_matches(&f,p)?;
+            Ok((f,id))
+        };
+        let (main_held,main_id)=lease(&main,have_wal)?;
+        let check_parent=||->Result<()>{
+            w.verify()?;
+            security::locked_path_matches(&parent,&w.state)?;
+            ensure!(ordinary_directory_full_identity_handle(&parent)?==parent_id&&ordinary_directory_full_identity(&w.state)?==parent_id
+                &&security::full_file_identity_handle(&main_held)?==main_id,"Direct status main/parent identity changed");
+            security::locked_path_matches(&main_held,&main)?;
+            ensure!(!present(&rollback)?,"Direct status rollback journal appeared");
+            Ok(())
+        };
+        let result=if have_wal{
+            let (wal_held,wal_id)=lease(&wal,true)?;let (shm_held,shm_id)=lease(&shm,true)?;
+            check_parent()?;
+            let db=Self::open_shared_readonly(&main,w)?;
+            ensure!(db.db.pragma_query_value(None,"journal_mode",|r|r.get::<_,String>(0))?.eq_ignore_ascii_case("wal"),
+                "Direct status existing pair is not live WAL");
+            let value=db.with_shared_snapshot(w,read)?;
+            drop(db);
+            check_parent()?;
+            security::locked_path_matches(&wal_held,&wal)?;security::locked_path_matches(&shm_held,&shm)?;
+            ensure!(security::full_file_identity_handle(&wal_held)?==wal_id&&security::full_file_identity_handle(&shm_held)?==shm_id,
+                "Direct status live sidecar identity changed");
+            value
+        }else{
+            check_parent()?;
+            ensure!(!present(&wal)?&&!present(&shm)?,"Direct status checkpointed index became active");
+            let uri=crate::direct_selection::immutable_uri(&main)?;
+            let db=Connection::open_with_flags(Path::new(&uri),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|
+                rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX|rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW|rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+            db.busy_timeout(std::time::Duration::from_millis(500))?;
+            crate::clientdb::register(&db)?;crate::range_tree::register(&db)?;
+            db.execute_batch("PRAGMA query_only=ON;")?;
+            let db=Self{db};
+            let value=db.with_shared_snapshot(w,read)?;
+            drop(db);check_parent()?;
+            ensure!(!present(&wal)?&&!present(&shm)?,"Direct status checkpointed index gained sidecar");
+            value
+        };
+        Ok(result)
+    }
     fn require_shared_binding(&self,w:&Workspace)->Result<()>{
         w.verify()?;
         ensure!(self.db.query_row("PRAGMA query_only",[],|r|r.get::<_,i64>(0))?==1,"shared index query-only guard lost");
@@ -2569,6 +2637,42 @@ mod ordinary_pending_identity_memory_tests{
         let(raw,tagged)=Index::pending_binding_at_finish(&i.db,&client,None)?;
         assert!(tagged.is_none());assert_eq!(raw,json(&client)?);
         Index::delete_bound_pending(&i.db,&raw)?;assert!(i.pending()?.is_none());
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn actual_direct_status_live_wal_checkpointed_and_orphan_holds_without_sidecar_create()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        std::fs::create_dir(&root)?;
+        let w=Workspace::open(&root,&state)?;
+        let path=w.state.join("direct.db");let wal=w.state.join("direct.db-wal");let shm=w.state.join("direct.db-shm");
+        let journal=w.state.join("direct.db-journal");
+        let writer=Index::open(&path,&w.root)?;
+        set(&writer.db,"direct_destination","fixture-destination")?;
+        let shared=Workspace::open_shared(&root,&state)?;
+        let epoch=writer.epoch()?;
+        assert!(wal.is_file()&&shm.is_file());
+        let native=|p:&Path|->Result<String>{crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(p)?)};
+        let identities=(native(&path)?,native(&wal)?,native(&shm)?);
+        let value=Index::inspect_direct_status_noncreating(&shared,|db|{
+            Ok((db.epoch()?,meta(&db.db,"direct_destination")?))
+        })?;
+        assert_eq!(value,(epoch.clone(),Some("fixture-destination".into())));
+        assert_eq!((native(&path)?,native(&wal)?,native(&shm)?),identities);
+        assert!(!journal.exists());
+        set(&writer.db,"pending","fixture deliberately retained pending evidence")?;
+        assert!(Index::inspect_direct_status_noncreating(&shared,|_|Ok(())).is_err());
+        assert_eq!(meta(&writer.db,"pending")?.as_deref(),Some("fixture deliberately retained pending evidence"));
+        writer.db.execute("DELETE FROM meta WHERE key='pending'",[])?;
+        writer.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        drop(writer);
+        assert!(!wal.exists()&&!shm.exists()&&!journal.exists());
+        assert_eq!(Index::inspect_direct_status_noncreating(&shared,|db|db.epoch())?,epoch);
+        assert!(!wal.exists()&&!shm.exists()&&!journal.exists());
+        std::fs::write(&wal,b"foreign orphan wal retained")?;
+        assert!(Index::inspect_direct_status_noncreating(&shared,|_|Ok(())).is_err());
+        assert_eq!(std::fs::read(&wal)?,b"foreign orphan wal retained");
+        assert!(!shm.exists()&&!journal.exists());
         Ok(())
     }
     #[test]

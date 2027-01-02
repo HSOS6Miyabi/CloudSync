@@ -258,6 +258,164 @@ pub(crate) fn publish_owned_route_checksum(w:&model::Workspace,verified:&Verifie
     Ok(after)
 }
 
+fn fresh_route_owner_digest(w:&model::Workspace,authenticated_scope:&str,route:&crate::direct_s3_processor_route::DirectS3RouteConfig)->Result<String>{
+    ensure!(model::valid_hash(authenticated_scope),"actual Direct route scope unavailable");
+    Ok(b3(&serde_json::to_vec(&("CS/P6/fresh-route/v1",model::ordinary_directory_full_identity(&w.root)?,
+        model::ordinary_directory_full_identity(&w.state)?,authenticated_scope,route.binding.clone(),route.repo_id.as_str(),
+        route.owner_incarnation.as_str(),route.remote_epoch.as_str()))?))
+}
+/// Noncreating check for registered ordinary startup when the route name
+/// vanished. The marker is in the same authoritative workspace state DB.
+pub(crate) fn require_no_missing_route_enrollment(w:&model::Workspace)->Result<()>{
+    crate::workspace_policy_state::with_owned_state_scope(w,|dir,scope|{
+        let(_,())=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
+            journal::require_settled(tx)?;
+            ensure!(!journal::has_fresh_route_enrollment(tx)?,"registered Direct route metadata missing; enrollment retained");
+            Ok(())
+        })?;
+        Ok(())
+    })
+}
+/// Existing route attachment never creates a directory. The immutable route
+/// subject is independent of current transform generation and checksum choice.
+pub(crate) fn require_registered_route_catalog(w:&model::Workspace,route:&crate::direct_s3_processor_route::DirectS3RouteConfig,
+    authenticated_scope:&str)->Result<()>{
+    let owner=fresh_route_owner_digest(w,authenticated_scope,route)?;
+    let folder=w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR);
+    let lease=parent(&folder)?;
+    let id=physical(&lease,true)?;let security=parent_acl(&lease)?;
+    crate::workspace_policy_state::with_owned_state_scope(w,|dir,scope|{
+        let(_,())=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
+            journal::require_ready_fresh_catalog(tx,&owner,&id,&security)
+        })?;
+        Ok(())
+    })?;
+    crate::managed_local_security::locked_path_matches(&lease,&folder)?;
+    let meta=fs::symlink_metadata(folder.join("committed-catalog.json")).context("registered Direct catalog file missing; retained")?;
+    ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.file_attributes()&0x400==0,"registered Direct catalog file is not ordinary");
+    ensure!(physical(&lease,true)?==id&&parent_acl(&lease)?==security,"registered Direct catalog root changed");
+    w.verify()
+}
+/// First publication: no old leaf or fake old FileSeal. Caller has the
+/// actual retained owner/remote writer and supplies a repeatable, positive
+/// empty-index/remote-root/selection observation (never merely an absent file).
+pub(crate) fn publish_owned_fresh_route(w:&model::Workspace,verified:&VerifiedProcessorFamily,
+    storage_path:&Path,config:&Config,authenticated_scope:&str,
+    after:&crate::direct_s3_processor_route::DirectS3RouteConfig,
+    old:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,old_split:&crate::large_file_chunk_policy::LargeFileSplitPolicyV2,
+    next:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,next_split:&crate::large_file_chunk_policy::LargeFileSplitPolicyV2,
+    current:impl Fn()->Result<String>)->Result<()>{
+    use crate::direct_s3_processor_route::{DirectS3RouteConfig,DIRECT_S3_ROUTE_STATE_DIR};
+    use journal::{FreshRouteReservation,FreshRoutePrepared};
+    w.require_exclusive_owner()?;verified.verify_workspace(w,config)?;
+    ensure!(verified.was_fresh_enrollment()&&model::valid_hash(authenticated_scope)&&after.enabled,
+        "fresh route requires actual new registered owner evidence");
+    after.validate()?;
+    let binding=crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?;
+    ensure!(old.policy.binding()==&binding&&old_split.binding()==&binding&&next.policy.binding()==&binding
+        &&next_split.binding()==&binding&&after.policy.same_projected_policy(&next.policy)&&after.split.same_projected_policy(next_split),
+        "fresh route is not actual owner policy projection");
+    let absence=current()?;ensure!(model::valid_hash(&absence),"fresh route absence proof unavailable");
+    let storage=canonical_target(storage_path)?;
+    ensure!(!storage.starts_with(&w.root),"storage config aliases workspace payload");
+    let storage_folder=storage.parent().context("actual storage config parent")?;
+    let storage_parent=parent(storage_folder)?;let storage_parent_id=physical(&storage_parent,true)?;let storage_parent_acl=parent_acl(&storage_parent)?;
+    let(storage_held,storage_seal,storage_raw)=capture(&storage,false)?;
+    ensure!(same(&parse(&storage_raw)?,config),"actual storage config changed");
+    let target=DirectS3RouteConfig::config_path(&w.state);
+    let folder=target.parent().context("fresh route parent unavailable")?;
+    ensure!(folder==w.state&&target!=storage&&!present(&target)?&&!present(&w.state.join(DIRECT_S3_ROUTE_STATE_DIR))?,"prior route evidence retained");
+    let lease=parent(folder)?;let parent_native=physical(&lease,true)?;let parent_acl_digest=parent_acl(&lease)?;
+    let raw=zeroize::Zeroizing::new(serde_json::to_vec_pretty(after)?);
+    ensure!(serde_json::from_slice::<DirectS3RouteConfig>(&raw)?==*after,"fresh route projection readback differs");
+    let owner_digest=fresh_route_owner_digest(w,authenticated_scope,after)?;
+    let r=FreshRouteReservation{operation:model::new_id(),owner_digest,path_digest:b3(target.as_os_str().as_encoded_bytes()),
+        parent_native,parent_acl:parent_acl_digest,absence_digest:absence,new_len:raw.len()as u64,new_b3:b3(&raw),
+        old_bundle:crate::workspace_policy_state::fresh_route_bundle_digest(old,old_split)?,
+        new_bundle:crate::workspace_policy_state::fresh_route_bundle_digest(next,next_split)?,old_generation:old.control_generation};
+    let check=||->Result<()>{
+        w.require_exclusive_owner()?;w.verify()?;
+        ensure!(current()?==r.absence_digest,"fresh route prior layout evidence changed");
+        let fresh_parent=parent(storage_folder)?;
+        let(_,seen,bytes)=capture(&storage,false)?;
+        ensure!(seen==storage_seal&&physical(&storage_held,false)?==seen.native_id&&same(&parse(&bytes)?,config)
+            &&physical(&fresh_parent,true)?==storage_parent_id&&physical(&storage_parent,true)?==storage_parent_id
+            &&parent_acl(&fresh_parent)?==storage_parent_acl&&parent_acl(&storage_parent)?==storage_parent_acl,"actual storage config changed");
+        crate::managed_local_security::locked_path_matches(&lease,folder)?;
+        let now=parent(folder)?;
+        ensure!(physical(&lease,true)?==r.parent_native&&physical(&now,true)?==r.parent_native
+            &&parent_acl(&lease)?==r.parent_acl&&parent_acl(&now)?==r.parent_acl,"fresh route parent changed");
+        Ok(())
+    };
+    let pending=folder.join(format!(".cs-config-edit-{}.pending",r.operation));
+    let mut c=crate::workspace_policy_state::open_owned_workspace_state(w,false)?.context("actual fresh route state absent")?;
+    let catalog=w.state.join(DIRECT_S3_ROUTE_STATE_DIR);
+    check()?;ensure!(!present(&target)?&&!present(&pending)?&&!present(&catalog)?,"fresh route names occupied");
+    journal::reserve_fresh_route(&mut c,&r)?;
+    check()?;ensure!(!present(&target)?&&!present(&catalog)?,"fresh route target or catalog occupied");
+    let mut file=OpenOptions::new().read(true).write(true).access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|READ_CONTROL)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).create_new(true).open(&pending)?;
+    ensure!(file.metadata()?.len()==0&&file.metadata()?.file_attributes()&(0x400|0x40|0x1000|0x40000|0x100000|0x400000)==0,
+        "fresh route stage is not ordinary new metadata");
+    let id=physical(&file,false)?;let initial_acl=acl(&file)?;
+    crate::managed_local_security::locked_path_matches(&file,&pending)?;
+    file.write_all(&raw)?;file.flush()?;file.sync_all()?;
+    let(_,seen,bytes)=capture(&pending,false)?;
+    ensure!(seen.native_id==id&&seen.acl==initial_acl&&bytes.as_slice()==raw.as_slice(),"fresh route stage changed");
+    check()?;model::sync_dir(folder)?;
+    let prepared=FreshRoutePrepared{expected:r.clone(),next:seen};
+    journal::prepare_fresh_route(&mut c,&prepared)?;
+    drop(file);
+    check()?;ensure!(!present(&target)?,"fresh route destination occupied");
+    let(file,actual,_)=capture(&pending,true)?;
+    ensure!(actual==prepared.next,"fresh route exact stage changed");
+    let f_id=crate::managed_local_security::locked_id(&file)?;
+    let p_id=model::ordinary_handle_identity(&lease,true)?;
+    crate::managed_local_security::rename_into_verified_directory(&file,&lease,target.file_name().context("fresh target missing")?,
+        &f_id,&actual.acl,&p_id,Some(&r.parent_acl))?;
+    ensure!(!present(&pending)?&&physical(&file,false)?==actual.native_id,"fresh route publication not confirmed");
+    let(_,actual_new,bytes)=capture(&target,false)?;
+    ensure!(actual_new==actual&&serde_json::from_slice::<DirectS3RouteConfig>(&bytes)?==*after,"fresh route publication readback differs");
+    check()?;ensure!(!present(&catalog)?,"fresh route catalog occupied");model::sync_dir(folder)?;
+    journal::settle_fresh_route(&mut c,&prepared,&actual_new,next,next_split)?;
+    // The second stage is only fresh metadata directory enrollment; never
+    // create_dir_all on a possibly lost existing catalog. Same actual owner
+    // and remote writer, same held config and parent, exact persisted arm.
+    check()?;verified.verify_workspace_readonly(w,config)?;
+    ensure!(!present(&catalog)?,"fresh catalog destination occupied");
+    journal::arm_fresh_catalog(&mut c,&prepared)?;
+    check()?;ensure!(!present(&catalog)?&&capture(&target,false)?.1==prepared.next,"fresh route/catalog evidence changed");
+    fs::create_dir(&catalog)?;
+    let catalog_lease=parent(&catalog)?;
+    let catalog_native=physical(&catalog_lease,true)?;let catalog_security=parent_acl(&catalog_lease)?;
+    ensure!(fs::read_dir(&catalog)?.next().is_none(),"fresh catalog root not empty");
+    crate::managed_local_security::locked_path_matches(&catalog_lease,&catalog)?;
+    let initial=crate::direct_s3_processor_route::P6SessionCatalogAdapter::initial_empty_catalog_bytes(after)?;
+    let leaf=catalog.join("committed-catalog.json");
+    let mut catalog_file=OpenOptions::new().read(true).write(true).access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|READ_CONTROL)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).create_new(true).open(&leaf)?;
+    let initial_id=physical(&catalog_file,false)?;let initial_acl=acl(&catalog_file)?;
+    crate::managed_local_security::locked_path_matches(&catalog_file,&leaf)?;
+    catalog_file.write_all(&initial)?;catalog_file.flush()?;catalog_file.sync_all()?;
+    let(_,initial_seal,bytes)=capture(&leaf,false)?;
+    ensure!(initial_seal.native_id==initial_id&&initial_seal.acl==initial_acl&&bytes.as_slice()==initial.as_slice(),"initial catalog readback differs");
+    model::sync_dir(&catalog)?;model::sync_dir(folder)?;
+    check()?;
+    ensure!(capture(&target,false)?.1==prepared.next&&physical(&catalog_lease,true)?==catalog_native
+        &&parent_acl(&catalog_lease)?==catalog_security&&capture(&leaf,false)?.1==initial_seal,"fresh catalog identity changed before receipt");
+    let children=fs::read_dir(&catalog)?.collect::<std::io::Result<Vec<_>>>()?;
+    ensure!(children.len()==1&&children[0].file_name()==std::ffi::OsStr::new("committed-catalog.json"),"foreign catalog enrollment evidence");
+    journal::settle_fresh_catalog(&mut c,&prepared,&catalog_native,&catalog_security,&initial_seal)?;
+    drop(c);check()?;verified.verify_workspace_readonly(w,config)?;
+    let(p,s)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
+    let p=p.context("fresh route settled policy absent")?;let s=s.context("fresh route settled split absent")?;
+    ensure!(after.policy.same_projected_policy(&p.policy)&&after.split.same_projected_policy(&s),"fresh route committed projection differs");
+    require_registered_route_catalog(w,after,authenticated_scope)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -369,6 +527,120 @@ mod tests{
         let mut stale=cfg.clone();stale.options.insert("check_seconds".into(),"2".into());
         assert!(auto_repair_storage_config_owned(&config_path,&w,&verified,&mut stale,&scope).is_err());
         assert!(same(&Config::read(&config_path)?,&cfg));assert_eq!(fs::read_dir(&config_dir)?.count(),2);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_fresh_route_native_metadata_preserves_seed_and_holds_foreign_target()->Result<()>{
+        use crate::large_file_chunk_policy::{ExternalHashCompatibility,LargeFileSplitPolicyV2,SplitSettingV2,SplitFormatV2};
+        use crate::direct_s3_processor_route::{DirectS3RouteEnableRequest,DirectS3RouteConfig,RouteLimitsConfig};
+        use crate::processor_policy::{Policy,Effective};
+        for (seed,collision) in [(ExternalHashCompatibility::Off,0),
+            (ExternalHashCompatibility::RcloneSha1OpenListSha256,0),(ExternalHashCompatibility::Off,1),
+            (ExternalHashCompatibility::Off,2)]{
+            let t=tempfile::tempdir()?;let temp=t.path().canonicalize()?;
+            let root=temp.join("root");let remote=temp.join("remote");let config_dir=temp.join("config");
+            for p in [&root,&remote,&config_dir]{fs::create_dir(p)?;}
+            let state=temp.join("state");let registry=Registry::owned_fixture(&t)?;
+            let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync",
+                "cloudsync_checksum_compatibility_seed":seed,"options":{"root":remote.to_string_lossy()}}))?;
+            let storage=config_dir.join("storage.json");fs::write(&storage,serde_json::to_vec(&cfg)?)?;
+            let route=RegisteredWorkspaceRoute::preflight_in(registry,"fresh-route-projection",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,true)?;
+            let(w,verified)=route.open(&cfg)?;
+            assert!(verified.was_fresh_enrollment());
+            let binding=crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?;
+            let (old,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&binding)?;
+            let old=old.context("fresh fixture policy absent")?;let split=split.context("fresh fixture split absent")?;
+            assert_eq!(split.checksum_compatibility(),seed);
+            // Metadata-publisher fixture only: real isolated local owner and
+            // native file, no claimed S3 transport or remote catalog authority.
+            let selection=crate::allow_roots::Binding::new("direct","fixture-epoch","fixture-root")
+                .map_err(|e|anyhow::anyhow!("fixture selection binding: {e:?}"))?;
+            let requested=Policy::new(selection.clone(),Effective{pack:true,..Default::default()},vec![])?;
+            let requested_split=LargeFileSplitPolicyV2::new(selection.clone(),0,SplitSettingV2::Configured{
+                format:SplitFormatV2::OpenListFolder,threshold_bytes:16*1024*1024,part_bytes:4*1024*1024},vec![])?;
+            let(next,next_split)=crate::workspace_policy_state::draft_fresh_route_projection(&old,&split,&requested,&requested_split,true)?;
+            assert_eq!(next_split.checksum_compatibility(),seed);
+            let request=DirectS3RouteEnableRequest{expected_selection_revision:0,policy:next.policy.project_for_binding(&selection),
+                split:next_split.project_for_binding(&selection),pack_target_bytes:8*1024*1024,limits:RouteLimitsConfig::standard_large(),
+                key_params:None,master_key_env:None,master_key_override:None,repo_id:None,owner_incarnation:None,remote_epoch:None};
+            let after=request.build_config(&selection,"local-owned-fixture")?;
+            let target=DirectS3RouteConfig::config_path(&w.state);
+            let native=model::ordinary_directory_full_identity(&remote)?;
+            let scoped=b3(&serde_json::to_vec(&("fresh-route-metadata-fixture",native.clone()))?);
+            let calls=std::cell::Cell::new(0u32);
+            let check=||->Result<String>{
+                ensure!(model::ordinary_directory_full_identity(&remote)?==native&&fs::read_dir(&remote)?.next().is_none()
+                    &&!present(&w.state.join("direct.db"))?,"fixture prior layout evidence");
+                calls.set(calls.get()+1);
+                if collision==1&&calls.get()==3{fs::write(&target,b"foreign exact leaf retained")?;}
+                if collision==2&&calls.get()==8{
+                    let catalog=w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR);
+                    fs::create_dir(&catalog)?;
+                    fs::write(catalog.join("foreign.txt"),b"foreign directory retained")?;
+                }
+                Ok(scoped.clone())
+            };
+            let result=publish_owned_fresh_route(&w,&verified,&storage,&cfg,&scoped,&after,&old,&split,&next,&next_split,check);
+            if collision!=0{
+                assert!(result.is_err());
+                let c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.context("fixture state unavailable")?;
+                assert!(journal::require_settled(&c).is_err());
+                let (p,s):(Vec<u8>,Vec<u8>)=c.query_row("SELECT policy,split FROM processor_policy_bundle WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                if collision==1{
+                    assert_eq!(fs::read(&target)?,b"foreign exact leaf retained");
+                    assert_eq!(p,serde_json::to_vec(&old)?);assert_eq!(s,serde_json::to_vec(&split)?);
+                }else{
+                    let catalog=w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR);
+                    assert_eq!(fs::read(catalog.join("foreign.txt"))?,b"foreign directory retained");
+                    assert!(!present(&catalog.join("committed-catalog.json"))?);
+                    assert_eq!(p,serde_json::to_vec(&next)?);assert_eq!(s,serde_json::to_vec(&next_split)?);
+                    assert!(journal::has_fresh_route_enrollment(&c)?);
+                }
+                assert!(crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&binding).is_err());
+            }else{
+                result?;
+                assert_eq!(serde_json::from_slice::<DirectS3RouteConfig>(&fs::read(&target)?)?,after);
+                let (p,s)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&binding)?;
+                let p=p.context("fresh committed policy absent")?;let s=s.context("fresh committed split absent")?;
+                assert_eq!(p.control_generation,old.control_generation+1);
+                assert!(p.policy.default_effective().pack&&s.default_setting()==requested_split.default_setting());
+                assert_eq!(s.checksum_compatibility(),seed);
+                assert!(after.policy.same_projected_policy(&p.policy)&&after.split.same_projected_policy(&s));
+                let c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.context("fixture state unavailable")?;
+                journal::require_settled(&c)?;
+                assert_eq!(c.query_row("SELECT COUNT(*) FROM external_config_edit_receipt",[],|r|r.get::<_,i64>(0))?,1);
+                let catalog=w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR);
+                assert!(catalog.is_dir());
+                let initial=catalog.join("committed-catalog.json");
+                assert_eq!(fs::read(&initial)?,crate::direct_s3_processor_route::P6SessionCatalogAdapter::initial_empty_catalog_bytes(&after)?);
+                require_registered_route_catalog(&w,&after,&scoped)?;
+                assert!(require_no_missing_route_enrollment(&w).is_err());
+                drop(c);
+                // Remove only owned synthetic metadata by exact rename. The
+                // same physical root with a lost catalog can never look empty.
+                let saved_leaf=temp.join("saved-catalog.json");
+                fs::rename(&initial,&saved_leaf)?;
+                assert!(require_registered_route_catalog(&w,&after,&scoped).is_err());
+                use crate::direct_s3_processor_route::{P6SessionCatalogAdapter,DirectS3DurableCatalogAdapter};
+                if let Ok(adapter)=P6SessionCatalogAdapter::reopen_registered_catalog_root(
+                    crate::remote_store::Store::Local(remote.clone()),after.clone(),&w.state,None,false){
+                    assert!(adapter.list_committed().is_err());
+                }
+                assert!(!present(&initial)?);
+                fs::rename(&saved_leaf,&initial)?;
+                require_registered_route_catalog(&w,&after,&scoped)?;
+                // A foreign same-bytes directory cannot adopt the receipt.
+                let saved_root=temp.join("saved-catalog-root");
+                fs::rename(&catalog,&saved_root)?;
+                fs::create_dir(&catalog)?;
+                fs::write(catalog.join("committed-catalog.json"),fs::read(saved_root.join("committed-catalog.json"))?)?;
+                assert!(require_registered_route_catalog(&w,&after,&scoped).is_err());
+                fs::rename(&catalog,temp.join("foreign-catalog-root"))?;
+                fs::rename(&target,temp.join("saved-route.json"))?;
+                assert!(require_no_missing_route_enrollment(&w).is_err());
+            }
+        }
         Ok(())
     }
 }

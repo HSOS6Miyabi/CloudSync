@@ -689,6 +689,61 @@ pub(crate) fn apply_external_checksum_projection(conn:&Connection,c:&crate::exte
     Ok(())
 }
 
+/// Old rows must be genuinely present and ordinary, not fabricated defaults.
+/// Caller additionally qualifies actual owner, index/route absence and target.
+pub(crate) fn fresh_route_bundle_digest(p:&ExplorerProcessorPolicyConfig,s:&LargeFileSplitPolicyV2)->Result<String>{
+    checksum_projection_digest(p,s)
+}
+fn fresh_route_base(conn:&Connection,r:&crate::external_config_edit::FreshRouteReservation)->Result<(ExplorerProcessorPolicyConfig,LargeFileSplitPolicyV2)>{
+    ensure!(!conn.is_autocommit(),"fresh route projection requires actual receipt transaction");
+    crate::remote_history_journal::require_no_remote_management_evidence_for_policy_seed(conn)?;
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|row|row.get::<_,bool>(0))?,"legacy policy retained");
+    let (old,split)=read_bundle_raw(conn)?;
+    let old=old.context("fresh route policy absent")?;
+    let split=split.context("fresh route split absent")?;
+    verify_binding(Some(&old),Some(&split),Some(old.policy.binding()))?;
+    ensure!(old.control_generation==r.old_generation&&fresh_route_bundle_digest(&old,&split)?==r.old_bundle
+        &&!old.policy.history_enabled()&&old.policy.recycle_enabled()!=Some(true)
+        &&old.policy.default_effective()==Default::default()&&old.policy.rules().is_empty()
+        &&split.default_setting()==crate::large_file_chunk_policy::SplitSettingV2::Off&&split.rules().is_empty(),
+        "fresh route base changed or nonordinary; existing layout must be retained");
+    Ok((old,split))
+}
+pub(crate) fn verify_fresh_route_base(conn:&Connection,r:&crate::external_config_edit::FreshRouteReservation)->Result<()>{
+    fresh_route_base(conn,r).map(|_|())
+}
+pub(crate) fn draft_fresh_route_projection(old:&ExplorerProcessorPolicyConfig,split:&LargeFileSplitPolicyV2,
+    requested_policy:&Policy,requested_split:&LargeFileSplitPolicyV2,key_ready:bool)->Result<(ExplorerProcessorPolicyConfig,LargeFileSplitPolicyV2)>{
+    let policy=if old.policy.default_effective()==requested_policy.default_effective()&&old.policy.rules()==requested_policy.rules(){old.policy.clone()}else{
+        old.policy.transform_rules_draft(requested_policy.default_effective(),requested_policy.rules().to_vec())?
+            .materialize_owner_revision(old.policy.revision().checked_add(1).context("processor revision exhausted")?)?
+    };
+    let next_split=if split.default_setting()==requested_split.default_setting()&&split.rules()==requested_split.rules(){split.clone()}else{
+        LargeFileSplitPolicyV2::new(split.binding().clone(),split.revision().checked_add(1).context("split revision exhausted")?,
+            requested_split.default_setting(),requested_split.rules().to_vec())?.with_checksum_compatibility_draft(split.checksum_compatibility())
+    };
+    let next=ExplorerProcessorPolicyConfig{
+        policy_digest:ManagedWriteRecipe::policy_digest(&policy)?,
+        policy,key_ready,control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?,
+    };
+    validate(&next)?;
+    Ok((next,next_split))
+}
+pub(crate) fn apply_fresh_route_projection(conn:&Connection,r:&crate::external_config_edit::FreshRouteReservation,
+    next:&ExplorerProcessorPolicyConfig,split:&LargeFileSplitPolicyV2)->Result<()>{
+    let(old,old_split)=fresh_route_base(conn,r)?;
+    let (want,want_split)=draft_fresh_route_projection(&old,&old_split,&next.policy,split,next.key_ready)?;
+    ensure!(fresh_route_bundle_digest(&want,&want_split)?==r.new_bundle
+        &&fresh_route_bundle_digest(next,split)?==r.new_bundle,
+        "fresh route policy projection differs from exact reserved result");
+    let p=serde_json::to_vec(next)?;let s=serde_json::to_vec(split)?;
+    ensure!(p.len()as u64<=MAX_BYTES&&s.len()as u64<=MAX_BYTES,"fresh route policy exceeds bound");
+    ensure!(conn.execute("UPDATE processor_policy_bundle SET policy=?1,split=?2 WHERE id=1",rusqlite::params![p,s])?==1,"fresh route policy row lost");
+    let (p,s)=read_bundle_raw(conn)?;
+    ensure!(fresh_route_bundle_digest(&p.context("fresh route policy readback absent")?,&s.context("fresh route split readback absent")?)?==r.new_bundle,"fresh route policy readback differs");
+    Ok(())
+}
+
 pub fn load_pair(dir:&Path)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     let Some(conn)=policy_db(dir,None,false,false)?else{return Ok((None,None))};
     read_bundle(&conn)

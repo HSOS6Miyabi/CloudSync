@@ -91,6 +91,10 @@ impl Policy{
    &&levels==&other.levels&&*level_only_since==other.level_only_since
  }
 
+ /// Typed metadata projection to a separately authenticated route binding.
+ #[doc(hidden)] pub fn project_for_binding(&self,binding:&Binding)->Self{
+   let mut p=self.clone();p.binding=binding.clone();p
+ }
  pub fn revision(&self)->u64{self.revision}
  pub fn binding(&self)->&Binding{&self.binding}
  pub fn default_effective(&self)->Effective{self.default}

@@ -418,8 +418,13 @@ impl DirectS3RouteConfig {
 
     pub fn load_if_present(state_dir: &Path) -> Result<Option<Self>> {
         let path = Self::config_path(state_dir);
-        if !path.exists() {
-            return Ok(None);
+        let meta=match fs::symlink_metadata(&path){
+            Ok(m)=>m,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+        };
+        ensure!(meta.is_file()&&!meta.file_type().is_symlink(),"Direct route metadata is not ordinary");
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt;
+            ensure!(meta.file_attributes()&0x400==0,"Direct route metadata is a reparse object");
         }
         let cfg: Self = read_json_bounded(&path)?;
         cfg.validate()?;
@@ -1018,6 +1023,12 @@ struct CatalogUpdate<'a> {
 }
 
 impl PersistedAdapterCatalog {
+    fn empty_for(config:&DirectS3RouteConfig,binding_digest:String)->Self{
+        Self{schema:ROUTE_CATALOG_SCHEMA,binding_digest,repo_id:config.repo_id.clone(),
+            records:BTreeMap::new(),pack_revisions:BTreeMap::new(),
+            reference_projection_receipt:None,reference_restore_pending:None}
+    }
+
     /// A file the head does not list counts as never uploaded, so that it is
     /// uploaded again if it comes back.
     fn forget_packed(&mut self, gone: impl Fn(&str) -> bool) {
@@ -1120,12 +1131,19 @@ pub struct P6SessionCatalogAdapter {
     state_root: PathBuf,
     master_key: Option<String>,
     qualified: AtomicBool,
+    strict_registered_catalog:bool,
     catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
     recovered: Mutex<Option<Box<CurrentPacks>>>,
     pack_keys: std::sync::OnceLock<DataPackKeySuite>,
 }
 
 impl P6SessionCatalogAdapter {
+    /// Exact canonical initial catalog data, written only by the registered
+    /// native first-use owner while its explicit catalog enrollment is armed.
+    pub(crate) fn initial_empty_catalog_bytes(config:&DirectS3RouteConfig)->Result<Vec<u8>>{
+        config.validate()?;
+        Ok(serde_json::to_vec_pretty(&PersistedAdapterCatalog::empty_for(config,pack_binding(&config.binding)?))?)
+    }
     pub fn new(
         store: Store,
         config: DirectS3RouteConfig,
@@ -1145,25 +1163,41 @@ impl P6SessionCatalogAdapter {
         config.validate()?;
         let state_root = workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
         fs::create_dir_all(&state_root)?;
-        Ok(Self::from_validated_root(store,config,state_root,master_key,prequalified))
+        Ok(Self::from_validated_root(store,config,state_root,master_key,prequalified,false))
+    }
+    /// Caller independently verified the actual durable registered native
+    /// catalog receipt. This constructor can never recreate its root.
+    pub(crate) fn reopen_registered_catalog_root(store:Store,config:DirectS3RouteConfig,workspace_state_dir:&Path,
+        master_key:Option<String>,prequalified:bool)->Result<Self>{
+        config.validate()?;
+        let root=workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+        let m=fs::symlink_metadata(&root).context("registered Direct catalog root absent; exact recovery required")?;
+        ensure!(m.is_dir()&&!m.file_type().is_symlink(),"registered Direct catalog root not ordinary");
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt;
+            ensure!(m.file_attributes()&0x400==0,"registered Direct catalog root is a reparse object");
+            crate::model::ordinary_directory_full_identity(&root)?;
+        }
+        Ok(Self::from_validated_root(store,config,root,master_key,prequalified,true))
     }
     #[cfg(windows)]
     pub(crate) fn reopen_checksum_projection(store:Store,config:DirectS3RouteConfig,workspace_state_dir:&Path,
        master_key:Option<String>,prequalified:bool,readiness:[u8;32])->Result<Self>{
         config.validate()?;let state_root=workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
-        let adapter=Self::from_validated_root(store,config,state_root,master_key,prequalified);
+        let adapter=Self::from_validated_root(store,config,state_root,master_key,prequalified,true);
         // No mkdir/recovery or replacing catalog. Existing actual native
         // directory and bounded catalog proof must still match postcommit.
         ensure!(adapter.checksum_projection_readiness(&adapter.config)?==readiness,"settled P6 actual catalog proof changed");
         Ok(adapter)
     }
-    fn from_validated_root(store:Store,config:DirectS3RouteConfig,state_root:PathBuf,master_key:Option<String>,prequalified:bool)->Self{
+    fn from_validated_root(store:Store,config:DirectS3RouteConfig,state_root:PathBuf,master_key:Option<String>,prequalified:bool,strict_registered_catalog:bool)->Self{
         Self {
             store,
             config,
             state_root,
             master_key,
             qualified: AtomicBool::new(prequalified),
+            strict_registered_catalog,
             catalog_cache: Mutex::new(None),
             recovered: Mutex::new(None),
             pack_keys: std::sync::OnceLock::new(),
@@ -1199,17 +1233,14 @@ impl P6SessionCatalogAdapter {
     ) -> Result<T> {
         let mut cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
-        if !p.exists() {
-            let bind_digest = pack_binding(&self.config.binding)?;
-            let empty = PersistedAdapterCatalog {
-                schema: ROUTE_CATALOG_SCHEMA,
-                binding_digest: bind_digest,
-                repo_id: self.config.repo_id.clone(),
-                records: BTreeMap::new(),
-                pack_revisions: BTreeMap::new(),
-                reference_projection_receipt:None,
-                reference_restore_pending:None,
-            };
+        let existed=match fs::symlink_metadata(&p){
+            Ok(m)if m.is_file()&&!m.file_type().is_symlink()=>true,
+            Err(e)if e.kind()==std::io::ErrorKind::NotFound=>false,
+            _=>bail!("Direct catalog identity unknown; HOLD"),
+        };
+        if !existed {
+            ensure!(!self.strict_registered_catalog,"registered Direct catalog file missing; never recreate");
+            let empty=PersistedAdapterCatalog::empty_for(&self.config,pack_binding(&self.config.binding)?);
             *cache_guard = None;
             return Ok(f(&empty));
         }
@@ -1248,15 +1279,8 @@ impl P6SessionCatalogAdapter {
             _=>bail!("Direct S3 catalog existence unknown; HOLD"),
         };
         let cat = if !existed {
-            PersistedAdapterCatalog {
-                schema: ROUTE_CATALOG_SCHEMA,
-                binding_digest: bind_digest,
-                repo_id: self.config.repo_id.clone(),
-                records: BTreeMap::new(),
-                pack_revisions: BTreeMap::new(),
-                reference_projection_receipt:None,
-                reference_restore_pending:None,
-            }
+            ensure!(!self.strict_registered_catalog,"registered Direct catalog file missing; never recreate");
+            PersistedAdapterCatalog::empty_for(&self.config,bind_digest)
         } else {
             let stamp = Self::file_stamp(&p);
             if let Some(cached) = cache_guard.as_ref() {
@@ -1592,7 +1616,7 @@ impl P6SessionCatalogAdapter {
         ensure!(hash_b3(crate::managed_local_security::identity(&root,true)?.as_bytes())==owner.root_identity_digest
             &&hash_b3(crate::managed_local_security::identity(state,true)?.as_bytes())==owner.state_identity_digest,
             "reference restore actual native workspace/state owner differs");
-        ensure!(active_journal_files_present(&self.state_root).is_empty(),"reference restore P6 intent must settle before hydration");
+        ensure!(active_journal_files_present(&self.state_root)?.is_empty(),"reference restore P6 intent must settle before hydration");
         let pending=self.with_catalog_locked(|cat|cat.reference_restore_pending.clone())?.context("reference restore pending projection absent")?;
         ensure!(pending.terminal.valid()&&is_hex64(&pending.projection_receipt),"reference restore terminal receipt invalid");
         let canonical=canonical_logical_path(&pending.target)?;
@@ -1713,7 +1737,7 @@ impl P6SessionCatalogAdapter {
         if apply{crate::immutable_pack::require_pack_gc_authority(None)?;}
         ensure!(self.store.is_s3(), "packs can only be pruned on S3");
         ensure!(
-            active_journal_files_present(&self.state_root).is_empty(),
+            active_journal_files_present(&self.state_root)?.is_empty(),
             "an upload is unresolved; synchronize first, then prune"
         );
         let codec = self.pack_codec()?;
@@ -1748,26 +1772,18 @@ impl P6SessionCatalogAdapter {
     }
 }
 
-fn active_journal_files_present(state_root: &Path) -> Vec<&'static str> {
-    let mut active = Vec::new();
-    if state_root
-        .join("pack-session")
-        .join("s3-data-pack-journal")
-        .join("active-intent.json")
-        .exists()
-    {
-        active.push("pack-session/s3-data-pack-journal/active-intent.json");
+fn active_journal_files_present(state_root:&Path)->Result<Vec<&'static str>>{
+    let mut active=Vec::new();
+    let leaves=&["pack-session/s3-data-pack-journal/active-intent.json",
+        #[cfg(windows)] "split-session/s3-data-split-journal/active-split-intent.json"];
+    for &leaf in leaves{
+        match fs::symlink_metadata(state_root.join(leaf)){
+            Ok(_)=>active.push(leaf),
+            Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
     }
-    #[cfg(windows)]
-    if state_root
-        .join("split-session")
-        .join("s3-data-split-journal")
-        .join("active-split-intent.json")
-        .exists()
-    {
-        active.push("split-session/s3-data-split-journal/active-split-intent.json");
-    }
-    active
+    Ok(active)
 }
 
 fn publish_pack_output(
@@ -1902,7 +1918,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
     }
 
     fn inspect_unresolved_hold(&self) -> Result<Option<String>> {
-        let active_journals = active_journal_files_present(&self.state_root);
+        let active_journals = active_journal_files_present(&self.state_root)?;
         if active_journals.is_empty() {
             return Ok(None);
         }
@@ -2736,23 +2752,32 @@ impl DirectS3RouteAttachment {
         state_dir: &Path,
         master_key_override: Option<String>,
     ) -> Result<Option<Self>> {
-        Self::load_default_if_enabled_checked(store,state_dir,master_key_override,|_|Ok(()))
+        Self::load_default_if_enabled_checked(store,state_dir,master_key_override,false,|_|Ok(()))
     }
-    pub(crate) fn load_default_if_enabled_checked(store:&Store,state_dir:&Path,master_key_override:Option<String>,verify:impl FnOnce(&DirectS3RouteConfig)->Result<()>)->Result<Option<Self>> {
+    pub(crate) fn load_default_if_enabled_checked(store:&Store,state_dir:&Path,master_key_override:Option<String>,registered:bool,verify:impl FnOnce(&DirectS3RouteConfig)->Result<()>)->Result<Option<Self>> {
         let Some(config) = DirectS3RouteConfig::load_if_present(state_dir)? else {
+            if registered{
+                match fs::symlink_metadata(state_dir.join(DIRECT_S3_ROUTE_STATE_DIR)){
+                    Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},
+                    Ok(_)=>anyhow::bail!("Direct packed catalog exists without route metadata; explicit recovery required"),
+                    Err(e)=>return Err(e.into()),
+                }
+            }
             return Ok(None);
         };
+        verify(&config)?;
         if !config.enabled {
+            ensure!(!registered,"registered Direct route disabled without qualified layout transition; retained");
             return Ok(None);
         }
-        verify(&config)?;
         let resolved_key = resolve_master_key(&config, master_key_override);
-        let adapter = Arc::new(P6SessionCatalogAdapter::new(
-            store.clone(),
-            config.clone(),
-            state_dir,
-            resolved_key.clone(),
-        )?);
+        let adapter = Arc::new(if registered{
+            // Starting an existing route is not catalog initialization. Never
+            // create an empty replacement when a prior catalog root is lost.
+            P6SessionCatalogAdapter::reopen_registered_catalog_root(store.clone(),config.clone(),state_dir,resolved_key.clone(),false)?
+        }else{
+            P6SessionCatalogAdapter::new(store.clone(),config.clone(),state_dir,resolved_key.clone())?
+        });
         Ok(Some(Self {
             config,
             master_key: resolved_key,
@@ -3683,10 +3708,20 @@ pub(crate) fn drop_missing(
 pub fn inspect_workspace_route_status(
     state_dir: &Path,
     store: Option<&Store>,
-    master_key_override: Option<String>,
+    _master_key_override: Option<String>,
 ) -> Result<DirectS3RouteRuntimeStatus> {
-    let live_qual = store.map(|s| qualify_direct_pack_split_store(s, "direct-s3-route-status"));
-    let Some(cfg) = DirectS3RouteConfig::load_if_present(state_dir)? else {
+    let cfg=DirectS3RouteConfig::load_if_present(state_dir)?;
+    inspect_workspace_route_status_with_config(state_dir,store,cfg,false)
+}
+pub(crate) fn inspect_workspace_route_status_with_config(state_dir:&Path,store:Option<&Store>,
+    cfg:Option<DirectS3RouteConfig>,registered:bool)->Result<DirectS3RouteRuntimeStatus>{
+    let live_qual=store.map(|s|qualify_direct_pack_split_store(s,"direct-s3-route-status"));
+    let Some(cfg)=cfg else{
+        match fs::symlink_metadata(state_dir.join(DIRECT_S3_ROUTE_STATE_DIR)){
+            Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Ok(_)=>anyhow::bail!("Direct catalog retained without route metadata; status unknown"),
+            Err(e)=>return Err(e.into()),
+        }
         return Ok(DirectS3RouteRuntimeStatus {
             schema: ROUTE_STATUS_SCHEMA,
             enrolled: false,
@@ -3724,44 +3759,38 @@ pub fn inspect_workspace_route_status(
     }
 
     let state_root = state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+    let state_meta=fs::symlink_metadata(&state_root).context("Direct catalog root absent; status unknown")?;
+    ensure!(state_meta.is_dir()&&!state_meta.file_type().is_symlink(),"Direct catalog root not ordinary");
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        ensure!(state_meta.file_attributes()&0x400==0,"Direct catalog root is a reparse object");
+    }
     let status_path = state_root.join("runtime-status.json");
     let catalog_path = state_root.join("committed-catalog.json");
 
-    let saved_status: Option<DirectS3RouteRuntimeStatus> = if status_path.exists() {
-        Some(read_json_bounded(&status_path)?)
-    } else {
-        None
+    let saved_status:Option<DirectS3RouteRuntimeStatus>=match fs::symlink_metadata(&status_path){
+        Ok(_)=>Some(read_json_bounded(&status_path)?),
+        Err(e)if e.kind()==std::io::ErrorKind::NotFound=>None,
+        Err(e)=>return Err(e.into()),
     };
-    let committed_records: Vec<CommittedRouteRecord> = if catalog_path.exists() {
-        let cat: PersistedAdapterCatalog = read_json_bounded(&catalog_path)?;
-        cat.records.values().cloned().collect()
-    } else {
-        Vec::new()
+    let committed_records:Vec<CommittedRouteRecord>=match fs::symlink_metadata(&catalog_path){
+        Ok(_)=>{
+            let cat:PersistedAdapterCatalog=read_json_bounded(&catalog_path)?;
+            ensure!(cat.schema==ROUTE_CATALOG_SCHEMA&&cat.binding_digest==pack_binding(&cfg.binding)?&&cat.repo_id==cfg.repo_id,"Direct catalog status owner differs");
+            cat.records.values().cloned().collect()
+        },
+        Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{
+            ensure!(!registered,"registered Direct catalog file missing; status unknown");
+            Vec::new()
+        },
+        Err(e)=>return Err(e.into()),
     };
-
-    let active_journals = active_journal_files_present(&state_root);
-    let mut unresolved_hold = saved_status
-        .as_ref()
-        .and_then(|s| s.unresolved_hold.clone());
-    if let Some(s) = store {
-        let resolved_key = resolve_master_key(&cfg, master_key_override);
-        let adapter = P6SessionCatalogAdapter::new(s.clone(), cfg.clone(), state_dir, resolved_key)?;
-        match adapter.inspect_unresolved_hold() {
-            Ok(Some(live_hold)) => unresolved_hold = Some(live_hold),
-            Ok(None) => {}
-            Err(err) if !active_journals.is_empty() => {
-                unresolved_hold = Some(format!(
-                    "unresolved local Direct S3 journal ({}) could not be verified clean (fail-closed): {err}",
-                    active_journals.join(", ")
-                ));
-            }
-            Err(_) => {}
-        }
-    } else if !active_journals.is_empty() && unresolved_hold.is_none() {
-        unresolved_hold = Some(format!(
-            "unresolved local Direct S3 journal ({}) on disk; requires live S3 inspection before disabling",
-            active_journals.join(", ")
-        ));
+    let active_journals=active_journal_files_present(&state_root)?;
+    let mut unresolved_hold=saved_status.as_ref().and_then(|s|s.unresolved_hold.clone());
+    // Status is an observation, not the actual P6 writer recovery boundary.
+    // Never instantiate a session, create directories or settle its journal.
+    if !active_journals.is_empty(){
+        unresolved_hold=Some(format!("unresolved local Direct S3 journal ({}) retained; actual owner recovery required",active_journals.join(", ")));
     }
 
     Ok(DirectS3RouteRuntimeStatus {

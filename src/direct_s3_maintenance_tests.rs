@@ -163,12 +163,12 @@ fn recovery_survives_a_second_crash_and_a_failed_read() -> Result<()> {
         (s.fail_manifest_after_ranges, s.pack_ranges) = (true, 2);
     }
     assert!(d.pass().is_err());
-    assert!(!active_journal_files_present(&d.adapter.state_root).is_empty(), "a failed read must keep the journal");
+    assert!(!active_journal_files_present(&d.adapter.state_root)?.is_empty(), "a failed read must keep the journal");
     oracle.lock().unwrap().fail_manifest_after_ranges = false;
     // The revisions are durable, the journal is not yet cleared: crash here.
     let session = d.adapter.open_pack_session()?;
     assert!(session.resolve_interrupted(d.adapter.pack_codec()?, |_| bail!("crash")).is_err());
-    assert!(!active_journal_files_present(&d.adapter.state_root).is_empty());
+    assert!(!active_journal_files_present(&d.adapter.state_root)?.is_empty());
     assert_eq!(d.pass()?.already_committed_files, 2);
     d.assert_readable()
 }
