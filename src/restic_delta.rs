@@ -156,7 +156,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     };
     let mut be=backend(config,store.clone())?;be.pending=Some(pending.clone());
     let refreshed=repository(be,Some(&w.state.join("restic-cache")))?.open(&authentication.0)?.to_indexed()?;
-    let mut writer=tree_writer::TreeWriter::new(&store,crypto::Key::new(refreshed.key())?,refreshed.config().version);
+    let mut writer=tree_writer::TreeWriter::new(&store,crypto::Key::new(refreshed.key())?,refreshed.config().version,refreshed.repository_hash_algorithm());
     let mut merger=Merger{repo:&refreshed,writer:&mut writer,rules:&rules};
     let tree=merger.directory(Some(original.tree),partial_tree,&plan,"")?;
     writer.finish()?;
@@ -170,7 +170,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     partial.id=path.strip_prefix("snapshots/").context("invalid snapshot object path")?.parse()?;
     w.verify()?;verify_head()?;native.verify()?;
     let mut snapshot=snapshot(&partial);snapshot.changed_paths=Some(selected.keys().cloned().collect());
-    publication::publish(w,&store,&repository_id,label,&path,&bytes,&snapshot,Some(Some(base)))?;
+    publication::publish(w,&store,refreshed.repository_hash_algorithm(),&repository_id,label,&path,&bytes,&snapshot,Some(Some(base)))?;
     Ok(Some(snapshot))
 }
 

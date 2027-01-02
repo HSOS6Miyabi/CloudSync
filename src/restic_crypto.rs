@@ -2,7 +2,6 @@
 use aes256ctr_poly1305aes::{Aes256CtrPoly1305Aes, aead::{Aead, AeadInPlace, Nonce}};
 use anyhow::{ensure, Context, Result};
 use rustic_core::repofile::MasterKey;
-use protocol_digest::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) struct Key(Zeroizing<[u8;64]>);
@@ -38,7 +37,6 @@ impl Key {
             .map_err(|_|anyhow::anyhow!("repository object authentication failed"))
     }
 }
-pub(super) fn hash(bytes:&[u8])->String { ::hex::encode(Sha256::digest(bytes)) }
 pub(super) fn object_hash(algorithm:rustic_core::RepositoryHashAlgorithm,bytes:&[u8])->String{
     algorithm.hash(bytes).to_hex().as_str().to_owned()
 }

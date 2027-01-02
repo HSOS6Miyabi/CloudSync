@@ -528,7 +528,7 @@ impl VerificationPlan{
             while left>0{
                 let n=left.min(buf.len());file.read_exact(&mut buf[..n])?;hash.update(&buf[..n]);left-=n;
             }
-            if hash.finalize().to_hex().as_str()!=id{return Ok(false)}
+            if hash.finalize().to_hex().as_str()!=id.as_str(){return Ok(false)}
         }
         let mut extra=[0u8;1];Ok(file.read(&mut extra)?==0)
     }
@@ -1055,7 +1055,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(authentication)?;
     if let Some(bound)=binding.as_ref(){bound.verify_repository(repo.config().id.to_hex().as_str())?;}
     let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),repo.repository_hash_algorithm(),false,health,_lock,Some(_writer))?;
-    let recovered=publication::resume_locked(w,&store,repo.config().id.to_hex().as_str(),label,||Ok(repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned())))?;
+    let recovered=publication::resume_locked(w,&store,repo.repository_hash_algorithm(),repo.config().id.to_hex().as_str(),label,||Ok(repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned())))?;
     if let Some(snapshot)=&recovered{
         if mounted{return Ok(recovered)}
         publication::acknowledge(w,&snapshot.id)?;
@@ -1130,7 +1130,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
         snap.id=p.strip_prefix("snapshots/").context("invalid snapshot object path")?.parse()?;
         verify_head()?;native.verify()?;
         let snapshot=snapshot(&snap);
-        publication::publish(w,&store,repo.config().id.to_hex().as_str(),label,&p,&b,&snapshot,mounted.then_some(expected))?;
+        publication::publish(w,&store,repo.repository_hash_algorithm(),repo.config().id.to_hex().as_str(),label,&p,&b,&snapshot,mounted.then_some(expected))?;
         if !mounted{publication::acknowledge(w,&snapshot.id)?;}
         Ok(Some(snapshot))
     }else{Ok(recovered)}

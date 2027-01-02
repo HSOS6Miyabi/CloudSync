@@ -10,17 +10,18 @@ pub(super) struct TreeWriter<'a> {
     store:&'a Store,
     key:crypto::Key,
     compress:bool,
+    algorithm:rustic_core::RepositoryHashAlgorithm,
     data:Vec<u8>,
     header:Vec<u8>,
     blobs:Vec<Value>,
     packs:Vec<Value>,
 }
 impl<'a> TreeWriter<'a> {
-    pub(super) fn new(store:&'a Store,key:crypto::Key,version:u32)->Self {
-        Self{store,key,compress:version>=2,data:Vec::new(),header:Vec::new(),blobs:Vec::new(),packs:Vec::new()}
+    pub(super) fn new(store:&'a Store,key:crypto::Key,version:u32,algorithm:rustic_core::RepositoryHashAlgorithm)->Self {
+        Self{store,key,compress:version>=2,algorithm,data:Vec::new(),header:Vec::new(),blobs:Vec::new(),packs:Vec::new()}
     }
     pub(super) fn add(&mut self,tree:&Tree)->Result<TreeId> {
-        let (plain,id)=tree.serialize()?;
+        let (plain,id)=tree.serialize_for(self.algorithm)?;
         let hash=id.to_hex().as_str().to_owned();
         let compressed=if self.compress&&plain.len()>=256 { Some(zstd::bulk::compress(&plain,3)?) } else {None};
         let compressed=compressed.filter(|bytes|bytes.len()+32<plain.len());
@@ -46,7 +47,7 @@ impl<'a> TreeWriter<'a> {
         let header=self.key.encrypt(&self.header)?;
         self.data.extend_from_slice(&header);
         self.data.extend_from_slice(&u32::try_from(header.len())?.to_le_bytes());
-        let id=crypto::hash(&self.data);
+        let id=crypto::object_hash(self.algorithm,&self.data);
         ensure!(self.data.len()<=u32::MAX as usize,"repository tree pack too large");
         self.store.put_bytes(&format!("data/{}/{}",&id[..2],id),&self.data)?;
         self.packs.push(json!({"id":id,"size":self.data.len(),"blobs":std::mem::take(&mut self.blobs)}));
@@ -58,7 +59,7 @@ impl<'a> TreeWriter<'a> {
         if !self.packs.is_empty() {
             let raw=serde_json::to_vec(&json!({"packs":self.packs}))?;
             let sealed=self.key.encrypt(&raw)?;
-            self.store.put_bytes(&format!("index/{}",crypto::hash(&sealed)),&sealed)?;
+            self.store.put_bytes(&format!("index/{}",crypto::object_hash(self.algorithm,&sealed)),&sealed)?;
         }
         Ok(())
     }
@@ -77,7 +78,7 @@ mod tests {
         restic::init(&config,"tree-pack-test").unwrap();
         let session=restic::Session::open(&config,"tree-pack-test",None).unwrap();
         let store=config.open().unwrap();
-        let mut writer=TreeWriter::new(&store,crypto::Key::new(session.repo.key()).unwrap(),2);
+        let mut writer=TreeWriter::new(&store,crypto::Key::new(session.repo.key()).unwrap(),2,session.repo.repository_hash_algorithm());
         let tree=Tree{nodes:Vec::new()};
         let id=writer.add(&tree).unwrap();
         writer.finish().unwrap();

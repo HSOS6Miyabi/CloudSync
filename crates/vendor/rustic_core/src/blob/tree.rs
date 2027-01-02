@@ -109,7 +109,7 @@ impl Tree {
     pub fn serialize(&self) -> TreeResult<(Vec<u8>, TreeId)> {
         self.serialize_for(crate::RepositoryHashAlgorithm::Sha256)
     }
-    pub(crate) fn serialize_for(&self,algorithm:crate::RepositoryHashAlgorithm)->TreeResult<(Vec<u8>,TreeId)>{
+    pub fn serialize_for(&self,algorithm:crate::RepositoryHashAlgorithm)->TreeResult<(Vec<u8>,TreeId)>{
         let mut chunk = serde_json::to_vec(&self).map_err(TreeErrorKind::SerializingTreeFailed)?;
         // # COMPATIBILITY
         //
