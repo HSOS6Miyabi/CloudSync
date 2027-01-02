@@ -851,7 +851,7 @@ impl Preprocessor {
             "fresh crypt ingress destination occupied; existing objects preserved");
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
         self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
-        Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
+        Ok(Some(join_child(&parent,&self.wire_leaf(&format!("{leaf}.bin"))?)))
     }
 
     /// Only an unambiguous fresh WebDAV single-object crypt recipe with known
@@ -871,7 +871,7 @@ impl Preprocessor {
             "fresh WebDAV crypt ingress destination occupied; existing objects preserved");
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
         self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
-        Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
+        Ok(Some(join_child(&parent,&self.wire_leaf(&format!("{leaf}.bin"))?)))
     }
 
     /// An orphan rclone metadata or compression object may not currently
@@ -988,12 +988,9 @@ impl Preprocessor {
         let (parent, leaf, _) = self.resolve_phys_parent_and_leaf(store, full_path)?;
         self.reject_fresh_pair_aliases(store, &parent, &leaf, None)?;
         let target_leaf = if eff.encrypt {
-            format!("{leaf}.bin")
+            self.wire_leaf(&format!("{leaf}.bin"))?
         } else {
-            self.0
-                .ext_rules
-                .stored(&leaf, PolicyNameMode::Plain)?
-                .into_owned()
+            self.wire_leaf(&leaf)?
         };
         let target = join_child(&parent, &target_leaf);
         let encoder = self
@@ -1162,6 +1159,39 @@ impl Preprocessor {
         }
         let nc = self.require_name_cipher()?;
         nc.encrypt_segment(leaf, self.write_name_mode(), self.0.name_encoding)
+    }
+
+    /// Apply extension rewriting to a final wire file leaf when filename
+    /// encryption is Off. Never call on directory names.
+    fn wire_leaf(&self, logical_wire_leaf: &str) -> Result<String> {
+        if self.0.name_mode != NameEncryptionMode::Off {
+            return Ok(logical_wire_leaf.to_owned());
+        }
+        Ok(self
+            .0
+            .ext_rules
+            .stored(logical_wire_leaf, PolicyNameMode::Plain)?
+            .into_owned())
+    }
+
+    /// Strip extension rewriting from a physical file leaf when filename
+    /// encryption is Off. Never call on directory names.
+    fn unwrap_wire_leaf<'a>(&self, physical_leaf: &'a str) -> &'a str {
+        if self.0.name_mode != NameEncryptionMode::Off {
+            return physical_leaf;
+        }
+        self.0
+            .ext_rules
+            .logical(physical_leaf, PolicyNameMode::Plain, None)
+            .unwrap_or(physical_leaf)
+    }
+
+    fn collect_openlist_parts(&self, store: &Store, folder_path: &str) -> Result<Vec<(String, Stat)>> {
+        collect_openlist_parts_with(store, folder_path, |leaf| self.unwrap_wire_leaf(leaf))
+    }
+
+    fn folder_is_complete(&self, parts: &[(String, Stat)]) -> bool {
+        folder_is_complete_with(parts, |leaf| self.unwrap_wire_leaf(leaf))
     }
 
     fn decrypt_leaf(&self, raw_leaf: &str) -> String {
@@ -1387,7 +1417,7 @@ impl Preprocessor {
             else {
                 continue;
             };
-            if let Ok(parts) = collect_openlist_parts(store, full_p) {
+            if let Ok(parts) = self.collect_openlist_parts(store, full_p) {
                 if !parts.is_empty() {
                     let total_size: u64 = parts.iter().map(|(_, s)| s.size).sum();
                     let latest = parts
@@ -1456,7 +1486,8 @@ impl Preprocessor {
             if !st.file || consumed.contains(leaf) {
                 continue;
             }
-            if let Some((base, idx)) = parse_rclone_chunker_part_name(leaf) {
+            let unwrapped = self.unwrap_wire_leaf(leaf);
+            if let Some((base, idx)) = parse_rclone_chunker_part_name(unwrapped) {
                 rclone_groups
                     .entry(base)
                     .or_default()
@@ -1465,19 +1496,27 @@ impl Preprocessor {
         }
         for (base, mut parts) in rclone_groups {
             parts.sort_by_key(|(idx, _, _, _)| *idx);
-            let meta_size = by_leaf
-                .get(&base)
-                .filter(|(_, s)| s.file && s.size > 0 && s.size <= 1023)
-                .and_then(|(mp, _)| {
-                    read_rclone_chunker_meta(store, mp).ok().map(|m| m.size)
+            let mapped_meta_key = self.wire_leaf(&base).ok();
+            let meta_entry = mapped_meta_key
+                .as_deref()
+                .and_then(|k| by_leaf.get_key_value(k))
+                .or_else(|| by_leaf.get_key_value(&base));
+            let mut consumed_meta_key = None;
+            let meta_size = meta_entry
+                .filter(|(_, (_, s))| s.file && s.size > 0 && s.size <= 1023)
+                .and_then(|(k, (mp, _))| {
+                    read_rclone_chunker_meta(store, mp).ok().map(|m| {
+                        consumed_meta_key = Some(k.clone());
+                        m.size
+                    })
                 });
             let total_size = meta_size.unwrap_or_else(|| parts.iter().map(|(_, _, _, s)| s.size).sum());
             let latest = parts.iter().filter_map(|(_, _, _, s)| s.modified.clone()).max();
             for (_, leaf, _, _) in &parts {
                 consumed.insert(leaf.clone());
             }
-            if meta_size.is_some() {
-                consumed.insert(base.clone());
+            if let Some(mk) = consumed_meta_key {
+                consumed.insert(mk);
             }
             let logical_rel = if rel_dir.is_empty() {
                 base.clone()
@@ -1500,7 +1539,8 @@ impl Preprocessor {
             if !st.file || consumed.contains(leaf) {
                 continue;
             }
-            if let Some((base, idx)) = parse_numeric_split_part(leaf) {
+            let unwrapped = self.unwrap_wire_leaf(leaf);
+            if let Some((base, idx)) = parse_numeric_split_part(unwrapped) {
                 num_groups
                     .entry(base)
                     .or_default()
@@ -1537,7 +1577,8 @@ impl Preprocessor {
             );
         }
 
-        // Pass 6: Remaining entries (decrypt filenames & adjust encrypted `.bin` sizes).
+        // Pass 6: Remaining entries (strip extension rewrite FIRST on plain file leaves,
+        // then match encrypted `.bin` and adjust sizes).
         let mut single = BTreeSet::new();
         for (leaf, (full_p, mut st)) in by_leaf {
             if consumed.contains(&leaf) {
@@ -1545,9 +1586,12 @@ impl Preprocessor {
             }
             let mut logical_leaf = if self.0.name_mode != NameEncryptionMode::Off {
                 self.decrypt_leaf(&leaf)
+            } else if st.file {
+                self.unwrap_wire_leaf(&leaf).to_owned()
             } else {
                 leaf.clone()
             };
+            let mut matched_crypt_bin = false;
             if st.file && self.0.name_mode == NameEncryptionMode::Off {
                 let candidate_base = logical_leaf.strip_suffix(".bin").map(str::to_owned);
                 let eff_base = candidate_base.as_deref().map(|b| {
@@ -1562,10 +1606,12 @@ impl Preprocessor {
                     if eff.encrypt && eff.compress == CompressModeV2::Off {
                         if let Some(plain_sz) = rclone_crypt_plaintext_size(st.size) {
                             logical_leaf = base;
+                            matched_crypt_bin = true;
                             st.size = plain_sz;
                         }
                     } else if eff.encrypt && eff.compress != CompressModeV2::Off {
                         logical_leaf = base;
+                        matched_crypt_bin = true;
                         if let Ok(plain_sz) = self.decoded_size_verified(store, &full_p, &st, eff) {
                             st.size = plain_sz;
                         }
@@ -1604,15 +1650,14 @@ impl Preprocessor {
                     }
                 }
             }
-            if st.file && self.0.name_mode == NameEncryptionMode::Off {
-                if let Ok(mapped) = self.0.ext_rules.logical(&logical_leaf, cloudsync_base::processor_policy::NameMode::Plain, None) {
-                    logical_leaf = mapped.to_owned();
-                }
-            }
             // `.env` and `_csdot_.env` are the same file to a client. Show the one
             // that is read, which is the one with the name this service stores.
-            let read_first = self.0.ext_rules.stored(&logical_leaf, cloudsync_base::processor_policy::NameMode::Plain)
-                .is_ok_and(|stored| stored == leaf.as_str());
+            let expected_wire = if matched_crypt_bin {
+                self.wire_leaf(&format!("{logical_leaf}.bin"))
+            } else {
+                self.wire_leaf(&logical_leaf)
+            };
+            let read_first = expected_wire.is_ok_and(|stored| stored == leaf);
             let logical_rel = if rel_dir.is_empty() {
                 logical_leaf
             } else {
@@ -1720,11 +1765,11 @@ impl Preprocessor {
         let ol_folder = join_child(&phys_parent, &format!("{OPENLIST_PREFIX}{logical_leaf}"));
         if let Ok(Some(st)) = raw_stat(store, &ol_folder) {
             if !st.file {
-                let parts = collect_openlist_parts(store, &ol_folder)?;
+                let parts = self.collect_openlist_parts(store, &ol_folder)?;
                 if !parts.is_empty() {
                     // A folder has no list of its parts. Writers and deletions
                     // leave a gap until they are done.
-                    ensure!(repair || folder_is_complete(&parts), "parts of this file are missing");
+                    ensure!(repair || self.folder_is_complete(&parts), "parts of this file are missing");
                     let total_size = parts.iter().map(|(_, s)| s.size).sum();
                     let latest = parts
                         .iter()
@@ -1800,17 +1845,36 @@ impl Preprocessor {
         // Check rclone chunker parts.
         let mut rclone_parts: Vec<(u64, String, Stat)> = Vec::new();
         for (child_full, child_st) in &raw_list {
+            if !child_st.file {
+                continue;
+            }
             let child_leaf = child_full.rsplit('/').next().unwrap_or(child_full);
-            if let Some((base, idx)) = parse_rclone_chunker_part_name(child_leaf).filter(|_| child_st.file) {
-                if owned(&base, child_full)? {
+            let unwrapped = self.unwrap_wire_leaf(child_leaf);
+            if let Some((base, idx)) = parse_rclone_chunker_part_name(unwrapped) {
+                let matches_owner = if base == logical_leaf {
+                    true
+                } else {
+                    let suffix = &unwrapped[base.len()..];
+                    let typed_wire = self.wire_leaf(&format!("{logical_leaf}{suffix}")).unwrap_or_else(|_| format!("{logical_leaf}{suffix}"));
+                    let typed = join_child(&phys_parent, &typed_wire);
+                    names_may_match(&base, &logical_leaf) && !listed.contains(typed.as_str()) && same_object(store, child_full, &typed)?
+                };
+                if matches_owner {
                     rclone_parts.push((idx, child_full.clone(), child_st.clone()));
                 }
             }
         }
         if !rclone_parts.is_empty() {
             rclone_parts.sort_by_key(|(idx, _, _)| *idx);
-            let meta_candidate = join_child(&phys_parent, &logical_leaf);
-            let (meta_path, meta_size, marker) = match raw_stat(store, &meta_candidate)? {
+            let mapped_meta_leaf = self.wire_leaf(&logical_leaf)?;
+            let mapped_meta = join_child(&phys_parent, &mapped_meta_leaf);
+            let literal_meta = join_child(&phys_parent, &logical_leaf);
+            let (meta_candidate, meta_stat_opt) = match raw_stat(store, &mapped_meta)? {
+                Some(ms) => (mapped_meta, Some(ms)),
+                None if mapped_meta != literal_meta => (literal_meta.clone(), raw_stat(store, &literal_meta)?),
+                None => (mapped_meta, None),
+            };
+            let (meta_path, meta_size, marker) = match meta_stat_opt {
                 Some(ms) if repair => (ms.file.then_some(meta_candidate), None, None),
                 Some(ms) if ms.file && ms.size > 0 && ms.size <= 1023 => {
                     // A corrupt marker must not silently become a metadata-free split.
@@ -1849,9 +1913,21 @@ impl Preprocessor {
         // Check numeric split parts (`<leaf>.001`, `.002`, ...).
         let mut num_parts: Vec<(u64, String, Stat)> = Vec::new();
         for (child_full, child_st) in &raw_list {
+            if !child_st.file {
+                continue;
+            }
             let child_leaf = child_full.rsplit('/').next().unwrap_or(child_full);
-            if let Some((base, idx)) = parse_numeric_split_part(child_leaf).filter(|_| child_st.file) {
-                if owned(&base, child_full)? {
+            let unwrapped = self.unwrap_wire_leaf(child_leaf);
+            if let Some((base, idx)) = parse_numeric_split_part(unwrapped) {
+                let matches_owner = if base == logical_leaf {
+                    true
+                } else {
+                    let suffix = &unwrapped[base.len()..];
+                    let typed_wire = self.wire_leaf(&format!("{logical_leaf}{suffix}")).unwrap_or_else(|_| format!("{logical_leaf}{suffix}"));
+                    let typed = join_child(&phys_parent, &typed_wire);
+                    names_may_match(&base, &logical_leaf) && !listed.contains(typed.as_str()) && same_object(store, child_full, &typed)?
+                };
+                if matches_owner {
                     num_parts.push((idx, child_full.clone(), child_st.clone()));
                 }
             }
@@ -1930,10 +2006,25 @@ impl Preprocessor {
             }
             return Ok(out);
         }
-        // `<leaf>.bin` is the rclone crypt name while encryption is active.
+        // `<leaf>.bin` is the rclone crypt name while encryption is active;
+        // extension rewrite runs AFTER crypt so `<leaf>.bin.<suffix>` is checked first.
         let mut names = Vec::new();
         if self.effective_for_rel(rel).encrypt {
-            names.push((format!("{leaf}.bin"), true, true));
+            let bin_leaf = format!("{leaf}.bin");
+            if let Ok(mapped_bin) = self.wire_leaf(&bin_leaf) {
+                if mapped_bin != bin_leaf {
+                    names.push((mapped_bin, true, true));
+                }
+            }
+            names.push((bin_leaf.clone(), true, true));
+            if found.is_empty() {
+                let base_bin = if cloudsync_base::extension_rules::needs_dotfile_compat(&bin_leaf) {
+                    format!("{}{bin_leaf}", cloudsync_base::extension_rules::DOTFILE_COMPAT_PREFIX)
+                } else {
+                    bin_leaf
+                };
+                names.push((format!("{base_bin}.{}", cloudsync_base::extension_rules::DEFAULT_SUFFIX), true, true));
+            }
         }
         // Extension-mapped / dotfile-compat stored name (e.g. `app.exe` -> `app.exe.clsy`,
         // `.config` -> `_csdot_.config`) before the literal path so pre-rule files remain readable.
@@ -2385,9 +2476,9 @@ impl Preprocessor {
         let target_leaf = if self.0.name_mode != NameEncryptionMode::Off {
             self.encrypt_leaf(&logical_leaf)?
         } else if eff.encrypt {
-            format!("{logical_leaf}.bin")
+            self.wire_leaf(&format!("{logical_leaf}.bin"))?
         } else {
-            self.0.ext_rules.stored(&logical_leaf, cloudsync_base::processor_policy::NameMode::Plain)?.into_owned()
+            self.wire_leaf(&logical_leaf)?
         };
         let target_full = join_child(&phys_parent, &target_leaf);
 
@@ -2478,7 +2569,8 @@ impl Preprocessor {
         match self.0.split_mode {
             SplitMode::Off => unreachable!(),
             SplitMode::Rclone => {
-                let old_first = join_child(phys_parent, &format!("{logical_leaf}{RCLONE_CHUNK_INFIX}001"));
+                let first_name = self.wire_leaf(&format!("{logical_leaf}{RCLONE_CHUNK_INFIX}001"))?;
+                let old_first = join_child(phys_parent, &first_name);
                 if raw_stat(store, &old_first)?.is_some() {
                     store.delete_file(&old_first)?;
                 }
@@ -2490,7 +2582,7 @@ impl Preprocessor {
                 while remaining_in_file > 0 {
                     idx += 1;
                     let this_part_len = part_size.min(remaining_in_file);
-                    let part_name = format!("{logical_leaf}{RCLONE_CHUNK_INFIX}{idx:03}");
+                    let part_name = self.wire_leaf(&format!("{logical_leaf}{RCLONE_CHUNK_INFIX}{idx:03}"))?;
                     let part_full = join_child(phys_parent, &part_name);
                     published.push(part_full.clone());
                     if use_bounded_mem {
@@ -2547,14 +2639,15 @@ impl Preprocessor {
                     txn: None,
                 };
                 let meta_bytes = meta.encode()?;
-                let meta_full = join_child(phys_parent, logical_leaf);
+                let meta_name = self.wire_leaf(logical_leaf)?;
+                let meta_full = join_child(phys_parent, &meta_name);
                 store.put_bytes(&meta_full, &meta_bytes)?;
                 published.push(meta_full);
             }
             SplitMode::OpenList => {
                 let folder = join_child(phys_parent, &format!("{OPENLIST_PREFIX}{logical_leaf}"));
                 store.mkdir(&folder)?;
-                for (old, _) in collect_openlist_parts(store, &folder)? {
+                for (old, _) in self.collect_openlist_parts(store, &folder)? {
                     store.delete_file(&old)?;
                 }
                 let mut f = input(&std::fs::File::open(src)?)?;
@@ -2563,7 +2656,8 @@ impl Preprocessor {
                 let mut remaining_in_file = plain_len;
                 while remaining_in_file > 0 {
                     let this_part_len = part_size.min(remaining_in_file);
-                    let part_full = join_child(&folder, &idx.to_string());
+                    let part_name = self.wire_leaf(&format!("{idx}.part"))?;
+                    let part_full = join_child(&folder, &part_name);
                     published.push(part_full.clone());
                     if use_bounded_mem {
                         let mut part_bytes = if idx == 0 {
@@ -2779,19 +2873,24 @@ impl Preprocessor {
             } => {
                 for (p, _) in part_paths {
                     let old_leaf = p.rsplit('/').next().unwrap_or(&p);
-                    let dest_leaf = if let Some((_, idx_part)) = old_leaf.split_once(RCLONE_CHUNK_INFIX) {
+                    let unwrapped = self.unwrap_wire_leaf(old_leaf);
+                    let logical_dest = if let Some((_, idx_part)) = unwrapped.split_once(RCLONE_CHUNK_INFIX) {
                         format!("{to_leaf}{RCLONE_CHUNK_INFIX}{idx_part}")
-                    } else if let Some((_, ext)) = old_leaf.rsplit_once('.') {
+                    } else if let Some((_, ext)) = unwrapped.rsplit_once('.') {
                         format!("{to_leaf}.{ext}")
                     } else {
                         bail!("cannot rewrite split part leaf: {old_leaf}");
                     };
+                    let dest_leaf = self.wire_leaf(&logical_dest)?;
                     objects.push((p, join_child(&to_parent, &dest_leaf)));
                 }
                 // With the marker first, neither side is complete until the
                 // last part. Without one, the first part decides that.
                 match meta_path {
-                    Some(marker) => objects.insert(0, (marker, join_child(&to_parent, &to_leaf))),
+                    Some(marker) => {
+                        let dest_meta = self.wire_leaf(&to_leaf)?;
+                        objects.insert(0, (marker, join_child(&to_parent, &dest_meta)));
+                    }
                     None => objects.rotate_left(1),
                 }
             }
@@ -2814,13 +2913,15 @@ impl Preprocessor {
             }
             PhysicalMatch::Single {
                 phys_path,
+                stat,
                 is_rclone_crypt_bin,
-                ..
             } => {
                 let dest_leaf = if self.0.name_mode != NameEncryptionMode::Off {
                     self.encrypt_leaf(&to_leaf)?
                 } else if is_rclone_crypt_bin {
-                    format!("{to_leaf}.bin")
+                    self.wire_leaf(&format!("{to_leaf}.bin"))?
+                } else if stat.file {
+                    self.wire_leaf(&to_leaf)?
                 } else {
                     to_leaf
                 };
@@ -2931,14 +3032,36 @@ fn is_chunk_marker(store: &Store, path: &str, stat: &Stat) -> Result<bool> {
     Ok(stat.file && (1..=1023).contains(&stat.size) && RcloneMetadata::parse(&store.read_all(path)?).is_ok())
 }
 
+/// Parse an OpenList chunk part leaf (`0`, `0.part`, or `name.1`) after
+/// extension rewriting has been stripped. Returns `(index, one_based)`.
+fn parse_openlist_part_index(logical_leaf: &str) -> Option<(u64, bool)> {
+    if logical_leaf.bytes().all(|b| b.is_ascii_digit()) && !logical_leaf.is_empty() {
+        return logical_leaf.parse::<u64>().ok().map(|n| (n, false));
+    }
+    if let Some(stem) = logical_leaf.strip_suffix(".part") {
+        if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+            return stem.parse::<u64>().ok().map(|n| (n, false));
+        }
+    }
+    let (name, digits) = logical_leaf.rsplit_once('.')?;
+    if !name.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return digits.parse::<u64>().ok().map(|n| (n, true));
+    }
+    None
+}
+
 /// Parts are numbered from 0, or from 1 when they have a name before the number.
-fn folder_is_complete(parts: &[(String, Stat)]) -> bool {
-    let number = |path: &str| {
-        let leaf = path.rsplit('/').next().unwrap_or(path);
-        let (name, digits) = leaf.rsplit_once('.').unwrap_or(("", leaf));
-        digits.parse::<u64>().ok().map(|n| (n, !name.is_empty()))
-    };
-    let numbers: Option<Vec<_>> = parts.iter().map(|(path, _)| number(path)).collect();
+fn folder_is_complete_with<'a>(
+    parts: &'a [(String, Stat)],
+    unwrap_leaf: impl Fn(&'a str) -> &'a str,
+) -> bool {
+    let numbers: Option<Vec<_>> = parts
+        .iter()
+        .map(|(path, _)| {
+            let leaf = path.rsplit('/').next().unwrap_or(path);
+            parse_openlist_part_index(unwrap_leaf(leaf))
+        })
+        .collect();
     numbers.is_some_and(|n| {
         n.first().is_some_and(|&(first, named)| first <= u64::from(named)) && n.windows(2).all(|w| w[0].0 + 1 == w[1].0)
     })
@@ -3070,7 +3193,11 @@ fn read_rclone_chunker_meta(store: &Store, meta_full: &str) -> Result<RcloneMeta
     Ok(marker)
 }
 
-fn collect_openlist_parts(store: &Store, folder_path: &str) -> Result<Vec<(String, Stat)>> {
+fn collect_openlist_parts_with(
+    store: &Store,
+    folder_path: &str,
+    unwrap_leaf: impl Fn(&str) -> &str,
+) -> Result<Vec<(String, Stat)>> {
     let list = raw_children(store, folder_path)?;
     let mut numbered: Vec<(u64, String, Stat)> = Vec::new();
     for (child, st) in list {
@@ -3078,21 +3205,11 @@ fn collect_openlist_parts(store: &Store, folder_path: &str) -> Result<Vec<(Strin
             continue;
         }
         let leaf = child.rsplit('/').next().unwrap_or(&child);
-        if leaf.ends_with(".json") || leaf.starts_with('.') {
+        let unwrapped = unwrap_leaf(leaf);
+        if unwrapped.ends_with(".json") || unwrapped.starts_with('.') {
             continue;
         }
-        let idx = if leaf.bytes().all(|b| b.is_ascii_digit()) {
-            leaf.parse::<u64>().ok()
-        } else {
-            leaf.rsplit_once('.').and_then(|(_, e)| {
-                if e.bytes().all(|b| b.is_ascii_digit()) {
-                    e.parse::<u64>().ok()
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(i) = idx {
+        if let Some((i, _)) = parse_openlist_part_index(unwrapped) {
             numbered.push((i, child, st));
         }
     }
@@ -4285,7 +4402,11 @@ mod tests {
             let pp = f.pp(options);
             f.put(&pp, "a.txt", &content(*len, 1)).unwrap();
             let whole = f.tree();
-            let first = whole.keys().find(|n| n.ends_with("/0") || n.ends_with(".001")).unwrap().clone();
+            let first = whole
+                .keys()
+                .find(|n| n.ends_with("/0") || n.ends_with("/0.part") || n.ends_with(".001"))
+                .unwrap()
+                .clone();
             let mut without_first = whole.clone();
             without_first.remove(&first);
             let mut states = vec![without_first];
@@ -4426,5 +4547,134 @@ mod tests {
         drop(held);
         f.put(&pp, "a.txt", &new).unwrap();
         assert_eq!(f.get(&pp, "a.txt").unwrap(), Some(new));
+    }
+
+    #[test]
+    fn encrypted_single_object_applies_extension_rewrite_after_crypt() -> Result<()> {
+        for ext_rule in ["bin=dat", "*=dat"] {
+            let tmp = tempfile::tempdir()?;
+            let mut cfg = local_cfg(tmp.path());
+            cfg.options.insert("transform_encrypt".into(), "true".into());
+            cfg.options
+                .insert("extension_rules".into(), ext_rule.into());
+            let store = cfg.open()?;
+            let opts = PreprocessOptions {
+                crypt_password: Some("seat-r-secret".to_owned().into()),
+                ..Default::default()
+            };
+            let pp = Preprocessor::load(&cfg, &opts, &store, "")?;
+            let payload = b"encrypted payload rewritten after .bin suffix";
+            let src = tempfile::NamedTempFile::new()?;
+            std::fs::write(src.path(), payload)?;
+            pp.write_logical_file(&store, "doc.txt", src.path())?;
+
+            // Physical storage must have `doc.txt.bin.dat` (extension rewrite after `.bin`).
+            let raw = raw_children(&store, "")?;
+            assert_eq!(raw.len(), 1, "rule={ext_rule}");
+            assert_eq!(raw[0].0, "doc.txt.bin.dat", "rule={ext_rule}");
+            assert!(raw[0].1.file);
+
+            // Logical list, stat, read, and delete project back to `doc.txt`.
+            let list = pp.list_logical(&store, "")?;
+            assert_eq!(list.len(), 1, "rule={ext_rule}");
+            assert_eq!(list[0].0, "doc.txt");
+            assert_eq!(list[0].1.size, payload.len() as u64);
+
+            let st = pp.stat_logical(&store, "doc.txt")?.unwrap();
+            assert_eq!(st.size, payload.len() as u64);
+            let read = pp.read_logical_range(&store, "doc.txt", 0, st.size)?;
+            assert_eq!(read.as_ref(), &payload[..]);
+
+            pp.delete_logical(&store, "doc.txt")?;
+            assert!(raw_children(&store, "")?.is_empty());
+            assert!(pp.stat_logical(&store, "doc.txt")?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rclone_split_applies_extension_rewrite_after_chunking() -> Result<()> {
+        let f = Fixture::new();
+        let pp = f.pp(&[
+            ("transform_split_mode", "rclone"),
+            ("transform_split_threshold_bytes", "1000"),
+            ("transform_split_part_bytes", "1024"),
+            ("extension_rules", "*=dat"),
+        ]);
+        let payload = content(3500, 17);
+        f.put(&pp, "big.bin", &payload)?;
+
+        // Physical storage must rewrite all chunk leaves and metadata leaf with `.dat`.
+        let raw = raw_children(&f.store, "")?;
+        let names: Vec<&str> = raw.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(names.contains(&"big.bin.dat"), "names={names:?}");
+        for idx in 1..=4 {
+            let expected = format!("big.bin.rclone_chunk.{idx:03}.dat");
+            assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+        }
+
+        let list = pp.list_logical(&f.store, "")?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, "big.bin");
+        assert_eq!(list[0].1.size, payload.len() as u64);
+
+        let st = pp.stat_logical(&f.store, "big.bin")?.unwrap();
+        assert_eq!(st.size, payload.len() as u64);
+        assert_eq!(f.get(&pp, "big.bin")?.as_deref(), Some(&payload[..]));
+        let slice = pp.read_logical_range(&f.store, "big.bin", 900, 1500)?;
+        assert_eq!(slice.as_ref(), &payload[900..2400]);
+
+        pp.delete_logical(&f.store, "big.bin")?;
+        assert!(raw_children(&f.store, "")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn openlist_split_applies_extension_rewrite_to_part_leaves_only() -> Result<()> {
+        for ext_rule in ["part=dat", "*=dat"] {
+            let f = Fixture::new();
+            let pp = f.pp(&[
+                ("transform_split_mode", "openlist"),
+                ("transform_split_threshold_bytes", "1000"),
+                ("transform_split_part_bytes", "1024"),
+                ("extension_rules", ext_rule),
+            ]);
+            let payload = content(2500, 42);
+            f.put(&pp, "big.bin", &payload)?;
+
+            // Chunk folder `[openlist_chunk]big.bin` stays untouched as a directory;
+            // only inner part file leaves are rewritten to `0.part.dat`, `1.part.dat`, `2.part.dat`.
+            let top = raw_children(&f.store, "")?;
+            assert_eq!(top.len(), 1, "rule={ext_rule}");
+            assert_eq!(top[0].0, "[openlist_chunk]big.bin", "rule={ext_rule}");
+            assert!(!top[0].1.file, "chunk folder must remain a directory");
+
+            let inner = raw_children(&f.store, "[openlist_chunk]big.bin")?;
+            let inner_names: Vec<&str> = inner.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(
+                inner_names,
+                vec![
+                    "[openlist_chunk]big.bin/0.part.dat",
+                    "[openlist_chunk]big.bin/1.part.dat",
+                    "[openlist_chunk]big.bin/2.part.dat",
+                ],
+                "rule={ext_rule}"
+            );
+
+            let list = pp.list_logical(&f.store, "")?;
+            assert_eq!(list.len(), 1, "rule={ext_rule}");
+            assert_eq!(list[0].0, "big.bin");
+            assert_eq!(list[0].1.size, payload.len() as u64);
+
+            let st = pp.stat_logical(&f.store, "big.bin")?.unwrap();
+            assert_eq!(st.size, payload.len() as u64);
+            assert_eq!(f.get(&pp, "big.bin")?.as_deref(), Some(&payload[..]));
+            let slice = pp.read_logical_range(&f.store, "big.bin", 800, 1200)?;
+            assert_eq!(slice.as_ref(), &payload[800..2000]);
+
+            pp.delete_logical(&f.store, "big.bin")?;
+            assert!(raw_children(&f.store, "")?.is_empty());
+        }
+        Ok(())
     }
 }
