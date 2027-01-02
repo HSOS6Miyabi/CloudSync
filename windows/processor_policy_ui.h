@@ -1511,6 +1511,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     }
 
     void clear_controls() noexcept {
+        // A coroutine owns the old panel until its IPC returns. Resetting
+        // the UI pointer alone would leave its detached owner job running.
+        if(historyPanel){try{historyPanel->close();}catch(...){}}
         historyPanel.reset();historyQualificationBinding={};historySeedBinding={};historyRetentionBinding={};historyQualificationReceipt.reset();
         themeRoot = nullptr;
         dialog = nullptr;
@@ -1706,7 +1709,11 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
 
     void set_busy(bool value) {
         busy = value;
-        if(historyPanel){historyPanel->editorBusy=value;if(historyPanel->ordinaryPage)historyPanel->ordinaryPage->set_outer_busy(historyPanel->busy||value);}
+        if(historyPanel){
+            historyPanel->editorBusy=value;
+            if(value)historyPanel->cancel_ordinary_request();
+            historyPanel->sync_ordinary_access();
+        }
         if (!value) mutating = false;
         if (progress) progress.Visibility(value ? Visibility::Visible : Visibility::Collapsed);
         bool configured = is_configured();
@@ -2114,25 +2121,28 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     // subject and exact inventory digest protect selected rows; no packed
     // reference head, destructive action token or content request is used.
     winrt::fire_and_forget observe_ordinary_history_page(ordinary_history_page_ui::Query query,
-        ordinary_history_page_ui::Scope scope,uint64_t serial){
+        ordinary_history_page_ui::RequestTicket ticket){
         auto self=shared_from_this();auto panel=historyPanel;winrt::apartment_context uiThread;
         if(!panel||!panel->ordinaryPage)co_return;
         auto view=panel->ordinaryPage;const auto epoch=requestEpoch;
+        auto const& scope=ticket.scope;
         auto current=[&]{return !closed&&historyPanel==panel&&requestEpoch==epoch&&isConnected&&
             surface==Surface::OrdinaryWorkspace&&workspace.wstring()==scope.binding.root&&stateDir.wstring()==scope.binding.state&&storageConfig==scope.binding.storage&&
-            view->serial==serial&&view->scope==scope;};
-        if(busy||panel->busy||!current()||!ordinary_history_page_ui::ready(scope)){
-            view->finish(serial,{});co_return;
+            ticket.active(view->serial,view->scope);};
+        if(busy||!current()||!ordinary_history_page_ui::ready(scope)||!panel->begin_ordinary_request(ticket)){
+            view->finish(ticket,{});co_return;
         }
-        panel->busy=true;panel->refresh();
         co_await winrt::resume_background();
-        auto result=ordinary_history_page_ui::fetch(scope,query);
+        // The exact view ticket remains alive across the auxiliary IPC call.
+        // Its cancellation closes only that browse pipe/owner job.
+        auto result=ordinary_history_page_ui::fetch(scope,query,ticket.token);
         co_await uiThread;
-        if(!current()){
-            if(historyPanel==panel){panel->busy=false;if(view->serial==serial)view->bind({});panel->refresh();}
-            co_return;
-        }
-        panel->busy=false;view->finish(serial,std::move(result));panel->refresh();
+        const bool stillCurrent=current();
+        if(!panel->end_ordinary_request(ticket))co_return;
+        if(closed||historyPanel!=panel)co_return;
+        if(stillCurrent)view->finish(ticket,std::move(result));
+        else if(view->serial==ticket.generation)view->bind({});
+        panel->refresh();
     }
 
     winrt::fire_and_forget observe_history_owner(){
@@ -3008,8 +3018,8 @@ inline void populate_editor_cards(
         state->historyPanel->requestSeed=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->seed_history_owner_policy();};
         state->historyPanel->requestQualification=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->qualify_history_owner();};
         state->historyPanel->requestObserve=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->observe_history_owner();};
-        state->historyPanel->ordinaryPage->requestPage=[weak=weakState](auto q,auto scope,uint64_t serial){
-            if(auto live=weak.lock();live&&!live->closed)live->observe_ordinary_history_page(std::move(q),std::move(scope),serial);
+        state->historyPanel->ordinaryPage->requestPage=[weak=weakState](auto q,auto ticket){
+            if(auto live=weak.lock();live&&!live->closed)live->observe_ordinary_history_page(std::move(q),std::move(ticket));
         };
         state->historyPanel->referencePage->requestPage=[weak=weakState](auto q,auto scope,auto summary,uint64_t serial){
             if(auto live=weak.lock();live&&!live->closed)live->observe_history_reference_page(std::move(q),std::move(scope),std::move(summary),serial);
@@ -3697,6 +3707,14 @@ struct EmbeddedPageHost {
         return state && !state->closed && state->busy;
     }
 
+    // Settings navigation and window hiding do not necessarily destroy the
+    // WinUI subtree. Cancel its precise read-only request at that boundary.
+    void cancel_history_browse() noexcept {
+        if(state&&state->historyPanel){
+            try{state->historyPanel->cancel_ordinary_request();}catch(...){}
+        }
+    }
+
     void dispose() noexcept {
         if (state) {
             state->closed = true;
@@ -3943,6 +3961,7 @@ inline winrt::fire_and_forget show_dialog(
             }
             live->closed = true;
             ++live->requestEpoch;
+            if(live->historyPanel){try{live->historyPanel->close();}catch(...){}}
         }
     });
 

@@ -13,6 +13,10 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     bool editorBusy=false,closed=false,pendingObserveRefresh=false;
     uint64_t generation=0,highestSnapshotEpoch=0;
     ordinary_history_page_ui::CancelToken activeCancel;
+    // Separate identity for the read-only browse that owns panel busy.
+    // A cancelled predecessor may complete after its successor; it must
+    // never release the successor's busy state or touch its scope.
+    std::optional<ordinary_history_page_ui::RequestTicket> ordinaryRequest;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
     bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
     static std::shared_ptr<HistoryProcessorPanel> create(){
@@ -110,17 +114,50 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         if(epoch&&*epoch>highestSnapshotEpoch)highestSnapshotEpoch=*epoch;
         return true;
     }
+    bool owns_ordinary_request(ordinary_history_page_ui::RequestTicket const& ticket) const noexcept{
+        return ordinaryRequest&&ordinaryRequest->generation==ticket.generation&&
+            ordinaryRequest->scope==ticket.scope&&ordinaryRequest->token.cancelled==ticket.token.cancelled;
+    }
+    bool ordinary_can_supersede() const noexcept{
+        // Only the qualified typed browse owns a cancellable auxiliary pipe.
+        // Do not dispatch overlapping reads through the legacy route.
+        return ordinaryRequest&&ordinaryRequest->scope.browseWorkspaceGeneration.has_value();
+    }
+    bool begin_ordinary_request(ordinary_history_page_ui::RequestTicket const& ticket){
+        if(closed||editorBusy||!ordinaryPage||owns_ordinary_request(ticket)||!ticket.active(ordinaryPage->serial,ordinaryPage->scope)||
+           ticket.token.cancelled!=ordinaryPage->activeToken.cancelled||
+           (busy&&!ordinary_can_supersede()))return false;
+        if(ordinaryRequest)ordinaryRequest->token.cancel();
+        ordinaryRequest=ticket;busy=true;refresh();return true;
+    }
+    bool end_ordinary_request(ordinary_history_page_ui::RequestTicket const& ticket) noexcept{
+        if(!owns_ordinary_request(ticket))return false;
+        ordinaryRequest.reset();busy=false;return true;
+    }
+    void cancel_ordinary_request(){
+        if(ordinaryRequest){
+            ordinaryRequest->token.cancel();ordinaryRequest.reset();busy=false;
+        }else if(!ordinaryPage||!ordinaryPage->busy)return;
+        if(ordinaryPage&&ordinaryPage->busy)ordinaryPage->cancel_inflight();
+        refresh();
+    }
+    void sync_ordinary_access(){
+        if(ordinaryPage)ordinaryPage->set_outer_busy((busy&&!ordinary_can_supersede())||editorBusy);
+    }
     void cancel_inflight(){
+        if(ordinaryRequest||(ordinaryPage&&ordinaryPage->busy))cancel_ordinary_request();
+        else if(ordinaryPage)ordinaryPage->cancel_inflight();
         activeCancel.cancel();
         activeCancel=ordinary_history_page_ui::CancelToken{};
         ++generation;
         pendingObserveRefresh=false;
         busy=false;
-        if(ordinaryPage)ordinaryPage->cancel_inflight();
         refresh();
     }
     void close(){
         closed=true;
+        if(ordinaryRequest)ordinaryRequest->token.cancel();
+        ordinaryRequest.reset();
         activeCancel.cancel();
         ++generation;
         highestSnapshotEpoch=0;
@@ -131,6 +168,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     void load(State const& current,Capability const& observed,bool qualified){
         committed=current;facts=observed;ownerQualified=qualified;loading=true;
         if(!observed.observed){
+            cancel_ordinary_request();
             activeCancel.cancel();activeCancel=ordinary_history_page_ui::CancelToken{};++generation;
             highestSnapshotEpoch=0;pendingObserveRefresh=false;
             load_recent({},L"unqualified");load_reference_inventory({});if(ordinaryPage)ordinaryPage->bind({});
@@ -149,7 +187,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         qualify.IsEnabled(!busy&&qualificationAvailable&&bool(requestQualification));
         qualificationMaximum.IsEnabled(qualify.IsEnabled());
         if(referencePage)referencePage->set_outer_busy(busy);
-        if(ordinaryPage)ordinaryPage->set_outer_busy(busy||editorBusy);
+        sync_ordinary_access();
         std::wstring message;
         if(!facts.observed)message=tr_text(L"Provider history capability has not been observed. No change can be applied.",L"尚未核验供应商历史能力，无法应用修改。");
         else if(facts.restic)message=tr_text(L"Restic uses its native snapshots; CloudSync history does not apply.",L"Restic 使用原生快照，不叠加 CloudSync 历史。");

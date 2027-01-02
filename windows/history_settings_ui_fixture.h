@@ -252,8 +252,9 @@ winrt::fire_and_forget smoke_history_settings_only(){
                     recycleQuery.GetNamedObject(L"browse_observe").GetNamedString(L"recycle_metadata_binding")==hstring(recycleIdentity.binding)&&
                     recycleQuery.GetNamedObject(L"browse_observe").GetNamedString(L"recycle_origin_label")==L"managed");
                 unsigned ordinaryReads=0;bool ordinaryCallback=true,ordinaryEmpty=false;
-                ordinary->requestPage=[&](auto q,auto selectedScope,uint64_t attempt){
+                ordinary->requestPage=[&](auto q,auto ticket){
                     ++ordinaryReads;
+                    auto const& selectedScope=ticket.scope;
                     auto request=OH::request(selectedScope,q);
                     ordinaryCallback=ordinaryCallback&&selectedScope==ordinaryScope&&
                         request.GetNamedString(L"action")== (q.kind==OH::Kind::Version?L"history-preview-version":L"history-list-versions")&&
@@ -262,7 +263,7 @@ winrt::fire_and_forget smoke_history_settings_only(){
                     if(q.kind==OH::Kind::Version)ordinaryCallback=ordinaryCallback&&
                         request.GetNamedString(L"history_logical_id")==hstring(q.logicalId)&&request.GetNamedString(L"history_version_token")==hstring(q.versionToken);
                     else ordinaryCallback=ordinaryCallback&&request.GetNamedNumber(L"history_page_limit")==32;
-                    ordinary->finish(attempt,OH::decode(makeOrdinaryPage(q,ordinaryEmpty),selectedScope,q));
+                    ordinary->finish(ticket,OH::decode(makeOrdinaryPage(q,ordinaryEmpty),selectedScope,q));
                 };
                 ordinary->bind(ordinaryScope);require(ordinary->load.IsEnabled()&&!ordinary->next.IsEnabled()&&!ordinary->details.IsEnabled());
                 ordinary->load.StartBringIntoView();host.UpdateLayout();
@@ -311,9 +312,9 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 stage=10;predicate=0;
                 struct PendingOrdinaryRead{OH::RequestTicket ticket;OH::Query query;OH::Scope selected;};
                 std::vector<PendingOrdinaryRead> pending;
-                ordinary->requestPage=[&](auto q,auto selectedScope,uint64_t attempt){
-                    auto ticket=ordinary->current_ticket();require(ticket.generation==attempt&&ticket.scope==selectedScope);
-                    pending.push_back({ticket,q,selectedScope});
+                ordinary->requestPage=[&](auto q,auto ticket){
+                    require(ticket.active(ordinary->serial,ordinary->scope)&&ticket.token.cancelled==ordinary->activeToken.cancelled);
+                    pending.push_back({ticket,q,ticket.scope});
                 };
                 ordinary->bind(ordinaryScope);ordinary->load.StartBringIntoView();host.UpdateLayout();invoke(ordinary->load);
                 for(int i=0;i<50&&pending.size()<1;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
@@ -354,13 +355,51 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 ordinary->finish(pending[3].ticket,OH::decode(withSnapshot(pending[3].query,false),ordinaryScope,pending[3].query));
                 require(ordinary->scope==changed&&!ordinary->page&&ordinary->rows.Items().Size()==0&&ordinary->snapshotInfo.Visibility()==Visibility::Collapsed);
                 ordinary->bind(ordinaryScope);ordinary->dispatch({});require(pending.size()==5&&ordinary->busy);
-                ordinary->close();ordinary->finish(pending[4].ticket,OH::decode(withSnapshot(pending[4].query,false),ordinaryScope,pending[4].query));
-                require(pending[4].ticket.token.is_cancelled()&&ordinary->closed&&!ordinary->available()&&!ordinary->page&&!ordinary->load.IsEnabled()&&!ordinary->refresh.IsEnabled()&&ordinary->rows.Items().Size()==0);
+                ordinary->cancel_inflight();ordinary->finish(pending[4].ticket,OH::decode(withSnapshot(pending[4].query,false),ordinaryScope,pending[4].query));
+                require(pending[4].ticket.token.is_cancelled()&&!ordinary->busy&&ordinary->available()&&!ordinary->page&&ordinary->load.IsEnabled()&&ordinary->refresh.IsEnabled()&&ordinary->rows.Items().Size()==0);
+                ordinary->requestPage={};++cases;
+
+                // Exercise the production panel's exact ticket ownership
+                // with qualified typed browse; the callback is synthetic
+                // (no real owner or IPC), but controls/generations are real.
+                stage=14;predicate=0;
+                pending.clear();ordinary->bind(asyncScope);
+                ordinary->requestPage=[&](auto q,auto ticket){
+                    require(panel->begin_ordinary_request(ticket));
+                    pending.push_back({ticket,q,ticket.scope});
+                };
+                ordinary->dispatch({});require(pending.size()==1&&panel->busy&&ordinary->busy&&ordinary->refresh.IsEnabled()&&!panel->observe.IsEnabled());
+                ordinary->refresh_snapshot();
+                require(pending.size()==2&&panel->busy&&ordinary->busy&&pending[0].ticket.token.is_cancelled()&&!pending[1].ticket.token.is_cancelled());
+                require(!panel->end_ordinary_request(pending[0].ticket)&&panel->owns_ordinary_request(pending[1].ticket)&&panel->busy);
+                ordinary->finish(pending[0].ticket,{});require(ordinary->busy&&ordinary->scope==asyncScope);
+                auto foreign=pending[1].ticket;foreign.token=OH::CancelToken{};
+                require(!panel->end_ordinary_request(foreign));ordinary->finish(foreign,{});
+                require(panel->busy&&ordinary->busy&&ordinary->scope==asyncScope);
+                // Actual embedded host lifecycle entry (used by navigation
+                // and settings-window hiding) must release exact old work.
+                embedded->cancel_history_browse();
+                require(pending[1].ticket.token.is_cancelled()&&!ordinary->busy&&!panel->busy&&ordinary->load.IsEnabled());
+                ordinary->dispatch({});require(pending.size()==3&&!pending[2].ticket.token.is_cancelled()&&panel->busy);
+                require(!panel->end_ordinary_request(pending[1].ticket)&&panel->busy);
+                panel->load({}, {},false);
+                require(pending[2].ticket.token.is_cancelled()&&!panel->busy&&!ordinary->busy&&!ordinary->available());
+                ordinary->bind(ordinaryScope);ordinary->dispatch({});
+                require(pending.size()==4&&panel->busy&&!ordinary->refresh.IsEnabled());
+                embedded->cancel_history_browse();require(pending[3].ticket.token.is_cancelled()&&!panel->busy);
+                ordinary->bind(asyncScope);ordinary->dispatch({});require(pending.size()==5&&panel->busy);
+                auto typedReply=makeOrdinaryPage(pending[4].query);PF::num(typedReply,L"browse_workspace_generation",1);PF::num(typedReply,L"snapshot_epoch",static_cast<double>(pending[4].query.snapshotEpoch));
+                auto typedPage=OH::decode(typedReply,asyncScope,pending[4].query);require(typedPage.has_value());
+                require(panel->end_ordinary_request(pending[4].ticket));ordinary->finish(pending[4].ticket,std::move(typedPage));panel->refresh();
+                require(!panel->busy&&!ordinary->busy&&ordinary->page&&ordinary->next.IsEnabled());
+                ordinary->dispatch({});require(pending.size()==6&&panel->busy);
+                panel->close();ordinary->finish(pending[5].ticket,{});
+                require(pending[5].ticket.token.is_cancelled()&&ordinary->closed&&panel->closed&&!panel->busy&&!ordinary->available()&&!ordinary->page&&!ordinary->load.IsEnabled()&&!ordinary->refresh.IsEnabled()&&ordinary->rows.Items().Size()==0);
                 ordinary->requestPage={};++cases;
 
             }
         }
-        stage=9;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==48&&dpi>0);passed=true;
+        stage=9;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==52&&dpi>0);passed=true;
     }catch(...){trace("history settings fixture: fixed assertion failure");}
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
     if(n&&n<32768){
