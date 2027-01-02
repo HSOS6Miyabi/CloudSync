@@ -2017,9 +2017,7 @@ pub(crate) fn service_owned_checksum_preference(w:&crate::model::Workspace,verif
         ensure!(actual.revisions()==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"checksum preference scope or generation changed");
         let p=actual.policy();
         let editable=!p.policy.history_enabled()&&p.policy.recycle_enabled()!=Some(true)&&
-            crate::workspace_policy_state::inspect_inactive_retention_evidence(w).is_ok()&&
-            matches!(crate::direct_s3_processor_route::DirectS3RouteConfig::config_path(&w.state).try_exists(),Ok(false))&&
-            matches!(w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR).try_exists(),Ok(false));
+            crate::workspace_policy_state::inspect_inactive_checksum_evidence(w,p,actual.split()).is_ok();
         Ok((actual,editable))
     })();
     let Ok((actual,editable))=observation else{return PolicyResult::HeldBeforeAttempt};

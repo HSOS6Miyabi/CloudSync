@@ -540,6 +540,28 @@ impl InitialManagementPolicyDraft{
  }
 }
 
+#[cfg(windows)]
+fn require_inactive_checksum_evidence(conn:&Connection,w:&crate::model::Workspace)->Result<()>{
+    require_no_seed_evidence(conn,&w.state)?;
+    ensure!(!present(&crate::direct_s3_processor_route::DirectS3RouteConfig::config_path(&w.state))?
+      &&!present(&w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR))?,
+      "existing packed route evidence requires explicit projection intent");
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,
+      "prior legacy policy evidence requires migration");
+    Ok(())
+}
+#[cfg(windows)]
+pub(crate) fn inspect_inactive_checksum_evidence(w:&crate::model::Workspace,old:&ExplorerProcessorPolicyConfig,split:Option<&LargeFileSplitPolicyV2>)->Result<()>{
+    with_owned_state_scope(w,|dir,scope|{
+        let(_,())=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
+            require_inactive_checksum_evidence(tx,w)?;
+            let current=read_bundle(tx)?;
+            ensure!(serde_json::to_vec(&(current.0.as_ref(),current.1.as_ref()))?==serde_json::to_vec(&(Some(old),split))?,"current checksum preference observation changed");
+            Ok(())
+        })?;
+        Ok(())
+    })
+}
 /// Explicit owner editing of a future split checksum preference *before*
 /// any packed route/catalog or history/recycle authority exists. No file
 /// publication, external configuration rewrite or processor activation.
@@ -558,8 +580,7 @@ pub(crate) fn commit_inactive_checksum_preference(w:&crate::model::Workspace,
     require_route_absent()?;check()?;
     let mut conn=open_owned_workspace_state(w,false)?.context("existing split policy authority absent")?;
     let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    require_no_seed_evidence(&tx,&w.state)?;
-    ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"prior legacy policy evidence requires migration");
+    require_inactive_checksum_evidence(&tx,w)?;
     let current=read_bundle(&tx)?;
     verify_binding(current.0.as_ref(),current.1.as_ref(),Some(old.policy.binding()))?;
     ensure!(serde_json::to_vec(&(current.0.as_ref(),current.1.as_ref()))?==serde_json::to_vec(&(Some(old),old_split))?,"actual policy pair changed");
