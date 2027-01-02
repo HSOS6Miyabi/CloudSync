@@ -41,6 +41,7 @@ fn native_http_policy_preserves_anonymous_reads_and_never_replays_mutations()->R
                         Err(e)=>panic!("owned Native fixture accept: {e}"),
                     }
                 };
+                socket.set_nonblocking(false).unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut buf=Vec::new();
                 let mut byte=[0;1];
