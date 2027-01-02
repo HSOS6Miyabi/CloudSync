@@ -1606,9 +1606,30 @@
   #[test]
   fn native_private_replacement_nested_auto_inherited_acl_restores_exact_descriptor()->Result<()>{
    use std::io::{Read,Write};
-   use windows_sys::Win32::Security::SE_DACL_AUTO_INHERITED;
-   let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?.join("workspace").join("Root");
-   fs::create_dir_all(&root)?;
+   use windows_sys::Win32::Security::{SetKernelObjectSecurity,SetSecurityDescriptorControl,SE_DACL_AUTO_INHERITED,SE_DACL_AUTO_INHERIT_REQ,SE_DACL_PROTECTED};
+   let temp=tempfile::tempdir()?;let workspace=temp.path().canonicalize()?.join("workspace");
+   fs::create_dir(&workspace)?;
+   // Under hosted-core-temp.ps1, %TEMP% is created with a protected DACL that
+   // omits SE_DACL_AUTO_INHERITED, so NTFS will not auto-propagate that bit to
+   // descendants unless an ancestor carries it. Mark this test's fresh
+   // workspace directory AUTO_INHERITED before creating Root and original so
+   // the fixture always exercises a real NTFS AUTO_INHERITED child DACL.
+   {
+    let dir=fs::OpenOptions::new().access_mode(0x0006_0000).share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(&workspace)?;
+    unsafe{
+     let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());
+     let err=GetSecurityInfo(dir.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);
+     let _d=Local(sd);
+     ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"fixture workspace DACL unavailable");
+     ensure!(SetSecurityDescriptorControl(sd,SE_DACL_AUTO_INHERIT_REQ|SE_DACL_AUTO_INHERITED|SE_DACL_PROTECTED,SE_DACL_AUTO_INHERIT_REQ|SE_DACL_AUTO_INHERITED)!=0,
+         "fixture workspace AUTO_INHERITED control failed");
+     ensure!(SetKernelObjectSecurity(dir.as_raw_handle() as _,DACL_SECURITY_INFORMATION,sd)!=0,
+         "fixture workspace AUTO_INHERITED apply failed");
+    }
+   }
+   let root=workspace.join("Root");
+   fs::create_dir(&root)?;
    let target=root.join("original");let stage=root.join("candidate");let old_path=root.join("retained");
    fixture_write_owned_file(&target,b"owned inherited predecessor")?;
    let original=open_move_locked(&target,false)?;
