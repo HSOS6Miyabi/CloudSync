@@ -195,6 +195,16 @@ fn fixture_open(state:&Path)->anyhow::Result<ManagedSession>{ManagedSession::ope
  },
  "profiled-sync-a"=>{let (report,counts)=super::managed_sync::with_sync_counts(||run(&a,Action::SyncOnce)).unwrap();serde_json::json!({"report":report,"counts":counts})},
  "sync-b"=>run(&b,Action::SyncOnce).unwrap(),
+ "single-read-normal-b"|"single-read-before-b"|"single-read-write-b"|"single-read-after-b"|"single-read-replace-late-b"=>{
+  use super::{FixtureMaterializeFault,FIXTURE_MATERIALIZE_FAULT};
+  use crate::local_managed_repository::{fixture_reset_preview_access_counts,fixture_preview_access_counts,reset_preview_access_telemetry,preview_access_telemetry};
+  let phase=match mode.as_str(){"single-read-before-b"=>Some(FixtureMaterializeFault::BeforeRead),"single-read-write-b"=>Some(FixtureMaterializeFault::DuringWrite),"single-read-after-b"=>Some(FixtureMaterializeFault::AfterVerifiedStage),_=>None};
+  if let Some(phase)=phase{FIXTURE_MATERIALIZE_FAULT.with(|slot|{assert!(slot.borrow().is_none());slot.replace(Some(("cold.bin".into(),phase)));});}
+  let session=fixture_open(&b).unwrap();fixture_reset_preview_access_counts();reset_preview_access_telemetry();
+  let report=if mode=="single-read-replace-late-b"{session.fixture_sync_history_move_phase("cold.bin","before-old").unwrap()}else{serde_json::to_value(session.sync_once().unwrap()).unwrap()};
+  assert!(FIXTURE_MATERIALIZE_FAULT.with(|slot|slot.borrow_mut().take().is_none()),"fixture exact-path fault not consumed");
+  let counts=fixture_preview_access_counts();let telemetry=preview_access_telemetry();serde_json::json!({"report":report,"original_attempts":counts.0,"successful_wire_bytes":telemetry.original_bytes_read})
+ },
  "scoped-files-b"=>{
    let s=fixture_open(&b).unwrap();
    serde_json::to_value(s.fixture_sync_once_scoped_files(cloudsync_base::allow_roots::Selection::Only(vec!["Included".into()])).unwrap()).unwrap()
@@ -730,7 +740,7 @@ fn own_inventory(dir:&Path)->Vec<(String,String)>{let mut out=vec![];for e in fs
  let object=fresh(&before);let good=damage(&object);worker(&r,"attach-b");
  let repo=own_inventory(&r.join("repo"));
  for downloaded in [1,0]{
-  let pass=worker(&r,"sync-b");assert_eq!(unreadable(&pass),["lost.txt"]);assert_eq!(pass["conflicts"],serde_json::json!([]));assert_eq!(pass["downloaded"],downloaded);
+  let counted=worker(&r,"single-read-normal-b");assert_eq!(counted["original_attempts"],downloaded+1,"corrupt content must not be reread for classification");let pass=&counted["report"];assert_eq!(unreadable(pass),["lost.txt"]);assert_eq!(pass["conflicts"],serde_json::json!([]));assert_eq!(pass["downloaded"],downloaded);
   assert!(!wb.join("lost.txt").exists());assert_eq!(own_inventory(&r.join("repo")),repo);
  }
  assert_eq!(fs::read(wb.join("good.txt")).unwrap(),b"readable content");
@@ -739,9 +749,30 @@ fn own_inventory(dir:&Path)->Vec<(String,String)>{let mut out=vec![];for e in fs
  // later absence nor another pass reaches the repository.
  let before=own_inventory(&objects);write_owned(wa.join("lost.txt"),bytes("second version",64*1024+1)).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
  damage(&fresh(&before));let repo=own_inventory(&r.join("repo"));
- let pass=worker(&r,"sync-b");assert_eq!(unreadable(&pass),["lost.txt"]);assert_eq!(pass["deferred"],serde_json::json!([]));assert_eq!(fs::read(wb.join("lost.txt")).unwrap(),first);
+ let counted=worker(&r,"single-read-normal-b");assert_eq!(counted["original_attempts"],1,"corrupt replacement must not be reread for classification");let pass=&counted["report"];assert_eq!(unreadable(pass),["lost.txt"]);assert_eq!(pass["deferred"],serde_json::json!([]));assert_eq!(fs::read(wb.join("lost.txt")).unwrap(),first);
  fs::remove_file(wb.join("lost.txt")).unwrap();let pass=worker(&r,"sync-b");assert_eq!(pass["uploaded"],0);assert_eq!(own_inventory(&r.join("repo")),repo);
  assert!(worker(&r,"list-a")["files"].as_array().unwrap().iter().any(|f|f["path"]=="lost.txt"));
+}
+
+#[test]
+#[ignore="actual 512 MiB managed no-second-repository-read failure phase acceptance"]
+fn managed_first_read_origin_local_failure_real_512_no_diagnostic_replay(){
+ let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/cold.bin");let b=r.join("workspace-b/cold.bin");
+ const SIZE:usize=512*1024*1024;let mut data=vec![0u8;SIZE];let mut generator=blake3::Hasher::new();generator.update(b"synthetic cold independent managed single read fault fixture");generator.finalize_xof().fill(&mut data);
+ let expected=blake3::hash(&data);write_owned(&a,&data).unwrap();drop(data);assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");
+ let remote=worker(&r,"list-a");assert_eq!(remote["files"][0]["size"],SIZE);assert_eq!(remote["files"][0]["digest"],expected.to_hex().as_str());
+ for(mode,attempts,complete)in [("single-read-before-b",0,false),("single-read-write-b",1,false),("single-read-after-b",1,true)]{
+  let v=worker(&r,mode);let pass=&v["report"];assert_eq!(v["original_attempts"],attempts, "{mode} should never diagnose by reopening source");assert_eq!(pass["unreadable"],serde_json::json!({}),"local failure must not be called repository corruption");assert_eq!(pass["downloaded"],0);assert!(pass["conflicts"].as_array().unwrap().iter().any(|x|x=="cold.bin"));assert!(!b.exists());
+  let n=v["successful_wire_bytes"].as_u64().unwrap();if complete{assert!(n>=SIZE as u64&&n<(SIZE+4*1024*1024)as u64,"verified incompressible wire length {n}")}else{assert_eq!(n,0,"success-only telemetry is not a partial-byte census")}
+  assert!(!fs::read_dir(b.parent().unwrap()).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-stage-")));assert_eq!(worker(&r,"list-a"),remote);
+  println!("MANAGED_SINGLE_READ_PHASE {mode}: attempts={attempts} successful_wire={n}");
+ }
+ let v=worker(&r,"single-read-normal-b");assert_eq!(v["original_attempts"],1);assert_eq!(v["report"]["downloaded"],1);assert_eq!(fs::metadata(&b).unwrap().len(),SIZE as u64);assert_eq!(blake3::hash(&fs::read(&b).unwrap()),expected);
+ // Independently exercise a late replacement failure with an already verified
+ // new candidate and a real old-file history witness; old file must remain.
+ let old_id=managed_local_security::identity(&b,false).unwrap();write_owned(&a,bytes("new replacement for late fault",64*1024)).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ let v=worker(&r,"single-read-replace-late-b");assert_eq!(v["original_attempts"],1);assert!(v["successful_wire_bytes"].as_u64().unwrap()>0);assert_eq!(v["report"]["unreadable"],serde_json::json!({}));assert_eq!(v["report"]["local_updates"],0);assert!(v["report"]["deferred"].as_array().unwrap().iter().any(|x|x=="cold.bin"));assert_eq!(managed_local_security::identity(&b,false).unwrap(),old_id);assert_eq!(blake3::hash(&fs::read(&b).unwrap()),expected);
+ println!("MANAGED_SINGLE_READ_512_REAL logical={SIZE} final_digest={expected} late_replace_attempts=1 root={}",r.display());
 }
 
 #[test]fn managed_sync_unknown_and_excluded_outbox_survives_reopen_once(){

@@ -374,23 +374,11 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    Ok(false)
   }
    fn remote_replace(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str)->Result<bool>{
-    ensure!(read_seen(&self.authority,path)==Seen::File(old.clone()),"local file changed before replacement");let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+    ensure!(read_seen(&self.authority,path)==Seen::File(old.clone()),"local file changed before replacement");let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority).context(CurrentReadFailure::ScopeChanged)?;
     self.remote_replace_from(db,path,old,new,remote_id,false,|output|{
-      let value=object.read_current_into(remote_id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),output)?;
-      ensure!(value.len==new.size&&blake3::Hash::from_bytes(value.blake3).to_hex().as_str()==new.digest,"remote file changed before replacement");Ok(())
+      object.read_current_expected_into(remote_id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),new.size,&new.digest,output)?;Ok(())
     })
    }
-  /// Why the repository cannot give out the current content of a file; `None` when it
-  /// can and the obstacle is therefore local. Only asked after a failed download.
-  fn repository_read_error(&self,f:&crate::local_managed_repository::CatalogFileInfo)->Option<String>{
-   let p=&self.profile;
-   let read=||{
-    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
-    let v=object.read_current_into(&f.id,&f.path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),&mut std::io::sink())?;
-    ensure!(v.len==f.size&&blake3::Hash::from_bytes(v.blake3).to_hex().as_str()==f.digest,"repository content differs from its catalog");Ok(())
-   };
-   read().err().map(|e|format!("{e:#}"))
-  }
   fn inherited_paths(&self,_db:&IndexDb,r:&Pending)->Result<(PathBuf,PathBuf,PathBuf)>{self.authority.work_ok()?;ensure!(valid_path(&r.path)&&!reserved(&r.path),"unsafe replacement path");let parts:Vec<_>=r.path.split('/').collect();let mut dest=self.profile.workspace.clone();for part in &parts[..parts.len()-1]{dest.push(part);security::ordinary(&dest,true)?;safe_workspace_canonical(&self.authority,&dest)?;}dest.push(parts.last().context("replacement leaf")?);let parent=dest.parent().context("replacement parent")?;let a=r.acl.as_ref().context("missing ACL transaction")?;ensure!(a.same_parent,"older ACL transaction retained for explicit recovery");ensure!(security::identity(parent,true)?==a.parent_id,"replacement parent changed");let stage=parent.join(format!(".cloudsync-managed-stage-{}.tmp",r.op));let quarantine=parent.join(format!(".cloudsync-managed-quarantine-{}.tmp",r.op));Ok((dest,stage,quarantine))}
   fn locked_digest(f:&mut std::fs::File,max:u64)->Result<Identity>{use std::io::{Seek,SeekFrom};f.seek(SeekFrom::Start(0))?;let mut h=blake3::Hasher::new();let mut n=0;let mut buf=[0u8;65536];loop{let k=f.read(&mut buf)?;if k==0{break}n+=k as u64;ensure!(n<=max,"locked size bound");h.update(&buf[..k]);}Ok(Identity{digest:h.finalize().to_hex().to_string(),size:n})}
   fn lock_history(&self,db:&IndexDb,r:&Pending)->Result<std::fs::File>{use std::io::{Seek,SeekFrom};db.check_history_dirs()?;let mut file=security::private_archive_locked(&db.archive(r))?;db.check_history_dirs()?;ensure!(Self::locked_digest(&mut file,r.before.size)?==r.before.identity(),"history integrity mismatch");file.seek(SeekFrom::Start(0))?;Ok(file)}
@@ -1156,8 +1144,15 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     match ordinary_reconcile::plan(base.as_ref(),&local,&remote,&deletes){
      Plan::Adopt(_)=>{if self.finish_sync(&mut db,canonical)?{report.adopted+=1}else{report.deferred.push(path.clone())}},
      Plan::Copy{from:Side::Local,content,..}=>{let logical_id=f.as_ref().map(|f|f.id.clone()).map_or_else(random_id,Ok)?;let (recipe,_)=self.active_write_recipe(canonical,&logical_id)?;let r=Upload{path:canonical.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,canonical,false)?),recipe:Some(recipe)};db.save_upload(&r)?;if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(path.clone());}},
-     Plan::Copy{from:Side::Remote,expected:None,..}=>{match self.execute(Action::Get{path:canonical.to_owned()}){Ok(_)=>{if self.finish_sync(&mut db,canonical)?{report.downloaded+=1}else{report.deferred.push(path.clone())}},Err(_)=>match f.as_ref().and_then(|f|self.repository_read_error(f)){
-       Some(reason)=>{report.unreadable.insert(path.clone(),reason);},None=>report.conflicts.push(path.clone())}}},
+     Plan::Copy{from:Side::Remote,expected:None,..}=>{match self.execute(Action::Get{path:canonical.to_owned()}){Ok(_)=>{if self.finish_sync(&mut db,canonical)?{report.downloaded+=1}else{report.deferred.push(path.clone())}},Err(e)=>{
+       // The first transfer is authoritative for failure origin. Never run a
+       // second decoder/digest against the repository to classify a local error.
+       match e.downcast_ref::<CurrentReadFailure>(){
+        Some(CurrentReadFailure::RepositoryContent)=>{report.unreadable.insert(path.clone(),format!("{e:#}"));},
+        Some(CurrentReadFailure::ScopeChanged)=>report.deferred.push(path.clone()),
+        _ if cloudsync_base::upload_source::is_deferred(e.as_ref())=>report.deferred.push(path.clone()),
+        _=>report.conflicts.push(path.clone()),
+       }}}},
      Plan::Copy{from:Side::Remote,expected:Some(old),content}=>{if let Some(f)=f.as_ref(){let replacement=self.remote_replace(&mut db,canonical,&old,&content,&f.id);
       #[cfg(test)]
       if FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow().as_ref().is_some_and(|(armed,_)|armed==canonical)){
@@ -1170,9 +1165,10 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
        }
       }
       match replacement{Ok(true)=>report.local_updates+=1,Ok(false)=>report.conflicts.push(path.clone()),
-       // An open document is refused before the repository is read: no second read for it.
-       Err(e)=>match if cloudsync_base::upload_source::is_deferred(e.as_ref()){None}else{self.repository_read_error(f)}{
-        Some(reason)=>{report.unreadable.insert(path.clone(),reason);},None=>report.deferred.push(path.clone())}}}else{report.deferred.push(path.clone())}},
+       // A blocked or changed local/authority witness retains its pending proof.
+       // Only the original typed repository-content failure is unreadable.
+       Err(e)=>match e.downcast_ref::<CurrentReadFailure>(){
+        Some(CurrentReadFailure::RepositoryContent)=>{report.unreadable.insert(path.clone(),format!("{e:#}"));},_=>report.deferred.push(path.clone())}}}else{report.deferred.push(path.clone())}},
      Plan::Conflict=>report.conflicts.push(path.clone()),Plan::Deferred|Plan::Delete{..}=>report.deferred.push(path.clone()),
     }
    }

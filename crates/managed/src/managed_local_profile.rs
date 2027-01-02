@@ -6,7 +6,7 @@
  use std::{fs,io::{Read,Write},path::{Path,PathBuf}};
  use zeroize::Zeroizing;
  use cloudsync_base::{allow_roots::Binding,logical_object::{PlainNaming,StreamMode},model::valid_path};
- use crate::local_managed_repository::{Authority,LocalManagedRepository,CatalogKey,PutOutcome};
+ use crate::local_managed_repository::{Authority,LocalManagedRepository,CatalogKey,PutOutcome,CurrentReadFailure};
  use cloudsync_formats::{repository_key_codec::{PublicParameters,KeySuite},streaming_object::{self,Limits,VerifiedObject}};
  use wps365_sdk::transform::{ExpectedLogical,RcloneCrypt};
  use cloudsync_base::managed_local_security as security;
@@ -481,11 +481,12 @@ impl Keys{
    ManagedSelectionDraftStatus::new(Some(record),after)
  }
  pub fn execute(&self,other:Action)->Result<serde_json::Value>{
-   let(state,current_profile)=self.read_current_profile()?;ensure!(state==self.state&&current_profile==self.profile,"managed profile changed; reopen session");
+   let get=matches!(&other,Action::Get{..});let scope_error=|e:anyhow::Error|if get{e.context(CurrentReadFailure::ScopeChanged)}else{e};
+   let(state,current_profile)=self.read_current_profile().map_err(&scope_error)?;if state!=self.state||current_profile!=self.profile{return Err(scope_error(anyhow::anyhow!("managed profile changed; reopen session")))}
    let(p,k,a)=(&self.profile,&self.keys,&self.authority);let state=&self.state;
    if matches!(&other,Action::Put{..}|Action::MakeDirectory{..}|Action::Rename{..}|Action::Delete{..}){self.ensure_processor_pair_ready()?;}
-   let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a)?;
-   let g=object.catalog_latest(&k.catalog)?;ensure!(g>0,"repository has no authenticated genesis");let current=object.read_catalog(g,&k.catalog)?;
+   let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,a).map_err(&scope_error)?;
+   let g=object.catalog_latest(&k.catalog).map_err(&scope_error)?;if g==0{return Err(scope_error(anyhow::anyhow!("repository has no authenticated genesis")))}let current=object.read_catalog(g,&k.catalog).map_err(&scope_error)?;
    match other{
      Action::SyncOnceWithPreviews=>self.sync_with_previews(),
      Action::SyncOnce=>Ok(serde_json::to_value(self.sync_once()?)?),
@@ -505,9 +506,9 @@ impl Keys{
       Ok(match result{PutOutcome::Committed{catalog_generation,proposal_id}=>serde_json::json!({"status":"committed","id":id,"proposal":proposal_id,"generation":catalog_generation}),PutOutcome::ConflictRetained{proposal_id,current_generation}=>serde_json::json!({"status":"conflict_retained","id":id,"proposal":proposal_id,"generation":current_generation})})
      },
      Action::Get{path}=>{
-      ensure!(valid_path(&path)&&!reserved_index(&path),"invalid or reserved managed get path");let f=current.file_by_path(&path).context("file not found")?;
-      let check=||{ensure!(object.catalog_latest(&k.catalog)?==g,"materialization catalog generation changed");Ok(())};
-      let v=materialize_from(a,&f.path,false,&check,None,|out|{let v=object.read_current_into(&f.id,&f.path,k.read_content(),&k.manifest,&k.catalog,limits(),out)?;ensure!(v.len==f.size&&blake3::Hash::from_bytes(v.blake3).to_hex().as_str()==f.digest.as_str(),"materialization catalog content changed");Ok(v)})?;let size=v.len;
+      ensure!(valid_path(&path)&&!reserved_index(&path),"invalid or reserved managed get path");let f=current.file_by_path(&path).context("file not found").context(CurrentReadFailure::ScopeChanged)?;
+      let check=||{if object.catalog_latest(&k.catalog).context(CurrentReadFailure::ScopeChanged)?!=g{return Err(anyhow::anyhow!("materialization catalog generation changed").context(CurrentReadFailure::ScopeChanged))}Ok(())};
+      let v=materialize_from(a,&f.path,false,&check,None,|out|object.read_current_expected_into(&f.id,&f.path,k.read_content(),&k.manifest,&k.catalog,limits(),f.size,&f.digest,out))?;let size=v.len;
        Ok(serde_json::json!({"status":"materialized","id":f.id,"path":f.path,"size":size,"generation":g}))
      },
      Action::History{generation,id,output}=>{
@@ -583,10 +584,26 @@ impl Keys{
    ensure!(security::managed_decoded_input_owner(&input,source)?,"decoded source owner mismatch; no copy fallback");
    let mut result=ManagedDecodedSource{path:source.to_owned(),file:input,id,expected,exclusive:for_publication};result.check()?;Ok(result)
  }
+ #[cfg(test)]
+ #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum FixtureMaterializeFault{BeforeRead,DuringWrite,AfterVerifiedStage}
+ #[cfg(test)]
+ thread_local!{static FIXTURE_MATERIALIZE_FAULT:std::cell::RefCell<Option<(String,FixtureMaterializeFault)>>=const{std::cell::RefCell::new(None)};}
+ #[cfg(test)]
+ fn fixture_materialize_fault(path:&str,phase:FixtureMaterializeFault)->bool{
+  FIXTURE_MATERIALIZE_FAULT.with(|slot|{let mut item=slot.borrow_mut();if item.as_ref().is_some_and(|(p,kind)|p==path&&*kind==phase){item.take();true}else{false}})
+ }
+ #[cfg(test)]
+ struct FixtureLocalWriteFailure<'a>{inner:&'a mut fs::File,left:usize}
+ #[cfg(test)]
+ impl Write for FixtureLocalWriteFailure<'_>{
+  fn write(&mut self,b:&[u8])->std::io::Result<usize>{if self.left==0&&!b.is_empty(){return Err(std::io::Error::other("fixture local destination write failure"))}let n=self.inner.write(&b[..b.len().min(self.left)])?;self.left-=n;Ok(n)}
+  fn flush(&mut self)->std::io::Result<()>{self.inner.flush()}
+ }
  /// Sole complete new generation: private same-parent candidate. Existing
  /// matching destination is observation-only; unknown dispatch retains proof.
  fn materialize_from(a:&ProfileAuthority,path:&str,selected:bool,fence:&dyn Fn()->Result<()>,published_id:Option<&mut Option<String>>,read:impl FnOnce(&mut dyn Write)->Result<ExpectedLogical>)->Result<ExpectedLogical>{
   ensure!(selected==published_id.is_some(),"selected materialization receipt mismatch");fence()?;
+  #[cfg(test)] if fixture_materialize_fault(path,FixtureMaterializeFault::BeforeRead){anyhow::bail!("fixture local materialization failed before source read")}
   ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");let target=workspace_target(a,path,!selected)?;
   let parent=target.parent().context("fresh materialization parent")?;let parent_id=security::identity(parent,true)?;
   let parents=security::ReplacementAckParentLease::open(&a.workspace,&a.workspace_id,&target,&parent_id)?;
@@ -602,8 +619,12 @@ impl Keys{
   impl Drop for FreshStage{fn drop(&mut self){if self.cleanup&&security::full_file_identity_handle(&self.file).is_ok_and(|x|x==self.full)&&security::private_file_locked(&self.file).is_ok()&&security::locked_path_matches(&self.file,&self.path).is_ok(){let _=security::delete_locked(&self.file);}}}
   let file=security::create_managed_fresh_private_locked(&stage_path)?;let full=security::full_file_identity_handle(&file)?;
   let mut stage=FreshStage{file,path:stage_path,full,cleanup:true};let legacy=security::locked_id(&stage.file)?;let acl=security::acl_fingerprint_handle(&stage.file)?;
-  parents.verify_leaf(&stage.path,&stage.file)?;fence()?;let expected=read(&mut stage.file)?;stage.file.sync_all()?;
+  parents.verify_leaf(&stage.path,&stage.file)?;fence()?;
+  #[cfg(test)] let expected=if fixture_materialize_fault(path,FixtureMaterializeFault::DuringWrite){let mut writer=FixtureLocalWriteFailure{inner:&mut stage.file,left:64*1024};read(&mut writer)?}else{read(&mut stage.file)?};
+  #[cfg(not(test))] let expected=read(&mut stage.file)?;
+  stage.file.sync_all()?;
   use std::io::{Seek,SeekFrom};stage.file.seek(SeekFrom::Start(0))?;let actual=digest_decoded_handle(&mut stage.file,expected.len)?;ensure!(actual.len==expected.len&&actual.blake3==expected.blake3,"fresh materialization witness changed");
+  #[cfg(test)] if fixture_materialize_fault(path,FixtureMaterializeFault::AfterVerifiedStage){anyhow::bail!("fixture local materialization failed after independent stage verification")}
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo)&&workspace_target(a,path,false)?==target,"fresh materialization authority changed");
   fence()?;parents.verify_leaf(&stage.path,&stage.file)?;ensure!(security::full_file_identity_handle(&stage.file)?==stage.full&&fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fresh materialization destination changed");
   stage.cleanup=false;// No pathname cleanup after unknown publication dispatch.
