@@ -247,6 +247,52 @@ impl HistoryInventory{
  }
 }
 
+/// A single bounded per-owner as-of browse snapshot. It owns only the already
+/// complete inventory metadata; no file contents, authority handle or database
+/// transaction survives the first page. Mutation/preview must re-observe fresh.
+pub struct HistoryMetadataSnapshot{
+ inventory:HistoryInventory,
+ subject:String,
+ digest:String,
+ cursor_digest:String,
+ observed_unix_ms:u64,
+ deadline:std::time::Instant,
+}
+impl HistoryMetadataSnapshot{
+ pub const MAX_RECORDS:usize=20_000;
+ pub const MAX_METADATA_BYTES:usize=32*1024*1024;
+ pub const TTL:std::time::Duration=std::time::Duration::from_secs(120);
+ pub fn new(inventory:HistoryInventory,subject:&str,observed_unix_ms:u64,now:std::time::Instant)->Result<Self>{
+  ensure!(subject.len()==64&&subject.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&subject.bytes().any(|b|b!=b'0')&&observed_unix_ms<=i64::MAX as u64,"history browse snapshot subject/time invalid");
+  ensure!(inventory.versions.len()<=Self::MAX_RECORDS,"history browse snapshot exceeds metadata record bound");
+  let mut retained=inventory.versions.capacity().checked_mul(std::mem::size_of::<ArchivedVersion>()).context("history browse metadata extent overflow")?;
+  for v in &inventory.versions{
+   for s in [&v.original_relative,&v.archive_relative,&v.object_id,&v.object_version]{
+    retained=retained.checked_add(s.capacity()).context("history browse metadata extent overflow")?;
+   }
+  }
+  ensure!(retained<=Self::MAX_METADATA_BYTES,"history browse snapshot exceeds metadata byte bound");
+  let digest=inventory.canonical_inventory_digest()?;
+  let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|e|anyhow::anyhow!("history browse snapshot nonce: {e}"))?;
+  ensure!(nonce!=[0;32],"history browse snapshot nonce invalid");
+  let cursor_digest=blake3::hash(&serde_json::to_vec(&("CS/owned-history-browse-snapshot/v1",subject,nonce,&digest,inventory.scope,inventory.owner,inventory.sequence))?).to_hex().to_string();
+  let deadline=now.checked_add(Self::TTL).context("history browse snapshot deadline overflow")?;
+  Ok(Self{inventory,subject:subject.into(),digest,cursor_digest,observed_unix_ms,deadline})
+ }
+ pub fn observed_unix_ms(&self)->u64{self.observed_unix_ms}
+ pub fn sequence(&self)->u64{self.inventory.sequence}
+ pub fn remaining_ms(&self,now:std::time::Instant)->Option<u64>{
+  (now<self.deadline).then(||self.deadline.duration_since(now).as_millis() as u64)
+ }
+ /// Cursor domain includes the random snapshot nonce, complete census digest,
+ /// actual owner subject and exact query. Identical refreshed inventories do
+ /// not revive old cursors, and an old page cannot authorize a mutation.
+ pub fn page(&self,subject:&str,sequence:u64,logical:Option<[u8;32]>,cursor:Option<&str>,limit:u16,now:std::time::Instant)->Result<HistoryVersionPage>{
+  ensure!(self.subject==subject&&sequence==self.inventory.sequence&&self.remaining_ms(now).is_some(),"history browse snapshot stale; refresh required");
+  self.inventory.list_versions_with_digest(logical,cursor,limit,&self.digest,&self.cursor_digest)
+ }
+}
+
 /// Bounded display metadata only. The opaque token binds exact archived
 /// object identity and version; it is NOT a raw content digest or read permit.
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -292,14 +338,18 @@ impl HistoryInventory {
  /// filter, or scope invalidates pagination rather than skipping unseen rows.
  pub fn list_versions(&self,logical:Option<[u8;32]>,cursor:Option<&str>,limit:u16)->Result<HistoryVersionPage>{
   ensure!((1..=32).contains(&limit)&&logical!=Some([0;32]),"history page request invalid");
+  let digest=self.canonical_inventory_digest()?;
+  self.list_versions_with_digest(logical,cursor,limit,&digest,&digest)
+ }
+ fn list_versions_with_digest(&self,logical:Option<[u8;32]>,cursor:Option<&str>,limit:u16,digest:&str,cursor_digest:&str)->Result<HistoryVersionPage>{
+  ensure!((1..=32).contains(&limit)&&logical!=Some([0;32]),"history page request invalid");
   let matched=self.logical_versions(logical);
   ensure!(logical.is_none()||!matched.is_empty(),"selected logical history not established by actual archive census");
-  let digest=self.canonical_inventory_digest()?;
   let offset=if let Some(c)=cursor{
    ensure!(c.len()<=85,"history cursor extent");
    let(n,_)=c.split_once(':').context("history cursor invalid")?;
    let n:usize=n.parse()?;
-   ensure!(n>0&&self.page_cursor(&digest,logical,n)?==c,"history cursor changed with inventory/filter");
+   ensure!(n>0&&self.page_cursor(cursor_digest,logical,n)?==c,"history cursor changed with inventory/filter");
    n
   }else{0};
   let mut rows=Vec::new();let mut bytes=0usize;let mut next_cursor=None;
@@ -312,11 +362,11 @@ impl HistoryInventory {
    // escaping, revisions and presentation metadata. Never omit a large row.
    ensure!(extent<=256*1024,"one history row exceeds safe presentation extent");
    if rows.len()==usize::from(limit)||bytes.checked_add(extent).context("history page extent")?>512*1024{
-    next_cursor=Some(self.page_cursor(&digest,logical,offset.checked_add(rows.len()).context("history page offset")?)?);break;
+    next_cursor=Some(self.page_cursor(cursor_digest,logical,offset.checked_add(rows.len()).context("history page offset")?)?);break;
    }
    bytes+=extent;rows.push(row);
   }
-  Ok(HistoryVersionPage{rows,next_cursor,complete_owned_inventory:true,inventory_digest:digest})
+  Ok(HistoryVersionPage{rows,next_cursor,complete_owned_inventory:true,inventory_digest:digest.to_owned()})
  }
  /// Exact metadata preview of a previously listed version under the same
  /// logical file. Never follows a raw provider locator or reads payload.
