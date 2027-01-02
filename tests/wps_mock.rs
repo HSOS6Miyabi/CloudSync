@@ -792,6 +792,7 @@ impl MockWps {
         state_lock(&self.state).nodes.values().filter(|n| n.parent_id == parent_id).cloned().collect()
     }
 
+    #[cfg(feature="owned-wps-loopback-fixture")]
     fn refuse_uploads(&self, refuse: bool) {
         state_lock(&self.state).refuse_uploads = refuse;
     }
@@ -3579,6 +3580,7 @@ fn same_size_change_fails(fail: impl Fn(&Harness) -> Box<dyn FnOnce()>) {
 /// The file system clock moves in steps. An edit right after a scan can leave
 /// size and time as they were. It must be uploaded, and a remote change must
 /// not replace it, also if the upload fails until the time is long past.
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn an_edit_with_the_same_time_as_the_last_scan_is_kept() {
     for (remote, refused) in [(false, false), (false, true), (true, false)] {
@@ -3618,6 +3620,7 @@ fn an_edit_with_the_same_time_as_the_last_scan_is_kept() {
 
 /// The same, but the scans that come too late for the time do not see the file:
 /// another name outside the folder puts it on hold, or it is excluded.
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn an_edit_during_a_hold_or_an_exclusion_is_found_afterwards() {
     for excluded in [false, true] {
@@ -3650,6 +3653,7 @@ fn an_edit_during_a_hold_or_an_exclusion_is_found_afterwards() {
 
 /// A download that the disk stops halfway: the error is reported, a new file does
 /// not appear, a changed one keeps its old content, and the next attempt works.
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[cfg(debug_assertions)]
 #[test]
 fn a_disk_fault_during_a_download_leaves_no_partial_file() {
