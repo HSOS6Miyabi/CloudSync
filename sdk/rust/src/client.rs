@@ -2348,7 +2348,7 @@ impl ObservedRawGeneratedSha1{
 }
 #[derive(Clone,Copy)]
 enum HeldWireSha1<'a>{Compute(Option<&'a str>),ReuseObserved(&'a str)}
-enum UploadSource<'a>{GuardedHeldStage(&'a dyn HeldInput),PreparedStream(crate::transform::PreparedStreamingUpload,&'a dyn HeldInput),QualifiedHeldStage(&'a dyn HeldInput,&'a str,HeldWireSha1<'a>),Memory(Vec<u8>),GeneratedMemory(Vec<u8>,&'a dyn Fn()->Result<()>,Option<&'a str>),SeedOnly(Vec<u8>)}
+enum UploadSource<'a>{GuardedHeldStage(&'a dyn HeldInput),PreparedStream(crate::transform::PreparedStreamingUpload,&'a dyn HeldInput),QualifiedHeldStage(&'a dyn HeldInput,&'a str,HeldWireSha1<'a>),Memory(Vec<u8>),OwnedLogicalBytes(Vec<u8>,LogicalUploadIdentity),GeneratedMemory(Vec<u8>,&'a dyn Fn()->Result<()>,Option<&'a str>),SeedOnly(Vec<u8>)}
 // Prepared encrypted/compressed wire: one consuming replay. The calling job
 // reads and encodes one chunk at a time while it drives the request, so the
 // I/O reactor never runs the codec. EOF is proven before the last declared
@@ -2945,8 +2945,8 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
     use std::net::TcpListener;
     let data=b"owned fixture repeated source bytes, compressible\n".repeat(2048);
     let raw_sha1=hex(&protocol_digest::Sha1::digest(&data));
-    for (compress,name,transformed,reuse) in [(false,"a.txt",false,false),(true,"a.txt",true,false),(true,"a.zip",false,false),(false,"a.txt",false,true)]{
-        eprintln!("WPS_OWNED_RAPID_CASE compress={compress} name={name} transformed={transformed} reuse={reuse}");
+    for (compress,name,transformed,reuse,owned) in [(false,"a.txt",false,false,false),(true,"a.txt",true,false,false),(true,"a.zip",false,false,false),(false,"a.txt",false,true,false),(false,"manifest.bin",false,false,true)]{
+        eprintln!("WPS_OWNED_RAPID_CASE compress={compress} name={name} transformed={transformed} reuse={reuse} owned={owned}");
         let socket=TcpListener::bind(("127.0.0.1",0)).unwrap();socket.set_nonblocking(true).unwrap();
         let config=crate::config::Config::wps().with_option("transform_compress",if compress{"gzip"}else{"off"});
         let client=WpsClient::from_owned_transformed_fixture(&socket,&config).unwrap();
@@ -3018,7 +3018,9 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
         HELD_WIRE_PREHASHES.with(|n|n.set(0));
         let guard=||->Result<()>{Ok(())};
         let reopen=std::sync::Arc::new(move||Ok(File::open(&owner)?));
-        let result=if reuse{
+        let result=if owned{
+            client.upload_owned_raw_bytes_b3_observed(1,7,name,data.clone(),identity).map(|out|(out,"plain"))
+        }else if reuse{
             let observed=ObservedRawWireSha1::observe(&stable).unwrap();
             assert_eq!(observed.logical(),identity);
             assert_eq!(observed.sha1(),raw_sha1);
@@ -3038,7 +3040,7 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
         assert_eq!(codec,if transformed{"gzip"}else{"plain"});
         // No held clear SHA1 on transformed path. Raw and adaptive skip
         // each use the original one protocol prehash pass, never two.
-        assert_eq!(HELD_WIRE_PREHASHES.with(|n|n.get()),if transformed{0}else{1});
+        assert_eq!(HELD_WIRE_PREHASHES.with(|n|n.get()),if transformed||owned{0}else{1});
         let wire_size=query["size"].parse::<u64>().unwrap();
         if transformed{assert!(wire_size<identity.bytes());assert_ne!(query["sha1"],raw_sha1);}
         else{assert_eq!(wire_size,identity.bytes());assert_eq!(query["sha1"],raw_sha1);}
@@ -3059,6 +3061,19 @@ fn b3_live_upload_rejects_changed_logical_bytes_before_any_transport(){
     let reopen=std::sync::Arc::new(||->Result<File>{panic!("raw preflight must not request another named source")});
     let failure=client.upload_ordinary_live_source_b3_observed_with_codec(1,7,"a.bin","a.bin",&file,identity,None,None,false,&guard,reopen,false).unwrap_err();
     assert!(is_unpublished_upload_error(&failure));
+    assert!(matches!(socket.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+}
+#[cfg(all(test,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_raw_generated_bytes_reject_forged_blake3_before_any_transport(){
+    let socket=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let client=WpsClient::from_owned_loopback_fixture(&socket).unwrap();
+    let failure=client.upload_owned_raw_bytes_b3_observed(1,7,"manifest.bin",b"actual".to_vec(),LogicalUploadIdentity::new(6,blake3::hash(b"forged"))).unwrap_err();
+    assert!(is_unpublished_upload_error(&failure));
+    let too_large=vec![0u8;16*1024*1024+65537];
+    let claimed=LogicalUploadIdentity::new(too_large.len() as u64,blake3::hash(b"unused"));
+    assert!(client.upload_owned_raw_bytes_b3_observed(1,7,"oversize.bin",too_large,claimed).is_err());
     assert!(matches!(socket.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
 }
 #[cfg(all(test,feature="owned-wps-loopback-fixture"))]
@@ -6587,7 +6602,7 @@ impl WpsClient {
         if let Some(s)=source_guard{s.verify_source()?;}
         let mut direct_file=match &source{
             UploadSource::QualifiedHeldStage(file,_,_)|UploadSource::GuardedHeldStage(file)=>Some(ordinary_held_upload_source(file.held_file(),expected_size,file.qualified_placeholder())?),
-            UploadSource::Memory(_)|UploadSource::GeneratedMemory(..)|UploadSource::SeedOnly(_)|UploadSource::PreparedStream(..)=>None,
+            UploadSource::Memory(_)|UploadSource::OwnedLogicalBytes(..)|UploadSource::GeneratedMemory(..)|UploadSource::SeedOnly(_)|UploadSource::PreparedStream(..)=>None,
         };
         let qualified_reader=match &source {
             UploadSource::QualifiedHeldStage(file,_,_)|UploadSource::GuardedHeldStage(file)=>Some(file.open_reader()?),
@@ -6604,6 +6619,15 @@ impl WpsClient {
             UploadSource::GuardedHeldStage(_)=>hash_held_reader_exact(direct_file.as_ref().context("WPS held source unavailable")?,qualified_reader.as_ref().context("WPS held reader unavailable")?.clone(),expected_size,None,need_md5,need_sha256)?,
             UploadSource::PreparedStream(prepared,_)=>{ensure!(prepared.wire_len()==expected_size,"WPS prepared wire length differs");(prepared.wire_sha1().into(),prepared.wire_sha256().map(str::to_owned),prepared.wire_md5().map(str::to_owned),prepared.wire_blake3())},
             UploadSource::Memory(bytes)|UploadSource::SeedOnly(bytes)=>(hex(&protocol_digest::Sha1::digest(bytes)),need_sha256.then(||hex(&protocol_digest::Sha256::digest(bytes))),need_md5.then(||hex(&protocol_digest::Md5::digest(bytes))),blake3::hash(bytes)),
+            UploadSource::OwnedLogicalBytes(bytes,identity)=>{
+                // The generated Vec is now owned by this transport. Qualify
+                // its actual extent/B3 in the existing ticket prehash, before
+                // any storage request; the protocol SHA1 is computed once.
+                let actual=blake3::hash(bytes);
+                ensure!(identity.bytes()==expected_size&&bytes.len() as u64==expected_size&&actual==identity.blake3(),
+                    "WPS owned generated raw content differs");
+                (hex(&protocol_digest::Sha1::digest(bytes)),need_sha256.then(||hex(&protocol_digest::Sha256::digest(bytes))),need_md5.then(||hex(&protocol_digest::Md5::digest(bytes))),actual)
+            },
             UploadSource::GeneratedMemory(bytes,_,reused)=>(reused.map(str::to_owned).unwrap_or_else(||hex(&protocol_digest::Sha1::digest(bytes))),need_sha256.then(||hex(&protocol_digest::Sha256::digest(bytes))),need_md5.then(||hex(&protocol_digest::Md5::digest(bytes))),blake3::hash(bytes)),
         };
         let ticket_sha256=||sha256_hex.as_deref().context("WPS ticket SHA-256 unavailable");
@@ -6662,7 +6686,7 @@ impl WpsClient {
                             return Err(cloudsync_transfer_io::source::UploadSourceError::Changed.into());
                         }
                     }
-                    UploadSource::Memory(_)|UploadSource::GeneratedMemory(..)|UploadSource::SeedOnly(_)=>{}
+                    UploadSource::Memory(_)|UploadSource::OwnedLogicalBytes(..)|UploadSource::GeneratedMemory(..)|UploadSource::SeedOnly(_)=>{}
                 }
                 if let Some(s)=source_guard{s.verify_source()?;}
                 if let Some(verify)=generated_guard{verify()?;}
@@ -6676,7 +6700,7 @@ impl WpsClient {
                 bail!("WPS rapid upload committed without a fileinfo result for {name}");
             }
             if block_new {
-                ensure!(!matches!(&source,UploadSource::SeedOnly(_)|UploadSource::GeneratedMemory(..)),"bounded synthetic upload cannot use block path");
+                ensure!(!matches!(&source,UploadSource::SeedOnly(_)|UploadSource::GeneratedMemory(..)|UploadSource::OwnedLogicalBytes(..)),"bounded synthetic upload cannot use block path");
                 let logical=match &source{
                     UploadSource::QualifiedHeldStage(_,hash,_)=>Some(((*hash).to_owned(),expected_size)),
                     UploadSource::GuardedHeldStage(_)=>Some((body_hash.to_hex().to_string(),expected_size)),
@@ -6757,7 +6781,7 @@ impl WpsClient {
                 let (body,producer)=prepared_wire_body(prepared.start()?,expected_size,observe);
                 produce=Some(producer);reqwest::Body::wrap_stream(body)
             }
-            UploadSource::Memory(bytes)|UploadSource::GeneratedMemory(bytes,_,_)|UploadSource::SeedOnly(bytes)=>reqwest::Body::wrap_stream(cloudsync_transfer_io::file::Source::bytes(bytes).stream(expected_size,observe)),
+            UploadSource::Memory(bytes)|UploadSource::OwnedLogicalBytes(bytes,_)|UploadSource::GeneratedMemory(bytes,_,_)|UploadSource::SeedOnly(bytes)=>reqwest::Body::wrap_stream(cloudsync_transfer_io::file::Source::bytes(bytes).stream(expected_size,observe)),
             UploadSource::QualifiedHeldStage(..)|UploadSource::GuardedHeldStage(..)=>reqwest::Body::wrap_stream(payload::Source::Held(qualified_reader.context("WPS held reader unavailable")?,direct_file.take().context("WPS direct held file unavailable")?).stream(expected_size,observe)),
         };
         if multipart {
@@ -7462,6 +7486,29 @@ impl WpsClient {
             commit.sha1.as_deref().is_none_or(|v|v.eq_ignore_ascii_case(&stored_sha1)),
             "WPS connection test commit identity differs");
         Ok(ConnectionTestUploadObservation{transfer:transfer.context("WPS connection test transfer branch unverified")?,commit,stored_size,stored_sha1})
+    }
+
+    /// Publish already-generated raw metadata/pack bytes without another
+    /// full byte buffer, file stage or caller-side legacy digest. Logical B3
+    /// is independently checked by the actual transport prehash. This API
+    /// returns the real WPS stored digest, not the legacy empty raw field.
+    /// Upper bound is 16 MiB generated metadata plus its 64 KiB envelope;
+    /// this cannot enter the block path or accept arbitrary source files.
+    #[doc(hidden)]
+    pub fn upload_owned_raw_bytes_b3_observed(&self,group_id:i64,parent_id:i64,name:&str,bytes:Vec<u8>,identity:LogicalUploadIdentity)->Result<ObservedUploadOutcome>{
+        ensure!(!self.seed_only_ephemeral&&!self.transform_active()&&!name.is_empty()&&!crate::model::is_reserved_dot_segment(name),
+            "WPS owned generated raw bytes require ordinary raw client");
+        require_group_parent(group_id,parent_id)?;
+        ensure!(bytes.len()<=16*1024*1024+65536&&bytes.len() as u64==identity.bytes(),"WPS owned generated raw extent exceeds metadata bound or differs");
+        let size=identity.bytes();let mut hint=None;let mut stored_sha1=String::new();
+        let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::OwnedLogicalBytes(bytes,identity),size,None,None,&mut hint,&mut stored_sha1,None,false)?;
+        let observed=upload_outcome_from_held_digest(file,hint,size,stored_sha1,true);
+        if let Some(hint)=observed.commit_identity_hint.as_ref(){
+            if self.verify_and_settle_positive_block_receipt(group_id,parent_id,name,size,&observed.stored_sha1,hint.file_id,hint.version).is_err(){
+                return Err(PostCommitSourceUncertain{observed}.into());
+            }
+        }
+        Ok(observed)
     }
 
     /// Upload small in-memory content for a connection test.
