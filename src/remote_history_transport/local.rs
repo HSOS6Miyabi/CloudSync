@@ -1953,6 +1953,20 @@ fn local_encoded_restore_materializes_single_stage_and_recovers_index_gap()->Res
 #[cfg(test)]
 #[test]
 fn alternate_restore_archive_parent_preview_then_owned_nested_create()->Result<()>{
+ fixture_owned_history_recycle_lifecycle(0)
+}
+#[cfg(test)]
+#[test]
+fn local_owned_recent_reactivation_preserves_both_archive_inodes_at_window_boundary()->Result<()>{
+ fixture_owned_history_recycle_lifecycle(1)
+}
+#[cfg(test)]
+#[test]
+fn local_owned_recent_expiry_rotates_only_lookup_retains_group_and_tombstone()->Result<()>{
+ fixture_owned_history_recycle_lifecycle(2)
+}
+#[cfg(test)]
+fn fixture_owned_history_recycle_lifecycle(case:u8)->Result<()>{
  use cloudsync_base::remote_history::{HistoryInventory,CurrentFileVersion,HistoryMoveObservation,HistoryGroupObservation,HistoryReactivationObservation,QualifiedHistoryReactivation,GroupRestoreChoice,history_status,HistoryFamily,ProviderHistory};
  use cloudsync_base::storage_capability::NativeMoveAvailability;
  use cloudsync_base::remote_recycle::{ScopedOwnedRecycleCapabilities,RecycleOperations,RecycleOpEvidence,NativeRecyclePresence,RecycleAdvertisement,RecycleStrategy,RecycleViewOrigin,recycle_status_for_strategy,RecyclePurgeSelection};
@@ -2019,6 +2033,67 @@ fn alternate_restore_archive_parent_preview_then_owned_nested_create()->Result<(
  recycle_current_group(&mut journal,&adapter,&authority,&inventory,&hstatus,&recycle_status,Some(&route),Some(&recent),&cap,ticket,op,current,||Ok(5001),3600)?;
  let projected=delay.confirmed_group_projection("original.bin")?.context("fixture confirmed group")?;
  journal.validate_confirmed_delete_projection(&projected)?;delay.settle_projected_group(&projected,observation_digest(("fixture-projected-delete",op))?)?;
+ if case!=0{
+  use cloudsync_base::remote_history::RecentDeleteDecision;
+  use crate::remote_history_journal::recycle_flow::reactivate_recent_group;
+  let h_off=history_status(HistoryFamily::CloudSync,ProviderHistory::Unsupported,NativeMoveAvailability::Advertised,scope,Some(&move_cap),false,Some(3),false);
+  assert!(journal.bind_recent_history_authority(&history,&trash,&h_off,&recycle_status,&owned_cap,&recent_cap).is_err());
+  let native=recycle_status_for_strategy(false,scope,RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,operations:RecycleOperations::all(RecycleOpEvidence::Advertised)},None,Some(owned_cap),RecycleStrategy::NativeProvider,Some(true),RecycleViewOrigin::NativeScopedInventory);
+  assert!(journal.bind_recent_history_authority(&history,&trash,&hstatus,&native,&owned_cap,&recent_cap).is_err());
+  // No recent route: no lookup rotation, native/disabled cannot reactivate.
+  let count_lookup=||->Result<u64>{ let conn=cloudsync_workspace_state::open(&state)?;Ok(conn.query_row("SELECT count(*) FROM remote_history_recent_lookup",[],|r|r.get(0))?) };
+  assert_eq!(count_lookup()?,1);
+  assert_eq!(journal.recent_delete_decision(None,"original.bin",3_605_002,3600)?,RecentDeleteDecision::NewLogical);
+  assert_eq!(count_lookup()?,1);
+  let boundary=5001+3600*1000;
+  let old_group=adapter.census(&journal)?;
+  assert_eq!(old_group.select_group(op)?.plan.members.len(),2);
+  assert!(matches!(journal.recent_delete_decision(Some(&recent),"original.bin",boundary,3600)?,RecentDeleteDecision::Reactivate(v) if v.logical_id==logical.logical_id&&v.group_op==op));
+  if case==2{
+   assert_eq!(journal.recent_delete_decision(Some(&recent),"original.bin",boundary+1,3600)?,RecentDeleteDecision::NewLogical);
+   assert_eq!(count_lookup()?,0);
+   let after=adapter.census(&journal)?;
+   assert_eq!(after.records(),old_group.records());
+   let conn=cloudsync_workspace_state::open(&state)?;
+   let(prior,terminal)=crate::remote_history_logical_identity::unique_recycled_prior(&conn,scope,owner,"original.bin")?.context("fixture expired old identity receipt absent")?;
+   assert_eq!(prior.logical_id,logical.logical_id);assert_ne!(terminal,[0;32]);
+   assert!(crate::remote_history_logical_identity::require_first_known_path(&conn,scope,owner,"original.bin").is_err());
+   assert!(absent(&root.join("original.bin"))?);
+   // The expired group stays fully present; the actual production first-new
+   // dispatcher must not treat a terminal prior as a first-known path.
+   return Ok(());
+  }
+  // Actual common native movement and one final publication inode. No
+  // archived member is copied; read back both exact original native IDs.
+  let reappeared=d.path().join("recent-source");fs::write(&reappeared,b"recent content")?;
+  let src=crate::upload_source::StableUploadSource::open(&reappeared)?;
+  let generation=src.generation_fingerprint()?;let b3=*blake3::hash(b"recent content").as_bytes();
+  let source=ReplacementSourcePlan{logical_id:logical.logical_id,relative:"original.bin".into(),native_source_identity:generation.clone(),logical_bytes:14,logical_blake3:b3,source_proof:observation_digest(("fixture-recent-actual-source",&generation,b3))?};
+  let result=reactivate_recent_group(&mut journal,&adapter,&transport,&recent,&recent_cap,&source,boundary,3600,boundary,
+   |plan|{src.verify_unchanged()?;ensure!(src.generation_fingerprint()?==plan.native_source_identity,"fixture recent source changed");Ok(())},
+   |ticket|{
+    let path=root.join("fixture-recent-final-stage");let mut stage=security::open_move_locked(&path,true)?;
+    let mut input=src.open_reader()?;let content=crate::ordinary_file::copy_checked(&mut input,&mut stage,14)?;
+    ensure!(content.digest==::hex::encode(b3),"fixture recent bytes differ");stage.sync_all()?;
+    security::rename_locked(&stage,&root.join("original.bin"))?;drop(stage);
+    let file=open_observe(&root.join("original.bin"))?;let object=receipt(&file,"original.bin")?;
+    Ok(VerifiedReplacement{logical_id:logical.logical_id,logical_bytes:14,logical_blake3:b3,stored_relative:"original.bin".into(),exact_publication_proof:observation_digest(("fixture-recent-publish",ticket.plan().group_op.as_str(),&object,b3))?,object})
+   })?.context("fixture actual reactivation missing")?;
+  assert_eq!(result.current.logical_id,logical.logical_id);assert!(!result.needs_source_rescan);
+  let projected=journal.confirmed_reactivation_projection("original.bin")?.context("fixture reactivation projection absent")?;
+  assert_eq!(projected.current().logical_id,logical.logical_id);
+  journal.settle_reactivation_projected(&projected,observation_digest(("fixture-projected-reactivation",&result.current.object))?)?;
+  assert!(adapter.census(&journal)?.records().is_empty());
+  let older=cloudsync_base::remote_history::archive_path("original.bin",100)?;
+  let former=cloudsync_base::remote_history::archive_path("original.bin",boundary)?;
+  assert_eq!(fs::read(root.join(&older))?,b"old version");
+  assert_eq!(fs::read(root.join(&former))?,b"new version");
+  assert_eq!(direct_local_file_id(&open_observe(&root.join(&older))?)?,old.object_id);
+  assert_eq!(direct_local_file_id(&open_observe(&root.join(&former))?)?,replaced.current.object.object_id);
+  assert_eq!(fs::read(root.join("original.bin"))?,b"recent content");
+  assert_eq!(count_lookup()?,0);
+  return Ok(());
+ }
  fs::create_dir_all(root.join("New/Sub"))?; // ordinary live parent, NOT history parent
  let target=plan.restore_plan(GroupRestoreChoice::Alternate{relative:"New/Sub/restored.bin".into(),explicit_user_choice:true})?;
  let inventory=adapter.census(&journal)?;let record=inventory.select_group(op)?.clone();
