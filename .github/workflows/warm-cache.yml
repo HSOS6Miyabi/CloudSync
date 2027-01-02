@@ -67,3 +67,24 @@ jobs:
       - uses: ./.github/actions/configure-desktop
         with:
           arch: ${{ matrix.arch }}
+  # Each lockfile or toolchain leaves entries behind. GitHub keeps 10 GB in all and
+  # drops what was unused for longest, which is mostly macOS: its jobs then build
+  # every dependency again. Only the newest entry of a kind, system and CPU is used.
+  prune:
+    needs: [rust, windows-app-sdk]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" \
+            --jq '.actions_caches[] | select(.key | test("^(deps|native)-")) | [.created_at, .id, .key] | @tsv' |
+            sort -r | awk -F'\t' '{kind=$3; sub(/-[^-]+-[^-]+$/, "", kind)} seen[kind]++ {print $2, $3}' |
+            while read -r id key; do
+              echo "delete $key"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+            done

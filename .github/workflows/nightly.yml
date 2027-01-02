@@ -14,16 +14,17 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
+  # One build for all of these. They run one after another, because they measure.
   scale:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-deps
         with:
           key: release-h3
-      - run: cargo test --locked --release --features cloudsync/webdav-http3 --test scale --no-run
+      - run: cargo test --locked --release --features cloudsync/webdav-http3 --test scale --test client_scale --no-run
       - name: Million-record index benchmark
         run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test scale million_record_streaming_index -- --ignored --nocapture
       - name: Physical file-tree benchmark
@@ -31,17 +32,8 @@ jobs:
         env:
           CLOUDSYNC_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test scale physical_file_tree -- --ignored --nocapture
-  client-scale:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: ./.github/actions/rust-deps
-        with:
-          key: release-h3
-      - run: cargo test --locked --release --features cloudsync/webdav-http3 --test client_scale --no-run
       - name: Million-file client initial and incremental synchronization
+        if: ${{ !cancelled() }}
         env:
           CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
