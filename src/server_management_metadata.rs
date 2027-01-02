@@ -28,3 +28,43 @@ impl Server{
         Ok(actual.into())
     }
 }
+
+#[cfg(test)]
+#[test]
+fn registered_native_server_metadata_uses_actual_root_parent_and_file_generation()->Result<()> {
+    use std::{fs,os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+    use crate::processor_family_gate::RegisteredWorkspaceRoute;
+    let t=tempfile::tempdir()?;
+    let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root)?;
+    fs::create_dir(root.join("sub"))?;let path=root.join("sub/item.txt");fs::write(&path,b"own body")?;
+    let registry=crate::workspaces::Registry::owned_fixture(&t)?;
+    let route=RegisteredWorkspaceRoute::preflight_native_server_in(registry,"native-metadata",&root,&state,true)?;
+    let server=Server::open_registered(route,"synthetic-native-owner-token".into(),crate::storage::Policy::default())?;
+    // A live compatible writer handle does not block this read-only native
+    // metadata observation. No source bytes are streamed into any file.
+    let writer=fs::OpenOptions::new().write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&path)?;
+    let UnqualifiedStoredObjectObservation::Hierarchy(first)=server.observe_management_existing_object("sub/item.txt")? else{panic!("native metadata became key-addressed")};
+    let actual=fs::File::open(&path)?;
+    assert_eq!(first.root_id,crate::model::ordinary_directory_full_identity(&server.w.root)?);
+    assert_eq!(first.parent_id,crate::model::ordinary_directory_full_identity(&server.w.root.join("sub"))?);
+    assert_eq!(first.object_id,crate::managed_local_security::full_file_identity_handle(&actual)?);
+    assert_eq!(first.version,cloudsync_transfer_io::source::ordinary_generation_handle(&actual)?);
+    assert_eq!(first.stored_bytes,8);assert!(first.condition.is_none());drop((actual,writer));
+    assert!(server.observe_management_existing_object("../outside").is_err());
+    assert!(server.observe_management_existing_object("sub/absent.txt").is_err());
+    let old_time=fs::metadata(&path)?.modified()?;
+    let preserved=t.path().join("preserved-original");fs::rename(&path,&preserved)?;
+    fs::write(&path,b"own body")?;
+    fs::File::options().write(true).open(&path)?.set_modified(old_time)?;
+    assert!(server.observe_management_existing_object("sub/item.txt").is_err(),"same-content different native identity was accepted as recorded server member");
+    assert_eq!(fs::read(&path)?,b"own body");assert_eq!(fs::read(&preserved)?,b"own body");
+    let store=crate::remote_store::Store::Local(server.w.root.clone());
+    let Some(UnqualifiedStoredObjectObservation::Hierarchy(replacement))=store.observe_management_existing_object("sub/item.txt")? else{panic!("native Store metadata unavailable")};
+    assert_ne!(replacement.object_id,first.object_id);
+    // Standalone ordinary Server (no actual family registration token) is not
+    // upgraded to a management owner merely by exposing a local directory.
+    let other=t.path().join("other");let other_state=t.path().join("other-state");fs::create_dir(&other)?;fs::write(other.join("file"),b"data")?;
+    let unregistered=Server::open(&other,&other_state,"synthetic-native-owner-token".into())?;
+    assert!(unregistered.observe_management_existing_object("file").is_err());Ok(())
+}
