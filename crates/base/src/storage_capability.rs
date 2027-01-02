@@ -120,6 +120,131 @@ pub fn preflight_namespace_group(objects:usize,prior_exact_single_or_absent:bool
 pub fn observed_directory_listing<T,E>(result:Result<T,E>,is_not_found:impl FnOnce(&E)->bool)->Result<Option<T>,E>{
  match result{Ok(entries)=>Ok(Some(entries)),Err(e)if is_not_found(&e)=>Ok(None),Err(e)=>Err(e)}
 }
+
+/// Classification of the input source feeding an upload route.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum UploadSourceKind{
+ /// Bound, verifiable local file handle that can be re-read without creating
+ /// a second full-file copy (e.g. Direct sync `StableUploadSource` or VFS).
+ ReusableLocalFile,
+ /// Single-pass network or pipe stream (e.g. Serve HTTP PUT/POST body).
+ OneShotStream,
+}
+
+/// Whether the provider transport requires an exact wire length up front.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum UploadLengthRequirement{
+ ExactLengthRequired,
+ ChunkedOrUnknownSupported,
+ BoundedInMemoryChunksOnly,
+}
+
+/// Whether a provider's conditional create/replace + receipt semantics are
+/// actually provable on the wire. Never fabricate conditional rename success.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ConditionalPublishAuthority{
+ QualifiedAtomicCreate,
+ QualifiedAtomicReplace,
+ HoldUnprovable(&'static str),
+}
+
+/// Multipart / streaming upload primitive advertised by a storage backend.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum UploadMultipartCapability{
+ NativeMultipart,
+ BoundedSinglePassPut,
+ PerPartMemoryChunks,
+ Unsupported,
+}
+
+/// Shared, static-dispatch upload capability descriptor for storage providers
+/// and Serve/Direct/VFS routes. Providers report factual capabilities; the
+/// shared middle layer enforces no-spool and HOLD gates.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ProviderUploadCapabilities{
+ pub provider:&'static str,
+ pub reusable_source_no_spool:bool,
+ pub one_shot_known_length_crypt_only:bool,
+ pub one_shot_unknown_length_compress:bool,
+ pub length_requirement:UploadLengthRequirement,
+ pub multipart:UploadMultipartCapability,
+ pub conditional_create:ConditionalPublishAuthority,
+ pub conditional_replace:ConditionalPublishAuthority,
+ pub requires_protocol_legacy_hash:bool,
+ pub direct_wire_qualified:bool,
+ pub notes:&'static str,
+}
+
+impl ProviderUploadCapabilities{
+ pub const fn can_stream_one_shot_crypt(&self,known_logical_len:Option<u64>)->Result<(),&'static str>{
+  if !self.one_shot_known_length_crypt_only{
+   return Err("provider is not qualified for single-pass one-shot crypt streaming");
+  }
+  if matches!(self.length_requirement,UploadLengthRequirement::ExactLengthRequired)&&known_logical_len.is_none(){
+   return Err("provider requires exact Content-Length for single-pass crypt streaming");
+  }
+  Ok(())
+ }
+
+ pub const fn can_stream_one_shot_compress(&self,known_wire_len:Option<u64>)->Result<(),&'static str>{
+  if !self.one_shot_unknown_length_compress&&known_wire_len.is_none(){
+   return Err("unknown-length compression is gated on verified chunked/safe publish capability; HOLD");
+  }
+  if known_wire_len.is_some()&&self.one_shot_known_length_crypt_only{
+   return Ok(());
+  }
+  if self.one_shot_unknown_length_compress{Ok(())}else{Err("provider is not qualified for single-pass one-shot compression streaming")}
+ }
+
+ pub const fn require_conditional_create(&self)->Result<(),&'static str>{
+  match self.conditional_create{
+   ConditionalPublishAuthority::QualifiedAtomicCreate|ConditionalPublishAuthority::QualifiedAtomicReplace=>Ok(()),
+   ConditionalPublishAuthority::HoldUnprovable(reason)=>Err(reason),
+  }
+ }
+
+ pub const fn require_conditional_replace(&self)->Result<(),&'static str>{
+  match self.conditional_replace{
+   ConditionalPublishAuthority::QualifiedAtomicReplace=>Ok(()),
+   ConditionalPublishAuthority::QualifiedAtomicCreate=>Err("only fresh conditional create is qualified; conditional replace is HOLD"),
+   ConditionalPublishAuthority::HoldUnprovable(reason)=>Err(reason),
+  }
+ }
+}
+
+/// Audited capability descriptor for WPS 365 SDK routes (OUT-22).
+pub const fn wps_sdk_upload_capabilities()->ProviderUploadCapabilities{
+ ProviderUploadCapabilities{
+  provider:"wps",
+  reusable_source_no_spool:true,
+  one_shot_known_length_crypt_only:false,
+  one_shot_unknown_length_compress:false,
+  length_requirement:UploadLengthRequirement::ExactLengthRequired,
+  multipart:UploadMultipartCapability::PerPartMemoryChunks,
+  conditional_create:ConditionalPublishAuthority::HoldUnprovable("WPS lacks atomic conditional move/CAS; HOLD"),
+  conditional_replace:ConditionalPublishAuthority::HoldUnprovable("WPS lacks atomic conditional replace/CAS; HOLD"),
+  requires_protocol_legacy_hash:true,
+  direct_wire_qualified:false,
+  notes:"WPS protocol-required SHA/MD only where mandated; per-part chunks are bounded memory; conditional CAS is HOLD",
+ }
+}
+
+/// Audited capability descriptor for OpenList/rclone split routes (OUT-22).
+pub const fn openlist_rclone_split_capabilities()->ProviderUploadCapabilities{
+ ProviderUploadCapabilities{
+  provider:"openlist_rclone_split",
+  reusable_source_no_spool:true,
+  one_shot_known_length_crypt_only:false,
+  one_shot_unknown_length_compress:false,
+  length_requirement:UploadLengthRequirement::BoundedInMemoryChunksOnly,
+  multipart:UploadMultipartCapability::PerPartMemoryChunks,
+  conditional_create:ConditionalPublishAuthority::HoldUnprovable("multi-object split publication requires typed intent/head CAS; generic rename is insufficient"),
+  conditional_replace:ConditionalPublishAuthority::HoldUnprovable("multi-object split replacement requires typed intent/head CAS"),
+  requires_protocol_legacy_hash:false,
+  direct_wire_qualified:false,
+  notes:"Bounded per-part publication from reusable source or sealed leaf without full aggregate part spool",
+ }
+}
 #[cfg(test)]mod shared_namespace_tests{
  use super::*;
  #[test]fn actual_source_predecessor_and_no_parent_mutation_on_hold()->anyhow::Result<()>{
@@ -141,5 +266,29 @@ pub fn observed_directory_listing<T,E>(result:Result<T,E>,is_not_found:impl FnOn
   assert!(observed_directory_listing::<Vec<String>,_>(Err(std::io::Error::from(std::io::ErrorKind::NotFound)),|e|e.kind()==std::io::ErrorKind::NotFound)?.is_none());
   let final_path=root.path().join("native-moved");preflight_native_move(NativeMoveAvailability::Advertised)?;preflight_namespace_group(1,true)?;std::fs::rename(&src,&final_path)?;
   assert!(!src.exists());assert_eq!(std::fs::read(final_path)?,b"source exact");assert_eq!(std::fs::read(&old)?,b"old exact");Ok(())
+ }
+ #[test]fn provider_upload_capabilities_enforce_exact_length_and_hold_gates(){
+  let wps=wps_sdk_upload_capabilities();
+  assert!(wps.reusable_source_no_spool&&wps.requires_protocol_legacy_hash&&!wps.direct_wire_qualified);
+  assert!(wps.can_stream_one_shot_crypt(Some(1024)).is_err());
+  assert!(wps.require_conditional_create().is_err());
+  assert!(wps.require_conditional_replace().is_err());
+  let split=openlist_rclone_split_capabilities();
+  assert!(split.reusable_source_no_spool&&!split.requires_protocol_legacy_hash);
+  assert_eq!(split.length_requirement,UploadLengthRequirement::BoundedInMemoryChunksOnly);
+  assert!(split.require_conditional_create().is_err());
+  let webdav_like=ProviderUploadCapabilities{
+   provider:"webdav",reusable_source_no_spool:true,one_shot_known_length_crypt_only:true,
+   one_shot_unknown_length_compress:false,length_requirement:UploadLengthRequirement::ExactLengthRequired,
+   multipart:UploadMultipartCapability::BoundedSinglePassPut,
+   conditional_create:ConditionalPublishAuthority::QualifiedAtomicCreate,
+   conditional_replace:ConditionalPublishAuthority::HoldUnprovable("unqualified"),
+   requires_protocol_legacy_hash:false,direct_wire_qualified:true,notes:"",
+  };
+  assert!(webdav_like.can_stream_one_shot_crypt(Some(4096)).is_ok());
+  assert!(webdav_like.can_stream_one_shot_crypt(None).is_err());
+  assert!(webdav_like.can_stream_one_shot_compress(None).is_err());
+  assert!(webdav_like.require_conditional_create().is_ok());
+  assert!(webdav_like.require_conditional_replace().is_err());
  }
 }

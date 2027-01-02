@@ -2286,6 +2286,124 @@ impl Store{
             _=>Unsupported,
         }
     }
+    /// Static-dispatch upload capability descriptor for shared Serve/Direct/VFS
+    /// policy gates (OUT-22). Reports factual provider primitives without
+    /// fabricating conditional rename or unbounded streaming support.
+    #[doc(hidden)] pub fn upload_capabilities(&self)->cloudsync_base::storage_capability::ProviderUploadCapabilities{
+        use cloudsync_base::storage_capability::{
+            ConditionalPublishAuthority as Auth, ProviderUploadCapabilities as Caps,
+            UploadLengthRequirement as Len, UploadMultipartCapability as Mp,
+        };
+        match self{
+            Self::Local(_)=>Caps{
+                provider:"local",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:cfg!(windows),
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ChunkedOrUnknownSupported,
+                multipart:Mp::BoundedSinglePassPut,
+                conditional_create:if cfg!(windows){Auth::QualifiedAtomicCreate}else{Auth::HoldUnprovable("Unix native local ingress requires platform qualification; HOLD")},
+                conditional_replace:Auth::HoldUnprovable("conditional local replace requires native identity CAS"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:true,
+                notes:"Local single-inode stage + atomic publish; reusable source streams directly without extra copy",
+            },
+            Self::Remote{op,webdav_empty,..} if op.info().scheme()=="webdav"=>{
+                let qualified=webdav_empty.is_some()&&op.info().capability().rename;
+                Caps{
+                    provider:"webdav",
+                    reusable_source_no_spool:qualified,
+                    one_shot_known_length_crypt_only:qualified,
+                    one_shot_unknown_length_compress:false,
+                    length_requirement:Len::ExactLengthRequired,
+                    multipart:if qualified{Mp::BoundedSinglePassPut}else{Mp::Unsupported},
+                    conditional_create:if qualified{Auth::QualifiedAtomicCreate}else{Auth::HoldUnprovable("WebDAV authenticated staging/MOVE unavailable; HOLD")},
+                    conditional_replace:Auth::HoldUnprovable("WebDAV conditional overwrite requires separately qualified If-Match authority; HOLD"),
+                    requires_protocol_legacy_hash:false,
+                    direct_wire_qualified:qualified,
+                    notes:"WebDAV known-length single-pass PUT (If-None-Match: *) + readback + durable intent + MOVE Overwrite: F; unknown-length compression gated on verified server chunked/safe publish",
+                }
+            }
+            Self::Remote{op,multipart,..} if op.info().scheme()=="s3"=>Caps{
+                provider:"s3",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:if multipart.is_some(){Mp::NativeMultipart}else{Mp::BoundedSinglePassPut},
+                conditional_create:Auth::HoldUnprovable("S3 conditional create requires runtime endpoint qualification (supports_direct_s3_conditional_publish)"),
+                conditional_replace:Auth::HoldUnprovable("S3 conditional replace requires runtime endpoint qualification (supports_direct_s3_conditional_publish)"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:true,
+                notes:"S3 native multipart / single PUT; conditional authority requires per-endpoint runtime probe",
+            },
+            Self::Ftp(_)=>Caps{
+                provider:"ftp",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ChunkedOrUnknownSupported,
+                multipart:Mp::BoundedSinglePassPut,
+                conditional_create:Auth::HoldUnprovable("FTP conditional/no-clobber/receipt unprovable; refuse fake rename success"),
+                conditional_replace:Auth::HoldUnprovable("FTP conditional replace/receipt unprovable; refuse fake rename success"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:true,
+                notes:"FTP Direct wire stages + readback; conditional/no-clobber Serve publication is explicit HOLD",
+            },
+            Self::Sftp(_)=>Caps{
+                provider:"sftp",
+                reusable_source_no_spool:false,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ChunkedOrUnknownSupported,
+                multipart:Mp::BoundedSinglePassPut,
+                conditional_create:Auth::HoldUnprovable("SFTP generic conditional/no-clobber/receipt unprovable on Serve route; refuse fake rename success"),
+                conditional_replace:Auth::HoldUnprovable("SFTP generic conditional replace/receipt unprovable on Serve route; refuse fake rename success"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:false,
+                notes:"SFTP Direct uses sftp_owned_stage/create/replace; prepared wire and generic conditional Serve rename are explicit HOLD",
+            },
+            Self::OneDrive(_)=>Caps{
+                provider:"onedrive",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:Mp::PerPartMemoryChunks,
+                conditional_create:Auth::HoldUnprovable("OneDrive per-part memory chunks and conditional CAS unqualified for unbounded Serve streaming"),
+                conditional_replace:Auth::HoldUnprovable("OneDrive conditional replace unqualified for unbounded Serve streaming"),
+                requires_protocol_legacy_hash:true,
+                direct_wire_qualified:false,
+                notes:"OneDrive QuickXorHash only where protocol-required; per-part chunks are bounded memory",
+            },
+            Self::GoogleDrive(_)=>Caps{
+                provider:"google_drive",
+                reusable_source_no_spool:true,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:Mp::PerPartMemoryChunks,
+                conditional_create:Auth::HoldUnprovable("Google Drive per-part memory chunks and conditional CAS unqualified for unbounded Serve streaming"),
+                conditional_replace:Auth::HoldUnprovable("Google Drive conditional replace unqualified for unbounded Serve streaming"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:false,
+                notes:"Google Drive per-part chunks are bounded memory; internal BLAKE3 default",
+            },
+            Self::Remote{..}=>Caps{
+                provider:"remote_other",
+                reusable_source_no_spool:false,
+                one_shot_known_length_crypt_only:false,
+                one_shot_unknown_length_compress:false,
+                length_requirement:Len::ExactLengthRequired,
+                multipart:Mp::Unsupported,
+                conditional_create:Auth::HoldUnprovable("remote backend conditional create unqualified; HOLD"),
+                conditional_replace:Auth::HoldUnprovable("remote backend conditional replace unqualified; HOLD"),
+                requires_protocol_legacy_hash:false,
+                direct_wire_qualified:false,
+                notes:"Unqualified remote backend; HOLD",
+            },
+        }
+    }
     #[doc(hidden)] pub fn serve_native_move(&self,from:&str,to:&str)->Result<bool>{
         checked_relative(from)?;
         checked_relative(to)?;
