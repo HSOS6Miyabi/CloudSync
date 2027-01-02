@@ -1555,6 +1555,91 @@ impl P6SessionCatalogAdapter {
         })
     }
 
+    /// Explicit owner continuation of a confirmed remote group restore.
+    /// The only downloaded bytes are the authenticated current member. The
+    /// operation-specific shared ingress journal is the native publication
+    /// authority; a foreign file even with matching bytes is not adopted.
+    /// No active P6 intent may remain. Caller holds the actual workspace owner
+    /// and verifies its live registration/selection/ordinary remote namespace.
+    #[cfg(windows)]
+    pub(crate) fn hydrate_reference_group_restore(&self,owner:&RouteOwnerSnapshot,root:&Path,
+        owner_fence:&dyn Fn()->Result<()>,ordinary_remote_absent:&dyn Fn(&str)->Result<()>
+    )->Result<CommittedRouteRecord>{
+        use crate::local_ingress_journal::RawJournal;
+        owner_fence()?;self.verify_owner_snapshot(owner)?;
+        let root=root.canonicalize()?;
+        let state=self.state_root.parent().context("reference restore workspace state absent")?;
+        ensure!(hash_b3(crate::managed_local_security::identity(&root,true)?.as_bytes())==owner.root_identity_digest
+            &&hash_b3(crate::managed_local_security::identity(state,true)?.as_bytes())==owner.state_identity_digest,
+            "reference restore actual native workspace/state owner differs");
+        ensure!(active_journal_files_present(&self.state_root).is_empty(),"reference restore P6 intent must settle before hydration");
+        let pending=self.with_catalog_locked(|cat|cat.reference_restore_pending.clone())?.context("reference restore pending projection absent")?;
+        ensure!(pending.terminal.valid()&&is_hex64(&pending.projection_receipt),"reference restore terminal receipt invalid");
+        let canonical=canonical_logical_path(&pending.target)?;
+        let check_pending=||->Result<()> {
+            owner_fence()?;self.verify_owner_snapshot_fields(owner)?;
+            ordinary_remote_absent(&pending.target)?;
+            self.with_catalog_locked(|cat|->Result<()>{
+                pending.require_absent(cat)?;
+                ensure!(cat.reference_restore_pending.as_ref()==Some(&pending)&&cat.reference_projection_receipt.as_deref()==Some(pending.projection_receipt.as_str()),"reference restore pending terminal projection drift");
+                Ok(())
+            })??;Ok(())
+        };
+        check_pending()?;
+        // Stable, operation-specific existing shared state.db scope. A new
+        // attempt is possible only when this scope has never reserved ingress.
+        let scope=hash_b3(&serde_json::to_vec(&("reference-restore-local-v1",&owner.root_identity_digest,&owner.state_identity_digest,
+            &owner.owner_record_digest,&owner.index_epoch_digest,&owner.binding_digest,&pending.projection_receipt))?);
+        let journal=RawJournal::open(state,&root,"",&scope)?;
+        let codec=self.pack_codec()?;let session=self.open_pack_session()?;
+        let mut final_proof=None;
+        let(entry,pack_etags,cold)=session.read_restored_reference_member(&pending.terminal,&pending.logical_id,pending.revision,&pending.target,&pending.logical_b3,codec,|entry|{
+            final_proof=journal.inspect_single_publication(&root,&pending.target,entry.identity.plain_len,&pending.logical_b3)?;
+            Ok(final_proof.is_none())
+        })?;
+        let len=entry.identity.plain_len;
+        if let Some(cold)=cold{
+            ensure!(final_proof.is_none()&&cold.logical_id==pending.logical_id&&cold.generation==pending.terminal.manifest.generation&&cold.logical_blake3==pending.logical_b3&&cold.plaintext.len() as u64==len,"reference restore selected current data differs");
+            check_pending()?;
+            let stage=crate::local_ingress::LocalIngress::begin(&root,&pending.target,journal.clone())?;
+            stage.publish_verified_member(&root,&pending.target,&cold.plaintext,&pending.logical_b3,||{
+                check_pending()?;
+                ensure!(session.observe_remote_head_readonly()?.is_some_and(|(actual,wire)|actual==pending.terminal&&wire.reference_schema==Some(2)),"reference restore terminal head changed before local publication");
+                Ok(())
+            })?;
+            drop(cold);
+            final_proof=journal.inspect_single_publication(&root,&pending.target,len,&pending.logical_b3)?;
+        }
+        let proof=final_proof.context("reference restore actual committed local native proof absent")?;
+        ensure!(!proof.native().is_empty(),"reference restore native identity absent");
+        // Match established route source-identity spelling. StableSource keeps
+        // the exact held full native identity and verified content separately.
+        let(vol,id)=proof.legacy_file_key().split_once(':').context("reference restore local native ID")?;
+        let phys=format!("{:08x}:{:016x}",u32::from_str_radix(vol,16)?,u64::from_str_radix(id,16)?);
+        let source_identity_digest=hash_b3(format!("{phys}\0{canonical}\0{len}\0{}",pending.logical_b3).as_bytes());
+        let row=CommittedRouteRecord{
+            relative_path:pending.target.clone(),canonical_path:canonical.clone(),directory_id:derive_directory_id(&owner.binding_digest,parent_dir_of(&canonical)),
+            logical_id:pending.logical_id.clone(),source_identity_digest,logical_bytes:len,logical_blake3:pending.logical_b3.clone(),wire_bytes:entry.stored_len,
+            selection_revision:owner.selection_revision,policy_revision:owner.policy_revision,split_revision:owner.split_revision,
+            layout:CommittedLayoutPointer::DataPack{logical_id:pending.logical_id.clone(),logical_revision:pending.revision,generation:pending.terminal.manifest.generation,
+                pack_id:entry.pack_id,offset:entry.offset,stored_len:entry.stored_len,head_etag:pending.terminal.etag.clone(),manifest_seal:pending.terminal.manifest.clone(),pack_etags,
+                format:entry.identity.format,encrypted:entry.identity.encrypted,key_version:entry.identity.key_version},
+        };
+        check_pending()?;
+        ensure!(session.observe_remote_head_readonly()?.is_some_and(|(actual,wire)|actual==pending.terminal&&wire.reference_schema==Some(2)),"reference restore terminal head changed before catalog projection");
+        let growth=(serde_json::to_vec_pretty(&row)?.len() as u64).saturating_add(1024);
+        let reserved=self.reserve_catalog_update_kind(growth,true)?;
+        ensure!(reserved.prior_digest.is_some(),"reference restore existing catalog absent");
+        proof.verify()?;
+        reserved.commit(|cat|{
+            pending.require_absent(cat)?;
+            ensure!(cat.reference_restore_pending.as_ref()==Some(&pending)&&cat.reference_projection_receipt.as_deref()==Some(pending.projection_receipt.as_str()),"reference restore terminal projection changed");
+            cat.records.insert(canonical,row.clone());cat.pack_revisions.insert(pending.logical_id.clone(),pending.revision);
+            cat.reference_restore_pending=None;Ok(())
+        })?;
+        Ok(row)
+    }
+
     fn open_pack_session(&self) -> Result<DirectS3DataPackSession> {
         self.ensure_qualified_once()?;
         DirectS3DataPackSession::open_prequalified(
