@@ -10,6 +10,52 @@
 - 不得用 `continue-on-error`、放宽断言或删除用例换取通过。暂时不能运行的用例写明原因和负责范围。
 - 测试只使用自建的临时目录、回环地址和测试专用注册表键，不得接触真实同步根、账号或用户设置。
 
+### 手动 P0 生产规模（512 MiB）文件传输验收档
+
+日常 CI 仍运行 64 MiB 单元用例，复用的正式规模用例标记为
+`#[ignore]`，不会随核心档或完整档自动运行。不回退 CI 提速，也不
+把 64 MiB 的结果等价为 512 MiB 的生产规模验收。以下每个明确命名
+的用例应单独运行（不使用 `--include-ignored` 或模糊匹配）。
+全部生成合成文件和自建本地临时目录，不接真实账户、同步根或外部
+服务；GD 使用自有回环服务。Windows WVM 验收时，为每个 Rust
+测试进程设置独立临时根并确认已分配充足磁盘和内存（旧、新两个
+512 MiB 文件的路径还要容纳测试自身的输入/远端回环夹具，不将其
+误算为产品上传/下载暂存），禁止同时跑同一自有目标目录或打断
+现有 CI；可采用已核实的编译缓存和 `--locked --offline -j128`。
+
+| Cargo 包（都使用 `--lib`） | 正式规模精确用例 |
+|---|---|
+| cloudsync-base | `native_replacement::same_parent_replacement_tests::native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode` |
+| cloudsync-drives | `google_drive::tests::transformed_drive_download_512mib_uses_one_final_stage_and_same_inode` |
+| cloudsync-drives | `google_drive::tests::native_existing_transformed_download_512mib_retains_old_inode_and_projects` |
+| cloudsync-store | `remote_store::remote_store_parts::tests::local_direct_held_source_512mib_no_input_spool` |
+| wps365-sdk | `client::complete_download_no_spool_tests::actual_512mib_wire_to_single_final_logical_file` |
+| wps365-sdk | `client::owned_final_download_stage_tests::sdk_owned_final_download_512mib_adaptive_legacy_and_strict_owner` |
+| wps365-sdk | `client::transformed_history_single_stage_tests::actual_512mib_transformed_history_one_final_stage` |
+| cloudsync | `direct::direct_bidirectional::tests::direct_transformed_pull_512mib_uses_only_final_private_inode` |
+
+例（根据上表替换包名和完整用例名）：
+
+```powershell
+cargo test --locked --offline -j128 -p cloudsync-base --lib --no-run
+cargo test --locked --offline -j128 -p cloudsync-base --lib native_replacement::same_parent_replacement_tests::native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode -- --ignored --exact --nocapture --test-threads=1
+```
+
+以上是手动档，不是 CI 套件。必须记录实际源码 commit、测试二进制
+SHA256、精确用例（列表核实为一项）、自然退出码、耗时以及
+实际 `1 passed`，确认原有同 inode/旧 inode 历史、独立 BLAKE3、
+无完整 wire/逻辑数据额外暂存阶段、边界及清理断言。真实测试失败或零项不记
+PASS。64 MiB 对应入口也要执行以确认两档共用逻辑没有回归，但
+同一 fixture 的两档不冒充两个独立产品功能。合成回环通过也不
+替代真实供应商资格或 Release GUI 整体验收。
+
+2027-01-02 WVM 独立验收已实际运行上述 8 个 512 MiB 精确入口，每项
+均自然退出 0、实际 1 passed；对应 8 个 64 MiB 普通入口也实际通过。
+记录在 `ab75f94b`（base 1）、`b255c9d5`（store 1）、
+`0b19f474`（GD 2）、`91e57ac9`（SDK 3）及 `a845d0b4`（Direct 1）
+的分项验收中。各测试对应当时独立源码与冻结测试二进制，不代表最新
+合并树整体验收，不等于真实供应商资格或产品进程 RAM 上限测试。
+
 ## 分层
 
 用例数是一次完整档中实际运行的数量，取自运行 53202394797（`b5fba9d`，2027-01-02），不含 `ignored`。单元测试和平台集成两行取自推送档运行 53259451472（`ff31fa18`，2027-01-02）。数量只用来判断量级，以任务日志为准。
