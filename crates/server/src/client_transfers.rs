@@ -999,7 +999,6 @@ mod out20_single_inode_tests {
     };
 
     const MIB: usize = 1024 * 1024;
-    const SIZE_512_MIB: usize = 512 * MIB;
 
     struct LoopbackServer {
         endpoint: String,
@@ -1174,8 +1173,17 @@ mod out20_single_inode_tests {
         Ok(out)
     }
 
+    // Transfer buffers are at most 8 MiB, so 64 MiB already shows a hidden whole copy.
     #[test]
+    fn out20_ordinary_update_64mib_single_inode_zero_copy_and_full_census() -> Result<()> {
+        ordinary_update_at_size(64 * MIB)
+    }
+    #[test]
+    #[ignore = "explicit production-scale 512 MiB acceptance; excluded from routine unit tests"]
     fn out20_ordinary_update_512mib_single_inode_zero_copy_and_full_census() -> Result<()> {
+        ordinary_update_at_size(512 * MIB)
+    }
+    fn ordinary_update_at_size(size_big: usize) -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let base = tmp.path().canonicalize()?;
         let server_root = base.join("server-root");
@@ -1185,8 +1193,8 @@ mod out20_single_inode_tests {
         for d in [&server_root, &server_state, &client_root, &client_state] {
             fs::create_dir(d)?;
         }
-        let token = format!("out20-ordinary-512m-{}", new_id());
-        let old_b3 = write_incompressible_file(&server_root.join("big.bin"), SIZE_512_MIB, 0x1357_9bdf)?;
+        let token = format!("out20-ordinary-{}", new_id());
+        let old_b3 = write_incompressible_file(&server_root.join("big.bin"), size_big, 0x1357_9bdf)?;
         let server = crate::server::Server::open(&server_root, &server_state, token.clone())?;
         let mut loopback = LoopbackServer::start(&server)?;
         let mut client = Client::open(
@@ -1199,12 +1207,12 @@ mod out20_single_inode_tests {
         client.sync_once(true)?;
         let active_path = client.w.root.join("big.bin");
         let (init_size, init_b3) = hash_file_streaming(&active_path)?;
-        ensure!(init_size == SIZE_512_MIB as u64 && init_b3 == old_b3);
+        ensure!(init_size == size_big as u64 && init_b3 == old_b3);
         let old_active_inode = native_id_of(&active_path)?;
         let old_acl = acl_of(&active_path)?;
 
-        // Update server copy to a completely distinct incompressible 512 MiB file.
-        let new_b3 = write_incompressible_file(&server_root.join("big.bin"), SIZE_512_MIB, 0x2468_ace1)?;
+        // Update server copy to a completely distinct incompressible file.
+        let new_b3 = write_incompressible_file(&server_root.join("big.bin"), size_big, 0x2468_ace1)?;
         ensure!(new_b3 != old_b3);
         {
             let mut sdb = server.db.lock().unwrap();
@@ -1212,7 +1220,7 @@ mod out20_single_inode_tests {
         }
 
         // Verify ordinary concurrent external read access is NEVER blocked
-        // during prepare + 512 MiB download transport, and verify an external
+        // during prepare + download transport, and verify an external
         // shared reader survives the physical move (Phase 0 -> 7) in the
         // dedicated concurrent-reader test below.
         {
@@ -1253,10 +1261,10 @@ mod out20_single_inode_tests {
         let versions = crate::storage::list(&client.db, Some("big.bin"), None, 16)?;
         assert_eq!(versions.len(), 1);
         assert_eq!(format!("retired-{}", versions[0].id), history_leaf);
-        assert_eq!(versions[0].entry.size, SIZE_512_MIB as u64);
+        assert_eq!(versions[0].entry.size, size_big as u64);
         assert_eq!(versions[0].entry.hash, old_b3);
         let usage = crate::storage::usage(&client.w, &client.db)?;
-        assert_eq!(usage.history_bytes, SIZE_512_MIB as u64);
+        assert_eq!(usage.history_bytes, size_big as u64);
         assert_eq!(usage.unmanaged_bytes, 0, "zero duplicate rollback copy permitted");
         assert_eq!(usage.staging_bytes, 0, "zero leftover stage permitted");
         let hist_reader = crate::storage::download_file(&client.w, &versions[0])?;
@@ -1267,23 +1275,23 @@ mod out20_single_inode_tests {
         let census = census_workspace_files(&client.w)?;
         for row in &census {
             println!(
-                "OUT20_ORDINARY_512M_CENSUS rel={} size={} inode={} b3={}",
+                "OUT20_ORDINARY_CENSUS rel={} size={} inode={} b3={}",
                 row.rel, row.size, row.full_id, row.b3
             );
         }
         assert_eq!(census.len(), 2, "expected exact 2 files (1 active + 1 archived history), got {census:?}");
         assert_eq!(census[0].rel, format!(".cloudsync-work/{history_leaf}"));
-        assert_eq!(census[0].size, SIZE_512_MIB as u64);
+        assert_eq!(census[0].size, size_big as u64);
         assert_eq!(census[0].full_id, old_active_inode);
         assert_eq!(census[0].b3, old_b3);
         assert_eq!(census[1].rel, "big.bin");
-        assert_eq!(census[1].size, SIZE_512_MIB as u64);
+        assert_eq!(census[1].size, size_big as u64);
         assert_eq!(census[1].full_id, new_active_inode);
         assert_eq!(census[1].b3, new_b3);
         assert!(client.db.pending()?.is_none());
 
         println!(
-            "OUT20_ORDINARY_512M_PASS op={} old_active_inode={} archived_history_inode={} received_stage_inode={} new_active_inode={} old_b3={} new_b3={} unmanaged_bytes=0 staging_bytes=0",
+            "OUT20_ORDINARY_PASS op={} old_active_inode={} archived_history_inode={} received_stage_inode={} new_active_inode={} old_b3={} new_b3={} unmanaged_bytes=0 staging_bytes=0",
             op_id, old_active_inode, archived_history_inode, received_stage_inode, new_active_inode, old_b3, new_b3
         );
         drop(client);
@@ -1291,8 +1299,17 @@ mod out20_single_inode_tests {
         Ok(())
     }
 
+    // Transfer buffers are at most 8 MiB, so 64 MiB already shows a hidden whole copy.
     #[test]
+    fn out20_batch_transfer_window_64mib_single_inode_zero_copy_census() -> Result<()> {
+        batch_transfer_window_at_size(64 * MIB)
+    }
+    #[test]
+    #[ignore = "explicit production-scale 512 MiB acceptance; excluded from routine unit tests"]
     fn out20_batch_transfer_window_512mib_single_inode_zero_copy_census() -> Result<()> {
+        batch_transfer_window_at_size(512 * MIB)
+    }
+    fn batch_transfer_window_at_size(size_big: usize) -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let base = tmp.path().canonicalize()?;
         let server_root = base.join("server-root");
@@ -1302,9 +1319,9 @@ mod out20_single_inode_tests {
         for d in [&server_root, &server_state, &client_root, &client_state] {
             fs::create_dir(d)?;
         }
-        let token = format!("out20-batch-512m-{}", new_id());
+        let token = format!("out20-batch-{}", new_id());
         let old_big_b3 =
-            write_incompressible_file(&server_root.join("batch_a_512m.bin"), SIZE_512_MIB, 0x3141_5926)?;
+            write_incompressible_file(&server_root.join("batch_a_big.bin"), size_big, 0x3141_5926)?;
         let old_sib_b3 =
             write_incompressible_file(&server_root.join("batch_b_4m.bin"), 4 * MIB, 0x2718_2818)?;
         let server = crate::server::Server::open(&server_root, &server_state, token.clone())?;
@@ -1317,12 +1334,12 @@ mod out20_single_inode_tests {
             false,
         )?;
         client.sync_once(true)?;
-        let old_big_inode = native_id_of(&client.w.root.join("batch_a_512m.bin"))?;
+        let old_big_inode = native_id_of(&client.w.root.join("batch_a_big.bin"))?;
         let old_sib_inode = native_id_of(&client.w.root.join("batch_b_4m.bin"))?;
 
         // Update both files so sync_once enters Client::transfer_window (batch len == 2).
         let new_big_b3 =
-            write_incompressible_file(&server_root.join("batch_a_512m.bin"), SIZE_512_MIB, 0x5152_5354)?;
+            write_incompressible_file(&server_root.join("batch_a_big.bin"), size_big, 0x5152_5354)?;
         let new_sib_b3 =
             write_incompressible_file(&server_root.join("batch_b_4m.bin"), 4 * MIB, 0x6162_6364)?;
         {
@@ -1333,7 +1350,7 @@ mod out20_single_inode_tests {
 
         let mut expected_leaves = Vec::new();
         for (rel, old_inode, old_b3, new_b3, size) in [
-            ("batch_a_512m.bin", &old_big_inode, &old_big_b3, &new_big_b3, SIZE_512_MIB as u64),
+            ("batch_a_big.bin", &old_big_inode, &old_big_b3, &new_big_b3, size_big as u64),
             ("batch_b_4m.bin", &old_sib_inode, &old_sib_b3, &new_sib_b3, (4 * MIB) as u64),
         ] {
             let receipts = query_projected_receipts(&client.w, rel)?;
@@ -1353,12 +1370,12 @@ mod out20_single_inode_tests {
             assert_eq!((h_sz, &h_b3), (size, old_b3));
             expected_leaves.push(format!(".cloudsync-work/{leaf}"));
             println!(
-                "OUT20_BATCH_512M_PASS rel={} old_inode={} archived_inode={} stage_inode={} new_inode={} size={}",
+                "OUT20_BATCH_PASS rel={} old_inode={} archived_inode={} stage_inode={} new_inode={} size={}",
                 rel, old_inode, archived_inode, received_stage_inode, new_active_inode, size
             );
         }
         let usage = crate::storage::usage(&client.w, &client.db)?;
-        assert_eq!(usage.history_bytes, (SIZE_512_MIB + 4 * MIB) as u64);
+        assert_eq!(usage.history_bytes, (size_big + 4 * MIB) as u64);
         assert_eq!(usage.unmanaged_bytes, 0);
         assert_eq!(usage.staging_bytes, 0);
 

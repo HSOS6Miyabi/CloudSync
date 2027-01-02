@@ -2823,7 +2823,8 @@ pub(crate) mod tests {
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(2));
+                            // Each of some thousand requests waits for this once.
+                            std::thread::sleep(Duration::from_micros(100));
                         }
                         Err(_) => break,
                     }

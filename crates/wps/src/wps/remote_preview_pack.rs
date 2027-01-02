@@ -4112,7 +4112,8 @@ mod loopback_fixture_tests {
                             let _ = handle_preview_fixture_conn(&mut sock, &srv_state, &srv_origin);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(2));
+                            // Each of some thousand requests waits for this once.
+                            std::thread::sleep(Duration::from_micros(100));
                         }
                         Err(_) => break,
                     }
