@@ -41,7 +41,7 @@ pub(super) fn object_hash(algorithm:rustic_core::RepositoryHashAlgorithm,bytes:&
     algorithm.hash(bytes).to_hex().as_str().to_owned()
 }
 pub(super) fn raw_id(id:&str)->Result<[u8;32]> {
-    ensure!(crate::model::valid_hash(id),"invalid repository object ID");
+    ensure!(cloudsync_base::model::valid_hash(id),"invalid repository object ID");
     let mut out=[0;32];
     for (index,value) in out.iter_mut().enumerate() {
         *value=u8::from_str_radix(&id[index*2..index*2+2],16)?;

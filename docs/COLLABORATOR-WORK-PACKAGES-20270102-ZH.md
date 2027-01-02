@@ -543,9 +543,9 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `src/main.rs`
   - `crates/engine/src/processor_family_gate.rs`
   - `crates/store/src/remote_store.rs`
-  - `src/restic.rs`
-  - `src/restic_backup_profile.rs`
-  - `src/restic_workspace.rs`
+  - `crates/restic/src/restic.rs`
+  - `crates/restic/src/restic_backup_profile.rs`
+  - `crates/restic/src/restic_workspace.rs`
   - `windows/main.cpp`
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat9-out11`，`-j 128 --locked`）：
   - `cargo check -j 128 --locked --target-dir target/seat9-out11 --bin cloudsync` → exit `0`

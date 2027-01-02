@@ -1,8 +1,9 @@
 //! Native encrypted, deduplicated Restic repository operations.
-use crate::remote_store::OpenStore;
-use crate::{exclusions::Rules,model::{self,Workspace},remote_store::{Config,Store},snapshot_policy::{Pending,Policy}};
-use crate::repository_reference::valid_repository_path;
-pub use crate::repository_reference::{FileVersion,Reference};
+use cloudsync_store::remote_store::OpenStore;
+use cloudsync_base::{exclusions::Rules,model::{self,Workspace},snapshot_policy::{Pending,Policy}};
+use cloudsync_store::remote_store::{Config,Store};
+use cloudsync_base::repository_reference::valid_repository_path;
+pub use cloudsync_base::repository_reference::{FileVersion,Reference};
 use anyhow::{ensure,Context,Result};
 use rustic_core::{self as rc,BackupOptions,BytesList,CheckOptions,ConfigOptions,Credentials,FileType,Id,IndexedFullStatus,KeyOptions,LocalSource,LocalSourceFilterOptions,LocalSourceSaveOptions,OpenStatus,ReadBackend,ReadSource,ReadSourceEntry,ReadSourceOpen,Repository,RepositoryBackends,RepositoryOptions,SnapshotOptions,WriteBackend};
 use rc::repofile::{Node,SnapshotFile};
@@ -147,12 +148,12 @@ fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<Operati
 /// Build capability, not evidence about an existing repository or its owner.
 /// Both formats use the same authenticated per-repository algorithm routing;
 /// a selected format can never be inferred from an object name or fallback.
-pub const fn repository_format_writer_ready(format:crate::remote_store::ResticRepositoryFormat)->bool{
-    use crate::remote_store::ResticRepositoryFormat::{NativeBlake3,ResticSha256};
+pub const fn repository_format_writer_ready(format:cloudsync_store::remote_store::ResticRepositoryFormat)->bool{
+    use cloudsync_store::remote_store::ResticRepositoryFormat::{NativeBlake3,ResticSha256};
     match format{NativeBlake3|ResticSha256=>true}
 }
 pub(crate) fn require_restic_family(config:&Config)->Result<()>{
-    config.require_processor_family(crate::processor_family::ProcessorFamily::Restic)?;
+    config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::Restic)?;
     let format=config.require_restic_repository_format()?;
     ensure!(repository_format_writer_ready(format),"selected Restic repository format is not qualified; no fallback");
     Ok(())
@@ -167,7 +168,7 @@ pub(crate) fn require_restic_password(config:&Config,password:&str)->Result<()>{
 pub struct StandardFormatProof{destination:String,repository:String,trust:Option<String>}
 impl StandardFormatProof{
     pub(crate) fn require(&self,config:&Config)->Result<()>{
-        ensure!(config.require_restic_repository_format()?==crate::remote_store::ResticRepositoryFormat::ResticSha256
+        ensure!(config.require_restic_repository_format()?==cloudsync_store::remote_store::ResticRepositoryFormat::ResticSha256
             &&config.destination_fingerprint()?==self.destination,"the format proof belongs to another repository");
         ensure!(model::valid_hash(&self.repository),"authenticated Restic repository ID unavailable");
         Ok(())
@@ -186,7 +187,7 @@ impl StandardFormatProof{
                 use rusqlite::OptionalExtension;
                 // Existing root-bound index only. Never initialize, repair or
                 // infer an old mounted repository from current remote data.
-                let db=crate::index::Index::open_shared_readonly(&path,w)?;
+                let db=cloudsync_engine::index::Index::open_shared_readonly(&path,w)?;
                 let binding=db.with_shared_snapshot(w,|index|{
                     ensure!(!index.db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key IN ('restic_refresh_pending','restic_publish_pending'))",[],|r|r.get::<_,bool>(0))?,"previous Restic mount has unresolved evidence");
                     let read=|key:&str|->Result<Option<String>>{Ok(index.db.query_row("SELECT value FROM meta WHERE key=?1",[key],|r|r.get(0)).optional()?)};
@@ -208,7 +209,7 @@ impl StandardFormatProof{
 /// Persist the exact authenticated mounted repository ID using the existing
 /// root-bound Index transaction. Registration repair never creates this row.
 /// Ordinary mounted startup already writes the same fields.
-pub(crate) fn persist_mounted_repository_binding(db:&crate::index::Index,repository:&str,label:&str,trust:Option<(&str,bool)>,previous_binding:Option<&str>)->Result<()>{
+pub(crate) fn persist_mounted_repository_binding(db:&cloudsync_engine::index::Index,repository:&str,label:&str,trust:Option<(&str,bool)>,previous_binding:Option<&str>)->Result<()>{
     let binding=serde_json::to_string(&(repository,label))?;
     ensure!(previous_binding.is_none_or(|v|v==binding),"workspace belongs to a different repository or label");
     let recorded=db.db.unchecked_transaction()?;
@@ -221,9 +222,9 @@ pub(crate) fn persist_mounted_repository_binding(db:&crate::index::Index,reposit
 /// engine refuses those, so success is the proof. Nothing is created.
 pub fn prove_standard_format(config:&Config,password:&str)->Result<StandardFormatProof>{
     require_restic_password(config,password)?;
-    ensure!(config.require_restic_repository_format()?==crate::remote_store::ResticRepositoryFormat::ResticSha256,"standard Restic format required; no fallback");
+    ensure!(config.require_restic_repository_format()?==cloudsync_store::remote_store::ResticRepositoryFormat::ResticSha256,"standard Restic format required; no fallback");
     let destination=config.destination_fingerprint()?;
-    let proof=crate::remote_store::inspect_existing_store(config,|store|{
+    let proof=cloudsync_store::remote_store::inspect_existing_store(config,|store|{
         let repository=backup_identity_read(config,store,password)?;
         let trust=store.tls_trust_binding().map(|(marker,_)|marker.to_owned());
         Ok(StandardFormatProof{destination,repository,trust})
@@ -233,29 +234,29 @@ pub fn prove_standard_format(config:&Config,password:&str)->Result<StandardForma
 /// CLI workspace admission is distinct from authenticated standalone
 /// repository administration. The existing proof is read-only; a writer must
 /// re-prove the same registered owner and family with the exclusive Workspace.
-pub struct RegisteredWorkspaceRoute(crate::processor_family_gate::RegisteredWorkspaceRoute);
+pub struct RegisteredWorkspaceRoute(cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute);
 impl RegisteredWorkspaceRoute{
     pub fn preflight(profile:&str,root:&Path,state:&Path,config:&Config,password:&str,cloud:bool,enroll:bool)->Result<Self>{
-        Self::preflight_in(crate::workspaces::Registry::user()?,profile,root,state,config,password,cloud,enroll)
+        Self::preflight_in(cloudsync_engine::workspaces::Registry::user()?,profile,root,state,config,password,cloud,enroll)
     }
-    fn preflight_in(registry:crate::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str,cloud:bool,enroll:bool)->Result<Self>{
+    fn preflight_in(registry:cloudsync_engine::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str,cloud:bool,enroll:bool)->Result<Self>{
         require_restic_password(config,password)?;
         if !enroll{Self::record_proven_format(&registry,profile,root,state,config,password)?;}
-        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_in(
-            registry,profile,root,state,"restic",cloud,crate::processor_family::ProcessorFamily::Restic,config,enroll)?))
+        Ok(Self(cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute::preflight_in(
+            registry,profile,root,state,"restic",cloud,cloudsync_base::processor_family::ProcessorFamily::Restic,config,enroll)?))
     }
     /// A workspace registered before the repository format was recorded. The
     /// repository has to prove it here, even if the configuration names it.
-    fn record_proven_format(registry:&crate::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<()>{
-        if !crate::processor_family_gate::restic_scope_lacks_format(registry,profile,root,state,config)?{return Ok(())}
-        crate::processor_family_gate::add_proven_format_to_restic_scope(registry,profile,root,state,config,|workspace|
+    fn record_proven_format(registry:&cloudsync_engine::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<()>{
+        if !cloudsync_engine::processor_family_gate::restic_scope_lacks_format(registry,profile,root,state,config)?{return Ok(())}
+        cloudsync_engine::processor_family_gate::add_proven_format_to_restic_scope(registry,profile,root,state,config,|workspace|
             prove_standard_format(config,password)?.require_original_repository(workspace,config))
             .context("legacy Restic registration migration requires the actual original repository ID and authenticated standard format; no scope changed on failed proof")
     }
     pub(super) fn open(self,config:&Config,password:&str)->Result<Workspace>{
         Ok(self.open_verified(config,password)?.0)
     }
-    pub(super) fn open_verified(self,config:&Config,password:&str)->Result<(Workspace,crate::processor_family_gate::VerifiedProcessorFamily)>{
+    pub(super) fn open_verified(self,config:&Config,password:&str)->Result<(Workspace,cloudsync_engine::processor_family_gate::VerifiedProcessorFamily)>{
         require_restic_password(config,password)?;
         let (w,verified)=self.0.open(config)?;
         verified.restic()?.require_native_password(password)?;
@@ -263,12 +264,12 @@ impl RegisteredWorkspaceRoute{
     }
     pub fn preflight_mount_transition(profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<Self>{
         require_restic_password(config,password)?;
-        let registry=crate::workspaces::Registry::user()?;
+        let registry=cloudsync_engine::workspaces::Registry::user()?;
         Self::record_proven_format(&registry,profile,root,state,config,password)?;
-        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_runtime_transition_in(
-            registry,profile,root,state,"restic",crate::processor_family::ProcessorFamily::Restic,config,true)?))
+        Ok(Self(cloudsync_engine::processor_family_gate::RegisteredWorkspaceRoute::preflight_runtime_transition_in(
+            registry,profile,root,state,"restic",cloudsync_base::processor_family::ProcessorFamily::Restic,config,true)?))
     }
-    pub(super) fn open_mount_transition(self,config:&Config,password:&str)->Result<(Workspace,crate::processor_family_gate::VerifiedProcessorFamily,crate::processor_family_gate::RuntimeModeTransition)>{
+    pub(super) fn open_mount_transition(self,config:&Config,password:&str)->Result<(Workspace,cloudsync_engine::processor_family_gate::VerifiedProcessorFamily,cloudsync_engine::processor_family_gate::RuntimeModeTransition)>{
         require_restic_password(config,password)?;
         let (w,verified,transition)=self.0.open_for_runtime_transition(config,true)?;
         verified.restic()?.require_native_password(password)?;Ok((w,verified,transition))
@@ -276,8 +277,8 @@ impl RegisteredWorkspaceRoute{
 }
 fn repository_algorithm(config:&Config)->Result<rc::RepositoryHashAlgorithm>{
     Ok(match config.require_restic_repository_format()?{
-        crate::remote_store::ResticRepositoryFormat::ResticSha256=>rc::RepositoryHashAlgorithm::Sha256,
-        crate::remote_store::ResticRepositoryFormat::NativeBlake3=>rc::RepositoryHashAlgorithm::Blake3,
+        cloudsync_store::remote_store::ResticRepositoryFormat::ResticSha256=>rc::RepositoryHashAlgorithm::Sha256,
+        cloudsync_store::remote_store::ResticRepositoryFormat::NativeBlake3=>rc::RepositoryHashAlgorithm::Blake3,
     })
 }
 fn backend(config:&Config,store:Store)->Result<Backend>{
@@ -390,13 +391,13 @@ pub struct NativeRepositoryInfo{
     pub repository:String,
     pub version:u32,
     pub compression:Option<i32>,
-    pub repository_format:crate::remote_store::ResticRepositoryFormat,
+    pub repository_format:cloudsync_store::remote_store::ResticRepositoryFormat,
 }
 fn native_repository_info(config:&rc::repofile::ConfigFile,algorithm:rc::RepositoryHashAlgorithm)->NativeRepositoryInfo{
     NativeRepositoryInfo{repository:config.id.to_hex().as_str().to_owned(),
         version:config.version,compression:config.compression,repository_format:match algorithm{
-            rc::RepositoryHashAlgorithm::Sha256=>crate::remote_store::ResticRepositoryFormat::ResticSha256,
-            rc::RepositoryHashAlgorithm::Blake3=>crate::remote_store::ResticRepositoryFormat::NativeBlake3,
+            rc::RepositoryHashAlgorithm::Sha256=>cloudsync_store::remote_store::ResticRepositoryFormat::ResticSha256,
+            rc::RepositoryHashAlgorithm::Blake3=>cloudsync_store::remote_store::ResticRepositoryFormat::NativeBlake3,
         }}
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -636,7 +637,7 @@ impl Session{
     }
 }
 #[cfg(windows)]
-impl crate::cloud::RepositoryReader for Session{
+impl cloudsync_engine::cloud::RepositoryReader for Session{
     fn read_reference(&self,r:&Reference,offset:u64,len:usize)->Result<Vec<u8>>{self.read_reference(r,offset,len)}
     fn verification(&self,r:&Reference)->Result<Box<dyn Fn(&Path)->Result<bool>>>{let plan=self.verification_plan(r)?;Ok(Box::new(move|p|plan.verify(p)))}
     fn available(&self,r:&Reference)->Result<()>{self.snapshot_available(r)?;self.reference_node(r).map(|_|())}
@@ -764,17 +765,17 @@ struct Verification{
 // A receipt is only compact per-file metadata; no open source handles or
 // payload copies survive the archiver's bounded reader lifetime.
 struct LocalContentProof{
-    path:PathBuf,root:PathBuf,token:crate::upload_source::SourceGenerationToken,
-    consumed:crate::upload_source::ActualConsumedContent,
+    path:PathBuf,root:PathBuf,token:cloudsync_base::upload_source::SourceGenerationToken,
+    consumed:cloudsync_base::upload_source::ActualConsumedContent,
 }
-fn open_local_backup_source(path:&Path,root:&Path)->Result<crate::upload_source::StableUploadSource>{
-    Ok(crate::upload_source::StableUploadSource::open_workspace(path,root,
-        crate::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?)
+fn open_local_backup_source(path:&Path,root:&Path)->Result<cloudsync_base::upload_source::StableUploadSource>{
+    Ok(cloudsync_base::upload_source::StableUploadSource::open_workspace(path,root,
+        cloudsync_base::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?)
 }
 impl Verification{
     fn record(&self,error:&(dyn std::error::Error+'static)){
         self.failed.store(true,Ordering::Relaxed);
-        if crate::upload_source::is_deferred(error){self.deferred.store(true,Ordering::Relaxed);}
+        if cloudsync_base::upload_source::is_deferred(error){self.deferred.store(true,Ordering::Relaxed);}
         else{self.hard.store(true,Ordering::Relaxed);}
     }
     fn hard(&self){self.failed.store(true,Ordering::Relaxed);self.hard.store(true,Ordering::Relaxed);}
@@ -791,7 +792,7 @@ impl Verification{
         for proof in proofs{
             let renewed=open_local_backup_source(&proof.path,&proof.root)?;
             renewed.verify_generation_content(&proof.token,proof.consumed.digest())?;
-            crate::upload_source::scan_resolved(&proof.path,renewed.legacy_file_key(),renewed.len());
+            cloudsync_base::upload_source::scan_resolved(&proof.path,renewed.legacy_file_key(),renewed.len());
         }
         Ok(())
     }
@@ -829,7 +830,7 @@ impl HeldFiles{
             }
         };
         if self.files.lock().map_err(|_|anyhow::anyhow!("held files unavailable"))?.insert(path.into(),found.is_some()).is_none(){
-            eprintln!("FILE ON HOLD {path}: {}; snapshot incomplete: {}",crate::upload_source::UploadSourceError::Linked,
+            eprintln!("FILE ON HOLD {path}: {}; snapshot incomplete: {}",cloudsync_base::upload_source::UploadSourceError::Linked,
                 if found.is_some(){"it keeps the previous version"}else{"the file is not in it"});
         }
         Ok(found.map(|(reference,node)|(node,shared,reference)))
@@ -858,9 +859,9 @@ struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verifica
 enum OpenKind{Local,Reference(SharedSession,Reference)}
 enum ReaderKind{Local(SourceReader),Reference(SharedSession,Reference)}
 struct CheckedOpen{inner:OpenKind,path:PathBuf,root:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,verify:Arc<Verification>}
-struct CheckedReader{inner:ReaderKind,held:Option<crate::upload_source::StableUploadSource>,
+struct CheckedReader{inner:ReaderKind,held:Option<cloudsync_base::upload_source::StableUploadSource>,
     path:PathBuf,root:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,read:u64,
-    consumed:Option<crate::upload_source::ContentProofObserver>,verify:Arc<Verification>}
+    consumed:Option<cloudsync_base::upload_source::ContentProofObserver>,verify:Arc<Verification>}
 impl Read for CheckedReader{
     fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
         let result=match &mut self.inner{
@@ -870,13 +871,13 @@ impl Read for CheckedReader{
                     let mut extra=[0u8;1];
                     match r.read(&mut extra){
                         Ok(0)=>Ok(0),
-                        Ok(_)=>Err(crate::upload_source::UploadSourceError::Changed.into()),
+                        Ok(_)=>Err(cloudsync_base::upload_source::UploadSourceError::Changed.into()),
                         Err(e)=>Err(e)
                     }
                 }else{
                     let want=(self.size-self.read).min(buf.len() as u64) as usize;
                     match r.read(&mut buf[..want]){
-                        Ok(0)=>Err(crate::upload_source::UploadSourceError::Changed.into()),
+                        Ok(0)=>Err(cloudsync_base::upload_source::UploadSourceError::Changed.into()),
                         result=>result
                     }
                 }
@@ -902,7 +903,7 @@ impl Read for CheckedReader{
             }
             Err(e)=>{
                 let e=if self.held.is_some(){
-                    crate::upload_source::scan_deferred(&self.path,&e).map(std::io::Error::from).unwrap_or(e)
+                    cloudsync_base::upload_source::scan_deferred(&self.path,&e).map(std::io::Error::from).unwrap_or(e)
                 }else{e};
                 self.verify.record(&e);Err(e)
             }
@@ -914,7 +915,7 @@ impl Drop for CheckedReader{
         let good=self.stamp.is_none_or(|stamp|fs::symlink_metadata(&self.path).ok().is_some_and(|m|
             m.is_file()&&m.len()==self.size&&m.modified().ok()==Some(stamp)&&model::file_key(&self.path,&m)==self.key));
         if let Some(held)=self.held.as_ref(){
-            if !good{self.verify.record(&crate::upload_source::UploadSourceError::Changed);}
+            if !good{self.verify.record(&cloudsync_base::upload_source::UploadSourceError::Changed);}
             match held.verify_unchanged(){
                 Ok(()) if good&&self.read==self.size=>{
                     let result=(||->Result<()>{
@@ -945,11 +946,11 @@ impl ReadSourceOpen for CheckedOpen{
             OpenKind::Local=>{
                 let result=(||->Result<_>{
                     let held=open_local_backup_source(&self.path,&self.root)?;
-                    if held.len()!=self.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    if held.len()!=self.size{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                     let file=held.open_reader()?;
                     let meta=file.metadata()?;
                     if !self.stamp.is_none_or(|stamp|meta.modified().ok()==Some(stamp))
-                        ||model::file_key(&self.path,&meta)!=self.key{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                        ||model::file_key(&self.path,&meta)!=self.key{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                     let input=cloudsync_transfer_io::file::input(&file)?;
                     Ok((ReaderKind::Local(input),Some(held)))
                 })();
@@ -957,7 +958,7 @@ impl ReadSourceOpen for CheckedOpen{
             }
             OpenKind::Reference(session,r)=>(ReaderKind::Reference(session,r),None),
         };
-        let consumed=held.as_ref().map(|_|crate::upload_source::ContentProofObserver::new(self.size));
+        let consumed=held.as_ref().map(|_|cloudsync_base::upload_source::ContentProofObserver::new(self.size));
         Ok(CheckedReader{inner,held,path:self.path,root:self.root,size:self.size,stamp:self.stamp,key:self.key,read:0,consumed,verify:self.verify})
     }
 }
@@ -973,10 +974,10 @@ impl Iterator for CheckedIter{
                 if rel.is_empty()||rel.split('/').any(|p|p.eq_ignore_ascii_case(model::WORK))||self.rules.excludes(&rel){return Ok(None)}
                 ensure!(model::valid_path(&rel),"unsupported source path");
                 let mut remote=None;
-                let placeholder=crate::cloud::is_placeholder(&item.path);
+                let placeholder=cloudsync_engine::cloud::is_placeholder(&item.path);
                 if placeholder{
                     let session=self.session.as_ref().context("cloud workspace requires a connected repository")?;
-                    if let Some(info)=crate::cloud::restic_placeholder(&item.path)?{
+                    if let Some(info)=cloudsync_engine::cloud::restic_placeholder(&item.path)?{
                         ensure!(info.reference.repository==session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.repository_id(),"foreign repository placeholder");
                         if info.clean{
                             let mut n=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.reference_node(&info.reference)?;
@@ -987,13 +988,13 @@ impl Iterator for CheckedIter{
                             // ranges are fetched while modified local ranges are preserved.
                             ensure!(item.node.is_file(),"unsupported modified placeholder");
                         }
-                    }else{ensure!(item.node.is_dir()||crate::cloud::excluded_placeholder(&item.path)?,"foreign placeholder");}
+                    }else{ensure!(item.node.is_dir()||cloudsync_engine::cloud::excluded_placeholder(&item.path)?,"foreign placeholder");}
                 }
                 let open=if item.node.is_file(){
                     let m=fs::symlink_metadata(&item.path)?;
-                    if !m.is_file()||m.len()!=item.node.meta.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    if !m.is_file()||m.len()!=item.node.meta.size{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                     let (key,links)=if placeholder{(model::file_key(&item.path,&m),1)}else{key_and_links(&item.path,&m)};
-                    if links>1&&!crate::links::is_approved_hardlink(&item.path,&self.root){
+                    if links>1&&!cloudsync_base::links::is_approved_hardlink(&item.path,&self.root){
                         let Some((mut node,session,reference))=self.held.hold(&rel)? else{return Ok(None)};
                         node.name=item.node.name.clone();
                         let open=CheckedOpen{inner:OpenKind::Reference(session,reference),path:item.path.clone(),root:self.root.clone(),
@@ -1222,7 +1223,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let mut snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
     w.verify()?;
     if verify.deferred.load(Ordering::Relaxed)&&!verify.hard.load(Ordering::Relaxed){
-        return Err(crate::upload_source::UploadSourceError::Changed.into())
+        return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())
     }
     ensure!(!verify.failed.load(Ordering::Relaxed),"source changed or could not be read; snapshot was not published");
     if let Some(summary)=&snap.summary{
@@ -1275,9 +1276,9 @@ pub fn backup(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->R
 // read. Both watch and mounted workspace call this again before remote work,
 // keeping their previous late guard while leaving local observation intact.
 pub(crate) fn observe_pause_state(request:&Path,previous:&mut bool)->Result<bool>{
-    let active=crate::pause_hydration::pause_active(request)?;
+    let active=cloudsync_engine::pause_hydration::pause_active(request)?;
     if active!=*previous{
-        crate::sync_protocol::emit_sync_paused(active);
+        cloudsync_base::sync_protocol::emit_sync_paused(active);
         *previous=active;
     }
     Ok(active)
@@ -1290,7 +1291,8 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
     watch_workspace(Workspace::open(root,state)?,config,password,label,policy)
 }
 fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Policy)->Result<()>{
-    use crate::{backup_changes as changes,index::Index,observer::{Observer,Scan}};
+    use cloudsync_engine::{backup_changes as changes,index::Index};
+    use cloudsync_base::observer::{Observer,Scan};
     use rusqlite::OptionalExtension;
     let (scoped,store,binding)=ready_backup_store(&w,config)?;let config=&scoped;
     store.check_disjoint(&w.root,&w.state)?;
@@ -1299,7 +1301,7 @@ fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Po
     if let Some(bound)=binding.as_ref(){bound.verify_repository(&authenticated.repository_id())?;}
     let session=Arc::new(Mutex::new(authenticated));
     let db=Index::open(&w.state.join("restic-watch.sqlite"),&w.root)?;changes::initialize(&db)?;
-    let (tx,mut rx)=crate::observer::wake_channel();
+    let (tx,mut rx)=cloudsync_base::observer::wake_channel();
     let signal=tx.clone();
     let mut observer=match Observer::start(&w.root,move||{let _=signal.try_send(());}){
         Ok(o)=>Some(o),
@@ -1314,7 +1316,7 @@ fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Po
     let mut gate=Pending::new(policy)?;gate.changed(Instant::now());
     let mut last_verify=Instant::now();
     let mut rules=serde_json::to_string(&Rules::read(&w.state)?)?;
-    let controls=crate::sync_runtime::ControlFiles::new(&w.state);
+    let controls=cloudsync_base::sync_runtime::ControlFiles::new(&w.state);
     let mut paused=false;
     loop{
         if controls.take_stop()?{return Ok(())}
@@ -1346,10 +1348,10 @@ fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Po
                 }
                 if force{last_verify=now;rules=new_rules;}
             },
-            Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}crate::sync_protocol::emit_sync_error(&format!("{error:#}"));rx.wait(Duration::from_secs(1));continue}
+            Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}cloudsync_base::sync_protocol::emit_sync_error(&format!("{error:#}"));rx.wait(Duration::from_secs(1));continue}
         }
         if !observe_pause_state(controls.pause_path(),&mut paused)?&&gate.due(now){
-            gate.attempted(now);crate::sync_protocol::emit_sync_start();
+            gate.attempted(now);cloudsync_base::sync_protocol::emit_sync_start();
             let result=(||->Result<()>{
                 if let Some(snapshot)=recover_publication(&w,config,label,&session)?{
                     acknowledge_publication(&w,&snapshot.id)?;
@@ -1374,9 +1376,9 @@ fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Po
                 changes::complete(&db)?;Ok(())
             })();
             match result{
-                Ok(())=>{crate::sync_protocol::emit_sync_ok();gate.completed();fallback_dirty=false;},
-                Err(error) if crate::upload_source::is_deferred(error.as_ref())=>crate::upload_source::emit_sync_deferred(),
-                Err(error)=>crate::sync_protocol::emit_sync_error(&format!("{error:#}"))
+                Ok(())=>{cloudsync_base::sync_protocol::emit_sync_ok();gate.completed();fallback_dirty=false;},
+                Err(error) if cloudsync_base::upload_source::is_deferred(error.as_ref())=>cloudsync_base::upload_source::emit_sync_deferred(),
+                Err(error)=>cloudsync_base::sync_protocol::emit_sync_error(&format!("{error:#}"))
             }
         }
         rx.wait(Duration::from_secs(1));
@@ -1385,7 +1387,7 @@ fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Po
 
 #[cfg(test)]
 mod tests{
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use super::*;
     #[cfg(windows)]
     #[test]
@@ -1397,7 +1399,7 @@ mod tests{
         let t=tempfile::tempdir()?;
         let root=t.path().join("source");let state=t.path().join("state");
         fs::create_dir(&root)?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([
             ("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="isolated-restic-mmap-repository";
         init_with_cheap_key(&config,password)?;
@@ -1474,7 +1476,7 @@ mod tests{
         if !verification.failed.load(Ordering::Relaxed){
             assert_eq!(metadata.modified()?,fs::symlink_metadata(&path)?.modified()?);
             let error=verification.verify_local_content(true).unwrap_err();
-            assert!(crate::upload_source::is_deferred(error.as_ref()));
+            assert!(cloudsync_base::upload_source::is_deferred(error.as_ref()));
             println!("RESTIC-MMAP-PROOF exact same metadata, actual independent BLAKE3 rejected mixed body");
         }else{
             assert!(verification.deferred.load(Ordering::Relaxed));
@@ -1486,13 +1488,13 @@ mod tests{
     #[test]
     fn source_deferral_survives_rustic_error_and_does_not_mask_corruption(){
         let verification=Verification::default();
-        let pending=err(crate::upload_source::UploadSourceError::Busy.into());
-        assert!(crate::upload_source::is_deferred(pending.as_ref()));
+        let pending=err(cloudsync_base::upload_source::UploadSourceError::Busy.into());
+        assert!(cloudsync_base::upload_source::is_deferred(pending.as_ref()));
         verification.record(pending.as_ref());
         assert!(verification.failed.load(Ordering::Relaxed)&&verification.deferred.load(Ordering::Relaxed));
         assert!(!verification.hard.load(Ordering::Relaxed));
         let unrelated=err(anyhow::anyhow!("synthetic repository structure failure"));
-        assert!(!crate::upload_source::is_deferred(unrelated.as_ref()));
+        assert!(!cloudsync_base::upload_source::is_deferred(unrelated.as_ref()));
         verification.record(unrelated.as_ref());
         assert!(verification.hard.load(Ordering::Relaxed));
     }
@@ -1513,7 +1515,7 @@ mod tests{
         fs::write(root.join("dir/keep.txt"),b"preserved remote file").unwrap();
         fs::write(root.join("dir/remove.txt"),b"deleted remote file").unwrap();
         fs::write(root.join("edit.txt"),b"old").unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="preserve-test";
         init_with_cheap_key(&config,password).unwrap();
         let a=backup(&root,&state,&config,password,"preserve").unwrap().unwrap();
@@ -1533,7 +1535,7 @@ mod tests{
     fn a_foreign_hard_link_holds_only_its_own_file_in_a_snapshot()->Result<()>{
         let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir_all(root.join("dir"))?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="held-test";init_with_cheap_key(&config,password)?;
         for (p,b) in [("dir/linked","one"),("other","one")]{fs::write(root.join(p),b)?;}
         let read=|id:&str,p:&str,len:usize|Session::open(&config,password,None)?.read_range(id,&format!("workspace/{p}"),0,len);
@@ -1575,7 +1577,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="empty-test";
         init_with_cheap_key(&config,password).unwrap();
         let mut head=backup(&root,&state,&config,password,"empty").unwrap().unwrap().id;
@@ -1596,7 +1598,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("source");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="native-test-repository-password";
         init_with_cheap_key(&config,password).unwrap();
         fs::write(root.join("file"),b"original-data").unwrap();
@@ -1665,7 +1667,7 @@ pub use delta::backup_changed;
 
 #[path="restic_publication.rs"]
 mod publication;
-pub(crate) use publication::has_pending as publication_pending;
+#[doc(hidden)] pub use publication::has_pending as publication_pending;
 pub use publication::{recover as recover_publication,acknowledge as acknowledge_publication};
 
 #[path="restic_changes.rs"]
@@ -1709,14 +1711,14 @@ fn native_restic_init_compression_does_not_rewrite_attached_repository()->Result
 #[cfg(test)]
 mod format_proof_tests{
     use super::*;
-    use crate::{processor_family_gate as gate,workspaces::Registry};
+    use cloudsync_engine::{processor_family_gate as gate,workspaces::Registry};
     const PASSWORD:&str="isolated-format-proof-fixture";
     fn config(repository:&Path)->Result<Config>{
         Ok(serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic",
             "restic_repository_format":"restic_sha256","options":{"root":repository.to_str().context("fixture path")?}}))?)
     }
     fn private_repository(path:&Path)->Result<()>{
-        let mut native=config(path)?;native.restic_repository_format=Some(crate::remote_store::ResticRepositoryFormat::NativeBlake3);
+        let mut native=config(path)?;native.restic_repository_format=Some(cloudsync_store::remote_store::ResticRepositoryFormat::NativeBlake3);
         init(&native,PASSWORD)
     }
     fn names(path:&Path)->Result<Vec<PathBuf>>{
@@ -1783,7 +1785,7 @@ mod format_proof_tests{
         let original=prove_standard_format(&storage,PASSWORD)?.repository;
         {
             let w=Workspace::open(&root,&state)?;
-            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            let db=cloudsync_engine::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
             persist_mounted_repository_binding(&db,&original,"old",None,None)?;
         }
         // Another password, repository or format leaves the registration as it is.
@@ -1885,7 +1887,7 @@ mod format_proof_tests{
             let saved=std::env::var_os("LOCALAPPDATA");std::env::set_var("LOCALAPPDATA",&base);
             let registry=Registry::user();match saved{Some(v)=>std::env::set_var("LOCALAPPDATA",v),None=>std::env::remove_var("LOCALAPPDATA")};let registry=registry?;
             let w=RegisteredWorkspaceRoute::preflight_in(registry.clone(),profile,&root,&state,&cfg,PW,true,true)?.open(&cfg,PW)?;
-            {let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;persist_mounted_repository_binding(&db,&original,"owned-legacy-gui",None,None)?;}
+            {let db=cloudsync_engine::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;persist_mounted_repository_binding(&db,&original,"owned-legacy-gui",None,None)?;}
             gate::forget_restic_format(&registry,profile,&w,&cfg)?;drop(w);
             ensure!(gate::restic_scope_lacks_format(&registry,profile,&root,&state,&cfg)?,"real old format scope unavailable");
             let registration=base.join("CloudSync").join("Workspaces").join(format!("{profile}.json"));let registration_before=fs::read(&registration)?;
@@ -1917,7 +1919,7 @@ mod format_proof_tests{
             if case!="original"{assert_eq!(row(&state)?,before_row);assert_eq!(fs::read(&registration)?,registration_before);assert_eq!(census(&repository)?,before);assert!(gate::restic_scope_lacks_format(&registry,profile,&root,&state,&cfg)?);}
             // Independent root readback, actual unregister only via the real
             // positive detach. Preserve all scratch/evidence for QA inspection.
-            crate::cloud::ensure_retirement_unregistered_root(&root)?;
+            cloudsync_engine::cloud::ensure_retirement_unregistered_root(&root)?;
             println!("RESTIC LEGACY GUI {case} actual result={result} scratch={}",scratch.display());
         }
         Ok(())
@@ -1931,7 +1933,7 @@ mod format_proof_tests{
         let original=prove_standard_format(&storage,PASSWORD)?.repository;
         // Private / unset format configs are rejected directly without mutation.
         let mut native_cfg=storage.clone();
-        native_cfg.restic_repository_format=Some(crate::remote_store::ResticRepositoryFormat::NativeBlake3);
+        native_cfg.restic_repository_format=Some(cloudsync_store::remote_store::ResticRepositoryFormat::NativeBlake3);
         assert!(prove_standard_format(&native_cfg,PASSWORD).is_err());
         let mut unset_cfg=storage.clone();unset_cfg.restic_repository_format=None;
         assert!(prove_standard_format(&unset_cfg,PASSWORD).is_err());
@@ -1940,7 +1942,7 @@ mod format_proof_tests{
         let route=|cfg:&Config,pw:&str,enroll|RegisteredWorkspaceRoute::preflight_in(registry.clone(),"old",&root,&state,cfg,pw,false,enroll);
         let w=route(&storage,PASSWORD,true)?.open(&storage,PASSWORD)?;
         {
-            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            let db=cloudsync_engine::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
             persist_mounted_repository_binding(&db,&original,"old",None,None)?;
         }
         gate::forget_restic_format(&registry,"old",&w,&storage)?;drop(w);
@@ -1953,7 +1955,7 @@ mod format_proof_tests{
         // Unresolved mount receipt (`restic_publish_pending`) must block migration without touching authority.
         {
             let w=Workspace::open(&root,&state)?;
-            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            let db=cloudsync_engine::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
             db.db.execute("INSERT OR REPLACE INTO meta VALUES('restic_publish_pending','unknown-receipt')",[])?;
         }
         let err=route(&storage,PASSWORD,false).err().context("unresolved mount receipt accepted")?;
@@ -1962,7 +1964,7 @@ mod format_proof_tests{
         // Clear unresolved receipt, then verify missing Local root refuses without creating directory.
         {
             let w=Workspace::open(&root,&state)?;
-            let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
+            let db=cloudsync_engine::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
             db.db.execute("DELETE FROM meta WHERE key='restic_publish_pending'",[])?;
         }
         let kept=base.join("kept");fs::rename(&repository,&kept)?;
@@ -1981,7 +1983,7 @@ mod format_proof_tests{
 #[cfg(all(test,feature="owned-restic-hash-fixture"))]
 mod owned_repository_hash_fixture {
     use super::*;
-    use crate::remote_store::ResticRepositoryFormat;
+    use cloudsync_store::remote_store::ResticRepositoryFormat;
 
     fn config(path:&Path,format:ResticRepositoryFormat)->Result<Config>{
         Ok(serde_json::from_value(serde_json::json!({

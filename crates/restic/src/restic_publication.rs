@@ -38,7 +38,7 @@ pub(super) fn publish(w:&Workspace,store:&Store,algorithm:rc::RepositoryHashAlgo
     db.execute("INSERT INTO publication VALUES(1,?1,?2,?3,?4,?5)",params![repository,label,path,payload,serde_json::to_string(&saved)?])?;
     send(store,verified)
 }
-pub(crate) fn has_pending(w:&Workspace)->Result<bool>{
+#[doc(hidden)] pub fn has_pending(w:&Workspace)->Result<bool>{
     Ok(database(w)?.query_row("SELECT EXISTS(SELECT 1 FROM publication WHERE id=1)",[],|r|r.get(0))?)
 }
 fn resume(w:&Workspace,store:&Store,algorithm:rc::RepositoryHashAlgorithm,repository:&str,label:&str,current:impl FnOnce()->Result<Option<String>>)->Result<Option<Snapshot>> {
@@ -94,7 +94,7 @@ pub fn recover(w:&Workspace,config:&Config,label:&str,session:&SharedSession)->R
 
 #[cfg(test)]
 mod tests{
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use super::*;
     #[test]
     fn snapshot_publication_recovers_without_repeating_state_changes(){
@@ -136,7 +136,7 @@ mod tests{
     #[test]
     fn standalone_backup_completes_pending_publication_before_new_edits(){
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");let state=temp.path().join("state");fs::create_dir(&root).unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="publication-retry-test";init_with_cheap_key(&config,password).unwrap();fs::write(root.join("file"),b"before").unwrap();
         let first=backup(&root,&state,&config,password,"retry").unwrap().unwrap();
         let w=Workspace::open(&root,&state).unwrap();let store=config.open().unwrap();let session=Session::open(&config,password,None).unwrap();

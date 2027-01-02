@@ -121,11 +121,10 @@ pub use cloudsync_drives::google_drive;
 pub use cloudsync_direct::direct;
 pub use cloudsync_server::wps;
 
-pub mod restic;
+pub use cloudsync_restic::restic;
 pub use cloudsync_base::snapshot_policy;
 
-#[cfg(windows)]
-pub mod restic_workspace;
+#[cfg(windows)] pub use cloudsync_restic::restic_workspace;
 
 pub use cloudsync_engine::backup_changes;
 pub use cloudsync_server::document_indexer;

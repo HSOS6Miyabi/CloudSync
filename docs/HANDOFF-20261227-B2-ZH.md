@@ -7,7 +7,7 @@
 - **生产语义保持不变**：`native/cloud.cpp`（`cs_sync_root_definitely_absent`）与 `crates/engine/src/cloud_windows.rs`（`retirement_cf_unavailable`）继续严格区分“明确未注册”与“Cloud Filter 查询不可用（`0x80070001`）”，绝不放宽生产 fail-closed 边界。
 - **托管多卷 Cloud Filter 真实生命周期预检**：全新一次性托管 Windows VM 上，尚未发生过同步根注册的 NTFS 卷（如 `C:` `%USERPROFILE%`/`%LOCALAPPDATA%` 与 `D:` `%RUNNER_TEMP%`）尚未附着 `cldflt.sys` 微过滤实例，查询返回 `0x80070001`。`cloud::windows::hosted_retirement_cf_volume_lifecycle` 在 `desktop`、`core (windows-latest)` 与 `arm64-core` 的退役测试前对各独立卷执行真实 `Provider::start` 注册、归属校验、断开与严格反注册，并用生产谓词确认独立普通目录返回明确未注册（`RETIREMENT_CF_VOLUME_VERIFIED`）。
 - **桌面断言标签与兄弟根隔离测试**：`windows/main.cpp` 补充 `!confirmed` 细分 smoke trace 与有序短路 `first_failure` 标签；`crates/engine/src/workspaces.rs` 新增 `retiring_one_workspace_preserves_sibling_roots_and_blocks_cross_adoption` 验证多同步根并存退役零误删及跨根防占用。
-- **Restic 水合落盘等待**：`src/restic_workspace.rs` 与 `tests/restic_pause_reconnect.rs` 在缓冲读取触发水合后有界等待 `placeholder_on_disk_bytes >= bytes.len()`，消除 Windows 系统页缓存提前返回与 NTFS `OnDiskDataSize` 异步刷盘竞态（不改变文件 `PinState`）。
+- **Restic 水合落盘等待**：`crates/restic/src/restic_workspace.rs` 与 `tests/restic_pause_reconnect.rs` 在缓冲读取触发水合后有界等待 `placeholder_on_disk_bytes >= bytes.len()`，消除 Windows 系统页缓存提前返回与 NTFS `OnDiskDataSize` 异步刷盘竞态（不改变文件 `PinState`）。
 
 ## 验收结果摘要
 

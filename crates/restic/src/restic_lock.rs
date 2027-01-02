@@ -39,7 +39,7 @@ impl Worker {
         ensure!(files.len()<=10000,"too many repository locks");
         for path in files {
             let Some(id)=path.strip_prefix("locks/") else {continue};
-            if !crate::model::valid_hash(id){continue}
+            if !cloudsync_base::model::valid_hash(id){continue}
             let Some(stat)=self.store.stat(&path)? else {continue};
             ensure!(stat.file&&stat.size<=65536,"invalid repository lock object");
             let bytes=self.store.read_all(&path)?;
@@ -70,7 +70,7 @@ impl Worker {
         self.publish()
     }
 }
-type Writer=crate::remote_store::StorageLock;
+type Writer=cloudsync_store::remote_store::StorageLock;
 type Done=tokio::task::JoinHandle<Result<()>>;
 
 pub(super) fn check_context()->Result<()>{
@@ -97,17 +97,17 @@ impl Lock {
         check_context()?;
         // Dropping the waiter must not interrupt a publish or its readback.
         // If the result is never collected, Lock::drop still signals stop.
-        let job=crate::transfer::dispatch::service(move||cloudsync_transfer_io::task(move||{
+        let job=cloudsync_base::transfer::dispatch::service(move||cloudsync_transfer_io::task(move||{
             let access=access;
             let writer=writer;
-            let record=Record{time:String::new(),exclusive,hostname:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"CloudSync".into()),username:"CloudSync".into(),pid:std::process::id(),uid:0,gid:0,cloudsync_owner:crate::model::new_id()};
+            let record=Record{time:String::new(),exclusive,hostname:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"CloudSync".into()),username:"CloudSync".into(),pid:std::process::id(),uid:0,gid:0,cloudsync_owner:cloudsync_base::model::new_id()};
             let mut owner=Worker{store,key:crypto::Key::new(key)?,record,path:String::new(),health:health.clone(),algorithm};
             owner.conflicts()?;
             owner.publish()?;
             cloudsync_transfer_io::sleep(Duration::from_millis(200));
             if let Err(error)=owner.conflicts(){let _=owner.store.delete_file(&owner.path);health.invalidate();return Err(error)}
             let (stop,mut receive)=tokio::sync::oneshot::channel::<Option<Writer>>();
-            let worker=crate::transfer::dispatch::service(move||cloudsync_transfer_io::task(move||{
+            let worker=cloudsync_base::transfer::dispatch::service(move||cloudsync_transfer_io::task(move||{
                 let mut refresh=Ok(());
                 let writer=loop {
                     match cloudsync_transfer_io::wait(async{tokio::time::timeout(REFRESH,&mut receive).await}){
@@ -171,14 +171,15 @@ impl Drop for Lock {
 
 #[cfg(test)]
 mod tests {
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use super::*;
-    use crate::{remote_store::Config,restic};
+    use cloudsync_store::remote_store::Config;
+    use crate::restic;
     use std::{collections::BTreeMap,process::Command};
     #[test]
     fn compatible_readers_exclude_maintenance(){
         let temp=tempfile::tempdir().unwrap();let repo=temp.path().join("repo");
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),repo.to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),repo.to_str().unwrap().into())]),credentials:Default::default()};
         restic::init_with_cheap_key(&config,"lock-test-password").unwrap();
         let session=restic::Session::open(&config,"lock-test-password",None).unwrap();
         let store=config.open().unwrap();

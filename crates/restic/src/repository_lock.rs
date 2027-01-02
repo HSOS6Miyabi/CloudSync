@@ -1,4 +1,4 @@
-use crate::remote_store::OpenStore;
+use cloudsync_store::remote_store::OpenStore;
 use super::*;
 
 /// Persistent remote access records coordinate readers with destructive
@@ -52,7 +52,7 @@ fn unlock_store(store:Store,all_clients_stopped:bool)->Result<()> {
     for (path,is_dir) in &readers {
         let unexpected=||format!("unexpected repository access record: {path}");
         let name=path.strip_prefix("cloudsync/readers/").filter(|_|!is_dir).with_context(unexpected)?;
-        if crate::remote_store::is_upload_stage(name){continue}
+        if cloudsync_store::remote_store::is_upload_stage(name){continue}
         let id=name.strip_suffix(".json").with_context(unexpected)?;
         ensure!(id.len()==32&&id.bytes().all(|v|v.is_ascii_hexdigit()),"invalid repository access record");
     }
@@ -67,7 +67,7 @@ fn unlock_store(store:Store,all_clients_stopped:bool)->Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use super::*;
     const READER:&str="cloudsync/readers/0123456789abcdef0123456789abcdef.json";
     const STAGE:&str="cloudsync/readers/.cloudsync-upload-abcdef0123456789abcdef0123456789";
@@ -83,7 +83,7 @@ mod tests {
         let listener=runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
         let endpoint=format!("http://{}",listener.local_addr()?);
         runtime.spawn(async move{axum::serve(listener,router).await.unwrap()});
-        Ok((runtime,Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:[("endpoint".into(),endpoint)].into(),credentials:Default::default()}))
+        Ok((runtime,Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:[("endpoint".into(),endpoint)].into(),credentials:Default::default()}))
     }
 
     #[test]

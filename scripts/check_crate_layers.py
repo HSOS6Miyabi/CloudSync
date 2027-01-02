@@ -27,7 +27,8 @@ LAYERS = {
     "cloudsync-direct": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
     "cloudsync-server": SDK | {"cloudsync-base", "cloudsync-formats", "cloudsync-store", "cloudsync-engine", "cloudsync-wps"},
     "cloudsync-managed": SDK | {"cloudsync-base", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
-    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine", "cloudsync-wps", "cloudsync-direct", "cloudsync-server", "cloudsync-managed"},
+    "cloudsync-restic": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
+    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine", "cloudsync-wps", "cloudsync-direct", "cloudsync-server", "cloudsync-managed", "cloudsync-restic"},
 }
 # What only the tests of a crate may name as well.
 TEST_LAYERS = {"cloudsync-managed": {"cloudsync-server"}}

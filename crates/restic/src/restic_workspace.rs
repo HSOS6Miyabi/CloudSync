@@ -1,15 +1,18 @@
 //! A Restic repository projected into a Windows Cloud Files workspace.
-use crate::remote_store::OpenStore;
-use crate::{cloud::{self,ResticCloud},exclusions::Rules,index::Index,model::{self,Workspace},observer::{Observer,Scan},remote_store::{Config,Store},restic::{self,FileVersion,Reference,Session,SharedSession},snapshot_policy::{Pending,Policy}};
+use cloudsync_store::remote_store::OpenStore;
+use cloudsync_engine::{cloud::{self,ResticCloud},index::Index};
+use cloudsync_base::{exclusions::Rules,model::{self,Workspace},observer::{Observer,Scan},snapshot_policy::{Pending,Policy}};
+use cloudsync_store::remote_store::{Config,Store};
+use crate::restic::{self,FileVersion,Reference,Session,SharedSession};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,OptionalExtension};
 use std::{fs,path::Path,sync::{Arc,Mutex},time::{Duration,Instant}};
 
 pub struct Mounted{
     w:Workspace,db:Index,config:Config,password:String,label:String,store:Store,
-    registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,
-    pending_cloud_transition:Option<crate::processor_family_gate::RuntimeModeTransition>,
-    session:SharedSession,provider:Option<ResticCloud>,repository:String,pause_hydration:crate::pause_hydration::Policy,startup_attach_deferred:std::sync::atomic::AtomicBool,
+    registered_family:Option<cloudsync_engine::processor_family_gate::VerifiedProcessorFamily>,
+    pending_cloud_transition:Option<cloudsync_engine::processor_family_gate::RuntimeModeTransition>,
+    session:SharedSession,provider:Option<ResticCloud>,repository:String,pause_hydration:cloudsync_engine::pause_hydration::Policy,startup_attach_deferred:std::sync::atomic::AtomicBool,
 }
 #[derive(serde::Serialize,serde::Deserialize)]
 struct Head{snapshot:String,root:String,#[serde(default)]paths:Option<Vec<String>>}
@@ -130,21 +133,21 @@ fn restic_deferred_availability_is_durable_and_unknown_holds(){
 
 impl Mounted{
     pub fn open(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->Result<Self>{
-        Self::open_with_pause_hydration(root,state,config,password,label,crate::pause_hydration::Policy::Allow)
+        Self::open_with_pause_hydration(root,state,config,password,label,cloudsync_engine::pause_hydration::Policy::Allow)
     }
-    pub fn open_with_pause_hydration(root:&Path,state:&Path,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    pub fn open_with_pause_hydration(root:&Path,state:&Path,config:&Config,password:&str,label:&str,pause_hydration:cloudsync_engine::pause_hydration::Policy)->Result<Self>{
     crate::restic::require_restic_password(config,password)?;
         ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
         let w=Workspace::open(root,state)?;
         Self::open_workspace(w,config,password,label,pause_hydration,None,None)
     }
-    pub fn open_registered(route:crate::restic::RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    pub fn open_registered(route:crate::restic::RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str,pause_hydration:cloudsync_engine::pause_hydration::Policy)->Result<Self>{
         crate::restic::require_restic_password(config,password)?;
         ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
         let (w,verified)=route.open_verified(config,password)?;
         Self::open_workspace(w,config,password,label,pause_hydration,Some(verified),None)
     }
-    pub fn open_registered_mount_transition(route:crate::restic::RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    pub fn open_registered_mount_transition(route:crate::restic::RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str,pause_hydration:cloudsync_engine::pause_hydration::Policy)->Result<Self>{
         crate::restic::require_restic_password(config,password)?;
         ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
         let (w,verified,pending)=route.open_mount_transition(config,password)?;
@@ -159,9 +162,9 @@ impl Mounted{
         }
         Ok(())
     }
-    fn open_workspace(w:Workspace,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy,
-        registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,
-        pending_cloud_transition:Option<crate::processor_family_gate::RuntimeModeTransition>)->Result<Self>{
+    fn open_workspace(w:Workspace,config:&Config,password:&str,label:&str,pause_hydration:cloudsync_engine::pause_hydration::Policy,
+        registered_family:Option<cloudsync_engine::processor_family_gate::VerifiedProcessorFamily>,
+        pending_cloud_transition:Option<cloudsync_engine::processor_family_gate::RuntimeModeTransition>)->Result<Self>{
         let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
         let db=Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
         let previous_binding:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional()?;
@@ -188,9 +191,9 @@ impl Mounted{
             CREATE TRIGGER IF NOT EXISTS restic_count_update AFTER UPDATE ON restic_files BEGIN
                 UPDATE restic_statistics SET files=files+(NEW.kind='file')-(OLD.kind='file'),
                 bytes=bytes+CASE WHEN NEW.kind='file' THEN CAST(json_extract(NEW.reference,'$.size') AS INTEGER) ELSE 0 END-CASE WHEN OLD.kind='file' THEN CAST(json_extract(OLD.reference,'$.size') AS INTEGER) ELSE 0 END WHERE id=1;END;")?;
-        crate::backup_changes::initialize(&db)?;
+        cloudsync_engine::backup_changes::initialize(&db)?;
         restic::persist_mounted_repository_binding(&db,&repository,label,trust,previous_binding.as_deref())?;
-        let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
+        let initial=cloudsync_engine::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
         let provider=ResticCloud::start_with_pause_hydration(&w.root,session.clone(),initial)?;
         Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository,pause_hydration,registered_family,pending_cloud_transition,startup_attach_deferred:std::sync::atomic::AtomicBool::new(false)})
     }
@@ -211,7 +214,7 @@ impl Mounted{
                 let rel=item.rel.clone();let path=item.path.clone();let meta=&item.metadata;
                 if item.excluded{
                     if cloud::probe_pending_status(&path,false).is_pending(){
-                        crate::platform::publish_file_feedback(&path,crate::platform::FileFeedback::Excluded);
+                        cloudsync_base::platform::publish_file_feedback(&path,cloudsync_base::platform::FileFeedback::Excluded);
                         outcome.healed_excluded=outcome.healed_excluded.saturating_add(1);
                     }
                     continue;
@@ -282,7 +285,7 @@ impl Mounted{
         self.store.put_bytes(&format!("cloudsync/refs/{}.json",self.db.epoch()?),&bytes)
     }
     fn compact_protection(&self)->Result<()>{
-        let Ok(before)=crate::journal::capture(&self.w.root)else{return Ok(())};
+        let Ok(before)=cloudsync_engine::journal::capture(&self.w.root)else{return Ok(())};
         let mut snapshots=std::collections::BTreeSet::new();
         if let Some(head)=self.head()?{snapshots.insert(head.snapshot);}
         for key in ["restic_refresh_pending","restic_publish_pending"]{
@@ -314,7 +317,7 @@ impl Mounted{
             }
         }
         drop(rows);drop(q);
-        if crate::journal::capture(&self.w.root).ok().as_ref()!=Some(&before){return Ok(())}
+        if cloudsync_engine::journal::capture(&self.w.root).ok().as_ref()!=Some(&before){return Ok(())}
         let t=self.db.db.unchecked_transaction()?;
         t.execute("DELETE FROM restic_pins",[])?;
         {
@@ -373,8 +376,8 @@ impl Mounted{
         if self.provider.is_some() && !key.is_empty() && self.w.verify().is_ok()
             && cloud::owned_root(&self.w.root).unwrap_or(false)
             && fs::symlink_metadata(path).is_ok_and(|m|!m.file_type().is_symlink() && model::file_key(path,&m)==key){
-            crate::platform::publish_file_feedback(path,crate::platform::FileFeedback::Conflict);
-            crate::platform::refresh_file(path);
+            cloudsync_base::platform::publish_file_feedback(path,cloudsync_base::platform::FileFeedback::Conflict);
+            cloudsync_base::platform::refresh_file(path);
         }
         anyhow::anyhow!(message)
     }
@@ -432,7 +435,7 @@ impl Mounted{
                         }
                         Self::remember_in(&t,&p,"dir",None)?;
                         if emit_activities&&old.is_none(){
-                            crate::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{"downloaded"},crate::sync_protocol::ItemKind::Dir,0,activity_now());
+                            cloudsync_base::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{"downloaded"},cloudsync_base::sync_protocol::ItemKind::Dir,0,activity_now());
                         }
                         return Ok(());
                     }
@@ -463,7 +466,7 @@ impl Mounted{
                         }
                         Self::remember_in(&t,&p,"file",Some(&next))?;
                         if emit_activities&&previous.as_ref().is_none_or(|r|r.content_id!=next.content_id||r.size!=next.size){
-                            crate::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{crate::sync_protocol::CLOUD_ENTRY_SYNCED},crate::sync_protocol::ItemKind::File,next.size,activity_now());
+                            cloudsync_base::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{cloudsync_base::sync_protocol::CLOUD_ENTRY_SYNCED},cloudsync_base::sync_protocol::ItemKind::File,next.size,activity_now());
                         }
                     }else if adopt{
                         // The file was removed after the snapshot. Never recreate it
@@ -476,7 +479,7 @@ impl Mounted{
                         self.provider().create(&target,&next,v.modified)?;
                         Self::remember_in(&t,&p,"file",Some(&next))?;
                         if emit_activities{
-                            crate::sync_protocol::emit_activity(&p,crate::sync_protocol::CLOUD_ENTRY_SYNCED,crate::sync_protocol::ItemKind::File,next.size,activity_now());
+                            cloudsync_base::sync_protocol::emit_activity(&p,cloudsync_base::sync_protocol::CLOUD_ENTRY_SYNCED,cloudsync_base::sync_protocol::ItemKind::File,next.size,activity_now());
                         }
                     }
                     Ok(())
@@ -526,8 +529,8 @@ impl Mounted{
                     }else if target.exists(){defer(&mut directories,&p);return Ok(());}
                     t.prepare_cached("DELETE FROM restic_files WHERE path=?1")?.execute([&p])?;
                     if emit_activities{
-                        let item_kind=if kind=="dir"{crate::sync_protocol::ItemKind::Dir}else{crate::sync_protocol::ItemKind::File};
-                        crate::sync_protocol::emit_activity(&p,"removed",item_kind,removed_size,activity_now());
+                        let item_kind=if kind=="dir"{cloudsync_base::sync_protocol::ItemKind::Dir}else{cloudsync_base::sync_protocol::ItemKind::File};
+                        cloudsync_base::sync_protocol::emit_activity(&p,"removed",item_kind,removed_size,activity_now());
                     }
                     Ok(())
                 })();
@@ -570,7 +573,7 @@ impl Mounted{
     pub fn attach(&self,selected:Option<&str>,source:&str)->Result<()>{
         // A first attach can be interrupted after staging and before its
         // first head. Treat durable receipts as recovery, too.
-        if crate::pause_hydration::pause_active(&self.w.state.join("pause.request"))? &&
+        if cloudsync_engine::pause_hydration::pause_active(&self.w.state.join("pause.request"))? &&
            (self.head()?.is_some()||pending_attach_receipt(&self.db.db)?||restic::publication_pending(&self.w)?) {
             ensure!(selected.is_none(),"workspace already attached or awaiting recovery");
             self.startup_attach_deferred.store(true,std::sync::atomic::Ordering::Relaxed);
@@ -681,7 +684,7 @@ impl Mounted{
         let checked=serde_json::to_string(&rules)?;
         self.w.verify()?;
         self.restore_reincluded(&rules)?;
-        crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
+        cloudsync_engine::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
         self.policy_with_rules(Scan::Full(true),&rules)?;
         let current=serde_json::to_string(&Rules::read(&self.w.state)?)?;
         ensure!(checked==current,"availability rules changed during reconciliation");
@@ -727,7 +730,7 @@ impl Mounted{
     }
     pub fn commit(&self)->Result<()>{self.commit_changes(None)}
     fn commit_changes(&self,paths:Option<std::collections::BTreeMap<String,bool>>)->Result<()>{
-        crate::sync_protocol::emit_sync_start();
+        cloudsync_base::sync_protocol::emit_sync_start();
         self.w.verify()?;
         self.resume_published()?;
         let pending:bool=refresh_pending(&self.db.db)?;
@@ -752,16 +755,16 @@ impl Mounted{
             self.reconcile_unchanged_directory_feedback(&rules,changed_paths_for_feedback.as_deref());
         }
         let (files,bytes):(u64,u64)=self.db.db.query_row("SELECT files,bytes FROM restic_statistics WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        crate::sync_protocol::emit_sync_summary(files,bytes,None);self.provider().status(0);Ok(())
+        cloudsync_base::sync_protocol::emit_sync_summary(files,bytes,None);self.provider().status(0);Ok(())
     }
     pub fn detach(&mut self)->Result<()>{
-        let reject=crate::pause_hydration::Controller::initial(self.pause_hydration,&self.w.state)?;
+        let reject=cloudsync_engine::pause_hydration::Controller::initial(self.pause_hydration,&self.w.state)?;
         self.detach_with_pause_hydration(reject)
     }
     fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()>{
         ensure!(!self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed),
             "Repository startup recovery is pending; resume syncing before detaching");
-        if crate::pause_hydration::pause_active(&self.w.state.join("pause.request"))? {
+        if cloudsync_engine::pause_hydration::pause_active(&self.w.state.join("pause.request"))? {
             ensure!(!pending_attach_receipt(&self.db.db)?&&!restic::publication_pending(&self.w)?,
                 "Pending repository recovery is paused; resume syncing before detaching");
         }
@@ -775,7 +778,7 @@ impl Mounted{
             Some(v)=>v.begin_configured_detach(&self.w,&self.config)?,
             None=>None, // genuine isolated repository fixture
         };
-        crate::sync_protocol::emit_detach_start();
+        cloudsync_base::sync_protocol::emit_detach_start();
         self.provider().set_pause_hydration_reject(reject)?;
         self.resume_published()?;
         #[cfg(test)] eprintln!("Hydrate repository placeholders");
@@ -800,12 +803,12 @@ impl Mounted{
         t.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM restic_remove;DELETE FROM backup_ids;DELETE FROM backup_dirty;UPDATE meta SET value='1' WHERE key='backup_full';" )?;
         clear_detached_metadata(&t)?;
         t.commit()?;
-        crate::sync_protocol::emit_detach_ok();Ok(())
+        cloudsync_base::sync_protocol::emit_detach_ok();Ok(())
     }
     pub fn run(&mut self,policy:Policy,remote_check:Duration)->Result<()>{
-        use crate::transfer::{Capabilities,Method};
+        use cloudsync_base::transfer::{Capabilities,Method};
         Capabilities{files:false,upload:Method::Archive,download:Method::Archive}.publish();
-        let (tx,mut rx)=crate::observer::wake_channel();
+        let (tx,mut rx)=cloudsync_base::observer::wake_channel();
         let signal=tx.clone();
         let mut observer=match Observer::start(&self.w.root,move||{let _=signal.try_send(());}){
             Ok(o)=>Some(o),
@@ -822,34 +825,34 @@ impl Mounted{
         let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
         pending.changed(Instant::now());
         if let Some(o)=&observer{let _=o.take(false);}
-        let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
+        let mut hydration=cloudsync_engine::pause_hydration::Controller::new(self.pause_hydration);
         let observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
         let mut paused=false;
         if observation.reject_new_fetch { mark_restic_availability_deferred(&self.db.db)?; }
-        if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
+        if observation.paused!=paused{cloudsync_base::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
         if !self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
-            let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),true)?;
+            let scan=cloudsync_engine::backup_changes::observe(&self.w,&self.db,Scan::Full(true),true)?;
             if !observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{self.policy(scan)?;}
         }
-        let controls=crate::sync_runtime::ControlFiles::new(&self.w.state);
+        let controls=cloudsync_base::sync_runtime::ControlFiles::new(&self.w.state);
         loop{
             if controls.take_stop()?{return Ok(())}
             let observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
             if observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{
                 mark_restic_availability_deferred(&self.db.db)?;
             }
-            if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
+            if observation.paused!=paused{cloudsync_base::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
             if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){
                 // Reject a queued detach before retrying recovery. Otherwise a
                 // failed attach can leave the UI waiting and later detach unexpectedly.
                 if controls.take_detach()? {
-                    crate::sync_protocol::emit_detach_error("Repository startup recovery is pending; resume syncing and retry after recovery");
+                    cloudsync_base::sync_protocol::emit_detach_error("Repository startup recovery is pending; resume syncing and retry after recovery");
                 }
                 if observation.paused{
                     rx.wait(Duration::from_secs(1));continue;
                 }
                 if let Err(error)=self.attach(None,"workspace"){
-                    crate::sync_protocol::emit_sync_error(&format!("repository startup recovery deferred: {error:#}"));
+                    cloudsync_base::sync_protocol::emit_sync_error(&format!("repository startup recovery deferred: {error:#}"));
                     rx.wait(Duration::from_secs(1));continue;
                 }
                 if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){rx.wait(Duration::from_secs(1));continue;}
@@ -859,11 +862,11 @@ impl Mounted{
             let detach_requested=controls.take_detach()?;
             if detach_requested && refresh_pending(&self.db.db)? {
                 // Keep the provider running so the refresh below can recover.
-                crate::sync_protocol::emit_detach_error("Repository refresh is incomplete; resume syncing and retry after recovery");
+                cloudsync_base::sync_protocol::emit_detach_error("Repository refresh is incomplete; resume syncing and retry after recovery");
             }else if detach_requested{
                 match self.detach_with_pause_hydration(observation.reject_new_fetch){
                     Ok(())=>return Ok(()),
-                    Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}crate::sync_protocol::emit_detach_error(&format!("{error:#}"));}
+                    Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}cloudsync_base::sync_protocol::emit_detach_error(&format!("{error:#}"));}
                 }
             }
             #[cfg(windows)]
@@ -896,15 +899,15 @@ impl Mounted{
             // release, so an unavailable snapshot never loses the local copy.
             if !observation.reject_new_fetch&&last_pins.elapsed()>=Duration::from_secs(2){
                 last_pins=now;
-                if let Err(e)=self.policy(Scan::Full(false)){crate::sync_protocol::emit_sync_error(&format!("repository availability reconciliation: {e:#}"));}
+                if let Err(e)=self.policy(Scan::Full(false)){cloudsync_base::sync_protocol::emit_sync_error(&format!("repository availability reconciliation: {e:#}"));}
             }
             let fallback_due=observer.is_none()&&last_fallback_scan.elapsed()>=fallback_poll;
             let requested=if let Some(o)=&observer{o.take(false)}
                 else if fallback_due{last_fallback_scan=now;Scan::Full(false)}
                 else{Scan::Unchanged};
-            let mode=match crate::backup_changes::observe(&self.w,&self.db,requested,true){
+            let mode=match cloudsync_engine::backup_changes::observe(&self.w,&self.db,requested,true){
                 Ok(mode)=>mode,
-                Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}crate::sync_protocol::emit_sync_error(&format!("{error:#}"));rx.wait(Duration::from_secs(1));continue}
+                Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}cloudsync_base::sync_protocol::emit_sync_error(&format!("{error:#}"));rx.wait(Duration::from_secs(1));continue}
             };
             if !matches!(mode,Scan::Unchanged){
                 if fallback_due{
@@ -912,42 +915,42 @@ impl Mounted{
                 }else{
                     pending.changed(now);
                 }
-                if !observation.reject_new_fetch{if let Err(e)=self.policy(mode){crate::sync_protocol::emit_sync_error(&format!("{e:#}"));}}
+                if !observation.reject_new_fetch{if let Err(e)=self.policy(mode){cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));}}
             }
             if controls.take_sync(observation.paused)?{
-                let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;if !observation.reject_new_fetch{self.policy(scan)?;}
+                let scan=cloudsync_engine::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;if !observation.reject_new_fetch{self.policy(scan)?;}
                 pending.changed(now);
             }
             let new_rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
             if !observation.reject_new_fetch&&new_rules!=rules{
                 self.restore_reincluded(&Rules::read(&self.w.state)?)?;
-                let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
+                let scan=cloudsync_engine::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
                 self.policy(scan)?;rules=new_rules;pending.changed(now);
             }
             if !observation.reject_new_fetch&&last_verify.elapsed()>=Duration::from_secs(900){
-                let scan=crate::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
+                let scan=cloudsync_engine::backup_changes::observe(&self.w,&self.db,Scan::Full(true),false)?;
                 self.policy(scan)?;pending.changed(now);last_verify=now;
             }
             let late_observation=hydration.refresh(&self.w.state,true,|reject|self.provider().set_pause_hydration_reject(reject))?;
             if late_observation.reject_new_fetch&&!restic_availability_deferred(&self.db.db)?{
                 mark_restic_availability_deferred(&self.db.db)?;
             }
-            if late_observation.paused!=paused{crate::sync_protocol::emit_sync_paused(late_observation.paused);paused=late_observation.paused;}
+            if late_observation.paused!=paused{cloudsync_base::sync_protocol::emit_sync_paused(late_observation.paused);paused=late_observation.paused;}
             if !late_observation.paused&&!restic_availability_deferred(&self.db.db)?{
                 let refresh_pending:bool=refresh_pending(&self.db.db)?;
                 if refresh_pending||!remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
-                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));last_remote=now;rx.wait(Duration::from_secs(1));continue}}
+                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));last_remote=now;rx.wait(Duration::from_secs(1));continue}}
                     last_remote=now;
                 }
                 if pending.due(now){
-                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));rx.wait(Duration::from_secs(1));continue}}
+                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));rx.wait(Duration::from_secs(1));continue}}
                     pending.attempted(now);
-                    match self.commit_changes(crate::backup_changes::pending(&self.db)?){
+                    match self.commit_changes(cloudsync_engine::backup_changes::pending(&self.db)?){
                         Ok(())=>{
-                            crate::backup_changes::complete(&self.db)?;
+                            cloudsync_engine::backup_changes::complete(&self.db)?;
                             pending.completed();
                             fallback_dirty=false;
-                            crate::sync_protocol::emit_sync_ok();
+                            cloudsync_base::sync_protocol::emit_sync_ok();
                             #[cfg(windows)]
                             if !audit_startup_done{
                                 audit_startup_done=true;
@@ -956,10 +959,10 @@ impl Mounted{
                                 }
                             }
                         }
-                        Err(e) if crate::upload_source::is_deferred(e.as_ref())=>{
-                            crate::upload_source::emit_sync_deferred();
+                        Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref())=>{
+                            cloudsync_base::upload_source::emit_sync_deferred();
                         }
-                        Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));}
+                        Err(e)=>{self.provider().status(2);cloudsync_base::sync_protocol::emit_sync_error(&format!("{e:#}"));}
                     }
                 }
             }
@@ -985,7 +988,7 @@ mod tests{
         cloud::expose_placeholders().unwrap();
         let mut t=cloud::sync_root_tempdir("restic-cf-").unwrap();
         let source=t.path().join("source");let root=t.path().join("workspace");fs::create_dir(&source).unwrap();fs::create_dir(&root).unwrap();
-        let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let cfg=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="test-repository-password";
         restic::init(&cfg,password).unwrap();
         fs::create_dir(source.join("settled")).unwrap();

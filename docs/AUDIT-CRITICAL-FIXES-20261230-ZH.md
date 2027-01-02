@@ -265,9 +265,9 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 
 | 级别 | 问题 | 位置 | 状态与建议 |
 |---|---|---|---|
-| HIGH | **SFTP 无法覆盖已存在的文件。** `Store::publish` 的 SFTP 分支用带 OVERWRITE 标志的 `rename`，但 libssh2 只在 SFTP v5 以上才发送标志，OpenSSH 是 v3，标准 rename 遇到已存在的目标会失败。受影响的调用：`cloudsync/refs/<epoch>.json` 的第二次写入、VFS 桥保存已有文件 | `crates/store/src/remote_store.rs`（`Store::publish`、`put_bytes`）；`src/restic_workspace.rs:188,230`；`src/vfs_mount/bridge.rs:453,532` | 协议层复现：对本机 OpenSSH `sftp-server`，传统 rename 覆盖已有文件返回 Failure，`posix-rename` 成功。没有通过 CloudSync 端到端复现。失败是 fail-closed 的，不丢数据，但 Linux / macOS 上 SFTP 直连模式下「更新已有文件」可能永远不成功。`ssh2 0.9.7` 没有暴露 posix-rename，修复方式见 7.2 |
+| HIGH | **SFTP 无法覆盖已存在的文件。** `Store::publish` 的 SFTP 分支用带 OVERWRITE 标志的 `rename`，但 libssh2 只在 SFTP v5 以上才发送标志，OpenSSH 是 v3，标准 rename 遇到已存在的目标会失败。受影响的调用：`cloudsync/refs/<epoch>.json` 的第二次写入、VFS 桥保存已有文件 | `crates/store/src/remote_store.rs`（`Store::publish`、`put_bytes`）；`crates/restic/src/restic_workspace.rs:188,230`；`src/vfs_mount/bridge.rs:453,532` | 协议层复现：对本机 OpenSSH `sftp-server`，传统 rename 覆盖已有文件返回 Failure，`posix-rename` 成功。没有通过 CloudSync 端到端复现。失败是 fail-closed 的，不丢数据，但 Linux / macOS 上 SFTP 直连模式下「更新已有文件」可能永远不成功。`ssh2 0.9.7` 没有暴露 posix-rename，修复方式见 7.2 |
 | HIGH | **交互式安装会清空整个 `%ProgramData%\CloudSync`。** 所有权探测失败时，`WriteCleanPriorInstallHelperScript` 删除整个目录，包括不属于本次安装的数据 | `windows/installer/CloudSyncMachine.iss`（提交 `7bf43f9` 引入） | 已核对。无法在这里运行 Inno Setup。建议探测失败时中止而不是清理，或只删除本安装登记过的文件 |
-| HIGH | Restic 恢复流程在仓库回滚、树和数据包已经消失之后，仍然重新发布快照元数据 | `src/restic_publication.rs:11-75`；`src/restic.rs:766-824` | 仅静态 |
+| HIGH | Restic 恢复流程在仓库回滚、树和数据包已经消失之后，仍然重新发布快照元数据 | `crates/restic/src/restic_publication.rs:11-75`；`crates/restic/src/restic.rs:766-824` | 仅静态 |
 | HIGH | OneDrive：新文件可能被上传到一个已经移出所选子树的文件夹（竞态） | `crates/drives/src/onedrive/sync.rs:364-399`；`crates/drives/src/onedrive/upload.rs:62-133` | 仅静态 |
 | HIGH | Google Drive：被限流（429）后重试替换请求时不再校验修订版本 | `crates/drives/src/google_drive/writes.rs:545-590`；`crates/drives/src/google_drive/http.rs:393-452` | 仅静态，代理自评置信度中等 |
 | HIGH | Rust SDK：上传成功但响应里没有文件标识时，按「同名 + 同大小」在父目录里认领条目，可能认领到别人刚写入的另一个版本 | `sdk/rust/src/client.rs:361-387,5315-5319,5455-5472`；`sdk/rust/src/sync.rs` | 已核对。需要定义「结果未知」的待定状态，属于协议设计 |
@@ -314,7 +314,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 
 | 级别 | 问题 | 位置 |
 |---|---|---|
-| HIGH | Restic `--snapshot-path` 子目录挂载的提交会用子目录替换整个工作区快照 | `src/restic_workspace.rs:233-595`；`src/restic.rs:625-825` |
+| HIGH | Restic `--snapshot-path` 子目录挂载的提交会用子目录替换整个工作区快照 | `crates/restic/src/restic_workspace.rs:233-595`；`crates/restic/src/restic.rs:625-825` |
 | HIGH | 恢复中断的流式导出会先销毁一个更新的已提交分片组，然后才报告冲突（目前没有生产调用方走 resume） | `crates/formats/src/large_file_streaming_chunk.rs` |
 | HIGH | 失败的直通导出在最终文件名处留下截断文件，原始导入会接受它 | `crates/formats/src/large_file_streaming_chunk.rs` |
 | HIGH | managed Desktop：批准跨目录移动可以为同一个目标路径提交两条有效记录 | `crates/managed/src/managed_packed_catalog_desktop.rs:3448-3629` |
@@ -323,7 +323,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | WPS P5：上传期间源文件变化，可能提交互不匹配的明文和压缩数据 | `crates/wps/src/wps/controlled_path_policy.rs:793-1054` |
 | HIGH | 桌面程序：OneDrive 冲突的「保留本地副本」用截断到 90 个字符的前缀去匹配文件，可能替换一个不相关的文件 | `windows/conflict_pending_decision_route.h:1515-1555,1810-1834` |
 | HIGH | 桌面程序：创建第二个云盘工作区会覆盖第一个工作区的默认 JSON（`configs/onedrive.json`、`google-drive.json`） | `windows/setup_wizard.h` |
-| MEDIUM | 仅大小写的目录重命名让 Windows 上的 Restic 刷新在重启后仍然卡住 | `src/restic_changes.rs:11-45`；`src/restic_workspace.rs` |
+| MEDIUM | 仅大小写的目录重命名让 Windows 上的 Restic 刷新在重启后仍然卡住 | `crates/restic/src/restic_changes.rs:11-45`；`crates/restic/src/restic_workspace.rs` |
 | MEDIUM | 标准的 4096 分片 V4 清单装不进 512 KiB 的预算，但导出会先发布标记再检查 | `crates/formats/src/large_file_streaming_chunk.rs` |
 | MEDIUM | Split 分片大小允许配置到 256 MiB，而 S3 发布端的上限是 64 MiB | `crates/direct/src/direct_s3_route_runtime.rs:245-303,1342-1377` |
 | MEDIUM | managed：恢复时对合法的 packed 文件套用 4 MiB + 64 K 的元数据大小上限；V4 在第一次 runner 认领之前停止后没有可用的重启路径；V4 后台启动在 worker 已经失败后仍然报告 running；有手动同步在进行时就确认了暂停；每次成功的 Split V3 冷读都在持久状态里多留一份完整副本；并发的策略编辑会丢失其中一个 | `crates/managed/src/managed_packed_catalog_desktop.rs`；`src/managed_streaming_catalog_v4_*.rs`；`crates/managed/src/managed_split_catalog_v3_cold.rs`；`crates/managed/src/managed_processor_policy_control.rs` |

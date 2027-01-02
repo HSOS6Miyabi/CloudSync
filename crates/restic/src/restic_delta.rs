@@ -147,7 +147,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
         let source=CheckedSource{inner:source,root:w.root.clone(),rules:rules.clone(),verify:verification.clone(),session:Some(session),preserved:None,held:held.clone()};
         partial=repo.archive(&options,&source,partial,std::slice::from_ref(&w.root))?;
         if verification.deferred.load(Ordering::Relaxed)&&!verification.hard.load(Ordering::Relaxed){
-            return Err(crate::upload_source::UploadSourceError::Changed.into())
+            return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())
         }
         ensure!(!verification.failed.load(Ordering::Relaxed),"changed source could not be read consistently");
         if let Some(summary)=&partial.summary{ensure!(summary.total_files_processed==verification.files.load(Ordering::Relaxed),"incomplete incremental archive");}
@@ -216,7 +216,7 @@ mod tests {
         fs::create_dir_all(root.join("dir")).unwrap();fs::create_dir(root.join("quiet")).unwrap();
         fs::write(root.join("dir/edited"),b"old").unwrap();fs::write(root.join("dir/deleted"),b"delete").unwrap();
         fs::write(root.join("quiet/kept"),b"remote unchanged").unwrap();fs::write(root.join("dir/excluded"),b"protected").unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="incremental-test";init_with_cheap_key(&config,password).unwrap();
         let first=backup(&root,&state,&config,password,"incremental").unwrap().unwrap();
         let session=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
@@ -255,7 +255,7 @@ mod tests {
         fs::create_dir(&root)?;
         fs::write(root.join("a-held"),b"old a")?;
         fs::write(root.join("z-healthy"),b"old z")?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().context("fixture repo")?.into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().context("fixture repo")?.into())]),credentials:Default::default()};
         let password="owned-source-deferral-fixture";init(&config,password)?;
         let first=backup(&root,&state,&config,password,"held-delta")?.context("initial snapshot absent")?;
         let session=Arc::new(Mutex::new(Session::open(&config,password,None)?));
@@ -264,7 +264,7 @@ mod tests {
         let unavailable=fs::OpenOptions::new().read(true).share_mode(0).open(root.join("a-held"))?;
         let paths=BTreeMap::from([("a-held".into(),false),("z-healthy".into(),false)]);
         let error=backup_changed(&w,&config,"held-delta",session.clone(),&first.id,&paths).err().context("incomplete source snapshot must not publish")?;
-        ensure!(crate::upload_source::is_deferred(error.as_ref()),"native source wait was converted to hard error: {error:#}");
+        ensure!(cloudsync_base::upload_source::is_deferred(error.as_ref()),"native source wait was converted to hard error: {error:#}");
         let next=Session::reopen(&session,&config,None)?;
         assert_eq!(next.latest("held-delta")?.as_deref(),Some(first.id.as_str()));
         assert_eq!(next.read_range(&first.id,"workspace/a-held",0,5)?,b"old a");
@@ -281,7 +281,7 @@ mod tests {
     fn incremental_archive_preserves_version_one_repository_format(){
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");let state=temp.path().join("state");
         fs::create_dir(&root).unwrap();fs::write(root.join("a"),b"before").unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="version-one-test";
         let initialized=std::process::Command::new("restic").args(["-r",config.options["root"].as_str(),"init","--repository-version","1"]).env("RESTIC_PASSWORD",password).output().unwrap();
         assert!(initialized.status.success(),"{}",String::from_utf8_lossy(&initialized.stderr));

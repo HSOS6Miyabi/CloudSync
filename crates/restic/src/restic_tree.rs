@@ -75,14 +75,15 @@ impl<'a> TreeWriter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use super::*;
-    use crate::{remote_store::Config,restic};
+    use cloudsync_store::remote_store::Config;
+    use crate::restic;
     use std::{collections::BTreeMap,fs};
     #[test]
     fn tree_packs_are_readable_by_the_repository_engine() {
         let temp=tempfile::tempdir().unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         restic::init(&config,"tree-pack-test").unwrap();
         let session=restic::Session::open(&config,"tree-pack-test",None).unwrap();
         let store=config.open().unwrap();

@@ -1,4 +1,4 @@
-use crate::remote_store::OpenStore;
+use cloudsync_store::remote_store::OpenStore;
 use super::*;
 use super::backup_binding::{Binding as BackupBinding, Decision as BackupDecision, Ledger as BackupLedger, VerifiedRepository as BackupVerified};
 fn freeze_backup_scope(config:&Config)->Result<Option<(Config,String)>>{
@@ -41,7 +41,7 @@ pub(super) fn backup_identity_read(config:&Config,store:&Store,password:&str)->R
     Ok(authenticated_repository_info(config,store,password)?.repository)
 }
 #[derive(Serialize)]
-pub struct BackupProfileIdentity{repository:String,destination:String,trust:String,version:u32,compression:Option<i32>,repository_format:crate::remote_store::ResticRepositoryFormat}
+pub struct BackupProfileIdentity{repository:String,destination:String,trust:String,version:u32,compression:Option<i32>,repository_format:cloudsync_store::remote_store::ResticRepositoryFormat}
 pub fn backup_profile_inspect(config:&Config,password:&str)->Result<BackupProfileIdentity>{
     require_restic_password(config,password)?;
     let (scoped,destination)=freeze_backup_scope(config)?.context("TLS backup binding supports HTTPS WebDAV and FTPS only")?;
@@ -135,7 +135,7 @@ pub(super) fn checked_session_store(config:&Config,session:&SharedSession)->Resu
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn fixture()->Config{Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([
+    fn fixture()->Config{Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([
       ("endpoint".into(),"https://127.0.0.1:1/dav".into()),("root".into(),"/fixture".into()),
       ("username".into(),"fixture".into()),("password".into(),"synthetic".into()),
       ("tls_ca_file".into(),"synthetic-first-path".into())
