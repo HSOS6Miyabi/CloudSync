@@ -260,6 +260,7 @@ pub struct HistoryVersionRow {
 pub struct HistoryVersionPage {
  pub rows:Vec<HistoryVersionRow>,pub next_cursor:Option<String>,
  pub complete_owned_inventory:bool,
+ pub inventory_digest:String,
 }
 impl HistoryInventory {
  // from_complete_observation sorts by (logical ID, timestamp) and
@@ -315,7 +316,7 @@ impl HistoryInventory {
    }
    bytes+=extent;rows.push(row);
   }
-  Ok(HistoryVersionPage{rows,next_cursor,complete_owned_inventory:true})
+  Ok(HistoryVersionPage{rows,next_cursor,complete_owned_inventory:true,inventory_digest:digest})
  }
  /// Exact metadata preview of a previously listed version under the same
  /// logical file. Never follows a raw provider locator or reads payload.

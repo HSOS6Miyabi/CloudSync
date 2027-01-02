@@ -780,7 +780,7 @@ pub(crate) fn observe_owned_history_versions(command:&PolicyEditCommand,scope:[u
   }
   PolicyEditWire::History{request:HistoryEditWire::PreviewVersion{logical_id,version_token}}=>{
    let row=inventory.preview_version(parse(logical_id)?,version_token)?;
-   serde_json::json!({"version":row,"complete_owned_inventory":true,"content_preview_available":false})
+   serde_json::json!({"version":row,"complete_owned_inventory":true,"content_preview_available":false,"inventory_digest":inventory.purge_preview()?.digest})
   }
   _=>anyhow::bail!("history version observation command differs"),
  };
@@ -789,6 +789,24 @@ pub(crate) fn observe_owned_history_versions(command:&PolicyEditCommand,scope:[u
  reply.insert("expected_revision".into(),command.expected_revision.into());
  reply.insert("expected_split_revision".into(),command.expected_split_revision.into());
  Ok(result)
+}
+/// Read-only ordinary history route correlation, not an operation capability.
+ /// Actual owner derives this from its positive native root/receipt and full
+ /// current authenticated config/owner/revision stamp. No provider locator or
+ /// credential is returned. A new scope or policy invalidates UI selection.
+pub(crate) fn ordinary_history_metadata_subject(scope:[u8;32],owner:[u8;32],
+ root:&crate::remote_history_journal::ScopeProof,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp)->Result<String>{
+ ensure!(scope!=[0;32]&&owner!=[0;32]&&stamp.control_generation>0&&stamp.policy_revision>0&&stamp.readiness!=[0;32]
+  &&stamp.actual_config_owner_seal!=[0;32],"ordinary history metadata owner unavailable");
+ Ok(blake3::hash(&serde_json::to_vec(&("CS/ordinary-history-metadata-owner/v1",scope,owner,root,stamp))?).to_hex().to_string())
+}
+pub(crate) fn decorate_ordinary_history_metadata(snapshot:&mut serde_json::Value,subject:&str)->Result<()>{
+ ensure!(crate::model::valid_hash(subject)&&subject.bytes().any(|b|b!=b'0')&&snapshot.is_object(),"ordinary history metadata correlation unavailable");
+ snapshot["ordinary_history_metadata_supported"]=serde_json::json!(true);
+ snapshot["ordinary_history_metadata_binding"]=serde_json::json!(subject);
+ snapshot["ordinary_history_metadata_origin"]=serde_json::json!("cloudsync_owned_archive");
+ snapshot["ordinary_history_metadata_readonly"]=serde_json::json!(true);
+ Ok(())
 }
 /// Only actual complete owned archived-version inventory, never current
 /// objects, native provider versions or recycled groups.
