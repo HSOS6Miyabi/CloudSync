@@ -1533,6 +1533,8 @@ struct PackJournalIntent {
     reference_schema:Option<u32>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     reference_unlist:Option<ReferenceUnlistIntent>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    reference_replace:Option<ReferenceReplaceIntent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1840,8 +1842,38 @@ impl ReferenceUnlistIntent{
     }
 }
 pub(crate) enum ReferenceMetadataRecovery{NoPending,Settled(Head),NeverCommitted,Hold(PackReopenStatus)}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReferenceReplaceIntent{
+    logical_id:String,prior_revision:u64,relative:String,prior_b3:String,prior_projection_b3:String,
+    source_identity_digest:String,new_revision:u64,new_b3:String,new_bytes:u64,capture_history:bool,
+}
+impl ReferenceReplaceIntent{
+    pub(crate) fn logical_id(&self)->&str{&self.logical_id}
+    pub(crate) fn relative(&self)->&str{&self.relative}
+    pub(crate) fn prior_revision(&self)->u64{self.prior_revision}
+    pub(crate) fn prior_b3(&self)->&str{&self.prior_b3}
+    pub(crate) fn prior_projection_b3(&self)->&str{&self.prior_projection_b3}
+    pub(crate) fn source_identity_digest(&self)->&str{&self.source_identity_digest}
+    pub(crate) fn new_revision(&self)->u64{self.new_revision}
+    pub(crate) fn new_b3(&self)->&str{&self.new_b3}
+    pub(crate) fn new_bytes(&self)->u64{self.new_bytes}
+    pub(crate) fn projection_receipt(&self,head:&Head)->Result<String>{
+        ensure!(head.valid(),"reference replacement terminal head invalid");
+        Ok(hash_bytes(&serde_json::to_vec(&("CS/Pack/reference-replacement-projection/v1",self,head))?))
+    }
+    fn plan(&self,prior:&immutable_pack::reference_lifecycle::ReferenceManifest,entry:&Entry,pack:&PackInfo)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
+        use immutable_pack::reference_lifecycle::{PackedCurrentManagement,ReferenceClass,MemberReference};
+        ensure!(valid_hex64(&self.prior_projection_b3)&&self.prior_projection_b3!="0".repeat(64)&&valid_hex64(&self.source_identity_digest)&&self.source_identity_digest!="0".repeat(64)&&self.prior_revision.checked_add(1)==Some(self.new_revision)&&self.new_b3!=self.prior_b3&&self.new_bytes>0,"reference replacement exact source/projection plan invalid");
+        let(old,_)=prior.catalog().select(&self.logical_id,self.prior_revision,&prior.manifest().packs)?;
+        ensure!(old.class==ReferenceClass::Live&&old.relative==self.relative&&old.member.identity.plain_digest==self.prior_b3&&entry.identity.logical_id==self.logical_id&&entry.identity.logical_revision==self.new_revision&&entry.identity.plain_digest==self.new_b3&&entry.identity.plain_len==self.new_bytes&&entry.identity.directory_id==old.member.identity.directory_id&&entry.placement==old.member.placement,"reference replacement exact stable member predecessor/result differs");
+        let new_live=MemberReference{relative:self.relative.clone(),member:entry.clone(),class:ReferenceClass::Live};
+        prior.plan_current_replace(PackedCurrentManagement::Owned{capture_history:self.capture_history,recycle:false},prior.catalog().generation(),&self.logical_id,self.prior_revision,&new_live,pack)
+    }
+}
+enum ReferenceSuccessorAction{Unlist(ReferenceUnlistIntent),Replace(ReferenceReplaceIntent)}
 struct ReferenceMetadataSuccessor{
-    unlist:ReferenceUnlistIntent,
+    action:ReferenceSuccessorAction,
     prior:immutable_pack::reference_lifecycle::ReferenceManifest,
     next:immutable_pack::reference_lifecycle::ReferenceManifest,
 }
@@ -2398,7 +2430,7 @@ impl DirectS3DataPackSession {
         self.verify_active()?;
         if !self.active_intent_path().exists(){return Ok(ReferenceMetadataRecovery::NoPending)}
         let(intent,_)=read_json_bounded::<PackJournalIntent>(&self.active_intent_path(),S3_PREVIEW_MANIFEST_MAX)?;
-        ensure!(intent.reference_schema==Some(2)&&intent.expected_predecessor.is_some()&&intent.packs.is_empty()&&intent.entries.is_empty(),"not an owned reference metadata successor intent");
+        ensure!(intent.reference_schema==Some(2)&&intent.expected_predecessor.is_some()&&intent.packs.is_empty()&&intent.entries.is_empty()&&intent.reference_replace.is_none(),"not an owned reference metadata successor intent");
         let action=intent.reference_unlist.as_ref().context("reference metadata intent missing exact unlist")?;
         let status=self.reopen_inspect_and_confirm(codec)?;
         if let PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending{confirmed_head,pack_etags,..}=&status{
@@ -2673,7 +2705,7 @@ impl DirectS3DataPackSession {
             reference_successor:None,reference_paths:mutation.reference_schema.map(|_|id_to_path),
             stages: qualified_stages, entries: qualified_entries, moved: Vec::new(),
             dropped: BTreeSet::new(), held_singleton_paths,
-        }, codec, fault, mutation, committed_entries, source_fence, &mut || Ok(()),None)
+        }, codec, fault, mutation, committed_entries, source_fence, &mut || Ok(()),None,None)
     }
 
     /// Publishes a generation without these records, given as logical ID to
@@ -2718,7 +2750,7 @@ impl DirectS3DataPackSession {
         }
         Ok(Some(self.commit_generation(Some(prior), GenerationChange {
             reference_successor:None,reference_paths:None, stages: Vec::new(), entries: Vec::new(), moved: Vec::new(), dropped, held_singleton_paths: Vec::new(),
-        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), Some(source_fence), &mut || settle(&gone),None)?))
+        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), Some(source_fence), &mut || settle(&gone),None,None)?))
     }
 
     /// Actual native-selected packed current unlist. Existing owner supplies
@@ -2744,8 +2776,37 @@ impl DirectS3DataPackSession {
         let mut mutation=P6Mutation::legacy();
         mutation.reference_schema=Some(2);
         self.commit_generation(Some((head,wire)),GenerationChange{
-            reference_successor:Some(ReferenceMetadataSuccessor{unlist,prior,next}),reference_paths:None,stages:Vec::new(),entries:Vec::new(),moved:Vec::new(),dropped:BTreeSet::new(),held_singleton_paths:Vec::new(),
-        },codec,fault,&mut mutation,&mut BTreeMap::new(),Some(source_fence),&mut ||Ok(()),Some(settle))
+            reference_successor:Some(ReferenceMetadataSuccessor{action:ReferenceSuccessorAction::Unlist(unlist),prior,next}),reference_paths:None,stages:Vec::new(),entries:Vec::new(),moved:Vec::new(),dropped:BTreeSet::new(),held_singleton_paths:Vec::new(),
+        },codec,fault,&mut mutation,&mut BTreeMap::new(),Some(source_fence),&mut ||Ok(()),Some(settle),None)
+    }
+
+    /// A single changed, already-packed stable logical file. No fresh
+    /// singleton allocation, no old payload read or pack rewrite.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_reference_current_replacement(&self,
+        history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+        logical_id:&str,prior_revision:u64,relative:&str,prior_b3:&str,prior_projection_b3:&str,
+        source_identity_digest:&str,new_b3:&str,policy_revision:u64,desired:Format,encrypted:bool,key_version:Option<u32>,
+        level:u32,target:usize,plain:&[u8],codec:&impl RecordCodec,fault:PackFaultBoundary,source_fence:&dyn Fn()->Result<()>,
+        settle:&mut dyn FnMut(&ReferenceReplaceIntent,&Head,&Entry,&str)->Result<()>,
+    )->Result<PackPublishOutcome>{
+        use immutable_pack::reference_lifecycle::{PackedCurrentManagement,packed_current_management};
+        ensure!(!self.v2_only,"fixture V2 Pack cannot enter legacy successor owner");
+        self.verify_active()?;
+        ensure!(!self.active_intent_path().exists(),"unresolved Pack reference intent; HOLD before replacement");
+        source_fence()?;
+        let mode=packed_current_management(history,recycle)?;
+        let(head,wire)=self.observe_remote_head_readonly()?.context("Pack reference current head absent")?;
+        let prior=self.read_reference_manifest_for_head(&head,&wire,codec)?;
+        let prepared=prior.prepare_current_replacement(mode,prior.catalog().generation(),logical_id,prior_revision,relative,prior_b3,new_b3,policy_revision,desired,encrypted,key_version,level,target,plain,codec)?;
+        let(stage,live,next)=prepared.into_parts();
+        let action=ReferenceReplaceIntent{logical_id:logical_id.into(),prior_revision,relative:relative.into(),prior_b3:prior_b3.into(),prior_projection_b3:prior_projection_b3.into(),source_identity_digest:source_identity_digest.into(),new_revision:live.member.identity.logical_revision,new_b3:new_b3.into(),new_bytes:live.member.identity.plain_len,capture_history:matches!(mode,PackedCurrentManagement::Owned{capture_history:true,..})};
+        ensure!(action.plan(&prior,&live.member,stage.info())?==next,"reference replacement prepared successor differs");
+        source_fence()?;
+        let mut mutation=P6Mutation::legacy();mutation.reference_schema=Some(2);
+        self.commit_generation(Some((head,wire)),GenerationChange{
+            reference_successor:Some(ReferenceMetadataSuccessor{action:ReferenceSuccessorAction::Replace(action),prior,next}),reference_paths:None,stages:vec![stage],entries:vec![live.member],moved:Vec::new(),dropped:BTreeSet::new(),held_singleton_paths:Vec::new(),
+        },codec,fault,&mut mutation,&mut BTreeMap::new(),Some(source_fence),&mut ||Ok(()),None,Some(settle))
     }
 
     /// Merges small packs of one directory, or of small sibling directories if
@@ -2815,7 +2876,7 @@ impl DirectS3DataPackSession {
         }
         Ok(Some(self.commit_generation(Some(prior.clone()), GenerationChange {
             reference_successor:None,reference_paths:None, stages, entries: Vec::new(), moved, dropped: BTreeSet::new(), held_singleton_paths: Vec::new(),
-        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence, &mut || Ok(()),None)?))
+        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence, &mut || Ok(()),None,None)?))
     }
 
     /// Stored records of one pack, in offset order, with one range per run.
@@ -2862,6 +2923,7 @@ impl DirectS3DataPackSession {
         source_fence: Option<&dyn Fn() -> Result<()>>,
         settle: &mut dyn FnMut() -> Result<()>,
         reference_settle:Option<&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>>,
+        replacement_settle:Option<&mut dyn FnMut(&ReferenceReplaceIntent,&Head,&Entry,&str)->Result<()>>,
     ) -> Result<PackPublishOutcome> {
         let GenerationChange {
             reference_successor,reference_paths, stages: qualified_stages, entries: qualified_entries, moved, dropped, held_singleton_paths,
@@ -2918,9 +2980,19 @@ impl DirectS3DataPackSession {
                 "a pack merge must keep the exact stored record");
         }
         let manifest=if let Some(successor)=&reference_successor{
-            ensure!(mutation.reference_schema==Some(2)&&!mutation.is_v2()&&!self.v2_only&&prior_head.is_some()&&reference_paths.is_none()&&qualified_stages.is_empty()&&qualified_entries.is_empty()&&moved.is_empty()&&dropped.is_empty()&&held_singleton_paths.is_empty(),"reference metadata successor cannot create or relocate payload");
-            ensure!(prior_manifest.generation.checked_add(1)==Some(successor.next.manifest().generation)&&successor.next.manifest().packs.iter().all(|(id,p)|prior_manifest.packs.get(id)==Some(p)),"reference metadata successor extent or generation differs");
-            ensure!(successor.unlist.plan(&successor.prior)?==successor.next,"reference successor exact unlist drift");
+            ensure!(mutation.reference_schema==Some(2)&&!mutation.is_v2()&&!self.v2_only&&prior_head.is_some()&&reference_paths.is_none()&&moved.is_empty()&&dropped.is_empty()&&held_singleton_paths.is_empty(),"reference successor cannot relocate or mix payload");
+            ensure!(prior_manifest.generation.checked_add(1)==Some(successor.next.manifest().generation),"reference successor generation differs");
+            match &successor.action{
+                ReferenceSuccessorAction::Unlist(action)=>{
+                    ensure!(qualified_stages.is_empty()&&qualified_entries.is_empty()&&successor.next.manifest().packs.iter().all(|(id,p)|prior_manifest.packs.get(id)==Some(p)),"reference metadata successor cannot create payload");
+                    ensure!(action.plan(&successor.prior)?==successor.next,"reference successor exact unlist drift");
+                },
+                ReferenceSuccessorAction::Replace(action)=>{
+                    ensure!(qualified_stages.len()==1&&qualified_entries.len()==1,"reference replacement requires exactly one new bounded member");
+                    let pack=qualified_stages[0].info();let entry=&qualified_entries[0];
+                    ensure!(!prior_manifest.packs.contains_key(&pack.id)&&successor.next.manifest().packs.iter().all(|(id,p)|prior_manifest.packs.get(id)==Some(p)||id==&pack.id&&p==pack)&&action.plan(&successor.prior,entry,pack)?==successor.next,"reference singleton replacement closure differs");
+                },
+            }
             successor.next.validate()?;
             successor.next.manifest().clone()
         }else{
@@ -2939,7 +3011,8 @@ impl DirectS3DataPackSession {
         };
         all_pack_etags.retain(|id,_|manifest.packs.contains_key(id));
         immutable_pack::validate_manifest(&manifest)?;
-        let reference_unlist=reference_successor.as_ref().map(|s|s.unlist.clone());
+        let reference_unlist=reference_successor.as_ref().and_then(|s|match &s.action{ReferenceSuccessorAction::Unlist(v)=>Some(v.clone()),_=>None});
+        let reference_replace=reference_successor.as_ref().and_then(|s|match &s.action{ReferenceSuccessorAction::Replace(v)=>Some(v.clone()),_=>None});
         let reference=match (mutation.reference_schema,reference_paths,reference_successor){
             (None,None,None)=>None,
             (Some(2),None,Some(successor))=>Some(successor.next),
@@ -3020,7 +3093,7 @@ impl DirectS3DataPackSession {
             sealed_manifest_bytes: sealed_manifest.len() as u64,
             held_singleton_paths: held_singleton_paths.clone(),
             reference_schema:mutation.reference_schema,
-            reference_unlist,
+            reference_unlist,reference_replace,
         };
         #[cfg(windows)]
         let allow_probe=self.active.is_none()&&!self.v2_only&&!mutation.is_v2();
@@ -3290,9 +3363,14 @@ impl DirectS3DataPackSession {
         baseline.head = confirmed_head.clone();
         baseline.pack_etags = all_pack_etags.clone();
         baseline.check_size()?;
-        match (intent.reference_unlist.as_ref(),reference_settle){
-            (None,None)=>settle()?,
-            (Some(action),Some(project))=>project(action,&confirmed_head)?,
+        match (intent.reference_unlist.as_ref(),intent.reference_replace.as_ref(),reference_settle,replacement_settle){
+            (None,None,None,None)=>settle()?,
+            (Some(action),None,Some(project),None)=>project(action,&confirmed_head)?,
+            (None,Some(action),None,Some(project))=>{
+                let entry=qualified_entries.first().context("reference replacement terminal entry absent")?;
+                let etag=all_pack_etags.get(&entry.pack_id).context("reference replacement terminal Pack ETag absent")?;
+                project(action,&confirmed_head,entry,etag)?;
+            },
             _=>bail!("reference Pack terminal projection callback differs from durable intent"),
         }
         let baseline_digest = if mutation.is_v2() {
