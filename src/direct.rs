@@ -636,8 +636,9 @@ impl Direct{
         if self.s3_processor_route.is_some() {
             // The registered explicit Pack runtime retains its actual config
             // for read-only owner observation, not ordinary mutation policy.
+            // Active history or recycling is still refused, by the pass itself.
             #[cfg(windows)]
-            if self.registered_family.is_some(){self.admitted_config=Some(config.clone());}
+            if self.registered_family.is_some(){self.admitted_config=Some(config.clone());self.refresh_management_request()?;}
             return Ok(());
         }
         self.transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
