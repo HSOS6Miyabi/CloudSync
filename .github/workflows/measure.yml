@@ -5,7 +5,7 @@ on:
     inputs:
       what:
         type: choice
-        options: [wps, client]
+        options: [wps, client, storage]
       short:
         description: only the files on demand named here and the desktop
         default: ''
@@ -122,3 +122,22 @@ jobs:
       - if: ${{ !cancelled() }}
         run: |
           cargo test --locked -p cloudsync-engine --lib -- legacy_client_replacement index:: storage::
+  # The first test of a process is the one whose files belonged to Administrators.
+  storage:
+    if: inputs.what == 'storage'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - id: compile
+        run: cargo test --locked -p cloudsync --test storage --no-run
+      - run: cargo test --locked -p cloudsync --test storage -- --exact history_restore_and_quotas
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync --test storage -- --exact historical_restore_ack_replay_preserves_renamed_deleted_and_recreated_destination
