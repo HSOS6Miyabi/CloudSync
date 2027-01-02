@@ -87,7 +87,10 @@
  #[derive(Clone,Debug,Serialize,Deserialize)]struct HistoryMovePlan{version:u8,phase:HistoryMovePhase,old_full_id:String,stage_full_id:Option<String>,history_parent_id:String,history_parent_acl:String,workspace_parent_acl:String,acl:security::HistoryAclTransition}
  struct IndexDb{root:PathBuf,root_id:String,history_id:String,db:Connection,_lock:std::fs::File,scope_epoch:Option<[u8;16]>}
  #[cfg_attr(test,derive(Clone))]
- #[derive(Default,Debug,Serialize)]pub struct SyncReport{pub uploaded:usize,pub downloaded:usize,pub local_updates:usize,pub adopted:usize,pub local_directories:usize,pub remote_directories:usize,pub conflicts:Vec<String>,pub deferred:Vec<String>,pub conflict_proposals:BTreeMap<String,String>}
+ #[derive(Default,Debug,Serialize)]pub struct SyncReport{pub uploaded:usize,pub downloaded:usize,pub local_updates:usize,pub adopted:usize,pub local_directories:usize,pub remote_directories:usize,pub conflicts:Vec<String>,pub deferred:Vec<String>,pub conflict_proposals:BTreeMap<String,String>,
+  /// Files whose content the repository could not give out, each with its reason.
+  /// Neither side of such a file was changed; its baseline stays as it was.
+  pub unreadable:BTreeMap<String,String>}
  fn key(p:&str)->String{p.to_lowercase()}
  fn require_ack_identity(expected_id:&str,expected_acl:&str,actual_id:&str,actual_acl:&str)->Result<()>{
   ensure!(actual_id==expected_id&&actual_acl==expected_acl,"published ACL identity changed");Ok(())
@@ -377,6 +380,17 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
       ensure!(value.len==new.size&&blake3::Hash::from_bytes(value.blake3).to_hex().as_str()==new.digest,"remote file changed before replacement");Ok(())
     })
    }
+  /// Why the repository cannot give out the current content of a file; `None` when it
+  /// can and the obstacle is therefore local. Only asked after a failed download.
+  fn repository_read_error(&self,f:&crate::local_managed_repository::CatalogFileInfo)->Option<String>{
+   let p=&self.profile;
+   let read=||{
+    let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+    let v=object.read_current_into(&f.id,&f.path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),&mut std::io::sink())?;
+    ensure!(v.len==f.size&&blake3::Hash::from_bytes(v.blake3).to_hex().as_str()==f.digest,"repository content differs from its catalog");Ok(())
+   };
+   read().err().map(|e|format!("{e:#}"))
+  }
   fn inherited_paths(&self,_db:&IndexDb,r:&Pending)->Result<(PathBuf,PathBuf,PathBuf)>{self.authority.work_ok()?;ensure!(valid_path(&r.path)&&!reserved(&r.path),"unsafe replacement path");let parts:Vec<_>=r.path.split('/').collect();let mut dest=self.profile.workspace.clone();for part in &parts[..parts.len()-1]{dest.push(part);security::ordinary(&dest,true)?;safe_workspace_canonical(&self.authority,&dest)?;}dest.push(parts.last().context("replacement leaf")?);let parent=dest.parent().context("replacement parent")?;let a=r.acl.as_ref().context("missing ACL transaction")?;ensure!(a.same_parent,"older ACL transaction retained for explicit recovery");ensure!(security::identity(parent,true)?==a.parent_id,"replacement parent changed");let stage=parent.join(format!(".cloudsync-managed-stage-{}.tmp",r.op));let quarantine=parent.join(format!(".cloudsync-managed-quarantine-{}.tmp",r.op));Ok((dest,stage,quarantine))}
   fn locked_digest(f:&mut std::fs::File,max:u64)->Result<Identity>{use std::io::{Seek,SeekFrom};f.seek(SeekFrom::Start(0))?;let mut h=blake3::Hasher::new();let mut n=0;let mut buf=[0u8;65536];loop{let k=f.read(&mut buf)?;if k==0{break}n+=k as u64;ensure!(n<=max,"locked size bound");h.update(&buf[..k]);}Ok(Identity{digest:h.finalize().to_hex().to_string(),size:n})}
   fn lock_history(&self,db:&IndexDb,r:&Pending)->Result<std::fs::File>{use std::io::{Seek,SeekFrom};db.check_history_dirs()?;let mut file=security::private_archive_locked(&db.archive(r))?;db.check_history_dirs()?;ensure!(Self::locked_digest(&mut file,r.before.size)?==r.before.identity(),"history integrity mismatch");file.seek(SeekFrom::Start(0))?;Ok(file)}
@@ -1142,7 +1156,8 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     match ordinary_reconcile::plan(base.as_ref(),&local,&remote,&deletes){
      Plan::Adopt(_)=>{if self.finish_sync(&mut db,canonical)?{report.adopted+=1}else{report.deferred.push(path.clone())}},
      Plan::Copy{from:Side::Local,content,..}=>{let logical_id=f.as_ref().map(|f|f.id.clone()).map_or_else(random_id,Ok)?;let (recipe,_)=self.active_write_recipe(canonical,&logical_id)?;let r=Upload{path:canonical.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,canonical,false)?),recipe:Some(recipe)};db.save_upload(&r)?;if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(path.clone());}},
-     Plan::Copy{from:Side::Remote,expected:None,..}=>{match self.execute(Action::Get{path:canonical.to_owned()}){Ok(_)=>{if self.finish_sync(&mut db,canonical)?{report.downloaded+=1}else{report.deferred.push(path.clone())}},Err(_)=>report.conflicts.push(path.clone())}},
+     Plan::Copy{from:Side::Remote,expected:None,..}=>{match self.execute(Action::Get{path:canonical.to_owned()}){Ok(_)=>{if self.finish_sync(&mut db,canonical)?{report.downloaded+=1}else{report.deferred.push(path.clone())}},Err(_)=>match f.as_ref().and_then(|f|self.repository_read_error(f)){
+       Some(reason)=>{report.unreadable.insert(path.clone(),reason);},None=>report.conflicts.push(path.clone())}}},
      Plan::Copy{from:Side::Remote,expected:Some(old),content}=>{if let Some(f)=f.as_ref(){let replacement=self.remote_replace(&mut db,canonical,&old,&content,&f.id);
       #[cfg(test)]
       if FIXTURE_POST_RENAME_UNKNOWN.with(|slot|slot.borrow().as_ref().is_some_and(|(armed,_)|armed==canonical)){
@@ -1154,7 +1169,10 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
         Ok(true)=>anyhow::bail!("fixture replacement completed without requested rename"),
        }
       }
-      match replacement{Ok(true)=>report.local_updates+=1,Ok(false)=>report.conflicts.push(path.clone()),Err(_)=>report.deferred.push(path.clone())}}else{report.deferred.push(path.clone())}},
+      match replacement{Ok(true)=>report.local_updates+=1,Ok(false)=>report.conflicts.push(path.clone()),
+       // An open document is refused before the repository is read: no second read for it.
+       Err(e)=>match if cloudsync_base::upload_source::is_deferred(e.as_ref()){None}else{self.repository_read_error(f)}{
+        Some(reason)=>{report.unreadable.insert(path.clone(),reason);},None=>report.deferred.push(path.clone())}}}else{report.deferred.push(path.clone())}},
      Plan::Conflict=>report.conflicts.push(path.clone()),Plan::Deferred|Plan::Delete{..}=>report.deferred.push(path.clone()),
     }
    }

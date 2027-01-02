@@ -1275,7 +1275,7 @@ mod tests {
         eprintln!("legacy raw Local overwrite flag: old_bytes={n} old_hold=true old_native_acl_b3=true fresh_bytes={n} final_native_receipt=true samples={samples} peak_owned_stage_bytes={peak}");
         Ok(())
     }
-    #[cfg(windows)]
+    #[cfg(all(windows,debug_assertions))]
     #[tokio::test(flavor="multi_thread")]
     async fn legacy_raw_local_overwrite_flag_alias_race_and_disk_faults_preserve_ownership()->Result<()>{
         use cloudsync_transfer_io::fault::{arm,Fault};

@@ -859,8 +859,12 @@ impl RcloneObjectMetadata {
     /// never silently select an MD5 compatibility decoder. This is merely
     /// format admission; the actual logical bytes must still be verified.
     /// Call before any body read or private final-stage creation.
+    ///
+    /// Builds up to 0.1.4 stored only an MD5 here. Such a sidecar is readable when
+    /// the caller has the BLAKE3 of the content from its authenticated record: that
+    /// one proves every byte, and the MD5 is neither computed nor trusted.
     pub fn require_native_blake3(&self,expected:Option<&[u8;32]>)->Result<()>{
-        ensure!(self.md5.is_none()&&self.blake3.is_some(),
+        ensure!(expected.is_some()||(self.md5.is_none()&&self.blake3.is_some()),
             "historical rclone MD5 sidecar requires explicit checksum compatibility");
         self.validate_digest(expected)
     }
@@ -2433,7 +2437,8 @@ fn decode_rclone_pair_private_stage_inner<R:Read+std::io::Seek>(data_name:&str,m
  if blake3_only{meta.require_native_blake3(Some(&expected.blake3))?;}else{meta.validate_digest(Some(&expected.blake3))?;}
  let stored=data.seek(SeekFrom::End(0))?;ensure!(stored<=limits.max_stored,"stored object exceeds caller limit");data.seek(SeekFrom::Start(0))?;
  let stage=tempfile::NamedTempFile::new_in(stage_dir)?;
- let mut out=StageDigest::new(payload::Writer::new(stage.as_file(), 0)?,expected.len,meta.md5.as_deref().unwrap_or_default());
+ let md5=if blake3_only{""}else{meta.md5.as_deref().unwrap_or_default()};
+ let mut out=StageDigest::new(payload::Writer::new(stage.as_file(), 0)?,expected.len,md5);
  match meta.mode{
   RCLONE_COMPRESS_MODE_UNCOMPRESSED=>{ensure!(data_name.ends_with(".bin")&&stored==expected.len,"raw pair name/size mismatch");std::io::copy(&mut data,&mut out)?;}
   RCLONE_COMPRESS_MODE_GZIP=>{

@@ -58,7 +58,7 @@ impl ChainScope{
             split.threshold_bytes==split.part_bytes,"V4 chain fixed portable route");
         self.transform.clone().validate()?;
         ensure!(self.transform.compression_level==6&&self.transform.key_version==self.transform.encrypt.then_some(1)&&
-            self.transform.encrypt==self.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_native_tag)&&
+            self.transform.encrypt==self.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_stored_tag)&&
             (self.transform.encrypt||self.content_key_tag.is_none()),"V4 chain key tag association");
         Ok(())
     }
@@ -1292,7 +1292,8 @@ mod tests{
         let content=ContentKeyMaterial::new(1,&crypt)?;
         scope.transform=CombinedTransformSpec::crypt_only(1);
         scope.content_key_tag=Some(content.key_tag().to_owned());scope.check()?;
-        scope.content_key_tag=Some(digest(123));assert!(scope.check().is_err());
+        // The mark of older builds: readable, and the session refuses every writing command.
+        scope.content_key_tag=Some(digest(123));scope.check()?;
         scope.content_key_tag=Some(format!("keyed_b3_v9:{}",digest(123)));assert!(scope.check().is_err());
         scope.content_key_tag=Some(format!("keyed_b3_v1:{}","0".repeat(64)));assert!(scope.check().is_err());
         scope.content_key_tag=None;assert!(scope.check().is_err());

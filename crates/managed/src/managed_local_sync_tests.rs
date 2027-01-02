@@ -718,6 +718,32 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
 }
 
 fn own_inventory(dir:&Path)->Vec<(String,String)>{let mut out=vec![];for e in fs::read_dir(dir).unwrap(){let e=e.unwrap();let p=e.path();if p.is_dir(){out.extend(own_inventory(&p));}else{out.push((p.to_string_lossy().into_owned(),blake3::hash(&fs::read(p).unwrap()).to_hex().to_string()));}}out.sort();out}
+#[test]fn a_file_the_repository_cannot_give_out_is_named_and_changes_nothing(){
+ let r=fixture_root(true);worker(&r,"init-a");let (wa,wb)=(r.join("workspace-a"),r.join("workspace-b"));let objects=r.join("repo/logical");
+ let fresh=|before:&[(String,String)]|{let mut new:Vec<_>=own_inventory(&objects).into_iter().filter(|x|!before.contains(x)).map(|x|PathBuf::from(x.0)).collect();
+  new.sort_by_key(|p|std::cmp::Reverse(fs::metadata(p).unwrap().len()));new.remove(0)};
+ // Changes the largest stored object of the newest file and returns its bytes.
+ let damage=|p:&Path|{let good=fs::read(p).unwrap();let mut bad=good.clone();let at=bad.len()/2;bad[at]^=1;fs::write(p,bad).unwrap();good};
+ let unreadable=|v:&serde_json::Value|v["unreadable"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+ write_owned(wa.join("good.txt"),b"readable content").unwrap();worker(&r,"sync-a");
+ let before=own_inventory(&objects);let first=bytes("first version",64*1024);write_owned(wa.join("lost.txt"),&first).unwrap();worker(&r,"sync-a");
+ let object=fresh(&before);let good=damage(&object);worker(&r,"attach-b");
+ let repo=own_inventory(&r.join("repo"));
+ for downloaded in [1,0]{
+  let pass=worker(&r,"sync-b");assert_eq!(unreadable(&pass),["lost.txt"]);assert_eq!(pass["conflicts"],serde_json::json!([]));assert_eq!(pass["downloaded"],downloaded);
+  assert!(!wb.join("lost.txt").exists());assert_eq!(own_inventory(&r.join("repo")),repo);
+ }
+ assert_eq!(fs::read(wb.join("good.txt")).unwrap(),b"readable content");
+ fs::write(&object,good).unwrap();assert_eq!(worker(&r,"sync-b")["downloaded"],1);assert_eq!(fs::read(wb.join("lost.txt")).unwrap(),first);
+ // A newer version that cannot be read leaves the local file, and neither its
+ // later absence nor another pass reaches the repository.
+ let before=own_inventory(&objects);write_owned(wa.join("lost.txt"),bytes("second version",64*1024+1)).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ damage(&fresh(&before));let repo=own_inventory(&r.join("repo"));
+ let pass=worker(&r,"sync-b");assert_eq!(unreadable(&pass),["lost.txt"]);assert_eq!(pass["deferred"],serde_json::json!([]));assert_eq!(fs::read(wb.join("lost.txt")).unwrap(),first);
+ fs::remove_file(wb.join("lost.txt")).unwrap();let pass=worker(&r,"sync-b");assert_eq!(pass["uploaded"],0);assert_eq!(own_inventory(&r.join("repo")),repo);
+ assert!(worker(&r,"list-a")["files"].as_array().unwrap().iter().any(|f|f["path"]=="lost.txt"));
+}
+
 #[test]fn managed_sync_unknown_and_excluded_outbox_survives_reopen_once(){
  let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();
  let first=bytes("old retained",32768+17);let newer=bytes("new held",32768+29);write_owned(&a,&first).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);assert_eq!(fs::read(&b).unwrap(),first);

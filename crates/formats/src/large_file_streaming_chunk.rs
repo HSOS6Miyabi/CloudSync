@@ -449,6 +449,20 @@ impl<'a> ContentKeyMaterial<'a> {
         tag.strip_prefix("keyed_b3_v1:").is_some_and(|id|cloudsync_base::model::valid_hash(id)&&id.bytes().any(|b|b!=b'0'))
     }
     #[doc(hidden)] pub fn key_tag(&self)->&str{&self.key_tag}
+    /// The key mark that builds up to 2 January 2027 stored, to read their
+    /// encrypted content. New content always gets the keyed mark of `new`.
+    #[doc(hidden)] pub fn with_old_mark(key_version:u32,crypt:&'a RcloneCrypt,password:&str,salt:Option<&str>)->Self{
+        let mut h=blake3::Hasher::new();
+        h.update(b"CloudSync/p5-key-tag-v4\0");
+        h.update(&key_version.to_le_bytes());
+        h.update(blake3::hash(password.as_bytes()).as_bytes());
+        h.update(blake3::hash(salt.unwrap_or("").as_bytes()).as_bytes());
+        Self{key_version,crypt,key_tag:h.finalize().to_hex().to_string()}
+    }
+    #[doc(hidden)] pub fn is_old_mark(tag:&str)->bool{
+        cloudsync_base::model::valid_hash(tag)&&tag.bytes().any(|b|b!=b'0')
+    }
+    #[doc(hidden)] pub fn is_stored_tag(tag:&str)->bool{Self::is_native_tag(tag)||Self::is_old_mark(tag)}
 }
 
 #[cfg(test)]
@@ -2931,7 +2945,10 @@ impl<'a> SequentialWireGroupReader<'a> {
         let whole_wire={
             let h=discovered.plan.hashes();
             let(md5,sha1,sha256)=(h.md5.is_some(),h.sha1.is_some(),h.sha256.is_some());
-            let actual=if !(md5||sha1||sha256){None}else{
+            // The three marks of older builds: the BLAKE3 of the signed manifest proves every part.
+            let signed_old_marks=manifest_bound&&matches!(mode,LargeSplitMode::Explicit(LargeSplitConfig{
+                format:ExternalChunkFormat::OpenListFolder{store_hashes:true,checksum_marker:None,..},..}));
+            let actual=if !(md5||sha1||sha256)||signed_old_marks{None}else{
                 if manifest_bound{h.require_single_legacy()?;}
                 match mode{
                     LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::Md5,..},..}) if md5&&!sha1&&!sha256=>Some(h.clone()),
@@ -3397,7 +3414,10 @@ fn import_large_streaming_impl(
 
             let parsed: RcloneObjectMetadata =
                 serde_json::from_slice(&plain_sidecar).context("parse rclone compress sidecar")?;
-            if !explicit_foreign_compat{parsed.require_native_blake3(None)?;}
+            if !explicit_foreign_compat{
+                let signed=opened_manifest.as_ref().map(|m|blake3::Hash::from_hex(&m.logical_blake3)).transpose()?;
+                parsed.require_native_blake3(signed.as_ref().map(|digest|digest.as_bytes()))?;
+            }
             let side_logical_len =
                 u64::try_from(parsed.size).context("negative sidecar logical size")?;
             ensure!(

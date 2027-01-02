@@ -42,7 +42,7 @@ fn master()->Result<Zeroizing<String>>{
     std::env::remove_var("CLOUDSYNC_MANAGED_MASTER");
     ensure!(!value.is_empty()&&value.len()<=1024,"V4 managed master shape");Ok(value)
 }
-struct ContentSecret{password:Zeroizing<String>,salt:Option<Zeroizing<String>>,crypt:RcloneCrypt}
+struct ContentSecret{password:Zeroizing<String>,salt:Option<Zeroizing<String>>,crypt:RcloneCrypt,old_mark:bool}
 impl ContentSecret{
     fn load(enabled:bool)->Result<Option<Self>>{
         if !enabled{return Ok(None)}
@@ -53,9 +53,20 @@ impl ContentSecret{
         std::env::remove_var("CLOUDSYNC_MANAGED_V4_CONTENT_SALT");
         ensure!(!password.is_empty()&&password.len()<=1024&&salt.as_ref().is_none_or(|s|s.len()<=1024),"V4 content secret shape");
         let crypt=RcloneCrypt::new_with_internal_digest_key(&password,salt.as_ref().map(|s|s.as_str()))?;
-        Ok(Some(Self{password,salt,crypt}))
+        Ok(Some(Self{password,salt,crypt,old_mark:false}))
     }
-    fn material(&self)->Result<ContentKeyMaterial<'_>>{ContentKeyMaterial::new(1,&self.crypt)}
+    /// For reading only: also a workspace whose profile has the key mark of an older
+    /// build. The mark refuses another key, and no output is published before the key
+    /// has authenticated and decrypted the stored content to its signed BLAKE3.
+    fn load_to_read(p:&ProfileV4)->Result<Option<Self>>{
+        let mut secret=Self::load(p.transform.encrypt)?;
+        if let Some(s)=&mut secret{s.old_mark=p.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_old_mark);}
+        Ok(secret)
+    }
+    fn material(&self)->Result<ContentKeyMaterial<'_>>{
+        if self.old_mark{return Ok(ContentKeyMaterial::with_old_mark(1,&self.crypt,&self.password,self.salt.as_ref().map(|s|s.as_str())))}
+        ContentKeyMaterial::new(1,&self.crypt)
+    }
 }
 struct Owner{
     family:Option<Arc<ManagedFamilyLease>>,
@@ -152,7 +163,7 @@ fn finish_open_owner(state:PathBuf,state_lease:RootLease,public_blob:Blob,public
     ensure!(matches!(split.part_bytes,4194304|8388608)&&split.threshold_bytes==split.part_bytes&&
         split.format==ExternalChunkFormat::rclone_default(None)&&profile.transform.compression_level==6&&
         profile.transform.key_version==profile.transform.encrypt.then_some(1)&&
-        profile.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_native_tag)==profile.transform.encrypt&&
+        profile.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_stored_tag)==profile.transform.encrypt&&
         (profile.transform.encrypt||profile.content_key_tag.is_none()),"V4 fixed first profile recipe changed");
     disjoint(&[&profile.workspace,&state,&profile.repository])?;
     check_path_budget(&state,&profile.repository,&profile.workspace,&profile.selected)?;
@@ -230,6 +241,9 @@ fn init_owned_inner(state:&Path,workspace:&Path,repository:&Path,selected:&str,c
         "automatic_sync":false,"baseline_observed":false,"explorer_badge_published":false}),family))
 }
 fn material_matches(p:&ProfileV4,material:Option<&ContentKeyMaterial<'_>>)->Result<()>{
+    // Every command but the reading ones comes with the present mark.
+    ensure!(!(p.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_old_mark)&&material.is_some_and(|m|ContentKeyMaterial::is_native_tag(m.key_tag()))),
+        "V4 workspace of an older build is read-only: read its file out and create a new workspace for it");
     ensure!(p.content_key_tag==material.map(|m|m.key_tag().to_owned())&&p.transform.encrypt==material.is_some(),"V4 content key differs");Ok(())
 }
 pub(crate) fn put_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{
@@ -275,7 +289,7 @@ pub(crate) fn read_first(state:&Path,path:&str,output:&Path,execute:bool)->Resul
     ensure!(execute&&path_allowed(path),"V4 explicit first read required");let secret=master()?;
     let(owner,key,codec)=open_owner_read_retry(state,&secret)?;let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(path==p.selected,"V4 path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_owned(&owner,&key,&codec,path,output,material.as_ref())
 }
 pub(crate) fn read_first_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
@@ -283,7 +297,7 @@ pub(crate) fn read_first_registered(family:ManagedFamilyLease,path:&str,output:&
     ensure!(execute&&path_allowed(path),"V4 explicit first read required");let secret=master()?;
     let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(path==p.selected,"V4 path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_owned(&owner,&key,&codec,path,output,material.as_ref())
 }
 fn read_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,output:&Path,material:Option<&ContentKeyMaterial<'_>>)->Result<serde_json::Value>{
@@ -352,6 +366,40 @@ fn managed_streaming_v4_explicit_owner_first_put_cold_no_replay()->Result<()>{
     assert_eq!(read_owned(&owner,&key,&codec,"a.bin",&out,None)?["status"],"cold_read_verified");
     assert_eq!(fs::read(&out)?,expected);
     assert!(read_owned(&owner,&key,&codec,"a.bin",&out,None).is_err());
+    lease.verify()?;Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_workspace_with_the_old_key_mark_is_read_with_its_key_and_never_written()->Result<()>{
+    let base=std::env::temp_dir().canonicalize()?;
+    let owned=base.join(format!("k-{}",&uuid::Uuid::new_v4().simple().to_string()[..8]));
+    security::create_private(&owned)?;let lease=RootLease::open(&owned)?;
+    let w=owned.join("w");let s=owned.join("s");let r=owned.join("r");let o=owned.join("o");
+    for p in [&w,&s,&o]{security::create_private(p)?;}
+    let source=w.join("a.bin");let expected=vec![0x4bu8;4*1024*1024+17];
+    let mut f=security::open_move_locked(&source,true)?;f.write_all(&expected)?;f.sync_all()?;drop(f);
+    let secret="synthetic-owned-v4-master";
+    let with=|password:&str,old_mark|->Result<ContentSecret>{Ok(ContentSecret{password:Zeroizing::new(password.into()),
+        salt:Some(Zeroizing::new("synthetic salt".into())),crypt:RcloneCrypt::new_with_internal_digest_key(password,Some("synthetic salt"))?,old_mark})};
+    let old=with("synthetic password",true)?;let present=with("synthetic password",false)?;let other=with("other password",true)?;
+    // Only the key mark differs from what the present build stores.
+    init_owned(&s,&w,&r,"a.bin","off",true,4194304,true,secret,Some(&old.material()?))?;
+    let(owner,key,codec)=open_owner(&s,secret)?;
+    assert!(owner.profile.as_ref().context("fixture profile")?.0.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_old_mark));
+    let refused=put_owned(&owner,&key,&codec,"a.bin",Some(&present.material()?)).unwrap_err().to_string();
+    assert!(refused.contains("read-only"),"{refused}");
+    exact_names(&s.join(JOURNAL),&[])?;exact_names(&r.join(DIRS[0]),&[])?;
+    put_owned(&owner,&key,&codec,"a.bin",Some(&old.material()?))?;
+    assert!(sync_next_owned(&owner,&key,&codec,"a.bin",1,Some(&present.material()?),0).is_err());
+    let out=o.join("result.bin");
+    assert!(read_owned(&owner,&key,&codec,"a.bin",&out,Some(&other.material()?)).is_err());
+    // The mark alone is no proof: with the right mark and another key nothing is given out.
+    let forged=ContentKeyMaterial::with_old_mark(1,&other.crypt,"synthetic password",Some("synthetic salt"));
+    assert!(read_owned(&owner,&key,&codec,"a.bin",&out,Some(&forged)).is_err());
+    assert!(!out.exists());
+    assert_eq!(read_owned(&owner,&key,&codec,"a.bin",&out,Some(&old.material()?))?["status"],"cold_read_verified");
+    assert_eq!(fs::read(&out)?,expected);
     lease.verify()?;Ok(())
 }
 
@@ -435,7 +483,7 @@ pub(crate) fn read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result
     ensure!(execute&&path_allowed(path),"V4 explicit second cold read required");
     let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_next_owned(&owner,&key,&codec,path,output,material.as_ref())
 }
 pub(crate) fn read_next_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
@@ -443,7 +491,7 @@ pub(crate) fn read_next_registered(family:ManagedFamilyLease,path:&str,output:&P
     ensure!(execute&&path_allowed(path),"V4 explicit second cold read required");
     let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_next_owned(&owner,&key,&codec,path,output,material.as_ref())
 }
 fn read_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,output:&Path,
@@ -767,7 +815,7 @@ pub(crate) fn read_third(state:&Path,path:&str,output:&Path,execute:bool)->Resul
     let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 third read path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_third_owned(&owner,&key,&codec,path,output,material.as_ref())
 }
 pub(crate) fn read_third_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
@@ -776,7 +824,7 @@ pub(crate) fn read_third_registered(family:ManagedFamilyLease,path:&str,output:&
     let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 third read path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_third_owned(&owner,&key,&codec,path,output,material.as_ref())
 }
 fn read_third_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,output:&Path,
@@ -834,7 +882,7 @@ pub(crate) fn read_generation(state:&Path,path:&str,generation:Option<u64>,outpu
     let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 generation read path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_generation_owned(&owner,&key,&codec,path,generation,output,material.as_ref())
 }
 pub(crate) fn read_generation_registered(family:ManagedFamilyLease,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{
@@ -843,7 +891,7 @@ pub(crate) fn read_generation_registered(family:ManagedFamilyLease,path:&str,gen
     let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 generation read path not selected");
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
+    let content=ContentSecret::load_to_read(p)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     read_generation_owned(&owner,&key,&codec,path,generation,output,material.as_ref())
 }
 fn read_generation_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,generation:Option<u64>,

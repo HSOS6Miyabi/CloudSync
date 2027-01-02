@@ -1061,7 +1061,7 @@ mod tests{
         let content=ContentSecret{
             password:Zeroizing::new(pw_str.into()),
             salt:Some(Zeroizing::new(salt_str.into())),
-            crypt:RcloneCrypt::new_with_internal_digest_key(pw_str,Some(salt_str))?,
+            crypt:RcloneCrypt::new_with_internal_digest_key(pw_str,Some(salt_str))?,old_mark:false,
         };
         let mat=content.material()?;
 
