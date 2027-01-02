@@ -687,3 +687,17 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `rustfmt --check crates/base/src/linux_mount_monitor.rs crates/base/src/linux_mount_monitor_linux.rs` → exit `0`
 - 关键实现与安全证据：持久 `WorkspaceRegistration` 与 `ActiveMountBinding` 分离；三类独立事件组（挂载拓扑 / 普通 FID 变更 / 按需水合权限），拒绝非法标志组合；运行时 UAPI 探测区分 `FAN_PRE_ACCESS`（v6.14）与 `FAN_REPORT_MNT`/`FAN_MARK_MNTNS`（v6.15）并支持 `/proc/self/mounts` + `/proc/self/mountinfo`（含八进制转义、bind/overlay）回退，不按 `uname` 猜测；卸载仅暂停不传播删除；重挂核对 `mntns`/`fsid`/`fs_type`/`root_ino`/`root_subpath`，错身份拒绝；队列溢出/断连/停机/超时对未水合占位 fail-closed（不阻断已水合普通文件）；零持久挂载点目录 FD（`EBUSY` 对照覆盖）。
 - 尚未覆盖 / HOLD：真实 Linux 内核 `fanotify_init`/`fanotify_mark` UAPI 探测、mount namespace attach/detach、真实 `umount` 与持 FD `EBUSY` 对照及 FS FID/pre-content 实测需在授权隔离 Linux 主机执行。
+
+### Seat G 隔离 Windows 复验与缺口矩阵（2027-01-02，基线 `951fe26c`）
+- 执行者：Antigravity Gemini（Seat G Helium，纯验证无源码改动，`--target-dir target/slow-g-win-qual -j 32`，未安装安装包、未修改 `HKLM`/`HKCU`、未读取真实凭据或 `D:\WPS`/`F:\`）。
+- 已通过项：
+  - `OUT-02`：`tests/windows-machine-installer-smoke.ps1 -SelfTest` → exit `0`（95 checks，`6.30s`）；`tests/windows-installer-repair-evidence-hold.ps1` → exit `0`（204 assertions，`16.81s`）；`tests/windows-theme-colors.ps1 -IncludeDeferred` → exit `0`（`8.08s`）；父工作区短路径复跑 `tests/windows-installer-shell-features.ps1` → exit `0`（42 assertions，规避隔离工作树 265 字符 `MAX_PATH` `LNK1104`）。
+  - `OUT-09`：`cargo test --lib --features webdav-http3`（`direct_initial_route_activation` / `real_registered_direct_activation_failure` / `direct_s3_processor_route::`）→ exit `0`（48 passed; 0 failed; 0 ignored）。
+  - `OUT-11`：`restic::format_proof_tests::` → exit `0`（3 passed; 1 ignored：`actual_gui_registered_legacy_final_callback`）；`processor_family_gate` → exit `0`（9 passed）；`backup_profile` → exit `0`（1 passed）。
+  - `OUT-20`：`independent_history_tests` → exit `0`（5 passed）；`out20_`（含双 **512 MiB** `out20_ordinary_update_512mib_single_inode_zero_copy_and_full_census` 与 `out20_batch_transfer_window_512mib_single_inode_zero_copy_census`）→ exit `0`（5 passed）；`server_replacement` → exit `0`（3 passed）；`native_replacement` → exit `0`（9 passed; 1 ignored：`native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode`）。
+  - 汇总：根 `cloudsync --lib` **69 passed; 0 failed; 1 ignored**（`102.77s`），`cloudsync-base` **14 passed; 0 failed; 1 ignored**。
+- 缺口矩阵（均需授权隔离测试 VM / 非管理员交互 SID，保持 `HOLD`）：
+  - `OUT-02`：真实机器非管理员启动、UAC 确认/拒绝、TaskDialog shield UI、真实交互修复/更新/卸载与注册表/ACL 日志验证。
+  - `OUT-09`：真实 WinUI 3 + 在线 owner 后端联合 E2E（及独立 CMake C++ 目标 `CloudSyncR27WorkspaceOptionsTest`）。
+  - `OUT-11`：`cbefb5db` `actual_gui_registered_legacy_final_callback`（依赖 `CLOUDSYNC_TEST_DISPOSABLE_SID` 与本机未安装的独立签名 `restic.exe` v0.20.0）。
+  - `OUT-20`：真实隔离 Cloud Files 同步根下的 pinned CF 原生替换 E2E（预固定、共享读冲突延期、卸载/重固定、崩溃重启、512+512 MiB）。
