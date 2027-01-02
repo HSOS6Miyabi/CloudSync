@@ -111,3 +111,13 @@ OUT-10 P5_02/04/06 已真实通过（Go+Rust独立BLAKE3，133 producer files be
 - A 的共享 MPU metadata journal 应在现有 state.db additive module 建立 reserve-before-begin（失去 upload_id 未知 HOLD）、绑定确切 provider upload ID；实际有序 part ETag + 长度（S3 <10000，非末段至少5 MiB）、单流 wire BLAKE3/extent、持久 CAS Armed 后只一次 conditional complete；实际经资格的 412 与 network/5xx/invalid XML 未知区分，已知 positive 强 ETag 独立绑定 bounded readback，只有精确已确认无副作用/abort positive 才清理。Native complete 目前可能 unquote ETag 和泛化失败；不得用猜测/随意标准化冒充符合 strong validator，务必实际 Native transport 资格，而非借用 OpenDAL 测试结果。旧 Serve parts.unfinished 的启动 blanket abort 绝不能清理新 Armed/unknown 记录。
 - B 的共享 API 优先复用 WorkspaceTransforms/SDK plan_streaming_upload + prepare_replay_blake3_only；Direct 已存在 verified reusable source 的原语，VFS 本来随机写入 source 必须可重读，但 wire 应唯一最终 stage。Serve rename/copy 和跨策略转码属于独立资格，不要误报普通用户本地源额外创建了 copy。Direct physical-v2 Zstd SDK→LEAF 第一片另由 Dot；它之后从唯一已封存 compressed LEAF 切所有 member 的 aggregate disk copy，优先复用已有 RemoteSplitReplay / PreparedRemoteSplitV4 / remote_measure(None)，用实际源/sidecar/成员 digest 及 bounded member body 直接发布、保 typed intent/head CAS。
 - OUT20 普通及安全恢复已真实主线 2f77a35c；CF 后续语义重基候选由 Dot 编译合成部分。G 主要负责已授权真实隔离系统的运行验收，C 主要负责真实 Unix 能力；不要求合作方重新实现 Windows 普通链。
+
+## 19:46 路径迁移与远端故障实测导航（同一工作包，无需重新领取）
+
+主线近期 split 成 engine/direct/server/serve 等 crate。接手时以当前实际 git tree 为准，不重新创建已经迁走的旧 src 文件：
+
+- Serve 上传：crates/serve/src/serve/stream.rs、preprocess.rs（工作包 A/B）。
+- Native Client：crates/server/src/client_transfers.rs（C/H）；Server/Client 生产模块位于 crates/server。
+- Direct 路线、预检、成员与 streaming split：crates/direct/src/direct_index_preflight.rs、direct_s3_member_upload.rs、direct_s3_pack_split.rs、direct_s3_split_stream.rs；共同 authority 位于 crates/engine，持久共享 native replacement 仍在 crates/base。迁移不等于真实新版本测试通过。
+
+OUT-21 可复用现有独立受控 S3 fault fixture tests/w29_s3_conditional.rs::w29_s3_exact_5mib_boundary_and_complete_error_preserves_bidir_pending 的实际 5 MiB/5 MiB+1、HTTP 200 内嵌 XML Error 与 409 ConditionalRequestConflict 故障回包模式，保该fixture的 owned-root/private-profile/无环境凭据检查。新 Serve/Native multipart 必须在自己的 route 上实际验证这些故障和响应截断/丢失：200 status 不是完成证明，真正成功须验证完整 CompleteMultipartUploadResult 的强 validator + 独立同版本 wire readback；未知不重派、不盲 abort，保 pending/authority。旧 Direct/Store fixture 只是可复用故障模式，不能替代新 route 实测资格。
