@@ -494,6 +494,9 @@ struct MockState {
     transfer_probe:Option<Arc<TransferProbe>>,
     partial_blob_downloads: Vec<(i64, u64, u64, u64)>,
     empty_checksum_target:Option<String>,
+    // This is a test endpoint capability, not a claim about real WPS. The
+    // default still requires the old version's checksum for updates.
+    checksumless_update_ticket:Option<(i64,i64)>,
     committed_metadata_patch:Option<(String,Value)>,
     alias_folder_metadata:bool,
     multiple_sessions:bool,
@@ -623,6 +626,7 @@ impl MockState {
             transfer_probe:None,
             partial_blob_downloads:Vec::new(),
             empty_checksum_target:None,
+            checksumless_update_ticket:None,
             committed_metadata_patch:None,
             alias_folder_metadata:false,
             multiple_sessions:false,
@@ -1670,9 +1674,17 @@ fn validate_create_update(st: &MockState, body: &Value) -> Result<CreateTicket, 
             if file_version != file.fver || fver != file.fver {
                 return Err(format!("update versions ({file_version}, {fver}) do not match existing fver {}", file.fver));
             }
-            let file_sha1 = req_json_str(body, "file_sha1")?;
-            if file_sha1 != file.fsha() {
-                return Err(format!("update file_sha1 {file_sha1} does not match existing fsha {}", file.fsha()));
+            // Only the explicitly configured exact checksumless synthetic
+            // version accepts an omitted previous-version SHA1. If supplied,
+            // it must still match actual prior bytes. The new upload's SHA1
+            // and SHA256, scope, ID, version and later body proof are unchanged.
+            let accepts_missing_prior=st.checksumless_update_ticket==Some((file.id,file.fver))
+                &&st.empty_checksum_target.as_deref()==Some(file.name.as_str());
+            if !accepts_missing_prior||body.get("file_sha1").is_some(){
+                let file_sha1 = req_json_str(body, "file_sha1")?;
+                if file_sha1 != file.fsha() {
+                    return Err(format!("update file_sha1 {file_sha1} does not match existing fsha {}", file.fsha()));
+                }
             }
             Some(file.id)
         }
@@ -4989,6 +5001,76 @@ fn owned_sdk_checksumless_current_version_compares_exact_b3_not_size_or_old_sha(
     assert!(client.current_version_matches_b3_without_provider_checksum(&expected,identity).is_err());
     assert_eq!(h.server.blob_downloads().len(),before_drift+1,"known stale version must not read body");
     assert!(h.server.commits().is_empty()&&h.server.delete_requests().is_empty()&&h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_checksumless_equal_candidate_compares_actual_bytes_before_upload(){
+    for (equal,accepts_missing_prior) in [(true,false),(false,true),(false,false)]{
+        let h=Harness::new();let path="Root/hello.txt";
+        let original=h.server.node(201).expect("owned original file");
+        {
+            let mut state=state_lock(&h.server.state);
+            state.empty_checksum_target=Some(original.name.clone());
+            if accepts_missing_prior{state.checksumless_update_ticket=Some((original.id,original.fver));}
+        }
+        let mut sync=open_fixed_owned_deletion_fixture(&h);sync_ok(&h,&mut sync);
+        let prior=baseline_rows(&h.state)[path].clone();
+        assert_eq!(prior["fsha"],"");assert_eq!(prior["hash"],blake3::hash(&original.content).to_hex().as_str());
+        let mut edited=original.content.clone();edited[0]^=1;
+        if equal{
+            // Synthetic provider bytes can already match the intended update
+            // while its same-size checksumless listing is indistinguishable.
+            // Never adopt from metadata alone: require exact received B3.
+            state_lock(&h.server.state).nodes.get_mut(&original.id).unwrap().content=edited.clone();
+        }
+        h.write_local(path,&edited);
+        let commits=h.server.commits().len();let bodies=h.server.commit_bodies().len();let blobs=h.server.blob_downloads().len();
+        let tickets=h.server.create_updates().len();
+        let payload_writes=||h.server.requests().iter().filter(|r|r.method=="PUT"&&r.path.starts_with("/upload/")).count();
+        let prior_payload_writes=payload_writes();
+        if !equal&&!accepts_missing_prior{
+            // A distinct synthetic endpoint still requires the old version's
+            // unavailable checksum. The request is rejected; no silent retry
+            // with guessed checksum, payload dispatch, commit or baseline change.
+            assert!(sync.sync(false).is_err());
+            let errors=h.server.protocol_errors();
+            assert_eq!(errors.len(),1,"{errors:#?}");
+            assert!(errors[0].contains("missing string field")&&errors[0].contains("file_sha1"));
+            let updates=h.server.create_updates();assert_eq!(updates.len(),tickets+1);
+            let rejected=&updates[tickets];
+            assert!(rejected.get("file_sha1").is_none());
+            assert_eq!(rejected["sha1"],sha1_hex(&edited));assert_eq!(rejected["sha256"],sha256_hex(&edited));
+            assert_eq!(payload_writes(),prior_payload_writes);
+            assert_eq!(h.server.commits().len(),commits);assert_eq!(h.server.commit_bodies().len(),bodies);
+            let actual=h.server.node(original.id).unwrap();assert_eq!(actual.fver,original.fver);assert_eq!(actual.content,original.content);
+            assert_eq!(baseline_rows(&h.state)[path],prior);assert_eq!(h.read_local(path),edited);
+            let readbacks=h.server.blob_downloads();assert!(!readbacks[blobs..].is_empty());assert!(readbacks[blobs..].iter().all(|id|*id==original.id));
+            continue;
+        }
+        sync_ok(&h,&mut sync);
+        let actual=h.server.node(original.id).unwrap();
+        assert_eq!(actual.content,edited);
+        assert_eq!(h.read_local(path),edited);
+        assert_eq!(baseline_rows(&h.state)[path]["hash"],blake3::hash(&edited).to_hex().as_str());
+        let readbacks=h.server.blob_downloads();assert!(!readbacks[blobs..].is_empty());
+        assert!(readbacks[blobs..].iter().all(|id|*id==original.id));
+        if equal{
+            assert_eq!(actual.fver,original.fver);
+            assert_eq!(h.server.commits().len(),commits);assert_eq!(h.server.commit_bodies().len(),bodies);
+            assert_eq!(h.server.create_updates().len(),tickets);assert_eq!(payload_writes(),prior_payload_writes);
+            assert_eq!(&readbacks[blobs..],&[original.id],"exact equality needs a single actual comparison body");
+        }else{
+            assert!(actual.fver>original.fver);
+            assert_eq!(h.server.commits().len(),commits+1);assert_eq!(h.server.commit_bodies().len(),bodies+1);
+            assert_eq!(h.server.commit_bodies()[bodies]["sha1"],sha1_hex(&edited));
+            let updates=h.server.create_updates();assert_eq!(updates.len(),tickets+1);
+            let accepted=&updates[tickets];assert!(accepted.get("file_sha1").is_none());
+            assert_eq!(accepted["sha1"],sha1_hex(&edited));assert_eq!(accepted["sha256"],sha256_hex(&edited));
+            assert_eq!(payload_writes(),prior_payload_writes+1);
+        }
+        assert!(h.server.protocol_errors().is_empty());
+    }
 }
 
 #[cfg(all(windows,feature="owned-wps-loopback-fixture"))]

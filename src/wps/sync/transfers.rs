@@ -51,6 +51,17 @@ impl UploadSource {
         }else{self.verify()?;}
         Ok(())
     }
+    fn verify_equal_entry(&self,entry:&Entry,size:u64,hash:&str)->Result<()>{
+        let key=match self{
+            Self::Live(stable,_)=>stable.legacy_file_key(),
+            Self::Projection{file_key,..}=>file_key.as_str(),
+            Self::SeedOnly(_)=>return Err(crate::upload_source::UploadSourceError::Changed.into()),
+        };
+        if entry.kind!="file"||entry.size!=size||entry.hash!=hash||entry.file_key.is_empty()||key!=entry.file_key{
+            return Err(crate::upload_source::UploadSourceError::Changed.into());
+        }
+        self.verify_current_content(size,hash)
+    }
     fn opener(&self)->Result<std::sync::Arc<dyn Fn()->Result<fs::File>+Send+Sync>>{
         Ok(match self{
             Self::Live(s,_)=>{let s=s.clone();std::sync::Arc::new(move||Ok(s.open_reader()?))},
@@ -332,6 +343,27 @@ pub(super) fn fetch_with_codec(
     }
 }
 
+#[cfg(all(test,windows))]
+#[test]
+fn equal_upload_held_proof_rejects_foreign_key_and_actual_same_size_local_change()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let path=dir.path().join("ordinary.bin");
+    fs::write(&path,b"original")?;
+    let stable=crate::upload_source::StableUploadSource::open(&path)?;
+    let read=stable.open_reader()?;
+    let entry=Entry{kind:"file".into(),hash:model::digest(b"original"),size:8,modified:stable.modified_ns(),file_key:stable.legacy_file_key().into(),..Entry::default()};
+    let source=UploadSource::Live(std::sync::Arc::new(stable),HeldLiveInput::Logical(read));
+    source.verify_equal_entry(&entry,entry.size,&entry.hash)?;
+    let mut foreign=entry.clone();foreign.file_key="foreign physical key".into();
+    assert!(source.verify_equal_entry(&foreign,foreign.size,&foreign.hash).is_err());
+    // Same length, different bytes; the shared read handle must not obstruct
+    // the external writer, and the independent final proof must refuse it.
+    fs::write(&path,b"modified")?;
+    assert!(source.verify_equal_entry(&entry,entry.size,&entry.hash).is_err());
+    assert_eq!(fs::read(&path)?,b"modified");
+    Ok(())
+}
+
 impl WpsSync {
     pub fn set_transfer_limits(&mut self, limits: crate::transfer::Limits) -> Result<()> {
         limits.validate()?;
@@ -411,13 +443,14 @@ impl WpsSync {
         if self.seed_only_scope.is_some() {
             self.seed_only_diag_phase = SeedOnlyDiagnosticPhase::OriginalStaging;
         }
-        // WPS may coalesce a byte-identical raw update. Only a real eligible
-        // equal-size raw candidate requires a local protocol SHA1 before
-        // dispatch; keep its actual held observation to reuse if bytes differ.
+        // WPS may coalesce a byte-identical raw update. A real provider SHA1
+        // needs an actual local wire observation, but checksumless metadata
+        // needs only B3. Select after native source admission, before reading.
         let raw_compare=self.seed_only_scope.is_none()&&Self::placeholder_eligible(&path)
             &&existing.as_ref().is_some_and(|node|node.size==le.size&&
                 (if node.fsha.is_empty(){self.client.ordinary_commit_metadata_supported()}else{node.fsha.len()==40&&node.fsha.bytes().all(|b|b.is_ascii_hexdigit())}))
             &&!self.client.resolve_transform_for_path(&path)?.active();
+        let mut equal_probe=None;
         let (mut source,actual_hash,actual_size,held_original)=if self.seed_only_scope.is_some(){
             let (t,h,_old_seed_sha,n,held)=self.snapshot_local(&path,&le)?;
             (UploadSource::SeedOnly(t),h,n,held)
@@ -425,7 +458,8 @@ impl WpsSync {
             if strm_entry.size!=le.size||strm_entry.hash!=le.hash||strm_entry.file_key!=le.file_key{
                 return Err(crate::upload_source::UploadSourceError::Changed.into())
             }
-            let raw=if raw_compare{Some(wps365_sdk::client::ObservedRawGeneratedSha1::observe(&bytes)?)}else{None};
+            if raw_compare{equal_probe=Some(self.plan_equal_upload_probe(&path,existing.as_ref().context("WPS equal target absent")?,strm_entry.size)?);}
+            let raw=if equal_probe.as_ref().is_some_and(upload_confirmation::EqualUploadProbe::needs_sha1){Some(wps365_sdk::client::ObservedRawGeneratedSha1::observe(&bytes)?)}else{None};
             if raw.as_ref().is_some_and(|proof|proof.logical().bytes()!=strm_entry.size||proof.logical().blake3().to_hex().as_str()!=strm_entry.hash){
                 return Err(crate::upload_source::UploadSourceError::Changed.into());
             }
@@ -434,7 +468,11 @@ impl WpsSync {
             use std::io::Read;
             let stable=if was_wps_placeholder{crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(&source_path,&self.w.root)?}else if crate::links::is_approved_hardlink(&source_path,&self.w.root){crate::upload_source::StableUploadSource::open_approved_hardlink(&source_path,&self.w.root)?}else{crate::upload_source::StableUploadSource::open(&source_path)?};
             let synthetic=wps_placeholder_at(&source_path,&path).ok().flatten().is_some_and(|id|id.hash()==le.hash&&id.size==le.size);
-            let (held,hash,size)=if raw_compare&&!synthetic{
+            if raw_compare&&!synthetic{
+                if stable.len()!=le.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                equal_probe=Some(self.plan_equal_upload_probe(&path,existing.as_ref().context("WPS equal target absent")?,stable.len())?);
+            }
+            let (held,hash,size)=if equal_probe.as_ref().is_some_and(upload_confirmation::EqualUploadProbe::needs_sha1){
                 let observed=wps365_sdk::client::ObservedRawWireSha1::observe(stable.shared_source())?;
                 let identity=observed.logical();
                 (HeldLiveInput::Raw(observed),identity.blake3().to_hex().to_string(),identity.bytes())
@@ -451,18 +489,11 @@ impl WpsSync {
             if size!=stable.len()||size!=le.size||(!synthetic&&hash!=le.hash){return Err(crate::upload_source::UploadSourceError::Changed.into());}
             (UploadSource::Live(std::sync::Arc::new(stable),held),hash,size,None)
         };
-        if let (Some(node),Some(actual_sha1))=(existing.as_ref(),source.raw_sha1_for_equal_update()) {
-            if self.already_current_upload(
-                &path,
-                &le,
-                node,
-                &actual_hash,
-                actual_sha1,
-                actual_size,
-            )? {
-                // No request body was consumed: the current source must
-                // independently still match the exact logical identity.
-                source.verify_current_content(actual_size,&actual_hash)?;
+        if let (Some(node),Some(probe))=(existing.as_ref(),equal_probe.as_ref()) {
+            if self.already_current_upload_held(&path,&le,node,&actual_hash,source.raw_sha1_for_equal_update(),actual_size,probe,
+                ||source.verify_equal_entry(&le,actual_size,&actual_hash))? {
+                // No request body was consumed: the held source just supplied
+                // the independent current identity/content proof, not a third scan.
                 self.adopt_equal_file(&path, &le, node, representation_pending)?;
                 // No upload took place. Report nothing to transfer history.
                 return Ok(None);

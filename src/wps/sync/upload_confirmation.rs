@@ -6,7 +6,17 @@
 //! while preserving the unknown original receipt and its private archive.
 
 use super::*;
-use wps365_sdk::client::CommitIdentityHint;
+use wps365_sdk::client::{CommitIdentityHint,CommitMetadataObservation};
+
+// Only the exact selected existing raw target determines which content
+// digest is needed. This observation is never an upload receipt.
+pub(super) enum EqualUploadProbe{
+    ProviderSha1(Option<CommitMetadataObservation>),
+    Checksumless(CommitMetadataObservation),
+}
+impl EqualUploadProbe{
+    pub(super) fn needs_sha1(&self)->bool{matches!(self,Self::ProviderSha1(_))}
+}
 
 #[derive(Debug)]
 pub(super) struct MetadataMismatch(pub(super) &'static str);
@@ -563,106 +573,119 @@ impl WpsSync {
     // A server may coalesce an identical update and return the old version.
     // Prove equality before staging a revision. This preserves the strict
     // version-advance requirement for every actual update request.
-    pub(super) fn already_current_upload(
-        &self,
-        path: &str,
-        entry: &Entry,
-        node: &RemoteNode,
-        hash: &str,
-        sha1: &str,
-        size: u64,
-    ) -> Result<bool> {
-        let valid_sha1 =
-            |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        if self.seed_only_scope.is_some()
-            || !Self::placeholder_eligible(path)
-            || self.client.resolve_transform_for_path(path)?.active()
-            || entry.hash != hash
-            || entry.size != size
-            || size != node.size
-            || (!node.fsha.is_empty() && !node.fsha.eq_ignore_ascii_case(sha1))
-        {
-            return Ok(false);
+    // A listing without SHA1 cannot decide what the actual provider knows.
+    // Inspect its exact scoped version before the first local content pass,
+    // once the stable local source has already been admitted.
+    pub(super) fn plan_equal_upload_probe(&self,path:&str,node:&RemoteNode,size:u64)->Result<EqualUploadProbe>{
+        ensure!(size==node.size&&node.kind=="file"&&!node.is_root,"WPS equal update candidate differs");
+        if !node.fsha.is_empty(){
+            ensure!(node.fsha.len()==40&&node.fsha.bytes().all(|b|b.is_ascii_hexdigit()),"WPS equal update provider checksum invalid");
+            return Ok(EqualUploadProbe::ProviderSha1(None));
         }
-        let metadata_supported = self.client.ordinary_commit_metadata_supported();
-        if !metadata_supported && (!valid_sha1(&node.fsha) || !node.fsha.eq_ignore_ascii_case(sha1))
-        {
-            return Ok(false);
-        }
-        self.require_upload_action_clear(path,
-            node.group_id,
-            node.parent_id,
-            &node.remote_name,
-            node.id,
-            None,
-        )?;
+        ensure!(self.client.ordinary_commit_metadata_supported(),"WPS checksumless equal update metadata unavailable");
+        self.require_upload_action_clear(path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
         self.client.check_bound_sync_session()?;
-        if metadata_supported {
-            let current = self.client.observe_upload_metadata_exact(
-                node.group_id,
-                node.parent_id,
-                node.id,
-                Duration::from_secs(15),
-            )?;
-            ensure!(
-                current.file_id == node.id
-                    && current.version == node.fver
-                    && current.group_id == node.group_id
-                    && current.parent_id == Some(node.parent_id)
-                    && current.name.as_deref() == Some(node.remote_name.as_str())
-                    && current.size == Some(size)
-                    && current.mtime == Some(node.mtime)
-                    && current.kind.as_deref() == Some("file")
-                    && current.deleted == Some(false),
-                "WPS observed update target changed"
-            );
-            if let Some(digest) = current.sha1.as_deref().filter(|s| !s.is_empty()) {
-                if !digest.eq_ignore_ascii_case(sha1) {
-                    ensure!(node.fsha.is_empty(), "WPS observed update checksums differ");
-                    return Ok(false);
+        let current=self.observe_equal_upload_target(node,size)?;
+        self.client.check_bound_sync_session()?;
+        if current.sha1.as_deref().is_none_or(str::is_empty){Ok(EqualUploadProbe::Checksumless(current))}
+        else{Ok(EqualUploadProbe::ProviderSha1(Some(current)))}
+    }
+
+    fn observe_equal_upload_target(&self,node:&RemoteNode,size:u64)->Result<CommitMetadataObservation>{
+        let current=self.client.observe_upload_metadata_exact(node.group_id,node.parent_id,node.id,Duration::from_secs(15))?;
+        Self::verify_equal_upload_target(node,size,&current)?;
+        Ok(current)
+    }
+
+    fn verify_equal_upload_target(node:&RemoteNode,size:u64,current:&CommitMetadataObservation)->Result<()>{
+        ensure!(node.kind=="file"&&!node.is_root&&current.file_id==node.id&&current.version==node.fver
+            &&current.group_id==node.group_id&&current.parent_id==Some(node.parent_id)
+            &&current.name.as_deref()==Some(node.remote_name.as_str())&&current.size==Some(size)
+            &&current.mtime==Some(node.mtime)&&current.kind.as_deref()==Some("file")&&current.deleted==Some(false)
+            &&current.sha1.as_deref().is_none_or(|s|s.is_empty()||(s.len()==40&&s.bytes().all(|b|b.is_ascii_hexdigit()))),
+            "WPS observed update target changed");
+        Ok(())
+    }
+
+    // Detached placeholder rebinding has no held source. Keep its independent
+    // pathname/physical/content inspection exactly as before.
+    pub(super) fn already_current_upload(&self,path:&str,entry:&Entry,node:&RemoteNode,hash:&str,sha1:&str,size:u64)->Result<bool>{
+        if !self.compare_equal_upload_remote(path,entry,node,hash,Some(sha1),size,None)?{return Ok(false)}
+        let fresh=self.w.inspect(path,None,true)?;
+        ensure!(fresh.same(entry)&&!entry.file_key.is_empty()&&fresh.file_key==entry.file_key,"WPS observed local identity changed");
+        self.client.check_bound_sync_session()?;
+        Ok(true)
+    }
+
+    // An already admitted stable source can independently verify its actual
+    // file identity and B3 after the remote observation. Do not additionally
+    // reopen and hash the pathname for the same proof.
+    pub(super) fn already_current_upload_held(&self,path:&str,entry:&Entry,node:&RemoteNode,hash:&str,sha1:Option<&str>,size:u64,
+        probe:&EqualUploadProbe,verify_held:impl FnOnce()->Result<()>)->Result<bool>{
+        ensure!(probe.needs_sha1()==sha1.is_some(),"WPS equal update digest plan changed");
+        if !self.compare_equal_upload_remote(path,entry,node,hash,sha1,size,Some(probe))?{return Ok(false)}
+        let _=self.w.path(path)?;
+        verify_held()?;
+        self.w.verify()?;
+        self.client.check_bound_sync_session()?;
+        Ok(true)
+    }
+
+    fn compare_equal_upload_remote(&self,path:&str,entry:&Entry,node:&RemoteNode,hash:&str,sha1:Option<&str>,size:u64,
+        probe:Option<&EqualUploadProbe>)->Result<bool>{
+        let valid_sha1=|s:&str|s.len()==40&&s.bytes().all(|b|b.is_ascii_hexdigit());
+        if self.seed_only_scope.is_some()||!Self::placeholder_eligible(path)||self.client.resolve_transform_for_path(path)?.active()
+            ||entry.kind!="file"||node.kind!="file"||node.is_root||entry.hash!=hash||entry.size!=size||size!=node.size
+            ||(!node.fsha.is_empty()&&!sha1.is_some_and(|s|node.fsha.eq_ignore_ascii_case(s)))
+        {return Ok(false)}
+        // If a real checksum arrived before reading local bytes and differs,
+        // nothing is coalesced. Normal upload still requalifies the target.
+        if let Some(EqualUploadProbe::ProviderSha1(Some(prior)))=probe{
+            if !sha1.zip(prior.sha1.as_deref()).is_some_and(|(local,remote)|local.eq_ignore_ascii_case(remote)){return Ok(false)}
+        }
+        let metadata_supported=self.client.ordinary_commit_metadata_supported();
+        if !metadata_supported&&(!valid_sha1(&node.fsha)||!sha1.is_some_and(|s|node.fsha.eq_ignore_ascii_case(s))){return Ok(false)}
+        self.require_upload_action_clear(path,node.group_id,node.parent_id,&node.remote_name,node.id,None)?;
+        self.client.check_bound_sync_session()?;
+        if metadata_supported{
+            let current=match probe{
+                // The SDK B3-only exact readback itself rechecks this same
+                // metadata both before and after consuming the remote bytes.
+                Some(EqualUploadProbe::Checksumless(prior))=>{Self::verify_equal_upload_target(node,size,prior)?;prior.clone()},
+                Some(EqualUploadProbe::ProviderSha1(Some(prior)))=>{
+                    let current=self.observe_equal_upload_target(node,size)?;
+                    ensure!(current==*prior,"WPS equal update target changed during source admission");current
                 }
-            } else if !self
-                .client
-                .current_version_matches_bytes(&current, size, hash, sha1)?
-            {
-                ensure!(node.fsha.is_empty(), "WPS observed update checksums differ");
-                return Ok(false);
-            }
-        } else {
-            // Plain file inside a workspace where another path enables transforms:
-            // `ordinary_commit_metadata_supported()` is false for the whole client,
-            // so re-verify identity and exact 40-hex SHA-1 via a fresh scoped listing.
-            let children = self.client.list_children(node.group_id, node.parent_id)?;
-            let matches: Vec<&WpsFile> = children
-                .iter()
-                .filter(|f| f.fname == node.remote_name)
-                .collect();
-            let [observed] = matches.as_slice() else {
-                return Ok(false);
+                _=>self.observe_equal_upload_target(node,size)?,
             };
-            let Ok(expected_size) = i64::try_from(size) else {
-                return Ok(false);
-            };
-            if observed.id != node.id
-                || observed.fver != node.fver
-                || observed.groupid != node.group_id
-                || observed.parentid != node.parent_id
-                || observed.ftype != "file"
-                || observed.deleted
-                || observed.fsize != expected_size
-                || observed.mtime != node.mtime
-                || !valid_sha1(&observed.fsha)
-                || !observed.fsha.eq_ignore_ascii_case(sha1)
-            {
-                return Ok(false);
+            if let Some(digest)=current.sha1.as_deref().filter(|s|!s.is_empty()){
+                let sha1=sha1.context("WPS provider checksum requires actual local wire observation")?;
+                if !digest.eq_ignore_ascii_case(sha1){
+                    ensure!(node.fsha.is_empty(),"WPS observed update checksums differ");return Ok(false)
+                }
+            }else{
+                let equal=if let Some(sha1)=sha1{
+                    // A real provider checksum was previously available to
+                    // the local observation or is required by the old caller.
+                    self.client.current_version_matches_bytes(&current,size,hash,sha1)?
+                }else{
+                    ensure!(node.fsha.is_empty()&&matches!(probe,Some(EqualUploadProbe::Checksumless(_))),"WPS checksumless comparison authority absent");
+                    self.client.current_version_matches_b3_without_provider_checksum(&current,wps365_sdk::client::LogicalUploadIdentity::from_hex(size,hash)?)?
+                };
+                if !equal{ensure!(node.fsha.is_empty(),"WPS observed update checksums differ");return Ok(false)}
             }
+        }else{
+            // A plain path in a transformed workspace still uses the exact
+            // fresh scoped provider checksum, never a checksumless shortcut.
+            let sha1=sha1.context("WPS observed update provider checksum unavailable")?;
+            let children=self.client.list_children(node.group_id,node.parent_id)?;
+            let matches:Vec<&WpsFile>=children.iter().filter(|f|f.fname==node.remote_name).collect();
+            let [observed]=matches.as_slice() else{return Ok(false)};
+            let Ok(expected_size)=i64::try_from(size) else{return Ok(false)};
+            if observed.id!=node.id||observed.fver!=node.fver||observed.groupid!=node.group_id||observed.parentid!=node.parent_id
+                ||observed.ftype!="file"||observed.deleted||observed.fsize!=expected_size||observed.mtime!=node.mtime
+                ||!valid_sha1(&observed.fsha)||!observed.fsha.eq_ignore_ascii_case(sha1){return Ok(false)}
         }
-        let fresh = self.w.inspect(path, None, true)?;
-        ensure!(
-            fresh.same(entry) && !entry.file_key.is_empty() && fresh.file_key == entry.file_key,
-            "WPS observed local identity changed"
-        );
-        self.client.check_bound_sync_session()?;
         Ok(true)
     }
 
