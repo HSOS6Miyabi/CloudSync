@@ -241,7 +241,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
-bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false,smokeHistoryOnly=false;
+bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false,smokeHistoryOnly=false,smokeNativeConnectionOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
@@ -12044,6 +12044,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool valid=false;
             int modeIndex=0,transportIndex=0,mountCacheModeIndex=0,pauseHydrationIndex=-1;
             std::wstring serverText,tokenText,rootText,stateText,storageConfigText,repoLabelText,repoPassText;
+            ::connection_security_ui::Settings serverSecurity;
             std::wstring intervalText,driveIntervalText,oneDriveIntervalText,remoteCheckText;
             int files=-1,threads=-1,threshold=-1,growth=-1;
             std::wstring mountPointText,mountCacheSizeText,mountCacheDirText;
@@ -12061,6 +12062,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             snap.modeIndex=driver_mode();
             snap.serverText=std::wstring(server.Text());
             snap.tokenText=token?std::wstring(token.Password()):std::wstring{};
+            if(nativeSecurity)snap.serverSecurity=nativeSecurity->value();
             snap.rootText=std::wstring(root.Text());
             snap.stateText=std::wstring(state.Text());
             snap.storageConfigText=std::wstring(storageConfig.Text());
@@ -12109,6 +12111,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(storageMode)storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(snap.modeIndex),0,5));
             if(server)server.Text(hstring(snap.serverText));
             if(token)token.Password(hstring(snap.tokenText));
+            if(nativeSecurity)nativeSecurity->set(snap.serverSecurity);
             if(root)root.Text(hstring(snap.rootText));
             if(state)state.Text(hstring(snap.stateText));
             if(storageConfig)storageConfig.Text(hstring(snap.storageConfigText));
@@ -12810,6 +12813,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto chooserEntry=button(hstring(ui::chinese()?L"工作区选择器 / 待处理工作区":L"Workspace chooser / pending workspaces"));
         Automation::AutomationProperties::SetAutomationId(chooserEntry,L"OpenWorkspaceChooser");
         chooserEntry.Click([this](auto&&,auto&&){if(!quitting&&!wizardActive&&!workspaceRetireBusy)safe([this]{open_workspace_chooser_process();});});profiles.Children().Append(chooserEntry);
+        if(smoke&&rebuilding)trace("language rebuild: refresh workspace list");
         refresh_workspace_list();
         auto triggerOpenWorkspace=[weak=get_weak()]{
             if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)
@@ -12852,6 +12856,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             storageMode.Items().Append(item);
         }
         storageMode.Items().Append(box_value(hstring(ui::chinese()?L"Microsoft OneDrive（个人版和企业版）":L"Microsoft OneDrive (Personal and Business)")));
+        if(smoke&&rebuilding)trace("language rebuild: read configured mode");
         int configuredMode=require_known_profile_mode();auto savedFamily=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
         if(!load_setting(L"Mode").empty()&&!savedFamily)throw std::runtime_error("Missing preprocessor family");
         processorFamily=savedFamily.value_or(processor_family_ui::Family::CloudSync);savedWorkspaceMode=processor_family_ui::runtime_mode(processorFamily,configuredMode);savedWorkspaceConfigured=!load_setting(L"Root").empty();storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(configuredMode),0,5));connection.Children().Append(storageMode);render_workspace_overview();
@@ -12859,6 +12864,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         token=PasswordBox();token.Header(box_value(ui::htr(L"Access token")));token.PlaceholderText(ui::htr(L"Server access token"));Automation::AutomationProperties::SetAutomationId(token,L"SettingsAccessToken");Automation::AutomationProperties::SetName(token,ui::htr(L"Access token"));auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
         nativeSecurity=std::make_unique<connection_security_card_ui::Card>(::connection_security_ui::Transport::Http);
+        if(smoke&&rebuilding)trace("language rebuild: read native connection options");
         if(configuredMode==0)nativeSecurity->set(load_native_connection_security());
         connection.Children().Append(nativeSecurity->panel);
         workspaceConnectGuided=false;connect=button(L"Connect");apply_accent_button(connect);connect.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(connect,L"CurrentWorkspaceConnect");
@@ -12965,6 +12971,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         wps.Children().Append(subdued(L"Dot-prefixed or hidden local files are skipped. Files On-Demand requires an NTFS local folder and Windows Cloud Filter; online-only files may download when opened, while files you create or edit locally remain ordinary files. File renames and moves may be optimized. Recursive folder removal or relocation may be retained pending safe verification; folder rename completion is not guaranteed."));
         wpsConnectionHint=subdued(L"WPS 365 is connected. Disconnect before changing WPS 365 settings.");wpsConnectionHint.TextWrapping(TextWrapping::Wrap);wpsConnectionHint.Visibility(Visibility::Collapsed);wps.Children().Append(wpsConnectionHint);
         wpsCard=setting_section(L"WPS 365",L"Choose a scope, local folder and check interval.",wps);
+        if(smoke&&rebuilding)trace("language rebuild: build provider preview");
         cloudPreview.card=make_cloud_preview_card();
         previewCapabilityNote=subdued(L"");previewCapabilityNote.TextWrapping(TextWrapping::Wrap);previewCapabilityCard=setting_section(L"Cloud thumbnails",L"",previewCapabilityNote);
         Automation::AutomationProperties::SetAutomationId(previewCapabilityCard,L"CloudThumbnailCapabilityNote");
@@ -12995,6 +13002,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         detachButton.Click([this](auto&&,auto&&){confirm_detach();});
         detachCard=setting_section(L"Disconnect Files On-Demand",L"Quitting or disconnecting stops syncing without downloading online-only files. Reconnect to access them. Use this action to restore every placeholder before moving the workspace, switching servers or uninstalling CloudSync.",detachButton);detailsHost.Children().Append(detachCard);update_mode_cards();
         auto saveNote=subdued(L"Save settings when disconnected. If connected, Save and reconnect restarts this workspace connection; the saved pause remains in effect.");saveNote.TextWrapping(TextWrapping::Wrap);detailsHost.Children().Append(saveNote);
+        if(smoke&&rebuilding)trace("language rebuild: build workspace details");
         accountPage.Children().Append(build_workspace_details_expander(detailsHost));
         // Read-only diagnostics and compatibility section at the bottom of Workspaces (collapsed by default).
         auto explorerLegend=StackPanel();explorerLegend.Spacing(6);
@@ -13131,8 +13139,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto code=self->languagePicker.SelectedIndex()==1?L"zh-CN":L"en-US";
             if(ui::language_code()==code)return;
             try{auto pageIndex=self->navigation?self->navigation.SelectedIndex():4;save_setting(L"UiLanguage",code);ui::set_language(code);self->rebuild_ui_for_language(pageIndex);}
-            catch(hresult_error const& e){self->safe([&]{throw e;});}
-            catch(std::exception const& e){self->safe([&]{throw e;});}
+            catch(hresult_error const& e){
+                if(self->smoke)trace("settings language rebuild failed (HRESULT "+std::to_string(static_cast<int32_t>(e.code()))+"): "+to_string(e.message()));
+                self->safe([&]{throw e;});
+            }
+            catch(std::exception const& e){
+                if(self->smoke)trace(std::string("settings language rebuild failed: ")+e.what());
+                self->safe([&]{throw e;});
+            }
         });
         auto languageCard=setting_card(L"Language",L"",languagePanel);
         auto updates=StackPanel();updates.Spacing(12);
@@ -14375,6 +14389,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 report("PASS: replacement wizard opened with independent identity");
                 smokePassed=true;quit();co_return;
             }
+            // Dedicated Native selector runs the same production Native
+            // setup/probe/connection checks below without unrelated visual,
+            // WPS, shell, or language prerequisites. The broad selector still
+            // executes every existing assertion.
+            if(!smokeNativeConnectionOnly){
             auto directory=screenshot_directory();
             if(!directory.empty())co_await visual_test(directory);
             for(int i=0;i<static_cast<int>(pages.size());++i){
@@ -15556,6 +15575,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!wasSettingsVisible){settings.AppWindow().Hide();settingsVisible=false;}
                 searchReadiness=savedSearch;render_search_readiness();
             }
+            }
             // ---- General Setup Wizard: first-run, validation, review, cancel/skip and a real connect ----
             {
                 struct RegistrySnapshot{
@@ -15720,6 +15740,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 bool menuHasWizard=false;
                 for(auto const& item:settingsMenu.Items())if(auto menuItem=item.try_as<MenuFlyoutItem>())if(std::wstring(menuItem.Text())==ui::tr(L"Setup wizard"))menuHasWizard=true;
                 if(!menuHasWizard)throw std::runtime_error("Help & settings menu has no Setup wizard command");
+                if(!smokeNativeConnectionOnly){
                 // Account fields live under the current workspace expander, not the
                 // Sync page checked above. Select the exact current owned workspace
                 // before waiting for the account page and its realized controls.
@@ -16140,7 +16161,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 invoke(setupWizard->skip_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
                 if(setupWizard->active()||load_setting(L"SetupWizardSkipped")!=L"1"||!load_setting(L"SetupWizardCompleted").empty()||wizard_should_auto_open())
                     throw std::runtime_error("wizard Skip did not persist SetupWizardSkipped or still auto-opens");
+                }
                 // Real local server: rejected token -> success -> connect -> Result -> Done.
+                // Shared verbatim Native test path for both selectors.
                 wchar_t census[16]{};
                 auto censusLength=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
                 bool testBusy=censusLength==4&&std::wstring_view(census)==L"busy";
@@ -16451,7 +16474,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 trace("wizard smoke: completed");
             }
-            report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar main status icon, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
+            if(smokeNativeConnectionOnly)
+                report("PASS: Native connection security registry matrix, real wizard controls, rejected and accepted synthetic loopback token, stale draft guards, real client connect, profile readback and wizard rerun/cancel; unrelated broad smoke not run");
+            else
+                report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar main status icon, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
             smokePassed=true;
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
@@ -18123,7 +18149,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         smokeRecycleOnly=has(L"--smoke-recycle-settings-only");
         smokeFamilyWizardOnly=has(L"--smoke-family-wizard-only");
         smokeHistoryOnly=has(L"--smoke-history-settings-only");
-        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly;
+        smokeNativeConnectionOnly=has(L"--smoke-native-connection-security-only");
+        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly||smokeNativeConnectionOnly;
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
@@ -18141,6 +18168,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                     return smokePassed?0:1;
                 }catch(...){trace("retry notice smoke: startup failed");return 1;}
             }
+            if(smokeNativeConnectionOnly&&length)return 64; // Never retire a workspace in the focused Native fixture.
             smokeCleanup=length==7&&std::wstring_view(census)==L"cleanup";
             if(smokeCleanup||(length==5&&std::wstring_view(census)==L"reuse")){
                 try{isolation.seed_retired_workspace();}catch(...){trace("smoke: replacement fixture failed");return 1;}
