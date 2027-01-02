@@ -342,7 +342,7 @@ pub struct UploadWire {
     last: Vec<u8>,
     retain_retry_window: bool,
     finished: bool,
-    drive_hashes: Option<(protocol_digest::Sha256, protocol_digest::Md5)>,
+    drive_hashes: Option<DriveWireHashes>,
     expected_blake3: Option<blake3::Hash>,
     actual_blake3: blake3::Hasher,
 }
@@ -378,7 +378,10 @@ impl std::io::Read for SequentialUploadWire {
         Ok(count)
     }
 }
-impl UploadWire {
+enum DriveWireHashes{
+    LegacyBoth(protocol_digest::Sha256,protocol_digest::Md5),
+    Md5(protocol_digest::Md5),
+}impl UploadWire {
     /// Adopt an already planned consuming wire producer. Caller retains
     /// source verification / prepared proof authorization; this adapter
     /// independently verifies actual sent bytes, never guesses their digest.
@@ -424,10 +427,17 @@ impl UploadWire {
     }
     pub fn with_drive_hashes(mut self) -> Self {
         use protocol_digest::Digest;
-        self.drive_hashes = Some((protocol_digest::Sha256::new(), protocol_digest::Md5::new()));
+        self.drive_hashes = Some(DriveWireHashes::LegacyBoth(protocol_digest::Sha256::new(), protocol_digest::Md5::new()));
         self
     }
-    pub fn len(&self) -> u64 { self.len }
+    /// Google Drive binary upload has a selected MD5 receipt contract.
+    /// Explicit legacy dual-hash APIs remain independent; no fallback.
+    #[inline]
+    pub fn with_drive_md5(mut self)->Self{
+        use protocol_digest::Digest;
+        self.drive_hashes=Some(DriveWireHashes::Md5(protocol_digest::Md5::new()));
+        self
+    }    pub fn len(&self) -> u64 { self.len }
     pub fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
         use protocol_digest::Digest;
         use std::io::Read;
@@ -443,8 +453,10 @@ impl UploadWire {
         if existing < out.len() {
             self.reader.read_exact(&mut out[existing..])?;
             if self.expected_blake3.is_some() { self.actual_blake3.update(&out[existing..]); }
-            if let Some((sha256, md5)) = &mut self.drive_hashes {
-                sha256.update(&out[existing..]); md5.update(&out[existing..]);
+            match &mut self.drive_hashes{
+                Some(DriveWireHashes::LegacyBoth(sha256,md5))=>{sha256.update(&out[existing..]);md5.update(&out[existing..]);}
+                Some(DriveWireHashes::Md5(md5))=>md5.update(&out[existing..]),
+                None=>{}
             }
             self.position = end;
         }
@@ -479,11 +491,19 @@ impl UploadWire {
         ensure!(self.expected_blake3.is_some(), "wire stream has no planned BLAKE3");
         Ok(self.actual_blake3.finalize())
     }
-    pub fn verify_drive_hashes(&self, sha256: Option<&str>, md5: Option<&str>) -> Result<()> {
+    #[inline]
+    pub fn verify_drive_md5(&self,md5:Option<&str>)->Result<()>{
+        use protocol_digest::Digest;
+        self.verify_complete()?;
+        let expected=md5.context("Google Drive selected MD5 missing")?;
+        let Some(DriveWireHashes::Md5(sent))=&self.drive_hashes else{anyhow::bail!("Google Drive selected MD5 wire receipt was not enabled")};
+        ensure!(hex::encode(sent.clone().finalize()).eq_ignore_ascii_case(expected),"Google Drive wire MD5 mismatch");
+        Ok(())
+    }    pub fn verify_drive_hashes(&self, sha256: Option<&str>, md5: Option<&str>) -> Result<()> {
         use protocol_digest::Digest;
         self.verify_complete()?;
         ensure!(sha256.is_some() || md5.is_some(), "Google Drive upload returned no content checksum");
-        let (sent_sha, sent_md5) = self.drive_hashes.as_ref().context("Google Drive wire hashes were not enabled")?;
+        let Some(DriveWireHashes::LegacyBoth(sent_sha,sent_md5))=&self.drive_hashes else{anyhow::bail!("explicit legacy dual Google Drive wire hashes were not enabled")};
         if let Some(expected) = sha256 { ensure!(hex::encode(sent_sha.clone().finalize()).eq_ignore_ascii_case(expected), "Google Drive wire SHA256 mismatch"); }
         if let Some(expected) = md5 { ensure!(hex::encode(sent_md5.clone().finalize()).eq_ignore_ascii_case(expected), "Google Drive wire MD5 mismatch"); }
         Ok(())
@@ -537,6 +557,22 @@ mod upload_wire_tests {
         Ok(())
     }
     #[test]
+    fn selected_drive_md5_uses_only_new_wire_bytes_across_retry_and_rejects_missing()->Result<()>{
+        use protocol_digest::Digest;
+        let payload=b"abcdefghi";
+        let mut wire=UploadWire::from_parts(&[bytes::Bytes::from_static(payload)])?.with_drive_md5();
+        let mut chunk=[0;4];
+        wire.read_at(0,&mut chunk)?;
+        wire.read_at(2,&mut chunk)?;
+        wire.read_at(6,&mut chunk[..3])?;
+        let md5=hex::encode(protocol_digest::Md5::digest(payload));
+        wire.verify_drive_md5(Some(&md5))?;
+        assert_eq!(wire.verified_blake3()?,blake3::hash(payload));
+        assert!(wire.verify_drive_md5(None).is_err());
+        assert!(wire.verify_drive_md5(Some(&"0".repeat(32))).is_err());
+        assert!(wire.verify_drive_hashes(None,Some(&md5)).is_err(),"selected wire must not impersonate explicit legacy receipt");
+        Ok(())
+    }    #[test]
     fn wire_never_releases_final_range_without_exact_eof() -> Result<()> {
         let mut wire = UploadWire::new(Box::new(std::io::Cursor::new(b"extra")), 4);
         assert!(wire.read_at(0, &mut [0; 4]).is_err());
