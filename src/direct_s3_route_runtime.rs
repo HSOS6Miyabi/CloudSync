@@ -1455,6 +1455,11 @@ impl P6SessionCatalogAdapter{
     /// comparison, no payload and no creation/repair/remote mutation.
     fn with_reference_view<T>(&self,config:&DirectS3RouteConfig,selection:&crate::allow_roots::Selection,actual_owner_scope:&str,
         read:impl FnOnce(&crate::immutable_pack::reference_readonly::ScopedReferenceView<'_>,&Head)->Result<T>)->Result<T>{
+        self.with_reference_view_page(config,selection,actual_owner_scope,None,read)
+    }
+    fn with_reference_view_page<T>(&self,config:&DirectS3RouteConfig,selection:&crate::allow_roots::Selection,actual_owner_scope:&str,
+        page_hint:Option<(&crate::immutable_pack::reference_readonly::ReferencePageQuery,Option<&str>)>,
+        read:impl FnOnce(&crate::immutable_pack::reference_readonly::ScopedReferenceView<'_>,&Head)->Result<T>)->Result<T>{
         ensure!(config==&self.config&&config.enabled&&self.store.is_s3(),"reference observation actual route differs");
         // Existing actual catalog; never construct a default empty catalog
         // merely because the local file cannot be read.
@@ -1470,7 +1475,7 @@ impl P6SessionCatalogAdapter{
             &config.binding,&config.destination_digest,&config.repo_id,&config.owner_incarnation,&config.remote_epoch,
             config.expected_selection_revision,config.expected_policy_revision,config.expected_split_revision))?);
         let mut live=0usize;
-        let view=crate::immutable_pack::reference_readonly::ScopedReferenceView::with_live_guard(&head,&combined,selection,&scope,|r|{
+        let view=crate::immutable_pack::reference_readonly::ScopedReferenceView::with_live_guard_page(&head,&combined,selection,&scope,page_hint,|r|{
             let id=&r.member.identity.logical_id;
                 let key=canonical_logical_path(&r.relative)?;
                 let row=cat.records.get(&key).context("reference observer actual live row not projected")?;
@@ -1504,7 +1509,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
     )->Result<Option<crate::immutable_pack::reference_readonly::ReferenceMetadataPage>>{
         ensure!(is_hex64(actual_owner_scope)&&actual_owner_scope!="0".repeat(64),"actual reference page owner scope required");
         query.validate()?;
-        self.with_reference_view(config,selection,actual_owner_scope,|view,_|Ok(Some(view.page(query,cursor,limit)?)))
+        self.with_reference_view_page(config,selection,actual_owner_scope,Some((query,cursor)),|view,_|Ok(Some(view.page(query,cursor,limit)?)))
     }
 
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()> {

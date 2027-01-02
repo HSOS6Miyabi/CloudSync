@@ -85,22 +85,46 @@ struct Group<'a>{total:usize,selected:usize,current:Option<&'a MemberReference>}
 pub(crate) struct ScopedReferenceView<'a>{
  head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,scope:String,
  history:usize,groups:BTreeMap<&'a str,Group<'a>>,selected_members:usize,selected_groups:usize,
+ first_history_at:Option<(usize,usize)>,
  #[cfg(test)] group_token_checks:std::cell::Cell<usize>,
 }
 impl<'a> ScopedReferenceView<'a>{
  pub(crate) fn new(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,actual_owner_scope:&str)->Result<Self>{
   Self::with_live_guard(head,combined,selection,actual_owner_scope,|_|Ok(()))
  }
- pub(crate) fn with_live_guard(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,actual_owner_scope:&str,mut guard:impl FnMut(&MemberReference)->Result<()>)->Result<Self>{
+ pub(crate) fn with_live_guard(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,actual_owner_scope:&str,guard:impl FnMut(&MemberReference)->Result<()>)->Result<Self>{
+  Self::with_live_guard_page(head,combined,selection,actual_owner_scope,None,guard)
+ }
+ /// When the caller already knows an exact global history page cursor,
+ /// record just its raw slice offset during the required complete census.
+ /// No extra reference index, retained snapshot/cache or additional scan.
+ pub(crate) fn with_live_guard_page(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,
+    actual_owner_scope:&str,page_hint:Option<(&ReferencePageQuery,Option<&str>)>,
+    mut guard:impl FnMut(&MemberReference)->Result<()>)->Result<Self>{
   ensure!(exact_token(actual_owner_scope)&&head.valid()&&head.manifest.generation==combined.manifest().generation,"reference metadata unknown owner/head");
   // Bind every cursor and member token to the same actual selected route.
   let scope=token(("CS/Pack/readonly-selected-scope/v1",actual_owner_scope,selection,&head.pointer_digest))?;
-  let mut out=Self{head,combined,selection,scope,history:0,groups:BTreeMap::new(),selected_members:0,selected_groups:0,#[cfg(test)]group_token_checks:std::cell::Cell::new(0)};
-  for r in combined.catalog().references(){
+  let requested_history_offset=match page_hint{
+   Some((query@ReferencePageQuery::HistoryVersions{logical_id:None},cursor))=>{
+    let i=if let Some(cursor)=cursor{
+     let(index,digest)=inventory_cursor_parts(cursor)?;
+     ensure!(token(("CS/Pack/readonly-page/v1",&scope,(query,index)))?==digest,
+       "reference page owner/head/selection changed");
+     usize::try_from(index)?
+    }else{0};
+    Some(i)
+   },
+   _=>None,
+  };
+  let mut out=Self{head,combined,selection,scope,history:0,groups:BTreeMap::new(),selected_members:0,selected_groups:0,first_history_at:None,#[cfg(test)]group_token_checks:std::cell::Cell::new(0)};
+  for (raw_index,r) in combined.catalog().references().iter().enumerate(){
    if r.class==ReferenceClass::Live{guard(r)?;}
    let included=out.included(r)?;
    match &r.class{
-    ReferenceClass::History if included=>out.history+=1,
+    ReferenceClass::History if included=>{
+     if requested_history_offset==Some(out.history){out.first_history_at=Some((out.history,raw_index));}
+     out.history+=1;
+    },
     ReferenceClass::Trash{group_id,was_current}=>{
      let g=out.groups.entry(group_id.as_str()).or_default();
      g.total+=1;if included{g.selected+=1;out.selected_members+=1}
@@ -108,6 +132,11 @@ impl<'a> ScopedReferenceView<'a>{
     },
     _=>{}
    }
+  }
+  if let Some(offset)=requested_history_offset{
+   ensure!(offset<=out.history,"reference metadata page offset");
+   if offset==out.history{out.first_history_at=Some((offset,combined.catalog().references().len()));}
+   ensure!(out.first_history_at.is_some(),"reference history cursor census incomplete");
   }
   for g in out.groups.values(){
    ensure!(g.current.is_some()&&(g.selected==0||g.selected==g.total),"reference selected recycle group incomplete");
@@ -195,6 +224,13 @@ impl<'a> ScopedReferenceView<'a>{
   };
   match query{
    ReferencePageQuery::HistoryVersions{..}=>{
+    // If exact global history hint was authenticated during census, the
+    // page starts at the discovered raw offset instead of replaying skip.
+    if matches!(query,ReferencePageQuery::HistoryVersions{logical_id:None}){
+     if let Some((offset,raw_index))=self.first_history_at{
+      if offset==start{query_refs=&refs[raw_index..];seen=start;}
+     }
+    }
     for r in query_refs{
      #[cfg(test)]{projection_visits+=1;}
      if r.class!=ReferenceClass::History||!self.included(r)?{continue}
