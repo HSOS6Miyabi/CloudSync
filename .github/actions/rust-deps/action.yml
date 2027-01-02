@@ -38,8 +38,9 @@ runs:
         digest() { tr -d '\r' | git hash-object --stdin | cut -c1-12; }
         build=$({ rustc -vV; echo "$args"; env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL|CARGO_TARGET_|RUSTFLAGS)' | sort
           git ls-files -s -- .cargo; } | digest)
-        mapfile -t vendored < <(node scripts/prewarm-deps.mjs --vendored | tr -d '\r')
-        graph=$({ node scripts/prewarm-deps.mjs --graph; git ls-files -s -- "${vendored[@]}"; } | digest)
+        # macOS has an old Bash without mapfile.
+        graph=$({ node scripts/prewarm-deps.mjs --graph
+          node scripts/prewarm-deps.mjs --vendored | tr -d '\r' | xargs git ls-files -s --; } | digest)
         prefix='deps-${{ inputs.key }}-${{ runner.os }}-${{ runner.arch }}'-$build-
         { echo "args=$args"; echo "prefix=$prefix"; echo "key=$prefix$graph"; } >> "$GITHUB_OUTPUT"
     - id: restore
@@ -60,8 +61,7 @@ runs:
     - if: inputs.warm != 'true' && steps.restore.outputs.cache-hit == 'true'
       shell: bash
       run: |
-        mapfile -t vendored < <(node scripts/prewarm-deps.mjs --vendored | tr -d '\r')
-        git ls-files -z -- "${vendored[@]}" | xargs -0 touch -t 200001010000
+        node scripts/prewarm-deps.mjs --vendored | tr -d '\r' | xargs git ls-files -z -- | xargs -0 touch -t 200001010000
     # Not bash: on Windows it puts Git's Perl first, which cannot build OpenSSL.
     - if: inputs.warm != 'true' || steps.restore.outputs.cache-hit != 'true'
       shell: pwsh
