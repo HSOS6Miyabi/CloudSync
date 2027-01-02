@@ -655,6 +655,47 @@ mod tests {
         assert!(Index::open_owned(&w,&scope,"account",true).is_err());
         assert!(!path.exists());assert_eq!(fs::read(wal)?,b"unknown prior evidence");Ok(())
     }
+    #[cfg(windows)]
+    #[test]
+    fn actual_owned_index_binding_readonly_no_recovery_or_sidecars()->Result<()>{
+        use std::collections::BTreeSet;
+        let(_tmp,w,scope)=fixture()?;
+        let path=w.state.join(DB);
+        assert!(Index::inspect_authenticated_config_scope(&w,&scope,"account").is_err());
+        assert!(!path.exists());
+        drop(Index::open_owned(&w,&scope,"account",true)?);
+        let names=||->Result<BTreeSet<std::ffi::OsString>>{
+            fs::read_dir(&w.state)?.map(|entry|Ok(entry?.file_name())).collect()
+        };
+        let before=names()?;let raw=fs::read(&path)?;
+        let binding=Index::expected_binding(&w,&scope,"account")?;
+        let expected=model::digest(&serde_json::to_vec(&("google-drive-authenticated-config-v1",binding))?);
+        assert_eq!(Index::inspect_authenticated_config_scope(&w,&scope,"account")?,expected);
+        assert!(Index::inspect_authenticated_config_scope(&w,&scope,"different-account").is_err());
+        let changed=Scope{root_id:"another".into(),drive_id:None};
+        assert!(Index::inspect_authenticated_config_scope(&w,&changed,"account").is_err());
+        assert_eq!(names()?,before);assert_eq!(fs::read(&path)?,raw);
+        // Positive settled index must be rejected solely for foreign hardlink.
+        let alias=w.state.join("fixture-alias.db");fs::hard_link(&path,&alias)?;
+        assert!(Index::inspect_authenticated_config_scope(&w,&scope,"account").is_err());
+        assert_eq!(fs::read(&alias)?,raw);fs::remove_file(&alias)?;
+        assert_eq!(Index::inspect_authenticated_config_scope(&w,&scope,"account")?,expected);
+        // Existing live writer/actual sidecar conflicts remain HOLD. Neither
+        // path removal nor migration is permitted by an observation.
+        let writer=Index::open_owned(&w,&scope,"account",false)?;
+        let live=names()?;assert!(w.state.join(format!("{DB}-wal")).is_file());
+        assert!(Index::inspect_authenticated_config_scope(&w,&scope,"account").is_err());
+        assert_eq!(names()?,live);
+        writer.reserve("pending.bin","pending-object")?;drop(writer);
+        let pending=fs::read(&path)?;
+        assert!(Index::inspect_authenticated_config_scope(&w,&scope,"account").is_err());
+        assert_eq!(fs::read(&path)?,pending);
+        // Missing main is never recreated.
+        let kept=w.state.join("fixture-kept-index.db");fs::rename(&path,&kept)?;
+        let held=names()?;
+        assert!(Index::inspect_authenticated_config_scope(&w,&scope,"account").is_err());
+        assert_eq!(names()?,held);assert!(!path.exists());assert_eq!(fs::read(&kept)?,pending);Ok(())
+    }
     fn fixture() -> Result<(tempfile::TempDir, Workspace, Scope)> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("root");
