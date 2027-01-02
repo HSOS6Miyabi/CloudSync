@@ -1026,10 +1026,12 @@ impl WpsSync {
                 let progress=start();
                 return window.submit(action,move||Ok(Finished::ExistingOwnedDownload(progress)))
             }
-            // Nothing is transferred while it is not known whether the local
-            // version may be replaced. Asked again right before replacing it.
+            // Refuse both unknown history and a known last local version that
+            // this platform cannot preserve. Do not start progress, request a
+            // download URL, or submit a worker that would allocate a stage.
+            // The coordinator still asks again right before replacement.
             if let Some(expected) = local.get(&path) {
-                self.own_version_at_stake(&path, expected, &node)?;
+                self.own_version_at_stake(&path, expected, &node)?.require_supported_replacement()?;
             }
             let work = self.w.work.clone();
             let progress = start();

@@ -49,6 +49,37 @@ pub(super) enum OwnVersion {
     OnlyLocal { version: i64, copy: String },
 }
 
+impl OwnVersion {
+    /// A known last local version needs an identity-bound native move. Use
+    /// the same admission before a worker is submitted and again when the
+    /// coordinator checks the current owner/history before publication.
+    #[inline]
+    pub(super) fn require_supported_replacement(&self) -> Result<()> {
+        self.require_retention_capability(cfg!(windows))
+    }
+    #[inline]
+    fn require_retention_capability(&self, identity_bound_rename: bool) -> Result<()> {
+        ensure!(identity_bound_rename || !matches!(self, Self::OnlyLocal { .. }),
+            "WPS retained local version HOLD: identity-bound native rename unavailable on this platform; old file retained");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_version_prefetch_admission_requires_native_rename_only_for_last_local_version() {
+    let local=OwnVersion::OnlyLocal { version: 7, copy: ".cloudsync-retained/file".into() };
+    let error=local.require_retention_capability(false).unwrap_err();
+    assert!(format!("{error:#}").contains("retained local version HOLD"));
+    assert!(local.require_retention_capability(true).is_ok());
+    assert_eq!(local.require_supported_replacement().is_ok(),cfg!(windows));
+    for version in [OwnVersion::NotAtStake,OwnVersion::InHistory { version: 7 }] {
+        assert!(version.require_retention_capability(false).is_ok());
+        assert!(version.require_retention_capability(true).is_ok());
+        assert!(version.require_supported_replacement().is_ok());
+    }
+}
+
 /// Why replacing a file loses no uploaded version that only this computer
 /// has. Whoever settles a replacement must name one.
 #[derive(Clone, Copy)]

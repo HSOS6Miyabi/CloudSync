@@ -6,6 +6,25 @@
 
 所有工作共同红线：任何上传/下载/前处理不得额外整文件复制或临时双 spool，不持长期排他源锁、RO/shared 可读时尽量上传，实际不可读/变化才延期；内部 BLAKE3、Crypt keyed BLAKE3、XXH3 仅无后续哈希且必要的快筛，协议强制/显式兼容才 SHA/MD；必要最终独立读回不能删。共享中间层负责策略、状态库和 durable receipt，provider 薄接口只报告真实能力。平台静态分派、Windows-first 无额外热路径开销。state.db 统一权威；旧未知回执保留，不盲重发或清空。测试只对自己的临时文件、隔离测试账户、loopback/in-memory mock；实际第三方账户/管理员/注册/清除任务必须已有合法明确授权的隔离空间，不能使用真实用户数据、凭据或系统配置。不能安全执行时就说明缺少何种环境。
 
+## 截至22:00：避免重复工作的交叉索引（2027-01-02，UTC+08）
+
+以最新[权威账本](COLLABORATOR-WORK-PACKAGES-20270102-ZH.md)所列各项提交、范围及真实回执为准；本次核对主线 23da4ba9，25项（2 DONE、23 PARTIAL）。本页不重复统计子项，也不改变分工或验收授权。以下优先**补缺口，不重做已验切片**；旧正文中的“正在做”“未实测”与本索引冲突时，以本索引和更新的账本、[CI失败追加工作包](CI-RED-FOLLOWUP-WORK-PACKAGES-20270102-ZH.md)为准。各同行可独立完成范围并直接更新权威账本，无需 Dot 复验或领取锁。
+
+| 原包 / 子范围 | 已验切片（精确提交与回执见账本） | 仍须推进 / HOLD |
+|---|---|---|
+| A / OUT-21 | Seat A 78783a0f / e4b56f2a：公共 MPU authority 5/5、Serve 12/12、真实512 MiB 单程 multipart 与官方 rclone S3；旧 W29 基线已单验。 | **实际服务端已经条件 Complete 并发布、响应丢失**，重启同一 state.db 后零二次 Complete/Abort/覆盖；仅独立 exact owner/operation/version 证据方可结算，同字节异对象 HOLD（见本页21:40精确 DoD）。独立 Moto 真资格及隔离第三方 S3 仍待；不重复已验512或提交前503/坏XML。 |
+| B / OUT-22 | 825df687 / 0e7cf5bb 已知长度 WebDAV 单程加密512、Split V4 Zstd 512 17段无下游 part 文件、合并30/30；0eb7b850 / 482c4270 / 30eccdc1 Direct physical-v2 Zstd 限定资格（含 Moto），非普通 Direct 全路；Seat K 3ceee5dd / b3075dcc 条件流式远程 COPY 512 S3 无 client tmp、13/13+5/5。 | WebDAV 未知长度压缩、FTP/SFTP 条件发布/未知长度与真实远端能力，缺失身份/版本/发布资格继续 HOLD；普通 split/pack 各组合、真实供应商及非 raw/非 O_TRUNC、Unix VFS 未闭合。 |
+| C / OUT-01A/B、12、18、20 | 4a6042e7 / 2ef82d45 Unix 加固及一键脚本已主线但不等于运行资格；Windows ordinary/batch 双512 native inode、隔离回执测试已验。Seat J 8fd864bd / b3075dcc 移除 Unix Local/SFTP 完整归档复制回退，Windows 512 same inode＋remote_archive 2/2。 | 真 Linux/macOS native transaction、Unix 同 inode 号重用/真实不同对象负例、WAL/SHM 跨进程/重启等；无真正 CAS 资格保持 HOLD。真实 pinned CF 转 G；切勿以 Windows/脚本或旧 CI inode 重用误判为 Unix 普遍通过。 |
+| D / OUT-23 | 9ae8739d / 6f149520 Windows 编译的 mini-monitor 状态机10/10＋platform2/2，零已知新 Windows 热路径。 | 真实 Linux kernel fanotify/mount namespace、卸载与 EBUSY 对照、worker/monitor 重启和未水合权限保护；需有授权隔离主机。 |
+| E / OUT-03/04/05/14/15/17 | WPS ordinary pack 读/水合（含544 MiB）已验；276defe1 / 3e747f2e 版本化 S3 精确 VersionId GC 7/7、common GC4/4、recycle14/14；dfbdb7f0 正收据恢复9/9。 | 真实供应商 GC/version 删除资格、WPS ordinary writer/GC、S3/WPS/OD/GD 真实隔离账户、原生回收站各项 mutation 以及 Windows OS 回收站同 inode move-only 还原。无证不授权删除，不松开引用闭包。 |
+| F / OUT-06/16 | 8fdfd7eb / 2ee648b7 / d803d905 Local 6000冷首屏 p50 3.19–3.42s（10.5–12.8×），保留双遍12,000 leaves；detached Local recycle/group/owner 有限实测。 | 真 Release WinUI 冷首屏/截图、生产其他 owner/provider 及组合；不重做已验本地扫描、缓存与主动取消。 |
+| G / OUT-02/09/11/20 | 标准 Go Restic 双向已验；ba7ebee5 Native BLAKE3 Local 6正/7预期拒绝，正式物理5个对象独立 B3；7daa Measure Win x64/ARM 对应资格通过；4d8e57fb registered CF detach fixture仅真实编译通过。 | 真隔离非管理员安装/GUI callback、各 CF/pinned/owner 端到端、旧注册资格、真实远端；编译与有限 hosted run 不能算全部 CF，勿对真实用户环境注册。 |
+| H / OUT-10/07/24 | Seat H 35aa0b80 / 8cd33a37 decode512 census 单 stage/单 read，Local+WebDAV+FTP owned P6 交叉矩阵已验；本地 strict/preprocess、Managed R1/R2 已知 live 失败、Direct/SDK/Formats legacy marker 等独立实证见账本与 CI-D。 | 本 P6 SFTP 仍缺进程内合法 fixture（勿动真 sshd）；全驱动真实普通上传/下载、前处理 pair/split/pack、未知恢复和剩余重复摘要/全量 spool 逐链路按512 census清查。不可删除独立 final/readback；有实际残留才修，不重复下面 I/L/J/K 已完成范围。 |
+| I / OUT-22/24 子范围 DONE | 5773cc49 / b3075dcc：Windows 已登记 VFS raw existing O_TRUNC 同 inode，真实双512 Rust+Go 19.19s、1,898 RO opens/0失败、max stage inode=1；回归11/11、18/18、65/65及Go。 | 仅该已登记 Windows raw O_TRUNC 范围 DONE，非 raw/非 O_TRUNC、Unix、远端和实际 CF/pinned 仍 HOLD；详见[原工作包](VFS-OWNED-RAW-REPLACEMENT-WORK-PACKAGE-20270102-ZH.md)。 |
+| L / OUT-07/24 子范围 DONE | 27dc8b2c / 58a74c37 / b3075dcc：WPS saved-seed 限定生产上传已消除整源 snapshot_local、.revision 物理复制与无用 SHA-1；合并 saved_seed12/12（原 WPS lib146/146）。 | 仅 saved-seed 上传 DONE；非 saved-seed 普通 WPS 上传前置 gate、真实隔离 WPS 账户及 Unix retained replacement 并不因此合格；18d9c2bb prefetch 前置 gate Windows3/3，旧 hosted Ubuntu GET计数失败保留、真实 Linux 待验。 |
+
+当前 CI 剩余的精确红项、短修及环境缺口单独见 CI 补包，勿将旧基线的失败和后续限定通过混作当前全图结论。
+
 ## 0. 分派导航（建议至少三位同行并行）
 
 | 工作包 | 对应权威账本 | 优先级 | 建议复杂度 | 预估独立工时 | 不与当前 Dot 重复 |
