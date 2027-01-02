@@ -350,6 +350,19 @@ pub fn run(a: Args) -> Result<()> {
         Store::Local(root)=>match cloudsync_engine::local_ingress_journal::RawJournal::open(&state,root,&prefix,&namespace){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}},
         _=>None,
     };
+    let mpu_authority = if native.is_some() {
+        match cloudsync_workspace_state::open(&state)
+            .and_then(|conn| cloudsync_workspace_state::multipart_authority::MpuAuthorityJournal::open(conn, &namespace))
+        {
+            Ok(j) => Some(Arc::new(Mutex::new(j))),
+            Err(e) => {
+                eprintln!("durable S3 MPU authority unavailable (holding qualified S3 MPU route): {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let slots = a.transfers.min(a.memory_mib / 8);
     let transfers = stream::Transfers {
         native,
@@ -370,6 +383,7 @@ pub fn run(a: Args) -> Result<()> {
         )?,
         #[cfg(windows)]
         raw_ingress,
+        mpu_authority,
         preprocess: preprocessor,
     };
     let db = Backend(Arc::new(store), prefix, direct, Arc::new(transfers));
@@ -431,6 +445,19 @@ pub fn run(a: Args) -> Result<()> {
         maintenance.spawn(async move {
             if let Some(native) = &sweep.3.native {
                 for (key, id) in pending {
+                    // Startup blanket abort MUST NEVER clean Armed/Unknown/CompletePositive/
+                    // Reserved/Verified MPU authority records in shared state.db.
+                    let protected = match &sweep.3.mpu_authority {
+                        Some(auth) => auth
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_upload_id_protected(&id)
+                            .unwrap_or(true),
+                        None => false,
+                    };
+                    if protected {
+                        continue;
+                    }
                     if native.abort(&key, &id).await.is_ok() {
                         let _ = sweep.3.parts.pending(&key, &id, false);
                     }

@@ -24,6 +24,7 @@ pub struct Transfers {
     pub parts: super::parts::Journal,
     #[cfg(windows)]
     pub raw_ingress: Option<Arc<cloudsync_engine::local_ingress_journal::RawJournal>>,
+    pub mpu_authority: Option<Arc<std::sync::Mutex<cloudsync_workspace_state::multipart_authority::MpuAuthorityJournal>>>,
     pub preprocess: Arc<super::preprocess::Preprocessor>,
 }
 // The request can stay open for hours. Check its original conditions again
@@ -355,6 +356,26 @@ async fn write(
             return write_fresh_local_encoded(db,p,target,rx,commit,len,rule,encrypted,strategy).await;
         }
     }
+    if !raw_route && new && db.0.is_s3() {
+        let pp = db.3.preprocess.clone();
+        let logical = p.clone();
+        let plan = db
+            .call(move |s| pp.s3_fresh_single_pass_plan(s, &logical, len))
+            .await?;
+        if let Some(plan) = plan {
+            let native = db
+                .3
+                .native
+                .as_ref()
+                .context("single-pass S3 preprocessed upload requires qualified Native S3 transport (HOLD)")?;
+            ensure!(
+                db.3.mpu_authority.is_some()
+                    && native.qualify_conditional_multipart(&db.1).await,
+                "S3 endpoint did not pass live Native conditional MPU qualification (HOLD; refusing full-file spool fallback)"
+            );
+            return write_s3_single_pass_mpu(db, p, Some(plan), rx, commit, len, rule).await;
+        }
+    }
     // No complete logical body temporary file or transform-to-temp fallback.
     // The unqualified routes must preserve the old generation and fail
     // before consuming the body, regardless of explicit compression setting.
@@ -424,6 +445,19 @@ async fn write(
             op,
             ..
         } => {
+            if new
+                && db.3.native.is_some()
+                && db.3.mpu_authority.is_some()
+                && db
+                    .3
+                    .native
+                    .as_ref()
+                    .unwrap()
+                    .qualify_conditional_multipart(&db.1)
+                    .await
+            {
+                return write_s3_single_pass_mpu(db, p, None, rx, commit, len, rule).await;
+            }
             if let (Some(native), Some(size)) = (&db.3.native, len.filter(|n| *n > 0)) {
                 let id = native.begin(&p).await?;
                 if let Err(e) = db.3.parts.pending(&p, &id, true) {
@@ -535,6 +569,477 @@ async fn write(
                 let _ = db.call(move |s| s.delete_file(&tmp)).await;
             }
             result
+        }
+    }
+}
+
+/// Counted synchronous reader over a one-shot HTTP body; detects excess or
+/// truncated payloads without computing a redundant logical digest.
+struct CountedSyncInput<R> {
+    reader: R,
+    expected: Option<u64>,
+    received: u64,
+}
+impl<R: std::io::Read> std::io::Read for CountedSyncInput<R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.reader.read(b)?;
+        self.received = self
+            .received
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::other("upload extent overflow"))?;
+        if self.expected.is_some_and(|v| self.received > v) {
+            return Err(std::io::Error::other("excess upload data"));
+        }
+        Ok(n)
+    }
+}
+
+/// Bounded in-memory wire part accumulator: hashes the exact wire byte stream
+/// once with BLAKE3 and emits fixed-size 8–16 MiB `Bytes` parts over a bounded
+/// channel (capacity 1) with zero temp files.
+struct BoundedWirePartSink {
+    part_size: usize,
+    buf: Vec<u8>,
+    hasher: blake3::Hasher,
+    total_wire: u64,
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+}
+impl BoundedWirePartSink {
+    fn new(part_size: usize, tx: tokio::sync::mpsc::Sender<bytes::Bytes>) -> Self {
+        Self {
+            part_size,
+            buf: Vec::with_capacity(part_size),
+            hasher: blake3::Hasher::new(),
+            total_wire: 0,
+            tx,
+        }
+    }
+    fn flush_part(&mut self) -> std::io::Result<()> {
+        let part = std::mem::replace(&mut self.buf, Vec::with_capacity(self.part_size));
+        cloudsync_transfer_io::wait(self.tx.send(bytes::Bytes::from(part)))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "S3 part uploader closed"))
+    }
+    fn finish(mut self) -> std::io::Result<(u64, String)> {
+        if !self.buf.is_empty() || self.total_wire == 0 {
+            let last = std::mem::take(&mut self.buf);
+            cloudsync_transfer_io::wait(self.tx.send(bytes::Bytes::from(last)))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "S3 part uploader closed"))?;
+        }
+        drop(self.tx);
+        Ok((self.total_wire, self.hasher.finalize().to_hex().to_string()))
+    }
+}
+impl std::io::Write for BoundedWirePartSink {
+    fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
+        let written = src.len();
+        self.hasher.update(src);
+        self.total_wire = self
+            .total_wire
+            .checked_add(written as u64)
+            .ok_or_else(|| std::io::Error::other("wire size overflow"))?;
+        while !src.is_empty() {
+            let room = self.part_size - self.buf.len();
+            let take = room.min(src.len());
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() == self.part_size {
+                self.flush_part()?;
+            }
+        }
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Synchronous `std::io::Write` adapter over a bounded `tokio::io::DuplexStream`
+/// running inside `cloudsync_base::transfer::dispatch::spawn` (zero OS threads).
+struct DispatchOutput<W>(W);
+impl<W: tokio::io::AsyncWrite + Unpin> std::io::Write for DispatchOutput<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        cloudsync_transfer_io::wait(self.0.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        cloudsync_transfer_io::wait(self.0.flush())
+    }
+}
+
+/// Qualified Native S3 single-pass bounded multipart upload governed by
+/// shared `state.db` (`MpuAuthorityJournal`). Zero full-file logical,
+/// compressed, or wire temp spools; bounded 8–16 MiB parts; single wire
+/// BLAKE3; durable CAS Arm -> conditional CompleteMultipartUpload ->
+/// positive strong-ETag bounded readback verification.
+async fn write_s3_single_pass_mpu(
+    db: Backend,
+    logical_path: String,
+    plan: Option<super::preprocess::S3SinglePassPlan>,
+    rx: DuplexStream,
+    commit: oneshot::Receiver<()>,
+    len: Option<u64>,
+    rule: Publication,
+) -> Result<Stat> {
+    use cloudsync_workspace_state::multipart_authority::{MpuReservation, S3_MAX_PARTS};
+    use super::native::CompleteOutcome;
+    use std::io::Read as _;
+    use wps365_sdk::transform::{self, CompressModeV2, CsCompHeader};
+
+    ensure!(rule.new_only(), "qualified single-pass S3 MPU requires create-only rule");
+    let native = db.3.native.as_ref().context("Native S3 transport unavailable")?;
+    let auth_arc = db
+        .3
+        .mpu_authority
+        .clone()
+        .context("shared state.db MPU authority unavailable")?;
+
+    let target = plan
+        .as_ref()
+        .map_or_else(|| logical_path.clone(), |pl| pl.target.clone());
+    let recipe_digest = plan.as_ref().map_or_else(
+        || {
+            blake3::hash(format!("serve-s3-raw-v1|{target}").as_bytes())
+                .to_hex()
+                .to_string()
+        },
+        |pl| pl.recipe_digest.clone(),
+    );
+    let op = cloudsync_base::model::new_id();
+    let owner_id = format!("serve:{}", db.1);
+
+    // Part size: bounded 8–16 MiB (scaled only if known_len > 80 GiB to stay <= 10,000 parts).
+    const MIN_PART: u64 = 8 << 20;
+    let estimated_wire = match (len, &plan) {
+        (Some(n), Some(pl)) if pl.encrypt => wps365_sdk::transform::RcloneCrypt::encrypted_size(n),
+        (Some(n), _) => n,
+        (None, _) => 0,
+    };
+    let part_size = usize::try_from(
+        estimated_wire
+            .div_ceil(S3_MAX_PARTS as u64)
+            .max(MIN_PART),
+    )
+    .context("S3 part size overflow")?;
+    ensure!(part_size as u64 <= 5u64 << 30, "object exceeds S3 multipart limit");
+
+    // 1. Reserve in shared state.db BEFORE dispatching CreateMultipartUpload.
+    {
+        let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+        auth.reserve(&MpuReservation {
+            op: op.clone(),
+            owner_id,
+            recipe_digest,
+            target: target.clone(),
+            create_only: true,
+            prior_etag: None,
+        })?;
+    }
+
+    // 2. CreateMultipartUpload; ambiguous failure -> Unknown (HOLD), never assumed absent!
+    let upload_id = match native.begin(&target).await {
+        Ok(uid) => {
+            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+            auth.bind_upload_id(&op, &uid)?;
+            uid
+        }
+        Err(e) => {
+            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = auth.record_unknown(&op, &format!("CreateMultipartUpload ambiguous: {e:#}"));
+            return Err(e);
+        }
+    };
+
+    // Helper closure for precise pre-arm abort (ONLY valid in Bound/Sealed).
+    let abort_pre_arm = |reason: String| {
+        let auth_arc = auth_arc.clone();
+        let op = op.clone();
+        async move {
+            let authorized = {
+                let auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                auth.authorize_precise_abort(&op)
+            };
+            if let Ok((abort_target, abort_uid)) = authorized {
+                if native.abort(&abort_target, &abort_uid).await.is_ok() {
+                    let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = auth.record_aborted(&op, &reason);
+                }
+            }
+        }
+    };
+
+    // 3. Single-pass bounded transform + wire BLAKE3 + 8–16 MiB part uploads.
+    let (part_tx, mut part_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1);
+    let pp = db.3.preprocess.clone();
+    let plan_for_enc = plan.clone();
+    let enc_handle = cloudsync_base::transfer::dispatch::spawn(move || -> Result<(u64, u64, String)> {
+        let mut input = CountedSyncInput {
+            reader: cloudsync_base::transfer::dispatch::Input(rx),
+            expected: len,
+            received: 0,
+        };
+        let mut sink = BoundedWirePartSink::new(part_size, part_tx);
+        match plan_for_enc {
+            None => {
+                std::io::copy(&mut input, &mut sink)?;
+            }
+            Some(pl) if pl.compress == CompressModeV2::Off && pl.encrypt => {
+                let crypt = pp.require_crypt_clone()?;
+                crypt.encrypt(&mut input, &mut sink)?;
+            }
+            Some(pl) => {
+                let known = len.context("compressed S3 single-pass requires known Content-Length")?;
+                // Bounded 64 KiB entropy probe in memory (zero temp file).
+                let mut prefix = Vec::with_capacity(64 * 1024);
+                input
+                    .by_ref()
+                    .take(64 * 1024)
+                    .read_to_end(&mut prefix)?;
+                let should_compress = known > 0
+                    && transform::should_attempt_compression_for_bytes(Some(&pl.leaf), &prefix);
+                let mut chained = std::io::Read::chain(std::io::Cursor::new(prefix), &mut input);
+                if !should_compress {
+                    if pl.encrypt {
+                        let crypt = pp.require_crypt_clone()?;
+                        crypt.encrypt(&mut chained, &mut sink)?;
+                    } else {
+                        std::io::copy(&mut chained, &mut sink)?;
+                    }
+                } else if !pl.encrypt {
+                    let hdr = CsCompHeader {
+                        codec: pl.compress,
+                        original_len: known,
+                    }
+                    .encode();
+                    std::io::Write::write_all(&mut sink, &hdr)?;
+                    match pl.compress {
+                        CompressModeV2::Zstd => {
+                            transform::zstd_compress(&mut chained, &mut sink, pl.compress_level)?;
+                        }
+                        CompressModeV2::Gzip => {
+                            transform::gzip_compress(&mut chained, &mut sink, pl.compress_level)?;
+                        }
+                        CompressModeV2::Off => unreachable!(),
+                    }
+                } else {
+                    // Single-pass compress -> bounded 256 KiB duplex -> RcloneCrypt -> BoundedWirePartSink.
+                    // Runs on the shared dispatch coroutine pool with zero OS thread spawns.
+                    let crypt = pp.require_crypt_clone()?;
+                    let (duplex_tx, duplex_rx) = tokio::io::duplex(256 * 1024);
+                    let hdr = CsCompHeader {
+                        codec: pl.compress,
+                        original_len: known,
+                    }
+                    .encode();
+                    let codec = pl.compress;
+                    let level = pl.compress_level;
+                    let enc_task = cloudsync_base::transfer::dispatch::spawn(move || -> Result<(u64, String)> {
+                        let mut pipe_reader = cloudsync_base::transfer::dispatch::Input(duplex_rx);
+                        crypt.encrypt(&mut pipe_reader, &mut sink)?;
+                        Ok(sink.finish()?)
+                    });
+                    let mut pw = DispatchOutput(duplex_tx);
+                    let comp_res = (|| -> Result<()> {
+                        std::io::Write::write_all(&mut pw, &hdr)?;
+                        match codec {
+                            CompressModeV2::Zstd => {
+                                transform::zstd_compress(&mut chained, &mut pw, level)?;
+                            }
+                            CompressModeV2::Gzip => {
+                                transform::gzip_compress(&mut chained, &mut pw, level)?;
+                            }
+                            CompressModeV2::Off => unreachable!(),
+                        }
+                        std::io::Write::flush(&mut pw)?;
+                        Ok(())
+                    })();
+                    drop(pw);
+                    let enc_out = cloudsync_transfer_io::wait(enc_task)
+                        .context("S3 crypt coroutine join failed")?;
+                    comp_res?;
+                    let (wire_len, wire_b3) = enc_out?;
+                    ensure!(
+                        len.is_none_or(|expected| input.received == expected),
+                        "incomplete upload"
+                    );
+                    return Ok((input.received, wire_len, wire_b3));
+                }
+            }
+        }
+        ensure!(
+            len.is_none_or(|expected| input.received == expected),
+            "incomplete upload"
+        );
+        let logical_len = input.received;
+        let (wire_len, wire_b3) = sink.finish()?;
+        Ok((logical_len, wire_len, wire_b3))
+    });
+
+    let mut part_num: i32 = 0;
+    let mut upload_err: Option<anyhow::Error> = None;
+    while let Some(part_bytes) = part_rx.recv().await {
+        part_num += 1;
+        if part_num > S3_MAX_PARTS {
+            upload_err = Some(anyhow::anyhow!("S3 upload exceeded {S3_MAX_PARTS} parts"));
+            break;
+        }
+        let part_len = part_bytes.len() as u64;
+        match native
+            .part_strong(
+                &target,
+                &upload_id,
+                part_num,
+                part_len,
+                None,
+                reqwest013::Body::from(part_bytes),
+            )
+            .await
+        {
+            Ok(strong_etag) => {
+                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = auth.record_part(&op, part_num, part_len, &strong_etag) {
+                    upload_err = Some(e);
+                    break;
+                }
+            }
+            Err(e) => {
+                upload_err = Some(e);
+                break;
+            }
+        }
+    }
+    drop(part_rx);
+    let enc_result = enc_handle.await.context("S3 encoder task join failed")?;
+    if let Some(e) = upload_err {
+        abort_pre_arm(format!("part upload failed before arm: {e:#}")).await;
+        return Err(e);
+    }
+    let (logical_len, wire_len, wire_b3) = match enc_result {
+        Ok(v) => v,
+        Err(e) => {
+            abort_pre_arm(format!("encoder failed before arm: {e:#}")).await;
+            return Err(e);
+        }
+    };
+
+    // 4. EOF alone NEVER authorizes publication: wait for explicit commit signal.
+    if let Err(e) = commit.await {
+        abort_pre_arm(format!("upload uncommitted: {e}")).await;
+        return Err(e.into());
+    }
+
+    // 5. Seal + durable CAS Arm BEFORE single conditional CompleteMultipartUpload.
+    let sealed_res = {
+        let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+        auth.seal(&op, wire_len, &wire_b3, logical_len)
+    };
+    let sealed_parts = match sealed_res {
+        Ok(parts) => parts,
+        Err(e) => {
+            abort_pre_arm(format!("seal failed before arm: {e:#}")).await;
+            return Err(e);
+        }
+    };
+    {
+        let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+        auth.arm_complete(&op)?;
+    }
+    let part_list: Vec<(i32, String)> = sealed_parts
+        .into_iter()
+        .map(|p| (p.part_number, p.strong_etag))
+        .collect();
+
+    // 6. Single conditional CompleteMultipartUpload (If-None-Match: *).
+    match native
+        .complete_conditional(&target, &upload_id, &part_list, true, None)
+        .await
+    {
+        CompleteOutcome::Positive { strong_etag, .. } => {
+            {
+                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                auth.record_complete_positive(&op, &strong_etag)?;
+            }
+            // 7. Independent positive strong-ETag bounded readback verification.
+            let verified_etag = match native
+                .verify_bounded_readback(&target, wire_len, &wire_b3, &strong_etag)
+                .await
+            {
+                Ok(etag) => etag,
+                Err(e) => {
+                    let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = auth.record_unknown(&op, &format!("readback failed: {e:#}"));
+                    return Err(e);
+                }
+            };
+            {
+                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                auth.record_verified(&op, &verified_etag, &wire_b3)?;
+            }
+            if let Some(pl) = plan {
+                let pp = db.3.preprocess.clone();
+                let logical_clone = logical_path.clone();
+                let target_clone = target.clone();
+                let stat = db
+                    .call(move |s| {
+                        pp.verify_s3_single_pass_mapping(
+                            s,
+                            &logical_clone,
+                            &target_clone,
+                            wire_len,
+                            pl.encrypt,
+                        )?;
+                        let st = pp
+                            .stat_logical(s, &logical_clone)?
+                            .context("published S3 single-pass logical file missing")?;
+                        ensure!(
+                            st.file && st.size == logical_len,
+                            "published S3 logical extent differs"
+                        );
+                        Ok(st)
+                    })
+                    .await?;
+                Ok(stat)
+            } else {
+                let target_clone = target.clone();
+                db.call(move |s| {
+                    let st = s
+                        .stat(&target_clone)?
+                        .context("published S3 raw file missing")?;
+                    ensure!(st.file && st.size == wire_len, "published S3 raw extent differs");
+                    Ok(st)
+                })
+                .await
+            }
+        }
+        CompleteOutcome::PreconditionFailed412 {
+            status,
+            code,
+            message,
+        } => {
+            {
+                let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                auth.record_complete_conflict_412(
+                    &op,
+                    &format!("HTTP {status} code={code:?} message={message:?}"),
+                )?;
+            }
+            let authorized = {
+                let auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                auth.authorize_precise_abort(&op)
+            };
+            if let Ok((abort_target, abort_uid)) = authorized {
+                if native.abort(&abort_target, &abort_uid).await.is_ok() {
+                    let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = auth.record_aborted(&op, "precisely aborted after 412 PreconditionFailed");
+                }
+            }
+            Err(DestinationChanged.into())
+        }
+        CompleteOutcome::Unknown { reason } => {
+            // NEVER abort, retry, or delete on Unknown!
+            let mut auth = auth_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = auth.record_unknown(&op, &reason);
+            anyhow::bail!(
+                "S3 CompleteMultipartUpload outcome unknown (HOLD; evidence preserved): {reason}"
+            );
         }
     }
 }
@@ -687,6 +1192,7 @@ mod tests {
             parts: super::super::parts::Journal::open(state.to_owned(), 64, 1 << 30).unwrap(),
             #[cfg(windows)]
             raw_ingress,
+            mpu_authority: None,
             preprocess: Arc::new(preprocess),
         }))
     }
@@ -990,5 +1496,749 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- OUT-21 Owned Loopback S3 Single-Pass MPU Qualification Suite ----
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum S3Fault {
+        None,
+        Http503OnComplete,
+        InvalidXml200OnComplete,
+        DropOnBegin,
+    }
+
+    struct LoopbackS3State {
+        root: std::path::PathBuf,
+        bucket: String,
+        fault: S3Fault,
+        objects: BTreeMap<String, (std::path::PathBuf, u64, String)>,
+        uploads: BTreeMap<String, (String, BTreeMap<i32, (std::path::PathBuf, u64, String)>)>,
+        aborted_ids: Vec<String>,
+        part_sizes: Vec<u64>,
+        complete_calls: usize,
+    }
+
+    async fn spawn_owned_loopback_s3(
+        root: std::path::PathBuf,
+        bucket: String,
+    ) -> Result<(String, Arc<std::sync::Mutex<LoopbackS3State>>, tokio::task::JoinHandle<()>)> {
+        use axum::{
+            extract::{Query, Request, State},
+            http::{header, Method, StatusCode},
+            response::Response,
+            Router,
+        };
+        let state = Arc::new(std::sync::Mutex::new(LoopbackS3State {
+            root,
+            bucket,
+            fault: S3Fault::None,
+            objects: BTreeMap::new(),
+            uploads: BTreeMap::new(),
+            aborted_ids: Vec::new(),
+            part_sizes: Vec::new(),
+            complete_calls: 0,
+        }));
+
+        async fn handle(
+            State(st): State<Arc<std::sync::Mutex<LoopbackS3State>>>,
+            Query(q): Query<BTreeMap<String, String>>,
+            req: Request,
+        ) -> Response {
+            let method = req.method().clone();
+            let raw_path = req.uri().path().trim_start_matches('/').to_owned();
+            let headers = req.headers().clone();
+            let bucket = st.lock().unwrap().bucket.clone();
+            let key = raw_path
+                .strip_prefix(&format!("{bucket}/"))
+                .unwrap_or("")
+                .to_owned();
+
+            // ListObjectsV2
+            if method == Method::GET && (raw_path == bucket || raw_path == format!("{bucket}/")) {
+                let prefix = q.get("prefix").cloned().unwrap_or_default();
+                let items: Vec<(String, u64, String)> = {
+                    let g = st.lock().unwrap();
+                    g.objects
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix))
+                        .map(|(k, (_, sz, etag))| (k.clone(), *sz, etag.clone()))
+                        .collect()
+                };
+                let mut xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>{bucket}</Name><Prefix>{prefix}</Prefix><KeyCount>{}</KeyCount><IsTruncated>false</IsTruncated>",
+                    items.len()
+                );
+                for (k, sz, etag) in items {
+                    let esc = quick_xml::escape::escape(etag.as_str());
+                    xml.push_str(&format!(
+                        "<Contents><Key>{k}</Key><Size>{sz}</Size><ETag>{esc}</ETag><LastModified>2027-01-02T00:00:00.000Z</LastModified></Contents>"
+                    ));
+                }
+                xml.push_str("</ListBucketResult>");
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/xml")
+                    .body(axum::body::Body::from(xml))
+                    .unwrap();
+            }
+
+            // CreateMultipartUpload
+            if method == Method::POST && q.contains_key("uploads") {
+                let fault = st.lock().unwrap().fault;
+                if fault == S3Fault::DropOnBegin {
+                    return Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+                let uid = format!("mpu-{}", uuid::Uuid::new_v4().simple());
+                st.lock().unwrap().uploads.insert(uid.clone(), (key.clone(), BTreeMap::new()));
+                let xml = format!(
+                    "<InitiateMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{key}</Key><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
+                );
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/xml")
+                    .body(axum::body::Body::from(xml))
+                    .unwrap();
+            }
+
+            // UploadPart
+            if method == Method::PUT && q.contains_key("uploadId") && q.contains_key("partNumber") {
+                let uid = q["uploadId"].clone();
+                let pn: i32 = q["partNumber"].parse().unwrap_or(0);
+                let part_dir = st.lock().unwrap().root.join("parts");
+                let _ = std::fs::create_dir_all(&part_dir);
+                let part_file = part_dir.join(format!("{uid}-{pn}.part"));
+                let mut f = std::fs::File::create(&part_file).unwrap();
+                let mut hasher = blake3::Hasher::new();
+                let mut total = 0u64;
+                let mut stream = req.into_body().into_data_stream();
+                while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                    let b = chunk.unwrap();
+                    std::io::Write::write_all(&mut f, &b).unwrap();
+                    hasher.update(&b);
+                    total += b.len() as u64;
+                }
+                let etag = format!("\"{}\"", &hasher.finalize().to_hex()[..32]);
+                let mut g = st.lock().unwrap();
+                g.part_sizes.push(total);
+                if let Some((_, parts)) = g.uploads.get_mut(&uid) {
+                    parts.insert(pn, (part_file, total, etag.clone()));
+                }
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, etag)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            }
+
+            // CompleteMultipartUpload
+            if method == Method::POST && q.contains_key("uploadId") {
+                let uid = q["uploadId"].clone();
+                let if_none_match = headers
+                    .get("if-none-match")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let fault = {
+                    let mut g = st.lock().unwrap();
+                    g.complete_calls += 1;
+                    g.fault
+                };
+                if fault == S3Fault::Http503OnComplete {
+                    return Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+                if fault == S3Fault::InvalidXml200OnComplete {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/xml")
+                        .body(axum::body::Body::from("<broken-xml"))
+                        .unwrap();
+                }
+                let (exists, entry) = {
+                    let mut g = st.lock().unwrap();
+                    let exists = g.objects.contains_key(&key);
+                    if if_none_match.as_deref() == Some("*") && exists {
+                        (true, None)
+                    } else {
+                        (false, g.uploads.remove(&uid))
+                    }
+                };
+                if exists {
+                    return Response::builder()
+                        .status(StatusCode::PRECONDITION_FAILED)
+                        .header(header::CONTENT_TYPE, "application/xml")
+                        .body(axum::body::Body::from(
+                            "<Error><Code>PreconditionFailed</Code><Message>object exists</Message></Error>",
+                        ))
+                        .unwrap();
+                }
+                let Some((_, parts)) = entry else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                };
+                let obj_dir = st.lock().unwrap().root.join("objects");
+                let _ = std::fs::create_dir_all(&obj_dir);
+                let obj_file = obj_dir.join(format!("{}.obj", uuid::Uuid::new_v4().simple()));
+                let mut out = std::fs::File::create(&obj_file).unwrap();
+                let mut combined = blake3::Hasher::new();
+                let mut total = 0u64;
+                let nparts = parts.len();
+                for (_, (pf, sz, _)) in parts {
+                    let mut src = std::fs::File::open(&pf).unwrap();
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        let n = std::io::Read::read(&mut src, &mut buf).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        std::io::Write::write_all(&mut out, &buf[..n]).unwrap();
+                        combined.update(&buf[..n]);
+                    }
+                    total += sz;
+                    let _ = std::fs::remove_file(&pf);
+                }
+                let etag = format!("\"{}-{}\"", &combined.finalize().to_hex()[..32], nparts);
+                st.lock().unwrap().objects.insert(key.clone(), (obj_file, total, etag.clone()));
+                let esc = quick_xml::escape::escape(etag.as_str());
+                let xml = format!(
+                    "<CompleteMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{key}</Key><ETag>{esc}</ETag></CompleteMultipartUploadResult>"
+                );
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/xml")
+                    .body(axum::body::Body::from(xml))
+                    .unwrap();
+            }
+
+            // AbortMultipartUpload
+            if method == Method::DELETE && q.contains_key("uploadId") {
+                let uid = q["uploadId"].clone();
+                let mut g = st.lock().unwrap();
+                g.aborted_ids.push(uid.clone());
+                if let Some((_, parts)) = g.uploads.remove(&uid) {
+                    for (_, (pf, _, _)) in parts {
+                        let _ = std::fs::remove_file(&pf);
+                    }
+                }
+                return Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            }
+
+            // PUT single object (used for orphan test setup)
+            if method == Method::PUT {
+                let obj_dir = st.lock().unwrap().root.join("objects");
+                let _ = std::fs::create_dir_all(&obj_dir);
+                let obj_file = obj_dir.join(format!("{}.obj", uuid::Uuid::new_v4().simple()));
+                let mut f = std::fs::File::create(&obj_file).unwrap();
+                let mut hasher = blake3::Hasher::new();
+                let mut total = 0u64;
+                let mut stream = req.into_body().into_data_stream();
+                while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                    let b = chunk.unwrap();
+                    std::io::Write::write_all(&mut f, &b).unwrap();
+                    hasher.update(&b);
+                    total += b.len() as u64;
+                }
+                let etag = format!("\"{}\"", &hasher.finalize().to_hex()[..32]);
+                st.lock().unwrap().objects.insert(key, (obj_file, total, etag.clone()));
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, etag)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            }
+
+            // DELETE object
+            if method == Method::DELETE {
+                let removed = st.lock().unwrap().objects.remove(&key);
+                if let Some((path, _, _)) = removed {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            }
+
+            // HEAD / GET object
+            if method == Method::HEAD || method == Method::GET {
+                let found = st.lock().unwrap().objects.get(&key).cloned();
+                let Some((path, sz, etag)) = found else {
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                };
+                if let Some(im) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+                    if im.trim() != etag {
+                        return Response::builder()
+                            .status(StatusCode::PRECONDITION_FAILED)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                }
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::ETAG, etag)
+                        .header(header::CONTENT_LENGTH, sz)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+                if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                    if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                        if let Some((s, e)) = spec.split_once('-') {
+                            let start: u64 = s.parse().unwrap_or(0);
+                            let end: u64 = if e.is_empty() {
+                                sz.saturating_sub(1)
+                            } else {
+                                e.parse::<u64>().unwrap_or(sz.saturating_sub(1)).min(sz.saturating_sub(1))
+                            };
+                            if start <= end && start < sz {
+                                use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+                                let take = end - start + 1;
+                                let mut file = tokio::fs::File::open(path).await.unwrap();
+                                file.seek(std::io::SeekFrom::Start(start)).await.unwrap();
+                                let stream = ReaderStream::with_capacity(file.take(take), 256 * 1024);
+                                return Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(header::ETAG, etag)
+                                    .header(header::CONTENT_LENGTH, take)
+                                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{sz}"))
+                                    .body(axum::body::Body::from_stream(stream))
+                                    .unwrap();
+                            }
+                        }
+                    }
+                }
+                let file = tokio::fs::File::open(path).await.unwrap();
+                let stream = ReaderStream::with_capacity(file, 256 * 1024);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, etag)
+                    .header(header::CONTENT_LENGTH, sz)
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap();
+            }
+
+            Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        }
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().fallback(handle).with_state(state.clone());
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok((endpoint, state, handle))
+    }
+
+    fn s3_backend(
+        endpoint: &str,
+        bucket: &str,
+        ak: &str,
+        sk: &str,
+        state_dir: &Path,
+        compress: bool,
+        encrypt: bool,
+    ) -> Result<Backend> {
+        let mut options = BTreeMap::from([
+            ("endpoint".into(), endpoint.into()),
+            ("bucket".into(), bucket.into()),
+            ("root".into(), "/".into()),
+            ("region".into(), "us-east-1".into()),
+            ("access_key_id".into(), ak.into()),
+            ("secret_access_key".into(), sk.into()),
+            ("disable_ec2_metadata".into(), "true".into()),
+            ("disable_config_load".into(), "true".into()),
+        ]);
+        if compress {
+            options.insert("transform_compress".into(), "zstd".into());
+        }
+        if encrypt {
+            options.insert("transform_encrypt".into(), "true".into());
+            options.insert("transform_crypt_password".into(), "owned-s3-mpu-fixture-pw".into());
+        }
+        let config = cloudsync_store::remote_store::Config {
+            processor_family: cloudsync_base::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            restic_repository_format: None,
+            cloudsync_checksum_compatibility_seed: None,
+            backend: "s3".into(),
+            options,
+            credentials: BTreeMap::new(),
+        };
+        let store = cloudsync_store::remote_store::OpenStore::open(&config)?;
+        let native = super::super::native::Native::open(&config, &store)?;
+        let preprocess = super::super::preprocess::Preprocessor::load(&config, &Default::default(), &store, "")?;
+        let scope = cloudsync_base::model::digest(format!("{endpoint}|{bucket}").as_bytes());
+        let conn = cloudsync_workspace_state::open(state_dir)?;
+        let mpu_auth = cloudsync_workspace_state::multipart_authority::MpuAuthorityJournal::open(conn, &scope)?;
+        Ok(Backend(
+            Arc::new(store),
+            String::new(),
+            false,
+            Arc::new(Transfers {
+                native,
+                upload_mode: super::super::UploadMode::Auto,
+                mode: DownloadMode::Proxy,
+                ttl: Duration::from_secs(60),
+                slots: Arc::new(Semaphore::new(4)),
+                writer: Default::default(),
+                buffers: Arc::new(Semaphore::new(64)),
+                parts: super::super::parts::Journal::open(state_dir.to_owned(), 64, 1 << 30)?,
+                #[cfg(windows)]
+                raw_ingress: None,
+                mpu_authority: Some(Arc::new(std::sync::Mutex::new(mpu_auth))),
+                preprocess: Arc::new(preprocess),
+            }),
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn out21_s3_single_pass_mpu_known_unknown_412_unknown_orphan_and_startup_sweep() -> Result<()> {
+        let server_dir = tempfile::tempdir()?;
+        let state_dir = tempfile::tempdir()?;
+        let state_path = state_dir.path().canonicalize()?;
+        let ak = format!("ak-{}", uuid::Uuid::new_v4().simple());
+        let sk = format!("sk-{}", uuid::Uuid::new_v4().simple());
+        let (endpoint, srv_state, srv_handle) =
+            spawn_owned_loopback_s3(server_dir.path().to_path_buf(), "owned-mpu".into()).await?;
+
+        // 1. Raw known & unknown length
+        let state_raw = state_path.join("raw");
+        let state_crypt = state_path.join("crypt");
+        let state_cc = state_path.join("cc");
+        std::fs::create_dir_all(&state_raw)?;
+        std::fs::create_dir_all(&state_crypt)?;
+        std::fs::create_dir_all(&state_cc)?;
+
+        let db_raw = s3_backend(&endpoint, "owned-mpu", &ak, &sk, &state_raw, false, false)?;
+        let raw_payload = b"hello raw s3 single-pass mpu".repeat(200);
+        let mut p1 = Pipe::start(db_raw.clone(), "raw-known.dat".into(), Some(raw_payload.len() as u64), Publication::Create);
+        p1.push(&raw_payload).await?;
+        let (st1, _) = p1.finish(None).await?;
+        assert_eq!(st1.size, raw_payload.len() as u64);
+
+        let mut p2 = Pipe::start(db_raw.clone(), "raw-unknown.dat".into(), None, Publication::Create);
+        p2.push(&raw_payload).await?;
+        let (st2, _) = p2.finish(None).await?;
+        assert_eq!(st2.size, raw_payload.len() as u64);
+
+        // 2. Crypt-only known & unknown length
+        let db_crypt = s3_backend(&endpoint, "owned-mpu", &ak, &sk, &state_crypt, false, true)?;
+        let mut p3 = Pipe::start(db_crypt.clone(), "crypt-unknown.txt".into(), None, Publication::Create);
+        p3.push(&raw_payload).await?;
+        let (st3, _) = p3.finish(None).await?;
+        assert_eq!(st3.size, raw_payload.len() as u64);
+        {
+            let obj_path = srv_state.lock().unwrap().objects["crypt-unknown.txt.bin"].0.clone();
+            let crypt = wps365_sdk::transform::RcloneCrypt::new("owned-s3-mpu-fixture-pw", None)?;
+            let mut dec = Vec::new();
+            crypt.decrypt(std::fs::File::open(obj_path)?, &mut dec)?;
+            assert_eq!(dec, raw_payload);
+        }
+
+        // 3. Compress+Crypt: unknown length MUST be explicitly refused before spooling
+        let db_cc = s3_backend(&endpoint, "owned-mpu", &ak, &sk, &state_cc, true, true)?;
+        let mut p_refuse = Pipe::start(db_cc.clone(), "cc-unknown.txt".into(), None, Publication::Create);
+        let _ = p_refuse.push(b"should refuse unknown len compressed").await;
+        assert!(p_refuse.finish(None).await.is_err());
+        assert!(!srv_state.lock().unwrap().objects.contains_key("cc-unknown.txt.bin"));
+
+        // 4. Compress+Crypt known length (compressible text)
+        let comp_payload = b"CloudSync repeatable compressible log payload 2027-01-02\n".repeat(4000);
+        let mut p4 = Pipe::start(db_cc.clone(), "cc-known.log".into(), Some(comp_payload.len() as u64), Publication::Create);
+        p4.push(&comp_payload).await?;
+        let (st4, _) = p4.finish(None).await?;
+        assert_eq!(st4.size, comp_payload.len() as u64);
+        let wire_sz = srv_state.lock().unwrap().objects["cc-known.log.bin"].1;
+        assert!(wire_sz < comp_payload.len() as u64 / 4, "expected single-pass compression ratio, got {wire_sz}");
+
+        // 5. Orphan metadata preserved and blocks fresh create
+        db_cc.call(|s| s.put_bytes("orphan.txt.json", b"unrelated metadata")).await?;
+        let mut p_orphan = Pipe::start(db_cc.clone(), "orphan.txt".into(), Some(5), Publication::Create);
+        let _ = p_orphan.push(b"hello").await;
+        assert!(p_orphan.finish(None).await.is_err());
+        assert!(!srv_state.lock().unwrap().objects.contains_key("orphan.txt.bin"));
+
+        // 6. Race / 412 conflict: wait until CreateMultipartUpload is active, then
+        // inject competitor before commit -> CompleteMultipartUpload returns 412 ->
+        // exact AbortMultipartUpload, original untouched.
+        let mut p_race = Pipe::start(db_raw.clone(), "race.dat".into(), Some(10), Publication::Create);
+        p_race.push(b"0123456789").await?;
+        for _ in 0..100 {
+            if !srv_state.lock().unwrap().uploads.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !srv_state.lock().unwrap().uploads.is_empty(),
+            "expected CreateMultipartUpload to be active before injecting 412 race"
+        );
+        let existing_file = server_dir.path().join("competitor.obj");
+        std::fs::write(&existing_file, b"competitor-bytes")?;
+        srv_state.lock().unwrap().objects.insert(
+            "race.dat".into(),
+            (existing_file.clone(), 16, "\"competitor-etag\"".into()),
+        );
+        let aborts_before = srv_state.lock().unwrap().aborted_ids.len();
+        assert!(p_race.finish(None).await.is_err());
+        assert_eq!(srv_state.lock().unwrap().aborted_ids.len(), aborts_before + 1, "412 must trigger exact AbortMultipartUpload");
+        assert_eq!(std::fs::read(&existing_file)?, b"competitor-bytes");
+
+        // 7. Lost response (HTTP 503 on Complete) -> Unknown (HOLD), NEVER aborted, protected from startup sweep!
+        srv_state.lock().unwrap().fault = S3Fault::Http503OnComplete;
+        let aborts_before_503 = srv_state.lock().unwrap().aborted_ids.len();
+        let mut p_unk = Pipe::start(db_raw.clone(), "unknown-503.dat".into(), Some(6), Publication::Create);
+        p_unk.push(b"123456").await?;
+        assert!(p_unk.finish(None).await.is_err());
+        assert_eq!(
+            srv_state.lock().unwrap().aborted_ids.len(),
+            aborts_before_503,
+            "Unknown 503 MUST NOT trigger AbortMultipartUpload"
+        );
+        {
+            let auth = db_raw.3.mpu_authority.as_ref().unwrap().lock().unwrap();
+            let active = auth.active_operations()?;
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].phase, cloudsync_workspace_state::multipart_authority::MpuPhase::Unknown);
+            let uid = active[0].upload_id.as_deref().unwrap();
+            assert!(auth.is_upload_id_protected(uid)?, "Unknown upload_id must be protected from startup sweep");
+        }
+        // Target stays held even after fault clears!
+        srv_state.lock().unwrap().fault = S3Fault::None;
+        let mut p_held = Pipe::start(db_raw.clone(), "unknown-503.dat".into(), Some(6), Publication::Create);
+        let _ = p_held.push(b"123456").await;
+        assert!(p_held.finish(None).await.is_err(), "Unknown target must remain held");
+
+        srv_handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "explicit owned 512 MiB S3 single-pass MPU qualification"]
+    async fn out21_s3_512_mib_mixed_incompressible_and_compressible_single_pass_mpu() -> Result<()> {
+        let server_dir = tempfile::tempdir()?;
+        let state_dir = tempfile::tempdir()?;
+        let state_path = state_dir.path().canonicalize()?;
+        let ak = format!("ak-{}", uuid::Uuid::new_v4().simple());
+        let sk = format!("sk-{}", uuid::Uuid::new_v4().simple());
+        let (endpoint, srv_state, srv_handle) =
+            spawn_owned_loopback_s3(server_dir.path().to_path_buf(), "owned-512".into()).await?;
+
+        let temp = std::env::temp_dir();
+        let old_temp: std::collections::BTreeSet<_> = std::fs::read_dir(&temp)?
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+
+        let db = s3_backend(&endpoint, "owned-512", &ak, &sk, &state_path, true, true)?;
+        assert!(
+            db.3.native.as_ref().unwrap().qualify_conditional_multipart("").await,
+            "owned loopback S3 must pass live Native conditional MPU qualification"
+        );
+        let n: u64 = 512 << 20;
+
+        // Fixture 1: 512 MiB high-entropy incompressible (crypt + zstd -> entropy gate skips zstd, streams crypt-only!)
+        srv_state.lock().unwrap().part_sizes.clear();
+        let mut pipe = Pipe::start(db.clone(), "incomp-512.dat".into(), Some(n), Publication::Create);
+        let mut xof = blake3::Hasher::new().update(b"out21-512mib-incompressible").finalize_xof();
+        let mut want_b3 = blake3::Hasher::new();
+        let mut buf = vec![0u8; BLOCK];
+        for i in 0..(n / BLOCK as u64) {
+            xof.fill(&mut buf);
+            want_b3.update(&buf);
+            pipe.push(&buf).await?;
+            if i % 64 == 0 {
+                for entry in std::fs::read_dir(&temp)? {
+                    let entry = entry?;
+                    if !old_temp.contains(&entry.file_name()) && entry.file_type()?.is_file() {
+                        assert!(
+                            entry.metadata()?.len() <= 1 << 20,
+                            "unexpected full-size OS temp spool during 512 MiB incompressible S3 upload"
+                        );
+                    }
+                }
+            }
+        }
+        let want_hex = want_b3.finalize().to_hex().to_string();
+        let (st, _) = pipe.finish(None).await?;
+        assert_eq!(st.size, n);
+        let incomp_parts = srv_state.lock().unwrap().part_sizes.clone();
+        assert_eq!(incomp_parts.len(), 65, "512 MiB encrypted wire should be 65 parts (64 x 8 MiB + remainder)");
+        assert!(incomp_parts[..64].iter().all(|&sz| sz == 8 << 20));
+        let (incomp_path, incomp_wire_len, incomp_etag) = srv_state.lock().unwrap().objects["incomp-512.dat.bin"].clone();
+        assert_eq!(incomp_wire_len, wps365_sdk::transform::RcloneCrypt::encrypted_size(n));
+        // Independent decrypt + BLAKE3 verification
+        {
+            struct Sink(blake3::Hasher, u64);
+            impl std::io::Write for Sink {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.0.update(b);
+                    self.1 += b.len() as u64;
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            }
+            let crypt = wps365_sdk::transform::RcloneCrypt::new("owned-s3-mpu-fixture-pw", None)?;
+            let mut sink = Sink(blake3::Hasher::new(), 0);
+            crypt.decrypt(std::fs::File::open(&incomp_path)?, &mut sink)?;
+            assert_eq!(sink.1, n);
+            assert_eq!(sink.0.finalize().to_hex().as_str(), want_hex);
+        }
+        eprintln!(
+            "OUT-21 512 MiB incompressible: logical={n} wire={incomp_wire_len} parts={} etag={incomp_etag} b3={want_hex}",
+            incomp_parts.len()
+        );
+
+        // Fixture 2: 512 MiB compressible mixed (crypt + zstd -> single-pass CsCompHeader + zstd -> crypt!)
+        srv_state.lock().unwrap().part_sizes.clear();
+        let mut pipe2 = Pipe::start(db.clone(), "comp-512.log".into(), Some(n), Publication::Create);
+        let mut want2_b3 = blake3::Hasher::new();
+        let pattern = b"CloudSync OUT-21 512 MiB single-pass bounded multipart qualification record 2027-01-02\n";
+        let mut block = Vec::with_capacity(BLOCK);
+        while block.len() < BLOCK {
+            let take = (BLOCK - block.len()).min(pattern.len());
+            block.extend_from_slice(&pattern[..take]);
+        }
+        for i in 0..(n / BLOCK as u64) {
+            want2_b3.update(&block);
+            pipe2.push(&block).await?;
+            if i % 64 == 0 {
+                for entry in std::fs::read_dir(&temp)? {
+                    let entry = entry?;
+                    if !old_temp.contains(&entry.file_name()) && entry.file_type()?.is_file() {
+                        assert!(
+                            entry.metadata()?.len() <= 1 << 20,
+                            "unexpected full-size OS temp spool during 512 MiB compressible S3 upload"
+                        );
+                    }
+                }
+            }
+        }
+        let want2_hex = want2_b3.finalize().to_hex().to_string();
+        let (st2, _) = pipe2.finish(None).await?;
+        assert_eq!(st2.size, n);
+        let comp_parts = srv_state.lock().unwrap().part_sizes.clone();
+        let (comp_path, comp_wire_len, comp_etag) = srv_state.lock().unwrap().objects["comp-512.log.bin"].clone();
+        assert!(comp_wire_len < n / 100, "expected single-pass zstd compression on 512 MiB log, got {comp_wire_len}");
+        // Independent decrypt + CsCompHeader + zstd decompress + BLAKE3 verification
+        {
+            let crypt = wps365_sdk::transform::RcloneCrypt::new("owned-s3-mpu-fixture-pw", None)?;
+            let mut dec_cscomp = Vec::new();
+            crypt.decrypt(std::fs::File::open(&comp_path)?, &mut dec_cscomp)?;
+            let hdr = wps365_sdk::transform::CsCompHeader::parse(&dec_cscomp[..wps365_sdk::transform::CS_COMP_HEADER_SIZE])
+                .context("missing CsCompHeader")?;
+            assert_eq!(hdr.original_len, n);
+            struct Sink(blake3::Hasher, u64);
+            impl std::io::Write for Sink {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.0.update(b);
+                    self.1 += b.len() as u64;
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            }
+            let mut sink = Sink(blake3::Hasher::new(), 0);
+            wps365_sdk::transform::zstd_decompress(
+                &dec_cscomp[wps365_sdk::transform::CS_COMP_HEADER_SIZE..],
+                &mut sink,
+            )?;
+            assert_eq!(sink.1, n);
+            assert_eq!(sink.0.finalize().to_hex().as_str(), want2_hex);
+        }
+        eprintln!(
+            "OUT-21 512 MiB compressible: logical={n} wire={comp_wire_len} parts={} etag={comp_etag} b3={want2_hex}",
+            comp_parts.len()
+        );
+
+        srv_handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "explicit local rclone serve s3 qualification"]
+    async fn out21_rclone_serve_s3_real_qualification_gate() -> Result<()> {
+        let rclone = Path::new(r"D:\Users\azusa\cs-rclone-official-v1.76.1-x64-qualification-r1\rclone.exe");
+        ensure!(rclone.is_file(), "official rclone.exe not present");
+        let root_dir = tempfile::tempdir()?;
+        let bucket_dir = root_dir.path().join("owned-rclone-bkt");
+        std::fs::create_dir_all(&bucket_dir)?;
+        let state_dir = tempfile::tempdir()?;
+        let state_path = state_dir.path().canonicalize()?;
+
+        let probe_sock = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = probe_sock.local_addr()?.port();
+        drop(probe_sock);
+        let addr = format!("127.0.0.1:{port}");
+        let ak = format!("rcloneak{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let sk = format!("rclonesk{}", uuid::Uuid::new_v4().simple());
+
+        let mut child = std::process::Command::new(rclone)
+            .args([
+                "serve",
+                "s3",
+                root_dir.path().to_str().unwrap(),
+                "--addr",
+                &addr,
+                "--auth-key",
+                &format!("{ak},{sk}"),
+                "--vfs-cache-mode",
+                "off",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+
+        // Wait for rclone serve s3 to listen
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(&addr).is_err() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                anyhow::bail!("rclone serve s3 did not start within 10s");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let endpoint = format!("http://{addr}");
+        let db = s3_backend(&endpoint, "owned-rclone-bkt", &ak, &sk, &state_path, false, true)?;
+        let qualified = db
+            .3
+            .native
+            .as_ref()
+            .unwrap()
+            .qualify_conditional_multipart("")
+            .await;
+        eprintln!("OUT-21 official rclone v1.76.1 serve s3 live Native conditional MPU qualification = {qualified}");
+        if qualified {
+            let payload = b"official rclone s3 single-pass crypt".repeat(100);
+            let mut pipe = Pipe::start(db.clone(), "rclone-test.txt".into(), Some(payload.len() as u64), Publication::Create);
+            pipe.push(&payload).await?;
+            let (st, _) = pipe.finish(None).await?;
+            assert_eq!(st.size, payload.len() as u64);
+        } else {
+            // Unqualified backend MUST be held (never silently fall back to full-file spool!).
+            let mut pipe = Pipe::start(db.clone(), "rclone-held.txt".into(), Some(10), Publication::Create);
+            let _ = pipe.push(b"0123456789").await;
+            assert!(
+                pipe.finish(None).await.is_err(),
+                "unqualified rclone serve s3 MUST be held on preprocessed single-pass S3 route"
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(())
     }
 }

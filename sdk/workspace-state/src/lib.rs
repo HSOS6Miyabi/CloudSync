@@ -1,6 +1,7 @@
 //! Durable, shared workspace state. Unlike a derived synchronization index,
 //! this database is never automatically rebuilt on corruption or ambiguity.
 pub mod allocation_retry;
+pub mod multipart_authority;
 pub mod transfer_intent;
 mod wps_legacy_artifact;
 #[cfg(unix)]
