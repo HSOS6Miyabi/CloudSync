@@ -7,6 +7,8 @@
 #pragma once
 #include <climits>
 #include <map>
+#include <memory>
+#include "connection_security_ui.h"
 #include <optional>
 #include <string_view>
 #include <set>
@@ -314,7 +316,7 @@ inline std::optional<bool> rapid_upload_enabled(StorageMap const& options){
 }
 inline StorageJson make_config(std::wstring const& cookie,bool folders_scope,std::wstring const& folders,
                                bool delete_both,bool plaintext_cookie,std::wstring const& managed_name={},bool cloud_files=false,
-                               std::wstring const& conflict_policy=L"copy",LegacyDeletion const* unchanged=nullptr,bool enable_rapid_upload=true){
+                               std::wstring const& conflict_policy=L"copy",LegacyDeletion const* unchanged=nullptr,bool enable_rapid_upload=true,connection_security_ui::Settings const& security={}){
     StorageJson options;
     options.Insert(L"scope",StorageValue::CreateStringValue(folders_scope?L"folders":L"drive"));
     if(folders_scope)options.Insert(L"folders",StorageValue::CreateStringValue(hstring(folders)));
@@ -325,6 +327,7 @@ inline StorageJson make_config(std::wstring const& cookie,bool folders_scope,std
     }
     options.Insert(L"cloud_files",StorageValue::CreateStringValue(cloud_files?L"true":L"false"));
     options.Insert(L"conflict_policy",StorageValue::CreateStringValue(conflict_policy==L"latest"?L"latest":L"copy")); options.Insert(L"enable_rapid_upload",StorageValue::CreateStringValue(enable_rapid_upload?L"true":L"false"));
+    connection_security_card_ui::write_json_options(options,security,connection_security_ui::Transport::Http);
     if(plaintext_cookie)options.Insert(L"cookie",StorageValue::CreateStringValue(hstring(cookie)));
     StorageJson result;
     result.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));
@@ -416,6 +419,8 @@ struct WpsSetup{
     cloudsync::wps_existing_edit::RecoveryOptions openedOriginalRecovery;
     bool originalRecoveryUntransformed=true,originalRecoveryCloudKnown=true,suppressOriginalRecovery=false;
     std::optional<std::wstring> savedRapidUpload;
+    std::unique_ptr<connection_security_card_ui::Card> security;
+    connection_security_ui::Settings openedSecurity,verifiedSecurity;
     std::optional<cloudsync::wps_existing_edit::Scope> openedEditScope;
     std::optional<std::wstring> openedCookieReference;
     std::optional<std::wstring> openedCloudFiles,openedConflictPolicy;

@@ -9094,6 +9094,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         bool foldersScope=false,deleteBoth=true,cloudFiles=false,enableRapidUpload=true;
         std::wstring conflictPolicy=L"copy";
         bool trackOriginal=false,restoreOriginal=false;
+        connection_security_ui::Settings security;
     };
     bool wps_original_ordinary_preference(std::shared_ptr<wps_ui::WpsSetup> const& s) const{
         if(!s||!s->root||!s->cloudFiles||!s->originalRecoveryCloudKnown||!s->originalRecoveryUntransformed||
@@ -9153,7 +9154,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{data.cookie=wps_ui::normalize_cookie(std::wstring(s->cookie.Password()));}
         catch(std::exception const& e){return std::wstring(to_hstring(e.what()));}
         data.foldersScope=toggle_checked(s->scopeFolders);
-        bool tree_current=s->treeLoaded&&!s->verifiedCookie.empty()&&s->verifiedCookie==data.cookie;
+        if(!s->security)return L"Connection security settings are unavailable; reopen the configuration.";
+        data.security=s->security->value();
+        bool tree_current=s->treeLoaded&&!s->verifiedCookie.empty()&&s->verifiedCookie==data.cookie&&s->verifiedSecurity==data.security;
         if(for_save&&!tree_current)return L"Select Verify & load WPS folders to confirm your WPS sign-in before saving.";
         if(data.foldersScope){
             if(!tree_current)return L"Select Verify & load WPS folders to choose folders and teams.";
@@ -9190,7 +9193,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto found=s->nodes.find(selected);
         if(found==s->nodes.end())return std::nullopt;
         auto const& node=found->second;
-        if(!wps_test_target::qualified(data.foldersScope,s->treeLoaded&&!s->verifiedCookie.empty()&&s->verifiedCookie==data.cookie,
+        if(!wps_test_target::qualified(data.foldersScope,s->treeLoaded&&!s->verifiedCookie.empty()&&s->verifiedCookie==data.cookie&&s->verifiedSecurity==data.security,
             s->inspect.truncated,s->missingSaved,s->selectedKeys.size(),data.folders.size(),
             selected==data.folders.front()&&selected==wps_ui::folder_key(node),
             node.kind==L"folder",node.group_id,node.file_id,node.path))return std::nullopt;
@@ -9217,6 +9220,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         for(auto button:{s->openSignIn,s->paste,s->webSignIn,s->verify,s->test,s->defaultIndex})if(button)button.IsEnabled(idle);
         if(s->webSignIn)s->webSignIn.IsEnabled(idle&&!wpsLoginOpen);
         if(s->cookie)s->cookie.IsEnabled(idle);
+        if(s->security)for(auto const& check:s->security->controls)check.IsEnabled(idle);
         if(s->scopeDrive)s->scopeDrive.IsEnabled(idle);
         if(s->scopeFolders)s->scopeFolders.IsEnabled(idle);
         if(s->root)s->root.IsEnabled(idle);
@@ -9426,7 +9430,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         std::wstring cookieState=ui::tr(L"Not entered");
         try{
             auto cookie=wps_ui::normalize_cookie(std::wstring(s->cookie.Password()));
-            if(!cookie.empty())cookieState=ui::tr((s->treeLoaded&&s->verifiedCookie==cookie)?L"Verified · saved encrypted with Windows DPAPI":L"Entered · select Verify & load WPS folders");
+            if(!cookie.empty())cookieState=ui::tr((s->treeLoaded&&s->verifiedCookie==cookie&&s->verifiedSecurity==s->security->value())?L"Verified · saved encrypted with Windows DPAPI":L"Entered · select Verify & load WPS folders");
         }catch(std::exception const& e){cookieState=std::wstring(to_hstring(e.what()));}
         add_row(L"WPS 365 sign-in",cookieState);
         WpsFormData data;auto problem=wps_form_problem(s,data,true);
@@ -9498,6 +9502,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(hasSaved){
             s->existingConfigPath=std::wstring(storageConfig.Text());
             auto options=storage_map(saved,L"options");auto credentials=storage_map(saved,L"credentials");
+            connection_security_ui::reject_credentials(credentials);
+            s->openedSecurity=connection_security_ui::from_options(options);
             scopeFolders=(options.contains(L"scope")?options.at(L"scope"):L"drive")==L"folders";
             if(scopeFolders)s->selectedKeys=wps_ui::split_folders(options.contains(L"folders")?options.at(L"folders"):L"");
             s->savedDeletion=wps_ui::LegacyDeletion::read(options);
@@ -9577,6 +9583,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         manualCookieBody.Children().Append(guide);
         manualCookieExpander.Content(manualCookieBody);
         s->form.Children().Append(manualCookieExpander);
+        s->security=std::make_unique<connection_security_card_ui::Card>(connection_security_ui::Transport::Http);
+        s->security->set(s->openedSecurity);
+        s->form.Children().Append(s->security->panel);
         s->verify=button(L"Verify & load WPS folders");s->verify.HorizontalAlignment(HorizontalAlignment::Left);
         Automation::AutomationProperties::SetAutomationId(s->verify,L"WpsSetupVerify");
         s->form.Children().Append(s->verify);
@@ -9838,6 +9847,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             s->cloudPreferred=s->cloudFiles.IsOn()&&s->cloudAvailable;refresh_wps_controls(s);update_wps_review(s);
         });
         s->cookie.PasswordChanged([this,s](auto&&,auto&&){update_wps_review(s);});
+        for(auto const& check:s->security->controls){
+            check.Checked([this,s](auto&&,auto&&){update_wps_review(s);});
+            check.Unchecked([this,s](auto&&,auto&&){update_wps_review(s);});
+        }
         s->root.TextChanging([refreshIndex](auto&&,auto&&){refreshIndex();});
         auto rootFsDebounce=std::make_shared<Microsoft::UI::Dispatching::DispatcherQueueTimer>(settings.DispatcherQueue().CreateTimer());
         rootFsDebounce->Interval(std::chrono::milliseconds(250));
@@ -9909,15 +9922,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(reuse)managed=s->existingManagedCookie;
         else{managed=std::wstring(storage_secret_prefix)+storage_id();}
         auto json=wps_ui::make_config(data.cookie,data.foldersScope,wps_ui::join_folders(data.folders),data.deleteBoth,false,managed,data.cloudFiles,data.conflictPolicy,
-            s->savedDeletion&&!s->deleteChanged?&*s->savedDeletion:nullptr,data.enableRapidUpload);
+            s->savedDeletion&&!s->deleteChanged?&*s->savedDeletion:nullptr,data.enableRapidUpload,data.security);
         if(existingDisk){
             for(auto const& item:existingDisk){
                 auto key=std::wstring(item.Key());
-                if(key!=L"backend"&&key!=L"options"&&key!=L"credentials")
+                if(key!=L"backend"&&key!=L"options"&&key!=L"credentials"&&key!=L"processor_family"&&key!=L"cloudsync_checksum_compatibility_seed")
                     throw std::runtime_error("Saved WPS configuration has unsupported top-level fields; original configuration retained");
             }
             auto oldOptions=storage_map(existingDisk,L"options");
             auto oldCredentials=storage_map(existingDisk,L"credentials");
+            if(required_storage_family(existingDisk)!=processor_family_ui::Family::CloudSync||!storage_compatibility_fields_valid(existingDisk))
+                throw std::runtime_error("Unsupported saved WPS processor family or format; original configuration retained");
+            if(existingDisk.HasKey(L"cloudsync_checksum_compatibility_seed"))
+                json.Insert(L"cloudsync_checksum_compatibility_seed",existingDisk.GetNamedValue(L"cloudsync_checksum_compatibility_seed"));
+            connection_security_ui::reject_credentials(oldCredentials);
+            if(connection_security_ui::from_options(oldOptions)!=s->openedSecurity)
+                throw std::runtime_error("Saved WPS connection security settings changed after opening; reopen configuration");
             if(cloudsync::wps_existing_edit::RecoveryOptions::read(oldOptions)!=s->openedOriginalRecovery)
                 throw std::runtime_error("Saved WPS original recovery settings changed after opening; reopen configuration");
             auto diskScope=cloudsync::wps_existing_edit::scope(oldOptions);
@@ -10016,7 +10036,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         storageConfig.Text(hstring(path));root.Text(hstring(data.root));state.Text(hstring(data.state));wpsPolling=std::to_wstring(data.interval);s->interval.Text(hstring(wpsPolling));
         if(existingDisk){auto previousCloud=setup_ui::wps_cloud_config(storage_map(existingDisk,L"options"));if(s->cloudChangedByUser&&previousCloud&&*previousCloud!=data.cloudFiles)request_cloud_transition(3,data.cloudFiles,data.root,data.state,path,L"");}
         s->existingConfigPath=path;s->existingManagedCookie=managed_storage_secret(managed)?managed:std::wstring{};
-        wps_ui::zero_string(s->savedCookie);s->savedCookie=data.cookie;
+        wps_ui::zero_string(s->savedCookie);s->savedCookie=data.cookie;s->openedSecurity=data.security;
         refresh_storage_summary();refresh_wps_card();update_mode_cards();
     }
     winrt::fire_and_forget wps_verify(std::shared_ptr<wps_ui::WpsSetup> s,bool automatic=false){
@@ -10025,9 +10045,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         std::wstring cookie;
         try{cookie=wps_ui::normalize_cookie(std::wstring(s->cookie.Password()));}
         catch(std::exception const& e){set_wps_status(s,std::wstring(to_hstring(e.what())),2);update_wps_review(s);co_return;}
+        auto security=s->security->value();
         s->verifying=true;refresh_wps_controls(s);update_wps_scope(s);
         set_wps_status(s,automatic?L"Verifying the saved WPS 365 sign-in and loading folders…":L"Verifying WPS sign-in and loading folders…",0);
-        bool useSaved=!s->existingConfigPath.empty()&&cookie==s->savedCookie&&fs::is_regular_file(fs::path(s->existingConfigPath));
+        bool useSaved=!s->existingConfigPath.empty()&&cookie==s->savedCookie&&security==s->openedSecurity&&fs::is_regular_file(fs::path(s->existingConfigPath));
         std::string output,error;
         co_await winrt::resume_background();
         try{
@@ -10051,7 +10072,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 wps_ui::TemporaryFile candidate;
                 auto name=std::wstring(L"CLOUDSYNC_WPS_CANDIDATE_")+storage_id();
                 WpsCandidateSecret ephemeral{name,cookie};
-                auto json=wps_ui::make_config(cookie,true,L"",true,false,name);
+                auto json=wps_ui::make_config(cookie,true,L"",true,false,name,false,L"copy",nullptr,true,security);
                 wps_ui::write_candidate(json,candidate);
                 try{output=run_agent(L"wps-inspect --storage "+quote(candidate.path.wstring())+L" --max-depth "+depth+L" --max-nodes "+limit,L"",L"",&ephemeral);}
                 catch(...){wps_ui::remove_candidate(candidate);throw;}
@@ -10072,7 +10093,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{
             auto parsed=wps_ui::parse_inspect(std::wstring(to_hstring(output)));
             clear_wps_rows(s);
-            s->inspect=std::move(parsed);s->treeLoaded=true;wps_ui::zero_string(s->verifiedCookie);s->verifiedCookie=cookie;
+            s->inspect=std::move(parsed);s->treeLoaded=true;wps_ui::zero_string(s->verifiedCookie);s->verifiedCookie=cookie;s->verifiedSecurity=security;
             build_wps_rows(s);
             auto accountSummaryText=wps_ui::account_summary(s->inspect);
             s->accountStatus.Text(hstring(accountSummaryText));s->accountStatus.Visibility(Visibility::Visible);s->accountStatus.Opacity(.84);
@@ -10128,9 +10149,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         std::wstring cookie;
         try{cookie=wps_ui::normalize_cookie(std::wstring(s->cookie.Password()));}
         catch(std::exception const& e){set_wps_status(s,std::wstring(to_hstring(e.what())),2);co_return;}
-        if(!s->treeLoaded||s->verifiedCookie.empty()||s->verifiedCookie!=cookie){set_wps_status(s,L"Select Verify & load WPS folders to load more folders.",2);co_return;}
+        auto security=s->security->value();
+        if(!s->treeLoaded||s->verifiedCookie.empty()||s->verifiedCookie!=cookie||s->verifiedSecurity!=security){set_wps_status(s,L"Select Verify & load WPS folders to load more folders.",2);co_return;}
         auto parent=found->second;
-        bool useSaved=!s->existingConfigPath.empty()&&cookie==s->savedCookie&&fs::is_regular_file(fs::path(s->existingConfigPath));
+        bool useSaved=!s->existingConfigPath.empty()&&cookie==s->savedCookie&&security==s->openedSecurity&&fs::is_regular_file(fs::path(s->existingConfigPath));
         int generation=s->treeGeneration;
         s->expandingKey=key;s->expandedKeys.insert(key);s->loadErrors.erase(key);
         build_wps_rows(s);refresh_wps_controls(s);
@@ -10159,7 +10181,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 wps_ui::TemporaryFile candidate;
                 auto name=std::wstring(L"CLOUDSYNC_WPS_CANDIDATE_")+storage_id();
                 WpsCandidateSecret ephemeral{name,cookie};
-                auto json=wps_ui::make_config(cookie,true,L"",true,false,name);
+                auto json=wps_ui::make_config(cookie,true,L"",true,false,name,false,L"copy",nullptr,true,security);
                 wps_ui::write_candidate(json,candidate);
                 try{output=run_agent(L"wps-inspect --storage "+quote(candidate.path.wstring())+scope,L"",L"",&ephemeral);}
                 catch(...){wps_ui::remove_candidate(candidate);throw;}
@@ -10235,7 +10257,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             wps_ui::TemporaryFile candidate;
             auto name=std::wstring(L"CLOUDSYNC_WPS_CANDIDATE_")+storage_id();
             WpsCandidateSecret ephemeral{name,data.cookie};
-            auto json=wps_ui::make_config(data.cookie,data.foldersScope,wps_ui::join_folders(data.folders),data.deleteBoth,false,name,data.cloudFiles,data.conflictPolicy,nullptr,data.enableRapidUpload);
+            auto json=wps_ui::make_config(data.cookie,data.foldersScope,wps_ui::join_folders(data.folders),data.deleteBoth,false,name,data.cloudFiles,data.conflictPolicy,nullptr,data.enableRapidUpload,data.security);
             wps_ui::write_candidate(json,candidate);
             try{testOutput=run_agent(L"storage-test --storage "+quote(candidate.path.wstring())+L" --write",L"",L"",&ephemeral);}
             catch(...){wps_ui::remove_candidate(candidate);throw;}
@@ -14660,6 +14682,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             auto managedName=std::wstring(L"CLOUDSYNC_UI_STORAGE_")+std::wstring(32,L'a');
             auto savedWps=wps_ui::make_config(normalized,false,L"",true,false,managedName,true);
+            if(connection_security_ui::from_options(storage_map(savedWps,L"options"))!=connection_security_ui::Settings{})
+                throw std::runtime_error("WPS connection-security default mismatch");
+            connection_security_ui::Settings securityFixture;securityFixture.flags={true,false,true,true};
+            auto wpsSecurity=wps_ui::make_config(normalized,false,L"",true,false,managedName,true,L"copy",nullptr,true,securityFixture);
+            if(connection_security_ui::from_options(storage_map(wpsSecurity,L"options"))!=securityFixture)
+                throw std::runtime_error("WPS connection-security serialization mismatch");
             auto savedOptions=storage_map(savedWps,L"options");
             if(savedOptions.at(L"enable_rapid_upload")!=L"true"||wps_ui::rapid_upload_enabled(StorageMap{})!=std::optional<bool>(true))throw std::runtime_error("Legacy/new rapid-upload default changed");
             auto rapidOff=wps_ui::make_config(normalized,false,L"",true,false,managedName,true,L"copy",nullptr,false);

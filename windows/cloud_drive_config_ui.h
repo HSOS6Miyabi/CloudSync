@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "connection_security_settings.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -54,6 +55,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.h>
+#include "connection_security_ui.h"
 #endif
 
 namespace cloud_drive_config_ui {
@@ -110,6 +112,7 @@ inline bool shared_processor_option(std::wstring_view key){
 inline bool shared_processor_credential(std::wstring_view key){return key==L"transform_crypt_password"||key==L"transform_crypt_password2";}
 struct OneDriveConfigDraft {
     SharedProcessorFields shared;
+    connection_security_ui::Settings security;
     std::wstring account_type = L"auto";
     std::wstring tenant = L"common";
     std::wstring client_id;
@@ -123,6 +126,7 @@ struct OneDriveConfigDraft {
 
 struct GoogleDriveConfigDraft {
     SharedProcessorFields shared;
+    connection_security_ui::Settings security;
     std::wstring root_id = L"root";
     std::wstring drive_id;
     bool use_access_token = false;
@@ -908,6 +912,9 @@ inline std::string build_onedrive_json(OneDriveConfigDraft const& draft) {
     }
     if(auto problem=shared_processor_problem(draft.shared);!problem.empty())throw std::invalid_argument(to_utf8(problem));
     for(auto const& [key,value]:draft.shared.options)options.emplace_back(to_utf8(key),to_utf8(value));
+    connection_security_ui::Options securityOptions;
+    connection_security_ui::write_options(securityOptions,draft.security,connection_security_ui::Transport::Http);
+    for(auto const& [key,value]:securityOptions)options.emplace_back(to_utf8(key),to_utf8(value));
     for(auto const& [key,value]:draft.shared.credentials)credentials.emplace_back(to_utf8(key),to_utf8(value));
     return detail::serialize_config_object("onedrive", options, credentials);
 }
@@ -940,6 +947,9 @@ inline std::string build_google_drive_json(GoogleDriveConfigDraft const& draft) 
     }
     if(auto problem=shared_processor_problem(draft.shared);!problem.empty())throw std::invalid_argument(to_utf8(problem));
     for(auto const& [key,value]:draft.shared.options)options.emplace_back(to_utf8(key),to_utf8(value));
+    connection_security_ui::Options securityOptions;
+    connection_security_ui::write_options(securityOptions,draft.security,connection_security_ui::Transport::Http);
+    for(auto const& [key,value]:securityOptions)options.emplace_back(to_utf8(key),to_utf8(value));
     for(auto const& [key,value]:draft.shared.credentials)credentials.emplace_back(to_utf8(key),to_utf8(value));
     return detail::serialize_config_object("google-drive", options, credentials);
 }
@@ -958,6 +968,14 @@ inline std::optional<OneDriveConfigDraft> parse_onedrive_json(
     if (parsed.backend != L"onedrive") {
         return fail(L"Expected a JSON configuration with backend 'onedrive'.");
     }
+    connection_security_ui::Settings security;
+    try{
+        connection_security_ui::reject_credentials(parsed.credentials);
+        security=connection_security_ui::from_options(parsed.options);
+        for(auto key:connection_security_ui::keys)parsed.options.erase(key);
+    }catch(std::exception const&){
+        return fail(L"Invalid connection security options; use true/false string options, not credential references.");
+    }
     SharedProcessorFields shared;
     for(auto i=parsed.options.begin();i!=parsed.options.end();){if(shared_processor_option(i->first)){shared.options.emplace(*i);i=parsed.options.erase(i);}else ++i;}
     for(auto i=parsed.credentials.begin();i!=parsed.credentials.end();){if(shared_processor_credential(i->first)){shared.credentials.emplace(*i);i=parsed.credentials.erase(i);}else ++i;}
@@ -975,7 +993,7 @@ inline std::optional<OneDriveConfigDraft> parse_onedrive_json(
             return fail(L"Unsupported OneDrive credential key.");
         }
     }
-    OneDriveConfigDraft draft;draft.shared=std::move(shared);
+    OneDriveConfigDraft draft;draft.shared=std::move(shared);draft.security=security;
     if (auto it = parsed.options.find(L"account_type"); it != parsed.options.end()) draft.account_type = it->second;
     if (auto it = parsed.options.find(L"tenant"); it != parsed.options.end()) draft.tenant = it->second;
     if (auto it = parsed.options.find(L"client_id"); it != parsed.options.end()) draft.client_id = it->second;
@@ -1026,6 +1044,14 @@ inline std::optional<GoogleDriveConfigDraft> parse_google_drive_json(
     if (parsed.backend != L"google-drive") {
         return fail(L"Expected a JSON configuration with backend 'google-drive'.");
     }
+    connection_security_ui::Settings security;
+    try{
+        connection_security_ui::reject_credentials(parsed.credentials);
+        security=connection_security_ui::from_options(parsed.options);
+        for(auto key:connection_security_ui::keys)parsed.options.erase(key);
+    }catch(std::exception const&){
+        return fail(L"Invalid connection security options; use true/false string options, not credential references.");
+    }
     SharedProcessorFields shared;
     for(auto i=parsed.options.begin();i!=parsed.options.end();){if(shared_processor_option(i->first)){shared.options.emplace(*i);i=parsed.options.erase(i);}else ++i;}
     for(auto i=parsed.credentials.begin();i!=parsed.credentials.end();){if(shared_processor_credential(i->first)){shared.credentials.emplace(*i);i=parsed.credentials.erase(i);}else ++i;}
@@ -1039,7 +1065,7 @@ inline std::optional<GoogleDriveConfigDraft> parse_google_drive_json(
     if (!parsed.options.contains(L"root_id")) {
         return fail(L"Google Drive configuration requires options.root_id.");
     }
-    GoogleDriveConfigDraft draft;draft.shared=std::move(shared);
+    GoogleDriveConfigDraft draft;draft.shared=std::move(shared);draft.security=security;
     draft.root_id = parsed.options.at(L"root_id");
     if (auto it = parsed.options.find(L"drive_id"); it != parsed.options.end()) {
         draft.drive_id = it->second;
@@ -1608,6 +1634,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         std::wstring savedPath,priorPath;
         std::optional<std::string> priorRaw;
         SharedProcessorFields shared;
+        std::unique_ptr<connection_security_card_ui::Card> security;
 
         ComboBox odAccountType{nullptr};
         TextBox odTenantBox{nullptr};
@@ -1628,7 +1655,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         ScrollViewer scroller{nullptr};
 
         OneDriveConfigDraft collect_od() const {
-            OneDriveConfigDraft d;d.shared=shared;
+            OneDriveConfigDraft d;d.shared=shared;d.security=security->value();
             int idx = odAccountType ? odAccountType.SelectedIndex() : 0;
             d.account_type = (idx == 1) ? L"personal" : (idx == 2) ? L"business" : L"auto";
             d.tenant = odTenantBox ? detail::trim_ws(std::wstring(odTenantBox.Text())) : L"";
@@ -1643,7 +1670,7 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         }
 
         GoogleDriveConfigDraft collect_gd() const {
-            GoogleDriveConfigDraft d;d.shared=shared;
+            GoogleDriveConfigDraft d;d.shared=shared;d.security=security->value();
             d.root_id = gdRootIdBox ? detail::trim_ws(std::wstring(gdRootIdBox.Text())) : L"";
             d.drive_id = gdDriveIdBox ? detail::trim_ws(std::wstring(gdDriveIdBox.Text())) : L"";
             d.use_access_token = authAccess && authAccess.IsChecked() && authAccess.IsChecked().Value();
@@ -1828,6 +1855,9 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
         scopeSection.Children().Append(state->gdDriveIdBox);
     }
     body.Children().Append(ui_dialog_detail::fluent_card(scopeSection, state->theme));
+    state->security=std::make_unique<connection_security_card_ui::Card>(connection_security_ui::Transport::Http);
+    state->security->set(state->isOneDrive?odDraft.security:gdDraft.security);
+    body.Children().Append(ui_dialog_detail::fluent_card(state->security->panel,state->theme));
 
     // --- Section 2: Credential Env-Var Names + Live Badges ------------------
     StackPanel credSection;

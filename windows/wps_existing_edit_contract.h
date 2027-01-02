@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "connection_security_settings.h"
 
 namespace cloudsync::wps_existing_edit {
 using Map=std::map<std::wstring,std::wstring>;
@@ -26,7 +27,7 @@ inline std::optional<std::wstring> cookie_reference(Map const& credentials){
     return it->second;
 }
 inline bool controlled_option(std::wstring const& key){
-    return key==L"scope"||key==L"folders"||key==L"delete_remote"||key==L"delete_local"||
+    return connection_security_ui::is_option(key)||key==L"scope"||key==L"folders"||key==L"delete_remote"||key==L"delete_local"||
         key==L"delete_remote_mode"||key==L"delete_local_mode"||key==L"cloud_files"||
         key==L"conflict_policy"||key==L"enable_rapid_upload"||key==L"cookie";
 }

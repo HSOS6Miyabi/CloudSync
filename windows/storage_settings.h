@@ -3,6 +3,7 @@
 #include "processor_family_ui.h"
 #include "storage_sftp_literal_validation.h"
 #include "storage_ftp_literal_validation.h"
+#include "connection_security_ui.h"
 using StorageJson=Windows::Data::Json::JsonObject;
 using StorageValue=Windows::Data::Json::JsonValue;
 using StorageMap=std::map<std::wstring,std::wstring>;
@@ -118,6 +119,7 @@ struct StoragePane{
     TextBlock ftpsCaReferenceNote{nullptr};
     std::vector<StorageField> fields;
     std::vector<StorageCredential> credentials;
+    std::unique_ptr<connection_security_card_ui::Card> security;
 };
 #include "transport_capabilities_parse.h"
 inline void validate_storage_ca_file(std::wstring const& value,char const* error){
@@ -329,7 +331,7 @@ struct StorageEditor{
                     field(pane,main,L"endpoint",L"WebDAV endpoint URL",L"",L"https://dav.example.com/remote.php/dav/files/user/");
                     bool caKnown=transportCapabilities.confirmed;bool canCa=caKnown&&transportCapabilities.webdavCa;
                     auto ca=browse_field(pane,main,L"tls_ca_file",canCa?L"Custom WebDAV CA file (PEM or DER, optional)":caKnown?L"Custom WebDAV CA file (not supported by this companion)":L"Custom WebDAV CA file (support not confirmed)",owner,false,canCa);
-                    if(canCa){main.Children().Append(subdued(L"HTTPS only. The file augments trust for this connection without changing system trust or disabling certificate and hostname verification. Leave empty for system trust."));main.Children().Append(subdued(L"Use a CA obtained through an independently trusted source. Certificate chain, server name and validity period are still checked when connecting. Cancel leaves the saved configuration unchanged."));main.Children().Append(subdued(L"Changing the CA of an existing workspace requires controlled trust re-verification. The existing binding and saved index are not automatically changed."));}
+                    if(canCa){main.Children().Append(subdued(ui::chinese()?L"仅 HTTPS。此文件仅补充本连接的信任，不更改系统信任。未启用忽略 TLS 证书错误时仍验证服务器证书；留空则使用系统信任。":L"HTTPS only. This file augments trust for this connection, not system trust. Server certificates are verified unless Ignore TLS certificate errors is enabled. Leave empty for system trust."));main.Children().Append(subdued(ui::chinese()?L"请使用独立可信来源的 CA。默认验证证书链、服务器名称和有效期；取消不会更改已保存配置。":L"Use a CA obtained through an independently trusted source. Certificate chain, server name and validity period are checked by default. Cancel leaves the saved configuration unchanged."));main.Children().Append(subdued(L"Changing the CA of an existing workspace requires controlled trust re-verification. The existing binding and saved index are not automatically changed."));}
                     else if(!caKnown){
                         main.Children().Append(subdued(L"Could not confirm custom WebDAV CA support. Saved CA settings remain unchanged. Reopen storage settings and verify the companion before changing the CA."));
                     }else{
@@ -370,21 +372,25 @@ struct StorageEditor{
                     browse_field(pane,auth,L"private_key",L"Private key file (optional)",owner,false);
                     credential(pane,auth,env,L"passphrase",L"Private key passphrase (optional)");
                     browse_field(pane,auth,L"known_hosts",L"Verified OpenSSH known_hosts file",owner,false);
-                    auth.Children().Append(subdued(ui::chinese()?L"SSH 主机密钥必须经过验证。指纹变化或无法核实时，登录前停止连接。请取消或断开，独立向管理员核实该主机和端口的新指纹，再选择已验证的 known_hosts 文件。CloudSync 不会自动信任新指纹，也不会自动修改 known_hosts。":L"A verified SSH host key is required. If the fingerprint changes or is unverified, connection stops before sign-in. Cancel or disconnect, independently verify the new fingerprint for this host and port with your server administrator, then select a verified known_hosts file. CloudSync will not automatically trust the new fingerprint or modify known_hosts."));
+                    auth.Children().Append(subdued(ui::chinese()?L"默认严格验证 SSH 主机密钥。指纹变化或无法核实时，请断开连接，独立向管理员核实该主机和端口的新指纹，并选择已验证的 known_hosts 文件。连接安全设置中的显式例外仅允许已验证主机和端口的指纹变更，不接受未知主机；CloudSync 不会自动修改 known_hosts。":L"SSH host keys are checked strictly by default. If a fingerprint changes or is unverified, disconnect, independently verify the host and port with your administrator, then select a verified known_hosts file. An explicit connection security exception can allow a changed fingerprint for a previously verified host and port, but not an unknown host; CloudSync never modifies known_hosts automatically."));
                 }else{
                     field(pane,main,L"endpoint",i==4?L"FTP endpoint URL":L"FTPS endpoint URL",L"",i==4?L"ftp://ftp.example.com:21":L"ftps://ftp.example.com:21");
                     field(pane,main,L"root",L"Remote folder",L"/",L"/documents");
                     main.Children().Append(subdued(L"Enter only the FTP or FTPS server address and optional port in the endpoint. Enter the absolute FTP folder path shown after login separately."));
-                    if(i==5){browse_field(pane,main,L"tls_ca_file",L"Custom FTPS CA file (PEM, optional)",owner,false);main.Children().Append(subdued(L"Used only by this storage connection. Certificate and hostname verification remain enabled. Without a CA setting, system trust is used."));pane.ftpsCaReferenceNote=subdued(L"An existing environment variable supplies the FTPS CA. Leave this file field empty to preserve the reference, or select a local CA file to replace it. The reference value is not displayed.");pane.ftpsCaReferenceNote.Visibility(Visibility::Collapsed);main.Children().Append(pane.ftpsCaReferenceNote);main.Children().Append(subdued(L"Use a CA obtained through an independently trusted source. Certificate chain, server name and validity period are still checked when connecting. Cancel leaves the saved configuration unchanged."));main.Children().Append(subdued(L"Changing the CA of an existing workspace requires controlled trust re-verification. The existing binding and saved index are not automatically changed."));}
+                    if(i==5){browse_field(pane,main,L"tls_ca_file",L"Custom FTPS CA file (PEM, optional)",owner,false);main.Children().Append(subdued(ui::chinese()?L"仅供此存储连接使用。默认验证证书和主机名；不配置 CA 时使用系统信任。":L"Used only by this storage connection. Certificates and hostnames are verified by default. Without a CA setting, system trust is used."));pane.ftpsCaReferenceNote=subdued(L"An existing environment variable supplies the FTPS CA. Leave this file field empty to preserve the reference, or select a local CA file to replace it. The reference value is not displayed.");pane.ftpsCaReferenceNote.Visibility(Visibility::Collapsed);main.Children().Append(pane.ftpsCaReferenceNote);main.Children().Append(subdued(ui::chinese()?L"请使用独立可信来源的 CA。默认验证证书链、服务器名称和有效期；取消不会更改已保存配置。":L"Use a CA obtained through an independently trusted source. Certificate chain, server name and validity period are checked by default. Cancel leaves the saved configuration unchanged."));main.Children().Append(subdued(L"Changing the CA of an existing workspace requires controlled trust re-verification. The existing binding and saved index are not automatically changed."));}
                     field(pane,auth,L"user",L"Username");
                     credential(pane,auth,env,L"password",L"Password");
-                    auth.Children().Append(subdued(i==4?L"FTP transfers credentials and data without transport encryption. Prefer FTPS or SFTP.":L"Explicit TLS is used for authentication and data transfers. Server certificates are verified."));
+                    auth.Children().Append(subdued(i==4?L"FTP transfers credentials and data without transport encryption. Prefer FTPS or SFTP.":(ui::chinese()?L"身份验证和数据传输均使用显式 TLS。默认验证服务器证书。":L"Explicit TLS is used for authentication and data transfers. Server certificates are verified by default.")));
                 }
                 auth.Children().Append(subdued(L"Credentials entered here are encrypted with Windows DPAPI for your Windows account and stay saved on this PC after you close CloudSync. Direct storage always remembers its credentials, even though the Remember credentials toggle is hidden for that mode."));
                 if(!pane.credentials.empty()){
                     pane.environment=Expander();pane.environment.Header(box_value(ui::htr(L"Environment variable credentials")));pane.environment.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.HorizontalContentAlignment(HorizontalAlignment::Stretch);env.HorizontalAlignment(HorizontalAlignment::Stretch);pane.environment.Content(env);auth.Children().Append(pane.environment);
                 }
             }
+            using connection_security_ui::Transport;
+            auto transport=i==1||i==2?Transport::Http:i==3?Transport::Ssh:i==5?Transport::Ftps:Transport::NoTls;
+            pane.security=std::make_unique<connection_security_card_ui::Card>(transport);
+            main.Children().Append(pane.security->panel);
             contents.Children().Append(pane.page);contents.Children().Append(pane.authentication);contents.Children().Append(pane.transfers);contents.Children().Append(pane.advancedPage);
         }
         if(!source.empty()){
@@ -395,7 +401,9 @@ struct StorageEditor{
             if(originalBackend<0)throw std::runtime_error("Unsupported storage backend");
             originalOptions=storage_map(json,L"options");originalCredentials=storage_map(json,L"credentials");
             if(originalBackend==2&&originalCredentials.contains(L"tls_ca_file"))throw std::runtime_error("WebDAV CA must be an explicit local file setting, not an environment credential");
+            connection_security_ui::reject_credentials(originalCredentials);
             auto& pane=panes[originalBackend];
+            pane.security->set(connection_security_ui::from_options(originalOptions));
             if(originalBackend==5&&originalCredentials.contains(L"tls_ca_file")){
                 auto const& ref=originalCredentials.at(L"tls_ca_file");
                 if(ref.empty()||(originalOptions.contains(L"tls_ca_file")&&!originalOptions.at(L"tls_ca_file").empty()))
@@ -450,6 +458,9 @@ struct StorageEditor{
         if(selected<0||static_cast<size_t>(selected)>=panes.size())throw std::runtime_error("Select a storage backend");
         auto& pane=panes[selected];bool same=selected==originalBackend;
         StorageMap options=same?originalOptions:StorageMap{},credentials=same?originalCredentials:StorageMap{},secrets;
+        // Unsupported flags stay untouched in existing configurations. Do not
+        // copy opt-ins to another backend: each pane owns its separate draft.
+        pane.security->save(options);
         if(selected==3&&same&&(originalCredentials.contains(L"sftp_mapping_root")||originalCredentials.contains(L"ssh_mapping_root")))
             throw std::runtime_error("SFTP mapping roots must be explicit path options");
         for(auto const& field:pane.fields){

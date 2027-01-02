@@ -10,6 +10,7 @@
 
 #include "cloud_drive_config_ui.h"
 #include "setup_wizard.h"
+#include "wps_existing_edit_contract.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -614,6 +615,43 @@ static void test_shared_processor_and_no_clobber(){
     TEST_CHECK(!save_json_file(path,g,error,g));TEST_CHECK(read_json_file(path,error)==updated);
     std::filesystem::remove(path);std::filesystem::remove(root);
 }
+static void test_shared_connection_security_roundtrips(){
+    using namespace cloud_drive_config_ui;
+    using namespace connection_security_ui;
+    auto defaults=Settings{};
+    TEST_CHECK(!defaults.flags[0]&&defaults.flags[1]&&!defaults.flags[2]&&!defaults.flags[3]);
+    std::wstring error;
+    auto legacyOD=parse_onedrive_json(R"({"backend":"onedrive","processor_family":"cloudsync","options":{},"credentials":{"access_token":"DUMMY_OD_TOKEN"}})",&error);
+    auto legacyGD=parse_google_drive_json(R"({"backend":"google-drive","processor_family":"cloudsync","options":{"root_id":"root"},"credentials":{"access_token":"DUMMY_GD_TOKEN"}})",&error);
+    TEST_CHECK(legacyOD&&legacyOD->security==defaults);
+    TEST_CHECK(legacyGD&&legacyGD->security==defaults);
+    for(unsigned bits=0;bits<16;++bits){
+        Settings values;
+        for(size_t i=0;i<keys.size();++i)values.flags[i]=(bits&(1u<<i))!=0;
+        OneDriveConfigDraft od;od.use_access_token=true;od.security=values;
+        GoogleDriveConfigDraft gd;gd.use_access_token=true;gd.security=values;
+        auto o=parse_onedrive_json(build_onedrive_json(od),&error);
+        auto g=parse_google_drive_json(build_google_drive_json(gd),&error);
+        TEST_CHECK(o&&o->security==values);
+        TEST_CHECK(g&&g->security==values);
+        Options settings;
+        write_options(settings,values,Transport::Http);
+        TEST_CHECK(from_options(settings)==values);
+        auto previous=settings;
+        write_options(settings,defaults,Transport::Ssh);
+        TEST_CHECK(settings.at(keys[0])==L"false");
+        for(size_t i=1;i<keys.size();++i)TEST_CHECK(settings.at(keys[i])==previous.at(keys[i]));
+        write_options(settings,values,Transport::NoTls);
+        TEST_CHECK(settings.at(keys[0])==L"false");
+        Options wpsOld=previous;wpsOld[L"scope"]=L"drive";
+        Options wpsNext=previous;wpsNext[L"scope"]=L"drive";
+        TEST_CHECK(!cloudsync::wps_existing_edit::has_advanced(wpsOld,{{L"cookie",L"DUMMY_COOKIE"}}));
+        auto wps=cloudsync::wps_existing_edit::preserve(wpsOld,{{L"cookie",L"DUMMY_COOKIE"}},wpsNext,{{L"cookie",L"DUMMY_NEW_COOKIE"}},false);
+        TEST_CHECK(from_options(wps.options)==values);
+    }
+    TEST_CHECK(!parse_google_drive_json(R"({"backend":"google-drive","processor_family":"cloudsync","options":{"root_id":"root","follow_redirects":"yes"},"credentials":{"access_token":"DUMMY_GD_TOKEN"}})",&error));
+    TEST_CHECK(!parse_onedrive_json(R"({"backend":"onedrive","processor_family":"cloudsync","options":{},"credentials":{"access_token":"DUMMY_OD_TOKEN","allow_cross_domain_redirects":"DUMMY_FLAG"}})",&error));
+}
 int main() {
     test_persisted_mode_and_combo_mapping();
     test_onedrive_json_round_trip();
@@ -625,6 +663,7 @@ int main() {
     test_safety_defaults_copy();
     test_wizard_intent_and_app_origin_helpers();
     test_shared_processor_and_no_clobber();
+    test_shared_connection_security_roundtrips();
 
     std::cout << "cloud_drive_config_test: " << g_passed << " checks passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;
