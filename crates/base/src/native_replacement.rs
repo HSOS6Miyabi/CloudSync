@@ -913,6 +913,55 @@ mod same_parent_replacement_tests{
     use super::*;
     use std::io::Write;
     #[test]
+    fn native_standalone_control_actual_target_parent_replacement_without_work_dir()->Result<()>{
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let root=base.join("owned-store");security::create_private(&root)?;
+        let control=root.join(".cloudsync-direct");security::create_private(&control)?;
+        let state=base.join("state");security::create_private(&state)?;
+        let marker_path=control.join("owner.json");
+        let bytes=serde_json::to_vec(&serde_json::json!({"version":2,"role":"standalone-local-processor","binding":"f".repeat(64)}))?;
+        let marker=security::create_private_final_stage_io(&marker_path)?;
+        marker.writer().write_all(&bytes)?;marker.sync_all()?;drop(marker);
+        let held_marker=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&marker_path)?;
+        let marker_b3=blake3::hash(&bytes).to_hex().to_string();
+        let proof=NativeStandaloneControlProof::from_held_marker(&root,&held_marker,&marker_b3)?;
+        assert!(NativeStandaloneControlProof::from_held_marker(&root,&held_marker,&"0".repeat(64)).is_err());
+        let owner=||->Result<()>{
+            security::locked_path_matches(&held_marker,&marker_path)?;
+            ensure!(security::full_file_identity_handle(&held_marker)?==proof.marker_full,"fixture actual marker identity changed");Ok(())
+        };
+        let target=root.join("file.bin");fs::write(&target,b"old actual stored bytes")?;
+        let original=StableSource::open(&target)?;
+        let old= model::Entry{kind:"file".into(),size:original.len(),hash:blake3::hash(b"old actual stored bytes").to_hex().to_string(),
+            file_key:original.legacy_file_key().to_owned(),..model::Entry::default()};
+        let original_id=security::full_file_identity_handle(&original.open_reader()?)?;drop(original);
+        let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);
+        let basis=serde_json::json!({"scope":scope,"actual_marker":marker_b3,"old_stored_b3":old.hash});
+        let mut journal=ReplacementJournal::open(cloudsync_workspace_state::open(&state)?,&scope)?;
+        let reservation=NativeReplacementReservation::capture_standalone(&root,&scope,&op,"file.bin",&history,&old,basis,&proof,&owner)?;
+        reservation.require_standalone_control(&proof)?;
+        let mut foreign=proof.clone();foreign.marker_full="1".repeat(16)+":" + &"2".repeat(32);
+        assert!(reservation.require_standalone_control(&foreign).is_err());
+        reservation.reserve_name(&mut journal)?;
+        let (new,bound,stage)=reservation.create_candidate(&mut journal,&owner)?;
+        let native=security::full_file_identity_handle(&new)?;
+        let body=b"new actual final wire bytes";
+        new.writer().write_all(body)?;new.sync_all()?;
+        let digest=blake3::hash(body).to_hex().to_string();
+        let intent=reservation.seal_candidate(&mut journal,&bound,&new,&digest,body.len()as u64,&owner)?;
+        intent.require_standalone_control(&proof)?;drop(new);
+        let receipt=intent.recover(&mut journal,&owner,&mut |_|Ok(()))?;
+        assert_eq!(fs::read(&target)?,body);assert_eq!(security::full_file_identity_handle(&File::open(&target)?)?,native);
+        let old_archive=control.join(format!("retired-{history}"));
+        assert_eq!(fs::read(&old_archive)?,b"old actual stored bytes");assert_eq!(security::full_file_identity_handle(&File::open(&old_archive)?)?,original_id);
+        assert!(!stage.exists()&&!root.join(model::WORK).exists());drop(journal);
+        let mut journal=ReplacementJournal::open(cloudsync_workspace_state::open_existing(&state)?,&scope)?;
+        let durable=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&op,"file.bin")?;
+        durable.intent.require_standalone_control(&proof)?;assert_eq!(durable.receipt.as_ref(),Some(&receipt));
+        assert_eq!(durable.intent.recover(&mut journal,&owner,&mut |_|Ok(()))?,receipt);
+        assert_eq!(fs::read(&target)?,body);Ok(())
+    }
+    #[test]
     fn native_existing_target_denied_delete_admission_has_no_reservation_or_stage()->Result<()>{
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE};
         let t=tempfile::tempdir()?;let root=t.path().join("workspace");let state=t.path().join("state");
