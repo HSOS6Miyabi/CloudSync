@@ -398,12 +398,13 @@ fn checked_pass(
     transforms:Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     delete_local:bool,delete_remote:bool,review:&mut cloudsync_base::sync_decision::Review,registered:bool,
     key_gate:&mut cloudsync_base::content_key_check::KeyGate,
+    empty_file_guard:&mut cloudsync_base::empty_file_policy::EmptyFileUploadGuard,
 )->Result<()>{
     if !key_gate.checked(){
         let index=index::Index::open_for_sync(w,scope,account,registered)?;
         key_gate.check(w,"Google Drive",&key_check::Stored{client,index:&index},transforms)?;
     }
-    sync::sync_with_review_and_transforms_mode(client,w,scope,account,transforms,delete_local,delete_remote,review,registered)
+    sync::sync_with_review_and_transforms_guarded(client,w,scope,account,transforms,delete_local,delete_remote,review,registered,empty_file_guard)
 }
 
 impl Drive {
@@ -511,6 +512,7 @@ impl Drive {
         let mut token = None;
         let mut last_error = false;
         let mut badges_dirty = true;
+        let mut empty_file_guard = cloudsync_base::empty_file_policy::EmptyFileUploadGuard::new();
         loop {
             w.verify()?;
             if controls.take_stop()? {
@@ -550,7 +552,7 @@ impl Drive {
                         Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
                     }
                 }
-                let mut result = checked_pass(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered,&mut key_gate);
+                let mut result = checked_pass(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered,&mut key_gate,&mut empty_file_guard);
                 let mut auto_retries = 0u32;
                 while let Err(ref e) = result {
                     if once || auto_retries >= 3 || cloudsync_base::upload_source::is_deferred(e.as_ref()) {
@@ -612,7 +614,7 @@ impl Drive {
                     if let Some(obs) = &observer {
                         let _ = obs.take(false);
                     }
-                    result = checked_pass(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered,&mut key_gate);
+                    result = checked_pass(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered,&mut key_gate,&mut empty_file_guard);
                 }
                 match result {
                     Ok(()) => {

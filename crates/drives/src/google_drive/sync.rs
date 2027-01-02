@@ -284,6 +284,17 @@ pub(super) fn sync_with_review_and_transforms_mode(
     transforms:Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     delete_local:bool,delete_remote:bool,review:&mut Review,registered:bool,
 )->Result<()>{
+    let mut empty_file_guard = cloudsync_base::empty_file_policy::EmptyFileUploadGuard::new();
+    sync_with_review_and_transforms_guarded(
+        client,w,scope,account,transforms,delete_local,delete_remote,review,registered,&mut empty_file_guard,
+    )
+}
+pub(super) fn sync_with_review_and_transforms_guarded(
+    client:&Client,w:&Workspace,scope:&Scope,account:&str,
+    transforms:Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
+    delete_local:bool,delete_remote:bool,review:&mut Review,registered:bool,
+    empty_file_guard:&mut cloudsync_base::empty_file_policy::EmptyFileUploadGuard,
+)->Result<()>{
     let index = Index::open_for_sync(w, scope, account,registered)?;
     #[cfg(windows)]
     let native_scope=index.native_replacement_scope(w)?;
@@ -349,6 +360,9 @@ pub(super) fn sync_with_review_and_transforms_mode(
             first_scan_deferred=Some(cloudsync_base::native_replacement_journal::PendingReplacementOverlap.into());
         }
     }
+    if !scan_incomplete {
+        empty_file_guard.prune_absent(|rel| local.contains_key(rel));
+    }
     let mut pass = Pass {
         review,
         w,
@@ -365,6 +379,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
         local,
         pending: BTreeMap::new(),
         due_reconcile_jobs,
+        empty_file_guard,
     };
     // Folder moves change all descendant paths. Re-read the durable baseline
     // after each move, so a crash on either side is also an ordinary restart.
@@ -958,9 +973,56 @@ struct Pass<'a> {
     remote: Tree,
     pending: BTreeMap<String, String>,
     due_reconcile_jobs: Vec<cloudsync_base::storage_transforms::ReconcileJob>,
+    empty_file_guard: &'a mut cloudsync_base::empty_file_policy::EmptyFileUploadGuard,
 }
 
 impl Pass<'_> {
+    fn try_upload(
+        &mut self,
+        path: &str,
+        local: &Entry,
+        existing: Option<&Item>,
+    ) -> Result<Option<(Item, Option<String>)>> {
+        let is_file = local.kind == "file";
+        let wire_size = if !is_file || self.transforms.is_some_and(|tx| tx.active_for_path(path).unwrap_or(true)) {
+            1
+        } else {
+            local.size
+        };
+        let fp = self.w.path(path)?;
+        if is_file
+            && self.empty_file_guard.should_skip_zero_byte_upload(
+                path,
+                &fp,
+                &local.file_key,
+                wire_size,
+                cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+            )
+        {
+            return Ok(None);
+        }
+        match self.upload(path, local, existing) {
+            Ok(uploaded) => {
+                if is_file {
+                    self.empty_file_guard.clear_on_success(path, &fp);
+                }
+                Ok(Some(uploaded))
+            }
+            Err(e)
+                if is_file
+                    && self.empty_file_guard.handle_upload_error(
+                        path,
+                        &fp,
+                        &local.file_key,
+                        wire_size,
+                        &e,
+                    ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
     fn prune_uncreated_reservations(&mut self,held:&cloudsync_base::deferred_scan_paths::DeferredScanPaths) -> Result<()> {
         let candidates: Vec<(String, String)> = self
             .pending
@@ -1401,7 +1463,9 @@ impl Pass<'_> {
             }
             (false, None, Some(_)) => return self.index.remove(path),
             (true, None, None) => {
-                let (item, codec) = self.upload(path, &local, None)?;
+                let Some((item, codec)) = self.try_upload(path, &local, None)? else {
+                    return Ok(());
+                };
                 remote = Some(item);
                 stored_codec = codec;
             }
@@ -1505,7 +1569,9 @@ impl Pass<'_> {
                     };
                     if !unchanged || !same_remote || reconcile_now {
                         if reconcile_now && unchanged && same_remote && old.is_some_and(|b| b.remote.same(item)) {
-                            let (uploaded, codec) = self.upload(path, &local, Some(item))?;
+                            let Some((uploaded, codec)) = self.try_upload(path, &local, Some(item))? else {
+                                return Ok(());
+                            };
                             remote = Some(uploaded);
                             stored_codec = codec;
                         } else if unchanged {
@@ -1514,7 +1580,9 @@ impl Pass<'_> {
                             local = entry;
                             stored_codec = codec;
                         } else if same_remote && old.is_some_and(|b| b.remote.same(item)) {
-                            let (uploaded, codec) = self.upload(path, &local, Some(item))?;
+                            let Some((uploaded, codec)) = self.try_upload(path, &local, Some(item))? else {
+                                return Ok(());
+                            };
                             remote = Some(uploaded);
                             stored_codec = codec;
                         } else {
@@ -1547,7 +1615,9 @@ impl Pass<'_> {
                                         if choice == Choice::Both {
                                             self.preserve_remote_copy(path, item, stored_codec.as_deref())?;
                                         }
-                                        let (uploaded, codec) = self.upload(path, &local, Some(item))?;
+                                        let Some((uploaded, codec)) = self.try_upload(path, &local, Some(item))? else {
+                                            return Ok(());
+                                        };
                                         remote = Some(uploaded);
                                         stored_codec = codec;
                                     }

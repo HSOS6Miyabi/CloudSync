@@ -41,6 +41,7 @@ fn known_reason(code: &str) -> Option<&'static str> {
         "MalformedXML" => "merge-malformed",
         "EntityTooLarge" => "too-large",
         "EntityTooSmall" => "too-small",
+        "EmptyFile" | "FileIsEmpty" | "FileSizeInvalid" | "ZeroByteFile" => "empty-file",
         "MissingContentLength" => "length-required",
         "NotImplemented" => "operation-unsupported",
         "SlowDown" | "apiRateLimitExceede" => "rate-limited",
@@ -212,6 +213,13 @@ mod tests {
             for status in [0, 401, 403, 428, 430, 499, 600] {
                 assert_eq!(generic_http_reason(status, rejected), rejected);
             }
+        }
+    }
+
+    #[test]
+    fn known_reason_maps_empty_file_codes() {
+        for code in ["EmptyFile", "FileIsEmpty", "FileSizeInvalid", "ZeroByteFile"] {
+            assert_eq!(known_reason(code), Some("empty-file"));
         }
     }
 }

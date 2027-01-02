@@ -1561,6 +1561,7 @@ pub struct WpsSync {
     reloader: cloudsync_base::storage_transforms::TransformReloader,
     badges: cloudsync_base::storage_transforms::ExplorerBadgeCache,
     badges_dirty: bool,
+    empty_file_guard: cloudsync_base::empty_file_policy::EmptyFileUploadGuard,
     active_reconcile_paths: BTreeSet<String>,
     active_reconcile_jobs: Vec<cloudsync_base::storage_transforms::ReconcileJob>,
     discovered_codecs: BTreeMap<String, String>,
@@ -3640,6 +3641,7 @@ impl WpsSync {
             reloader,
             badges: cloudsync_base::storage_transforms::ExplorerBadgeCache::default(),
             badges_dirty: true,
+            empty_file_guard: cloudsync_base::empty_file_policy::EmptyFileUploadGuard::new(),
             active_reconcile_paths: BTreeSet::new(),
             active_reconcile_jobs: Vec::new(),
             discovered_codecs,
@@ -7812,6 +7814,9 @@ impl WpsSync {
         if complete_scan && self.seed_only_scope.is_none() && recovering.is_empty() && !recycle.active() && !delete_pending {
             self.refresh_startup_items(&mut local,&remote,&actions,report,&rules)?;
         }
+        if complete_scan {
+            self.empty_file_guard.prune_absent(|rel| local.contains_key(rel));
+        }
         // Only planned data transfers contribute bytes. Directory metadata,
         // placeholder creation and deletes do not invent transfer progress.
         let mut explorer=ExplorerPlan::new(&self.w.root,actions.iter().filter_map(|action|{
@@ -7858,6 +7863,23 @@ impl WpsSync {
                     || !window.accepts(|other|transfers::independent(other,next,&local,&remote)){break;}
                 let target=self.w.path(path)?;
                 let planned=local.get(path);
+                if matches!(next,Action::UploadNew{..}|Action::UpdateFile{..})
+                    && !self.path_is_transformed(path)
+                    && planned.is_some_and(|e|e.size==0)
+                    && self.empty_file_guard.should_skip_zero_byte_upload(
+                        path,
+                        &target,
+                        planned.map_or("",|e|e.file_key.as_str()),
+                        0,
+                        cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+                    )
+                {
+                    let skipped=queue.next().expect("peeked transfer");
+                    if self.provider.is_some() {
+                        report.blocking_paths.insert(skipped.path().to_owned());
+                    }
+                    continue;
+                }
                 let progress=||explorer.begin(&target,planned.map(|e|e.file_key.as_str()),planned.is_none());
                 let next=queue.next().expect("peeked transfer");
                 if let Err(error)=self.submit_file(&mut window,next.clone(),&local,&remote,progress){
@@ -7890,6 +7912,7 @@ impl WpsSync {
             // Directory operations can also publish retry/error flags. Keep the
             // original physical key so the successful retry can release them.
             let planned_file_key=planned_local.filter(|e|!e.file_key.is_empty()).map(|e|e.file_key.clone());
+            let planned_local_size=planned_local.map(|e|e.size);
             let unchanged_upload_path=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}).then(||action_path.clone());
             let is_file_transfer_action=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}|Action::UpdatePlaceholder{..}|Action::CreatePlaceholder{..});
             let namespace_removal=action.namespace_removal();
@@ -7903,6 +7926,23 @@ impl WpsSync {
                 self.ensure_local_unchanged(&action_path, None)?;
             }
             let mut effects = ActionEffects::default();
+            if ready.is_none()
+                && unchanged_upload_path.is_some()
+                && !self.path_is_transformed(&action_path)
+                && planned_local.is_some_and(|e|e.size==0)
+                && self.empty_file_guard.should_skip_zero_byte_upload(
+                    &action_path,
+                    &target,
+                    planned_file_key.as_deref().unwrap_or(""),
+                    0,
+                    cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+                )
+            {
+                if self.provider.is_some() {
+                    report.blocking_paths.insert(action_path.clone());
+                }
+                continue;
+            }
             let reviewed=report.conflicts.contains_key(&action_path);
             if reviewed {
                 self.prepare_conflict_choice(&action, &local[&action_path], &remote[&action_path])?;
@@ -8055,9 +8095,40 @@ impl WpsSync {
             }
             match result {
                 Ok(()) => {
+                    if unchanged_upload_path.is_some() {
+                        self.empty_file_guard.clear_on_success(&action_path, &target);
+                    }
                     pass_mutated = true;
                 }
                 Err(error) => {
+                    let empty_wire_size = if self.path_is_transformed(&action_path) {
+                        1
+                    } else {
+                        planned_local_size.unwrap_or(1)
+                    };
+                    if !held_upload
+                        && self.seed_only_scope.is_none()
+                        && unchanged_upload_path.is_some()
+                        && self.empty_file_guard.handle_upload_error(
+                            &action_path,
+                            &target,
+                            planned_file_key.as_deref().unwrap_or(""),
+                            empty_wire_size,
+                            &error,
+                        )
+                    {
+                        if self.provider.is_some() {
+                            report.blocking_paths.insert(action_path.clone());
+                            super::explorer_progress::action_failure_feedback(
+                                &self.db,
+                                &target,
+                                failure_witness.as_ref(),
+                                planned_file_key.as_deref(),
+                                true,
+                            );
+                        }
+                        continue;
+                    }
                     let is_permanent = super::explorer_progress::failure_state(&error)=="permanent-error";
                     let own_upload_kept = error.is::<OwnUploadKept>();
                     if self.provider.is_some(){

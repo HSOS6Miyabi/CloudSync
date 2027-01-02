@@ -351,7 +351,7 @@ impl std::error::Error for DirectFamilyRouteHold{}
 type DirectOwnerReadBrowse=cloudsync_engine::owner_control_ipc::OwnerReadBrowse<
     cloudsync_engine::remote_history_transport::local::DetachedLocalHistoryRead,
     cloudsync_engine::remote_history_transport::local::DetachedLocalRecycleRead>;
-pub struct Direct{#[cfg(windows)] browse_invalidation:Option<cloudsync_engine::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<cloudsync_engine::direct_initial_layout::PendingPristine>,#[cfg(windows)] promoted_catalog:Option<(String,String)>,#[cfg(windows)] initial_promotion_hold:bool,review:cloudsync_base::sync_decision::Review,w:Workspace,registered_family:Option<cloudsync_engine::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:cloudsync_base::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<cloudsync_base::storage_transforms::WorkspaceTransforms>,reloader:cloudsync_base::storage_transforms::TransformReloader,badges:cloudsync_base::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,registered_route_activation_hold:AtomicBool,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{#[cfg(windows)] browse_invalidation:Option<cloudsync_engine::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<cloudsync_engine::direct_initial_layout::PendingPristine>,#[cfg(windows)] promoted_catalog:Option<(String,String)>,#[cfg(windows)] initial_promotion_hold:bool,review:cloudsync_base::sync_decision::Review,w:Workspace,registered_family:Option<cloudsync_engine::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:cloudsync_base::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<cloudsync_base::storage_transforms::WorkspaceTransforms>,reloader:cloudsync_base::storage_transforms::TransformReloader,badges:cloudsync_base::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,empty_file_guard:std::sync::Mutex<cloudsync_base::empty_file_policy::EmptyFileUploadGuard>,summary_cache:Option<SummaryReadCache>,registered_route_activation_hold:AtomicBool,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl cloudsync_engine::workspaces::DirectOwnerPaths for Direct{
     fn registration_paths(&self)->Result<(&Path,&Path)>{self.registration_paths()}
 }
@@ -591,7 +591,7 @@ impl Direct{
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             let reloader=cloudsync_base::storage_transforms::TransformReloader::new(w.state.clone(),None);
-            let d=Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,#[cfg(windows)] initial_promotion_hold:false,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:cloudsync_base::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,registered_route_activation_hold:AtomicBool::new(false),mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,#[cfg(windows)] initial_promotion_hold:false,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:cloudsync_base::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,empty_file_guard:std::sync::Mutex::new(cloudsync_base::empty_file_policy::EmptyFileUploadGuard::new()),transforms:None,summary_cache:None,registered_route_activation_hold:AtomicBool::new(false),mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -681,7 +681,7 @@ impl Direct{
             cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
         let reloader=cloudsync_base::storage_transforms::TransformReloader::new(w.state.clone(),None);
-        Ok(Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,#[cfg(windows)] initial_promotion_hold:false,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:cloudsync_base::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,registered_route_activation_hold:AtomicBool::new(false),mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,#[cfg(windows)] initial_promotion_hold:false,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:cloudsync_base::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,empty_file_guard:std::sync::Mutex::new(cloudsync_base::empty_file_policy::EmptyFileUploadGuard::new()),transforms,summary_cache:None,registered_route_activation_hold:AtomicBool::new(false),mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     #[cfg(windows)]
@@ -1939,6 +1939,20 @@ impl Direct{
                 if l.same(&r){
                     self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;continue;
                 }
+                if l.kind=="file" && !self.transforms.as_ref().is_some_and(|tx|tx.active_for_path(&p).unwrap_or(true)) && l.size==0 {
+                    if let Ok(fp)=self.w.path(&p) {
+                        if self.empty_file_guard.lock().unwrap_or_else(|e|e.into_inner()).should_skip_zero_byte_upload(
+                            &p,
+                            &fp,
+                            &l.file_key,
+                            0,
+                            cloudsync_base::empty_file_policy::EmptyFileUploadSupport::Supported,
+                        ) {
+                            self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;
+                            continue;
+                        }
+                    }
+                }
                 if file_limit>1 && l.kind=="file" && (!r.exists()||r.kind=="file") && self.plain_file_batch_eligible(&p)? {
                     #[cfg(windows)] self.consume_original_before_dispatch()?;
                     let key=p.to_lowercase();
@@ -1960,10 +1974,25 @@ impl Direct{
                 summary_may_have_applied=true;
                 #[cfg(windows)] self.consume_original_before_dispatch()?;
                 match self.classify_publication_result(self.apply_measured(&p,&l,&r,&rules,apply_gap.as_mut())){
-                    Ok(())=>{},
+                    Ok(())=>{
+                        if l.kind=="file" {
+                            if let Ok(fp)=self.w.path(&p) {
+                                self.empty_file_guard.lock().unwrap_or_else(|e|e.into_inner()).clear_on_success(&p,&fp);
+                            }
+                        }
+                    },
                     Err(error) if cloudsync_base::upload_source::is_deferred(error.as_ref())=>{
                         deferred=true;
                         if r.kind=="dir"&&l.kind=="file"{deferred_subtrees.push(format!("{}/",p.to_lowercase()));}
+                        continue
+                    }
+                    Err(error) if l.kind=="file" && {
+                        let wire_size=if self.transforms.as_ref().is_some_and(|tx|tx.active_for_path(&p).unwrap_or(true)){1}else{l.size};
+                        self.w.path(&p).ok().is_some_and(|fp|
+                            self.empty_file_guard.lock().unwrap_or_else(|e|e.into_inner()).handle_upload_error(&p,&fp,&l.file_key,wire_size,&error)
+                        )
+                    }=>{
+                        self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;
                         continue
                     }
                     Err(error)=>return Err(error)

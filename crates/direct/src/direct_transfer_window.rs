@@ -45,7 +45,24 @@ impl Direct {
         if queue.len() == 1 {
             let (path, new, old) = queue.remove(0);
             return match self.classify_publication_result(self.apply_measured(&path,&new,&old,rules,None)){
+                Ok(())=>{
+                    if new.kind=="file" {
+                        if let Ok(fp)=self.w.path(&path) {
+                            self.empty_file_guard.lock().unwrap_or_else(|e|e.into_inner()).clear_on_success(&path,&fp);
+                        }
+                    }
+                    Ok(())
+                }
                 Err(error) if cloudsync_base::upload_source::is_deferred(error.as_ref())=>{*deferred=true;Ok(())}
+                Err(error) if new.kind=="file" && {
+                    let wire_size=if self.transforms.as_ref().is_some_and(|tx|tx.active_for_path(&path).unwrap_or(true)){1}else{new.size};
+                    self.w.path(&path).ok().is_some_and(|fp|
+                        self.empty_file_guard.lock().unwrap_or_else(|e|e.into_inner()).handle_upload_error(&path,&fp,&new.file_key,wire_size,&error)
+                    )
+                }=>{
+                    let _=self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&path]);
+                    Ok(())
+                }
                 result=>result
             };
         }
@@ -210,8 +227,19 @@ impl Direct {
             if let Err(error) = result {
                 let safe_deferred=cloudsync_base::upload_source::is_deferred(error.as_ref())&&
                     !self.store.is_s3()&&(!self.store.is_webdav()||direct_webdav_move::gate(&self.db.db).is_ok());
-                if safe_deferred{*deferred=true;}else{failure.get_or_insert(error);}
+                let empty_rejected=!safe_deferred
+                    && (!self.store.is_s3() || direct_s3_publication::gate(&self.db.db).is_ok())
+                    && (!self.store.is_webdav() || direct_webdav_move::gate(&self.db.db).is_ok())
+                    && self.w.path(p).ok().is_some_and(|fp|
+                        self.empty_file_guard.lock().unwrap_or_else(|e|e.into_inner()).handle_upload_error(p,&fp,&e.file_key,e.size,&error)
+                    );
+                if safe_deferred{*deferred=true;}
+                else if empty_rejected{let _=self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[p]);}
+                else{failure.get_or_insert(error);}
             } else {
+                if let Ok(fp)=self.w.path(p) {
+                    self.empty_file_guard.lock().unwrap_or_else(|e|e.into_inner()).clear_on_success(p,&fp);
+                }
                 meter.complete();
             }
         }
