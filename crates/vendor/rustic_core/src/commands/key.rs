@@ -3,7 +3,7 @@ use derive_setters::Setters;
 
 use crate::{
     backend::{FileType, WriteBackend, decrypt::DecryptWriteBackend},
-    crypto::{aespoly1305::Key, hasher::hash},
+    crypto::aespoly1305::Key,
     error::{ErrorKind, RusticError, RusticResult},
     repofile::{KeyFile, KeyId},
     repository::{Open, Repository},
@@ -116,7 +116,7 @@ pub(crate) fn add_key_to_repo<S>(
         )
     })?;
 
-    let id = KeyId::from(hash(&data));
+    let id = KeyId::from(repo.repository_hash_algorithm().hash(&data));
 
     repo.be
         .write_bytes(FileType::Key, &id, false, data.into())?;

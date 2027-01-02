@@ -172,6 +172,7 @@ pub struct Repository<S> {
 
     /// The options used for this repository
     opts: RepositoryOptions,
+    hash_algorithm:crate::RepositoryHashAlgorithm,
 
     /// The progress bar to use
     pb: Arc<dyn ProgressBars>,
@@ -195,6 +196,19 @@ impl Repository<()> {
     /// * If the specified backend cannot be loaded, e.g. is not supported
     pub fn new(opts: &RepositoryOptions, backends: &RepositoryBackends) -> RusticResult<Self> {
         Self::new_with_progress(opts, backends, NoProgressBars {})
+    }
+
+    /// Explicit expected repository-native digest. No algorithm is inferred
+    /// from path names, ID shape or the password. The encrypted config is
+    /// independently checked at open; old standard constructor remains SHA.
+    pub fn new_for_hash_algorithm(opts:&RepositoryOptions,backends:&RepositoryBackends,
+        algorithm:crate::RepositoryHashAlgorithm)->RusticResult<Self>{
+        let mut repo=Self::new(opts,backends)?;
+        if algorithm==crate::RepositoryHashAlgorithm::Blake3&&repo.be_hot.is_some(){
+            return Err(RusticError::new(ErrorKind::Unsupported,
+                "Private digest hot/cold repository is not qualified"));
+        }
+        repo.hash_algorithm=algorithm;Ok(repo)
     }
 
     /// Create a new repository from the given [`RepositoryOptions`] with given progress bars
@@ -250,6 +264,7 @@ impl Repository<()> {
             be_hot,
             be_cold,
             opts: opts.clone(),
+            hash_algorithm:crate::RepositoryHashAlgorithm::Sha256,
             pb: Arc::new(pb),
             status: (),
         })
@@ -257,6 +272,9 @@ impl Repository<()> {
 }
 
 impl<S> Repository<S> {
+    /// The immutable digest selected at repository construction and matched
+    /// to the authenticated config before opening any payload.
+    pub fn repository_hash_algorithm(&self)->crate::RepositoryHashAlgorithm{self.hash_algorithm}
     /// Start a new progress, which is hidden
     pub fn progress_hidden(&self) -> Progress {
         Progress::new(HiddenProgress)
@@ -414,9 +432,9 @@ impl<S> Repository<S> {
         let (key, key_id) = match credentials {
             Credentials::Password(password) => {
                 let (key, key_id) = if use_hot {
-                    find_key_in_backend(&self.be, &password, None)?
+                    find_key_in_backend(&self.be, &password, None,self.hash_algorithm)?
                 } else {
-                    find_key_in_backend(&self.be_cold, &password, None)?
+                    find_key_in_backend(&self.be_cold, &password, None,self.hash_algorithm)?
                 };
                 info!("repository {}: password is correct.", self.name);
                 (key, Some(key_id))
@@ -432,7 +450,7 @@ impl<S> Repository<S> {
             self.warm_up_wait(std::iter::once(config_id))?;
             self.be_cold.clone()
         };
-        let dbe = DecryptBackend::new(be, key);
+        let dbe = DecryptBackend::new_with_hash_algorithm(be,key,self.hash_algorithm);
         let mut config: ConfigFile = dbe.get_file(&config_id)?;
         if !use_hot && self.be_hot.is_some() {
             config.is_hot = Some(true);
@@ -503,9 +521,12 @@ impl<S> Repository<S> {
         key_opts: &KeyOptions,
         config: ConfigFile,
     ) -> RusticResult<Repository<OpenStatus>> {
-        if config.repository_hash_algorithm()?!=crate::RepositoryHashAlgorithm::Sha256{
-            return Err(RusticError::new(ErrorKind::Unsupported,
-                "Private repository digest engine unavailable; no standard fallback"));
+        if config.repository_hash_algorithm()?!=self.hash_algorithm{
+            return Err(RusticError::new(ErrorKind::Unsupported,"Requested repository digest differs from config"));
+        }
+        if self.hash_algorithm==crate::RepositoryHashAlgorithm::Blake3
+            && self.config_id_with_backend(&self.be)?.is_some(){
+            return Err(RusticError::new(ErrorKind::Configuration,"Private repository already initialized"));
         }
         let (key, key_id) =
             commands::init::init_with_config(&self, credentials, key_opts, &config)?;
@@ -534,9 +555,9 @@ impl<S> Repository<S> {
         key_id: Option<KeyId>,
         config: ConfigFile,
     ) -> RusticResult<Repository<OpenStatus>> {
-        if config.repository_hash_algorithm()?!=crate::RepositoryHashAlgorithm::Sha256{
+        if config.repository_hash_algorithm()?!=self.hash_algorithm{
             return Err(RusticError::new(ErrorKind::Unsupported,
-                "Private repository digest engine unavailable; no standard fallback"));
+                "Authenticated repository digest differs from requested format; no fallback"));
         }
         match (config.is_hot == Some(true), self.be_hot.is_some()) {
             (true, false) => {
@@ -565,7 +586,7 @@ impl<S> Repository<S> {
             info!("using no cache");
         }
 
-        let mut dbe = DecryptBackend::new(self.be.clone(), key);
+        let mut dbe = DecryptBackend::new_with_hash_algorithm(self.be.clone(),key,self.hash_algorithm);
         dbe.set_zstd(config.zstd()?);
         dbe.set_extra_verify(config.extra_verify());
 
@@ -582,6 +603,7 @@ impl<S> Repository<S> {
             be_hot: self.be_hot,
             be_cold: self.be_cold,
             opts: self.opts,
+            hash_algorithm:self.hash_algorithm,
             pb: self.pb,
             status: open,
         })
@@ -1152,6 +1174,7 @@ impl<S: Open> Repository<S> {
             be_hot: self.be_hot,
             be_cold: self.be_cold,
             opts: self.opts,
+            hash_algorithm:self.hash_algorithm,
             pb: self.pb,
             status,
         }
@@ -1211,6 +1234,7 @@ impl<S: Open> Repository<S> {
             be_hot: self.be_hot,
             be_cold: self.be_cold,
             opts: self.opts,
+            hash_algorithm:self.hash_algorithm,
             pb: self.pb,
             status,
         }
@@ -1488,6 +1512,7 @@ impl<S: IndexedTree> Repository<S> {
             be_hot: self.be_hot,
             be_cold: self.be_cold,
             opts: self.opts,
+            hash_algorithm:self.hash_algorithm,
             pb: self.pb,
             status: self.status.into_open_status(),
         }
@@ -1758,6 +1783,7 @@ impl<S: IndexedFull> Repository<S> {
             be_hot: self.be_hot,
             be_cold: self.be_cold,
             opts: self.opts,
+            hash_algorithm:self.hash_algorithm,
             pb: self.pb,
             status: self.status.into_indexed_tree(),
         }

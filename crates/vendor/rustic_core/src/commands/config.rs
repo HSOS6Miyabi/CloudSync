@@ -78,8 +78,11 @@ pub(crate) fn save_config<S>(
     mut new_config: ConfigFile,
     key: impl CryptoKey,
 ) -> RusticResult<()> {
+    if new_config.repository_hash_algorithm()?!=repo.repository_hash_algorithm(){
+        return Err(RusticError::new(ErrorKind::Unsupported,"Repository digest format is immutable"));
+    }
     new_config.is_hot = None;
-    let dbe = DecryptBackend::new(repo.be.clone(), key);
+    let dbe = DecryptBackend::new_with_hash_algorithm(repo.be.clone(),key,repo.repository_hash_algorithm());
     // for hot/cold backend, this only saves the config to the cold repo.
     _ = dbe.save_file_uncompressed(&new_config)?;
     save_config_hot(repo, new_config, key)
@@ -108,7 +111,7 @@ pub(crate) fn save_config_hot<S>(
 ) -> RusticResult<()> {
     if let Some(hot_be) = repo.be_hot.clone() {
         // save config to hot repo
-        let dbe = DecryptBackend::new(hot_be.clone(), key);
+        let dbe = DecryptBackend::new_with_hash_algorithm(hot_be.clone(),key,repo.repository_hash_algorithm());
         new_config.is_hot = Some(true);
         _ = dbe.save_file_uncompressed(&new_config)?;
     }

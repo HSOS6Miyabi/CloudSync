@@ -52,6 +52,7 @@ pub(crate) fn init<S>(
         config.is_hot = Some(true);
     }
     config_opts.apply(&mut config)?;
+    config.select_fresh_hash_algorithm(repo.repository_hash_algorithm())?;
 
     let (key, key_id) = init_with_config(repo, credentials, key_opts, &config)?;
     info!("repository {repo_id} successfully created.");
@@ -81,6 +82,10 @@ pub(crate) fn init_with_config<S>(
     key_opts: &KeyOptions,
     config: &ConfigFile,
 ) -> RusticResult<(Key, Option<KeyId>)> {
+    if config.repository_hash_algorithm()?!=repo.repository_hash_algorithm(){
+        return Err(crate::RusticError::new(crate::ErrorKind::Unsupported,
+            "Fresh repository digest differs from selected format"));
+    }
     repo.be.create()?;
     let (key, id) = match credentials {
         Credentials::Password(password) => {

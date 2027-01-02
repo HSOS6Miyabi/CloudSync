@@ -257,8 +257,13 @@ impl KeyFile {
     /// # Returns
     ///
     /// The [`KeyFile`] read from the backend
-    fn from_backend<B: ReadBackend>(be: &B, id: &KeyId) -> RusticResult<Self> {
+    fn from_backend<B: ReadBackend>(be:&B,id:&KeyId,algorithm:crate::RepositoryHashAlgorithm)->RusticResult<Self>{
         let data = be.read_full(FileType::Key, id)?;
+        // Private format proves its own actual key object ID before KDF or
+        // config open. Preserve standard legacy behavior, no extra SHA pass.
+        if algorithm==crate::RepositoryHashAlgorithm::Blake3&&algorithm.hash(&data)!=**id{
+            return Err(RusticError::new(ErrorKind::Key,"Private repository key address differs"));
+        }
 
         serde_json::from_slice(&data).map_err(|err| {
             RusticError::with_source(
@@ -380,8 +385,9 @@ pub(crate) fn key_from_backend<B: ReadBackend>(
     be: &B,
     id: &KeyId,
     passwd: &impl AsRef<[u8]>,
+    algorithm:crate::RepositoryHashAlgorithm,
 ) -> RusticResult<Key> {
-    KeyFile::from_backend(be, id)?.key_from_password(passwd)
+    KeyFile::from_backend(be,id,algorithm)?.key_from_password(passwd)
 }
 
 /// Find a [`KeyFile`] in the backend that fits to the given password and return the contained key.
@@ -405,12 +411,13 @@ pub(crate) fn find_key_in_backend<B: ReadBackend>(
     be: &B,
     passwd: &impl AsRef<[u8]>,
     hint: Option<&KeyId>,
+    algorithm:crate::RepositoryHashAlgorithm,
 ) -> RusticResult<(Key, KeyId)> {
     if let Some(id) = hint {
-        Ok((key_from_backend(be, id, passwd)?, *id))
+        Ok((key_from_backend(be,id,passwd,algorithm)?, *id))
     } else {
         for id in be.list(FileType::Key)? {
-            match key_from_backend(be, &id.into(), passwd) {
+            match key_from_backend(be,&id.into(),passwd,algorithm) {
                 Ok(key) => return Ok((key, KeyId(id))),
                 Err(err) if err.is_code("C001") => {}
                 Err(err) => return Err(err),
