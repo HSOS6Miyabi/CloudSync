@@ -1,0 +1,131 @@
+name: Measure builds
+# Temporary: compares ways to build the tests once. Removed after the change.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        what: [lib, rest, all]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - name: Build
+        shell: pwsh
+        run: |
+          $recycle = $IsWindows ? @('--features', 'owned-wps-recycle-fixture') : @()
+          function Build([string]$Name, [string[]]$Select) {
+            $time = Measure-Command { cargo test --locked --workspace @Select --no-run --timings --message-format=json 2>"$Name.log" > "$Name.json" }
+            if ($LASTEXITCODE -ne 0) { Get-Content "$Name.log" -Tail 60; exit 1 }
+            $files = @(Get-Content "$Name.json" | ForEach-Object { ConvertFrom-Json $_ } | Where-Object { $_.reason -ceq 'compiler-artifact' -and $_.executable } | ForEach-Object executable | Sort-Object -Unique)
+            $size = ($files | ForEach-Object { (Get-Item $_).Length } | Measure-Object -Sum).Sum / 1MB
+            "MEASURE ${{ matrix.os }} $Name seconds=$([int]$time.TotalSeconds) programs=$($files.Count) MB=$([int]$size)"
+            $files | Set-Content "$Name.files"
+            Copy-Item target/cargo-timings/cargo-timing.html "$Name.html"
+          }
+          switch ('${{ matrix.what }}') {
+            lib {
+              Build lib (@('--lib') + $recycle)
+              if ($IsWindows) { Build lib-default @('--lib'); Build lib-loopback (@('--lib', '--features', 'owned-wps-loopback-fixture')) }
+            }
+            rest {
+              Build rest @('--bins', '--examples', '--test=*')
+              Build wps @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock', '--test', 'wps_cloud_files')
+            }
+            all { Build all @('--lib', '--bins', '--examples', '--test=*') }
+          }
+      - name: Names and packing
+        shell: pwsh
+        run: |
+          foreach ($list in Get-ChildItem *.files) {
+            $names = foreach ($file in Get-Content $list) { if ([IO.Path]::GetFileName($file) -notmatch '^cloudsync(\.exe)?$') { & $file --list 2>$null | Where-Object { $_ -match ': test$' } } }
+            $names | Sort-Object | Set-Content "$($list.BaseName).names"
+            "MEASURE ${{ matrix.os }} $($list.BaseName) tests=$(@($names).Count)"
+            foreach ($level in 3, 6) {
+              $time = Measure-Command { tar -cf - -T $list 2>$null | zstd -T0 "-$level" -q -f -o "$($list.BaseName).$level.tar.zst" }
+              "MEASURE ${{ matrix.os }} $($list.BaseName) zstd-$level seconds=$([int]$time.TotalSeconds) MB=$([int]((Get-Item "$($list.BaseName).$level.tar.zst" -ErrorAction SilentlyContinue).Length / 1MB))"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: measure-${{ matrix.os }}-${{ matrix.what }}
+          retention-days: 1
+          path: |
+            *.html
+            *.names
+            *.files
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pack-${{ matrix.os }}-${{ matrix.what }}
+          retention-days: 1
+          compression-level: 0
+          path: '*.3.tar.zst'
+  fetch:
+    needs: tests
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        what: [lib, rest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pack-${{ matrix.os }}-${{ matrix.what }}
+      - shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem *.zst) {
+            New-Item -ItemType Directory "out-$($file.BaseName)" | Out-Null
+            $time = Measure-Command { zstd -dc $file.FullName | tar -xPf - -C "out-$($file.BaseName)" }
+            "MEASURE ${{ matrix.os }} unpack $($file.Name) seconds=$([int]$time.TotalSeconds)"
+          }
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [ship, tests-thin, tests-plain]
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: matrix.what != 'tests-plain'
+        uses: ./.github/actions/rust-deps
+        with:
+          key: release-h3
+      - shell: pwsh
+        run: |
+          $target = @('--target', 'x86_64-pc-windows-msvc', '--features', 'cloudsync/webdav-http3', '--timings')
+          $time = Measure-Command {
+            switch ('${{ matrix.what }}') {
+              ship { cargo build --locked --release @target *> build.log }
+              tests-thin { cargo test --locked --release --workspace --lib --test scale_10m_stress --no-run @target *> build.log }
+              tests-plain {
+                $env:CARGO_PROFILE_RELEASE_LTO = 'off'
+                cargo test --locked --release --workspace --lib --test scale_10m_stress --no-run @target *> build.log
+              }
+            }
+          }
+          Get-Content build.log -Tail 12
+          "MEASURE release ${{ matrix.what }} seconds=$([int]$time.TotalSeconds)"
+          Copy-Item target/cargo-timings/cargo-timing.html release-${{ matrix.what }}.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: measure-release-${{ matrix.what }}
+          retention-days: 1
+          path: '*.html'
