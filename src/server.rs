@@ -1509,7 +1509,9 @@ impl Server{
     // Caller holds the existing upload write lock and database lock. Reserve
     // a complete independent publish candidate before any live-file mutation.
     // The original verified upload remains immutable during unknown outcomes.
-    #[cfg(test)] // Explicit legacy recovery fixtures only; no fresh product dispatch.
+    // Windows publishes the upload stage itself; only its recovery fixtures
+    // still use this. Other platforms publish this way until theirs qualifies.
+    #[cfg(any(test,not(windows)))]
     fn prepare_independent_upload_publish(&self,u:&Upload)->Result<String>{
         let id=&u.mutation.id;
         let source=self.upload_path(id)?;let candidate=self.upload_publish_path(id)?;
@@ -1720,10 +1722,8 @@ impl Server{
         if old.kind=="file"{
             return self.prepare_replacement_upload(u,old,before_basis)
         }
-        #[cfg(not(windows))]
-        anyhow::bail!("Native Server same-stage file upload is not qualified on this platform; preserve previous data");
-        #[allow(unreachable_code)]
         let reservation=self.staging_gate.lock().unwrap();
+        #[cfg(windows)]
         ensure!(!old.exists(),"Native Server file/type replacement not yet qualified");
         let stage=self.upload_path(&u.mutation.id)?;
         let state=self.upload_state()?;
@@ -1795,14 +1795,11 @@ impl Server{
             self.upload_state()?.touch(id,&meta.digest)?;
             return Ok(())
         }
-        #[cfg(not(windows))]
-        anyhow::bail!("Native Server same-stage chunk upload not qualified on this platform; retain existing intent");
         #[cfg(windows)]
         {
             let db=self.db.lock().unwrap();
             ensure!(!db.entry(&u.mutation.path)?.exists(),"legacy replacement upload retained; no new payload write");
         }
-        #[allow(unreachable_code)]
         let mut stage=ScopedUploadStage::open(&self.w,&self.upload_path(id)?,false,false)?;
         ensure!(stage.file.metadata()?.len()==u.manifest.size,"upload stage length changed; retain");
         stage.verify(&self.w)?;
@@ -1921,8 +1918,27 @@ impl Server{
             self.notice.send_replace(db.seq()?);
             return Ok(entry.wire())
         }
+        #[cfg(windows)]
         ensure!(m.entry.kind!="file","Native Server same-stage publication not qualified; preserve original upload and live data");
+        #[cfg(windows)]
         let stage=String::new();
+        #[cfg(not(windows))]
+        if m.entry.kind=="file"&&std::env::var_os("CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2").is_some(){
+            anyhow::bail!("Server single-stage publication on this platform not yet qualified; preserve previous version and original upload");
+        }
+        #[cfg(not(windows))]
+        let stage=if m.entry.kind=="file"{
+            let (u,meta)=self.load_upload(&m.id)?;
+            ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
+            let path=self.upload_path(&m.id)?;
+            let held=ScopedUploadStage::open(&self.w,&path,true,false)?;
+            meta.owner.as_ref().context("upload stage binding missing")?.verify(&held.file)?;
+            held.verify(&self.w)?;drop(held);
+            verify_manifest(&path,&u.manifest)?;
+            OpenOptions::new().write(true).open(&path)?.sync_all()?;
+            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            self.prepare_independent_upload_publish(&u)?
+        }else{String::new()};
         let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:Some(m.clone())};
         db.prepare(&p)?;
         #[cfg(windows)]
@@ -1932,6 +1948,30 @@ impl Server{
         #[cfg(not(windows))]
         self.w.apply(&p.apply)?;
         let e=db.finish(&p,self.w.inspect_apply_destination(&p.apply)?,&self.w)?;
+        #[cfg(not(windows))]
+        if !stage.is_empty(){
+            let candidate=self.w.work.join(&stage);
+            // A lost cleanup leaves the candidate and original descriptor
+            // intact; expiry must not discard the original recovery bytes.
+            let candidate_cleared=match committed_stage_presence(&self.w,&candidate){
+                Ok(false)=>true,Ok(true)=>fs::remove_file(&candidate).is_ok(),Err(_)=>false,
+            };
+            let data=self.upload_path(&m.id)?;
+            // Data cleanup cannot infer durable ownership from a pathname.
+            if candidate_cleared{
+                if let Ok(Some(meta))=self.upload_state()?.get(&m.id){
+                    let cleared=match committed_stage_presence(&self.w,&data){
+                        Ok(false)=>server_upload_state::removal_finished(&self.w,&data,meta.owner.as_ref()),
+                        Ok(true)=>meta.owner.as_ref().is_some_and(|owner|
+                            server_upload_state::remove_owned_stage(&self.w,&data,owner).is_ok())
+                            &&committed_stage_presence(&self.w,&data).is_ok_and(|exists|!exists),
+                        Err(_)=>false,
+                    };
+                    if cleared{let _=self.upload_state()?.clear(&m.id,&meta.digest);}
+                }
+            }
+            self.upload_manifests.lock().unwrap().remove(&m.id);
+        }
         self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
 }
@@ -4125,5 +4165,75 @@ fn server_v3_live_prepare_chunk_commit_512mib_keeps_exact_native_inodes()->Resul
     assert!(!stage.exists());assert!(!server.upload_path(&mutation.id)?.exists());assert!(!server.upload_publish_path(&mutation.id)?.exists());
     assert_eq!(crate::storage::staging(&server.w)?,0);
     assert_eq!(server.commit_mutation(mutation)?.hash,manifest.hash);
+    Ok(())
+}
+
+// Publication outside Windows, stopped by a crash or a folder in the way.
+#[cfg(all(test,not(windows)))]
+fn send_fixture_upload(server:&Server,path:&str,data:&[u8])->Result<Upload>{
+    let (old,epoch)={let db=server.db.lock().unwrap();(db.entry(path)?,db.epoch()?)};
+    let manifest=manifest(data)?;
+    let u=Upload{mutation:Mutation{id:digest(new_id().as_bytes()),path:path.into(),epoch,basis:old.revision,entry:manifest.entry()},manifest};
+    for i in server.prepare_upload(u.clone())?.missing{
+        let c=&u.manifest.chunks[i];
+        server.accept_chunk(&u.mutation.id,i,&data[c.offset as usize..][..c.len as usize],false)?;
+    }
+    Ok(u)
+}
+#[cfg(all(test,not(windows)))]
+#[test]
+fn a_crash_while_publishing_an_upload_leaves_one_version_after_a_restart()->Result<()>{
+    for journaled in [false,true]{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;let live=root.join("item.bin");fs::write(&live,b"before")?;
+        let server=Server::open(&root,&state,"owned-publish-crash-fixture".into())?;
+        let u=send_fixture_upload(&server,"item.bin",b"wanted")?;
+        {
+            let db=server.db.lock().unwrap();let old=db.entry("item.bin")?;
+            let stage=server.prepare_independent_upload_publish(&u)?;
+            if journaled{db.prepare(&Pending{apply:Apply{path:"item.bin".into(),old,new:u.mutation.entry.clone(),
+                stage,backup:format!("retired-{}",new_id())},mutation:Some(u.mutation.clone())})?;}
+        }
+        assert_eq!(fs::read(&live)?,b"before");
+        drop(server);
+        let server=Server::open(&root,&state,"owned-publish-crash-fixture".into())?;
+        let history=||crate::storage::list(&server.db.lock().unwrap(),Some("item.bin"),None,10);
+        assert!(server.db.lock().unwrap().pending()?.is_none());
+        if journaled{
+            // The restart finished it; a repeated request gets the same answer.
+            assert_eq!(fs::read(&live)?,b"wanted");assert_eq!(history()?.len(),1);
+            let receipt=server.db.lock().unwrap().receipt(&u.mutation)?;assert!(receipt.is_some());
+            assert_eq!(server.prepare_upload(u.clone())?.committed,receipt);
+            assert_eq!(Some(server.commit_mutation(u.mutation.clone())?),receipt);
+            assert_eq!(history()?.len(),1);
+        }else{
+            // Nothing was decided: the old version stays and this request is held.
+            assert_eq!(fs::read(&live)?,b"before");assert!(history()?.is_empty());
+            let error=server.prepare_upload(u.clone()).err().context("unowned candidate adopted")?;
+            assert!(format!("{error:#}").contains("upload publication candidate retained"),"{error:#}");
+        }
+        let next=send_fixture_upload(&server,"item.bin",b"later")?;
+        server.commit_mutation(next.mutation)?;assert_eq!(fs::read(&live)?,b"later");
+    }
+    Ok(())
+}
+#[cfg(all(test,not(windows)))]
+#[test]
+fn an_uploaded_file_replaces_only_an_empty_folder()->Result<()>{
+    for child in [false,true]{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");fs::create_dir_all(root.join("item"))?;
+        if child{fs::write(root.join("item/child"),b"child")?;}
+        let server=Server::open(&root,&t.path().join("state"),"owned-folder-fixture".into())?;
+        let u=send_fixture_upload(&server,"item",b"file")?;
+        let result=server.commit_mutation(u.mutation.clone());
+        if child{
+            let error=result.err().context("folder with content was replaced")?;
+            assert_eq!(error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),Some(std::io::ErrorKind::DirectoryNotEmpty),"{error:#}");
+        }else{result?;assert_eq!(fs::read(root.join("item"))?,b"file");}
+        // The refused one does not block the next upload.
+        let next=send_fixture_upload(&server,"other",b"x")?;server.commit_mutation(next.mutation)?;
+        assert!(server.db.lock().unwrap().pending()?.is_none());
+        if child{assert_eq!(fs::read(root.join("item/child"))?,b"child");assert!(server.db.lock().unwrap().receipt(&u.mutation)?.is_none());}
+    }
     Ok(())
 }
