@@ -1876,9 +1876,16 @@ fn read_commit_exact_bytes(reader:impl Read,output:impl Write,size:u64,expected_
     ensure!(sha.eq_ignore_ascii_case(expected_sha1)&&blake.eq_ignore_ascii_case(expected_blake3),"WPS readback exact content differs");
     Ok((blake,sha))
 }
-fn hash_exact_version_bytes(mut reader:impl Read,mut output:impl Write,size:u64,deadline:Instant)->Result<(String,String)>{
+fn hash_exact_version_bytes(reader:impl Read,output:impl Write,size:u64,deadline:Instant)->Result<(String,String)>{
+    let mut sha=protocol_digest::Sha1::new();
+    let blake=hash_exact_version_b3_observed(reader,output,size,deadline,|bytes|sha.update(bytes))?;
+    Ok((blake.to_hex().to_string(),hex(&sha.finalize())))
+}
+// Same byte count, EOF, deadline and output contract for both modes. SHA1 is
+// supplied only by callers proving a real protocol checksum/positive receipt.
+fn hash_exact_version_b3_observed(mut reader:impl Read,mut output:impl Write,size:u64,deadline:Instant,mut observe:impl FnMut(&[u8]))->Result<blake3::Hash>{
     ensure!(size<=i64::MAX as u64,"WPS readback size out of range");
-    let mut remaining=size;let mut buffer=vec![0u8;download_scratch_len(Some(size))];let mut sha=protocol_digest::Sha1::new();let mut blake=blake3::Hasher::new();
+    let mut remaining=size;let mut buffer=vec![0u8;download_scratch_len(Some(size))];let mut blake=blake3::Hasher::new();
     loop{
         commit_readback_remaining(deadline)?;
         let limit=remaining.saturating_add(1).min(buffer.len() as u64) as usize;
@@ -1886,13 +1893,12 @@ fn hash_exact_version_bytes(mut reader:impl Read,mut output:impl Write,size:u64,
         commit_readback_remaining(deadline)?;
         if count==0{break}
         ensure!(count as u64<=remaining,"WPS readback exceeds exact size");
-        sha.update(&buffer[..count]);blake.update(&buffer[..count]);
+        blake.update(&buffer[..count]);observe(&buffer[..count]);
         output.write_all(&buffer[..count]).context("write private WPS readback staging")?;
         remaining-=count as u64;
     }
-    let sha=hex(&sha.finalize());let blake=blake.finalize().to_hex().to_string();
     ensure!(remaining==0,"WPS readback exact content differs");
-    Ok((blake,sha))
+    Ok(blake.finalize())
 }
 fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool)> {
     let direct = value.get("fileinfo").filter(|v| !v.is_null());
@@ -4910,6 +4916,23 @@ impl WpsClient {
         self.finish_version_readback(expected,deadline)?;
         ensure!(commit_metadata_sha1_compatible(expected.sha1.as_deref(),&stored),"WPS comparison metadata checksum differs");
         Ok(hash.eq_ignore_ascii_case(blake3)&&stored.eq_ignore_ascii_case(sha1))
+    }
+
+    /// Content equality for an existing exact raw version when the actual
+    /// provider metadata supplies no SHA1. This is not commit reconciliation
+    /// and never qualifies a positive upload receipt. Keep the same WPS
+    /// ticket query, status, length, deadline, EOF and before/after identity.
+    #[doc(hidden)]
+    pub fn current_version_matches_b3_without_provider_checksum(&self,expected:&CommitMetadataObservation,identity:LogicalUploadIdentity)->Result<bool>{
+        let size=identity.bytes();
+        ensure!(commit_metadata_readback_size(expected)?==size&&expected.sha1.as_deref().is_none_or(str::is_empty),
+            "WPS checksumless comparison requires exact metadata without provider checksum");
+        let timeout=Duration::from_secs(90u64.saturating_add(size.div_ceil(256*1024)).min(86400));
+        let deadline=Instant::now().checked_add(timeout).context("WPS comparison deadline unavailable")?;
+        let response=self.open_version_readback(expected,size,deadline)?;
+        let hash=hash_exact_version_b3_observed(response,std::io::sink(),size,deadline,|_|{})?;
+        self.finish_version_readback(expected,deadline)?;
+        Ok(hash==identity.blake3())
     }
 
     fn open_version_readback(&self,expected:&CommitMetadataObservation,size:u64,deadline:Instant)->Result<cloudsync_transfer_io::http::Response>{
@@ -9040,6 +9063,15 @@ mod tests {
         output.clear();assert!(read_commit_exact_bytes(&b"ab"[..],&mut output,3,sha1,&expected_blake3,deadline).is_err());
         output.clear();assert!(read_commit_exact_bytes(&b"abc"[..],&mut output,3,sha1,&"0".repeat(64),deadline).is_err());
         output.clear();assert!(read_commit_exact_bytes(&b"abc"[..],&mut output,3,sha1,&expected_blake3,Instant::now()).is_err());assert!(output.is_empty());
+    }
+    #[test]
+    fn checksumless_b3_sinks_require_exact_extent_and_deadline(){
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let data=b"actual bounded checksumless body";
+        assert_eq!(hash_exact_version_b3_observed(&data[..],std::io::sink(),data.len() as u64,deadline,|_|{}).unwrap(),blake3::hash(data));
+        assert!(hash_exact_version_b3_observed(&data[..],std::io::sink(),data.len() as u64+1,deadline,|_|{}).is_err());
+        assert!(hash_exact_version_b3_observed(&data[..],std::io::sink(),data.len() as u64-1,deadline,|_|{}).is_err());
+        assert!(hash_exact_version_b3_observed(&data[..],std::io::sink(),data.len() as u64,Instant::now(),|_|{}).is_err());
     }
     #[test]
     fn direct_upload_body_proof_and_commit_sha1_never_use_etag_or_key(){

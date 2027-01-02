@@ -480,6 +480,8 @@ struct MockState {
     chunked_blob_fixture:Option<(i64,bool)>, // exact owned blob id, optionally short
     interrupt_chunked_once: Option<i64>,
     corrupt_blob_once: Option<i64>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    drift_version_after_blob_once: Option<i64>,
     omit_listing_sha:bool, verification_blob_unavailable:bool, receipt_interrupted_fault:bool, receipt_failed_blobs:Vec<i64>,
     omit_commit_identity_once:Option<String>,
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -607,6 +609,8 @@ impl MockState {
             chunked_blob_fixture:None,
             interrupt_chunked_once: None,
             corrupt_blob_once: None,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            drift_version_after_blob_once:None,
             omit_listing_sha:false, verification_blob_unavailable:false, receipt_interrupted_fault:false, receipt_failed_blobs:Vec::new(),
             omit_commit_identity_once:None,
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -1607,6 +1611,12 @@ fn handle_blob(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Result<Ht
     if st.corrupt_blob_once == Some(file_id) {
         st.corrupt_blob_once = None;
         *body.last_mut().ok_or("empty corrupt blob fixture")? ^= 1;
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.drift_version_after_blob_once==Some(file_id){
+        st.drift_version_after_blob_once=None;
+        let node=st.nodes.get_mut(&file_id).ok_or("fixture version-drift file missing")?;
+        node.fver+=1;
     }
     let interrupted = fixture.is_some() && st.interrupt_chunked_once == Some(file_id);
     if interrupted {
@@ -4941,6 +4951,44 @@ fn owned_loopback_late_checksum_must_match_verified_upload_before_local_edit() {
         }
         assert!(h.server.protocol_errors().is_empty());
     }
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_sdk_checksumless_current_version_compares_exact_b3_not_size_or_old_sha(){
+    let h=Harness::new();
+    let original=h.server.node(201).expect("owned file");
+    {let mut st=state_lock(&h.server.state);st.current_kso=Some("fixture-fixed".into());st.empty_checksum_target=Some(original.name.clone());}
+    let client=WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).unwrap();
+    let expected=client.observe_upload_metadata_exact(GROUP_ID,ROOT_ID,original.id,Duration::from_secs(15)).unwrap();
+    assert_eq!(expected.sha1.as_deref(),Some(""));assert_eq!(expected.version,original.fver);
+    let identity=wps365_sdk::client::LogicalUploadIdentity::new(original.content.len() as u64,blake3::hash(&original.content));
+    let before=h.server.blob_downloads().len();
+    assert!(client.current_version_matches_b3_without_provider_checksum(&expected,identity).unwrap());
+    assert_eq!(&h.server.blob_downloads()[before..],&[original.id]);
+    let mut same_size=original.content.clone();same_size[0]^=1;
+    let different=wps365_sdk::client::LogicalUploadIdentity::new(same_size.len() as u64,blake3::hash(&same_size));
+    assert!(!client.current_version_matches_b3_without_provider_checksum(&expected,different).unwrap());
+    assert_eq!(&h.server.blob_downloads()[before..],&[original.id,original.id]);
+    state_lock(&h.server.state).chunked_blob_fixture=Some((original.id,true));
+    assert!(client.current_version_matches_b3_without_provider_checksum(&expected,identity).is_err());
+    state_lock(&h.server.state).chunked_blob_fixture=None;
+    // A real supplied provider checksum cannot be suppressed by this API.
+    state_lock(&h.server.state).empty_checksum_target=None;
+    let with_sha=client.observe_upload_metadata_exact(GROUP_ID,ROOT_ID,original.id,Duration::from_secs(15)).unwrap();
+    assert_eq!(with_sha.sha1.as_deref(),Some(sha1_hex(&original.content).as_str()));
+    let before_drift=h.server.blob_downloads().len();
+    assert!(client.current_version_matches_b3_without_provider_checksum(&with_sha,identity).is_err());
+    assert_eq!(h.server.blob_downloads().len(),before_drift);
+    {let mut st=state_lock(&h.server.state);st.empty_checksum_target=Some(original.name.clone());st.drift_version_after_blob_once=Some(original.id);}
+    // Exact bytes arrive, but the same-object revision changes during receipt.
+    // The final metadata fence must reject rather than return equality.
+    assert!(client.current_version_matches_b3_without_provider_checksum(&expected,identity).is_err());
+    assert_eq!(&h.server.blob_downloads()[before_drift..],&[original.id]);
+    assert_eq!(h.server.node(original.id).unwrap().fver,original.fver+1);
+    assert!(client.current_version_matches_b3_without_provider_checksum(&expected,identity).is_err());
+    assert_eq!(h.server.blob_downloads().len(),before_drift+1,"known stale version must not read body");
+    assert!(h.server.commits().is_empty()&&h.server.delete_requests().is_empty()&&h.server.protocol_errors().is_empty());
 }
 
 #[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
