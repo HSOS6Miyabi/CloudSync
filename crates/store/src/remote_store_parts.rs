@@ -108,6 +108,7 @@ impl Store{
                         let mut writer=if let Some(v)=upload{
                             op.writer_with(p).chunk(v.part).concurrent(v.concurrency).await?
                         }else{op.writer(p).await?};
+                        let mut close_dispatched=false;
                         let transfer=async{
                             let mut remaining=expected.size;
                             let mut buf=vec![0u8;1024*1024];
@@ -125,13 +126,18 @@ impl Store{
                             ensure!(reader.read(&mut probe)?==0&&hash.finalize().to_hex().as_str()==expected.digest,
                                 "Direct S3 prepared wire differs");
                             source.verify_unchanged()?;
+                            close_dispatched=true;
                             writer.close().await?;
                             Ok::<_,anyhow::Error>(())
                         }.await;
                         if let Err(error)=transfer{
-                            let abort=writer.abort().await.is_ok();
-                            if let Some(notice)=s3_multipart_abort_notice(upload.is_some(),abort){
-                                let _=writeln!(std::io::stderr().lock(),"{notice}");
+                            // Never blindly abort after CompleteMultipartUpload was dispatched:
+                            // a lost response or 5xx is Unknown and must preserve remote evidence.
+                            if !close_dispatched{
+                                let abort=writer.abort().await.is_ok();
+                                if let Some(notice)=s3_multipart_abort_notice(upload.is_some(),abort){
+                                    let _=writeln!(std::io::stderr().lock(),"{notice}");
+                                }
                             }
                             return Err(error)
                         }

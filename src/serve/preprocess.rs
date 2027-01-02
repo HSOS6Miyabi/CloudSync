@@ -119,6 +119,16 @@ impl SplitVerifier {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct S3SinglePassPlan {
+    pub target: String,
+    pub leaf: String,
+    pub recipe_digest: String,
+    pub encrypt: bool,
+    pub compress: CompressModeV2,
+    pub compress_level: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PreprocessOptions {
     pub policy_path: Option<PathBuf>,
@@ -771,7 +781,6 @@ impl Preprocessor {
     /// resolve as a logical file. Publishing `.bin` next to it could make
     /// that foreign representation resolve as our new file. Preserve it and
     /// refuse the fresh admission, even if the orphan is incomplete.
-    #[cfg(windows)]
     fn reject_fresh_crypt_pair_aliases(&self,store:&Store,parent:&str,leaf:&str,allowed:Option<&str>)->Result<()>{
         let meta=join_child(parent,&format!("{leaf}.json"));
         ensure!(raw_stat(store,&meta)?.is_none(),"fresh crypt ingress conflicts with existing pair metadata");
@@ -808,6 +817,122 @@ impl Preprocessor {
     #[cfg(windows)]
     pub(super) fn encode_fresh_crypt_ingress<R:Read,W:Write>(&self,input:R,output:W)->Result<u64>{
         self.require_crypt()?.encrypt(input,output)
+    }
+
+    /// Plan a single-pass bounded multipart upload for a fresh object on a
+    /// qualified Native S3 backend. Never full-spools logical/compressed/wire
+    /// bodies. Explicitly refuses unknown-length compressed streams rather
+    /// than faking `CsCompHeader` original_len or spooling the whole body.
+    pub(super) fn s3_fresh_single_pass_plan(
+        &self,
+        store: &Store,
+        full_path: &str,
+        known_len: Option<u64>,
+    ) -> Result<Option<S3SinglePassPlan>> {
+        if !store.is_s3()
+            || !self.active()
+            || crate::links::strm_logical_name(full_path).is_some()
+            || self.0.name_mode != NameEncryptionMode::Off
+            || self.0.split_mode != SplitMode::Off
+            || self.0.pack_enabled
+            || self.0.catalog_db_present
+        {
+            return Ok(None);
+        }
+        let rel = self.rel_path(full_path);
+        if rel.is_empty() {
+            return Ok(None);
+        }
+        let eff = self.effective_for_rel(rel);
+        if !eff.active() {
+            return Ok(None);
+        }
+        if eff.compress != CompressModeV2::Off && known_len.is_none() {
+            bail!(
+                "unknown-length compressed upload refused on single-pass S3 route: \
+                 supply Content-Length or disable compression rather than faking header or full-spooling"
+            );
+        }
+        if eff.encrypt {
+            self.require_crypt()?;
+        }
+        ensure!(
+            self.stored_destination(store, full_path, true)?.is_empty(),
+            "fresh S3 single-pass destination occupied; existing objects preserved"
+        );
+        let (parent, leaf, _) = self.resolve_phys_parent_and_leaf(store, full_path)?;
+        self.reject_fresh_crypt_pair_aliases(store, &parent, &leaf, None)?;
+        let target_leaf = if eff.encrypt {
+            format!("{leaf}.bin")
+        } else {
+            self.0
+                .ext_rules
+                .stored(&leaf, crate::processor_policy::NameMode::Plain)?
+                .into_owned()
+        };
+        let target = join_child(&parent, &target_leaf);
+        let encoder = self
+            .0
+            .policy
+            .as_ref()
+            .map(|policy| policy.transform_for_path(rel))
+            .transpose()?
+            .flatten();
+        let compress_level = encoder.map_or(self.0.compress_level, |t| t.config().gzip_level);
+        let compress_label = match eff.compress {
+            CompressModeV2::Off => "off",
+            CompressModeV2::Gzip => "gzip",
+            CompressModeV2::Zstd => "zstd",
+        };
+        let recipe_digest = blake3::hash(
+            format!(
+                "serve-s3-single-pass-v1|{}|{}|{}|{}",
+                target, eff.encrypt, compress_label, compress_level
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        Ok(Some(S3SinglePassPlan {
+            target,
+            leaf,
+            recipe_digest,
+            encrypt: eff.encrypt,
+            compress: eff.compress,
+            compress_level,
+        }))
+    }
+
+    pub(super) fn verify_s3_single_pass_mapping(
+        &self,
+        store: &Store,
+        full_path: &str,
+        target: &str,
+        wire_len: u64,
+        encrypt: bool,
+    ) -> Result<()> {
+        let (parent, leaf, _) = self.resolve_phys_parent_and_leaf(store, full_path)?;
+        self.reject_fresh_crypt_pair_aliases(store, &parent, &leaf, Some(target))?;
+        let resolved = self.resolve_physical_entry(store, full_path)?;
+        ensure!(
+            matches!(
+                resolved,
+                Some(PhysicalMatch::Single {
+                    phys_path,
+                    stat,
+                    is_rclone_crypt_bin,
+                }) if phys_path == target
+                    && stat.file
+                    && stat.size == wire_len
+                    && is_rclone_crypt_bin == encrypt
+            ),
+            "published S3 single-pass object no longer resolves as exact single physical target; preserve generation"
+        );
+        Ok(())
+    }
+
+    pub(super) fn require_crypt_clone(&self) -> Result<RcloneCrypt> {
+        self.require_crypt().cloned()
     }
 
     /// Never emits passwords, salts, keys, or derived key material.
