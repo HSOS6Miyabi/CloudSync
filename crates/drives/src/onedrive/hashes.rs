@@ -1,6 +1,7 @@
 //! Native Microsoft Graph `file.hashes` (`quickXorHash`, `sha256Hash`, `sha1Hash`).
-//! OneDrive for Business / SharePoint always provide `quickXorHash`; OneDrive
-//! Personal additionally provides `sha256Hash` and/or `sha1Hash`.
+//! Graph v1 documents quickXorHash for home and work/school, SHA1 if
+//! available, and explicitly marks sha256Hash unsupported. Legacy parsed
+//! field evidence is still retained for exact-revision conflict checks.
 use anyhow::{ensure, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,20 @@ impl FileHashes {
         self.quick_xor.is_some() || self.sha256.is_some() || self.sha1.is_some()
     }
 
+    /// The initial preflight can supply fields absent from a delta record.
+    /// Compare its actual evidence to the final observation too, without an
+    /// extra GET, and never silently lose the selected supported checksum.
+    pub(super) fn verify_observed_again(&self,after:&Self)->Result<()>{
+        for (before,later,label) in [
+            (&self.quick_xor,&after.quick_xor,"quickXorHash"),
+            (&self.sha1,&after.sha1,"sha1Hash"),(&self.sha256,&after.sha256,"sha256Hash"),
+        ]{
+            if let (Some(a),Some(b))=(before,later){ensure!(a==b,"OneDrive {label} changed during transfer");}
+        }
+        if self.sha1.is_some(){ensure!(after.sha1==self.sha1,"OneDrive selected SHA1 missing after transfer");}
+        else if self.quick_xor.is_some(){ensure!(after.quick_xor==self.quick_xor,"OneDrive selected QuickXor missing after transfer");}
+        Ok(())
+    }
     /// Merge hashes from two observations of the same item revision (e.g. a
     /// delta record and a follow-up `GET /items/{id}`), rejecting any conflict.
     pub(super) fn merge(&self, other: &Self) -> Result<Self> {
@@ -185,6 +200,20 @@ pub(super) struct Verifier<'a> {
 }
 
 impl<'a> Verifier<'a> {
+    /// Known actual metadata: use the strongest supported advertised hash.
+    /// A legacy unsupported SHA256-only receipt is not a native proof.
+    pub(super) fn selected(expected:&'a FileHashes)->Result<Self>{
+        if expected.sha1.is_some(){
+            Ok(Self{expected,quick_xor:None,sha256:None,sha1:Some(protocol_digest::Sha1::new())})
+        }else if expected.quick_xor.is_some(){
+            Ok(Self{expected,quick_xor:Some(QuickXorHash::new()),sha256:None,sha1:None})
+        }else{
+            ensure!(!expected.any(),"OneDrive receipt has no supported native content hash");
+            Ok(Self{expected,quick_xor:None,sha256:None,sha1:None})
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new(expected: &'a FileHashes) -> Self {
         Self {
             expected,
@@ -228,6 +257,7 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn verify_reader(expected: &'a FileHashes, mut reader: impl Read) -> Result<()> {
         if !expected.any() {
             return Ok(());
@@ -251,11 +281,8 @@ pub(super) struct VerifyingWriter<'a, W> {
 }
 
 impl<'a, W: Write> VerifyingWriter<'a, W> {
-    pub(super) fn new(out: &'a mut W, expected: &'a FileHashes) -> Self {
-        Self {
-            out,
-            verifier: Verifier::new(expected),
-        }
+    pub(super) fn selected(out:&'a mut W,expected:&'a FileHashes)->Result<Self>{
+        Ok(Self{out,verifier:Verifier::selected(expected)?})
     }
 
     pub(super) fn finish(self) -> Result<()> {
@@ -372,6 +399,27 @@ mod tests {
         assert!(FileHashes::parse(&json!({"file": {"hashes": {"sha1Hash": "zzzz"}}})).is_err());
     }
 
+    #[test]
+    fn selected_supported_native_hash_never_downgrades(){
+        let data=b"abc";
+        let mut expected=FileHashes::parse(&json!({"file":{"hashes":compute_all(data)}})).unwrap();
+        let mut selected=Verifier::selected(&expected).unwrap();
+        assert!(selected.sha1.is_some()&&selected.quick_xor.is_none()&&selected.sha256.is_none());
+        selected.update(data);selected.verify().unwrap();
+        expected.sha1=Some("0".repeat(40));
+        let mut selected=Verifier::selected(&expected).unwrap();
+        selected.update(data);assert!(selected.verify().is_err(),"correct QuickXor cannot rescue wrong SHA1");
+        expected.sha1=None;
+        let mut selected=Verifier::selected(&expected).unwrap();
+        assert!(selected.sha1.is_none()&&selected.quick_xor.is_some()&&selected.sha256.is_none());
+        selected.update(data);selected.verify().unwrap();
+        let mut after=expected.clone();after.quick_xor=None;
+        assert!(expected.verify_observed_again(&after).is_err());
+        after=expected.clone();after.sha256=Some("0".repeat(64));
+        assert!(expected.verify_observed_again(&after).is_err(),"metadata conflicts remain fatal");
+        expected.quick_xor=None;
+        assert!(Verifier::selected(&expected).is_err(),"unsupported SHA256-only metadata is not a qualified checksum");
+    }
     #[test]
     fn sent_receipt_hashes_exact_blocks_with_optional_wire_blake3_reuse() {
         let payload = b"immutable planned payload".repeat(10_000);

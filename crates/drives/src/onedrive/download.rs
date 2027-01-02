@@ -59,7 +59,7 @@ impl Drive {
         let hashes = self.check_download_version(item)?;
         if len == 0 {
             if offset == 0 && item.size == 0 && hashes.any() {
-                Verifier::new(&hashes).verify()?;
+                Verifier::selected(&hashes)?.verify()?;
             }
             return Ok(());
         }
@@ -83,7 +83,7 @@ impl Drive {
             // Graph authorizes a single version. Only the independent storage
             // requests receive Range, and they never carry Graph credentials.
             if !partial && cloudsync_base::transfer::threads_for(item.size)>1 {
-                let mut verified=VerifyingWriter::new(out,&hashes);
+                let mut verified=VerifyingWriter::selected(out,&hashes)?;
                 if cloudsync_base::transfer::try_http_ranges(item.size, |start,stop|{
                     self.http.external_stream(Method::GET,url.as_str(),|r|{
                         r.header(header::ACCEPT_ENCODING,"identity")
@@ -91,7 +91,7 @@ impl Drive {
                     })
                 }, |bytes|Ok(verified.write_all(bytes)?))? {
                     verified.finish()?;
-                    self.check_download_version(item)?;
+                    hashes.verify_observed_again(&self.check_download_version(item)?)?;
                     return Ok(());
                 }
             }
@@ -131,13 +131,13 @@ impl Drive {
             );
         }
         if !partial && hashes.any() {
-            let mut verified = VerifyingWriter::new(out, &hashes);
+            let mut verified = VerifyingWriter::selected(out, &hashes)?;
             copy_exact(response, &mut verified, len)?;
             verified.finish()?;
         } else {
             copy_exact(response, out, len)?;
         }
-        self.check_download_version(item)?;
+        hashes.verify_observed_again(&self.check_download_version(item)?)?;
         Ok(())
     }
 }
