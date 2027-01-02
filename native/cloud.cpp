@@ -1738,6 +1738,31 @@ int32_t cs_pin_conflict_exact(const wchar_t* path,uint64_t volume,uint64_t file,
     if(info->PinState==CF_PIN_STATE_PINNED)return S_OK;
     hr=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);refresh.changed=SUCCEEDED(hr);return hr;
 }
+// Exact retained prior resident. The caller has a durable old-generation
+// intent and actual provider scope. No generic path revert or hydration
+// fallback; any sharing or unsafe state failure retains the old object.
+int32_t cs_revert_retained_exact(const wchar_t* path,uint64_t volume,const uint8_t* full_id,uint64_t root_file,
+                               const uint8_t* identity,uint32_t length,uint64_t size){
+    if(!path||!*path||!full_id||!identity||!length||!root_file)return E_INVALIDARG;
+    ShellRefresh refresh(path);
+    Handle h(CreateFileW(path,GENERIC_READ|GENERIC_WRITE,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL,nullptr));
+    if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    BY_HANDLE_FILE_INFORMATION f{};FILE_ID_INFO full{};
+    if(!GetFileInformationByHandle(h,&f)||!GetFileInformationByHandleEx(h,FileIdInfo,&full,sizeof(full)))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if(full.VolumeSerialNumber!=volume||memcmp(full.FileId.Identifier,full_id,16)!=0||
+       f.nNumberOfLinks!=1||((uint64_t(f.nFileSizeHigh)<<32)|f.nFileSizeLow)!=size)return S_FALSE;
+    if(revert_eligibility(h,0)!=S_OK)return S_FALSE;
+    std::vector<uint8_t> data;CF_PLACEHOLDER_STANDARD_INFO* info=nullptr;
+    auto hr=standard_info(h,data,info);if(FAILED(hr))return hr;
+    if(uint64_t(info->SyncRootFileId.QuadPart)!=root_file||info->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
+       info->ModifiedDataSize.QuadPart!=0||uint64_t(info->OnDiskDataSize.QuadPart)!=size||
+       info->PinState==CF_PIN_STATE_EXCLUDED||info->FileIdentityLength!=length||memcmp(info->FileIdentity,identity,length)!=0)
+        return S_FALSE;
+    hr=CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);refresh.changed=SUCCEEDED(hr);return hr;
+}
 int32_t cs_revert(const wchar_t* path,int allow_hydration){
     ShellRefresh refresh(path);
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);

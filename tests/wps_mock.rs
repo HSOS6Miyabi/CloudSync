@@ -4380,12 +4380,21 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     // The uploader also converges to the new remote plaintext by downloading
     // it. WPS has dropped the uploaded version, so that one stays as a copy.
     state_lock(&h.server.state).history = History::OnlyCurrent;
+    if !cfg!(windows){
+        let error=up.sync(false).expect_err("unsupported identity-bound retained rename");
+        assert!(format!("{error:#}").contains("retained local version HOLD"));
+        assert_eq!(h.read_local("Root/secret.txt"),plain,"old encrypted-upload logical bytes retained");
+        assert!(!local_files(&h.root).keys().any(|p|p.starts_with(".cloudsync-retained/")));
+        state_lock(&h.server.state).history=History::Complete;
+    }
     sync_ok(&h, &mut up);
     assert_eq!(h.read_local("Root/secret.txt"), plain2);
     let mutations = h.server.mutations();
     sync_ok(&h, &mut up);
     assert_eq!(h.server.mutations(), mutations, "remote-update convergence must not echo an upload");
-    assert!(local_files(&h.root).iter().any(|(p,b)|p.starts_with(".cloudsync-retained/")&&b==&plain),"earlier acknowledged encrypted upload remains recoverable locally without echo upload");
+    if cfg!(windows){
+        assert!(local_files(&h.root).iter().any(|(p,b)|p.starts_with(".cloudsync-retained/")&&b==&plain),"earlier acknowledged encrypted upload remains recoverable locally without echo upload");
+    }
 
     // Local edit: the upload path compresses then encrypts the replacement.
     let plain3 = b"local edit after remote change; ".repeat(700);
@@ -9397,8 +9406,19 @@ fn an_own_upload_that_only_exists_here_stays_as_a_visible_copy() {
         let h = Harness::empty();
         let mut sync = h.open_upload();
         own_upload_then_newer(&h, &mut sync, history);
-        for _ in 0..2 { sync_ok(&h, &mut sync); }
-        assert_kept_copy(&h, &format!("{history:?}"));
+        if cfg!(windows){
+            for _ in 0..2 { sync_ok(&h, &mut sync); }
+            assert_kept_copy(&h, &format!("{history:?}"));
+        }else{
+            let before=h.server.blob_downloads();
+            for _ in 0..2{
+                let error=sync.sync(false).expect_err("no native identity-bound source rename");
+                assert!(format!("{error:#}").contains("retained local version HOLD"));
+            }
+            assert_eq!(h.read_local("Root/shared.txt"),b"uploaded from here");
+            assert_eq!(h.server.blob_downloads(),before,"no speculative replacement download");
+            assert!(replaced(&h).is_empty());assert!(h.server.delete_requests().is_empty());
+        }
     }
 }
 #[cfg(feature="owned-wps-loopback-fixture")]
@@ -9452,7 +9472,7 @@ fn an_unclear_history_keeps_the_own_upload_and_does_not_stop_others() {
 
 /// The program ends at every step. The next start ends with both versions and
 /// one entry, and never takes the empty place for a deletion.
-#[cfg(all(debug_assertions, feature="owned-wps-loopback-fixture"))]
+#[cfg(all(windows, debug_assertions, feature="owned-wps-loopback-fixture"))]
 #[test]
 fn an_interrupted_replacement_of_an_own_upload_keeps_both_versions() {
     let steps: Vec<i64> = if cfg!(windows) { (-1..=8).chain([13]).collect() } else { vec![10, 11, 12, 13] };
@@ -9468,6 +9488,73 @@ fn an_interrupted_replacement_of_an_own_upload_keeps_both_versions() {
         for _ in 0..2 { sync_ok(&h, &mut sync); }
         assert_kept_copy(&h, &format!("step {step}"));
         assert!(h.server.delete_requests().is_empty(), "step {step}");
+    }
+}
+
+
+/// Real local native replacement already projected the remote new baseline,
+/// then the presentation row stopped before the archive-to-copy rename.
+#[cfg(all(windows,debug_assertions,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn retained_version_restart_holds_foreign_same_bytes_archive_or_copy_and_legacy_row(){
+    use cloudsync_base::managed_local_security::full_file_identity_handle;
+    for mode in ["foreign-archive","foreign-copy","legacy-proof"]{
+        let h=Harness::empty();let mut sync=h.open_upload();
+        // Establish a real registered private retained root through an
+        // independent successful old-version retirement.
+        h.write_local("Root/prior.txt",b"prior original upload");
+        sync_ok(&h,&mut sync);
+        let prior=baseline_rows(&h.state)["Root/prior.txt"]["remote_id"].as_i64().unwrap();
+        h.server.fixture_update(prior,b"prior newer");
+        state_lock(&h.server.state).history=History::OnlyCurrent;
+        sync_ok(&h,&mut sync);
+        own_upload_then_newer(&h,&mut sync,History::OnlyCurrent);
+        cloudsync::wps::sync::stop_replacement_after(13);
+        let err=sync.sync(false).expect_err("actual native replacement must stop before visible copy");
+        assert!(format!("{err:#}").contains("stopped by the test"));
+        drop(sync);
+        let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+        let(id,kept,copy):(i64,String,String)=db.query_row(
+            "SELECT id,kept,copy FROM wps_replaced_version WHERE path='Root/shared.txt' AND done=0",[],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let archive=h.root.join(kept);let copy=h.root.join(copy);
+        assert_eq!(fs::read(&archive).unwrap(),b"uploaded from here");
+        let original=full_file_identity_handle(&fs::File::open(&archive).unwrap()).unwrap();
+        let preserved=h.temp.path().join("actual-original");
+        let foreign=match mode{
+            "foreign-archive"|"foreign-copy"=>{
+                fs::rename(&archive,&preserved).unwrap();
+                let imposter=if mode=="foreign-archive"{&archive}else{&copy};
+                fs::write(imposter,b"uploaded from here").unwrap();
+                let id=full_file_identity_handle(&fs::File::open(imposter).unwrap()).unwrap();
+                assert_ne!(id,original);Some((imposter.clone(),id))
+            }
+            "legacy-proof"=>{
+                assert_eq!(db.execute("DELETE FROM wps_replaced_version_proof WHERE id=?1",[id]).unwrap(),1);
+                None
+            }
+            _=>unreachable!(),
+        };
+        drop(db);
+        let committed=h.server.commits().len();let downloads=h.server.blob_downloads();
+        let mut sync=h.open_upload();
+        for _ in 0..2{
+            if let Err(error)=sync.sync(false){assert!(format!("{error:#}").contains("retained"),"{error:#}");}
+        }
+        let rows=replaced(&h);let row=rows.iter().find(|r|r["path"]=="Root/shared.txt").unwrap();
+        assert_eq!(row["finished"],false,"{mode}: {rows:?}");
+        assert_eq!(h.read_local("Root/shared.txt"),b"newer version from another client");
+        assert_eq!(h.server.commits().len(),committed);assert_eq!(h.server.blob_downloads(),downloads);
+        assert!(h.server.delete_requests().is_empty());
+        if let Some((file,identity))=foreign{
+            assert_eq!(full_file_identity_handle(&fs::File::open(&file).unwrap()).unwrap(),identity);
+            assert_eq!(full_file_identity_handle(&fs::File::open(&preserved).unwrap()).unwrap(),original);
+            assert_eq!(fs::read(&preserved).unwrap(),b"uploaded from here");
+            if mode=="foreign-archive"{assert!(!copy.exists());}else{assert!(!archive.exists());}
+        }else{
+            assert_eq!(full_file_identity_handle(&fs::File::open(&archive).unwrap()).unwrap(),original);
+            assert!(!copy.exists());
+        }
     }
 }
 

@@ -69,6 +69,7 @@ extern "C"{
     fn cs_unregister(p:*const u16)->i32;
     fn cs_check_local_revert(p:*const u16)->i32;
     fn cs_revert(p:*const u16,allow_hydration:i32)->i32;
+    fn cs_revert_retained_exact(path:*const u16,volume:u64,full_id:*const u8,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
     fn cs_revert_conflict(path:*const u16,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
     fn cs_revert_unpinned_conflict_exact(path:*const u16,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
     fn cs_revert_pinned_conflict_held(path:*const u16,handle:*mut c_void,volume:u64,file:u64,root_file:u64,identity:*const u8,len:u32,size:u64)->i32;
@@ -2067,6 +2068,24 @@ impl WpsCloud{
         ensure!(before==stamp()?&&before.1==id.size,"local file changed before marking it in sync");
         let (volume,file)=before.0.split_once(':').ok_or_else(||anyhow::anyhow!("invalid local file identity"))?;
         hr(unsafe{cs_mark(wide(p).as_ptr(),b.as_ptr(),b.len() as u32,id.size,before.2,u64::from_str_radix(volume,16)?,u64::from_str_radix(file,16)?)})?;
+        Ok(())
+    }
+    /// Convert only the actual qualified retained resident WPS generation.
+    /// The native call validates full 128-bit FileId, volume, root and exact
+    /// CF identity on the same no-recall handle, not a second pathname action.
+    pub(crate) fn revert_retained_exact(&self,root:&Path,p:&Path,expected:&WpsIdentity,full:&str)->Result<()>{
+        ensure!(owned_root(root)?&&p.starts_with(root)&&p!=root
+            &&crate::cloud::qualified_resident_upload_placeholder(p,expected.size)?,"retained resident scope changed");
+        let(volume,id)=full.split_once(':').context("retained native file ID invalid")?;
+        let volume=u64::from_str_radix(volume,16)?;let mut bytes=[0u8;16];
+        ensure!(id.len()==32,"retained native file ID width");
+        for (i,b) in bytes.iter_mut().enumerate(){*b=u8::from_str_radix(&id[i*2..i*2+2],16)?;}
+        let(_,root_file)=conflict_fid(&file_id(root)?)?;
+        let details=details(p)?.context("retained WPS placeholder disappeared")?;
+        ensure!(parse_wps(&details.identity)?==*expected&&details.state==1,"retained WPS placeholder revision changed");
+        let identity=details.identity;
+        ensure!(hr(unsafe{cs_revert_retained_exact(wide(p).as_ptr(),volume,bytes.as_ptr(),root_file,
+            identity.as_ptr(),identity.len() as u32,expected.size)})?==0,"retained resident identity changed or not safely revertible");
         Ok(())
     }
     /// Convert one placeholder to an ordinary local file, keeping its data.

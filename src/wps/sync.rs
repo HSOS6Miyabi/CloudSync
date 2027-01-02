@@ -19,7 +19,7 @@ mod remote_namespace;
 mod management_metadata;
 mod replaced_versions;
 pub use replaced_versions::{replaced_versions, ReplacedVersion};
-use replaced_versions::{retained_copy_path, stop_here, OldFile, OwnVersion};
+use replaced_versions::{retained_copy_path, stop_here, OldFile, OwnVersion, RetainedCompletion};
 mod upload_confirmation;
 mod transfer_intent;
 mod retained;
@@ -1609,6 +1609,7 @@ pub struct WpsSync {
     local_recycle_capability:Option<crate::wps_local_recycle_host_adapter::QualifiedLocalRecycle>,
     roots: Vec<Root>,
     baseline: BTreeMap<String, Baseline>,
+    pending_replaced_paths:std::cell::RefCell<BTreeSet<String>>,
     provider: Option<WpsCloud>,
     pin_errors_active: bool,
     pending_audit: cloud::PendingAuditScheduler,
@@ -3682,7 +3683,7 @@ impl WpsSync {
             wire_names: Default::default(),
             file_parallelism: crate::transfer::limits().files,
             announced_serial_parts: false,
-            #[cfg(windows)] automatic_readbacks:BTreeSet::new(), #[cfg(windows)] startup_refresh:None, #[cfg(windows)] issue_tree:None, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, #[cfg(windows)] original_restore_lease:None, #[cfg(windows)] original_tracking_lease:None, roots, baseline, provider, pin_errors_active: false, pending_audit: cloud::PendingAuditScheduler::new(), pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None };
+            #[cfg(windows)] automatic_readbacks:BTreeSet::new(), #[cfg(windows)] startup_refresh:None, #[cfg(windows)] issue_tree:None, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, #[cfg(windows)] original_restore_lease:None, #[cfg(windows)] original_tracking_lease:None, roots, baseline, pending_replaced_paths:std::cell::RefCell::new(BTreeSet::new()), provider, pin_errors_active: false, pending_audit: cloud::PendingAuditScheduler::new(), pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None };
         #[cfg(windows)]
         if track_original_recovery||startup_original_receipts{
             use std::os::windows::fs::OpenOptionsExt;
@@ -5854,6 +5855,7 @@ impl WpsSync {
 
     #[cfg(windows)]
     fn require_native_replacement_path_clear(&self,path:&str)->Result<()>{
+        self.require_retained_path_clear(path)?;
         if let Some(conn)=crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?{
             let scope:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
             crate::native_replacement_journal::ReplacementJournal::require_path_clear_existing(&conn,&scope,path)?;
@@ -5861,9 +5863,10 @@ impl WpsSync {
         Ok(())
     }
     #[cfg(not(windows))]
-    fn require_native_replacement_path_clear(&self,_path:&str)->Result<()>{Ok(())}
+    fn require_native_replacement_path_clear(&self,path:&str)->Result<()>{self.require_retained_path_clear(path)}
 
     fn native_replacement_rename_clear(&self,old:&str,new:&str)->Result<bool>{
+        if self.retained_path_pending(old)||self.retained_path_pending(new){return Ok(false)}
         #[cfg(windows)]
         for path in [old,new]{
             match self.require_native_replacement_path_clear(path){
@@ -6014,7 +6017,8 @@ impl WpsSync {
         }
         let(file,_,_)=owned.into_stage()?.into_held()?;
         let row=if receipt.hash==expected.hash{None}else{
-            self.begin_replaced_version(path,expected,&own,&format!("{}/{}",model::WORK,reservation.history_leaf()))?};
+            self.begin_replaced_version(path,expected,&own,&format!("{}/{}",model::WORK,reservation.history_leaf()),node,
+                Some((reservation.op(),reservation.retained_old_native(expected)?)))?};
         // The codec belongs to the sealed intent: a restart needs it for the baseline.
         let intent=reservation.seal_download_candidate(&mut journal,&bound,&file,&receipt.hash,receipt.size,
             receipt.stored_size,receipt.codec,&authority)?;
@@ -6024,7 +6028,7 @@ impl WpsSync {
         stop_here(7)?;
         let local=intent.verify_visible_entry(&native,w,&authority)?;
         self.project_native_replacement(&mut journal,reservation.op(),&intent,&native,node,local.clone(),receipt.codec,prior.as_deref(),true)?;
-        if let Some(row)=row{self.finish_replaced_version(row)?;}
+        if let Some(row)=row{self.finish_replaced_version(row,RetainedCompletion::Native(&native))?;}
         if self.provider.is_some()&&Self::placeholder_eligible(path){
             if receipt.codec=="plain"&&self.placeholder_identity(path,node).is_some_and(|id|id.size==local.size){
                 let mut mark=false;let _=self.mark_observed_file(path,&local,node,&mut mark);
@@ -6168,6 +6172,8 @@ impl WpsSync {
             Some(expected) if !seed_only=>self.own_version_at_stake(path,expected,&node)?,
             _=>OwnVersion::NotAtStake,
         };
+        #[cfg(not(windows))]
+        ensure!(!matches!(&own,OwnVersion::OnlyLocal{..}),"WPS retained local version HOLD: identity-bound native rename unavailable on this platform; old file retained");
         let mut replaced_row=None;
         let (download, decoded_codec)=if let Some((committed, codec))=prefetched{
             ensure!(!seed_only && !reviewed,"invalid prefetched WPS transfer");
@@ -6261,16 +6267,11 @@ impl WpsSync {
             {
                 let expected=expected_local.context("WPS ordinary download destination expectation unavailable")?;
                 require_ordinary_download_destination(&dest,expected)?;
-                let copy=match &own{OwnVersion::OnlyLocal{copy,..} if expected.hash!=expected_hash=>Some(copy.as_str()),_=>None};
-                if expected.hash!=expected_hash{replaced_row=self.begin_replaced_version(path,expected,&own,copy.unwrap_or_default())?;}
+                ensure!(!matches!(&own,OwnVersion::OnlyLocal{..}),"WPS retained local version HOLD: identity-bound native rename unavailable");
+                if expected.hash!=expected_hash{replaced_row=self.begin_replaced_version(path,expected,&own,"",&node,None)?;}
                 stop_here(10)?;
-                if let Some(copy)=copy{
-                    self.keep_as_copy(&dest,copy,&expected.hash,expected.size)?;
-                    stop_here(11)?;
-                    download.file.persist_noclobber(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
-                }else{
-                    download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
-                }
+                if let Some(row)=replaced_row{self.arm_replaced_version_publication(row)?;}
+                download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
                 stop_here(12)?;
                 None
             }
@@ -6296,7 +6297,7 @@ impl WpsSync {
         // passed the ordinary path readback; never grant it the old transfer.
         let verified_created=verified_creation_baseline(created_stage_id,&base.local_file_key);
         replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
-        if let Some(row)=replaced_row{self.finish_replaced_version(row)?;}
+        if let Some(row)=replaced_row{self.finish_replaced_version(row,RetainedCompletion::Local(None))?;}
         let _ = crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state, path);
         self.discovered_codecs.remove(&path.replace('\\', "/").to_lowercase());
         #[cfg(windows)]
@@ -6409,15 +6410,22 @@ impl WpsSync {
             self.preserve_upload_revision(path,&base,remote,None,if hydrated{OldFile::Checked(&own)}else{OldFile::NotOnDisk})?;
         }
         let row=match (&held,&own){
-            (Some(held),OwnVersion::OnlyLocal{copy,..})=>self.begin_replaced_version(path,held,&own,copy)?,
-            (Some(held),_)=>self.begin_replaced_version(path,held,&own,"")?,
+            (Some(held),OwnVersion::OnlyLocal{copy,..})=>self.begin_replaced_version(path,held,&own,copy,&node,None)?,
+            (Some(held),_)=>self.begin_replaced_version(path,held,&own,"",&node,None)?,
             _=>None,
         };
-        let updated=if let (Some(held),OwnVersion::OnlyLocal{copy,..})=(&held,&own){
-            provider.revert_local(&dest)?;
-            self.keep_as_copy(&dest,copy,&held.hash,held.size)?;
+        let mut retained_move=None;
+        let updated=if matches!(&own,OwnVersion::OnlyLocal{..}){
+            let id=row.context("retained local version intent missing")?;
+            #[cfg(windows)] self.revert_retained_placeholder(id,provider,&current)?;
+            #[cfg(not(windows))] bail!("WPS retained placeholder requires Windows");
+            retained_move=Some(self.keep_as_copy(id)?);
+            self.arm_replaced_version_publication(id)?;
             provider.create(&dest,&next)
-        }else{provider.update(&dest, &current, &next)};
+        }else{
+            if let Some(id)=row{self.arm_replaced_version_publication(id)?;}
+            provider.update(&dest,&current,&next)
+        };
         match updated {
             Ok(()) => {
                 let synthetic = next.entry();
@@ -6427,7 +6435,7 @@ impl WpsSync {
                 } else { le.file_key.clone() };
                 if !base.fsha.is_empty()&&!node.fsha.is_empty()&&base.remote_size==node.size&&base.fsha.eq_ignore_ascii_case(&node.fsha){updated.upload_revision=base.upload_revision.clone();}
                 replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,updated)?;
-                if let Some(row)=row{self.finish_replaced_version(row)?;}
+                if let Some(row)=row{self.finish_replaced_version(row,RetainedCompletion::Local(retained_move.as_ref()))?;}
                 Self::activity(path, crate::sync_protocol::CLOUD_ENTRY_SYNCED, crate::sync_protocol::ItemKind::File, node.size);
                 Ok(())
             }
@@ -6808,6 +6816,7 @@ impl WpsSync {
         Ok(())
     }
     fn require_upload_action_clear(&self,path:&str,group:i64,parent:i64,name:&str,id:i64,subtree:Option<(&BTreeMap<String,RemoteNode>,bool)>)->Result<()>{
+        self.require_retained_path_clear(path)?;
         if let Some(journal)=self.shared_upload_journal()?{
             journal.require_clear(path,group,parent,name,id)?;
             if let Some((remote,true))=subtree{
@@ -6824,6 +6833,7 @@ impl WpsSync {
         ensure_pending_upload_action_clear(&self.db,path,group,parent,name,id,subtree)
     }
     fn require_upload_file_rename_clear(&self,old_path:&str,old_group:i64,old_parent:i64,old_name:&str,old_id:i64,new_path:&str,new_group:i64,new_parent:i64,new_name:&str,new_id:i64,rename_then_move:bool)->Result<()>{
+        self.require_retained_path_clear(old_path)?;self.require_retained_path_clear(new_path)?;
         if let Some(journal)=self.shared_upload_journal()?{
             journal.require_clear(old_path,old_group,old_parent,old_name,old_id)?;
             journal.require_clear(new_path,new_group,new_parent,new_name,new_id)?;
@@ -7705,7 +7715,7 @@ impl WpsSync {
         // Before the scan, so that the plan sees the finished file.
         #[cfg(windows)]
         if self.seed_only_scope.is_none(){self.settle_open_replacements()?;}
-        if self.seed_only_scope.is_none(){self.settle_replaced_versions()?;}
+        if self.seed_only_scope.is_none(){self.settle_replaced_versions()?;}else{self.refresh_pending_retained()?;}
         let delete_intent=remote_delete::Intent::load(&self.db)?;
         let original_tombstones=remote_original_receipt::has_deleted(&self.db)?;
         ensure!(delete_intent.is_none()||self.seed_only_scope.is_none(),"pending WPS deletion requires ordinary reconciliation");
