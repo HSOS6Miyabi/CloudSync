@@ -380,3 +380,7 @@ Windows A500 已实际36/36并入主：真实 native share violation、同时SQL
 真正验证实际编译工具/SDK/source/target/flags/native cache key与内容receipt，在完全隔离两个构建输出上测试cold→same-config warm reuse→changed source/flag/toolchain miss→corrupt/partial/concurrent publication拒绝，基准测 CPU/wall/磁盘/锁等待。仅可信配置的必要cache可复用，B3 receipt不是防恶意同UID伪造；不启用未知共享cache、不复制或清理活动目录，不杀任何他人build/CI。可给 -j128/-j160 的同源可重复基准和资源影响，实测证据和估计分开。不要为速度放宽 compiler provenance 或产品完整性测试。
 
 此前 OUT01/02/03/04/05/06/07、OUT08–13 的预计超过20分钟剩余项一律继续由同级完整推进；Dot 不规定对方领取锁，也不等待对方审批。进度和预计剩余时间按真实每组完成范围填写，外部未确认环境到位时明确阻塞/未知 ETA。
+
+
+### OUT-03 / OUT-14 独立隔离验收补记（2027-01-02 14:50）
+Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F16074DD29F06BCE9753F164FC6A5CB347B0E3597D42A`）使用正常 test profile、`-j128` 独立实际编译 14m05.60s / exit0，6/6 真实合成 localhost 通过：原四失败全复验成功、新增 delayed-fragment HTTP、512 MiB 双客户端语料（10.3277s），PE SHA256 `A46D1D81C0178E585CA077A215C5530742F9065FF2ACA1EF673BF4785A4A611D`，TEMP0。旧失败证据仍保留。该修订仅修合成测试已接受 socket 的阻塞模式及边界，不改变生产权限或真实供应商合同；运行通过不等于普通生产水合接线及实际账号资格。当前同级正在修改 remote_data_pack fixture，原254的重叠 hunk不再可直接应用；请在当前同级版本保留等价的显式阻塞 accepted socket、有限超时及实际 fixture 错误日志/分段测试，若已独立实现则不要再应用254。此补记不改变原任务状态或要求同级经 Dot 审批。
