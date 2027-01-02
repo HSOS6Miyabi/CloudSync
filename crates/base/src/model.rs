@@ -2518,7 +2518,8 @@ pub mod native_client_replacement {
 
     pub fn scope(w: &Workspace) -> Result<String> {
         owner_check(w)?;
-        let physical = ordinary_directory_full_identity(&w.root)?;
+        // The root may be the sync root of Files On-Demand, the index never is.
+        let physical = super::workspace_root_full_identity(&w.root)?;
         let state = ordinary_directory_full_identity(&w.state)?;
         let value = digest(&serde_json::to_vec(&(
             "native-client-replacement-v1",
