@@ -401,6 +401,33 @@ fn reference_singleton_replacement_actual_loopback_p6_no_old_payload_rewrite()->
         assert_eq!(o.pack_get_keys.len(),before_reads,"group operation does not read any pack payload");
         assert_eq!(o.objects.keys().filter(|k|k.contains("/packs/")).count(),before_pack_objects);
         assert!(o.deletes.is_empty());assert_eq!(o.objects.get(&old_key).unwrap().0,old_payload);
+        drop(o);
+        let group=confirmed_group.context("owned group receipt absent")?;
+        use cloudsync_base::remote_history::GroupRestoreChoice;
+        let before_puts=oracle.lock().unwrap().puts;
+        // Explicit alternate target is actual logical metadata only; this
+        // test owns the empty target and exercises the actual native CAS.
+        let restore=reopened.publish_reference_group_restore(&recycle_on,&id,2,"docs/a",&new_b3,&group,
+            GroupRestoreChoice::Alternate{relative:"docs/restored-a".into(),explicit_user_choice:true},
+            &hash_b3(b"owned absent alternate fixture"),codec,PackFaultBoundary::DisconnectAtHeadLostResponse,&||Ok(()),&mut|_,_|bail!("lost restore response must not project"))?;
+        assert!(matches!(restore,PackPublishOutcome::InterruptedHold{..}));
+        let sent=oracle.lock().unwrap().puts;assert_eq!(sent-before_puts,2);
+        let reopened=adapter.open_pack_session()?;let mut restored=false;
+        let terminal=reopened.resolve_reference_interrupted(codec,|action,observed,head|{
+            assert_eq!(action.owned_group_id(),Some(group.as_str()));assert_eq!(action.restore_target(),Some("docs/restored-a"));
+            assert_eq!(action.logical_id(),id);assert_eq!(action.revision(),2);assert!(!action.projection_receipt(head)?.is_empty());
+            let(live,_)=observed.catalog().select(&id,2,&observed.manifest().packs)?;
+            assert_eq!(live.class,ReferenceClass::Live);assert_eq!(live.relative,"docs/restored-a");assert_eq!(live.member.identity.plain_digest,new_b3);
+            if capture{let(old,_)=observed.catalog().select(&id,1,&observed.manifest().packs)?;assert_eq!(old.class,ReferenceClass::History);assert_eq!(old.relative,"docs/restored-a");}
+            assert_eq!(observed.catalog().select(&sibling,1,&observed.manifest().packs)?.0,combined.catalog().select(&sibling,1,&combined.manifest().packs)?.0);
+            assert_eq!(observed.manifest().packs,combined.manifest().packs);
+            restored=true;Ok(())
+        })?;
+        assert!(matches!(terminal,ReferenceMetadataRecovery::Settled(_)));assert!(restored);
+        let o=oracle.lock().unwrap();assert_eq!(o.puts,sent);
+        assert_eq!(o.pack_get_keys.len(),before_reads,"group recycle/restore never read Pack payload");
+        assert_eq!(o.objects.keys().filter(|k|k.contains("/packs/")).count(),before_pack_objects);
+        assert!(o.deletes.is_empty());assert_eq!(o.objects.get(&old_key).unwrap().0,old_payload);
     }
     Ok(())
 }
