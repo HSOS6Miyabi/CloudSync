@@ -124,6 +124,28 @@ pub struct NativeReplacementIntent{
 pub struct NativeReplacementReceipt{
     intent_b3:String,target:String,old_history_leaf:String,old_archived:FileWitness,new_visible:FileWitness,
 }
+/// Actual durable native replacement event for a standalone processor. This
+/// is a historical positive commit receipt, not an assertion that a later
+/// external modification still has the same bytes. The caller projects the
+/// mounted logical representation in its existing state.db.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct NativeStandaloneWireReceipt{
+ scope:String,op:String,target:String,receipt_b3:String,
+ prior_native:String,prior_wire_len:u64,prior_wire_b3:String,
+ wire_native:String,wire_len:u64,wire_b3:String,
+}
+impl NativeStandaloneWireReceipt{
+ pub fn scope(&self)->&str{&self.scope}
+ pub fn op(&self)->&str{&self.op}
+ pub fn target(&self)->&str{&self.target}
+ pub fn receipt_b3(&self)->&str{&self.receipt_b3}
+ pub fn prior_native(&self)->&str{&self.prior_native}
+ pub fn prior_wire_len(&self)->u64{self.prior_wire_len}
+ pub fn prior_wire_b3(&self)->&str{&self.prior_wire_b3}
+ pub fn wire_native(&self)->&str{&self.wire_native}
+ pub fn wire_len(&self)->u64{self.wire_len}
+ pub fn wire_b3(&self)->&str{&self.wire_b3}
+}
 fn present(p:&Path)->Result<bool>{
     match fs::symlink_metadata(p){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}
 }
@@ -631,6 +653,26 @@ fn projection_readback(witness:&FileWitness,path:&Path,acl:&str)->Result<(File,m
     Ok((file,entry))
 }
 impl NativeReplacementIntent{
+    /// Return only a positively committed actual durable receipt for this
+    /// exact intent and original standalone marker. No extra body read here:
+    /// the native actor already verified old/new identity, extent and B3 at
+    /// its physical transaction boundary. Never manufacture a receipt from
+    /// current target path existence or a caller-supplied digest.
+    pub fn standalone_committed_wire_receipt(&self,journal:&ReplacementJournal,proof:&NativeStandaloneControlProof)->Result<(NativeStandaloneWireReceipt,NativeReplacementReceipt)>{
+        self.require_standalone_control(proof)?;
+        let record=journal.load::<Self,NativeReplacementReceipt>(&self.op,&self.target)?;
+        ensure!(record.intent==*self&&matches!(record.phase,Phase::Committed|Phase::Projected),"standalone native replacement is not positively committed");
+        let receipt=record.receipt.context("standalone native replacement receipt absent")?;
+        ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target&&receipt.new_visible==self.new
+            &&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)&&receipt.old_history_leaf==self.history_leaf,
+            "standalone native replacement receipt identity differs");
+        let wire=NativeStandaloneWireReceipt{
+            scope:self.scope.clone(),op:self.op.clone(),target:self.target.clone(),
+            receipt_b3:blake3::hash(&serde_json::to_vec(&receipt)?).to_hex().to_string(),
+            prior_native:self.old.full_id.clone(),prior_wire_len:self.old.bytes,prior_wire_b3:self.old.b3.clone(),
+            wire_native:self.new.full_id.clone(),wire_len:self.new.bytes,wire_b3:self.new.b3.clone()
+        };Ok((wire,receipt))
+    }
     pub fn require_standalone_control(&self,proof:&NativeStandaloneControlProof)->Result<()>{
         ensure!(self.control==ReplacementControl::Standalone(proof.clone()),"standalone replacement intent owner proof differs");Ok(())
     }

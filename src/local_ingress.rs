@@ -243,6 +243,28 @@ pub(crate) enum PreparedMountedWire{
  Wire{source:LocalIngress,intent:crate::native_replacement::NativeReplacementIntent,codec:String,wire:crate::ordinary_file::Identity},
 }
 
+/// Actual native actor event, while the original new logical source remains
+/// held. Raw source disposition is forbidden until its separate exact state
+/// projection settles against this receipt.
+pub(crate) struct CommittedMountedWire{
+ source:LocalIngress,
+ intent:crate::native_replacement::NativeReplacementIntent,
+ receipt:crate::native_replacement::NativeReplacementReceipt,
+ actual:crate::native_replacement::NativeStandaloneWireReceipt,
+ codec:String,
+}
+impl PreparedMountedWire{
+ pub(crate) fn commit_wire(self,journal:&mut crate::native_replacement_journal::ReplacementJournal,
+  proof:&crate::native_replacement::NativeStandaloneControlProof,owner:&dyn Fn()->Result<()>)->Result<CommittedMountedWire>{
+  let Self::Wire{source,intent,codec,wire}=self else{anyhow::bail!("raw/no-op mounted replacement must use exact native source handoff")};
+  intent.require_standalone_control(proof)?;source.verify_sealed_source()?;
+  let positive=intent.recover(journal,owner,&mut |_|Ok(()))?;
+  let (actual,receipt)=intent.standalone_committed_wire_receipt(journal,proof)?;
+  ensure!(receipt==positive&&actual.wire_len()==wire.size&&actual.wire_b3()==wire.digest,"mounted native terminal wire receipt differs");
+  Ok(CommittedMountedWire{source,intent,receipt,actual,codec})
+ }
+}
+
 /// Fresh native mounted write session. It owns the same LocalIngress inode
 /// and reservation as sequential HTTP ingress, but writes may be acknowledged
 /// to another process before publication; the journal must retain this source.
