@@ -274,7 +274,7 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.arch == 'X64' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-hold
-      # Four of these need the client system, which only the ARM64 image has.
+      # Five of these need the client system, which only the ARM64 image has.
       - name: Verify WPS files on demand
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' }}
         shell: pwsh
