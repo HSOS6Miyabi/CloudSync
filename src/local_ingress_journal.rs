@@ -608,6 +608,25 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
   let op=j.reserve(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;record_created(&j,&op,&f)?;f.writer().write_all(b"same bytes")?;f.sync_all()?;let h=blake3::hash(b"same bytes").to_hex().to_string();j.seal(&op,&native,10,&h)?;drop(f);drop(j);
   std::fs::rename(root.join("stage"),root.join("original"))?;std::fs::write(root.join("stage"),b"same bytes")?;let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,SEALED);assert!(!j.owns_exact_pending("stage")?);assert_ne!(crate::remote_store::direct_local_file_id(&File::open(root.join("stage"))?)?,native);assert_eq!(std::fs::read(root.join("stage"))?,b"same bytes");assert_eq!(std::fs::read(root.join("original"))?,b"same bytes");Ok(())
  }
+ #[test]fn real_verified_member_final_receipt_no_replay_or_foreign_same_bytes()->Result<()>{
+  let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;
+  let bytes=b"authenticated bounded restored member";let len=bytes.len() as u64;let b3=blake3::hash(bytes).to_hex().to_string();
+  assert!(j.inspect_single_publication(&root,"restore.bin",len,&b3)?.is_none());
+  let stage=crate::local_ingress::LocalIngress::begin(&root,"restore.bin",j.clone())?;
+  stage.publish_verified_member(&root,"restore.bin",bytes,&b3,||Ok(()))?;
+  let receipt=j.inspect_single_publication(&root,"restore.bin",len,&b3)?.context("final receipt absent")?;
+  let native=receipt.native().to_owned();receipt.verify()?;drop(receipt);drop(j);
+  let j=RawJournal::open(&state,&root,"",&scope)?;
+  let recovered=j.inspect_single_publication(&root,"restore.bin",len,&b3)?.context("recovery receipt absent")?;
+  assert_eq!(recovered.native(),native);drop(recovered);
+  assert_eq!(std::fs::read(root.join("restore.bin"))?,bytes);
+  assert!(crate::local_ingress::LocalIngress::begin(&root,"restore.bin",j.clone()).is_err());
+  std::fs::rename(root.join("restore.bin"),root.join("original-native.bin"))?;
+  std::fs::write(root.join("restore.bin"),bytes)?;
+  assert!(j.inspect_single_publication(&root,"restore.bin",len,&b3).is_err());
+  assert_eq!(std::fs::read(root.join("restore.bin"))?,bytes);assert_eq!(std::fs::read(root.join("original-native.bin"))?,bytes);
+  Ok(())
+ }
  #[test]fn real_parallel_startup_does_not_cancel_uncreated_reserve()->Result<()>{
   let(_d,root,state,scope)=setup()?;let owner=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
   let op=owner.reserve(&root,"target","stage",&parent)?;let other=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&other,&op)?,RESERVED);assert!(!root.join("stage").exists());
