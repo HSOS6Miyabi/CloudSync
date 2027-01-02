@@ -41,6 +41,11 @@
 | [Serve](../src/serve/)、[挂载](../src/vfs_mount/)、[Go 助手](../mount-helper/) | 新分享令牌、浏览器续传指纹、缓存与虚拟标识用 BLAKE3。分享口令使用独立的 scrypt。S3 ETag 为 opaque，不要求默认 MD5；实际 Content-MD5 / SigV4 按协议。Restic 根据不可变的真实仓库格式选择 BLAKE3 或标准 SHA-256；第三方格式要求仅在明确兼容授权下保留。局部随机读取无法宣称验证了整个对象。 |
 | [发行](../scripts/package_release.py)、[更新](../src/update.rs)、[安装器](../windows/installer/) | 发布文件用 BLAKE3。更新时同一次下载校验发布摘要及 GitHub 提供的独立摘要，执行前仍核验签名和发布者。Inno 的引导验证器由内置 SHA-256 固定，后续内部文件由该验证器计算 BLAKE3。 |
 
+### S3 协议例外的实际依赖边界
+
+- 锁定 OpenDAL S3 0.59.5：`checksum_algorithm`（同义配置 `aws_checksum_algorithm`）未设置时默认 None，不为普通或 multipart 对象体计算额外 MD5、SHA 或 CRC；显式支持的单选为 CRC32C 或 MD5，MD5 不适用于 multipart。Serve 原生 multipart 不忽略上述明确配置。来源：依赖 `backend.rs:900`、`core.rs:372/1014`。
+- 锁定 reqsign-aws-v4 3.5.0 接收请求头而不读取请求体；未指定 `x-amz-content-sha256` 时既有行为为 `UNSIGNED-PAYLOAD`，SigV4 请求认证仍需 HMAC-SHA256。此为 [AWS S3 签名协议](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sig-v4-header-based-auth.html) 支持的模式，不代表所有兼容服务或 [要求签名内容的 bucket policy](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/bucket-policy-s3-sigv4-conditions.html) 都支持。现有显式 HTTP endpoint 路由不是 TLS 资格；未新增弱化签名、协议或 TLS 的自动切换。真实服务能力未探测，不满足请求时不得偷偷回退。
+- OpenDAL 的 DeleteObjects 请求对小 XML 控制体计算 [协议要求的 Content-MD5](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)，不等于计算对象内容的 MD5。AWS 服务端自行生成的 CRC64NVME 不代表客户端新增哈希。用户请求的 CloudSync 内容 BLAKE3、独立回读及对象身份条件保持原样，不能用 opaque ETag 或签名代替内容证明。
 ## 兼容性与升级顺序
 
 - 先升级所有读端，再允许写入新格式。新旧软件混用可能导致旧读端拒绝元数据或无法确认其完整性。升级前用旧版本完成或核对未完成的提交，保留原始数据、工作区状态和回执，禁止通过删除日志消除阻塞。

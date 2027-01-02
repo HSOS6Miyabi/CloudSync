@@ -29,7 +29,14 @@ pub fn unquote(s: &str) -> String {
     s.trim_matches('"').to_owned()
 }
 
-impl Native {
+/// Raw native multipart deliberately cannot ignore a separately configured
+/// OpenDAL checksum contract (including the provider's serde alias).
+fn requires_opendal_options(o:&std::collections::BTreeMap<String,String>)->bool{
+    ["role_arn","server_side_encryption_customer_key","checksum_algorithm","aws_checksum_algorithm"]
+        .iter().any(|k|o.get(*k).is_some_and(|v|!v.is_empty()))
+        ||["skip_signature","enable_request_payer"]
+            .iter().any(|k|o.get(*k).is_some_and(|v|v=="true"))
+}impl Native {
     pub fn open(cfg: &Config, store: &Store) -> Result<Option<Self>> {
         let Store::Remote {
             op,
@@ -44,16 +51,8 @@ impl Native {
             o.insert(k.clone(), std::env::var(v)?);
         }
         // Don't silently change IAM or encryption semantics for advanced configurations.
-        if [
-            "role_arn",
-            "server_side_encryption_customer_key",
-            "checksum_algorithm",
-        ]
-        .iter()
-        .any(|k| o.get(*k).is_some_and(|v| !v.is_empty()))
-            || ["skip_signature", "enable_request_payer"]
-                .iter()
-                .any(|k| o.get(*k).is_some_and(|v| v == "true"))
+        if requires_opendal_options(&o)
+
         {
             return Ok(None);
         }
@@ -303,4 +302,17 @@ async fn xml<T: serde::de::DeserializeOwned>(mut r: Response) -> Result<T> {
         data.extend_from_slice(&b);
     }
     Ok(quick_xml::de::from_reader(data.as_slice())?)
+}
+
+#[cfg(test)]
+#[test]
+fn native_multipart_must_not_bypass_explicit_opendal_checksum_alias(){
+    use std::collections::BTreeMap;
+    assert!(!requires_opendal_options(&BTreeMap::new()));
+    for key in ["checksum_algorithm","aws_checksum_algorithm"]{
+        for checksum in ["crc32c","md5"]{
+            assert!(requires_opendal_options(&BTreeMap::from([(key.into(),checksum.into())])));
+        }
+    }
+    assert!(requires_opendal_options(&BTreeMap::from([("skip_signature".into(),"true".into())])));
 }
