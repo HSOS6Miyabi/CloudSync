@@ -637,6 +637,11 @@ static void test_shared_connection_security_roundtrips(){
         Options settings;
         write_options(settings,values,Transport::Http);
         TEST_CHECK(from_options(settings)==values);
+        auto args=native_cli_arguments(values);
+        std::wstring expected;
+        constexpr wchar_t const* nativeFlags[]={L" --ignore-tls-certificate-errors=",L" --follow-redirects=",L" --allow-cross-domain-redirects=",L" --allow-credential-forwarding="};
+        for(size_t i=0;i<keys.size();++i){expected+=nativeFlags[i];expected+=values.flags[i]?L"true":L"false";}
+        TEST_CHECK(args==expected);
         auto previous=settings;
         write_options(settings,defaults,Transport::Ssh);
         TEST_CHECK(settings.at(keys[0])==L"false");

@@ -463,6 +463,25 @@ void save_setting(wchar_t const* name,std::wstring const& value){
         wcscmp(name,L"ManagedLocalManualV1")==0||wcscmp(name,L"ManagedPackedMarker2V1")==0))
         capture_workspace_entry_generation();
 }
+// Native Server has no storage JSON. Store the same literal public option
+// names in its existing per-workspace registry profile, never in credentials.
+::connection_security_ui::Settings load_native_connection_security(){
+    ::connection_security_ui::Options options;
+    for(auto name : ::connection_security_ui::keys){
+        wchar_t raw[7]{};DWORD bytes=sizeof(raw);
+        auto status=RegGetValueW(HKEY_CURRENT_USER,settingsKey,name,RRF_RT_REG_SZ,nullptr,raw,&bytes);
+        if(status==ERROR_FILE_NOT_FOUND)continue;
+        if(status!=ERROR_SUCCESS||bytes<sizeof(wchar_t)||bytes>sizeof(raw)||bytes%sizeof(wchar_t)||
+           raw[bytes/sizeof(wchar_t)-1]!=L'\0')
+            throw std::runtime_error("Invalid native connection security profile setting");
+        options.emplace(name,std::wstring(raw,bytes/sizeof(wchar_t)-1));
+    }
+    return ::connection_security_ui::from_options(options);
+}
+void save_native_connection_security(::connection_security_ui::Settings const& security){
+    for(size_t i=0;i<::connection_security_ui::keys.size();++i)
+        save_setting(::connection_security_ui::keys[i],security.flags[i]?L"true":L"false");
+}
 constexpr wchar_t keyPurposePrefix[]=L"CloudSync.ContentKey.v1|";
 void save_secret(std::wstring const& secret,const wchar_t* name=L"Token",const wchar_t* purpose=L"CloudSync"){
     DATA_BLOB input{static_cast<DWORD>(secret.size()*sizeof(wchar_t)),reinterpret_cast<BYTE*>(const_cast<wchar_t*>(secret.data()))},encrypted{};
@@ -2204,6 +2223,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Window settings{nullptr},panel{nullptr},historyWindow{nullptr},quickPreprocWindow{nullptr},quickConflictWindow{nullptr};
     uint64_t historyRequestSeq=0;
     TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr};
+    std::unique_ptr<connection_security_card_ui::Card> nativeSecurity;
     PasswordBox token{nullptr},repositoryPassword{nullptr};
     ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
     Button configureStorage{nullptr},testStorage{nullptr},importStorage{nullptr},editDriveConfig{nullptr};TextBlock storageSummary{nullptr},storageTestNote{nullptr};
@@ -4735,6 +4755,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         save_setting(L"RepositoryLabel",std::wstring(repositoryLabel.Text()));save_setting(L"RemoteCheck",std::to_wstring(validatedRemoteCheck));
         save_setting(L"DirectInitialize",initializeDirect.IsOn()?L"1":L"0");save_setting(L"DirectMtime",checkMtime.IsOn()?L"1":L"0");save_setting(L"DirectDelete",deleteRemote.IsOn()?L"1":L"0");
         save_setting(L"Server",std::wstring(server.Text()));save_setting(L"Root",std::wstring(root.Text()));save_setting(L"State",std::wstring(state.Text()));
+        if(selectedMode==0){
+            if(!nativeSecurity)throw std::runtime_error("Native connection security settings are unavailable");
+            save_native_connection_security(nativeSecurity->value());
+        }
         ++explorerSchemaEditGeneration;
         if(explorerSchemaStatus)explorerSchemaStatus.Text(hstring(ui::chinese()?L"设置已保存；需要新的只读检查。":L"Settings saved; a new read-only check is required."));
         auto wpsCloud=mode()==3&&wps_config_cloud_files();
@@ -5576,7 +5600,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto locations=L" --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring());std::wstring cmd=quote(exe.wstring())+L" --processor-family "+std::wstring(processor_family_ui::key(processorFamily));
         if(enrollProcessorFamily)cmd+=L" --enroll-processor-family";
         if(explicitTransition)cmd+=L" --transition-cloud-mode";
-        if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);if(cloud.IsOn())cmd+=L" --cloud-files";}
+        if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);
+            cmd+=::connection_security_ui::native_cli_arguments(nativeSecurity->value());if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(validated.remoteCheck);}
         else if(selectedMode==driveMode){cmd+=L" google-drive"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
@@ -5697,7 +5722,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));secret.clear();
                 spawn_agent(exe,cmd,secret,L"",endpoint);wpsDiagnosticChild=child;
             }else{auto boundState=load_setting(L"RegisteredState");if(boundState.empty()||endpoint.empty())throw std::runtime_error("Cannot verify registered native workspace state and endpoint for detach");
-                cmd+=L" --processor-family cloudsync detach --root "+quote(previous)+L" --state "+quote(boundState)+L" --server "+quote(endpoint);spawn_agent(exe,cmd,secret); }
+                cmd+=L" --processor-family cloudsync detach --root "+quote(previous)+L" --state "+quote(boundState)+L" --server "+quote(endpoint)+::connection_security_ui::native_cli_arguments(load_native_connection_security());spawn_agent(exe,cmd,secret); }
             detaching=true;detachOnly=true;detachSucceeded=false;activeCloud=false;
         }
         connect.IsEnabled(false);disconnect.IsEnabled(false);apply.IsEnabled(false);detachButton.IsEnabled(false);
@@ -10580,6 +10605,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         [&](auto& init){ if constexpr (requires { init.profile_id = profileId; }) init.profile_id = profileId; }(value);
         value.mode_index=driver_mode();value.processor_family=processorFamily;value.connected=child!=nullptr;
         value.server_url=std::wstring(server.Text());value.token=std::wstring(token.Password());
+        if(nativeSecurity)value.server_security=nativeSecurity->value();
         value.storage_config=std::wstring(storageConfig.Text());
         value.restic_password=std::wstring(repositoryPassword.Password());value.restic_label=std::wstring(repositoryLabel.Text());
         value.root=std::wstring(root.Text());value.state=std::wstring(state.Text());
@@ -10602,6 +10628,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         processorFamily=*value.processor_family;
         storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(value.mode_index),0,5));
         server.Text(hstring(value.server_url));token.Password(hstring(value.token));
+        if(nativeSecurity)nativeSecurity->set(value.server_security);
         storageConfig.Text(hstring(value.storage_config));repositoryPassword.Password(hstring(value.restic_password));
         repositoryLabel.Text(hstring(value.restic_label));root.Text(hstring(value.root));state.Text(hstring(value.state));
         remember.IsOn(value.remember_token);cloud.IsOn(value.cloud_on);deleteRemote.IsOn(value.direct_delete);initializeDirect.IsOn(value.direct_initialize);
@@ -10906,6 +10933,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(final.mode_index),0,5));
             server.Text(hstring(final.server_url));token.Password(hstring(final.token));remember.IsOn(final.remember_token);
+            if(final.mode==setup_ui::Mode::Server){
+                if(!nativeSecurity)throw std::runtime_error("Native connection security settings are unavailable");
+                nativeSecurity->set(final.server_security);
+            }
             storageConfig.Text(hstring(final.storage_config));repositoryPassword.Password(hstring(final.restic_password));repositoryLabel.Text(hstring(final.restic_label));
             root.Text(hstring(final.root));state.Text(hstring(final.state));
             if(final.runtime_mode_index==1){
@@ -12823,6 +12854,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         server=TextBox();server.Header(box_value(ui::htr(L"Server URL")));server.PlaceholderText(L"https://sync.example.com");server.Text(hstring(load_setting(L"Server")));Automation::AutomationProperties::SetAutomationId(server,L"SettingsServerUrl");Automation::AutomationProperties::SetName(server,ui::htr(L"Server URL"));connection.Children().Append(server);
         token=PasswordBox();token.Header(box_value(ui::htr(L"Access token")));token.PlaceholderText(ui::htr(L"Server access token"));Automation::AutomationProperties::SetAutomationId(token,L"SettingsAccessToken");Automation::AutomationProperties::SetName(token,ui::htr(L"Access token"));auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
+        nativeSecurity=std::make_unique<connection_security_card_ui::Card>(::connection_security_ui::Transport::Http);
+        if(configuredMode==0)nativeSecurity->set(load_native_connection_security());
+        connection.Children().Append(nativeSecurity->panel);
         workspaceConnectGuided=false;connect=button(L"Connect");apply_accent_button(connect);connect.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(connect,L"CurrentWorkspaceConnect");
         disconnect=button(L"Disconnect");disconnect.IsEnabled(false);disconnect.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(disconnect,L"CurrentWorkspaceDisconnect");
         auto buttons=make_responsive_two_action_grid(connect,disconnect);auto workspaceActions=StackPanel();workspaceActions.Spacing(8);Automation::AutomationProperties::SetAutomationId(workspaceActions,L"WorkspaceConnectionActions");workspaceActions.Children().Append(buttons);
@@ -12936,7 +12970,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto visibility=[this,initRepo,historyButton,directRememberNote,directHistoryNote,remoteCheckNote,directS3RouteSection]{
             auto m=mode();auto native=m==0?Visibility::Visible:Visibility::Collapsed;auto direct=m==1?Visibility::Visible:Visibility::Collapsed;auto restic=m==2?Visibility::Visible:Visibility::Collapsed;auto wpsVisible=m==3?Visibility::Visible:Visibility::Collapsed;
             const bool drive=is_drive_mode(m);
-            server.Visibility(native);token.Visibility(native);storageCard.Visibility((m==1||m==2||drive)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);if(cloudPreview.card)cloudPreview.card.Visibility(wpsVisible);remember.Visibility((m==1||m==3||drive)?Visibility::Collapsed:Visibility::Visible);
+            server.Visibility(native);token.Visibility(native);if(nativeSecurity)nativeSecurity->panel.Visibility(native);storageCard.Visibility((m==1||m==2||drive)?Visibility::Visible:Visibility::Collapsed);wpsCard.Visibility(wpsVisible);if(cloudPreview.card)cloudPreview.card.Visibility(wpsVisible);remember.Visibility((m==1||m==3||drive)?Visibility::Collapsed:Visibility::Visible);
             configureStorage.Visibility(drive?Visibility::Collapsed:Visibility::Visible);
             if(editDriveConfig)editDriveConfig.Visibility(drive?Visibility::Visible:Visibility::Collapsed);
             driveInterval.Visibility(m==driveMode?Visibility::Visible:Visibility::Collapsed);
@@ -15584,6 +15618,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 {std::ofstream out(directConfig,std::ios::binary|std::ios::trunc);out<<R"({"backend":"s3","processor_family":"cloudsync","options":{"endpoint":"https://s3.example.com","bucket":"wizard-smoke","root":"/docs"}})";}
                 auto removeValue=[&](wchar_t const* name){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name);};
                 for(auto name:{L"SetupWizardCompleted",L"SetupWizardSkipped",L"Mode",L"ProcessorFamily",L"Root",L"Server",L"StorageConfig",L"Cloud",L"NativeCloud",L"RegisteredRoot",L"RegisteredEndpoint",L"RegisteredMode",L"RegisteredState",L"RegisteredLabel",L"Token",L"RepositoryPassword",L"ShellRoot",L"DirectDelete",L"DirectInitialize",L"DirectMtime",L"Interval",L"WpsInterval",L"Autostart",L"NotifyError",L"NotifyComplete",L"AutomaticUpdates",L"MountPoint"})removeValue(name);
+                for(auto name : ::connection_security_ui::keys)removeValue(name);
+                if(load_native_connection_security()!=::connection_security_ui::Settings{})
+                    throw std::runtime_error("Native security registry default differs");
+                for(unsigned bits=0;bits<16;++bits){
+                    ::connection_security_ui::Settings fixture;
+                    for(size_t i=0;i<fixture.flags.size();++i)fixture.flags[i]=(bits&(1u<<i))!=0;
+                    save_native_connection_security(fixture);
+                    if(load_native_connection_security()!=fixture)
+                        throw std::runtime_error("Native security registry roundtrip differs");
+                }
+                for(auto name : ::connection_security_ui::keys)removeValue(name);
+                nativeSecurity->set(::connection_security_ui::Settings{});
                 processorFamily=processor_family_ui::Family::CloudSync;storageMode.SelectedIndex(0);this->server.Text(L"");token.Password(L"");storageConfig.Text(L"");repositoryPassword.Password(L"");repositoryLabel.Text(L"");
                 root.Text(L"");state.Text(L"");remember.IsOn(false);cloud.IsOn(false);deleteRemote.IsOn(false);initializeDirect.IsOn(false);checkMtime.IsOn(false);
                 autostart.IsOn(false);notifyError.IsOn(true);notifyComplete.IsOn(false);automaticUpdates.IsOn(false);transport.SelectedIndex(0);interval.Text(L"5");nativeCloudPreference=false;update_mode_cards();
@@ -16124,10 +16170,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Configure||setupWizard->error()!=ui::tr(L"Enter the address of your CloudSync server, for example https://sync.example.com."))
                     throw std::runtime_error("wizard Server URL validation did not show the inline error");
+                for(size_t i=0;i<::connection_security_ui::keys.size();++i){
+                    auto check=setupWizard->server_security_box(i);
+                    if(!check||!check.IsEnabled()||!check.IsChecked()||check.IsChecked().Value()!=::connection_security_ui::Settings{}.flags[i])
+                        throw std::runtime_error("Native wizard connection security defaults differ");
+                }
+                // A non-default policy is retained through the actual test,
+                // review, launch and registered profile without provider traffic.
+                setupWizard->server_security_box(1).IsChecked(false);
                 setupWizard->server_url_box().Text(hstring(serverUrl));setupWizard->token_box().Password(L"wrong-token-0123456789");
                 co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 auto staleUrl=setupWizard->server_url_box();
                 auto staleToken=setupWizard->token_box();
+                auto staleSecurity=setupWizard->server_security_box(1);
                 trace("wizard smoke: bad-token test start");
                 setupWizard->test_access();
                 for(int i=0;i<300&&setupWizard->testing();++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
@@ -16141,9 +16196,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error(std::string("wizard Test connection did not pass against the real loopback server")+(setupWizard->testing()?" (timeout)":setupWizard->test_message().empty()?" (empty result)":" (unexpected result)"));
                 staleUrl.Text(L"http://127.0.0.1:1");
                 staleToken.Password(L"obsolete-test-token");
+                staleSecurity.IsChecked(true);
                 co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
                 if(!setupWizard->test_passed()||setupWizard->test_message().empty())
                     throw std::runtime_error("obsolete wizard fields invalidated the active connection test");
+                if(setupWizard->server_security_box(1).IsChecked().Value())
+                    throw std::runtime_error("Native wizard lost its non-default connection security policy");
                 trace("wizard smoke: good-token test passed");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(100));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Encryption)throw std::runtime_error("Server encryption step missing");
@@ -16177,6 +16235,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("wizard Result summary is incomplete");
                 invoke(setupWizard->done_button());co_await winrt::resume_after(std::chrono::milliseconds(150));co_await ui;
                 if(setupWizard->active()||wizard_should_auto_open()||!workspace_configured())throw std::runtime_error("wizard Done did not close or auto-open was not suppressed after completion");
+                auto expectedNativeSecurity=::connection_security_ui::Settings{};expectedNativeSecurity.flags[1]=false;
+                if(load_native_connection_security()!=expectedNativeSecurity||nativeSecurity->value()!=expectedNativeSecurity)
+                    throw std::runtime_error("Native wizard did not persist its tested connection security settings");
                 // Re-running is still available and preselects the existing mode.
                 invoke(findById(findById,settings.Content().as<DependencyObject>(),L"SetupWizardButton").try_as<Button>());
                 for(int i=0;i<80&&(!setupWizard||!setupWizard->active()||setupWizard->mode_button(0).ActualWidth()<=0);++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}

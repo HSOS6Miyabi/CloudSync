@@ -47,4 +47,15 @@ inline bool is_option(std::wstring_view key){
     for(auto candidate:keys)if(key==candidate)return true;
     return false;
 }
+// Native client and detach both expose the same four explicit Clap bool
+// arguments; derive their spelling from the single canonical option list.
+inline std::wstring native_cli_arguments(Settings const& settings){
+    std::wstring result;
+    for(std::size_t i=0;i<keys.size();++i){
+        result+=L" --";
+        for(wchar_t ch:std::wstring_view(keys[i]))result+=ch==L'_'?L'-':ch;
+        result+=settings.flags[i]?L"=true":L"=false";
+    }
+    return result;
+}
 } // namespace connection_security_ui

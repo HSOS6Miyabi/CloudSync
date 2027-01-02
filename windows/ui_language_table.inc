@@ -1126,6 +1126,7 @@
         {L"The server rejected the access token. Check that you copied the full token.",L"服务器拒绝了访问令牌。请确认已复制完整令牌。"},
         {L"The server responded, but the CloudSync API was not found. Check the server URL.",L"服务器有响应，但未找到 CloudSync API。请检查服务器 URL。"},
         {L"The server returned an unexpected response.",L"服务器返回了意外响应。"},
+        {L"The server responded after an anonymous redirect, but the access token was not verified.",L"服务器在匿名重定向后响应，但尚未验证访问令牌。"},
         {L"Could not reach the server. Check the address, network and firewall, then try again.",L"无法连接到服务器。请检查地址、网络和防火墙后重试。"},
         {L"The server name could not be resolved. Check the address.",L"无法解析服务器名称。请检查地址。"},
         {L"The server could not be reached. Check that it is running and the port is correct.",L"无法连接到服务器。请确认服务器正在运行，且端口正确。"},

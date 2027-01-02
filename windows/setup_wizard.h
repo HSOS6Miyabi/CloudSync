@@ -26,6 +26,7 @@
 #ifndef CLOUDSYNC_CLOUD_DRIVE_CONFIG_PURE_TEST
 #include <shellapi.h>
 #include <winhttp.h>
+#include "connection_security_winhttp.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <winrt/Windows.System.h>
@@ -589,43 +590,21 @@ struct ProbeResult{
 };
 // Sends the token only in an Authorization header. The URL, error text and
 // returned message never contain the token. GET /v1/snapshot is read-only.
-inline ProbeResult probe_cloudsync_server(std::wstring const& raw_url,std::wstring const& raw_token){
+inline ProbeResult probe_cloudsync_server(std::wstring const& raw_url,std::wstring const& raw_token,
+    ::connection_security_ui::Settings const& security={}){
     ProbeResult result;
     auto parsed=parse_server_url(raw_url);
     if(!parsed.valid){result.key=L"Enter a valid server URL.";return result;}
-    auto token=trim_copy(raw_token);
-    HINTERNET session=WinHttpOpen(L"CloudSyncDesktop/" CLOUDSYNC_VERSION,WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
-    if(!session)session=WinHttpOpen(L"CloudSyncDesktop/" CLOUDSYNC_VERSION,WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
-    if(!session){result.key=L"Could not reach the server. Check the address, network and firewall, then try again.";return result;}
-    WinHttpSetTimeouts(session,5000,5000,8000,8000);
-    HINTERNET connection=nullptr,request=nullptr;
-    auto close=[&](){if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);};
-    auto fail=[&](std::wstring key){SecureZeroMemory(token.data(),token.size()*sizeof(wchar_t));close();result.key=std::move(key);return result;};
-    connection=WinHttpConnect(session,parsed.host.c_str(),parsed.port,0);
-    if(!connection)return fail(winhttp_problem_key(GetLastError()));
-    auto route=parsed.basePath+L"/v1/snapshot";
-    DWORD flags=parsed.https?WINHTTP_FLAG_SECURE:0;
-    request=WinHttpOpenRequest(connection,L"GET",route.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,flags);
-    if(!request)return fail(winhttp_problem_key(GetLastError()));
-    if(parsed.https){
-        DWORD protocols=WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2|WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-        WinHttpSetOption(request,WINHTTP_OPTION_SECURE_PROTOCOLS,&protocols,sizeof(protocols));
-    }
-    std::wstring headers=L"Authorization: Bearer "+token+L"\r\nAccept: application/json\r\n";
-    BOOL sent=WinHttpSendRequest(request,headers.c_str(),static_cast<DWORD>(headers.size()),WINHTTP_NO_REQUEST_DATA,0,0,0);
-    DWORD error=sent?0:GetLastError();
-    SecureZeroMemory(headers.data(),headers.size()*sizeof(wchar_t));
-    if(!sent)return fail(winhttp_problem_key(error));
-    if(!WinHttpReceiveResponse(request,nullptr))return fail(winhttp_problem_key(GetLastError()));
-    DWORD status=0,size=sizeof(status);
-    if(!WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,WINHTTP_HEADER_NAME_BY_INDEX,&status,&size,WINHTTP_NO_HEADER_INDEX))
-        return fail(L"The server returned an unexpected response.");
-    result.status=status;
-    SecureZeroMemory(token.data(),token.size()*sizeof(wchar_t));
-    close();
-    if(status==200){result.ok=true;result.key=L"Connection test passed: the server accepted your access token.";}
-    else if(status==401||status==403)result.key=L"The server rejected the access token. Check that you copied the full token.";
-    else if(status==404)result.key=L"The server responded, but the CloudSync API was not found. Check the server URL.";
+    if(auto problem=token_problem(raw_token);!problem.empty()){result.key=std::move(problem);return result;}
+    auto reply=::connection_security_winhttp::get(normalize_server_url(raw_url)+L"/v1/snapshot",
+        trim_copy(raw_token),security,L"CloudSyncDesktop/" CLOUDSYNC_VERSION);
+    result.status=reply.status;
+    if(reply.error){result.key=winhttp_problem_key(reply.error);return result;}
+    if(!reply.terminal){result.key=L"The server returned an unexpected response.";return result;}
+    if(reply.status==200&&reply.token_sent){result.ok=true;result.key=L"Connection test passed: the server accepted your access token.";}
+    else if(reply.status==200)result.key=L"The server responded after an anonymous redirect, but the access token was not verified.";
+    else if(reply.status==401||reply.status==403)result.key=L"The server rejected the access token. Check that you copied the full token.";
+    else if(reply.status==404)result.key=L"The server responded, but the CloudSync API was not found. Check the server URL.";
     else result.key=L"The server returned an unexpected response.";
     return result;
 }
@@ -658,6 +637,7 @@ struct Initial{
     std::optional<processor_family_ui::Family> processor_family=processor_family_ui::Family::CloudSync;
     bool configured=false,connected=false,resume_wps=false;
     std::wstring server_url,token,storage_config,restic_password,restic_label,root,state;
+    ::connection_security_ui::Settings server_security;
     bool remember_token=false,cloud_on=false,direct_delete=false,direct_initialize=false;
     bool native_cloud=false,wps_conflict_keep_both=true,wps_delete=false,wps_cloud_on=false;
     bool preselect_explicit_fresh_wps=false;
@@ -677,6 +657,7 @@ struct Final{
     // New CloudSync workspace only; no implicit change on reconnect.
     std::optional<std::wstring> split_checksum_compatibility;
     std::wstring server_url,token,storage_config,restic_password,restic_label,root,state;
+    ::connection_security_ui::Settings server_security;
     bool remember_token=true,conflict_keep_both=true,delete_propagation=false,on_demand=false,mount_after=false,direct_initialize=false;
 };
 enum class ConnectResult{Connected,Starting,Reconnecting,Failed};
@@ -844,6 +825,7 @@ public:
     ToggleSwitch mount_toggle() const{return mountToggle_;}
     ToggleSwitch remember_toggle() const{return rememberToggle_;}
     TextBox server_url_box() const{return serverUrlBox_;}
+    CheckBox server_security_box(size_t i) const{return serverSecurityCard_&&i<serverSecurityCard_->controls.size()?serverSecurityCard_->controls[i]:CheckBox(nullptr);}
     PasswordBox token_box() const{return tokenBox_;}
     TextBox root_box() const{return rootBox_;}
     TextBox state_box() const{return stateBox_;}
@@ -902,6 +884,7 @@ public:
         mode_chosen_=initial.configured||initial.resume_wps||(initial.preselect_explicit_fresh_wps&&driver_mode_==Mode::Wps&&!initial.configured&&!initial.connected&&!initial.resume_wps&&initial.storage_config.empty());
         split_checksum_compatible_=false;split_checksum_rclone_=0;restic_compatible_=false;cloudsync_encrypt_=false;cloudsync_existing_=false;restic_initialize_=false;restic_compression_level_.reset();restic_confirm_.clear();cloudsync_password_.clear();cloudsync_confirm_.clear();fresh_storage_path_.clear();
         server_url_=initial.server_url;token_=initial.token;storage_config_=initial.storage_config;
+        server_security_=initial.server_security;
         config_intent_=default_config_intent(storage_config_);
         cloud_app_choice_=default_cloud_drive_app_choice(mode_);
         restic_password_=initial.restic_password;restic_label_=initial.restic_label;
@@ -1345,6 +1328,7 @@ private:
         conflictKeepBtn_=nullptr;conflictLatestBtn_=nullptr;deleteToggle_=nullptr;onDemandToggle_=nullptr;mountToggle_=nullptr;rememberToggle_=nullptr;
         directExistingBtn_=nullptr;directInitializeBtn_=nullptr;
         serverUrlBox_=nullptr;tokenBox_=nullptr;rootBox_=nullptr;stateBox_=nullptr;storagePathBox_=nullptr;resticPasswordBox_=nullptr;resticLabelBox_=nullptr;
+        serverSecurityCard_.reset();
         wizardSplitChecksum_=nullptr;wizardSplitHash_=nullptr;wizardResticCompatible_=nullptr;familyCloudBtn_=nullptr;familyResticBtn_=nullptr;cryptEnable_=nullptr;resticInitializeToggle_=nullptr;resticCompression_=nullptr;resticConfirmBox_=nullptr;cloudsyncPasswordBox_=nullptr;cloudsyncConfirmBox_=nullptr;
         conflictNote_=nullptr;deleteNote_=nullptr;onDemandNote_=nullptr;
         folderWarning_=nullptr;wpsPathPendingHint_=nullptr;reviewWarning_=nullptr;reviewDeletionValue_=nullptr;review_deletion_risky_=false;
@@ -1567,6 +1551,7 @@ private:
     void capture_controls(){
         if(serverUrlBox_)server_url_=trim_copy(std::wstring(serverUrlBox_.Text()));
         if(tokenBox_)token_=std::wstring(tokenBox_.Password());
+        if(serverSecurityCard_)server_security_=serverSecurityCard_->value();
         if(storagePathBox_&&mode_!=Mode::Wps)storage_config_=trim_copy(std::wstring(storagePathBox_.Text()));
         if(resticPasswordBox_)restic_password_=std::wstring(resticPasswordBox_.Password());
         if(resticConfirmBox_)restic_confirm_=std::wstring(resticConfirmBox_.Password());
@@ -2135,6 +2120,22 @@ private:
                     self->remember_token_=self->rememberToggle_.IsOn();
                 });
                 serverCardBody.Children().Append(rememberToggle_);
+                serverSecurityCard_=std::make_unique<connection_security_card_ui::Card>(::connection_security_ui::Transport::Http);
+                serverSecurityCard_->set(server_security_);
+                // Ignore delayed initialization events from obsolete rendered controls.
+                auto securityEdit=[weak=weak_from_this(),rendered](auto&&,auto&&){
+                    auto self=weak.lock();
+                    if(!self||!self->active_||self->render_generation_!=rendered||!self->serverSecurityCard_||self->testing_||self->connecting_||self->connected_)return;
+                    auto value=self->serverSecurityCard_->value();
+                    if(value==self->server_security_)return;
+                    self->server_security_=value;
+                    self->on_edit();
+                };
+                for(auto const& check:serverSecurityCard_->controls){
+                    check.IsEnabled(editable&&!connected_);
+                    check.Checked(securityEdit);check.Unchecked(securityEdit);
+                }
+                serverCardBody.Children().Append(serverSecurityCard_->panel);
                 serverCardBody.Children().Append(subdued(L"When remembered, the token is encrypted with Windows DPAPI for this Windows account. Tests sign in without changing any files.",13));
                 auto testRow=StackPanel();testRow.Orientation(Orientation::Horizontal);testRow.Spacing(10);
                 testBtn_=action_button(L"Test connection",L"WizardTestConnection");testBtn_.IsEnabled(!testing_&&!connecting_);
@@ -3094,6 +3095,8 @@ private:
             (split_checksum_rclone_==1?L"rclone SHA1 / OpenList SHA-256":L"rclone MD5 / OpenList SHA-256"):L"Off");
         if(mode_==Mode::Server){
             add_review_row(rows,L"Server URL",normalize_server_url(server_url_),false);
+            for(size_t i=0;i<server_security_.flags.size();++i)
+                add_review_row(rows,std::wstring(connection_security_card_ui::caption(::connection_security_ui::Transport::Http,i)),ui::tr(server_security_.flags[i]?L"On":L"Off"),false);
             add_review_row(rows,L"Access token",ui::tr(secret_effect(!token_.empty(),remember_token_)),false);
         }else if(mode_==Mode::Direct){
             add_review_row(rows,L"Storage type",describe_storage());
@@ -3176,7 +3179,11 @@ private:
         else add_review_row(rows,ui::chinese()?L"分块兼容校验":L"External split checksums",cloudsync_existing_?
             (ui::chinese()?L"保留现有设置":L"Preserve existing setting"):split_checksum_compatible_?
             (split_checksum_rclone_==1?L"rclone SHA1 / OpenList SHA-256":L"rclone MD5 / OpenList SHA-256"):L"Off");
-        if(mode_==Mode::Server)add_review_row(rows,L"Server URL",normalize_server_url(server_url_),false);
+        if(mode_==Mode::Server){
+            add_review_row(rows,L"Server URL",normalize_server_url(server_url_),false);
+            for(size_t i=0;i<server_security_.flags.size();++i)
+                add_review_row(rows,std::wstring(connection_security_card_ui::caption(::connection_security_ui::Transport::Http,i)),ui::tr(server_security_.flags[i]?L"On":L"Off"),false);
+        }
         else add_review_row(rows,L"Destination",describe_storage());
         add_review_row(rows,L"Local folder",local_folder_,false);
         add_review_row(rows,L"Conflicts",ui::tr(conflict_effect(mode_,conflict_keep_both_)));
@@ -3380,6 +3387,7 @@ private:
             }else final.split_checksum_compatibility=L"off";
         }
         final.server_url=normalize_server_url(server_url_);final.token=token_;final.storage_config=storage_config_;
+        final.server_security=server_security_;
         final.restic_password=restic_password_;final.restic_label=restic_label_;final.root=trim_copy(local_folder_);final.state=trim_copy(state_folder_);
         final.remember_token=remember_token_;final.conflict_keep_both=conflict_keep_both_;final.delete_propagation=delete_propagation_;
         final.direct_initialize=mode_==Mode::Direct&&direct_start_choice()==DirectStartChoice::InitializeEmpty;
@@ -3448,9 +3456,10 @@ private:
         active_test_=cancelToken;
         auto mode=mode_;
         auto serverUrl=server_url_,token=token_,config=storage_config_,password=restic_password_;
+        auto serverSecurity=server_security_;
         winrt::apartment_context ui;
         struct Runner:std::enable_shared_from_this<Runner>{
-            std::weak_ptr<WizardUi> weak;size_t testGen=0;Mode mode=Mode::Server;std::wstring serverUrl,token,config,password;winrt::apartment_context ui;std::function<void()> admit_profile;std::shared_ptr<ActiveTestCancel> cancelToken;
+            std::weak_ptr<WizardUi> weak;size_t testGen=0;Mode mode=Mode::Server;std::wstring serverUrl,token,config,password;::connection_security_ui::Settings serverSecurity;winrt::apartment_context ui;std::function<void()> admit_profile;std::shared_ptr<ActiveTestCancel> cancelToken;
             winrt::fire_and_forget run(){
                 auto keep=shared_from_this();
                 std::wstring message;bool ok=false;
@@ -3459,7 +3468,7 @@ private:
                     if(!admit_profile)throw std::runtime_error("Missing profile admission guard");admit_profile();
                     if(cancelToken&&cancelToken->is_canceled())throw std::runtime_error("Access test canceled");
                     if(mode==Mode::Server){
-                        auto result=probe_cloudsync_server(serverUrl,token);
+                        auto result=probe_cloudsync_server(serverUrl,token,serverSecurity);
                         ok=result.ok;
                         message=ui::tr(result.key);
                         if(!ok&&result.status!=0&&result.status!=401&&result.status!=403&&result.status!=404)message+=L" (HTTP "+std::to_wstring(result.status)+L")";
@@ -3501,7 +3510,7 @@ private:
             }
         };
         auto runner=std::make_shared<Runner>();
-        runner->weak=weak;runner->testGen=testGen;runner->mode=mode;runner->serverUrl=serverUrl;runner->token=token;runner->config=config;runner->password=password;
+        runner->weak=weak;runner->testGen=testGen;runner->mode=mode;runner->serverUrl=serverUrl;runner->serverSecurity=serverSecurity;runner->token=token;runner->config=config;runner->password=password;
         runner->ui=ui;runner->admit_profile=host_.admit_profile;runner->cancelToken=cancelToken;
         runner->run();
     }
@@ -3540,6 +3549,8 @@ private:
     ToggleSwitch deleteToggle_{nullptr},onDemandToggle_{nullptr},mountToggle_{nullptr},rememberToggle_{nullptr};
     TextBox serverUrlBox_{nullptr},rootBox_{nullptr},stateBox_{nullptr},storagePathBox_{nullptr},resticLabelBox_{nullptr};
     PasswordBox tokenBox_{nullptr},resticPasswordBox_{nullptr};
+    std::unique_ptr<connection_security_card_ui::Card> serverSecurityCard_;
+    ::connection_security_ui::Settings server_security_;
     Initial initial_;
     DirectStartChoice direct_choice_=DirectStartChoice::Unchosen;
     std::wstring direct_choice_config_,direct_choice_root_,direct_choice_state_;
