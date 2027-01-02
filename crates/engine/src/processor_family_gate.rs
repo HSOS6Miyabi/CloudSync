@@ -255,7 +255,18 @@ impl VerifiedProcessorFamily{
   let (seal,verified)=cloudsync_workspace_state::inspect_qualified_authority_scoped(&w.state,scope.as_ref(),|tx,seal|{
     ensure!(seal.schema_modules.get(MODULE)==Some(&VERSION),"family authority schema differs");
     match config.cloudsync_checksum_compatibility_seed {
-     None=>ensure!(seal.schema_modules.len()==1,"other state components prevent fresh-only qualification"),
+     None=>{
+      ensure!(seal.schema_modules.len()==1,"other state components prevent fresh-only qualification");
+      // A module registry is not by itself proof of a pristine schema. An
+      // interrupted or foreign writer may have left an unregistered table,
+      // view, trigger or index. No such object belongs to a sole family seal.
+      let mut q=tx.prepare("SELECT type,name,tbl_name FROM main.sqlite_schema ORDER BY name")?;
+      let objects=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+      let known=["processor_family_binding","schema_versions"].map(|name|("table".to_owned(),name.to_owned(),name.to_owned()));
+      ensure!(objects==known,"unexpected state schema objects prevent fresh-only qualification");
+      let rows:i64=tx.query_row("SELECT count(*) FROM processor_family_binding",[],|r|r.get(0))?;
+      ensure!(rows==1,"unexpected processor-family rows prevent fresh-only qualification");
+     },
      Some(seed)=>{
       #[cfg(windows)] {ensure!(seal.schema_modules.len()==2&&seal.schema_modules.get("processor_policy")==Some(&2),"nonpristine seeded family schema");crate::workspace_policy_binding::verify_pristine_fresh_checksum_policy(tx,w,config,seed)?;}
       #[cfg(not(windows))] {let _=seed;anyhow::bail!("checksum creation seed fresh proof unavailable")}

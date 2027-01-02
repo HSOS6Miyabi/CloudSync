@@ -54,18 +54,24 @@ pub fn backup_profile_inspect(config:&Config,password:&str)->Result<BackupProfil
 /// pending proof and publication. Never infer ownership of a legacy index.
 pub fn bind_backup_profile(root:&Path,state:&Path,config:&Config,password:&str,expected_repository:&str,revalidate:bool)->Result<BackupProfileIdentity>{
     require_restic_password(config,password)?;
-    bind_backup_workspace(Workspace::open(root,state)?,config,password,expected_repository,revalidate)
+    bind_backup_workspace(Workspace::open(root,state)?,None,config,password,expected_repository,revalidate)
 }
 pub fn bind_registered_backup_profile(route:RegisteredWorkspaceRoute,config:&Config,password:&str,expected_repository:&str,revalidate:bool)->Result<BackupProfileIdentity>{
-    bind_backup_workspace(route.open(config,password)?,config,password,expected_repository,revalidate)
+    let (w,family)=route.open_verified(config,password)?;
+    bind_backup_workspace(w,Some(family),config,password,expected_repository,revalidate)
 }
-fn bind_backup_workspace(w:Workspace,config:&Config,password:&str,expected_repository:&str,revalidate:bool)->Result<BackupProfileIdentity>{
+fn bind_backup_workspace(w:Workspace,family:Option<cloudsync_engine::processor_family_gate::VerifiedProcessorFamily>,config:&Config,password:&str,expected_repository:&str,revalidate:bool)->Result<BackupProfileIdentity>{
     ensure!(model::valid_hash(expected_repository),"expected authenticated repository identity required");
     let (scoped,destination)=freeze_backup_scope(config)?.context("TLS backup binding supports HTTPS WebDAV and FTPS only")?;
     w.verify()?;
     let ledger=BackupLedger::open(&w.state)?;
-    if !revalidate{ledger.require_fresh_state()?;}
-    else{let old=ledger.current()?.context("legacy backup trust is unbound; create a new profile without migrating old state")?;old.verify_destination(&destination)?;old.verify_repository(expected_repository)?;}
+    let fresh_seal=if !revalidate{
+        if let Some(family)=family.as_ref(){Some(ledger.registered_fresh_seal(&w,family,config)?)}
+        else{ledger.require_fresh_state()?;None}
+    }else{
+        let old=ledger.current()?.context("legacy backup trust is unbound; create a new profile without migrating old state")?;
+        old.verify_destination(&destination)?;old.verify_repository(expected_repository)?;None
+    };
     let store=scoped.open()?;store.check_disjoint(&w.root,&w.state)?;
     let (trust,_)=store.tls_trust_binding().context("TLS backup trust unavailable")?;
     let info=if revalidate{
@@ -77,12 +83,22 @@ fn bind_backup_workspace(w:Workspace,config:&Config,password:&str,expected_repos
         w.verify()?;
         ledger.commit_rotation_under_workspace_lock(pending,&verified)?;info
     }else{
-        let BackupDecision::Fresh(pending)=ledger.begin_verified_new_profile(&destination,trust)? else{anyhow::bail!("backup state already bound")};
+        let decision=if let Some(family)=family.as_ref(){
+            ledger.begin_verified_registered_profile(&w,family,config,&destination,trust)?
+        }else{ledger.begin_verified_new_profile(&destination,trust)?};
+        let BackupDecision::Fresh(pending)=decision else{anyhow::bail!("backup state already bound")};
         let info=authenticated_repository_info(&scoped,&store,password)?;
         let repository=&info.repository;
         ensure!(repository.as_str()==expected_repository,"backup repository identity changed");
         let verified=BackupVerified::from_authenticated_session(&destination,repository,trust)?;
         w.verify()?;
+        // Keep the exact pre-transport authority, no unknown neighbors or
+        // additional state components. Never publish trust after a changed
+        // owner/authority, even if the remote identity authenticated.
+        if let Some(family)=family.as_ref(){
+            ensure!(Some(ledger.registered_fresh_seal(&w,family,config)?)==fresh_seal,
+                "fresh backup authority changed before trust publication");
+        }else{ledger.require_fresh_state()?;}
         ledger.commit_fresh(pending,&verified)?;info
     };
     Ok(BackupProfileIdentity{repository:info.repository,destination,trust:trust.into(),version:info.version,compression:info.compression,repository_format:info.repository_format})
@@ -140,6 +156,88 @@ mod tests{
       ("username".into(),"fixture".into()),("password".into(),"synthetic".into()),
       ("tls_ca_file".into(),"synthetic-first-path".into())
     ]),credentials:Default::default()}}
+    // The test's authenticated-repository marker is synthetic, not a real
+    // TLS or remote repository. All registry, native workspace, SQLite and
+    // namespace qualification is the normal product implementation.
+    #[test]fn registered_fresh_backup_requires_exact_pristine_authority()->Result<()>{
+        use cloudsync_engine::workspaces::Registry;
+        let password="synthetic-restic-password";
+        let config=fixture();
+        for internal in [false,true]{
+            let t=tempfile::tempdir()?;let p=t.path().canonicalize()?;
+            let root=p.join("root");fs::create_dir(&root)?;
+            let state=if internal{root.join(".cloudsync-work").join("index")}else{p.join("state")};
+            let registry=Registry::owned_fixture(&t)?;
+            let route=|cfg:&Config,enroll|RegisteredWorkspaceRoute::preflight_in(registry.clone(),"restic-fresh-bind",&root,&state,cfg,password,false,enroll);
+            let(w,family)=route(&config,true)?.open_verified(&config,password)?;
+            assert!(family.was_fresh_enrollment());
+            let ledger=BackupLedger::open(&w.state)?;
+            let initial=ledger.registered_fresh_seal(&w,&family,&config)?;
+            let(_,destination)=freeze_backup_scope(&config)?.unwrap();
+            let marker=format!("cs-trust-v1:{}",model::digest(b"fixture TLS trust"));
+            assert!(ledger.require_fresh_state().is_err(),"legacy setup must not adopt family artifacts");
+            assert!(ledger.begin_verified_new_profile(&destination,&marker).is_err());
+            assert!(ledger.current()?.is_none());
+            let foreign=w.state.join("unknown-neighbor");
+            fs::OpenOptions::new().write(true).create_new(true).open(&foreign)?.write_all(b"retain foreign state")?;
+            assert!(ledger.registered_fresh_seal(&w,&family,&config).is_err());
+            assert!(ledger.begin_verified_registered_profile(&w,&family,&config,&destination,&marker).is_err());
+            assert_eq!(fs::read(&foreign)?,b"retain foreign state");
+            fs::remove_file(&foreign)?; // only this test's CREATE_NEW file
+            assert!(ledger.registered_fresh_seal(&w,&family,&config)?==initial);
+            let db=w.state.join("state.db");
+            {
+                let c=rusqlite::Connection::open(&db)?;
+                c.execute_batch("CREATE TABLE unknown_owned_fixture(value TEXT NOT NULL); INSERT INTO unknown_owned_fixture VALUES('retain');")?;
+            }
+            assert!(ledger.registered_fresh_seal(&w,&family,&config).is_err(),"unregistered schema objects are not fresh");
+            {
+                let c=rusqlite::Connection::open(&db)?;
+                let retained:String=c.query_row("SELECT value FROM unknown_owned_fixture",[],|r|r.get(0))?;
+                assert_eq!(retained,"retain");
+                c.execute_batch("DROP TABLE unknown_owned_fixture;")?; // only this test's own table
+            }
+            assert!(ledger.registered_fresh_seal(&w,&family,&config)?==initial);
+            let mut changed=config.clone();changed.options.insert("root".into(),"/different-fixture".into());
+            assert!(ledger.registered_fresh_seal(&w,&family,&changed).is_err());
+            let other=p.join("foreign-state");fs::create_dir(&other)?;
+            assert!(BackupLedger::open(&other)?.registered_fresh_seal(&w,&family,&config).is_err());
+            let BackupDecision::Fresh(pending)=ledger.begin_verified_registered_profile(&w,&family,&config,&destination,&marker)? else{panic!("fresh pending required")};
+            assert!(ledger.current()?.is_none());
+            drop(pending); // local admission test; do not manufacture a real authenticated session
+            drop(family);drop(w);
+            let(w,existing)=route(&config,false)?.open_verified(&config,password)?;
+            assert!(!existing.was_fresh_enrollment());
+            assert!(ledger.registered_fresh_seal(&w,&existing,&config).is_err());
+            assert!(ledger.begin_verified_registered_profile(&w,&existing,&config,&destination,&marker).is_err());
+            assert!(ledger.current()?.is_none());
+        }
+        Ok(())
+    }
+    #[test]fn registered_fresh_backup_reaches_real_transport_setup_but_never_binds_without_authentication()->Result<()>{
+        use cloudsync_engine::workspaces::Registry;
+        let t=tempfile::tempdir()?;let p=t.path().canonicalize()?;
+        let root=p.join("root");let state=p.join("state");fs::create_dir(&root)?;
+        let user_file=root.join("payload.bin");fs::write(&user_file,b"owner fixture payload")?;
+        let registry=Registry::owned_fixture(&t)?;
+        let mut config=fixture();
+        // Intentional absent fixture CA: the legitimate transport opener must
+        // be reached, but it fails BEFORE any socket or repository operation.
+        config.options.insert("tls_ca_file".into(),p.join("nonexistent-fixture-ca.pem").to_string_lossy().into_owned());
+        let password="synthetic-restic-password";
+        let route=RegisteredWorkspaceRoute::preflight_in(registry.clone(),"restic-transport-fixture",&root,&state,&config,password,false,true)?;
+        let expected=model::digest(b"synthetic expected repository, not an authenticated ID");
+        let error=bind_registered_backup_profile(route,&config,password,&expected,false).err().context("missing CA unexpectedly established trust")?;
+        let text=format!("{error:#}");
+        ensure!(text.contains("read CA certificate metadata"),"did not reach real TLS CA setup: {text}");
+        assert!(BackupLedger::open(&state)?.current()?.is_none());
+        assert_eq!(fs::read(user_file)?,b"owner fixture payload");
+        let route=RegisteredWorkspaceRoute::preflight_in(registry,"restic-transport-fixture",&root,&state,&config,password,false,false)?;
+        let error=bind_registered_backup_profile(route,&config,password,&expected,false).err().context("existing unbound owner became fresh")?;
+        ensure!(format!("{error:#}").contains("not a fresh enrollment receipt"),"existing-state denial must precede CA setup: {error:#}");
+        assert!(BackupLedger::open(&state)?.current()?.is_none());
+        Ok(())
+    }
     #[test]fn scope_keeps_same_account_but_rejects_unknown_and_different(){
         let a=fixture();let (_,orig)=freeze_backup_scope(&a).unwrap().unwrap();
         let mut b=a.clone();b.options.insert("tls_ca_file".into(),"synthetic-moved-path".into());b.options.insert("password".into(),"synthetic-new-password".into());
