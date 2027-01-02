@@ -40,6 +40,7 @@ fn fixture_open(state:&Path)->anyhow::Result<ManagedSession>{ManagedSession::ope
  "init-a"=>run(&a,Action::Init{workspace:r.join("workspace-a"),repository:r.join("repo"),compression:Compression::Zstd,content_crypt:true}).unwrap(),
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
+ "single-read-cleanup-unknown-b"=>fixture_open(&b).unwrap().fixture_failed_unpublished_cleanup_changed_original("cold.bin").unwrap(),
  "selected-explicit-missing-anchor-a"=>fixture_open(&a).unwrap().fixture_selected_explicit_missing_anchor_hold().unwrap(),
  "selected-ack-rollback-a"=>fixture_open(&a).unwrap().fixture_selected_ack_rollback().unwrap(),
  "active-user-confirm-roundtrip-a"=>fixture_open(&a).unwrap().fixture_active_user_confirmation_roundtrip().unwrap(),
@@ -195,13 +196,13 @@ fn fixture_open(state:&Path)->anyhow::Result<ManagedSession>{ManagedSession::ope
  },
  "profiled-sync-a"=>{let (report,counts)=super::managed_sync::with_sync_counts(||run(&a,Action::SyncOnce)).unwrap();serde_json::json!({"report":report,"counts":counts})},
  "sync-b"=>run(&b,Action::SyncOnce).unwrap(),
- "single-read-normal-b"|"single-read-before-b"|"single-read-write-b"|"single-read-after-b"|"single-read-replace-late-b"=>{
+ "single-read-normal-b"|"single-read-before-b"|"single-read-write-b"|"single-read-after-b"|"single-read-replace-late-b"|"single-read-preview-b"=>{
   use super::{FixtureMaterializeFault,FIXTURE_MATERIALIZE_FAULT};
   use crate::local_managed_repository::{fixture_reset_preview_access_counts,fixture_preview_access_counts,reset_preview_access_telemetry,preview_access_telemetry};
   let phase=match mode.as_str(){"single-read-before-b"=>Some(FixtureMaterializeFault::BeforeRead),"single-read-write-b"=>Some(FixtureMaterializeFault::DuringWrite),"single-read-after-b"=>Some(FixtureMaterializeFault::AfterVerifiedStage),_=>None};
   if let Some(phase)=phase{FIXTURE_MATERIALIZE_FAULT.with(|slot|{assert!(slot.borrow().is_none());slot.replace(Some(("cold.bin".into(),phase)));});}
   let session=fixture_open(&b).unwrap();fixture_reset_preview_access_counts();reset_preview_access_telemetry();
-  let report=if mode=="single-read-replace-late-b"{session.fixture_sync_history_move_phase("cold.bin","before-old").unwrap()}else{serde_json::to_value(session.sync_once().unwrap()).unwrap()};
+  let report=if mode=="single-read-replace-late-b"{session.fixture_sync_history_move_phase("cold.bin","before-old").unwrap()}else if mode=="single-read-preview-b"{session.execute(Action::SyncOnceWithPreviews).unwrap()}else{serde_json::to_value(session.sync_once().unwrap()).unwrap()};
   assert!(FIXTURE_MATERIALIZE_FAULT.with(|slot|slot.borrow_mut().take().is_none()),"fixture exact-path fault not consumed");
   let counts=fixture_preview_access_counts();let telemetry=preview_access_telemetry();serde_json::json!({"report":report,"original_attempts":counts.0,"successful_wire_bytes":telemetry.original_bytes_read})
  },
@@ -728,6 +729,10 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
 }
 
 fn own_inventory(dir:&Path)->Vec<(String,String)>{let mut out=vec![];for e in fs::read_dir(dir).unwrap(){let e=e.unwrap();let p=e.path();if p.is_dir(){out.extend(own_inventory(&p));}else{out.push((p.to_string_lossy().into_owned(),blake3::hash(&fs::read(p).unwrap()).to_hex().to_string()));}}out.sort();out}
+// Preview publication has its own pack namespace. A content failure must not
+// mutate content objects/catalog/proposals even when an explicit preview pass
+// legitimately changes preview metadata for independently readable siblings.
+fn content_inventory(repo:&Path)->Vec<(String,String)>{let mut out=vec![];for name in ["logical","catalog-generations","proposals"]{out.extend(own_inventory(&repo.join(name)));}out.sort();out}
 #[test]fn a_file_the_repository_cannot_give_out_is_named_and_changes_nothing(){
  let r=fixture_root(true);worker(&r,"init-a");let (wa,wb)=(r.join("workspace-a"),r.join("workspace-b"));let objects=r.join("repo/logical");
  let fresh=|before:&[(String,String)]|{let mut new:Vec<_>=own_inventory(&objects).into_iter().filter(|x|!before.contains(x)).map(|x|PathBuf::from(x.0)).collect();
@@ -748,10 +753,34 @@ fn own_inventory(dir:&Path)->Vec<(String,String)>{let mut out=vec![];for e in fs
  // A newer version that cannot be read leaves the local file, and neither its
  // later absence nor another pass reaches the repository.
  let before=own_inventory(&objects);write_owned(wa.join("lost.txt"),bytes("second version",64*1024+1)).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
- damage(&fresh(&before));let repo=own_inventory(&r.join("repo"));
- let counted=worker(&r,"single-read-normal-b");assert_eq!(counted["original_attempts"],1,"corrupt replacement must not be reread for classification");let pass=&counted["report"];assert_eq!(unreadable(pass),["lost.txt"]);assert_eq!(pass["deferred"],serde_json::json!([]));assert_eq!(fs::read(wb.join("lost.txt")).unwrap(),first);
+ damage(&fresh(&before));let mut repo=own_inventory(&r.join("repo"));let content=content_inventory(&r.join("repo"));
+ let old_id=managed_local_security::identity(&wb.join("lost.txt"),false).unwrap();
+ for mode in ["single-read-normal-b","single-read-preview-b","single-read-normal-b"]{
+  let counted=worker(&r,mode);if mode=="single-read-normal-b"{assert_eq!(counted["original_attempts"],1,"corrupt replacement must not be reread for classification")}
+  let pass=&counted["report"];assert_eq!(unreadable(pass),["lost.txt"],"{mode}: bad version still unreadable");assert_eq!(pass["deferred"],serde_json::json!([]));assert_eq!(pass["conflicts"],serde_json::json!([]));assert_eq!(fs::read(wb.join("lost.txt")).unwrap(),first);assert_eq!(managed_local_security::identity(&wb.join("lost.txt"),false).unwrap(),old_id);
+  let index=wb.join(".cloudsync-managed-state");let sql=rusqlite::Connection::open_with_flags(index.join("index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();assert_eq!(sql.query_row("SELECT COUNT(*) FROM pending",[],|r|r.get::<_,i64>(0)).unwrap(),0);assert_eq!(fs::read_dir(index.join("history")).unwrap().count(),0);assert!(!fs::read_dir(&wb).unwrap().any(|e|{let n=e.unwrap().file_name();let n=n.to_string_lossy();n.starts_with(".cloudsync-managed-stage-")||n.starts_with(".cloudsync-managed-quarantine-")}));assert_eq!(content_inventory(&r.join("repo")),content);if mode=="single-read-preview-b"{repo=own_inventory(&r.join("repo"));}else{assert_eq!(own_inventory(&r.join("repo")),repo);}
+ }
  fs::remove_file(wb.join("lost.txt")).unwrap();let pass=worker(&r,"sync-b");assert_eq!(pass["uploaded"],0);assert_eq!(own_inventory(&r.join("repo")),repo);
  assert!(worker(&r,"list-a")["files"].as_array().unwrap().iter().any(|f|f["path"]=="lost.txt"));
+}
+
+#[test]
+fn managed_failed_replacement_retries_then_recovers_without_false_conflict(){
+ let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/cold.bin");let b=r.join("workspace-b/cold.bin");
+ let old=bytes("first retained generation",262144);let new=bytes("second generation to repair",262145);write_owned(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);let id=managed_local_security::identity(&b,false).unwrap();let acl=managed_local_security::acl_fingerprint(&b).unwrap();
+ let objects=r.join("repo/logical");let before=own_inventory(&objects);write_owned(&a,&new).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);let mut recent:Vec<_>=own_inventory(&objects).into_iter().filter(|x|!before.contains(x)).map(|x|PathBuf::from(x.0)).collect();recent.sort_by_key(|p|std::cmp::Reverse(fs::metadata(p).unwrap().len()));let object=recent.remove(0);let good=fs::read(&object).unwrap();let mut bad=good.clone();let at=bad.len()/2;bad[at]^=1;fs::write(&object,bad).unwrap();let mut repository=own_inventory(&r.join("repo"));let content=content_inventory(&r.join("repo"));
+ for mode in ["single-read-normal-b","single-read-preview-b","single-read-normal-b"]{
+  let v=worker(&r,mode);if mode=="single-read-normal-b"{assert_eq!(v["original_attempts"],1)}let report=&v["report"];assert!(report["unreadable"].as_object().unwrap().contains_key("cold.bin"));assert_eq!(report["conflicts"],serde_json::json!([]));assert_eq!(report["local_updates"],0);assert_eq!(managed_local_security::identity(&b,false).unwrap(),id);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);assert_eq!(fs::read(&b).unwrap(),old);assert_eq!(content_inventory(&r.join("repo")),content);if mode=="single-read-preview-b"{repository=own_inventory(&r.join("repo"));}else{assert_eq!(own_inventory(&r.join("repo")),repository);}
+  let index=b.parent().unwrap().join(".cloudsync-managed-state");let sql=rusqlite::Connection::open_with_flags(index.join("index.sqlite"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();assert_eq!(sql.query_row("SELECT COUNT(*) FROM pending",[],|r|r.get::<_,i64>(0)).unwrap(),0);assert_eq!(fs::read_dir(index.join("history")).unwrap().count(),0);assert!(!fs::read_dir(b.parent().unwrap()).unwrap().any(|e|{let n=e.unwrap().file_name();let n=n.to_string_lossy();n.starts_with(".cloudsync-managed-stage-")||n.starts_with(".cloudsync-managed-quarantine-")}));
+ }
+ fs::write(&object,good).unwrap();let repaired=worker(&r,"single-read-normal-b");assert_eq!(repaired["original_attempts"],1);assert_eq!(repaired["report"]["local_updates"],1);assert_eq!(repaired["report"]["unreadable"],serde_json::json!({}));assert_eq!(fs::read(&b).unwrap(),new);let history=b.parent().unwrap().join(".cloudsync-managed-state/history");let archive=fs::read_dir(history).unwrap().map(|e|e.unwrap().path()).find(|p|managed_local_security::identity(p,false).is_ok_and(|x|x==id)).expect("exact old native history object");assert_eq!(managed_local_security::identity(&archive,false).unwrap(),id);assert_eq!(fs::read(&archive).unwrap(),old);
+ println!("MANAGED_UNPUBLISHED_RETRY_REAL ordinary/preview/ordinary unreadable; repaired exact old generation archived id={id}");
+}
+#[test]
+fn managed_failed_write_does_not_abort_changed_original_or_unknown_restart_stage(){
+ let r=fixture_root(true);worker(&r,"init-a");let a=r.join("workspace-a/cold.bin");let b=r.join("workspace-b/cold.bin");let old=bytes("old fixture",128*1024);write_owned(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);write_owned(&a,bytes("new fixture",129*1024)).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+ let v=worker(&r,"single-read-cleanup-unknown-b");assert_eq!(v["retained"],true);let stage=PathBuf::from(v["stage"].as_str().unwrap());let original=fs::read(&b).unwrap();assert!(original.ends_with(b"external fixture edit"));let partial=fs::read(&stage).unwrap();assert_eq!(partial,b"owned test-only incomplete candidate");
+ let after=worker(&r,"single-read-normal-b");assert_eq!(after["report"]["local_updates"],0);assert_eq!(after["report"]["conflicts"],serde_json::json!(["cold.bin"]));assert_eq!(after["original_attempts"],0,"unknown restart must not replay repository content");assert_eq!(managed_local_security::identity(&stage,false).unwrap(),v["stage_id"].as_str().unwrap());assert_eq!(fs::read(&stage).unwrap(),partial);assert_eq!(managed_local_security::identity(&b,false).unwrap(),v["original_id"].as_str().unwrap());assert_eq!(fs::read(&b).unwrap(),original);
 }
 
 #[test]

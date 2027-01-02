@@ -158,6 +158,8 @@
   fn save_pending(&self,r:&Pending)->Result<()>{ensure!(opaque(&r.op)&&opaque(&r.remote_id)&&valid_path(&r.path)&&!reserved(&r.path),"invalid managed pending operation");let body=serde_json::to_string(r)?;ensure!(body.len()<=16*1024,"pending metadata size");self.db.execute("INSERT INTO pending VALUES(?1,?2)",params![key(&r.path),body])?;Ok(())}
   fn update_pending(&self,old:&Pending,new:&Pending)->Result<()>{let n=self.db.execute("UPDATE pending SET body=?2 WHERE k=?1 AND body=?3",params![key(&old.path),serde_json::to_string(new)?,serde_json::to_string(old)?])?;ensure!(n==1,"pending changed");Ok(())}
   fn clear_pending(&self,path:&str)->Result<()>{self.db.execute("DELETE FROM pending WHERE k=?1",[key(path)])?;Ok(())}
+  fn require_pending_exact(&self,r:&Pending)->Result<()>{let body=serde_json::to_string(r)?;let present:Option<String>=self.db.query_row("SELECT body FROM pending WHERE k=?1",[key(&r.path)],|row|row.get(0)).optional()?;ensure!(present.as_deref()==Some(body.as_str()),"unpublished pending row changed");Ok(())}
+  fn clear_pending_exact(&self,r:&Pending)->Result<()>{let n=self.db.execute("DELETE FROM pending WHERE k=?1 AND body=?2",params![key(&r.path),serde_json::to_string(r)?])?;ensure!(n==1,"unpublished pending row changed before cleanup acknowledgement");Ok(())}
   fn pendings(&self)->Result<Vec<Pending>>{read_pending_rows(&self.db)}
   fn save_upload(&self,r:&Upload)->Result<()>{validate_upload(r)?;self.db.execute("INSERT INTO upload_outbox VALUES(?1,?2,'pending')",params![key(&r.path),serde_json::to_string(r)?])?;Ok(())}
   fn update_upload(&self,old:&Upload,new:&Upload)->Result<()>{validate_upload(new)?;let n=self.db.execute("UPDATE upload_outbox SET body=?2 WHERE k=?1 AND body=?3 AND status='pending'",params![key(&old.path),serde_json::to_string(new)?,serde_json::to_string(old)?])?;ensure!(n==1,"upload changed before recipe re-freeze");Ok(())}
@@ -564,6 +566,35 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(missing(&stage)&&missing(&quarantine),"rollback cleanup unconfirmed");
    db.clear_pending(&r.path)?;Ok(true)
   }
+  /// Only the immediate live, known write failure before any old-name move.
+  /// The exclusive CREATE_NEW stage handle is still ours; unlike recovery,
+  /// we know no destructive rename was dispatched. Never use this to discard
+  /// an incomplete stage reopened from an old/unknown operation.
+  fn abort_live_unpublished_write(&self,db:&mut IndexDb,r:&Pending,original:&cloudsync_base::upload_source::StableUploadSource,next:std::fs::File)->Result<()>{
+   let(a,h)=Self::history_plan(r,db)?;
+   ensure!(h.phase==HistoryMovePhase::Planned,"unpublished abort phase changed");
+   db.require_pending_exact(r)?;
+   let(dest,stage,quarantine)=self.inherited_paths(db,r)?;let archive=db.archive(r);
+   let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+   db.check_history_dirs()?;ensure!(missing(&archive)&&missing(&quarantine),"unpublished abort namespace not clean");
+   original.verify_unchanged()?;
+   let old=original.open_reader()?;let parents=self.ack_parent(r,&dest)?;
+   let _parent=Self::history_parent(&dest,&a.parent_id,&h.workspace_parent_acl)?;
+   parents.verify_leaf(&dest,&old)?;parents.verify_leaf(&stage,&next)?;
+   ensure!(security::locked_id(&old)?==a.original_id&&security::full_file_identity_handle(&old)?==h.old_full_id&&security::acl_fingerprint_handle(&old)?==a.fingerprint,"unpublished abort original identity or ACL changed");
+   // No payload hash of the incomplete stage: that is deliberately not a
+   // valid new version. The exclusive live handle and exact persisted owner
+   // tuple are the authority for disposal, never its name or length alone.
+   ensure!(security::locked_id(&next)?==a.stage_id.as_deref().context("unpublished stage id")?&&security::full_file_identity_handle(&next)?==h.stage_full_id.as_deref().context("unpublished native stage id")?&&security::acl_fingerprint_handle(&next)?==a.fingerprint,"unpublished stage identity or ACL changed");
+   original.verify_unchanged()?;db.require_pending_exact(r)?;self.authority.work_ok()?;db.check_history_dirs()?;
+   ensure!(missing(&archive)&&missing(&quarantine),"unpublished abort namespace changed");
+   parents.verify_leaf(&stage,&next)?;security::delete_locked(&next)?;drop(next);
+   ensure!(missing(&stage)&&missing(&archive)&&missing(&quarantine),"unpublished abort cleanup unconfirmed");
+   parents.verify_leaf(&dest,&old)?;original.verify_unchanged()?;self.authority.work_ok()?;db.check_history_dirs()?;
+   // No baseline update, history mutation or publication acknowledgment.
+   // If this compare-and-delete fails the pending proof stays HOLD.
+   db.clear_pending_exact(r)?;Ok(())
+  }
   fn remote_replace_from(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str,stop_after_move:bool,write_next:impl FnOnce(&mut std::fs::File)->Result<()>)->Result<bool>{
    let dest=workspace_target(&self.authority,path,false)?;
    let stable=cloudsync_base::upload_source::StableUploadSource::open(&dest)?;
@@ -594,7 +625,16 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    if security::acl_fingerprint_handle(&next)?!=a.fingerprint{security::delete_locked(&next)?;drop(next);db.clear_pending(path)?;return Ok(false)}
    a.stage_id=Some(security::locked_id(&next)?);a.history_move.as_mut().unwrap().stage_full_id=Some(security::full_file_identity_handle(&next)?);
    db.update_pending(&prior,&r)?;
-   drop(original);drop(stable);write_next(&mut next)?;next.sync_all()?;
+   drop(original);
+   // Keep only the original attribute/share-all witness across the read, not
+   // the destructive handle/fence. Its native/USN check costs no second hash.
+   if let Err(first)=write_next(&mut next).and_then(|()|{next.sync_all()?;Ok(())}){
+    return match self.abort_live_unpublished_write(db,&r,&stable,next){
+     Ok(())=>Err(first),
+     Err(cleanup)=>Err(first.context(format!("unpublished owned candidate cleanup unconfirmed; pending retained: {cleanup:#}"))),
+    }
+   }
+   drop(stable);
    let(a,h)=Self::history_plan(&r,db)?;
    Self::history_check(&mut next,a.stage_id.as_deref().context("stage id")?,h.stage_full_id.as_deref().context("stage native id")?,&a.fingerprint,&r.after)?;
    let stable=cloudsync_base::upload_source::StableUploadSource::open(&dest)?;
@@ -1285,6 +1325,23 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    Ok(serde_json::json!({"before":before,"expected_id":expected_id,"candidate_id":candidate_id}))
   }
   pub fn fixture_recover_pending_only(&self)->Result<()>{let mut db=IndexDb::open(self)?;let pendings=db.pendings()?;ensure!(pendings.len()==1,"fixture needs one pending");ensure!(self.recover_pending(&mut db,&pendings[0])?,"fixture recovery failed");Ok(())}
+  #[cfg(test)]
+  pub(super) fn fixture_failed_unpublished_cleanup_changed_original(&self,path:&str)->Result<serde_json::Value>{
+   let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;let c=self.sync_catalog()?;let remote=c.file_by_path(path).context("fixture remote")?;let new=remote_identity(&remote);let dest=workspace_target(&self.authority,path,false)?;
+   let original_id=security::identity(&dest,false)?;
+   let result=self.remote_replace_from(&mut db,path,&old,&new,&remote.id,false,|stage|{
+    stage.write_all(b"owned test-only incomplete candidate")?;
+    use std::os::windows::fs::OpenOptionsExt;
+    // A real compatible external edit is allowed while the original attribute
+    // witness is held; afterwards its exact unchanged predicate must fail.
+    let mut writer=fs::OpenOptions::new().append(true).share_mode(7).open(&dest)?;writer.write_all(b"external fixture edit")?;writer.sync_all()?;drop(writer);
+    Err(anyhow::anyhow!("fixture known repository read failure").context(CurrentReadFailure::RepositoryContent))
+   });
+   let error=result.err().context("fixture changed original falsely published")?;ensure!(error.downcast_ref::<CurrentReadFailure>()==Some(&CurrentReadFailure::RepositoryContent)&&format!("{error:#}").contains("cleanup unconfirmed"),"fixture did not preserve original typed error and cleanup HOLD: {error:#}");
+   let pendings=db.pendings()?;ensure!(pendings.len()==1,"fixture lost exact pending proof");let pending=&pendings[0];let(a,h)=Self::history_plan(pending,&db)?;let(_,stage,quarantine)=self.inherited_paths(&db,pending)?;
+   ensure!(h.phase==HistoryMovePhase::Planned&&security::identity(&dest,false)?==original_id&&security::identity(&stage,false)?==a.stage_id.as_deref().context("fixture stage ID")?&&fs::read(&stage)?==b"owned test-only incomplete candidate"&&!quarantine.exists()&&!db.archive(pending).exists(),"fixture foreign/unknown state lost");
+   Ok(serde_json::json!({"pending":true,"stage":stage,"stage_id":a.stage_id,"original_id":original_id,"retained":true}))
+  }
   pub fn fixture_interrupt_inherited_update(&self,path:&str)->Result<()>{
    let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;
    let c=self.sync_catalog()?;let f=c.file_by_path(path).context("fixture remote")?;let new=remote_identity(&f);ensure!(old!=new,"fixture update required");
