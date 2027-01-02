@@ -950,6 +950,48 @@ pub(crate) fn call_policy(observation:&OwnerControlObservation,command:PolicyEdi
 #[cfg(test)]
 mod tests{
  use super::*;
+ /// Shared policy/token semantics only: these synthetic receipts are not
+ /// Google Drive qualification. The real provider loopback negative separately
+ /// proves actual advertised-only native capability cannot dispatch.
+ #[test]
+ fn recycle_old_origin_repreview_is_required_after_policy_or_workspace_change()->Result<()>{
+  use cloudsync_base::{remote_recycle as r,remote_history as h};
+  let native=r::RecycledGroupOrigin::Native;
+  let make=|scope:[u8;32],owner:[u8;32],n:u8|r::RecycledGroupRecord{
+   group_op:format!("{n:032x}"),origin:native,confirmed_unix_ms:1000,
+   plan:h::HistoryDeleteGroup{scope,owner,logical_id:[n;32],inventory_sequence:1,kind:h::GroupDeleteKind::Recycle,
+    members:vec![h::HistoryGroupMember::Current(h::CurrentFileVersion{logical_id:[n;32],relative:"same.txt".into(),object_id:format!("source-{n}"),object_version:"v1".into(),stored_bytes:Some(10)})]},
+   receipts:vec![h::HistoryGroupReceipt{action:h::HistoryGroupAction::Recycle,source_id:format!("source-{n}"),source_version:"v1".into(),
+    location:h::HistoryGroupLocation::Recycled{locator:format!("native-trash-{n}"),object_id:format!("trash-{n}"),object_version:"v2".into()},proof:[8;32]}],
+  };
+  let scope_a=[1;32];let scope_b=[2;32];let owner_a=[3;32];let owner_b=[4;32];
+  let a=r::RecycleGroupInventory::from_complete_observation(scope_a,owner_a,1,native,vec![make(scope_a,owner_a,5)],true)?;
+  let b=r::RecycleGroupInventory::from_complete_observation(scope_b,owner_b,1,native,vec![make(scope_b,owner_b,6)],true)?;
+  let ad=r::RecycleAdvertisement{native_presence:r::NativeRecyclePresence::Present,operations:r::RecycleOperations::all(r::RecycleOpEvidence::Advertised)};
+  let scoped=|scope|r::ScopedRecycleCapabilities{scope,native_presence:ad.native_presence,operations:r::RecycleOperations::all(r::RecycleOpEvidence::Qualified),native_permanent_bypass:r::RecycleOpEvidence::Unknown};
+  let owned=|scope|r::ScopedOwnedRecycleCapabilities{scope,operations:r::RecycleOperations::all(r::RecycleOpEvidence::Qualified)};
+  let policy=|strategy|RecyclePolicyInput{recycle_enabled:Some(true),recycle_strategy:strategy,recycle_retention:r::RecycleRetention::default(),recycle_delete_delay_seconds:4};
+  let cmd=|generation,request|PolicyEditCommand{expected_control_generation:generation,expected_revision:1,expected_split_revision:0,target:None,edit:PolicyEditWire::Recycle{request}};
+  let original=RecycleOwnerInventory::from_actual_owner(scope_a,owner_a,(1,1,0),native,policy(r::RecycleStrategy::NativeProvider),ad,Some(scoped(scope_a)),None,r::RecycleViewOrigin::NativeScopedInventory,&a)?;
+  let preview=original.preview_purge(&cmd(1,RecycleEditWire::PreviewEmpty{origin:native}))?;
+  assert_eq!(preview.deletion_preview.groups,1);
+  let confirm=|generation,token:String|cmd(generation,RecycleEditWire::Empty{origin:native,preview_token:token,confirm_irreversible:true});
+  let switched=RecycleOwnerInventory::from_actual_owner(scope_a,owner_a,(2,1,0),native,policy(r::RecycleStrategy::MoveToOwnedTrash),ad,Some(scoped(scope_a)),Some(owned(scope_a)),r::RecycleViewOrigin::NativeScopedInventory,&a)?;
+  assert!(switched.confirmed_purge(&confirm(1,preview.preview_token.clone())).is_err());
+  assert!(switched.confirmed_purge(&confirm(2,preview.preview_token.clone())).is_err());
+  let other=RecycleOwnerInventory::from_actual_owner(scope_b,owner_b,(2,1,0),native,policy(r::RecycleStrategy::MoveToOwnedTrash),ad,Some(scoped(scope_b)),Some(owned(scope_b)),r::RecycleViewOrigin::NativeScopedInventory,&b)?;
+  assert!(other.confirmed_purge(&confirm(2,preview.preview_token)).is_err());
+  let fresh=switched.preview_purge(&cmd(2,RecycleEditWire::PreviewEmpty{origin:native}))?;
+  let exact=switched.confirmed_purge(&confirm(2,fresh.preview_token.clone()))?;
+  assert_eq!(exact.len(),1);assert_eq!(exact[0].group_op,a.records()[0].group_op);
+  assert!(other.confirmed_purge(&confirm(2,fresh.preview_token)).is_err());
+  assert_eq!(b.records().len(),1);
+  // Without independent actual scope evidence the provider's advertisement
+  // cannot create this envelope, even with valid-looking retained metadata.
+  assert!(RecycleOwnerInventory::from_actual_owner(scope_a,owner_a,(2,1,0),native,policy(r::RecycleStrategy::MoveToOwnedTrash),ad,None,None,r::RecycleViewOrigin::NativeScopedInventory,&a).is_err());
+  Ok(())
+ }
+
  #[test]
  fn management_preview_requires_exact_native_warning_and_one_use_probe_scope()->Result<()>{
   let change=ManagementPolicyChange::History{enabled:true,max_versions:Some(5)};
