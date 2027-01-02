@@ -767,11 +767,30 @@ impl Preprocessor {
         Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
     }
 
+    /// Only an unambiguous fresh WebDAV single-object crypt recipe with known
+    /// logical length can stream directly into a single WebDAV stage PUT
+    /// (`Content-Length: encrypted_size(len)`, `If-None-Match: *`) + readback +
+    /// durable intent + `MOVE Overwrite: F` without any local temp file.
+    pub(super) fn webdav_fresh_crypt_ingress_target(&self,store:&Store,full_path:&str)->Result<Option<String>>{
+        if !store.direct_webdav_supported()||!self.active()||
+            crate::links::strm_logical_name(full_path).is_some()||
+            self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
+            self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
+        let rel=self.rel_path(full_path);
+        let eff=self.effective_for_rel(rel);
+        if rel.is_empty()||!eff.encrypt||eff.compress!=CompressModeV2::Off{return Ok(None)}
+        self.require_crypt()?;
+        ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
+            "fresh WebDAV crypt ingress destination occupied; existing objects preserved");
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,None)?;
+        Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
+    }
+
     /// An orphan rclone metadata or compression object may not currently
     /// resolve as a logical file. Publishing `.bin` next to it could make
     /// that foreign representation resolve as our new file. Preserve it and
     /// refuse the fresh admission, even if the orphan is incomplete.
-    #[cfg(windows)]
     fn reject_fresh_crypt_pair_aliases(&self,store:&Store,parent:&str,leaf:&str,allowed:Option<&str>)->Result<()>{
         let meta=join_child(parent,&format!("{leaf}.json"));
         ensure!(raw_stat(store,&meta)?.is_none(),"fresh crypt ingress conflicts with existing pair metadata");
@@ -796,7 +815,6 @@ impl Preprocessor {
     /// namespace changes after the final check cannot be excluded by Serve's
     /// own publication mutex. An ambiguous result is an error, not authority
     /// to undo/overwrite a positively published native generation.
-    #[cfg(windows)]
     pub(super) fn verify_fresh_crypt_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64)->Result<()> {
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
         self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,Some(target))?;
@@ -805,7 +823,6 @@ impl Preprocessor {
             "published crypt object no longer resolves as the exact single physical target; preserve generation");
         Ok(())
     }
-    #[cfg(windows)]
     pub(super) fn encode_fresh_crypt_ingress<R:Read,W:Write>(&self,input:R,output:W)->Result<u64>{
         self.require_crypt()?.encrypt(input,output)
     }

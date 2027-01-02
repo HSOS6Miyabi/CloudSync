@@ -24,6 +24,7 @@ pub struct Transfers {
     pub parts: super::parts::Journal,
     #[cfg(windows)]
     pub raw_ingress: Option<Arc<crate::local_ingress_journal::RawJournal>>,
+    pub webdav_ingress: Option<Arc<super::webdav_ingress_journal::WebdavMoveJournal>>,
     pub preprocess: Arc<super::preprocess::Preprocessor>,
 }
 // The request can stay open for hours. Check its original conditions again
@@ -153,8 +154,8 @@ impl Pipe {
             drop(self.done)
         }
         let result = self.worker.await?;
-        ensure!(valid, "upload integrity check failed");
         let stat = result?;
+        ensure!(valid, "upload integrity check failed");
         ensure!(stat.size == self.len, "published length differs");
         Ok((stat, digest))
     }
@@ -339,6 +340,19 @@ async fn write(
         let target=db.call(move|s|pp.local_fresh_crypt_ingress_target(s,&logical)).await?;
         if let Some(target)=target{
             return write_fresh_local_crypt(db,p,target,rx,commit,len,rule).await;
+        }
+    }
+    if !raw_route && new {
+        if let Some(plain_len) = len {
+            let caps = db.0.upload_capabilities();
+            if db.0.direct_webdav_supported() && caps.can_stream_one_shot_crypt(Some(plain_len)).is_ok() {
+                let pp = db.3.preprocess.clone();
+                let logical = p.clone();
+                let target = db.call(move |s| pp.webdav_fresh_crypt_ingress_target(s, &logical)).await?;
+                if let Some(target) = target {
+                    return write_fresh_webdav_crypt(db, p, target, rx, commit, plain_len, rule).await;
+                }
+            }
         }
     }
     if !raw_route {
@@ -549,12 +563,23 @@ async fn write(
     }
 }
 
+/// Explicit capability gate for conditional/no-clobber Serve publications.
+/// Providers whose conditional create/replace/receipt cannot be proved on the
+/// wire (such as FTP/SFTP) return explicit `HOLD` rather than faking rename success.
+#[allow(dead_code)]
+pub(super) fn check_conditional_publish_capability(store: &Store, rule: &Publication) -> Result<()> {
+    let caps = store.upload_capabilities();
+    match rule {
+        Publication::Replace => Ok(()),
+        Publication::Create => caps.require_conditional_create().map_err(|r| anyhow::anyhow!("conditional create HOLD ({}): {r}", caps.provider)),
+        Publication::Conditional(_) => caps.require_conditional_replace().map_err(|r| anyhow::anyhow!("conditional replace HOLD ({}): {r}", caps.provider)),
+    }
+}
+
 /// A counted one-shot input. The HTTP Pipe already checks its own checksum
 /// contract; do not calculate a second logical digest here. The shared native
 /// stage measures the wire digest and performs its independent disk readback.
-#[cfg(windows)]
 struct CryptIngressInput<R>{reader:R,expected:Option<u64>,received:u64}
-#[cfg(windows)]
 impl<R:std::io::Read> std::io::Read for CryptIngressInput<R>{
     fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{
         let n=self.reader.read(b)?;
@@ -562,6 +587,113 @@ impl<R:std::io::Read> std::io::Read for CryptIngressInput<R>{
         if self.expected.is_some_and(|v|self.received>v){return Err(std::io::Error::other("excess upload data"))}
         Ok(n)
     }
+}
+
+struct SyncDuplexWriter {
+    tx: DuplexStream,
+    written: u64,
+}
+impl std::io::Write for SyncDuplexWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        cloudsync_transfer_io::wait(self.tx.write_all(buf))?;
+        self.written = self
+            .written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("encoded wire extent overflow"))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        cloudsync_transfer_io::wait(self.tx.flush())
+    }
+}
+
+/// Single-pass, zero-local-spool known-length crypt-only fresh create for
+/// qualified WebDAV backends (OUT-22). Streams encrypted chunks directly to a
+/// unique WebDAV stage PUT (`Content-Length`, `If-None-Match: *`), verifies
+/// independent stage readback, durably arms `serve_webdav_move_v1` BEFORE
+/// dispatching `MOVE Overwrite: F`, and commits only after final target readback.
+async fn write_fresh_webdav_crypt(
+    db: Backend,
+    p: String,
+    target: String,
+    rx: DuplexStream,
+    commit: oneshot::Receiver<()>,
+    plain_len: u64,
+    rule: Publication,
+) -> Result<Stat> {
+    ensure!(rule.new_only(), "only a fresh crypt create may use this WebDAV route");
+    check_conditional_publish_capability(db.0.as_ref(), &rule)?;
+    let journal = db
+        .3
+        .webdav_ingress
+        .clone()
+        .context("qualified durable WebDAV MOVE journal unavailable")?;
+    journal.gate(&target)?;
+    let wire_len = wps365_sdk::transform::RcloneCrypt::encrypted_size(plain_len);
+    let (enc_tx, enc_rx) = tokio::io::duplex(BLOCK);
+    let pp_enc = db.3.preprocess.clone();
+    let encoder = crate::transfer::dispatch::spawn(move || {
+        let mut source = CryptIngressInput {
+            reader: crate::transfer::dispatch::Input(rx),
+            expected: Some(plain_len),
+            received: 0,
+        };
+        let mut sink = SyncDuplexWriter {
+            tx: enc_tx,
+            written: 0,
+        };
+        let encoded = pp_enc.encode_fresh_crypt_ingress(&mut source, &mut sink)?;
+        cloudsync_transfer_io::wait(sink.tx.shutdown())?;
+        ensure!(source.received == plain_len, "incomplete upload");
+        ensure!(
+            encoded == wire_len && sink.written == wire_len,
+            "encrypted WebDAV ingress extent differs"
+        );
+        Ok::<_, anyhow::Error>(encoded)
+    });
+    let wire_stream = ReaderStream::with_capacity(enc_rx, BLOCK);
+    let store = db.0.clone();
+    let stage_target = target.clone();
+    let stage_fut = async move { store.serve_webdav_stage_stream(&stage_target, wire_len, wire_stream).await };
+    let (enc_res, stage_res) = tokio::join!(encoder, stage_fut);
+    let (stage_path, wire_digest) = stage_res?;
+    enc_res??;
+    // EOF and even a complete staged PUT alone never authorize MOVE publication.
+    commit.await?;
+    let expected = cloudsync_base::ordinary_file::Identity {
+        size: wire_len,
+        digest: wire_digest,
+    };
+    let stage_for_prepare = stage_path.clone();
+    let target_for_prepare = target.clone();
+    let expected_for_prepare = expected.clone();
+    let prepared = db
+        .call(move |s| {
+            s.serve_webdav_prepare_stage_move(&stage_for_prepare, &target_for_prepare, &expected_for_prepare, false)
+        })
+        .await?;
+    let pp = db.3.preprocess.clone();
+    db.write(move |s| {
+        rule.check_with_preprocess(s, &p, &pp)?;
+        ensure!(
+            pp.webdav_fresh_crypt_ingress_target(s, &p)?.as_deref() == Some(target.as_str()),
+            DestinationChanged
+        );
+        // `direct_webdav_finish` invokes `journal.arm` BEFORE dispatching the
+        // single prepared `MOVE Overwrite: F`, confirms stage disappearance, and
+        // performs independent full readback of the published target.
+        let (armed, published) = s.direct_webdav_finish(prepared, |witness| journal.arm(witness, plain_len))?;
+        ensure!(
+            published.stamp.size == wire_len && published.digest() == expected.digest,
+            "published WebDAV encrypted extent or digest differs"
+        );
+        pp.verify_fresh_crypt_mapping(s, &p, &target, wire_len)?;
+        journal.commit(armed, &published)?;
+        let logical = pp.stat_logical(s, &p)?.context("published WebDAV crypt file missing")?;
+        ensure!(logical.file && logical.size == plain_len, "published WebDAV crypt logical extent differs");
+        Ok(logical)
+    })
+    .await
 }
 
 #[cfg(windows)]
@@ -679,6 +811,7 @@ mod tests {
             parts: super::super::parts::Journal::open(state.to_owned(), 64, 1 << 30).unwrap(),
             #[cfg(windows)]
             raw_ingress,
+            webdav_ingress: None,
             preprocess: Arc::new(preprocess),
         }))
     }
@@ -847,5 +980,504 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DavMoveFault {
+        None,
+        Status503BeforeMove,
+        Status503AfterMove,
+    }
+
+    struct LoopbackDavState {
+        root: std::path::PathBuf,
+        puts: std::sync::Mutex<Vec<(String, Option<u64>, Option<String>)>>,
+        moves: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
+        deletes: std::sync::Mutex<Vec<String>>,
+        move_fault: std::sync::Mutex<DavMoveFault>,
+    }
+
+    impl LoopbackDavState {
+        fn resolve(&self, uri_path: &str) -> std::path::PathBuf {
+            let trimmed = uri_path.trim_start_matches('/');
+            let mut p = self.root.clone();
+            for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+                p.push(seg);
+            }
+            p
+        }
+    }
+
+    async fn spawn_loopback_webdav(root: std::path::PathBuf) -> (String, Arc<LoopbackDavState>, tokio::task::JoinHandle<()>) {
+        use axum::{
+            body::Body,
+            extract::Request,
+            http::{header, StatusCode},
+            response::{IntoResponse, Response},
+            Router,
+        };
+        use futures_util::StreamExt;
+        let state = Arc::new(LoopbackDavState {
+            root,
+            puts: Default::default(),
+            moves: Default::default(),
+            deletes: Default::default(),
+            move_fault: std::sync::Mutex::new(DavMoveFault::None),
+        });
+        let st = state.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            let st = st.clone();
+            async move {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let fs_path = st.resolve(&path);
+                match method.as_str() {
+                    "PUT" => {
+                        let cl = req
+                            .headers()
+                            .get(header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok());
+                        let inm = req
+                            .headers()
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        st.puts.lock().unwrap().push((path.clone(), cl, inm.clone()));
+                        if inm.as_deref() == Some("*") && fs_path.exists() {
+                            return StatusCode::PRECONDITION_FAILED.into_response();
+                        }
+                        if let Some(parent) = fs_path.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        let mut file = match tokio::fs::File::create(&fs_path).await {
+                            Ok(f) => f,
+                            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        };
+                        let mut body_stream = req.into_body().into_data_stream();
+                        while let Some(chunk) = body_stream.next().await {
+                            match chunk {
+                                Ok(bytes) => {
+                                    if file.write_all(&bytes).await.is_err() {
+                                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                                    }
+                                }
+                                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                            }
+                        }
+                        let _ = file.flush().await;
+                        (StatusCode::CREATED, [(header::ETAG, "\"dav-etag-v1\"")]).into_response()
+                    }
+                    "GET" | "HEAD" => {
+                        let Ok(meta) = tokio::fs::metadata(&fs_path).await else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        if !meta.is_file() {
+                            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                        }
+                        let len = meta.len();
+                        let etag = format!("\"len-{len}\"");
+                        if method == "HEAD" {
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_LENGTH, len)
+                                .header(header::ETAG, etag)
+                                .header(header::LAST_MODIFIED, "Sat, 02 Jan 2027 12:00:00 GMT")
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        let Ok(file) = tokio::fs::File::open(&fs_path).await else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let range_hdr = req
+                            .headers()
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        if let Some(r) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_owned)) {
+                            if let Some((a, b)) = r.split_once('-') {
+                                if let Ok(start) = a.parse::<u64>() {
+                                    let end = if b.is_empty() { len.saturating_sub(1) } else { b.parse::<u64>().unwrap_or(len.saturating_sub(1)).min(len.saturating_sub(1)) };
+                                    if start <= end && start < len {
+                                        use tokio::io::AsyncSeekExt;
+                                        let mut file = file;
+                                        let _ = file.seek(std::io::SeekFrom::Start(start)).await;
+                                        let take_len = end - start + 1;
+                                        let stream = ReaderStream::with_capacity(file.take(take_len), BLOCK);
+                                        return Response::builder()
+                                            .status(StatusCode::PARTIAL_CONTENT)
+                                            .header(header::CONTENT_LENGTH, take_len)
+                                            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
+                                            .header(header::ETAG, etag)
+                                            .body(Body::from_stream(stream))
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                        }
+                        let stream = ReaderStream::with_capacity(file, BLOCK);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, len)
+                            .header(header::ETAG, etag)
+                            .header(header::LAST_MODIFIED, "Sat, 02 Jan 2027 12:00:00 GMT")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }
+                    "MKCOL" => {
+                        let _ = tokio::fs::create_dir_all(&fs_path).await;
+                        StatusCode::CREATED.into_response()
+                    }
+                    "DELETE" => {
+                        st.deletes.lock().unwrap().push(path.clone());
+                        let _ = tokio::fs::remove_file(&fs_path).await;
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    "MOVE" => {
+                        let dest_hdr = req
+                            .headers()
+                            .get("Destination")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let overwrite = req
+                            .headers()
+                            .get("Overwrite")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let dest_path = reqwest013::Url::parse(&dest_hdr)
+                            .map(|u| u.path().to_owned())
+                            .unwrap_or(dest_hdr);
+                        st.moves.lock().unwrap().push((path.clone(), dest_path.clone(), overwrite.clone()));
+                        let fault = *st.move_fault.lock().unwrap();
+                        if fault == DavMoveFault::Status503BeforeMove {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        let dst_fs = st.resolve(&dest_path);
+                        if overwrite.as_deref() == Some("F") && dst_fs.exists() {
+                            return StatusCode::PRECONDITION_FAILED.into_response();
+                        }
+                        if !fs_path.exists() {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        if let Some(parent) = dst_fs.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        if tokio::fs::rename(&fs_path, &dst_fs).await.is_err() {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        if fault == DavMoveFault::Status503AfterMove {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        StatusCode::CREATED.into_response()
+                    }
+                    "PROPFIND" => {
+                        let depth = req
+                            .headers()
+                            .get("Depth")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("0")
+                            .to_owned();
+                        let Ok(meta) = tokio::fs::metadata(&fs_path).await else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
+                        let push_entry = |xml: &mut String, href: &str, is_dir: bool, len: u64| {
+                            xml.push_str("<D:response><D:href>");
+                            xml.push_str(href);
+                            xml.push_str("</D:href><D:propstat><D:prop>");
+                            if is_dir {
+                                xml.push_str("<D:resourcetype><D:collection/></D:resourcetype>");
+                                xml.push_str("<D:getlastmodified>Sat, 02 Jan 2027 12:00:00 GMT</D:getlastmodified>");
+                            } else {
+                                xml.push_str("<D:resourcetype/>");
+                                xml.push_str(&format!("<D:getcontentlength>{len}</D:getcontentlength>"));
+                                xml.push_str(&format!("<D:getetag>\"len-{len}\"</D:getetag>"));
+                                xml.push_str("<D:getlastmodified>Sat, 02 Jan 2027 12:00:00 GMT</D:getlastmodified>");
+                            }
+                            xml.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+                        };
+                        push_entry(&mut xml, &path, meta.is_dir(), meta.len());
+                        if meta.is_dir() && depth != "0" {
+                            if let Ok(mut rd) = tokio::fs::read_dir(&fs_path).await {
+                                while let Ok(Some(entry)) = rd.next_entry().await {
+                                    if let Ok(em) = entry.metadata().await {
+                                        let name = entry.file_name().to_string_lossy().into_owned();
+                                        let child_href = if path.ends_with('/') {
+                                            format!("{path}{name}")
+                                        } else {
+                                            format!("{path}/{name}")
+                                        };
+                                        push_entry(&mut xml, &child_href, em.is_dir(), em.len());
+                                    }
+                                }
+                            }
+                        }
+                        xml.push_str("</D:multistatus>");
+                        Response::builder()
+                            .status(StatusCode::MULTI_STATUS)
+                            .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+                            .body(Body::from(xml))
+                            .unwrap()
+                    }
+                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), state, handle)
+    }
+
+    fn webdav_service(endpoint: &str, state_dir: &Path, encrypt: bool, compress: bool) -> Backend {
+        let mut options = BTreeMap::from([
+            ("endpoint".into(), endpoint.to_owned()),
+            ("root".into(), "/".into()),
+        ]);
+        if compress {
+            options.insert("transform_compress".into(), "zstd".into());
+        }
+        if encrypt {
+            options.insert("transform_encrypt".into(), "true".into());
+            options.insert("transform_crypt_password".into(), "owned-serve-webdav-crypt-fixture".into());
+        }
+        let config = crate::remote_store::Config {
+            processor_family: crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            restic_repository_format: None,
+            cloudsync_checksum_compatibility_seed: None,
+            backend: "webdav".into(),
+            options,
+            credentials: BTreeMap::new(),
+        };
+        let store = crate::remote_store::OpenStore::open(&config).unwrap();
+        let preprocess = super::super::preprocess::Preprocessor::load(&config, &Default::default(), &store, "").unwrap();
+        let webdav_ingress = Some(
+            super::super::webdav_ingress_journal::WebdavMoveJournal::open(state_dir, "owned-webdav-test-ns").unwrap(),
+        );
+        Backend(
+            Arc::new(store),
+            String::new(),
+            false,
+            Arc::new(Transfers {
+                native: None,
+                upload_mode: super::super::UploadMode::Auto,
+                mode: DownloadMode::Proxy,
+                ttl: Duration::from_secs(60),
+                slots: Arc::new(Semaphore::new(4)),
+                writer: Default::default(),
+                buffers: Arc::new(Semaphore::new(64)),
+                parts: super::super::parts::Journal::open(state_dir.to_owned(), 64, 1 << 30).unwrap(),
+                #[cfg(windows)]
+                raw_ingress: None,
+                webdav_ingress,
+                preprocess: Arc::new(preprocess),
+            }),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn webdav_fresh_crypt_ingress_single_pass_no_spool_and_fault_holds() -> Result<()> {
+        let dav_dir = tempfile::tempdir()?;
+        let state_dir = tempfile::tempdir()?;
+        let dav_root = dav_dir.path().canonicalize()?;
+        let state_root = state_dir.path().canonicalize()?;
+        let (endpoint, dav, server) = spawn_loopback_webdav(dav_root.clone()).await;
+        let db = webdav_service(&endpoint, &state_root, true, false);
+
+        // Capability matrix checks: known-length crypt ok; unknown-length crypt & compress HOLD.
+        let caps = db.0.upload_capabilities();
+        assert_eq!(caps.provider, "webdav");
+        assert!(caps.reusable_source_no_spool && caps.one_shot_known_length_crypt_only && !caps.one_shot_unknown_length_compress);
+        assert!(caps.can_stream_one_shot_crypt(Some(1024)).is_ok());
+        assert!(caps.can_stream_one_shot_crypt(None).is_err());
+        assert!(caps.can_stream_one_shot_compress(None).is_err());
+        assert!(check_conditional_publish_capability(db.0.as_ref(), &Publication::Create).is_ok());
+        assert!(check_conditional_publish_capability(db.0.as_ref(), &Publication::Conditional(Arc::new(|_| true))).is_err());
+
+        // 1. Positive known-length crypt-only fresh create (2 MiB, zero local temp spool).
+        let payload_len: u64 = 2 * 1024 * 1024;
+        let mut payload = vec![0u8; payload_len as usize];
+        blake3::Hasher::new().update(b"webdav-owned-2mib").finalize_xof().fill(&mut payload);
+        let want_b3 = blake3::hash(&payload).to_hex().to_string();
+        let expected_wire = wps365_sdk::transform::RcloneCrypt::encrypted_size(payload_len);
+
+        let mut pipe = Pipe::start(db.clone(), "doc.bin".into(), Some(payload_len), Publication::Create)
+            .with_s3_checksum(false);
+        for chunk in payload.chunks(BLOCK) {
+            if pipe.push(chunk).await.is_err() {
+                break;
+            }
+        }
+        let (stat, digest) = pipe.finish(None).await?;
+        assert_eq!(stat.size, payload_len);
+        assert_eq!(digest.as_deref(), Some(want_b3.as_str()));
+
+        // Verify wire PUT had exact Content-Length + If-None-Match: * and MOVE had Overwrite: F.
+        {
+            let puts = dav.puts.lock().unwrap();
+            assert_eq!(puts.len(), 1);
+            assert!(puts[0].0.contains(".cloudsync-upload-"));
+            assert_eq!(puts[0].1, Some(expected_wire));
+            assert_eq!(puts[0].2.as_deref(), Some("*"));
+            let moves = dav.moves.lock().unwrap();
+            assert_eq!(moves.len(), 1);
+            assert_eq!(moves[0].1, "/doc.bin.bin");
+            assert_eq!(moves[0].2.as_deref(), Some("F"));
+        }
+        // Verify durable receipt committed in state.db and independent decryption matches.
+        let conn = cloudsync_workspace_state::open_existing(&state_root)?;
+        let (phase, lsz, wsz): (String, i64, i64) = conn.query_row(
+            "SELECT phase, logical_size, wire_size FROM serve_webdav_move_v1 WHERE target=?1",
+            ["doc.bin.bin"],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!((phase.as_str(), lsz as u64, wsz as u64), ("committed", payload_len, expected_wire));
+        let wire_bytes = std::fs::read(dav_root.join("doc.bin.bin"))?;
+        let crypt = wps365_sdk::transform::RcloneCrypt::new("owned-serve-webdav-crypt-fixture", None)?;
+        let mut decoded = Vec::new();
+        crypt.decrypt(wire_bytes.as_slice(), &mut decoded)?;
+        assert_eq!(blake3::hash(&decoded).to_hex().as_str(), want_b3);
+
+        // 2. Uncommitted / short body -> no MOVE, target absent.
+        let moves_before = dav.moves.lock().unwrap().len();
+        let mut short_pipe = Pipe::start(db.clone(), "aborted.bin".into(), Some(1024), Publication::Create);
+        short_pipe.push(&[0x55; 128]).await?;
+        assert!(short_pipe.finish(None).await.is_err());
+        assert_eq!(dav.moves.lock().unwrap().len(), moves_before);
+        assert!(!dav_root.join("aborted.bin.bin").exists());
+
+        // 3. Conditional conflict: existing target is never overwritten on Create.
+        let mut foreign = Vec::new();
+        crypt.encrypt(b"foreign-owner-data".as_slice(), &mut foreign)?;
+        std::fs::write(dav_root.join("conflict.bin.bin"), &foreign)?;
+        let mut conflict_pipe = Pipe::start(db.clone(), "conflict.bin".into(), Some(16), Publication::Create);
+        let _ = conflict_pipe.push(b"0123456789abcdef").await;
+        assert!(conflict_pipe.finish(None).await.is_err());
+        assert_eq!(std::fs::read(dav_root.join("conflict.bin.bin"))?, foreign);
+
+        // 4. Unknown MOVE outcome (503) -> durable row stays `armed`, stage is NOT deleted,
+        // and subsequent retry to same target is HELD before any new PUT or MOVE.
+        *dav.move_fault.lock().unwrap() = DavMoveFault::Status503BeforeMove;
+        let mut unknown_pipe = Pipe::start(db.clone(), "uncertain.bin".into(), Some(32), Publication::Create);
+        unknown_pipe.push(&[0xAB; 32]).await?;
+        assert!(unknown_pipe.finish(None).await.is_err());
+        let armed_phase: String = conn.query_row(
+            "SELECT phase FROM serve_webdav_move_v1 WHERE target=?1",
+            ["uncertain.bin.bin"],
+            |r| r.get(0),
+        )?;
+        assert_eq!(armed_phase, "armed");
+        assert!(dav.deletes.lock().unwrap().is_empty(), "unknown MOVE must NEVER blindly delete stage");
+        // Subsequent upload to same target must HOLD before any new PUT or MOVE.
+        *dav.move_fault.lock().unwrap() = DavMoveFault::None;
+        let puts_before_hold = dav.puts.lock().unwrap().len();
+        let moves_before_hold = dav.moves.lock().unwrap().len();
+        let mut retry_pipe = Pipe::start(db.clone(), "uncertain.bin".into(), Some(32), Publication::Create);
+        let _ = retry_pipe.push(&[0xCD; 32]).await;
+        assert!(retry_pipe.finish(None).await.is_err());
+        assert_eq!(dav.puts.lock().unwrap().len(), puts_before_hold, "HOLD must block blind retry PUT");
+        assert_eq!(dav.moves.lock().unwrap().len(), moves_before_hold, "HOLD must block blind retry MOVE");
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "explicit owned 512 MiB WebDAV no-spool profile"]
+    async fn webdav_fresh_crypt_ingress_512_mib_no_local_spool() -> Result<()> {
+        use std::io::Write;
+        let dav_dir = tempfile::tempdir()?;
+        let state_dir = tempfile::tempdir()?;
+        let dav_root = dav_dir.path().canonicalize()?;
+        let state_root = state_dir.path().canonicalize()?;
+        let (endpoint, dav, server) = spawn_loopback_webdav(dav_root.clone()).await;
+        let db = webdav_service(&endpoint, &state_root, true, false);
+        let temp = std::env::temp_dir();
+        let old_temp = std::fs::read_dir(&temp)?
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect::<std::collections::BTreeSet<_>>();
+
+        let n: u64 = 512 << 20;
+        let expected_wire = wps365_sdk::transform::RcloneCrypt::encrypted_size(n);
+        let mut pipe = Pipe::start(db.clone(), "large512.bin".into(), Some(n), Publication::Create)
+            .with_s3_checksum(false);
+        let mut seed = blake3::Hasher::new();
+        seed.update(b"owned webdav crypt one-shot 512 MiB");
+        let mut stream = seed.finalize_xof();
+        let mut buffer = vec![0u8; BLOCK];
+        let mut want = blake3::Hasher::new();
+        let mut samples = 0usize;
+        for i in 0..n / BLOCK as u64 {
+            stream.fill(&mut buffer);
+            want.update(&buffer);
+            pipe.push(&buffer).await?;
+            if i % 32 == 0 || i + 1 == n / BLOCK as u64 {
+                assert!(!dav_root.join("large512.bin.bin").exists(), "final visible before commit");
+                for entry in std::fs::read_dir(&temp)? {
+                    let entry = entry?;
+                    if !old_temp.contains(&entry.file_name()) && entry.file_type()?.is_file() {
+                        assert!(
+                            entry.metadata()?.len() <= 1 << 20,
+                            "unexpected full-size OS temp spool during WebDAV 512 MiB crypt upload"
+                        );
+                    }
+                }
+                samples += 1;
+            }
+        }
+        let want_b3 = want.finalize().to_hex().to_string();
+        let (stat, digest) = pipe.finish(None).await?;
+        assert_eq!(stat.size, n);
+        assert_eq!(digest.as_deref(), Some(want_b3.as_str()));
+        assert!(samples >= 64);
+
+        {
+            let puts = dav.puts.lock().unwrap();
+            assert_eq!(puts.len(), 1);
+            assert_eq!(puts[0].1, Some(expected_wire));
+            assert_eq!(puts[0].2.as_deref(), Some("*"));
+            let moves = dav.moves.lock().unwrap();
+            assert_eq!(moves.len(), 1);
+            assert_eq!(moves[0].1, "/large512.bin.bin");
+            assert_eq!(moves[0].2.as_deref(), Some("F"));
+        }
+        assert_eq!(std::fs::read_dir(&dav_root)?.count(), 1);
+        let final_path = dav_root.join("large512.bin.bin");
+        let file = std::fs::File::open(&final_path)?;
+        assert_eq!(file.metadata()?.len(), expected_wire);
+        struct DigestSink(blake3::Hasher, u64);
+        impl Write for DigestSink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.update(b);
+                self.1 += b.len() as u64;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let crypt = wps365_sdk::transform::RcloneCrypt::new("owned-serve-webdav-crypt-fixture", None)?;
+        let mut sink = DigestSink(blake3::Hasher::new(), 0);
+        let plain = crypt.decrypt(cloudsync_transfer_io::file::input(&file)?, &mut sink)?;
+        assert_eq!(plain, n);
+        assert_eq!(sink.1, n);
+        assert_eq!(sink.0.finalize().to_hex().as_str(), want_b3);
+
+        let conn = cloudsync_workspace_state::open_existing(&state_root)?;
+        let (phase, lsz, wsz): (String, i64, i64) = conn.query_row(
+            "SELECT phase, logical_size, wire_size FROM serve_webdav_move_v1 WHERE target=?1",
+            ["large512.bin.bin"],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!((phase.as_str(), lsz as u64, wsz as u64), ("committed", n, expected_wire));
+        eprintln!(
+            "webdav crypt ingress 512 MiB logical={n} wire={expected_wire} samples={samples} b3={want_b3} extra_temp_copies=0"
+        );
+        server.abort();
+        Ok(())
     }
 }

@@ -275,6 +275,11 @@ const S3_USAGE_DEFAULT_TIMEOUT:Duration=Duration::from_secs(15);
 #[doc(hidden)] pub struct DirectWebdavPublished{
     pub stamp:Stat,target:String,digest:String,strong_etag:Option<String>,
 }
+impl DirectWebdavPublished{
+    #[doc(hidden)] pub fn target(&self)->&str{&self.target}
+    #[doc(hidden)] pub fn digest(&self)->&str{&self.digest}
+    #[doc(hidden)] pub fn strong_etag(&self)->Option<&str>{self.strong_etag.as_deref()}
+}
 /// Exact single-PUT body already consumed and checked against the scan.
 /// Private fields ensure the same verified buffer, held source, target and
 /// operator are used for dispatch; no reopened file or second content pass.
@@ -2512,6 +2517,75 @@ impl Store{
     #[doc(hidden)] pub fn direct_webdav_stage_wire(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
         expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool,wire:Box<dyn Read+Send>)->Result<DirectWebdavStage>{
         self.direct_webdav_stage_inner(p,source.path(),expected,overwrite,Some(source),Some(wire))
+    }
+    /// Single-pass async streaming stage PUT for known-length Serve routes
+    /// (e.g. crypt-only fresh create). Streams bounded chunks directly to a
+    /// unique `.cloudsync-upload-<32hex>` stage with exact `Content-Length`
+    /// and `If-None-Match: *`, returning `(stage_path, wire_blake3)` without
+    /// creating any local temporary file.
+    #[doc(hidden)] pub async fn serve_webdav_stage_stream(
+        &self,
+        target: &str,
+        wire_len: u64,
+        stream: impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+    ) -> Result<(String, String)> {
+        let Self::Remote { op, webdav_empty: Some(session), .. } = self else {
+            bail!("Serve WebDAV authenticated stage unavailable")
+        };
+        ensure!(op.info().scheme() == "webdav" && op.info().capability().rename, "Serve WebDAV MOVE unavailable");
+        checked_relative(target)?;
+        let stage = match target.rsplit_once('/') {
+            Some((parent, _)) => {
+                self.mkdir(parent)?;
+                format!("{parent}/.cloudsync-upload-{}", cloudsync_base::model::new_id())
+            }
+            None => format!(".cloudsync-upload-{}", cloudsync_base::model::new_id()),
+        };
+        match op.stat(&stage).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {},
+            Ok(_) => bail!("Serve WebDAV stage already exists; preserve stage"),
+            Err(e) => return Err(e.into()),
+        }
+        let digest = session.stage_async_stream_put(&stage, stream, wire_len).await?;
+        Ok((stage, digest))
+    }
+    /// Independent full readback of an already-staged WebDAV object followed
+    /// by preparing the single `MOVE` request (before durable intent arming).
+    #[doc(hidden)] pub fn serve_webdav_prepare_stage_move(
+        &self,
+        stage: &str,
+        target: &str,
+        expected: &cloudsync_base::ordinary_file::Identity,
+        overwrite: bool,
+    ) -> Result<DirectWebdavStage> {
+        let Self::Remote { op, runtime, webdav_empty: Some(session), .. } = self else {
+            bail!("Serve WebDAV authenticated stage unavailable")
+        };
+        ensure!(op.info().scheme() == "webdav" && op.info().capability().rename, "Serve WebDAV MOVE unavailable");
+        checked_relative(stage)?;
+        checked_relative(target)?;
+        let (verified, prepared) = cloudsync_transfer_io::wait_on(runtime, async {
+            let observed = remote_full_read::copy_observed(op, stage, expected.size, &mut std::io::sink()).await?;
+            ensure!(observed.digest == expected.digest, "Serve WebDAV staged readback differs; preserve stage");
+            let prior = match op.stat(target).await {
+                Ok(m) => serde_json::json!({"exists":true,"file":m.is_file(),"size":m.content_length(),"strong_etag":m.etag().filter(|tag|remote_full_read::strong_etag(tag))}),
+                Err(e) if e.kind() == ErrorKind::NotFound => serde_json::json!({"exists":false}),
+                Err(_) => serde_json::json!({"exists":null}),
+            };
+            let prepared = session.prepare_direct_move(stage, target, overwrite).await?;
+            Ok::<_, anyhow::Error>((
+                DirectWebdavMoveWitness {
+                    stage: stage.to_owned(),
+                    target: target.to_owned(),
+                    size: expected.size,
+                    digest: observed.digest,
+                    stage_strong_etag: observed.strong_etag,
+                    prior_observation: serde_json::to_string(&prior)?,
+                },
+                prepared,
+            ))
+        })?;
+        Ok(DirectWebdavStage { verified, prepared })
     }
     fn direct_webdav_stage_inner(&self,p:&str,source:&Path,expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool,
         held_source:Option<&cloudsync_base::upload_source::StableUploadSource>,wire:Option<Box<dyn Read+Send>>)->Result<DirectWebdavStage>{

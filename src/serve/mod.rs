@@ -15,6 +15,7 @@ mod s3;
 mod share;
 mod stream;
 pub mod sync_drive;
+mod webdav_ingress_journal;
 mod zip_stream;
 
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq)]
@@ -341,6 +342,17 @@ pub fn run(a: Args) -> Result<()> {
         Store::Local(root)=>match crate::local_ingress_journal::RawJournal::open(&state,root,&prefix,&namespace){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}},
         _=>None,
     };
+    let webdav_ingress = if store.direct_webdav_supported() {
+        match webdav_ingress_journal::WebdavMoveJournal::open(&state, &namespace) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                eprintln!("durable WebDAV fresh ingress unavailable: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let slots = a.transfers.min(a.memory_mib / 8);
     let transfers = stream::Transfers {
         native,
@@ -361,6 +373,7 @@ pub fn run(a: Args) -> Result<()> {
         )?,
         #[cfg(windows)]
         raw_ingress,
+        webdav_ingress,
         preprocess: preprocessor,
     };
     let db = Backend(Arc::new(store), prefix, direct, Arc::new(transfers));
