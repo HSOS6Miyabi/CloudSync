@@ -113,7 +113,10 @@ impl Direct{
    let remote=match remote{Ok(receipt)=>receipt,Err(_)=>{
     // An actual durable local subintent is inserted in the same transaction
     // as remote group arm. Positive absence means no irreversible dispatch.
-    return Ok(match pass.journal.local_restore_intent_exists(&op){Ok(false)=>PolicyResult::HeldBeforeAttempt,_=>PolicyResult::UnknownAfterAttempt})
+    return Ok(match pass.journal.local_restore_intent_exists(&op){
+     Ok(false) if pass.delay.require_runtime_management_settled().is_ok()=>PolicyResult::HeldBeforeAttempt,
+     _=>PolicyResult::UnknownAfterAttempt
+    })
    }};
    let result=(||->Result<PolicyResult>{
     let ticket=pass.journal.confirmed_local_restore(&relative)?.context("actual local restore projection absent")?;
