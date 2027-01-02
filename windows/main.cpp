@@ -162,6 +162,7 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "pause_marker_contract.h"
 #include "workspace_fresh_layout.h"
 #include "settings_window_layout.h"
+#include "theme_brushes.h"
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
 #include "isolated_first_use_gate.h"
 #endif
@@ -812,47 +813,13 @@ void open_workspace_chooser_process(){
 }
 SolidColorBrush brush(uint8_t r,uint8_t g,uint8_t b,uint8_t a=255){return SolidColorBrush(Windows::UI::Color{a,r,g,b});}
 ElementTheme resolve_effective_theme(ElementTheme theme){
-    if(theme==ElementTheme::Dark||theme==ElementTheme::Light)return theme;
-    try{
-        if(auto app=Application::Current())return app.RequestedTheme()==ApplicationTheme::Dark?ElementTheme::Dark:ElementTheme::Light;
-    }catch(...){}
-    return ElementTheme::Light;
+    return ::theme_brushes::resolve_effective_theme(theme);
 }
 Brush theme_resource_brush(wchar_t const* resourceKey,ElementTheme theme,Windows::UI::Color darkFallback,Windows::UI::Color lightFallback){
-    auto effective=resolve_effective_theme(theme);
-    try{
-        if(auto app=Application::Current()){
-            auto themeKey=box_value(hstring(effective==ElementTheme::Dark?L"Dark":L"Light"));
-            auto resKey=box_value(hstring(resourceKey));
-            auto tryDict=[&](ResourceDictionary const& dict)->Brush{
-                if(!dict)return nullptr;
-                if(auto td=dict.ThemeDictionaries()){
-                    if(auto foundTheme=td.TryLookup(themeKey)){
-                        if(auto themeDict=foundTheme.try_as<ResourceDictionary>()){
-                            if(auto found=themeDict.TryLookup(resKey)){
-                                if(auto b=found.try_as<Brush>())return b;
-                            }
-                        }
-                    }
-                }
-                if(auto found=dict.TryLookup(resKey)){
-                    if(auto b=found.try_as<Brush>())return b;
-                }
-                return nullptr;
-            };
-            auto resources=app.Resources();
-            if(auto b=tryDict(resources))return b;
-            if(auto merged=resources.MergedDictionaries()){
-                for(auto const& dict:merged){
-                    if(auto b=tryDict(dict))return b;
-                }
-            }
-        }
-    }catch(...){}
-    return SolidColorBrush(effective==ElementTheme::Dark?darkFallback:lightFallback);
+    return ::theme_brushes::lookup_brush(resourceKey,theme,darkFallback,lightFallback);
 }
 Brush card_bg_brush(ElementTheme theme){return theme_resource_brush(L"CardBackgroundFillColorDefaultBrush",theme,{13,255,255,255},{179,255,255,255});}
-Brush card_border_brush(ElementTheme theme){return theme_resource_brush(L"CardStrokeColorDefaultBrush",theme,{26,0,0,0},{15,0,0,0});}
+Brush card_border_brush(ElementTheme theme){return ::theme_brushes::card_stroke_brush(theme);}
 Brush divider_brush(ElementTheme theme){return theme_resource_brush(L"DividerStrokeColorDefaultBrush",theme,{21,255,255,255},{15,0,0,0});}
 Brush subtle_bg_brush(ElementTheme theme){return theme_resource_brush(L"SubtleFillColorSecondaryBrush",theme,{15,255,255,255},{9,0,0,0});}
 Brush primary_text_brush(ElementTheme theme){return theme_resource_brush(L"TextFillColorPrimaryBrush",theme,{255,255,255,255},{228,0,0,0});}
@@ -2582,11 +2549,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     ElementTheme settings_theme() const{
         if(settings)if(auto root=settings.Content().try_as<FrameworkElement>())return root.ActualTheme();
-        return ElementTheme::Light;
+        return ::theme_brushes::resolve_effective_theme(ElementTheme::Default);
     }
     ElementTheme panel_theme() const{
         if(panel)if(auto root=panel.Content().try_as<FrameworkElement>())return root.ActualTheme();
-        return ElementTheme::Light;
+        return ::theme_brushes::resolve_effective_theme(ElementTheme::Default);
     }
     void apply_settings_status_style(){
         if(!settingsStatus)return;
@@ -12724,7 +12691,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             ListViewItem i;auto row=Grid();row.ColumnSpacing(12);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);
             auto ic=glyph(symbol,16);ic.VerticalAlignment(VerticalAlignment::Center);row.Children().Append(ic);
             auto label=text(name,14);label.VerticalAlignment(VerticalAlignment::Center);Grid::SetColumn(label,1);row.Children().Append(label);
-            i.HorizontalContentAlignment(HorizontalAlignment::Stretch);i.VerticalContentAlignment(VerticalAlignment::Center);i.MinHeight(40);i.Padding({12,8,12,8});i.Content(row);
+            i.HorizontalContentAlignment(HorizontalAlignment::Stretch);i.VerticalContentAlignment(VerticalAlignment::Center);i.MinHeight(40);i.Padding({18,8,12,8});i.Content(row);
             Automation::AutomationProperties::SetName(i,hstring(ui::tr(std::wstring(name))));if(name==L"Recycle bin")Automation::AutomationProperties::SetAutomationId(i,L"SettingsRecycleNavigation");navigation.Items().Append(i);
         };
         nav(L"Sync and backup",L"\uE895");nav(L"Workspaces",L"\uE77B");nav(L"Preprocessors",L"\uE9F5");nav(L"Recycle bin",L"\uE74D");nav(L"Notifications",L"\uEA8F");nav(L"About and updates",L"\uE946");sidebar.Children().Append(navigation);

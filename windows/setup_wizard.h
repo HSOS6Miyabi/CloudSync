@@ -27,6 +27,7 @@
 #include <shellapi.h>
 #include <winhttp.h>
 #include "connection_security_winhttp.h"
+#include "theme_brushes.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <winrt/Windows.System.h>
@@ -837,7 +838,7 @@ public:
         theme_=theme;
         if(!root_)return;
         root_.RequestedTheme(theme);
-        bool dark=theme==ElementTheme::Dark;
+        bool dark=::theme_brushes::resolve_effective_theme(theme_)==ElementTheme::Dark;
         root_.Background(lookup_theme_brush(L"SolidBackgroundFillColorBaseBrush",theme_,dark?brush(24,24,24):brush(243,243,243)));
         panel_.Background(lookup_theme_brush(L"LayerFillColorDefaultBrush",theme_,dark?brush(38,38,38):brush(252,252,252)));
         panel_.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush",theme_,dark?brush(72,72,72):brush(212,212,212)));
@@ -1221,53 +1222,23 @@ private:
         return ui::tr_multiline(raw);
     }
     static Brush lookup_theme_brush(wchar_t const* key,ElementTheme theme,SolidColorBrush const& fallback){
-        try{
-            if(auto app=Application::Current()){
-                auto themeKey=box_value(hstring(theme==ElementTheme::Dark?L"Dark":L"Light"));
-                auto resKey=box_value(hstring(key));
-                auto tryDict=[&](ResourceDictionary const& dict)->Brush{
-                    if(!dict)return nullptr;
-                    if(auto td=dict.ThemeDictionaries()){
-                        if(auto foundTheme=td.TryLookup(themeKey)){
-                            if(auto themeDict=foundTheme.try_as<ResourceDictionary>()){
-                                if(auto found=themeDict.TryLookup(resKey)){
-                                    if(auto b=found.try_as<Brush>())return b;
-                                }
-                            }
-                        }
-                    }
-                    return nullptr;
-                };
-                auto resources=app.Resources();
-                if(auto b=tryDict(resources))return b;
-                if(auto merged=resources.MergedDictionaries()){
-                    for(auto const& dict:merged){
-                        if(auto b=tryDict(dict))return b;
-                    }
-                }
-            }
-        }catch(...){}
-        return fallback;
+        auto const fallbackColor=fallback?fallback.Color():winrt::Windows::UI::Color{0,0,0,0};
+        return ::theme_brushes::lookup_brush(key,theme,fallbackColor,fallbackColor);
     }
     static Brush accent_text_brush(ElementTheme theme){
-        bool dark=theme==ElementTheme::Dark;
-        return lookup_theme_brush(L"AccentTextFillColorPrimaryBrush",theme,dark?brush(153,235,255):brush(0,90,158));
+        return ::theme_brushes::accent_text_brush(theme);
     }
     static Brush accent_fill_brush(ElementTheme theme){
-        bool dark=theme==ElementTheme::Dark;
-        return lookup_theme_brush(L"AccentFillColorDefaultBrush",theme,dark?brush(96,205,255):brush(0,103,192));
+        return ::theme_brushes::accent_fill_brush(theme);
     }
     static Brush secondary_text_brush(ElementTheme theme){
-        bool dark=theme==ElementTheme::Dark;
-        return lookup_theme_brush(L"TextFillColorSecondaryBrush",theme,dark?brush(206,206,206):brush(92,92,92));
+        return ::theme_brushes::text_secondary_brush(theme);
     }
     static Brush card_bg_brush(ElementTheme theme){
-        bool dark=theme==ElementTheme::Dark;
-        return dark?brush(255,255,255,13):brush(0,0,0,9);
+        return ::theme_brushes::card_background_brush(theme);
     }
     static Brush card_border_brush(ElementTheme theme){
-        bool dark=theme==ElementTheme::Dark;
-        return dark?brush(255,255,255,28):brush(0,0,0,22);
+        return ::theme_brushes::card_stroke_brush(theme);
     }
     Brush feedback_brush(int kind) const{
         if(kind==2)return critical_brush(theme_);
@@ -1597,7 +1568,7 @@ private:
         auto accentText=accent_text_brush(theme_);
         auto idleBorder=card_border_brush(theme_);
         auto idleBg=card_bg_brush(theme_);
-        auto selectedBg=lookup_theme_brush(L"SubtleFillColorSecondaryBrush",theme_,theme_==ElementTheme::Dark?brush(255,255,255,20):brush(0,0,0,14));
+        auto selectedBg=::theme_brushes::subtle_secondary_brush(theme_);
         for(int i=0;i<mode_count;++i){
             if(modeIcons_[i])modeIcons_[i].Foreground(accentText);
             if(!modeCards_[i])continue;
@@ -3306,10 +3277,7 @@ private:
         }catch(...){}
         if(!styled){
             value.Background(accent_fill_brush(theme_));
-            value.Foreground(lookup_theme_brush(
-                L"TextOnAccentFillColorPrimaryBrush",
-                theme_,
-                theme_==ElementTheme::Dark?brush(0,0,0):brush(255,255,255)));
+            value.Foreground(::theme_brushes::text_on_accent_brush(theme_));
         }
     }
     void update_wps_apply_highlight(){

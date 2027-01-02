@@ -5,6 +5,7 @@
 //
 // Prerequisites at file scope before struct App:
 //   #include "dual_capacity_route.h"
+//   #include "theme_brushes.h"
 //
 // Invariants:
 // - Both slots (Remote & Local) refresh concurrently on background threads with
@@ -74,36 +75,7 @@ static Brush dual_capacity_theme_brush(
     ElementTheme theme,
     winrt::Windows::UI::Color darkFallback,
     winrt::Windows::UI::Color lightFallback) {
-    try {
-        if (auto app = Application::Current()) {
-            auto themeKey = box_value(hstring(theme == ElementTheme::Dark ? L"Dark" : L"Light"));
-            auto resKey = box_value(hstring(resourceKey));
-            auto tryDict = [&](ResourceDictionary const& dict) -> Brush {
-                if (!dict) return nullptr;
-                if (auto td = dict.ThemeDictionaries()) {
-                    if (auto foundTheme = td.TryLookup(themeKey)) {
-                        if (auto themeDict = foundTheme.try_as<ResourceDictionary>()) {
-                            if (auto found = themeDict.TryLookup(resKey)) {
-                                if (auto b = found.try_as<Brush>()) return b;
-                            }
-                        }
-                    }
-                }
-                if (auto found = dict.TryLookup(resKey)) {
-                    if (auto b = found.try_as<Brush>()) return b;
-                }
-                return nullptr;
-            };
-            auto resources = app.Resources();
-            if (auto b = tryDict(resources)) return b;
-            if (auto merged = resources.MergedDictionaries()) {
-                for (auto const& dict : merged) {
-                    if (auto b = tryDict(dict)) return b;
-                }
-            }
-        }
-    } catch (...) {}
-    return SolidColorBrush(theme == ElementTheme::Dark ? darkFallback : lightFallback);
+    return ::theme_brushes::lookup_brush(resourceKey, theme, darkFallback, lightFallback);
 }
 
 static dual_capacity::SlotReport dual_capacity_from_info(CapacityInfo const& info) {
