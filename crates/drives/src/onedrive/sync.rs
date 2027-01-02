@@ -7,6 +7,7 @@ use super::{
     Drive, Item,
 };
 use cloudsync_base::{
+    content_key_check::{self, EncryptedFiles, KeyGate},
     storage_config::Config,
     storage_transforms::LogicalDownloadWriter,
     sync_protocol::{self, ItemKind},
@@ -44,6 +45,62 @@ pub struct Sync {
     active_reconcile_jobs: Vec<cloudsync_base::storage_transforms::ReconcileJob>,
     delete_local: bool,
     delete_remote: bool,
+    key_gate: KeyGate,
+}
+
+/// OneDrive side of the shared encryption key check. The items are needed only
+/// when stored files have to prove the key.
+struct Stored<'a> {
+    state: &'a State,
+    drive: &'a Drive,
+    items: std::cell::OnceCell<Remote>,
+}
+
+impl Stored<'_> {
+    fn items(&self) -> Result<&Remote> {
+        if let Some(items) = self.items.get() {
+            return Ok(items);
+        }
+        let paths = match &self.state.snapshot {
+            Some(snapshot) => snapshot.paths(&self.drive.root_id)?,
+            None => {
+                // A failed pass drops the snapshot, so list the files again.
+                let mut snapshot = self.drive.delta(None)?;
+                snapshot.map_file_names(None)?;
+                snapshot.paths(&self.drive.root_id)?
+            }
+        };
+        Ok(self.items.get_or_init(|| paths))
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &String> + '_ {
+        self.state.baseline.iter().filter(|(_, entry)| {
+            !entry.folder && entry.stored_codec.as_deref().is_some_and(|codec| codec.contains("crypt"))
+        }).map(|(path, _)| path)
+    }
+}
+
+impl EncryptedFiles for Stored<'_> {
+    fn count(&self) -> Result<usize> {
+        Ok(self.paths().count())
+    }
+
+    fn each(&self, visit: &mut dyn FnMut(&str, i64) -> Result<()>) -> Result<()> {
+        let items = self.items()?;
+        for path in self.paths() {
+            visit(path, items.get(path).map_or(0, |item| item.modified))?;
+        }
+        Ok(())
+    }
+
+    fn read_start(&self, path: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+        let Some(known) = self.items()?.get(path) else { return Ok(None) };
+        let Some(item) = self.drive.get(&known.id)?.filter(|item| !item.folder) else { return Ok(None) };
+        let len = item.size.min(limit);
+        let mut bytes = Vec::with_capacity(len as usize);
+        self.drive.download(&item, 0, len, &mut bytes)?;
+        Ok(Some(bytes))
+    }
 }
 
 fn upload_file(
@@ -327,6 +384,7 @@ impl Sync {
             transforms,
             delete_local: false,
             delete_remote: false,
+            key_gate: KeyGate::default(),
         })
     }
 
@@ -343,13 +401,32 @@ impl Sync {
             &config.options,
             &config.credentials,
         )?;
+        self.key_gate.reset();
         self.badges.clear();
         self.badges_dirty = true;
         Ok(())
     }
 
+    /// Keep the configured encryption key even when stored files need another
+    /// one. The next pass lists those files and records the key.
+    pub fn accept_encryption_key(&mut self) {
+        self.key_gate = KeyGate::Accept;
+    }
+
+    fn stored(&self) -> Stored<'_> {
+        Stored { state: &self.state, drive: &self.drive, items: std::cell::OnceCell::new() }
+    }
+
+    fn check_encryption_key(&mut self) -> Result<()> {
+        let mut gate = self.key_gate;
+        gate.check(&self.state.workspace, "OneDrive", &self.stored(), self.transforms.as_ref())?;
+        self.key_gate = gate;
+        Ok(())
+    }
+
     pub fn set_transforms(&mut self, transforms: Option<cloudsync_base::storage_transforms::WorkspaceTransforms>) {
         self.transforms = transforms;
+        self.key_gate.reset();
         self.badges.clear();
         self.badges_dirty = true;
     }
@@ -366,12 +443,7 @@ impl Sync {
             &cfg.options,
             &cfg.credentials,
         )?;
-        let has_encrypted = self.state.baseline.values().any(|b| {
-            !b.folder && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
-        });
-        if has_encrypted && !cloudsync_base::storage_transforms::WorkspaceTransforms::permits_existing_encrypted_reload(self.transforms.as_ref(),next.as_ref())? {
-            anyhow::bail!("cannot change encryption key while encrypted files exist in this OneDrive workspace");
-        }
+        content_key_check::admit(&self.state.workspace, "OneDrive", &self.stored(), next.as_ref(), false)?;
         self.transforms = next;
         self.badges.clear();
         self.badges_dirty = true;
@@ -654,7 +726,7 @@ impl Sync {
                         auto_repair.record_ok();
                         cloudsync_base::upload_source::emit_sync_deferred();
                     }
-                    Err(e) if once => return Err(e),
+                    Err(e) if once || content_key_check::is_mismatch(&e) => return Err(e),
                     Err(e) => {
                         last_error = true;
                         backoff.record_err();
@@ -737,6 +809,7 @@ impl Sync {
     fn sync_review(&mut self, review: &mut Review) -> Result<()> {
         self.state.workspace.verify()?;
         if let Err(e) = self.reload_transforms_if_changed() { eprintln!("OneDrive transform reload skipped: {e:#}"); }
+        self.check_encryption_key()?;
         let rules = cloudsync_base::exclusions::Rules::read(&self.state.workspace.state)?;
         self.load_due_reconcile_paths(&rules);
         use cloudsync_base::transfer::{Capabilities,Method};
