@@ -69,12 +69,26 @@
   pub(crate) fn stage_id(&self)->Option<&str>{self.stage_id.as_deref()}
   pub(crate) fn local(&self)->Option<&LocalRestoreReceipt>{self.local.as_ref()}
  }
- pub(crate) struct ArmedLocalRestore{plan:LocalRestorePlan,terminal:[u8;32],actor:LocalRestoreActor}
+ /// Positive local/index terminal proof; not constructible by the UI.
+pub(crate) struct SettledLocalRestoreProjection{scope:[u8;32],owner:[u8;32],op:String,terminal:[u8;32],index_proof:[u8;32]}
+impl SettledLocalRestoreProjection{
+ pub(crate) fn bind_owner_receipt(&self,remote:&cloudsync_base::remote_recycle::SettledGroupActionReceipt,aggregate:&str)->Result<String>{
+  ensure!(remote.scope==self.scope&&remote.owner==self.owner&&remote.group_op==self.op&&remote.proof==self.terminal
+   &&remote.action==HistoryGroupAction::Restore&&self.index_proof!=[0;32]&&blake3::Hash::from_hex(aggregate).is_ok(),"local/remote restore owner receipt differs");
+  Ok(blake3::hash(&serde_json::to_vec(&("CS/complete-local-and-remote-restore/v1",aggregate,self.scope,self.owner,&self.op,self.terminal,self.index_proof))?).to_hex().to_string())
+ }
+}
+pub(crate) struct ArmedLocalRestore{plan:LocalRestorePlan,terminal:[u8;32],actor:LocalRestoreActor}
  impl ArmedLocalRestore{
   pub(crate) fn plan(&self)->&LocalRestorePlan{&self.plan}
   pub(crate) fn actor(&self)->LocalRestoreActor{self.actor}
  }
  impl HistoryJournal{
+  pub(crate) fn local_restore_intent_exists(&self,op:&str)->Result<bool>{
+   ensure!(op_id(op),"local restore operation ID invalid");
+   let owner:Option<String>=self.conn.query_row("SELECT owner FROM remote_history_restore_projection WHERE scope=?1 AND op=?2",params![hex(self.scope),op],|r|r.get(0)).optional()?;
+   ensure!(owner.as_ref().is_none_or(|v|v==&hex(self.owner)),"local restore intent owner differs");Ok(owner.is_some())
+  }
   pub(crate) fn pending_local_restore_paths(&self,limit:usize)->Result<Vec<String>>{
    ensure!((1..=256).contains(&limit),"restore projection query limit");
    let mut q=self.conn.prepare("SELECT owner,path_guard,op,plan,plan_b3,phase FROM remote_history_restore_projection WHERE scope=?1 AND phase<7 ORDER BY path_guard LIMIT ?2")?;
@@ -122,11 +136,11 @@
    let(raw,b3)=canonical(receipt)?;
    ensure!(self.conn.execute("UPDATE remote_history_restore_projection SET phase=6,local_receipt=?4,local_b3=?5 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=5 AND terminal=?6 AND stage_id=?7",params![hex(self.scope),hex(self.owner),ticket.plan.group_op,raw,b3,hex(ticket.terminal),receipt.native_id])?==1,"local restore confirmation CAS refused");Ok(())
   }
-  pub(crate) fn settle_local_restore_projection(&mut self,ticket:&ConfirmedRestoreProjection,index_proof:[u8;32])->Result<()>{
+  pub(crate) fn settle_local_restore_projection(&mut self,ticket:&ConfirmedRestoreProjection,index_proof:[u8;32])->Result<SettledLocalRestoreProjection>{
    ensure!(ticket.phase==6&&ticket.plan.scope==self.scope&&ticket.plan.owner==self.owner&&index_proof!=[0;32],"local restored index projection differs");
    let current=self.confirmed_local_restore(&ticket.plan.relative)?.context("local restore projection absent")?;
    ensure!(current.phase==6&&current.terminal==ticket.terminal&&current.current==ticket.current&&current.local==ticket.local,"local restore projection receipt changed");
-   ensure!(self.conn.execute("UPDATE remote_history_restore_projection SET phase=7,index_proof=?4 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=6 AND terminal=?5",params![hex(self.scope),hex(self.owner),ticket.plan.group_op,hex(index_proof),hex(ticket.terminal)])?==1,"local restore index CAS refused");Ok(())
+   ensure!(self.conn.execute("UPDATE remote_history_restore_projection SET phase=7,index_proof=?4 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=6 AND terminal=?5",params![hex(self.scope),hex(self.owner),ticket.plan.group_op,hex(index_proof),hex(ticket.terminal)])?==1,"local restore index CAS refused");Ok(SettledLocalRestoreProjection{scope:self.scope,owner:self.owner,op:ticket.plan.group_op.clone(),terminal:ticket.terminal,index_proof})
   }
  }
 #[cfg(windows)]

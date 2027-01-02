@@ -24,7 +24,7 @@
   }
   /// After true remote group settlement (or crash), use the one common local
   /// final stage and existing index writer. No normal upload replay.
-  pub(super) fn project_direct_restore(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock,ticket:ConfirmedRestoreProjection)->Result<()>{
+  pub(super) fn project_direct_restore(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock,ticket:ConfirmedRestoreProjection)->Result<crate::remote_history_journal::restore_projection::SettledLocalRestoreProjection>{
    writer.verify()?;direct.w.require_exclusive_owner()?;direct.w.verify()?;
    ensure!(direct.store.direct_owner_marker_matches(OWNER,&direct.owner)?,"restore actual Direct owner differs");
    let p=ticket.plan().relative.clone();
@@ -58,9 +58,9 @@
    local.verify()?;
    let(actual,actual_stamp,pin)=direct.management_baseline(&p)?.context("restored index readback absent")?;
    ensure!(actual.same(entry)&&actual.modified==entry.modified&&actual_stamp==stamp&&pin==committed.object_id,"actual local restore index projection differs");
-   self.journal.settle_local_restore_projection(&ticket,proof(("CS/direct-local-restore-index-v1",direct.db.epoch()?,&p,ticket.terminal(),local.receipt(),&actual,&actual_stamp,&pin))?)?;
+   let settled=self.journal.settle_local_restore_projection(&ticket,proof(("CS/direct-local-restore-index-v1",direct.db.epoch()?,&p,ticket.terminal(),local.receipt(),&actual,&actual_stamp,&pin))?)?;
    self.recovered=true;
-   Ok(())
+   Ok(settled)
   }
   pub(super) fn recover_local_restore_projections(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock)->Result<()>{
    for p in self.journal.pending_local_restore_paths(256)?{
@@ -70,3 +70,59 @@
    Ok(())
   }
  }
+impl Direct{
+ pub(crate) fn service_direct_restore_owner(&self,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
+  use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,RecycleEditWire,RecycleOwnerInventory,RecyclePolicyInput,RecycleMutationReceipt};
+  use crate::remote_history_journal::recycle_flow::{observe_recycle_inventory,local_and_remote_restore_preflight,restore_group_from_observed_with_local_projection};
+  use crate::remote_recycle_transport::RecycleTransport;
+  use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycleViewOrigin};
+  if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
+  let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock") else{return PolicyResult::HeldBeforeAttempt};
+  // Preview/observation must not finish any prior operation, provision
+  // schema or create directories. Same serialized owner as the ordinary pass.
+  let result=(||->Result<PolicyResult>{
+   let mut pass=self.prepare_management_command(&writer)?.context("no actual active ownership")?;
+   let root=pass.active.trash_root().context("actual active owned trash absent")?;
+   let(owned_cap,group_cap)=pass.active.managed_recycle()?;let group_cap=*group_cap;
+   let owned=pass.journal.require_owned_trash_root(root)?;
+   let adapter=LocalOwnedRecycleAdapter::open(&self.store,&pass.journal,&owned,pass.ready.roots().history())?;
+   let observed=observe_recycle_inventory(&pass.journal,&adapter)?;
+   let scope=pass.active.scope();let owner=pass.active.owner();
+   let current=RecyclePolicyInput{recycle_enabled:pass.policy.recycle_enabled(),recycle_strategy:pass.policy.recycle_strategy(),
+    recycle_retention:pass.policy.recycle_retention(),recycle_delete_delay_seconds:pass.policy.recycle_delete_delay_seconds()};
+   let envelope=RecycleOwnerInventory::from_actual_owner(scope,owner,pass.revisions,RecycledGroupOrigin::Managed,current,self.store.recycle_advertisement(),None,
+    Some(owned_cap),RecycleViewOrigin::ManagedScopedInventory,observed.inventory())?;
+   if !matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Restore{..}}){
+    return envelope.observe_command(command,|record,plan|{
+     let local=pass.prepare_direct_local_restore(self,&writer,record,plan)?;
+     let remote=adapter.restore_preflight(&pass.journal,record,plan)?;
+     local_and_remote_restore_preflight(remote,Some(&local))
+    });
+   }
+   let(record,plan,expected)=envelope.confirmed_restore_intent(command)?;
+   let inventory_digest=envelope.inventory_digest().to_owned();drop(envelope);
+   // Independently re-observe actual local target and remote preflight once
+   // before arm. UI's echoed combined digest is a confirmation, not authority.
+   let local=pass.prepare_direct_local_restore(self,&writer,&record,&plan)?;
+   let relative=local.relative.clone();let op=record.group_op.clone();let members=record.plan.members.len();
+   let window=pass.policy.history_recent_delete_seconds();
+   let remote=restore_group_from_observed_with_local_projection(&mut pass.journal,observed,&group_cap,&op,&inventory_digest,expected,
+    plan.choice,now_ms,window,Some(local));
+   let remote=match remote{Ok(receipt)=>receipt,Err(_)=>{
+    // An actual durable local subintent is inserted in the same transaction
+    // as remote group arm. Positive absence means no irreversible dispatch.
+    return Ok(match pass.journal.local_restore_intent_exists(&op){Ok(false)=>PolicyResult::HeldBeforeAttempt,_=>PolicyResult::UnknownAfterAttempt})
+   }};
+   let result=(||->Result<PolicyResult>{
+    let ticket=pass.journal.confirmed_local_restore(&relative)?.context("actual local restore projection absent")?;
+    let local=pass.project_direct_restore(self,&writer,ticket)?;
+    ensure!(pass.journal.confirmed_local_restore(&relative)?.is_none(),"restored local/index projection remains pending");
+    let mut receipt=RecycleMutationReceipt::from_settled(command,scope,owner,1,members,vec![remote.clone()])?;
+    receipt.proof_digest=local.bind_owner_receipt(&remote,&receipt.proof_digest)?;
+    Ok(PolicyResult::RecycleApplied{receipt})
+   })();
+   Ok(result.unwrap_or(PolicyResult::UnknownAfterAttempt))
+  })().unwrap_or(PolicyResult::HeldBeforeAttempt);
+  if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
+ }
+}
