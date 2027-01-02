@@ -2050,6 +2050,7 @@ fn fixture_owned_history_recycle_lifecycle(case:u8)->Result<()>{
   assert_eq!(old_group.select_group(op)?.plan.members.len(),2);
   assert!(matches!(journal.recent_delete_decision(Some(&recent),"original.bin",boundary,3600)?,RecentDeleteDecision::Reactivate(v) if v.logical_id==logical.logical_id&&v.group_op==op));
   if case==2{
+   assert!(journal.qualify_expired_recycled_new_admission(&recent,"original.bin",&hstatus,&recycle_status,&old_group,boundary,3600).is_err());
    assert_eq!(journal.recent_delete_decision(Some(&recent),"original.bin",boundary+1,3600)?,RecentDeleteDecision::NewLogical);
    assert_eq!(count_lookup()?,0);
    let after=adapter.census(&journal)?;
@@ -2059,8 +2060,28 @@ fn fixture_owned_history_recycle_lifecycle(case:u8)->Result<()>{
    assert_eq!(prior.logical_id,logical.logical_id);assert_ne!(terminal,[0;32]);
    assert!(crate::remote_history_logical_identity::require_first_known_path(&conn,scope,owner,"original.bin").is_err());
    assert!(absent(&root.join("original.bin"))?);
-   // The expired group stays fully present; the actual production first-new
-   // dispatcher must not treat a terminal prior as a first-known path.
+   // Exact confirmed expired group admission before any publication.
+   let admission=journal.qualify_expired_recycled_new_admission(&recent,"original.bin",&hstatus,&recycle_status,&after,boundary+1,3600)?.context("fixture expired admission absent")?;
+   let source_path=d.path().join("expired-source");fs::write(&source_path,b"new logical content")?;
+   let src=crate::upload_source::StableUploadSource::open(&source_path)?;
+   let generation=src.generation_fingerprint()?;let b3=*blake3::hash(b"new logical content").as_bytes();
+   let plan=crate::remote_history_journal::new_publication::NewPublicationPlan{relative:"original.bin".into(),stored_relative:"original.bin".into(),native_source_identity:generation.clone(),logical_bytes:19,logical_blake3:b3,
+    source_proof:observation_digest(("fixture-expired-source",&generation,b3))?,absence_proof:observation_digest(("fixture-expired-absent",&root_id,&prior.logical_id,terminal,after.purge_preview(&RecyclePurgeSelection::All)?.digest))?};
+   let ticket=journal.arm_recycle_only_new_publication("33333333333333333333333333333333",plan,admission)?;
+   src.verify_unchanged()?;assert!(absent(&root.join("original.bin"))?);
+   let path=root.join("fixture-expired-final-stage");let mut stage=security::open_move_locked(&path,true)?;
+   let mut input=src.open_reader()?;let content=crate::ordinary_file::copy_checked(&mut input,&mut stage,19)?;
+   ensure!(content.digest==::hex::encode(b3),"fixture expired final content differs");stage.sync_all()?;
+   security::rename_locked(&stage,&root.join("original.bin"))?;drop(stage);
+   let file=open_observe(&root.join("original.bin"))?;let object=receipt(&file,"original.bin")?;
+   let proof=observation_digest(("fixture-expired-actual-publication",&object,b3))?;
+   let projection=journal.confirm_first_new_publication(ticket,object,proof)?;
+   assert_ne!(projection.current().logical_id,logical.logical_id);
+   assert_eq!(projection.current().member.logical_b3,b3);
+   journal.settle_new_publication_projected(&projection,observation_digest(("fixture-expired-projection",proof))?)?;
+   assert_eq!(adapter.census(&journal)?.records(),old_group.records());
+   assert_eq!(count_lookup()?,0);
+   assert_eq!(fs::read(root.join("original.bin"))?,b"new logical content");
    return Ok(());
   }
   // Actual common native movement and one final publication inode. No
