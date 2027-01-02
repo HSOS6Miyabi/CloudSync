@@ -101,6 +101,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./tests/windows-installer-launch.ps1
+      - name: Check that pruning old builds removes nothing without a receipt
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/prune-old-builds-receipt-policy.ps1
       - name: Check how the Explorer tests select and observe files
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -529,6 +533,10 @@ jobs:
           if (-not $?) { exit 1 }
           ./tests/windows-resident-worker-package-gate.ps1
           ./tests/windows-installer-shell-features.ps1
+      - name: Check that an installer repair keeps evidence it does not know
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/windows-installer-repair-evidence-hold.ps1
   desktop:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
@@ -575,6 +583,10 @@ jobs:
           if (-not $?) { exit 1 }
           ./tests/windows-resident-worker-package-gate.ps1
           ./tests/windows-installer-shell-features.ps1
+      - name: Check that an installer repair keeps evidence it does not know
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/windows-installer-repair-evidence-hold.ps1
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3
       - name: Require shipping transport capabilities
