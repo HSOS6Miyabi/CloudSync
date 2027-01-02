@@ -499,7 +499,7 @@ fn gc_intent_id_valid(id:&str)->bool{
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(crate) enum PackGcIntentPhase{
+#[doc(hidden)] pub enum PackGcIntentPhase{
     Planned=0,
     InFlight=1,
     Completed=2,
@@ -519,7 +519,7 @@ impl PackGcIntentPhase{
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(crate) enum PackGcItemState{
+#[doc(hidden)] pub enum PackGcItemState{
     Planned=0,
     DispatchedUnknown=1,
     DeletedConfirmed=2,
@@ -539,13 +539,13 @@ impl PackGcItemState{
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ObservedPhysicalPackTarget{
-    pub(crate) pack_id:String,
-    pub(crate) native_id:String,
-    pub(crate) native_version:String,
-    pub(crate) stored_bytes:u64,
-    pub(crate) parent_id:String,
-    pub(crate) observation_digest:[u8;32],
+#[doc(hidden)] pub struct ObservedPhysicalPackTarget{
+    pub pack_id:String,
+    pub native_id:String,
+    pub native_version:String,
+    pub stored_bytes:u64,
+    pub parent_id:String,
+    pub observation_digest:[u8;32],
 }
 impl ObservedPhysicalPackTarget{
     #[doc(hidden)] pub fn validate(&self)->Result<()>{
@@ -560,16 +560,16 @@ impl ObservedPhysicalPackTarget{
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PhysicalPackDeleteReceipt{
-    pub(crate) pack_id:String,
-    pub(crate) deleted_native_id:String,
-    pub(crate) deleted_version:String,
-    pub(crate) deleted_bytes:u64,
-    pub(crate) absence_confirmed:bool,
-    pub(crate) absence_proof_digest:[u8;32],
+#[doc(hidden)] pub struct PhysicalPackDeleteReceipt{
+    pub pack_id:String,
+    pub deleted_native_id:String,
+    pub deleted_version:String,
+    pub deleted_bytes:u64,
+    pub absence_confirmed:bool,
+    pub absence_proof_digest:[u8;32],
 }
 impl PhysicalPackDeleteReceipt{
-    pub(crate) fn validate_against(&self,target:&ObservedPhysicalPackTarget)->Result<()>{
+    #[doc(hidden)] pub fn validate_against(&self,target:&ObservedPhysicalPackTarget)->Result<()>{
         target.validate()?;
         ensure!(self.pack_id==target.pack_id,"delete receipt pack_id differs");
         ensure!(self.deleted_native_id==target.native_id,"delete receipt native_id differs");
@@ -582,18 +582,18 @@ impl PhysicalPackDeleteReceipt{
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PackGcReceipt{
-    pub(crate) intent_id:String,
-    pub(crate) workspace_scope:[u8;32],
-    pub(crate) owner_id:[u8;32],
-    pub(crate) binding_id:String,
-    pub(crate) head_generation:u64,
-    pub(crate) catalog_generation:u64,
-    pub(crate) manifest_seal_digest:String,
-    pub(crate) backend_scope_id:String,
-    pub(crate) authority_digest:[u8;32],
-    pub(crate) deleted_packs:Vec<PhysicalPackDeleteReceipt>,
-    pub(crate) receipt_digest:[u8;32],
+#[doc(hidden)] pub struct PackGcReceipt{
+    pub intent_id:String,
+    pub workspace_scope:[u8;32],
+    pub owner_id:[u8;32],
+    pub binding_id:String,
+    pub head_generation:u64,
+    pub catalog_generation:u64,
+    pub manifest_seal_digest:String,
+    pub backend_scope_id:String,
+    pub authority_digest:[u8;32],
+    pub deleted_packs:Vec<PhysicalPackDeleteReceipt>,
+    pub receipt_digest:[u8;32],
 }
 impl PackGcReceipt{
     #[allow(clippy::too_many_arguments)]
@@ -648,7 +648,7 @@ impl PackGcReceipt{
             deleted_packs,
         ))
     }
-    pub(crate) fn validate_self(&self)->Result<()>{
+    #[doc(hidden)] pub fn validate_self(&self)->Result<()>{
         ensure!(gc_intent_id_valid(&self.intent_id),"pack GC receipt invalid intent_id");
         ensure!(self.workspace_scope!=[0;32]&&self.owner_id!=[0;32],"pack GC receipt missing scope/owner");
         ensure!(opaque_exact(&self.binding_id)&&self.head_generation>0&&self.catalog_generation>0&&opaque_exact(&self.manifest_seal_digest),"pack GC receipt invalid head scope");
@@ -670,30 +670,30 @@ impl PackGcReceipt{
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct PackGcItemInspection{
-    pub(crate) pack_id:String,
-    pub(crate) state:PackGcItemState,
-    pub(crate) expected_native_id:String,
-    pub(crate) expected_version:String,
-    pub(crate) expected_bytes:u64,
-    pub(crate) deleted_native_id:Option<String>,
-    pub(crate) deleted_version:Option<String>,
-    pub(crate) absence_proof:Option<String>,
-    pub(crate) detail:Option<String>,
+#[doc(hidden)] pub struct PackGcItemInspection{
+    pub pack_id:String,
+    pub state:PackGcItemState,
+    pub expected_native_id:String,
+    pub expected_version:String,
+    pub expected_bytes:u64,
+    pub deleted_native_id:Option<String>,
+    pub deleted_version:Option<String>,
+    pub absence_proof:Option<String>,
+    pub detail:Option<String>,
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct PackGcIntentInspection{
-    pub(crate) intent_id:String,
-    pub(crate) binding_id:String,
-    pub(crate) head_generation:u64,
-    pub(crate) catalog_generation:u64,
-    pub(crate) manifest_seal_digest:String,
-    pub(crate) backend_scope_id:String,
-    pub(crate) phase:PackGcIntentPhase,
-    pub(crate) hold_reason:Option<String>,
-    pub(crate) items:Vec<PackGcItemInspection>,
-    pub(crate) has_receipt:bool,
+#[doc(hidden)] pub struct PackGcIntentInspection{
+    pub intent_id:String,
+    pub binding_id:String,
+    pub head_generation:u64,
+    pub catalog_generation:u64,
+    pub manifest_seal_digest:String,
+    pub backend_scope_id:String,
+    pub phase:PackGcIntentPhase,
+    pub hold_reason:Option<String>,
+    pub items:Vec<PackGcItemInspection>,
+    pub has_receipt:bool,
 }
 
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -714,13 +714,13 @@ struct PersistedGcIntentPayload{
 /// Durable SQLite intent & receipt journal in shared `state.db`.
 /// Persists every intent BEFORE physical delete and refuses to blindly replay
 /// or issue new deletes while any in-flight/unknown intent remains unresolved.
-pub(crate) struct PackGcJournal{
+#[doc(hidden)] pub struct PackGcJournal{
     conn:rusqlite::Connection,
     workspace_scope:[u8;32],
     owner_id:[u8;32],
 }
 impl PackGcJournal{
-    pub(crate) fn open(mut conn:rusqlite::Connection,workspace_scope:[u8;32],owner_id:[u8;32])->Result<Self>{
+    #[doc(hidden)] pub fn open(mut conn:rusqlite::Connection,workspace_scope:[u8;32],owner_id:[u8;32])->Result<Self>{
         ensure!(workspace_scope!=[0;32]&&owner_id!=[0;32],"pack GC journal requires non-zero workspace/owner scope");
         use rusqlite::{OptionalExtension,TransactionBehavior};
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -774,10 +774,10 @@ impl PackGcJournal{
         tx.commit()?;
         Ok(Self{conn,workspace_scope,owner_id})
     }
-    pub(crate) fn workspace_scope(&self)->[u8;32]{self.workspace_scope}
-    pub(crate) fn owner_id(&self)->[u8;32]{self.owner_id}
+    #[doc(hidden)] pub fn workspace_scope(&self)->[u8;32]{self.workspace_scope}
+    #[doc(hidden)] pub fn owner_id(&self)->[u8;32]{self.owner_id}
 
-    pub(crate) fn inspect_intents(&self,binding_id:&str)->Result<Vec<PackGcIntentInspection>>{
+    #[doc(hidden)] pub fn inspect_intents(&self,binding_id:&str)->Result<Vec<PackGcIntentInspection>>{
         ensure!(opaque_exact(binding_id),"pack GC inspect invalid binding_id");
         let scope_hex=gc_hex32(self.workspace_scope);
         let owner_hex=gc_hex32(self.owner_id);
@@ -859,14 +859,14 @@ impl PackGcJournal{
         Ok(out)
     }
 
-    pub(crate) fn pending_or_unknown_intents(&self,binding_id:&str)->Result<Vec<PackGcIntentInspection>>{
+    #[doc(hidden)] pub fn pending_or_unknown_intents(&self,binding_id:&str)->Result<Vec<PackGcIntentInspection>>{
         Ok(self.inspect_intents(binding_id)?.into_iter().filter(|i|{
             matches!(i.phase,PackGcIntentPhase::Planned|PackGcIntentPhase::InFlight)
                 || i.items.iter().any(|item|item.state==PackGcItemState::DispatchedUnknown)
         }).collect())
     }
 
-    pub(crate) fn require_no_pending_or_unknown(&self,binding_id:&str)->Result<()>{
+    #[doc(hidden)] pub fn require_no_pending_or_unknown(&self,binding_id:&str)->Result<()>{
         let pending=self.pending_or_unknown_intents(binding_id)?;
         ensure!(pending.is_empty(),
             "pack GC HOLD: {} unresolved/in-flight pack GC intent(s) present (e.g. {}); inspect before reconciling, never blindly replay",
@@ -1068,7 +1068,7 @@ impl PackGcJournal{
 
     /// Authenticates a GC receipt against both its canonical digest AND the
     /// persisted durable record in `state.db`. Rejects forged/tampered receipts.
-    pub(crate) fn verify_receipt(&self,receipt:&PackGcReceipt)->Result<()>{
+    #[doc(hidden)] pub fn verify_receipt(&self,receipt:&PackGcReceipt)->Result<()>{
         use rusqlite::OptionalExtension;
         receipt.validate_self()?;
         ensure!(receipt.workspace_scope==self.workspace_scope&&receipt.owner_id==self.owner_id,"pack GC receipt workspace/owner mismatch");
@@ -1099,7 +1099,7 @@ impl PackGcJournal{
 /// Implementations MUST enforce `require_pack_gc_authority` and exact
 /// owner/native-identity verification before issuing permanent deletion, and
 /// MUST perform positive absence readback after deletion.
-pub(crate) trait PhysicalPackGcBackend{
+#[doc(hidden)] pub trait PhysicalPackGcBackend{
     fn primitive(&self)->PermanentDeletePrimitive;
     fn backend_scope_id(&self)->&str;
     fn verify_owner_binding(&self,workspace_scope:[u8;32],owner_id:[u8;32],binding_id:&str)->Result<PermanentDeleteBackendWitness>;
@@ -1108,26 +1108,26 @@ pub(crate) trait PhysicalPackGcBackend{
 }
 
 /// Shared planning input for `execute_qualified_whole_pack_gc`.
-pub(crate) struct PackGcPlanInput<'a>{
-    pub(crate) workspace_scope:[u8;32],
-    pub(crate) owner_id:[u8;32],
-    pub(crate) reference_schema_version:u32,
-    pub(crate) head_witness:AuthenticatedHeadWitness,
-    pub(crate) catalog:&'a PackReferenceCatalog,
-    pub(crate) current:&'a Manifest,
-    pub(crate) all_packs:&'a BTreeMap<String,PackInfo>,
-    pub(crate) pinned_manifests:&'a [Manifest],
-    pub(crate) pins_complete:bool,
-    pub(crate) unknown_exact_pack_ids:Option<&'a BTreeSet<String>>,
-    pub(crate) unknown_head_present:bool,
-    pub(crate) external_scope_present:bool,
-    pub(crate) intent_id:&'a str,
+#[doc(hidden)] pub struct PackGcPlanInput<'a>{
+    pub workspace_scope:[u8;32],
+    pub owner_id:[u8;32],
+    pub reference_schema_version:u32,
+    pub head_witness:AuthenticatedHeadWitness,
+    pub catalog:&'a PackReferenceCatalog,
+    pub current:&'a Manifest,
+    pub all_packs:&'a BTreeMap<String,PackInfo>,
+    pub pinned_manifests:&'a [Manifest],
+    pub pins_complete:bool,
+    pub unknown_exact_pack_ids:Option<&'a BTreeSet<String>>,
+    pub unknown_head_present:bool,
+    pub external_scope_present:bool,
+    pub intent_id:&'a str,
 }
 
 /// Derives a verified `CompleteClosureWitness` directly from `plan_whole_pack_gc`.
 /// Fails closed if any unknown head, pending intent, legacy/unrecognized schema,
 /// external scope, incomplete pins, or unresolved unknown set is present.
-pub(crate) fn build_closure_witness(input:&PackGcPlanInput<'_>,pending_intents_present:bool)->Result<CompleteClosureWitness>{
+#[doc(hidden)] pub fn build_closure_witness(input:&PackGcPlanInput<'_>,pending_intents_present:bool)->Result<CompleteClosureWitness>{
     ensure!(input.reference_schema_version==2,"pack GC HOLD: legacy or unrecognized reference schema version {}",input.reference_schema_version);
     ensure!(!input.unknown_head_present,"pack GC HOLD: unknown head present");
     ensure!(!pending_intents_present,"pack GC HOLD: pending intents present");
@@ -1194,7 +1194,7 @@ pub(crate) fn build_closure_witness(input:&PackGcPlanInput<'_>,pending_intents_p
 /// - Issues exact owned permanent delete ONLY with sealed `QualifiedPackGc`
 /// - Rechecks live reference/head fence right before persisting AND before each delete
 /// - Verifies positive absence readback and persists durable receipt
-pub(crate) fn execute_qualified_whole_pack_gc(
+#[doc(hidden)] pub fn execute_qualified_whole_pack_gc(
     journal:&mut PackGcJournal,
     backend:&impl PhysicalPackGcBackend,
     input:&PackGcPlanInput<'_>,
@@ -1202,6 +1202,17 @@ pub(crate) fn execute_qualified_whole_pack_gc(
     recheck_live_fence:impl Fn()->Result<()>,
 )->Result<PackGcReceipt>{
     execute_qualified_whole_pack_gc_inner(journal,backend,input,user_confirmation,recheck_live_fence,None)
+}
+
+#[doc(hidden)] pub fn execute_qualified_whole_pack_gc_with_arm_hook(
+    journal:&mut PackGcJournal,
+    backend:&impl PhysicalPackGcBackend,
+    input:&PackGcPlanInput<'_>,
+    user_confirmation:&UserPermanentDeleteScopeWitness,
+    recheck_live_fence:impl Fn()->Result<()>,
+    after_arm_hook:&dyn Fn(&str)->Result<()>,
+)->Result<PackGcReceipt>{
+    execute_qualified_whole_pack_gc_inner(journal,backend,input,user_confirmation,recheck_live_fence,Some(after_arm_hook))
 }
 
 fn execute_qualified_whole_pack_gc_inner(

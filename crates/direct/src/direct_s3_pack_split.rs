@@ -3502,7 +3502,7 @@ impl DirectS3DataPackSession {
         ensure!(actual==baseline&&actual_pin==pin,"reference observer local baseline changed");
         Ok(result)
     }
-    fn read_reference_manifest_for_head(&self,head:&Head,wire:&RemoteDataPackHeadWire,codec:&impl RecordCodec)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
+    pub(crate) fn read_reference_manifest_for_head(&self,head:&Head,wire:&RemoteDataPackHeadWire,codec:&impl RecordCodec)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
         ensure!(wire.reference_schema==Some(2)&&wire.manifest==head.manifest,"Data Pack reference head discriminator/seal differs");
         let (op,runtime)=self.s3_parts()?;
         let scope=self.build_scope(Some(head.clone()))?;
@@ -4250,42 +4250,6 @@ impl DirectS3SplitV4Session {
         let canonical_source = source_path
             .canonicalize()
             .with_context(|| format!("canonicalize Split V4 source_path {}", source_path.display()))?;
-        if let Some(stage)=zstd_stage{
-            // Direct no-spool downstream path (OUT-22): measure and stream
-            // bounded member parts directly from the already-sealed compressed
-            // LEAF without creating `cs-p6-split-stage-*` or writing any local
-            // member part files on disk.
-            ensure!(mutation.is_v2(),"v2 Zstd stage cannot be published by legacy path");
-            let prepared=large_file_streaming_chunk::prepare_remote_split_v4_from_zstd_stage(
-                &canonical_source,logical_name,split_mode,limits,(&self.binding,&self.repo_id,manifest_codec),stage)?;
-            let sealed_v4=prepared.sealed().to_vec();
-            let opened_v4:LargeChunkManifestV4=manifest_codec.open(&sealed_v4,limits)?;
-            ensure!(&opened_v4==prepared.manifest()&&opened_v4.logical_name==logical_name,
-                "v2 Zstd remote Split manifest mismatch");
-            let recipe=stage.recipe();
-            let side=opened_v4.sidecar_group.as_ref().context("v2 Zstd actual sealed sidecar missing")?;
-            ensure!(opened_v4.data_group.wire_name==recipe.wire_name()&&opened_v4.data_group.wire_bytes==recipe.wire_bytes()
-                &&opened_v4.data_group.wire_blake3==recipe.wire_blake3()
-                &&matches!(opened_v4.data_group.outcome,WireSplitOutcome::Split{data_parts} if data_parts==recipe.primary_parts())
-                &&side.wire_name==recipe.sidecar_name()&&side.wire_bytes==recipe.sidecar_bytes()
-                &&side.wire_blake3==recipe.sidecar_blake3()&&matches!(side.outcome,WireSplitOutcome::PassThrough),
-                "v2 Zstd sealed actual layout differs from durable measured recipe");
-            stage.verify()?;
-            let mut reader=None;
-            let mut member_body=|member:Option<&PhysicalMemberRecord>|->Result<Option<Buffer>>{
-                if let Some(member)=member{
-                    stage.verify()?;
-                    if reader.is_none(){reader=Some(prepared.start_with_data_reader(Box::new(stage.reader()?))?);}
-                    Ok(Some(reader.as_mut().context("v2 Zstd remote replay absent")?.read_member(member,SPLIT_PART_MAX_BYTES)?))
-                }else{
-                    reader.as_mut().context("v2 Zstd remote replay never started")?.finish()?;
-                    stage.verify()?;
-                    Ok(None)
-                }
-            };
-            let stage_fence=||stage.verify();
-            return self.publish_split_manifest_inner(opened_v4,sealed_v4,limits,fault,mutation,&mut member_body,Some(&stage_fence),true);
-        }
         let stage_base = tempfile::Builder::new()
             .prefix("cs-p6-split-stage-")
             .tempdir_in(&self.state_dir)?;

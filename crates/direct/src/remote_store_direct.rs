@@ -5,3 +5,5 @@ pub use cloudsync_store::remote_store::*;
 pub mod s3_data_pack_scope;
 #[path="direct_s3_pack_split.rs"]
 pub mod direct_s3_pack_split;
+#[path="s3_qualified_pack_gc.rs"]
+pub mod s3_qualified_pack_gc;

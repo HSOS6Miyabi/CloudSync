@@ -59,6 +59,13 @@ pub const fn ordinary_data_pack_capabilities() -> WpsOrdinaryDataPackCapabilitie
 pub fn require_ordinary_writer_qualified() -> Result<()> {
     bail!(WPS_ORDINARY_DATA_PACK_WRITER_HOLD)
 }
+pub const WPS_ORDINARY_DATA_PACK_GC_HOLD: &str =
+    "WPS ordinary Data Pack physical GC HOLD: WPS OpenAPI v5 lacks proven server-side atomic conditional CAS and immutable versioned exact-VersionId permanent delete; physical pack deletion stays HOLD";
+#[inline]
+pub fn require_ordinary_gc_qualified() -> Result<()> {
+    use anyhow::Context;
+    cloudsync_formats::immutable_pack::require_pack_gc_authority(None).context(WPS_ORDINARY_DATA_PACK_GC_HOLD)
+}
 
 pub fn permits_processor_rule(state:&Path, relative:&str)->Result<bool>{
     if model::has_reserved_dot_segment(relative){return Ok(false)}
