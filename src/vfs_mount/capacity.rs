@@ -682,13 +682,44 @@ fn classify_wps_quota_error(err: &anyhow::Error) -> &'static str {
     }
 }
 
+fn parse_wps_quota_response(
+    response: cloudsync_transfer_io::http::Response,
+) -> std::result::Result<(u64,u64), &'static str> {
+    use std::io::Read;
+    if response.status().is_redirection() {
+        return Err("quota-redirect");
+    }
+    if !response.status().is_success() {
+        return Err(quota_status(response.status().as_u16()));
+    }
+    let mut body = Vec::new();
+    if response.take(1048577).read_to_end(&mut body).is_err() || body.len() > 1048576 {
+        return Err("quota-invalid");
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&body).map_err(|_|"quota-invalid")?;
+    match value.get("result").and_then(|r| r.as_str()) {
+        None | Some("ok" | "") => {}
+        Some("TokenInvalid" | "InvalidWpssid" | "userNotLogin" | "SessionIDNotExist" | "TokenExpired") => {
+            return Err("wps-auth");
+        }
+        Some("PermissionDenied" | "NoPermission" | "Forbidden" | "AccessDenied") => {
+            return Err("quota-access-denied");
+        }
+        _ => return Err("quota-service"),
+    }
+    quota_fields(&value).ok_or("wps-no-quota")
+}
+
 fn fetch_wps_quota_once(
     client: &wps365_sdk::WpsClient,
     http: &reqwest::Client,
     quota_base: &str,
 ) -> std::result::Result<(u64, u64, &'static str), &'static str> {
-    use std::io::Read;
-    use cloudsync_transfer_io::http::RequestIo;
+    use cloudsync_transfer_io::http_security::send_read12_observed;
+    // Account identity is obtained through the SDK's exact login-info route.
+    // Quota itself is ordinary read-only HTTP; use the same admitted policy
+    // as that SDK, not a second independent TLS/redirect configuration.
+    let policy = client.connection_security();
     let info = client.login_info().map_err(|e| classify_wps_quota_error(&e))?;
     let company = info.companyid;
     if company == 0 {
@@ -699,7 +730,7 @@ fn fetch_wps_quota_once(
         (format!("/spaces/v2/user/spaces/usage/companies/{company}"), "wps-user-quota"),
         (format!("/spaces/v1/companies/{company}/space"), "wps-company-quota"),
     ] {
-        let response = match http
+        let request = http
             .get(format!("{quota_base}{path}"))
             .header("Cookie", client.cookie_header())
             .header("Accept", "application/json")
@@ -707,49 +738,25 @@ fn fetch_wps_quota_once(
                 "User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
             )
-            .send_io()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                last = if e.is_timeout() { "quota-timeout" } else { "quota-network" };
-                continue;
-            }
+            .build()
+            .map_err(|_|"quota-config-invalid")?;
+        let mut redirect_observed = false;
+        let response = cloudsync_transfer_io::wait(send_read12_observed(
+            http, request, policy, &[], &mut redirect_observed,
+        ));
+        let parsed = match response {
+            Ok(response) => parse_wps_quota_response(cloudsync_transfer_io::http::Response::from(response)),
+            Err(error) => Err(if error.is_timeout() { "quota-timeout" } else { "quota-network" }),
         };
-        if !response.status().is_success() {
-            let reason = quota_status(response.status().as_u16());
-            if matches!(reason, "wps-auth" | "quota-rate-limit") {
-                return Err(reason);
-            }
-            if reason != "wps-no-quota" {
-                last = reason;
-            }
-            continue;
-        }
-        let mut body = Vec::new();
-        if response.take(1048577).read_to_end(&mut body).is_err() || body.len() > 1048576 {
-            last = "quota-invalid";
-            continue;
-        }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-            last = "quota-invalid";
-            continue;
-        };
-        match value.get("result").and_then(|r| r.as_str()) {
-            None | Some("ok" | "") => {}
-            Some("TokenInvalid" | "InvalidWpssid" | "userNotLogin" | "SessionIDNotExist" | "TokenExpired") => {
-                return Err("wps-auth");
-            }
-            Some("PermissionDenied" | "NoPermission" | "Forbidden" | "AccessDenied") => {
-                last = "quota-access-denied";
-                continue;
-            }
-            _ => {
-                last = "quota-service";
-                continue;
-            }
-        }
-        if let Some((total, used)) = quota_fields(&value) {
-            return Ok((total, used, scope));
+        match parsed {
+            Ok((total,used)) => return Ok((total,used,scope)),
+            // Denied redirects and failures after any followed hop are
+            // terminal: never refresh authentication, try the other scope,
+            // or restart the original credential-bearing request.
+            Err(_) if redirect_observed => return Err("quota-redirect"),
+            Err(code @ ("wps-auth" | "quota-rate-limit" | "quota-redirect")) => return Err(code),
+            Err("wps-no-quota") => {}
+            Err(code) => last=code,
         }
     }
     Err(last)
@@ -788,18 +795,21 @@ fn wps_quota_client(
     .map_err(|_| if missing_credential.get() { "quota-credential" } else { "quota-config-invalid" })
 }
 
+fn wps_quota_http(client:&wps365_sdk::WpsClient)->std::result::Result<reqwest::Client,&'static str>{
+    cloudsync_transfer_io::http_security::reqwest12_builder(client.connection_security())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_|"quota-config-invalid")
+}
+
 fn fetch_wps_quota(
     config: &Config,
     config_path: Option<&Path>,
     state_dir: Option<&Path>,
 ) -> std::result::Result<(u64, u64, &'static str), &'static str> {
     let client = wps_quota_client(config, config_path, state_dir)?;
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|_| "quota-config-invalid")?;
+    let http = wps_quota_http(&client)?;
     let mut refreshed = false;
     let mut transient_retried = false;
     loop {
@@ -1322,11 +1332,85 @@ mod tests {
         cfg.options.insert("account_base".into(), base.clone());
         let client = wps_quota_client(&cfg, None, None).unwrap();
         assert!(!client.transform_active());
-        let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let http = wps_quota_http(&client).unwrap();
         assert_eq!(fetch_wps_quota_once(&client, &http, &base), Ok((1000, 250, "wps-user-quota")));
         server.abort();
         assert!(wps365_sdk::WpsClient::from_config(&cfg, None).is_err());
         assert!(cfg.credentials.contains_key("transform_crypt_password"));
+    }
+
+    #[test]
+    fn wps_quota_obeys_redirect_policy_and_never_restarts_failed_hop() {
+        use axum::{body::Body, extract::Request, http::{Response,StatusCode}, Router};
+        use std::sync::{Arc,Mutex};
+        const COOKIE: &str = "synthetic=quota-only";
+        const QUOTA: &str = r#"{"result":"ok","data":{"quota":1000,"usage":250}}"#;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        // cross, follow, allow_cross, forward, target status, target cookie
+        // expectation, successful quota. Both endpoints are owned loopback.
+        for (cross,follow,allow_cross,forward,target_status,target_cookie,success) in [
+            (false,true,false,false,200u16,Some(false),true),
+            (false,true,false,true,200,Some(true),true),
+            (false,false,false,true,200,None,false),
+            (true,true,false,false,200,None,false),
+            (true,true,true,false,200,Some(false),true),
+            (true,true,true,true,200,Some(false),true), // external cleartext never credentials
+            (false,true,false,false,401,Some(false),false),
+            (true,true,true,false,404,Some(false),false),
+        ] {
+            let requests=Arc::new(Mutex::new(Vec::<(String,bool)>::new()));
+            let source_requests=requests.clone();
+            let target_requests=requests.clone();
+            let (base, source, target)=rt.block_on(async {
+                let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base=format!("http://{}",listener.local_addr().unwrap());
+                let target_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let location=if cross {format!("http://{}/quota-target",target_listener.local_addr().unwrap())} else {"/quota-target".into()};
+                let source_app=Router::new().fallback(move |req:Request| {
+                    let requests=source_requests.clone();
+                    let location=location.clone();
+                    async move {
+                        let route=req.uri().path();
+                        let cookie=req.headers().get("cookie").and_then(|v|v.to_str().ok())==Some(COOKIE);
+                        requests.lock().unwrap().push((route.into(),cookie));
+                        let builder=Response::builder().header("Content-Type","application/json");
+                        match route {
+                            "/api/v3/islogin" => builder.body(Body::from(r#"{"result":"ok","userid":9,"companyid":42}"#)).unwrap(),
+                            "/spaces/v2/user/spaces/usage/companies/42" => builder.status(StatusCode::FOUND).header("Location",location).body(Body::empty()).unwrap(),
+                            "/quota-target" => builder.status(target_status).body(Body::from(QUOTA)).unwrap(),
+                            _ => builder.status(StatusCode::BAD_REQUEST).body(Body::empty()).unwrap(),
+                        }
+                    }
+                });
+                let target_app=Router::new().fallback(move |req:Request| {
+                    let requests=target_requests.clone();
+                    async move {
+                        let cookie=req.headers().get("cookie").and_then(|v|v.to_str().ok())==Some(COOKIE);
+                        requests.lock().unwrap().push((req.uri().path().into(),cookie));
+                        Response::builder().status(target_status).header("Content-Type","application/json").body(Body::from(QUOTA)).unwrap()
+                    }
+                });
+                (base,tokio::spawn(async move {axum::serve(listener,source_app).await.unwrap()}),
+                    tokio::spawn(async move {axum::serve(target_listener,target_app).await.unwrap()}))
+            });
+            let mut cfg: Config=serde_json::from_str(r#"{"backend":"wps","processor_family":"cloudsync","options":{},"credentials":{}}"#).unwrap();
+            for (key,value) in [("cookie",COOKIE),("account_base",&base),("drive_base",&base),("plus_base",&base),
+                ("follow_redirects",if follow{"true"}else{"false"}),
+                ("allow_cross_domain_redirects",if allow_cross{"true"}else{"false"}),
+                ("allow_credential_forwarding",if forward{"true"}else{"false"}),("ignore_tls_certificate_errors","false")] {
+                cfg.options.insert(key.into(),value.into());
+            }
+            let client=wps_quota_client(&cfg,None,None).unwrap();
+            let http=wps_quota_http(&client).unwrap();
+            let observed=fetch_wps_quota_once(&client,&http,&base);
+            source.abort();
+            target.abort();
+            if success {assert_eq!(observed,Ok((1000,250,"wps-user-quota")))}
+            else {assert_eq!(observed,Err("quota-redirect"))}
+            let mut expected:Vec<(String,bool)>=vec![("/api/v3/islogin".into(),true),("/spaces/v2/user/spaces/usage/companies/42".into(),true)];
+            if let Some(cookie)=target_cookie {expected.push(("/quota-target".into(),cookie));}
+            assert_eq!(*requests.lock().unwrap(),expected);
+        }
     }
 
     #[test]
