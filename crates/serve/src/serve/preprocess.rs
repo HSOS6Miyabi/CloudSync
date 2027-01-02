@@ -742,6 +742,10 @@ impl Preprocessor {
     /// Only then may it be opened by name, or a client be sent to it. `.env` is
     /// usually stored as `_csdot_.env`, for example.
     pub(super) fn stored_as_is(&self, store: &Store, full_path: &str) -> Result<bool> {
+        if super::backend::temporary(full_path) {
+            store.check_serve_path(full_path)?;
+            return Ok(raw_stat(store, full_path)?.is_some_and(|st| st.file));
+        }
         if self.is_transformed_path(full_path) {
             return Ok(false);
         }
@@ -758,20 +762,33 @@ impl Preprocessor {
     /// only when this particular logical path has no transformed/aliased
     /// physical target and the final physical spelling is exactly unchanged.
     pub(super) fn raw_upload_route(&self,store:&Store,full_path:&str)->Result<bool>{
-        if !self.active()||super::backend::temporary(full_path){return Ok(true)}
+        let scratch=super::backend::temporary(full_path);
+        let admitted=self.exact_raw_upload_route(store,full_path,scratch)?;
+        // A reserved wire scratch name must NEVER fall back to a logical
+        // transform route: that would publish an invisible mapped/encoded
+        // alias, or furnish an unqualified source for a subsequent MOVE.
+        ensure!(!scratch||admitted,"reserved temporary upload requires an exact qualified raw path; held");
+        Ok(admitted)
+    }
+    fn exact_raw_upload_route(&self,store:&Store,full_path:&str,scratch:bool)->Result<bool>{
+        if !self.active(){return Ok(true)}
         if cloudsync_base::links::strm_logical_name(full_path).is_some()||
             self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
             self.0.pack_enabled||self.0.catalog_db_present{return Ok(false)}
         let rel=self.rel_path(full_path);
         if rel.is_empty()||self.effective_for_rel(rel).active(){return Ok(false)}
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
-        let mapped=self.0.ext_rules.stored(&leaf,cloudsync_base::processor_policy::NameMode::Plain)?;
+        // Protocol scratch is literal and opaque (including any magic
+        // prefix). It still needs the SAME processor/namespace qualification
+        // as an ordinary raw object, not a blanket name-based exception.
+        let mapped=if scratch{std::borrow::Cow::Borrowed(leaf.as_str())}
+            else{self.0.ext_rules.stored(&leaf,cloudsync_base::processor_policy::NameMode::Plain)?};
         if join_child(&parent,&mapped)!=full_path{return Ok(false)}
         match self.resolve_physical_entry(store,full_path)?{
             None=>Ok(true),
             Some(PhysicalMatch::Single{phys_path,stat,is_rclone_crypt_bin})=>{
                 if phys_path!=full_path||!stat.file||is_rclone_crypt_bin{return Ok(false)}
-                if stat.size>=wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64{
+                if !scratch&&stat.size>=wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64{
                     let head=store.read(&phys_path,0,stat.size.min(CRYPT_HEADER_SIZE as u64))?;
                     if !matches!(transform::probe_self_describing_header(&head),transform::SelfDescribingKind::Plain){return Ok(false)}
                 }
@@ -1959,6 +1976,12 @@ impl Preprocessor {
 
 
     pub fn stat_logical(&self, store: &Store, full_path: &str) -> Result<Option<Stat>> {
+        // Reserved scratch objects are addressable as literal opaque wire
+        // bytes only. Do not select a transformed alias or decode their size.
+        if super::backend::temporary(full_path) {
+            store.check_serve_path(full_path)?;
+            return raw_stat(store, full_path);
+        }
         let full_path_owned = self.resolve_strm_full(store, full_path);
         let full_path = full_path_owned.as_str();
         if !self.0.active {
@@ -2147,6 +2170,10 @@ impl Preprocessor {
         len: u64,
         verifier: &SplitVerifier,
     ) -> Result<Bytes> {
+        if super::backend::temporary(full_path) {
+            store.check_serve_path(full_path)?;
+            return Ok(store.read(full_path,pos,len)?.into());
+        }
         let full_path_owned = self.resolve_strm_full(store, full_path);
         let full_path = full_path_owned.as_str();
         if let Some(bytes) = super::backend::link_text(store, full_path)? {
@@ -2602,6 +2629,12 @@ impl Preprocessor {
     }
 
     pub fn delete_logical(&self, store: &Store, full_path: &str) -> Result<()> {
+        if super::backend::temporary(full_path) {
+            // Delete only the exact reserved scratch object, never a
+            // guessed codec/dotfile/catalog representation of its name.
+            store.check_serve_path(full_path)?;
+            return store.delete_file(full_path);
+        }
         if !self.0.active {
             return store.delete_file(full_path);
         }
@@ -2689,6 +2722,16 @@ impl Preprocessor {
     ) -> Result<()> {
         if !self.0.active {
             return raw_transfer(store, from_full, to_full, moving);
+        }
+        if super::backend::temporary(from_full)||super::backend::temporary(to_full) {
+            // A raw protocol scratch is not a logical transform receipt.
+            // A native rename/copy preserves bytes, so it cannot establish
+            // a destination's encryption/compression/name/catalog policy.
+            // Do not dispatch or stage a fallback unless BOTH endpoint
+            // names have the common exact raw path qualification.
+            ensure!(self.raw_upload_route(store,from_full)?&&self.raw_upload_route(store,to_full)?,
+                "reserved temporary transfer requires two qualified raw paths; original retained");
+            return raw_transfer(store,from_full,to_full,moving);
         }
         if moving {
             cloudsync_base::storage_capability::preflight_native_move(store.native_move_availability())?;

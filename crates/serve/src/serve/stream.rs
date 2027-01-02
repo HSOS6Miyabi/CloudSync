@@ -1470,6 +1470,77 @@ mod tests {
     }
     #[cfg(windows)]
     #[tokio::test(flavor="multi_thread")]
+    async fn reserved_scratch_raw_wire_and_transform_namespace_gates()->Result<()>{
+        let root=tempfile::tempdir()?;let state=tempfile::tempdir()?;
+        let root=root.path().canonicalize()?;let state=state.path().canonicalize()?;
+        let db=service_with_recipe(&root,&state,false,false);
+        let probe=format!(".cloudsync-connection-test-{}","12".repeat(16));
+        // Test-owned opaque probe bytes; a codec header must not change their
+        // raw length, lookup, readback or deletion.
+        let mut opaque=wps365_sdk::transform::CRYPT_MAGIC.to_vec();opaque.resize(180,b'x');
+        let mut pipe=Pipe::start(db.clone(),probe.clone(),Some(opaque.len() as u64),Publication::Create);
+        pipe.push(&opaque).await?;let(st,_)=pipe.finish(None).await?;assert_eq!(st.size,opaque.len() as u64);
+        let pp=db.3.preprocess.clone();let name=probe.clone();let n=opaque.len() as u64;
+        let got=db.call(move|s|{
+            assert_eq!(pp.stat_logical(s,&name)?.context("missing literal scratch")?.size,n);
+            assert!(pp.stored_as_is(s,&name)?);
+            pp.read_logical_range(s,&name,0,n)
+        }).await?;
+        assert_eq!(got.as_ref(),opaque.as_slice());
+        let pp=db.3.preprocess.clone();let name=probe.clone();db.write(move|s|pp.delete_logical(s,&name)).await?;
+        assert!(!root.join(&probe).exists());
+        let tmp=format!(".cloudsync-upload-{}","34".repeat(16));let plain=b"owned raw scratch payload".repeat(2048);
+        let mut pipe=Pipe::start(db.clone(),tmp.clone(),Some(plain.len() as u64),Publication::Create);
+        pipe.push(&plain).await?;pipe.finish(None).await?;
+        let old_native=cloudsync_store::remote_store::direct_local_file_id(&std::fs::File::open(root.join(&tmp))?)?;
+        let pp=db.3.preprocess.clone();let from=tmp.clone();
+        db.write(move|s|super::super::backend::transfer_logical(s,&pp,&from,"plain.dat",true)).await?;
+        assert!(!root.join(&tmp).exists());assert_eq!(std::fs::read(root.join("plain.dat"))?,plain);
+        assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&std::fs::File::open(root.join("plain.dat"))?)?,old_native);
+        assert_eq!(std::fs::read_dir(&root)?.count(),1,"raw native movement left another file");
+        // Separate owned fixture with active actual crypt policy. One already
+        // present raw private scratch is not an authenticated transform.
+        // Only test the defensive post-fix admission; no prior unsafe route.
+        let root2=tempfile::tempdir()?;let state2=tempfile::tempdir()?;
+        let root2=root2.path().canonicalize()?;let state2=state2.path().canonicalize()?;
+        let db2=service_with_recipe(&root2,&state2,false,true);
+        let new_tmp=format!(".cloudsync-upload-{}","56".repeat(16));
+        let mut rejected=Pipe::start(db2.clone(),new_tmp.clone(),Some(plain.len() as u64),Publication::Create);
+        let _=rejected.push(&plain).await;
+        assert!(rejected.finish(None).await.is_err(),"transformed reserved scratch unexpectedly admitted");
+        assert_eq!(std::fs::read_dir(&root2)?.count(),0,"held scratch allocated disk stage or codec alias");
+        // Existing synthetic ordinary target uses the real qualified crypt
+        // ingress and must remain exactly the same after both denied verbs.
+        let old=b"owned independent encrypted payload".repeat(300);
+        let mut encoded=Pipe::start(db2.clone(),"protected.txt".into(),Some(old.len() as u64),Publication::Create);
+        encoded.push(&old).await?;encoded.finish(None).await?;
+        let wire=root2.join("protected.txt.bin");let old_wire=std::fs::read(&wire)?;
+        assert!(old_wire.starts_with(wps365_sdk::transform::CRYPT_MAGIC));
+        let wire_id=cloudsync_store::remote_store::direct_local_file_id(&std::fs::File::open(&wire)?)?;
+        let retained=format!(".cloudsync-upload-{}","78".repeat(16));std::fs::write(root2.join(&retained),&plain)?;
+        let retained_id=cloudsync_store::remote_store::direct_local_file_id(&std::fs::File::open(root2.join(&retained))?)?;
+        for moving in [false,true]{
+            let pp=db2.3.preprocess.clone();let from=retained.clone();
+            let result=db2.write(move|s|super::super::backend::transfer_logical(s,&pp,&from,"protected.txt",moving)).await;
+            assert!(result.is_err(),"unqualified reserved transfer accepted");
+            assert_eq!(std::fs::read(&wire)?,old_wire);
+            assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&std::fs::File::open(&wire)?)?,wire_id);
+            assert_eq!(std::fs::read(root2.join(&retained))?,plain);
+            assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&std::fs::File::open(root2.join(&retained))?)?,retained_id);
+            assert!(!root2.join("protected.txt").exists());
+            assert_eq!(std::fs::read_dir(&root2)?.count(),2);
+        }
+        let pp=db2.3.preprocess.clone();let from=retained.clone();let n=plain.len() as u64;
+        let got=db2.call(move|s|pp.read_logical_range(s,&from,0,n)).await?;assert_eq!(got.as_ref(),plain.as_slice());
+        let pp=db2.3.preprocess.clone();db2.write(move|s|pp.delete_logical(s,&retained)).await?;
+        assert_eq!(std::fs::read_dir(&root2)?.count(),1);
+        let pp=db2.3.preprocess.clone();let n=old.len() as u64;
+        let got=db2.call(move|s|pp.read_logical_range(s,"protected.txt",0,n)).await?;assert_eq!(got.as_ref(),old.as_slice());
+        eprintln!("RESERVED_RAW_POLICY opaque probe, same native raw move, transformed denial and old native preservation");
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
     async fn strict_one_shot_prefix_matches_fixed_choice_and_unknown_length_holds()->Result<()>{
         let root=tempfile::tempdir()?;let state=tempfile::tempdir()?;
         let root=root.path().canonicalize()?;let state=state.path().canonicalize()?;
