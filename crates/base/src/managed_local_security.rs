@@ -358,6 +358,21 @@
    // SAFETY: this is the original exclusive overlapped handle and has no prior I/O association.
    Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
   }
+  /// Reopen an acknowledged owned random-write candidate, not a generic
+  /// move/cleanup source. The caller's existing durable owner receipt must
+  /// verify the actual held handle before writable capability can escape.
+  /// Never creates, truncates, follows a reparse point, or changes ACL.
+  #[doc(hidden)]
+  pub fn reopen_owned_random_stage_io(p:&Path,verify:impl FnOnce(&File)->Result<()>)->Result<cloudsync_transfer_io::file::Exclusive>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE,FILE_FLAG_OVERLAPPED};
+   ordinary(p,false)?;
+   let file=fs::OpenOptions::new().read(true).write(false).create_new(false).access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE)
+    .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OVERLAPPED).open(p)?;
+   let m=file.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe retained random stage");
+   let _=locked_id(&file)?;locked_path_matches(&file,p)?;verify(&file)?;
+   // SAFETY: exact exclusive overlapped handle, no earlier I/O port.
+   Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
+  }
   /// Create a fresh protected current-user-private payload on the final
   /// volume for an explicitly authorized no-replace publication. Unlike an
   /// ordinary inherited-ACL stage, a crash cannot expose decrypted partial

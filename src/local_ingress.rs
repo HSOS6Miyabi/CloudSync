@@ -170,6 +170,17 @@ impl RandomLocalIngress{
  pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
   Ok(Self{inner:LocalIngress::begin_inner(root,relative,journal,None,true)?})
  }
+ pub(crate) fn resume(root:&Path,relative:&str,journal:Arc<RawJournal>,op:&str)->Result<Self>{
+  let saved=journal.resume_retained_mounted_source(root,relative,op)?;
+  let registration_key=key(&saved.path)?;
+  let mut active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());
+  ensure!(!active.contains_key(&registration_key),"mounted retained source already active");
+  active.insert(registration_key.clone(),saved.native.clone());drop(active);
+  let registration=ActiveRegistration(registration_key);
+  Ok(Self{inner:LocalIngress{stage:Some(saved.stage),journal,op:op.to_owned(),path:saved.path,
+   target:saved.target,parent_id:saved.parent_id,native_id:saved.native,registration,
+   seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false}})
+ }
  /// The opaque ID names the durable scope-bound existing intent, not a path.
  pub(crate) fn session_id(&self)->&str{&self.inner.op}
  pub(crate) fn len(&self)->Result<u64>{Ok(self.inner.stage()?.metadata()?.len())}
@@ -227,6 +238,31 @@ impl Drop for LocalIngress{fn drop(&mut self){
 }}
 #[cfg(test)] mod tests{
  use super::*;
+ #[test]
+ fn real_retained_mounted_resume_exact_owner_stage_and_reject_wrong_target()->Result<()>{
+  let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;let state=tempfile::tempdir()?;
+  let scope=blake3::hash(b"fixture-mounted-exact-resume").to_hex().to_string();
+  let journal=RawJournal::open(state.path(),&root,"",&scope)?;
+  let mut stage=RandomLocalIngress::begin(&root,"final.bin",journal.clone())?;
+  stage.write_at(4,b"tail")?;stage.sync()?;
+  let op=stage.session_id().to_owned();let native=stage.inner.native_id.clone();let path=stage.inner.path.clone();
+  assert!(RandomLocalIngress::resume(&root,"final.bin",journal.clone(),&op).is_err());
+  drop(stage);drop(journal);
+  let journal=RawJournal::open(state.path(),&root,"",&scope)?;
+  assert!(RandomLocalIngress::resume(&root,"other.bin",journal.clone(),&op).is_err());
+  assert!(RandomLocalIngress::resume(&root,"final.bin",journal.clone(),"unknown").is_err());
+  let foreign=RawJournal::open(state.path(),&root,"",&blake3::hash(b"foreign-mount-scope").to_hex().to_string())?;
+  assert!(RandomLocalIngress::resume(&root,"final.bin",foreign,&op).is_err());
+  let mut stage=RandomLocalIngress::resume(&root,"final.bin",journal.clone(),&op)?;
+  assert_eq!(stage.inner.native_id,native);assert_eq!(stage.inner.path,path);
+  stage.write_at(0,b"head")?;stage.sync()?;stage.seal(8)?.publish_new(&root,"final.bin")?;
+  let final_file=std::fs::File::open(root.join("final.bin"))?;
+  assert_eq!(crate::remote_store::direct_local_file_id(&final_file)?,native);
+  assert_eq!(std::fs::read(root.join("final.bin"))?,b"headtail");
+  assert!(RandomLocalIngress::resume(&root,"final.bin",journal,&op).is_err());
+  assert!(!path.exists());Ok(())
+ }
+
  #[test]
  fn real_retained_mounted_random_writes_truncate_promotes_one_512m_inode()->Result<()>{
   let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;let state=tempfile::tempdir()?;

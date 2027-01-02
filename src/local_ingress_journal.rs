@@ -8,6 +8,11 @@ const RESERVED:i64=0;const CREATED:i64=1;const SEALED:i64=2;const ARMED:i64=3;co
 pub(crate) struct RawJournal{conn:Mutex<Connection>,scope:String,root:PathBuf,root_id:String}
 pub(crate) struct CreatedReceipt{stage_relative:String,native:String,root_full:String,parent_full:String,acl:String}
 impl CreatedReceipt{pub(crate) fn native(&self)->&str{&self.native}}
+/// Constructed solely by an exact durable scope/held inode requalification.
+pub(crate) struct ResumedMountSource{
+ pub(crate) stage:cloudsync_transfer_io::file::Exclusive,pub(crate) path:PathBuf,
+ pub(crate) target:PathBuf,pub(crate) parent_id:String,pub(crate) native:String,
+}
 struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn same_native(f:&File,id:&str)->Result<bool>{Ok(crate::remote_store::direct_local_file_id(f)?==id)}
@@ -112,6 +117,35 @@ impl RawJournal{
   c.query_row("SELECT native,root_full,parent_full,acl FROM local_ingress_owned_receipt WHERE op=?1 AND scope=?2 AND native=?3",params![op,self.scope,native],|r|Ok(CreatedReceipt{stage_relative:stage_relative.to_owned(),native:r.get(0)?,root_full:r.get(1)?,parent_full:r.get(2)?,acl:r.get(3)?})).optional()?.context("no exact durable ingress ownership receipt; preserve legacy or unknown stage")
  }
 
+
+ /// Resume only a never-sealed, never-dispatched acknowledged mounted source.
+ /// The authenticated mount supplies the opaque operation ID and its canonical
+ /// selected target, never any arbitrary local stage pathname.
+ pub(crate) fn resume_retained_mounted_source(&self,root:&Path,target_relative:&str,op:&str)->Result<ResumedMountSource>{
+  self.verify_root(root)?;
+  let load=||->Result<(String,String,String)>{
+   let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+   c.query_row("SELECT stage,parent_id,native FROM local_ingress_intent WHERE op=?1 AND scope=?2 AND root_id=?3 AND target=?4 AND retained_mount_source=1 AND phase=1 AND successor IS NULL AND native IS NOT NULL AND len IS NULL AND b3 IS NULL",
+    params![op,self.scope,self.root_id,target_relative],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context("mounted source not exactly resumable; retain unknown/published outcome")
+  };
+  let (relative,parent_id,native)=load()?;
+  let target=crate::remote_store::local_path(&self.root,target_relative)?;let path=crate::remote_store::local_path(&self.root,&relative)?;
+  ensure!(path!=target&&path.parent()==target.parent(),"mounted source saved namespace differs");
+  let ownership=self.owned_receipt(op,&native,&relative)?;
+  let(stage_path,parents)=crate::remote_store::direct_local_path_lease(root,&relative)?.context("mounted source parent absent")?;
+  ensure!(stage_path==path&&!present(&target)?,"mounted source target occupied or stage mapping changed");
+  let(root_full,parent_full)=self.held_directory_ids(&path,&parents)?;
+  ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full&&crate::model::ordinary_handle_identity(parents.last().context("mounted source held parent missing")?,true)?==parent_id,"mounted source held root or parent changed");
+  let stage=security::reopen_owned_random_stage_io(&path,|file|{
+   ensure!(same_native(file,&native)?&&security::acl_fingerprint_handle(file)?==ownership.acl,"mounted source identity or ACL changed");
+   security::locked_path_matches(file,&path)
+  })?;drop(parents);
+  // No DB mutex is held across native operations. The exclusive same inode
+  // now denies another native opener, then the exact accumulated row must
+  // still be the source we admitted, never a fresh reservation by name.
+  ensure!(load()?==(relative,parent_id.clone(),native.clone()),"mounted source durable phase changed");
+  Ok(ResumedMountSource{stage,path,target,parent_id,native})
+ }
  pub(crate) fn seal(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET len=?4,b3=?5,phase=2 WHERE op=?1 AND scope=?2 AND phase=1 AND native=?3",params![op,self.scope,native,len,b3])}
  pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5 AND successor IS NULL",params![op,self.scope,native,len,b3])}
  pub(crate) fn commit(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=4 WHERE op=?1 AND scope=?2 AND phase=3 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
