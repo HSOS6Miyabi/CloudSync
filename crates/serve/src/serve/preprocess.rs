@@ -4747,7 +4747,10 @@ mod tests {
             assert_eq!(top[0].0, "[openlist_chunk]big.bin", "rule={ext_rule}");
             assert!(!top[0].1.file, "chunk folder must remain a directory");
 
-            let inner = raw_children(&f.store, "[openlist_chunk]big.bin")?;
+            // A raw directory listing has no cross-platform ordering contract.
+            // Compare the exact sorted members without deduplicating any entries.
+            let mut inner = raw_children(&f.store, "[openlist_chunk]big.bin")?;
+            inner.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
             let inner_names: Vec<&str> = inner.iter().map(|(p, _)| p.as_str()).collect();
             assert_eq!(
                 inner_names,
@@ -4758,6 +4761,10 @@ mod tests {
                 ],
                 "rule={ext_rule}"
             );
+            for ((name, stat), expected_size) in inner.iter().zip([1024_u64, 1024, 452]) {
+                assert!(stat.file, "rule={ext_rule}, part={name} must be a file");
+                assert_eq!(stat.size, expected_size, "rule={ext_rule}, part={name}");
+            }
 
             let list = pp.list_logical(&f.store, "")?;
             assert_eq!(list.len(), 1, "rule={ext_rule}");
