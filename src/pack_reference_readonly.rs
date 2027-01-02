@@ -65,11 +65,15 @@ pub(crate) struct ScopedReferenceView<'a>{
 }
 impl<'a> ScopedReferenceView<'a>{
  pub(crate) fn new(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,actual_owner_scope:&str)->Result<Self>{
+  Self::with_live_guard(head,combined,selection,actual_owner_scope,|_|Ok(()))
+ }
+ pub(crate) fn with_live_guard(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,actual_owner_scope:&str,mut guard:impl FnMut(&MemberReference)->Result<()>)->Result<Self>{
   ensure!(exact_token(actual_owner_scope)&&head.valid()&&head.manifest.generation==combined.manifest().generation,"reference metadata unknown owner/head");
   // Bind every cursor and member token to the same actual selected route.
   let scope=token(("CS/Pack/readonly-selected-scope/v1",actual_owner_scope,selection,&head.pointer_digest))?;
   let mut out=Self{head,combined,selection,scope,history:0,groups:BTreeMap::new(),selected_members:0,selected_groups:0};
   for r in combined.catalog().references(){
+   if r.class==ReferenceClass::Live{guard(r)?;}
    let included=out.included(r)?;
    match &r.class{
     ReferenceClass::History if included=>out.history+=1,

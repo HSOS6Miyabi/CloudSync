@@ -821,6 +821,9 @@ pub struct ReferenceInventoryObservation{
 }
 
 pub trait DirectS3DurableCatalogAdapter: Send + Sync {
+    fn observe_reference_page(&self,_config:&DirectS3RouteConfig,_selection:&crate::allow_roots::Selection,
+        _actual_owner_scope:&str,_query:&crate::immutable_pack::reference_readonly::ReferencePageQuery,_cursor:Option<&str>,_limit:u16
+    )->Result<Option<crate::immutable_pack::reference_readonly::ReferenceMetadataPage>>{Ok(None)}
     fn observe_reference_inventory(&self,_config:&DirectS3RouteConfig,_selection:&crate::allow_roots::Selection)->Result<Option<ReferenceInventoryObservation>>{Ok(None)}
 
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()>;
@@ -1446,9 +1449,12 @@ fn publish_pack_output(
     Ok(())
 }
 
-impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
-    fn observe_reference_inventory(&self,config:&DirectS3RouteConfig,selection:&crate::allow_roots::Selection)->Result<Option<ReferenceInventoryObservation>>{
-        use crate::immutable_pack::reference_lifecycle::ReferenceClass;
+impl P6SessionCatalogAdapter{
+    /// Shared actual readonly scope proof for both summary and bounded
+    /// pages. Single authenticated selected census + exact live catalog
+    /// comparison, no payload and no creation/repair/remote mutation.
+    fn with_reference_view<T>(&self,config:&DirectS3RouteConfig,selection:&crate::allow_roots::Selection,actual_owner_scope:&str,
+        read:impl FnOnce(&crate::immutable_pack::reference_readonly::ScopedReferenceView<'_>,&Head)->Result<T>)->Result<T>{
         ensure!(config==&self.config&&config.enabled&&self.store.is_s3(),"reference observation actual route differs");
         // Existing actual catalog; never construct a default empty catalog
         // merely because the local file cannot be read.
@@ -1459,36 +1465,48 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         ensure!(cat.schema==ROUTE_CATALOG_SCHEMA&&cat.binding_digest==pack_binding(&config.binding)?&&cat.repo_id==config.repo_id,"reference observer local catalog differs");
         let codec=self.pack_codec()?;
         let session=DirectS3DataPackSession::open_reference_observer(self.store.clone(),config.binding.clone(),&config.repo_id,&config.owner_incarnation,&config.remote_epoch,&self.pack_state_dir())?;
-        let(head,combined)=session.observe_settled_reference_inventory(codec)?;
-        // Require current live projection to agree with the authenticated
-        // reference manifest. Split rows are a separate layout.
+        session.with_settled_reference_inventory(codec,|head,combined|{
+        let scope=hash_b3(&serde_json::to_vec(&("CS/Pack/actual-readonly-route/v1",actual_owner_scope,
+            &config.binding,&config.destination_digest,&config.repo_id,&config.owner_incarnation,&config.remote_epoch,
+            config.expected_selection_revision,config.expected_policy_revision,config.expected_split_revision))?);
         let mut live=0usize;
-        let mut history=0usize;let mut groups=BTreeMap::<&str,(usize,usize)>::new();let mut members=0usize;
-        for r in combined.catalog().references(){
+        let view=crate::immutable_pack::reference_readonly::ScopedReferenceView::with_live_guard(&head,&combined,selection,&scope,|r|{
             let id=&r.member.identity.logical_id;
-            if r.class==ReferenceClass::Live{
                 let key=canonical_logical_path(&r.relative)?;
                 let row=cat.records.get(&key).context("reference observer actual live row not projected")?;
                 let CommittedLayoutPointer::DataPack{logical_id,logical_revision,pack_id,offset,stored_len,..}=&row.layout else{bail!("reference observer actual row is different layout")};
                 ensure!(row.logical_id==*id&&row.relative_path==r.relative&&logical_id==id&&*logical_revision==r.member.identity.logical_revision&&row.logical_blake3==r.member.identity.plain_digest&&row.logical_bytes==r.member.identity.plain_len
                     &&pack_id==&r.member.pack_id&&*offset==r.member.offset&&*stored_len==r.member.stored_len&&cat.pack_revisions.get(id)==Some(logical_revision),
                     "reference observer actual live projection mismatch");
-                live+=1;
-            }
-            let included=selection.classify(&r.relative,false).map_err(|e|anyhow::anyhow!("reference selection: {e:?}"))?==crate::allow_roots::Scope::Include;
-            match &r.class{
-                ReferenceClass::History if included=>history+=1,
-                ReferenceClass::Trash{group_id,..}=>{let counts=groups.entry(group_id.as_str()).or_default();counts.0+=1;if included{counts.1+=1;members+=1;}},
-                _=>{},
-            }
-        }
+            live+=1;Ok(())
+        })?;
         ensure!(live==cat.records.values().filter(|r|matches!(&r.layout,CommittedLayoutPointer::DataPack{..})).count()&&live==cat.pack_revisions.len(),"reference observer local live projection incomplete");
-        ensure!(groups.values().all(|(total,selected)|*selected==0||selected==total),"reference observer would expose partial recycle group");
-        let group_count=groups.values().filter(|(_,selected)|*selected>0).count();
+        let result=read(&view,&head)?;
         ensure!(read_bounded_json_bytes(&path)?==raw,"reference observer local catalog changed");
-        Ok(Some(ReferenceInventoryObservation{head_generation:head.manifest.generation,head_pointer_digest:head.pointer_digest,
-            selected_history_versions:history,selected_trash_groups:group_count,selected_trash_members:members,complete_for_selected_scope:true}))
+        Ok(result)
+        })
     }
+}
+impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
+    fn observe_reference_inventory(&self,config:&DirectS3RouteConfig,selection:&crate::allow_roots::Selection)->Result<Option<ReferenceInventoryObservation>>{
+        // Summary has no exported token. Actual route identity is already
+        // verified by the shared view; page tokens additionally bind the
+        // actual current registered owner/IPC policy generations.
+        let scope=hash_b3(&serde_json::to_vec(&("CS/Pack/readonly-summary", &config.repo_id,&config.owner_incarnation))?);
+        self.with_reference_view(config,selection,&scope,|view,head|{
+            let(history,groups,members)=view.counts();
+            Ok(Some(ReferenceInventoryObservation{head_generation:head.manifest.generation,head_pointer_digest:head.pointer_digest.clone(),
+                selected_history_versions:history,selected_trash_groups:groups,selected_trash_members:members,complete_for_selected_scope:true}))
+        })
+    }
+    fn observe_reference_page(&self,config:&DirectS3RouteConfig,selection:&crate::allow_roots::Selection,actual_owner_scope:&str,
+        query:&crate::immutable_pack::reference_readonly::ReferencePageQuery,cursor:Option<&str>,limit:u16
+    )->Result<Option<crate::immutable_pack::reference_readonly::ReferenceMetadataPage>>{
+        ensure!(is_hex64(actual_owner_scope)&&actual_owner_scope!="0".repeat(64),"actual reference page owner scope required");
+        query.validate()?;
+        self.with_reference_view(config,selection,actual_owner_scope,|view,_|Ok(Some(view.page(query,cursor,limit)?)))
+    }
+
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()> {
         self.verify_owner_snapshot_fields(owner)?;
         self.with_catalog_locked(|_| ())?;

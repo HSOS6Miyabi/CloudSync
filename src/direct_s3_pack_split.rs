@@ -3332,6 +3332,10 @@ impl DirectS3DataPackSession {
     /// head/combined manifest. Absence, stale or orphan active evidence is
     /// HOLD. Metadata-only, no provider capability or physical GC assertion.
     pub(crate) fn observe_settled_reference_inventory(&self,codec:&impl RecordCodec)->Result<(Head,immutable_pack::reference_lifecycle::ReferenceManifest)>{
+        self.with_settled_reference_inventory(codec,|head,combined|Ok((head,combined)))
+    }
+    pub(crate) fn with_settled_reference_inventory<T>(&self,codec:&impl RecordCodec,
+        read:impl FnOnce(Head,immutable_pack::reference_lifecycle::ReferenceManifest)->Result<T>)->Result<T>{
         let no_pending=||->Result<()>{
             for path in [self.active_intent_path(),self.active_body_receipt_path(),self.active_manifest_receipt_path(),self.active_head_dispatched_path(),self.active_head_receipt_path()]{
                 match fs::symlink_metadata(&path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},_=>bail!("reference observer unresolved physical intent/receipt")}
@@ -3346,11 +3350,12 @@ impl DirectS3DataPackSession {
         let(head,wire)=self.observe_remote_head_readonly()?.context("reference observer actual head absent")?;
         ensure!(baseline.schema==1&&wire.reference_schema==Some(2)&&baseline.generation==head.manifest.generation&&baseline.head==head&&baseline.pack_etags==wire.pack_etags,"reference observer actual settled baseline/head differs");
         let combined=self.read_reference_manifest_for_head(&head,&wire,codec)?;
+        let result=read(head.clone(),combined)?;
         ensure!(self.observe_remote_head_readonly()?.is_some_and(|(h,w)|h==head&&w==wire),"reference observer head changed");
         no_pending()?;
         let(actual,actual_pin)=read_json_bounded::<PackBaselineRecord>(&path,HEAD_POINTER_MAX_BYTES)?;
         ensure!(actual==baseline&&actual_pin==pin,"reference observer local baseline changed");
-        Ok((head,combined))
+        Ok(result)
     }
     fn read_reference_manifest_for_head(&self,head:&Head,wire:&RemoteDataPackHeadWire,codec:&impl RecordCodec)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
         ensure!(wire.reference_schema==Some(2)&&wire.manifest==head.manifest,"Data Pack reference head discriminator/seal differs");
