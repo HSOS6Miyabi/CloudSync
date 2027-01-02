@@ -173,6 +173,20 @@ impl UploadSource {
     pub(super) fn projection(&self) -> Option<&[u8]> {
         if let Self::Projection(bytes) = self { Some(bytes) } else { None }
     }
+
+    // Only an immutable projection can share its exact bytes with the HTTP
+    // body. File and transform streams retain their existing read path.
+    fn projection_slice(&self, offset: u64, len: usize) -> Result<Option<bytes::Bytes>> {
+        if let Self::Projection(bytes) = self {
+            let off = usize::try_from(offset)?;
+            let end = off.checked_add(len).context("projection range overflow")?;
+            ensure!(end <= bytes.len(), "projection range exceeds bytes");
+            Ok(Some(bytes.slice(off..end)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(super) fn stable(&self) -> Option<(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>, &str)> {
         if let Self::Stable(source, digest, _) = self { Some((source.clone(), digest)) } else { None }
     }
@@ -724,7 +738,11 @@ impl Client {
         let max_retries = self.max_retries();
         let mut offset: u64 = 0;
         let mut retries: usize = 0;
-        let mut buf = vec![0u8; (size as usize).min(chunk_size)];
+        let mut buf = if matches!(source, UploadSource::Projection(..)) {
+            Vec::new()
+        } else {
+            vec![0u8; (size as usize).min(chunk_size)]
+        };
         let mut accepted = blake3::Hasher::new();
         let mut native_accepted = NativeSent::new();
 
@@ -757,21 +775,34 @@ impl Client {
             progress(offset);
             let len = (chunk_size as u64).min(size - offset) as usize;
             let end = offset + len as u64 - 1;
-            source.read_block(offset, &mut buf[..len])?;
+            let shared = source.projection_slice(offset, len)?;
+            let chunk = if let Some(bytes) = &shared {
+                bytes.as_ref()
+            } else {
+                source.read_block(offset, &mut buf[..len])?;
+                &buf[..len]
+            };
             if end + 1 == size {
                 let mut candidate = accepted.clone();
-                if !matches!(source, UploadSource::Streaming(..)) { candidate.update(&buf[..len]); }
+                if !matches!(source, UploadSource::Streaming(..)) { candidate.update(chunk); }
                 source.verify_sent(&candidate)?;
                 let mut native = native_accepted.clone();
-                if matches!(source, UploadSource::Stable(..)) { native.update(&buf[..len]); }
+                if matches!(source, UploadSource::Stable(..)) { native.update(chunk); }
                 source.finish_native_sent(&native)?;
             }
             let req = self
                 .session_request(Method::PUT, session_uri)?
                 .header(CONTENT_TYPE, mime)
                 .header(CONTENT_LENGTH, len.to_string())
-                .header(CONTENT_RANGE, format!("bytes {offset}-{end}/{size}"))
-                .body(buf[..len].to_vec());
+                .header(CONTENT_RANGE, format!("bytes {offset}-{end}/{size}"));
+            // Retain the same payload for the acknowledged-prefix hashes
+            // below. The immutable projection's body shares that storage;
+            // file and transform reads still send the owned copy as before.
+            let req = if let Some(bytes) = &shared {
+                req.body(bytes.clone())
+            } else {
+                req.body(chunk.to_vec())
+            };
 
             let retry_after = match self.send_raw(req) {
                 Ok(resp) => {
@@ -793,8 +824,8 @@ impl Client {
                         );
                         if next > offset {
                             ensure!(next <= end + 1, "Google Drive acknowledged unsent bytes");
-                            if !matches!(source, UploadSource::Streaming(..)) { accepted.update(&buf[..(next - offset) as usize]); }
-                            if matches!(source, UploadSource::Stable(..)) { native_accepted.update(&buf[..(next - offset) as usize]); }
+                            if !matches!(source, UploadSource::Streaming(..)) { accepted.update(&chunk[..(next - offset) as usize]); }
+                            if matches!(source, UploadSource::Stable(..)) { native_accepted.update(&chunk[..(next - offset) as usize]); }
                             offset = next;
                             retries = 0;
                             continue;
@@ -848,8 +879,8 @@ impl Client {
                         );
                         if next > offset {
                             ensure!(next <= end + 1, "Google Drive acknowledged unsent bytes");
-                            if !matches!(source, UploadSource::Streaming(..)) { accepted.update(&buf[..(next - offset) as usize]); }
-                            if matches!(source, UploadSource::Stable(..)) { native_accepted.update(&buf[..(next - offset) as usize]); }
+                            if !matches!(source, UploadSource::Streaming(..)) { accepted.update(&chunk[..(next - offset) as usize]); }
+                            if matches!(source, UploadSource::Stable(..)) { native_accepted.update(&chunk[..(next - offset) as usize]); }
                             retries = 0;
                         }
                         ensure!(next >= offset, "Google Drive upload position went backwards");
@@ -1047,6 +1078,51 @@ impl Client {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn resumable_projection_slices_share_exact_acknowledged_prefixes() -> Result<()> {
+        let original = bytes::Bytes::from_static(b"0123456789");
+        let source = UploadSource::from_projection(original.clone());
+        let first = source.projection_slice(0, 4)?.unwrap();
+        assert_eq!(first.as_ref(), b"0123");
+        assert_eq!(first.as_ptr(), original.as_ptr());
+
+        // Accept only the first two bytes, then retry the suffix of that
+        // request as a new fragment. Never hash the unacknowledged bytes.
+        let mut accepted = blake3::Hasher::new();
+        accepted.update(&first[..2]);
+        let next = source.projection_slice(2, 4)?.unwrap();
+        assert_eq!(next.as_ref(), b"2345");
+        assert_eq!(next.as_ptr(), original[2..].as_ptr());
+        let retry = source.projection_slice(2, 4)?.unwrap();
+        assert_eq!(retry, next);
+        assert_eq!(retry.as_ptr(), next.as_ptr());
+        accepted.update(&next[..3]);
+        assert_eq!(accepted.finalize(), blake3::hash(b"01234"));
+
+        let last = source.projection_slice(5, 5)?.unwrap();
+        assert_eq!(last.as_ref(), b"56789");
+        assert_eq!(last.as_ptr(), original[5..].as_ptr());
+        let mut candidate = accepted.clone();
+        candidate.update(&last);
+        source.verify_sent(&candidate)?;
+        candidate.update(b"foreign");
+        assert!(source.verify_sent(&candidate).is_err());
+
+        assert!(source.projection_slice(10, 0)?.unwrap().is_empty());
+        assert!(source.projection_slice(10, 1).is_err());
+        assert!(source.projection_slice(11, 0).is_err());
+        assert!(source.projection_slice(5, 6).is_err());
+        assert!(source.projection_slice(u64::MAX, 1).is_err());
+        assert!(source.projection_slice(u64::MAX, 0).is_err());
+
+        let empty = UploadSource::from_projection(bytes::Bytes::new());
+        assert!(empty.projection_slice(0, 0)?.unwrap().is_empty());
+        assert!(empty.projection_slice(0, 1).is_err());
+        assert!(UploadSource::create_temp(&std::env::temp_dir())?
+            .projection_slice(0, 0)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn direct_projection_stream_preserves_exact_buffer_and_receipt_guards() -> Result<()> {

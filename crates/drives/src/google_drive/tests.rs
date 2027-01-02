@@ -83,6 +83,9 @@ struct Drive {
     /// When set, each chunk PUT commits at most this many bytes on non-final
     /// chunks to test partial `308 Resume Incomplete` `Range` progression.
     partial_commit_cap: Option<usize>,
+    // Simulate one lost 308 after a real non-final partial commit, so the
+    // next status probe must acknowledge bytes from the just-sent body.
+    lose_partial_ack_once: bool,
     faults: VecDeque<InjectedFault>,
 }
 
@@ -418,9 +421,10 @@ async fn drive_api(
         assert_eq!(end - start + 1, body.len());
 
         let cap = d.partial_commit_cap;
+        let is_final = (end as u64 + 1) == total;
+        let lose_partial_ack = !is_final && std::mem::take(&mut d.lose_partial_ack_once);
         let session = d.sessions.get_mut(sid).unwrap();
         assert_eq!(start, session.buffer.len());
-        let is_final = (end as u64 + 1) == total;
         let accept = if !is_final {
             cap.map_or(body.len(), |c| c.min(body.len()))
         } else {
@@ -429,6 +433,14 @@ async fn drive_api(
         session.buffer.extend_from_slice(&body[..accept]);
         let committed_len = session.buffer.len() as u64;
         if committed_len < total {
+            if lose_partial_ack {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "0")],
+                    "lost partial acknowledgement",
+                )
+                    .into_response();
+            }
             return (
                 StatusCode::PERMANENT_REDIRECT,
                 [("range", format!("bytes=0-{}", committed_len - 1))],
@@ -2030,6 +2042,45 @@ fn orphaned_create_reservation_clears_after_local_delete_and_remote_404() -> Res
         .insert("remote_other", ROOT, "draft.txt", Some(b"from peer"));
     f.pass(false, false)?;
     assert_eq!(fs::read(f.root.join("draft.txt"))?, b"from peer");
+    Ok(())
+}
+
+#[test]
+fn resumable_projection_upload_uses_actual_prefix_after_lost_partial_ack() -> Result<()> {
+    let mut f = Fixture::new();
+    f.client.set_resumable_params(1024, 1024);
+    let payload = Bytes::from((0..3500u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    {
+        let mut server = f.drive();
+        server.partial_commit_cap = Some(600);
+        server.lose_partial_ack_once = true;
+    }
+    let id = f.client.generate_id()?;
+    let source = super::writes::UploadSource::from_projection(payload.clone());
+    let mut progress = Vec::new();
+    let receipt = f.client.upload_observed(
+        &id,
+        ROOT,
+        "projection.bin",
+        None,
+        source,
+        payload.len() as u64,
+        None,
+        &mut |offset| progress.push(offset),
+    )?;
+    assert_eq!(receipt.id, id);
+    let expected_md5 = ::hex::encode(protocol_digest::Md5::digest(&payload));
+    assert_eq!(receipt.md5_checksum.as_deref(), Some(expected_md5.as_str()));
+    assert!(progress.starts_with(&[0, 600]), "status probe acknowledged actual partial prefix");
+    assert!(progress.windows(2).all(|p| p[0] <= p[1]));
+    let server = f.drive();
+    assert_eq!(server.content[&id].as_slice(), payload.as_ref());
+    assert_eq!(server.resumable_inits, 1);
+    assert!(server.resumable_puts >= 4);
+    assert_eq!(server.resumable_probes, 1);
+    assert_eq!(server.cancelled_sessions, 0);
+    assert_eq!(server.writes, 1);
+    assert!(!server.lose_partial_ack_once);
     Ok(())
 }
 
