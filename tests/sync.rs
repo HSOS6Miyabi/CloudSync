@@ -1,3 +1,5 @@
+#[path = "support/typed_owner_fixture.rs"]
+mod typed_owner_fixture;
 use cloudsync::{client::Client,server::Server,model::*};
 use std::{fs,path::Path,sync::mpsc};
 const TOKEN:&str="native-integration-token";
@@ -143,22 +145,31 @@ fn drain_native_progress(mut reader:impl std::io::Read)->std::io::Result<(Vec<u8
 }
 // Exact ordinary Native CLI wire capture; no ambient profile, proxies, user
 // config or credentials. All mutable destinations live under owned scratch.
-fn ordinary_native_progress_once(root:&Path,state:&Path,url:&str,home:&Path)->Vec<serde_json::Value>{
-    let(status,events)=ordinary_native_progress_capture(root,state,url,home);
-    assert!(status.success(),"owned ordinary native CLI pass failed");events
+fn ordinary_native_progress_once(root:&Path,state:&Path,url:&str,home:&Path,profile:&str,enroll:bool)->Vec<serde_json::Value>{
+    let(status,events)=ordinary_native_progress_capture(root,state,url,home,profile,enroll);
+    assert!(status.success(),"owned ordinary native CLI pass failed (exit={:?})",status.code());events
 }
-fn ordinary_native_progress_capture(root:&Path,state:&Path,url:&str,home:&Path)->(std::process::ExitStatus,Vec<serde_json::Value>){
+fn ordinary_native_progress_capture(root:&Path,state:&Path,url:&str,home:&Path,profile:&str,enroll:bool)->(std::process::ExitStatus,Vec<serde_json::Value>){
     use std::process::Stdio;
     assert!(url.starts_with("http://127.0.0.1:"));
+    // Explicit fresh enrollment only on this fixture owner's first pass.
+    // Reconnects must reuse that profile and actual registered state; never
+    // infer permission to enroll from a missing or damaged registry.
+    let home=home.canonicalize().unwrap();
+    typed_owner_fixture::prepare_isolated_registry_root(&home).unwrap();
+    let registration=typed_owner_fixture::workspace_registration_path(&home,profile);
+    assert_eq!(registration.is_file(),!enroll,"fixture profile enrollment/reopen expectation");
     let mut command=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
     command.arg("client").arg("--root").arg(root).arg("--state").arg(state)
         .arg("--server").arg(url).args(["--once","--parallelism","2"])
-        .env_clear().current_dir(home)
-        .env("HOME",home).env("USERPROFILE",home).env("LOCALAPPDATA",home).env("APPDATA",home)
-        .env("XDG_CONFIG_HOME",home).env("XDG_CACHE_HOME",home).env("XDG_DATA_HOME",home)
-        .env("TMP",home).env("TEMP",home).env("TMPDIR",home)
+        .env_clear().current_dir(&home)
+        .env("USERPROFILE",&home)
+        .env("XDG_CONFIG_HOME",&home).env("XDG_CACHE_HOME",&home).env("XDG_DATA_HOME",&home)
+        .env("TMP",&home).env("TEMP",&home).env("TMPDIR",&home)
         .env("NO_PROXY","127.0.0.1").env("CLOUDSYNC_TOKEN",TOKEN).env("CLOUDSYNC_USN_ACCESS","off")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    typed_owner_fixture::apply_isolated_registry_env(&mut command,&home);
+    typed_owner_fixture::apply_typed_profile_args(&mut command,profile,"cloudsync",enroll);
     // Windows needs its standard system root for process/DLL resolution. Do
     // not retain user PATH, proxy variables, desktop profile, or other flags.
     #[cfg(windows)]{
@@ -178,6 +189,7 @@ fn ordinary_native_progress_capture(root:&Path,state:&Path,url:&str,home:&Path)-
     });
     let status=status.unwrap();let(stdout,out_overflow)=out.unwrap().unwrap();let(_,err_overflow)=err.unwrap().unwrap();
     assert!(!out_overflow&&!err_overflow,"owned CLI output exceeded bound");
+    if status.success(){assert!(registration.is_file(),"successful pass must have the typed profile registration");}
     let stdout=String::from_utf8(stdout).unwrap();
     let events=stdout.lines().filter_map(|line|line.strip_prefix("TRANSFER "))
         .map(|line|serde_json::from_str(line).unwrap()).collect();
@@ -217,13 +229,13 @@ fn ordinary_native_progress_new_subtree_reports_both_directions(){
     let path="new/subtree/sample.bin";
     let bytes=vec![0x53;2*MAX_CHUNK+17];
     put(&left,path,&bytes);
-    let upload=ordinary_native_progress_once(&left,&scratch.join("left-state"),&url,&home);
+    let upload=ordinary_native_progress_once(&left,&scratch.join("left-state"),&url,&home,"native-progress-left",true);
     assert_ordinary_native_path_terminal(&upload,path,"upload",bytes.len() as u64,"complete");
     assert!(get(&server.w.root,path)==bytes);
-    let download=ordinary_native_progress_once(&right,&scratch.join("right-state"),&url,&home);
+    let download=ordinary_native_progress_once(&right,&scratch.join("right-state"),&url,&home,"native-progress-right",true);
     assert_ordinary_native_path_terminal(&download,path,"download",bytes.len() as u64,"complete");
     assert!(get(&right,path)==bytes);
-    assert!(ordinary_native_progress_once(&right,&scratch.join("right-state"),&url,&home).is_empty());
+    assert!(ordinary_native_progress_once(&right,&scratch.join("right-state"),&url,&home,"native-progress-right",false).is_empty());
     assert!(hosted.finish(),"owned Native progress server did not join naturally");
 }
 #[test]
@@ -237,31 +249,31 @@ fn ordinary_native_loopback_progress_positive_and_noop(){
     // sizes cross multiple chunks and old/new chunk hashes cannot be reused.
     let before=vec![0x15;2*MAX_CHUNK+33];let after=vec![0x91;2*MAX_CHUNK+61];
     put(&left,"sample.bin",&before);
-    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home,"native-progress-left",true);
     assert_ordinary_native_progress(&upload,"upload",before.len() as u64);
     assert!(get(&s.w.root,"sample.bin")==before,"seed remote bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
-    assert!(ordinary_native_progress_once(&left,&left_state,&url,&home).is_empty(),"unchanged pass emitted transfer");
-    assert_ordinary_native_progress(&ordinary_native_progress_once(&right,&right_state,&url,&home),"download",before.len() as u64);
+    assert!(ordinary_native_progress_once(&left,&left_state,&url,&home,"native-progress-left",false).is_empty(),"unchanged pass emitted transfer");
+    assert_ordinary_native_progress(&ordinary_native_progress_once(&right,&right_state,&url,&home,"native-progress-right",true),"download",before.len() as u64);
     assert!(get(&right,"sample.bin")==before,"first ordinary download bytes differ");
     put(&left,"sample.bin",&after);
-    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home,"native-progress-left",false);
     assert_ordinary_native_progress(&upload,"upload",after.len() as u64);
     assert!(get(&s.w.root,"sample.bin")==after,"updated remote bytes differ");
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
-    let download=ordinary_native_progress_once(&right,&right_state,&url,&home);
+    let download=ordinary_native_progress_once(&right,&right_state,&url,&home,"native-progress-right",false);
     assert_ordinary_native_progress(&download,"download",after.len() as u64);
     assert!(get(&right,"sample.bin")==after,"ordinary download bytes differ");
-    assert!(ordinary_native_progress_once(&right,&right_state,&url,&home).is_empty(),"reopened no-op pass emitted transfer");
-    assert!(ordinary_native_progress_once(&left,&left_state,&url,&home).is_empty(),"reopened upload no-op emitted transfer");
+    assert!(ordinary_native_progress_once(&right,&right_state,&url,&home,"native-progress-right",false).is_empty(),"reopened no-op pass emitted transfer");
+    assert!(ordinary_native_progress_once(&left,&left_state,&url,&home,"native-progress-left",false).is_empty(),"reopened upload no-op emitted transfer");
     // Keep full prefix chunks, then append a new suffix. The original local
     // file provides a verified reuse basis for the receiving client.
     let mut extended=after.clone();
     extended.extend_from_slice(&[0x67;4096]);
     put(&left,"sample.bin",&extended);
-    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home);
+    let upload=ordinary_native_progress_once(&left,&left_state,&url,&home,"native-progress-left",false);
     assert_ordinary_native_progress(&upload,"upload",extended.len() as u64);
-    let download=ordinary_native_progress_once(&right,&right_state,&url,&home);
+    let download=ordinary_native_progress_once(&right,&right_state,&url,&home,"native-progress-right",false);
     assert_ordinary_native_progress(&download,"download",extended.len() as u64);
     let basis=download[1]["reused_bytes"].as_u64().unwrap();
     assert!(basis>0&&basis<extended.len() as u64);
@@ -281,14 +293,14 @@ fn ordinary_native_progress_prehandler_commit_refusal_preserves_prior(){
     let state=hosted.scratch.path().join("native-progress-fault-index");
     let prior=vec![0x15;2*MAX_CHUNK+33];let proposed=vec![0x91;2*MAX_CHUNK+61];
     put(&root,"sample.bin",&prior);
-    assert_ordinary_native_progress(&ordinary_native_progress_once(&root,&state,&url,&home),"upload",prior.len() as u64);
+    assert_ordinary_native_progress(&ordinary_native_progress_once(&root,&state,&url,&home,"native-progress-fault",true),"upload",prior.len() as u64);
     assert!(get(&s.w.root,"sample.bin")==prior,"seed remote bytes differ");
     let old_physical=s.w.inspect("sample.bin",None,true).unwrap().file_key;
     assert!(!old_physical.is_empty(),"seed physical identity unknown");
     let(epoch,sequence,old)={let db=s.db.lock().unwrap();assert!(db.pending().unwrap().is_none());(db.epoch().unwrap(),db.seq().unwrap(),db.entry("sample.bin").unwrap())};
     gate.lock().unwrap().expected=Some(ExpectedProgressCommit{epoch:epoch.clone(),basis:old.revision,hash:digest(&proposed),size:proposed.len() as u64});
     put(&root,"sample.bin",&proposed);
-    let(status,events)=ordinary_native_progress_capture(&root,&state,&url,&home);
+    let(status,events)=ordinary_native_progress_capture(&root,&state,&url,&home,"native-progress-fault",false);
     assert!(!status.success(),"pre-handler refusal was reported as success");
     assert_ordinary_native_terminal(&events,"upload",proposed.len() as u64,"error");
     let mutation={let fault=gate.lock().unwrap();assert!(!fault.invalid&&fault.refused==1,"unexpected or repeated armed commit");fault.captured.clone().expect("armed mutation missing")};
@@ -1325,6 +1337,11 @@ fn ordinary_native_f1_watch_pause_mid_transfer_interrupts_and_reuses_staged_chun
     let cli_state=scratch.path().join("client-state");
     let home=scratch.path().join("home");
     for d in [&srv_root,&cli_root,&cli_state,&home]{fs::create_dir_all(d).unwrap();}
+    let home=home.canonicalize().unwrap();
+    typed_owner_fixture::prepare_isolated_registry_root(&home).unwrap();
+    let profile="native-watch-fixture";
+    let registration=typed_owner_fixture::workspace_registration_path(&home,profile);
+    assert!(!registration.exists(),"fresh watch fixture profile already exists");
 
     let server=Server::open(&srv_root,&srv_state,TOKEN.into()).unwrap();
     let hosted_srv=server.clone();
@@ -1379,10 +1396,13 @@ fn ordinary_native_f1_watch_pause_mid_transfer_interrupts_and_reuses_staged_chun
         .arg("--server").arg(&url)
         .args(["--interval","60","--notify","poll","--parallelism","1"])
         .env_clear().current_dir(&home)
-        .env("HOME",&home).env("USERPROFILE",&home).env("LOCALAPPDATA",&home).env("APPDATA",&home)
-        .env("TMP",&home).env("TEMP",&home).env("NO_PROXY","127.0.0.1")
+        .env("USERPROFILE",&home)
+        .env("XDG_CONFIG_HOME",&home).env("XDG_CACHE_HOME",&home).env("XDG_DATA_HOME",&home)
+        .env("TMP",&home).env("TEMP",&home).env("TMPDIR",&home).env("NO_PROXY","127.0.0.1")
         .env("CLOUDSYNC_TOKEN",TOKEN).env("CLOUDSYNC_USN_ACCESS","off")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    typed_owner_fixture::apply_isolated_registry_env(&mut cmd,&home);
+    typed_owner_fixture::apply_typed_profile_args(&mut cmd,profile,"cloudsync",true);
     #[cfg(windows)]{
         let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
         let bin=system.join("System32");
@@ -1407,9 +1427,12 @@ fn ordinary_native_f1_watch_pause_mid_transfer_interrupts_and_reuses_staged_chun
 
     let wait_two=Instant::now()+Duration::from_secs(15);
     while put_chunks.load(Ordering::SeqCst)<2{
+        let status=guard.0.as_mut().unwrap().try_wait().unwrap();
+        assert!(status.is_none(),"owned watch CLI exited before first 2 uploaded chunks (exit={:?})",status.and_then(|s|s.code()));
         assert!(Instant::now()<wait_two,"timed out waiting for first 2 uploaded chunks");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(registration.is_file(),"watch uploads require the typed profile registration");
     let pause_file=cli_state.join("pause.request");
     fs::write(&pause_file,b"0\n").unwrap();
 

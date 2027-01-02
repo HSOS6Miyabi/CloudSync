@@ -62,9 +62,19 @@ PASS。64 MiB 对应入口也要执行以确认两档共用逻辑没有回归，
 手动档，以同一 helper 和断言分别运行默认 64 MiB、显式 ignored 512 MiB。
 新增两项与上表原八项属于不同的测试历史：旧 OUT20 双512 MiB真实结果
 已有[同级权威账本](COLLABORATOR-WORK-PACKAGES-20270102-ZH.md)（OUT-20
-记录），仍是对应旧源码与固定二进制的实证；555dfb5b 改动后的两项
-512 MiB 尚未独立重跑，不将 64 MiB 或旧证据当作最新验收。两项均仅在
-Windows test cfg 下编译，Linux/macOS 不会列出；在 Windows 分别运行：
+记录），仍是对应旧源码与固定二进制的实证。后续 76e6ea9a 源码图
+（client_transfers.rs 383e4b9d…）已独立实际执行拆档后的两个显式512 MiB
+入口，build natural0/248.711s（log SHA A3CE0C4391E4D93090D8769ECD5174450D3DE827F1EF0DC8B87901EDFFCDF6B4），
+固定 server PE E902B46B277E6DAC500D33239652A90A74D7786FBF547641733D0544885FF63A
+/48,654,848 B：ordinary natural0/81.93s（log SHA5A39513D3041EA86D83295166EB99168F736C2F90DF9C9D4D0E71734A3FF5556），
+真实旧/新各536870912B，原旧=archive native ID、stage=可见新 ID、B3/ACL/历史1/PhaseProjected/无 pending/stage；
+batch natural0/91.18s（log SHA61E74844D6E67471417D5BB9AE6AD6EC1E99D7D2A605F258C0C19583C5946397），
+512 MiB 与4 MiB 两个旧/新对 exact 身份、最终census4、两历史/正投影、B3、
+无 unmanaged/staging；TEMP0。D NTFS/USN只读资格无改卷，合成 owned local
+回环。这里是终态身份census，不宣称全生命周期瞬时峰值或真供应商，
+不替代原八项及64 MiB实际普通档（拆档后的64未在本次重跑）。
+两项均仅在 Windows test cfg 下编译，Linux/macOS 不会列出；
+在 Windows 分别运行：
 
 ```powershell
 cargo test --locked --offline -j128 -p cloudsync-server --lib --no-run
