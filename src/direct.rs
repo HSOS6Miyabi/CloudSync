@@ -1984,6 +1984,9 @@ impl Direct{
             }
             if matches!(&command.edit,PolicyEditWire::Qualification{..}){return self.service_explicit_management_qualification(slot,&command)}
             if matches!(&command.edit,PolicyEditWire::ManagementPolicy{..}){return self.service_inactive_retention_setting(slot,&command)}
+            if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{..}|RecycleEditWire::PermanentDelete{..}|RecycleEditWire::PreviewEmpty{..}|RecycleEditWire::Empty{..}}){
+                return self.service_direct_purge_owner(&command)
+            }
             if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::List{..}|RecycleEditWire::PreviewGroup{..}|RecycleEditWire::PreviewRestore{..}|RecycleEditWire::Restore{..}}){
                 return self.service_direct_restore_owner(&command)
             }

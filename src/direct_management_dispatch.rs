@@ -437,3 +437,5 @@ mod direct_recent_management;
 
 #[path="direct_management_restore.rs"]
 mod direct_management_restore;
+#[path="direct_management_purge.rs"]
+mod direct_management_purge;
