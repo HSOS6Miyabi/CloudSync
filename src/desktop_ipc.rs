@@ -837,6 +837,10 @@ struct ProcessorPolicyRequest {
     #[cfg(windows)] #[serde(default)] confirm_management_policy_change:bool,
     #[cfg(windows)] #[serde(default)] confirm_management_native_warning:bool,
     #[cfg(windows)] #[serde(default)] history_preview_token:Option<String>,
+    #[cfg(windows)] #[serde(default)] history_logical_id:Option<String>,
+    #[cfg(windows)] #[serde(default)] history_version_token:Option<String>,
+    #[cfg(windows)] #[serde(default)] history_cursor:Option<String>,
+    #[cfg(windows)] #[serde(default)] history_page_limit:Option<u16>,
     #[cfg(windows)] #[serde(default)] recycle_origin:Option<cloudsync_base::remote_recycle::RecycledGroupOrigin>,
     #[cfg(windows)] #[serde(default)] recycle_group_token:Option<String>,
     #[cfg(windows)] #[serde(default)] recycle_cursor:Option<String>,
@@ -864,6 +868,8 @@ fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)
     let token=||req.recycle_preview_token.clone().context("exact recycle preview token required");
     let edit=match action{
         "history-observe"=>PolicyEditWire::History{request:HistoryEditWire::Observe},
+        "history-list-versions"=>PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id:req.history_logical_id.clone(),cursor:req.history_cursor.clone(),limit:req.history_page_limit.context("history page limit required")?}},
+        "history-preview-version"=>PolicyEditWire::History{request:HistoryEditWire::PreviewVersion{logical_id:req.history_logical_id.clone().context("exact logical history identity required")?,version_token:req.history_version_token.clone().context("exact history version token required")?}},
         "history-preview-purge"=>PolicyEditWire::History{request:HistoryEditWire::PreviewPurge},
         "history-purge"=>PolicyEditWire::History{request:HistoryEditWire::Purge{preview_token:req.history_preview_token.clone().context("exact history purge preview required")?,confirm_irreversible:req.confirm_irreversible}},
         "recycle-observe"=>PolicyEditWire::Recycle{request:RecycleEditWire::Observe},
@@ -936,10 +942,10 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         if matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
             return error(STATUS_ERROR, "processor policy edit held: verified workspace writer required");
         }
-        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"|"recycle-list"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-restore"|"recycle-preview-permanent-delete"|"recycle-permanent-delete"|"recycle-preview-empty"|"recycle-empty"|"history-preview-purge"|"history-purge"){
+        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"|"recycle-list"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-restore"|"recycle-preview-permanent-delete"|"recycle-permanent-delete"|"recycle-preview-empty"|"recycle-empty"|"history-preview-purge"|"history-purge"|"history-list-versions"|"history-preview-version"){
             use crate::owner_control_ipc::{PolicyClientOutcome,PolicyResult};
             return match forward_owner_management_observation(&req,&action){
-                Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryObserved{snapshot})) if matches!(action.as_str(),"history-observe"|"history-preview-purge")=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryObserved{snapshot})) if matches!(action.as_str(),"history-observe"|"history-preview-purge"|"history-list-versions"|"history-preview-version")=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryPurged{receipt})) if action=="history-purge"&&req.history_preview_token.as_deref()==Some(receipt.preview_token.as_str())=>serde_json::to_vec(&receipt).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"history terminal receipt unavailable; inspect; do not retry")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::RecycleObserved{snapshot})) if matches!(action.as_str(),"recycle-observe"|"recycle-list"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-preview-permanent-delete"|"recycle-preview-empty")=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::RecycleApplied{receipt})) if req.recycle_origin==Some(receipt.origin)&&req.recycle_preview_token.as_deref()==Some(receipt.preview_token.as_str())&&match action.as_str(){

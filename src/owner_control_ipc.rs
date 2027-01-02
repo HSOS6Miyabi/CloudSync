@@ -255,7 +255,7 @@ pub(crate) enum PolicyEditWire{
 }
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum HistoryEditWire{Observe,PreviewPurge,Purge{preview_token:String,confirm_irreversible:bool}}
+pub(crate) enum HistoryEditWire{Observe,ListVersions{logical_id:Option<String>,cursor:Option<String>,limit:u16},PreviewVersion{logical_id:String,version_token:String},PreviewPurge,Purge{preview_token:String,confirm_irreversible:bool}}
 /// The common recycle policy preserves automatic provider-native selection.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,6 +398,12 @@ impl PolicyEditCommand{
   ensure!(self.target.is_none(),"ordinary management is a workspace-wide request");
   if let PolicyEditWire::History{request}=&self.edit{
    if !matches!(request,HistoryEditWire::Observe){ensure!(self.expected_control_generation>0&&self.expected_revision>0,"actual history inventory requires current positive owner policy");}
+   let hex_id=|s:&str|crate::model::valid_hash(s)&&s.bytes().any(|b|b!=b'0');
+   match request{
+    HistoryEditWire::ListVersions{logical_id,cursor,limit}=>ensure!((1..=32).contains(limit)&&logical_id.as_deref().is_none_or(hex_id)&&cursor.as_ref().is_none_or(|c|!c.is_empty()&&c.len()<=85),"history list page request invalid"),
+    HistoryEditWire::PreviewVersion{logical_id,version_token}=>ensure!(hex_id(logical_id)&&hex_id(version_token),"exact history logical/version identity required"),
+    _=>{},
+   }
    if let HistoryEditWire::Purge{preview_token,confirm_irreversible}=request{
     ensure!(*confirm_irreversible&&crate::model::valid_hash(preview_token)&&preview_token.bytes().any(|b|b!=b'0'),"irreversible owned history deletion confirmation required");
    }
@@ -762,6 +768,29 @@ impl QualificationPreviewSlot{
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyRequest{endpoint:[u8;32],id:[u8;16],command:PolicyEditCommand}
+/// One shared read-only presentation of a genuinely complete owned archive
+/// inventory. This is not provider-native history, restore or payload preview.
+pub(crate) fn observe_owned_history_versions(command:&PolicyEditCommand,scope:[u8;32],owner:[u8;32],
+ inventory:&cloudsync_base::remote_history::HistoryInventory)->Result<serde_json::Value>{
+ command.validate_wire()?;inventory.require_binding(scope,owner)?;
+ let parse=|v:&str|->Result<[u8;32]>{::hex::decode(v)?.try_into().map_err(|_|anyhow::anyhow!("history logical identity extent"))};
+ let mut result=match &command.edit{
+  PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id,cursor,limit}}=>{
+   let page=inventory.list_versions(logical_id.as_deref().map(parse).transpose()?,cursor.as_deref(),*limit)?;
+   serde_json::to_value(page)?
+  }
+  PolicyEditWire::History{request:HistoryEditWire::PreviewVersion{logical_id,version_token}}=>{
+   let row=inventory.preview_version(parse(logical_id)?,version_token)?;
+   serde_json::json!({"version":row,"complete_owned_inventory":true,"content_preview_available":false})
+  }
+  _=>anyhow::bail!("history version observation command differs"),
+ };
+ let reply=result.as_object_mut().context("history metadata response shape")?;
+ reply.insert("expected_control_generation".into(),command.expected_control_generation.into());
+ reply.insert("expected_revision".into(),command.expected_revision.into());
+ reply.insert("expected_split_revision".into(),command.expected_split_revision.into());
+ Ok(result)
+}
 /// Only actual complete owned archived-version inventory, never current
 /// objects, native provider versions or recycled groups.
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
