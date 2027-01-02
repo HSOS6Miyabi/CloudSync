@@ -22,6 +22,21 @@
  pub use cloudsync_base::large_file_chunk::ExternalHashCompatibility;
 
 
+ #[cfg(test)]
+ #[test] fn checksum_only_revisions_keep_existing_write_compatible_but_shape_changes_do_not()->Result<()>{
+    let binding=Binding::new("direct","fixture","fixture-root").map_err(|e|anyhow::anyhow!("fixture binding: {e:?}"))?;
+    let original=LargeFileSplitPolicyV2::new(binding.clone(),4,SplitSettingV2::Off,vec![])?;
+    let changed=original.checksum_change_draft(ExternalHashCompatibility::RcloneSha1OpenListSha256)?;
+    assert_eq!(changed.revision(),5);assert_eq!(changed.compatible_write_revision(4),4);assert_eq!(changed.compatible_write_revision(3),5);
+    let next=changed.checksum_change_draft(ExternalHashCompatibility::Off)?;
+    assert_eq!(next.revision(),6);assert_eq!(next.compatible_write_revision(4),4);assert_eq!(next.compatible_write_revision(5),5);
+    let roundtrip:LargeFileSplitPolicyV2=serde_json::from_slice(&serde_json::to_vec(&next)?)?;
+    assert_eq!(roundtrip,next);
+    let shape=LargeFileSplitPolicyV2::new(binding,7,SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes:4096,part_bytes:2048},vec![])?;
+    assert_eq!(shape.compatible_write_revision(4),7);
+    Ok(())
+ }
+
  #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
  #[serde(tag="mode",rename_all="snake_case",deny_unknown_fields)]
  pub enum SplitSettingV2{
