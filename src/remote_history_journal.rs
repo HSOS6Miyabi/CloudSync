@@ -915,3 +915,29 @@ pub(crate) fn require_no_managed_data_plane_evidence(conn:&Connection)->Result<(
  let orphan:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'remote_history*' OR name GLOB 'remote_recycle*' OR name GLOB 'remote_delete_delay*' OR name GLOB 'remote_owned_capability_probe_activation*')",[],|r|r.get(0))?;
  ensure!(!module&&!orphan,"retained management data-plane state cannot use legacy mutation");Ok(())
 }
+
+#[cfg(test)]
+mod retained_history_binding_wire_tests{
+ use super::*;
+ #[derive(Serialize)]
+ struct LegacyActiveRootBinding{scope:[u8;32],owner:[u8;32],root_enrollment_proof:[u8;32],probe:[u8;32],native_warning_confirmed:bool,stamp:ActiveManagementPolicyStamp}
+ #[test]fn retained_disposition_preserves_original_canonical_active_and_off_stamp_provenance()->Result<()>{
+  let old=ActiveManagementPolicyStamp{control_generation:3,policy_revision:1,split_revision:0,policy_digest:hex([1;32]),actual_config_owner_seal:[2;32],readiness:[3;32]};
+  let legacy=LegacyActiveRootBinding{scope:[4;32],owner:[5;32],root_enrollment_proof:[6;32],probe:[7;32],native_warning_confirmed:true,stamp:old.clone()};
+  let(raw,b3)=canonical(&legacy)?;
+  let mut bound:ActiveRootBinding=decode(&raw,&b3)?;
+  assert!(bound.disposition.is_active());assert_eq!(canonical(&bound)?,(raw,b3));
+  let mut next=old.clone();next.control_generation+=1;next.policy_digest=hex([8;32]);next.actual_config_owner_seal=[9;32];
+  let root=EnrolledManagementRoot::History(ScopeProof{root_id:"root".into(),history_folder_id:"history".into(),marker_id:"marker".into(),marker_version:"version".into(),marker_b3:[10;32]});
+  bound.stamp=next.clone();bound.disposition=BoundRootDisposition::RetainedHistory{disabled_from:old.clone(),disabled_at:next.clone(),confirmation:[11;32]};
+  bound.disposition.validate(&root,&next)?;
+  assert!(!bound.disposition.is_active());
+  let(raw,b3)=canonical(&bound)?;let round:ActiveRootBinding=decode(&raw,&b3)?;
+  assert!(!round.disposition.is_active());assert_eq!(round.root_enrollment_proof,[6;32]);assert_eq!(round.probe,[7;32]);assert!(round.native_warning_confirmed);
+  let mut wrong=next.clone();wrong.actual_config_owner_seal=[12;32];
+  assert!(round.disposition.validate(&root,&wrong).is_err());
+  assert!(round.disposition.validate(&root,&old).is_err());
+  let bad=BoundRootDisposition::RetainedHistory{disabled_from:old,disabled_at:next.clone(),confirmation:[0;32]};
+  assert!(bad.validate(&root,&next).is_err());Ok(())
+ }
+}
