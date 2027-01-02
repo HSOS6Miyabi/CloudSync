@@ -255,7 +255,7 @@ pub(crate) enum PolicyEditWire{
 }
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum HistoryEditWire{Observe}
+pub(crate) enum HistoryEditWire{Observe,PreviewPurge,Purge{preview_token:String,confirm_irreversible:bool}}
 /// The common recycle policy preserves automatic provider-native selection.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -396,6 +396,12 @@ pub(crate) struct PolicyEditCommand{
 impl PolicyEditCommand{
  pub(crate) fn validate_wire(&self)->Result<()>{
   ensure!(self.target.is_none(),"ordinary management is a workspace-wide request");
+  if let PolicyEditWire::History{request}=&self.edit{
+   if !matches!(request,HistoryEditWire::Observe){ensure!(self.expected_control_generation>0&&self.expected_revision>0,"actual history inventory requires current positive owner policy");}
+   if let HistoryEditWire::Purge{preview_token,confirm_irreversible}=request{
+    ensure!(*confirm_irreversible&&crate::model::valid_hash(preview_token)&&preview_token.bytes().any(|b|b!=b'0'),"irreversible owned history deletion confirmation required");
+   }
+  }
   if let PolicyEditWire::Recycle{request}=&self.edit{
    if !matches!(request,RecycleEditWire::Observe){ensure!(self.expected_control_generation>0&&self.expected_revision>0,"actual recycle inventory requires current positive owner policy");}
    request.validate()?;
@@ -756,6 +762,53 @@ impl QualificationPreviewSlot{
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyRequest{endpoint:[u8;32],id:[u8;16],command:PolicyEditCommand}
+/// Only actual complete owned archived-version inventory, never current
+/// objects, native provider versions or recycled groups.
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryPurgeOwnerPreview{
+ pub deletion_preview:cloudsync_base::remote_history::PurgePreview,
+ pub expected_control_generation:u64,pub expected_revision:u64,pub expected_split_revision:u64,
+ pub irreversible_confirmation_required:bool,pub preview_token:String,
+}
+impl HistoryPurgeOwnerPreview{
+ pub(crate) fn from_actual_owner(command:&PolicyEditCommand,scope:[u8;32],owner:[u8;32],
+  status:&cloudsync_base::remote_history::HistoryStatus,inventory:&cloudsync_base::remote_history::HistoryInventory)->Result<Self>{
+  command.validate_wire()?;inventory.require_binding(scope,owner)?;
+  ensure!(matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::PreviewPurge|HistoryEditWire::Purge{..}}),"owned history purge command differs");
+  let deletion_preview=inventory.purge_preview()?;
+  let mut value=Self{deletion_preview,expected_control_generation:command.expected_control_generation,expected_revision:command.expected_revision,
+   expected_split_revision:command.expected_split_revision,irreversible_confirmation_required:true,preview_token:String::new()};
+  value.preview_token=blake3::hash(&serde_json::to_vec(&("CS/owned-history-purge-preview/v1",scope,owner,status,&value))?).to_hex().to_string();
+  if let PolicyEditWire::History{request:HistoryEditWire::Purge{preview_token,..}}=&command.edit{ensure!(&value.preview_token==preview_token,"owned history purge preview changed")}
+  Ok(value)
+ }
+}
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryPurgeOwnerReceipt{
+ pub versions:usize,pub stored_bytes:Option<u64>,pub preview_token:String,pub proof_digest:String,
+}
+impl HistoryPurgeOwnerReceipt{
+ pub(crate) fn from_settled(command:&PolicyEditCommand,scope:[u8;32],owner:[u8;32],preview:&HistoryPurgeOwnerPreview,
+  mut receipts:Vec<crate::remote_history_journal::flow::HistoryPurgeMemberReceipt>)->Result<Self>{
+  command.validate_wire()?;
+  let PolicyEditWire::History{request:HistoryEditWire::Purge{preview_token,confirm_irreversible:true}}=&command.edit else{anyhow::bail!("actual owned history purge command differs")};
+  ensure!(scope!=[0;32]&&owner!=[0;32]&&preview_token==&preview.preview_token&&receipts.len()==preview.deletion_preview.count,"owned history purge not completely settled");
+  receipts.sort_unstable_by(|a,b|a.op.cmp(&b.op));
+  let mut prev=None;let mut bytes=Some(0u64);let mut h=blake3::Hasher::new_derive_key("CS/owned-history-purge-terminal/v1");
+  h.update(&scope);h.update(&owner);h.update(preview_token.as_bytes());
+  for receipt in &receipts{
+   ensure!(receipt.op.len()==32&&receipt.op.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&prev!=Some(receipt.op.as_str())
+      &&crate::model::valid_hash(&receipt.record_digest)&&receipt.exact_absence!=[0;32],"owned history terminal receipt invalid");
+   prev=Some(receipt.op.as_str());bytes=match(bytes,receipt.stored_bytes){(Some(a),Some(b))=>Some(a.checked_add(b).context("owned history extent overflow")?),_=>None};
+   h.update(receipt.op.as_bytes());h.update(receipt.record_digest.as_bytes());h.update(&receipt.exact_absence);
+  }
+  ensure!(bytes==preview.deletion_preview.stored_bytes,"owned history purge extent differs");
+  h.update(&u64::try_from(receipts.len())?.to_le_bytes());
+  Ok(Self{versions:receipts.len(),stored_bytes:bytes,preview_token:preview_token.clone(),proof_digest:h.finalize().to_hex().to_string()})
+ }
+}
 /// Compact actual terminal proof: no provider locators or raw receipt
 /// member paths leave the owner. Counts must equal the freshly confirmed
 /// plan. Partial completion never becomes an Applied aggregate.
@@ -807,7 +860,7 @@ impl RecycleMutationReceipt{
 }
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},RecycleApplied{receipt:RecycleMutationReceipt},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
+pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},HistoryPurged{receipt:HistoryPurgeOwnerReceipt},RecycleObserved{snapshot:serde_json::Value},RecycleApplied{receipt:RecycleMutationReceipt},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyReply{endpoint:[u8;32],id:[u8;16],result:PolicyResult}
