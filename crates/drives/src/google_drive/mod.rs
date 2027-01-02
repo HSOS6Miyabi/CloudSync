@@ -531,9 +531,7 @@ impl Drive {
                                 let Ok(base) = idx.load() else { return true; };
                                 let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
                                 if !has_enc { return true; }
-                                let old_fp = transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
-                                let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
-                                old_fp.is_none() || new_fp == old_fp
+                                cloudsync_base::storage_transforms::WorkspaceTransforms::permits_existing_encrypted_reload(transforms.as_deref(),next.as_ref()).unwrap_or(false)
                             })();
                             if ok { transforms = next.map(std::sync::Arc::new); badges.clear(); badges_dirty = true; reloader.confirm_reload(prepared); eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
                             else { eprintln!("Google Drive transform reload skipped: cannot change encryption key while encrypted files exist."); }
@@ -578,9 +576,7 @@ impl Drive {
                                                 let Ok(base) = idx.load() else { return true; };
                                                 let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
                                                 if !has_enc { return true; }
-                                                let old_fp = transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
-                                                let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
-                                                old_fp.is_none() || new_fp == old_fp
+                                                cloudsync_base::storage_transforms::WorkspaceTransforms::permits_existing_encrypted_reload(transforms.as_deref(),next.as_ref()).unwrap_or(false)
                                             })();
                                             if ok {
                                                 transforms = next.map(std::sync::Arc::new);
