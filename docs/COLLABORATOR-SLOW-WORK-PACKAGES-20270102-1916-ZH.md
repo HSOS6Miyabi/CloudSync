@@ -132,3 +132,7 @@ OUT-21 可复用现有独立受控 S3 fault fixture tests/w29_s3_conditional.rs:
 ### 追加 B/H 子包：已登记 VFS Local raw 已有文件替换（P0）
 
 详见 [VFS 已登记 raw existing O_TRUNC 原生替换工作包](VFS-OWNED-RAW-REPLACEMENT-WORK-PACKAGE-20270102-ZH.md)，适用 OUT-22 / OUT-24 剩余资格。当前真实 owned v1 Go/Rust 仍 fresh-only，已有对象 O_TRUNC HOLD；未登记旧 HTTP 入口不允许借机自动 enrollment 或 full-body-copy 回退。该独立慢任务共同实现原 native final candidate、真实 prior owner/receipt 与 raw same-inode projection/恢复，旧原文件 share-all B3 + 可信 kernel 见证与尽可能短 rename 资格，真实 old/new 各 512 MiB 以及 actual Go→Rust、冲突/断点/unknown 联动。同行可直接验收推送与更新对应账本子范围，无需 Dot 审核；不将旧 bridge fresh 子项或 transformed engine-only fixture 冒称 existing raw production 完成。
+
+### 20:12 追加 A：已验旧 Store/Direct S3 基线（非新 Serve Native 资格）
+
+详见 [既有 Store/Direct S3 条件上传真实基线](SERVE-REMOTE-S3-BASELINE-ACCEPTANCE-20270102-ZH.md)：f57aa2d6 独立实际 1/1（2.97s），5 MiB 与 5 MiB+1 分段、Complete 内嵌 200 错误及 409 条件冲突保留 PENDING/旧基线/实际数据，实际脱敏 wire 证据。A 不必重复该旧 fixture；新 Serve Native transport、持久 MPU/未知状态/条件提交仍需独立实现和真实资格，不可替代 OUT-21。
