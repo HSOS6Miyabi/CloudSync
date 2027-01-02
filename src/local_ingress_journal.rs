@@ -287,8 +287,8 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
   let op=j.reserve_retained_mount_source(&root,"target","mounted-stage",&parent)?;
   let f=security::open_move_io(&root.join("mounted-stage"),true)?;
   let native=crate::remote_store::direct_local_file_id(&f)?;
-  let(_,parents)=crate::remote_store::direct_local_path_lease(&root,"mounted-stage")?.context("fixture parent")?;
-  let receipt=j.capture_created("mounted-stage",&root.join("mounted-stage"),&f,&parents)?;drop(parents);j.created(&op,&receipt)?;
+  let(path,parents)=crate::remote_store::direct_local_path_lease(&j.root,"mounted-stage")?.context("fixture parent")?;
+  let receipt=j.capture_created("mounted-stage",&path,&f,&parents)?;drop(parents);j.created(&op,&receipt)?;
   f.writer_at(4).write_all(b"tail")?;f.writer_at(0).write_all(b"head")?;f.sync_all()?;
   assert!(j.arm_cleanup_known_unpublished(&op,&native,false).is_err());drop(f);drop(j);
   let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,CREATED);assert_eq!(std::fs::read(root.join("mounted-stage"))?,b"headtail");
@@ -313,7 +313,7 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
    assert!(j.arm(&source,&raw_id,15,&lh).is_err());assert!(j.arm_cleanup_known_unpublished(&source,&raw_id,false).is_err());
    assert!(j.reserve(&root,"target","foreign",&parent).is_err());
    let w=security::open_move_io(&root.join("wire"),true)?;let wire_id=crate::remote_store::direct_local_file_id(&w)?;
-   let(path,parents)=crate::remote_store::direct_local_path_lease(&root,"wire")?.context("fixture held final parent")?;
+   let(path,parents)=crate::remote_store::direct_local_path_lease(&j.root,"wire")?.context("fixture held final parent")?;
    let receipt=j.capture_created("wire",&path,&w,&parents)?;drop(parents);j.created(&wire,&receipt)?;
    w.writer().write_all(b"actual stored wire")?;w.sync_all()?;let wh=blake3::hash(b"actual stored wire").to_hex().to_string();
    j.seal(&wire,&wire_id,18,&wh)?;j.arm(&wire,&wire_id,18,&wh)?;
