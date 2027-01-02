@@ -30,7 +30,7 @@ impl Health {
     fn invalidate(&self){if let Ok(mut value)=self.refreshed.lock(){*value=Some(Instant::now()-MAX_AGE);}}
 }
 struct Worker {
-    store:Store,key:crypto::Key,record:Record,path:String,health:Arc<Health>,
+    store:Store,key:crypto::Key,record:Record,path:String,health:Arc<Health>,algorithm:rustic_core::RepositoryHashAlgorithm,
 }
 impl Worker {
     fn conflicts(&self)->Result<()> {
@@ -43,7 +43,7 @@ impl Worker {
             let Some(stat)=self.store.stat(&path)? else {continue};
             ensure!(stat.file&&stat.size<=65536,"invalid repository lock object");
             let bytes=self.store.read_all(&path)?;
-            ensure!(crypto::hash(&bytes)==id,"repository lock hash mismatch");
+            ensure!(crypto::object_hash(self.algorithm,&bytes)==id,"repository lock hash mismatch");
             let record:Record=serde_json::from_slice(&self.key.decrypt(&bytes)?)?;
             if record.cloudsync_owner==self.record.cloudsync_owner{continue}
             let created:Timestamp=record.time.parse().context("invalid repository lock time")?;
@@ -55,7 +55,7 @@ impl Worker {
     fn publish(&mut self)->Result<()> {
         self.record.time=Timestamp::now().to_string();
         let data=self.key.encrypt(&serde_json::to_vec(&self.record)?)?;
-        let next=format!("locks/{}",crypto::hash(&data));
+        let next=format!("locks/{}",crypto::object_hash(self.algorithm,&data));
         self.store.put_bytes(&next,&data)?;
         ensure!(self.store.read_all(&next)?==data,"repository lock was not stored correctly");
         let previous=std::mem::replace(&mut self.path,next);
@@ -90,9 +90,9 @@ pub(super) struct Lock {
 impl Lock {
     #[cfg(test)]
     fn acquire(store:Store,key:MasterKey,exclusive:bool,health:Arc<Health>)->Result<Self>{
-        Self::acquire_with(store,key,exclusive,health,None,None)
+        Self::acquire_with(store,key,rustic_core::RepositoryHashAlgorithm::Sha256,exclusive,health,None,None)
     }
-    pub(super) fn acquire_with(store:Store,key:MasterKey,exclusive:bool,health:Arc<Health>,
+    pub(super) fn acquire_with(store:Store,key:MasterKey,algorithm:rustic_core::RepositoryHashAlgorithm,exclusive:bool,health:Arc<Health>,
         access:Option<super::OperationLock>,writer:Option<Writer>)->Result<Self>{
         check_context()?;
         // Dropping the waiter must not interrupt a publish or its readback.
@@ -101,7 +101,7 @@ impl Lock {
             let access=access;
             let writer=writer;
             let record=Record{time:String::new(),exclusive,hostname:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"CloudSync".into()),username:"CloudSync".into(),pid:std::process::id(),uid:0,gid:0,cloudsync_owner:crate::model::new_id()};
-            let mut owner=Worker{store,key:crypto::Key::new(key)?,record,path:String::new(),health:health.clone()};
+            let mut owner=Worker{store,key:crypto::Key::new(key)?,record,path:String::new(),health:health.clone(),algorithm};
             owner.conflicts()?;
             owner.publish()?;
             cloudsync_transfer_io::sleep(Duration::from_millis(200));

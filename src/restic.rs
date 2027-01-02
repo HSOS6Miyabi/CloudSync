@@ -13,6 +13,7 @@ use std::{fs::{self,File},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Mutex
 struct Backend{
     store:Store,
     location:String,
+    hash_algorithm:rc::RepositoryHashAlgorithm,
     // Hold the new snapshot until all source entries and readers have been
     // verified. Packs and indexes may be safely written before publication.
     pending:Option<Arc<Mutex<Option<(String,Vec<u8>)>>>>,
@@ -186,11 +187,18 @@ impl RegisteredWorkspaceRoute{
         verified.restic()?.require_native_password(password)?;Ok((w,verified,transition))
     }
 }
+fn repository_algorithm(config:&Config)->Result<rc::RepositoryHashAlgorithm>{
+    Ok(match config.require_restic_repository_format()?{
+        crate::remote_store::ResticRepositoryFormat::ResticSha256=>rc::RepositoryHashAlgorithm::Sha256,
+        crate::remote_store::ResticRepositoryFormat::NativeBlake3=>rc::RepositoryHashAlgorithm::Blake3,
+    })
+}
 fn backend(config:&Config,store:Store)->Result<Backend>{
     require_restic_family(config)?;
-    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:false,health:restic_lock::Health::new()})
+    Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),hash_algorithm:repository_algorithm(config)?,pending:None,remove_allowed:false,health:restic_lock::Health::new()})
 }
 fn repository(be:Backend,cache:Option<&Path>)->Result<Repository<()>>{
+    let algorithm=be.hash_algorithm;
     let backends=RepositoryBackends::new(Arc::new(be),None);
     let mut opts=RepositoryOptions::default();
     // Optional isolation of rustic_core's synchronous payload cache.
@@ -201,7 +209,7 @@ fn repository(be:Backend,cache:Option<&Path>)->Result<Repository<()>>{
     }else{
         opts.cache_dir=cache.map(Path::to_path_buf);
     }
-    Ok(Repository::new(&opts,&backends)?)
+    Ok(Repository::new_for_hash_algorithm(&opts,&backends,algorithm)?)
 }
 fn credentials(password:&str)->Result<Credentials>{
     ensure!(!password.is_empty(),"repository password must not be empty");
@@ -253,7 +261,7 @@ fn open_credentials_on_store(config:&Config,store:Store,credentials:&Credentials
     let lock=operation_lock(&store,false)?;
     let be=backend(config,store.clone())?;let health=be.health.clone();
     let repo=repository(be,cache)?.open(credentials)?;
-    let native=restic_lock::Lock::acquire_with(store,repo.key(),false,health,lock,None)?;
+    let native=restic_lock::Lock::acquire_with(store,repo.key(),repo.repository_hash_algorithm(),false,health,lock,None)?;
     Ok((repo,native))
 }
 /// Authenticated native repository settings; never inferred from requested
@@ -263,10 +271,14 @@ pub struct NativeRepositoryInfo{
     pub repository:String,
     pub version:u32,
     pub compression:Option<i32>,
+    pub repository_format:crate::remote_store::ResticRepositoryFormat,
 }
-fn native_repository_info(config:&rc::repofile::ConfigFile)->NativeRepositoryInfo{
+fn native_repository_info(config:&rc::repofile::ConfigFile,algorithm:rc::RepositoryHashAlgorithm)->NativeRepositoryInfo{
     NativeRepositoryInfo{repository:config.id.to_hex().as_str().to_owned(),
-        version:config.version,compression:config.compression}
+        version:config.version,compression:config.compression,repository_format:match algorithm{
+            rc::RepositoryHashAlgorithm::Sha256=>crate::remote_store::ResticRepositoryFormat::ResticSha256,
+            rc::RepositoryHashAlgorithm::Blake3=>crate::remote_store::ResticRepositoryFormat::NativeBlake3,
+        }}
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Snapshot{
@@ -321,11 +333,11 @@ impl Session{
     }
     pub fn reopen(session:&SharedSession,config:&Config,cache:Option<&Path>)->Result<Self>{
     require_restic_family(config)?;
-        let (credentials,expected,destination,trust)={
+        let (credentials,expected,destination,trust,algorithm)={
             let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
-            (CachedCredentials::new(session.repo.key()),session.repository_id(),session.destination.clone(),session.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)))
+            (CachedCredentials::new(session.repo.key()),session.repository_id(),session.destination.clone(),session.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)),session.repo.repository_hash_algorithm())
         };
-        ensure!(config.destination_fingerprint()?==destination,"repository destination changed");
+        ensure!(config.destination_fingerprint()?==destination&&repository_algorithm(config)?==algorithm,"repository destination or format changed");
         restic_lock::check_context()?;
         let store=config.open()?;
         ensure!(store.tls_trust_binding()==trust.as_ref().map(|(marker,explicit)|(marker.as_str(),*explicit)),"repository certificate trust has changed; explicit revalidation is required");
@@ -365,7 +377,7 @@ impl Session{
         Ok(None)
     }
     pub fn repository_id(&self)->String{self.repo.config().id.to_hex().as_str().to_owned()}
-    pub fn native_repository_info(&self)->NativeRepositoryInfo{native_repository_info(self.repo.config())}
+    pub fn native_repository_info(&self)->NativeRepositoryInfo{native_repository_info(self.repo.config(),self.repo.repository_hash_algorithm())}
     pub fn latest(&self,label:&str)->Result<Option<String>>{
         let snaps=self.repo.get_matching_snapshots(|s|s.label==label)?;
         Ok(snaps.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned()))
@@ -420,7 +432,7 @@ impl Session{
             chunks.push((id.to_hex().as_str().to_owned(),len));
         }
         ensure!(size==r.size,"repository data lengths do not match file metadata");
-        Ok(VerificationPlan{size,chunks})
+        Ok(VerificationPlan{size,chunks,algorithm:self.repo.repository_hash_algorithm()})
     }
     pub fn verify_local(&self,r:&Reference,path:&Path)->Result<bool>{self.verification_plan(r)?.verify(path)}
     fn is_empty(&self,id:&str)->Result<bool>{
@@ -504,20 +516,19 @@ impl Session{
         Ok(())
     }
 }
-pub struct VerificationPlan{size:u64,chunks:Vec<(String,u32)>}
+pub struct VerificationPlan{size:u64,chunks:Vec<(String,u32)>,algorithm:rc::RepositoryHashAlgorithm}
 impl VerificationPlan{
     pub fn verify(&self,path:&Path)->Result<bool>{
-        use protocol_digest::{Digest,Sha256};
         let file=File::open(path)?;
         if file.metadata()?.len()!=self.size{return Ok(false)}
         let mut file=cloudsync_transfer_io::file::Reader::new(&file,0)?;
         let mut buf=vec![0u8;1024*1024];
         for (id,len) in &self.chunks{
-            let mut left=*len as usize;let mut hash=Sha256::new();
+            let mut left=*len as usize;let mut hash=self.algorithm.streaming();
             while left>0{
                 let n=left.min(buf.len());file.read_exact(&mut buf[..n])?;hash.update(&buf[..n]);left-=n;
             }
-            if ::hex::encode(hash.finalize())!=*id{return Ok(false)}
+            if hash.finalize().to_hex().as_str()!=id{return Ok(false)}
         }
         let mut extra=[0u8;1];Ok(file.read(&mut extra)?==0)
     }
@@ -563,7 +574,7 @@ pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusi
     be.remove_allowed=apply;
     let health=be.health.clone();
     let repo=repository(be,None)?.open(&credentials(password)?)?;
-    let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),apply,health,_lock,None)?;
+    let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),repo.repository_hash_algorithm(),apply,health,_lock,None)?;
     let repository=repo.config().id.to_hex().as_str().to_owned();
     let protected=protected_snapshots(&store,&repository)?;
     let snapshots=repo.get_all_snapshots()?;
@@ -1043,7 +1054,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let authentication=cached.as_ref().map(|value|&value.0).or(password_credentials.as_ref()).context("missing repository credentials")?;
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(authentication)?;
     if let Some(bound)=binding.as_ref(){bound.verify_repository(repo.config().id.to_hex().as_str())?;}
-    let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),false,health,_lock,Some(_writer))?;
+    let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),repo.repository_hash_algorithm(),false,health,_lock,Some(_writer))?;
     let recovered=publication::resume_locked(w,&store,repo.config().id.to_hex().as_str(),label,||Ok(repo.get_matching_snapshots(|s|s.label==label)?.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned())))?;
     if let Some(snapshot)=&recovered{
         if mounted{return Ok(recovered)}

@@ -115,7 +115,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     let health=be.health.clone();
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(&authentication.0)?;
     ensure!(repo.config().id.to_hex().as_str()==repository_id,"repository replaced");
-    let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),false,health,_access,Some(writer_lock))?;
+    let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),repo.repository_hash_algorithm(),false,health,_access,Some(writer_lock))?;
     let repo=repo.to_indexed()?;
     let original=repo.get_snapshot_from_str(base,|_|true)?;
     let verify_head=||->Result<()>{

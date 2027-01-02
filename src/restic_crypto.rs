@@ -39,6 +39,9 @@ impl Key {
     }
 }
 pub(super) fn hash(bytes:&[u8])->String { ::hex::encode(Sha256::digest(bytes)) }
+pub(super) fn object_hash(algorithm:rustic_core::RepositoryHashAlgorithm,bytes:&[u8])->String{
+    algorithm.hash(bytes).to_hex().as_str().to_owned()
+}
 pub(super) fn raw_id(id:&str)->Result<[u8;32]> {
     ensure!(crate::model::valid_hash(id),"invalid repository object ID");
     let mut out=[0;32];

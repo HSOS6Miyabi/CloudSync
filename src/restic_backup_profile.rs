@@ -34,21 +34,21 @@ fn authenticated_repository_info(config:&Config,store:&Store,password:&str)->Res
     // Store; no local cache, lock file or remote snapshot write.
     let backends=RepositoryBackends::new(Arc::new(backend(config,store.clone())?),None);
     let mut opts=RepositoryOptions::default();opts.no_cache=true;
-    let repo=Repository::new(&opts,&backends)?.open(&credentials(password)?)?;
-    Ok(native_repository_info(repo.config()))
+    let repo=Repository::new_for_hash_algorithm(&opts,&backends,repository_algorithm(config)?)?.open(&credentials(password)?)?;
+    Ok(native_repository_info(repo.config(),repo.repository_hash_algorithm()))
 }
 pub(super) fn backup_identity_read(config:&Config,store:&Store,password:&str)->Result<String>{
     Ok(authenticated_repository_info(config,store,password)?.repository)
 }
 #[derive(Serialize)]
-pub struct BackupProfileIdentity{repository:String,destination:String,trust:String,version:u32,compression:Option<i32>}
+pub struct BackupProfileIdentity{repository:String,destination:String,trust:String,version:u32,compression:Option<i32>,repository_format:crate::remote_store::ResticRepositoryFormat}
 pub fn backup_profile_inspect(config:&Config,password:&str)->Result<BackupProfileIdentity>{
     require_restic_password(config,password)?;
     let (scoped,destination)=freeze_backup_scope(config)?.context("TLS backup binding supports HTTPS WebDAV and FTPS only")?;
     let store=scoped.open()?;
     let (trust,_)=store.tls_trust_binding().context("TLS backup trust unavailable")?;
     let info=authenticated_repository_info(&scoped,&store,password)?;
-    Ok(BackupProfileIdentity{repository:info.repository,destination,trust:trust.into(),version:info.version,compression:info.compression})
+    Ok(BackupProfileIdentity{repository:info.repository,destination,trust:trust.into(),version:info.version,compression:info.compression,repository_format:info.repository_format})
 }
 /// Explicit fresh setup or revalidation. Workspace exclusive lock spans
 /// pending proof and publication. Never infer ownership of a legacy index.
@@ -85,7 +85,7 @@ fn bind_backup_workspace(w:Workspace,config:&Config,password:&str,expected_repos
         w.verify()?;
         ledger.commit_fresh(pending,&verified)?;info
     };
-    Ok(BackupProfileIdentity{repository:info.repository,destination,trust:trust.into(),version:info.version,compression:info.compression})
+    Ok(BackupProfileIdentity{repository:info.repository,destination,trust:trust.into(),version:info.version,compression:info.compression,repository_format:info.repository_format})
 }
 /// Read persistent binding before remote locks; legacy TLS and downgrades
 /// are rejected. All subsequent operations use this immutable Store.
@@ -109,9 +109,9 @@ pub(super) fn ready_backup_store(w:&Workspace,config:&Config)->Result<(Config,St
 /// for recovery or incremental writer operations.
 pub(super) fn checked_session_store(config:&Config,session:&SharedSession)->Result<Store>{
     require_restic_family(config)?;
-    let (destination,trust)={let prior=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
-        (prior.destination.clone(),prior.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)))};
-    ensure!(destination==config.destination_fingerprint()?,"repository destination changed");
+    let (destination,trust,algorithm)={let prior=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+        (prior.destination.clone(),prior.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)),prior.repo.repository_hash_algorithm())};
+    ensure!(destination==config.destination_fingerprint()?&&repository_algorithm(config)?==algorithm,"repository destination or format changed");
     let store=config.open()?;
     ensure!(trust.as_ref().map(|(marker,explicit)|(marker.as_str(),*explicit))==store.tls_trust_binding(),"repository certificate trust has changed; explicit revalidation is required");
     Ok(store)
