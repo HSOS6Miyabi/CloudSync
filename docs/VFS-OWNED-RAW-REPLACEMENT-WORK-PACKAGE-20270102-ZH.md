@@ -38,3 +38,14 @@
 记录自然退出码、真实测试数、耗时、实际 536870912 B old/new、native FileID、ACL/hash/phase/receipt、TEMP 各级/Go writes cache/存储与 state 路径的阶段 census 与采样范围（区分 logical length / disk allocated / RSS）；记录新 raw 随机范围 seal 的实际 digest 计算与独立 readback，不能靠去掉验证提速。真实低开销与错误路径测试均保留。建议先 engine/base 快速回归、`cargo test -p cloudsync-serve --lib -j128` 和实际 `mount-helper` 同源 Go 测试，再显式运行两个完整 512 MiB 代际和实际 crash/HOLD 组合；用独立当前 target-dir，不打断现有 CI。仅静态、编译、生成小 fixture、伪 owner 或只在 engine 层模拟好的 actor，不算生产 Go O_TRUNC 已通过。缺真实资格保 PARTIAL/HOLD 并明确原因及剩余范围。
 
 完成后：正常主线 [skip ci] 推送，更新 OUT-22/24 对应真实子范围与 AGENTS.md 简索引；不要额外添加任务领取/其他协作者写入锁，不重复 A/B/H 已完成子项。可在本包尾部追加实际验收和提交证据，同行可以直接完成，无需 Dot 二次审核。
+
+## 4. 完成回执（2027-01-02，Windows 已登记 raw `O_TRUNC` 子范围 DONE）
+
+- **实施席位与主线提交**：Antigravity Gemini Seat I（`5773cc49`，主线合并 **`d00728b3`**，语义合入 `origin/main` 于 **`b3075dcc`**，保留 `507ee6c1` Administrators ACL 修复）。
+- **核心变更**：
+  - `crates/base/src/native_replacement.rs`：清除旧文件扫描阶段长期 `share_mode(0)` 排他锁，改为 share-all 证据采样与仅短原生名称交换期复核。
+  - `crates/engine/src/local_ingress*.rs`、`crates/serve/src/vfs_mount/{owned_write,bridge}.rs`、`mount-helper/*.go`：实现 v2 `existing_raw_truncate` 能力门控、直接写目标父目录唯一原生候选、同 inode 逻辑/存储投影及断电恢复。
+- **验收证据（Windows x64）**：
+  - Seat I 完整实测（`5773cc49`）：真实 512+512 MiB Rust+Go `TestOwnedMountBridgeRawReplaceReal` PASS（`19.19s`，1,898 次并发 RO 打开 / 0 失败，`max_stage_inodes=1`，0 helper spool）；v1 512 MiB transformed 回归 PASS（`42.26s`）；`cloudsync-serve --lib` **131/131**。
+  - 合并 `b3075dcc` 后复验（`--locked --target-dir target/slow-i-vfs-raw-replace -j 64`）：`native_replacement` **11/11**（1 ignored，`2.79s`）、`local_ingress` **18/18**（`5.96s`）、`vfs_mount` **65/65**（4 ignored，`6.43s`）、Go `mount-helper` `go test -v ./...` PASS、`scripts/check_crate_layers.py` **0 errors**（16 manifests / 502 sources）。
+- **诚实保留 `HOLD`**：非 `O_TRUNC` 局部编辑/append、压缩/加密已有文件替换、`PromoteOriginal` raw 降级替换、未登记 legacy 已有文件覆盖及 Unix/非 Windows 平台仍为 `HOLD`。
