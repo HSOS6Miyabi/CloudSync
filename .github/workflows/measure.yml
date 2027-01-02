@@ -22,15 +22,19 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
+      - shell: bash
+        run: |
+          sed -i 's|^fn bad(e:impl std::fmt::Display)->ApiError{|&eprintln!("BAD {e:#}");|' src/server.rs
+          grep -c 'BAD {e' src/server.rs
       - run: cargo test --locked --workspace --test recovery --no-run
       - shell: pwsh
         run: |
           $failed = 0
-          foreach ($i in 1..40) {
-            $out = cargo test -q --locked --workspace --test recovery -- --exact a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link 2>&1 | ForEach-Object { "$_" }
-            if ($LASTEXITCODE -ne 0) { $failed++; "round $i"; $out | Select-String 'panicked|: |left|right' | ForEach-Object { "$_" } }
+          foreach ($i in 1..3) {
+            $out = cargo test -q --locked --workspace --test recovery -- --exact a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link --nocapture 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { $failed++; "round $i"; $out | Select-String 'BAD|panicked|: |left|right' | ForEach-Object { "$_" } }
           }
-          "40 rounds, $failed failed"
+          "3 rounds, $failed failed"
           exit 0
   format-proof:
     if: inputs.what == 'mac'
