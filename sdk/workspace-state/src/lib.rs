@@ -617,9 +617,12 @@ pub fn inspect_live_or_checkpointed_authority_scoped<T>(dir:&Path,scope:Option<&
     #[cfg(windows)]
     fn lease(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<(fs::File,String)>{
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE};
         ordinary(path,false,scope)?;
-        let f=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        // Attribute-only opens may not participate in NT sharing checks.
+        // Actual metadata read access pins the existing name against DELETE
+        // but still shares ordinary READ/WRITE with the SQLite writer.
+        let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
         let id=win_id(&f,path,false,scope)?;
         ensure!(live_identity(path,scope)?==id,"live state artifact replaced");Ok((f,id))
@@ -964,6 +967,31 @@ mod candidate_cleanup_tests{
   let again=open_existing(&state)?;again.execute("UPDATE fixture SET v=8",[])?;drop(again);
   let (_,v)=inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|Ok(tx.query_row("SELECT v FROM fixture",[],|r|r.get::<_,i64>(0))?))?;
   assert_eq!(v,8);Ok(())
+ }
+ #[cfg(windows)]
+ #[test]fn actual_live_name_lease_denies_delete_without_blocking_sqlite_writer()->Result<()>{
+  use std::os::windows::fs::OpenOptionsExt;
+  use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT};
+  let d=tempfile::tempdir()?;let mut writer=open(d.path())?;
+  ensure_schema(&mut writer,"fixture",1,|tx|{tx.execute_batch("CREATE TABLE fixture(v INTEGER); INSERT INTO fixture VALUES(7);")?;Ok(())})?;
+  let witness=d.path().join(AUTHORITY_WITNESS);
+  let delete_access=||fs::OpenOptions::new().access_mode(DELETE).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+      .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&witness);
+  // The witness is not a SQLite-open file. Prove actual DELETE permission
+  // before/after the observer; this test never deletes or renames the witness.
+  drop(delete_access().context("fixture baseline DELETE access unavailable")?);
+  let id=checked_open_scoped(&witness,false,None)?.1;
+  let(_,v)=inspect_live_or_checkpointed_authority_scoped(d.path(),None,|tx,_|{
+   let denied=delete_access().err().context("observer failed to pin actual witness name against DELETE")?;
+   assert_eq!(denied.raw_os_error(),Some(32),"native sharing denial required, not unrelated ACL error");
+   writer.execute("UPDATE fixture SET v=8",[])?;
+   assert_eq!(tx.query_row("SELECT v FROM fixture",[],|r|r.get::<_,i64>(0))?,7);
+   Ok(7)
+  })?;
+  assert_eq!(v,7);assert_eq!(checked_open_scoped(&witness,false,None)?.1,id);
+  drop(delete_access().context("observer left an unexpected DELETE denial")?);
+  assert_eq!(writer.query_row("SELECT v FROM fixture",[],|r|r.get::<_,i64>(0))?,8);
+  Ok(())
  }
  #[test]fn actual_live_wal_read_snapshot_without_new_artifacts()->Result<()>{
   let d=tempfile::tempdir()?;let mut writer=open(d.path())?;
