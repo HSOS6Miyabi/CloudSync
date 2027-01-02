@@ -633,6 +633,8 @@ fn build_snapshot_json(
         "policy_digest": policy_digest,
         "control_generation": control_generation,
         "split_revision": split.revision(),
+        "split_checksum_compatibility": if split.revision()>0 {serde_json::to_value(split.checksum_compatibility())?}else{serde_json::Value::Null},
+        "split_checksum_compatibility_editable": false,
         "catalog_generation": catalog_generation,
         "workspace_root": display_workspace_root(workspace_root),
         "default": {
@@ -1732,21 +1734,21 @@ fn load_workspace_explorer_state_with_storage(
     let storage_binding = inspect_storage_binding(&state_canon, state_exists, storage)?;
 
     if let StorageBinding::DirectS3Route { ref route, .. } = storage_binding {
+        // A packed route has its own selection/catalog epoch Binding. The
+        // checksum mode's sole authority is the ordinary physical workspace
+        // policy bundle, not that route's JSON or a route-epoch-bound copy.
         let ctrl_gen = if state_exists {
-            let (cfg,stored_split)=crate::workspace_policy_state::load_pair_for_owner(&state_canon,&route.binding)?;
-            if let Some(cfg)=cfg{
-                let route_digest=ManagedWriteRecipe::policy_digest(&route.policy)
-                    .map_err(|e|anyhow::anyhow!("Direct route policy digest: {e}"))?;
-                ensure!(cfg.policy_digest==route_digest&&cfg.policy.revision()==route.expected_policy_revision
-                    &&stored_split.as_ref()==Some(&route.split),"Direct route and durable processor policy differ; HOLD");
-                cfg.control_generation
-            }else{
-                ensure!(stored_split.is_none(),"Direct route has split-only durable policy; HOLD");
-                route.expected_policy_revision.max(1)
+            #[cfg(windows)] {
+                let w=crate::model::Workspace::open_shared(&root_canon,&state_canon)?;
+                let (_,authority)=qualified_workspace_policy_binding(&w.root,&w.state)?;
+                let (cfg,stored_split)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&authority)?;
+                let cfg=cfg.context("Direct route has no actual workspace processor policy; migration required")?;
+                let stored_split=stored_split.context("Direct route has no actual workspace split policy; migration required")?;
+                ensure!(cfg.policy.same_projected_policy(&route.policy)&&stored_split.same_projected_policy(&route.split),"Direct route complete policy projection differs from durable policy; HOLD");
+                w.verify()?;cfg.control_generation
             }
-        } else {
-            route.expected_policy_revision.max(1)
-        };
+            #[cfg(not(windows))] {anyhow::bail!("Direct route processor policy observation is unavailable")}
+        } else {anyhow::bail!("Direct route has no actual workspace state authority")};
         let binding = route.binding.clone();
         let policy = route.policy.clone();
         let split = route.split.clone();
