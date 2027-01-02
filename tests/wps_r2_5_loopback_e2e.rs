@@ -134,6 +134,8 @@ struct MockState {
     force_status_200: bool,
     force_redirect_302: bool,
     corrupt_first_byte: bool,
+    truncate_range_body: bool,
+    advance_version_after_range: bool,
 }
 
 impl MockState {
@@ -180,6 +182,8 @@ impl MockState {
             force_status_200: false,
             force_redirect_302: false,
             corrupt_first_byte: false,
+            truncate_range_body: false,
+            advance_version_after_range: false,
         }
     }
 }
@@ -521,6 +525,14 @@ fn handle_req(req: HttpReq, state: &Arc<Mutex<MockState>>) -> (u16, String, Vec<
             let mut slice = node.content[start..=end].to_vec();
             if st.corrupt_first_byte && !slice.is_empty() {
                 slice[0] ^= 0x01;
+            }
+            if st.truncate_range_body {
+                slice.pop();
+            }
+            // Keep the actual returned bytes from the captured version,
+            // then expose a new provider version on post-read metadata.
+            if st.advance_version_after_range {
+                st.nodes.get_mut(&id).unwrap().fver += 1;
             }
             *st.storage_bytes_sent.entry(id).or_default() += slice.len() as u64;
             let content_range = format!("bytes {start}-{end}/{}", node.content.len());
@@ -1081,6 +1093,77 @@ fn r2_5_real_http_206_negative_holds_and_offline_local_first() -> Result<()> {
     assert_eq!(st.deletes, 0);
 
     println!("R2_5_NEGATIVE_HOLD_MATRIX_PASS offline_local_0req=true 200_refused=true 302_refused=true corrupt_refused=true expired_0get=true wrong_uid_0get=true deleted_corrob_0get=true double_heads_preserved=2 original_bytes=0 vendor_reqs=0");
+    Ok(())
+}
+
+#[test]
+fn r2_5_real_http_206_verified_buffer_receipt_requires_post_identity() -> Result<()> {
+    let server = LoopbackWpsServer::start();
+    // Only a synthetic object in this test-owned loopback server.
+    let pack_id = 605999009901i64;
+    let payload: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+    let slice = &payload[128..640];
+    let expected = ExpectedRawObjectV2 {
+        userid: USER_ID, companyid: COMPANY_ID, is_company_account: true,
+        group: GROUP_ID, parent: OBJECTS_FOLDER_ID, file: pack_id, version: 1,
+        name: "verified-range.pack".into(), stored_bytes: payload.len() as u64,
+        stored_sha1: sha1_hex(&payload),
+    };
+    server.state.lock().unwrap().nodes.insert(pack_id, MockNode {
+        id: pack_id, group_id: GROUP_ID, parent_id: OBJECTS_FOLDER_ID,
+        name: expected.name.clone(), is_folder: false, content: payload.clone(),
+        fver: 1, mtime: 1_766_900_000, deleted: false,
+    });
+    let digest = b3_hex(slice);
+    let grant = || StrictRawRangeGrantV2::new(expected.clone(), 128, slice.len(), &digest);
+    let readonly = FreshCodecReadOnlyOwnerV2::from_owned_loopback_fixture(
+        &server.listener, "wps_sid=owned-verified-range-fixture",
+    )?;
+    let approval = ApprovedRawStorageV2::from_owned_loopback_fixture(&server.listener, Duration::from_secs(60))?;
+    let totals = || {
+        let st = server.state.lock().unwrap();
+        (st.storage_get_counts.get(&pack_id).copied().unwrap_or(0),
+         st.storage_bytes_sent.get(&pack_id).copied().unwrap_or(0))
+    };
+
+    // Header-valid same-length wrong bytes must fail the actual digest gate.
+    server.state.lock().unwrap().corrupt_first_byte = true;
+    assert!(readonly.read_strict_raw_range_observed_v2(&grant()?, &approval).is_err());
+    assert_eq!(totals(), (1, slice.len() as u64));
+    server.state.lock().unwrap().corrupt_first_byte = false;
+
+    // A real 206 response with a short body cannot produce a proof.
+    server.state.lock().unwrap().truncate_range_body = true;
+    assert!(readonly.read_strict_raw_range_observed_v2(&grant()?, &approval).is_err());
+    assert_eq!(totals(), (2, 2 * slice.len() as u64 - 1));
+    server.state.lock().unwrap().truncate_range_body = false;
+
+    // Correct bytes and exact extent are not enough: actual subsequent
+    // metadata now reports another immutable version, so no result/receipt.
+    server.state.lock().unwrap().advance_version_after_range = true;
+    assert!(readonly.read_strict_raw_range_observed_v2(&grant()?, &approval).is_err());
+    assert_eq!(totals(), (3, 3 * slice.len() as u64 - 1));
+    {
+        let mut st = server.state.lock().unwrap();
+        assert_eq!(st.nodes[&pack_id].fver, 2);
+        st.advance_version_after_range = false;
+        // Reset only this synthetic fixture for a separate positive case.
+        st.nodes.get_mut(&pack_id).unwrap().fver = 1;
+    }
+
+    let positive_grant = grant()?;
+    let (bytes, receipt) = readonly.read_strict_raw_range_observed_v2(&positive_grant, &approval)?;
+    assert_eq!(bytes.as_slice(), slice);
+    assert_eq!((receipt.group, receipt.parent, receipt.file, receipt.version),
+        (GROUP_ID, OBJECTS_FOLDER_ID, pack_id, 1));
+    assert_eq!((receipt.status, receipt.offset, receipt.len, receipt.stored_bytes),
+        (206, 128, slice.len(), payload.len() as u64));
+    assert_eq!(receipt.content_range, format!("bytes 128-639/{}", payload.len()));
+    assert_eq!(receipt.blake3, digest);
+    assert_eq!(totals(), (4, 4 * slice.len() as u64 - 1));
+    // No replay after a successful grant, and no secondary content request.
+    assert!(readonly.read_strict_raw_range_observed_v2(&positive_grant, &approval).is_err());
+    assert_eq!(totals(), (4, 4 * slice.len() as u64 - 1));
     Ok(())
 }
 

@@ -253,21 +253,44 @@ fn allowed_raw_range_content_type(raw:Option<&str>)->bool{
         ||media.eq_ignore_ascii_case("binary/octet-stream")
         ||media.eq_ignore_ascii_case("application/json")
 }
-/// 206 only, exact unique Content-Range/Length, no content/transfer
-/// transformation and bounded exact+1 body. No 200/full-file fallback.
-fn verify_range(grant:&StrictRawRangeGrantV2,status:reqwest::StatusCode,headers:&HeaderMap,body:impl Read)->Result<Vec<u8>>{
-    ensure!(status==reqwest::StatusCode::PARTIAL_CONTENT,"WPS raw range requires exact 206");
-    let range=format!("bytes {}-{}/{}",grant.offset,grant.end()-1,grant.object.stored_bytes);
-    ensure!(one(headers,CONTENT_RANGE)?==Some(range.as_str()),"WPS raw range Content-Range differs");
-    let len=grant.len.to_string();
-    ensure!(one(headers,CONTENT_LENGTH)?==Some(len.as_str()),"WPS raw range Content-Length differs");
-    ensure!(allowed_raw_range_content_type(one(headers,CONTENT_TYPE)?)
-        &&one(headers,CONTENT_ENCODING)?.is_none_or(|v|v=="identity")&&one(headers,TRANSFER_ENCODING)?.is_none(),
-        "WPS raw range representation/transfer encoding unqualified");
-    let mut bytes=Vec::with_capacity(grant.len);
-    body.take(grant.len as u64+1).read_to_end(&mut bytes).map_err(|_|anyhow!("WPS raw range bounded body unavailable"))?;
-    grant.verify_bytes(&bytes)?;Ok(bytes)
+// Only the strict HTTP verifier can construct this owned proof. The storage
+// callback cannot return a bare Vec or change the verified bytes before the
+// post-request metadata/account fence. Grant identity is checked without
+// hashing the same immutable buffer a second time.
+mod verified_range {
+    use super::*;
+
+    pub(super) struct VerifiedRawRange<'grant>{
+        grant:&'grant StrictRawRangeGrantV2,
+        bytes:Vec<u8>,
+    }
+
+    impl VerifiedRawRange<'_>{
+        pub(super) fn require_same_grant(&self,grant:&StrictRawRangeGrantV2)->Result<()>{
+            ensure!(std::ptr::eq(self.grant,grant),"WPS raw range proof belongs to a different grant");
+            Ok(())
+        }
+        pub(super) fn into_bytes(self)->Vec<u8>{self.bytes}
+    }
+
+    /// 206 only, exact unique Content-Range/Length, no content/transfer
+    /// transformation and bounded exact+1 body. No 200/full-file fallback.
+    pub(super) fn verify_range<'grant>(grant:&'grant StrictRawRangeGrantV2,status:reqwest::StatusCode,headers:&HeaderMap,body:impl Read)->Result<VerifiedRawRange<'grant>>{
+        ensure!(status==reqwest::StatusCode::PARTIAL_CONTENT,"WPS raw range requires exact 206");
+        let range=format!("bytes {}-{}/{}",grant.offset,grant.end()-1,grant.object.stored_bytes);
+        ensure!(one(headers,CONTENT_RANGE)?==Some(range.as_str()),"WPS raw range Content-Range differs");
+        let len=grant.len.to_string();
+        ensure!(one(headers,CONTENT_LENGTH)?==Some(len.as_str()),"WPS raw range Content-Length differs");
+        ensure!(allowed_raw_range_content_type(one(headers,CONTENT_TYPE)?)
+            &&one(headers,CONTENT_ENCODING)?.is_none_or(|v|v=="identity")&&one(headers,TRANSFER_ENCODING)?.is_none(),
+            "WPS raw range representation/transfer encoding unqualified");
+        let mut bytes=Vec::with_capacity(grant.len);
+        body.take(grant.len as u64+1).read_to_end(&mut bytes).map_err(|_|anyhow!("WPS raw range bounded body unavailable"))?;
+        grant.verify_bytes(&bytes)?;
+        Ok(VerifiedRawRange{grant,bytes})
+    }
 }
+use verified_range::{verify_range,VerifiedRawRange};
 fn verify_raw_ticket_envelope<'a>(ticket:&'a Value,expected:&ExpectedRawObjectV2)->Result<&'a str>{
     ensure!(ticket.get("result").is_none_or(|v|v.as_str()==Some("ok"))&&ticket.get("data").is_none()
         &&ticket.get("fileinfo").is_none(),"WPS raw ticket envelope unqualified");
@@ -296,9 +319,9 @@ fn verify_raw_ticket_envelope<'a>(ticket:&'a Value,expected:&ExpectedRawObjectV2
         .iter().any(|key|ticket.get(*key).is_some()),"WPS raw ticket aliases held");
     ticket.get("url").and_then(Value::as_str).context("WPS raw object ticket absent")
 }
-fn qualified_read(grant:&StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2,
+fn qualified_read<'grant>(grant:&'grant StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2,
     mut control:impl FnMut(RawControl)->Result<Value>,
-    storage:impl FnOnce(reqwest::Url,&StrictRawRangeGrantV2)->Result<Vec<u8>>)->Result<Vec<u8>>{
+    storage:impl FnOnce(reqwest::Url,&'grant StrictRawRangeGrantV2)->Result<VerifiedRawRange<'grant>>)->Result<Vec<u8>>{
     grant.object.validate()?;authority.require_live_at(Instant::now())?;
     ensure!(grant.used.compare_exchange(false,true,std::sync::atomic::Ordering::AcqRel,
         std::sync::atomic::Ordering::Acquire).is_ok(),"WPS raw range grant already consumed; no replay");
@@ -308,14 +331,14 @@ fn qualified_read(grant:&StrictRawRangeGrantV2,authority:&ApprovedRawStorageV2,
     let ticket=control(RawControl::Ticket{group:grant.object.group,file:grant.object.file})?;
     let raw=verify_raw_ticket_envelope(&ticket,&grant.object)?;
     let url=authority.qualify_ticket(raw)?;
-    let bytes=storage(url,grant)?;
-    grant.verify_bytes(&bytes)?;
+    let verified=storage(url,grant)?;
+    verified.require_same_grant(grant)?;
     let meta_after=control(RawControl::Metadata(grant.object.file))?;
     verify_raw_object_with_live_corroboration(&meta_after,&grant.object,&mut control)?;
     grant.object.require_login(&fresh_codec_login(&control(RawControl::Login)?)?)?;
     authority.require_live_at(Instant::now())?;
-    // Only now may the bounded encrypted range leave this owner.
-    Ok(bytes)
+    // Only now may the exact already-verified owned buffer leave this owner.
+    Ok(verified.into_bytes())
 }
 
 impl FreshCodecReadOnlyOwnerV2{
@@ -455,7 +478,7 @@ mod tests{
         assert!(approval.qualify_ticket("https://storage.example.test.evil.test/object?sig=x").is_err());
         assert!(approval.qualify_ticket("https://user@storage.example.test/object").is_err());
         let h=headers(&format!("bytes 10-{}/1024",grant.end()-1),&payload.len().to_string());
-        assert_eq!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..])?,payload);
+        assert_eq!(verify_range(&grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..])?.into_bytes(),payload);
         assert!(verify_range(&grant,reqwest::StatusCode::OK,&h,&payload[..]).is_err());
         assert!(verify_range(&grant,reqwest::StatusCode::RANGE_NOT_SATISFIABLE,&h,&payload[..]).is_err());
         assert!(verify_range(&grant,reqwest::StatusCode::FOUND,&h,&payload[..]).is_err());
@@ -492,6 +515,17 @@ mod tests{
         })?;
         assert_eq!(observed.as_slice(),payload);
         assert_eq!(steps,vec![RawControl::Login,RawControl::Metadata(8),RawControl::Ticket{group:7,file:8},RawControl::Metadata(8),RawControl::Login]);
+        // A verified body for a distinct grant is not authority, even with
+        // otherwise identical object, range, extent and expected BLAKE3.
+        let foreign_grant=make_grant()?;
+        let target_grant=make_grant()?;
+        let foreign_proof=verify_range(&foreign_grant,reqwest::StatusCode::PARTIAL_CONTENT,&h,&payload[..])?;
+        let mut foreign_steps=Vec::new();
+        let foreign=qualified_read(&target_grant,&approval,|step|{
+            foreign_steps.push(step);Ok(match step{RawControl::Login=>login.clone(),RawControl::Metadata(_)=>meta.clone(),RawControl::Ticket{..}=>ticket.clone(),RawControl::ParentList{..}=>unreachable!()})
+        },|_,_|Ok(foreign_proof)).expect_err("proof from a different grant must not be released");
+        assert!(foreign.to_string().contains("different grant"));
+        assert_eq!(foreign_steps,vec![RawControl::Login,RawControl::Metadata(8),RawControl::Ticket{group:7,file:8}]);
         assert!(qualified_read(&grant,&approval,|_|panic!("no control on consumed range"),|_,_|panic!("no replay")).is_err());
         let mut stale=meta.clone();stale["fileinfo"]["fver"]=json!(4);
         assert!(qualified_read(&make_grant()?,&approval,|step|Ok(match step{RawControl::Login=>login.clone(),_=>stale.clone()}),
