@@ -29,7 +29,7 @@ struct View:std::enable_shared_from_this<View>{
     Scope scope;Query current;std::optional<Page> page;
     uint64_t serial=0,highestSnapshotEpoch=0;bool zh=false,busy=false,outerBusy=false,closed=false;
     CancelToken activeToken;
-    std::function<void(Query,Scope,uint64_t)> requestPage;
+    std::function<void(Query,RequestTicket)> requestPage;
     static std::shared_ptr<View> create(bool zh){
         auto self=std::make_shared<View>();self->zh=zh;self->root=C::StackPanel();self->root.Spacing(7);
         auto id=[](auto const& control,wchar_t const* v){X::Automation::AutomationProperties::SetAutomationId(control,v);};
@@ -66,16 +66,18 @@ struct View:std::enable_shared_from_this<View>{
         self->bind({});return self;
     }
     bool available()const{return !closed&&ready(scope);}
-    RequestTicket current_ticket()const noexcept{return RequestTicket{serial,scope,activeToken};}
+    RequestTicket current_ticket()const{return RequestTicket{serial,scope,activeToken};}
     void clear_rows(){
         page.reset();rows.Items().Clear();rows.SelectedIndex(-1);
         if(snapshotInfo){snapshotInfo.Text(L"");snapshotInfo.Visibility(X::Visibility::Collapsed);}
     }
     void cancel_inflight(){
+        const bool wasBusy=busy;
         activeToken.cancel();
         activeToken=CancelToken{};
         ++serial;
         busy=false;
+        if(wasBusy)status.Text(hstring(zh?L"已取消本次只读元数据读取；可重新加载。":L"Read-only metadata request cancelled. You can load again."));
         refresh_controls();
     }
     void close(){
@@ -132,14 +134,14 @@ struct View:std::enable_shared_from_this<View>{
         // Cancel any superseded in-flight request before issuing the new generation.
         activeToken.cancel();
         activeToken=CancelToken{};
-        current=std::move(q);const auto attempt=++serial;busy=true;clear_rows();
+        current=std::move(q);++serial;busy=true;clear_rows();
         status.Text(hstring(current.refresh?
             (zh?L"正在刷新只读快照…":L"Refreshing read-only snapshot…"):
             (zh?L"正在核验并读取元数据…":L"Checking and reading metadata…")));
-        refresh_controls();requestPage(current,scope,attempt);
+        refresh_controls();requestPage(current,current_ticket());
     }
     void finish(RequestTicket const& ticket,std::optional<Page> result){
-        if(!ticket.active(serial,scope))return;
+        if(!ticket.active(serial,scope)||ticket.token.cancelled!=activeToken.cancelled)return;
         finish(ticket.generation,std::move(result));
     }
     void finish(uint64_t attempt,std::optional<Page> result){

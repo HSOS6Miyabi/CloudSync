@@ -17,6 +17,9 @@ mod remote_delete;
 mod remote_original_receipt;
 mod remote_namespace;
 mod management_metadata;
+mod replaced_versions;
+pub use replaced_versions::{replaced_versions, ReplacedVersion};
+use replaced_versions::{retained_copy_path, stop_here, OldFile, OwnVersion};
 mod upload_confirmation;
 mod transfer_intent;
 mod retained;
@@ -29,9 +32,9 @@ use upload_confirmation::{MetadataMismatch, UploadAttempt};
 mod local_replace;
 #[cfg(windows)]
 mod replacement_recovery;
-#[cfg(all(windows,debug_assertions))]
+#[cfg(debug_assertions)]
 #[doc(hidden)]
-pub use replacement_recovery::stop_after as stop_replacement_after;
+pub use replaced_versions::stop_after as stop_replacement_after;
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
 use crate::transfer::explorer::{Direction,ExplorerPlan};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
@@ -3593,6 +3596,7 @@ impl WpsSync {
         w.verify()?;
         tx.commit()?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_unconfirmed ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,id) WHERE confirmed_id IS NULL OR confirmed_ver IS NULL OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer' OR confirmed_id<=0 OR confirmed_ver<=0; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
+        db.execute_batch(replaced_versions::SCHEMA)?;
         let baseline=load_baseline_rows(&mut db,&w.state,&binding,crypt_key_fp.clone().or_else(||previous_key_fp.clone()))?;
         enter(Stage::CloudProvider)?;
         let mut provider = None;
@@ -5489,7 +5493,7 @@ impl WpsSync {
         let dir=self.w.path(".cloudsync-retained")?;
         let prior:Option<String>=self.db.query_row("SELECT value FROM wps_meta WHERE key='upload_retained_identity'",[],|v|v.get(0)).optional()?;
         if !dir.exists(){ensure!(prior.is_none(),"retained upload directory missing; archive preserved");
-            #[cfg(windows)] crate::managed_local_security::create_private(&dir)?;
+            #[cfg(windows)] crate::managed_local_security::create_private_in_workspace(&dir)?;
             #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&dir)?;}
             #[cfg(not(any(windows,unix)))] bail!("retained upload requires private local storage");
         }
@@ -5503,13 +5507,14 @@ impl WpsSync {
     }
     // A later remote revision cannot disprove concurrent last-writer-wins.
     // Publish the earlier acknowledged bytes as a deterministic no-clobber copy.
-    fn preserve_upload_revision(&self,path:&str,base:&Baseline,remote:&BTreeMap<String,RemoteNode>,incoming_hash:Option<&str>)->Result<()>{
+    fn preserve_upload_revision(&self,path:&str,base:&Baseline,remote:&BTreeMap<String,RemoteNode>,incoming_hash:Option<&str>,old:OldFile<'_>)->Result<()>{
+        if let OldFile::Checked(own)=old{ensure!(*own==OwnVersion::NotAtStake,"the uploaded version is still at stake");}
         let Some(r)=base.upload_revision.as_ref()else{return Ok(())};if incoming_hash==Some(r.hash.as_str()){return Ok(())}
         let Some(next)=remote.get(path)else{return Ok(())};if matches_base_remote(base,next){return Ok(())}
         if incoming_hash.is_none()&&!base.fsha.is_empty()&&!next.fsha.is_empty()&&base.remote_size==next.size&&base.fsha.eq_ignore_ascii_case(&next.fsha){return Ok(())}
         let confirmed:Option<(i64,i64,i64,String,u64)>=self.db.query_row("SELECT group_id,confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NOT NULL",[&r.id],|v|Ok((v.get(0)?,v.get(1)?,v.get(2)?,v.get(3)?,v.get(4)?))).optional()?;
         ensure!(confirmed.as_ref().is_some_and(|(g,id,v,h,n)|*g==base.group_id&&*id==base.remote_id&&*v<=base.fver&&h==&r.hash&&*n==r.size),"upload revision identity changed");
-        let (parent,name)=split_parent(path);let (stem,suffix)=split_extension(name);let segment=format!("{stem} (conflict copy upload {}){suffix}",r.id);let segment=if segment.encode_utf16().count()>240{format!("conflict copy upload {}.revision",r.id)}else{segment};let copy=if parent.is_empty(){format!(".cloudsync-retained/{segment}")}else{format!(".cloudsync-retained/{parent}/{segment}")};ensure!(model::valid_path(&copy),"cannot name retained upload revision");
+        let copy=retained_copy_path(path,&r.id)?;
         let dest=self.w.path(&copy)?;
         // Metadata-only uploads never had a durable payload copy. Existing
         // download/replacement callers expect the original path and identity
@@ -5523,8 +5528,8 @@ impl WpsSync {
                 let current=self.w.inspect(&copy,None,true)?;
                 ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())
             }
-            return Err(anyhow!("Prior metadata-only upload must be preserved by a qualified atomic conflict move before replacement; HOLD without overwriting local source")
-                .context(OwnUploadKept{path:path.into()}));
+            // `old` says why no uploaded version is lost here.
+            return Ok(())
         }
         self.retained_upload_root()?;let dir=dest.parent().context("retained upload parent")?;fs::create_dir_all(dir)?;let dest=self.w.path(&copy)?;
         if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
@@ -5935,6 +5940,7 @@ impl WpsSync {
         let basis=serde_json::json!({"backend":"wps","group":node.group_id,"parent":node.parent_id,"id":node.id,
             "version":node.fver,"stored_size":node.size,"stored_sha1":node.fsha,"name":node.remote_name,
             "mtime":node.mtime,"prior":prior,"transform":transform});
+        let own=self.own_version_at_stake(path,expected,node)?;
         let op=format!("{}{}",model::new_id(),model::new_id());let history=model::new_id();
         let conn=crate::workspace_policy_state::open_owned_workspace_state(&self.w,true)?.context("replacement shared state authority unavailable")?;
         let mut journal=ReplacementJournal::open(conn,&scope)?;
@@ -5979,7 +5985,7 @@ impl WpsSync {
             }
         };
         let receipt=owned.receipt.clone();
-        if let Err(stopped)=replacement_recovery::stop_here(-1){drop(owned.into_stage()?);return Err(stopped)}
+        if let Err(stopped)=stop_here(-1){drop(owned.into_stage()?);return Err(stopped)}
         let checked=(||->Result<()>{
         Self::verify_listed_payload(path,node,receipt.stored_size,&receipt.stored_sha1)?;
         if receipt.codec=="plain"{
@@ -5990,23 +5996,12 @@ impl WpsSync {
             ensure!(got!=magic.len()||&magic!=wps365_sdk::transform::CRYPT_MAGIC,"encrypted replacement needs a decryption key");
         }
         if let Some(base)=self.baseline.get(path){
-            let mut native_retains_prior=false;
-            if let Some(prior)=base.upload_revision.as_ref(){
-                if expected.hash==prior.hash&&expected.size==prior.size&&receipt.hash!=prior.hash{
-                    // Current old source is the exact previously confirmed
-                    // uploaded bytes. The native replacement journal already
-                    // owns their actual inode; do not make a second local
-                    // whole-file backup of it.
-                    let confirmed:Option<(i64,i64,String,i64,i64,String,u64)>=self.db.query_row(
-                        "SELECT group_id,parent_id,remote_name,confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id=?1 AND path=?2 AND confirmed_id IS NOT NULL AND confirmed_ver IS NOT NULL",
-                        params![prior.id,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
-                    if confirmed.as_ref().is_some_and(|(group,parent,name,id,ver,hash,size)|*group==base.group_id&&*parent==base.parent_id&&name==&base.remote_name&&*id==base.remote_id&&*ver>0&&*ver==base.fver&&hash==&prior.hash&&*size==prior.size){
-                        reservation.prove_bound_old_retention(&journal,&bound,prior.size,&prior.hash,&expected.file_key,&authority)?;
-                        native_retains_prior=true;
-                    }
-                }
+            if own==OwnVersion::NotAtStake{self.preserve_upload_revision(path,base,remote,Some(&receipt.hash),OldFile::Checked(&own))?;}
+            else{
+                // The journal owns the actual old file and keeps it, so there
+                // is no second copy of its content.
+                reservation.prove_bound_old_retention(&journal,&bound,expected.size,&expected.hash,&expected.file_key,&authority)?;
             }
-            if !native_retains_prior{self.preserve_upload_revision(path,base,remote,Some(&receipt.hash))?;}
         }
         self.ensure_local_unchanged(path,Some(expected))?;
         ensure!(observe()?==observed,"replacement remote revision changed before publication");
@@ -6018,15 +6013,18 @@ impl WpsSync {
             return Err(error)
         }
         let(file,_,_)=owned.into_stage()?.into_held()?;
+        let row=if receipt.hash==expected.hash{None}else{
+            self.begin_replaced_version(path,expected,&own,&format!("{}/{}",model::WORK,reservation.history_leaf()))?};
         // The codec belongs to the sealed intent: a restart needs it for the baseline.
         let intent=reservation.seal_download_candidate(&mut journal,&bound,&file,&receipt.hash,receipt.size,
             receipt.stored_size,receipt.codec,&authority)?;
         drop(file);
-        replacement_recovery::stop_here(0)?;
-        let native=intent.recover(&mut journal,&authority,&mut |phase|replacement_recovery::stop_here(phase as i64))?;
-        replacement_recovery::stop_here(7)?;
+        stop_here(0)?;
+        let native=intent.recover(&mut journal,&authority,&mut |phase|stop_here(phase as i64))?;
+        stop_here(7)?;
         let local=intent.verify_visible_entry(&native,w,&authority)?;
         self.project_native_replacement(&mut journal,reservation.op(),&intent,&native,node,local.clone(),receipt.codec,prior.as_deref(),true)?;
+        if let Some(row)=row{self.finish_replaced_version(row)?;}
         if self.provider.is_some()&&Self::placeholder_eligible(path){
             if receipt.codec=="plain"&&self.placeholder_identity(path,node).is_some_and(|id|id.size==local.size){
                 let mut mark=false;let _=self.mark_observed_file(path,&local,node,&mut mark);
@@ -6166,6 +6164,11 @@ impl WpsSync {
                 return self.apply_owned_existing_download(path,&node,expected,remote,progress)
             }
         }
+        let own=match expected_local{
+            Some(expected) if !seed_only=>self.own_version_at_stake(path,expected,&node)?,
+            _=>OwnVersion::NotAtStake,
+        };
+        let mut replaced_row=None;
         let (download, decoded_codec)=if let Some((committed, codec))=prefetched{
             ensure!(!seed_only && !reviewed,"invalid prefetched WPS transfer");
             (committed, codec)
@@ -6221,7 +6224,10 @@ impl WpsSync {
             let now=current.get(path).context("saved-seed remote item changed")?;
             ensure!(now.id==node.id&&now.fver==node.fver&&now.group_id==node.group_id&&now.parent_id==node.parent_id&&
                 now.size==node.size&&now.fsha==node.fsha,"saved-seed remote download identity changed");
-        }else if let Some(base)=self.baseline.get(path){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}
+        }else if own==OwnVersion::NotAtStake{
+            let old=if expected_local.is_some(){OldFile::Checked(&own)}else{OldFile::NotOnDisk};
+            if let Some(base)=self.baseline.get(path){self.preserve_upload_revision(path,base,remote,Some(&download.hash),old)?;}
+        }
         self.ensure_local_unchanged(path, expected_local)?;
         let expected_hash = download.hash.clone();
         let downloaded_size = download.size;
@@ -6253,8 +6259,19 @@ impl WpsSync {
             {bail!("Windows ordinary replacement requires held no-replace transaction")}
             #[cfg(not(windows))]
             {
-                require_ordinary_download_destination(&dest,expected_local.context("WPS ordinary download destination expectation unavailable")?)?;
-                download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
+                let expected=expected_local.context("WPS ordinary download destination expectation unavailable")?;
+                require_ordinary_download_destination(&dest,expected)?;
+                let copy=match &own{OwnVersion::OnlyLocal{copy,..} if expected.hash!=expected_hash=>Some(copy.as_str()),_=>None};
+                if expected.hash!=expected_hash{replaced_row=self.begin_replaced_version(path,expected,&own,copy.unwrap_or_default())?;}
+                stop_here(10)?;
+                if let Some(copy)=copy{
+                    self.keep_as_copy(&dest,copy,&expected.hash,expected.size)?;
+                    stop_here(11)?;
+                    download.file.persist_noclobber(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
+                }else{
+                    download.file.persist(&dest).map_err(|e| anyhow!("replace local file {path}: {}", e.error))?;
+                }
+                stop_here(12)?;
                 None
             }
         };
@@ -6279,6 +6296,7 @@ impl WpsSync {
         // passed the ordinary path readback; never grant it the old transfer.
         let verified_created=verified_creation_baseline(created_stage_id,&base.local_file_key);
         replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
+        if let Some(row)=replaced_row{self.finish_replaced_version(row)?;}
         let _ = crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state, path);
         self.discovered_codecs.remove(&path.replace('\\', "/").to_lowercase());
         #[cfg(windows)]
@@ -6380,14 +6398,36 @@ impl WpsSync {
         if le.kind != "file" || le.hash != current.hash() || le.size != current.size || current.group_id != base.group_id || current.file_id != base.remote_id {
             return self.apply_download(path, remote, Some(&le));
         }
-        self.preserve_upload_revision(path,&base,remote,None)?;
-        match provider.update(&dest, &current, &next) {
+        // A placeholder in sync with its data holds the bytes of the upload.
+        // Without the data there is nothing local to lose.
+        let on_disk=cloud::placeholder_on_disk_bytes(&dest)?.with_context(||format!("WPS placeholder size on disk unavailable: {path}"))?;
+        let hydrated=on_disk>=le.size;
+        let held=base.upload_revision.as_ref().filter(|_|hydrated)
+            .map(|own|Entry{hash:own.hash.clone(),size:own.size,..le.clone()});
+        let own=match &held{Some(held)=>self.own_version_at_stake(path,held,&node)?,None=>OwnVersion::NotAtStake};
+        if own==OwnVersion::NotAtStake{
+            self.preserve_upload_revision(path,&base,remote,None,if hydrated{OldFile::Checked(&own)}else{OldFile::NotOnDisk})?;
+        }
+        let row=match (&held,&own){
+            (Some(held),OwnVersion::OnlyLocal{copy,..})=>self.begin_replaced_version(path,held,&own,copy)?,
+            (Some(held),_)=>self.begin_replaced_version(path,held,&own,"")?,
+            _=>None,
+        };
+        let updated=if let (Some(held),OwnVersion::OnlyLocal{copy,..})=(&held,&own){
+            provider.revert_local(&dest)?;
+            self.keep_as_copy(&dest,copy,&held.hash,held.size)?;
+            provider.create(&dest,&next)
+        }else{provider.update(&dest, &current, &next)};
+        match updated {
             Ok(()) => {
                 let synthetic = next.entry();
                 let mut updated = Baseline::from_parts(&synthetic, &node.as_file(), node.parent_id);
-                updated.local_file_key = le.file_key.clone();
+                updated.local_file_key = if matches!(own,OwnVersion::OnlyLocal{..}) {
+                    model::file_key(&dest, &fs::symlink_metadata(&dest)?)
+                } else { le.file_key.clone() };
                 if !base.fsha.is_empty()&&!node.fsha.is_empty()&&base.remote_size==node.size&&base.fsha.eq_ignore_ascii_case(&node.fsha){updated.upload_revision=base.upload_revision.clone();}
                 replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,updated)?;
+                if let Some(row)=row{self.finish_replaced_version(row)?;}
                 Self::activity(path, crate::sync_protocol::CLOUD_ENTRY_SYNCED, crate::sync_protocol::ItemKind::File, node.size);
                 Ok(())
             }
@@ -6699,7 +6739,7 @@ impl WpsSync {
             if download.size == le.size && download.hash == le.hash {
                 return self.adopt_equal_file_with_codec(path,&le,&re,Some(decoded_codec),representation_pending);
             }
-            if let Some(base)=self.baseline.get(path){if base.upload_revision.as_ref().is_some_and(|r|r.hash!=le.hash||r.size!=le.size){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}}
+            if let Some(base)=self.baseline.get(path){if base.upload_revision.as_ref().is_some_and(|r|r.hash!=le.hash||r.size!=le.size){self.preserve_upload_revision(path,base,remote,Some(&download.hash),OldFile::MovedAside)?;}}
             self.ensure_local_unchanged(path,Some(&le))?;
             let prior=observe_conflict_baseline_tree(&self.db,&self.baseline,path)?;
             let conflict = self.unique_conflict_path(path, local, remote)?;
@@ -7665,6 +7705,7 @@ impl WpsSync {
         // Before the scan, so that the plan sees the finished file.
         #[cfg(windows)]
         if self.seed_only_scope.is_none(){self.settle_open_replacements()?;}
+        if self.seed_only_scope.is_none(){self.settle_replaced_versions()?;}
         let delete_intent=remote_delete::Intent::load(&self.db)?;
         let original_tombstones=remote_original_receipt::has_deleted(&self.db)?;
         ensure!(delete_intent.is_none()||self.seed_only_scope.is_none(),"pending WPS deletion requires ordinary reconciliation");
@@ -8640,10 +8681,13 @@ fn wps_retry_wait(interval: Duration, consecutive_errors: u32) -> Duration {
 /// no second copy, so replacing the local file would lose the earlier version
 /// until it can be set aside as a conflict copy. Concerns this file only.
 #[derive(Debug)]
-pub(super) struct OwnUploadKept{path:String}
+pub(super) struct OwnUploadKept{path:String,refused:Option<u16>}
 impl std::fmt::Display for OwnUploadKept{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-        write!(f,"{}: the cloud has a newer version of this file, but the version uploaded from this device cannot be set aside yet; the local file is kept and the newer version is not downloaded",self.path)
+        write!(f,"{}: the cloud has a newer version of this file, but whether WPS still keeps the version uploaded from this device could not be checked; the local file is kept and the newer version is not downloaded yet",self.path)?;
+        // Waiting does not help if the account may not read the history.
+        if let Some(status)=self.refused{write!(f," (WPS refuses access to the version history: HTTP {status})")?;}
+        Ok(())
     }
 }
 impl std::error::Error for OwnUploadKept{}

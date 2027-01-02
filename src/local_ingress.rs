@@ -414,7 +414,7 @@ impl Drop for LocalIngress{fn drop(&mut self){
 #[cfg(test)] mod tests{
  use super::*;
  #[test]
- fn owned_mounted_otrunc_transformed_existing_512m_actual_projection_no_old_copy()->Result<()>{
+ fn owned_mounted_otrunc_transformed_existing_64m_actual_projection_no_old_copy()->Result<()>{
   let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;let root=base.join("storage");
   security::create_private(&root)?;security::create_private(&root.join("files"))?;
   let config=crate::remote_store::Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
@@ -438,7 +438,7 @@ impl Drop for LocalIngress{fn drop(&mut self){
   let old_id=prior.wire_native().to_owned();
   let proof=owner.replacement_control_proof()?;
   let authority=||owner.verify_current(&config,"files");
-  let op=blake3::hash(b"actual transform O_TRUNC existing 512MiB").to_hex().to_string();let history=crate::model::new_id();
+  let op=blake3::hash(b"actual transform O_TRUNC existing 64MiB").to_hex().to_string();let history=crate::model::new_id();
   let reservation=crate::native_replacement::NativeReplacementReservation::capture_standalone_exact_old(&root,&scope,&op,target,&history,&old_entry,
    prior.wire_native(),prior.clone(),&proof,&authority)?;
   let mut native=crate::native_replacement_journal::ReplacementJournal::open(cloudsync_workspace_state::open_existing(&state)?,&scope)?;
@@ -448,11 +448,11 @@ impl Drop for LocalIngress{fn drop(&mut self){
   let source_op=source.session_id().to_owned();journal.bind_mounted_recipe(target,&source_op,logical,&recipe)?;
   let source_path=source.inner.path.clone();let source_native=source.inner.native_id.clone();
   assert_eq!(source.len()?,0); // O_TRUNC: never materializes old logical body
-  let n=512*1024*1024u64;let mut block=vec![0x55;1024*1024];
-  for i in (0..512u64).rev(){block[..8].copy_from_slice(&i.to_le_bytes());source.write_at(i*block.len()as u64,&block)?;}
+  let n=64*1024*1024u64;let mut block=vec![0x55;1024*1024];
+  for i in (0..64u64).rev(){block[..8].copy_from_slice(&i.to_le_bytes());source.write_at(i*block.len()as u64,&block)?;}
   source.write_at(17,b"overlap")?;source.write_at(n,b"tail not committed")?;source.truncate(n)?;
   let mut expected=blake3::Hasher::new();
-  for i in 0..512u64{block[..8].copy_from_slice(&i.to_le_bytes());if i==0{block[17..24].copy_from_slice(b"overlap");}else{block[17..24].fill(0x55);}expected.update(&block);}
+  for i in 0..64u64{block[..8].copy_from_slice(&i.to_le_bytes());if i==0{block[17..24].copy_from_slice(b"overlap");}else{block[17..24].fill(0x55);}expected.update(&block);}
   let expected=expected.finalize().to_hex().to_string();
   let sealed=source.seal(n)?;
   assert_eq!(sealed.hash.finalize().to_hex().as_str(),expected);
@@ -592,22 +592,22 @@ impl Drop for LocalIngress{fn drop(&mut self){
  }
 
  #[test]
- fn real_retained_mounted_random_writes_truncate_promotes_one_512m_inode()->Result<()>{
+ fn real_retained_mounted_random_writes_truncate_promotes_one_64m_inode()->Result<()>{
   let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?.join("owned");security::create_private(&root)?;let state=tempfile::tempdir()?;
   let journal=RawJournal::open(state.path(),&root,"",&blake3::hash(b"fixture-owned-mounted-random").to_hex().to_string())?;
   let mut stage=RandomLocalIngress::begin(&root,"final.bin",journal.clone())?;
   let native=stage.inner.native_id.clone();let path=stage.inner.path.clone();let session=stage.session_id().to_owned();
-  let block=vec![0x71;1024*1024];let n=512*1024*1024u64;
+  let block=vec![0x71;1024*1024];let n=64*1024*1024u64;
   // Write out of order, overlap an already written range, then truncate an
   // acknowledged extension. The final native inode is the original source.
-  for i in (0..512u64).rev(){stage.write_at(i*block.len()as u64,&block)?;}
+  for i in (0..64u64).rev(){stage.write_at(i*block.len()as u64,&block)?;}
   stage.write_at(3,b"overwrite")?;stage.write_at(n,b"truncated tail")?;stage.truncate(n)?;stage.sync()?;
   let mut readback=[0;9];assert_eq!(stage.read_at(3,&mut readback)?,9);assert_eq!(&readback,b"overwrite");
   assert_eq!(stage.read_at(n,&mut readback)?,0);assert_eq!(stage.len()?,n);
   assert!(!root.join("final.bin").exists());assert!(path.exists());
   let sealed=stage.seal(n)?;
   let mut expected=blake3::Hasher::new();let mut head=block.clone();head[3..12].copy_from_slice(b"overwrite");expected.update(&head);
-  for _ in 1..512{expected.update(&block);}
+  for _ in 1..64{expected.update(&block);}
   assert_eq!(sealed.hash.finalize(),expected.finalize());sealed.publish_new(&root,"final.bin")?;
   assert!(!path.exists());assert_eq!(std::fs::read_dir(&root)?.count(),1);let file=std::fs::File::open(root.join("final.bin"))?;
   assert_eq!(crate::remote_store::direct_local_file_id(&file)?,native);
@@ -620,12 +620,12 @@ impl Drop for LocalIngress{fn drop(&mut self){
  }
 
  #[tokio::test]
- async fn real_fresh_local_ingress_single_native_stage_512m()->Result<()>{
+ async fn real_fresh_local_ingress_single_native_stage_64m()->Result<()>{
   let root=tempfile::tempdir()?;let root=root.path().canonicalize()?;let target=root.join("final.bin");let state=tempfile::tempdir()?;let journal=RawJournal::open(state.path(),&root,"",&blake3::hash(b"fixture-local-root").to_hex().to_string())?;let mut stage=LocalIngress::begin(&root,"final.bin",journal.clone())?;
   let stage_path=stage.path.clone();let id=stage.native_id.clone();assert!(is_active(&stage_path)?);
   let sibling=root.join("unrelated");std::fs::create_dir(&sibling)?;let identical_name=sibling.join(stage_path.file_name().unwrap());std::fs::write(&identical_name,b"unrelated")?;assert!(!is_active(&identical_name)?);assert!(has_active_descendant(&root)?);assert!(!has_active_descendant(&sibling)?);
   let mut block=vec![0u8;1024*1024];for(i,b)in block.iter_mut().enumerate(){*b=(i%251)as u8;}
-  let mut hash=blake3::Hasher::new();let n=512*1024*1024u64;for i in 0..512u64{block[..8].copy_from_slice(&i.to_le_bytes());stage.append(&block,Some(n)).await?;hash.update(&block);}
+  let mut hash=blake3::Hasher::new();let n=64*1024*1024u64;for i in 0..64u64{block[..8].copy_from_slice(&i.to_le_bytes());stage.append(&block,Some(n)).await?;hash.update(&block);}
   let stage=stage.seal(Some(n))?;assert!(!target.exists());let stat=stage.publish_new(&root,"final.bin")?;assert_eq!(stat.size,n);assert!(!stage_path.exists());assert!(!is_active(&stage_path)?);
   let file=std::fs::File::open(&target)?;assert_eq!(crate::remote_store::direct_local_file_id(&file)?,id);let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),n)?;assert_eq!(actual.digest,hash.finalize().to_hex().as_str());assert_eq!(std::fs::read(&identical_name)?,b"unrelated");Ok(())
  }

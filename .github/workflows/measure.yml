@@ -1,0 +1,28 @@
+name: Measure
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  link:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - run: cargo test --locked --workspace --test recovery --no-run
+      - shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($i in 1..40) {
+            $out = cargo test -q --locked --workspace --test recovery -- --exact a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link 2>&1 | ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) { $failed++; "round $i"; $out | Select-String 'panicked|: |left|right' | ForEach-Object { "$_" } }
+          }
+          "40 rounds, $failed failed"
+          exit 0

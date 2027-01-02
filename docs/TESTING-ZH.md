@@ -42,19 +42,19 @@
 | `library` `lib`（Windows） | `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library` |
 | `library` `managed`、`sync`（Windows） | 无。只运行单元测试中很慢的模块 |
 | `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach`。macOS 的 `wps-namespace` 也在这里 |
-| `core` `wps`（Linux、Windows） | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold`；Windows 另有 `wps-cloud-files`（其中 5 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` |
+| `core` `wps`（Linux、Windows） | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`；Windows 另有 `wps-cloud-files`（其中 5 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` |
 | `core` `native`（Windows x64） | `native-archives`（用真实 MSVC 编译器验证原生库缓存）；另运行带 `windows-fibers` 特性的 `cloudsync-transfer-io` 单元测试 |
-| `library` `extra`（Windows） | `direct_s3_processor_route::runtime` 的单元测试；`usn-off`；`large-file-library`（推送档只在改动大文件代码时运行）；完整档加 `managed-preview`（4 个用例各需 1 到 5 分钟）。x64 另有 `wps-recycle`、`wps-sdk` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`），改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例）。ARM64 另有 `shell-lifetime-library` |
+| `library` `extra`（Windows） | `direct_s3_processor_route::runtime` 的单元测试；`usn-off`；完整档加 `managed-preview`（4 个用例各需 1 到 5 分钟）。x64 另有 `wps-recycle`、`wps-sdk` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`），改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例）。ARM64 另有 `shell-lifetime-library` |
 | `library` `large-file`、`large-file-rclone`（Windows x64） | 同名套件，只在改动大文件代码时和完整档运行 |
 | `desktop-behavior` `explorer`（ARM64） | `explorer-joint`、`explorer-icons`、`desktop-wps` |
 | `nightly` | `small-files`，优化版本（`ci` profile）的 `retirement-volume`、`unstarted-retirement`，以及内置 `rustic_core` 自带的用例 |
 
-- `wps-hold` 是预期失败：用例必须停在已记录的 HOLD 上。用例通过或以其他方式失败都会报错。
 - `windows-client` 平台的用例需要 Windows 11。Windows Server 不注册同步根的资源管理器状态，所以只有 ARM64 镜像能运行。
 
 ## 新测试放在哪里
 
 - **Rust 单个模块**：写在该模块的 `mod tests`，由 `core`（Windows 上是 `library`）运行，无需登记。
+- **耗时超过 5 秒的单元测试**：先缩短。数据量取刚好超过所测限制的大小；要证明“没有第二份完整副本”时取 64 MiB，远大于最大的 8 MiB 缓冲区。多次打开同一个 Restic 仓库的用例用 `init_with_cheap_key` 建仓库，除非测的就是密钥推导。确实需要真实规模或真实系统的，用 `$slow` 或单独的套件分出去。
 - **Rust 跨模块或启动进程**：新建 `tests/<名称>.rs`，由 `core` 自动运行。
 - **Rust 用例需要特定环境变量、独立进程或专用磁盘**：在 `tests/gated-fixtures.psd1` 登记完整名称，并确认有任务运行该套件。`-Core` 会自动跳过它。同一组用例只共用环境变量时加 `Batch = $true`，整组只启动一次进程，仍逐项核对结果。
 - **其他工作区 crate**：放在该 crate 内即可，CI 用 `--workspace` 运行所有成员，无需登记。很慢的模块由 `tests/gated-fixtures.ps1` 的 `$slow` 分给 `managed`、`sync` 和 `extra`。模块改名或移走后，`library-build` 会因用例太少而失败，此时同步更新 `$slow`。根目录的 `cargo test` 不带 `--workspace` 时只运行 `default-members`。

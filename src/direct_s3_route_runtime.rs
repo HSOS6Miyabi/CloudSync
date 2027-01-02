@@ -1193,10 +1193,11 @@ pub struct P6SessionCatalogAdapter {
     state_root: PathBuf,
     master_key: Option<String>,
     qualified: AtomicBool,
-    strict_registered_catalog:bool,
+    // A receipt-backed or registered initial route must never recreate an expected catalog.
+    require_existing_catalog: bool,
     catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
     recovered: Mutex<Option<Box<CurrentPacks>>>,
-    pack_keys: std::sync::OnceLock<DataPackKeySuite>,
+    pack_keys: std::sync::OnceLock<Arc<DataPackKeySuite>>,
 }
 
 impl P6SessionCatalogAdapter {
@@ -1252,20 +1253,60 @@ impl P6SessionCatalogAdapter {
         ensure!(adapter.checksum_projection_readiness(&adapter.config)?==readiness,"settled P6 actual catalog proof changed");
         Ok(adapter)
     }
-    fn from_validated_root(store:Store,config:DirectS3RouteConfig,state_root:PathBuf,master_key:Option<String>,prequalified:bool,strict_registered_catalog:bool)->Self{
+    fn from_validated_root(store:Store,config:DirectS3RouteConfig,state_root:PathBuf,master_key:Option<String>,prequalified:bool,require_existing_catalog:bool)->Self{
         Self {
             store,
             config,
             state_root,
             master_key,
             qualified: AtomicBool::new(prequalified),
-            strict_registered_catalog,
+            require_existing_catalog,
             catalog_cache: Mutex::new(None),
             recovered: Mutex::new(None),
             pack_keys: std::sync::OnceLock::new(),
         }
     }
 
+    /// Canonical first catalog bytes, only for actual qualified CREATE_NEW
+    /// route authority. Calling this never creates a directory or claims that
+    /// an existing missing catalog is empty.
+    #[cfg(windows)]
+    pub(crate) fn initial_catalog_bytes(config:&DirectS3RouteConfig)->Result<Vec<u8>>{
+        config.validate()?;
+        let empty=PersistedAdapterCatalog{schema:ROUTE_CATALOG_SCHEMA,binding_digest:pack_binding(&config.binding)?,
+            repo_id:config.repo_id.clone(),records:BTreeMap::new(),pack_revisions:BTreeMap::new(),
+            reference_projection_receipt:None,reference_restore_pending:None};
+        let raw=serde_json::to_vec_pretty(&empty)?;
+        ensure!(!raw.is_empty()&&raw.len()as u64<=crate::external_config_edit::CONFIG_CAP,"initial P6 catalog exceeds metadata bound");
+        Ok(raw)
+    }
+    /// No mkdir, no inferred catalog. The caller must have positively settled
+    /// the live initial-route receipt and independently held/currently observed
+    /// the actual catalog root. Existing known journals stay with the normal
+    /// runtime recovery path, rather than being silently wiped or reconstructed.
+    #[cfg(windows)]
+    pub(crate) fn open_receipted_route(store:Store,config:DirectS3RouteConfig,workspace_state_dir:&Path,
+        master_key:Option<String>,prequalified:bool,expected_parent_native:&str,expected_parent_acl:&str)->Result<Self>{
+        use crate::managed_local_security as security;
+        use std::os::windows::fs::MetadataExt;
+        config.validate()?;ensure!(store.is_s3()&&config.enabled,"receipted route requires actual S3 owner");
+        let state_root=workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+        ensure!(state_root.canonicalize()?==state_root,"receipted catalog root missing or replaced");
+        let root=security::wps_replace_directory_lease(&state_root)?;
+        ensure!(root.metadata()?.file_attributes()&0x400==0&&security::ordinary(&state_root,true)?.file_attributes()&0x400==0,"receipted catalog root not ordinary");
+        ensure!(crate::model::ordinary_directory_full_identity_handle(&root)?==expected_parent_native&&security::wps_replace_directory_acl(&root)?==expected_parent_acl,"receipted catalog root identity or ACL changed");
+        security::locked_path_matches(&root,&state_root)?;
+        let adapter=Self::from_validated_root(store,config,state_root,master_key,prequalified,true);
+        adapter.with_catalog_locked(|_|())?;
+        security::locked_path_matches(&root,&adapter.state_root)?;
+        ensure!(crate::model::ordinary_directory_full_identity_handle(&root)?==expected_parent_native&&security::wps_replace_directory_acl(&root)?==expected_parent_acl,"receipted catalog root changed during open");
+        Ok(adapter)
+    }
+    #[inline]
+    fn ordinary_catalog_metadata(m:&fs::Metadata)->bool{
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if m.file_attributes()&(0x400|0x40|0x1000|0x40000|0x100000|0x400000)!=0{return false}}
+        m.is_file()&&!m.file_type().is_symlink()
+    }
     fn catalog_path(&self) -> PathBuf {
         self.state_root.join("committed-catalog.json")
     }
@@ -1296,12 +1337,12 @@ impl P6SessionCatalogAdapter {
         let mut cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
         let existed=match fs::symlink_metadata(&p){
-            Ok(m)if m.is_file()&&!m.file_type().is_symlink()=>true,
-            Err(e)if e.kind()==std::io::ErrorKind::NotFound=>false,
-            _=>bail!("Direct catalog identity unknown; HOLD"),
+            Ok(m) if m.is_file()&&!m.file_type().is_symlink()&&(!self.require_existing_catalog||Self::ordinary_catalog_metadata(&m))=>true,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+            _=>bail!("receipted Direct S3 catalog missing or not ordinary; HOLD"),
         };
         if !existed {
-            ensure!(!self.strict_registered_catalog,"registered Direct catalog file missing; never recreate");
+            ensure!(!self.require_existing_catalog,"receipted/registered Direct S3 catalog file missing; never recreate; HOLD");
             let empty=PersistedAdapterCatalog::empty_for(&self.config,pack_binding(&self.config.binding)?);
             *cache_guard = None;
             return Ok(f(&empty));
@@ -1336,12 +1377,12 @@ impl P6SessionCatalogAdapter {
         let p = self.catalog_path();
         let bind_digest = pack_binding(&self.config.binding)?;
         let existed=match fs::symlink_metadata(&p){
-            Ok(m) if m.is_file()&&!m.file_type().is_symlink()=>true,
+            Ok(m) if m.is_file()&&!m.file_type().is_symlink()&&(!self.require_existing_catalog||Self::ordinary_catalog_metadata(&m))=>true,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
             _=>bail!("Direct S3 catalog existence unknown; HOLD"),
         };
         let cat = if !existed {
-            ensure!(!self.strict_registered_catalog,"registered Direct catalog file missing; never recreate");
+            ensure!(!self.require_existing_catalog,"receipted/registered Direct S3 catalog file missing; never recreate; HOLD");
             PersistedAdapterCatalog::empty_for(&self.config,bind_digest)
         } else {
             let stamp = Self::file_stamp(&p);
@@ -1427,7 +1468,7 @@ impl P6SessionCatalogAdapter {
         let (master, params) = self.require_key_material()?;
         // Derive with encrypted=true so a single DataPackKeySuite can authenticate
         // manifests/footers and handle both encrypted and clear records in the repo.
-        let codec = DataPackKeySuite::new(master, params, &self.config.binding, true)?;
+        let codec = Arc::new(DataPackKeySuite::new(master, params, &self.config.binding, true)?);
         Ok(self.pack_keys.get_or_init(|| codec))
     }
 

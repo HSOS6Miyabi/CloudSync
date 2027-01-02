@@ -260,6 +260,32 @@ pub(crate) enum PolicyEditWire{
  InitializeOwnerPolicy,
  ObserveChecksumCompatibility,
  SetChecksumCompatibility{requested:crate::large_file_chunk_policy::ExternalHashCompatibility},
+ InitialRoutePromotion{request:InitialRoutePromotionEditWire},
+}
+/// This first narrow real live activation accepts explicit default Pack/Split
+/// settings only. No provider credential, raw key, path, catalog ID or owner
+/// identity comes from the UI. The live owner supplies those proofs itself.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InitialRouteSelection{
+ pub pack:bool,pub split:crate::large_file_chunk_policy::SplitSettingV2,pub pack_target_bytes:usize,
+}
+impl InitialRouteSelection{
+ pub(crate) fn validate(&self)->Result<()>{
+  use crate::large_file_chunk_policy::SplitSettingV2;
+  const MIB:u64=1024*1024;
+  ensure!(self.pack||self.split!=SplitSettingV2::Off,"explicit Pack or Split selection required");
+  ensure!([8,16,32].into_iter().any(|n|self.pack_target_bytes==n*1024*1024),"invalid Pack target");
+  if let SplitSettingV2::Configured{threshold_bytes,part_bytes,..}=self.split{
+   ensure!((4*MIB..=256*MIB).contains(&part_bytes)&&threshold_bytes>=part_bytes&&threshold_bytes<=64*1024*MIB,"invalid initial Split limits");
+  }Ok(())
+ }
+}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum InitialRoutePromotionEditWire{
+ Observe,Preview{selection:InitialRouteSelection},
+ Confirm{selection:InitialRouteSelection,preview_token:String,confirm_layout_activation:bool},
 }
 impl PolicyEditWire{
  /// Cache refresh is a writer-admission path, not a side effect of read
@@ -269,6 +295,7 @@ impl PolicyEditWire{
   match self{
    Self::InitializeOwnerPolicy|Self::SetChecksumCompatibility{..}=>true,
    Self::ObserveChecksumCompatibility=>false,
+   Self::InitialRoutePromotion{request}=>matches!(request,InitialRoutePromotionEditWire::Confirm{..}),
    Self::History{request}=>match request{
     HistoryEditWire::Observe|HistoryEditWire::ListVersions{..}|HistoryEditWire::PreviewVersion{..}|HistoryEditWire::PreviewPurge=>false,
     HistoryEditWire::Purge{..}=>true,
@@ -445,6 +472,14 @@ impl PolicyEditCommand{
   }
   if matches!(self.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){ensure!(self.expected_control_generation>0&&self.expected_revision>0,"checksum preference requires current positive owner policy")}
   if matches!(self.edit,PolicyEditWire::InitializeOwnerPolicy){ensure!((self.expected_control_generation,self.expected_revision,self.expected_split_revision)==(0,0,0),"initial seed requires exact absent generation")}
+  if let PolicyEditWire::InitialRoutePromotion{request}=&self.edit{
+   let revisions=(self.expected_control_generation,self.expected_revision,self.expected_split_revision);
+   match request{
+    InitialRoutePromotionEditWire::Observe=>ensure!(revisions==(0,0,0),"initial route observation has no authority revisions"),
+    InitialRoutePromotionEditWire::Preview{selection}=>{selection.validate()?;ensure!(revisions==(0,0,0)||revisions.0>0&&revisions.1>0,"initial route preview requires exact current policy")},
+    InitialRoutePromotionEditWire::Confirm{selection,preview_token,confirm_layout_activation}=>{selection.validate()?;ensure!(*confirm_layout_activation&&crate::model::valid_hash(preview_token)&&preview_token.bytes().any(|b|b!=b'0')&&(revisions==(0,0,0)||revisions.0>0&&revisions.1>0),"explicit initial route activation confirmation required")},
+   }
+  }
   if let PolicyEditWire::Qualification{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"qualification requires current positive policy generation");request.validate()?;}
   if let PolicyEditWire::ManagementPolicy{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"policy edit requires current positive owner generation");request.validate()?;}
   Ok(())
@@ -689,6 +724,7 @@ impl PolicyEditCommand{
 pub(crate) struct QualificationPreviewSlot{
  pending:Option<OwnerPreview<QualificationPurpose>>,
  management:Option<OwnerPreview<(ManagementPolicyChange,Option<String>,bool)>>,
+ initial_route:Option<OwnerPreview<InitialRouteSelection>>,
  recent_qualification:Option<RecentQualification>,
 }
 struct RecentQualification{subject:[u8;32],proof:[u8;32],expires:Instant}
@@ -715,7 +751,29 @@ impl ConfirmedQualification{
  pub(crate) fn binding(&self)->[u8;32]{self.binding}
 }
 impl QualificationPreviewSlot{
- pub(crate) fn invalidate(&mut self){self.pending=None;self.management=None;}
+ pub(crate) fn invalidate(&mut self){self.pending=None;self.management=None;self.initial_route=None;}
+ /// The existing actual live owner issues a single bounded read-only preview.
+ /// Token matches the exact user selection, actual owner seal and revisions.
+ pub(crate) fn issue_initial_route(&mut self,command:&PolicyEditCommand,binding:[u8;32])->Result<serde_json::Value>{
+  command.validate_wire()?;
+  let PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Preview{selection}}=&command.edit else{anyhow::bail!("initial route preview required")};
+  self.invalidate();let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+  let preview=OwnerPreview::issue(*selection,binding,revisions)?;let nonce=preview.nonce;self.initial_route=Some(preview);
+  Ok(serde_json::json!({"preview_token":hex::encode(nonce),"confirmation_required":true,"qualification_writes_after_confirm":true,
+   "layout_irreversible":true,"experimental_packing":selection.pack,"selection":selection,"expires_seconds":120,
+   "expected_control_generation":revisions.0,"expected_revision":revisions.1,"expected_split_revision":revisions.2}))
+ }
+ pub(crate) fn precheck_initial_route(&mut self,command:&PolicyEditCommand)->Result<()>{
+  let matched=(||->Result<()>{command.validate_wire()?;
+   let pending=self.initial_route.as_ref().context("initial route preview absent")?;
+   let PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Confirm{selection,preview_token,..}}=&command.edit else{anyhow::bail!("initial route confirmation required")};
+   ensure!(pending.matches(selection,(command.expected_control_generation,command.expected_revision,command.expected_split_revision),preview_token),"initial route preview stale");Ok(())})();
+  if matched.is_err(){self.invalidate()}matched
+ }
+ pub(crate) fn consume_initial_route(&mut self,command:&PolicyEditCommand,binding:[u8;32])->Result<InitialRouteSelection>{
+  self.precheck_initial_route(command)?;let preview=self.initial_route.take().context("initial route preview absent")?;
+  ensure!(preview.binding==binding,"actual initial route owner/config/selection changed");Ok(preview.purpose)
+ }
  /// Only a positively settled actual probe and writer release may call this.
  /// This memory window supplements (never replaces) the durable Gate receipt,
  /// and disappears when the actual owner exits or a new probe is initiated.
@@ -2387,7 +2445,7 @@ impl RecycleMutationReceipt{
 }
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},ChecksumCompatibilityObserved{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},HistoryPurged{receipt:HistoryPurgeOwnerReceipt},RecycleObserved{snapshot:serde_json::Value},RecycleApplied{receipt:RecycleMutationReceipt},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
+pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},ChecksumCompatibilityObserved{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},HistoryPurged{receipt:HistoryPurgeOwnerReceipt},RecycleObserved{snapshot:serde_json::Value},RecycleApplied{receipt:RecycleMutationReceipt},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},InitialRouteObserved{snapshot:serde_json::Value},InitialRoutePreviewed{snapshot:serde_json::Value},InitialRouteApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyReply{endpoint:[u8;32],id:[u8;16],result:PolicyResult}
@@ -2449,6 +2507,22 @@ pub(crate) fn call_policy(observation:&OwnerControlObservation,command:PolicyEdi
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn initial_route_preview_single_use_binds_selection_owner_and_revisions()->Result<()>{
+  let selection=InitialRouteSelection{pack:true,split:crate::large_file_chunk_policy::SplitSettingV2::Off,pack_target_bytes:8*1024*1024};
+  let mut command=PolicyEditCommand{expected_control_generation:0,expected_revision:0,expected_split_revision:0,target:None,
+   edit:PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Preview{selection}}};
+  let mut slot=QualificationPreviewSlot::default();let binding=[1;32];
+  assert!(!command.edit.may_change_durable_management_state());
+  let preview=slot.issue_initial_route(&command,binding)?;let token=preview["preview_token"].as_str().unwrap().to_owned();
+  command.edit=PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Confirm{selection,preview_token:token,confirm_layout_activation:true}};
+  assert!(command.edit.may_change_durable_management_state());slot.precheck_initial_route(&command)?;
+  assert!(slot.consume_initial_route(&command,[2;32]).is_err());assert!(slot.consume_initial_route(&command,binding).is_err());
+  command.edit=PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Preview{selection}};
+  let token=slot.issue_initial_route(&command,binding)?["preview_token"].as_str().unwrap().to_owned();
+  command.edit=PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Confirm{selection,preview_token:token,confirm_layout_activation:true}};
+  assert_eq!(slot.consume_initial_route(&command,binding)?,selection);assert!(slot.consume_initial_route(&command,binding).is_err());Ok(())
+ }
  #[test]
  fn readonly_owner_commands_never_request_writer_cache_refresh(){
   let origin=cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed;

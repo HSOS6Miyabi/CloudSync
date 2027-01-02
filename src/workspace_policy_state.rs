@@ -1011,8 +1011,11 @@ mod tests {
         assert!(!w.state.join(cloudsync_workspace_state::DATABASE_FILE).exists());
         let orphan=w.state.join(".cloudsync-state-init-AbCd12.sqlite");
         fs::write(&orphan,b"unknown candidate")?;
-        assert!(open_owned_workspace_state(&w,false).is_err());
-        assert!(open_owned_workspace_state(&w,true).is_err());
+        // Both wait two seconds for another first start.
+        std::thread::scope(|s|{
+            let other=s.spawn(||open_owned_workspace_state(&w,false).is_err());
+            assert!(open_owned_workspace_state(&w,true).is_err());assert!(other.join().unwrap());
+        });
         assert_eq!(fs::read(&orphan)?,b"unknown candidate");
         assert!(!w.state.join(cloudsync_workspace_state::AUTHORITY_WITNESS).exists());
         fs::remove_file(orphan)?;

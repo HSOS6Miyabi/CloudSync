@@ -409,7 +409,7 @@ fn a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link(){
     for _ in 0..2{
         let error=c.sync_once(false).unwrap_err();
         assert!(error.to_string().contains("linked: file has another hard link"),"{error}");
-        assert_eq!(fs::read(root.join("beside")).unwrap(),b"second");
+        assert_eq!(fs::read(root.join("beside")).unwrap(),b"second","{error}");
         assert_eq!(fs::read(root.join("linked")).unwrap(),b"first");assert!(root.join("gone").exists());
     }
     // A change or a deletion on the server does not reach through the link.

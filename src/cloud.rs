@@ -35,6 +35,8 @@ pub fn wps_placeholder_at(_: &Path,_:&str)->Result<Option<crate::wps::WpsIdentit
 #[cfg(not(windows))]
 pub fn wps_identity_at(_: &Path)->Result<Option<crate::wps::WpsIdentity>>{Ok(None)}
 #[cfg(not(windows))]
+pub fn placeholder_on_disk_bytes(_: &Path)->Result<Option<u64>>{Ok(None)}
+#[cfg(not(windows))]
 pub struct WpsCloud;
 #[cfg(not(windows))]
 impl WpsCloud{

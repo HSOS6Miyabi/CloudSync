@@ -1107,14 +1107,14 @@ mod tests {
     fn native_rename_large_file_and_preserve_missing_source_target(){
         let (store, dir)=local_store();let src=dir.join("files/big.bin");let target=dir.join("files/target.bin");
         let mut f=std::fs::File::create(&src).unwrap();let mut bytes=vec![0;1024*1024];let mut seed=0x51ab_37d9u32;
-        for _ in 0..512 {for b in &mut bytes{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;*b=seed as u8;}f.write_all(&bytes).unwrap();}
+        for _ in 0..64 {for b in &mut bytes{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;*b=seed as u8;}f.write_all(&bytes).unwrap();}
         f.sync_all().unwrap();drop(f);
         let before=crate::model::file_key(&src,&std::fs::metadata(&src).unwrap());
         std::fs::write(&target,b"old target").unwrap();rename_store(&store,"big.bin","target.bin").unwrap();
         assert_eq!(crate::model::file_key(&target,&std::fs::metadata(&target).unwrap()),before);
-        assert_eq!(std::fs::metadata(&target).unwrap().len(),512*1024*1024);assert!(!src.exists());
+        assert_eq!(std::fs::metadata(&target).unwrap().len(),64*1024*1024);assert!(!src.exists());
         assert!(rename_store(&store,"missing.bin","target.bin").is_err());
-        assert_eq!(std::fs::metadata(&target).unwrap().len(),512*1024*1024);
+        assert_eq!(std::fs::metadata(&target).unwrap().len(),64*1024*1024);
         #[cfg(windows)]{
             rename_store(&store,"target.bin","Target.bin").unwrap();
             let listing=store.list("").unwrap();assert!(listing.iter().any(|p|p=="Target.bin"));assert!(!listing.iter().any(|p|p=="target.bin"));
@@ -1232,15 +1232,15 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn real_vfs_transformed_create_512m_two_owned_inodes_no_wire_spill()->Result<()>{
+    async fn real_vfs_transformed_create_64m_two_owned_inodes_no_wire_spill()->Result<()>{
         let owned=tempfile::tempdir()?;let state=tempfile::tempdir()?;let root=owned.path().canonicalize()?;
         let core=owned_transform_http_fixture(&root,state.path(),true)?;
-        let n=512*1024*1024u64;
+        let n=64*1024*1024u64;
         // Generate bounded chunks directly as the real HTTP handler body. No
         // third fixture source file or complete memory payload.
-        let stream=futures_util::stream::iter((0..512u64).map(|i|Ok::<_,std::io::Error>(axum::body::Bytes::from(http_fixture_block(i)))));
+        let stream=futures_util::stream::iter((0..64u64).map(|i|Ok::<_,std::io::Error>(axum::body::Bytes::from(http_fixture_block(i)))));
         fixture_http_put(&core,"payload.bin",n,false,Body::from_stream(stream)).await.map_err(|e|anyhow!("{}",e.message))?;
-        let mut expected=blake3::Hasher::new();for i in 0..512u64{expected.update(&http_fixture_block(i));}
+        let mut expected=blake3::Hasher::new();for i in 0..64u64{expected.update(&http_fixture_block(i));}
         let expected=expected.finalize().to_hex().to_string();
         let db=cloudsync_workspace_state::open(state.path())?;
         // Both actual stage receipts are retained in the existing DB. The

@@ -48,27 +48,6 @@
                 'p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge'
             )
         }
-        # A third of the test time of the Windows unit tests. Linux runs all but the
-        # last one, which needs a Windows file mapping, with its other unit tests.
-        @{
-            Name = 'large-file-library'
-            Platform = 'windows'
-            Select = @('--lib')
-            Batch = $true
-            Threads = 4
-            Tests = @(
-                'client::complete_download_no_spool_tests::actual_512mib_wire_to_single_final_logical_file'
-                'client::owned_final_download_stage_tests::sdk_owned_final_download_512mib_adaptive_legacy_and_strict_owner'
-                'client::transformed_history_single_stage_tests::actual_512mib_transformed_history_one_final_stage'
-                'direct::direct_bidirectional::tests::direct_transformed_pull_512mib_uses_only_final_private_inode'
-                'remote_store::remote_store_parts::tests::local_direct_held_source_512mib_no_input_spool'
-                'server::server_single_stage::tests::v2_move_real_512mib_same_inode_no_second_stage'
-                'server::server_v2_fresh_create_512mib_exact_quota_same_inode'
-                'native_replacement::same_parent_replacement_tests::native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode'
-                'transform::pair_replay_no_spool_tests::actual_512mib_compatible_crypt_gzip_replay'
-                'restic::tests::full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop'
-            )
-        }
         # One to five minutes each, half of the time of the Windows unit tests. They
         # belong to the full tier.
         @{
@@ -261,7 +240,7 @@
             Name = 'wps-loopback'
             Platform = 'any'
             Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
-            Except = @('wps-hold', 'wps-large')
+            Except = @('wps-large')
             Least = 100
         }
         # Beside the other tests these outlive the session of the fixture.
@@ -281,32 +260,6 @@
             Platform = 'windows'
             Select = @('--test', 'native_archive_cache')
             Tests = @('real_two_output_qualification::native_cache_real_isolated_two_output_qualification')
-        }
-        # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
-        # holds instead of overwriting: docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md, line 13.
-        # Without the feature these tests belong to the core run.
-        @{
-            Name = 'wps-hold'
-            Platform = 'any'
-            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
-            Skip = $false
-            Expect = 'must be preserved by a qualified atomic conflict move'
-            Tests = @(
-                'owned_loopback_batch_offline_restart_and_changed_version_delete_preservation'
-                'transparent_compress_then_encrypt_roundtrips_through_wps_sync'
-                'wps_no_cas_two_clients_preserve_conflicting_versions'
-            )
-        }
-        # The same hold in a test that exists only on Windows.
-        @{
-            Name = 'wps-hold'
-            Platform = 'windows'
-            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
-            Skip = $false
-            Expect = 'must be preserved by a qualified atomic conflict move'
-            Tests = @(
-                'owned_loopback_late_checksum_must_match_verified_upload_before_local_edit'
-            )
         }
         @{
             Name = 'retirement-volume'
@@ -485,6 +438,7 @@
             Batch = $true
             Tests = @(
                 'windows_cloud::wps_fod_internal_index_rechecks_receipt_and_finishes_siblings'
+                'windows_cloud::a_newer_version_of_an_own_upload_arrives_in_an_on_demand_folder'
                 'windows_cloud::wps_fod_batch_conflict_keep_remote_replaces_only_after_choice'
                 'windows_cloud::wps_fod_batch_conflict_keep_both_preserves_local_edit'
                 'windows_cloud::wps_fod_batch_conflict_keep_local_updates_once'

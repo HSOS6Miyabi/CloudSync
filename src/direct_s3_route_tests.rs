@@ -28,6 +28,7 @@ pub(crate) struct Oracle {
     ignores_if_match: bool,
     last_modified: Option<String>,
     keeps_destination_lock: bool,
+    hierarchical_list: bool,
     /// Answers one PUT whose key contains the text with this status.
     fail_put: Option<FailedPut>,
     /// Key, version ID and If-Match of every delete request.
@@ -73,11 +74,25 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
 
     if let Some(prefix) = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("prefix=")) {
         let prefix = format!("/fixture/{}", prefix.replace("%2F", "/"));
-        let found: String = s.objects.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, (data, tag))| format!(
+        // The registered Direct owner opens with nonrecursive S3 list and
+        // expects true immediate child prefixes. Opt in only for its fixture;
+        // the existing pack-read oracles retain their legacy test contract.
+        let hierarchical=s.hierarchical_list&&parts.uri.query().unwrap_or("").split('&').any(|p|p=="delimiter=%2F"||p=="delimiter=%2f"||p=="delimiter=/");
+        let mut prefixes=std::collections::BTreeSet::new();
+        let found: String = s.objects.iter().filter(|(k, _)| {
+            if !k.starts_with(&prefix){return false}
+            if hierarchical {
+                if let Some((child,_))=k[prefix.len()..].split_once('/') {
+                    prefixes.insert(format!("{}{child}/",&prefix["/fixture/".len()..]));return false
+                }
+            }
+            true
+        }).map(|(k, (data, tag))| format!(
             "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{tag}</ETag><Size>{}</Size></Contents>",
             &k["/fixture/".len()..], data.len())).collect();
+        let common:String=prefixes.iter().map(|p|format!("<CommonPrefixes><Prefix>{p}</Prefix></CommonPrefixes>")).collect();
         return res.header("content-type", "application/xml").body(Body::from(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{found}</ListBucketResult>"))).unwrap();
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{found}{common}</ListBucketResult>"))).unwrap();
     }
     if parts.method == Method::PUT {
         s.puts += 1;
@@ -190,6 +205,23 @@ pub(crate) fn fixture(dir: &Path) -> Result<(P6SessionCatalogAdapter, Arc<Mutex<
     }.build_config(&binding, "fixture")?;
     let adapter = P6SessionCatalogAdapter::new_with_qualified(store, cfg, dir, Some("test".into()), true)?;
     Ok((adapter, oracle))
+}
+
+/// Real HTTP S3 counterpart for an actual registered ordinary Direct owner,
+/// not a fabricated already-qualified Pack adapter, test-only.
+#[cfg(windows)]
+pub(crate) fn initial_registered_route_fixture()->Result<(crate::remote_store::Config,Arc<Mutex<Oracle>>,Arc<tokio::runtime::Runtime>)>{
+    crate::remote_store::initialize_tls();
+    let mut state=Oracle::default();state.hierarchical_list=true;state.set_lock_behavior(false);
+    let oracle=Arc::new(Mutex::new(state));
+    let runtime=Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?);
+    let listener=runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let endpoint=format!("http://{}",listener.local_addr()?);let shared=oracle.clone();
+    runtime.spawn(async move{let app=Router::new().fallback(move|req|serve(shared.clone(),req));axum::serve(listener,app).await.unwrap();});
+    let config=serde_json::from_value(serde_json::json!({"backend":"s3","processor_family":"cloudsync","options":{
+        "endpoint":endpoint,"bucket":"fixture","root":"/route/","region":"us-east-1","access_key_id":"local","secret_access_key":"fixture",
+        "disable_config_load":"true","disable_ec2_metadata":"true","enable_virtual_host_style":"false"}}))?;
+    Ok((config,oracle,runtime))
 }
 
 fn storage(endpoint: &str, runtime: Arc<tokio::runtime::Runtime>) -> Result<Store> {
@@ -803,9 +835,39 @@ fn actual_p6_checksum_only_reprojection_keeps_committed_pack_and_rejects_pending
     assert_eq!(oracle.lock().unwrap().pack_puts,before);Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn receipted_catalog_actual_missing_or_replaced_root_is_never_recreated()->Result<()>{
+    use crate::managed_local_security as security;
+    let t=tempfile::tempdir()?;let state=t.path().canonicalize()?.join("state");fs::create_dir(&state)?;
+    let(adapter,oracle)=fixture(&state)?;
+    let parent=security::wps_replace_directory_lease(&adapter.state_root)?;
+    let root_id=crate::model::ordinary_directory_full_identity_handle(&parent)?;let root_acl=security::wps_replace_directory_acl(&parent)?;
+    let reopen=||P6SessionCatalogAdapter::open_receipted_route(adapter.store.clone(),adapter.config.clone(),&state,adapter.master_key.clone(),true,&root_id,&root_acl);
+    let catalog=adapter.catalog_path();let before=oracle.lock().unwrap().mutation_request_counts();
+    assert!(!catalog.exists());assert!(reopen().is_err());assert!(!catalog.exists());
+    // Actual canonical metadata create-new, not a missing-catalog default.
+    let exact=P6SessionCatalogAdapter::initial_catalog_bytes(&adapter.config)?;
+    let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&catalog)?;file.write_all(&exact)?;file.sync_all()?;drop(file);
+    let attached=reopen()?;assert!(attached.list_committed()?.is_empty());
+    let retained=adapter.state_root.join("retained-catalog.json");fs::rename(&catalog,&retained)?;
+    assert!(attached.list_committed().is_err());assert!(attached.reserve_catalog_update(0).is_err());assert!(reopen().is_err());assert!(!catalog.exists());assert_eq!(fs::read(&retained)?,exact);
+    fs::rename(&retained,&catalog)?;drop(parent);drop(attached);
+    // Even a new same-name directory carrying byte-identical valid metadata is
+    // not the former receipted native catalog root.
+    let retained_root=state.join("retained-native-directory");fs::rename(&adapter.state_root,&retained_root)?;fs::create_dir(&adapter.state_root)?;fs::write(&catalog,&exact)?;
+    assert!(reopen().is_err());assert_eq!(fs::read(retained_root.join("committed-catalog.json"))?,exact);assert_eq!(oracle.lock().unwrap().mutation_request_counts(),before);Ok(())
+}
+
+/// What a restarted process opens. It gets the keys that were derived before from the
+/// same master key and parameters, because deriving them takes most of a small pass.
 fn reopen(adapter: &P6SessionCatalogAdapter) -> Result<P6SessionCatalogAdapter> {
-    P6SessionCatalogAdapter::new_with_qualified(adapter.store.clone(), adapter.config.clone(),
-        adapter.state_root.parent().unwrap(), adapter.master_key.clone(), true)
+    let new = P6SessionCatalogAdapter::new_with_qualified(adapter.store.clone(), adapter.config.clone(),
+        adapter.state_root.parent().unwrap(), adapter.master_key.clone(), true)?;
+    if let Some(keys) = adapter.pack_keys.get() {
+        let _ = new.pack_keys.set(keys.clone());
+    }
+    Ok(new)
 }
 
 fn write_pair(root: &Path, folder: &str) -> Result<Vec<String>> {
@@ -1085,7 +1147,7 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
     let parent=hash_b3(b"large metadata parent");
     let directory=hash_b3(b"large metadata directory");
     let pack_id=hash_b3(b"synthetic pack descriptor only, no payload present");
-    let total_history=6000usize;
+    let total_history=1500usize;
     let total_groups=128usize;
     let refs_count=total_history+2*total_groups;
     let pack=PackInfo{domain:Domain::Data,class:PackClass{domain:Domain::Data,binding_id:binding.clone(),parent_id:parent.clone(),
@@ -1103,7 +1165,7 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
             format:Format::Raw,encrypted:false,key_version:None,plain_len:4,plain_digest:digest.clone()},
             placement:Placement{parent_id:parent.clone(),temperature:1},pack_id:pack_id.clone(),offset,stored_len:4,stored_digest:digest}});
     };
-    for i in 0..60{
+    for i in 0..15{
         let id=hash_b3(format!("history-{i:03}").as_bytes());
         for rev in 1..=100{add(id.clone(),rev,format!("history/file-{i:03}.bin"),ReferenceClass::History);}
     }
@@ -1119,6 +1181,8 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
     let refs=PackReferenceCatalog::from_complete_observation(binding.clone(),generation,generation,refs,claimed,&manifest.packs,true)?;
     let combined=ReferenceManifest::new(manifest,refs)?;
     let sealed=codec.seal_reference_manifest(&combined)?;
+    // Every page reads and checks the whole list, so its time grows with the square.
+    ensure!(sealed.len()>1024*1024,"fixture must exceed one range of a cold read");
     ensure!(sealed.len()<=16*1024*1024,"large fixture within existing metadata limit");
     let seal=HistoricalSeal{generation,digest:hash_b3(&sealed),bytes:sealed.len() as u64,etag:"\"large-manifest-v2\"".into()};
     let pack_etags=BTreeMap::from([(pack_id,"\"synthetic-descriptor-only\"".into())]);
@@ -1198,7 +1262,7 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
         observed+=next.rows.len();previous=next.rows.last().cloned();first=next;
     }
     assert_eq!(observed,total_history);
-    let id=hash_b3(b"history-017");
+    let id=hash_b3(b"history-007");
     let q=Q::HistoryVersions{logical_id:Some(id.clone())};
     let page=observe(&q,None,32,"logical-filter")?;
     assert_eq!(page.rows.len(),32);

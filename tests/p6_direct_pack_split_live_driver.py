@@ -8,9 +8,10 @@ Launches real x64 protocol servers on ephemeral loopback ports:
 2. Real `rclone v1.76.1 serve s3` x64 Go binary (independent second S3 implementation
    to prove runtime live capability probing rather than assuming `backend == "s3"`).
 
-Then executes `p6_direct_pack_split_acceptance.exe --ignored --exact --nocapture
-p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix`, verifies server-side
-wire invariants, and writes a complete JSON evidence artifact with SHA-256 summary.
+The existing default executes the full backend selector. Explicit --s3-only runs
+the distinct owned-loopback S3 selector (no Windows OpenSSH, WebDAV, Local or
+FTP/FTPS qualification), with all S3 wire and publication assertions unchanged.
+Each evidence artifact records its actual qualification scope and SHA-256.
 """
 
 from datetime import datetime, timezone
@@ -66,11 +67,45 @@ def find_rclone_exe() -> Path | None:
     return None
 
 
+def fixture_env(work: Path) -> dict[str, str]:
+    """Child process env: never inherit provider profiles, auth or proxy paths."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("AWS_", "RCLONE_", "CS_P6_"))
+        and not k.upper().endswith("_PROXY")
+        and k.upper() not in ("BOTO_CONFIG", "BOTO_PATH", "HTTP_PROXY", "HTTPS_PROXY")
+    }
+    aws_config = work / "aws_config"
+    aws_credentials = work / "aws_credentials"
+    rclone_config = work / "rclone.conf"
+    for path in (aws_config, aws_credentials, rclone_config):
+        path.touch(exist_ok=False)
+    env.update(
+        AWS_CONFIG_FILE=str(aws_config),
+        AWS_SHARED_CREDENTIALS_FILE=str(aws_credentials),
+        AWS_EC2_METADATA_DISABLED="true",
+        BOTO_CONFIG=str(aws_config),
+        RCLONE_CONFIG=str(rclone_config),
+        RCLONE_CACHE_DIR=str(work / "rclone-cache"),
+        CLOUDSYNC_USN_ACCESS="off",
+    )
+    return env
+
+
 def main() -> None:
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in ("--s3-only", "--full-matrix")):
         raise SystemExit(
-            "Usage: python tests/p6_direct_pack_split_live_driver.py <p6_direct_pack_split_acceptance.exe> <evidence_out.json>"
+            "Usage: python tests/p6_direct_pack_split_live_driver.py <p6_direct_pack_split_acceptance.exe> <evidence_out.json> [--s3-only|--full-matrix]"
         )
+    s3_only = len(sys.argv) == 4 and sys.argv[3] == "--s3-only"
+    qualification_scope = "s3_only_owned_loopback" if s3_only else "full_backend_matrix"
+    selector = (
+        "p6_live_owned_s3_only_pack_split_faults_concurrency"
+        if s3_only else "p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix"
+    )
+    if s3_only and moto.__version__ != "5.2.2":
+        raise SystemExit("S3-only qualification requires Moto 5.2.2")
     test_bin = Path(sys.argv[1]).resolve(strict=True)
     evidence_out = Path(sys.argv[2]).resolve()
     evidence_out.parent.mkdir(parents=True, exist_ok=True)
@@ -246,7 +281,15 @@ def main() -> None:
     rclone_tmp = tempfile.TemporaryDirectory(prefix="cs-p6-rclone-s3-")
     try:
         moto_endpoint = f"http://127.0.0.1:{moto_server.server_port}"
-        s3 = boto3.client(
+        work = Path(rclone_tmp.name)
+        env = fixture_env(work)
+        # Explicit Session, endpoint, synthetic keys and no proxies. Boto3 runs
+        # inside this driver, so isolate its config lookup as well.
+        for k in list(os.environ):
+            if k.upper().startswith(("AWS_", "RCLONE_", "CS_P6_")) or k.upper().endswith("_PROXY") or k.upper() in ("BOTO_CONFIG", "BOTO_PATH"):
+                os.environ.pop(k)
+        os.environ.update({k: v for k, v in env.items() if k.startswith(("AWS_", "RCLONE_", "BOTO_"))})
+        s3 = boto3.session.Session().client(
             "s3",
             endpoint_url=moto_endpoint,
             region_name="us-east-1",
@@ -256,13 +299,6 @@ def main() -> None:
         )
         s3.create_bucket(Bucket=moto_bucket)
 
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.upper().startswith("AWS_")
-            and not k.upper().endswith("_PROXY")
-        }
-        env["CLOUDSYNC_USN_ACCESS"] = "off"
         env["CS_P6_MOTO_S3_ENDPOINT"] = moto_endpoint
         env["CS_P6_MOTO_S3_BUCKET"] = moto_bucket
         env["CS_P6_MOTO_S3_AK"] = moto_ak
@@ -270,6 +306,8 @@ def main() -> None:
 
         rclone_exe = find_rclone_exe()
         rclone_version_line = None
+        if s3_only and rclone_exe is None:
+            raise RuntimeError("S3-only qualification requires local rclone v1.76.1")
         if rclone_exe is not None:
             ver_proc = subprocess.run(
                 [str(rclone_exe), "version"],
@@ -277,8 +315,11 @@ def main() -> None:
                 text=True,
                 timeout=10,
                 check=True,
+                env=env,
             )
             rclone_version_line = ver_proc.stdout.splitlines()[0].strip()
+            if s3_only and rclone_version_line != "rclone v1.76.1":
+                raise RuntimeError("S3-only qualification requires rclone v1.76.1")
             rclone_port = free_port()
             rclone_ak = f"p6rcloneak{nonce}"
             rclone_sk = f"p6rclonesk{nonce}"
@@ -288,6 +329,8 @@ def main() -> None:
             rclone_proc = subprocess.Popen(
                 [
                     str(rclone_exe),
+                    "--config",
+                    env["RCLONE_CONFIG"],
                     "serve",
                     "s3",
                     str(rclone_root),
@@ -300,6 +343,7 @@ def main() -> None:
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                env=env,
             )
             wait_tcp(rclone_port, timeout_s=10.0)
             env["CS_P6_RCLONE_S3_ENDPOINT"] = f"http://127.0.0.1:{rclone_port}"
@@ -309,6 +353,8 @@ def main() -> None:
 
         rust_receipt_path = Path(rclone_tmp.name) / "rust_p6_receipt.json"
         env["CS_P6_RUST_RECEIPT_OUT"] = str(rust_receipt_path)
+        if s3_only:
+            env["CS_P6_S3_ONLY_OWNED_NONCE"] = nonce
 
         t0 = time.monotonic()
         completed = subprocess.run(
@@ -317,7 +363,7 @@ def main() -> None:
                 "--ignored",
                 "--exact",
                 "--nocapture",
-                "p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix",
+                selector,
             ],
             env=env,
             capture_output=True,
@@ -331,6 +377,15 @@ def main() -> None:
             raise SystemExit(f"Rust P6 live acceptance failed with exit code {completed.returncode}")
 
         rust_receipt = json.loads(rust_receipt_path.read_text(encoding="utf-8"))
+        assert rust_receipt["qualification_scope"] == qualification_scope
+        if s3_only:
+            assert rust_receipt["not_executed_backend_matrix"] == [
+                "webdav-standard-http", "sftp-microsoft-openssh", "local-windows-ntfs", "ftp-ftps-deferred"
+            ]
+            assert len(rust_receipt["backend_compatibility_matrix"]) == 2
+            assert rust_receipt["rclone_s3_secondary_probe"] is not None
+        else:
+            assert rust_receipt["not_executed_backend_matrix"] == []
 
         # Independent server-side wire audit verification
         with lock:
@@ -359,6 +414,8 @@ def main() -> None:
 
         final_report = {
             "work_package": "P6 (Direct Backend Pack/Split & Data Consistency)",
+            "qualification_scope": qualification_scope,
+            "rust_selector": selector,
             "generated_at_utc": datetime.now(timezone.utc).isoformat(),
             "platform": "x86_64-pc-windows-msvc",
             "moto_version": moto.__version__,
@@ -386,6 +443,7 @@ def main() -> None:
             json.dumps(
                 {
                     "status": "PASS",
+                    "qualification_scope": qualification_scope,
                     "exit_code": 0,
                     "elapsed_seconds": elapsed_s,
                     "evidence_path": str(evidence_out),
@@ -403,6 +461,7 @@ def main() -> None:
                 rclone_proc.wait(timeout=5)
             except Exception:
                 rclone_proc.kill()
+                rclone_proc.wait(timeout=5)
         moto_server.shutdown()
         moto_thread.join(timeout=5)
         moto_server.server_close()

@@ -170,17 +170,18 @@ pub enum DirectS3RouteSubcommand {
         #[arg(long)]
         master_key_env: Option<String>,
     },
-    /// Show which Data Packs only superseded generations still use, and remove them with --apply --exclusive.
+    /// Show which Data Packs only superseded generations still use. They cannot be removed at present.
     ///
-    /// Without --apply nothing changes. `lost_files` counts files, mostly deleted ones, that can no longer be
-    /// restored afterwards; `lost_versions` counts older versions of files that are still stored.
+    /// Nothing changes. `lost_files` counts files, mostly deleted ones, that could no longer be restored
+    /// without these packs; `lost_versions` counts older versions of files that are still stored.
     /// Only this computer's catalog is consulted: older versions that just another device still refers to
     /// are lost for that device as well.
     Prune {
         /// Keep every generation that was replaced less than this many days ago.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=36500))]
         keep_days: u64,
-        /// Permanently remove the packs. They cannot be recovered.
+        /// Permanently remove the packs. Refused at present, because CloudSync cannot yet prove
+        /// that no history or recycle bin needs a pack.
         #[arg(long, requires = "exclusive")]
         apply: bool,
         /// Confirm that no other computer or program uses this destination now.
@@ -789,7 +790,8 @@ pub fn run_registered(args:DirectS3RouteArgs,profile:Option<&str>,explicit_enrol
             let keep = std::time::Duration::from_secs(keep_days * 24 * 3600);
             let report = direct.prune_s3_packs(keep, apply, key_override)?;
             println!("{}", serde_json::to_string(&report)?);
-            if let Some(reason) = &report.stopped {
+            // A report alone removes nothing, so its stop is information, not a failure.
+            if let Some(reason) = report.stopped.as_ref().filter(|_| apply) {
                 bail!("removal stopped after {} packs: {reason}", report.removed_packs);
             }
             if let Some(reason) = &report.lock_not_released {

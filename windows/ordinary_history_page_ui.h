@@ -221,9 +221,6 @@ inline std::optional<Page> fetch(Scope const& scope,Query const& q,CancelToken c
         return decode(J::Parse(winrt::to_hstring(response)),scope,q);
     }catch(...){return {};}
 }
-inline std::optional<Page> fetch(Scope const& scope,Query const& q) noexcept{
-    return fetch(scope,q,CancelToken{});
-}
 inline std::wstring time_text(uint64_t ms){
     constexpr uint64_t epoch=116444736000000000ULL;
     if(ms<=(UINT64_MAX-epoch)/10000){

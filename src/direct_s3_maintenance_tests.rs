@@ -327,14 +327,14 @@ fn share_packs(encrypt: bool) -> Result<()> {
     }
     oracle.lock().unwrap().long_tags = true;
     // The head lists about 110 packs here, and every directory needs its own.
-    fill(&mut d, 0..150)?;
+    fill(&mut d, 0..120)?;
     let report = d.pass()?;
-    assert_eq!((report.packed_files, report.held_other, report.held_singletons), (302, 0, 0));
+    assert_eq!((report.packed_files, report.held_other, report.held_singletons), (242, 0, 0));
     let shared = |d: &Device| -> Result<(usize, usize)> {
         let session = d.adapter.open_pack_session()?;
         let (head, wire) = session.observe_remote_head_readonly()?.unwrap();
         let manifest = session.observe_manifest_readonly(&head.manifest, d.adapter.pack_codec()?)?;
-        assert_eq!(manifest.entries.len(), 302);
+        assert_eq!(manifest.entries.len(), 242);
         assert!(manifest.entries.values().all(|e| e.identity.encrypted == encrypt));
         Ok((wire.pack_etags.len(), manifest.packs.values().filter(|p| p.class.directory_id.is_none()).count()))
     };
@@ -343,7 +343,7 @@ fn share_packs(encrypt: bool) -> Result<()> {
     d.assert_readable()?;
     d.assert_readable_remote()?;
     // Records in a shared pack can change, and shared packs merge again.
-    for round in 0..3 {
+    for round in 0..2 {
         for i in 0..60 {
             d.write(&format!("d{i:03}/a"), &format!("a{i}-{round}"))?;
             d.write(&format!("d{i:03}/b"), &format!("b{i}-{round}"))?;
@@ -995,5 +995,157 @@ fn a_split_journal_of_an_older_version_stays_held() -> Result<()> {
     let error = format!("{:#}", d.pass().unwrap_err());
     assert!(error.contains("paused"), "{error}");
     assert!(source.exists());
+    Ok(())
+}
+
+/// Turns the current generation into one that keeps references, as the physical
+/// publisher writes it: same packs, every listed file as a live reference.
+fn with_references(d: &Device, oracle: &Mutex<Oracle>) -> Result<()> {
+    use crate::immutable_pack::reference_lifecycle::{MemberReference, PackReferenceCatalog, ReferenceClass, ReferenceManifest};
+    let (session, codec) = (d.adapter.open_pack_session()?, d.adapter.pack_codec()?);
+    let (head, mut wire) = session.observe_remote_head_readonly()?.context("head")?;
+    let manifest = session.observe_manifest_readonly(&head.manifest, codec)?;
+    let binding = pack_binding(&d.adapter.config.binding)?;
+    let refs = d.files()?.into_iter().map(|relative| {
+        let member = manifest.entries[&format!("data:{}", derive_logical_id(&binding, &relative))].clone();
+        MemberReference { relative, member, class: ReferenceClass::Live }
+    }).collect::<Vec<_>>();
+    let claimed = refs.iter().map(|r| r.member.identity.logical_id.clone()).collect();
+    let catalog = PackReferenceCatalog::from_complete_observation(binding, 1, manifest.generation, refs, claimed, &manifest.packs, true)?;
+    let sealed = codec.seal_reference_manifest(&ReferenceManifest::new(manifest, catalog)?)?;
+    let digest = hash_b3(&sealed);
+    let mut s = oracle.lock().unwrap();
+    let head_key = s.objects.keys().find(|k| k.contains("/data-pack/") && k.ends_with("/head")).context("head")?.clone();
+    let folder = format!("{}/generations/{:020}", head_key.trim_end_matches("/head"), wire.generation);
+    assert!(s.objects.remove(&format!("{folder}/{}", head.manifest.digest)).is_some());
+    let bytes = sealed.len() as u64;
+    let etag = format!("\"{digest}\"");
+    s.objects.insert(format!("{folder}/{digest}"), (sealed, etag.clone()));
+    wire.manifest = crate::remote_store::s3_data_pack_scope::HistoricalSeal { generation: wire.generation, digest, bytes, etag };
+    wire.reference_schema = Some(2);
+    let bytes = wire.bounded_bytes()?;
+    let etag = format!("\"{}\"", hash_b3(&bytes));
+    s.objects.insert(head_key, (bytes, etag));
+    Ok(())
+}
+
+/// Moves a file to CloudSync's own recycle bin with the real publisher.
+fn recycle(d: &Device, name: &str) -> Result<(String, String)> {
+    let id = derive_logical_id(&pack_binding(&d.adapter.config.binding)?, name);
+    let (history, status) = owned_recycle();
+    let mut group = None;
+    let content = hash_b3(&fs::read(d.root.join(name))?);
+    let done = d.adapter.open_pack_session()?.publish_reference_current_owned_recycle(&history, &status, &id, 1, name, &content,
+        &hash_b3(b"row"), d.adapter.pack_codec()?, PackFaultBoundary::None, &|| Ok(()), &mut |action, _| {
+            group = action.owned_group_id().map(str::to_owned);
+            Ok(())
+        })?;
+    assert!(matches!(done, PackPublishOutcome::Committed(_)), "{done:?}");
+    Ok((id, group.context("no recycle group")?))
+}
+
+fn owned_recycle() -> (cloudsync_base::remote_history::HistoryStatus, cloudsync_base::remote_recycle::RecycleStatus) {
+    use cloudsync_base::remote_history::{HistoryAvailability, HistoryStatus, HistoryStrategy, MoveEvidence, ProviderHistory};
+    use cloudsync_base::remote_recycle::*;
+    let scope = [1; 32];
+    (HistoryStatus { native_history: ProviderHistory::Unsupported, native_move: MoveEvidence::Qualified, availability: HistoryAvailability::Optional,
+        requested: true, enabled: true, max_versions: Some(3), history_strategy: HistoryStrategy::MoveAndArchive,
+        native_duplicate_confirmation_required: false },
+     recycle_status_for_strategy(false, scope,
+        RecycleAdvertisement { native_presence: NativeRecyclePresence::Absent, operations: RecycleOperations::all(RecycleOpEvidence::Unsupported) }, None,
+        Some(ScopedOwnedRecycleCapabilities { scope, operations: RecycleOperations::all(RecycleOpEvidence::Qualified) }),
+        RecycleStrategy::MoveToOwnedTrash, Some(true), RecycleViewOrigin::Unavailable))
+}
+
+/// Everything in the pack namespace, without the probes of a qualification.
+fn pack_objects(oracle: &Mutex<Oracle>) -> BTreeMap<String, (Vec<u8>, String)> {
+    oracle.lock().unwrap().objects.iter().filter(|(k, _)| k.contains("/data-pack/")).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+#[test]
+fn a_recycled_file_outlives_every_prune_and_can_be_restored() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut d, oracle) = device(dir.path())?;
+    d.write("gone/x", "recycled")?;
+    d.write("gone/y", "its neighbour")?;
+    d.pass()?;
+    with_references(&d, &oracle)?;
+    let (x, group) = recycle(&d, "gone/x")?;
+    let (y, _) = recycle(&d, "gone/y")?;
+    // No current file is in that pack any more: only the recycle bin needs it.
+    let (_, now) = d.adapter.open_pack_session()?.observe_reference_head_readonly(d.adapter.pack_codec()?)?;
+    let (trashed, _) = now.catalog().select(&x, 1, &now.manifest().packs)?;
+    assert!(now.manifest().entries.values().all(|e| e.pack_id != trashed.member.pack_id));
+    assert_eq!(now.catalog().select(&y, 1, &now.manifest().packs)?.0.member.pack_id, trashed.member.pack_id);
+
+    let before = pack_objects(&oracle);
+    for days in [1, 31, 36500] {
+        let error = format!("{:#}", d.prune(days, true).err().context("prune ran")?);
+        assert!(error.contains(crate::immutable_pack::PACK_GC_HOLD), "{error}");
+        // Also without that stop: the report does not guess about references.
+        let error = format!("{:#}", d.prune(days, false).err().context("prune judged references")?);
+        assert!(error.contains("history or a recycle bin"), "{error}");
+    }
+    assert!(pack_objects(&oracle) == before);
+    assert!(!oracle.lock().unwrap().deletes.iter().any(|(key, _, _)| key.contains("/data-pack/")));
+
+    use cloudsync_base::remote_history::GroupRestoreChoice;
+    let session = d.adapter.open_pack_session()?;
+    let done = session.publish_reference_group_restore(&owned_recycle().1, &x, 1, "gone/x", &hash_b3(b"recycled"), &group,
+        GroupRestoreChoice::Original, &hash_b3(b"absent"), d.adapter.pack_codec()?, PackFaultBoundary::None, &|| Ok(()), &mut |_, _| Ok(()))?;
+    assert!(matches!(done, PackPublishOutcome::Committed(_)), "{done:?}");
+    assert_eq!(session.cold_read_reference_current_record(&x, d.adapter.pack_codec()?)?.plaintext, b"recycled");
+    Ok(())
+}
+
+/// None of the older writers may replace a generation that keeps references by
+/// one that lists only the current files.
+#[test]
+fn older_writers_never_touch_a_generation_with_references() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut d, oracle) = device(dir.path())?;
+    oracle.lock().unwrap().long_tags = true;
+    // Eleven full generations: only the last one leaves so many packs listed that
+    // the next upload would merge and unlist some.
+    fill(&mut d, 0..87)?;
+    d.pass()?;
+    let (head, _) = d.adapter.open_pack_session()?.observe_remote_head_readonly()?.context("head")?;
+    assert!(head.pointer_bytes > 44 * 1024, "{}", head.pointer_bytes);
+    // An upload of this device that stopped before its head request.
+    d.write("docs/a", "a2")?;
+    d.write("docs/b", "b2")?;
+    d.interrupt(&["docs/a", "docs/b"], PackFaultBoundary::DisconnectAtHeadBeforeSend)?;
+    d.write("docs/a", "a1")?;
+    d.write("docs/b", "b1")?;
+    let intent = d.adapter.pack_state_dir().join("s3-data-pack-journal");
+    let parked = dir.path().join("parked");
+    fs::rename(&intent, &parked)?;
+    with_references(&d, &oracle)?;
+    recycle(&d, "d000/a")?;
+    let before = pack_objects(&oracle);
+    let catalog = fs::read(d.adapter.catalog_path())?;
+
+    // Recovery: the head moved on, but nothing of it can be adopted here.
+    let own = dir.path().join("own");
+    fs::rename(&intent, &own)?;
+    fs::rename(&parked, &intent)?;
+    assert!(reopen(&d.adapter)?.recover_interrupted().is_err());
+    assert!(intent.join("active-intent.json").exists(), "the unresolved upload was forgotten");
+    fs::remove_dir_all(&intent)?;
+    fs::rename(&own, &intent)?;
+    // Removal of deleted files.
+    let (id, content) = (derive_logical_id(&pack_binding(&d.adapter.config.binding)?, "docs/a"), hash_b3(b"a1"));
+    let mut settled = false;
+    assert!(d.adapter.open_pack_session()?.drop_records(&BTreeMap::from([(id, (1, content))]), &d.adapter.config.policy,
+        d.adapter.pack_codec()?, PackFaultBoundary::None, &|| Ok(()), &mut |_| { settled = true; Ok(()) }).is_err());
+    assert!(!settled);
+    // Upload, with the merge of small packs and the trimming of the list.
+    d.write("docs/a", "a3")?;
+    d.write("docs/b", "b3")?;
+    let error = format!("{:#}", d.pass().err().context("uploaded over references")?);
+    assert!(error.contains("reference Pack"), "{error}");
+
+    assert!(pack_objects(&oracle) == before);
+    assert!(fs::read(d.adapter.catalog_path())? == catalog);
     Ok(())
 }

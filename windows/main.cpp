@@ -2687,7 +2687,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         const bool restic=processorFamily==processor_family_ui::Family::Restic;
         preprocessorsPageHost->root.Visibility(restic?Visibility::Collapsed:Visibility::Visible);
         if(resticProcessorInfo)resticProcessorInfo.Visibility(restic?Visibility::Visible:Visibility::Collapsed);
-        if(restic)return; // Never load or mutate CloudSync rules in a native Restic repository.
+        if(restic){
+            preprocessorsPageHost->cancel_history_browse();
+            return; // Never load or mutate CloudSync rules in a native Restic repository.
+        }
         refresh_extension_settings();
         preprocessorsPageHost->refresh(
             active_folder_path(),
@@ -13232,6 +13235,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(i==1){self->refresh_managed_entry();self->refresh_packed_m2_entry();self->refresh_workspace_retire_action();}
             if(i==0){self->refresh_direct_selection_controls();self->refresh_sync_page_controls();}
             if(i==2){self->refresh_preprocessors_page();}
+            else if(self->preprocessorsPageHost)self->preprocessorsPageHost->cancel_history_browse();
             if(i==3&&self->recyclePage.observe){self->recyclePage.observe();}
             if(i>=0&&static_cast<size_t>(i)<self->pageScrollers.size()){self->pageHost.Content(self->pageScrollers[static_cast<size_t>(i)]);}
         });
@@ -13265,8 +13269,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             try{if(self->navigation.SelectedIndex()==1&&self->selected_workspace_id()!=profileId)throw std::runtime_error("Select the current workspace before saving its settings.");self->confirm_native_cloud_change();self->persist();if(self->child)self->stop_agent(true);else self->settings_message(L"Settings saved",1);}
             catch(hresult_error const& e){auto message=std::wstring(e.message());self->add_log(message);self->settings_message(message,2);}
             catch(std::exception const& e){auto message=to_hstring(e.what());self->add_log(message.c_str());self->settings_message(std::wstring(message),2);}
-        });close.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&self->settings){self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}});
-        bind_escape_key(layout,[weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->modalDialogOpen&&!self->wizardActive&&!self->freshRecoveryBusy&&self->settings){self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}});
+        });close.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&self->settings){if(self->preprocessorsPageHost)self->preprocessorsPageHost->cancel_history_browse();self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}});
+        bind_escape_key(layout,[weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->modalDialogOpen&&!self->wizardActive&&!self->freshRecoveryBusy&&self->settings){if(self->preprocessorsPageHost)self->preprocessorsPageHost->cancel_history_browse();self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}});
         auto wizardRoot=Grid();wizardRoot.Background(nullptr);wizardRoot.Children().Append(layout);
         setupWizard=std::make_shared<setup_ui::WizardUi>(wizard_host());setupWizard->build(wizardRoot);
         auto refreshConnect=[weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->refresh_workspace_connect_action();};
@@ -13303,7 +13307,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         settings.AppWindow().Closing([weak=get_weak(),settingsWin](auto&&,auto const& args){
             auto self=weak.get();if(!self||self->settings!=settingsWin)return;
             if(self->freshRecoveryBusy&&!self->quitting){args.Cancel(true);self->settings_message(self->fresh_recovery_wait_message(),2);return;}
-            if(!self->quitting&&!self->rebuilding){args.Cancel(true);self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}
+            if(!self->quitting&&!self->rebuilding){args.Cancel(true);if(self->preprocessorsPageHost)self->preprocessorsPageHost->cancel_history_browse();self->settings.AppWindow().Hide();self->settingsVisible=false;self->apply_taskbar_progress();}
         });
     }
     Windows::Foundation::IAsyncAction visual_test(fs::path directory){

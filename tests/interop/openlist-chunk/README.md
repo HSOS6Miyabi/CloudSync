@@ -53,3 +53,52 @@ Scope: actual local-only raw OpenList Chunk → CS import interoperability if
 both stages pass. No upload to an OpenList instance, real provider proof,
 CS OpenList publisher, compression/crypt interoperability, automatic route,
 or catalog mutation. Existing manual rclone acceptance is not repeated.
+
+## P5_06 large bidirectional fixture (qualification entry points)
+
+Use the pinned isolated OpenList source above, pinned offline Go/dependencies
+and a fresh private local ordinary Windows root named ol-p5-<16 hex>. Copy
+only the tracked cs_p5_bidirectional_large_test.go into drivers/chunk for
+these three selectors. Run each exact selector in a separate process
+(-run '^<name>$' -count=1 -parallel=1 -timeout=30m), since the isolated
+OpenList memory database is process-global. Never count a skipped selector
+as a pass. No real OpenList config or provider is used.
+
+* CS_P5_OPENLIST_OWNED_ROOT is the canonical fixture root; all input/output
+  directories and receipt JSON paths must be direct children. Outputs must
+  be empty and receipts nonexistent. CS exports and Go outputs are distinct.
+* Run Rust bridge export_for_go first. From its exact export receipt set
+  CS_P5_WANT_RAW_SHA256, CS_P5_WANT_CRYPT_SHA256,
+  CS_P5_WANT_RAW_BLAKE3, CS_P5_WANT_CRYPT_BLAKE3. Go consumer:
+  TestCSP5OpenListReadCSProducedBeyond1GiBRawAndCrypt;
+  CS_P5_OPENLIST_VERIFY_CS_EXPORT=EXACT_P5_CS_TO_OPENLIST_1GIB_V1,
+  CS_P5_OPENLIST_RAW_DIR, CS_P5_OPENLIST_CRYPT_DIR,
+  CS_P5_OPENLIST_RECEIPT_JSON, synthetic CS_P5_CRYPT_PASSWORD/SALT.
+  CS's current single-digest export has exactly 65 data parts plus one
+  SHA256 marker in BOTH raw and crypt groups. Verify each part's length and
+  name and the one-byte zero marker content. Raw marker digest is logical
+  SHA256, crypt marker digest is measured on the actual separate ciphertext
+  Chunk.Link (never confused with the decrypted logical SHA256).
+* Actual native raw Go producer TestCSP5OpenListRawChunkProducerBeyond1GiBForCS:
+  CS_P5_OPENLIST_PRODUCE_RAW=EXACT_P5_OPENLIST_RAW_TO_CS_1GIB_V1,
+  CS_P5_OPENLIST_FOREIGN_RAW_DIR, CS_P5_OPENLIST_RAW_PRODUCER_RECEIPT.
+  Expected foreign-large.bin (1GiB+17), 65 data parts and 3 marker files.
+  The three legacy digests are only for the actual upstream marker contract.
+* Actual native crypt Go producer TestCSP5OpenListCryptChunkProducerBeyond1GiBForCS:
+  CS_P5_OPENLIST_PRODUCE_CRYPT=EXACT_P5_OPENLIST_CRYPT_TO_CS_1GIB_V1,
+  CS_P5_OPENLIST_OUT_DIR, CS_P5_OPENLIST_PRODUCER_RECEIPT, same synthetic
+  CS_P5_CRYPT_PASSWORD/SALT. Expected openlist-crypt-to-cs.dat (1GiB+8205),
+  65 data parts and no marker files, actual decrypted range/readback and
+  wrong password rejection.
+* Both Go producers measure their exact actual Put reader consumption and
+  complete independent real Link readback with pinned zeebo/blake3; physical
+  part names/sizes/counts and marker bytes must match. Receipts are created
+  only after actual extent, digests and real boundary range checks.
+  Rust bridge import_from_go must take CS_P5_WANT_GO_RAW_BLAKE3,
+  CS_P5_WANT_GO_CRYPT_BLAKE3, CS_P5_WANT_GO_RAW_SHA256 and
+  CS_P5_WANT_GO_CRYPT_SHA256 from those exact independently produced
+  receipt JSONs and respective natural process exit 0, never from Rust
+  consumer outputs. Preserve actual source identities and raw receipts.
+
+These are the requirements for an actual qualifying run, not an assertion
+that the interoperability test has completed.

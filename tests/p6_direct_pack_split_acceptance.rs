@@ -477,20 +477,111 @@ fn assert_zero_mutations_since(endpoint: &str, since_seq: u64, label: &str) -> R
     Ok(v)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum P6LiveScope {
+    FullBackendMatrix,
+    S3OnlyOwned,
+}
+
+impl P6LiveScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FullBackendMatrix => "full_backend_matrix",
+            Self::S3OnlyOwned => "s3_only_owned_loopback",
+        }
+    }
+}
+
+// This entry point may mutate only fixture-owned, randomly named buckets on
+// the two loopback servers. Refuse arbitrary endpoints or ambient credentials
+// even if someone launches the ignored selector directly.
+fn require_owned_s3_fixture() -> Result<()> {
+    let nonce = std::env::var("CS_P6_S3_ONLY_OWNED_NONCE")?;
+    ensure!(
+        nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid owned S3 fixture nonce"
+    );
+    ensure!(
+        !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().ends_with("_PROXY")),
+        "S3-only fixture requires a proxy-free test process"
+    );
+    let mut ports = Vec::with_capacity(2);
+    for (ep, bucket, ak, sk, expected_bucket, expected_ak, expected_sk) in [
+        (
+            "CS_P6_MOTO_S3_ENDPOINT",
+            "CS_P6_MOTO_S3_BUCKET",
+            "CS_P6_MOTO_S3_AK",
+            "CS_P6_MOTO_S3_SK",
+            format!("p6-direct-pack-split-{nonce}"),
+            format!("p6-synthetic-moto-ak-{nonce}"),
+            format!("p6-synthetic-moto-sk-{nonce}"),
+        ),
+        (
+            "CS_P6_RCLONE_S3_ENDPOINT",
+            "CS_P6_RCLONE_S3_BUCKET",
+            "CS_P6_RCLONE_S3_AK",
+            "CS_P6_RCLONE_S3_SK",
+            format!("p6-rclone-bucket-{nonce}"),
+            format!("p6rcloneak{nonce}"),
+            format!("p6rclonesk{nonce}"),
+        ),
+    ] {
+        let endpoint = std::env::var(ep)?;
+        let url = reqwest::Url::parse(&endpoint)?;
+        ensure!(
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.port().is_some_and(|p| p > 0)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "S3-only fixture must use explicit HTTP IPv4 loopback endpoints"
+        );
+        ports.push(url.port().expect("checked explicit port"));
+        ensure!(
+            std::env::var(bucket)? == expected_bucket
+                && std::env::var(ak)? == expected_ak
+                && std::env::var(sk)? == expected_sk,
+            "S3-only fixture bucket or synthetic credential mismatch"
+        );
+    }
+    ensure!(
+        ports[0] != ports[1],
+        "both independent loopback servers are required"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "driven by tests/p6_direct_pack_split_live_driver.py against real Moto 5.2.2 S3, rclone v1.76.1 serve s3, WebDAV, and Windows OpenSSH SFTP"]
 fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Result<()> {
+    run_p6_live(P6LiveScope::FullBackendMatrix)
+}
+
+#[test]
+#[ignore = "driven by tests/p6_direct_pack_split_live_driver.py --s3-only; two owned loopback S3 implementations only, no OpenSSH or other backend qualification"]
+fn p6_live_owned_s3_only_pack_split_faults_concurrency() -> Result<()> {
+    require_owned_s3_fixture()?;
+    run_p6_live(P6LiveScope::S3OnlyOwned)
+}
+
+fn run_p6_live(scope: P6LiveScope) -> Result<()> {
     std::env::set_var("CLOUDSYNC_USN_ACCESS", "off");
     let moto_endpoint = std::env::var("CS_P6_MOTO_S3_ENDPOINT")?;
     let moto_bucket = std::env::var("CS_P6_MOTO_S3_BUCKET")?;
     let receipt_out = std::env::var("CS_P6_RUST_RECEIPT_OUT")?;
 
     let tmp = tempfile::Builder::new()
-        .prefix("cs-p6-live-full-")
+        .prefix(match scope {
+            P6LiveScope::FullBackendMatrix => "cs-p6-live-full-",
+            P6LiveScope::S3OnlyOwned => "cs-p6-live-s3-only-",
+        })
         .tempdir()?;
 
     // =========================================================================
-    // STAGE 1: Real Multi-Backend Capability Qualification Matrix (6 Backends)
+    // STAGE 1: Scope-qualified capability matrix (two S3s, plus full-matrix backends if selected)
     // =========================================================================
     let mut matrix_rows: Vec<DirectBackendMatrixRow> = Vec::new();
 
@@ -547,64 +638,74 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
         None
     };
 
-    // 1C: Live Standard HTTP WebDAV
-    let (dav_guard, dav_cfg) = LiveWebdavGuard::start(&tmp.path().join("dav"), "p6-live-dav")?;
-    let dav_store = dav_cfg.open()?;
-    let dav_row = qualify_direct_pack_split_store(&dav_store, "webdav-standard-http");
-    assert!(!dav_row.remote_pack_enabled && !dav_row.remote_split_enabled);
-    {
-        let l = tmp.path().join("dav-local");
-        let s = tmp.path().join("dav-state");
-        fs::create_dir_all(&l)?;
-        fs::write(l.join("dav_ok.txt"), b"webdav-ordinary-sync-ok")?;
-        Direct::open(&l, &s, &dav_cfg, true, false, true)?.sync(true)?;
-        assert_eq!(
-            fs::read(dav_guard.server_root.join("files/dav_ok.txt"))?,
-            b"webdav-ordinary-sync-ok"
-        );
-    }
-    matrix_rows.push(dav_row);
+    // Full selector retains the exact WebDAV/SFTP/Local/deferred FTP assertions.
+    // The S3-only selector never enters this block, never starts sshd, and must
+    // not publish a full backend-matrix receipt.
+    let _full_backend_guards = if scope == P6LiveScope::FullBackendMatrix {
+        // 1C: Live Standard HTTP WebDAV
+        let (dav_guard, dav_cfg) = LiveWebdavGuard::start(&tmp.path().join("dav"), "p6-live-dav")?;
+        let dav_store = dav_cfg.open()?;
+        let dav_row = qualify_direct_pack_split_store(&dav_store, "webdav-standard-http");
+        assert!(!dav_row.remote_pack_enabled && !dav_row.remote_split_enabled);
+        {
+            let l = tmp.path().join("dav-local");
+            let s = tmp.path().join("dav-state");
+            fs::create_dir_all(&l)?;
+            fs::write(l.join("dav_ok.txt"), b"webdav-ordinary-sync-ok")?;
+            Direct::open(&l, &s, &dav_cfg, true, false, true)?.sync(true)?;
+            assert_eq!(
+                fs::read(dav_guard.server_root.join("files/dav_ok.txt"))?,
+                b"webdav-ordinary-sync-ok"
+            );
+        }
+        matrix_rows.push(dav_row);
 
-    // 1D: Live Microsoft Windows OpenSSH SFTP (`sshd.exe` + `sftp-server.exe`)
-    let (sftp_guard, sftp_cfg) = LiveOpenSshGuard::start(&tmp.path().join("sftp"))?;
-    let sftp_store = sftp_cfg.open()?;
-    let sftp_row = qualify_direct_pack_split_store(&sftp_store, "sftp-microsoft-openssh");
-    assert!(!sftp_row.remote_pack_enabled && !sftp_row.remote_split_enabled);
-    {
-        let l = tmp.path().join("sftp-local");
-        let s = tmp.path().join("sftp-state");
-        fs::create_dir_all(&l)?;
-        fs::write(l.join("sftp_ok.txt"), b"openssh-ordinary-sync-ok")?;
-        // See DIRECT-SFTP-CONFINEMENT-HOLD: ordinary Direct sync over SFTP is refused.
-        let err = Direct::open(&l, &s, &sftp_cfg, true, false, true)
-            .err()
-            .context("Direct SFTP open must fail closed under confinement hold")?;
-        assert!(
-            format!("{err:#}").contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),
-            "expected SFTP_DIRECT_CONFINEMENT_UNAVAILABLE, got: {err:#}"
-        );
-        assert!(!sftp_guard.storage_dir.join("scoped/files").exists());
-    }
-    matrix_rows.push(sftp_row);
+        // 1D: Live Microsoft Windows OpenSSH SFTP (`sshd.exe` + `sftp-server.exe`)
+        let (sftp_guard, sftp_cfg) = LiveOpenSshGuard::start(&tmp.path().join("sftp"))?;
+        let sftp_store = sftp_cfg.open()?;
+        let sftp_row = qualify_direct_pack_split_store(&sftp_store, "sftp-microsoft-openssh");
+        assert!(!sftp_row.remote_pack_enabled && !sftp_row.remote_split_enabled);
+        {
+            let l = tmp.path().join("sftp-local");
+            let s = tmp.path().join("sftp-state");
+            fs::create_dir_all(&l)?;
+            fs::write(l.join("sftp_ok.txt"), b"openssh-ordinary-sync-ok")?;
+            // See DIRECT-SFTP-CONFINEMENT-HOLD: ordinary Direct sync over SFTP is refused.
+            let err = Direct::open(&l, &s, &sftp_cfg, true, false, true)
+                .err()
+                .context("Direct SFTP open must fail closed under confinement hold")?;
+            assert!(
+                format!("{err:#}").contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),
+                "expected SFTP_DIRECT_CONFINEMENT_UNAVAILABLE, got: {err:#}"
+            );
+            assert!(!sftp_guard.storage_dir.join("scoped/files").exists());
+        }
+        matrix_rows.push(sftp_row);
 
-    // 1E: Windows Local NTFS Baseline
-    let local_peer = tmp.path().join("local-ntfs-peer");
-    fs::create_dir_all(&local_peer)?;
-    let local_store = Config {
-        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
-        backend: "local".into(),
-        options: BTreeMap::from([("root".into(), local_peer.to_string_lossy().into_owned())]),
-        credentials: BTreeMap::new(),
-    }
-    .open()?;
-    matrix_rows.push(qualify_direct_pack_split_store(
-        &local_store,
-        "local-windows-ntfs",
-    ));
+        // 1E: Windows Local NTFS Baseline
+        let local_peer = tmp.path().join("local-ntfs-peer");
+        fs::create_dir_all(&local_peer)?;
+        let local_store = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
+            backend: "local".into(),
+            options: BTreeMap::from([("root".into(), local_peer.to_string_lossy().into_owned())]),
+            credentials: BTreeMap::new(),
+        }
+        .open()?;
+        matrix_rows.push(qualify_direct_pack_split_store(
+            &local_store,
+            "local-windows-ntfs",
+        ));
 
-    // 1F: FTP / FTPS Deferred Untested Row
-    matrix_rows.push(qualify_untested_ftp_ftps_row("ftp-ftps-deferred"));
+        // 1F: FTP / FTPS Deferred Untested Row
+        matrix_rows.push(qualify_untested_ftp_ftps_row("ftp-ftps-deferred"));
+        Some((dav_guard, sftp_guard))
+    } else {
+        assert!(rclone_s3_observation.is_some());
+        assert_eq!(matrix_rows.len(), 2);
+        None
+    };
 
     // =========================================================================
     // STAGE 2: S3 Data Pack — Logical Compress->Encrypt->Pack, 8 MiB Rollover,
@@ -1505,6 +1606,12 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
 
     // Write structured acceptance receipt JSON for the live driver
     let summary = json!({
+        "qualification_scope": scope.label(),
+        "not_executed_backend_matrix": if scope == P6LiveScope::S3OnlyOwned {
+            vec!["webdav-standard-http", "sftp-microsoft-openssh", "local-windows-ntfs", "ftp-ftps-deferred"]
+        } else {
+            vec![]
+        },
         "backend_compatibility_matrix": matrix_rows,
         "rclone_s3_secondary_probe": rclone_s3_observation,
         "data_pack_gen1": {

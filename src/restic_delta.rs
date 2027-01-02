@@ -217,7 +217,7 @@ mod tests {
         fs::write(root.join("dir/edited"),b"old").unwrap();fs::write(root.join("dir/deleted"),b"delete").unwrap();
         fs::write(root.join("quiet/kept"),b"remote unchanged").unwrap();fs::write(root.join("dir/excluded"),b"protected").unwrap();
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
-        let password="incremental-test";init(&config,password).unwrap();
+        let password="incremental-test";init_with_cheap_key(&config,password).unwrap();
         let first=backup(&root,&state,&config,password,"incremental").unwrap().unwrap();
         let session=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
         fs::write(root.join("quiet/kept"),b"unobserved local edit").unwrap();

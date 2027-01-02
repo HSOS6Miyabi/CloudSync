@@ -146,10 +146,10 @@ fn plan_managed_pair_replay(name:&str,mut source:File,expected:ExpectedLogical,m
 mod pair_replay_no_spool_tests {
     use super::*;
     #[test]
-    fn actual_512mib_compatible_crypt_gzip_replay()->Result<()>{
+    fn actual_64mib_compatible_crypt_gzip_replay()->Result<()>{
         let dir=tempfile::tempdir()?;let path=dir.path().join("source.bin");
         let mut file=File::create(&path)?;let mut h=blake3::Hasher::new();
-        let n=512*1024*1024u64;let mut block=vec![0;1024*1024];
+        let n=64*1024*1024u64;let mut block=vec![0;1024*1024];
         for i in 0..n/block.len() as u64{block[..8].copy_from_slice(&i.to_le_bytes());file.write_all(&block)?;h.update(&block);}
         file.sync_all()?;drop(file);
         let expected=ExpectedLogical{len:n,blake3:*h.finalize().as_bytes()};

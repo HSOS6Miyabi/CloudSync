@@ -4437,21 +4437,25 @@ mod tests {
         Ok(())
     }
     // Proposed test insertion into direct_bidirectional::tests after shared
-    // StoreDecodePlan caller landing. Real Local backend 512MiB, no user files.
+    // StoreDecodePlan caller landing. Real Local backend at CI or qualification size, no user files.
     #[test]
-    fn direct_transformed_pull_512mib_uses_only_final_private_inode()->Result<()>{
+    fn direct_transformed_pull_64mib_uses_only_final_private_inode()->Result<()>{direct_transformed_pull_at_size(64,24)}
+    #[test]
+    #[ignore = "explicit production-scale 512 MiB acceptance; excluded from routine unit tests"]
+    fn direct_transformed_pull_512mib_uses_only_final_private_inode()->Result<()>{direct_transformed_pull_at_size(512,64)}
+    fn direct_transformed_pull_at_size(mib:u64,min_wire_mib:u64)->Result<()>{
         use std::io::{Read,Write};
         use std::sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}};
         use std::time::Duration;
         let tmp=tempfile::tempdir()?;
         let root=tmp.path().join("root");let state=tmp.path().join("state");let peer=tmp.path().join("peer");
         for p in [&root,&state,&peer]{fs::create_dir_all(p)?;}
-        const M:usize=1024*1024;const LEN:u64=512*M as u64;
+        const M:usize=1024*1024;let len=mib*M as u64;
         let source=root.join("large.bin");
         let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
         let mut expected=blake3::Hasher::new();
         let mut block=vec![0u8;M];let mut prng=0x238582fa_6cd94b13u64;
-        for _ in 0..512{
+        for _ in 0..mib{
             // Mixed entropy: sizeable real wire despite compressible stripes.
             for (i,byte) in block.iter_mut().enumerate(){
                 if i/4096%2==0{*byte=b'B';}
@@ -4467,7 +4471,7 @@ mod tests {
         let mut d=open_bidir(&root,&state,&cfg,true,BidirectionalOptions::default())?;
         d.sync(true)?;
         let obs=d.store.observe_direct_verified("files/large.bin",MAX_BIDIR_FILE_BYTES)?.context("fixture remote absent")?;
-        assert!(obs.identity.size>64*M as u64,"fixture wire unexpectedly tiny");
+        assert!(obs.identity.size>min_wire_mib*M as u64,"fixture wire unexpectedly tiny");
         let mut wire=File::open(peer.join("files/large.bin"))?;
         let mut magic=[0u8;8];wire.read_exact(&mut magic)?;assert_eq!(&magic,wps365_sdk::transform::CRYPT_MAGIC);
         drop(wire);
@@ -4494,11 +4498,11 @@ mod tests {
         let pull=d.pull_remote_to_local("large.bin",&obs,None,&rules,&BTreeSet::new(),&BTreeSet::new(),None);
         stop.store(true,Ordering::Release);monitor.join().map_err(|_|anyhow::anyhow!("fixture monitor panicked"))?;
         assert_eq!(pull?,PullOutcome::Applied);
-        let actual=crate::ordinary_file::copy_checked(&mut File::open(&source)?,&mut std::io::sink(),LEN)?;
-        assert_eq!(actual.size,LEN);assert_eq!(actual.digest,expected);
+        let actual=crate::ordinary_file::copy_checked(&mut File::open(&source)?,&mut std::io::sink(),len)?;
+        assert_eq!(actual.size,len);assert_eq!(actual.digest,expected);
         let peak=peak_bytes.load(Ordering::Relaxed);let files=peak_large_files.load(Ordering::Relaxed);
-        assert!(peak>0&&peak<=LEN&&files==1,"observed extra full spool: peak={peak},files={files}");
-        println!("DIRECT-512-PULL wire={} logical={} peak-private={} max-large-files={}",obs.identity.size,LEN,peak,files);
+        assert!(peak>0&&peak<=len&&files==1,"observed extra full spool: peak={peak},files={files}");
+        println!("DIRECT-{mib}-PULL wire={} logical={} peak-private={} max-large-files={}",obs.identity.size,len,peak,files);
         Ok(())
     }
 

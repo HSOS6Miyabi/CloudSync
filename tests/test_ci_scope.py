@@ -26,16 +26,20 @@ def pick(*files, diff="", full=False):
     return choose(list(files), diff, full)
 
 
+def large_file(name):
+    return "large-file" in [leg["part"] for leg in select([name], lambda _: "", False)["library"]]
+
+
 class Scope(unittest.TestCase):
     def test_full_tier_runs_every_platform_whatever_changed(self):
-        self.assertEqual(pick("docs/a.md", full=True), {"full": True, "code": True, "core": ALL, "desktop": False, "large_file": True, "components": True})
+        self.assertEqual(pick("docs/a.md", full=True), {"full": True, "code": True, "core": ALL, "desktop": False, "components": True})
 
     def test_unknown_change_selects_everything_of_the_push_tier(self):
-        self.assertEqual(choose(None, None, False), {"full": False, "code": True, "core": ALL, "desktop": True, "large_file": True, "components": True})
+        self.assertEqual(choose(None, None, False), {"full": False, "code": True, "core": ALL, "desktop": True, "components": True})
 
     def test_documentation_alone_builds_nothing(self):
         for name in ("docs/images/a.png", "README.md", "sdk/rust/README.md", "LICENSE"):
-            self.assertEqual(pick(name), {"full": False, "code": False, "core": [], "desktop": False, "large_file": False, "components": False}, name)
+            self.assertEqual(pick(name), {"full": False, "code": False, "core": [], "desktop": False, "components": False}, name)
 
     def test_documentation_that_is_compiled_counts_as_code(self):
         self.assertTrue(pick("sdk/vendor/md-5/README.md")["code"])
@@ -69,10 +73,10 @@ class Scope(unittest.TestCase):
         self.assertFalse(pick("sdk/rust/src/client.rs")["components"])
 
     def test_large_file_code(self):
-        self.assertTrue(pick("crates/formats/src/large_file_chunk_local.rs")["large_file"])
-        self.assertTrue(pick("crates/base/src/large_file_chunk.rs")["large_file"])
-        self.assertTrue(pick("crates/base/src/native_replacement.rs")["large_file"])
-        self.assertFalse(pick("src/links.rs")["large_file"])
+        self.assertTrue(large_file("crates/formats/src/large_file_chunk_local.rs"))
+        self.assertTrue(large_file("crates/base/src/large_file_chunk.rs"))
+        self.assertTrue(large_file("crates/base/src/native_replacement.rs"))
+        self.assertFalse(large_file("src/links.rs"))
         for part in ("large-file", "large-file-rclone"):
             leg = {"os": "windows-latest", "part": part}
             self.assertIn(leg, select(["crates/formats/src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
@@ -80,7 +84,7 @@ class Scope(unittest.TestCase):
             self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["library"])
 
     def test_code_keeps_its_jobs_when_it_moves_to_another_crate(self):
-        self.assertTrue(pick("crates/pack/src/large_file_chunk_local.rs")["large_file"])
+        self.assertTrue(large_file("crates/pack/src/large_file_chunk_local.rs"))
         self.assertIn("windows-11-arm", pick("crates/io/src/fiber.rs")["core"])
         self.assertIn("macos-latest", pick("crates/io/build.rs")["core"])
 

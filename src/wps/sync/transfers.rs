@@ -1041,6 +1041,11 @@ impl WpsSync {
                 let progress=start();
                 return window.submit(action,move||Ok(Finished::ExistingOwnedDownload(progress)))
             }
+            // Nothing is transferred while it is not known whether the local
+            // version may be replaced. Asked again right before replacing it.
+            if let Some(expected) = local.get(&path) {
+                self.own_version_at_stake(&path, expected, &node)?;
+            }
             let work = self.w.work.clone();
             let progress = start();
             let recorded_codec = self.baseline.get(&path).and_then(|b| b.stored_codec.clone());

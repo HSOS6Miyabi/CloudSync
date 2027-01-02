@@ -77,7 +77,6 @@ def select(files, hunks, full, moved=()):
         # CMake names its inputs, so a move counts. It also reads the version.
         "desktop": not full and (everything or any(DESKTOP.match(name) for name in files)
                                  or "Cargo.toml" in files and bool(VERSION.search(hunks("Cargo.toml")))),
-        "large_file": large_file,
         "components": touched(COMPONENTS),
     }
 

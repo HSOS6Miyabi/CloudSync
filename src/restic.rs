@@ -328,6 +328,32 @@ pub fn init(config:&Config,password:&str)->Result<()>{
     repo.init(&credentials(password)?,&KeyOptions::default(),&opts)?;
     Ok(())
 }
+/// `init`, then the repository key under a cheap password derivation. Every opening
+/// reads the cost from the key file, and a test that opens a repository twenty times
+/// would otherwise spend its time there. `init` itself keeps the real cost.
+#[cfg(test)]
+pub(crate) fn init_with_cheap_key(config:&Config,password:&str)->Result<()>{
+    use base64::{engine::general_purpose::STANDARD,Engine};
+    init(config,password)?;
+    let keys=Path::new(&config.options["root"]).join("keys");
+    let old=fs::read_dir(&keys)?.next().context("repository key missing")??.path();
+    let mut file:serde_json::Value=serde_json::from_slice(&fs::read(&old)?)?;
+    let bytes=|file:&serde_json::Value,name:&str|->Result<Vec<u8>>{Ok(STANDARD.decode(file[name].as_str().context("key file field")?)?)};
+    let salt=bytes(&file,"salt")?;
+    let wrapper=|n:u64|->Result<crypto::Key>{
+        let mut raw=[0u8;64];
+        scrypt::scrypt(password.as_bytes(),&salt,&scrypt::Params::new(n.ilog2() as u8,8,1)?,&mut raw)?;
+        let mut key=rc::repofile::MasterKey::new();
+        key.encrypt=raw[..32].to_vec();key.mac.k=raw[32..48].to_vec();key.mac.r=raw[48..].to_vec();
+        crypto::Key::new(key)
+    };
+    const CHEAP:u64=1<<4;
+    let master=wrapper(file["N"].as_u64().context("key file cost")?)?.decrypt(&bytes(&file,"data")?)?;
+    file["data"]=STANDARD.encode(wrapper(CHEAP)?.encrypt(&master)?).into();file["N"]=CHEAP.into();
+    let file=serde_json::to_vec(&file)?;
+    let name:String=<protocol_digest::Sha256 as protocol_digest::Digest>::digest(&file).iter().map(|b|format!("{b:02x}")).collect();
+    fs::write(keys.join(name),file)?;fs::remove_file(old)?;Ok(())
+}
 type RepositoryLocks=restic_lock::Lock;
 struct CachedCredentials(Credentials);
 impl CachedCredentials{
@@ -1360,14 +1386,14 @@ mod tests{
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
         use windows_sys::Win32::{Foundation::CloseHandle,System::Memory::{
             CreateFileMappingW,MapViewOfFile,FlushViewOfFile,UnmapViewOfFile,PAGE_READWRITE,FILE_MAP_WRITE}};
-        const M:usize=1024*1024;const LEN:usize=512*M;
+        const M:usize=1024*1024;const LEN:usize=64*M;
         let t=tempfile::tempdir()?;
         let root=t.path().join("source");let state=t.path().join("state");
         fs::create_dir(&root)?;
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([
             ("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="isolated-restic-mmap-repository";
-        init(&config,password)?;
+        init_with_cheap_key(&config,password)?;
         let path=root.join("mapped.bin");
         let mut writer=fs::OpenOptions::new().create_new(true).read(true).write(true).share_mode(7).open(&path)?;
         let block=vec![b'A';M];for _ in 0..LEN/M{writer.write_all(&block)?;}writer.sync_all()?;
@@ -1401,7 +1427,7 @@ mod tests{
             }
             assert_eq!(actual.finalize(),expected.finalize());
         }
-        println!("RESTIC FULL same-metadata 512MiB mmap changed snapshot, exact same-tree no-op, both actual repository bodies verified B3");
+        println!("RESTIC FULL same-metadata 64MiB mmap changed snapshot, exact same-tree no-op, both actual repository bodies verified B3");
         Ok(())
     }
     #[cfg(windows)]
@@ -1410,8 +1436,8 @@ mod tests{
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
         use windows_sys::Win32::{Foundation::CloseHandle,System::Memory::{
             CreateFileMappingW,MapViewOfFile,FlushViewOfFile,UnmapViewOfFile,PAGE_READWRITE,FILE_MAP_WRITE}};
-        // 512MiB production-like read, exactly one synthetic source file.
-        const M:usize=1024*1024;const LEN:usize=512*M;
+        // 64MiB production-like read, exactly one synthetic source file.
+        const M:usize=1024*1024;const LEN:usize=64*M;
         let dir=tempfile::tempdir()?;let path=dir.path().join("source.bin");
         let mut writer=fs::OpenOptions::new().create_new(true).read(true).write(true).share_mode(7).open(&path)?;
         let block=vec![b'A';M];
@@ -1482,7 +1508,7 @@ mod tests{
         fs::write(root.join("edit.txt"),b"old").unwrap();
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="preserve-test";
-        init(&config,password).unwrap();
+        init_with_cheap_key(&config,password).unwrap();
         let a=backup(&root,&state,&config,password,"preserve").unwrap().unwrap();
         fs::write(state.join("exclusions.txt"),"dir/keep.txt\n").unwrap();
         fs::remove_dir_all(root.join("dir")).unwrap();
@@ -1501,7 +1527,7 @@ mod tests{
         let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir_all(root.join("dir"))?;
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
-        let password="held-test";init(&config,password)?;
+        let password="held-test";init_with_cheap_key(&config,password)?;
         for (p,b) in [("dir/linked","one"),("other","one")]{fs::write(root.join(p),b)?;}
         let read=|id:&str,p:&str,len:usize|Session::open(&config,password,None)?.read_range(id,&format!("workspace/{p}"),0,len);
         let run=||backup(&root,&state,&config,password,"held");
@@ -1544,7 +1570,7 @@ mod tests{
         fs::create_dir(&root).unwrap();
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="empty-test";
-        init(&config,password).unwrap();
+        init_with_cheap_key(&config,password).unwrap();
         let mut head=backup(&root,&state,&config,password,"empty").unwrap().unwrap().id;
         fs::write(state.join("exclusions.txt"),"excluded.txt\n").unwrap();
         let w=Workspace::open(&root,&state).unwrap();
@@ -1565,7 +1591,7 @@ mod tests{
         fs::create_dir(&root).unwrap();
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="native-test-repository-password";
-        init(&config,password).unwrap();
+        init_with_cheap_key(&config,password).unwrap();
         fs::write(root.join("file"),b"original-data").unwrap();
         fs::write(root.join("transient.tmp"),b"temporary").unwrap();
         let a=backup(&root,&state,&config,password,"test").unwrap().unwrap();

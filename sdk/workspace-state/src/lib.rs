@@ -934,8 +934,13 @@ mod candidate_cleanup_tests{
         let sidecar=d.path().join(".cloudsync-state-init-other1.tmp-wal");
         fs::write(&witness,b"unknown witness")?;fs::write(&sidecar,b"unknown journal")?;
         let before=entries(d.path())?;
-        assert!(existing_authority_present_scoped(d.path(),None).is_err());
-        for _ in 0..2{assert!(open(d.path()).is_err());assert_eq!(entries(d.path())?,before);}
+        // Each of them waits for a first start of two seconds. Side by side they share it.
+        std::thread::scope(|s|{
+            let observer=s.spawn(||existing_authority_present_scoped(d.path(),None).is_err());
+            let openers=[(),()].map(|_|s.spawn(||open(d.path()).is_err()));
+            assert!(observer.join().unwrap());for opener in openers{assert!(opener.join().unwrap());}
+        });
+        assert_eq!(entries(d.path())?,before);
         assert_eq!(fs::read(&witness)?,b"unknown witness");assert_eq!(fs::read(&sidecar)?,b"unknown journal");
         assert!(!d.path().join(DATABASE_FILE).exists()&&!d.path().join(AUTHORITY_WITNESS).exists());Ok(())
     }

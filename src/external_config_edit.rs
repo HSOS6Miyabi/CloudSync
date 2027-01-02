@@ -429,6 +429,26 @@ pub(crate) fn settle_initial_route(conn:&mut Connection,p:&InitialRoutePrepared,
     ensure!(tx.execute("DELETE FROM external_config_edit_pending WHERE id=1",[])?==1,"initial route settlement lost pending row");
     tx.commit()?;Ok(())
 }
+/// Reopening a phase-2 owner must find exactly one positive, canonical initial
+/// route receipt for its immutable original marker. A missing or corrupt
+/// receipt is not a legacy/no-route fallback. No metadata is created here.
+#[cfg(windows)]
+pub(crate) fn read_initial_route_receipt(conn:&Connection,original_digest:&str)->Result<InitialRoutePrepared>{
+    require_settled(conn)?;ensure!(schema(conn)?,"promoted Direct route receipt authority absent");
+    // Exactly one initial route creation is possible per original workspace.
+    // All reads are from the same state authority snapshot at registered open.
+    let mut q=conn.prepare("SELECT operation,length(payload),CASE WHEN length(payload)<=?1 THEN payload END,digest FROM external_config_edit_receipt WHERE json_extract(CAST(payload AS TEXT),'$.phase')='initial_route_prepared'")?;
+    let mut rows=q.query([CAP])?;
+    let item=rows.next()?.context("positive initial route receipt absent")?;
+    let(operation,n,raw,digest):(String,i64,Option<Vec<u8>>,String)=(item.get(0)?,item.get(1)?,item.get(2)?,item.get(3)?);
+    let raw=raw.context("initial route receipt metadata exceeds bound")?;
+    ensure!(rows.next()?.is_none()&&n==raw.len()as i64&&blake3::hash(&raw).to_hex().as_str()==digest,"initial route receipt ambiguous or corrupt");
+    let pending:Pending=serde_json::from_slice(&raw)?;validate(&pending)?;
+    ensure!(serde_json::to_vec(&pending)?==raw,"noncanonical initial route receipt");
+    let Pending::InitialRoutePrepared{value}=pending else{anyhow::bail!("initial route receipt type differs")};
+    ensure!(value.expected.operation==operation&&value.expected.policy.original_digest==original_digest,"initial route receipt belongs to another original owner");
+    Ok(value)
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -510,7 +530,13 @@ mod tests{
         // callers do not automatically replay an unknown publication.
         settle_initial_route(&mut c,&p,&p.next,(&p.catalog_parent_native,&p.catalog_parent_acl),&p.catalog,&next)?;
         let after=old(&c)?;assert!(after.0.is_some()&&after.1.is_some());assert_eq!((after.2,after.3),(2,1));require_settled(&c)?;
+        assert_eq!(read_initial_route_receipt(&c,&marker)?,p);
+        assert!(read_initial_route_receipt(&c,&"9".repeat(64)).is_err());
         let mut replay=r.clone();replay.operation=model::new_id();assert!(reserve_initial_route(&mut c,&replay).is_err());assert_eq!(old(&c)?,after);
+        let(_,restored)=crate::direct_initial_layout::observe_registered(&w,||panic!("promoted read must not reobserve native initial proof"))?;
+        assert_eq!(restored.as_ref(),Some(&p));
+        c.execute("DELETE FROM external_config_edit_receipt WHERE operation=?1",[&r.operation])?;
+        assert!(crate::direct_initial_layout::observe_registered(&w,||panic!("missing proof cannot recreate" )).is_err());
         Ok(())
     }
     #[test]

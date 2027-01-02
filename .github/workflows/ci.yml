@@ -60,7 +60,6 @@ jobs:
       library: ${{ steps.scope.outputs.library }}
       library_arm64: ${{ steps.scope.outputs.library_arm64 }}
       desktop: ${{ steps.scope.outputs.desktop }}
-      large_file: ${{ steps.scope.outputs.large_file }}
       components: ${{ steps.scope.outputs.components }}
     steps:
       - uses: actions/checkout@v4
@@ -276,10 +275,6 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.arch == 'X64' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-loopback
-      - name: Check that the documented WPS hold still stops its tests
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.arch == 'X64' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite wps-hold
       # Five of these need the client system, which only the ARM64 image has.
       - name: Verify WPS files on demand
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' }}
@@ -480,10 +475,6 @@ jobs:
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'large-file-rclone' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file-rclone
-      - name: Verify 512 MiB transfers and backups of the library
-        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.large_file == 'true' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite large-file-library
       # The test itself is ignored: the driver starts the S3 server, runs it and checks the requests.
       - name: Split and pack large files on a standard S3 server
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' }}

@@ -117,6 +117,30 @@ pub(crate) fn inspect(w:&Workspace,current:impl FnOnce()->Result<NativeIndexProo
     let Some((stored,digest,0))=r else{return Ok(None)};
     Ok(Some(PendingPristine{digest,eligible:stored==current()?}))
 }
+/// Registered runtime observation. Unlike a generic marker-only diagnostic,
+/// phase 2 requires its independently settled positive external creation
+/// receipt. Missing evidence cannot be interpreted as ordinary/no-layout.
+/// One authority snapshot at workspace open, not per-file.
+pub(crate) fn observe_registered(w:&Workspace,current:impl FnOnce()->Result<NativeIndexProof>)->Result<(Option<PendingPristine>,Option<crate::external_config_edit::InitialRoutePrepared>)>{
+    let (row,receipt)=crate::workspace_policy_state::with_owned_state_scope(w,|dir,scope|{
+        let (_,result)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
+            crate::external_config_edit::require_settled(tx)?;
+            let r=row(tx)?;
+            let receipt=match r.as_ref(){Some((_,digest,2))=>Some(crate::external_config_edit::read_initial_route_receipt(tx,digest)?),_=>None};
+            Ok((r,receipt))
+        })?;Ok(result)
+    })?;
+    let pending=match row{Some((stored,digest,0))=>Some(PendingPristine{digest,eligible:stored==current()?}),_=>None};
+    Ok((pending,receipt))
+}
+pub(crate) fn require_no_promoted_route(w:&Workspace)->Result<()>{
+    let promoted=crate::workspace_policy_state::with_owned_state_scope(w,|dir,scope|{
+        let(_,r)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
+            crate::external_config_edit::require_settled(tx)?;Ok(row(tx)?.is_some_and(|(_,_,phase)|phase==2))
+        })?;Ok(r)
+    })?;
+    ensure!(!promoted,"promoted Direct route cannot return to ordinary Raw layout; explicit layout conversion required");Ok(())
+}
 fn consume_in_tx(conn:&Connection,digest:&str,phase:i64)->Result<()>{
     ensure!(!conn.is_autocommit()&&matches!(phase,1|2),"original Direct layout consume requires actual transaction");
     let(_,current,actual)=row(conn)?.context("original Direct layout marker missing")?;

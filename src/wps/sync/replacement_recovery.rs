@@ -1,6 +1,7 @@
 //! Finishes replacements of existing files that a stopped process left open.
 //! Without this, the open entry refuses every later action on that file.
 use super::*;
+use super::replaced_versions::stop_here;
 use crate::native_replacement::{
     NativeBoundCandidate, NativeReplacementIntent, NativeReplacementReceipt, NativeReplacementReservation,
 };
@@ -8,25 +9,6 @@ use crate::native_replacement_journal::{Phase, ReplacementJournal};
 use serde_json::Value;
 
 type Reservation = NativeReplacementReservation<Value>;
-
-#[cfg(debug_assertions)]
-thread_local! { static STOP: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) }; }
-/// Tests: the next replacement ends after this phase as if the process had
-/// been killed there. -1 is a finished download that is not sealed yet.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn stop_after(phase: i64) {
-    STOP.set(Some(phase));
-}
-pub(super) fn stop_here(phase: i64) -> Result<()> {
-    #[cfg(debug_assertions)]
-    if STOP.get() == Some(phase) {
-        STOP.set(None);
-        bail!("replacement stopped by the test after phase {phase}");
-    }
-    let _ = phase;
-    Ok(())
-}
 
 impl WpsSync {
     /// One file that cannot be settled keeps its entry and does not stop others.
