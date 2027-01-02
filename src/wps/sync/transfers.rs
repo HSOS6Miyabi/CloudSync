@@ -201,67 +201,128 @@ fn fetch_verified_ranges(
 }
 
 /// Authenticated ordinary WPS Data Pack read request (`Domain::Data` only).
-/// Never falls back to `remote_preview_pack` or full-pack downloads.
-#[allow(dead_code)]
-pub(crate) struct OrdinaryDataPackReadRequest<'a, C: crate::immutable_pack::RecordCodec> {
+/// Binds the active catalog owner, repo, catalog generation, logical ID,
+/// exact `Entry`, exact `PackInfo`, and exact remote WPS file version (`fver`)
+/// against the requested `RemoteNode` and workspace relative `path`.
+/// Never accepts an unauthenticated raw `entry`/`pack`, never ignores `node`
+/// or `path`, and never falls back to `remote_preview_pack` or full-pack downloads.
+pub(crate) struct OrdinaryDataPackReadRequest<
+    'a,
+    O: crate::wps::remote_data_pack::AuthenticatedDataPackSelectionOwner,
+    C: crate::immutable_pack::RecordCodec,
+> {
     pub(crate) store: &'a crate::wps::remote_data_pack::WpsOrdinaryDataPackStore,
+    pub(crate) selection_owner: &'a O,
     pub(crate) codec: &'a C,
-    pub(crate) entry: &'a crate::immutable_pack::Entry,
-    pub(crate) pack: &'a crate::immutable_pack::PackInfo,
-    pub(crate) sealed_manifest_digest: &'a str,
+    pub(crate) expected_repo_id: &'a str,
+    pub(crate) expected_catalog_generation: u64,
+    pub(crate) expected_logical_id: &'a str,
+    pub(crate) expected_entry: &'a crate::immutable_pack::Entry,
+    pub(crate) expected_pack: &'a crate::immutable_pack::PackInfo,
+    pub(crate) expected_remote_version: i64,
 }
 
 /// Hydrate one exact ordinary WPS Data Pack member through the shared
-/// `WpsOrdinaryDataPackStore` + `immutable_pack::read_bound_data_record` path,
-/// writing directly to a single owned temp file with zero full-pack downloads
-/// and zero whole-source secondary copies.
-#[allow(dead_code)]
-pub(crate) fn hydrate_ordinary_data_pack_member<C: crate::immutable_pack::RecordCodec>(
-    request: &OrdinaryDataPackReadRequest<'_, C>,
+/// `WpsOrdinaryDataPackStore::hydrate_authenticated_selected_member_to_file`
+/// path, verifying catalog/node/path/entry/version/native-target binding
+/// strictly BEFORE issuing any HTTP 206 range GET, enforcing full ancestor-chain
+/// fences before & after range read, writing directly to a single owned temp
+/// file (zero full-pack downloads, zero whole-source secondary copies), and
+/// completing an independent post-write disk/inode readback + post-delivery
+/// owner fence before returning.
+pub(crate) fn hydrate_ordinary_data_pack_member<
+    O: crate::wps::remote_data_pack::AuthenticatedDataPackSelectionOwner,
+    C: crate::immutable_pack::RecordCodec,
+>(
+    request: &OrdinaryDataPackReadRequest<'_, O, C>,
+    node: &RemoteNode,
+    path: &str,
     work: &Path,
     fence: impl Fn() -> Result<()>,
-) -> Result<(wps365_sdk::B3Download, &'static str)> {
+) -> Result<(
+    wps365_sdk::B3Download,
+    &'static str,
+    crate::wps::remote_data_pack::HydratedDiskReadbackProof,
+)> {
     ensure!(
-        request.entry.identity.domain == crate::immutable_pack::Domain::Data
-            && request.pack.domain == crate::immutable_pack::Domain::Data,
+        request.expected_entry.identity.domain == crate::immutable_pack::Domain::Data
+            && request.expected_pack.domain == crate::immutable_pack::Domain::Data,
         "WPS ordinary data pack hydration strictly rejects Domain::Preview"
     );
-    let hydrated = request.store.hydrate_bound_data_member_to_file(
-        request.codec,
-        request.entry,
-        request.pack,
-        request.sealed_manifest_digest,
-        work,
-        fence,
-    )?;
+    ensure!(
+        node.kind == "file"
+            && !node.is_root
+            && node.path == path
+            && node.fver > 0
+            && node.fver == request.expected_remote_version
+            && node.group_id == request.store.folder_chain().group_id
+            && node.parent_id == request.store.folder_chain().object_folder.id
+            && node.size == request.expected_pack.len
+            && node.fsha.len() == 40
+            && node.fsha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "WPS ordinary data pack RemoteNode/path/version disagrees with authenticated pack target"
+    );
+    let expected = crate::wps::remote_data_pack::ExpectedPackedMemberRequest {
+        repo_id: request.expected_repo_id.to_owned(),
+        catalog_generation: request.expected_catalog_generation,
+        logical_path: path.to_owned(),
+        logical_id: request.expected_logical_id.to_owned(),
+        expected_entry: request.expected_entry.clone(),
+        expected_pack: request.expected_pack.clone(),
+        expected_native_target: crate::wps::remote_data_pack::WpsNativePackTargetBinding {
+            group_id: node.group_id,
+            parent_id: node.parent_id,
+            file_id: node.id,
+            version: node.fver,
+            remote_name: node.remote_name.clone(),
+            stored_bytes: node.size,
+            stored_sha1: node.fsha.to_ascii_lowercase(),
+        },
+    };
+    let hydrated = request
+        .store
+        .hydrate_authenticated_selected_member_to_file(
+            request.selection_owner,
+            request.codec,
+            &expected,
+            work,
+            fence,
+        )?;
+    let disk_readback = hydrated.disk_readback;
     Ok((
         wps365_sdk::B3Download {
             file: hydrated.file,
-            size: hydrated.size,
+            size: disk_readback.actual_disk_bytes,
             stored_size: hydrated.stored_size,
             stored_sha1: String::new(),
-            hash: hydrated.blake3_hash,
+            hash: disk_readback.actual_disk_blake3.clone(),
         },
         hydrated.codec_tag,
+        disk_readback,
     ))
 }
 
 /// Dispatch ordinary WPS download/hydration either through an authenticated
-/// `Domain::Data` pack member read or the ordinary single-object transfer path.
+/// catalog/node/path/entry/version/native-target bound `Domain::Data` pack
+/// member read or the ordinary single-object transfer path.
 /// Never falls back from a failed Data Pack read to Preview pack or full-pack fetch.
-#[allow(dead_code)]
-pub(crate) fn fetch_with_codec_or_data_pack<C: crate::immutable_pack::RecordCodec>(
+pub(crate) fn fetch_with_codec_or_data_pack<
+    O: crate::wps::remote_data_pack::AuthenticatedDataPackSelectionOwner,
+    C: crate::immutable_pack::RecordCodec,
+>(
     client: &WpsClient,
     node: &RemoteNode,
     path: &str,
     recorded_codec: Option<&str>,
     work: &Path,
     progress: Option<&TransferProgress>,
-    data_pack: Option<&OrdinaryDataPackReadRequest<'_, C>>,
+    data_pack: Option<&OrdinaryDataPackReadRequest<'_, O, C>>,
     fence: impl Fn() -> Result<()>,
 ) -> Result<(wps365_sdk::B3Download, &'static str)> {
     if let Some(request) = data_pack {
-        return hydrate_ordinary_data_pack_member(request, work, fence);
+        let (dl, codec, _proof) =
+            hydrate_ordinary_data_pack_member(request, node, path, work, fence)?;
+        return Ok((dl, codec));
     }
     fetch_with_codec(client, node, path, recorded_codec, work, progress)
 }
@@ -279,7 +340,6 @@ pub(crate) fn check_ordinary_data_pack_publish_allowed(pack_requested: bool) -> 
 /// Check a resolved shared processor policy before ordinary WPS upload:
 /// if packing is requested for `relative_path`, hold cleanly rather than
 /// pretending CAS exists or silently falling back to Preview pack.
-#[allow(dead_code)]
 pub(crate) fn check_ordinary_data_pack_write_policy(
     policy: &crate::processor_policy::Policy,
     relative_path: &str,
@@ -398,7 +458,8 @@ impl WpsSync {
         );
         // Ordinary WPS Data Pack writer stays explicitly HOLD until provider
         // atomic conditional move/CAS is proven; never silently drop packing or
-        // route Domain::Data through Preview pack.
+        // route Domain::Data through Preview pack. Enforce BOTH global family
+        // config and any resolved per-path shared processor policy in state.db.
         let pack_requested = self
             .family_config
             .options
@@ -410,6 +471,11 @@ impl WpsSync {
                 )
             });
         check_ordinary_data_pack_publish_allowed(pack_requested)?;
+        if let Some(cfg) =
+            crate::workspace_policy_state::load_verified_explorer_processor_policy(&self.w.state)?
+        {
+            check_ordinary_data_pack_write_policy(&cfg.policy, &path)?;
+        }
         // The specialized saved-seed test writer has not yet adopted the
         // shared no-copy source/receipt protocol. Refuse new uploads rather
         // than falling back to its former full snapshots/physical archives.
@@ -980,8 +1046,20 @@ impl WpsSync {
             let recorded_codec = self.baseline.get(&path).and_then(|b| b.stored_codec.clone());
             return window.submit(action, move || {
                 client.check_bound_sync_session()?;
-                fetch_with_codec(&client, &node, &path, recorded_codec.as_deref(), &work, progress.as_ref())
-                    .map(|(dl, codec)| Finished::Downloaded(dl, codec))
+                fetch_with_codec_or_data_pack::<
+                    crate::wps::remote_data_pack::NoopDataPackSelectionOwner,
+                    crate::repository_key_codec::DataPackKeySuite,
+                >(
+                    &client,
+                    &node,
+                    &path,
+                    recorded_codec.as_deref(),
+                    &work,
+                    progress.as_ref(),
+                    None,
+                    || client.check_bound_sync_session(),
+                )
+                .map(|(dl, codec)| Finished::Downloaded(dl, codec))
             });
         }
         let is_update = matches!(action, Action::UpdateFile { .. });
@@ -1005,6 +1083,77 @@ impl WpsSync {
             };
             let outcome = stage.send(&client, progress.as_ref());
             Ok(Finished::Uploaded(Box::new(stage), outcome))
+        })
+    }
+
+    /// Production ordinary WPS sync/hydrate caller for an authenticated
+    /// catalog-selected `Domain::Data` pack member.
+    ///
+    /// Enforces active `WpsSync` workspace/family/session ownership, selected
+    /// folder membership (`self.roots`), clear upload/replacement path fences,
+    /// full catalog/node/path/entry/version/native-target binding, full
+    /// ancestor-chain verification before & after range read, and independent
+    /// post-write disk/inode readback + post-delivery owner fence.
+    #[allow(dead_code)]
+    pub(super) fn hydrate_authenticated_data_pack_member_for_path<
+        O: crate::wps::remote_data_pack::AuthenticatedDataPackSelectionOwner,
+        C: crate::immutable_pack::RecordCodec,
+    >(
+        &self,
+        path: &str,
+        node: &RemoteNode,
+        expected_local: Option<&Entry>,
+        request: &OrdinaryDataPackReadRequest<'_, O, C>,
+    ) -> Result<(
+        wps365_sdk::B3Download,
+        &'static str,
+        crate::wps::remote_data_pack::HydratedDiskReadbackProof,
+    )> {
+        self.processor_family.cloudsync()?;
+        self.processor_family
+            .verify_workspace(&self.w, &self.family_config)?;
+        self.client.check_bound_sync_session()?;
+        ensure!(
+            self.seed_only_scope.is_none(),
+            "ordinary WPS Data Pack hydration refuses saved-seed mode"
+        );
+        self.require_native_replacement_path_clear(path)?;
+        self.shared_upload_path_clear(path)?;
+        self.require_upload_action_clear(
+            path,
+            node.group_id,
+            node.parent_id,
+            &node.remote_name,
+            node.id,
+            None,
+        )?;
+        self.ensure_local_unchanged(path, expected_local)?;
+        let selected = request.store.binding();
+        ensure!(
+            self.roots.iter().any(|r| {
+                r.group_id == selected.group_id && r.folder_id == selected.selected_folder_id
+            }),
+            "WPS ordinary data pack selected folder is not registered in this WpsSync owner"
+        );
+        let db_binding: String =
+            self.db
+                .query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| {
+                    r.get(0)
+                })?;
+        ensure!(
+            db_binding.len() == 64
+                && db_binding
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
+            "WPS ordinary data pack sync owner DB binding unavailable"
+        );
+        let client = self.client.clone();
+        hydrate_ordinary_data_pack_member(request, node, path, &self.w.work, || {
+            client.check_bound_sync_session()?;
+            self.processor_family
+                .verify_workspace(&self.w, &self.family_config)?;
+            self.ensure_local_unchanged(path, expected_local)?;
+            Ok(())
         })
     }
 
@@ -1060,6 +1209,9 @@ mod ordinary_data_pack_transfer_tests {
         let hold = check_ordinary_data_pack_publish_allowed(true)
             .expect_err("ordinary WPS data pack writer must HOLD");
         assert!(hold.to_string().contains("HOLD"));
+        let gc_hold = crate::wps::remote_data_pack::require_ordinary_gc_qualified()
+            .expect_err("ordinary WPS data pack physical GC must HOLD");
+        assert!(gc_hold.to_string().contains("HOLD"));
 
         let binding = crate::allow_roots::Binding::new("wps-ordinary", "t-state", "t-root")
             .map_err(|_| anyhow!("binding"))?;
@@ -1083,6 +1235,196 @@ mod ordinary_data_pack_transfer_tests {
         let err = check_ordinary_data_pack_write_policy(&policy_pack, "Docs/file.txt")
             .expect_err("pack=true policy must HOLD on ordinary WPS");
         assert!(err.to_string().contains("HOLD"));
+        Ok(())
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_transfers_prod_caller_binds_catalog_node_path_version_and_rejects_stale_or_foreign_before_get(
+    ) -> Result<()> {
+        use crate::wps::remote_data_pack::tests::{
+            new_anchor_store, setup_mini_fixture, FixtureSelectionOwner,
+        };
+        use crate::wps::remote_data_pack::{
+            AuthenticatedDataPackSelection, DataPackAnchorMode, WpsNativePackTargetBinding,
+            WpsOrdinaryDataPackStore, DEFAULT_MAX_MEMBER_RANGE_BYTES,
+        };
+        use std::cell::{Cell, RefCell};
+
+        let fx = setup_mini_fixture()?;
+        let (_dir, mut anchor_store) = new_anchor_store()?;
+        let store = WpsOrdinaryDataPackStore::open_owned_loopback_fixture(
+            fx.server.new_client_owner()?,
+            fx.server.listener.clone(),
+            fx.binding.clone(),
+            &fx.head_mac_key,
+            &mut anchor_store,
+            &fx.workspace_scope,
+            DataPackAnchorMode::InitialRegistration,
+            DEFAULT_MAX_MEMBER_RANGE_BYTES,
+            Duration::from_secs(60),
+        )?;
+        let work = tempfile::tempdir()?;
+        let repo_id = blake3::hash(b"prod-caller-repo").to_hex().to_string();
+        let path = "Docs/item.bin";
+        let logical_id = blake3::hash(path.as_bytes()).to_hex().to_string();
+        let node = RemoteNode {
+            path: path.into(),
+            group_id: fx.pack_ref.group,
+            id: fx.pack_ref.id,
+            parent_id: fx.pack_ref.parent,
+            kind: "file".into(),
+            remote_name: fx.pack_ref.name.clone(),
+            size: fx.pack_ref.bytes,
+            mtime: 1_766_900_000,
+            fver: fx.pack_ref.version,
+            fsha: fx.pack_ref.sha1.clone(),
+            is_root: false,
+        };
+        let valid_selection = AuthenticatedDataPackSelection {
+            repo_id: repo_id.clone(),
+            catalog_generation: 3,
+            catalog_seal_digest: blake3::hash(b"cat-seal-3").to_hex().to_string(),
+            baseline_seal_digest: blake3::hash(b"base-seal-3").to_hex().to_string(),
+            owner_incarnation: blake3::hash(b"owner-inc-3").to_hex().to_string(),
+            live_path: path.into(),
+            origin_path: path.into(),
+            introduced_catalog_generation: 1,
+            pack_manifest_generation: 1,
+            sealed_manifest_digest: fx.sealed_manifest_digest.clone(),
+            expected_native_target: WpsNativePackTargetBinding {
+                group_id: node.group_id,
+                parent_id: node.parent_id,
+                file_id: node.id,
+                version: node.fver,
+                remote_name: node.remote_name.clone(),
+                stored_bytes: node.size,
+                stored_sha1: node.fsha.clone(),
+            },
+            entry: fx.entry.clone(),
+            pack: fx.pack.clone(),
+        };
+        let owner = FixtureSelectionOwner {
+            selected: RefCell::new(Some(valid_selection.clone())),
+            calls: Cell::new(0),
+            retire_after: Cell::new(None),
+        };
+        let req = OrdinaryDataPackReadRequest {
+            store: &store,
+            selection_owner: &owner,
+            codec: &fx.codec,
+            expected_repo_id: &repo_id,
+            expected_catalog_generation: 3,
+            expected_logical_id: &logical_id,
+            expected_entry: &fx.entry,
+            expected_pack: &fx.pack,
+            expected_remote_version: node.fver,
+        };
+
+        // 1. Positive production caller hydration succeeds with verified disk/inode readback!
+        fx.server.clear_storage_log();
+        let (dl, codec_tag, proof) =
+            hydrate_ordinary_data_pack_member(&req, &node, path, work.path(), || Ok(()))?;
+        assert_eq!(codec_tag, "crypt");
+        assert_eq!(dl.size, fx.plain.len() as u64);
+        assert_eq!(dl.hash, fx.entry.identity.plain_digest);
+        assert_eq!(proof.actual_disk_bytes, fx.plain.len() as u64);
+        assert_eq!(proof.actual_disk_blake3, fx.entry.identity.plain_digest);
+        assert!(!proof.physical_inode_id.is_empty());
+        assert_eq!(std::fs::read(dl.file.path())?, fx.plain);
+
+        // 2. Wrong path -> rejected STRICTLY BEFORE any HTTP storage GET!
+        fx.server.clear_storage_log();
+        assert!(hydrate_ordinary_data_pack_member(
+            &req,
+            &node,
+            "Docs/other.bin",
+            work.path(),
+            || Ok(())
+        )
+        .is_err());
+        assert!(fx.server.storage_log().is_empty());
+
+        // 3. Foreign valid member from the SAME authenticated manifest (Docs/sibling.bin)
+        //    substituted under Docs/item.bin -> rejected STRICTLY BEFORE any HTTP storage GET!
+        let foreign_req = OrdinaryDataPackReadRequest {
+            expected_entry: &fx.sibling_entry,
+            expected_pack: &fx.sibling_pack,
+            ..req
+        };
+        let foreign_node = RemoteNode {
+            path: path.into(),
+            group_id: fx.sibling_pack_ref.group,
+            id: fx.sibling_pack_ref.id,
+            parent_id: fx.sibling_pack_ref.parent,
+            kind: "file".into(),
+            remote_name: fx.sibling_pack_ref.name.clone(),
+            size: fx.sibling_pack_ref.bytes,
+            mtime: 1_766_900_000,
+            fver: fx.sibling_pack_ref.version,
+            fsha: fx.sibling_pack_ref.sha1.clone(),
+            is_root: false,
+        };
+        fx.server.clear_storage_log();
+        assert!(hydrate_ordinary_data_pack_member(
+            &foreign_req,
+            &foreign_node,
+            path,
+            work.path(),
+            || Ok(())
+        )
+        .is_err());
+        assert!(fx.server.storage_log().is_empty());
+
+        // 4. Stale catalog generation -> rejected STRICTLY BEFORE any HTTP storage GET!
+        let stale_req = OrdinaryDataPackReadRequest {
+            expected_catalog_generation: 2,
+            ..req
+        };
+        fx.server.clear_storage_log();
+        assert!(
+            hydrate_ordinary_data_pack_member(&stale_req, &node, path, work.path(), || Ok(()))
+                .is_err()
+        );
+        assert!(fx.server.storage_log().is_empty());
+
+        // 5. Wrong remote version (`node.fver`) -> rejected STRICTLY BEFORE any HTTP storage GET!
+        let mut wrong_ver_node = node.clone();
+        wrong_ver_node.fver += 1;
+        fx.server.clear_storage_log();
+        assert!(hydrate_ordinary_data_pack_member(
+            &req,
+            &wrong_ver_node,
+            path,
+            work.path(),
+            || Ok(())
+        )
+        .is_err());
+        assert!(fx.server.storage_log().is_empty());
+
+        // 6. Catalog owner retires mid-hydration (before post-delivery fence) -> rejected!
+        owner.calls.set(0);
+        owner.retire_after.set(Some(3));
+        assert!(
+            hydrate_ordinary_data_pack_member(&req, &node, path, work.path(), || Ok(())).is_err()
+        );
+        owner.retire_after.set(None);
+        owner.calls.set(0);
+
+        // 7. Same-account ancestor move before hydration -> rejected BEFORE any HTTP storage GET!
+        fx.server
+            .state
+            .lock()
+            .unwrap()
+            .folders
+            .get_mut(&fx.scope.root)
+            .unwrap()
+            .parent_id = fx.foreign_folder_id;
+        fx.server.clear_storage_log();
+        assert!(
+            hydrate_ordinary_data_pack_member(&req, &node, path, work.path(), || Ok(())).is_err()
+        );
+        assert!(fx.server.storage_log().is_empty());
         Ok(())
     }
 }
