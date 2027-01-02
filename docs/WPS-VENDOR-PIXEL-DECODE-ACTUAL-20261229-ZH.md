@@ -1,6 +1,6 @@
 # WPS vendor 缩略图像素解码专项实际验收（2026-12-29，Windows x64）
 
-- 验收源码 cda82d615e855b069406822db14c10cc377fa6af，tree c1a36a94763e70f0fba44b772dd672e00301db3a；直接基于已验收的 Direct S3 资格模型文档 da13c1dbb9bbca5ef48c87d54db91735db5654dd，新增变动仅 src/wps/media.rs、src/wps/media_revision.rs。
+- 验收源码 cda82d615e855b069406822db14c10cc377fa6af，tree c1a36a94763e70f0fba44b772dd672e00301db3a；直接基于已验收的 Direct S3 资格模型文档 da13c1dbb9bbca5ef48c87d54db91735db5654dd，新增变动仅 crates/server/src/wps/media.rs、crates/server/src/wps/media_revision.rs。
 - SDK 公共接口和现有尺寸头部验证不变。Host 在原有受限 vendor blocking fetch 内、请求取消观察后，使用已存在的 PNG/JPEG decoder 进行有界实际像素解码。先检查编码输入非空且不超过 16 MiB、请求边长和 SDK 的 2 倍边长许可、像素数量及格式，decoder 设置宽高与 64 MiB allocation limit，decoder 识别宽高及解码宽高必须与 SDK 观察一致；保留原始编码 bytes，不重编码。
 - 解码拒绝走现有 vendor 错误和允许的本地回退/不可用路径，成功还需既有远端 revision 和本地身份复核。没有额外 provider 请求、新依赖或 SDK 公开协议变化。不扩大 GIF/WebP 的既有行为；不作完整 encoded-file CRC/EOI/尾随数据完整性或其它格式实际解码保证，也不宣称 decoder limit 是整个进程内存的硬上限。
 

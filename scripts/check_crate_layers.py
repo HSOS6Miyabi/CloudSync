@@ -22,17 +22,26 @@ LAYERS = {
     "cloudsync-drives": SDK | {"cloudsync-base"},
     "cloudsync-formats": SDK | {"cloudsync-base"},
     "cloudsync-store": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats"},
-    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store"},
+    "cloudsync-engine": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store"},
+    "cloudsync-wps": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
+    "cloudsync-direct": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
+    "cloudsync-server": SDK | {"cloudsync-base", "cloudsync-formats", "cloudsync-store", "cloudsync-engine", "cloudsync-wps"},
+    "cloudsync-managed": SDK | {"cloudsync-base", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
+    "cloudsync-restic": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
+    "cloudsync-serve": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
+    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine", "cloudsync-wps", "cloudsync-direct", "cloudsync-server", "cloudsync-managed", "cloudsync-restic", "cloudsync-serve"},
 }
+# What only the tests of a crate may name as well.
+TEST_LAYERS = {"cloudsync-managed": {"cloudsync-server"}}
 SEAL = "VerifiedWorkspaceFamilySealed"
 SEAL_TRAIT = "crates/base/src/processor_family.rs"
-SEAL_PROOF = "src/processor_family_gate.rs"
+SEAL_PROOF = "crates/engine/src/processor_family_gate.rs"
 
 
-def dependencies(manifest):
-    """Names of the normal, build and dev dependencies, for every target."""
+def dependencies(manifest, *kinds):
+    """Names of the dependencies of these kinds, for every target."""
     for table in [manifest, *manifest.get("target", {}).values()]:
-        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+        for kind in kinds:
             for name, spec in table.get(kind, {}).items():
                 yield spec.get("package", name) if isinstance(spec, dict) else name
 
@@ -61,7 +70,9 @@ def check_layers(manifests):
         else:
             errors.append((path, f"{name} has no entry in scripts/check_crate_layers.py"))
             continue
-        for used in sorted(set(dependencies(manifest)) & set(local) - allowed):
+        refused = set(dependencies(manifest, "dependencies", "build-dependencies")) - allowed
+        refused |= set(dependencies(manifest, "dev-dependencies")) - allowed - TEST_LAYERS.get(name, set())
+        for used in sorted(refused & set(local)):
             errors.append((path, f"{name} must not depend on {used}"))
         for used in sorted(set(fixtures(manifest))):
             errors.append((path, f"only dev-dependencies may enable the test fixtures of {used}"))

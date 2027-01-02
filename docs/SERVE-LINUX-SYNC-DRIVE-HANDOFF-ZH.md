@@ -1,6 +1,6 @@
 # Linux 上的 CloudSync Serve 同步盘 WebUI 交接与待办
 
-**2026-12-31 进度更新**：已在 Windows 开发环境完成 P0-A/B/C、P1-A/B 的代码实现与隔离验证（`src/serve/sync_drive/`、`src/serve/index.html`、`deploy/systemd/cloudsync-serve.service`、`tests/serve_sync_drive_api.rs`、`tests/serve_sync_drive.cjs`），并完成前后端 `/_cloudsync/sync/v1` JSON 字段对齐；**真实 Linux 主机运行、`systemd` 实装、Linux `io_uring` 实盘执行及 `SIGTERM` 排空仍待在 Linux 环境验收**。接手者先阅读[现有 Serve 使用说明](serve.md)、[共享调度与能力表](TRANSFER-AND-EXPLORER-V9-ZH.md)、[同步问题处理流程](SYNC-ONE-CLICK-RECOVERY-ZH.md)和[新增存储后端](ADDING_A_STORAGE_BACKEND.md)。
+**2026-12-31 进度更新**：已在 Windows 开发环境完成 P0-A/B/C、P1-A/B 的代码实现与隔离验证（`src/serve/sync_drive/`、`crates/serve/src/serve/index.html`、`deploy/systemd/cloudsync-serve.service`、`tests/serve_sync_drive_api.rs`、`tests/serve_sync_drive.cjs`），并完成前后端 `/_cloudsync/sync/v1` JSON 字段对齐；**真实 Linux 主机运行、`systemd` 实装、Linux `io_uring` 实盘执行及 `SIGTERM` 排空仍待在 Linux 环境验收**。接手者先阅读[现有 Serve 使用说明](serve.md)、[共享调度与能力表](TRANSFER-AND-EXPLORER-V9-ZH.md)、[同步问题处理流程](SYNC-ONE-CLICK-RECOVERY-ZH.md)和[新增存储后端](ADDING_A_STORAGE_BACKEND.md)。
 
 ## 目标和第一版边界
 
@@ -19,12 +19,12 @@
 
 | 现有入口 | 已有行为 | 后续改造 |
 |---|---|---|
-| [src/serve/mod.rs](../src/serve/mod.rs) | `Args`、`run`、`dispatch`、`handle`，单监听器、请求并发预算、会话与协议分流 | 保持现有命令兼容。为已配置的工作区增加独立管理路由与状态订阅。管理请求留出可用配额 |
-| [src/serve/index.html](../src/serve/index.html) | 内置列表、画廊、预览、编辑、拖放、分享。`upload(items)` 对文件和片段分别使用顺序循环 | 拆开上传协调器、单文件会话、状态存储、列表和统一问题面板。继续离线内嵌静态资源 |
-| [browser.rs](../src/serve/browser.rs)、[parts.rs](../src/serve/parts.rs) | `POST /api/parts` 和 SQLite 分片记录、回执、显式取消、清理。`/_cloudsync/info` 有容量缓存 | 把会话 ID、进度和最终提交状态绑定到逻辑任务。恢复之前检查文件和片段身份，禁止按文件名复用 |
-| [backend.rs](../src/serve/backend.rs)、[stream.rs](../src/serve/stream.rs)、[native.rs](../src/serve/native.rs) | 后端、流式缓冲、重定向和上游 S3 分片 | `native.rs` 是 S3 直传控制，原生同步服务入口另在 [src/server.rs](../src/server.rs)。不能把原生同步服务和 Serve 当成同一服务 |
-| [preprocess.rs](../src/serve/preprocess.rs) | `list_logical`、`write_logical_file`、`write_split_file` 等逻辑视图及部分读写 | 逐能力暴露读、写、改规则、预览、分块和打包。不能从能读取旧格式推断可安全改写 |
-| [share.rs](../src/serve/share.rs)、[dav.rs](../src/serve/dav.rs)、[s3.rs](../src/serve/s3.rs) | 分享链接和兼容协议 | 保留现有契约。对已启用同步的命名空间，所有写入口必须走同一套版本检查与互斥 |
+| [crates/serve/src/serve/mod.rs](../crates/serve/src/serve/mod.rs) | `Args`、`run`、`dispatch`、`handle`，单监听器、请求并发预算、会话与协议分流 | 保持现有命令兼容。为已配置的工作区增加独立管理路由与状态订阅。管理请求留出可用配额 |
+| [crates/serve/src/serve/index.html](../crates/serve/src/serve/index.html) | 内置列表、画廊、预览、编辑、拖放、分享。`upload(items)` 对文件和片段分别使用顺序循环 | 拆开上传协调器、单文件会话、状态存储、列表和统一问题面板。继续离线内嵌静态资源 |
+| [browser.rs](../crates/serve/src/serve/browser.rs)、[parts.rs](../crates/serve/src/serve/parts.rs) | `POST /api/parts` 和 SQLite 分片记录、回执、显式取消、清理。`/_cloudsync/info` 有容量缓存 | 把会话 ID、进度和最终提交状态绑定到逻辑任务。恢复之前检查文件和片段身份，禁止按文件名复用 |
+| [backend.rs](../crates/serve/src/serve/backend.rs)、[stream.rs](../crates/serve/src/serve/stream.rs)、[native.rs](../crates/serve/src/serve/native.rs) | 后端、流式缓冲、重定向和上游 S3 分片 | `native.rs` 是 S3 直传控制，原生同步服务入口另在 [crates/server/src/server.rs](../crates/server/src/server.rs)。不能把原生同步服务和 Serve 当成同一服务 |
+| [preprocess.rs](../crates/serve/src/serve/preprocess.rs) | `list_logical`、`write_logical_file`、`write_split_file` 等逻辑视图及部分读写 | 逐能力暴露读、写、改规则、预览、分块和打包。不能从能读取旧格式推断可安全改写 |
+| [share.rs](../crates/serve/src/serve/share.rs)、[dav.rs](../crates/serve/src/serve/dav.rs)、[s3.rs](../crates/serve/src/serve/s3.rs) | 分享链接和兼容协议 | 保留现有契约。对已启用同步的命名空间，所有写入口必须走同一套版本检查与互斥 |
 | [src/transfer](../src/transfer)、[crates/base/src/sync_decision.rs](../crates/base/src/sync_decision.rs)、[crates/base/src/exclusions.rs](../crates/base/src/exclusions.rs) | 动态传输上限、独立任务窗口、区间读取、冲突、缺失决策和排除规则 | 抽取与 IPC、窗口和系统通知无关的类型及事件接收接口。Rust 同一份判定供网页、CLI、桌面复用 |
 
 ### 现状与兼容要求

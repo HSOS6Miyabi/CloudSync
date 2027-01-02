@@ -17,7 +17,7 @@
 
 ## 当前实际源与规划
 
-- Windows：现有 crates/base/src/cloud_native.rs 使用 cfg(windows) 选择 crates/base/src/cloud_native_windows.rs；src/cloud_windows.rs 与本机桥接承担现有 CFAPI/Windows Shell 占位、水合、状态和进度等。NTFS 实际本机身份/句柄、ACL、同卷安全移动以及非干扰源占用判断应通过共同平台接口薄接真实本机实现；不复制已有算法。当前 src/cloud.rs façade 的非 Windows provider start/hydrate/revert/unregister 明确 unavailable，部分展示探针仍 no-op/false；shared transfer-io 已有 Windows IOCP/Unix 文件 backend，但 Native replacement/OwnedFinalStage 当前 Windows-only，Linux POSIX 候选未完成 runtime 证明。本轮共同 façade 首批只迁移真实 shell presentation 入口，独立 DPAPI 密钥解析不伪装通用能力。当前具体版本功能与测试范围按各实际回执，不推断每项都已组合通过。
+- Windows：现有 crates/base/src/cloud_native.rs 使用 cfg(windows) 选择 crates/base/src/cloud_native_windows.rs；crates/engine/src/cloud_windows.rs 与本机桥接承担现有 CFAPI/Windows Shell 占位、水合、状态和进度等。NTFS 实际本机身份/句柄、ACL、同卷安全移动以及非干扰源占用判断应通过共同平台接口薄接真实本机实现；不复制已有算法。当前 crates/engine/src/cloud.rs façade 的非 Windows provider start/hydrate/revert/unregister 明确 unavailable，部分展示探针仍 no-op/false；shared transfer-io 已有 Windows IOCP/Unix 文件 backend，但 Native replacement/OwnedFinalStage 当前 Windows-only，Linux POSIX 候选未完成 runtime 证明。本轮共同 façade 首批只迁移真实 shell presentation 入口，独立 DPAPI 密钥解析不伪装通用能力。当前具体版本功能与测试范围按各实际回执，不推断每项都已组合通过。
 - macOS：后续可接系统 File Provider（系统 API、权限及范围、标准占位/同步语义等），共同业务契约保持一致；当前没有证据证明完整 macOS File Provider 本机适配已经实现或验收。不要将 Windows CFAPI、NTFS 语义直接搬到 macOS 或宣称等价。
 - Linux：未来按照实际用户态文件系统/文件占位与本机操作能力接同一平台接口；当前普通文件/Serve/VFS 等实际路径与系统原生占位不是同一能力，不能从普通 POSIX 文件操作推断完整平台 provider 支持。Linux/mac 未实装或未实测的项明确标注；本轮不开发内核模块、驱动或未获授权的系统级功能。
 - 当前非 Windows 的 cfg stub/no-op 等实际代码是兼容入口，不是 proof。替换平台入口时保留已实际验证的旧行为，不能让 Windows 的 no-copy、占用延期、权限和源/目标条件保护退化。新平台未具备对应 capability 的操作明确保留安全状态。

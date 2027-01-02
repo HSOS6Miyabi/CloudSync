@@ -339,7 +339,7 @@ Behaviour:
 - The SDK journals one pending delete before sending it. If confirmation fails, keep the state directory intact. Later calls check for absence without resubmitting, including after a restart. A still-visible target or same-name replacement holds related paths and other remote deletions. Unrelated changes may sync while the call reports an unresolved deletion. A restored local path or changed binding stops reconciliation.
 - Failed actions return an error. Committed baseline changes are immediately visible on the same instance.
 
-CloudSync's desktop agent keeps its own Files-On-Demand sync orchestration (`src/wps/sync.rs`) because it integrates Windows Cloud Filter placeholders, exclusions and pause/detach signals; it calls the SDK's `WpsClient` for every WPS protocol operation. The SDK `Syncer` is the standalone two-way sync API for ordinary local files and other consumers.
+CloudSync's desktop agent keeps its own Files-On-Demand sync orchestration (`crates/wps/src/wps/sync.rs`) because it integrates Windows Cloud Filter placeholders, exclusions and pause/detach signals; it calls the SDK's `WpsClient` for every WPS protocol operation. The SDK `Syncer` is the standalone two-way sync API for ordinary local files and other consumers.
 
 ### NWAFU direct login and automatic re-login
 
@@ -538,7 +538,7 @@ cargo test --test wps_mock
 
 | File | Contents |
 | --- | --- |
-| `src/client.rs` | `WpsClient`, types, upload/download/history/file operations, session renewal |
+| `crates/server/src/client.rs` | `WpsClient`, types, upload/download/history/file operations, session renewal |
 | `src/cookie.rs` | Cookie header merge/rotation helpers |
 | `src/cloudpush.rs` | Native TCP cloudpush Auth probe |
 | `src/ops.rs` | Setup-wizard inspection and connection test |

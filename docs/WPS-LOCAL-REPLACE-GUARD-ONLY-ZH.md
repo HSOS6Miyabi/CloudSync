@@ -4,7 +4,7 @@
 
 ## 版本化 schema
 
-- 仅识别精确的 wps_local_replace_pending_v1 和 wps_local_replace_receipt_v1 两张表。DDL 在 src/wps/local_replace_guard.rs 固定为 guard-only 锚点，尚不是未来写入者的完整数据契约。
+- 仅识别精确的 wps_local_replace_pending_v1 和 wps_local_replace_receipt_v1 两张表。DDL 在 crates/wps/src/wps/local_replace_guard.rs 固定为 guard-only 锚点，尚不是未来写入者的完整数据契约。
 - 两张表及其保留命名空间均无对象时，返回旧有流程；两张精确表均空，也不创建/改变任何数据。
 - 半表、其他版本、未知形状、关联额外索引/触发器、临时同名对象、两表任意一条记录，均拒绝业务操作并保留数据。即使看似成功的 receipt，也尚无法由本版本确认。
 - 有精确表时，额外拒绝 baseline/meta 的触发器及临时 shadow。无保留表的旧库不因本新增检查承担该额外限制。

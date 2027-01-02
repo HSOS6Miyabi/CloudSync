@@ -1,7 +1,7 @@
 # Managed 缩略图准入专项实际验收（2026-12-29，Windows x64）
 
 ## 范围
-源码：7de0d05434d385767a514619f45c2111b7719875（tree 1149ab5006dfb63fe131f4522bc2148886b45b33），直接基于 c892a7442b15332fecf5f926e8eb6212ab07b306（已实际验收的 Direct S3 本地草案及 WPS vendor 准入文档），仅改 src/server.rs、src/wps/media.rs。原有 WPS vendor、普通本地、未挂接服务入口不变。
+源码：7de0d05434d385767a514619f45c2111b7719875（tree 1149ab5006dfb63fe131f4522bc2148886b45b33），直接基于 c892a7442b15332fecf5f926e8eb6212ab07b306（已实际验收的 Direct S3 本地草案及 WPS vendor 准入文档），仅改 crates/server/src/server.rs、crates/server/src/wps/media.rs。原有 WPS vendor、普通本地、未挂接服务入口不变。
 
 - 已挂接 Managed Owner 原读/复核操作由内部互斥锁串行；每次挂接现有独立、由 Server 克隆共享的一个准入配额，无等待队列。
 - 同一次请求持有配额，覆盖 read、当前索引观察、finish；阻塞子阶段额外持有共享配额，HTTP future 被取消后，已启动子阶段自然结束才释放。

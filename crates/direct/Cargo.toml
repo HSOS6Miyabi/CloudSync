@@ -1,0 +1,57 @@
+[package]
+name = "cloudsync-direct"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+publish = false
+
+[features]
+# Fixtures that the tests of the crates above share. Only dev-dependencies may enable it.
+test-fixtures = []
+
+# Direct synchronization with one remote store, and its packed S3 route.
+[dependencies]
+cloudsync-base.workspace = true
+cloudsync-drives.workspace = true
+cloudsync-formats.workspace = true
+cloudsync-store.workspace = true
+cloudsync-engine.workspace = true
+anyhow.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+axum.workspace = true
+blake3.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+fs2.workspace = true
+opendal.workspace = true
+opendal-http-transport-reqwest.workspace = true
+reqwest013.workspace = true
+ssh2.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+wps365-sdk.workspace = true
+cloudsync-transfer-io.workspace = true
+cloudsync-workspace-state.workspace = true
+time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+cloudsync-base = { workspace = true, features = ["test-fixtures"] }
+cloudsync-drives = { workspace = true, features = ["test-fixtures"] }
+cloudsync-formats = { workspace = true, features = ["test-fixtures"] }
+cloudsync-store = { workspace = true, features = ["test-fixtures"] }
+cloudsync-engine = { workspace = true, features = ["test-fixtures"] }

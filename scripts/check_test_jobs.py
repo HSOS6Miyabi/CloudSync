@@ -34,7 +34,7 @@ MANUAL = {
     "not used by the installer jobs, which run windows-machine-installer-smoke.ps1": """
         windows-installer.ps1 windows-shell-registration.ps1 windows-machine-fixture-console-control.ps1""",
 }
-SCRIPT = re.compile(r"(tests|src/serve|sdk/[a-z-]+/tests)/.*\.(ps1|py|cjs|mjs|sh)$")
+SCRIPT = re.compile(r"(tests|crates/serve/src/serve|sdk/[a-z-]+/tests)/.*\.(ps1|py|cjs|mjs|sh)$")
 CALLER = re.compile(r".*\.(ps1|psd1|py|cjs|mjs|sh|yml)$")
 
 

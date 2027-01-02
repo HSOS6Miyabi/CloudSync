@@ -1,4 +1,4 @@
-// Automated verification for src/serve/index.html (P0-C, P1-A, P1-B).
+// Automated verification for crates/serve/src/serve/index.html (P0-C, P1-A, P1-B).
 // Run: node tests/serve_sync_drive.cjs
 'use strict'
 
@@ -33,7 +33,7 @@ const jsSource = scriptMatches[0][1]
 assert.doesNotMatch(jsSource, /(?:^|[^\w.])(?:alert|confirm|prompt)\s*\(/, 'must not use classic alert/confirm/prompt')
 
 // Parse inline JS syntax cleanly.
-const compiled = new vm.Script(jsSource, { filename: 'src/serve/index.html' })
+const compiled = new vm.Script(jsSource, { filename: 'crates/serve/src/serve/index.html' })
 console.log('[OK] static offline hygiene, unique IDs, and vm.Script syntax parse passed')
 
 // ---------------------------------------------------------------------------

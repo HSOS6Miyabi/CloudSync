@@ -122,6 +122,7 @@ PASS。64 MiB 对应入口也要执行以确认两档共用逻辑没有回归，
 |---|---|
 | 是否能编译 | `cargo check --locked --all-targets` |
 | 单个 Rust 用例 | `cargo test --locked --lib <完整名称> -- --exact` |
+| 一个 crate 的单元测试（构建最快） | `cargo test --locked -p cloudsync-wps --lib` |
 | 所有 crate 的单元测试 | `pwsh tests/gated-fixtures.ps1 -Core lib`（Linux 或 macOS） |
 | 所有 crate 的全部目标 | `pwsh tests/gated-fixtures.ps1 -Core all`（Linux 或 macOS） |
 | 单独登记的套件 | `pwsh tests/gated-fixtures.ps1 -Suite usn-off`，加 `-List` 只看名单 |
@@ -132,7 +133,7 @@ PASS。64 MiB 对应入口也要执行以确认两档共用逻辑没有回归，
 | 发布脚本 | `python tests/test_package_release.py`，另有 `test_release_transport.py` 和 `test_release_plan.py` |
 | 验证码识别器 | 安装 `sdk/captcha-yolo/requirements.txt` 后运行 `python sdk/captcha-yolo/tests/test_recognizer.py` |
 | README 中的启动命令 | `python3 tests/readme_start.py target/debug/cloudsync`（Linux 或 macOS） |
-| 网页、WebDAV 与 S3 服务 | 先 `cargo build`，再运行 `node tests/serve.cjs`、`serve_stream.cjs`、`serve_sync_drive.cjs` 和 `node src/serve/blake3.test.cjs`。`serve_ui.cjs` 需要 Chrome |
+| 网页、WebDAV 与 S3 服务 | 先 `cargo build`，再运行 `node tests/serve.cjs`、`serve_stream.cjs`、`serve_sync_drive.cjs` 和 `node crates/serve/src/serve/blake3.test.cjs`。`serve_ui.cjs` 需要 Chrome |
 
 SDK 的转换测试需要 rclone v1.76.1。已知 1.60.1 和 1.71.2 无法通过 zstd 对照。用环境变量 `RCLONE_BIN` 指定路径。
 

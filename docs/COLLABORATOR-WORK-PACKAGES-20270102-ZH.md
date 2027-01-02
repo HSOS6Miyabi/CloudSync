@@ -16,7 +16,7 @@
 | OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | PARTIAL | `0f81c0d1`（Windows x64 源码集成 + `check`/`rustfmt`/`independent_history_tests`/I/O 策略检查通过；Linux/macOS 交叉编译因缺少 `x86_64-linux-gnu-gcc` 受阻，真实 Unix 运行与 512 MiB 实测待对应主机） |
 | OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | PARTIAL | `0f81c0d1`（`unix_native_retirement` 资格门控 + 持久化 `ReplacementJournal` + 512 MiB fixture；真实 Linux/macOS 实测与 Windows `server_single_stage` 测试待后续） |
 | OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | PARTIAL | `4fb88e7d`（源码 + `ISCC.exe` 隔离编译 + 隔离 NTFS/ACL/native file ID fixture 204/204；真实主机交互安装未执行） |
-| OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `src/remote_recycle_flow.rs` 阻塞） |
+| OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `crates/engine/src/remote_recycle_flow.rs` 阻塞） |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | PARTIAL | `e7d20479`（sealed `QualifiedPackGc` + SQLite `PackGcJournal` + 生产级 `local_physical_gc` NTFS/Unix 适配器 + 4 项真实 owned NTFS fixture 测试通过；S3 精确 `VersionId` 永久删除 GC 显式 `HOLD` (`PACK_GC_HOLD`)；Unix 运行时未在 Windows 主机实测） |
 | OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | PARTIAL | `fe2a8587`（Google Drive 受限原生回收站原语 + 共享组合防护 + 4s 防抖 / 3600s SQLite 近期删除轮转 + loopback HTTP 与临时 `state.db` fixture 通过；真实供应商账号资格仍为 HOLD） |
 | OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | PARTIAL | `411f11b5`（有界 as-of 浏览快照缓存 + UI 取消/代次防写入保护 + 真实 NTFS 6,000 项基准通过：首屏中位 `40,843.052 ms`，后续 187 页合计中位 `337.257 ms` / `1.80 ms/page`；WinUI 实机截图与生产异步 observe 端点待 `windows/main.cpp` 稳定及 `OUT-16` 后续跟进） |
@@ -27,7 +27,7 @@
 ## OUT-01A、OUT-01B：Unix Native Server 单阶段无复制
 
 ### 真实问题和实现入口
-上游 `e4d0321210eef8380bfb1dd46065786574e61221` 为恢复非 Windows 上传恢复完整 `publish-<id>` 临时副本；`src/server.rs::prepare_independent_upload_publish` 处需要替换。已有目标替换/删除历史可能在 `crates/base/src/model.rs::apply_inner` 经 `independent_history_copy` 复制旧文件。参考 [Server 单阶段设计](CS-SERVER-SINGLE-STAGE-UPLOAD-DESIGN-ZH.md)、[共享状态库](SERVER-UPLOAD-STATE-DB-V2-ZH.md)、[平台执行层](PLATFORM-EXECUTION-LAYER-ZH.md)。随交接包附五份 test-only 候选（共享 intent、Unix 持有 parent 的 no-clobber rename、actor、wiring R2、fixture），可以直接核验、修改、集成，无需原作者审批。WVM 未安装 WSL；Unix 真实运行请在独立 Linux/macOS 环境，不修改共享机器配置。
+上游 `e4d0321210eef8380bfb1dd46065786574e61221` 为恢复非 Windows 上传恢复完整 `publish-<id>` 临时副本；`crates/server/src/server.rs::prepare_independent_upload_publish` 处需要替换。已有目标替换/删除历史可能在 `crates/base/src/model.rs::apply_inner` 经 `independent_history_copy` 复制旧文件。参考 [Server 单阶段设计](CS-SERVER-SINGLE-STAGE-UPLOAD-DESIGN-ZH.md)、[共享状态库](SERVER-UPLOAD-STATE-DB-V2-ZH.md)、[平台执行层](PLATFORM-EXECUTION-LAYER-ZH.md)。随交接包附五份 test-only 候选（共享 intent、Unix 持有 parent 的 no-clobber rename、actor、wiring R2、fixture），可以直接核验、修改、集成，无需原作者审批。WVM 未安装 WSL；Unix 真实运行请在独立 Linux/macOS 环境，不修改共享机器配置。
 
 ### OUT-01A 完整交付
 - Linux 通过支持的 no-clobber 原生重命名、macOS 通过对应系统原语，从接收阶段的同卷 owned inode 原子发布到缺失目标；持有目录与对象身份、校验路径范围、持久化 intent、同步文件和父目录、完成和恢复只允许精确对象。不要给不存在的能力伪造 fallback。
@@ -52,7 +52,7 @@
 ## OUT-03：WPS 普通数据 Packing 接入共享层
 
 ### 已核实的当前缺口
-`src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
+`crates/wps/src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`crates/managed/src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`crates/wps/src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`crates/wps/src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
 
 ### 交付与验收
 - 抽取普通 Data 路径在公共 PackStore 中的目录索引、成员 range 读取/更新/删除、版本发布和生命周期。WPS 驱动仅负责真实 selected folder/account、authenticated head/manifest/object binding、严格 range 206/长度/B3、不可变对象传输原语；Data 成员读取可复用 `immutable_pack.rs::read_bound_data_record`、参考 `managed_packed_catalog_successor.rs::read_selected_packed_data`，不要使用 Preview reader。不下载整 pack 读取一个成员，不制作整源二次副本。
@@ -63,7 +63,7 @@
 ## OUT-04：公共物理 Pack GC
 
 ### 当前真实边界
-`crates/formats/src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`crates/formats/src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
+`crates/formats/src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`crates/direct/src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`crates/formats/src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
 
 ### 交付与验收
 - 选择 Local 或确有条件操作的 S3 首个资格后端。现有 immutable_pack.rs 中 Local PackStore 是测试模块而非生产；可参考 Windows 真实 ordinary primitive `remote_history_transport/local.rs::purge_version` 与 `common_native_permanent_leaf_stale_refuses_unrelated_survives`，S3 才间接需实际 versioning/exact-version permanent delete 或可证的无版本条件，通用层维护 authenticated exact head/version/CAS、live/history/trash/retained/unknown 完整闭包、精确 owned permanent delete authorization、durable intent 和正向 absence 回读；未证明 provider 原语的能力 HOLD。不能以 S3 delete marker、普通 remove、account delete 或元数据不见冒充永久删除。
@@ -73,7 +73,7 @@
 ## OUT-05：原生供应商回收站及历史/前处理组合
 
 ### 当前真实边界与入口
-公共 `src/remote_recycle_transport.rs::RecycleTransport`、`remote_recycle_flow.rs`；已有本地组恢复和本地真实 inode 实测。Google Drive `crates/drives/src/google_drive/trash_observation.rs:29` 有 selected native prior-id parent metadata；`src/drive_owner_policy.rs:32/39` 仅能力广告，尚非完整 native transaction。OD deletedFacet、WPS `src/wps/recycle.rs:6` 的实际约束不能拿来授权 restore/purge。参考 [公共回收站](REMOTE-RECYCLE-PROCESSOR-ZH.md)、[历史](REMOTE-HISTORY-PROCESSOR-ZH.md)、[组合验收](PROCESSOR-INTERACTION-ACCEPTANCE-ZH.md)。
+公共 `crates/engine/src/remote_recycle_transport.rs::RecycleTransport`、`remote_recycle_flow.rs`；已有本地组恢复和本地真实 inode 实测。Google Drive `crates/drives/src/google_drive/trash_observation.rs:29` 有 selected native prior-id parent metadata；`src/drive_owner_policy.rs:32/39` 仅能力广告，尚非完整 native transaction。OD deletedFacet、WPS `crates/wps/src/wps/recycle.rs:6` 的实际约束不能拿来授权 restore/purge。参考 [公共回收站](REMOTE-RECYCLE-PROCESSOR-ZH.md)、[历史](REMOTE-HISTORY-PROCESSOR-ZH.md)、[组合验收](PROCESSOR-INTERACTION-ACCEPTANCE-ZH.md)。
 
 ### 完整交付
 - 同一公共面板和路由实现有证据的 native or CS-own 选择、浏览、预览、还原、永久删除/清空（限定 workspace scope）；原生能力不足时仍能选择 CS own，不能冒称 provider 执行了不支持的操作。
@@ -84,7 +84,7 @@
 ## OUT-06：大目录历史/回收浏览的真 UI 与性能闭合
 
 ### 真实基线
-本地 6000 项历史实测初次页约 43s，逐页重复约 40s，主要成本为完整 scope census；纯 bounded metadata snapshot 0d19748f 实测 6000/188 页约 418ms（元数据遍历部分，非真 NTFS 初次打开或 UI）。不把纯测试结果当作真用户端速度。真实 Packed 分页对比小幅改善，不能宣称巨大真实提速。入口 `src/remote_history_transport/local_history_page_scale_fixture.rs`、`crates/base/src/snapshot_policy.rs`、`windows/ordinary_history_page_ui.h`、`ordinary_history_page_controls.h`、`processor_history_panel.h`、`recycle_settings_page.h`。
+本地 6000 项历史实测初次页约 43s，逐页重复约 40s，主要成本为完整 scope census；纯 bounded metadata snapshot 0d19748f 实测 6000/188 页约 418ms（元数据遍历部分，非真 NTFS 初次打开或 UI）。不把纯测试结果当作真用户端速度。真实 Packed 分页对比小幅改善，不能宣称巨大真实提速。入口 `crates/engine/src/remote_history_transport/local_history_page_scale_fixture.rs`、`crates/base/src/snapshot_policy.rs`、`windows/ordinary_history_page_ui.h`、`ordinary_history_page_controls.h`、`processor_history_panel.h`、`recycle_settings_page.h`。
 
 ### 交付与验收
 - 公共有界 as-of metadata snapshot，owner/workspace/scope/epoch、cursor digest/TTL 与分页绑定，首轮只做确实必要的范围读取，后续页不重复 sweep；限制内存行数、释放或失效旧快照，超界使用明确有界退化方案。页面异步/可取消；切换工作区、刷新、快速调页或关闭 UI 后不得对旧窗口写入结果。禁止页面显示导致 payload 水合、后台同步路径额外读写。
@@ -147,7 +147,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
     - `crates/base/src/storage_transforms.rs`：将仅测试使用的 `DriveWireHashes::LegacyBoth`、`UploadWire::with_drive_hashes`、`UploadWire::verify_drive_hashes` 门控在 `#[cfg(test)]` 下；新增 `out07_cloudsync_transform_combo_matrix_and_restic_separation` 与 `out07_cold_512mib_raw_and_transformed_streaming_evidence`。
   - 审计通过（无需本次修改）：
     - `crates/drives/src/google_drive/sync.rs`：保留下载后独立读回；后续可清理候选项记于 `google_drive/index.rs:recover_apply`。
-    - `src/wps/sync.rs`：`rebind_detached_copies` 的 SHA-1 严格门控于缺乏真实内容证明的分离占位符。
+    - `crates/wps/src/wps/sync.rs`：`rebind_detached_copies` 的 SHA-1 严格门控于缺乏真实内容证明的分离占位符。
     - 基线普查确认 `src/`、`crates/base/src/`、`crates/drives/src/` 下 `XXH3` 命中为 0。
   - 512 MiB 冷文件流式证据：native file ID `50a529f8:b0000000cedef`，大小 `536,870,912` 字节，内容 BLAKE3 `70004b53a0422935698e632390ecd4771760bb9acf946a9460d1ae2d1f8f304e`，全程保持并发外部只读句柄及父目录句柄打开；raw 路径 `raw_stage_files=0`，wall `1133.18 ms` / CPU `953.125 ms`；`zstd+crypt` 路径 `tx_wire_len=52,407` B、`tx_wire_blake3=38b3cf80ce87853d3424df7f1904abfade9bfa589ac06a61c1d1a7b893794014`、`tx_stage_files=0`，wall `24202.02 ms` / CPU `23203.125 ms`，解码后 BLAKE3 与长度精确匹配。
   - 分驱动状态矩阵：
@@ -164,18 +164,18 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1；无 WSL、无 `x86_64-linux-gnu-gcc`、无 macOS 运行时）
 - 涉及文件（与 OUT-01B 同次提交，共 8 个文件）：
   - `crates/base/src/rename.rs`：新增 `rename_no_replace_at` 原语
-  - `src/owned_removal.rs`：委托至公共无覆盖重命名原语
-  - `src/server_single_stage_intent.rs`：共享持久化 intent
-  - `src/server_single_stage_unix.rs`：Unix actor（持有父目录 dirfd + `O_NOFOLLOW` + 精确 `(dev, ino)` + `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` + `sync_all` + 发布后读回租约）
-  - `src/server_single_stage.rs`、`src/index.rs`、`src/server.rs`：生产路径接入与 512 MiB 及故障/竞态 fixture
+  - `crates/engine/src/owned_removal.rs`：委托至公共无覆盖重命名原语
+  - `crates/engine/src/server_single_stage_intent.rs`：共享持久化 intent
+  - `crates/engine/src/server_single_stage_unix.rs`：Unix actor（持有父目录 dirfd + `O_NOFOLLOW` + 精确 `(dev, ino)` + `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` + `sync_all` + 发布后读回租约）
+  - `crates/engine/src/server_single_stage.rs`、`crates/engine/src/index.rs`、`crates/server/src/server.rs`：生产路径接入与 512 MiB 及故障/竞态 fixture
 - 运行过的确切命令、自然退出码、实际测试数量与通过数：
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
   - `rustfmt --edition 2021 --emit stdout <file>`（全部 8 个文件）→ exit `0`（仅语法解析）
   - `cargo test --locked --target-dir target/seat2-win -p cloudsync-base --lib -- independent_history_tests` → exit `0`（`5 passed; 0 failed`）
   - `cargo check --locked --target-dir target/seat2-win --lib` → exit `0`
   - `cargo check --target x86_64-unknown-linux-gnu ...` → exit `1`（`libsqlite3-sys v0.30.1` 报错 `failed to find tool "x86_64-linux-gnu-gcc"` — 主机工具链阻塞，非 Rust 代码错误）
-  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
-- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `src/remote_recycle_flow.rs` 编译恢复后补跑。
+  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`crates/direct/src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `crates/engine/src/remote_recycle_flow.rs` 编译恢复后补跑。
 
 ### OUT-01B 完成记录
 - ID / status / date / 开发者（可选）：`OUT-01B` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
@@ -183,37 +183,37 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1；无 WSL、无 `x86_64-linux-gnu-gcc`、无 macOS 运行时）
 - 涉及文件（与 OUT-01A 同次提交，共 8 个文件）：
   - `crates/base/src/model.rs`：新增 `unix_native_retirement` 类型化资格门控，在 `OrdinarySharedUid` 与 `NoAtomicTargetIdentityCas` 条件下显式拒绝复制 fallback
-  - `src/server_single_stage.rs` / `src/server_single_stage_intent.rs` / `src/server_single_stage_unix.rs` / `src/index.rs` / `src/server.rs`：持久化 `ReplacementJournal` 分阶段原位覆盖/删除/历史状态机及 512 MiB fixture
-  - `crates/base/src/rename.rs` / `src/owned_removal.rs`：底层共享重命名与移除原语支撑
+  - `crates/engine/src/server_single_stage.rs` / `crates/engine/src/server_single_stage_intent.rs` / `crates/engine/src/server_single_stage_unix.rs` / `crates/engine/src/index.rs` / `crates/server/src/server.rs`：持久化 `ReplacementJournal` 分阶段原位覆盖/删除/历史状态机及 512 MiB fixture
+  - `crates/base/src/rename.rs` / `crates/engine/src/owned_removal.rs`：底层共享重命名与移除原语支撑
 - 运行过的确切命令、自然退出码、实际测试数量与通过数：
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
   - `rustfmt --edition 2021 --emit stdout <file>`（全部 8 个文件）→ exit `0`（仅语法解析）
   - `cargo test --locked --target-dir target/seat2-win -p cloudsync-base --lib -- independent_history_tests` → exit `0`（`5 passed; 0 failed`）
   - `cargo check --locked --target-dir target/seat2-win --lib` → exit `0`
   - `cargo check --target x86_64-unknown-linux-gnu ...` → exit `1`（`failed to find tool "x86_64-linux-gnu-gcc"` in `libsqlite3-sys v0.30.1` — 主机工具链阻塞，非 Rust 代码错误）
-  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
-- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `src/remote_recycle_flow.rs` 编译恢复后补跑。
+  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`crates/direct/src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `crates/engine/src/remote_recycle_flow.rs` 编译恢复后补跑。
 
 ### OUT-03 完成记录
 - ID / status / date / 开发者（可选）：`OUT-03` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`3daeec22` — `feat(wps): wire ordinary data packing into shared PackStore with read/hydrate gating (OUT-03) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 loopback HTTP/protocol fixture（含 544 MiB 双客户端语料测试，**非**真实 WPS 账户）
 - 涉及文件（精确 4 个文件）：
-  - `src/wps/remote_data_pack.rs`（新增）：`WpsOrdinaryDataPackStore` 实现共享 `immutable_pack::PackStore`，严格限定 `Domain::Data` 并拒绝 `Domain::Preview`；通过 `append_only_heads` 执行两轮鉴权头普查；通过 `read_bound_data_record` / `read_selected_packed_data` 执行严格 HTTP 206 `<= 4 MiB` Range 读取，零整包下载、零二次整源复制；复用共享 `WorkspaceTransforms` + `DataPackKeySuite`；含 5 项 loopback 测试（含 544 MiB 2-client 语料）。
-  - `src/wps/mod.rs`：声明并导出 `remote_data_pack` 模块。
-  - `src/wps/sync/transfers.rs`：普通 Data pack 读取/水合分派及 writer HOLD 防护。
-  - `src/managed_processor_policy_control.rs`：如实暴露 `ordinary_data_pack` 读/水合与 writer/GC HOLD 能力元数据（`pack_experimental: true`、`processor_mask: 3`、Split 仅全局）。
+  - `crates/wps/src/wps/remote_data_pack.rs`（新增）：`WpsOrdinaryDataPackStore` 实现共享 `immutable_pack::PackStore`，严格限定 `Domain::Data` 并拒绝 `Domain::Preview`；通过 `append_only_heads` 执行两轮鉴权头普查；通过 `read_bound_data_record` / `read_selected_packed_data` 执行严格 HTTP 206 `<= 4 MiB` Range 读取，零整包下载、零二次整源复制；复用共享 `WorkspaceTransforms` + `DataPackKeySuite`；含 5 项 loopback 测试（含 544 MiB 2-client 语料）。
+  - `crates/wps/src/wps/mod.rs`：声明并导出 `remote_data_pack` 模块。
+  - `crates/wps/src/wps/sync/transfers.rs`：普通 Data pack 读取/水合分派及 writer HOLD 防护。
+  - `crates/managed/src/managed_processor_policy_control.rs`：如实暴露 `ordinary_data_pack` 读/水合与 writer/GC HOLD 能力元数据（`pack_experimental: true`、`processor_mask: 3`、Split 仅全局）。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数：
   - `cargo cached-build --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03` → exit `0`（4 个所属文件 0 错误）
-  - `cargo cached-test --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03 -- remote_data_pack` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；4 个所属文件 0 错误）
-- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — WPS OpenAPI v5 缺乏已证明的原子 conditional move / CAS，因此 writer 与 GC 保持显式禁用 / HOLD；`--lib` loopback 测试（含 544 MiB 2-client 语料）待 `src/remote_recycle_flow.rs` 编译恢复后补跑；真实隔离 WPS 账户资格验证仍为 HOLD。
+  - `cargo cached-test --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03 -- remote_data_pack` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；4 个所属文件 0 错误）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — WPS OpenAPI v5 缺乏已证明的原子 conditional move / CAS，因此 writer 与 GC 保持显式禁用 / HOLD；`--lib` loopback 测试（含 544 MiB 2-client 语料）待 `crates/engine/src/remote_recycle_flow.rs` 编译恢复后补跑；真实隔离 WPS 账户资格验证仍为 HOLD。
 
 ### OUT-05 完成记录
 - ID / status / date / 开发者（可选）：`OUT-05` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`fe2a8587` — `feat(recycle): add scoped Google Drive native trash primitives and shared combo guards (OUT-05) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；隔离本机 loopback HTTP mock server + 临时 SQLite `state.db` fixture（**非**真实云供应商账号）
 - 涉及文件（精确 6 个文件）：
-  - `src/remote_recycle_transport.rs` / `src/remote_recycle_flow.rs` / `src/drive_owner_policy.rs` / `src/wps/recycle.rs` / `crates/drives/src/google_drive/trash_observation.rs` / `crates/drives/src/google_drive/mod.rs`
+  - `crates/engine/src/remote_recycle_transport.rs` / `crates/engine/src/remote_recycle_flow.rs` / `src/drive_owner_policy.rs` / `crates/wps/src/wps/recycle.rs` / `crates/drives/src/google_drive/trash_observation.rs` / `crates/drives/src/google_drive/mod.rs`
   - 主要改动：`forbid_account_wide_empty_trash_locator`、`RecycleCombinationPolicy`、`HistoryPruneContract` + `prune_old_history_versions_one_click`、`PackedReferenceClosure`、4s 可调快速防抖（所有路由 Tier 1）+ 3600s SQLite 近期删除查找/轮转（仅限 `CS-own + history ON`）、受限 Google Drive 原生回收站 list/restore/permanent-delete（含 `If-Match` + 反向祖先链回读 + 404 不存在证明 + Workspace A/B 隔离 fixture）、WPS 企业列表 purge 拒绝、OneDrive `DeletedFacetOnly` 审计、`drive_owner_policy` 只读门控及 observe JSON 契约字段（`native_recycle_observation_mode`、`native_recycle_write_qualified`、`account_wide_empty_trash_forbidden`、`selected_scope_native_trash_observe_available`、`deleted_facet_only_not_restorable_proof`、`packed_management_disposition`）。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（全部隔离 `target/seat5-out05`）：
   - `cargo test --locked -p cloudsync-drives --target-dir target/seat5-out05 -- trash` → exit `0`（`7 passed; 0 failed`）
@@ -232,7 +232,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - 涉及文件（精确 3 个文件）：
   - `crates/formats/src/immutable_pack.rs`：sealed `QualifiedPackGc` 结构体（要求 5 项类型化见证）。
   - `crates/formats/src/pack_reference_lifecycle.rs`：`state.db` 中的 SQLite `PackGcJournal`、`execute_qualified_whole_pack_gc`、生产级 `local_physical_gc` NTFS/Unix 适配器、4 项真实 NTFS fixture 测试。
-  - `src/direct_s3_route_runtime.rs`：保持 `require_pack_gc_authority(None)?` HELD，并记录 5 项缺失的 S3 原语。
+  - `crates/direct/src/direct_s3_route_runtime.rs`：保持 `require_pack_gc_authority(None)?` HELD，并记录 5 项缺失的 S3 原语。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat4-out04`）：
   - `cargo check --locked --lib --features webdav-http3 --target-dir target/seat4-out04` → exit `0`
   - `immutable_pack::reference_lifecycle --nocapture` → exit `0`（`9 passed; 0 failed`，含全部 4 项真实 NTFS fixture 测试 + 5 项既有 reference lifecycle 测试）
@@ -247,8 +247,8 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Intel Xeon Platinum 8160T 92 logical CPUs / 2 groups × 46T，384 GiB RAM，Windows Server 2025 Datacenter 10.0.26100）；真实 owned NTFS 6,000 文件 fixture 基准测试 + MSVC C++20 头文件检查
 - 涉及文件（精确 7 个文件）：
   - `crates/base/src/snapshot_policy.rs`
-  - `src/owner_control_ipc.rs`
-  - `src/remote_history_transport/local_history_page_scale_fixture.rs`
+  - `crates/engine/src/owner_control_ipc.rs`
+  - `crates/engine/src/remote_history_transport/local_history_page_scale_fixture.rs`
   - `windows/ordinary_history_page_ui.h`
   - `windows/ordinary_history_page_controls.h`
   - `windows/processor_history_panel.h`
@@ -278,7 +278,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 synthetic UI 32/32；`0c4aad3c` / `81f9bf7e` authority 3/3 + C++ 1/1；`e19d8c56` 新注册 ordinary owner 第一阶段 15/15；`b5c03ed6` 公共原子策略/回执 6/6、`d9dc0276` 原生 catalog 7/7、`0d4ce239` 重连 9/9；`a177cc80` 真实 Release synthetic GUI 52 及契约 21；`23858def` genuine owned S3 loopback 产品路径 7/7（Observe/Preview 零写、false confirm 无变化、明确确认 phase 2、token replay HOLD、重新打开 route、catalog 缺失不重建）。不代表真实供应商/实际用户工作区或完整端到端实际 GUI 与后端合并验证。 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb` 既有 512 MiB torn crypt 和官方 `rclone v1.76.1` 互读；`eefb2b7c` `P5_02`/`P5_04` 两项实际通过（257 parts/断点 HOLD/零暂存）；`403937a4` / `8cd9645e` P6 S3-only 实际通过（Moto/rclone loopback 409 wire events、条件写/严格范围/412/6 故障、禁止 raw/preview PUT 0）；`de9da497` / `e201a3a2` `P5_06` 独立 OpenList RAW/Crypt 真实双向 5/5（3 Go + 2 Rust），旧 reader 失败保留并修正，133 物理文件身份和哈希前后完全一致、零 extra stage。四项先前缺失本地范围已验收，完整 P6 非 S3 矩阵及 SFTP/真实供应商仍未执行。 |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；2027-01-02 已补官方 Go Restic 0.20.0 兼容实测与稳定旧仓只读 proof；最新 integrated `52326689` 注册 ID 升级测试 3/3 实测通过；实际旧注册 WinUI 最终回调仍 `HOLD`（见下方追加凭据））；同级 `0652ecb5` 增加已存在 Restic 仓库链接路径处理和 Unix 测试源码（实际 Unix 未验），`cbefb5db` 旧注册 GUI 开发 fixture 编译通过但无安全独立交互账户，运行仍 `HOLD`。 |
-| OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
+| OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `crates/wps/src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
 | OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | DONE | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`target/verify-lib-sweep` 补跑：`retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` `1/1` (`0.17s`)、`real_owned_go_vfs_random_transform_512m_no_helper_spool` `--ignored --nocapture` (`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`, Go 1.27.5) `1/1` (`TestOwnedMountBridgeReal 22.50s`, total `41.30s`)） |
 
 ### OUT-08：公共 Direct S3 active owner、注册目录/catalog
@@ -423,9 +423,9 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `crates/base/src/storage_transforms.rs`
   - `sdk/rust/src/transform.rs`
   - `sdk/rust/src/transform_policy.rs`
-  - `src/local_ingress_journal.rs`
-  - `src/vfs_mount/owned_write.rs`
-  - `src/vfs_mount/bridge.rs`
+  - `crates/engine/src/local_ingress_journal.rs`
+  - `crates/serve/src/vfs_mount/owned_write.rs`
+  - `crates/serve/src/vfs_mount/bridge.rs`
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat11-out13` & `target/verify-lib-sweep`）：
   - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key` → exit `0`（`1 passed; 0 failed`）
   - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- storage_transforms` → exit `0`（`23 passed; 0 failed; 1 ignored`）
@@ -440,27 +440,27 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - ID / status / date / 开发者（可选）：`OUT-12` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`27609856` — `feat(server): reuse held replacement receipt and harden Unix post-rename recovery (OUT-12) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（无 WSL/Linux/macOS）
-- 涉及文件（精确 5 个文件，`227 → 228r2 → 229 → 245`，保留 `0f81c0d1` Unix `ServerCreateV2` 扩宽；修复 2 处候选编译错误：`src/index.rs:1057` `E0599` 与 `src/server_replacement_stage.rs:404` `E0382`）：
+- 涉及文件（精确 5 个文件，`227 → 228r2 → 229 → 245`，保留 `0f81c0d1` Unix `ServerCreateV2` 扩宽；修复 2 处候选编译错误：`crates/engine/src/index.rs:1057` `E0599` 与 `crates/engine/src/server_replacement_stage.rs:404` `E0382`）：
   - `crates/base/src/native_replacement.rs`
-  - `src/index.rs`
-  - `src/server.rs`
-  - `src/server_replacement_stage.rs`
-  - `src/server_single_stage_unix.rs`
+  - `crates/engine/src/index.rs`
+  - `crates/server/src/server.rs`
+  - `crates/engine/src/server_replacement_stage.rs`
+  - `crates/engine/src/server_single_stage_unix.rs`
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat10-out12`）：
   - `cargo test --locked --target-dir target/seat10-out12 -p cloudsync-base --lib -- native_replacement` → exit `0`（`7 passed; 0 failed`）
   - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib` → exit `0`（full `cloudsync` lib 0 错误）
-  - `rustfmt --edition 2021 --emit stdout src/server_single_stage_unix.rs > $null` → exit `0`
+  - `rustfmt --edition 2021 --emit stdout crates/engine/src/server_single_stage_unix.rs > $null` → exit `0`
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
-  - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib --tests` → exit `101`（全部 5 个所属文件 0 错误；仅受 1 处同级席位测试行 `src/wps/remote_preview_pack.rs:1647` 阻塞）
-- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — root `server_replacement` 单元测试执行已排队，待 `src/wps/remote_preview_pack.rs:1647` 清除后补跑；`245` Unix post-rename 恢复实机运行及 modes `3..=5` 仍为 `HOLD`，待真实 Linux/macOS 主机验收。
+  - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib --tests` → exit `101`（全部 5 个所属文件 0 错误；仅受 1 处同级席位测试行 `crates/wps/src/wps/remote_preview_pack.rs:1647` 阻塞）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — root `server_replacement` 单元测试执行已排队，待 `crates/wps/src/wps/remote_preview_pack.rs:1647` 清除后补跑；`245` Unix post-rename 恢复实机运行及 modes `3..=5` 仍为 `HOLD`，待真实 Linux/macOS 主机验收。
 
 ### OUT-15A 完成记录
 - ID / status / date / 开发者（可选）：`OUT-15A`（`OUT-15` 子项） / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`847230722317890826f8eb985d42276b5fba9550`（`84723072`）— `feat(recycle): enforce single-use RecycleMutationPermit and durable unknown-commit fence (OUT-15A) [skip ci]`（已合并并推送主线，2027-01-02 16:44 核实）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；本地单元测试 + 隔离临时 SQLite `state.db` fixture（**非**真实云存储供应商账户）
 - 涉及文件（精确 2 个文件，保留 Dot 的 `b858b795`）：
-  - `src/remote_recycle_transport.rs`（`+758/-40`）
-  - `src/remote_recycle_flow.rs`（`+996/-27`）
+  - `crates/engine/src/remote_recycle_transport.rs`（`+758/-40`）
+  - `crates/engine/src/remote_recycle_flow.rs`（`+996/-27`）
   - 主要改动：opaque、不可克隆、单次消费 `RecycleMutationPermit`；`VerifiedRecycleOwnerContext`；`AuthenticatedNativeTrashCensus`（拒绝 `DeletedFacetOnly`）；`ConditionalObjectPrecondition`（强单 ETag，leaf-only）；`IrreversiblePurgeApproval`；`preflight_recycle_mutation_batch`；SQLite `remote_recycle_mutation_fence` v1 表（`ArmedUnknown` / `ConfirmedSettled` / `ReconciledHeld`）；`PackedReferenceClosure` 与策略切换原 origin 保留语义。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat14-out15a`）：
   - `cargo check -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat14-out15a` → exit `0`
@@ -487,9 +487,9 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - ID / status / date / 开发者（可选）：`OUT-14` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`b7c4000f` — `feat(wps): wire production DataPack caller, full ancestor fence, scrypt KDF, and durable state.db anchor (OUT-14) [skip ci]`（合并上游 `3fedd55a` 形成 `ea30ca39`，`19fdf60b` 的阻塞 socket 修正保留单份无重复）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 IPv4 `127.0.0.1` loopback HTTP/protocol fixture（含 544 MiB 2-client 语料测试，**非**真实 WPS 账户）
-- 涉及文件（精确 2 个文件；`src/managed_processor_policy_control.rs` 未改动，保留 Dot 的 `e33d8c5c`）：
-  - `src/wps/remote_data_pack.rs`
-  - `src/wps/sync/transfers.rs`
+- 涉及文件（精确 2 个文件；`crates/managed/src/managed_processor_policy_control.rs` 未改动，保留 Dot 的 `e33d8c5c`）：
+  - `crates/wps/src/wps/remote_data_pack.rs`
+  - `crates/wps/src/wps/sync/transfers.rs`
   - 主要改动：range 读取及最终交付前后的完整祖先链校验；接入真实生产普通 WPS sync/hydrate 调用方并绑定 catalog/node/path/entry/version/native target；`RcloneCrypt` scrypt KDF + 域分离 keyed BLAKE3（`scrypt-datapack-v2`）；共享 `state.db` 中的持久化 `WpsDataPackAnchorStore`（区分 `InitialRegistration` 与 `RequireExisting`，无 `None` 绕过）；类型化收据复用 + 交付后独立磁盘/inode 回读；writer 与 GC 严格保持 `HOLD`。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat13-out14`，`-j 128 --locked`）：
   - `cargo check -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14` → exit `0`
@@ -503,7 +503,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - main 提交 SHA（多段可列）：`70cf0e24` — `feat(wps): add remote preview publication loopback fixture and remove duplicate staging digest (OUT-17B) [skip ci]`（已合并并推送主线，2027-01-02 16:44 核实）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 `127.0.0.1` HTTP/protocol loopback fixture（**非**真实 WPS 账户）
 - 涉及文件（精确 1 个文件）：
-  - `src/wps/remote_preview_pack.rs`（`+2395/-132`）
+  - `crates/wps/src/wps/remote_preview_pack.rs`（`+2395/-132`）
   - 主要改动：精确 owner 绑定与完整文件夹祖先链校验；`upload_owned_raw_bytes_b3_observed` 严格提交核验（分离 64-hex BLAKE3 与 40-hex `fsha` SHA-1）；消除重复 pack staging 摘要遍历；新增 `StorageApprovalMode`；新增 3 项端到端 loopback 测试，覆盖 Gen1→Gen2 冷严格 HTTP 206 回读、未知/丢失提交 HOLD（零重放）、异主/异对象/祖先移动/双 tip/回读损坏拒绝。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat17-out17b`，`-j 128 --locked`）：
   - `cargo check -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat17-out17b` → exit `0`
@@ -515,7 +515,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - main 提交 SHA（多段可列）：`60263932` — `test(wps): add live-worker OP11 named-pipe fixture and checksumless create_update audit (OUT-17A) [skip ci]`（已合并并推送主线，2027-01-02 16:44 核实）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 live-worker loopback fixture，经真实 Windows Named Pipe 执行 `OP_OWNER_POLICY_EDIT` / OP11（**非**真实 WPS 账户）
 - 涉及文件（精确 1 个文件，保留 Dot 的 `f2fe131a`）：
-  - `src/wps/sync.rs`（`+1916`）
+  - `crates/wps/src/wps/sync.rs`（`+1916`）
   - 主要改动：新增 `out17a_live_owner_op11_toggle_cas_guards_restart_and_zero_extra_file_http`、`out17a_op11_refuses_nonregistered_standalone_seed_and_restore_workspaces` 及 `out17a_checksumless_create_update_same_content_strict_denied_and_synthetic_capable_audit`（覆盖 `StrictDenied` 与 `SyntheticCapableMockOnly`）。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat16-out17a`，`-j 128 --locked`）：
   - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat16-out17a -- wps::sync::out17a_ wps::sync::checksum_preference_scope_refuses_foreign_account_or_stale_roots --nocapture` → exit `0`（`4 passed; 0 failed; 0 ignored`，`6.17s`）
@@ -541,11 +541,11 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有本地标准（`restic_sha256`）与私有（`native_blake3`）仓库，经原生 `rustic_core` 与构建出的 `cloudsync.exe` 实测（主机未安装外部 Go `restic.exe`）
 - 涉及文件（精确 7 个文件，`242 → 247` + 边界升级测试）：
   - `src/main.rs`
-  - `src/processor_family_gate.rs`
+  - `crates/engine/src/processor_family_gate.rs`
   - `crates/store/src/remote_store.rs`
-  - `src/restic.rs`
-  - `src/restic_backup_profile.rs`
-  - `src/restic_workspace.rs`
+  - `crates/restic/src/restic.rs`
+  - `crates/restic/src/restic_backup_profile.rs`
+  - `crates/restic/src/restic_workspace.rs`
   - `windows/main.cpp`
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat9-out11`，`-j 128 --locked`）：
   - `cargo check -j 128 --locked --target-dir target/seat9-out11 --bin cloudsync` → exit `0`
@@ -581,7 +581,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `crates/base/src/snapshot_policy.rs`
   - `crates/base/src/remote_history.rs`
   - `crates/base/src/remote_recycle.rs`
-  - `src/owner_control_ipc.rs`
+  - `crates/engine/src/owner_control_ipc.rs`
   - `windows/ordinary_history_page_ui.h`
   - `windows/ordinary_history_page_controls.h`
   - `windows/processor_history_panel.h`
@@ -601,15 +601,15 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；mock/synthetic/local Windows NTFS fixtures（**非**真实 S3 生产账户）
 - 涉及文件（精确 10 个文件；应用 `08-owner/07..22` Fresh16，跳过已在 `086ceebc` 入主的 F6 `01..06`；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10` 及 `OUT-12` `finish_server_replacement`）：
   - `crates/base/src/processor_policy.rs`
-  - `src/direct.rs`
-  - `src/direct_s3_maintenance_tests.rs`
-  - `src/direct_s3_route_cli.rs`
-  - `src/direct_s3_route_runtime.rs`
-  - `src/direct_selection.rs`
-  - `src/external_config_edit.rs`
-  - `src/external_config_edit_native.rs`
-  - `src/index.rs`
-  - `src/workspace_policy_state.rs`
+  - `crates/direct/src/direct.rs`
+  - `crates/direct/src/direct_s3_maintenance_tests.rs`
+  - `crates/direct/src/direct_s3_route_cli.rs`
+  - `crates/direct/src/direct_s3_route_runtime.rs`
+  - `crates/engine/src/direct_selection.rs`
+  - `crates/engine/src/external_config_edit.rs`
+  - `crates/engine/src/external_config_edit_native.rs`
+  - `crates/engine/src/index.rs`
+  - `crates/engine/src/workspace_policy_state.rs`
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat23-out08`，`-j 128`）：
   - `cargo check -j 128 --locked -p cloudsync --lib --tests` → exit `0`
   - `direct_s3_processor_route::` → exit `0`（`43 passed; 0 failed`）
@@ -627,7 +627,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 
 ### OUT-20 — Native Client 普通下载替换中旧历史不再复制（P0）
 
-与 OUT-01B/12 的 **Server** 端 Unix retirement 不同，本包处理 **Native Client** 及其共享 `Workspace::apply_inner` 路由。2027-01-02 17:12 在实际主线 `bd74142d` / `eda046b0` 的横向静态审计发现：`src/client_transfers.rs:407–443`（`retired-{new_id}`，批次调用约 `536–545`）进入 `crates/base/src/model.rs::apply_fresh_client_download` / `apply`（约 1586–1595）。`crates/base/src/history_id.rs:2–7` 为该 ID 派生独立历史；`model.rs::apply_inner` 约 1761–1818 对旧文件存在且内容变化没有用户历史开关前置约束，先 `independent_history_copy[_inner]`（约 1493、1566）全读旧内容并创建新历史 inode，然后又将原旧 inode 移至 backup。新下载 stage 通过 hardlink 发布，本身无第二份新内容；**问题是完整旧历史数据形成两份物理副本**。Windows ordinary 与 Unix ordinary 均可达；Unix 仅显式 `CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2` 时限制此路径，CF-only hydration 另有路径，不能混称。以上是实际源码证据，不是已运行用户数据的证明。原始内容和回滚/历史证据不可删除以“消除复制”。
+与 OUT-01B/12 的 **Server** 端 Unix retirement 不同，本包处理 **Native Client** 及其共享 `Workspace::apply_inner` 路由。2027-01-02 17:12 在实际主线 `bd74142d` / `eda046b0` 的横向静态审计发现：`crates/server/src/client_transfers.rs:407–443`（`retired-{new_id}`，批次调用约 `536–545`）进入 `crates/base/src/model.rs::apply_fresh_client_download` / `apply`（约 1586–1595）。`crates/base/src/history_id.rs:2–7` 为该 ID 派生独立历史；`model.rs::apply_inner` 约 1761–1818 对旧文件存在且内容变化没有用户历史开关前置约束，先 `independent_history_copy[_inner]`（约 1493、1566）全读旧内容并创建新历史 inode，然后又将原旧 inode 移至 backup。新下载 stage 通过 hardlink 发布，本身无第二份新内容；**问题是完整旧历史数据形成两份物理副本**。Windows ordinary 与 Unix ordinary 均可达；Unix 仅显式 `CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2` 时限制此路径，CF-only hydration 另有路径，不能混称。以上是实际源码证据，不是已运行用户数据的证明。原始内容和回滚/历史证据不可删除以“消除复制”。
 
 交付目标：
 
@@ -647,7 +647,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 涉及文件（精确 3 个文件）：
   - `crates/base/src/history_id.rs`
   - `crates/base/src/model.rs`（`native_client_replacement` 复用 `state.db` 共享 `ReplacementJournal`；零改动 `native_replacement.rs` / `native_replacement_journal.rs`，保留 `OUT-01B`）
-  - `src/client_transfers.rs`（ordinary + batch `Plan::ReceiveNativeReplace` + 5 项真实 NTFS 测试）
+  - `crates/server/src/client_transfers.rs`（ordinary + batch `Plan::ReceiveNativeReplace` + 5 项真实 NTFS 测试）
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat27-out20`，`-j 128`）：
   - `tests/transfer-io-policy.ps1` → exit `0`
   - `rustfmt --edition 2021 --emit stdout`（上述 3 个文件）→ exit `0,0,0`
@@ -664,3 +664,14 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - CS Go 备份 `snapshots`、`check --read-data`、`tree`、`export` 全 exit 0，导出 256B SHA 与原始相等；CS 标准 `init` → Go backup/check → CS check 全 exit 0。先前实际 official interop fixture 1/1（14.63s）已证 CS 写入 payload 后 Go snapshots/check/restore、Go 写入后 CS read/export，private 被 Go 拒且 270 对象不变；不与新 proof 重复计数。
 - stable wrong password exit 1、census delta0；missing parent exit1 且未创建；private native BLAKE3 init exit0，legacy proof/官方 Go snapshots 皆 exit1 且稳定前后 delta0。新 integrated `52326689` + test-only D1 fix PE `EC4445E59C6ACF1665606C41F63FBF5F1A66CD204F6BFE075B6D664D1BF7306B` 实际 `restic::format_proof_tests::` 3/3 PASS、natural0、12.78s、TEMP0（log SHA `1B25F6B6901314CABC948203A6395C8D20B3241AFA1C883B4F0DF3181451F72D`），含实际独立旧挂载注册不同 ID 拒绝/原 A 成功迁移与重开及真实持有 operation lock 的 proof。
 - **HOLD**：`windows/main.cpp` 约 10868–10880 实际 final callback `run_agent(... prove-format)` + 伴随程序身份与精确 stdout 认证 + 配置字段写回，现有 synthetic wizard-only fixture 未跑完整旧注册 GUI 最终回调。需独立真实 Go A/B + durable 旧 owner，验证同地址/密码不同 ID 拒绝、恢复 A 成功、拒绝时 config/authority/repository 不变；不把新建 GUI 或后台 ID 测试冒称旧 GUI。全部本地 owned fixture，无真实用户数据/账户。完整复现记录 SHA256 `EDC521984BF4A0E5B5556CAA9C6E98EE14003B523A9B00660C59DFA6FEF2060E`。
+
+## 19:16 慢任务追加及发包索引（2027-01-02）
+
+详见 [慢任务分发包](COLLABORATOR-SLOW-WORK-PACKAGES-20270102-1916-ZH.md)。既有工作包对应上表唯一状态；同级协作者有权直接完成真实验收、正常推送主线、修改对应行并标记 DONE，不需 Dot 二次审批。以下仅新增真正独立范围。
+
+| ID | 优先级 | 完整交付目标 | 状态 | 完成提交 / 验收证据 |
+|---|---|---|---|---|
+| OUT-21 | P0 | Serve 远端 S3 转换单程上传与公共 multipart 持久权威 | OPEN | 慢任务 A；Local fresh crypt-only 6c681aaa 实测不代表远端；Native 条件发布与未知完成待实现/资格。 |
+| OUT-22 | P0 | Serve 非 S3 远端及公共 split/pack 路径去除额外全文件暂存 | OPEN | 慢任务 B；按真实 provider capability 采用公共 pipeline 与 receipt；不重复在途 Local 与 Zstd 第一片。 |
+| OUT-23 | P1 | Linux mini monitor 挂载生命周期、按需水合停机保护和真实隔离原型 | OPEN | 慢任务 D；9c1b2c3a 文档设计，尚无实际 Linux 运行证据。 |
+| OUT-24 | P0 | 跨驱动尚未闭合的全文件复制及重复摘要真实审计与共享修正 | OPEN | 慢任务 H 第二部分；不重复已实测修复或在途 P0 源码，逐条生产路径+实际512证据。 |

@@ -326,6 +326,13 @@ fn encode_large_inner<R: Read + Seek>(
             // The compressed attempt is private and may be an incomplete
             // unrepresentable prefix. Rewind, re-read and verify the entire
             // logical source before publishing the independent raw stage.
+            // Release the entire compressed attempt before allocating any
+            // raw fallback. A failed/unknown cleanup cannot authorize another
+            // full payload object in this private staging namespace.
+            let prior=stage.path().to_owned();
+            stage.close().context("discard compressed attempt before raw fallback")?;
+            ensure!(std::fs::symlink_metadata(&prior).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+                "compressed attempt cleanup not confirmed; raw fallback held");
             source.seek(SeekFrom::Start(0))?;
             let raw = tempfile::NamedTempFile::new_in(stage_dir)?;
             let mut fresh = InputDigest::with_pin(&mut source, len, pin);
@@ -384,6 +391,47 @@ fn encode_large_inner<R: Read + Seek>(
         data_len: size,
         data_blake3: hash.unwrap_or(logical),
     })
+}
+
+/// Actual single-pass encoded pair metadata and wire receipt. The caller
+/// owns its only destination writer/inode; no SDK temporary stage exists.
+/// `None` is a refused compressed attempt, never an uncompressed fallback.
+pub struct EncodedLargeRclonePair {
+    pub data_name:String, pub metadata_name:String, pub metadata:Vec<u8>,
+    pub metadata_struct:RcloneObjectMetadata, pub data_len:u64, pub data_blake3:[u8;32],
+}
+
+/// Encode only a useful, representable, exact requested compressed pair
+/// into the caller's fresh owned writer. Its logical source is pinned by
+/// `expected` and checked during this single codec pass. No extra content
+/// copy, scratch file, raw fallback, or second codec pass is performed.
+/// The caller must retain the actual output handle, dispose/retain a
+/// rejected or partial output by its owned identity, and independently
+/// verify the physical output before publication. `None` may leave partial
+/// bytes in that writer and grants no publication authority.
+pub fn encode_rclone_pair_large_qualified_to_writer<R:Read+Seek,W:Write>(
+    name:&str,mut source:R,expected:ExpectedLogical,mode:CompressModeV2,
+    level:u32,limits:DecodeStageLimits,output:W,
+)->Result<Option<EncodedLargeRclonePair>>{
+    let len=expected.len;
+    ensure!(!name.is_empty()&&!name.contains(['/', '\\', '\0'])&&len>0&&len<=limits.max_plain&&len<=i64::MAX as u64,
+        "invalid logical name or resource size");
+    ensure!(mode!=CompressModeV2::Off&&valid_compression_level(mode,level),"qualified writer requires explicit compression");
+    ensure!(source.seek(SeekFrom::End(0))?==len,"source size changed");source.seek(SeekFrom::Start(0))?;
+    ensure!(len.div_ceil(GZIP_BLOCK_SIZE as u64).max(1)<=(limits.max_metadata as u64).saturating_mul(2),"compression block budget");
+    let mut reader=InputDigest::new(&mut source,expected);
+    let (ok,gzip,zstd,size,hash)=large_pair_attempt(&mut reader,output,len,mode,level,limits)?;
+    if !ok{return Ok(None)}
+    let logical=reader.verify()?;
+    if len as f64/(size.max(1) as f64)<=RCLONE_COMPRESS_MIN_RATIO{return Ok(None)}
+    let actual=match mode{CompressModeV2::Gzip=>RCLONE_COMPRESS_MODE_GZIP,CompressModeV2::Zstd=>RCLONE_COMPRESS_MODE_ZSTD,
+        CompressModeV2::Off=>unreachable!("explicit compressed writer")};
+    let meta=RcloneObjectMetadata{mode:actual,size:len as i64,blake3:Some(blake3::Hash::from(logical).to_hex().to_string()),
+        md5:None,mime_type:mime_guess::from_path(name).first_or_octet_stream().essence_str().to_owned(),
+        gzip,zstd:zstd.map(serde_json::to_value).transpose()?};
+    let metadata=serde_json::to_vec(&meta)?;ensure!(metadata.len()<=limits.max_metadata,"rclone sidecar exceeds caller limit");
+    Ok(Some(EncodedLargeRclonePair{data_name:rclone_compress_data_name(name,len,actual)?,metadata_name:format!("{name}.json"),
+        metadata,metadata_struct:meta,data_len:size,data_blake3:hash}))
 }
 
 /// Private-replay plan for the existing official large rclone pair dialect.
@@ -820,4 +868,76 @@ fn native_pair_default_refuses_md5_before_payload_io_and_explicit_legacy_still_w
     assert!(decode_native_blake3_pair_to_private_stage(&pair.data_name,std::io::Cursor::new(&pair.data),&legacy,expected,limits,stage.path()).is_err());
     assert_eq!(std::fs::read_dir(stage.path())?.count(),0);
     Ok(())
+}
+
+#[cfg(test)]
+mod qualified_single_stage_tests{
+    use super::*;
+    use std::{collections::BTreeSet,fs::{self,File},io::{self,Cursor}};
+    #[test]
+    fn large_qualified_writer_exact_receipt_and_strict_refusal()->Result<()>{
+        let dir=tempfile::tempdir()?;let path=dir.path().join("owned-final.bin");
+        let mut output=File::options().read(true).write(true).create_new(true).open(&path)?;
+        let plain=b"owned compressible input".repeat(32768);
+        let expected=ExpectedLogical{len:plain.len() as u64,blake3:*blake3::hash(&plain).as_bytes()};
+        let limits=DecodeStageLimits{max_plain:expected.len,max_stored:expected.len+1024*1024,max_metadata:256*1024};
+        let pair=encode_rclone_pair_large_qualified_to_writer("owned.dat",Cursor::new(&plain),expected,CompressModeV2::Zstd,6,limits,&mut output)?
+            .context("strict useful compression required")?;
+        output.sync_all()?;assert_eq!(fs::read_dir(dir.path())?.count(),1);
+        assert_eq!(output.metadata()?.len(),pair.data_len);output.seek(SeekFrom::Start(0))?;
+        let mut wire=blake3::Hasher::new();let count=io::copy(&mut output,&mut wire)?;
+        assert_eq!((count,*wire.finalize().as_bytes()),(pair.data_len,pair.data_blake3));output.seek(SeekFrom::Start(0))?;
+        assert_eq!(decode_native_blake3_pair_streaming(&pair.data_name,&mut output,pair.data_len,&pair.metadata,expected,limits,io::sink())?,(expected.len,expected.blake3));
+        drop(output);fs::remove_file(&path)?;
+        // Strict prequalification rejects instead of creating a second/raw object.
+        let mut rejected=File::options().read(true).write(true).create_new(true).open(&path)?;
+        let small=b"abc";let expected=ExpectedLogical{len:3,blake3:*blake3::hash(small).as_bytes()};
+        assert!(encode_rclone_pair_large_qualified_to_writer("owned.dat",Cursor::new(small),expected,
+            CompressModeV2::Zstd,6,limits,&mut rejected)?.is_none());
+        assert_eq!(fs::read_dir(dir.path())?.count(),1);
+        Ok(())
+    }
+    struct CensusReader<'a>{file:File,dir:&'a Path,seen:&'a mut BTreeSet<std::ffi::OsString>,samples:&'a mut usize,since:u64}
+    impl Read for CensusReader<'_>{
+        fn read(&mut self,b:&mut[u8])->io::Result<usize>{
+            if self.since==u64::MAX||self.since>=8*1024*1024{
+                let leaves=fs::read_dir(self.dir)?.map(|v|v.map(|e|e.file_name())).collect::<io::Result<Vec<_>>>()?;
+                // First read of both codec and raw passes sees exactly ONE
+                // actual file. Both full payload representations never coexist.
+                if leaves.len()!=1{return Err(io::Error::other("multiple or missing owned payload stages"))}
+                self.seen.insert(leaves[0].clone());*self.samples+=1;self.since=0;
+            }
+            let n=self.file.read(b)?;self.since+=n as u64;Ok(n)
+        }
+    }
+    impl Seek for CensusReader<'_>{
+        fn seek(&mut self,p:SeekFrom)->io::Result<u64>{if matches!(p,SeekFrom::Start(0)){self.since=u64::MAX;}self.file.seek(p)}
+    }
+    fn actual_fallback_census(n:u64)->Result<()>{
+        let base=tempfile::tempdir()?;let source=base.path().join("source.bin");let stage=base.path().join("stage");fs::create_dir(&stage)?;
+        let mut output=File::options().write(true).create_new(true).open(&source)?;
+        let mut seed=blake3::Hasher::new();seed.update(b"owned strict fallback incompressible source");let mut random=seed.finalize_xof();
+        let mut block=vec![0u8;1024*1024];let mut logical=blake3::Hasher::new();let mut left=n;
+        while left>0{let count=left.min(block.len()as u64)as usize;random.fill(&mut block[..count]);output.write_all(&block[..count])?;logical.update(&block[..count]);left-=count as u64;}
+        output.sync_all()?;drop(output);
+        let expected=ExpectedLogical{len:n,blake3:*logical.finalize().as_bytes()};
+        let limits=DecodeStageLimits{max_plain:n,max_stored:n+32*1024*1024,max_metadata:8*1024*1024};
+        let mut leaves=BTreeSet::new();let mut samples=0;
+        let reader=CensusReader{file:File::open(&source)?,dir:&stage,seen:&mut leaves,samples:&mut samples,since:u64::MAX};
+        let pair=encode_rclone_pair_large_to_private_stage("owned.bin",reader,expected,CompressModeV2::Zstd,6,limits,&stage)?;
+        assert_eq!(pair.metadata_struct.mode,RCLONE_COMPRESS_MODE_UNCOMPRESSED);
+        assert_eq!((pair.data_len,pair.data_blake3),(n,expected.blake3));
+        assert_eq!(leaves.len(),2,"sequential compressed attempt and raw stage required");
+        assert!(samples>=2);assert_eq!(fs::read_dir(&stage)?.count(),1);
+        assert!(leaves.contains(pair.data_path().file_name().context("retained raw leaf")?));
+        let mut actual=blake3::Hasher::new();let read=io::copy(&mut File::open(pair.data_path())?,&mut actual)?;
+        assert_eq!((read,*actual.finalize().as_bytes()),(n,expected.blake3));
+        drop(pair);assert_eq!(fs::read_dir(&stage)?.count(),0);
+        eprintln!("sequential actual fallback logical={n} census_samples={samples} peak_payload_files=1 final=BLAKE3-verified");Ok(())
+    }
+    #[test]
+    fn large_legacy_fallback_sequential_owned_payload_census()->Result<()>{actual_fallback_census(8*1024*1024)}
+    #[test]
+    #[ignore="explicit owned 512 MiB actual disk census"]
+    fn large_legacy_fallback_512_mib_sequential_owned_payload_census()->Result<()>{actual_fallback_census(512*1024*1024)}
 }

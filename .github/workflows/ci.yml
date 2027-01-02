@@ -589,7 +589,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           failed=
-          for test in src/serve/blake3.test tests/serve tests/serve_stream tests/serve_ui tests/serve_sync_drive; do
+          for test in crates/serve/src/serve/blake3.test tests/serve tests/serve_stream tests/serve_ui tests/serve_sync_drive; do
             echo "== $test"
             timeout 120 node "$test.cjs" target/release/cloudsync || failed="$failed $test"
           done
@@ -1180,6 +1180,7 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: |
+          ./tests/windows-app-runtime.ps1 -Architecture arm64
           Copy-Item windows/build/Release/* windows/build/wps-desktop -Exclude CloudSyncDesktop.exe -Recurse
           $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/wps-desktop/CloudSyncDesktop.exe).Path
           $env:CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE = $env:CLOUDSYNC_DESKTOP_TEST_EXE

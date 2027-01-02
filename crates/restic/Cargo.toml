@@ -1,0 +1,53 @@
+[package]
+name = "cloudsync-restic"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+publish = false
+
+[features]
+owned-restic-hash-fixture = ["rustic_core/cs-hash-audit"]
+# Fixtures that the tests of the crates above share. Only dev-dependencies may enable it.
+test-fixtures = []
+
+# Backup to Restic repositories, and workspaces that show one of them.
+[dependencies]
+cloudsync-base.workspace = true
+cloudsync-store.workspace = true
+cloudsync-engine.workspace = true
+anyhow.workspace = true
+aes256ctr_poly1305aes.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+scrypt.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+dav-server.workspace = true
+fs2.workspace = true
+bytes.workspace = true
+rustic_core.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+protocol-digest.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+zstd.workspace = true
+cloudsync-transfer-io.workspace = true
+time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+cloudsync-base = { workspace = true, features = ["test-fixtures"] }
+cloudsync-store = { workspace = true, features = ["test-fixtures"] }
+cloudsync-engine = { workspace = true, features = ["test-fixtures"] }

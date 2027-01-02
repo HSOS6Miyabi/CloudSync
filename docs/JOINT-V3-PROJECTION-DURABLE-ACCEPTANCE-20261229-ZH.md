@@ -5,7 +5,7 @@
 ## 最终源码和修正
 
 - 最终源码 935f2837e01b8c32542e9f18eb0ae0e722d61603，tree cae9b72a030cce9677f8059c81ba3dbce5c6dd1c；此前实际主线 50c79f4d5571d2a3bf7f6c97c7c39cc221e619c8 为祖先。
-- 最后一项生产共享方式修正只涉及 src/managed_packed_catalog_cli.rs 和 src/managed_packed_catalog_layout.rs：持续持有布局证明时允许第二个只读句柄，仍拒绝其他写入、删除和重命名；普通 Pack 原独占读取方式保持不变。no-recall、no-reparse、物理身份、长度、完整摘要及再核验规则不放宽。
+- 最后一项生产共享方式修正只涉及 crates/managed/src/managed_packed_catalog_cli.rs 和 crates/managed/src/managed_packed_catalog_layout.rs：持续持有布局证明时允许第二个只读句柄，仍拒绝其他写入、删除和重命名；普通 Pack 原独占读取方式保持不变。no-recall、no-reparse、物理身份、长度、完整摘要及再核验规则不放宽。
 - 持久投影先写计划和旧/新 payload 再修改同一 FileID，未资格化已有占用文件拒绝写入；新目标使用 CreateNew，并在首次写入之前绑定真实创建身份。异常保留现场，不自动重放。
 - 隔离集成夹具修正包括明确的受保护目录、规范路径、合成 master 消费方式，以及停止后的 immutable SQLite 检查。在不允许写入或删除的持有句柄上核验原始 DB 字节、物理身份、长度、SQLite header 和 sidecar 缺席。生产公开接口与原有约束未因夹具修正改变。
 - 实际 V4 续做选择器 joint_v3_continue_owned_pack_checkpoint_v4_same_fid_and_retire，只对已审查、完成 Pack 发布而 V4 尚未启动的合成工作区运行。默认忽略，不由普通测试套件自动注册或退役根目录。进程内随机生成的合成 V4 master，在三次显式消费调用前分别提供；不接触真实凭据。

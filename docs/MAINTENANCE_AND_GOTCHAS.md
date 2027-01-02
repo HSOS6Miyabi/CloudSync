@@ -64,7 +64,7 @@
   - `Activity` **必须**携带显式 `"kind": "file" | "dir"` 以及删除前的真实文件大小（`l.size.max(b.size)`），否则桌面端会把无扩展名已删文件误渲染成文件夹、把带点目录误渲染成文件。
   - WPS 的 `wps-pending-upload` 记录本轮失败后仍有未确认上传的路径，`wps-upload-verified` 表示该路径已通过独立核对。后者仅撤销同路径的旧待确认提示。完整同步通过后才能发 `SYNC OK`。不要把活动记录中的最后一个路径套到另一个错误上。
   - **`stderr` 只做人类可读诊断日志**；**全面禁止回退 `stdout`**——只要设置了 `CLOUDSYNC_EVENT_PIPE`，管道连接或写入失败必须 fail-closed 直接报错（记录诊断日志至 `stderr` 并保持断开失败态），严禁静默降级打印协议行到 `stdout`。仅未设置 `CLOUDSYNC_EVENT_PIPE` 的独立终端 CLI 才打印人类可读 `stdout`。禁止把 `SYNC STATUS` / `SYNC ERROR` 分开写到 `stdout` 和 `stderr`。
-- **`CSAP` v2**：独立传输进度建议管道（`src/transfer_advisory_v2_writer.rs` <-> `windows/transfer_advisory_v2/`），不阻塞 `CSAE` 控制事件。
+- **`CSAP` v2**：独立传输进度建议管道（`crates/server/src/transfer_advisory_v2_writer.rs` <-> `windows/transfer_advisory_v2/`），不阻塞 `CSAE` 控制事件。
 
 ### 2.3 隔离短生命周期子进程（`windows/process_runner.h`）
 
@@ -82,7 +82,7 @@
 - **`CloudSyncShell.dll::GetState`**：直读 `HKCU\Software\CloudSync\Desktop` 与本地状态文件（~0.2 ms，零 Desktop/Agent 往返）；本地路径使用零 I/O 规范化。
 - **`CloudSyncShell.dll::Invoke`**：仅在用户点击菜单时通过 `CloudSyncDesktop.exe --shell-*` 唤醒现有实例（`WM_COPYDATA`）并中转。
 - **`CloudSyncThumbnail.dll`（`native/shell_thumbnail.cpp`）**：
-  - 优先连接命名管道 `\\.\pipe\cloudsync-media-<32hex>`（`src/listener.rs` / `src/server.rs` `--pipe` 与 `--listen` 可同时运行）：同用户 + `SYSTEM` 受保护 DACL、低完整性标签 `S:(ML;;NW;;;LW)`（允许低权限 COM Surrogate 连接）、`reject_remote_clients(true)`、客户端验证 `GetNamedPipeServerProcessId == endpoint.pid` + DPAPI `CloudMediaToken` Bearer 头。
+  - 优先连接命名管道 `\\.\pipe\cloudsync-media-<32hex>`（`crates/engine/src/listener.rs` / `crates/server/src/server.rs` `--pipe` 与 `--listen` 可同时运行）：同用户 + `SYSTEM` 受保护 DACL、低完整性标签 `S:(ML;;NW;;;LW)`（允许低权限 COM Surrogate 连接）、`reject_remote_clients(true)`、客户端验证 `GetNamedPipeServerProcessId == endpoint.pid` + DPAPI `CloudMediaToken` Bearer 头。
   - **Fail-Closed**：只要 `cloud-media.endpoint.json` 含 `"pipe"` 字段，管道连接或 PID 校验失败必须直接报错，严禁静默回退到 WinHTTP `127.0.0.1`（TCP 仅在旧版桌面端完全不含 `"pipe"` 字段时兼容使用）。
   - 回环 TCP `127.0.0.1` **仅**留给需要 HTTP URL 与 `Range` 的 WebView2 / 媒体预览面板。
   - 纯云端占位符在远端缩略图失败时**严禁**打开本地文件解码（会意外触发 CFAPI 水化下载）。
@@ -104,7 +104,7 @@
      - 线上 WPS 365 会按请求将直传票据负载均衡到 `ks3` 或 `obscn`；`sdk/rust/src/client.rs` 白名单仅对已签名的 `Ks3`/`BigKs3` 放行 `"x-kss-meta-skipcrr"` 与 `"x-kss-auto-compress"`（取值严格 `"true"|"false"`，缺 `Authorization` 仍报 `SignatureFieldsIncomplete`），并仅对 URL 签名的 `Obscn`（无 `Authorization`）放行 `"x-obs-meta-skipcrr"`（取值 `"true"|"false"`）；`bigks3` 分片合并阶段额外放行空串 `"Content-MD5": ""`。预上传票据校验失败必须在 `wps_upload_revision` 未传输任何字节前清理脏行。
      - 线上 `PUT /api/v3/groups/{group}/files/{id}`（重命名）直接返回 HTTP 200 及更新后的文件/目录对象，**不包含** `"result": "ok"`；`rename_node_once` 走 `validate_rename_ack`（仅在缺失 `result` 且 `id`/`groupid`/`fname` 精确匹配且 `deleted != true` 时放行，保留 `failed*`/重复键校验），而 `move_node_once`（`batch/move` 返回 `{"result":"ok","fileids":[...]}`）仍严格要求 `"result":"ok"`。
      - 空目录删除/重命名需通过 `observe_folder_empty()` 证明远端为空后执行单次删除；非空目录递归删除必须继续 hold。
-     - `src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没；`windows/wps_watch_diagnostic.h::parse_cycle_error` 与 `windows/main.cpp` 需保留安全的 `detail=WPS upload ...` 与 `detail=WPS sync ...`（限定 ASCII 白名单与长度上限 160，总长 384）以便在活动记录与 `技术详情` 中直接定位阶段、存储与原因。
+     - `crates/wps/src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没；`windows/wps_watch_diagnostic.h::parse_cycle_error` 与 `windows/main.cpp` 需保留安全的 `detail=WPS upload ...` 与 `detail=WPS sync ...`（限定 ASCII 白名单与长度上限 160，总长 384）以便在活动记录与 `技术详情` 中直接定位阶段、存储与原因。
      - **提交后检查**。请读 [WPS 待核对处理](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md)。元数据缺字段时可由同一版本的完整目录证据补齐。普通提交确认的 8 次 GET 尝试共用 30 秒预算。仅凭进度、同名文件或内容相同不得给旧记录补写提交身份。跨重启恢复应复核目录、回执、原件和私有归档。
      - **通知里的冲突选择**　使用[公共决策协议](desktop-ipc.md#shared-desktop-decisions)。正文、无效的下拉值和「查看详情」只能打开详情。只以仍在运行的工作区及当前完整清单为准。删除和文件冲突的通知标识分开保存，不能串批。用户手选「保留最新的」时，同秒和未知时间要都保留。其他后端验收见[待办](SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办)。
      - **按需目录中的同名替换**　Windows 会将同步根和已同步目录标为重解析点。普通文件的替换保护必须继续拒绝未知重解析点。已连接的 WPS 走专用路径，核对当前根、祖先、源文件和版本，保留旧内容，发布前再检查，禁止覆盖刚出现的文件。资源管理器的状态可能沿用旧路径，清理时需有新文件身份和原告警归属。
@@ -156,8 +156,8 @@
 - **安全不变量**：
   - 经过透明前处理转换的路径**必须禁用**原始上游 S3/WebDAV 预签名重定向，确保客户端拿到明文解码结果。
   - 加密策略或密文存在但无密钥时**必须 fail-closed**，严禁把密文或凭据泄露到日志/`summary_json()`。
-  - 浏览器上传的 `.html`/`.htm`/`.xhtml`/`.svg`/`.svgz`/`.js`/`.mjs`/`.cjs` **强制** `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`；`src/serve/index.html` 严禁 `innerHTML`/`outerHTML`/`document.write`/`insertAdjacentHTML`。
-  - 公开分享链接（`src/serve/share.rs`）持久化至 `--state/shares.json`，token 与密码均加盐哈希并通过 `subtle::ConstantTimeEq` 恒定时间比对；流式 ZIP（`src/serve/zip_stream.rs`）采用有界分块与 UTF-8 标志位，严禁整包缓冲进内存。
+  - 浏览器上传的 `.html`/`.htm`/`.xhtml`/`.svg`/`.svgz`/`.js`/`.mjs`/`.cjs` **强制** `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`；`crates/serve/src/serve/index.html` 严禁 `innerHTML`/`outerHTML`/`document.write`/`insertAdjacentHTML`。
+  - 公开分享链接（`crates/serve/src/serve/share.rs`）持久化至 `--state/shares.json`，token 与密码均加盐哈希并通过 `subtle::ConstantTimeEq` 恒定时间比对；流式 ZIP（`crates/serve/src/serve/zip_stream.rs`）采用有界分块与 UTF-8 标志位，严禁整包缓冲进内存。
 - **大文件分块（V2 Split）自定义分片大小**：
   - 全链路（Rust CLI `--split-part-mib`/`--split-threshold-mib`、`OP_PROCESSOR_POLICY` 二进制 IPC、WinUI 3 `前处理器` 页、`cloudsync serve`）统一校验：**分片大小必须是 `4 MiB` 的正整数倍（`4 MiB ..= 4 GiB`），且触发阈值 `>=` 分片大小**。UI 不得写死 `1 GiB / 256 MiB` 提示，须实时显示当前配置值。
 

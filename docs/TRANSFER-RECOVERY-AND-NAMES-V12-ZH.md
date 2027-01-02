@@ -93,7 +93,7 @@ Windows 桌面端接收事件与子进程标准管道的所有权和取消约定
 
 ### 仍需单独迁移和验收的部分
 
-1. 外部索引程序（`src/indexer_pipe.rs`、`src/document_indexer.rs`）：**2026-12-31 已加固 `PIPE=2` 环境变量 fail-closed（`select_pipe_env`）并补齐 4 项 Windows IOCP `PIPE=2` 集成测试**（`tests/document_indexer.rs` 5 passed，lib 21 passed）。旧版 `PIPE=1` 仍隔离在 `legacy` 模块中，与外部真实 DocumentIndexer 父进程联调仍待办。
+1. 外部索引程序（`crates/server/src/indexer_pipe.rs`、`crates/server/src/document_indexer.rs`）：**2026-12-31 已加固 `PIPE=2` 环境变量 fail-closed（`select_pipe_env`）并补齐 4 项 Windows IOCP `PIPE=2` 集成测试**（`tests/document_indexer.rs` 5 passed，lib 21 passed）。旧版 `PIPE=1` 仍隔离在 `legacy` 模块中，与外部真实 DocumentIndexer 父进程联调仍待办。
 2. Linux `io_uring`（`sdk/transfer-io/src/linux_file.rs`）：**2026-12-31 已修复初始化静默失败（改为同步握手 fail-closed 并保留真实 errno）、新增 `validate_range` 边界校验、取消跳过与异步 `close().await`**；Windows `cloudsync-transfer-io` 14 passed，`cargo check --target x86_64-unknown-linux-gnu -p cloudsync-transfer-io` 零错误通过，Linux 实机运行待验收。
 3. `rustic_core 0.13.0`：CloudSync 自有读写/锁/导出/校验路径已确认全部经由 `sdk/transfer-io` 与共享 Tokio（`CLOUDSYNC_RESTIC_NO_CACHE=1` 可关闭上游缓存），但上游 `rustic_core` 内部无 `async fn`/`tokio`，`archiver.rs`、`blob/{packer,tree}.rs`、`backend/{cache,decrypt,ignore,local_destination}.rs`、`commands/{check,copy,prune,repair,restore}.rs`、`index/binarysorted.rs`、`repository/warm_up.rs` 仍使用 `std::thread::spawn`/`rayon`/同步 `std::fs`。
 4. Windows 文件身份和安全描述符查询、SQLite 事务、落盘屏障、Shell/COM 及系统名称解析需要单独衡量。这里的检查约束应用实现的传输工作，不承诺整个进程完全没有同步系统调用。真实云账号与 Linux 部署的端到端验收仍为待办。

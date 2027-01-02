@@ -2,7 +2,7 @@
 
 ## 源码及范围
 
-实际源码 `2f3df7b76d7c2d3bb5bb7447214c577f05a13a40`、tree `646929b42039890ac8ea407a57b5d3394f3d6988`，基于实际主线 `fcf5c0708ffa8a4081027be0803124c1d3150d90`（P1/P6 外部已验收范围及交接文档）。新增纯模型 `src/direct_s3_processor_route.rs`、`src/direct_s3_host_catalog_contract.rs` 和 `src/lib.rs` 两条私有 `cfg(test)` 注册；无生产调用或导出。
+实际源码 `2f3df7b76d7c2d3bb5bb7447214c577f05a13a40`、tree `646929b42039890ac8ea407a57b5d3394f3d6988`，基于实际主线 `fcf5c0708ffa8a4081027be0803124c1d3150d90`（P1/P6 外部已验收范围及交接文档）。新增纯模型 `crates/direct/src/direct_s3_processor_route.rs`、`crates/serve/src/direct_s3_host_catalog_contract.rs` 和 `src/lib.rs` 两条私有 `cfg(test)` 注册；无生产调用或导出。
 
 - 路由模型：显式启用、S3 条件能力模型、逐文件/目录期望策略及选择、已有后变换长度与编码观察、Split 优先、同目录/编码/密钥组 Pack 候选、单件和未知值 HOLD；旧未启用模式保持原语义。包括策略漂移、目录/密钥/格式差异、Raw 长度异常、重复路径和上限、保守滚动、防止混淆 Rclone 小对象的一成员 wrapper。
 - 宿主目录模型：独立逻辑 Split head、预期宿主/策略/源/head 约束与内存目录 CAS 决策。不证明真实 owner、存储端点、实际密钥或后端资格；模型值不授权实际读写。

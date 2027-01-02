@@ -1,0 +1,123 @@
+# CloudSync 慢任务分发包（2027-01-02 19:16，UTC+08）
+
+项目根：D:\Users\azusa\Documents\CloudSync。基线以接手时实际 origin/main 为准；本包整理时已核对 88b91d13/2f77a35c。根 AGENTS.md 以及 [同级工作包及权威账本](COLLABORATOR-WORK-PACKAGES-20270102-ZH.md) 优先。
+
+**这些是同级自主交付包，不是请人帮 Dot 写补丁。** 任何实施者可以直接在主线完成代码、编译、真实验收、正常推送及更新对应账本行；满足验收标准即直接标记 DONE，无须等 Dot 二次审核、验收或合并。只完成子项则写 PARTIAL；缺实际资格则 HOLD，提供具体原因。每个有意义的编译通过小步立即提交并用 [skip ci] 正常 push；不要新建分支、强推、打断现有 CI、覆盖其他人代码或引入领取锁。语义冲突自行正确解决。Antigravity/Codex 复杂研发、冲突用 ASTRA（Antigravity 对应 Neon）；简单测试、提交用 LUNA（对应 Helium）。不设置 Antigravity/Codex 的思考强度。
+
+所有工作共同红线：任何上传/下载/前处理不得额外整文件复制或临时双 spool，不持长期排他源锁、RO/shared 可读时尽量上传，实际不可读/变化才延期；内部 BLAKE3、Crypt keyed BLAKE3、XXH3 仅无后续哈希且必要的快筛，协议强制/显式兼容才 SHA/MD；必要最终独立读回不能删。共享中间层负责策略、状态库和 durable receipt，provider 薄接口只报告真实能力。平台静态分派、Windows-first 无额外热路径开销。state.db 统一权威；旧未知回执保留，不盲重发或清空。测试只对自己的临时文件、隔离测试账户、loopback/in-memory mock；实际第三方账户/管理员/注册/清除任务必须已有合法明确授权的隔离空间，不能使用真实用户数据、凭据或系统配置。不能安全执行时就说明缺少何种环境。
+
+## 0. 分派导航（建议至少三位同行并行）
+
+| 工作包 | 对应权威账本 | 优先级 | 建议复杂度 | 预估独立工时 | 不与当前 Dot 重复 |
+|---|---|---|---|---|---|
+| A. Serve/S3 单程流水线与公共 MPU 权威 | OUT-21 | P0 | ASTRA | 45–100 分钟 | Dot 当前做 Local 加密/压缩候选，外部负责远端 S3 |
+| B. Serve 非 S3 远端及 split/pack 无全量暂存 | OUT-22 | P0 | ASTRA | 60–120 分钟 | 不实现另一套 A 的 journal，按公共 capability 接线 |
+| C. Unix 原生事务及真实 Linux/macOS 验收 | OUT-01A/B、OUT-12、OUT-18、OUT-20 Unix | P0 | ASTRA | 40–100 分钟+主机 | Dot 已有 Windows 普通替换/回执，勿重造 |
+| D. Linux mini monitor 挂载/占位设计和隔离原型 | OUT-23 | P1 | ASTRA | 60–120 分钟 | Windows 不受影响；非本轮 Windows P0 |
+| E. 公共 DataPack writer/GC 与供应商历史/回收站资格 | OUT-03/04/05/14/15/17 | P0/P1 | ASTRA | 60–120 分钟 | WPS retained-version 普通替换 R3 由 Dot 实测 |
+| F. 历史/回收站冷首屏及其他 owner 路由 | OUT-06/16 | P1 | ASTRA | 40–80 分钟 | 52 项主动取消 UI 已真通过，不重复 |
+| G. 隔离 Windows CF/Installer/Restic 真机验收 | OUT-02/09/11/20 pinned | P0 | ASTRA＋LUNA | 45–90 分钟+环境 | 源码已推进；Dot 继续编译/合成，不执行真实账户 |
+| H. 完整 P6 非 S3 全矩阵和跨驱动剩余 P0 审计 | OUT-10/07/24 | P0/P1 | ASTRA | 45–90 分钟 | S3-only 与 P5 已实测，不再重跑全量 |
+
+优先 A、B、C、E（可各自推进），F/G/H 独立补齐。D 是用户关注的长期跨平台方向，有合适 Linux 环境则并行；否则先设计和隔离 fixture。可领取任意一个或多个，不存在排他领取。已有人实际完成的切片直接引用其准确提交/回执；不要重做。
+
+## A. OUT-21 — Serve/S3 单程转换上传与公共 multipart 权威（P0）
+
+**真实问题**：`crates/serve/src/serve/stream.rs` 的 non-raw 上传会把完整网络逻辑体写到 NamedTempFile；`crates/serve/src/serve/preprocess.rs` 的 compress+crypt 路径又可能完整写 comp_spool、完整写 encrypted tmp，随后 Store.publish 产生额外目的暂存。Local crypt-only、adaptive、strict opt-in 是 Dot 正在验收的独立片，不代表此远端路径已解决。对完整重读源不能再复制用户源，对一次性网络流不能在不改变压缩策略的情况下保证全局 5% 回退又没有全量 replay；严格 P0 选择明确的单趟有界策略/能力不足 HOLD，不能用假成功或隐蔽 spool 解决。
+
+**具体交付：**
+1. 公共中间层在 state.db 设计 metadata-only MPU authority/recovery（独立模块使用 module schema version）：Reserve exact workspace/owner/recipe/target、绑定实际 upload ID、每段长度和 ETag + 单流 BLAKE3、完整 wire size/digest seal、Arm、独立实际 conditional commit/读回、正回执/无副作用/UNKNOWN、terminal/GC。未知 complete 不能盲 abort/retry 或用旧 pending 猜测，更不能自动删除外部对象。经证明确认未发送或实际 412 才可精确清理此 upload ID。
+2. 以真实 Native S3 transport 资格为准；OpenDAL 的既有 conditional 测试不是 Native 同能力的证据。查 Native.begin/part/complete、`Store::publish_direct_wire`、`direct_s3_conditional_publish_checked` 等现有接口；复用公共 `StreamingUploadPlan` / held-source prepared wire，不建立 driver-specific 副本策略。对于可重读源直接以绑定的 source 生成 wire 并有界传输；一次性流有界 multipart（实际每段例如 8–16 MiB，依据协议限制），每段固定 CONTENT-LENGTH，整流摘要一次，conditional complete/读回后才发完成。长度未知的兼容压缩不能假造 header 或补写已认证密文；用真实协议能力或明确拒绝/有限前缀策略。
+3. 正常 WebDAV/S3/Serve 输入和普通同步源是不同种类，勿把 Direct S3 已授权的 owner/namespace 原语直接假定 Serve 任意路径也可用；绑定共同注册 owner、recipe、remote scope。现存 `Store::publish_direct_wire` 对 Local/FTP/S3 等为真正 reusable source 的能力，需精确调用边界。
+4. 只在已实际资格的 remote capability 开启生产 route；无法证明 overwrite/no-clobber、VersionId、明确终态和 unknown 的 backend HOLD。Local 实现由 Dot 验收后再做必要共享接口衔接。
+
+**验收：** 实际 512 MiB 非压缩高熵 + 可压缩混合输入、known/unknown length 及阈值边界、失败后重启/丢 response/条件冲突/race/孤立 metadata；真实 loopback Moto 与官方 rclone S3 两种能力（随机凭据，仅本地），记录每类 wire 请求、真实 part count/大小/独立 remote digest/receipt、全生命周期私有文件 logical bytes+native identities，源不新增副本、无完整逻辑/压缩/额外 wire stage、内存有界。真实第三方 S3 只在授权隔离 scope 后另验。给出 commit 和每个准确 selector 的自然退出。不能用 S3-only 的通过宣称其他驱动资格。完成 OUT-21 对应的真实范围后更新权威账本。
+
+## B. OUT-22 — 非 S3 Serve 远端、通用 split/packing、可重读源（P0）
+
+**目标**：与 A 共用 authority/receipt 协议和中间层 wire plan，不另写每存储商自己的前处理器。扫 `Store::publish_direct_wire`、direct_webdav_stage_wire/direct_webdav_finish、FTP/SFTP、OneDrive、Google Drive、WPS SDK、OpenList/rclone 等路由及 Serve/VFS；明确哪些是可重读真实源、一次性 body、协议确需总长度或原生 multipart。
+- WebDAV 已有 staging wire expected BLAKE3/size 实际回读 + durable callback + exact MOVE；将受限长度的 crypt-only 等可证明单程路由接共享 authority；compress 输出未知长度仅在实际 server 支持 chunked 等能力且能安全发布时启用。FTP/SFTP 若 conditional/no-clobber/回执无法证明，不伪造 rename 成功；云盘 per-part 内存 immutable chunks 不能冒称支持无限 streaming，WPS 等协议旧摘要仅协议实际强制。
+- 实际 split/packing 不能再先全 spool logical，再产生全 compressed，再把完整 wire 切成所有 final parts。采用有界 part/最终唯一 representation；已存在被绑定真实源时直接重读，不创建源副本。小文件 Packing 是实验性：native 回收站方案下 packed 跳过 history/recycle，CS 自管稳定引用闭包+GC，勿删共享成员。
+- Direct explicit physical-v2 Zstd qualification 当前 Dot 正做 SDK strict-to-writer 与 single LEAF/顺序 fallback；不要重做这片。可独立定位 **downstream aggregate full wire →所有最终 parts** 的剩余 duplication，并设计同一绑定 source/recipe直接分段输出或安全 disposal，保 marker/version/partial/unknown receipts。绝不把 qualifier 当作普通 Direct 已实现路径。
+- 根据实际 factory/route capability 公共化供各 driver 使用；避免动态每文件 dispatch、构造新独占锁。需要新增公共API时保持外部 SDK 已有公开契约兼容，新增明确类型及验证。
+
+**验收：** 每种适用 provider 至少 owned loopback qualifies 或明确 HOLD；实际 512 MiB 已知长度及未知长度、加密/压缩/分块/组合、没有额外完整临时文件/双逻辑副本，故障注入阶段证据真实且不盲重发；封装格式三方兼容测试，条件冲突不覆盖。分别记本地/真实供应商资格。对外提交每个 provider 实际独立小片，不必等全矩阵。
+
+## C. OUT-01A、OUT-01B、OUT-12、OUT-18、OUT-20 Unix — 原生事务及真正 Unix 平台验证（P0）
+
+现有多项 Windows 实际证据、Unix 源码和 cfg gate 已在主线。新 peer 6be2c005 提供 POSIX fcntl/SQLite 重开锁保护及跨进程 fixture 源码；0652ecb5 提供已存在 Restic 仓库 linked folder 处理及只读测试。**这些不等于实际 Linux/macOS 测试。** WVM 当前不是合适 Unix 运行主机，不私自改变其系统配置。请在已有授权的独立 Linux/macOS 主机/虚拟机/CI sandbox 做以下：
+- 真实 native server 新文件：唯一 stage 原子发布、512 MiB raw+变换、实际 IO、同卷、设备/文件 inode、长度/摘要、异常 crash 与重启；旧 version 替换/删除/历史沿用原 inode，不独立复制，原子 no-clobber/旧证据证明失败则 HOLD。定位 `crates/base/src/native_replacement.rs`、`model.rs`、`crates/server/src/server.rs`、`server_single_stage.rs`、`client_transfers.rs`。
+- Unix 原子源文件身份 CAS 并非通用 POSIX rename；不能靠先 stat 再无条件 path rename 伪造安全。若缺真实能力保护竞争者，明确 HOLD，原始对象保持；不要伪加排他源锁，Windows 快路径丝毫不增加开销。Dot 已将普通 Client Windows 替换与未知 generic copy fallback 修复推进到主线 2f77a35c；仅补 Unix真实能力和缺失路径，保现有 receipt。
+- Unix SQLite authority：真实 WAL/SHM 消失/被替换、并行开闭连接不释放 fcntl 锁、进程崩溃重启、pending/unknown、与共享 state.db schema，至少实际有两个独立进程验证锁、数据库文件 native IDs 和不造 sidecar/fake empty。真实 Unix source mutation/NOFOLLOW/身份校验。仅元数据 index复制不同于用户 payload，说明磁盘预算。
+- 同时实测 Restic linked folder 仅已有 canonical target 格式证明及缺失不得创建，避免将源路径重新解析作为写入 authority。核对挂载、FS/capability实际证据、macOS/arm64与Linux区别。
+
+**验收：** 按每个既有 OUT 的实际缺口逐项补完整命令、OS/kernel/FS/编译版本、自然结果、512实际 file ID/extent/digest/census，真实失败保留。无环境则交具体复现与条件，状态写 PARTIAL/HOLD；已通过模块不需要等剩余平台才提交。
+
+## D. OUT-23 — Linux mini monitor 挂载生命周期与占位保护（P1，独立研发）
+
+参考 [平台执行层](PLATFORM-EXECUTION-LAYER-ZH.md) 最新19点前文档与用户讨论：小监视器自 systemd early boot 启动直至系统关机，独立于同步 worker；worker可退出，按需取回/停机时不能让未水合文件被当空数据读写。先明确设计和合法隔离原型，不强制安装到用户真实机器。Windows依旧主要产品，平台静态编译选择，不添加现有Windows overhead。
+- 挂载拓扑、普通 FID/目录项变更、按需水合权限分开。运行时 probe flag、实际 Linux kernel UAPI 与 FS，不以版本猜：v6.14 上游有 FAN_PRE_ACCESS，但 FAN_REPORT_MNT/FAN_MARK_MNTNS 在 v6.15 header 才有；无 mount event 时 poll /proc/self/mounts + 重读 /proc/self/mountinfo。FAN_MARK_MOUNT 不适用 FID create/move/attrib 类，拓扑 group 不能与内容权限 group/targetFID混合。
+- 持久注册≠活跃挂载绑定。正常卸载不等同文件删除，不传播虚假删除，不重写旧 state。重挂同路径重新核对 mount namespace、mount id、fsid/root identity，数据缺失/队列溢出补扫。mark 本身不是持续打开目录FD，但传统事件/FD可能导致EBUSY，及时释放；不使用 force/lazy unmount 作为正常解决。
+- Mini monitor 仅薄 OS 执行和事件转发，业务决策留共享层。只在真实验证占位集、权限和内核/filesystem capability时进行按需水合保护；monitor 停机/worker unavailable 明确拒绝访问未水合对象，不对普通源文件权限事件长期持有。不要把设备文件替换方案当作已支持所有文件语义。需要原型时用单独临时 mount namespace/合成卷与已获授权的测试主机，不修改真实 systemd/内核全局。
+
+**验收：** 普通 mount/unmount while monitor active、故意打开FD busy对照、同路径换卷重挂错身份拒绝、worker/monitor restart、权限请求和超时、队列溢出、重启补扫以及正常普通文件无干扰。实际记录内核 flags/event/return；不支持可做明确部分闭合。没有实机不要声称完整 Linux 原生实现。
+
+## E. OUT-03/04/05/14/15/17 — 公共 DataPack writer/GC、原生历史/回收站真实资格（P0/P1）
+
+WPS Data ordinary pack **读/水合** 与 preview pack 已有真实 owned 544 MiB 证据。WPS 普通 writer/GC 缺实际 provider conditional publication/CAS；不可拿 preview pack 或 append-only head 字段伪造。最新 WPS 自身版本 retained/native proof 修复由 Dot 测，别重复这次候选。
+- 公共 immutable pack/article manifest 及 stable refs：实现/审计普通 data pack 目录索引、版本发布、成员精确 Range、更新/删除、cache重建、provider capability + revision publication。WPS exact unique current head/真实 conditional 若不能以主协议证明，采用明确封闭字节域与严格 owner-preserving append-only unique-tip（只有足够证据时）或 HOLD，不弱化 CAS、不越权发布。原生 WPS 协议要求的 hash 例外注明，内部仍 BLAKE3。
+- GC 必须使用完整 live/history/trash/pending/unknown 逻辑引用闭包、版本及 generation fence，真实精确 carrier VersionId 对应条件永久删除。S3 PACK_GC_HOLD 已有诸多真实保护测试但未取得真实版本删除资格；对其他 provider 同样不能借用 S3/Local 的虚假语义。旧writer generation有引用不得碰，绝不为了GC删除不明对象。
+- 原生回收站和历史动作用实际 provider API/能力：浏览、预览、restore、permanent delete、clear，需 exact phase/receipt/old group identity；CS自管策略支持并保留独立原先route。4s/3600s 消抖/复现组合、packing原生模式跳过history/trash和GC、CS own stable ref group、删除历史连同对象、OS recycle可用同卷原inode验证再恢复，不能生成额外完整副本。已有 OUT15 positive receipt recovery 9/9（13切点），不要重造该修复，也别把新provider复验承诺成真已通过。
+
+**验收：** 使用授权隔离 provider 测试账户/自己建的精确 scope 或真实官方协议 loopback；必要实际并发发布竞争、旧版本清理、跨 provider 组合 crypt/zstd/chunk/packing/recycle/history、unknown requery & 0 replay、range exact version/metadata/B3、真实 512 payload 不额外 spool。没真实安全 delete authority 持续HOLD，允许子项DONE，不为满足任务发无条件 DELETE。
+
+## F. OUT-06/16 — 6000 项冷首屏与其他真实 owner 路由（P1）
+
+e78a2328 有真实NTFS Debug 6000项完整两遍census，冷首轮p50 35.92秒；缓存187页总p50 343.76ms（中位单页1.84ms），后续无重复扫描。34e25673 主动取消真实WinUI52/契约21/Rust4，旧票据/epoch fence 不再影响新页。不要重复写取消逻辑。
+- 缓存未命中生产链在 owner async observe 后仍等全量 census 才能返回 first page，UI线程没挂 ≠ 首屏快。检查 `owner_control_ipc.rs`、`owner_browse_recycle_status.rs`、`direct_management_dispatch.rs`、`ordinary_history_page_ui.h`、`processor_policy_ui.h`。优先利用真实原生批量 enumerate/元数据索引减少重复打开与 I/O，但保留 unique scoped authority、两遍可信 native verification、bounded cache/epoch。若先展示未完整核验的临时只读 metadata，要明显标注非正式快照，不能返回正式可操作 cursor、不能授予 purge/restore/delete 权限；完成权威扫描才升级实际条目。
+- 补其他真实 provider 和回收站 group 的读-only owner 接线、跨 workspace/share conflict、取消与刷新，继续使用同一公共中间层（非特定驱动 own browser）。不要通过删检查或延长120/150s时限来骗快。
+- 真Release GUI 端到端截图/操作延迟应区分冷、增量、缓存命中、切页/主动取消处理；当前只有Debug 6000与合成UI，尚未完整生产provider qualification。
+
+**验收：** 相同6000项合成真实FS目录/回收站 group，5+实际重复样本 p50/p95、workspace/owner/epoch、真实请求数/访问/缓存字节；小结果、300/6000混合、切页取消令牌下真正owner job结束且不reset其他任务、缓存后续页0额外全扫；真实Release界面截图在authorized disposable环境。证明 cold UI首次有效数据时间降低但业务授权和结果不退化。
+
+## G. OUT-02/09/11/20 pinned — 真 Windows 隔离环境验收包（P0）
+
+Dot 的当前 Windows WVM 没有已认证的独立 disposable 非管理员交互 SID，不能拿真实用户 azusa 做注册、安装/修复、回退/挂载等实测。这里需要合作方已有的明确授权隔离 Windows VM/测试账户（不要临时改用户本机账户或凭据）。
+- Installer repair：4fb88e7d 隔离ISCC及 NTFS/ACL/native ID 204/204。补真实机器非管理员启动、UAC确认/拒绝、旧未知登记/误登记证据保留、重启、更新/卸载，从真实日志/registry/文件权限证明不存在遗留/假修复。原 UI要求 TaskDialog shield主按钮，不弹PowerShell；只检测自己安装的测试 artefacts。
+- OUT09 live owner：e19d8c56 phase1 15/15；d9dc0276 native7/7；0d4ce239 reconnect9/9；a177cc80 Release synthetic GUI52+21；23858def实际本地拥有的 S3 loopback OP11产品 path7/7。补 real WinUI + actual backend同次完整流程：Observe、Preview无修改、Cancel/false confirm、后续开启实际唯一资格、nonce expiry/replay、重连和缺catalog HOLD。不要重新做已经通过的底层代码。
+- OUT11 Restic 标准 Go 0.20.0双向已真实通过，cbefb5db developer旧注册GUI fixture已编译未运行。补真实旧注册只读 proof、旧ID升级及最终GUI callback/重开，错误密码/缺失/foreign保持无变更。以上现有真实仓库只可用 owned临时 repo，不扫描用户真实数据。
+- OUT20 pinned CF：Windows普通+batch peer源码与安全补丁已主库 2f77a35c（真实基线及恢复通过）；固定 CF 原生路径独立同旧inode归档候选由 Dot 开发和编译，等当时最新主线/候选确认后，在授权隔离工作区实测原已pin、持有共享读者冲突立即延期、回退/重新固定、崩溃重启/unknown、原旧history inode+接收新inode，以及真实 512+512、旧标记保留。CF 原生回退已有本地短独占+旧B3校验，不能声称零持有时间；不在数据上传期持排他锁，无网络或等待。无安全环境则保持运行资格HOLD。
+
+**验收：** 明确 test SID、isolated temporary namespace、OS/SDK版本与实际非管理员交互会话证据（不在账本记录真实账户凭据或不必要身份信息），真实测试二进制版本/截图/日志及自然结果；完成对应范围直接标记，不能用合成代替实机。
+
+## H. OUT-10 完整 P6 非 S3 矩阵 / OUT-24 公共无复制与摘要残留清查（P0/P1）
+
+OUT-10 P5_02/04/06 已真实通过（Go+Rust独立BLAKE3，133 producer files before/after identical）；P6 S3-only 403937a4 已通过，**完整非S3矩阵未跑**，现 fixture 会启动 Windows sshd 并使用当前 USERNAME。只在合法独立 disposable SID/真实测试主机，或独立完全 synthetic SSH server 的保留等价断言的 fixture 上，补 FTP/SFTP/WebDAV/Local full matrix：保原现有 Stage assertions、protocol/remote version/失败与 key 规则，不以 S3-only 代替，不读真实 SFTP host config/authorized_keys/密码。不需要重复已经实测的 S3-only/P5 结果。
+- 独立追查所有 driver/Serve/SDK/native paths 的剩余完整物料副本与重复摘要：有真实全量 source copy/complete transformed temp/第二份同源stage 的，先给明确 生产路径（不能把 sink digest read 当磁盘副本），实际过512合成 census，修公共 upstream。实际 sourced memory 不受 disk-copy规则影响但内存须有界。新 YiFangYun 驱动正在其他协作者开发（可读已提交源码、不要覆盖其未提交文件），同样遵循公共中间层。
+- 已正在 Dot 开发/验收的 P0 不重复：OUT20 ordinary safety/pinned、WPS retained R3、Serve Local crypt/strict+adaptive、Direct physical-v2 Zstd SDK→LEAF 第一段。可以独立做其他 provider、split downstream 或真实环境 qualification；遇同scope先同步现有 evidence，无需排他锁。真实 compact checksum字段和版本证据不要重复计算实际 byte stream；旧协议 required SHA/MD、独立 final/native proof 是合法例外。
+- 给每个有证据的残留创建可执行小切片，不能用 P0 泛泛承诺关闭本任务。逐个真实验证，跨 provider 无条件能力宣传禁止。只有各自 production no-copy 路径、故障保护与所需真实运行都达标才能标记 DONE；其他明确 PARTIAL 和未验证范围。
+
+## 交付回执（可直接复制进权威账本）
+
+- 任务 ID / 子范围、实际 main commit、平台/文件系统/环境和准确构建命令。
+- 每个实际执行 selector/命令：自然退出码、真实 pass/fail/ignored（未执行 ignored 不算 PASS）、实际时间和具体错误。编译 / 静态 / owned loopback / 实际第三方或真实 GUI 分列。
+- 512 MiB 生产规模应保留现已提交八项手动档的习惯；64 MiB 为快速单测，不能替代真验收。记录文件 native ID、实际逻辑长度与阶段采样范围，同时避免把 logical length 当物理分配或 RSS；必要实际独立读回。
+- 更新根 AGENTS.md 简索引和相应设计/验收文档；新任务记录到本表引用的权威账本。执行者同级直接标记验收 DONE：不要仅写“待 Dot 验收/待合并”。真实资格缺失就留 PARTIAL/HOLD并说明需何种环境。
+
+
+## 19:20 追加进展与 A/B 的共享接口边界
+
+- Dot 的 Local fresh crypt-only R2 已真实编译运行并正常主线 6c681aaa：3/3，显式 512 MiB 80.04s、logical 536870912 B、wire 537002016 B、midstream 持久 native ID 和最终 receipt 同 inode、独立解码 BLAKE3、没有旧逻辑/中间 wire 文件。不要再研发这一已验片。Local one-shot strict bounded-prefix/always 的下一层候选及默认策略校正由 Dot 继续；保已知长度/明确未知拒绝，不将完整 logical+wire 两表示当作无复制。
+- A 的共享 MPU metadata journal 应在现有 state.db additive module 建立 reserve-before-begin（失去 upload_id 未知 HOLD）、绑定确切 provider upload ID；实际有序 part ETag + 长度（S3 <10000，非末段至少5 MiB）、单流 wire BLAKE3/extent、持久 CAS Armed 后只一次 conditional complete；实际经资格的 412 与 network/5xx/invalid XML 未知区分，已知 positive 强 ETag 独立绑定 bounded readback，只有精确已确认无副作用/abort positive 才清理。Native complete 目前可能 unquote ETag 和泛化失败；不得用猜测/随意标准化冒充符合 strong validator，务必实际 Native transport 资格，而非借用 OpenDAL 测试结果。旧 Serve parts.unfinished 的启动 blanket abort 绝不能清理新 Armed/unknown 记录。
+- B 的共享 API 优先复用 WorkspaceTransforms/SDK plan_streaming_upload + prepare_replay_blake3_only；Direct 已存在 verified reusable source 的原语，VFS 本来随机写入 source 必须可重读，但 wire 应唯一最终 stage。Serve rename/copy 和跨策略转码属于独立资格，不要误报普通用户本地源额外创建了 copy。Direct physical-v2 Zstd SDK→LEAF 第一片另由 Dot；它之后从唯一已封存 compressed LEAF 切所有 member 的 aggregate disk copy，优先复用已有 RemoteSplitReplay / PreparedRemoteSplitV4 / remote_measure(None)，用实际源/sidecar/成员 digest 及 bounded member body 直接发布、保 typed intent/head CAS。
+- OUT20 普通及安全恢复已真实主线 2f77a35c；CF 后续语义重基候选由 Dot 编译合成部分。G 主要负责已授权真实隔离系统的运行验收，C 主要负责真实 Unix 能力；不要求合作方重新实现 Windows 普通链。
+
+## 19:46 路径迁移与远端故障实测导航（同一工作包，无需重新领取）
+
+主线近期 split 成 engine/direct/server/serve 等 crate。接手时以当前实际 git tree 为准，不重新创建已经迁走的旧 src 文件：
+
+- Serve 上传：crates/serve/src/serve/stream.rs、preprocess.rs（工作包 A/B）。
+- Native Client：crates/server/src/client_transfers.rs（C/H）；Server/Client 生产模块位于 crates/server。
+- Direct 路线、预检、成员与 streaming split：crates/direct/src/direct_index_preflight.rs、direct_s3_member_upload.rs、direct_s3_pack_split.rs、direct_s3_split_stream.rs；共同 authority 位于 crates/engine，持久共享 native replacement 仍在 crates/base。迁移不等于真实新版本测试通过。
+
+OUT-21 可复用现有独立受控 S3 fault fixture tests/w29_s3_conditional.rs::w29_s3_exact_5mib_boundary_and_complete_error_preserves_bidir_pending 的实际 5 MiB/5 MiB+1、HTTP 200 内嵌 XML Error 与 409 ConditionalRequestConflict 故障回包模式，保该fixture的 owned-root/private-profile/无环境凭据检查。新 Serve/Native multipart 必须在自己的 route 上实际验证这些故障和响应截断/丢失：200 status 不是完成证明，真正成功须验证完整 CompleteMultipartUploadResult 的强 validator + 独立同版本 wire readback；未知不重派、不盲 abort，保 pending/authority。旧 Direct/Store fixture 只是可复用故障模式，不能替代新 route 实测资格。

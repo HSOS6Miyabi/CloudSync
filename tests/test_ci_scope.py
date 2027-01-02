@@ -68,7 +68,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(scope["library"] + scope["library_arm64"], [])
 
     def test_components(self):
-        for name in ("mount-helper/vfs.go", "src/vfs_mount/owned_write.rs", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
+        for name in ("mount-helper/vfs.go", "crates/serve/src/vfs_mount/owned_write.rs", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
             self.assertTrue(pick(name)["components"], name)
         self.assertFalse(pick("sdk/rust/src/client.rs")["components"])
 
@@ -95,8 +95,8 @@ class Scope(unittest.TestCase):
         self.assertNotIn("windows-11-arm", pick("docs/a.md", "src/a.rs", diff="+let a = 1;")["core"])
 
     def test_macos_by_changed_lines(self):
-        self.assertIn("macos-latest", pick("src/moves.rs", diff=' #[cfg(target_os = "macos")]')["core"])
-        self.assertNotIn("macos-latest", pick("src/moves.rs")["core"])
+        self.assertIn("macos-latest", pick("crates/engine/src/moves.rs", diff=' #[cfg(target_os = "macos")]')["core"])
+        self.assertNotIn("macos-latest", pick("crates/engine/src/moves.rs")["core"])
 
     def test_macos_file_backend_without_a_platform_line(self):
         for name in ("sdk/transfer-io/src/macos_file.rs", "crates/io/src/macos_file.rs", "sdk/transfer-io/src/file.rs"):

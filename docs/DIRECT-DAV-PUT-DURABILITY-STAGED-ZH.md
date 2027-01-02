@@ -2,7 +2,7 @@
 
 ## 架构与实现边界
 
-- 锁定 `dav-server 0.8.0`，模块 `src/server_dav_put_stage.rs` 已作为 `server::dav_put_stage` 正式注册编译，并在 `src/server.rs` 的 `/dav` `PUT` 链路接入（目录目标仍沿用原处理器拒绝语义，其他 DAV 方法与既有 UI / 公开 API 不变）。
+- 锁定 `dav-server 0.8.0`，模块 `crates/server/src/server_dav_put_stage.rs` 已作为 `server::dav_put_stage` 正式注册编译，并在 `crates/server/src/server.rs` 的 `/dav` `PUT` 链路接入（目录目标仍沿用原处理器拒绝语义，其他 DAV 方法与既有 UI / 公开 API 不变）。
 - 完整保留既有处理器对 URI、`If` / `If-Match` / `If-None-Match`、DAV `LOCK`（`MemLs`）、`Content-Range` 与声明长度（`Content-Length` / `X-Expected-Entity-Length`）的校验语义；只针对本次选定 `PUT` 写入 `open` 路由到私有暂存文件（`upload-<id>`）。
 - 严格区分 `flush` 与发布：`DavStagedFile::flush` 仅同步私有暂存，绝不提前发布；仅在 `dav-server` 完成完整请求体长度校验并返回 `201 Created` / `204 No Content` 后才封存暂存并进入提交。任何中断、短读、断连、条件/锁冲突或配额拒绝均保持原命名文件内容、物理身份、ACL 与历史不变，失败暂存留存且不可被后续上传采纳。
 - 在既有 `s.writes` 串行域内绑定当前 `Index` epoch/revision、原文件物理身份（`file_key` / `modified` / 摘要）与完整暂存 `Manifest`，构造 `publish-<id>` 候选并复用既有 `Pending`、`Workspace::apply` / `apply_fresh_server_upload`、`Index::finish` 与持久化 `receipts` 表完成原子提交与独立私有历史归档；仅在确认同一已提交 `receipt`、索引条目及实际落盘文件后，才从实盘句柄派生并返回真实 `ETag` 与 `Last-Modified`（绝不返回暂存元数据）。

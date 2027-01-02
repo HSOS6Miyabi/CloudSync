@@ -91,7 +91,7 @@ pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable "$app/Cloud
 
 ### 修改入口与交付边界
 
-- 桌面动作与启动分派从 [windows/main.cpp](../windows/main.cpp) 查起。工作区登记、目录身份和退役逻辑见 [src/workspaces.rs](../src/workspaces.rs)。命令入口见 [src/main.rs](../src/main.rs)。Windows 分离流程见 [src/cloud_windows.rs](../src/cloud_windows.rs)，系统反注册调用见 [native/cloud.cpp](../native/cloud.cpp)。通知见 [desktop_notifications.h](../windows/desktop_notifications.h)。
+- 桌面动作与启动分派从 [windows/main.cpp](../windows/main.cpp) 查起。工作区登记、目录身份和退役逻辑见 [crates/engine/src/workspaces.rs](../crates/engine/src/workspaces.rs)。命令入口见 [src/main.rs](../src/main.rs)。Windows 分离流程见 [crates/engine/src/cloud_windows.rs](../crates/engine/src/cloud_windows.rs)，系统反注册调用见 [native/cloud.cpp](../native/cloud.cpp)。通知见 [desktop_notifications.h](../windows/desktop_notifications.h)。
 - 本次桌面 Debug 重编后通过隔离 `--smoke-test`。其余打包组件沿用上一轮 `8c7b278` 的输入。安装器编译完成，SHA-256 为 `BBD4C191F0784B51EF0A52D56EE45BE51338B975C22281DD79AEB79B998ECB42`。未签名，未在真实机器安装、升级或卸载。旧版安装包的成员核对结果仅适用于旧版。
 - 原开发机主目录还有 7 个已跟踪文件的本地修改和 69 个未跟踪文件，含实验代码、文档、证据文件和临时锁。它们未进入上述产品基线。接手时逐项对照主线审查，分支验证后再合并，不要整目录覆盖或执行 `git clean`。
 - 空闲移除之后，优先完成真实 WPS 长期续期与跨设备恢复、回收和还原，以及干净机器安装升级卸载。资源管理器、缩略图、协议和签名工作按文末待办推进。

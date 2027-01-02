@@ -39,7 +39,7 @@
        "groupids": []
      }
      ```
-  4. **协议先天局限（C/P3 宿主 `src/wps/recycle.rs` 强制门禁依据）**：
+  4. **协议先天局限（C/P3 宿主 `crates/wps/src/wps/recycle.rs` 强制门禁依据）**：
      - 请求体**不携带** `fver`、`fsha`、`parentid`、`fname` 等服务端条件 CAS 断言；
      - 线上响应在部分/单项失败时仍返回 HTTP 200 `"result": "ok"` 并附带 `"faillist": [{"fileid": ..., "result": "...", "msg": "..."}]`（或 `failed*`、`failed_count`、`fileinfo`）；在目标父目录已存在活动同名对象时，服务端静默改名为 `<name>(1)` 并返回 HTTP 200 `"result": "ok"`。
 
@@ -65,4 +65,4 @@
    - 先在宿主本地事务日志中落盘“待确认远端回收恢复意图”，再调用 `client.recover_recycle_entry_once(entry)`；
    - 若返回传输未决或 `fileTaskDuplicated` 错误，**严禁立即盲目重发第二次 POST**，应进入下一步只读回查。
 3. **Post-flight 独立活动元数据与父目录读回确认（释放 Shield 前强制门禁）**：
-   - 独立读取 `GET /api/v5/files/{file_id}/metadata?include=group`（如 `observe_commit_metadata_exact`）及终态父目录列表，确认活动对象 `deleted != Some(true)` 且 `(id, groupid, parentid, fname, fver, fsize, fsha)` 与原对象基线完全一致后，方可交由 `src/wps/sync/recycle_restore.rs` 审计落库并释放 `LocalRecycleShield`。
+   - 独立读取 `GET /api/v5/files/{file_id}/metadata?include=group`（如 `observe_commit_metadata_exact`）及终态父目录列表，确认活动对象 `deleted != Some(true)` 且 `(id, groupid, parentid, fname, fver, fsize, fsha)` 与原对象基线完全一致后，方可交由 `crates/wps/src/wps/sync/recycle_restore.rs` 审计落库并释放 `LocalRecycleShield`。

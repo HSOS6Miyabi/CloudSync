@@ -7,6 +7,7 @@ use cloudsync::{model::WORK,workspaces::Registry};
 use std::{fs,os::windows::fs::MetadataExt,path::PathBuf,process::{Command,Stdio},time::{Duration,Instant}};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::ClientOptions};
 
+use cloudsync::workspaces::RegistryRetirement;
 #[tokio::test(flavor="current_thread")]
 #[ignore="requires isolated Windows pre-query-role legacy CLI and private sterile scope, no existing app processes"]
 async fn owned_ipc_natural_quit_allows_retire_without_weakening_busy_gate()->Result<()> {

@@ -7,10 +7,10 @@ $failures = [Collections.Generic.List[string]]::new()
 
 # The cfg for these external test modules lives on their parent declaration.
 $fixtures = @{
-    'src/client_conflict_repin_owned_actual.rs' = 'src/client_conflict_repin.rs'
-    'src/direct_shard_parallel_model.rs' = 'src/direct.rs'
+    'crates/server/src/client_conflict_repin_owned_actual.rs' = 'crates/server/src/client_conflict_repin.rs'
+    'crates/direct/src/direct_shard_parallel_model.rs' = 'crates/direct/src/direct.rs'
     'crates/formats/src/large_file_chunk_writer_official_oracle.rs' = 'crates/formats/src/large_file_chunk_local.rs'
-    'src/preview_http_viewport_fixture.rs' = 'src/preview_pack_repository_tests.rs'
+    'crates/managed/src/preview_http_viewport_fixture.rs' = 'crates/managed/src/preview_pack_repository_tests.rs'
     'sdk/rust/src/sync/safety_tests.rs' = 'sdk/rust/src/sync.rs'
 }
 
@@ -123,7 +123,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
         }
         $rules = $general.Clone()
         if ($path -cmatch $payload) { $rules += $dataRules }
-        if ($path -eq 'src/client_transfers.rs') {
+        if ($path -eq 'crates/server/src/client_transfers.rs') {
             $rules['raw manifest input'] = '\bmanifest\s*\(\s*(?:std::fs::)?File::open\s*\('
         }
         if ($path -eq 'crates/drives/src/onedrive/upload.rs') {
@@ -147,7 +147,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
             $hit = $site.Match($source)
             if ($hit.Success) { $code = $code.Remove($hit.Index,$hit.Length).Insert($hit.Index,[string]::new(' ',$hit.Length)) }
         }
-        if ($path -eq 'src/wps/remote_preview_pack.rs') {
+        if ($path -eq 'crates/wps/src/wps/remote_preview_pack.rs') {
             # Fixed scrypt derivations operate on passwords already in memory.
             $code = $code -creplace 'thread::scope(?=\(\|scope\|\s*\{\s*let h_rec = scope\.spawn\(\|\| RcloneCrypt::new)', '             '
         }
@@ -158,7 +158,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
         if ($path -eq 'src/key_backup.rs') {
             $code = $keyKernel.Replace($code,$blank,1)
         }
-        if ($path -eq 'src/serve/share.rs' -and
+        if ($path -eq 'crates/serve/src/serve/share.rs' -and
             $code -cmatch '\bstatic PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new\(1\);') {
             $code = $shareKernel.Replace($code,$blank,1)
         }

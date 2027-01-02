@@ -30,7 +30,7 @@ fn local_path<'a>(input: &mut &'a [u8]) -> Option<&'a Path> {
 }
 
 fn inspect_config(path: &Path) -> Option<(BTreeMap<String,String>,bool)> {
-    crate::wps::sync::verify_index_path(path,path).ok()?;
+    crate::wps_index_path::verify_index_path(path,path).ok()?;
     let file = File::options().read(true).share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
     model::ordinary_handle_identity(&file,false).ok()?;
@@ -65,7 +65,7 @@ pub(super) fn inspect(payload: PrivateBytes) -> Option<(PrivateBytes,Binding)> {
     let storage = local_path(&mut rest)?;
     let ws = model::Workspace::open_shared(root,state).ok()?;
     let path = ws.state.join("wps-sync.db");
-    crate::wps::sync::verify_index_path(&path,&ws.state).ok()?;
+    crate::wps_index_path::verify_index_path(&path,&ws.state).ok()?;
     let _state = model::ordinary_directory_lease(&ws.state).ok()?;
     let held = File::options().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path).ok()?;

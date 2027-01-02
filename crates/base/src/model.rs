@@ -1616,14 +1616,7 @@ impl Workspace {
     )>{
         native_client_replacement::execute_or_recover(self,a,after_phase)
     }
-    // Fresh Native client replacement only. Bind the private history
-    // creator to the exact download key before any old bytes are copied.
-    #[cfg(windows)]
-    #[doc(hidden)] pub fn apply_fresh_client_download(&self,a:&Apply)->Result<()>{
-        let key=digest(format!("{}\0{}",a.path,a.new.hash).as_bytes());
-        ensure!(a.old.kind=="file"&&a.new.kind=="file"&&a.stage==format!("download-{key}")&&crate::history_id::independent_history_id(&a.backup).is_some(),"fresh client history scope changed");
-        self.apply_inner(a,true)
-    }
+
     // Fresh server file replacement only. Recovery and ordinary callers still
     // enter apply() and cannot opt in to a new archive stage creator.
     #[cfg(windows)]
@@ -2706,6 +2699,12 @@ pub mod native_client_replacement {
             ))
         })?;
         drop(opened);
+        require_path_clear(w, rel_path)
+    }
+
+    /// The CF route needs the same durable path-overlap admission before
+    /// reverting an exact resident placeholder into its ordinary inode.
+    pub fn require_path_clear(w: &Workspace, rel_path: &str) -> Result<()> {
         let s = scope(w)?;
         if let Some(conn) = crate::owned_workspace_state::open_owned_workspace_state(w, false)? {
             ReplacementJournal::require_path_clear_existing(&conn, &s, rel_path)?;

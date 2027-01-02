@@ -35,6 +35,12 @@ class Layers(unittest.TestCase):
         forwarded = {**manifest("cloudsync"), "features": {"x": ["cloudsync-base/test-fixtures"]}}
         self.assertEqual(self.check(forwarded, manifest("cloudsync-base")), refused)
 
+    def test_managed_may_start_a_server_only_in_its_tests(self):
+        server = manifest("cloudsync-server")
+        self.assertEqual(self.check(manifest("cloudsync-managed", "cloudsync-server", kind="dev-dependencies"), server), [])
+        self.assertEqual(self.check(manifest("cloudsync-managed", "cloudsync-server"), server),
+                         ["cloudsync-managed must not depend on cloudsync-server"])
+
     def test_a_new_crate_needs_a_layer(self):
         self.assertEqual(len(self.check(manifest("cloudsync-new"))), 1)
 
@@ -59,11 +65,11 @@ class FamilyProof(unittest.TestCase):
         seal = "impl sealed::VerifiedWorkspaceFamilySealed for "
         allowed = {
             "crates/base/src/processor_family.rs": "pub trait VerifiedWorkspaceFamilySealed {}",
-            "src/processor_family_gate.rs": seal + "VerifiedProcessorFamily{}",
+            "crates/engine/src/processor_family_gate.rs": seal + "VerifiedProcessorFamily{}",
             "crates/drives/src/google_drive/mod.rs": "fn f(v:&impl VerifiedWorkspaceFamily){}",
         }
         self.assertEqual(list(forged_proofs(allowed)), [])
-        for path in ("src/processor_family_gate.rs", "src/wps.rs", "tests/x.rs"):
+        for path in ("crates/engine/src/processor_family_gate.rs", "src/wps.rs", "tests/x.rs"):
             forged = {**allowed, path: allowed.get(path, "") + seal + "Forged{}"}
             self.assertEqual(list(forged_proofs(forged)), [path])
         tested = "#[cfg(test)]\nmod tests {\n    " + seal + "Refusing{}\n}\n"

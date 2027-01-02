@@ -21,19 +21,26 @@ pub struct FileWitness{
     id:String,full_id:String,legacy_key:String,acl:String,bytes:u64,b3:String,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
-pub enum StageLocation{#[default] Work,TargetParent}
+pub enum StageLocation{
+    #[default] Work,TargetParent,
+    // Client finished its existing work-stage download before exact apply.
+    // The locator key is derived from target/new B3, not from the unique
+    // replacement operation ID; a repeated download never reuses a receipt.
+    ClientDownload([u8;32]),
+}
 impl StageLocation{
     fn is_work(&self)->bool{*self==Self::Work}
     fn leaf(self,op:&str)->String{match self{
         Self::Work=>format!("upload-{op}"),
+        Self::ClientDownload(key)=>format!("download-{}",blake3::Hash::from_bytes(key).to_hex()),
         Self::TargetParent=>format!(".cloudsync-localapply-stage-{op}.tmp"),
     }}
     fn quarantine_leaf(self,op:&str)->String{match self{
-        Self::Work=>format!("replace-quarantine-{op}"),
+        Self::Work|Self::ClientDownload(_)=>format!("replace-quarantine-{op}"),
         Self::TargetParent=>format!(".cloudsync-localapply-quarantine-{op}.tmp"),
     }}
     fn path(self,target:&Path,work:&Path,stage_leaf:&str)->Result<PathBuf>{
-        Ok(match self{Self::Work=>work.join(stage_leaf),
+        Ok(match self{Self::Work|Self::ClientDownload(_)=>work.join(stage_leaf),
             Self::TargetParent=>target.parent().context("replacement stage parent missing")?.join(stage_leaf)})
     }
 }
@@ -108,6 +115,12 @@ impl NativeDownloadProjection{
     pub fn stored_bytes(&self)->u64{self.stored_bytes}
     pub fn codec(&self)->&str{&self.codec}
 }
+// The state.db receipt must identify the exact client Apply, including
+// old index metadata. On restart after derived Index commit the positive
+// history row is independently matched; pathname presence never suffices.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientReplacementProjection{pending_b3:String,old_wire_b3:String}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeReplacementIntent{
@@ -118,6 +131,7 @@ pub struct NativeReplacementIntent{
     stage_leaf:String,quarantine_leaf:String,history_leaf:String,
     old:FileWitness,new:FileWitness,old_acl:security::HistoryAclTransition,
     #[serde(default,skip_serializing_if="Option::is_none")] download_projection:Option<NativeDownloadProjection>,
+    #[serde(default,skip_serializing_if="Option::is_none")] client_projection:Option<ClientReplacementProjection>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -243,6 +257,110 @@ impl FileWitness{
     }
     fn with_acl(&self,acl:&str)->Self{let mut out=self.clone();out.acl=acl.to_owned();out}
 }
+
+/// Verified same-inode move of an ordinary retained local version. This does
+/// not copy content, grant generic pathname mutation authority, or acquire a
+/// write fence during body verification. The caller owns the durable intent
+/// and supplies its exact scope/owner check and pre-dispatch arm.
+pub struct NativeRetainedMove{
+    destination:PathBuf,source:StableSource,full:String,legacy:String,bytes:u64,b3:String,
+}
+impl NativeRetainedMove{
+    pub fn verify_current(&self,destination:&Path,full:&str,old:&model::Entry)->Result<()>{
+        ensure!(self.destination==destination&&self.full==full&&self.legacy==old.file_key
+            &&self.bytes==old.size&&self.b3==old.hash,"retained move witness differs");
+        self.source.verify_unchanged()?;
+        ensure!(self.source.cached_ordinary_native_id().as_deref()==Some(full),"retained move destination changed");
+        Ok(())
+    }
+}
+fn retained_directory_chain(root:&Path,path:&Path)->Result<Vec<DirectoryWitness>>{
+    let parent=path.parent().context("retained parent unavailable")?;
+    ensure!(parent.starts_with(root),"retained path outside owned root");
+    let mut paths=Vec::new();let mut cur=parent;
+    loop{
+        paths.push(cur);
+        if cur==root{break}
+        cur=cur.parent().context("retained root ancestor unavailable")?;
+        ensure!(paths.len()<64,"retained directory chain too deep");
+    }
+    paths.into_iter().rev().map(DirectoryWitness::capture).collect()
+}
+/// The exact workspace native journal's internal old-version location.
+/// Generic Workspace::path deliberately rejects .cloudsync-work. Never
+/// relax it or admit an arbitrary internal path: only this fixed retired
+/// UUID leaf beneath the already registered, verified work directory may
+/// be resolved by a caller that has a matching native replacement receipt.
+pub fn retained_archive_path(w:&model::Workspace,name:&str)->Result<PathBuf>{
+    let nonce=name.strip_prefix(&format!("{}/retired-",model::WORK)).context("retained native archive name invalid")?;
+    ensure!(hex(nonce,32),"retained native archive UUID invalid");
+    w.verify()?;
+    ensure!(w.work.parent()==Some(w.root.as_path())&&w.work.file_name().and_then(|v|v.to_str())==Some(model::WORK),
+        "retained native archive workspace control differs");
+    let held=ordinary_directory(&w.work)?;
+    ensure!(model::ordinary_handle_identity(&held,true)?==security::identity(&w.work,true)?,
+        "retained native archive directory changed");
+    w.verify()?;
+    Ok(w.work.join(format!("retired-{nonce}")))
+}
+/// No native movement of an uncertain or foreign source, even if the
+/// replacement bytes and name are identical. An unverified postcondition
+/// leaves the already-armed durable operation for exact restart inspection.
+pub fn move_verified_retained_ordinary(w:&model::Workspace,from:&str,to:&str,
+    full:&str,old:&model::Entry,owner:&dyn Fn()->Result<()>,arm:&dyn Fn()->Result<()>)->Result<NativeRetainedMove>{
+    owner()?;w.verify()?;
+    ensure!(native_id(full)&&old.kind=="file"&&old.valid()&&!old.file_key.is_empty(),"retained old proof invalid");
+    let resolve_source=||->Result<PathBuf>{
+        if from.starts_with(&format!("{}/",model::WORK)){retained_archive_path(w,from)}
+        else{w.path(from)}
+    };
+    let from_path=resolve_source()?;let to_path=w.path(to)?;
+    ensure!(from_path!=to_path,"retained source/destination alias");
+    let from_chain=retained_directory_chain(&w.root,&from_path)?;
+    let to_chain=retained_directory_chain(&w.root,&to_path)?;
+    let verify_paths=||->Result<()>{
+        w.verify()?;
+        ensure!(resolve_source()?==from_path&&w.path(to)?==to_path,"retained workspace path changed");
+        for dir in from_chain.iter().chain(&to_chain){let _=dir.open()?;}
+        Ok(())
+    };
+    let guard=StableSource::open(&from_path)?;
+    ensure!(guard.cached_ordinary_native_id().as_deref()==Some(full)&&guard.legacy_file_key()==old.file_key
+        &&guard.len()==old.size,"retained old source is not the recorded native object");
+    let file=security::open_history_move_file(&from_path).map_err(replacement_file_open_error)?;
+    let acl=security::acl_fingerprint_handle(&file)?;let id=security::locked_id(&file)?;
+    ensure!(security::full_file_identity_handle(&file)?==full&&file.metadata()?.len()==old.size,
+        "retained move handle is not the recorded old object");
+    security::locked_path_matches(&file,&from_path)?;
+    // Native proof rejects foreign generations before the only body read.
+    guard.verify_no_body_content(ContentDigest::new(old.size,blake3::Hash::from_hex(&old.hash)?))?;
+    guard.verify_unchanged()?;owner()?;verify_paths()?;
+    let dest=to_chain.last().context("retained destination directory witness missing")?;
+    let parent=dest.open()?;
+    ensure!(!present(&to_path)?,"retained destination already occupied");
+    arm()?;guard.verify_unchanged()?;owner()?;verify_paths()?;
+    // No network, digest or retry sleeps under the narrowly scoped write
+    // fence. Readers remain permitted. The source file handle itself was
+    // opened with full R/W/D sharing and the rename never overwrites.
+    let fence=guard.acquire_replacement_write_fence()?;
+    security::locked_path_matches(&file,&from_path)?;
+    ensure!(security::full_file_identity_handle(&file)?==full&&file.metadata()?.len()==old.size,
+        "retained source changed at final dispatch");
+    security::rename_into_verified_directory(&file,&parent,to_path.file_name().context("retained leaf missing")?,
+        &id,&acl,&dest.id,Some(&dest.acl))?;
+    security::locked_path_matches(&file,&to_path)?;
+    let published=StableSource::open(&to_path)?;
+    ensure!(published.cached_ordinary_native_id().as_deref()==Some(full)&&published.legacy_file_key()==old.file_key
+        &&published.len()==old.size,"retained destination identity differs");
+    published.verify_unchanged()?;
+    drop(fence);drop(guard);
+    owner()?;verify_paths()?;
+    let receipt=NativeRetainedMove{destination:to_path,source:published,full:full.into(),
+        legacy:old.file_key.clone(),bytes:old.size,b3:old.hash.clone()};
+    receipt.verify_current(&receipt.destination,full,old)?;
+    Ok(receipt)
+}
+
 pub struct ReplacementPaths{target:PathBuf,stage:PathBuf,quarantine:PathBuf,archive:PathBuf}
 /// Backend-neutral reservation. Remote/representation evidence is supplied
 /// by the authoritative driver as its concrete serializable exact revision;
@@ -436,6 +554,15 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         Ok(())
     }
     pub fn history_leaf(&self)->&str{&self.history_leaf}
+    /// Existing actual old generation, already verified by native reservation.
+    /// A derived retention journal can persist this identity without reading
+    /// its content a second time. Not permission to move any later path.
+    pub fn retained_old_native(&self,old:&model::Entry)->Result<&str>{
+        ensure!(self.control.is_workspace()&&old.kind=="file"&&old.file_key==self.old.legacy_key
+            &&old.size==self.old.bytes&&old.hash==self.old.b3&&native_id(&self.old.full_id),
+            "retained old generation differs from native reservation");
+        Ok(&self.old.full_id)
+    }
     /// The actual old native object was captured with full B3, and the
     /// already-durable bound operation must archive that SAME inode. This
     /// can avoid a redundant payload copy of an independently confirmed
@@ -565,7 +692,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         let intent=NativeReplacementIntent{version:3,scope:self.scope.clone(),op:self.op.clone(),target:self.target.clone(),
             stage_location:StageLocation::TargetParent,root:self.root.clone(),work:self.work.clone(),parents:self.parents.clone(),control:self.control.clone(),
             stage_leaf:self.stage_leaf.clone(),quarantine_leaf:self.quarantine_leaf.clone(),history_leaf:self.history_leaf.clone(),
-            old:self.old.clone(),new,old_acl,download_projection};
+            old:self.old.clone(),new,old_acl,download_projection,client_projection:None};
         intent.paths(owner)?;
         journal.seal_candidate(&self.op,&self.target,self,bound,&intent)?;
         Ok(intent)
@@ -650,6 +777,35 @@ impl NativeDownloadProjectionHold{
     pub fn previous(&self)->&model::Entry{self.files.previous()}
     pub fn current(&self)->&model::Entry{self.files.current()}
     pub fn metadata(&self)->&NativeDownloadProjection{&self.metadata}
+}
+/// Metadata-only full native ID of a resident single-link Cloud Files
+/// handle. It does not authorize a path, a pin, a provider reparse tag
+/// outside CldFlt, or any data operation. Used at the explicit CF fence.
+#[doc(hidden)]
+pub fn resident_cf_native_id(file:&File,size:u64)->Result<String>{
+        use std::{io,os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileBasicInfo,FileIdInfo,FileStandardInfo,
+            FileAttributeTagInfo,FILE_BASIC_INFO,FILE_ID_INFO,FILE_STANDARD_INFO,FILE_ATTRIBUTE_TAG_INFO,FILE_ATTRIBUTE_REPARSE_POINT};
+        use windows_sys::Win32::System::SystemServices::{IO_REPARSE_TAG_CLOUD,IO_REPARSE_TAG_CLOUD_MASK};
+            let mut basic:FILE_BASIC_INFO=unsafe{std::mem::zeroed()};let mut native:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+            let mut standard:FILE_STANDARD_INFO=unsafe{std::mem::zeroed()};let mut tag:FILE_ATTRIBUTE_TAG_INFO=unsafe{std::mem::zeroed()};
+            let h=file.as_raw_handle() as _;
+            if !unsafe{
+                GetFileInformationByHandleEx(h,FileBasicInfo,(&mut basic as *mut FILE_BASIC_INFO).cast(),std::mem::size_of::<FILE_BASIC_INFO>() as u32)!=0
+                &&GetFileInformationByHandleEx(h,FileIdInfo,(&mut native as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)!=0
+                &&GetFileInformationByHandleEx(h,FileStandardInfo,(&mut standard as *mut FILE_STANDARD_INFO).cast(),std::mem::size_of::<FILE_STANDARD_INFO>() as u32)!=0
+                &&GetFileInformationByHandleEx(h,FileAttributeTagInfo,(&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32)!=0
+            }{return Err(io::Error::last_os_error().into())}
+            let mut id=format!("{:016x}:",native.VolumeSerialNumber);
+            use std::fmt::Write as _;
+            for byte in native.FileId.Identifier{write!(&mut id,"{byte:02x}").expect("format native ID");}
+            ensure!(native.VolumeSerialNumber!=0&&native.FileId.Identifier!=[0;16]
+                &&standard.Directory==0&&standard.DeletePending==0&&standard.NumberOfLinks==1&&standard.EndOfFile>=0
+                &&standard.EndOfFile as u64==size&&basic.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT!=0
+                &&basic.FileAttributes&(0x1000|0x40000|0x400000)==0
+                &&(tag.ReparseTag&!IO_REPARSE_TAG_CLOUD_MASK)==IO_REPARSE_TAG_CLOUD,
+                "native Client pinned visible generation differs");
+    Ok(id)
 }
 fn projection_readback(witness:&FileWitness,path:&Path,acl:&str)->Result<(File,model::Entry)>{
     // A short, final read-only publication fence (not used while receiving).
@@ -748,6 +904,16 @@ impl NativeReplacementIntent{
             projection.validate()?;
             ensure!(projection.codec!="plain"||projection.stored_bytes==self.new.bytes,"native download projection extent differs");
         }
+        match (self.stage_location,&self.client_projection){
+            (StageLocation::ClientDownload(key),Some(c))=>{
+                ensure!(self.download_projection.is_none()&&self.control.is_workspace()
+                    &&hex(&c.pending_b3,64)&&hex(&c.old_wire_b3,64)
+                    &&key==*blake3::hash(format!("{}\0{}",self.target,self.new.b3).as_bytes()).as_bytes(),
+                    "replacement client stage/receipt identity differs");
+            }
+            (StageLocation::ClientDownload(_),None)|(_,Some(_))=>anyhow::bail!("replacement client projection unbound"),
+            _=>{}
+        }
         ensure!(self.version==3&&hex(&self.scope,64)&&hex(&self.op,64)&&model::valid_path(&self.target)
             &&leaf(&self.stage_leaf)&&leaf(&self.quarantine_leaf)&&leaf(&self.history_leaf)
             &&self.stage_leaf==self.stage_location.leaf(&self.op)
@@ -778,6 +944,30 @@ impl NativeReplacementIntent{
     pub fn prepare(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
         old:&model::Entry,new:&model::Entry,expected_stage_full_id:&str,expected_stage_acl:&str,
         owner:&dyn Fn()->Result<()>)->Result<Self>{
+        Self::prepare_existing(root,work,scope,op,target,history_id,old,new,expected_stage_full_id,expected_stage_acl,
+            StageLocation::Work,None,owner)
+    }
+    /// Existing, already-completed native client download. The caller
+    /// supplies the original held output's full physical ID and ACL,
+    /// not evidence obtained merely from a generated pathname after close.
+    /// No stage allocation, copy, or permission to change the old pathname
+    /// occurs in this preparation. The common journal precedes every move.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_client_download(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
+        old:&model::Entry,new:&model::Entry,expected_stage_full_id:&str,expected_stage_acl:&str,
+        pending:&impl Serialize,owner:&dyn Fn()->Result<()>)->Result<Self>{
+        let key=*blake3::hash(format!("{target}\0{}",new.hash).as_bytes()).as_bytes();
+        let projection=ClientReplacementProjection{
+            pending_b3:blake3::hash(&serde_json::to_vec(pending)?).to_hex().to_string(),
+            old_wire_b3:blake3::hash(&serde_json::to_vec(&old.wire())?).to_hex().to_string(),
+        };
+        Self::prepare_existing(root,work,scope,op,target,history_id,old,new,expected_stage_full_id,expected_stage_acl,
+            StageLocation::ClientDownload(key),Some(projection),owner)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_existing(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
+        old:&model::Entry,new:&model::Entry,expected_stage_full_id:&str,expected_stage_acl:&str,
+        stage_location:StageLocation,client_projection:Option<ClientReplacementProjection>,owner:&dyn Fn()->Result<()>)->Result<Self>{
         owner()?;
         ensure!(old.kind=="file"&&new.kind=="file"&&old.valid()&&new.valid()&&!old.same(new)
             &&!old.file_key.is_empty()&&hex(history_id,32)&&hex(scope,64)&&hex(op,64)&&model::valid_path(target),
@@ -788,23 +978,46 @@ impl NativeReplacementIntent{
         let mut parents=vec![DirectoryWitness::capture(&root)?];let mut cursor=root.clone();
         let parts=target.split('/').collect::<Vec<_>>();
         for part in &parts[..parts.len()-1]{cursor.push(part);parents.push(DirectoryWitness::capture(&cursor)?);}
-        let stage_leaf=format!("upload-{op}");let quarantine_leaf=format!("replace-quarantine-{op}");let history_leaf=format!("retired-{history_id}");
+        let stage_leaf=stage_location.leaf(op);let quarantine_leaf=stage_location.quarantine_leaf(op);let history_leaf=format!("retired-{history_id}");
         let stage=work.join(&stage_leaf);
         ensure!(!present(&work.join(&quarantine_leaf))?&&!present(&work.join(&history_leaf))?,"replacement private namespace occupied");
         let old_file=FileWitness::observe(&target_path,old.size,&old.hash,Some(&old.file_key))?;
-        let new_file=FileWitness::observe(&stage,new.size,&new.hash,None)?;
+        let new_file=if matches!(stage_location,StageLocation::ClientDownload(_)){
+            // The original receiving handle's full identity precedes this
+            // independent readback. Never hash a foreign same-name stage.
+            let held=StableSource::open(&stage)?;let f=held.open_reader()?;
+            ensure!(security::full_file_identity_handle(&f)?==expected_stage_full_id
+                &&security::acl_fingerprint_handle(&f)?==expected_stage_acl&&held.len()==new.size,
+                "replacement native Client download identity differs");
+            let witness=FileWitness{id:security::locked_id(&f)?,full_id:expected_stage_full_id.into(),
+                legacy_key:held.legacy_file_key().to_owned(),acl:expected_stage_acl.into(),bytes:new.size,b3:new.hash.clone()};
+            witness.verify_handle(&f,&witness.acl)?;security::locked_path_matches(&f,&stage)?;
+            held.verify_no_body_content(ContentDigest::new(new.size,blake3::Hash::from_hex(&new.hash)?))?;
+            witness.verify_handle(&f,&witness.acl)?;security::locked_path_matches(&f,&stage)?;
+            held.verify_unchanged()?;witness
+        }else{FileWitness::observe(&stage,new.size,&new.hash,None)?};
         // Narrow first production qualification: preserve exact old ACL,
         // no arbitrary new-stage security rewrite. Unknown/different ACL is
         // HOLD, no silent fallback to copying.
         ensure!(new_file.full_id==expected_stage_full_id&&new_file.acl==expected_stage_acl
             &&old_file.acl==new_file.acl&&old_file.full_id!=new_file.full_id,
             "replacement stage owner or exact old/new ACL is not qualified");
-        let (held,f)=old_file.acquire(&target_path,&old_file.acl,true)?;
-        let old_acl=security::history_acl_plan(&f)?;
-        held.verify_unchanged()?;
+        let old_acl=if matches!(stage_location,StageLocation::ClientDownload(_)){
+            // The preceding native observation already hashed this old
+            // inode. Qualify the short move/ACL handle without hashing it
+            // back-to-back; the durable Prepared/move path independently
+            // checks actual source bytes before any mutation.
+            let f=security::open_history_move_file(&target_path).map_err(replacement_file_open_error)?;
+            old_file.verify_handle(&f,&old_file.acl)?;security::locked_path_matches(&f,&target_path)?;
+            let plan=security::history_acl_plan(&f)?;
+            old_file.verify_handle(&f,&old_file.acl)?;plan
+        }else{
+            let (held,f)=old_file.acquire(&target_path,&old_file.acl,true)?;
+            let plan=security::history_acl_plan(&f)?;held.verify_unchanged()?;plan
+        };
         let intent=Self{version:3,scope:scope.into(),op:op.into(),target:target.into(),
             root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,control:ReplacementControl::WorkspaceWork,
-            stage_location:StageLocation::Work,stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl,download_projection:None};
+            stage_location,stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl,download_projection:None,client_projection};
         intent.paths(owner)?;
         Ok(intent)
     }
@@ -817,7 +1030,51 @@ impl NativeReplacementIntent{
             &&self.new.bytes==new.size&&self.new.b3==new.hash,"replacement Index basis differs");
         Ok(())
     }
+    pub fn validate_client_projection(&self,op:&str,target:&str,history:&str,old:&model::Entry,new:&model::Entry,
+        pending:&impl Serialize)->Result<()>{
+        let c=self.client_projection.as_ref().context("native client replacement projection not bound")?;
+        ensure!(matches!(self.stage_location,StageLocation::ClientDownload(_))&&self.op==op&&self.target==target
+            &&self.history_leaf==history&&old.kind=="file"&&new.kind=="file"&&!old.same(new)
+            &&self.old.legacy_key==old.file_key&&self.old.bytes==old.size&&self.old.b3==old.hash
+            &&self.new.bytes==new.size&&self.new.b3==new.hash
+            &&c.pending_b3==blake3::hash(&serde_json::to_vec(pending)?).to_hex().as_str()
+            &&c.old_wire_b3==blake3::hash(&serde_json::to_vec(&old.wire())?).to_hex().as_str(),
+            "replacement client exact Index basis differs");Ok(())
+    }
+    /// Positive derived history row proof only; does not re-read/overwrite
+    /// a potentially edited successor after the physical receipt committed.
+    pub fn client_history_projection(&self,op:&str,target:&str,history:&str,entry:&model::Entry)->Result<String>{
+        let c=self.client_projection.as_ref().context("native client history projection absent")?;
+        ensure!(matches!(self.stage_location,StageLocation::ClientDownload(_))&&self.op==op&&self.target==target&&self.history_leaf==history
+            &&entry.kind=="file"&&entry.size==self.old.bytes&&entry.hash==self.old.b3
+            &&c.old_wire_b3==blake3::hash(&serde_json::to_vec(&entry.wire())?).to_hex().as_str(),"native client derived history changed");
+        Ok(blake3::hash(&serde_json::to_vec(&("native-client-history-projection-v1",self.intent_b3()?,c.old_wire_b3.as_str()))?).to_hex().to_string())
+    }
+    pub fn client_download_stage_name(&self)->Option<&str>{
+        matches!(self.stage_location,StageLocation::ClientDownload(_)).then_some(self.stage_leaf.as_str())
+    }
+    pub fn require_client_receiving_identity(&self,physical:&str,acl:&str)->Result<()>{
+        ensure!(self.client_download_stage_name().is_some()&&self.new.full_id==physical&&self.new.acl==acl,
+            "native Client receiving identity differs");Ok(())
+    }
+    pub fn require_client_original_identity(&self,physical:&str)->Result<()>{
+        ensure!(self.client_download_stage_name().is_some()&&self.old.full_id==physical,
+            "native Client original physical identity differs");Ok(())
+    }
     pub fn history_leaf_for_projection(&self)->&str{&self.history_leaf}
+    /// Authenticate the old generation of the exact committed native
+    /// replacement before a separate owner relocates its archive. Receipt
+    /// existence or an occupied matching name alone is never authority.
+    pub fn verify_retained_old_receipt(&self,receipt:&NativeReplacementReceipt,op:&str,target:&str,
+        history:&str,old:&model::Entry,full:&str)->Result<()>{
+        ensure!(self.control.is_workspace()&&self.op==op&&self.target==target&&self.history_leaf==history
+            &&old.kind=="file"&&self.old.full_id==full&&self.old.legacy_key==old.file_key
+            &&self.old.bytes==old.size&&self.old.b3==old.hash
+            &&receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
+            &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
+            &&receipt.old_history_leaf==self.history_leaf,"native retained old receipt differs");
+        Ok(())
+    }
     pub fn validate_receipt_entry(&self,op:&str,target:&str,new:&model::Entry)->Result<()>{
         ensure!(self.stage_location==StageLocation::TargetParent&&self.op==op&&self.target==target
             &&new.kind=="file"&&self.new.bytes==new.size&&self.new.b3==new.hash,
@@ -839,10 +1096,44 @@ impl NativeReplacementIntent{
     /// Caller must keep the opaque hold through its Index transaction.
     pub fn hold_projection_current(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
         old:&model::Entry,new:&model::Entry,owner:&dyn Fn()->Result<()>)->Result<NativeReplacementProjectionHold>{
+        self.validate_projection(&self.op,&self.target,&self.history_leaf,old,new)?;
+        self.hold_exact_projection(receipt,w,old,new,owner)
+    }
+    pub fn hold_client_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+        old:&model::Entry,new:&model::Entry,pending:&impl Serialize,owner:&dyn Fn()->Result<()>)->Result<NativeReplacementProjectionHold>{
+        self.validate_client_projection(&self.op,&self.target,&self.history_leaf,old,new,pending)?;
+        self.hold_exact_projection(receipt,w,old,new,owner)
+    }
+    /// The CF execution layer has independently verified actual resident
+    /// pinned content and retains its read-sharing-only handle. Verify that
+    /// exact handle's full native identity, extent, ACL and Cloud tag against
+    /// the same receiving receipt without a second whole-body hash. Only
+    /// the ordinary archived original needs shared projection readback.
+    pub fn hold_client_pinned_archive(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+        old:&model::Entry,new:&model::Entry,pending:&impl Serialize,held_visible:&File,
+        owner:&dyn Fn()->Result<()>)->Result<File>{
+        self.validate_client_projection(&self.op,&self.target,&self.history_leaf,old,new,pending)?;
+        ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target&&receipt.new_visible==self.new
+            &&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)&&receipt.old_history_leaf==self.history_leaf,
+            "native Client pinned projection receipt differs");
+        let paths=self.paths(owner)?;w.require_exclusive_owner()?;w.verify()?;
+        ensure!(self.root.path==utf8(&w.root)?&&self.work.path==utf8(&w.work)?,"pinned projection owner changed");
+        let check=||->Result<()>{
+            ensure!(resident_cf_native_id(held_visible,self.new.bytes)?==self.new.full_id,"native Client pinned visible ID differs");
+            security::locked_path_matches(held_visible,&paths.target)?;
+            ensure!(security::acl_fingerprint_handle(held_visible)?==self.new.acl,"native Client pinned visible ACL differs");Ok(())
+        };
+        check()?;
+        let(archive,previous)=projection_readback(&self.old,&paths.archive,&self.old_acl.archive_acl)?;
+        security::history_acl_verify(&archive,&self.old_acl)?;
+        ensure!(previous.same(old)&&previous.file_key==self.old.legacy_key,"native Client pinned history differs");
+        self.paths(owner)?;w.verify()?;check()?;Ok(archive)
+    }
+    fn hold_exact_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+        old:&model::Entry,new:&model::Entry,owner:&dyn Fn()->Result<()>)->Result<NativeReplacementProjectionHold>{
         ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
             &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
             &&receipt.old_history_leaf==self.history_leaf,"replacement projection receipt differs");
-        self.validate_projection(&self.op,&self.target,&self.history_leaf,old,new)?;
         let held=self.hold_projection_files(w,owner)?;
         ensure!(held.current().same(new)&&held.previous().same(old)
             &&held.current().file_key==self.new.legacy_key&&held.previous().file_key==self.old.legacy_key,
@@ -909,7 +1200,7 @@ impl NativeReplacementIntent{
                     self.new.acquire(&p.stage,&self.new.acl,false)?;
                     if target&&!quarantine{
                         let dir=match self.stage_location{
-                            StageLocation::Work=>&self.work,
+                            StageLocation::Work|StageLocation::ClientDownload(_)=>&self.work,
                             StageLocation::TargetParent=>self.parents.last().context("replacement quarantine parent missing")?,
                         };
                         // TargetParent quarantines the inherited original in
@@ -1024,6 +1315,75 @@ impl NativeReplacementIntent{
 mod same_parent_replacement_tests{
     use super::*;
     use std::io::Write;
+
+
+    #[test]
+    fn retained_native_archive_exact_work_leaf_only_and_actual_move()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let w=model::Workspace::open(&root,&state)?;
+        let name=format!("{}/retired-{}",model::WORK,"a".repeat(32));
+        ensure!(w.path(&name).is_err(),"generic workspace path must still refuse the work directory");
+        for invalid in ["retired-short",".cloudsync-work/retired-aaa",".cloudsync-work/retired-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/child",
+            ".cloudsync-work/upload-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",".cloudsync-work/../foreign",".CLOUDSYNC-WORK/retired-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]{
+            assert!(retained_archive_path(&w,invalid).is_err(),"{invalid}");
+        }
+        let archive=retained_archive_path(&w,&name)?;
+        assert_eq!(archive,w.work.join(format!("retired-{}","a".repeat(32))));
+        fs::write(&archive,b"exact retained synthetic bytes")?;
+        let file=File::open(&archive)?;
+        let full=security::full_file_identity_handle(&file)?;
+        let old=model::Entry{kind:"file".into(),size:24,hash:blake3::hash(b"exact retained synthetic bytes").to_hex().to_string(),
+            file_key:model::history_handle_key(&file)?.0,..model::Entry::default()};
+        // Derive actual extent rather than relying on the fixture literal.
+        let old=model::Entry{size:file.metadata()?.len(),..old};drop(file);
+        let owner=||w.verify();
+        let moved=move_verified_retained_ordinary(&w,&name,"visible.bin",&full,&old,&owner,&||Ok(()))?;
+        let dest=w.root.join("visible.bin");
+        moved.verify_current(&dest,&full,&old)?;
+        assert_eq!(security::full_file_identity_handle(&File::open(&dest)?)?,full);
+        assert_eq!(fs::read(dest)?,b"exact retained synthetic bytes");
+        assert!(!archive.exists());Ok(())
+    }
+
+    #[test]
+    fn retained_move_rejects_same_bytes_foreign_inode_after_arm_and_no_clobber()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let w=model::Workspace::open(&root,&state)?;
+        fs::create_dir(w.root.join("retained"))?;
+        let path=w.root.join("old.bin");let target=w.root.join("retained/old.bin");
+        let saved=t.path().join("actual-original");
+        fs::write(&path,b"same fixture bytes")?;
+        let old=w.inspect("old.bin",None,true)?;
+        let id=security::full_file_identity_handle(&File::open(&path)?)?;
+        let owner=||w.verify();
+        let changed=||->Result<()>{
+            fs::rename(&path,&saved)?;
+            fs::write(&path,b"same fixture bytes")?;
+            Ok(())
+        };
+        assert!(move_verified_retained_ordinary(&w,"old.bin","retained/old.bin",&id,&old,&owner,&changed).is_err());
+        assert_eq!(security::full_file_identity_handle(&File::open(&saved)?)?,id);
+        let foreign=security::full_file_identity_handle(&File::open(&path)?)?;
+        assert_ne!(foreign,id);assert!(!target.exists());
+        assert_eq!(fs::read(&path)?,b"same fixture bytes");
+        assert!(move_verified_retained_ordinary(&w,"old.bin","retained/old.bin",&id,&old,&owner,&||Ok(())).is_err());
+        fs::rename(&path,t.path().join("fixture-foreign"))?;
+        fs::rename(&saved,&path)?;
+        fs::write(&target,b"occupied")?;
+        assert!(move_verified_retained_ordinary(&w,"old.bin","retained/old.bin",&id,&old,&owner,&||Ok(())).is_err());
+        assert_eq!(fs::read(&target)?,b"occupied");
+        assert_eq!(security::full_file_identity_handle(&File::open(&path)?)?,id);
+        fs::remove_file(&target)?; // exact own synthetic occupied fixture
+        let external_reader=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&path)?;
+        let moved=move_verified_retained_ordinary(&w,"old.bin","retained/old.bin",&id,&old,&owner,&||Ok(()))?;
+        moved.verify_current(&target,&id,&old)?;
+        assert_eq!(security::full_file_identity_handle(&external_reader)?,id);
+        assert_eq!(security::full_file_identity_handle(&File::open(&target)?)?,id);
+        assert!(!path.exists());assert_eq!(fs::read(&target)?,b"same fixture bytes");Ok(())
+    }
+
     #[test]
     fn native_standalone_control_actual_target_parent_replacement_without_work_dir()->Result<()>{
         let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;

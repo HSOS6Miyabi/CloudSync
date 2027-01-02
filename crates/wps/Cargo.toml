@@ -1,0 +1,52 @@
+[package]
+name = "cloudsync-wps"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+publish = false
+
+[features]
+owned-wps-recycle-fixture = ["cloudsync-base/owned-wps-recycle-fixture"]
+owned-wps-loopback-fixture = ["wps365-sdk/owned-wps-loopback-fixture"]
+# Fixtures that the tests of the crates above share. Only dev-dependencies may enable it.
+test-fixtures = []
+
+# WPS Cloud Drive synchronization.
+[dependencies]
+cloudsync-base.workspace = true
+cloudsync-formats.workspace = true
+cloudsync-store.workspace = true
+cloudsync-engine.workspace = true
+image.workspace = true
+anyhow.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
+fs2.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+protocol-digest.workspace = true
+hex.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+wps365-sdk.workspace = true
+cloudsync-transfer-io.workspace = true
+cloudsync-workspace-state.workspace = true
+time.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+cloudsync-base = { workspace = true, features = ["test-fixtures"] }
+cloudsync-formats = { workspace = true, features = ["test-fixtures"] }
+cloudsync-store = { workspace = true, features = ["test-fixtures"] }
+cloudsync-engine = { workspace = true, features = ["test-fixtures"] }

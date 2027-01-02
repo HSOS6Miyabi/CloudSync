@@ -39,8 +39,8 @@
 
 - `windows/processor_policy_ui.h:2116–2135` 设置 busy，`resume_background()` 后调用 `ordinary_history_page_ui::fetch`，回 UI 线程通过 scope/serial/epoch 核验后才 `finish`。UI 线程不阻塞，但冷首屏内容仍等待完整后台观测。
 - `windows/ordinary_history_page_ui.h:104–124,214–225` 发出绑定 workspace generation/subject 的 typed `history-list-versions`（32 行），typed 外层超时 150 秒，旧路径为 60 秒；`src/desktop_ipc.rs:1083+` 验证 live owner 并发起异步 typed browse，无同步 fallback。
-- `src/owner_control_ipc.rs:1786–1820` 缓存命中直接返回；miss 在 1843 等待完整 inventory，1873 才分页；owner typed browse 期限 120 秒（`BROWSE_CONTROL_TIMEOUT`）。完成时核验 generation、epoch、mutation sequence 与 cancel。
-- `src/owner_browse_recycle_status.rs:73–91` 走 owner Capture→detached sweep→Finish；`src/direct.rs:2189–2204` 服务 mailbox；`src/direct_management_dispatch.rs:318–340` 在前后分别进行真实只读权威快照核验。`src/remote_history_transport/local_browse_read.rs` 执行两遍真实原生元数据扫描，每 32 操作或 5ms 协作 yield，不跨 await 持有 SQLite owner/connection 或排他 writer lock。上述异步路径不等于性能测试使用的同步 census。
+- `crates/engine/src/owner_control_ipc.rs:1786–1820` 缓存命中直接返回；miss 在 1843 等待完整 inventory，1873 才分页；owner typed browse 期限 120 秒（`BROWSE_CONTROL_TIMEOUT`）。完成时核验 generation、epoch、mutation sequence 与 cancel。
+- `crates/engine/src/owner_browse_recycle_status.rs:73–91` 走 owner Capture→detached sweep→Finish；`crates/direct/src/direct.rs:2189–2204` 服务 mailbox；`crates/direct/src/direct_management_dispatch.rs:318–340` 在前后分别进行真实只读权威快照核验。`crates/engine/src/remote_history_transport/local_browse_read.rs` 执行两遍真实原生元数据扫描，每 32 操作或 5ms 协作 yield，不跨 await 持有 SQLite owner/connection 或排他 writer lock。上述异步路径不等于性能测试使用的同步 census。
 - **UI 主动取消缺口**：该提交中 `ordinary_history_page_ui.h:214–225` 已支持三参数 `CancelToken`，但 `processor_policy_ui.h:2129` 实际调用二参数 overload，创建了未被页面生命周期持有的 token。切页后的旧结果被 fence 丢弃不代表主动取消了后台作业。已实测精确 named-pipe 断连取消对应 owner job、generation 不重置；不等于真实 GUI 切页/关闭主动取消已验收。
 
 ## 最小后续开发/验收建议
