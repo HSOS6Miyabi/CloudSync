@@ -448,8 +448,17 @@ impl Drop for Reservation<'_> {
     }
 }
 impl Backend {
+    async fn check_strict_transformed_multipart(&self,p:&str)->Result<()> {
+        if self.3.preprocess.active(){
+            let pp=self.3.preprocess.clone();let p=p.to_owned();
+            ensure!(self.call(move|s|pp.raw_upload_route(s,&p)).await?,
+                "transformed multipart has no qualified no-copy route; preserve existing sessions");
+        }
+        Ok(())
+    }
     pub async fn begin(&self, key: &str) -> Result<String> {
         let p = self.path(key)?;
+        self.check_strict_transformed_multipart(&p).await?;
         ensure!(!key.is_empty(), "empty key");
         let journal = &self.3.parts;
         let id = uuid::Uuid::new_v4().to_string();
@@ -514,6 +523,7 @@ impl Backend {
         len: Option<u64>,
         md5: Option<&str>,
     ) -> Result<String> {
+        self.check_strict_transformed_multipart(&self.path(&u.key)?).await?;
         ensure!(
             (1..=10000).contains(&n) && len.is_none_or(|n| n <= MAX_PART),
             "invalid part"
@@ -545,6 +555,7 @@ impl Backend {
         let j = &self.3.parts;
         let parts = j.parts(&u.id)?;
         let p = self.path(&u.key)?;
+        self.check_strict_transformed_multipart(&p).await?;
         let mut total = 0u64;
         ensure!(
             !selected.is_empty() && selected.len() <= 10000,

@@ -32,7 +32,7 @@
 | wps365-sdk | `client::complete_download_no_spool_tests::actual_512mib_wire_to_single_final_logical_file` |
 | wps365-sdk | `client::owned_final_download_stage_tests::sdk_owned_final_download_512mib_adaptive_legacy_and_strict_owner` |
 | wps365-sdk | `client::transformed_history_single_stage_tests::actual_512mib_transformed_history_one_final_stage` |
-| cloudsync | `direct::direct_bidirectional::tests::direct_transformed_pull_512mib_uses_only_final_private_inode` |
+| cloudsync-direct | `direct::direct_bidirectional::tests::direct_transformed_pull_512mib_uses_only_final_private_inode` |
 
 例（根据上表替换包名和完整用例名）：
 

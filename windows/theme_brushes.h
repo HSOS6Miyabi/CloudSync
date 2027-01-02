@@ -5,13 +5,14 @@
 // Invariant:
 //   When resolving a brush for ElementTheme::Dark or ElementTheme::Light, NEVER
 //   fall back to bare ResourceDictionary::TryLookup(resKey) outside a matched
-//   ThemeDictionaries[L"Dark" | L"Light"] entry. In WinUI 3, bare TryLookup on
-//   Application::Current().Resources() walks MergedDictionaries using the
-//   app/Light theme and returns Light-theme brushes (e.g., #B3FFFFFF bright
-//   cards or #E4000000 black text) even inside an ElementTheme::Dark subtree.
-//   If ThemeDictionaries[L"Dark" | L"Light"] does not contain the key across
-//   app.Resources() and nested MergedDictionaries(), fall back directly to the
-//   official Fluent 2 Dark/Light RGBA tokens below.
+//   ThemeDictionaries[L"Dark" | L"Light" | L"Default"] entry. In WinUI 3,
+//   bare TryLookup on Application::Current().Resources() can resolve the
+//   app/Light brush inside an explicitly Dark subtree. Try the requested
+//   theme across the dictionary tree first, then the matched Default entry.
+//   WinUI 1.8 generic.xaml defines its native Dark palette under Default,
+//   not Dark; skipping it would incorrectly discard real native resources.
+//   Only when neither matched theme dictionary provides the key, use the
+//   actual system accent palette or native Fluent token fallback below.
 
 #ifndef WINRT_Microsoft_UI_Xaml_H
 #include <cstdint>
@@ -31,6 +32,9 @@
 #endif
 #ifndef WINRT_Windows_UI_H
 #include <winrt/Windows.UI.h>
+#endif
+#ifndef WINRT_Windows_UI_ViewManagement_H
+#include <winrt/Windows.UI.ViewManagement.h>
 #endif
 
 namespace theme_brushes {
@@ -77,9 +81,9 @@ struct TokenPair {
 inline constexpr TokenPair kFluent2Tokens[] = {
     {L"CardBackgroundFillColorDefaultBrush",     {0x0D, 0xFF, 0xFF, 0xFF}, {0xB3, 0xFF, 0xFF, 0xFF}},
     {L"CardBackgroundFillColorSecondaryBrush",   {0x08, 0xFF, 0xFF, 0xFF}, {0x80, 0xF6, 0xF6, 0xF6}},
-    {L"CardStrokeColorDefaultBrush",             {0x1D, 0xFF, 0xFF, 0xFF}, {0x0F, 0x00, 0x00, 0x00}},
+    {L"CardStrokeColorDefaultBrush",             {0x19, 0x00, 0x00, 0x00}, {0x0F, 0x00, 0x00, 0x00}},
     {L"ControlFillColorDefaultBrush",            {0x0F, 0xFF, 0xFF, 0xFF}, {0xB3, 0xFF, 0xFF, 0xFF}},
-    {L"ControlAltFillColorSecondaryBrush",       {0x1A, 0xFF, 0xFF, 0xFF}, {0x0C, 0x00, 0x00, 0x00}},
+    {L"ControlAltFillColorSecondaryBrush",       {0x19, 0x00, 0x00, 0x00}, {0x06, 0x00, 0x00, 0x00}},
     {L"SubtleFillColorSecondaryBrush",           {0x0F, 0xFF, 0xFF, 0xFF}, {0x09, 0x00, 0x00, 0x00}},
     {L"DividerStrokeColorDefaultBrush",          {0x15, 0xFF, 0xFF, 0xFF}, {0x0F, 0x00, 0x00, 0x00}},
     {L"SolidBackgroundFillColorBaseBrush",       {0xFF, 0x20, 0x20, 0x20}, {0xFF, 0xF3, 0xF3, 0xF3}},
@@ -99,15 +103,17 @@ inline constexpr TokenPair kFluent2Tokens[] = {
     {L"SystemFillColorCriticalBackgroundBrush",  {0xFF, 0x44, 0x27, 0x26}, {0xFF, 0xFD, 0xE7, 0xE9}},
 };
 
+inline TokenPair const* known_fluent2_token(std::wstring_view resourceKey) noexcept {
+    for (auto const& token : kFluent2Tokens) {
+        if (token.key == resourceKey) return &token;
+    }
+    return nullptr;
+}
 inline winrt::Windows::UI::Color fluent2_fallback_color(
     std::wstring_view resourceKey,
     winrt::Microsoft::UI::Xaml::ElementTheme effective) noexcept {
     bool const dark = (effective == winrt::Microsoft::UI::Xaml::ElementTheme::Dark);
-    for (auto const& token : kFluent2Tokens) {
-        if (token.key == resourceKey) {
-            return dark ? token.dark : token.light;
-        }
-    }
+    if (auto token = known_fluent2_token(resourceKey)) return dark ? token->dark : token->light;
     return dark ? winrt::Windows::UI::Color{0xFF, 0xFF, 0xFF, 0xFF}
                 : winrt::Windows::UI::Color{0xE4, 0x00, 0x00, 0x00};
 }
@@ -127,8 +133,8 @@ inline winrt::Microsoft::UI::Xaml::Media::Brush lookup_in_matched_theme_dict(
             if (auto c = found.try_as<winrt::Windows::UI::Color>()) return SolidColorBrush(*c);
         }
         if (auto merged = themeDict.MergedDictionaries()) {
-            for (auto const& sub : merged) {
-                if (auto b = lookup_in_matched_theme_dict(sub, resKey, depth + 1)) return b;
+            for (auto i = merged.Size(); i > 0; --i) {
+                if (auto b = lookup_in_matched_theme_dict(merged.GetAt(i - 1), resKey, depth + 1)) return b;
             }
         }
     } catch (...) {}
@@ -154,8 +160,8 @@ inline winrt::Microsoft::UI::Xaml::Media::Brush lookup_in_dictionary_tree(
             }
         }
         if (auto merged = dict.MergedDictionaries()) {
-            for (auto const& sub : merged) {
-                if (auto b = lookup_in_dictionary_tree(sub, themeKey, resKey, depth + 1)) {
+            for (auto i = merged.Size(); i > 0; --i) {
+                if (auto b = lookup_in_dictionary_tree(merged.GetAt(i - 1), themeKey, resKey, depth + 1)) {
                     return b;
                 }
             }
@@ -185,9 +191,36 @@ inline winrt::Microsoft::UI::Xaml::Media::Brush lookup_brush(
                     if (auto b = detail::lookup_in_dictionary_tree(resources, themeKey, resKey)) {
                         return b;
                     }
+                    // Native WinUI generic.xaml uses Default for its Dark
+                    // dictionary; Default is also the genuine ThemeResource
+                    // fallback when a requested theme lacks an override.
+                    auto nativeDefault = winrt::box_value(winrt::hstring(L"Default"));
+                    if (auto b = detail::lookup_in_dictionary_tree(resources, nativeDefault, resKey)) {
+                        return b;
+                    }
                 }
             }
         } catch (...) {}
+        auto const key = std::wstring_view(resourceKey);
+        bool const dark = effective == ElementTheme::Dark;
+        // The native WinUI accent resources reference the system's actual
+        // accent shades. A fixed blue fallback is wrong for custom accents.
+        // These mappings are the same as WinUI 1.8 generic.xaml.
+        if (key == L"AccentTextFillColorPrimaryBrush" || key == L"AccentFillColorDefaultBrush") {
+            try {
+                using winrt::Windows::UI::ViewManagement::UISettings;
+                using winrt::Windows::UI::ViewManagement::UIColorType;
+                auto const shade = key == L"AccentTextFillColorPrimaryBrush"
+                    ? (dark ? UIColorType::AccentLight3 : UIColorType::AccentDark2)
+                    : (dark ? UIColorType::AccentLight2 : UIColorType::AccentDark1);
+                return SolidColorBrush(UISettings().GetColorValue(shade));
+            } catch (...) {}
+        }
+        // Known semantic tokens have one shared native fallback, not the
+        // caller's approximate copy. Preserve caller fallbacks for custom keys.
+        if (auto token = known_fluent2_token(key)) {
+            return SolidColorBrush(dark ? token->dark : token->light);
+        }
     }
     return SolidColorBrush(effective == ElementTheme::Dark ? darkFallback : lightFallback);
 }

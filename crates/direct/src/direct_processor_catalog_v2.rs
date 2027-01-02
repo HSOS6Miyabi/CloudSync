@@ -369,6 +369,12 @@ impl<'a,'w,'s> ArmedV2<'a,'w,'s>{
         ensure!(source==expected&&source.canonicalize()?==source&&security::identity(source,false)?==c.source_id
             &&c.relative.rsplit('/').next()==Some(leaf)&&*mode==cloudsync_formats::large_file_streaming_chunk::LargeSplitMode::Explicit(config),"v2 Split input path/FID/config drift");Ok(())
     }
+    /// The exact ARMED logical source basis, not an observation made from
+    /// a potentially replaced pathname during remote member preparation.
+    pub(crate) fn split_source_basis(&self)->Result<(String,u64,String)>{
+        self.verify()?;ensure!(self.plan.layout==Layout::Split&&self.plan.sources.len()==1,"v2 source basis is not singleton Split");
+        let c=&self.plan.sources[0];Ok((c.source_id.clone(),c.size,c.hash.clone()))
+    }
     pub(crate) fn split_wire_geometry(&self)->Result<(String,u64,u32)>{
         self.verify()?;ensure!(self.plan.layout==Layout::Split&&self.plan.sources.len()==1,"v2 Split wire source count");
         let c=&self.plan.sources[0];let leaf=c.relative.rsplit('/').next().context("v2 Split leaf")?;

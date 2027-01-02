@@ -1,0 +1,109 @@
+# Temporary: tests a change that is not approved for main yet.
+name: Measure
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        type: choice
+        options: [wps, client]
+      base:
+        required: true
+      patch:
+        description: git diff --binary, packed with xz and base64
+        required: true
+permissions:
+  contents: read
+jobs:
+  proof:
+    if: inputs.what == 'wps'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          python -c "import base64,json,lzma,os; open(os.environ['RUNNER_TEMP']+'/change.patch','wb').write(lzma.decompress(base64.b64decode(json.load(open(os.environ['GITHUB_EVENT_PATH'],encoding='utf-8'))['inputs']['patch'])))"
+          git apply --stat --apply "$env:RUNNER_TEMP/change.patch"
+          exit $LASTEXITCODE
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - id: compile
+        run: cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --no-run
+      - name: Names in wps_mock
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock -- renamed_folders a_folder_renamed an_emptied an_unclear a_refused a_folder_move exclusions_written
+      - name: Files on demand
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          ./tests/hosted-core-temp.ps1
+          $env:CLOUDSYNC_CFAPI_TEST = '1'
+          $env:CLOUDSYNC_USN_ACCESS = 'off'
+          $names = 'wps_folder_renames_carry_everything_inside', 'wps_cloud_changes_respect_pinned_edited_and_open_files', 'wps_renaming_online_only_files_and_folders_downloads_nothing', 'wps_program_turns_on_demand_on_again_after_a_detach', 'native_program_turns_on_demand_on_again_after_a_detach' | ForEach-Object { "windows_cloud::$_" }
+          cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_cloud_files -- --ignored --exact --test-threads=1 @names
+          exit $LASTEXITCODE
+      - name: Configure the desktop
+        id: configure
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        uses: ./.github/actions/configure-desktop
+        with:
+          arch: ${{ matrix.os == 'windows-11-arm' && 'ARM64' || 'x64' }}
+      - name: Recovery guidance
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cmake --build windows/build --config Release --parallel --target CloudSyncRecoveryGuidanceTest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Get-ChildItem windows/build -Recurse -Filter CloudSyncRecoveryGuidanceTest.exe | Select-Object -First 1).FullName
+          "exit $LASTEXITCODE"
+          exit $LASTEXITCODE
+      - name: Desktop
+        if: ${{ !cancelled() && steps.configure.outcome == 'success' && matrix.os == 'windows-11-arm' }}
+        shell: pwsh
+        run: |
+          cmake --build windows/build --config Release --parallel --target CloudSyncDesktop
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build windows/build --config Release --parallel --target CloudSyncDesktopWpsTest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tests/windows-app-runtime.ps1 -Architecture arm64
+          New-Item windows/build/wps-desktop -ItemType Directory | Out-Null
+          Copy-Item windows/build/Release/* windows/build/wps-desktop -Exclude CloudSyncDesktop.exe -Recurse
+          Copy-Item target/debug/cloudsync.exe, windows/build/developer-wps/Release/CloudSyncDesktop.exe windows/build/wps-desktop
+          $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/wps-desktop/CloudSyncDesktop.exe).Path
+          $env:CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE = $env:CLOUDSYNC_DESKTOP_TEST_EXE
+          ./tests/gated-fixtures.ps1 -Suite desktop-wps
+      - name: Barrier tests of cloudsync-wps
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync-wps --lib -- pending_namespace_barrier
+  client:
+    if: inputs.what == 'client'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          python -c "import base64,json,lzma,os; open(os.environ['RUNNER_TEMP']+'/change.patch','wb').write(lzma.decompress(base64.b64decode(json.load(open(os.environ['GITHUB_EVENT_PATH'],encoding='utf-8'))['inputs']['patch'])))"
+          git apply --stat --apply "$env:RUNNER_TEMP/change.patch"
+          exit $LASTEXITCODE
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - run: cargo test --locked --no-fail-fast --workspace --test sync --test recovery --test task_e_comprehensive_acceptance

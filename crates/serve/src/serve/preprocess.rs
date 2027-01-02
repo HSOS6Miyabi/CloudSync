@@ -119,6 +119,26 @@ impl SplitVerifier {
     }
 }
 
+/// One-shot ingress policy. A bounded prefix is the no-copy default.
+/// Exact adaptive compression needs an independently replayable source and
+/// must not be implemented by saving an entire incoming HTTP body to disk.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,clap::ValueEnum)]
+pub(super) enum OneShotCompression {
+    ExactAdaptive,
+    #[default]
+    BoundedPrefix,
+    Always,
+}
+impl OneShotCompression {
+    fn parse(raw:&str)->Result<Self>{
+        match raw.trim().to_ascii_lowercase().as_str(){
+            "exact-adaptive"=>Ok(Self::ExactAdaptive),"bounded-prefix"=>Ok(Self::BoundedPrefix),"always"=>Ok(Self::Always),
+            _=>bail!("invalid transform_one_shot_compression: require exact-adaptive, bounded-prefix or always"),
+        }
+    }
+    fn as_str(self)->&'static str{match self{Self::ExactAdaptive=>"exact-adaptive",Self::BoundedPrefix=>"bounded-prefix",Self::Always=>"always"}}
+    pub(super) fn supports_one_shot(self)->bool{self!=Self::ExactAdaptive}
+}
 #[derive(Clone, Debug, Default)]
 pub(super) struct PreprocessOptions {
     pub policy_path: Option<PathBuf>,
@@ -126,6 +146,7 @@ pub(super) struct PreprocessOptions {
     pub crypt_password: Option<Zeroizing<String>>,
     pub crypt_salt: Option<Zeroizing<String>>,
     pub compression: Option<String>, // "off"|"gzip"|"zstd"
+    pub one_shot_compression: Option<OneShotCompression>,
     pub split_mode: Option<String>,  // "off"|"rclone"|"openlist"|"v4"
     pub pack: Option<bool>,
 }
@@ -178,6 +199,7 @@ struct Inner {
     default_encrypt: bool,
     default_compress: CompressModeV2,
     compress_level: u32,
+    one_shot_compression: OneShotCompression,
     name_mode: NameEncryptionMode,
     name_encoding: NameEncoding,
     ext_rules: cloudsync_base::extension_rules::SuffixRules,
@@ -275,6 +297,7 @@ impl Preprocessor {
             default_encrypt: false,
             default_compress: CompressModeV2::Off,
             compress_level: 6,
+            one_shot_compression: OneShotCompression::default(),
             name_mode: NameEncryptionMode::Off,
             name_encoding: NameEncoding::Base32,
             ext_rules: cloudsync_base::extension_rules::SuffixRules::default(),
@@ -303,6 +326,7 @@ impl Preprocessor {
     ) -> Result<Self> {
         let prefix = prefix.trim_matches('/').to_owned();
         let opt = |k: &str| cfg.options.get(k).cloned();
+        let one_shot_compression=match opts.one_shot_compression{Some(mode)=>mode,None=>opt("transform_one_shot_compression").as_deref().map(OneShotCompression::parse).transpose()?.unwrap_or_default()};
         let cred_env = |k: &str| -> Result<Option<Zeroizing<String>>> {
             if let Some(env_name) = cfg
                 .credentials
@@ -651,6 +675,7 @@ impl Preprocessor {
             default_encrypt,
             default_compress,
             compress_level,
+            one_shot_compression,
             name_mode,
             name_encoding,
             ext_rules,
@@ -675,6 +700,7 @@ impl Preprocessor {
         self.0.active
     }
 
+    pub(super) fn one_shot_compression(&self)->OneShotCompression{self.0.one_shot_compression}
     pub fn has_key(&self) -> bool {
         self.0.has_key
     }
@@ -750,20 +776,54 @@ impl Preprocessor {
     /// catalog writes have distinct contracts; never quietly change them.
     #[cfg(windows)]
     pub(super) fn local_fresh_crypt_ingress_target(&self,store:&Store,full_path:&str)->Result<Option<String>>{
+        self.local_fresh_crypt_target(store,full_path,false)
+    }
+
+    /// An unambiguous compression+crypt recipe has the same single-object
+    /// spelling; its ingress uses only a fixed one-shot compression strategy.
+    #[cfg(windows)]
+    pub(super) fn local_fresh_compressed_crypt_ingress_target(&self,store:&Store,full_path:&str)->Result<Option<String>>{
+        self.local_fresh_crypt_target(store,full_path,true)
+    }
+
+    /// Compression-only objects larger than the legacy pair limit already
+    /// use a single self-describing or plain object in the existing format.
+    /// Small rclone data/metadata pairs require a separate multi-object
+    /// transaction. Never silently replace the pair layout with CSCOMP.
+    #[cfg(windows)]
+    pub(super) fn local_fresh_large_compression_ingress_target(&self,store:&Store,full_path:&str,plain_len:Option<u64>)->Result<Option<String>>{
+        if !plain_len.is_some_and(|n|n>MAX_PAIR_PLAIN_BYTES as u64)||
+            !matches!(store,Store::Local(_))||!self.active()||
+            cloudsync_base::links::strm_logical_name(full_path).is_some()||
+            self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
+            self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
+        let rel=self.rel_path(full_path);let eff=self.effective_for_rel(rel);
+        if rel.is_empty()||eff.encrypt||eff.compress==CompressModeV2::Off{return Ok(None)}
+        ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
+            "fresh compression ingress destination occupied; existing objects preserved");
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        let mapped=self.0.ext_rules.stored(&leaf,cloudsync_base::processor_policy::NameMode::Plain)?;
+        if join_child(&parent,&mapped)!=full_path{return Ok(None)}
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
+        Ok(Some(full_path.to_owned()))
+    }
+
+    #[cfg(windows)]
+    fn local_fresh_crypt_target(&self,store:&Store,full_path:&str,compressed:bool)->Result<Option<String>>{
         if !matches!(store,Store::Local(_))||!self.active()||
             cloudsync_base::links::strm_logical_name(full_path).is_some()||
             self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
             self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
         let rel=self.rel_path(full_path);
         let eff=self.effective_for_rel(rel);
-        if rel.is_empty()||!eff.encrypt||eff.compress!=CompressModeV2::Off{return Ok(None)}
+        if rel.is_empty()||!eff.encrypt||(eff.compress!=CompressModeV2::Off)!=compressed{return Ok(None)}
         self.require_crypt()?;
         // No previous physical aliases (including unreadable/incomplete
         // representations) may be silently replaced on a fresh create.
         ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
             "fresh crypt ingress destination occupied; existing objects preserved");
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
-        self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,None)?;
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
         Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
     }
 
@@ -772,9 +832,9 @@ impl Preprocessor {
     /// that foreign representation resolve as our new file. Preserve it and
     /// refuse the fresh admission, even if the orphan is incomplete.
     #[cfg(windows)]
-    fn reject_fresh_crypt_pair_aliases(&self,store:&Store,parent:&str,leaf:&str,allowed:Option<&str>)->Result<()>{
+    fn reject_fresh_pair_aliases(&self,store:&Store,parent:&str,leaf:&str,allowed:Option<&str>)->Result<()>{
         let meta=join_child(parent,&format!("{leaf}.json"));
-        ensure!(raw_stat(store,&meta)?.is_none(),"fresh crypt ingress conflicts with existing pair metadata");
+        ensure!(raw_stat(store,&meta)?.is_none(),"fresh encoded ingress conflicts with existing pair metadata");
         let children=match raw_children(store,parent){
             Ok(v)=>v,
             Err(e) if raw_stat(store,parent)?.is_some()=>return Err(e),
@@ -786,7 +846,7 @@ impl Preprocessor {
             if let Some((base,_))=parse_rclone_compress_data_name(name){
                 let typed=join_child(parent,&format!("{leaf}{}",&name[base.len()..]));
                 ensure!(base!=leaf&&!(names_may_match(&base,leaf)&&same_object(store,&path,&typed)?),
-                    "fresh crypt ingress conflicts with existing pair data");
+                    "fresh encoded ingress conflicts with existing pair data");
             }
         }
         Ok(())
@@ -797,19 +857,45 @@ impl Preprocessor {
     /// own publication mutex. An ambiguous result is an error, not authority
     /// to undo/overwrite a positively published native generation.
     #[cfg(windows)]
-    pub(super) fn verify_fresh_crypt_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64)->Result<()> {
+    pub(super) fn verify_fresh_encoded_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64,encrypted:bool)->Result<Stat> {
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
-        self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,Some(target))?;
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,Some(target))?;
         let resolved=self.resolve_physical_entry(store,full_path)?;
-        ensure!(matches!(resolved,Some(PhysicalMatch::Single{phys_path,stat,is_rclone_crypt_bin:true}) if phys_path==target&&stat.file&&stat.size==wire_len),
-            "published crypt object no longer resolves as the exact single physical target; preserve generation");
-        Ok(())
+        match resolved{
+            Some(PhysicalMatch::Single{phys_path,stat,is_rclone_crypt_bin}) if phys_path==target&&stat.file&&stat.size==wire_len&&is_rclone_crypt_bin==encrypted=>Ok(stat),
+            _=>bail!("published encoded object no longer resolves as the exact single physical target; preserve generation"),
+        }
     }
     #[cfg(windows)]
-    pub(super) fn encode_fresh_crypt_ingress<R:Read,W:Write>(&self,input:R,output:W)->Result<u64>{
-        self.require_crypt()?.encrypt(input,output)
+    pub(super) fn encode_fresh_crypt_ingress<R:Read,W:Write>(&self,mut input:R,output:W)->Result<u64>{
+        // The Serve decoder unconditionally recognizes CSCOMP after crypt.
+        // With compression disabled, don't publish a raw reserved envelope as
+        // though it were ordinary plaintext; no compatible escape exists yet.
+        let mut head=[0u8;8];let mut got=0;
+        while got<head.len(){
+            match input.read(&mut head[got..]){
+                Ok(0)=>break,Ok(n)=>got+=n,
+                Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        ensure!(&head[..got]!=transform::CS_COMP_MAGIC,"crypt-only plaintext collides with reserved CSCOMP header; upload held");
+        self.require_crypt()?.encrypt(std::io::Cursor::new(&head[..got]).chain(input),output)
     }
 
+    #[cfg(windows)]
+    pub(super) fn encode_one_shot_compressed<R:Read,W:Write>(&self,full_path:&str,input:R,plain_len:u64,output:W,strategy:OneShotCompression,encrypted:bool)->Result<(u64,bool)>{
+        use wps365_sdk::transform::OneShotCompressionStrategy;
+        let strategy=match strategy{
+            OneShotCompression::BoundedPrefix=>OneShotCompressionStrategy::BoundedPrefix,
+            OneShotCompression::Always=>OneShotCompressionStrategy::Always,
+            OneShotCompression::ExactAdaptive=>bail!("exact-adaptive requires replayable input"),
+        };
+        let rel=self.rel_path(full_path);let leaf=rel.rsplit('/').next().unwrap_or(rel);
+        let encoder=self.0.policy.as_ref().context("one-shot compression policy unavailable")?.transform_for_path(rel)?.context("one-shot compression encoder unavailable")?;
+        ensure!(encoder.config().encrypt==encrypted&&encoder.config().compress!=CompressModeV2::Off,"one-shot compression recipe differs");
+        encoder.encode_reader_one_shot(Some(leaf),input,plain_len,output,strategy)
+    }
     /// Never emits passwords, salts, keys, or derived key material.
     pub fn summary_json(&self) -> serde_json::Value {
         let name_mode_str = match self.0.name_mode {
@@ -833,6 +919,7 @@ impl Preprocessor {
             "encrypt": self.0.default_encrypt,
             "compression": comp_str,
             "compression_level": self.0.compress_level,
+            "one_shot_compression": self.0.one_shot_compression.as_str(),
             "filename_encryption": name_mode_str,
             "split_mode": self.0.split_mode.as_str(),
             "split_threshold_bytes": self.0.split_threshold_bytes,
@@ -2052,6 +2139,8 @@ impl Preprocessor {
         }
     }
 
+    // Legacy fixture writer for decoder/projection scenarios only. Never a production ingress fallback.
+    #[cfg(test)]
     pub fn write_logical_file(&self, store: &Store, full_path: &str, src: &Path) -> Result<()> {
         if !self.0.active {
             return store.publish(full_path, src);
@@ -2196,6 +2285,7 @@ impl Preprocessor {
 
     /// Publish the parts so that no interrupted state can be read: the first
     /// part goes last, and an old first part is removed before anything else.
+    #[cfg(test)]
     fn write_split_file(
         &self,
         store: &Store,

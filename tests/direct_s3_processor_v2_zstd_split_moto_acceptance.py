@@ -50,7 +50,7 @@ def load_exact(name, filename, expected):
 
 
 fresh = load_exact("_owned_v2_fresh", "direct_s3_processor_v2_fresh_moto_acceptance.py",
-                   "97F7CDA94C78786E00903023DE3015337D864AA5EB707B917587D41106AB9E6E")
+                   "606EF7A4AB8B6852DD908B54F31881834931DA3A9ABBFE26200A9F9AF7EEEBCC")
 cold = load_exact("_owned_v2_cold_obs", "direct_s3_processor_v2_cold_observation.py",
                   "65630FD3F6BC0782A4E2B4FE9721A02C372A6455C5AF21E54FF90D6C1241F331")
 need, sha, file_sha, new_json = fresh.need, fresh.sha, fresh.file_sha, fresh.new_json
@@ -425,11 +425,27 @@ def main():
         previous_official=verify_prior_official(second,post)
     nonce=secrets.token_hex(8);bucket="cs-owned-zstd-"+nonce
     phase=["setup"];events=[];lock=threading.Lock();overflow=[False];backend=create_backend_app("s3")
+    # Real loopback request-time census, not a post-cleanup inference. The
+    # previously materialized P6 part collection existed during each PUT.
+    disk_census={"fixture":None,"member_put_samples":0,"forbidden":[],"errors":[]}
+    def census_zstd_put():
+        base=disk_census["fixture"]
+        if base is None:return
+        names=[];errors=[]
+        for root,dirs,files in os.walk(base,followlinks=False,onerror=lambda err:errors.append(str(err))):
+            for name in dirs+files:
+                if name.startswith("cs-p6-split-stage-") or name.endswith(".part"):
+                    names.append(str((Path(root)/name).relative_to(base)))
+        with lock:
+            disk_census["member_put_samples"]+=1
+            disk_census["forbidden"].extend(names)
+            disk_census["errors"].extend(errors)
     def audited(environ,start_response):
         kind=phase[0];path=urllib.parse.unquote(environ.get("PATH_INFO",""));key=path.removeprefix("/"+bucket+"/")
         query=urllib.parse.parse_qs(environ.get("QUERY_STRING",""),keep_blank_values=True)
         list_query={k:query[k][0] for k in ("list-type","prefix") if k in query and len(query[k])==1}
         def response(status,headers,exc_info=None):
+            if kind=="positive-processor" and environ.get("REQUEST_METHOD")=="PUT":census_zstd_put()
             with lock:
                 if len(events)>=12000:overflow[0]=True
                 else:events.append({"phase":kind,"method":environ.get("REQUEST_METHOD",""),"key":key,"status":int(status.split()[0]),
@@ -448,7 +464,7 @@ def main():
         negatives=[]
         if prior_pins is None:
             for label,diagnostic in (("below_threshold","v2 Zstd measured compressed primary below Split threshold; HOLD"),
-                                     ("raw_refusal","v2 Zstd encoder selected uncompressed mode; HOLD no raw fallback")):
+                                     ("raw_refusal","v2 Zstd encoder selected uncompressed/unrepresentable mode; HOLD no raw fallback")):
                 base=fixture/label; scoped=label.replace("_","-")+"-"+nonce+"/"
                 nr,ns,nn,nc,np,ne=setup_scope(base,sid,endpoint,bucket,scoped,logical,data[label])
                 phase[0]=label+"-enroll";nd=enroll(base,exe,nc,ne)
@@ -471,7 +487,10 @@ def main():
         stage=positive/"stage";stage_fid=fresh.dir_fid(stage)
         phase[0]="positive-enroll";reviewed=enroll(positive,exe,pc,pe)
         phase[0]="positive-processor";pe["CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER"]=master
+        disk_census["fixture"]=positive
         summary=json_line(run_owned("positive-processor",exe,zstd_command(pc,reviewed,pr,pp,stage),positive,pe,True),"PROCESSOR SYNC ")
+        need(disk_census["member_put_samples"]>0 and not disk_census["forbidden"] and not disk_census["errors"],
+             f"actual remote write-time local part-spool census: {disk_census}")
         pe.pop("CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER",None)
         need(summary["scope"]=="owned_loopback_s3_fresh_once_zstd_split_physical_v2" and summary["packed_files"]==0 and summary["split_files"]==1
              and summary["held_paths"]==[] and summary["host_generation"]==summary["ack_rows"]==1 and summary["content_crypt"] is False
@@ -513,7 +532,7 @@ def main():
         if previous_official is not None:
             need(verify_prior_official(second,post)==previous_official and oracle is None and not (positive/"official-rclone").exists(),
                  "historical official evidence drift or replay")
-        outcome={"cold_only_after_verified_official":previous_official is not None,"prior_official":previous_official,"actual":True,"scope":summary,"negatives":negatives,"prior_negatives_verified":prior_pins is not None,"prior_partial_receipts":prior_pins,"fresh_positive_prerequisite_only":prior_pins is not None,"positive_compression":proof,"retained_stage":{"fid":stage_pin[0],"bytes":stage_pin[1],"sha256":stage_pin[2],"mtime_ns":stage_pin[3],"stage_dir_mtime_ns":stage_pin[4]},"first_head_if_none_match":True,"official_rclone_content_oracle":oracle,"cold_receipt":result,"cold_wire":cold_wire,"remote_objects":len(remote),"no_remote_mutation_observed_cold":True,
+        outcome={"cold_only_after_verified_official":previous_official is not None,"prior_official":previous_official,"actual":True,"scope":summary,"negatives":negatives,"prior_negatives_verified":prior_pins is not None,"prior_partial_receipts":prior_pins,"fresh_positive_prerequisite_only":prior_pins is not None,"positive_compression":proof,"retained_stage":{"fid":stage_pin[0],"bytes":stage_pin[1],"sha256":stage_pin[2],"mtime_ns":stage_pin[3],"stage_dir_mtime_ns":stage_pin[4]},"first_head_if_none_match":True,"remote_put_local_part_census":{"samples":disk_census["member_put_samples"],"forbidden":disk_census["forbidden"],"errors":disk_census["errors"]},"official_rclone_content_oracle":oracle,"cold_receipt":result,"cold_wire":cold_wire,"remote_objects":len(remote),"no_remote_mutation_observed_cold":True,
             "no_local_mutation_observed_cold":True,"old_raw_crypt_cases_repeated":False,"real_provider":False,"ordinary_automatic":False,"full_OpenList_mount_claim":False,"wire_events":len(events)}
     finally:
         server.shutdown();worker.join();server.server_close();new_json(fixture/"wire-events.json",{"overflow":overflow[0],"events":events})

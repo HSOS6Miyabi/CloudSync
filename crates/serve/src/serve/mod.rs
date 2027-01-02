@@ -84,6 +84,13 @@ pub struct Args {
     /// Transparent decompression codec: off | gzip | zstd.
     #[arg(long)]
     compression: Option<String>,
+    /// Non-replayable transformed HTTP writes: bounded-prefix (default) or
+    /// always selects compression once, requires exact Content-Length, and
+    /// rejects paths without a qualified single-stage route. Exact-adaptive
+    /// is recognized but requires an independently replayable source (HOLD
+    /// for compressed one-shot requests); it never spools the whole body.
+    #[arg(long, value_enum)]
+    one_shot_compression: Option<preprocess::OneShotCompression>,
     /// Split/chunk reassembly mode: off | rclone | openlist | v4.
     #[arg(long)]
     split_mode: Option<String>,
@@ -305,6 +312,7 @@ pub fn run(a: Args) -> Result<()> {
         crypt_password: None,
         crypt_salt: None,
         compression: None,
+        one_shot_compression: None,
         split_mode: None,
         pack: None,
     });
@@ -323,6 +331,7 @@ pub fn run(a: Args) -> Result<()> {
     if a.compression.is_some() {
         pp_opts.compression = a.compression;
     }
+    if a.one_shot_compression.is_some() { pp_opts.one_shot_compression=a.one_shot_compression; }
     if a.split_mode.is_some() {
         pp_opts.split_mode = a.split_mode;
     }
