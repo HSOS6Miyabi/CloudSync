@@ -25,6 +25,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+#[cfg(windows)]
+#[path="owned_write.rs"]
+mod owned_write;
 /// Maximum bytes read per `Store::read` call while streaming copies and large
 /// HTTP read responses. Store reads are capped at 128 MiB; 8 MiB keeps memory
 /// bounded and is a multiple of every supported backend's transfer granularity.
@@ -72,6 +75,8 @@ struct BridgeCore {
     decoded_sizes: std::sync::Mutex<HashMap<(String, u64, Option<String>), u64>>,
     #[cfg(windows)]
     raw_ingress: Option<Arc<crate::local_ingress_journal::RawJournal>>,
+    #[cfg(windows)]
+    owned_writes:Option<Arc<owned_write::OwnedWrites>>,
 }
 
 type AppState = Arc<BridgeCore>;
@@ -1012,6 +1017,8 @@ pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &
         decoded_sizes: std::sync::Mutex::new(HashMap::new()),
         #[cfg(windows)]
         raw_ingress,
+        #[cfg(windows)]
+        owned_writes:None,
     });
     let app = Router::new()
         .route("/vfs/stat", post(stat_handler))
@@ -1021,8 +1028,10 @@ pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &
         .route("/vfs/mkdir", post(mkdir_handler))
         .route("/vfs/remove", post(remove_handler))
         .route("/vfs/rename", post(rename_handler))
-        .route("/vfs/close", post(close_handler))
-        .with_state(core);
+        .route("/vfs/close", post(close_handler));
+    #[cfg(windows)]
+    let app=if core.owned_writes.is_some(){owned_write::routes(app)}else{app};
+    let app=app.with_state(core);
     let handle = BridgeHandle::start(app, token)?;
     // Opt-in diagnostics/live-test hook: when set, write the ephemeral loopback
     // endpoint and per-mount token to this path so a test can probe the bridge
@@ -1102,7 +1111,7 @@ mod tests {
         let journal=crate::local_ingress_journal::RawJournal::open(state,root,"",&blake3::hash(b"real-owned-vfs-transform-fixture").to_hex().to_string())?;
         Ok(Arc::new(BridgeCore{store:BridgeStore::new(Store::Local(root.to_owned())),prefix:String::new(),
             token:"own-test".into(),read_only:false,transforms,ext_rules:crate::extension_rules::SuffixRules::parse("")?,
-            decoded_sizes:std::sync::Mutex::new(HashMap::new()),raw_ingress:Some(journal)}))
+            decoded_sizes:std::sync::Mutex::new(HashMap::new()),raw_ingress:Some(journal),owned_writes:None}))
     }
     #[cfg(windows)]
     async fn fixture_http_put(core:&AppState,name:&str,size:u64,overwrite:bool,body:Body)->Result<Json<Value>,ApiError>{
@@ -1218,6 +1227,8 @@ mod tests {
             decoded_sizes: std::sync::Mutex::new(HashMap::new()),
             #[cfg(windows)]
             raw_ingress:None,
+            #[cfg(windows)]
+            owned_writes:None,
         };
 
         // Write transformed payload via mapped name `tool.exe.clsy`
