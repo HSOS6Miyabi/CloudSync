@@ -81,8 +81,9 @@
     }
    }
    self.mutated_in_pass.store(true,Ordering::Relaxed);
+   let positive_clock=std::cell::Cell::new(None);
    let(flow,lease)=archive_then_replace_held(journal,&transport,qualification,status,&op,&old_current,now,&source,
-    |plan|{writer.verify()?;self.w.verify()?;src.held.verify_unchanged()?;ensure!(src.held.generation_fingerprint()?==plan.native_source_identity,"replacement source generation changed");Ok(())},
+    |plan|{writer.verify()?;self.w.verify()?;src.held.verify_unchanged()?;ensure!(src.held.generation_fingerprint()?==plan.native_source_identity,"replacement source generation changed");positive_clock.set(now_ms().ok());Ok(())},
     |ticket|{
      ensure!(ticket.op()==op&&ticket.source()==&source,"replacement armed source differs");
      let dispatch=crate::remote_store::DirectDispatch::default();
@@ -99,6 +100,12 @@
    let(actual_entry,actual_stamp,pin)=self.management_baseline(p)?.context("actual projected current index absent")?;
    ensure!(actual_entry.same(e)&&actual_stamp==stamp&&pin==flow.current.object.object_id,"actual current index projection differs");
    journal.settle_history_projected(&projected,proof(("CS/direct-history-index-projection/v1",self.db.epoch()?,p,&flow.current.object,&stamp,&pin))?)?;
+   if !flow.needs_source_rescan{
+    if let Some(observed)=positive_clock.get(){
+     // Optional OS reuse evidence; failure must not alter a true settled upload.
+     let _=journal.record_local_positive_upload(projected.current(),&src.held,&source_generation,observed);
+    }
+   }
    Ok(if flow.needs_source_rescan{ManagedSingleOutcome::SourceRescan}else{ManagedSingleOutcome::Projected})
   }
   /// Actual single missing ordinary file route; no directory/type conversion,

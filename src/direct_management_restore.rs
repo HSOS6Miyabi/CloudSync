@@ -59,6 +59,8 @@
    let(actual,actual_stamp,pin)=direct.management_baseline(&p)?.context("restored index readback absent")?;
    ensure!(actual.same(entry)&&actual.modified==entry.modified&&actual_stamp==stamp&&pin==committed.object_id,"actual local restore index projection differs");
    let settled=self.journal.settle_local_restore_projection(&ticket,proof(("CS/direct-local-restore-index-v1",direct.db.epoch()?,&p,ticket.terminal(),local.receipt(),&actual,&actual_stamp,&pin))?)?;
+   if let Ok(observed)=now_ms(){let _=self.journal.record_local_positive_restore(ticket.current(),&local,observed);}
+
    self.recovered=true;
    Ok(settled)
   }

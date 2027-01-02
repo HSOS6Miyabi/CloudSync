@@ -56,8 +56,9 @@
    }
    let history=history.with_destination(dest.clone())?;
    direct.mutated_in_pass.store(true,Ordering::Relaxed);
+   let positive_clock=std::cell::Cell::new(None);
    let Some((flow,lease))=crate::remote_history_journal::recycle_flow::reactivate_recent_group_held(&mut self.journal,&adapter,&history,authority,cap,&source,now,window,now,
-    |plan|{writer.verify()?;direct.w.verify()?;src.held.verify_unchanged()?;ensure!(src.held.generation_fingerprint()?==plan.native_source_identity,"recent source generation changed");Ok(())},
+    |plan|{writer.verify()?;direct.w.verify()?;src.held.verify_unchanged()?;ensure!(src.held.generation_fingerprint()?==plan.native_source_identity,"recent source generation changed");positive_clock.set(now_ms().ok());Ok(())},
     |ticket|{
      ensure!(ticket.plan().group_op==dest.group_op()&&ticket.plan().logical_id==dest.logical_id()&&ticket.plan().new_current_relative==p,"recent armed publication differs");
      let dispatch=crate::remote_store::DirectDispatch::default();
@@ -74,6 +75,9 @@
    let(actual,observed,pin)=direct.management_baseline(p)?.context("actual reactivated current index absent")?;
    ensure!(actual.same(e)&&observed==stamp&&pin==flow.current.object.object_id,"actual reactivated current index differs");
    self.journal.settle_reactivation_projected(&projected,proof(("CS/direct-reactivated-index-v1",direct.db.epoch()?,p,projected.op(),&actual,&observed,&pin))?)?;
+   if !flow.needs_source_rescan{if let Some(observed)=positive_clock.get(){
+    let _=self.journal.record_local_positive_upload(projected.current(),&src.held,&generation,observed);
+   }}
    Ok(Some(if flow.needs_source_rescan{ManagedSingleOutcome::SourceRescan}else{ManagedSingleOutcome::Projected}))
   }
  }

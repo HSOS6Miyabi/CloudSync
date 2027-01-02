@@ -42,6 +42,19 @@
    ensure!(crate::remote_history_logical_identity::require_ordinary_version(&self.conn,self.scope,self.owner,current.logical_id,&current.member.logical_relative,object_id,object_version,Some(*stored_bytes),IdentityState::Live)?==*current,"actual local upload logical membership changed");
    let observation=NativeLocalObservation{scope:self.scope,owner:self.owner,logical_id:current.logical_id,sequence:current.sequence,
     relative:current.member.logical_relative.clone(),native_id,source_generation:actual_generation.into(),logical_bytes:current.member.logical_len,logical_b3:current.member.logical_b3,observed_ms};
+   self.record_local_native_observation(current,observation)
+  }
+  /// Positive final local native readback already held through restore index
+  /// projection. No additional source open or digest beyond required restore.
+  #[cfg(windows)]
+  pub(crate) fn record_local_positive_restore(&self,current:&LogicalIdentity,lease:&super::restore_projection::local::LocalRestoreLease,observed_ms:u64)->Result<()>{
+   let r=lease.receipt();
+   ensure!(r.entry.size==current.member.logical_len&&r.entry.hash==hex(current.member.logical_b3)&&current.scope==self.scope&&current.owner==self.owner&&current.state==IdentityState::Live,"actual local restored receipt subject differs");
+   let v=NativeLocalObservation{scope:self.scope,owner:self.owner,logical_id:current.logical_id,sequence:current.sequence,
+    relative:current.member.logical_relative.clone(),native_id:r.native_id.clone(),source_generation:r.generation.clone(),logical_bytes:r.entry.size,logical_b3:current.member.logical_b3,observed_ms};
+   self.record_local_native_observation(current,v)
+  }
+  fn record_local_native_observation(&self,current:&LogicalIdentity,observation:NativeLocalObservation)->Result<()>{
    observation.bind(current)?;
    let(raw,b3)=canonical(&observation)?;
    self.conn.execute("INSERT INTO remote_history_local_native(scope,owner,logical_id,sequence,raw,b3) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(scope,logical_id,sequence) DO NOTHING",params![hex(self.scope),hex(self.owner),hex(current.logical_id),current.sequence,raw,b3])?;
