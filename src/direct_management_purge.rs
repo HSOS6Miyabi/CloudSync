@@ -48,8 +48,9 @@ impl Direct{
   use crate::owner_control_ipc::{HistoryEditWire,HistoryPurgeOwnerPreview,HistoryPurgeOwnerReceipt};
   use crate::remote_history_journal::flow::{observe_history_inventory,apply_history_purge_from_observed};
   if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
+  let list=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::ListVersions{..}|HistoryEditWire::PreviewVersion{..}});
   let preview=match &command.edit{
-   PolicyEditWire::History{request:HistoryEditWire::PreviewPurge}=>true,
+   PolicyEditWire::History{request:HistoryEditWire::ListVersions{..}|HistoryEditWire::PreviewVersion{..}|HistoryEditWire::PreviewPurge}=>true,
    PolicyEditWire::History{request:HistoryEditWire::Purge{confirm_irreversible:true,..}}=>false,
    _=>return PolicyResult::HeldBeforeAttempt,
   };
@@ -62,6 +63,11 @@ impl Direct{
    let scope=pass.active.scope();let owner=pass.active.owner();
    let transport=LocalHistoryTransport::open(&self.store,&pass.journal,root,scope,owner)?;
    let inventory=observe_history_inventory(&pass.journal,&transport)?;
+   if list{
+    let snapshot=crate::owner_control_ipc::observe_owned_history_versions(command,scope,owner,&inventory)?;
+    writer.verify()?;self.w.verify()?;
+    return Ok(PolicyResult::HistoryObserved{snapshot})
+   }
    let status=pass.history_status(&self.store);
    let envelope=HistoryPurgeOwnerPreview::from_actual_owner(command,scope,owner,&status,&inventory)?;
    if preview{return Ok(PolicyResult::HistoryObserved{snapshot:serde_json::to_value(&envelope)?})}
