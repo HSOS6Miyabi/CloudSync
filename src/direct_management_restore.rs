@@ -82,16 +82,37 @@
   }
  }
 impl Direct{
+ // Common existing scoped inventory for readonly List/Group/Purge preview.
+ // No mutation-capable callback or borrowed snapshot survives this request.
+ pub(super) fn with_recycle_read_inventory<T>(&self,command:&crate::owner_control_ipc::PolicyEditCommand,
+  callback:impl FnOnce(&crate::owner_control_ipc::RecycleOwnerInventory<'_>)->Result<T>)->Result<T>{
+  use crate::owner_control_ipc::{RecycleOwnerInventory,RecyclePolicyInput};
+  use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycleViewOrigin};
+  self.with_management_read_snapshot(command,|ctx,view|{
+   let root=ctx.active.trash_root().context("actual active owned trash absent")?;
+   let(owned_cap,_)=ctx.active.managed_recycle()?;
+   let owned=view.require_owned_trash_root(root)?;
+   let adapter=LocalOwnedRecycleAdapter::open_readonly(&self.store,view,&owned,ctx.ready.roots().history())?;
+   let inventory=adapter.census_readonly(view)?;
+   let current=RecyclePolicyInput{recycle_enabled:ctx.policy.recycle_enabled(),recycle_strategy:ctx.policy.recycle_strategy(),
+    recycle_retention:ctx.policy.recycle_retention(),recycle_delete_delay_seconds:ctx.policy.recycle_delete_delay_seconds()};
+   let envelope=RecycleOwnerInventory::from_actual_owner(ctx.active.scope(),ctx.active.owner(),ctx.revisions,RecycledGroupOrigin::Managed,current,
+    self.store.recycle_advertisement(),None,Some(owned_cap),RecycleViewOrigin::ManagedScopedInventory,&inventory)?;
+   callback(&envelope)
+  })
+ }
  pub(crate) fn service_direct_restore_owner(&self,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
   use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,RecycleEditWire,RecycleOwnerInventory,RecyclePolicyInput,RecycleMutationReceipt};
-  use crate::remote_history_journal::recycle_flow::{observe_recycle_inventory,local_and_remote_restore_preflight,restore_group_from_observed_with_local_projection};
-  use crate::remote_recycle_transport::RecycleTransport;
+  use crate::remote_history_journal::recycle_flow::{observe_recycle_inventory,restore_group_from_observed_with_local_projection};
   use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycleViewOrigin};
   if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
-  // List/PreviewGroup/PreviewRestore cannot borrow a mutation lock or
-  // existing writer SQLite opener. Missing noncreating readonly command
-  // authority is HOLD before any backend operation. Restore confirmation
-  // retains the existing full native owner, writer and receipt gates.
+  if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::List{origin:RecycledGroupOrigin::Managed,..}|RecycleEditWire::PreviewGroup{origin:RecycledGroupOrigin::Managed,..}}){
+   return self.with_recycle_read_inventory(command,|envelope|
+    envelope.observe_command(command,|_,_|anyhow::bail!("readonly restore target preflight not qualified")))
+    .unwrap_or(PolicyResult::HeldBeforeAttempt)
+  }
+  // Until the exact local/remote restore target preflight can borrow this
+  // same readonly snapshot, PreviewRestore remains HOLD before any writer.
   if !matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Restore{..}}){
    return PolicyResult::HeldBeforeAttempt
   }
@@ -110,13 +131,6 @@ impl Direct{
     recycle_retention:pass.policy.recycle_retention(),recycle_delete_delay_seconds:pass.policy.recycle_delete_delay_seconds()};
    let envelope=RecycleOwnerInventory::from_actual_owner(scope,owner,pass.revisions,RecycledGroupOrigin::Managed,current,self.store.recycle_advertisement(),None,
     Some(owned_cap),RecycleViewOrigin::ManagedScopedInventory,observed.inventory())?;
-   if !matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Restore{..}}){
-    return envelope.observe_command(command,|record,plan|{
-     let local=pass.prepare_direct_local_restore(self,&writer,record,plan)?;
-     let remote=adapter.restore_preflight(&pass.journal,record,plan)?;
-     local_and_remote_restore_preflight(remote,Some(&local))
-    });
-   }
    let(record,plan,expected)=envelope.confirmed_restore_intent(command)?;
    let inventory_digest=envelope.inventory_digest().to_owned();drop(envelope);
    // Independently re-observe actual local target and remote preflight once

@@ -12,11 +12,9 @@ impl Direct{
    _=>return PolicyResult::HeldBeforeAttempt,
   };
   if origin!=RecycledGroupOrigin::Managed{return PolicyResult::HeldBeforeAttempt}
-  // A readonly preview must not create a Local lock file, claim a remote
-  // writer lock or open recoverable writer SQLite state. The actual
-  // noncreating readonly owner snapshot path is not yet connected here.
-  // Confirmed mutation below retains exactly its existing owner/lock gate.
-  if preview{return PolicyResult::HeldBeforeAttempt}
+  if preview{return self.with_recycle_read_inventory(command,|envelope|
+   Ok(PolicyResult::RecycleObserved{snapshot:serde_json::to_value(envelope.preview_purge(command)?)?}))
+   .unwrap_or(PolicyResult::HeldBeforeAttempt)}
   let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
   let result=(||->Result<PolicyResult>{
    // Same current actual owner boundary as restore; read-only preview does
@@ -31,7 +29,6 @@ impl Direct{
    let current=RecyclePolicyInput{recycle_enabled:pass.policy.recycle_enabled(),recycle_strategy:pass.policy.recycle_strategy(),
      recycle_retention:pass.policy.recycle_retention(),recycle_delete_delay_seconds:pass.policy.recycle_delete_delay_seconds()};
    let envelope=RecycleOwnerInventory::from_actual_owner(scope,owner,pass.revisions,RecycledGroupOrigin::Managed,current,self.store.recycle_advertisement(),None,Some(owned_cap),RecycleViewOrigin::ManagedScopedInventory,observed.inventory())?;
-   if preview{return Ok(PolicyResult::RecycleObserved{snapshot:serde_json::to_value(envelope.preview_purge(command)?)?})}
    let(selection,confirmed)=envelope.confirmed_purge_plan(command)?;
    let expected_groups=confirmed.groups;let expected_members=confirmed.members;drop(envelope);
    writer.verify()?;self.w.verify()?;
