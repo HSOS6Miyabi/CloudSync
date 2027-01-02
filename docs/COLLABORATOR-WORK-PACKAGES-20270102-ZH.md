@@ -274,8 +274,8 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 
 | ID | 优先级 | 指派 | 完整交付 | 状态 | 实际基线 |
 |---|---|---|---|---|---|
-| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | OPEN | F6 已隔离全目标编译0，正在合入；Fresh16 源码检查0 |
-| OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | OPEN | 依赖 OUT-08；已有候选，D191 界面另有实际验收 |
+| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | F6 已隔离全目标编译0，active-owner checksum policy 部分 `086ceebc` 已在主线；同级 `a64fdec8` / `f50e046c` 推进实际 Pack/Split 重启与策略缺失处理。Fresh16 完整首次注册、真实资格及 readback 旧 fixture 故障仍待闭合。 |
+| OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 兼容偏好界面已实际 synthetic UI 32/32；同级 `f50e046c` / `d7b4e28e` 已在主线，已有 Pack/Split 旧策略缺失处理及 CLI 测试源码推进（不冒称本次新增测试已执行）。pristine 原始 owner 后续启用、只读完整资格、真实 GUI later-enable 仍依赖 OUT-08，未闭合。 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb`（Windows x64 26 文件合入；core、512 MiB torn crypt、OpenList >1 GiB 及实机官方 `rclone v1.76.1` 双向 >1 GiB 全部通过；`p5_02`/`p5_04`/`p5_06`/`p6_live_s3` 未运行） |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；外部 Go `restic.exe` 交叉互操作与完整 WinUI GUI 向导 EXE 链接运行仍 `HOLD`） |
 | OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
@@ -283,7 +283,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 
 ### OUT-08：公共 Direct S3 active owner、注册目录/catalog
 
-附件顺序 F6（F90→89EC→704→D2D6→236→DD4），Fresh16（F58→A460→47F1→EDBD→EFA5→9D249→A550→C7AE→B58→AFA→FAE21→F3BB→3CEC→F586→E8D8→C38C）。D2D6 取代旧1C6D，新 Fresh15 E8D8 取代旧1413。F6 通过了隔离的全目标编译，Dot 正在提交，先检查 main，已经存在的分段不要重放；Fresh16 由 Neon 自主完成编译、验收及直接推送。 preserve 同级 Direct encryption_key_admitted 与当前 owner scope。
+附件顺序 F6（F90→89EC→704→D2D6→236→DD4），Fresh16（F58→A460→47F1→EDBD→EFA5→9D249→A550→C7AE→B58→AFA→FAE21→F3BB→3CEC→F586→E8D8→C38C）。D2D6 取代旧1C6D，新 Fresh15 E8D8 取代旧1413。F6 通过了隔离的全目标编译，active-owner checksum policy 部分 `086ceebc` 已在主线（2027-01-02 16:54 核实）；先检查 main，已经存在的分段不要重放；Fresh16 由 Neon 自主完成编译、验收及直接推送。 preserve 同级 Direct encryption_key_admitted 与当前 owner scope。
 
 实际共享 state.db owner CAS、精确 root/index/catalog native ID+ACL，CREATE_NEW canonical catalog、fsync、missing catalog HOLD，registered no recreate，无假空目录。失败的 activation 原对象也禁止 Raw fallback。测试实际 Windows owned synthetic 首次注册默认/兼容、错误目录/同 bytes foreign inode、丢失 catalog/root、durable collision/pending restart、同对象失败后不能触发 Raw、WAL status 不创建新文件。真实 S3 写入仅实际已授权隔离 scope，mock 不冒称生产账户资格。所有通用 owner/事务留公共层。先编译通过逐段提交。
 
@@ -328,7 +328,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 |---|---|---|---|---|---|
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | PARTIAL | `b7c4000f`（Windows x64 2 文件合入；full ancestor fence + 真实生产读/水合调用方 + `scrypt-datapack-v2` KDF + 共享 `state.db` 锚点 + 独立回读通过；544 MiB 2-client loopback fixture 7/7 + 2/2 + 1/1；真实 WPS 账号、writer 与 GC 仍 `HOLD`） |
 | OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已合并并推送主线（2027-01-02 16:44 核实）；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
-| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
+| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | PARTIAL | `5d699d62` 已在主线，独立真实 WinUI fixture History 48/48、Recycle 44/44（取消、代次、翻页与刷新）；真实生产 owner observe/IPC 端点、完整 6000 项交互性能证据仍待，未闭合。 |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`）；两项提交均已包含于主线（2027-01-02 16:44 核实） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
