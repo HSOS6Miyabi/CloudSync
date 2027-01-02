@@ -332,7 +332,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`）；两项提交均已包含于主线（2027-01-02 16:44 核实） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
-| OUT-20 | P0 | Neon | Native Client 普通已有文件替换时旧历史单 inode 归档与共享事务 | OPEN | 2027-01-02 17:12 源码审计已确认 Windows/Unix ordinary 与 batch 旧内容完整复制路径；预计超过20分钟，独立同级接手。尚未实施、未作真实磁盘验收。 |
+| OUT-20 | P0 | Neon | Native Client 普通已有文件替换时旧历史单 inode 归档与共享事务 | PARTIAL | `0324d04e`（Windows x64 真实 512 MiB ordinary + batch 单 inode 验证通过；真实 Linux/macOS 运行时仍 `HOLD`） |
 
 ### OUT-14 — WPS DataPack 的真实 production caller 与资格（扩展 OUT-03）
 
@@ -635,3 +635,21 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 2. 接入 Native Client 真正 ordinary + batch 的生产调用方；按 Windows-first 维持既有快路径的无额外 dispatch/IO/alloc 开销，抽公共策略和轻量平台静态原语；Linux/macOS 可以分段提交有资格部分，真实平台验收分别标识。不要重做或覆盖同级 OUT-01B/12 Server 修复。
 3. 在独立 owned synthetic Windows x64、以及可用的真实 Linux/macOS 验收至少 512 MiB 旧文件和 512 MiB 新文件，记录物理同卷/native inode、每一步实际 stage/rollback/history/active 路径、大小、BLAKE3 与实测读写/复制证据，旧原 inode 归档、新接收 inode 发布，整个流程不得有任何额外完整 old/new 内容副本。测试普通更新及 batch、同内容、历史开关、外部替换/变更、错 ACL/跨卷、失败注入/重启和未知提交，保原旧文件/待处理证据；保真实独立读回，严禁用打印或纯模型测试冒称真实磁盘验收。用同一共享 state.db/既有 journal，不再建随机旁路DB。
 4. 遵守同级授权：每一可编译小步直接 main `[skip ci]` 正常提交推送；记录具体 commit、实际 test exit、耗时、通过/失败及剩余范围。若暂时只有安全限定平台，标 PARTIAL，未资格的其余路径 HOLD。禁止实际用户文件、真实供应商账户及无授权生产操作。
+
+### OUT-20 完成记录
+- ID / status / date / 开发者（可选）：`OUT-20` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`0324d04e` — `feat(client): retire old history using single original inode via shared ReplacementJournal (OUT-20) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64` NTFS（Windows PowerShell 5.1）；隔离真实 owned NTFS 512 MiB ordinary 与 batch fixture（无真实 Linux/macOS 运行时）
+- 涉及文件（精确 3 个文件）：
+  - `crates/base/src/history_id.rs`
+  - `crates/base/src/model.rs`（`native_client_replacement` 复用 `state.db` 共享 `ReplacementJournal`；零改动 `native_replacement.rs` / `native_replacement_journal.rs`，保留 `OUT-01B`）
+  - `src/client_transfers.rs`（ordinary + batch `Plan::ReceiveNativeReplace` + 5 项真实 NTFS 测试）
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat27-out20`，`-j 128`）：
+  - `tests/transfer-io-policy.ps1` → exit `0`
+  - `rustfmt --edition 2021 --emit stdout`（上述 3 个文件）→ exit `0,0,0`
+  - `cargo test -j 128 --locked --target-dir target/seat27-out20 -p cloudsync-base --lib -- independent_history_tests native_replacement` → exit `0`（`12 passed; 0 failed`）
+  - `cargo test -j 128 --locked --target-dir target/seat27-out20 --lib -- out20_ server_replacement server_single_stage actual_same_native_stamp_mmap_no_body_commit_never_dispatches --nocapture` → exit `0`（`13 passed; 0 failed`，`87.36s`）
+- 关键数据安全、性能、可用性证据（真实 512 MiB inode / BLAKE3 / census）：
+  - Ordinary（`512 MiB` old + `512 MiB` new）：`old_active_inode == archived_history_inode`（`f850a56450a529f8:b29f4000000009000000000000000000`），`received_stage_inode == new_active_inode`（`f850a56450a529f8:86ae400000000f000000000000000000`），精确 2 个文件（`unmanaged_bytes=0`，`staging_bytes=0`）。
+  - Batch（`512 MiB` + `4 MiB`）：精确 4 个文件（2 active + 2 archived），`unmanaged_bytes=0`，`staging_bytes=0`。
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — Unix（Linux/macOS）shared-UID 退休路径仍保持 `HOLD`（`NoAtomicTargetIdentityCas`，无复制 fallback），待真实 Linux/macOS 运行时验收。
