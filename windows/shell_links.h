@@ -31,7 +31,8 @@ namespace fs = std::filesystem;
 using winrt::com_ptr;
 
 inline constexpr char kEaName[] = "CS.LINK";
-inline constexpr wchar_t kSettingsKeyPrefix[] = L"Software\\CloudSyncDesktop\\Profiles";
+inline constexpr wchar_t kDesktopKey[] = L"Software\\CloudSync\\Desktop";
+inline constexpr wchar_t kProfilesKey[] = L"Software\\CloudSync\\Desktop\\Profiles";
 inline constexpr wchar_t kFallbackRegistryRel[] = L"CloudSync\\linked-entities-v1.json";
 
 struct LinkTag {
@@ -387,6 +388,33 @@ inline bool create_ntfs_junction(fs::path const& linkPath, fs::path const& targe
     return true;
 }
 
+inline bool create_entity_link_unscoped(
+    fs::path const& linkPath,
+    fs::path const& targetPath,
+    std::wstring& errOut)
+{
+    std::error_code ec;
+    auto targetCanon = fs::canonical(targetPath, ec);
+    if (ec) { errOut = L"Target does not exist."; return false; }
+    bool isDir = fs::is_directory(targetCanon, ec);
+    if (isDir) {
+        auto parentCanon = fs::weakly_canonical(linkPath.parent_path(), ec);
+        if (!ec && !parentCanon.empty()) {
+            std::wstring rest;
+            if (same_prefix_ci(to_forward(parentCanon.wstring()), to_forward(targetCanon.wstring()), &rest)) {
+                errOut = L"Cannot create a directory junction inside its own target directory.";
+                return false;
+            }
+        }
+        return create_ntfs_junction(linkPath, targetCanon, errOut);
+    }
+    if (!CreateHardLinkW(linkPath.c_str(), targetCanon.c_str(), nullptr)) {
+        errOut = L"CreateHardLinkW failed (" + std::to_wstring(GetLastError()) + L"). Hard links require the same NTFS volume.";
+        return false;
+    }
+    return true;
+}
+
 inline bool create_entity_link_into_workspace(
     fs::path const& linkPath,
     fs::path const& targetPath,
@@ -398,20 +426,14 @@ inline bool create_entity_link_into_workspace(
     if (ec) { errOut = L"Target does not exist."; return false; }
     auto rootCanon = fs::canonical(workspaceRoot, ec);
     if (ec) { errOut = L"Sync root does not exist."; return false; }
-    bool isDir = fs::is_directory(targetCanon, ec);
-    if (isDir) {
+    if (fs::is_directory(targetCanon, ec)) {
         std::wstring rest;
         if (same_prefix_ci(to_forward(rootCanon.wstring()), to_forward(targetCanon.wstring()), &rest)) {
             errOut = L"Cannot create a directory junction pointing to the sync root or its ancestor.";
             return false;
         }
-        if (!create_ntfs_junction(linkPath, targetCanon, errOut)) return false;
-    } else {
-        if (!CreateHardLinkW(linkPath.c_str(), targetCanon.c_str(), nullptr)) {
-            errOut = L"CreateHardLinkW failed (" + std::to_wstring(GetLastError()) + L"). Hard links require the same NTFS volume.";
-            return false;
-        }
     }
+    if (!create_entity_link_unscoped(linkPath, targetCanon, errOut)) return false;
     std::wstring relW;
     same_prefix_ci(to_forward(linkPath.wstring()), to_forward(rootCanon.wstring()), &relW);
     LinkTag tag{ workspace_id_for_root(rootCanon), entity_id_for_path(targetCanon), utf8_from_wide(relW) };
@@ -446,6 +468,23 @@ inline std::wstring format_strm_target(fs::path const& linkPath, fs::path const&
         return relToRoot.empty() ? L"/" : (L"/" + relToRoot);
     }
     return strip_ext_prefix(resolved.native());
+}
+
+inline bool create_symlink_unscoped(
+    fs::path const& linkPath,
+    fs::path const& targetPath,
+    std::wstring& errOut)
+{
+    std::error_code ec;
+    bool isDir = fs::is_directory(targetPath, ec);
+    DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if (isDir) flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+    auto cleanTarget = strip_ext_prefix(targetPath.wstring());
+    if (!CreateSymbolicLinkW(linkPath.c_str(), cleanTarget.c_str(), flags)) {
+        errOut = L"CreateSymbolicLinkW failed (" + std::to_wstring(GetLastError()) + L").";
+        return false;
+    }
+    return true;
 }
 
 inline bool create_symlink_into_workspace(
@@ -542,24 +581,52 @@ inline fs::path pick_link_destination(
     return chosen;
 } catch (...) { return {}; }
 
-inline std::vector<fs::path> discover_sync_roots() {
-    std::vector<fs::path> roots;
-    HKEY profiles{};
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKeyPrefix, 0, KEY_READ, &profiles) != ERROR_SUCCESS)
-        return roots;
-    wchar_t name[256]{};
-    for (DWORD i = 0; ; ++i) {
-        DWORD nameLen = 256;
-        if (RegEnumKeyExW(profiles, i, name, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
-        wchar_t val[MAX_PATH * 2]{};
-        DWORD bytes = sizeof(val);
-        if (RegGetValueW(profiles, name, L"Root", RRF_RT_REG_SZ, nullptr, val, &bytes) == ERROR_SUCCESS && val[0]) {
-            std::error_code ec;
-            fs::path p(val);
-            if (fs::is_directory(p, ec)) roots.push_back(p);
+inline void add_roots_from_key(HKEY parent, wchar_t const* subkey, std::vector<fs::path>& roots) {
+    HKEY h{};
+    if (RegOpenKeyExW(parent, subkey, 0, KEY_READ, &h) != ERROR_SUCCESS) return;
+    wchar_t retired[16]{};
+    DWORD rbytes = sizeof(retired);
+    const bool isRetired =
+        RegGetValueW(h, nullptr, L"WorkspaceRetiredV1", RRF_RT_REG_SZ, nullptr, retired, &rbytes) == ERROR_SUCCESS &&
+        wcscmp(retired, L"1") == 0;
+    if (!isRetired) {
+        for (wchar_t const* valName : { L"Root", L"RegisteredRoot" }) {
+            wchar_t val[MAX_PATH * 2]{};
+            DWORD bytes = sizeof(val);
+            if (RegGetValueW(h, nullptr, valName, RRF_RT_REG_SZ, nullptr, val, &bytes) == ERROR_SUCCESS && val[0]) {
+                std::error_code ec;
+                fs::path p(val);
+                if (!fs::is_directory(p, ec)) continue;
+                auto norm = lower_w(to_forward(p.lexically_normal().wstring()));
+                while (norm.size() > 3 && norm.back() == L'/') norm.pop_back();
+                bool dup = false;
+                for (auto const& existing : roots) {
+                    auto en = lower_w(to_forward(existing.lexically_normal().wstring()));
+                    while (en.size() > 3 && en.back() == L'/') en.pop_back();
+                    if (en == norm) { dup = true; break; }
+                }
+                if (!dup) roots.push_back(std::move(p));
+            }
         }
     }
-    RegCloseKey(profiles);
+    RegCloseKey(h);
+}
+
+inline std::vector<fs::path> discover_sync_roots() {
+    std::vector<fs::path> roots;
+    // Default profile lives directly under HKCU\Software\CloudSync\Desktop.
+    add_roots_from_key(HKEY_CURRENT_USER, kDesktopKey, roots);
+    // Named profiles live under HKCU\Software\CloudSync\Desktop\Profiles\<id>.
+    HKEY profiles{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kProfilesKey, 0, KEY_READ, &profiles) == ERROR_SUCCESS) {
+        wchar_t name[256]{};
+        for (DWORD i = 0; ; ++i) {
+            DWORD nameLen = 256;
+            if (RegEnumKeyExW(profiles, i, name, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            add_roots_from_key(profiles, name, roots);
+        }
+        RegCloseKey(profiles);
+    }
     return roots;
 }
 
@@ -571,6 +638,16 @@ inline fs::path find_containing_sync_root(fs::path const& candidate, std::vector
             return r;
     }
     return {};
+}
+
+inline fs::path default_dialog_folder(fs::path const& sourcePath, std::vector<fs::path> const& roots) {
+    if (!roots.empty()) {
+        if (!find_containing_sync_root(sourcePath, roots).empty()) {
+            return sourcePath.parent_path();
+        }
+        return roots.front();
+    }
+    return sourcePath.parent_path();
 }
 
 // Entry point for `--shell-create-entity-link` and `--shell-create-symlink`.
@@ -590,33 +667,7 @@ inline bool handle_shell_link_command(
     }
     const bool isDir = fs::is_directory(sourcePath, ec);
     auto roots = discover_sync_roots();
-    if (roots.empty()) {
-        messageOut = zh ? L"尚未配置任何 CloudSync 同步目录。" : L"No CloudSync sync root is configured yet.";
-        show_modern_task_dialog(owner, L"CloudSync",
-            zh ? L"没有可用的同步目录" : L"No sync root available",
-            messageOut,
-            { { IDCANCEL, zh ? L"关闭" : L"Close" } }, IDCANCEL, TD_WARNING_ICON);
-        return true;
-    }
-
     bool useSymlink = forceSymlink;
-    if (!useSymlink) {
-        ExistingLink existing{};
-        if (check_existing_entity_link(sourcePath, existing)) {
-            std::wstring where = !existing.linkPath.empty() ? existing.linkPath : wide_from_utf8(existing.tag.relPath);
-            std::wstring body = zh
-                ? (L"此项目已通过目录联结或硬链接加入同步区：\n" + where + L"\n\n同一份实体只能存在一个实体链接。是否改为创建软链接（.strm 或 .strma 快捷方式）？")
-                : (L"This item is already linked into CloudSync via a Directory Junction or hard link:\n" + where + L"\n\nOnly one entity link is allowed per file or folder. Create a symbolic link (.strm or .strma) instead?");
-            int choice = show_modern_task_dialog(owner, L"CloudSync",
-                zh ? L"该项目已在同步区中" : L"Already linked in CloudSync",
-                body,
-                { { 101, zh ? L"改为创建软链接" : L"Create symbolic link instead" },
-                  { IDCANCEL, zh ? L"取消" : L"Cancel" } },
-                101, TD_WARNING_ICON);
-            if (choice != 101) { messageOut.clear(); return false; }
-            useSymlink = true;
-        }
-    }
 
     if (useSymlink) {
         while (!can_create_symlink()) {
@@ -641,15 +692,40 @@ inline bool handle_shell_link_command(
         }
     }
 
-    auto dest = pick_link_destination(owner, sourcePath, roots.front(), isDir, zh);
+    auto dest = pick_link_destination(owner, sourcePath, default_dialog_folder(sourcePath, roots), isDir, zh);
     if (dest.empty()) { messageOut.clear(); return false; }
     auto targetRoot = find_containing_sync_root(dest, roots);
-    if (targetRoot.empty()) {
-        messageOut = zh ? L"链接必须保存在已配置的 CloudSync 同步目录内。" : L"Links must be saved inside a configured CloudSync sync root.";
-        show_modern_task_dialog(owner, L"CloudSync",
-            zh ? L"保存位置无效" : L"Invalid link destination",
-            messageOut, { { IDCANCEL, zh ? L"关闭" : L"Close" } }, IDCANCEL, TD_ERROR_ICON);
-        return true;
+    if (!useSymlink && !targetRoot.empty()) {
+        ExistingLink existing{};
+        if (check_existing_entity_link(sourcePath, existing)) {
+            std::wstring where = !existing.linkPath.empty() ? existing.linkPath : wide_from_utf8(existing.tag.relPath);
+            std::wstring body = zh
+                ? (L"此项目已通过目录联结或硬链接加入同步区：\n" + where + L"\n\n同一份实体只能存在一个实体链接。是否改为创建软链接（.strm 或 .strma 快捷方式）？")
+                : (L"This item is already linked into CloudSync via a Directory Junction or hard link:\n" + where + L"\n\nOnly one entity link is allowed per file or folder. Create a symbolic link (.strm or .strma) instead?");
+            int choice = show_modern_task_dialog(owner, L"CloudSync",
+                zh ? L"该项目已在同步区中" : L"Already linked in CloudSync",
+                body,
+                { { 101, zh ? L"改为创建软链接" : L"Create symbolic link instead" },
+                  { IDCANCEL, zh ? L"取消" : L"Cancel" } },
+                101, TD_WARNING_ICON);
+            if (choice != 101) { messageOut.clear(); return false; }
+            useSymlink = true;
+            while (!can_create_symlink()) {
+                std::wstring devBody = zh
+                    ? L"Windows 普通权限创建软链接需要开启「开发者模式」。开启后无需管理员权限即可创建软链接。"
+                    : L"Creating symbolic links without administrator rights requires Windows Developer Mode.";
+                int dc = show_modern_task_dialog(owner, L"CloudSync",
+                    zh ? L"需要开启 Windows 开发者模式" : L"Windows Developer Mode required",
+                    devBody,
+                    { { 201, zh ? L"打开开发者设置" : L"Open Developer Settings" },
+                      { 202, zh ? L"已开启，重试" : L"I turned it on, retry" },
+                      { IDCANCEL, zh ? L"取消" : L"Cancel" } },
+                    201, TD_WARNING_ICON);
+                if (dc == 201) ShellExecuteW(owner, L"open", L"ms-settings:developers", nullptr, nullptr, SW_SHOWNORMAL);
+                else if (dc == 202) continue;
+                else { messageOut.clear(); return false; }
+            }
+        }
     }
     if (fs::exists(fs::symlink_status(dest, ec))) {
         messageOut = zh ? L"目标位置已存在同名文件或目录，未覆盖。" : L"An item with that name already exists at the destination.";
@@ -661,21 +737,37 @@ inline bool handle_shell_link_command(
 
     std::wstring err;
     if (useSymlink) {
-        std::wstring strm;
-        if (create_symlink_into_workspace(dest, sourcePath, targetRoot, strm, err)) {
+        if (!targetRoot.empty()) {
+            std::wstring strm;
+            if (create_symlink_into_workspace(dest, sourcePath, targetRoot, strm, err)) {
+                successOut = true;
+                const std::wstring ext = fs::path(strm).is_absolute() ? L".strma" : L".strm";
+                messageOut = zh ? (L"已创建软链接（云端 " + ext + L" 目标：" + strm + L"）。")
+                                : (L"Symbolic link created (cloud " + ext + L" target: " + strm + L").");
+            } else {
+                messageOut = zh ? (L"创建软链接失败：" + err) : (L"Failed to create symbolic link: " + err);
+            }
+        } else if (create_symlink_unscoped(dest, sourcePath, err)) {
             successOut = true;
-            const std::wstring ext = fs::path(strm).is_absolute() ? L".strma" : L".strm";
-            messageOut = zh ? (L"已创建软链接（云端 " + ext + L" 目标：" + strm + L"）。")
-                            : (L"Symbolic link created (cloud " + ext + L" target: " + strm + L").");
+            messageOut = zh ? L"已创建软链接。" : L"Symbolic link created.";
         } else {
             messageOut = zh ? (L"创建软链接失败：" + err) : (L"Failed to create symbolic link: " + err);
         }
     } else {
-        if (create_entity_link_into_workspace(dest, sourcePath, targetRoot, err)) {
+        const bool ok = targetRoot.empty()
+            ? create_entity_link_unscoped(dest, sourcePath, err)
+            : create_entity_link_into_workspace(dest, sourcePath, targetRoot, err);
+        if (ok) {
             successOut = true;
-            messageOut = zh
-                ? (isDir ? L"已创建目录联结，外部目录内容将加入同步。" : L"已创建硬链接，外部文件将加入同步。")
-                : (isDir ? L"Directory Junction created; target contents will sync." : L"Hard link created; target file will sync.");
+            if (!targetRoot.empty()) {
+                messageOut = zh
+                    ? (isDir ? L"已创建目录联结，外部目录内容将加入同步。" : L"已创建硬链接，外部文件将加入同步。")
+                    : (isDir ? L"Directory Junction created; target contents will sync." : L"Hard link created; target file will sync.");
+            } else {
+                messageOut = zh
+                    ? (isDir ? L"已创建目录联结。" : L"已创建硬链接。")
+                    : (isDir ? L"Directory Junction created." : L"Hard link created.");
+            }
         } else {
             messageOut = zh ? (L"创建链接失败：" + err) : (L"Failed to create link: " + err);
         }
@@ -695,7 +787,7 @@ inline fs::path pick_link_destination_folder(
     dlg->GetOptions(&opts);
     opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR | FOS_NODEREFERENCELINKS;
     dlg->SetOptions(opts);
-    dlg->SetTitle(zh ? L"选择保存批量链接的目标同步目录" : L"Choose destination sync folder for links");
+    dlg->SetTitle(zh ? L"选择保存批量链接的目标文件夹" : L"Choose destination folder for links");
     if (!defaultRoot.empty()) {
         com_ptr<IShellItem> folder;
         if (SUCCEEDED(SHCreateItemFromParsingName(defaultRoot.c_str(), nullptr, IID_PPV_ARGS(folder.put())))) {
@@ -726,13 +818,6 @@ inline bool handle_shell_link_batch(
     }
     successOut = false;
     auto roots = discover_sync_roots();
-    if (roots.empty()) {
-        messageOut = zh ? L"尚未配置任何 CloudSync 同步目录。" : L"No CloudSync sync root is configured yet.";
-        show_modern_task_dialog(owner, L"CloudSync",
-            zh ? L"没有可用的同步目录" : L"No sync root available",
-            messageOut, { { IDCANCEL, zh ? L"关闭" : L"Close" } }, IDCANCEL, TD_WARNING_ICON);
-        return true;
-    }
     if (forceSymlink) {
         while (!can_create_symlink()) {
             std::wstring body = zh
@@ -755,16 +840,9 @@ inline bool handle_shell_link_batch(
             }
         }
     }
-    auto destDir = pick_link_destination_folder(owner, roots.front(), zh);
+    auto destDir = pick_link_destination_folder(owner, default_dialog_folder(sources.front(), roots), zh);
     if (destDir.empty()) { messageOut.clear(); return false; }
     auto targetRoot = find_containing_sync_root(destDir / L"__check__", roots);
-    if (targetRoot.empty()) {
-        messageOut = zh ? L"目标文件夹必须位于已配置的 CloudSync 同步目录内。" : L"Destination folder must be inside a configured CloudSync sync root.";
-        show_modern_task_dialog(owner, L"CloudSync",
-            zh ? L"保存位置无效" : L"Invalid destination folder",
-            messageOut, { { IDCANCEL, zh ? L"关闭" : L"Close" } }, IDCANCEL, TD_ERROR_ICON);
-        return true;
-    }
     unsigned okCount = 0, skipCount = 0, failCount = 0;
     std::wstring firstErr;
     std::error_code ec;
@@ -774,14 +852,24 @@ inline bool handle_shell_link_batch(
         if (fs::exists(fs::symlink_status(dest, ec))) { ++skipCount; continue; }
         std::wstring err;
         if (forceSymlink) {
-            std::wstring strm;
-            if (create_symlink_into_workspace(dest, src, targetRoot, strm, err)) ++okCount;
-            else { ++failCount; if (firstErr.empty()) firstErr = err; }
+            if (!targetRoot.empty()) {
+                std::wstring strm;
+                if (create_symlink_into_workspace(dest, src, targetRoot, strm, err)) ++okCount;
+                else { ++failCount; if (firstErr.empty()) firstErr = err; }
+            } else {
+                if (create_symlink_unscoped(dest, src, err)) ++okCount;
+                else { ++failCount; if (firstErr.empty()) firstErr = err; }
+            }
         } else {
-            ExistingLink existing{};
-            if (check_existing_entity_link(src, existing)) { ++skipCount; continue; }
-            if (create_entity_link_into_workspace(dest, src, targetRoot, err)) ++okCount;
-            else { ++failCount; if (firstErr.empty()) firstErr = err; }
+            if (!targetRoot.empty()) {
+                ExistingLink existing{};
+                if (check_existing_entity_link(src, existing)) { ++skipCount; continue; }
+                if (create_entity_link_into_workspace(dest, src, targetRoot, err)) ++okCount;
+                else { ++failCount; if (firstErr.empty()) firstErr = err; }
+            } else {
+                if (create_entity_link_unscoped(dest, src, err)) ++okCount;
+                else { ++failCount; if (firstErr.empty()) firstErr = err; }
+            }
         }
     }
     successOut = failCount == 0;

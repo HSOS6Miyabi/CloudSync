@@ -18173,6 +18173,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             }else{
                 sources.emplace_back(target);
             }
+            auto init_shell_cli_language=[&]{
+                auto language=load_setting(L"UiLanguage");
+                wchar_t forcedLanguage[32]{};auto forcedLength=GetEnvironmentVariableW(L"CLOUDSYNC_UI_LANGUAGE",forcedLanguage,32);
+                if(forcedLength&&forcedLength<32&&forcedLanguage[0])language=forcedLanguage;
+                ui::set_language(language.empty()?ui::system_language_code():language);
+            };
+            init_shell_cli_language();
             const bool zh=ui::chinese();
             std::wstring msg;bool ok=false;
             bool acted=shell_links::handle_shell_link_batch(nullptr,sources,forceSym,zh,msg,ok);
@@ -18195,6 +18202,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         if(has(L"--restore-mapped-file")){
             auto target=value(L"--restore-mapped-file");
             if(args.size()!=2||target.empty())return 64;
+            auto language=load_setting(L"UiLanguage");
+            wchar_t forcedLanguage[32]{};auto forcedLength=GetEnvironmentVariableW(L"CLOUDSYNC_UI_LANGUAGE",forcedLanguage,32);
+            if(forcedLength&&forcedLength<32&&forcedLanguage[0])language=forcedLanguage;
+            ui::set_language(language.empty()?ui::system_language_code():language);
             const bool zh=ui::chinese();
             auto res=mapped_file_restore::restore_mapped_clsy_file(target);
             try{
