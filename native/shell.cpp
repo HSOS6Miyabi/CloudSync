@@ -160,13 +160,14 @@ struct PropertyValue{
     PROPVARIANT value{};
     ~PropertyValue(){PropVariantClear(&value);}
 };
+// Windows derives these bits itself and may add or drop them at any time.
+constexpr auto queued=static_cast<UINT32>(STS_NEEDSUPLOAD|STS_NEEDSDOWNLOAD|STS_INCOMPLETE|STS_FETCHING_METADATA);
 constexpr UINT32 progress_flags(UINT32 prior,bool active){
     const UINT32 transfer=static_cast<UINT32>(STS_TRANSFERRING);
     if(!active||(prior&STS_EXCLUDED))return prior&~transfer;
     // A newly created local file may already project NEEDSUPLOAD and
     // INCOMPLETE. Replaying that queued state hides the live transfer in
     // Explorer. Keep independent warning, error and pause bits intact.
-    constexpr auto queued=static_cast<UINT32>(STS_NEEDSUPLOAD|STS_NEEDSDOWNLOAD|STS_INCOMPLETE|STS_FETCHING_METADATA);
     return (prior&~queued)|transfer;
 }
 // The volatile store can return the Shell's pending/incomplete projection.
@@ -174,8 +175,7 @@ constexpr UINT32 progress_flags(UINT32 prior,bool active){
 // ahead of the actual failure. A diagnostic ends this transfer, without
 // changing the Cloud Files in-sync state or any unrelated flags.
 constexpr UINT32 issue_flags(UINT32 prior,UINT32 severity){
-    constexpr auto queued=static_cast<UINT32>(STS_TRANSFERRING|STS_NEEDSUPLOAD|STS_NEEDSDOWNLOAD|STS_INCOMPLETE|STS_FETCHING_METADATA);
-    return (prior&~queued)|severity;
+    return (prior&~(queued|static_cast<UINT32>(STS_TRANSFERRING)))|severity;
 }
 constexpr UINT32 feedback_flags(UINT32 prior,int state){
     switch(state){
@@ -1300,7 +1300,7 @@ std::optional<cs_shell_progress_notify::Identity> progress_notify_identity(const
 bool progress_notify_committed(std::wstring const& key,std::optional<cs_shell_progress_notify::Identity> identity,
         bool active,uint64_t completed,uint64_t total,UINT32 before,UINT32 after){
     std::lock_guard guard(progress_notify_mutex);
-    return progress_notify.committed(key,{identity,active,completed,total,before,after},STS_TRANSFERRING);
+    return progress_notify.committed(key,{identity,active,completed,total,before,after},queued|static_cast<UINT32>(STS_TRANSFERRING));
 }
 }
 extern "C" void cs_shell_progress_reset_root(const wchar_t* root) noexcept {

@@ -19,16 +19,16 @@ class Tracker {
     const size_t capacity_;
 public:
     explicit Tracker(size_t capacity=4096):capacity_(capacity){}
-    bool committed(std::wstring const& path,Sample current,uint32_t transfer_bit){
+    bool committed(std::wstring const& path,Sample current,uint32_t ignored_bits){
         auto found=records_.find(path);
         const bool prior=found!=records_.end()&&found->second.value.identity==current.identity;
         bool refresh=current.active||current.before!=current.after;
         if(prior){auto const& old=found->second.value;
-            const auto nontransfer=~transfer_bit;
+            const auto watched=~ignored_bits;
             refresh=old.active!=current.active||
                 (current.active&&old.active&&current.completed==0&&old.completed!=0)||
-                (old.before&nontransfer)!=(current.before&nontransfer)||
-                (old.after&nontransfer)!=(current.after&nontransfer);
+                (old.before&watched)!=(current.before&watched)||
+                (old.after&watched)!=(current.after&watched);
         }
         if(found==records_.end()){
             if(!capacity_)return refresh;
