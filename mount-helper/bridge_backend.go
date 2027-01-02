@@ -27,8 +27,9 @@ type bridgeBackend struct {
 	token      string
 	remotePath string
 	client     *http.Client
-	caps       Capabilities
-	ownedPart int // positive only after explicit authenticated owned-session capability handshake
+	caps                     Capabilities
+	ownedPart                int  // positive only after explicit authenticated owned-session capability handshake
+	ownedExistingRawTruncate bool // true only after explicit v2 existing_raw_truncate capability handshake
 }
 
 type bridgeEntry struct {
@@ -92,18 +93,37 @@ func NewBridgeBackend(cfg *helperConfig) (*bridgeBackend, error) {
 	}
 	if cfg.OwnedRandomWrites {
 		var capability struct {
-			Version int `json:"version"`
-			FreshOnly bool `json:"fresh_create_only"`
-			MaxPart int `json:"max_part"`
+			Version             int  `json:"version"`
+			FreshCreate         bool `json:"fresh_create"`
+			FreshOnly           bool `json:"fresh_create_only"`
+			ExistingRawTruncate bool `json:"existing_raw_truncate"`
+			MaxPart             int  `json:"max_part"`
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := b.post(ctx, "owned-write/capability", map[string]any{}, &capability)
 		cancel()
-		if err != nil { return nil, fmt.Errorf("qualified owned write bridge unavailable (no fallback): %w",err) }
-		if capability.Version != 1 || !capability.FreshOnly || capability.MaxPart <= 0 || capability.MaxPart > 4<<20 {
-			return nil, errors.New("invalid owned fresh-write capability")
+		if err != nil {
+			return nil, fmt.Errorf("qualified owned write bridge unavailable (no fallback): %w", err)
 		}
-		b.ownedPart=capability.MaxPart
+		if capability.MaxPart <= 0 || capability.MaxPart > 4<<20 {
+			return nil, errors.New("invalid owned write max_part capability")
+		}
+		switch capability.Version {
+		case 1:
+			if !capability.FreshOnly || capability.ExistingRawTruncate {
+				return nil, errors.New("invalid owned v1 fresh-write capability")
+			}
+			b.ownedPart = capability.MaxPart
+			b.ownedExistingRawTruncate = false
+		case 2:
+			if !capability.FreshCreate {
+				return nil, errors.New("invalid owned v2 write capability")
+			}
+			b.ownedPart = capability.MaxPart
+			b.ownedExistingRawTruncate = capability.ExistingRawTruncate
+		default:
+			return nil, fmt.Errorf("unsupported owned write capability version %d", capability.Version)
+		}
 	}
 	return b,nil
 }

@@ -1,35 +1,65 @@
-//! Scope-bound fresh mounted write actor. Go stores only the opaque session
-//! ID, never a source pathname or a complete file. Only an actual standalone
-//! processor owner can construct the production actor. All body bytes go
-//! directly into the shared native random-write inode.
+//! Scope-bound mounted write actor (fresh create + raw O_TRUNC replacement).
+//! Go stores only the opaque session ID, never a source pathname or a complete
+//! file. Only an actual standalone processor owner can construct the production
+//! actor. All body bytes go directly into the single native receiving inode.
 use super::*;
-use cloudsync_engine::{local_ingress::RandomLocalIngress,local_ingress_journal::{MountedSourceStatus,MountedRecipeVersion,RawJournal},
- processor_family_gate::StandaloneLocalProcessorOwner};
+use cloudsync_engine::{
+ local_ingress::{OwnedMountedReplacementSession,RandomLocalIngress},
+ local_ingress_journal::{MountedRecipeVersion,MountedSessionMode,MountedSourceStatus,RawJournal},
+ processor_family_gate::StandaloneLocalProcessorOwner,
+};
 use std::sync::Mutex as SyncMutex;
 
 const MAX_PART:usize=4*1024*1024;
 const MAX_SESSIONS:usize=256;
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Deserialize)]
+#[serde(rename_all="snake_case")]
+enum BeginMode{
+ #[default]
+ Fresh,
+ TruncateExistingRaw,
+}
+impl BeginMode{
+ fn matches_session(self,mode:MountedSessionMode)->bool{
+  matches!((self,mode),(Self::Fresh,MountedSessionMode::Fresh)|(Self::TruncateExistingRaw,MountedSessionMode::TruncateExistingRaw))
+ }
+}
 #[derive(Clone)]
 struct Target{logical:String,stored:String,recipe:String,version:MountedRecipeVersion}
 impl Target{
  fn matches(&self,other:&Self)->bool{self.logical==other.logical&&self.stored==other.stored&&self.recipe==other.recipe&&self.version==other.version}
 }
-struct Slot{target:Target,source:SyncMutex<Option<RandomLocalIngress>>}
+enum ActiveSession{
+ Fresh(RandomLocalIngress),
+ RawReplace(OwnedMountedReplacementSession),
+}
+impl ActiveSession{
+ fn len(&self)->Result<u64>{match self{Self::Fresh(s)=>s.len(),Self::RawReplace(s)=>s.len()}}
+ fn write_at(&mut self,offset:u64,bytes:&[u8])->Result<()>{match self{Self::Fresh(s)=>s.write_at(offset,bytes),Self::RawReplace(s)=>s.write_at(offset,bytes)}}
+ fn read_at(&self,offset:u64,out:&mut [u8])->Result<usize>{match self{Self::Fresh(s)=>s.read_at(offset,out),Self::RawReplace(s)=>s.read_at(offset,out)}}
+ fn truncate(&mut self,len:u64)->Result<()>{match self{Self::Fresh(s)=>s.truncate(len),Self::RawReplace(s)=>s.truncate(len)}}
+ fn sync(&self)->Result<()>{match self{Self::Fresh(s)=>s.sync(),Self::RawReplace(s)=>s.sync()}}
+}
+struct Slot{target:Target,source:SyncMutex<Option<ActiveSession>>}
 pub(super) struct OwnedWrites{
  owner:Arc<StandaloneLocalProcessorOwner>,
+ config:Arc<Config>,
  journal:Arc<RawJournal>,
  slots:SyncMutex<HashMap<String,Arc<Slot>>>,
 }
 impl OwnedWrites{
- pub(super) fn open(owner:Arc<StandaloneLocalProcessorOwner>)->Result<Arc<Self>>{
+ pub(super) fn open(owner:Arc<StandaloneLocalProcessorOwner>,config:Config)->Result<Arc<Self>>{
   let journal=RawJournal::open(owner.state(),owner.root(),owner.prefix(),&owner.ingress_scope()?)?;
-  Ok(Arc::new(Self{owner,journal,slots:SyncMutex::new(HashMap::new())}))
+  Ok(Arc::new(Self{owner,config:Arc::new(config),journal,slots:SyncMutex::new(HashMap::new())}))
  }
  pub(super) fn journal(&self)->Arc<RawJournal>{self.journal.clone()}
+ pub(super) fn owns_active_replacement_candidate(&self,path:&Path)->Result<bool>{
+  OwnedMountedReplacementSession::recognize_active_candidate(&self.owner,&self.config,path)
+ }
  fn get(&self,id:&str)->Result<Arc<Slot>,ApiError>{
   self.slots.lock().unwrap_or_else(|e|e.into_inner()).get(id).cloned().ok_or_else(||hold("mounted write handle unavailable; explicit same-owner resume required"))
  }
- fn insert(&self,id:String,target:Target,source:RandomLocalIngress)->Result<Arc<Slot>,ApiError>{
+ fn insert(&self,id:String,target:Target,source:ActiveSession)->Result<Arc<Slot>,ApiError>{
   let mut slots=self.slots.lock().unwrap_or_else(|e|e.into_inner());
   if slots.len()>=MAX_SESSIONS||slots.contains_key(&id){return Err(hold("mounted write session capacity/ownership changed"))}
   let slot=Arc::new(Slot{target,source:SyncMutex::new(Some(source))});slots.insert(id,slot.clone());Ok(slot)
@@ -77,36 +107,70 @@ impl OwnedWrites{
    }Ok(())
   })
  }
- fn existing(&self,core:&BridgeCore,target:Target,id:String)->Result<SessionReply,ApiError>{
+ fn session_status(&self,stored:&str,id:&str,mode:MountedSessionMode)->Result<MountedSourceStatus,ApiError>{
+  match mode{
+   MountedSessionMode::Fresh=>self.journal.mounted_source_status(stored,id).map_err(ApiError::internal),
+   MountedSessionMode::TruncateExistingRaw=>self.journal.mounted_raw_replacement_status(stored,id).map_err(ApiError::internal),
+  }
+ }
+ fn existing(&self,core:&BridgeCore,target:Target,id:String,mode:MountedSessionMode)->Result<SessionReply,ApiError>{
   if let Ok(slot)=self.get(&id){
    if !slot.target.matches(&target){return Err(hold("mounted session target changed"))}
    let source=slot.source.lock().unwrap_or_else(|e|e.into_inner());
    if let Some(source)=source.as_ref(){return Ok(SessionReply::open(id,source.len().map_err(ApiError::internal)?))}
   }
-  match self.journal.mounted_source_status(&target.stored,&id).map_err(ApiError::internal)?{
+  match self.session_status(&target.stored,&id,mode)?{
    MountedSourceStatus::Writable=>{
-    self.ensure_absent(core,&target)?;
-    let source=RandomLocalIngress::resume(self.owner.root(),&target.stored,self.journal.clone(),&id).map_err(ApiError::internal)?;
-    let len=source.len().map_err(ApiError::internal)?;self.insert(id.clone(),target,source)?;
+    let (session,len)=match mode{
+     MountedSessionMode::Fresh=>{
+      self.ensure_absent(core,&target)?;
+      let source=RandomLocalIngress::resume(self.owner.root(),&target.stored,self.journal.clone(),&id).map_err(ApiError::internal)?;
+      let len=source.len().map_err(ApiError::internal)?;
+      (ActiveSession::Fresh(source),len)
+     }
+     MountedSessionMode::TruncateExistingRaw=>{
+      if core.transforms.is_some(){return Err(hold("owned raw replacement unavailable with active transforms"))}
+      let session=OwnedMountedReplacementSession::resume(&self.owner,&self.config,self.journal.clone(),&target.logical,&target.stored,&target.recipe,&id).map_err(map_replace_err)?;
+      let len=session.len().map_err(ApiError::internal)?;
+      (ActiveSession::RawReplace(session),len)
+     }
+    };
+    self.insert(id.clone(),target,session)?;
     Ok(SessionReply::open(id,len))
    }
-   MountedSourceStatus::SealedRetry{logical_len}=>Ok(SessionReply{session:id,size:logical_len,state:"sealed"}),
+   MountedSourceStatus::SealedRetry{logical_len}|MountedSourceStatus::ProjectionPending{logical_len}=>Ok(SessionReply{session:id,size:logical_len,state:"sealed"}),
    MountedSourceStatus::Committed{logical_len}=>Ok(SessionReply{session:id,size:logical_len,state:"committed"}),
    MountedSourceStatus::Hold=>Err(hold("mounted publication or ownership unknown; retained, no replay")),
   }
  }
- fn begin(&self,core:&BridgeCore,raw:&str)->Result<SessionReply,ApiError>{
-  let(logical,stored)=self.mapping(core,raw)?;
+ fn begin(&self,core:&BridgeCore,req:BeginReq)->Result<SessionReply,ApiError>{
+  let(logical,stored)=self.mapping(core,&req.path)?;
   if let Some(op)=self.journal.pending_mounted_op(&stored).map_err(ApiError::internal)?{
-   let target=self.existing_target(core,logical,stored,&op)?;return self.existing(core,target,op)
+   let mode=self.journal.mounted_session_mode(&stored,&op).map_err(ApiError::internal)?;
+   if !req.mode.matches_session(mode){return Err(hold("mounted pending session mode differs; retained"))}
+   let target=self.existing_target(core,logical,stored,&op)?;return self.existing(core,target,op,mode)
   }
   let target=self.target(core,logical,stored,MountedRecipeVersion::KeyedV2)?;
-  self.ensure_absent(core,&target)?;
-  let source=RandomLocalIngress::begin(self.owner.root(),&target.stored,self.journal.clone()).map_err(ApiError::internal)?;
-  let id=source.session_id().to_owned();
-  // No application write is acknowledged before this exact durable mapping.
-  self.journal.bind_mounted_recipe_versioned(&target.stored,&id,&target.logical,&target.recipe,target.version).map_err(ApiError::internal)?;
-  self.insert(id.clone(),target,source)?;Ok(SessionReply::open(id,0))
+  match req.mode{
+   BeginMode::Fresh=>{
+    self.ensure_absent(core,&target)?;
+    let source=RandomLocalIngress::begin(self.owner.root(),&target.stored,self.journal.clone()).map_err(ApiError::internal)?;
+    let id=source.session_id().to_owned();
+    // No application write is acknowledged before this exact durable mapping.
+    self.journal.bind_mounted_recipe_versioned(&target.stored,&id,&target.logical,&target.recipe,target.version).map_err(ApiError::internal)?;
+    self.insert(id.clone(),target,ActiveSession::Fresh(source))?;Ok(SessionReply::open(id,0))
+   }
+   BeginMode::TruncateExistingRaw=>{
+    if core.transforms.is_some(){return Err(hold("owned raw replacement unavailable with active transforms"))}
+    let (_,alias)=core.resolve_stored_full_for_read(&target.logical)?;
+    if alias!=target.stored{return Err(hold("mounted raw replacement alias differs from canonical stored path"))}
+    let session=OwnedMountedReplacementSession::begin(&self.owner,&self.config,self.journal.clone(),
+     &target.logical,&target.stored,&target.recipe,core.transforms.as_deref()).map_err(map_replace_err)?;
+    let id=session.session_id().to_owned();
+    self.insert(id.clone(),target,ActiveSession::RawReplace(session))?;
+    Ok(SessionReply::open(id,0))
+   }
+  }
  }
  fn publish(&self,core:&BridgeCore,target:&Target,source:cloudsync_engine::local_ingress::LocalIngress)->Result<(),ApiError>{
   self.ensure_absent(core,target)?;
@@ -123,6 +187,7 @@ impl OwnedWrites{
  }
  fn commit(&self,core:&BridgeCore,req:CommitReq)->Result<SessionReply,ApiError>{
   let target=self.resolve_existing_target(core,&req.path,&req.session)?;
+  let mode=self.journal.mounted_session_mode(&target.stored,&req.session).map_err(ApiError::internal)?;
   if let Ok(slot)=self.get(&req.session){
    if !slot.target.matches(&target){return Err(hold("mounted commit target changed"))}
    let mut source=slot.source.lock().unwrap_or_else(|e|e.into_inner());
@@ -131,22 +196,44 @@ impl OwnedWrites{
     // Keep the slot serialized across the sole dispatch. On error, native
     // source remains durable; no automatic fallback or ambiguous replay.
     let active=source.take().context("mounted source vanished").map_err(ApiError::internal)?;
-    let result=active.seal(req.size).map_err(ApiError::internal).and_then(|sealed|self.publish(core,&target,sealed));
+    let result=match active{
+     ActiveSession::Fresh(fresh)=>fresh.seal(req.size).map_err(ApiError::internal).and_then(|sealed|self.publish(core,&target,sealed)),
+     ActiveSession::RawReplace(raw)=>raw.commit(&self.owner,&self.config,req.size).map(|_|()).map_err(map_replace_err),
+    };
     drop(source);self.remove(&req.session,&slot);result?;
     return Ok(SessionReply{session:req.session,size:req.size,state:"committed"})
    }
   }
-  match self.journal.mounted_source_status(&target.stored,&req.session).map_err(ApiError::internal)?{
+  match self.session_status(&target.stored,&req.session,mode)?{
    MountedSourceStatus::Committed{logical_len} if logical_len==req.size=>Ok(SessionReply{session:req.session,size:req.size,state:"committed"}),
    MountedSourceStatus::SealedRetry{logical_len} if logical_len==req.size=>{
-    self.ensure_absent(core,&target)?;
-    let source=RandomLocalIngress::resume_sealed(self.owner.root(),&target.stored,self.journal.clone(),&req.session,req.size).map_err(ApiError::internal)?;
-    self.publish(core,&target,source)?;
+    match mode{
+     MountedSessionMode::Fresh=>{
+      self.ensure_absent(core,&target)?;
+      let source=RandomLocalIngress::resume_sealed(self.owner.root(),&target.stored,self.journal.clone(),&req.session,req.size).map_err(ApiError::internal)?;
+      self.publish(core,&target,source)?;
+     }
+     MountedSessionMode::TruncateExistingRaw=>{
+      OwnedMountedReplacementSession::commit_sealed(&self.owner,&self.config,self.journal.clone(),
+       &target.logical,&target.stored,&target.recipe,&req.session,req.size).map_err(map_replace_err)?;
+     }
+    }
+    Ok(SessionReply{session:req.session,size:req.size,state:"committed"})
+   }
+   MountedSourceStatus::ProjectionPending{logical_len} if logical_len==req.size&&mode==MountedSessionMode::TruncateExistingRaw=>{
+    OwnedMountedReplacementSession::complete_projection(&self.owner,&self.config,self.journal.clone(),
+     &target.logical,&target.stored,&target.recipe,&req.session,req.size).map_err(map_replace_err)?;
     Ok(SessionReply{session:req.session,size:req.size,state:"committed"})
    }
    _=>Err(hold("mounted commit outcome unknown or exact extent changed; retained")),
   }
  }
+}
+fn map_replace_err(err:anyhow::Error)->ApiError{
+ if cloudsync_transfer_io::source::is_deferred(err.as_ref()){
+  return ApiError::new(StatusCode::SERVICE_UNAVAILABLE,format!("{err:#}"))
+ }
+ ApiError::new(StatusCode::SERVICE_UNAVAILABLE,format!("{err:#}"))
 }
 fn hold(msg:&str)->ApiError{ApiError::new(StatusCode::SERVICE_UNAVAILABLE,msg)}
 fn owned<'a>(headers:&HeaderMap,core:&'a BridgeCore)->Result<&'a OwnedWrites,ApiError>{
@@ -156,6 +243,8 @@ fn owned<'a>(headers:&HeaderMap,core:&'a BridgeCore)->Result<&'a OwnedWrites,Api
 #[derive(serde::Serialize)]
 struct SessionReply{session:String,size:u64,state:&'static str}
 impl SessionReply{fn open(session:String,size:u64)->Self{Self{session,size,state:"open"}}}
+#[derive(Deserialize)]
+struct BeginReq{path:String,#[serde(default)] mode:BeginMode}
 #[derive(Deserialize)]
 struct IdReq{session:String}
 #[derive(Deserialize)]
@@ -168,17 +257,22 @@ struct CommitReq{session:String,path:String,size:u64}
 struct ResumeReq{session:String,path:String}
 async fn capability(State(core):State<AppState>,headers:HeaderMap)->Result<Json<Value>,ApiError>{
  owned(&headers,&core)?;
- Ok(Json(json!({"version":1,"fresh_create_only":true,"max_part":MAX_PART})))
+ if core.transforms.is_none(){
+  Ok(Json(json!({"version":2,"fresh_create":true,"fresh_create_only":false,"existing_raw_truncate":true,"max_part":MAX_PART})))
+ }else{
+  Ok(Json(json!({"version":1,"fresh_create":true,"fresh_create_only":true,"existing_raw_truncate":false,"max_part":MAX_PART})))
+ }
 }
-async fn begin(State(core):State<AppState>,headers:HeaderMap,Json(req):Json<PathReq>)->Result<Json<SessionReply>,ApiError>{
+async fn begin(State(core):State<AppState>,headers:HeaderMap,Json(req):Json<BeginReq>)->Result<Json<SessionReply>,ApiError>{
  owned(&headers,&core)?;
- run_store(core,move|core|core.owned_writes.as_ref().unwrap().begin(core,&req.path).map(Json)).await
+ run_store(core,move|core|core.owned_writes.as_ref().unwrap().begin(core,req).map(Json)).await
 }
 async fn resume(State(core):State<AppState>,headers:HeaderMap,Json(req):Json<ResumeReq>)->Result<Json<SessionReply>,ApiError>{
  owned(&headers,&core)?;
  run_store(core,move|core|{
   let owner=core.owned_writes.as_ref().unwrap();let target=owner.resolve_existing_target(core,&req.path,&req.session)?;
-  owner.existing(core,target,req.session).map(Json)
+  let mode=owner.journal.mounted_session_mode(&target.stored,&req.session).map_err(ApiError::internal)?;
+  owner.existing(core,target,req.session,mode).map(Json)
  }).await
 }
 async fn pending(State(core):State<AppState>,headers:HeaderMap)->Result<Json<Value>,ApiError>{
@@ -191,8 +285,14 @@ async fn pending(State(core):State<AppState>,headers:HeaderMap)->Result<Json<Val
    let Some(logical)=logical else{return Err(hold("retained mounted source lacks exact logical recipe"))};
    let target=owner.resolve_existing_target(core,&logical,&id)?;
    if target.stored!=stored{return Err(hold("retained mounted mapping changed"))}
-   let status=owner.journal.mounted_source_status(&stored,&id).map_err(ApiError::internal)?;
-   out.push(json!({"session":id,"path":logical,"state":match status{MountedSourceStatus::Writable=>"open",MountedSourceStatus::SealedRetry{..}=>"sealed",MountedSourceStatus::Committed{..}=>"committed",MountedSourceStatus::Hold=>"hold"}}));
+   let mode=owner.journal.mounted_session_mode(&stored,&id).map_err(ApiError::internal)?;
+   let status=owner.session_status(&stored,&id,mode)?;
+   out.push(json!({"session":id,"path":logical,"state":match status{
+    MountedSourceStatus::Writable=>"open",
+    MountedSourceStatus::SealedRetry{..}|MountedSourceStatus::ProjectionPending{..}=>"sealed",
+    MountedSourceStatus::Committed{..}=>"committed",
+    MountedSourceStatus::Hold=>"hold",
+   }}));
   }
   Ok(Json(json!({"entries":out})))
  }).await
