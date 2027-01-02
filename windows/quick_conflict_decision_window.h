@@ -223,11 +223,11 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
     iconBox.Width(42);
     iconBox.Height(42);
     iconBox.CornerRadius({10, 10, 10, 10});
-    iconBox.Background(caution_bg_brush(rootTheme));
+    iconBox.Background(theme_brushes::caution_background_brush(rootTheme));
     auto glyph = Controls::FontIcon();
     glyph.Glyph(L"\uE7BA");
     glyph.FontSize(20);
-    glyph.Foreground(warning_brush(rootTheme));
+    glyph.Foreground(theme_brushes::caution_brush(rootTheme));
     glyph.HorizontalAlignment(HorizontalAlignment::Center);
     glyph.VerticalAlignment(VerticalAlignment::Center);
     iconBox.Child(glyph);
@@ -253,8 +253,7 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
     auto headerCard = Border();
     headerCard.Padding({14, 12, 14, 12});
     headerCard.CornerRadius({10, 10, 10, 10});
-    headerCard.Background(SolidColorBrush(rootTheme == ElementTheme::Dark ? Color{255, 39, 39, 42} : Color{255, 255, 255, 255}));
-    headerCard.BorderBrush(SolidColorBrush(rootTheme == ElementTheme::Dark ? Color{60, 255, 255, 255} : Color{30, 0, 0, 0}));
+    theme_brushes::bind_card(headerCard, rootTheme);
     headerCard.BorderThickness({1, 1, 1, 1});
     headerCard.Child(headerGrid);
     Grid::SetRow(headerCard, 0);
@@ -292,6 +291,12 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
     win.Content(rootGrid);
     quickConflictWindow = win;
     apply_title_theme(win, rootTheme);
+    rootGrid.ActualThemeChanged([weakIconBox = winrt::make_weak(iconBox), weakGlyph = winrt::make_weak(glyph), win](FrameworkElement const& el, auto&&) {
+        auto t = el.ActualTheme();
+        apply_title_theme(win, t);
+        if (auto box = weakIconBox.get()) box.Background(theme_brushes::caution_background_brush(t));
+        if (auto ic = weakGlyph.get()) ic.Foreground(theme_brushes::caution_brush(t));
+    });
     win.Closed([weak = get_weak(), win](auto&&, auto&&) {
         if (auto self = weak.get(); self && self->quickConflictWindow == win) self->quickConflictWindow = nullptr;
     });
@@ -310,8 +315,7 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
         auto b = Border();
         b.Padding({14, 12, 14, 12});
         b.CornerRadius({10, 10, 10, 10});
-        b.Background(SolidColorBrush(rootTheme == ElementTheme::Dark ? Color{255, 39, 39, 42} : Color{255, 255, 255, 255}));
-        b.BorderBrush(SolidColorBrush(rootTheme == ElementTheme::Dark ? Color{60, 255, 255, 255} : Color{30, 0, 0, 0}));
+        theme_brushes::bind_card(b, rootTheme);
         b.BorderThickness({1, 1, 1, 1});
         b.Child(content);
         return b;

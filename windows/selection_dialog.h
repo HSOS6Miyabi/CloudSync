@@ -258,7 +258,9 @@ struct DisplayProjection {
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.h>
 #endif
+#include "theme_brushes.h"
 namespace selection_ui {
 namespace ux=winrt::Microsoft::UI::Xaml;
 namespace controls=winrt::Microsoft::UI::Xaml::Controls;
@@ -306,13 +308,7 @@ class Dialog : public std::enable_shared_from_this<Dialog> {
         }catch(...){}
     }
     static void apply_secondary_foreground(controls::TextBlock const& target) noexcept {
-        try{
-            if(auto app=ux::Application::Current()){
-                if(auto found=app.Resources().TryLookup(box_value(L"TextFillColorSecondaryBrush"))){
-                    if(auto brushObj=found.try_as<ux::Media::Brush>()){target.Foreground(brushObj);return;}
-                }
-            }
-        }catch(...){}
+        theme_brushes::bind_secondary_text(target);
     }
     void release_owner() noexcept {
         if(owner_disabled_&&IsWindow(owner_))EnableWindow(owner_,TRUE);

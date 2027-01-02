@@ -1,4 +1,5 @@
 #pragma once
+#include "theme_brushes.h"
 #include "incompressible_extensions.h"
 #include "processor_history_ui.h"
 #include "reference_inventory_ui.h"
@@ -1250,54 +1251,38 @@ inline void apply_accent_style(Button const& target) noexcept {
 }
 
 inline void apply_secondary_foreground(TextBlock const& target) noexcept {
-    try {
-        if (auto app = Application::Current()) {
-            if (auto found = app.Resources().TryLookup(box_value(L"TextFillColorSecondaryBrush"))) {
-                if (auto b = found.try_as<Media::Brush>()) {
-                    target.Foreground(b);
-                    return;
-                }
-            }
-        }
-    } catch (...) {}
-    target.Opacity(0.74);
+    theme_brushes::bind_secondary_text(target);
 }
 
-inline Media::Brush lookup_theme_brush(wchar_t const* resourceKey, Media::Brush fallback) noexcept {
-    try {
-        if (auto app = Application::Current()) {
-            if (auto found = app.Resources().TryLookup(box_value(resourceKey))) {
-                if (auto b = found.try_as<Media::Brush>()) return b;
-            }
-        }
-    } catch (...) {}
-    return fallback;
+inline Media::Brush lookup_theme_brush(wchar_t const* resourceKey, ElementTheme theme) noexcept {
+    return theme_brushes::lookup_brush(resourceKey, theme);
 }
 
 inline void style_pill(Border const& border, TextBlock const& label, PillTone tone, ElementTheme theme) {
     if (!border || !label) return;
-    bool dark = (theme == ElementTheme::Dark);
+    auto const effective = theme_brushes::resolve_effective_theme(theme);
+    bool const dark = (effective == ElementTheme::Dark);
     switch (tone) {
         case PillTone::Accent:
-            border.Background(dark ? brush(96, 205, 255, 34) : brush(0, 103, 192, 22));
-            border.BorderBrush(dark ? brush(96, 205, 255, 92) : brush(0, 103, 192, 68));
-            label.Foreground(accent_brush(theme));
+            border.Background(dark ? theme_brushes::rgba_brush(96, 205, 255, 34) : theme_brushes::rgba_brush(0, 103, 192, 22));
+            border.BorderBrush(dark ? theme_brushes::rgba_brush(96, 205, 255, 92) : theme_brushes::rgba_brush(0, 103, 192, 68));
+            label.Foreground(theme_brushes::accent_text_brush(effective));
             break;
         case PillTone::Success:
-            border.Background(dark ? brush(112, 225, 158, 32) : brush(20, 122, 62, 22));
-            border.BorderBrush(dark ? brush(112, 225, 158, 92) : brush(20, 122, 62, 68));
-            label.Foreground(success_brush(theme));
+            border.Background(dark ? theme_brushes::rgba_brush(112, 225, 158, 32) : theme_brushes::rgba_brush(20, 122, 62, 22));
+            border.BorderBrush(dark ? theme_brushes::rgba_brush(112, 225, 158, 92) : theme_brushes::rgba_brush(20, 122, 62, 68));
+            label.Foreground(theme_brushes::success_brush(effective));
             break;
         case PillTone::Warning:
-            border.Background(dark ? brush(255, 205, 128, 32) : brush(148, 82, 0, 22));
-            border.BorderBrush(dark ? brush(255, 205, 128, 92) : brush(148, 82, 0, 68));
-            label.Foreground(warning_brush(theme));
+            border.Background(dark ? theme_brushes::rgba_brush(255, 205, 128, 32) : theme_brushes::rgba_brush(148, 82, 0, 22));
+            border.BorderBrush(dark ? theme_brushes::rgba_brush(255, 205, 128, 92) : theme_brushes::rgba_brush(148, 82, 0, 68));
+            label.Foreground(theme_brushes::caution_brush(effective));
             break;
         case PillTone::Neutral:
         default:
-            border.Background(brush(128, 128, 128, dark ? 34 : 24));
-            border.BorderBrush(brush(128, 128, 128, dark ? 72 : 56));
-            label.Foreground(subdued_brush(theme));
+            border.Background(dark ? theme_brushes::rgba_brush(128, 128, 128, 34) : theme_brushes::rgba_brush(128, 128, 128, 24));
+            border.BorderBrush(dark ? theme_brushes::rgba_brush(128, 128, 128, 72) : theme_brushes::rgba_brush(128, 128, 128, 56));
+            label.Foreground(theme_brushes::text_secondary_brush(effective));
             break;
     }
 }
@@ -1337,13 +1322,12 @@ inline PillRef make_pill(std::wstring const& initialText, PillTone tone, Element
     return p;
 }
 
-inline Border make_themed_card(UIElement const& body, wchar_t const* automationId = nullptr) {
+inline Border make_themed_card(UIElement const& body, wchar_t const* automationId = nullptr, ElementTheme initialTheme = ElementTheme::Default) {
     Border b;
     b.CornerRadius({12, 12, 12, 12});
     b.Padding({20, 18, 20, 18});
     b.BorderThickness({1, 1, 1, 1});
-    b.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush", brush(128, 128, 128, 45)));
-    b.Background(lookup_theme_brush(L"CardBackgroundFillColorDefaultBrush", brush(128, 128, 128, 14)));
+    theme_brushes::bind_card(b, initialTheme);
     b.Child(body);
     if (automationId && *automationId) {
         Automation::AutomationProperties::SetAutomationId(b, automationId);
@@ -1357,7 +1341,7 @@ inline StackPanel make_card_header(wchar_t const* iconGlyph, std::wstring const&
     row.Spacing(10);
     auto ic = glyph(iconGlyph, 18);
     ic.VerticalAlignment(VerticalAlignment::Center);
-    ic.Foreground(accent_brush(theme));
+    ic.Foreground(theme_brushes::accent_text_brush(theme));
     themedIcons.push_back(ic);
     auto heading = raw_text(hstring(title), 16, true);
     heading.VerticalAlignment(VerticalAlignment::Center);
@@ -1583,22 +1567,25 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
 
     void refresh_theme(ElementTheme theme) {
         if (closed) return;
-        backendBadge.apply_theme(theme);
-        revisionPill.apply_theme(theme);
-        keyReadinessPill.apply_theme(theme);
-        rulesCountPill.apply_theme(theme);
-        auto accent = accent_brush(theme);
+        auto const effective = theme_brushes::resolve_effective_theme(theme);
+        backendBadge.apply_theme(effective);
+        revisionPill.apply_theme(effective);
+        keyReadinessPill.apply_theme(effective);
+        rulesCountPill.apply_theme(effective);
+        auto accent = theme_brushes::accent_text_brush(effective);
         for (auto const& ic : accentIcons) {
             if (ic) ic.Foreground(accent);
         }
         if (previewBox) {
-            bool dark = (theme == ElementTheme::Dark);
-            previewBox.Background(lookup_theme_brush(L"SubtleFillColorSecondaryBrush", brush(128, 128, 128, dark ? 24 : 16)));
-            previewBox.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush", brush(128, 128, 128, dark ? 64 : 44)));
+            previewBox.Background(theme_brushes::subtle_secondary_brush(effective));
+            previewBox.BorderBrush(theme_brushes::card_stroke_brush(effective));
         }
         if (removeSelectedBtn) {
-            removeSelectedBtn.Foreground(critical_brush(theme));
-            removeSelectedBtn.BorderBrush(danger_border_brush(theme));
+            removeSelectedBtn.Foreground(theme_brushes::critical_brush(effective));
+            removeSelectedBtn.BorderBrush(theme_brushes::danger_border_brush(effective));
+        }
+        if (keyPanel) {
+            keyPanel->refresh_theme(effective);
         }
         if (lastSnapshot.success) {
             render_rule_list(lastSnapshot.rules);
@@ -1943,7 +1930,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             col_def(rowGrid, GridUnitType::Star);
 
             auto icon = glyph(item.kind == L"file" ? L"\uE8A5" : L"\uE8B7", 16);
-            icon.Foreground(accent_brush(theme));
+            icon.Foreground(theme_brushes::accent_text_brush(theme));
             icon.VerticalAlignment(VerticalAlignment::Top);
             icon.Margin({0, 3, 0, 0});
             Grid::SetColumn(icon, 0);
@@ -2852,7 +2839,7 @@ inline void populate_editor_cards(
         Automation::AutomationProperties::SetAutomationId(state->statusBar, L"PreprocessorStatusInfoBar");
         statusBody.Children().Append(state->statusBar);
 
-        host.Children().Append(make_themed_card(statusBody, L"PreprocessorStatusCard"));
+        host.Children().Append(make_themed_card(statusBody, L"PreprocessorStatusCard", theme));
     }
 
     // 1. Card 1 — Workspace Default Preprocessors
@@ -3074,7 +3061,7 @@ inline void populate_editor_cards(
         });
         defaultSection.Children().Append(state->saveDefaultBtn);
 
-        host.Children().Append(make_themed_card(defaultSection, L"PreprocessorDefaultsCard"));
+        host.Children().Append(make_themed_card(defaultSection, L"PreprocessorDefaultsCard", theme));
     }
 
     // 2. Card 2 — Per-Folder & Per-File Rules
@@ -3423,8 +3410,8 @@ inline void populate_editor_cards(
         state->removeSelectedBtn = button(hstring(removeSelectedLabel));
         state->removeSelectedBtn.IsEnabled(false);
         state->removeSelectedBtn.HorizontalAlignment(HorizontalAlignment::Left);
-        state->removeSelectedBtn.Foreground(critical_brush(theme));
-        state->removeSelectedBtn.BorderBrush(danger_border_brush(theme));
+        state->removeSelectedBtn.Foreground(theme_brushes::critical_brush(theme));
+        state->removeSelectedBtn.BorderBrush(theme_brushes::danger_border_brush(theme));
         Automation::AutomationProperties::SetAutomationId(state->removeSelectedBtn, L"RemoveSelectedProcessorRuleButton");
         Automation::AutomationProperties::SetName(state->removeSelectedBtn, hstring(removeSelectedLabel));
         state->removeSelectedBtn.Click([weak = weakState](auto&&, auto&&) {
@@ -3444,7 +3431,7 @@ inline void populate_editor_cards(
         });
         ruleSection.Children().Append(state->removeSelectedBtn);
 
-        host.Children().Append(make_themed_card(ruleSection, L"PreprocessorRulesCard"));
+        host.Children().Append(make_themed_card(ruleSection, L"PreprocessorRulesCard", theme));
     }
 
     // 3. Card 3 — Live Effective Pipeline Preview & Tester
@@ -3532,18 +3519,17 @@ inline void populate_editor_cards(
         Automation::AutomationProperties::SetLiveSetting(state->resolvedSummary, Automation::Peers::AutomationLiveSetting::Polite);
         previewContent.Children().Append(state->resolvedSummary);
 
-        bool dark = (theme == ElementTheme::Dark);
         state->previewBox = Border();
         state->previewBox.CornerRadius({8, 8, 8, 8});
         state->previewBox.BorderThickness({1, 1, 1, 1});
         state->previewBox.Padding({14, 12, 14, 12});
-        state->previewBox.Background(lookup_theme_brush(L"SubtleFillColorSecondaryBrush", brush(128, 128, 128, dark ? 24 : 16)));
-        state->previewBox.BorderBrush(lookup_theme_brush(L"CardStrokeColorDefaultBrush", brush(128, 128, 128, dark ? 64 : 44)));
+        state->previewBox.Background(theme_brushes::subtle_secondary_brush(theme));
+        state->previewBox.BorderBrush(theme_brushes::card_stroke_brush(theme));
         state->previewBox.Child(previewContent);
         previewSection.Children().Append(state->previewBox);
 
         state->render_target_preview(TargetView{});
-        host.Children().Append(make_themed_card(previewSection, L"PreprocessorPreviewCard"));
+        host.Children().Append(make_themed_card(previewSection, L"PreprocessorPreviewCard", theme));
     }
 }
 
@@ -3761,7 +3747,7 @@ inline std::shared_ptr<EmbeddedPageHost> build_embedded_page(
     emptyHeader.Orientation(Orientation::Horizontal);
     emptyHeader.Spacing(12);
     auto emptyIcon = glyph(L"\uE9E9", 26);
-    emptyIcon.Foreground(accent_brush(initialTheme));
+    emptyIcon.Foreground(theme_brushes::accent_text_brush(initialTheme));
     emptyIcon.VerticalAlignment(VerticalAlignment::Center);
     state->accentIcons.push_back(emptyIcon);
     auto emptyTitle = raw_text(hstring(tr_text(L"No workspace configured yet", L"尚未配置同步工作区")), 17, true);
@@ -3808,7 +3794,7 @@ inline std::shared_ptr<EmbeddedPageHost> build_embedded_page(
         emptyBody.Children().Append(emptyActions);
     }
 
-    state->emptyStateCard = make_themed_card(emptyBody, L"PreprocessorEmptyStateCard");
+    state->emptyStateCard = make_themed_card(emptyBody, L"PreprocessorEmptyStateCard", initialTheme);
     pageRoot.Children().Append(state->emptyStateCard);
 
     // Configured workspace editor stack

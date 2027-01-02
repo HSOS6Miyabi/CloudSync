@@ -24,6 +24,8 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
     bool dialogOpen = false;
     bool modalShowing = false;
     bool insideOuterDialog = false;
+    bool pillReady = false;
+    bool pillWarning = false;
     KeyAction action = KeyAction::Setup;
     StackPanel root, actionsRow, form;
     Border statusPill, formCard;
@@ -51,17 +53,31 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
         box.Header(label);
         Automation::AutomationProperties::SetName(box, hstring(text));
     }
-    static void apply_pill_style(Border const& pill, TextBlock const& label, bool ready, bool warning) {
+    ElementTheme current_theme() const noexcept {
+        return theme_brushes::element_theme_or_default(root);
+    }
+    static void apply_pill_style(Border const& pill, TextBlock const& label, bool ready, bool warning, ElementTheme theme) {
         if (!pill || !label) return;
-        auto const& bgKey = ready ? L"SystemFillColorSuccessBackgroundBrush"
+        auto const* bgKey = ready ? L"SystemFillColorSuccessBackgroundBrush"
             : warning ? L"SystemFillColorCautionBackgroundBrush"
             : L"ControlAltFillColorSecondaryBrush";
-        auto const& fgKey = ready ? L"SystemFillColorSuccessBrush"
+        auto const* fgKey = ready ? L"SystemFillColorSuccessBrush"
             : warning ? L"SystemFillColorCautionBrush"
             : L"TextFillColorSecondaryBrush";
-        auto res = Application::Current().Resources();
-        if (auto bg = res.TryLookup(box_value(bgKey)).try_as<Brush>()) pill.Background(bg);
-        if (auto fg = res.TryLookup(box_value(fgKey)).try_as<Brush>()) label.Foreground(fg);
+        pill.Background(theme_brushes::lookup_brush(bgKey, theme));
+        label.Foreground(theme_brushes::lookup_brush(fgKey, theme));
+    }
+    void refresh_theme(ElementTheme theme) {
+        auto const effective = theme_brushes::resolve_effective_theme(theme);
+        apply_pill_style(statusPill, statusPillText, pillReady, pillWarning, effective);
+        if (validation) validation.Foreground(theme_brushes::critical_brush(effective));
+        if (formCard) {
+            formCard.Background(theme_brushes::card_background_brush(effective));
+            formCard.BorderBrush(theme_brushes::card_stroke_brush(effective));
+        }
+        if (activeDialog) {
+            try { activeDialog.RequestedTheme(effective); } catch (...) {}
+        }
     }
     void clear_inputs() noexcept {
         for (auto const& box : {password, confirmation, salt}) {
@@ -120,8 +136,10 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
         else if (next == State::External) { pillText = tr_text(L"External", L"外部管理"); }
         else if (locked) { pillText = tr_text(L"Locked", L"格式已固定"); isWarn = true; }
         else if (next != State::Empty) { pillText = tr_text(L"Unknown", L"待核对"); isWarn = true; }
+        pillReady = isReady;
+        pillWarning = isWarn;
         statusPillText.Text(hstring(pillText));
-        apply_pill_style(statusPill, statusPillText, isReady, isWarn);
+        apply_pill_style(statusPill, statusPillText, isReady, isWarn, current_theme());
 
         auto text = next == State::Ready ? tr_text(L"Key configured on this device.", L"本机已配置加密密钥。")
             : next == State::Empty ? tr_text(L"No key configured yet.", L"尚未配置加密密钥。")
@@ -162,6 +180,7 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
         formCard.Visibility(Visibility::Collapsed);
         ContentDialog dlg;
         dlg.XamlRoot(xamlRoot);
+        dlg.RequestedTheme(current_theme());
         dlg.Title(box_value(hstring(titleText)));
         dlg.Resources().Insert(box_value(L"ContentDialogMaxWidth"), box_value(460.0));
         dlg.DefaultButton(ContentDialogButton::None);
@@ -343,8 +362,7 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
         p.validation.FontSize(12.5);
         p.validation.LineHeight(18);
         p.validation.TextWrapping(TextWrapping::Wrap);
-        if (auto errBrush = Application::Current().Resources().TryLookup(box_value(L"SystemFillColorCriticalBrush")).try_as<Brush>())
-            p.validation.Foreground(errBrush);
+        p.validation.Foreground(theme_brushes::critical_brush(p.current_theme()));
         Automation::AutomationProperties::SetLiveSetting(p.validation, Automation::Peers::AutomationLiveSetting::Polite);
         p.form.Children().Append(p.explanation);
         field(p.password, L"ContentKeyPassword");
@@ -378,12 +396,16 @@ struct ContentKeyPanel : std::enable_shared_from_this<ContentKeyPanel> {
         p.formCard.CornerRadius({8,8,8,8});
         p.formCard.Padding({14,12,14,12});
         p.formCard.BorderThickness({1,1,1,1});
-        auto res = Application::Current().Resources();
-        if (auto bg = res.TryLookup(box_value(L"CardBackgroundFillColorDefaultBrush")).try_as<Brush>()) p.formCard.Background(bg);
-        if (auto border = res.TryLookup(box_value(L"CardStrokeColorDefaultBrush")).try_as<Brush>()) p.formCard.BorderBrush(border);
+        theme_brushes::bind_card(p.formCard);
         p.formCard.Visibility(Visibility::Collapsed);
         p.root.Children().Append(p.formCard);
 
+        p.root.ActualThemeChanged([weak](FrameworkElement const& el, auto&&) {
+            if (auto live = weak.lock()) live->refresh_theme(el.ActualTheme());
+        });
+        p.root.Loaded([weak](auto const&, auto&&) {
+            if (auto live = weak.lock()) live->refresh_theme(live->current_theme());
+        });
         p.root.Unloaded([weak](auto&&,auto&&){ if (auto live=weak.lock()) live->dismiss(); });
         p.dismiss();
         p.update(State::Unsupported);

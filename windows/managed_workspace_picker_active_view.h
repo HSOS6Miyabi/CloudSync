@@ -9,6 +9,7 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Text.h>
 #include <functional>
+#include "theme_brushes.h"
 namespace managed_workspace_picker::active::ui {
 namespace ux=winrt::Microsoft::UI::Xaml;namespace controls=ux::Controls;namespace automation=ux::Automation;
 struct Actions{std::function<void()> status,reviewSelected,reviewRestore,confirm,cancel,batch;};
@@ -29,27 +30,11 @@ inline void apply_accent_style(controls::Button const& target) noexcept {
     }catch(...){}
 }
 inline void apply_secondary_foreground(controls::TextBlock const& target) noexcept {
-    try{
-        if(auto app=ux::Application::Current()){
-            if(auto found=app.Resources().TryLookup(winrt::box_value(L"TextFillColorSecondaryBrush"))){
-                if(auto brushObj=found.try_as<ux::Media::Brush>()){target.Foreground(brushObj);return;}
-            }
-        }
-    }catch(...){}
+    theme_brushes::bind_secondary_text(target);
 }
 inline controls::Border fluent_card(ux::UIElement const& child){
     controls::Border b;b.CornerRadius({8,8,8,8});b.Padding({16,16,16,16});b.BorderThickness({1,1,1,1});
-    try{
-        if(auto app=ux::Application::Current()){
-            auto res=app.Resources();
-            if(auto bg=res.TryLookup(winrt::box_value(L"CardBackgroundFillColorDefaultBrush"))){
-                if(auto brushObj=bg.try_as<ux::Media::Brush>())b.Background(brushObj);
-            }
-            if(auto stroke=res.TryLookup(winrt::box_value(L"CardStrokeColorDefaultBrush"))){
-                if(auto brushObj=stroke.try_as<ux::Media::Brush>())b.BorderBrush(brushObj);
-            }
-        }
-    }catch(...){}
+    theme_brushes::bind_card(b);
     b.Child(child);return b;
 }
 inline controls::TextBlock text(std::wstring const& value,double size=14,bool bold=false){

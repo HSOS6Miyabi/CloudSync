@@ -14,6 +14,7 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Windows.System.h>
 #include <functional>
+#include "theme_brushes.h"
 #ifdef CLOUDSYNC_MANAGED_PICKER_LAYOUT_FIXTURE
 #include "managed_workspace_picker_panel_layout_fixture.h"
 #endif
@@ -44,13 +45,7 @@ inline void apply_accent_style(controls::Button const& target) noexcept {
     }catch(...){}
 }
 inline void apply_secondary_foreground(controls::TextBlock const& target) noexcept {
-    try{
-        if(auto app=ux::Application::Current()){
-            if(auto found=app.Resources().TryLookup(winrt::box_value(L"TextFillColorSecondaryBrush"))){
-                if(auto brushObj=found.try_as<ux::Media::Brush>()){target.Foreground(brushObj);return;}
-            }
-        }
-    }catch(...){}
+    theme_brushes::bind_secondary_text(target);
 }
 inline controls::Button button(std::wstring_view label,std::wstring_view id,bool enabled,std::function<void()> click){
     controls::Button b;b.Content(text(label));b.HorizontalContentAlignment(ux::HorizontalAlignment::Stretch);b.IsEnabled(enabled);

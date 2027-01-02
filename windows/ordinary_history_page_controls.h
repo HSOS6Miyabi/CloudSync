@@ -1,5 +1,6 @@
 #pragma once
 #include "ordinary_history_page_ui.h"
+#include "theme_brushes.h"
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
@@ -13,13 +14,7 @@ using winrt::hstring;
 using winrt::box_value;
 
 inline void apply_secondary_theme_brush(C::TextBlock const& target) noexcept{
-    try{
-        auto app=X::Application::Current();
-        if(!app)return;
-        if(auto found=app.Resources().TryLookup(box_value(L"TextFillColorSecondaryBrush"))){
-            if(auto brush=found.try_as<X::Media::Brush>())target.Foreground(brush);
-        }
-    }catch(...){}
+    theme_brushes::bind_secondary_text(target);
 }
 
 // Real Fluent read-only ordinary archive list. It owns no cleanup/restore

@@ -56,6 +56,7 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.h>
 #include "connection_security_ui.h"
+#include "theme_brushes.h"
 #endif
 
 namespace cloud_drive_config_ui {
@@ -1367,39 +1368,7 @@ inline winrt::Microsoft::UI::Xaml::Media::Brush theme_brush(
     winrt::Microsoft::UI::Xaml::ElementTheme theme,
     winrt::Windows::UI::Color darkFallback,
     winrt::Windows::UI::Color lightFallback) {
-    using namespace winrt;
-    using namespace winrt::Microsoft::UI::Xaml;
-    using namespace winrt::Microsoft::UI::Xaml::Media;
-    try {
-        if (auto app = Application::Current()) {
-            auto themeKey = box_value(hstring(theme == ElementTheme::Dark ? L"Dark" : L"Light"));
-            auto resKey = box_value(hstring(resourceKey));
-            auto tryDict = [&](ResourceDictionary const& dict) -> Brush {
-                if (!dict) return nullptr;
-                if (auto td = dict.ThemeDictionaries()) {
-                    if (auto foundTheme = td.TryLookup(themeKey)) {
-                        if (auto themeDict = foundTheme.try_as<ResourceDictionary>()) {
-                            if (auto found = themeDict.TryLookup(resKey)) {
-                                if (auto b = found.try_as<Brush>()) return b;
-                            }
-                        }
-                    }
-                }
-                if (auto found = dict.TryLookup(resKey)) {
-                    if (auto b = found.try_as<Brush>()) return b;
-                }
-                return nullptr;
-            };
-            auto resources = app.Resources();
-            if (auto b = tryDict(resources)) return b;
-            if (auto merged = resources.MergedDictionaries()) {
-                for (auto const& dict : merged) {
-                    if (auto b = tryDict(dict)) return b;
-                }
-            }
-        }
-    } catch (...) {}
-    return SolidColorBrush(theme == ElementTheme::Dark ? darkFallback : lightFallback);
+    return theme_brushes::lookup_brush(resourceKey, theme, darkFallback, lightFallback);
 }
 
 inline winrt::Microsoft::UI::Xaml::Controls::Border fluent_card(
@@ -1410,12 +1379,7 @@ inline winrt::Microsoft::UI::Xaml::Controls::Border fluent_card(
     card.CornerRadius({8, 8, 8, 8});
     card.Padding({14, 12, 14, 14});
     card.BorderThickness({1, 1, 1, 1});
-    card.Background(theme_brush(
-        L"CardBackgroundFillColorDefaultBrush", theme,
-        {18, 255, 255, 255}, {10, 0, 0, 0}));
-    card.BorderBrush(theme_brush(
-        L"CardStrokeColorDefaultBrush", theme,
-        {32, 255, 255, 255}, {24, 0, 0, 0}));
+    theme_brushes::bind_card(card, theme);
     card.Child(child);
     return card;
 }
@@ -1440,9 +1404,7 @@ inline winrt::Microsoft::UI::Xaml::Controls::TextBlock hint_text(
     t.Text(label);
     t.FontSize(12);
     t.TextWrapping(TextWrapping::Wrap);
-    t.Foreground(theme_brush(
-        L"TextFillColorSecondaryBrush", theme,
-        {255, 206, 206, 206}, {255, 92, 92, 92}));
+    theme_brushes::bind_secondary_text(t, theme);
     return t;
 }
 

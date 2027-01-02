@@ -1,5 +1,6 @@
 #pragma once
 #include "managed_repository_parent_draft.h"
+#include "theme_brushes.h"
 // Isolated native managed Local manual-setup component. This is not wired to
 // ordinary Connect, production mode selection, migration, or automatic sync.
 // The caller must gate it on an actually supported manual CLI capability and
@@ -28,27 +29,11 @@ inline void apply_accent_style(Button const& target) noexcept {
     }catch(...){}
 }
 inline void apply_secondary_foreground(TextBlock const& target) noexcept {
-    try{
-        if(auto app=Application::Current()){
-            if(auto found=app.Resources().TryLookup(box_value(L"TextFillColorSecondaryBrush"))){
-                if(auto brushObj=found.try_as<Media::Brush>()){target.Foreground(brushObj);return;}
-            }
-        }
-    }catch(...){}
+    theme_brushes::bind_secondary_text(target);
 }
 inline Border section_card(UIElement const& child){
     Border b;b.CornerRadius({8,8,8,8});b.Padding({14,12,14,14});b.BorderThickness({1,1,1,1});
-    try{
-        if(auto app=Application::Current()){
-            auto res=app.Resources();
-            if(auto bg=res.TryLookup(box_value(L"CardBackgroundFillColorDefaultBrush"))){
-                if(auto brushObj=bg.try_as<Media::Brush>())b.Background(brushObj);
-            }
-            if(auto stroke=res.TryLookup(box_value(L"CardStrokeColorDefaultBrush"))){
-                if(auto brushObj=stroke.try_as<Media::Brush>())b.BorderBrush(brushObj);
-            }
-        }
-    }catch(...){}
+    theme_brushes::bind_card(b);
     b.Child(child);return b;
 }
 inline Grid path_row(TextBox const& box,Button const& browseBtn){
@@ -182,13 +167,7 @@ struct Form{
         footerBox.Children().Append(actionRow);
 
         Border footerWrap;footerWrap.BorderThickness({0,1,0,0});
-        try{
-            if(auto app=Application::Current()){
-                if(auto stroke=app.Resources().TryLookup(box_value(L"CardStrokeColorDefaultBrush"))){
-                    if(auto brushObj=stroke.try_as<Media::Brush>())footerWrap.BorderBrush(brushObj);
-                }
-            }
-        }catch(...){}
+        theme_brushes::bind_card_stroke(footerWrap);
         footerWrap.Child(footerBox);
         Grid::SetRow(footerWrap,1);view.Children().Append(footerWrap);
 
