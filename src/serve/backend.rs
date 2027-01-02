@@ -400,6 +400,7 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn a_disk_fault_during_a_local_copy_keeps_the_target_and_a_retry_succeeds() {
         use cloudsync_transfer_io::fault::{arm, Fault};

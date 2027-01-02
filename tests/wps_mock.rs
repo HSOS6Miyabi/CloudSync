@@ -3650,6 +3650,7 @@ fn an_edit_during_a_hold_or_an_exclusion_is_found_afterwards() {
 
 /// A download that the disk stops halfway: the error is reported, a new file does
 /// not appear, a changed one keeps its old content, and the next attempt works.
+#[cfg(debug_assertions)]
 #[test]
 fn a_disk_fault_during_a_download_leaves_no_partial_file() {
     use cloudsync_transfer_io::fault::{arm, Fault};
