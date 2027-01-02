@@ -290,6 +290,7 @@ fn enroll_created_owner_and_policy(conn:&mut Connection,fresh:&FreshProcessorEnr
 /// explicitly held. Caller obtains Connection via open_existing/scoped only
 /// after verifying current physical state authority.
 fn load_bound_owner(conn:&Connection,binding:&FamilyOwnerBinding,config:ProcessorFamily,registration:Option<ProcessorFamily>)->Result<VerifiedProcessorFamily>{
+ if conn.is_autocommit(){let tx=conn.unchecked_transaction()?;let verified=load_bound_owner(&tx,binding,config,registration)?;tx.commit()?;return Ok(verified)}
  agree(config,registration)?;
  let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
  ensure!(version==Some(VERSION),"immutable processor-family enrollment unavailable or prior short-ID schema; retained, explicit full-native qualification required");
@@ -302,6 +303,7 @@ fn load_bound_owner(conn:&Connection,binding:&FamilyOwnerBinding,config:Processo
  ensure!(owner==*binding&&digest==binding.digest()?,"processor-family belongs to different physical owner/config scope");
  let family=parse_family(&family)?;
  ensure!(family==config,"immutable processor family changed; no alternate processor pipeline");
+ crate::external_config_edit::require_settled(conn)?;
  Ok(VerifiedProcessorFamily{binding:owner,family,created:false,registry:None})
 }
 

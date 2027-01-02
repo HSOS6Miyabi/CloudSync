@@ -50,6 +50,18 @@ fn verify_binding(p:Option<&ExplorerProcessorPolicyConfig>,s:Option<&LargeFileSp
     }Ok(())
 }
 fn read_bundle(conn:&Connection)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
+    // Observe pending evidence and policy bytes in one actual SQLite snapshot,
+    // whether this caller already owns a transaction or not.
+    if conn.is_autocommit(){
+        let tx=conn.unchecked_transaction()?;
+        crate::external_config_edit::require_settled(&tx)?;
+        let pair=read_bundle_raw(&tx)?;tx.commit()?;Ok(pair)
+    }else{
+        crate::external_config_edit::require_settled(conn)?;
+        read_bundle_raw(conn)
+    }
+}
+fn read_bundle_raw(conn:&Connection)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     // One SQL snapshot: an oversized or racing BLOB never crosses the
     // SQLite/Rust allocation boundary, even between length and payload reads.
     let (n,m,p,s):(Option<i64>,Option<i64>,Option<Vec<u8>>,Option<Vec<u8>>)=conn.query_row(
@@ -235,6 +247,7 @@ fn policy_db(dir:&Path,owner:Option<&Binding>,create:bool,initialize_empty:bool)
         (false,Some(s))=>cloudsync_workspace_state::open_scoped(&dir,s)?,
         (false,None)=>cloudsync_workspace_state::open(&dir)?,
     };
+    crate::external_config_edit::require_settled(&conn)?;
     let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
     if version.is_none()&&!create {
         ensure!(!legacy,"legacy policy requires actual owner migration");return Ok(None)
@@ -243,6 +256,7 @@ fn policy_db(dir:&Path,owner:Option<&Binding>,create:bool,initialize_empty:bool)
     // Schema 1 receipts without physical provenance cannot be automatically
     // cleaned or treated as fresh; qualification/migration is explicit.
     cloudsync_workspace_state::ensure_schema(&mut conn,MODULE,2,|tx|{
+        crate::external_config_edit::require_settled(tx)?;
         ensure!(owner.is_some(),"missing processor owner for first migration");
         let policy=old_bytes(&dir,OLD_POLICY,proof.as_ref())?;let split=old_bytes(&dir,OLD_SPLIT,proof.as_ref())?;
         let p=policy.as_ref().map(|v|parse_policy(&v.raw)).transpose()?;
