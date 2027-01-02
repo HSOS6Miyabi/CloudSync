@@ -72,8 +72,11 @@ fn requires_opendal_options(o:&std::collections::BTreeMap<String,String>)->bool{
             provider,
             RequestSigner::new("s3", region),
         );
-        let client = Client::builder()
-            .redirect(reqwest013::redirect::Policy::none())
+        // Use the same configured certificate policy as the storage driver,
+        // including its strict default. Native S3 multipart control requests
+        // are signed/mutating, so they always use the single-send client:
+        // never follow a redirect, copy a signature or re-sign a Location.
+        let client = crate::remote_store::storage_http_builder(cfg.connection_security()?)
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(300))
             .build()?;
@@ -302,6 +305,55 @@ async fn xml<T: serde::de::DeserializeOwned>(mut r: Response) -> Result<T> {
         data.extend_from_slice(&b);
     }
     Ok(quick_xml::de::from_reader(data.as_slice())?)
+}
+
+#[cfg(test)]
+#[test]
+fn native_signed_multipart_never_follows_even_explicit_redirect_permissions()->Result<()>{
+    use crate::remote_store::OpenStore;
+    use std::{io::{Read,Write},net::TcpListener,thread,time::Instant};
+    let source=TcpListener::bind(("127.0.0.1",0))?;
+    source.set_nonblocking(true)?;
+    let target=TcpListener::bind(("127.0.0.1",0))?;
+    target.set_nonblocking(true)?;
+    let endpoint=format!("http://{}",source.local_addr()?);
+    let redirect=format!("http://{}/must-not-dispatch",target.local_addr()?);
+    let worker=thread::spawn(move||->Result<()>{
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let mut socket=loop{
+            match source.accept(){
+                Ok((s,_))=>break s,
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>thread::sleep(Duration::from_millis(5)),
+                Err(e)=>return Err(e.into()),
+            }
+        };
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut head=Vec::new();let mut byte=[0;1];
+        while !head.ends_with(b"\r\n\r\n"){
+            socket.read_exact(&mut byte)?;head.push(byte[0]);ensure!(head.len()<32768,"fixture request too large");
+        }
+        let head=String::from_utf8(head)?;
+        ensure!(head.starts_with("POST ")&&head.lines().next().is_some_and(|v|v.contains("uploads")),"unexpected multipart start");
+        ensure!(head.to_ascii_lowercase().contains("authorization: aws4-hmac-sha256"),"owned request must be signed");
+        write!(socket,"HTTP/1.1 302 Found\r\nLocation: {redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        Ok(())
+    });
+    let cfg:Config=serde_json::from_value(serde_json::json!({
+        "backend":"s3","processor_family":"cloudsync","options":{
+            "endpoint":endpoint,"bucket":"owned-fixture-bucket","root":"/","region":"us-east-1",
+            "access_key_id":"dummy-fixture-access","secret_access_key":"dummy-fixture-secret-only",
+            "disable_ec2_metadata":"true","disable_config_load":"true",
+            "follow_redirects":"true","allow_cross_domain_redirects":"true","allow_credential_forwarding":"true"
+        }
+    }))?;
+    let store=cfg.open()?;
+    let native=Native::open(&cfg,&store)?.context("owned Native S3 control unavailable")?;
+    let result=cloudsync_transfer_io::wait(native.begin("fixture-object"));
+    worker.join().unwrap()?;
+    ensure!(result.unwrap_err().to_string().contains("302"),"signed redirect must be a terminal refusal");
+    ensure!(target.accept().is_err(),"signed request was dispatched to redirected endpoint");
+    Ok(())
 }
 
 #[cfg(test)]
