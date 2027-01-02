@@ -125,7 +125,7 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
         return Ok(Store::Local(root.canonicalize()?))
     }
     if config.backend=="sftp"{
-        return Ok(Store::Sftp(Arc::new(Sftp::connect(&options,direct,report,previous,mapping)?)));
+        return Ok(Store::Sftp(Arc::new(Sftp::connect(&options,direct,report,previous,mapping,config.connection_security()?)?)));
     }
     if matches!(config.backend.as_str(),"ftp"|"ftps"){return Ok(Store::Ftp(Arc::new(Ftp::new(&options,&config.backend)?)));}
     // OpenDAL shares its HTTP transport across operators. Keep its executor
@@ -1311,6 +1311,96 @@ impl Sftp{
         if !matches!(known.check_port(host,port,key),ssh2::CheckResult::Match){return Err(SftpHostIdentityError::Unverified.into());}
         Ok(())
     }
+    // Mismatch opt-in requires evidence of a real configured old public key,
+    // not a malformed base64/SSH blob that libssh2 may store as text.
+    fn valid_known_public_pin(algorithm:&str,blob:&[u8])->Result<bool>{
+        fn field<'a>(rest:&mut &'a [u8])->Option<&'a [u8]>{
+            let bytes=*rest;
+            let length=u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+            let payload=bytes.get(4..)?;
+            let part=payload.get(..length)?;
+            *rest=payload.get(length..)?;
+            Some(part)
+        }
+        fn positive_mpint(rest:&mut &[u8])->bool{
+            field(rest).is_some_and(|v|!v.is_empty()&&v[0]&0x80==0&&
+                (v[0]!=0||v.get(1).is_some_and(|next|*next&0x80!=0)))
+        }
+        let mut rest=blob;
+        ensure!(field(&mut rest)==Some(algorithm.as_bytes())&&!rest.is_empty(),"malformed known_hosts public key");
+        let valid=match algorithm{
+            "ssh-ed25519"=>field(&mut rest).is_some_and(|v|v.len()==32),
+            "ssh-rsa"=>positive_mpint(&mut rest)&&positive_mpint(&mut rest),
+            "ssh-dss"=>(0..4).all(|_|positive_mpint(&mut rest)),
+            "ecdsa-sha2-nistp256"|"ecdsa-sha2-nistp384"|"ecdsa-sha2-nistp521"=>{
+                let curve=algorithm.strip_prefix("ecdsa-sha2-").unwrap();
+                let coordinate_bytes=match curve{"nistp256"=>32,"nistp384"=>48,_=>66};
+                field(&mut rest)==Some(curve.as_bytes())&&field(&mut rest).is_some_and(|point|
+                    (point.first()==Some(&4)&&point.len()==1+2*coordinate_bytes)||
+                    (matches!(point.first().copied(),Some(2|3))&&point.len()==1+coordinate_bytes))
+            },
+            // A recognized trusted key is required for the relaxation. An
+            // unsupported algorithm in an otherwise readable file isn't it.
+            _=>return Ok(false),
+        };
+        ensure!(valid&&rest.is_empty(),"malformed known_hosts public key");
+        Ok(true)
+    }
+    // libssh2 check_port falls back to a bare host at *any* port. Preserve
+    // ordinary strict exact-key matches, but a change must be witnessed by
+    // an explicit [host]:port pin (bare host is the standard port 22 only).
+    fn verify_changed_known_host(known:&ssh2::KnownHosts,source:&str,host:&str,port:u16,key:&[u8])->Result<()>{
+        use base64::Engine as _;
+        use ssh2::CheckResult::*;
+        let bracketed=format!("[{host}]:{port}");
+        let scope=match known.check(&bracketed,key){
+            Mismatch=>bracketed.as_str(),
+            NotFound if port==22&&matches!(known.check(host,key),Mismatch)=>host,
+            _=>return Err(SftpHostIdentityError::Unverified.into()),
+        };
+        let mut valid_pin=false;
+        for line in source.lines(){
+            let line=line.trim();
+            if line.is_empty()||line.starts_with('#'){continue;}
+            let mut parts=line.split_ascii_whitespace();
+            let names=parts.next().context("malformed known_hosts entry")?;
+            // This relaxation cannot waive revocation/CA or other marker
+            // semantics which the ordinary libssh2 parser doesn't prove.
+            ensure!(!names.starts_with('@'),"unsupported known_hosts trust marker");
+            let algorithm=parts.next().context("malformed known_hosts key type")?;
+            let encoded=parts.next().context("missing known_hosts public key")?;
+            let pin=base64::engine::general_purpose::STANDARD.decode(encoded).context("malformed known_hosts public key")?;
+            if !Self::valid_known_public_pin(algorithm,&pin)?{continue;}
+            match known.check(scope,&pin){
+                Match=>valid_pin=true,
+                Failure=>return Err(SftpHostIdentityError::Unverified.into()),
+                _=>{},
+            }
+        }
+        if !valid_pin{return Err(SftpHostIdentityError::Unverified.into());}
+        Ok(())
+    }
+    fn verify_configured_host(session:&ssh2::Session,path:&Path,host:&str,port:u16,key:&[u8],security:crate::storage_config::ConnectionSecurity)->Result<()>{
+        let mut known=session.known_hosts()?;
+        if !security.ignore_tls_certificate_errors{
+            known.read_file(path,ssh2::KnownHostFileKind::OpenSSH)?;
+            return Self::verify_known_host(&known,host,port,key);
+        }
+        // Read one immutable snapshot: proof of the trusted old pin and the
+        // libssh2 lookup must refer to the same bytes, with any I/O failure
+        // and malformed line propagated before authenticating. No trust file
+        // is ever written as a side effect of this explicit session opt-in.
+        const MAX_KNOWN_HOSTS_BYTES:u64=16*1024*1024;
+        let mut source=String::new();
+        File::open(path)?.take(MAX_KNOWN_HOSTS_BYTES+1).read_to_string(&mut source)?;
+        ensure!(source.len() as u64<=MAX_KNOWN_HOSTS_BYTES,"known_hosts snapshot too large");
+        for line in source.lines(){known.read_str(line,ssh2::KnownHostFileKind::OpenSSH)?;}
+        match known.check_port(host,port,key){
+            ssh2::CheckResult::Match=>Ok(()),
+            ssh2::CheckResult::Mismatch=>Self::verify_changed_known_host(&known,&source,host,port,key),
+            _=>Err(SftpHostIdentityError::Unverified.into()),
+        }
+    }
     fn require_reconnect_host_key(key:&[u8],expected:Option<&str>)->Result<()>{
         if let Some(expected)=expected{
             if crate::model::digest(key)!=expected{return Err(SftpHostIdentityError::Changed.into());}
@@ -1382,7 +1472,7 @@ impl Sftp{
         }
         Err(last_error.unwrap_or_else(||Error::new(ErrorKind::TimedOut,format!("{protocol} TCP connection budget exhausted"))))
     }
-    fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,crate::ssh_io::Socket)>{
+    fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>,security:crate::storage_config::ConnectionSecurity)->Result<(ssh2::Session,crate::ssh_io::Socket)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
         ensure!(endpoint.scheme()=="sftp"&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none()&&matches!(endpoint.path(),""|"/"),"invalid SFTP endpoint");
         let host=Self::endpoint_host(&endpoint)?;
@@ -1394,25 +1484,24 @@ impl Sftp{
         session.set_tcp_stream(tcp);session.set_timeout(120000);
         let control=crate::ssh_io::Socket::new(&session,control)?;
         control.call(||session.handshake())?;
-        let mut known=session.known_hosts()?;
-        known.read_file(Path::new(required(opts,"known_hosts")?),ssh2::KnownHostFileKind::OpenSSH)?;
         let (key,_)=session.host_key().context("missing SSH host key")?;
-        Self::verify_known_host(&known,host,port,key)?;
-        // Initial connect uses the ordinary configured known_hosts gate.
-        // Automatic reconnect must also match the previously authenticated
-        // host key before any password or public-key user authentication.
+        Self::verify_configured_host(&session,Path::new(required(opts,"known_hosts")?),host,port,key,security)?;
+        // Known-host policy may admit a changed configured pin for a newly
+        // established connection. An active reconnect/pair still has to
+        // prove the exact already authenticated actual identity before auth;
+        // a different generation must not resume an unknown mutation.
         Self::require_reconnect_host_key(key,expected_host)?;
         let user=required(opts,"user")?;
         if let Some(key)=opts.get("private_key"){
             control.call(||session.userauth_pubkey_file(user,None,Path::new(key),opts.get("passphrase").map(String::as_str)))?;
         }else{let password=required(opts,"password")?;control.call(||session.userauth_password(user,password))?;}
         ensure!(session.authenticated(),"SFTP authentication failed");
-        drop(known);Ok((session,control))
+        Ok((session,control))
     }
-    fn connect(opts:&HashMap<String,String>,direct:bool,report:bool,previous:Option<&Self>,mapping:Option<sftp_path_mapping::LexicalMapping>)->Result<Self>{
+    fn connect(opts:&HashMap<String,String>,direct:bool,report:bool,previous:Option<&Self>,mapping:Option<sftp_path_mapping::LexicalMapping>,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
         // A private alternate caller must not bypass Direct admission.
         ensure!(!direct,"{DIRECT_SFTP_CONFINEMENT_HOLD}");
-        let (session,control)=Self::connect_verified_session(opts,previous.map(|old|old.host_binding.as_str()))?;
+        let (session,control)=Self::connect_verified_session(opts,previous.map(|old|old.host_binding.as_str()),security)?;
         let host_binding=crate::model::digest(session.host_key().context("missing verified SSH host key")?.0);
         let sftp=crate::ssh_io::Sftp::open_session(&session,control)?;
         let root=required(opts,"root")?.to_owned();
@@ -1436,7 +1525,7 @@ impl Sftp{
             // non-native connection. If already present, use its own old pin.
             let prior_native=previous.and_then(|old|old.native_binding.as_ref().map(|(binding,_)|binding.as_str()));
             let expected_native=Self::native_expected_host_binding(&host_binding,prior_native)?;
-            match Self::connect_verified_session(opts,Some(expected_native)).and_then(|(session,control)|{
+            match Self::connect_verified_session(opts,Some(expected_native),security).and_then(|(session,control)|{
                 let binding=crate::model::digest(session.host_key().context("missing verified native SSH host key")?.0);
                 ensure!(binding==expected_native,"native SFTP paired host identity changed");
                 let client=crate::sftp_native::NativeSftp::open_with_mapped_root(session,control,&root,mapped_root.as_deref())?;
@@ -2822,6 +2911,71 @@ mod multipart_tests{
             assert_eq!(host,expected);
             assert!(super::Sftp::verify_known_host(&known,host,port,&pinned).is_ok());
             assert!(super::Sftp::verify_known_host(&known,host,port,&different).is_err());
+        }
+    }
+    #[test]
+    fn sftp_explicit_changed_known_pin_accepts_fresh_connection_only(){
+        use base64::Engine as _;
+        use crate::storage_config::ConnectionSecurity;
+        fn public_blob(marker:u8)->Vec<u8>{
+            let mut blob=Vec::new();
+            blob.extend(11u32.to_be_bytes());blob.extend(b"ssh-ed25519");
+            blob.extend(32u32.to_be_bytes());blob.extend([marker;32]);blob
+        }
+        let old=public_blob(0x31);let changed=public_blob(0x52);
+        let encoded=base64::engine::general_purpose::STANDARD.encode(&old);
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("known_hosts");
+        let contents=format!("[::1]:22222 ssh-ed25519 {encoded}\nexample.invalid ssh-ed25519 {encoded}\n");
+        std::fs::write(&path,contents.as_bytes()).unwrap();
+        let session=ssh2::Session::new().unwrap();
+        let mut config:super::Config=serde_json::from_value(serde_json::json!({"backend":"sftp","processor_family":"cloudsync"})).unwrap();
+        let strict=config.connection_security().unwrap();
+        assert_eq!(strict,ConnectionSecurity::default());
+        assert!(!strict.ignore_tls_certificate_errors);
+        config.options.insert("ignore_tls_certificate_errors".into(),"true".into());
+        let relaxed=config.connection_security().unwrap();
+        for (host,port) in [("::1",22222),("example.invalid",22)]{
+            assert!(super::Sftp::verify_configured_host(&session,&path,host,port,&old,strict).is_ok());
+            assert!(super::Sftp::verify_configured_host(&session,&path,host,port,&changed,strict).is_err());
+            assert!(super::Sftp::verify_configured_host(&session,&path,host,port,&changed,relaxed).is_ok());
+            // Disabling the opt-in checks the original pin, not the previously
+            // observed replacement. No new pin is written by verification.
+            assert!(super::Sftp::verify_configured_host(&session,&path,host,port,&changed,strict).is_err());
+            assert!(super::Sftp::verify_configured_host(&session,&path,host,port,&old,strict).is_ok());
+        }
+        for (host,port) in [("::1",22223),("example.invalid",22222),("unknown.invalid",22)]{
+            assert!(super::Sftp::verify_configured_host(&session,&path,host,port,&changed,relaxed).is_err());
+        }
+        let previous=crate::model::digest(&old);let actual=crate::model::digest(&changed);
+        assert_ne!(previous,actual);
+        assert!(super::Sftp::require_reconnect_host_key(&changed,None).is_ok());
+        assert!(matches!(super::Sftp::require_reconnect_host_key(&changed,Some(&previous)).unwrap_err().downcast_ref::<super::SftpHostIdentityError>(),Some(super::SftpHostIdentityError::Changed)));
+        assert!(super::Sftp::require_reconnect_host_key(&changed,Some(&actual)).is_ok());
+        assert!(super::Sftp::native_expected_host_binding(&actual,Some(&previous)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),contents.as_bytes());
+    }
+    #[test]
+    fn sftp_changed_pin_option_rejects_missing_and_malformed_trust_evidence(){
+        use base64::Engine as _;
+        use crate::storage_config::ConnectionSecurity;
+        let mut actual=vec![];actual.extend(11u32.to_be_bytes());
+        actual.extend(b"ssh-ed25519");actual.extend(32u32.to_be_bytes());actual.extend([0x52;32]);
+        let relaxed=ConnectionSecurity{ignore_tls_certificate_errors:true,..ConnectionSecurity::default()};
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("known_hosts");
+        let session=ssh2::Session::new().unwrap();
+        assert!(super::Sftp::verify_configured_host(&session,&path,"fixture.invalid",22,&actual,relaxed).is_err());
+        let mut broken=vec![];broken.extend(11u32.to_be_bytes());broken.extend(b"ssh-ed25519");broken.extend(1u32.to_be_bytes());broken.push(0x31);
+        let syntactically_encoded_broken=base64::engine::general_purpose::STANDARD.encode(&broken);
+        for content in [
+            "fixture.invalid ssh-ed25519 !!!!\n".to_owned(),
+            format!("fixture.invalid ssh-ed25519 {syntactically_encoded_broken}\n"),
+            "fixture.invalid\n".to_owned(),
+            "# empty trust file\n".to_owned(),
+            "@revoked fixture.invalid ssh-ed25519 AAAA\n".to_owned(),
+        ]{
+            std::fs::write(&path,content.as_bytes()).unwrap();
+            assert!(super::Sftp::verify_configured_host(&session,&path,"fixture.invalid",22,&actual,relaxed).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(),content.as_bytes());
         }
     }
     #[test]
