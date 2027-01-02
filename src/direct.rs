@@ -1998,6 +1998,10 @@ impl Direct{
             _=>anyhow::bail!("unexpected reference Observe wire result"),
         };
         snapshot["reference_inventory_state"]=serde_json::json!(if inventory.is_some(){"verified_readonly"}else{"hold"});
+        let page_ready=inventory.is_some()&&command.expected_control_generation>0&&command.expected_revision>0
+            &&command.expected_revision==config.expected_policy_revision&&command.expected_split_revision==config.expected_split_revision;
+        snapshot["reference_recycle_page_supported"]=serde_json::json!(page_ready);
+        snapshot["reference_history_page_supported"]=serde_json::json!(false);
         snapshot["reference_inventory"]=serde_json::to_value(inventory)?;
         snapshot["reference_inventory_origin"]=serde_json::json!("cloudsync_owned_pack_reference");
         if query.is_some(){
