@@ -20,20 +20,23 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 
 | 档 | 触发 | 内容 |
 |---|---|---|
-| 推送 | main 推送、拉取请求 | 静态检查、脚本测试、Linux / macOS / ARM64 编译检查、Linux 与 Windows x64 的 `core`、`linux-release` 和存储协议。改动桌面输入时加 `desktop-build` |
-| 完整 | 每晚、手动、签名发布 | 全部平台的 `core`、`macos-release`、`desktop`（x64 与 ARM64）、安装器、Explorer、Restic 实机用例、规模测试和打包 |
+| 推送 | main 推送、拉取请求 | 静态检查、脚本测试、Linux / macOS / ARM64 编译检查、Linux 与 Windows x64 的 `core`、Windows x64 的 `library`、`linux-release`、程序互通和存储协议。改动桌面输入时加 `desktop-build` |
+| 完整 | 每晚、手动、签名发布 | 全部平台的 `core` 和 `library`、`macos-release`、`desktop`（x64 与 ARM64）、安装器、Explorer、Restic 实机用例、规模测试和打包 |
 
-- 改动涉及 ARM64 或 macOS 专有代码（汇编、`build.rs`、`.cargo`、`fiber.rs`，或改动行附近有对应的 `cfg`）时，推送档也运行该平台的 `core`。只改文档时不编译。规则的测试是 `tests/test_ci_scope.py`。
+- 改动涉及 ARM64 或 macOS 专有代码（汇编、`build.rs`、`.cargo`、`fiber.rs`，或改动行附近有对应的 `cfg`）时，推送档也运行该平台的 `core` 和 `library`。只改文档时不编译。规则的测试是 `tests/test_ci_scope.py`。
 - 改动范围从上一个真正跑过平台任务的提交算起。被取消、被跳过或没有编译成功的运行不算，所以其中的改动不会漏测。只移动、未修改的文件不会触发其他平台。
 - 平台任务只等待 `tracked-sources`。策略检查和编译检查失败不会隐藏平台结果，但仍会阻止打包。
 - 新推送会取消同一分支上尚未结束的推送运行。每晚、手动和签名运行各自分组，不会被取消。
-- `core` 每个平台拆成三个并行任务：`lib`（单元测试）、`integration`（其余目标）和 `wps`（带夹具特性的 WPS 用例）。Windows 上很慢的 `local_managed_repository` 单独作为 `managed` 运行。三者编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
-- Windows x64 的 `wps-extra` 单独运行 WPS 回收站用例和 512 MiB 上传。前者需要用另一个特性重新编译整个库，后者不能与其他用例同时运行。
-- `linux-release` 和 `desktop` 只负责构建和打包。启动程序的检查在 `linux-interop` 和 `desktop-behavior` 中运行，失败时不会跳过存储协议和安装器任务，但签名发布仍需要它们通过。
+- `core` 在每个平台拆成并行任务：`lib`（单元测试，Linux 和 macOS）、`integration`（其余目标）和 `wps`（带夹具特性的 WPS 用例，Linux 和 Windows）。它们编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
+- Windows 的单元测试由 `library-build` 每种 CPU 编译一次，`library` 的各部分直接运行这些程序，不再编译。`scripts/test-programs.mjs` 负责打包、解包和运行。库里只有 Windows 测试版本带夹具特性（x64 为 `owned-wps-loopback-fixture` 与 `owned-wps-recycle-fixture`，ARM64 只有前者），Linux 和 macOS 用不带特性的库运行同样的用例。正式程序始终不带夹具特性。
+- `library-build` 用 `gated-fixtures.ps1 -Parts` 核对 `lib`、`managed` 和 `sync` 合起来正好是全部单元测试：没有遗漏，没有重复，每部分不少于下限。各部分运行后再核对实际启动的数量。
+- `desktop-agent` 构建正式代理（ThinLTO），`desktop-build` 同时构建桌面端并运行 C++ 测试，`desktop` 只负责打包。安装器、`installer-smoke` 和更新测试使用的就是这个正式代理。
+- 只需要一个可用代理的任务不等待 ThinLTO 链接：`linux-interop` 和存储协议使用 `linux-agent` 的开发版本，`desktop-behavior` 使用 `library-build` 的程序。它们失败时不会跳过其他任务，但签名发布仍需要 `linux-interop` 和 `desktop-behavior` 通过。
+- `nightly` 的规模测试和退役卷测试使用 `ci` profile：优化依赖，没有调试断言，也没有 LTO。
 - 各测试二进制按顺序运行。同时运行四个可以省一分钟左右，但部分用例对负载敏感，每轮都有不同的用例失败。
 - `tracked-sources` 运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
 - 各测试任务先编译（`compile` 步骤），编译失败时跳过后续用例，只留下编译错误。
-- 需要单独运行的用例只登记在 `tests/gated-fixtures.psd1`。`tests/gated-fixtures.ps1 -Core <lib|managed|integration|all>` 据此跳过。`-Suite <名称>` 逐个运行，并要求恰好运行 1 项、通过 1 项、忽略 0 项。标有 `Batch` 的条目整组只启动一次进程，要求每个名称都已启动，且通过数等于名单长度。`Filter` 条目按名称片段选择，至少要有一项实际运行。加 `-List` 只输出名单，不运行测试。
+- 需要单独运行的用例只登记在 `tests/gated-fixtures.psd1`。`tests/gated-fixtures.ps1 -Core <lib|managed|sync|integration|all>` 据此跳过。`-Suite <名称>` 逐个运行，并要求恰好运行 1 项、通过 1 项、忽略 0 项。标有 `Batch` 的条目整组只启动一次进程，要求每个名称都已启动，且通过数等于名单长度。`Filter` 条目按名称片段选择，至少要有一项实际运行。加 `-List` 只输出名单，不运行测试。
 
 ### CI 缓存
 
@@ -43,12 +46,15 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 |---|---|
 | `check` | `cargo check` 依赖：Linux、macOS、Windows ARM64 |
 | `dev` | 开发和测试依赖，四个平台各一份。Windows x64 用 `rust-lld` 链接测试程序 |
+| `ci` | 没有 LTO 的优化测试依赖：Linux、Windows x64、Windows ARM64 |
 | `release-h3` | release 加 HTTP/3 依赖，四个平台各一份 |
+| `native-*` | `crates/base` 的 C++ 静态库，由 `build.rs` 按全部输入的摘要存取（仅 Windows） |
 | `windows-app-sdk-*` | WinApp CLI 与 Windows App SDK |
 
-- 每个键对应的编译参数只写在 action 里，调用方只传 `key`。实际的键还包含系统、CPU、工具链、编译变量、第三方依赖图（`node scripts/prewarm-deps.mjs --graph`）和内置第三方源码（`--vendored`，即根 `Cargo.toml` 中 `exclude` 的目录）的摘要。修改内置源码后，第一次运行从旧缓存恢复其余依赖，只重新编译这一部分。把代码和依赖移到新的工作区成员不会改变键。本仓库的 crate 和测试结果从不缓存。
+- 每个键对应的编译参数只写在 action 里，调用方只传 `key`。实际的键还包含系统、CPU、工具链、编译变量、第三方依赖图（`node scripts/prewarm-deps.mjs --graph`）和内置第三方源码（`--vendored`，即根 `Cargo.toml` 中 `exclude` 的目录）的摘要。修改内置源码后，第一次运行从旧缓存恢复其余依赖，只重新编译这一部分。把代码和依赖移到新的工作区成员不会改变键。除 C++ 静态库外，本仓库的编译产物和测试结果从不缓存。
+- GitHub 的缓存上限是 10 GB，超出后会删除仍在使用的条目。`warm-cache.yml` 的 `prune` 任务只保留每种键、系统和 CPU 的最新一份。
 - 只有 main 写入，拉取请求只恢复。新增任务优先复用已有的键。
-- 签名发布的 `linux-release`、`macos-release` 和 `desktop` 不恢复任何缓存，发布文件也不使用 `rust-lld`。
+- 签名发布的 `linux-release`、`macos-release`、`desktop-agent` 和 `desktop-build` 不恢复任何缓存，发布文件也不使用 `rust-lld`。
 - 预热和编译步骤在 Windows 上必须用 `pwsh`。`bash` 会优先找到 Git 自带的 Perl，它缺少模块，无法编译 OpenSSL。
 - 检出换行由 `.gitattributes` 固定，PowerShell 脚本为 CRLF，其余文本为 LF。安装器脚本的长度和 BLAKE3 固定值按 CRLF 计算，不受本机 `core.autocrlf` 影响。
 

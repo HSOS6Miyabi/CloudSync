@@ -12,22 +12,22 @@
 
 ## 分层
 
-用例数是一次完整档中实际运行的数量，取自运行 53202394797（`b5fba9d`，2027-01-02），不含 `ignored`。数量只用来判断量级，以任务日志为准。
+用例数是一次完整档中实际运行的数量，取自运行 53202394797（`b5fba9d`，2027-01-02），不含 `ignored`。单元测试和平台集成两行取自推送档运行 53259451472（`ff31fa18`，2027-01-02）。数量只用来判断量级，以任务日志为准。
 
 | 层 | 内容 | 位置 | 任务 | 档 | 用例数 |
 |---|---|---|---|---|---|
 | 静态检查 | 入库文件、crate 依赖方向、工作流权限、传输 I/O、通知、消息框、菜单清单、安装器启动项、每个脚本和套件都有任务 | `scripts/check_*.py`、`tests/*.ps1` | `tracked-sources`、`source-policy` | 推送 | 11 项 |
 | 脚本测试 | CI 范围选择、发布计划、打包 | `tests/test_*.py` | `scripts` | 推送 | 47 |
 | 编译检查 | 全部目标 `cargo check` | – | `compile-check` | 推送 | Linux、macOS、Windows ARM64 |
-| 单元测试（Rust） | 单个模块 | 源文件的 `mod tests` | `core` 的 `lib`、`managed` | 推送 | Linux 1424、macOS 1420、Windows x64 1996 |
+| 单元测试（Rust） | 单个模块 | 源文件的 `mod tests` | Linux 与 macOS：`core` 的 `lib`；Windows：`library` | 推送 | Linux 1546、macOS 1541、Windows x64 2135 |
 | 桌面单元与系统测试（C++） | `pure` 只用断言，`system` 使用进程、窗口和测试注册表键 | `pure`、`system` 标签 | `desktop-build`、`desktop` | 改动桌面时、完整 | 66 |
-| 平台集成 | 进程、文件系统、Cloud Filter、USN、WPS 回环服务 | `tests/*.rs`、`tests/gated-fixtures.psd1` | `core` 的 `integration`、`wps`、`wps-extra`、`large-file` | 推送 | Linux 448、macOS 323、Windows x64 673 |
+| 平台集成 | 进程、文件系统、Cloud Filter、USN、WPS 回环服务 | `tests/*.rs`、`tests/gated-fixtures.psd1` | `core` 的 `integration`、`wps`，`library` 的 `large-file` | 推送 | Linux 454、macOS 326、Windows x64 600（另有 `large-file` 5 个） |
 | 其他语言 | 挂载助手（Go）、Java SDK、验证码识别器 | `mount-helper`、`sdk/java`、`sdk/captcha-yolo` | `components` | 改动这些目录时、完整 | Go 81、Java 60、Python 9 |
-| 存储协议 | release 程序对接本机 S3、WebDAV、SFTP、FTP、FTPS：Direct、Restic 和锁互斥 | `tests/remote_protocols.py` | `storage-protocols` | 推送 | 5 种协议，各 3 段 |
+| 存储协议 | 程序对接本机 S3、WebDAV、SFTP、FTP、FTPS：Direct、Restic 和锁互斥 | `tests/remote_protocols.py` | `storage-protocols` | 推送 | 5 种协议，各 3 段 |
 | 程序互通 | README 中的启动命令、网页与 WebDAV/S3 服务、nginx 与 Unix socket、官方 Restic | `tests/readme_start.py`、`tests/serve*.cjs`、`tests/nginx-unix.sh`、`tests/restic-compat.sh` | `linux-interop` | 推送 | 4 + 5 + 2 个脚本 |
-| 桌面 | 二进制 IPC、界面与语言切换、工作区退役、资源管理器联合图标 | `tests/windows-desktop.ps1` 等 | `desktop-behavior` | 完整 | x64 与 ARM64 各 6 段 |
-| 安装器 | 安装、重装、卸载、Cloud Filter 生命周期 | `tests/windows-machine-installer-smoke.ps1` | `installer`、`installer-smoke` | 完整 | x64 与 ARM64 |
-| 规模 | 百万级条目、5000 个小文件、退役卷 release 版本 | `.github/workflows/nightly.yml` | `nightly` | 完整 | 5 |
+| 桌面 | 界面与语言切换、工作区退役、资源管理器联合图标 | `tests/windows-desktop.ps1` 等 | `desktop-behavior` | 完整 | x64 与 ARM64 各 5 段，ARM64 另有 3 段资源管理器用例 |
+| 安装器 | 安装、重装、卸载、Cloud Filter 生命周期、正式代理的二进制 IPC | `tests/windows-machine-installer-smoke.ps1` | `installer`、`installer-smoke` | 完整 | x64 与 ARM64 |
+| 规模 | 百万级条目、5000 个小文件、退役卷的优化版本 | `.github/workflows/nightly.yml` | `nightly` | 完整 | 5 |
 | 手动 | 真实账号、有人值守的桌面、需要维护者批准的用例 | 带 `#[ignore]` 的 `*_live` 用例、需要旧版桌面程序的 `explorer_sync_root_blue_resource_*`、`scripts/check_test_jobs.py` 中的名单 | 无 | – | 40 个脚本 |
 
 推送档始终运行 Linux 与 Windows x64，改动相关时加上 macOS 和 ARM64。完整档运行全部平台。
@@ -38,30 +38,31 @@
 
 | 任务 | 套件 |
 |---|---|
-| `core` `lib` | `usn-off`；Linux 另有 `restic-library`；Windows 另有 `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library` |
-| `core` `managed`（Windows） | 完整档另有 `managed-preview`（4 个用例各需 1 到 5 分钟）；ARM64 加 `large-file-library`，x64 上它在 `wps-extra`，推送档只在改动大文件代码时运行 |
-| `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`） |
-| `core` `wps` | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold`；Windows 另有 `wps-cloud-files`（其中 4 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` |
-| `core` `wps-extra`（Windows x64） | `wps-recycle`；WPS SDK 的单独用例；改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例） |
-| `core` `large-file`（Windows x64） | `large-file` |
-| `desktop-behavior`（ARM64） | `explorer-joint`、`explorer-icons`、`desktop-wps` |
-| `nightly` | `small-files`，release 版本的 `retirement-volume`、`unstarted-retirement`，以及内置 `rustic_core` 自带的用例 |
+| `core` `lib`（Linux、macOS） | `usn-off`；Linux 另有 `restic-library` |
+| `library` `lib`（Windows） | `usn-off`、`retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library` |
+| `library` `managed`、`sync`（Windows） | 无。只运行单元测试中很慢的模块 |
+| `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach`。macOS 的 `wps-namespace` 也在这里 |
+| `core` `wps`（Linux、Windows） | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold`；Windows 另有 `wps-cloud-files`（其中 4 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` |
+| `library` `extra`（Windows） | `large-file-library`（推送档只在改动大文件代码时运行）；完整档加 `managed-preview`（4 个用例各需 1 到 5 分钟）。x64 另有 `wps-recycle`、`wps-sdk` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`），改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例）。ARM64 另有 `shell-lifetime-library` |
+| `library` `large-file`（Windows x64） | `large-file`，只在改动大文件代码时和完整档运行 |
+| `desktop-behavior` `explorer`（ARM64） | `explorer-joint`、`explorer-icons`、`desktop-wps` |
+| `nightly` | `small-files`，优化版本（`ci` profile）的 `retirement-volume`、`unstarted-retirement`，以及内置 `rustic_core` 自带的用例 |
 
 - `wps-hold` 是预期失败：用例必须停在已记录的 HOLD 上。用例通过或以其他方式失败都会报错。
 - `windows-client` 平台的用例需要 Windows 11。Windows Server 不注册同步根的资源管理器状态，所以只有 ARM64 镜像能运行。
 
 ## 新测试放在哪里
 
-- **Rust 单个模块**：写在该模块的 `mod tests`，由 `core` 运行，无需登记。
+- **Rust 单个模块**：写在该模块的 `mod tests`，由 `core`（Windows 上是 `library`）运行，无需登记。
 - **Rust 跨模块或启动进程**：新建 `tests/<名称>.rs`，由 `core` 自动运行。
 - **Rust 用例需要特定环境变量、独立进程或专用磁盘**：在 `tests/gated-fixtures.psd1` 登记完整名称，并确认有任务运行该套件。`-Core` 会自动跳过它。同一组用例只共用环境变量时加 `Batch = $true`，整组只启动一次进程，仍逐项核对结果。
-- **其他工作区 crate**：放在该 crate 内即可，CI 用 `--workspace` 运行所有成员，无需登记。根目录的 `cargo test` 不带 `--workspace` 时只运行 `default-members`。
+- **其他工作区 crate**：放在该 crate 内即可，CI 用 `--workspace` 运行所有成员，无需登记。很慢的模块由 `tests/gated-fixtures.ps1` 的 `$slow` 分给 `managed` 和 `sync`。模块改名或移走后，`library-build` 会因用例太少而失败，此时同步更新 `$slow`。根目录的 `cargo test` 不带 `--workspace` 时只运行 `default-members`。
 - **把模块移到另一个 crate**：同一次提交内更新 `gated-fixtures.psd1` 中的完整名称。名称不再匹配任何用例时 CI 会失败。
 - **C++**：源文件放在 `tests/` 或 `windows/`，在 `windows/CMakeLists.txt` 用 `cloudsync_test_program` 声明程序并用 `cloudsync_test` 登记。只用断言和临时文件的选 `pure`，使用进程、窗口、回环端口或测试注册表键的选 `system`，需要 `cloudsync.exe` 的选 `agent`。这些目标保留 `assert`，Release 配置下同样生效。
 - **Go**：`mount-helper` 内的 `*_test.go`。
 - **Java**：`sdk/java/src/test`，并在 `AllTests` 中调用。未被 `AllTests` 调用的类不会运行。
 - **Python 与 Node**：放在 `tests/`，并在 `ci.yml` 的对应任务中加一行（不需要程序的放 `scripts`，启动程序的放 `linux-interop`），没有自动发现。
-- **启动桌面程序或已打包命令行的脚本**：在 `desktop-behavior` 任务中加一步。不要放进 `desktop`，否则失败时安装器任务会被跳过。
+- **启动桌面程序的脚本**：在 `desktop-behavior` 任务中加一步。它使用 `library-build` 的测试代理。必须检查正式代理时放进 `installer-smoke`。不要放进 `desktop`，否则失败时安装器任务会被跳过。
 - **源码文本约束**：PowerShell 脚本放在 `tests/`，在 `source-policy` 任务中加一行，并确认能在 Linux 的 `pwsh` 下运行。
 
 新增文件后先 `git add`，再运行 `python3 scripts/check_tracked_sources.py` 和 `python3 scripts/check_test_jobs.py`。后者要求每个测试脚本和套件都有任务运行，或写明只能手动运行的原因。
@@ -100,7 +101,7 @@ ctest --test-dir windows/build -C Release -L pure --no-tests=error --output-on-f
 
 推送和拉取请求运行推送档，每晚、手动和签名发布运行完整档。`scripts/ci_scope.py` 按改动路径增减任务，只改文档时不编译。两档的内容、缓存和实现约束见[构建与验证](build-verification.md#ci-结构与单独运行的用例)。
 
-- 先看 `compile-check`，它最早给出结论。每个 `core` 任务的摘要列出最慢的 20 个用例。
+- 先看 `compile-check`，它最早给出结论。每个 `core` 和 `library` 任务的摘要列出最慢的 20 个用例。
 - 改动了平台专有代码但推送档没有选中该平台时，手动运行 `ci.yml` 可得到完整档。
 
 ### 为带 `[skip ci]` 的提交启动运行
