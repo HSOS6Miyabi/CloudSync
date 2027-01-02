@@ -291,3 +291,65 @@ SDK200/201/202r2 已在 main（202提交4428b6b0），勿重复。Host 235 取�
 tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1、vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool。真实 512 MiB Go/Rust、fault/reopen/legacy ack/foreign/missing/version negative，旧兼容独立明确，实际无新完整副本。
 
 **分派建议**：OUT-08、11、12优先并行，09依赖08，10和13可独立。OUT-11/12约30–90分钟工作量，OUT-08/09/10约1–3小时，OUT-13约45–120分钟，仅粗略任务规模，不能承诺 Neon/Helium 的实际耗时。各执行者在本表或任务备注注明预计完成度与预计剩余时间、真实通过数及实际 commit。证据充分就继续开发、直接推 main、自行销项。
+
+
+## 4. 超过 20 分钟的剩余工作：追加分派（2027-01-02 14:29）
+
+用户明确：Dot 本席预计超过 20 分钟无法完成的工作，继续交同级开发者，Neon 优先；Dot 主要处理预计 20 分钟内可完成的真实编译/验收、小修复和增量提交。超过阈值或实际失败导致超时，应立即在本账本说明剩余范围、当前证据及依赖，允许同级直接接手、主线提交和自行完成状态，不等待 Dot 审批、不设排他领取锁。此前 OUT-01A/B、02–13 的长任务继续有效，**不是重复领取要求**；下面将尚未闭合或新增发现的长分支具体独立列出。未确认接单不代表已经有人执行。完成度为执行方估计，实测数量单列；预计时间区间为工作量，不承诺固定截止。
+
+| ID | 优先级 | 指派 | 完整交付范围 | 状态 | 预计工作量 |
+|---|---|---|---|---|---|
+| OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | OPEN | 1–3h |
+| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | OPEN | 1–3h+ / 有真实隔离供应商资格才测 |
+| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
+| OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | OPEN | 1–3h+ / 取决隔离账户可用性 |
+| OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | OPEN | 45–120min |
+| OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | OPEN | 45–120min |
+
+### OUT-14 — WPS DataPack 的真实 production caller 与资格（扩展 OUT-03）
+
+已入主的 3daeec22 是部分完成：严格 HTTP206 单成员、有界范围和 Data domain 读取适配器，writer/GC HOLD；实际普通 WPS sync/Hydrate 路径尚未调用该适配器。Dot 对准确3365版本的4条短回环测试在只读控制通道先失败（0/4，保留旧失败），已准备 **仅 fixture socket** 的254修正并安排低席真实复验（这段预计≤20分钟保留内部）；另有252 对外能力区分 raw adapter implemented/production read-hydrate unqualified 正在真实测试。以上不是生产授权。
+
+请直接完成较长的实际接线与资格：
+- 原生选定已注册账号/公司/group/folder 到 pack root→head/object 祖先链实际前后复核。仅末端 parent 与登录账号不足；同账号移出选定根、head/obj IDs不变，应在 range 请求/最终交付前拒绝。真实 owner/catalog/path/entry/version/native target 绑定需要由当前已鉴定的 catalog 和实际普通生产调用方提供，而非忽略 node/path 的任意 entry+pack。
+- 读取的实际来源及输出：Data/Preview 严格隔离；成员 strict206、exact length/content-range、条件版本、B3与实际 scope；拒绝全包下载、完整二次文件复制；最终独立盘字节/inode与后置 owner fence。读回属性不能从 manifest 直接冒充。已认证旧 head prior anchor 持久化于 shared state.db；不以 caller 可传 None 冒充重启防回滚。
+- 不使用裸密码 BLAKE3 derive_key 当密码 KDF；公共 DataPackKeySuite 的 memory-hard RcloneCrypt/scrypt 派生 + domain-separated keyed B3；旧不明密钥格式 HOLD/明确迁移。真实外部 WPS 必要 SHA保留，未知/Off 不增旧摘要，同一 immutable buffer 的重复B3用 typed receipt 复用但独立读取信任边界保留。
+- 真实两个隔离客户端、选定/另一目录、同账号祖先移动、陈旧 catalog、错误 path/foreign member、restart/two tips/rollback、short/excessive range、压缩/加密/512 MiB 小文件语料实读，生产 sync/hydration 实际调用才可报告；无强原子发布/删除资格就 writer/GC 保持 HOLD。没有已授权真实账户就保留明确未核资格，不应猜 WPS 能力。
+- 参考随包详细只读源码审计，不将其中未提交源的风险冒称已发生事件；最新同级已修正的部分直接验收、不要重复。
+
+### OUT-15 — Native 回收站生产授权与真实供应商资格（扩展 OUT-05）
+
+fe2a8587 部分实现及账本已有 scoped synthetic fixtures。Dot 独立已有 3/3 mock 隔离；251 生产无资格 GD mutation 薄层 HOLD 已实际2/2并推，250 整批先检查、managed 合法文件名、4s/3600s 组语义 2/2真实已过并推 b858b795。**这些短项不交付重复开发**。真正长期范围是有能力的 provider 的共用 production mutation authority。
+
+- 只能从实际 registered workspace owner/account/current selected root/old origin + durable group receipt 发行 opaque、一次性操作许可，不能用 public cloneable in-memory guard、raw request bool、广告能力/DeletedFacetOnly 当授权。共享 policy 保持以能力分派。有旧 origin 的条目不随新策略自动搬移。
+- Restore/purge 要实际 backend 条件变更原语（exact leaf/version/conditional metadata and parent/complete descendants），缺或不明 ETag 禁止无条件实际写，leaf ETag 也不能假装全 ancestor/递归 group scope 的原子CAS。范围/账户不确定后HOLD，未知提交持久记录可恢复但不能自动重放；404 或 delete marker 必须有实际正确对象及范围前后证明，非账户级 emptyTrash。实际无此能力可独立交只读浏览/预览及 CS-own，共同 UI按能力反映。
+- 全批预检及每个实际成员资格都保留，逐对象原子不声称整批在所有供应商天然原子。真实隔离同账号 A/B，ancestor drift、same name、foreign acct/group/parent、子树完整性、conditional failure、unknown result/restart、旧 route switch、native+packing跳过历史/回收、CS own+historical group一起恢复/永久清除。真实供应商账户资格另验；mock 通过不能宣称提供真正 native 写权限。用户操作确认正常保留。
+
+### OUT-16 — As-of 目录浏览真实生产接线、容量与取消（扩展 OUT-06）
+
+当前共享 manager 源曾在实际 dirty 快照发现：并无真实 production Observe/IPC caller，旧普通历史仍每页完整 census；UI refresh 指令尚未连 owner；内存误按页面 rows 计算，filtered 1/6000 可能charge1却 retain6000；每snapshot≤32MiB 不能替代总cache≤64MiB；旧 epoch可能驱逐新 epoch；oversize 原 raw cursor 后续不能接受。随包 BD199 候选修真实 retained extents、epoch及无效cursor，仅基于当时稳定 peer snapshot，**先检查同级正式提交是否已修，不能盲用旧 patch**。
+
+请完成真正公共 owner-scoped asynchronous observe job endpoint、同一绑定 canonical envelope（ordinary_history metadata fields/readonly/origin/binding exact owner），实际 workspace generation/epoch monotonic admission，快速切换/刷新/退出取消与结果 fencing，快照过期/超限提供明确受支持的 fallback 或不可继续而非假游标，按实际 Vec capacity/owned strings/nested记录计量全cache、不序列化/重hash整inventory。所有写从fresh actual receipt核对范围及权限，不借as-of状态授权。
+真实 NTFS 6000 项历史与回收页实测 first page、后续页、反复切换刷新、故障/多窗口和旧代次、内存/CPU/I/O median/p95（纯438ms元数据测试不能当实际首屏）。保持常规同步路径无额外扫描/分配。UI可见结果实际验收，非只有合同JSON。
+
+### OUT-17 — WPS live owner OP11 与真实外部协议的长验收
+
+SDK55418账号见证1/1 已推、Host AE52实测2/2（scope foreign/stale、shared actual CAS）并推 f2fe131a，不重复小补丁；普通 WPS registered owner live mailbox接线代码只有确切 current slot/root/account/safe pass 边界才可用；seed/restore/nonregistered全拒，不启Packing。真正后端 live process 与同级 UI D191 新设置联动尚无端到端 provider证据。
+
+- 使用真实 owned live worker fixture，现有公共 VerifiedProcessorFamily/OwnerControlQueue/OP11 及 strict wrk account bound GET + persisted root selection witness，实际 GUI/IPC请求 On/Off、generation stale、foreign owner/cookie、切换scope和重启再打开，验证共同 CAS、旧请求拒绝、不给 unsupported pack readiness；正常 per-file 不加请求。
+- SDK7580 已真实2/2，Host 1F63 同内容分支成功，差异上传在隐藏旧 file_sha1 时 mock strict HTTP400；249明确synthetic capable vs strict denied两模式，保真实上传内容 SHA1/SHA256、无提交/无重放防线。该三场景已由 Dot 低席独立实测1/1通过，短提交正在推进。**真实 WPS V5 create_update 缺 prior file_sha1 的供应商合同尚未证实**；新 capability 必须依实际隔离账户/已授权协议证据判定，不能把合成 capable mock 冒充真实供应商，也不能为猜 prior checksum再算旧数据。
+- Preview 6/6实际通过（NTFS同 inode、typed receipt、分离协议SHA），实际 WPS 远端 preview publication/strict listing 回读尚未测。做真实 owned HTTP/provider fixture或已授权隔离账号，逐条核对实际 wire receipt与远端对象 scope/version，未知失败保HOLD；不得复制源或新增重复摘要。只读/真实生产资格各自标示。
+
+### OUT-18 — Unix SQLite live WAL/SHM 只读无副作用及恢复资格
+
+Windows A500 已实际36/36并入主：真实 native share violation、同时SQLite writer进展、killed-owner恢复、orphan/alias/foreign no create，不重做。Unix peer live WAL只读目前用 symlink_metadata dev:ino pre/post以避免POSIX close释放SQLite fcntl锁，仍有在校验后/打开前 sidecar被移除时 SQLite普通 READ_ONLY 可能重新创建 -shm/-wal 的风险；postcheck HOLD不能证明未产生文件。用户要求共享 state.db 权威和索引可重建、状态查询不得创造垃圾。
+
+提供真正只读/不创建 VFS或实际独占/只读资格；仅当 checkpointed且无活跃writer真实证明时使用 immutable URI；live证据不全、orphan/竞态未知 HOLD而不是创建、恢复或重复写。Linux/macOS 实机合成 SQLite/WAL，正常reader+writer进展、kill→reopen、sidecar disappearance race 真实负例（文件前后 census）、symlink/root substitution拒绝、unknown receipt no replay。Windows fast path不增加健康操作或新task lock。没有Linux/mac环境明确HOLD，不能用Windows parser冒充实测。
+
+### OUT-19 — 原生构建缓存真实并行资格与性能测量
+
+用户已升级 WVM 到92逻辑 CPU，要求新 Rust -j128以上。246 独立 build.build-dir 选项已实际合成测试通过并入主；Cargo最终 target-dir 本身不能避开中间build-dir互斥，首次各席cold之后可串行同cache复用，禁止复制正在写的 Cargo target。253R2 单一完整 receipt+bundle、BLAKE3 extent/key、private output验证、atomic no-clobber及collision no overwrite，已合成测试2/2通过并推 d1f27962（没启用真实共享缓存）。不要重复这些短合成测试当真正式性能。
+
+真正验证实际编译工具/SDK/source/target/flags/native cache key与内容receipt，在完全隔离两个构建输出上测试cold→same-config warm reuse→changed source/flag/toolchain miss→corrupt/partial/concurrent publication拒绝，基准测 CPU/wall/磁盘/锁等待。仅可信配置的必要cache可复用，B3 receipt不是防恶意同UID伪造；不启用未知共享cache、不复制或清理活动目录，不杀任何他人build/CI。可给 -j128/-j160 的同源可重复基准和资源影响，实测证据和估计分开。不要为速度放宽 compiler provenance 或产品完整性测试。
+
+此前 OUT01/02/03/04/05/06/07、OUT08–13 的预计超过20分钟剩余项一律继续由同级完整推进；Dot 不规定对方领取锁，也不等待对方审批。进度和预计剩余时间按真实每组完成范围填写，外部未确认环境到位时明确阻塞/未知 ETA。
