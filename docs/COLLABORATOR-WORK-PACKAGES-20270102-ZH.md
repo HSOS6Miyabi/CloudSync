@@ -672,7 +672,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 | ID | 优先级 | 完整交付目标 | 状态 | 完成提交 / 验收证据 |
 |---|---|---|---|---|
 | OUT-21 | P0 | Serve 远端 S3 转换单程上传与公共 multipart 持久权威 | OPEN | 慢任务 A；Local fresh crypt-only 6c681aaa 实测不代表远端；Native 条件发布与未知完成待实现/资格。 |
-| OUT-22 | P0 | Serve 非 S3 远端及公共 split/pack 路径去除额外全文件暂存 | OPEN | 慢任务 B；按真实 provider capability 采用公共 pipeline 与 receipt；不重复在途 Local 与 Zstd 第一片。 |
+| OUT-22 | P0 | Serve 非 S3 远端及公共 split/pack 路径去除额外全文件暂存 | PARTIAL | 公共 Direct Zstd Split V2 明确资格子范围已验：`0eb7b850` 单阶段真实6/6（两项512 MiB）；`482c4270` / `30eccdc1` 下游真实3/3（512 MiB、67成员重放、0本地part文件）及实际 owned Moto S3 回环11次PUT census无额外part、官方rclone独立明文和冷态只读通过，仅资格路径、非普通Direct/真实供应商或跨对象原子快照。慢任务B的Serve非S3远端、其他split/pack路径与供应商资格仍未闭合，保持OPEN/HOLD，不重复以上已验子范围。 |
 | OUT-23 | P1 | Linux mini monitor 挂载生命周期、按需水合停机保护和真实隔离原型 | PARTIAL | `9ae8739d`（Windows x64 合成状态机与协议原型 `linux_mount_monitor` 10/10 + `platform::tests` 2/2 + `rustfmt` 通过；零 Windows 热路径开销；真实 Linux 内核 `fanotify` UAPI / mount namespace 实测待对应主机 `HOLD`） |
 | OUT-24 | P0 | 跨驱动尚未闭合的全文件复制及重复摘要真实审计与共享修正 | OPEN | 慢任务 H 第二部分；不重复已实测修复或在途 P0 源码，逐条生产路径+实际512证据。 |
 
