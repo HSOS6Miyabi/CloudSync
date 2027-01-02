@@ -1017,6 +1017,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/protocol-tests"
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
       - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync target/release/storage_mutex ${{ matrix.backend }}'
+      - name: Refuse an untrusted FTPS certificate unless the option allows it
+        if: ${{ !cancelled() && matrix.backend == 'ftps' }}
+        run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/ftps_connection_security_fixture.py target/release/cloudsync'
   nightly:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'

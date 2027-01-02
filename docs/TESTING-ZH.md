@@ -23,7 +23,7 @@
 | 桌面单元与系统测试（C++） | `pure` 只用断言，`system` 使用进程、窗口和测试注册表键 | `pure`、`system` 标签 | `desktop-build`、`desktop` | 改动桌面时、完整 | 66 |
 | 平台集成 | 进程、文件系统、Cloud Filter、USN、WPS 回环服务 | `tests/*.rs`、`tests/gated-fixtures.psd1` | `core` 的 `integration`、`wps`，`library` 的 `large-file`、`large-file-rclone` | 推送 | Linux 454、macOS 326、Windows x64 600（另有大文件用例 5 个） |
 | 其他语言 | 挂载助手（Go）、Java SDK、验证码识别器 | `mount-helper`、`sdk/java`、`sdk/captcha-yolo` | `components` | 改动这些目录时、完整 | Go 81、Java 60、Python 9 |
-| 存储协议 | 程序对接本机 S3、WebDAV、SFTP、FTP、FTPS：Direct、Restic 和锁互斥 | `tests/remote_protocols.py` | `storage-protocols` | 推送 | 5 种协议，各 3 段 |
+| 存储协议 | 程序对接本机 S3、WebDAV、SFTP、FTP、FTPS：Direct、Restic 和锁互斥 | `tests/remote_protocols.py`、`tests/ftps_connection_security_fixture.py` | `storage-protocols` | 推送 | 5 种协议，各 3 段；FTPS 另有证书检查 |
 | 程序互通 | README 中的启动命令、网页与 WebDAV/S3 服务、nginx 与 Unix socket、官方 Restic | `tests/readme_start.py`、`tests/serve*.cjs`、`tests/nginx-unix.sh`、`tests/restic-compat.sh` | `linux-interop` | 推送 | 4 + 5 + 2 个脚本 |
 | 桌面 | 界面与语言切换、工作区退役、资源管理器联合图标 | `tests/windows-desktop.ps1` 等 | `desktop-behavior` | 完整 | x64 与 ARM64 各 5 段，ARM64 另有 3 段资源管理器用例 |
 | 安装器 | 安装、重装、卸载、Cloud Filter 生命周期、正式代理的二进制 IPC | `tests/windows-machine-installer-smoke.ps1` | `installer`、`installer-smoke` | 完整 | x64 与 ARM64 |
