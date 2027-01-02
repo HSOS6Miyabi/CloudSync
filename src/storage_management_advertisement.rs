@@ -10,6 +10,7 @@ impl Store {
   match self{
    Self::OneDrive(drive)=>drive.store_observe_existing_object(path).map(|v|Some(v.into())),
    Self::GoogleDrive(drive)=>drive.store_observe_existing_object(path).map(|v|Some(v.into())),
+   #[cfg(windows)] Self::Local(root)=>crate::remote_history_transport::local::observe_local_management_existing_object(root,path,None).map(|v|Some(v.into())),
    Self::Remote{op,runtime,..} if op.info().scheme()=="s3"=>
      cloudsync_transfer_io::wait_on(runtime,observe_s3_key_metadata(op,path,None)).map(|v|Some(v.into())),
    _=>Ok(None),

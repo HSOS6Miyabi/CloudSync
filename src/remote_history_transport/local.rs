@@ -59,6 +59,44 @@ fn receipt(file:&File,relative:&str)->Result<HistoryObjectReceipt>{
  let out=HistoryObjectReceipt{relative:relative.into(),object_id:id,object_version:version,stored_bytes:Some(size)};
  out.validate()?;Ok(out)
 }
+/// Metadata-only ordinary native object observation for an explicit owner
+/// request. Reuse the existing exact ancestor path leases and shared leaf
+/// generation primitive. Nothing is downloaded, hashed from payload, copied,
+/// locked against data writes, or granted a mutation capability by this API.
+/// `expected` is an optional already-recorded index metadata constraint, not
+/// content proof; a native USN still cannot detect every mapped-write ABA.
+pub(crate) fn observe_local_management_existing_object(root:&Path,relative:&str,expected:Option<&crate::model::Entry>)
+ ->Result<cloudsync_base::storage_object_metadata::UnqualifiedStoredObjectMetadata>{
+ use cloudsync_base::storage_object_metadata::UnqualifiedStoredObjectMetadata;
+ ensure!(crate::model::valid_path(relative)&&root.is_absolute()&&root.canonicalize()?==root,
+  "native management observation requires a canonical selected root and exact stored path");
+ let(path,parents)=direct_local_path_lease(root,relative)?.context("native management observation parent absent")?;
+ let root_slot=parents.len().checked_sub(relative.split('/').count()).context("native observed root ancestor unavailable")?;
+ let root_handle=parents.get(root_slot).context("native observed root handle unavailable")?;
+ let parent_handle=parents.last().context("native observed parent unavailable")?;
+ let root_id=crate::model::ordinary_directory_full_identity_handle(root_handle)?;
+ let parent_id=crate::model::ordinary_directory_full_identity_handle(parent_handle)?;
+ let file=open_observe(&path)?;
+ // The native helper resolves the current exact object with ordinary/no-recall
+ // checks. Do not expose a case alias as a second observed logical path.
+ ensure!(path.canonicalize()?==path,"native observed stored path spelling differs");
+ let native=receipt(&file,relative)?;
+ let stored_bytes=native.stored_bytes.context("native observed extent missing")?;
+ if let Some(e)=expected{
+  ensure!(e.kind=="file"&&e.valid()&&!e.file_key.is_empty()&&e.size==stored_bytes,"native object differs from recorded ordinary extent");
+  let legacy=crate::model::ordinary_handle_identity(&file,false)?;
+  let (volume,object)=legacy.split_once(':').context("native observed legacy identity unavailable")?;
+  let legacy=format!("{:x}:{:x}",u32::from_str_radix(volume,16)?,u64::from_str_radix(object,16)?);
+  let modified=file.metadata()?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
+  ensure!(legacy==e.file_key&&modified==e.modified,"native object differs from recorded ordinary metadata");
+ }
+ security::locked_path_matches(&file,&path)?;
+ ensure!(receipt(&file,relative)?==native,"native observed file generation changed");
+ let actual=UnqualifiedStoredObjectMetadata{relative:relative.into(),root_id,parent_id,object_id:native.object_id,
+  version:native.object_version,stored_bytes,condition:None};
+ actual.validate()?;Ok(actual)
+}
+
 /// Private shared primitive, never a user-facing or journal authorization.
 /// Typed callers hold actual namespace root/marker leases and qualify both
 /// exact parent ledgers before this helper; no fallback copy or overwrite.
