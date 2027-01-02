@@ -1220,9 +1220,19 @@ fn run()->Result<()>{
         ensure!(!a.transition_cloud_mode||transition_allowed,"Restic mode transition requires exact existing mount");
         if let Some(f)=a.processor_family.as_deref(){ensure!(f=="restic","Restic processor family cannot change");}
         if matches!(command,ResticCommand::Init){ensure!(a.processor_family.as_deref()==Some("restic"),"explicit --processor-family restic required for repository initialization");}
-        let config=cloudsync::remote_store::Config::read(storage)?;
+        // A configuration from before the format was recorded: the repository
+        // itself has to prove the standard one before anything else happens.
+        let unproven=cloudsync::remote_store::Config::read_restic_without_format(storage)?;
+        let prove=unproven.is_some();
+        let config=match unproven{Some(config)=>config,None=>cloudsync::remote_store::Config::read(storage)?};
         config.require_processor_family(ProcessorFamily::Restic)?;
+        ensure!(!prove||!matches!(command,ResticCommand::Init),
+            "a new repository needs \"restic_repository_format\" in the storage configuration, \"restic_sha256\" for the format of the official Restic tools");
         let password=restic_native_password()?;
+        if prove{
+            cloudsync::restic::prove_standard_format(&config,&password).context(
+                "the storage configuration names no \"restic_repository_format\", and the repository did not confirm the standard one; nothing was changed")?;
+        }
         let route=preflight_restic_workspace(&a,&config,&password)?;
         (Some(config),Some(password),route)
     }else{

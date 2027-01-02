@@ -1522,8 +1522,10 @@ private:
                     if(!fresh_storage_config(storage_config_)||!host_.restic_format_writer_ready||!host_.restic_format_writer_ready(storage_config_,restic_compatible_))
                         return ui::chinese()?L"所选仓库格式暂不可创建；必须明确选择实际可用格式。":L"The selected repository format is unavailable; explicitly choose a qualified format.";
                 }else{
+                    // Without a recorded format the agent asks the repository itself and refuses
+                    // everything but the proven standard format.
                     try{auto format=storage_format_field(read_storage_json(fs::path(storage_config_)),L"restic_repository_format");
-                        if(!format||(*format!=L"restic_sha256"&&*format!=L"native_blake3"))
+                        if(format&&*format!=L"restic_sha256"&&*format!=L"native_blake3")
                             return L"Existing repository format must first be verified; no guessing or conversion.";
                     }catch(...){return L"Cannot verify the existing repository format.";}
                 }
@@ -3364,7 +3366,7 @@ private:
         }else if(final.processor_family==processor_family_ui::Family::Restic){
             try{
                 auto format=storage_format_field(read_storage_json(fs::path(storage_config_)),L"restic_repository_format");
-                if(!format||(*format!=L"restic_sha256"&&*format!=L"native_blake3")){
+                if(format&&*format!=L"restic_sha256"&&*format!=L"native_blake3"){
                     error_=ui::chinese()?L"已有仓库必须先确认实际格式；不会自动猜测或转换。":L"Existing repository format must first be verified; no guessing or conversion.";render();return;
                 }
             }catch(...){error_=ui::chinese()?L"无法核验已有仓库格式。":L"Cannot verify the existing repository format.";render();return;}

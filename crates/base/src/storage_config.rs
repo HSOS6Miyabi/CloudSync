@@ -11,7 +11,9 @@ pub fn initialize_tls(){
     static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
     TLS.get_or_init(||{let _=rustls::crypto::ring::default_provider().install_default();});
 }
-/// Explicit immutable repository format; never inferred from a legacy config.
+/// Explicit immutable repository format. A configuration from before this field
+/// does not decide it: there the repository itself has to prove its format, see
+/// `Config::read_restic_without_format`.
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum ResticRepositoryFormat { NativeBlake3, ResticSha256 }
@@ -44,11 +46,15 @@ struct ConfigWire{
 }
 impl<'de> Deserialize<'de> for Config{
     fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
-        let wire=ConfigWire::deserialize(d)?;
-        let cfg=Self{backend:wire.backend,processor_family:wire.processor_family,
-            restic_native_compression:wire.restic_native_compression,restic_repository_format:wire.restic_repository_format,cloudsync_checksum_compatibility_seed:wire.cloudsync_checksum_compatibility_seed,options:wire.options,credentials:wire.credentials};
+        let cfg=Self::from(ConfigWire::deserialize(d)?);
         cfg.validate_processor_family().map_err(serde::de::Error::custom)?;
         Ok(cfg)
+    }
+}
+impl From<ConfigWire> for Config{
+    fn from(wire:ConfigWire)->Self{
+        Self{backend:wire.backend,processor_family:wire.processor_family,
+            restic_native_compression:wire.restic_native_compression,restic_repository_format:wire.restic_repository_format,cloudsync_checksum_compatibility_seed:wire.cloudsync_checksum_compatibility_seed,options:wire.options,credentials:wire.credentials}
     }
 }
 fn deserialize_checksum_seed<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<crate::large_file_chunk::ExternalHashCompatibility>,D::Error>{
@@ -95,6 +101,28 @@ fn deserialize_native_compression<'de,D:serde::Deserializer<'de>>(d:D)->std::res
     fs::write(&p,br#"{"backend":"restic","processor_family":"restic"}"#)?;
     assert!(Config::read(&p).is_err());Ok(())
 }
+#[cfg(test)]
+#[test] fn only_an_absent_restic_format_is_left_to_the_repository()->Result<()>{
+    let dir=tempfile::tempdir()?;let p=dir.path().join("storage.json");
+    let old=br#"{"backend":"local","processor_family":"restic","options":{"root":"/r"}}"#;
+    fs::write(&p,old)?;
+    assert!(Config::read(&p).is_err());
+    let config=Config::read_restic_without_format(&p)?.context("old configuration")?;
+    assert_eq!(config.require_restic_repository_format()?,ResticRepositoryFormat::ResticSha256);
+    assert_eq!(fs::read(&p)?,old);
+    for named in [
+        br#"{"backend":"local","processor_family":"restic","restic_repository_format":"native_blake3"}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"restic","restic_repository_format":"restic_sha256"}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"cloudsync"}"#.as_slice(),
+    ]{fs::write(&p,named)?;assert!(Config::read_restic_without_format(&p)?.is_none());}
+    for invalid in [
+        br#"{"backend":"local","processor_family":"restic","restic_repository_format":null}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"restic","restic_repository_format":"unknown"}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"restic","options":{"transform_encrypt":"false"}}"#.as_slice(),
+        br#"{"backend":"local"}"#.as_slice(),
+    ]{fs::write(&p,invalid)?;assert!(Config::read_restic_without_format(&p).is_err());}
+    Ok(())
+}
 // No installed SFTP provider issues a trusted server-enforced confinement
 // witness for ordinary Direct sync. Protocol metadata alone is insufficient.
 pub const DIRECT_SFTP_CONFINEMENT_HOLD:&str="SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: remote endpoint cannot prove safe path confinement for Direct sync; no data transfer or state change";
@@ -133,15 +161,29 @@ impl Config{
         ensure!(self.backend!="sftp","{DIRECT_SFTP_CONFINEMENT_HOLD}");
         Ok(())
     }
-    pub fn read(p:&Path)->Result<Self>{
+    fn parse<T:serde::de::DeserializeOwned>(p:&Path)->Result<T>{
         ensure!(fs::metadata(p)?.len()<=1024*1024,"storage configuration is too large");
         let mut raw=Vec::new();
         File::open(p)?.take(1024*1024+1).read_to_end(&mut raw)?;
         ensure!(raw.len()<=1024*1024,"storage configuration is too large");
-        let bytes=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-        let cfg:Self=serde_json::from_slice(bytes)?;
+        Ok(serde_json::from_slice(raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw))?)
+    }
+    pub fn read(p:&Path)->Result<Self>{
+        let cfg:Self=Self::parse(p)?;
         cfg.validate_processor_family()?;
         Ok(cfg)
+    }
+    /// A Restic configuration from before the repository format was recorded,
+    /// with the standard format filled in. That is a claim, not a fact: the
+    /// caller must let the repository prove it before any other use. None if
+    /// the file names a format or belongs to the other family, which `read`
+    /// handles. The file is never changed.
+    pub fn read_restic_without_format(p:&Path)->Result<Option<Self>>{
+        let wire:ConfigWire=Self::parse(p)?;
+        if wire.processor_family!=crate::processor_family::ProcessorFamily::Restic||wire.restic_repository_format.is_some(){return Ok(None)}
+        let cfg=Self{restic_repository_format:Some(ResticRepositoryFormat::ResticSha256),..wire.into()};
+        cfg.validate_processor_family()?;
+        Ok(Some(cfg))
     }
     /// Read a storage config with fail-closed recovery:
     /// 1) Try normal BOM-tolerant `Config::read`.

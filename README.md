@@ -286,7 +286,15 @@ If something outside CloudSync cuts the end off the WAL, one-way synchronization
 
 ### Restic repositories
 
-CloudSync uses a native Rust repository engine. Set `RESTIC_PASSWORD` in the agent environment, then initialize and back up:
+CloudSync uses a native Rust repository engine. The storage configuration names the repository format. Use `restic_sha256`, the format of the official Restic tools:
+
+```json
+{"backend":"local","processor_family":"restic","restic_repository_format":"restic_sha256","options":{"root":"/path/to/repository"}}
+```
+
+A configuration written before this field existed keeps working if the repository itself confirms that it uses this format. CloudSync does not change the file. A new repository always needs the field.
+
+Set `RESTIC_PASSWORD` in the agent environment, then initialize and back up:
 
     cloudsync restic --storage storage.json init
     cloudsync restic --storage storage.json backup --root ./documents --state ./state --label documents

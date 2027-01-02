@@ -47,8 +47,10 @@ def place(args, paths):
 def storage(directory, family):
     """The README leaves the choice of the family to the user of storage.json."""
     (directory / "remote").mkdir()
-    (directory / "storage.json").write_text(json.dumps(
-        {"backend": "local", "processor_family": family, "options": {"root": str(directory / "remote")}}))
+    config = {"backend": "local", "processor_family": family, "options": {"root": str(directory / "remote")}}
+    if family == "restic":
+        config["restic_repository_format"] = "restic_sha256"
+    (directory / "storage.json").write_text(json.dumps(config))
 
 
 def free_port():

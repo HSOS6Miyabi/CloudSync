@@ -30,6 +30,12 @@ impl ProcessorRouteSpec{
   }else{destination};
   Ok(Self{family:config.processor_family,scope,creation_checksum_seed:config.cloudsync_checksum_compatibility_seed})
  }
+ /// Scope of a Restic workspace registered before the repository format became
+ /// part of it: the destination alone.
+ fn restic_without_format(config:&crate::remote_store::Config)->Result<Self>{
+  config.require_processor_family(ProcessorFamily::Restic)?;
+  Ok(Self{family:ProcessorFamily::Restic,scope:config.destination_fingerprint()?,creation_checksum_seed:None})
+ }
  fn native_client(endpoint:&str)->Result<Self>{
   let url=reqwest::Url::parse(endpoint)?;
   ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid native client endpoint");
@@ -277,8 +283,8 @@ impl ResticFamilyRoute<'_>{
 
 /// Must receive the verified current owner's shared state Connection.
 /// Module/schema creation AND singleton family row commit in one transaction.
-/// Idempotent only for exact same already enrolled family and owner. No SQL
-/// update path exists; any different owner or family is a refusal.
+/// Idempotent only for exact same already enrolled family and owner. The only
+/// SQL update is `replace_restic_scope`; any different owner or family is a refusal.
 fn enroll_created_owner(conn:&mut Connection,fresh:&FreshProcessorEnrollment)->Result<VerifiedProcessorFamily>{
  enroll_created_owner_and_policy(conn,fresh,|_|Ok(()))
 }
@@ -297,6 +303,14 @@ fn enroll_created_owner_and_policy(conn:&mut Connection,fresh:&FreshProcessorEnr
 fn load_bound_owner(conn:&Connection,binding:&FamilyOwnerBinding,config:ProcessorFamily,registration:Option<ProcessorFamily>)->Result<VerifiedProcessorFamily>{
  if conn.is_autocommit(){let tx=conn.unchecked_transaction()?;let verified=load_bound_owner(&tx,binding,config,registration)?;tx.commit()?;return Ok(verified)}
  agree(config,registration)?;
+ let (owner,digest,family)=read_bound_owner(conn)?;
+ ensure!(owner==*binding&&digest==binding.digest()?,"processor-family belongs to different physical owner/config scope");
+ ensure!(family==config,"immutable processor family changed; no alternate processor pipeline");
+ crate::external_config_edit::require_settled(conn)?;
+ Ok(VerifiedProcessorFamily{binding:owner,family,created:false,registry:None})
+}
+/// The intact stored row, not yet compared with any workspace.
+fn read_bound_owner(conn:&Connection)->Result<(FamilyOwnerBinding,String,ProcessorFamily)>{
  let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
  ensure!(version==Some(VERSION),"immutable processor-family enrollment unavailable or prior short-ID schema; retained, explicit full-native qualification required");
  let (n,stored,digest,family):(i64,Option<Vec<u8>>,String,String)=conn.query_row(
@@ -304,12 +318,51 @@ fn load_bound_owner(conn:&Connection,binding:&FamilyOwnerBinding,config:Processo
   |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("immutable processor-family row missing")?;
  let stored=stored.context("processor owner row exceeds bound")?;ensure!(n==stored.len()as i64,"processor owner row size changed");
  ensure!(blake3::hash(&stored).to_hex().as_str()==digest,"processor owner binding corrupt");
- let owner:FamilyOwnerBinding=serde_json::from_slice(&stored)?;
- ensure!(owner==*binding&&digest==binding.digest()?,"processor-family belongs to different physical owner/config scope");
- let family=parse_family(&family)?;
- ensure!(family==config,"immutable processor family changed; no alternate processor pipeline");
- crate::external_config_edit::require_settled(conn)?;
- Ok(VerifiedProcessorFamily{binding:owner,family,created:false,registry:None})
+ Ok((serde_json::from_slice(&stored)?,digest,parse_family(&family)?))
+}
+/// Adds the repository format to a Restic row that holds the bare destination.
+/// Owner, folders, destination and family must match exactly. All or nothing.
+fn replace_restic_scope(conn:&mut Connection,old:&FamilyOwnerBinding,new:&FamilyOwnerBinding)->Result<()>{
+ let restic=ProcessorFamily::Restic;
+ let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+ load_bound_owner(&tx,old,restic,Some(restic))?;
+ let changed=tx.execute("UPDATE processor_family_binding SET owner=?1,owner_b3=?2 WHERE id=1 AND owner_b3=?3 AND family='restic'",
+  params![serde_json::to_vec(new)?,new.digest()?,old.digest()?])?;
+ ensure!(changed==1,"Restic registration changed meanwhile; retained");
+ load_bound_owner(&tx,new,restic,Some(restic))?;
+ tx.commit()?;Ok(())
+}
+/// True only for a row that is exactly this workspace with this destination,
+/// written before the repository format was part of the scope. Reads only;
+/// every other difference is left to the ordinary checks.
+pub(crate) fn restic_scope_lacks_format(registry:&crate::workspaces::Registry,profile:&str,root:&std::path::Path,state:&std::path::Path,
+ config:&crate::remote_store::Config)->Result<bool>{
+ let owner=registry.inspect_registered_family(profile,root,state,ProcessorFamily::Restic)?;
+ let old=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&ProcessorRouteSpec::restic_without_format(config)?)?;
+ let (stored,_,family)=inspect_owner_state(owner.workspace(),read_bound_owner)?;
+ owner.verify_current()?;
+ Ok(stored==old&&family==ProcessorFamily::Restic)
+}
+/// Moves such a row to the current scope, under the exclusive workspace lock.
+/// Only a repository that has proven the standard format can lead here.
+pub(crate) fn add_proven_format_to_restic_scope(registry:&crate::workspaces::Registry,profile:&str,root:&std::path::Path,state:&std::path::Path,
+ config:&crate::remote_store::Config,proof:&crate::restic::StandardFormatProof)->Result<()>{
+ proof.require(config)?;
+ let workspace=crate::model::Workspace::open(root,state)?;
+ let (old,new)=restic_scopes(registry,profile,&workspace,config)?;
+ replace_restic_scope(&mut open_authority(&workspace,false)?,&old,&new)?;
+ registry.registered_family_owner(profile,&workspace,ProcessorFamily::Restic)?.verify_current()?;Ok(())
+}
+fn restic_scopes(registry:&crate::workspaces::Registry,profile:&str,workspace:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<(FamilyOwnerBinding,FamilyOwnerBinding)>{
+ let owner=registry.registered_family_owner(profile,workspace,ProcessorFamily::Restic)?;
+ let bind=|spec:ProcessorRouteSpec|FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),workspace,&spec);
+ Ok((bind(ProcessorRouteSpec::restic_without_format(config)?)?,bind(ProcessorRouteSpec::config(config)?)?))
+}
+/// Puts a registration back into the state from before the format was recorded.
+#[cfg(test)]
+pub(crate) fn forget_restic_format(registry:&crate::workspaces::Registry,profile:&str,workspace:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<()>{
+ let (old,new)=restic_scopes(registry,profile,workspace,config)?;
+ replace_restic_scope(&mut open_authority(workspace,false)?,&new,&old)
 }
 
 /// Read-only startup qualification authorizes only acquiring the actual owner
@@ -341,12 +394,12 @@ fn inspect_registered_spec(owner:&crate::workspaces::RegisteredFamilyInspection<
 /// checked by its caller before and after this readonly SQLite snapshot.
 fn inspect_existing_bound_owner(workspace:&crate::model::Workspace,binding:&FamilyOwnerBinding,
  family:ProcessorFamily,registered:ProcessorFamily)->Result<VerifiedProcessorFamily>{
+ inspect_owner_state(workspace,|conn|load_bound_owner(conn,binding,family,Some(registered)))
+}
+fn inspect_owner_state<T>(workspace:&crate::model::Workspace,read:impl FnOnce(&Connection)->Result<T>)->Result<T>{
  let proof=crate::workspace_policy_state::owned_state_scope_supplier(&workspace.state)?;
  let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&workspace.state,p.as_ref())).transpose()?;
- let (_,verified)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&workspace.state,scope.as_ref(),|tx,_|{
-  load_bound_owner(tx,binding,family,Some(registered))
- })?;
- Ok(verified)
+ cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&workspace.state,scope.as_ref(),|tx,_|read(tx)).map(|(_,value)|value)
 }
 fn open_authority(workspace:&crate::model::Workspace,create:bool)->Result<Connection>{
  workspace.verify()?;
@@ -862,6 +915,26 @@ impl FileTreeFamilyScope{
   assert!(enroll_created_owner(&mut db,&fresh).is_err());
   let stored:Vec<u8>=db.query_row("SELECT owner FROM processor_family_binding WHERE id=1",[],|r|r.get(0))?;
   assert_eq!(stored,raw);let version:i64=db.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0))?;assert_eq!(version,1);Ok(())
+ }
+ #[test]fn restic_scope_moves_only_for_the_same_owner_destination_and_family()->Result<()>{
+  let scope=|name:&str|blake3::hash(name.as_bytes()).to_hex().to_string();
+  let bind=|owner:&str,destination:&str|FamilyOwnerBinding::from_verified_owner(owner,"root-native","state-native",&scope(destination));
+  let enrolled=|family|->Result<(tempfile::TempDir,Connection)>{
+   let dir=tempfile::tempdir()?;let mut c=cloudsync_workspace_state::open(dir.path())?;
+   enroll_created_owner(&mut c,&FreshProcessorEnrollment::from_fresh_owner(bind("owner","destination")?,family,Some(family))?)?;Ok((dir,c))
+  };
+  let row=|c:&Connection|->Result<(Vec<u8>,String,String)>{Ok(c.query_row("SELECT owner,owner_b3,family FROM processor_family_binding",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)};
+  let new=bind("owner","destination with format")?;
+  let (_dir,mut c)=enrolled(ProcessorFamily::Restic)?;let before=row(&c)?;
+  for other in [bind("other owner","destination")?,bind("owner","other destination")?]{
+   assert!(replace_restic_scope(&mut c,&other,&new).is_err());assert_eq!(row(&c)?,before);
+  }
+  replace_restic_scope(&mut c,&bind("owner","destination")?,&new)?;
+  load_bound_owner(&c,&new,ProcessorFamily::Restic,Some(ProcessorFamily::Restic))?;
+  let moved=row(&c)?;
+  assert!(replace_restic_scope(&mut c,&bind("owner","destination")?,&new).is_err());assert_eq!(row(&c)?,moved);
+  let (_dir,mut c)=enrolled(ProcessorFamily::CloudSync)?;let before=row(&c)?;
+  assert!(replace_restic_scope(&mut c,&bind("owner","destination")?,&new).is_err());assert_eq!(row(&c)?,before);Ok(())
  }
  #[test]fn actual_restic_family_reopen_only_native_password_and_no_cloudsync()->Result<()>{
   let dir=tempfile::tempdir()?;let mut c=cloudsync_workspace_state::open(dir.path())?;let b=owner("restic-owner")?;

@@ -162,15 +162,47 @@ pub(crate) fn require_restic_password(config:&Config,password:&str)->Result<()>{
     ensure!(!password.is_empty(),"native Restic repository password must not be empty");
     Ok(())
 }
+/// A repository that has proven the standard Restic format. Only
+/// `prove_standard_format` creates it.
+pub struct StandardFormatProof{destination:String}
+impl StandardFormatProof{
+    pub(crate) fn require(&self,config:&Config)->Result<()>{
+        ensure!(config.require_restic_repository_format()?==crate::remote_store::ResticRepositoryFormat::ResticSha256
+            &&config.destination_fingerprint()?==self.destination,"the format proof belongs to another repository");
+        Ok(())
+    }
+}
+/// Opens an existing repository with the standard engine, read-only and before
+/// any lock. Its authenticated configuration names every other format, and the
+/// engine refuses those, so success is the proof. Nothing is created.
+pub fn prove_standard_format(config:&Config,password:&str)->Result<StandardFormatProof>{
+    require_restic_password(config,password)?;
+    let proof=StandardFormatProof{destination:config.destination_fingerprint()?};
+    proof.require(config)?;
+    backup_identity_read(config,&config.open()?,password)?;
+    Ok(proof)
+}
 /// CLI workspace admission is distinct from authenticated standalone
 /// repository administration. The existing proof is read-only; a writer must
 /// re-prove the same registered owner and family with the exclusive Workspace.
 pub struct RegisteredWorkspaceRoute(crate::processor_family_gate::RegisteredWorkspaceRoute);
 impl RegisteredWorkspaceRoute{
     pub fn preflight(profile:&str,root:&Path,state:&Path,config:&Config,password:&str,cloud:bool,enroll:bool)->Result<Self>{
+        Self::preflight_in(crate::workspaces::Registry::user()?,profile,root,state,config,password,cloud,enroll)
+    }
+    fn preflight_in(registry:crate::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str,cloud:bool,enroll:bool)->Result<Self>{
         require_restic_password(config,password)?;
-        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight(
-            profile,root,state,"restic",cloud,crate::processor_family::ProcessorFamily::Restic,config,enroll)?))
+        if !enroll{Self::record_proven_format(&registry,profile,root,state,config,password)?;}
+        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_in(
+            registry,profile,root,state,"restic",cloud,crate::processor_family::ProcessorFamily::Restic,config,enroll)?))
+    }
+    /// A workspace registered before the repository format was recorded. The
+    /// repository has to prove it here, even if the configuration names it.
+    fn record_proven_format(registry:&crate::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<()>{
+        if !crate::processor_family_gate::restic_scope_lacks_format(registry,profile,root,state,config)?{return Ok(())}
+        let proof=prove_standard_format(config,password)
+            .context("this workspace was registered without a repository format, and the repository did not confirm the standard one; nothing was changed")?;
+        crate::processor_family_gate::add_proven_format_to_restic_scope(registry,profile,root,state,config,&proof)
     }
     pub(super) fn open(self,config:&Config,password:&str)->Result<Workspace>{
         Ok(self.open_verified(config,password)?.0)
@@ -183,8 +215,10 @@ impl RegisteredWorkspaceRoute{
     }
     pub fn preflight_mount_transition(profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<Self>{
         require_restic_password(config,password)?;
-        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_runtime_transition(
-            profile,root,state,"restic",crate::processor_family::ProcessorFamily::Restic,config,true)?))
+        let registry=crate::workspaces::Registry::user()?;
+        Self::record_proven_format(&registry,profile,root,state,config,password)?;
+        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_runtime_transition_in(
+            registry,profile,root,state,"restic",crate::processor_family::ProcessorFamily::Restic,config,true)?))
     }
     pub(super) fn open_mount_transition(self,config:&Config,password:&str)->Result<(Workspace,crate::processor_family_gate::VerifiedProcessorFamily,crate::processor_family_gate::RuntimeModeTransition)>{
         require_restic_password(config,password)?;
@@ -1590,6 +1624,69 @@ fn native_restic_init_compression_does_not_rewrite_attached_repository()->Result
     assert_eq!(attached.repository,info.repository);assert_eq!(attached.compression,Some(0));
     assert!(init(&config,pw).is_err());assert_eq!(fs::read(path.join("config"))?,original);
     Ok(())
+}
+
+#[cfg(test)]
+mod format_proof_tests{
+    use super::*;
+    use crate::{processor_family_gate as gate,workspaces::Registry};
+    const PASSWORD:&str="isolated-format-proof-fixture";
+    fn config(repository:&Path)->Result<Config>{
+        Ok(serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic",
+            "restic_repository_format":"restic_sha256","options":{"root":repository.to_str().context("fixture path")?}}))?)
+    }
+    fn private_repository(path:&Path)->Result<()>{
+        let mut native=config(path)?;native.restic_repository_format=Some(crate::remote_store::ResticRepositoryFormat::NativeBlake3);
+        init(&native,PASSWORD)
+    }
+    fn names(path:&Path)->Result<Vec<PathBuf>>{
+        let mut out=Vec::new();
+        for entry in fs::read_dir(path)?{let p=entry?.path();if p.is_dir(){out.extend(names(&p)?);}out.push(p);}
+        out.sort();Ok(out)
+    }
+    #[test]
+    fn only_the_repository_proves_the_standard_format()->Result<()>{
+        let d=tempfile::tempdir()?;let repository=d.path().join("standard");let standard=config(&repository)?;
+        init(&standard,PASSWORD)?;
+        let before=names(&repository)?;
+        prove_standard_format(&standard,PASSWORD)?.require(&standard)?;
+        assert!(prove_standard_format(&standard,"another password").is_err());
+        assert_eq!(names(&repository)?,before);
+        let private=d.path().join("private");private_repository(&private)?;
+        let empty=d.path().join("empty");fs::create_dir(&empty)?;
+        for path in [&private,&empty]{
+            let before=names(path)?;
+            assert!(prove_standard_format(&config(path)?,PASSWORD).is_err());
+            assert_eq!(names(path)?,before);
+        }
+        assert!(prove_standard_format(&standard,PASSWORD)?.require(&config(&private)?).is_err());Ok(())
+    }
+    #[test]
+    fn registration_without_format_continues_only_with_its_proven_repository()->Result<()>{
+        let d=tempfile::tempdir()?;let base=d.path().canonicalize()?;
+        let (root,state,repository)=(base.join("files"),base.join("index"),base.join("repository"));
+        fs::create_dir(&root)?;fs::write(root.join("a.txt"),b"kept")?;
+        let storage=config(&repository)?;init(&storage,PASSWORD)?;
+        let registry=Registry::owned_fixture(&d)?;
+        let route=|config:&Config,password:&str,enroll|RegisteredWorkspaceRoute::preflight_in(registry.clone(),"old",&root,&state,config,password,false,enroll);
+        let w=route(&storage,PASSWORD,true)?.open(&storage,PASSWORD)?;
+        gate::forget_restic_format(&registry,"old",&w,&storage)?;drop(w);
+        let lacks=||gate::restic_scope_lacks_format(&registry,"old",&root,&state,&storage);
+        assert!(lacks()?);
+        // Another password, repository or format leaves the registration as it is.
+        assert!(route(&storage,"another password",false).is_err());
+        let other=config(&base.join("other"))?;init(&other,PASSWORD)?;
+        assert!(route(&other,PASSWORD,false).is_err());
+        let kept=base.join("kept");fs::rename(&repository,&kept)?;private_repository(&repository)?;
+        assert!(route(&storage,PASSWORD,false).is_err());
+        assert!(lacks()?);
+        fs::rename(&repository,base.join("private"))?;fs::rename(&kept,&repository)?;
+        let w=route(&storage,PASSWORD,false)?.open(&storage,PASSWORD)?;
+        backup_workspace(&w,&storage,PASSWORD,"old")?;drop(w);
+        assert!(!lacks()?);
+        route(&storage,PASSWORD,false)?.open(&storage,PASSWORD)?;
+        assert!(route(&other,PASSWORD,false).is_err());Ok(())
+    }
 }
 
 #[cfg(all(test,feature="owned-restic-hash-fixture"))]

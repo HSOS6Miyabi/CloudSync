@@ -10813,6 +10813,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize&&!final.restic_compatible)
                     throw std::runtime_error("Explicit repository format is required for initialization");
+                if(final.processor_family==processor_family_ui::Family::Restic&&!final.restic_initialize&&!storage_format_field(json,L"restic_repository_format")&&
+                    final.fresh_compatibility_config&&enrollProcessorFamily&&wizard_fresh_compatibility_config(final.storage_config,final.processor_family)){
+                    // New workspace on an existing repository. The agent opens a repository without a recorded
+                    // format only after that repository has proven the standard one, so success is the proof.
+                    run_agent(L"--processor-family restic restic --storage "+quote(final.storage_config)+L" snapshots",final.restic_password,final.storage_config);
+                    json.Insert(L"restic_repository_format",StorageValue::CreateStringValue(L"restic_sha256"));
+                    compatibilitySeed=true;save=true;
+                }
                 if(final.processor_family==processor_family_ui::Family::CloudSync&&!final.cloudsync_existing){
                     if(final.cloudsync_encrypt){
                         if(final.cloudsync_password.empty())throw std::runtime_error("Content encryption password is required");
@@ -10830,7 +10838,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(save)save_storage_configuration(json,secrets,final.storage_config,false,compatibilitySeed);
                 if(compatibilitySeed){
                     auto readback=read_storage_json(fs::path(final.storage_config));
-                    auto field=final.restic_compatible?L"restic_repository_format":L"cloudsync_checksum_compatibility_seed";
+                    auto field=final.processor_family==processor_family_ui::Family::Restic?L"restic_repository_format":L"cloudsync_checksum_compatibility_seed";
                     if(storage_format_field(readback,field)!=storage_format_field(json,field))throw std::runtime_error("Compatibility seed readback differs");
                 }
                 if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize){

@@ -4,17 +4,23 @@ agent="$(realpath "$1")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export RESTIC_PASSWORD=cloudsync-interop-test-password
-mkdir -p "$tmp/source" "$tmp/rust-repo" "$tmp/go-repo"
+# The workspace registry and the Restic cache belong to this test alone.
+export HOME="$tmp/home" XDG_STATE_HOME="$tmp/home" XDG_CACHE_HOME="$tmp/home/cache"
+mkdir -p "$tmp/source" "$tmp/rust-repo" "$tmp/go-repo" "$tmp/home"
 printf 'first version' > "$tmp/source/sample"
-printf '{"backend":"local","processor_family":"restic","options":{"root":"%s"}}\n' "$tmp/rust-repo" > "$tmp/rust.json"
+printf '{"backend":"local","processor_family":"restic","restic_repository_format":"restic_sha256","options":{"root":"%s"}}\n' "$tmp/rust-repo" > "$tmp/rust.json"
+# Written before the format was recorded: the official repository has to prove it.
 printf '{"backend":"local","processor_family":"restic","options":{"root":"%s"}}\n' "$tmp/go-repo" > "$tmp/go.json"
+cp "$tmp/go.json" "$tmp/go.before"
 
-"$agent" restic --storage "$tmp/rust.json" init
-"$agent" restic --storage "$tmp/rust.json" backup --root "$tmp/source" --state "$tmp/state" --label interop
+"$agent" --processor-family restic restic --storage "$tmp/rust.json" init
+"$agent" --processor-family restic --enroll-processor-family --desktop-profile interop \
+  restic --storage "$tmp/rust.json" backup --root "$tmp/source" --state "$tmp/state" --label interop
 restic -r "$tmp/rust-repo" check --read-data
 restic -r "$tmp/rust-repo" dump latest /workspace/sample > "$tmp/restic-read"
 cmp "$tmp/restic-read" "$tmp/source/sample"
-"$agent" restic --storage "$tmp/rust.json" backup --root "$tmp/source" --state "$tmp/state" --label interop > "$tmp/unchanged"
+"$agent" --desktop-profile interop \
+  restic --storage "$tmp/rust.json" backup --root "$tmp/source" --state "$tmp/state" --label interop > "$tmp/unchanged"
 grep -Fx null "$tmp/unchanged"
 
 mkdir -p "$tmp/external/.cloudsync-work"
@@ -22,6 +28,10 @@ cp "$tmp/source/sample" "$tmp/external/sample"
 printf 'reserved directory entry' > "$tmp/external/.cloudsync-work/metadata"
 printf 'colon' > "$tmp/external/name:with-colon"
 printf 'backslash' > "$tmp/external/name\\with-backslash"
+if "$agent" restic --storage "$tmp/go.json" snapshots; then
+  echo 'a folder without a repository proved a format' >&2
+  exit 1
+fi
 restic -r "$tmp/go-repo" init --repository-version 2
 (cd "$tmp" && restic -r "$tmp/go-repo" backup external)
 "$agent" restic --storage "$tmp/go.json" check --read-data
@@ -52,4 +62,5 @@ cmp "$tmp/reserved" "$tmp/external/.cloudsync-work/metadata"
 cmp "$tmp/colon" "$tmp/external/name:with-colon"
 "$agent" restic --storage "$tmp/go.json" export --snapshot latest --path "${prefix}name\\with-backslash" --output "$tmp/backslash"
 cmp "$tmp/backslash" "$tmp/external/name\\with-backslash"
+cmp "$tmp/go.json" "$tmp/go.before"
 printf 'Restic bidirectional format compatibility verified\n'
