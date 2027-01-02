@@ -15,8 +15,12 @@ namespace fs=std::filesystem;
 struct Handle {HANDLE value=INVALID_HANDLE_VALUE;Handle()=default;~Handle(){if(value!=INVALID_HANDLE_VALUE&&value)CloseHandle(value);}Handle(Handle const&)=delete;Handle& operator=(Handle const&)=delete;};
 inline Handle result_handle,trace_handle;
 inline bool exact_args(std::vector<std::wstring> const& args){
-    constexpr std::wstring_view prefix=L"dot-first-use-test-review-only-";
-    if(args.size()!=3||args[0]!=L"--profile"||args[2]!=L"--first-use-local-test"||!args[1].starts_with(prefix)||args[1].size()!=prefix.size()+32)return false;
+    if(args.size()!=3||args[0]!=L"--profile")return false;
+    std::wstring_view prefix;
+    if(args[2]==L"--first-use-local-test")prefix=L"dot-first-use-test-review-only-";
+    else if(args[2]==L"--first-use-restic-legacy-final-test")prefix=L"dot-first-use-test-restic-legacy-";
+    else return false;
+    if(!args[1].starts_with(prefix)||args[1].size()!=prefix.size()+32)return false;
     return std::all_of(args[1].begin()+prefix.size(),args[1].end(),[](wchar_t c){return(c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f');});
 }
 inline bool verified_principal(){
