@@ -2332,6 +2332,8 @@ mod windows_cloud {
         let mock = MockWps::start();
         let [pinned, unused, edited, open] = ["pinned.bin", "unused.bin", "edited.bin", "open.bin"]
             .map(|name| mock.add_file(0, name, &data(7, 300_000)));
+        let folder = mock.add_folder(0, "folder");
+        for name in ["also open.bin", "beside.bin"] { mock.add_file(folder, name, &data(7, 300_000)); }
         let temp = tempfile::tempdir().unwrap();
         let family = cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, _) = upload_root(&temp);
@@ -2352,20 +2354,23 @@ mod windows_cloud {
         assert_eq!(fs::read(team.join("pinned.bin")).unwrap(), newer);
         assert_ne!(fs::metadata(team.join("pinned.bin")).unwrap().file_attributes() & PINNED, 0);
 
-        // The cloud deletes three files; only the unused one may go.
+        // The cloud deletes three files and a folder. What is open waits with
+        // the folder around it. Everything else goes in the same pass.
         fs::write(team.join("edited.bin"), b"my edit").unwrap();
         // Downloaded first: what was never here cannot be read after the deletion.
         assert_eq!(fs::read(team.join("open.bin")).unwrap(), data(7, 300_000));
-        let reader = fs::File::open(team.join("open.bin")).unwrap();
-        for id in [unused, edited, open] { mock.fixture_delete(id); }
+        assert_eq!(fs::read(team.join("folder/also open.bin")).unwrap(), data(7, 300_000));
+        let readers = ["open.bin", "folder/also open.bin"].map(|name| fs::File::open(team.join(name)).unwrap());
+        for id in [unused, edited, open, folder] { mock.fixture_delete(id); }
         let refused = format!("{:#}", sync.sync(true).expect_err("an open file cannot follow the cloud yet"));
         assert!(refused.contains("open.bin") && refused.contains("0x80070020"), "{refused}");
+        assert!(!team.join("unused.bin").exists() && !team.join("folder/beside.bin").exists());
+        assert_eq!(fs::read(team.join("folder/also open.bin")).unwrap(), data(7, 300_000));
         assert_eq!(fs::read(team.join("edited.bin")).unwrap(), b"my edit");
         assert_eq!(fs::read(team.join("open.bin")).unwrap(), data(7, 300_000));
-        drop(reader);
+        drop(readers);
         sync.sync(true).unwrap();
-        assert!(!team.join("unused.bin").exists());
-        assert!(!team.join("open.bin").exists(), "a file that is no longer open must follow the cloud");
+        assert!(!team.join("open.bin").exists() && !team.join("folder").exists(), "what is no longer open must follow the cloud");
         assert_eq!(fs::read(team.join("edited.bin")).unwrap(), b"my edit");
         sync.detach().unwrap();
     }

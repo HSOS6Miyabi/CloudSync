@@ -7867,6 +7867,7 @@ impl WpsSync {
         }
         let mut failed: Option<anyhow::Error> = None;
         let mut first_deferred:Option<anyhow::Error>=scan_error;
+        let mut waiting:BTreeSet<String>=BTreeSet::new();
         let mut isolated_file_errors = 0usize;
         const MAX_ISOLATED_FILE_ERRORS: usize = 64;
         // File transport is independent. Namespace, reviewed decisions and
@@ -7908,7 +7909,11 @@ impl WpsSync {
             // A file-scoped upload error must not starve the
             // independent file transfers in this plan. Stop destructive or
             // topology-changing work until the next full snapshot.
-            if (failed.is_some()||first_deferred.is_some()) && !matches!(action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}) {
+            // A file in use here does not hold back what the cloud has deleted elsewhere.
+            let local_removal=matches!(action,Action::DeleteLocalFile{..}|Action::DeleteLocalPlaceholder{..}|Action::DeleteLocalDir{..});
+            let blocked=if local_removal&&complete_scan{failed.is_some()||scan_hold_intersects(&waiting,action.path())}
+                else{failed.is_some()||first_deferred.is_some()};
+            if blocked && !matches!(action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}) {
                 continue;
             }
             ensure!(!recycle.retain_baseline(action.path()),"WPS recycle shield rejected stale planned action");
@@ -7987,12 +7992,14 @@ impl WpsSync {
                 if error.downcast_ref::<cloudsync_base::upload_source::UploadSourceError>().is_some_and(|e|matches!(e,cloudsync_base::upload_source::UploadSourceError::Busy)){
                     cloudsync_base::upload_source::mark_waiting(&target);
                 }
+                waiting.insert(action_path.clone());
                 if first_deferred.is_none(){first_deferred=Some(error.context(format!("WPS source upload deferred: {action_path}")));}
                 continue;
             }
             if result.as_ref().err().is_some_and(|e|e.is::<cloudsync_workspace_state::transfer_intent::PendingTransferOverlap>()){
                 explorer.finish(&target,false,None);
                 report.retry_paths.insert(action_path.clone());report.protect_ancestors(&action_path);
+                waiting.insert(action_path.clone());
                 if first_deferred.is_none(){first_deferred=result.err().map(|e|e.context(format!("WPS durable target pending: {action_path}")));}
                 continue;
             }
@@ -8088,6 +8095,12 @@ impl WpsSync {
                         super::explorer_progress::action_failure_feedback(&self.db,&target,
                             failure_witness.as_ref(),planned_file_key.as_deref(),
                             held_upload || is_permanent);
+                    }
+                    if local_removal && is_open_elsewhere(&error) {
+                        report.retry_paths.insert(action_path.clone());report.protect_ancestors(&action_path);
+                        in_use.get_or_insert(error.context(format!("WPS sync action {label} waits until no other program uses the file")));
+                        waiting.insert(action_path);
+                        continue;
                     }
                     let file_failure=unchanged_upload_path.is_some() && self.seed_only_scope.is_none()
                         && (held_upload || wps365_sdk::client::is_unpublished_upload_error(&error))
@@ -8682,6 +8695,14 @@ impl std::fmt::Display for OwnUploadKept{
     }
 }
 impl std::error::Error for OwnUploadKept{}
+
+/// Sharing or lock violation, from a file call or from Cloud Filter.
+fn is_open_elsewhere(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| match cause.downcast_ref::<std::io::Error>() {
+        Some(io) => cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)),
+        None => { let text = cause.to_string(); text.contains("0x80070020") || text.contains("0x80070021") }
+    })
+}
 
 fn is_transient_local_race(error: &anyhow::Error) -> bool {
     for cause in error.chain() {
