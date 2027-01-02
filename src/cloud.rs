@@ -60,6 +60,7 @@ impl Provider{
     pub fn start(_: &Path,_:String,_:String)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn start_with_pause_hydration(_: &Path,_:String,_:String,_:bool)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn start_with_options(_: &Path,_:String,_:String,_:bool,_:bool)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
+    pub fn start_with_connection_security(_: &Path,_:String,_:String,_:bool,_:bool,_:crate::storage_config::ConnectionSecurity)->Result<Self>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn set_pause_hydration_reject(&self,_:bool)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
     pub fn install(&self,_:&Path,_:&str,_:&Entry,_:&Entry)->Result<bool>{Ok(false)}
     pub fn mark(&self,_:&Path,_:&str,_:&Entry)->Result<()>{Ok(())}
@@ -79,6 +80,8 @@ pub fn ensure_plain_tree(_: &Path)->Result<()>{anyhow::bail!("Cloud Filter requi
 pub fn unregister(_: &Path)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
 #[cfg(not(windows))]
 pub fn detach(_: &Path,_:Option<String>,_:Option<String>)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
+#[cfg(not(windows))]
+pub fn detach_with_security(_: &Path,_:Option<String>,_:Option<String>,_:crate::storage_config::ConnectionSecurity)->Result<()>{anyhow::bail!("Cloud Filter requires Windows")}
 
 #[cfg(not(windows))]
 pub fn check_agent_idle()->Result<()>{anyhow::bail!("Windows installer maintenance requires Windows")}

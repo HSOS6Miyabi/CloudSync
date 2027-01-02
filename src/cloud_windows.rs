@@ -5,7 +5,8 @@ use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path,sync::Arc, time::{Duration,UNIX_EPOCH}};
 use reqwest::Client;
-use cloudsync_transfer_io::http::RequestIo;
+use crate::storage_config::ConnectionSecurity;
+use cloudsync_transfer_io::http_security::reqwest12_builder;
 #[path="cloud_scope_feedback.rs"]
 mod scope_feedback;
 #[path="cloud_cache_progress.rs"]
@@ -808,7 +809,7 @@ pub fn wps_placeholder_at(p:&Path,name:&str)->Result<Option<WpsIdentity>>{
     let clean=d.size==id.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path);
     Ok(clean.then_some(id))
 }
-struct Network{root:std::path::PathBuf,endpoint:String,token:String,http:Client}
+struct Network{root:std::path::PathBuf,endpoint:String,token:String,http:Client,security:ConnectionSecurity}
 // Traversal-only paths are structural ancestors, not candidates for the
 // file-availability actions. Keep the legacy Include/Exclude behavior.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -1135,9 +1136,12 @@ impl Provider{
         Self::start_with_options(root,endpoint,token,reject_initial,false)
     }
     pub fn start_with_options(root:&Path,endpoint:String,token:String,reject_initial:bool,joint_schema:bool)->Result<Self>{
+        Self::start_with_connection_security(root,endpoint,token,reject_initial,joint_schema,ConnectionSecurity::default())
+    }
+    pub fn start_with_connection_security(root:&Path,endpoint:String,token:String,reject_initial:bool,joint_schema:bool,security:ConnectionSecurity)->Result<Self>{
         validate_cloud_volume(root).context("CF provider stage: native volume")?;
         expose_placeholders().context("CF provider stage: native expose placeholders")?;
-        let mut net=Box::new(Network{root:root.to_path_buf(),endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
+        let mut net=Box::new(Network{root:root.to_path_buf(),endpoint,token,http:reqwest12_builder(security).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).build()?,security});
         let mut ptr=std::ptr::null_mut();
         connection_checkpoint("owner");
         let (machine_witness,was_owned)=arm_machine_witness(root)?;
@@ -1512,6 +1516,9 @@ pub fn prepare_uninstall()->Result<()>{
     Ok(())
 }
 pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<()>{
+    detach_with_security(root,endpoint,token,ConnectionSecurity::default())
+}
+pub fn detach_with_security(root:&Path,endpoint:Option<String>,token:Option<String>,security:ConnectionSecurity)->Result<()>{
     expose_placeholders()?;
     let root=root.canonicalize()?;
     if !owned_root(&root)?{
@@ -1525,7 +1532,7 @@ pub fn detach(root:&Path,endpoint:Option<String>,token:Option<String>)->Result<(
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let u=reqwest::Url::parse(&endpoint)?;
         ensure!(matches!(u.scheme(),"http"|"https")&&u.host().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none(),"invalid endpoint");
-        Some(Provider::start(&root,endpoint.trim_end_matches('/').into(),token)?)
+        Some(Provider::start_with_connection_security(&root,endpoint.trim_end_matches('/').into(),token,false,false,security)?)
     }else{None};
     if let Some(provider)=provider.as_mut(){
         hydrate_tree(&root)?;
@@ -1565,7 +1572,8 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         let _directory_reads:Vec<_>=ancestors.iter().filter_map(|path|
             crate::platform::NativeDirectoryRead::begin(path)).collect();
         hydration::run(request,start,len,|progress|{
-            let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]).send_io()?.error_for_status()?.json()?;
+            let request=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]);
+            let m:Manifest=crate::client::native_http_read(&net.http,request,net.security)?.error_for_status()?.json()?;
             ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");
             let workers=crate::transfer::threads_for(total);
             let first=m.chunks.partition_point(|c|c.offset+c.len as u64<=start);
@@ -1574,7 +1582,8 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
             for window in m.chunks[first..last].chunks(workers){
                 crate::transfer::parallel(window.len(),workers,|index|{
                     let c=&window[index];
-                    let response=net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("object_id",id.entry.object_id.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send_io()?.error_for_status()?;
+                    let request=net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("object_id",id.entry.object_id.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]);
+                    let response=crate::client::native_http_read(&net.http,request,net.security)?.error_for_status()?;
                     let bytes=crate::client::bounded_chunk(response,c)?;
                     let a=start.max(c.offset);let z=end.min(c.offset+c.len as u64);
                     out.lock().map_err(|_|anyhow::anyhow!("hydration buffer unavailable"))?[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);

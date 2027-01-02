@@ -4,6 +4,44 @@ compile_error!("CloudSync x64 requires AVX2. Build from the workspace without ov
 
 use anyhow::{ensure,Context,Result};
 use clap::{Parser,Subcommand};
+use cloudsync_transfer_io::connection_security::ConnectionSecurity;
+
+#[derive(clap::Args,Clone,Copy,Debug)]
+struct NativeConnectionSecurityArgs{
+    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().ignore_tls_certificate_errors)]
+    ignore_tls_certificate_errors:bool,
+    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().follow_redirects)]
+    follow_redirects:bool,
+    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().allow_cross_domain_redirects)]
+    allow_cross_domain_redirects:bool,
+    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().allow_credential_forwarding)]
+    allow_credential_forwarding:bool,
+}
+impl From<NativeConnectionSecurityArgs> for ConnectionSecurity{
+    fn from(args:NativeConnectionSecurityArgs)->Self{
+        Self{ignore_tls_certificate_errors:args.ignore_tls_certificate_errors,follow_redirects:args.follow_redirects,
+            allow_cross_domain_redirects:args.allow_cross_domain_redirects,allow_credential_forwarding:args.allow_credential_forwarding}
+    }
+}
+#[cfg(test)]
+#[test]
+fn native_client_and_detach_connection_security_cli_choices(){
+ on_cli_stack(||{
+    let default=ConnectionSecurity::default();
+    let args=Args::try_parse_from(["cloudsync","client","--root","dummy-root","--state","dummy-state","--server","https://fixture.invalid"]).unwrap();
+    let Command::Client{connection_security,..}=args.command else{panic!("client expected")};
+    assert_eq!(ConnectionSecurity::from(connection_security),default);
+    let args=Args::try_parse_from(["cloudsync","client","--root","dummy-root","--state","dummy-state","--server","https://fixture.invalid",
+        "--ignore-tls-certificate-errors=true","--follow-redirects=false","--allow-cross-domain-redirects=true","--allow-credential-forwarding=true"]).unwrap();
+    let Command::Client{connection_security,..}=args.command else{panic!("client expected")};
+    let explicit=ConnectionSecurity{ignore_tls_certificate_errors:true,follow_redirects:false,allow_cross_domain_redirects:true,allow_credential_forwarding:true};
+    assert_eq!(ConnectionSecurity::from(connection_security),explicit);
+    let args=Args::try_parse_from(["cloudsync","detach","--root","dummy-root","--state","dummy-state","--server","https://fixture.invalid",
+        "--ignore-tls-certificate-errors=true","--follow-redirects=false","--allow-cross-domain-redirects=true","--allow-credential-forwarding=true"]).unwrap();
+    let Command::Detach{connection_security,..}=args.command else{panic!("detach expected")};
+    assert_eq!(ConnectionSecurity::from(connection_security),explicit);
+ });
+}
 use cloudsync::{client::Client,server::Server,listener::{ListenOptions,parse_mode},processor_family::ProcessorFamily};
 use std::{path::PathBuf,time::Duration};
 #[derive(Parser)]
@@ -194,7 +232,7 @@ enum Command{
     #[cfg(windows)]
     WorkspaceFinishRetiredKeepLocal{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf},
     /// Restore CloudSync placeholders to ordinary files and remove the sync root.
-    Detach{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String},
+    Detach{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[command(flatten)]connection_security:NativeConnectionSecurityArgs},
     /// Begin a new history after restoring server files; stop the server first.
     RecoverHistory{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf},
     Server{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]listen:Option<String>,#[arg(long)]unix_socket:Option<PathBuf>,#[arg(long)]pipe:Option<String>,#[arg(long,default_value="0660",value_parser=parse_mode)]socket_mode:u32,#[arg(long,default_value_t=5)]interval:u64,
@@ -289,7 +327,7 @@ enum Command{
         /// Exit after the first client disconnects (tests); the desktop uses reconnect mode.
         #[arg(long)]once:bool,
     },
-    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy,#[arg(long,hide=true)]desktop_advisory_v2_pipe_handle:Option<usize>,#[arg(long,hide=true)]desktop_advisory_v2_generation:Option<String>,#[arg(long,hide=true)]desktop_advisory_v2_iocp:bool},
+    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy,#[arg(long,hide=true)]desktop_advisory_v2_pipe_handle:Option<usize>,#[arg(long,hide=true)]desktop_advisory_v2_generation:Option<String>,#[arg(long,hide=true)]desktop_advisory_v2_iocp:bool,#[command(flatten)]connection_security:NativeConnectionSecurityArgs},
 }
 
 #[derive(Subcommand)]
@@ -1005,7 +1043,7 @@ fn preflight_native_workspace(a:&Args)->Result<Option<NativeWorkspaceRoute>>{
             };
             Ok(Some(NativeWorkspaceRoute::Client(route)))
         }
-        Command::Detach{root,state,server}=>{
+        Command::Detach{root,state,server,..}=>{
             ensure!(!a.enroll_processor_family,"Native detach cannot enroll");
             let profile=profile()?;
             if let Some(token)=a.token.as_deref(){Client::validate_connection_options(server,token)?;}
@@ -2030,9 +2068,9 @@ fn run()->Result<()>{
             cloudsync::workspaces::Registry::user()?.prepare_uninstall()?;
             cloudsync::cloud::prepare_uninstall()
         },
-        Command::Detach{server,..}=>{
+        Command::Detach{server,connection_security,..}=>{
             let Some(NativeWorkspaceRoute::Detach(route,transition))=native_workspace_route else{anyhow::bail!("Native detach family route unavailable")};
-            Client::detach_registered(route,server,a.token,transition)?;
+            Client::detach_registered_with_security(route,server,a.token,transition,connection_security.into())?;
             cloudsync::sync_protocol::emit_detach_ok();Ok(())
         },
         Command::RecoverHistory{root,state}=>{
@@ -2485,14 +2523,15 @@ fn run()->Result<()>{
         Command::StorageUsage(args)=>cloudsync::vfs_mount::run_storage_usage_with_token(args,a.token),
         Command::IpcServer{pipe,once}=>cloudsync::desktop_ipc::run_server(&pipe,once),
         Command::Serve(args)=>cloudsync::serve::run(args),
-  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,..}=>{
+  Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,connection_security,..}=>{
+            let security:ConnectionSecurity=connection_security.into();
             let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
             let Some(NativeWorkspaceRoute::Client(route))=native_workspace_route else{anyhow::bail!("Native client family route unavailable")};
             let mut first=Some(route);
             let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered Native client profile required"))?;
             let mut c=if a.transition_cloud_mode{
                 let route=first.take().ok_or_else(||anyhow::anyhow!("Native cloud transition route unavailable"))?;
-                Client::open_registered_cloud_mode_transition(route,server.clone(),token.clone(),cloud_files,pause_hydration)?
+                Client::open_registered_cloud_mode_transition_with_security(route,server.clone(),token.clone(),cloud_files,pause_hydration,security)?
             }else{cloudsync::sync_autorepair::open_with_repair_retry(
                 "native",
                 Some(&state),
@@ -2506,7 +2545,7 @@ fn run()->Result<()>{
                             cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight_native_client(profile,&root,&state,&server,cloud_files,false)?
                         }
                     };
-                    Client::open_registered(route,server.clone(),token.clone(),cloud_files,pause_hydration)
+                    Client::open_registered_with_security(route,server.clone(),token.clone(),cloud_files,pause_hydration,security)
                 },
                 |kind,_err,_attempt|!a.enroll_processor_family&&matches!(
                     kind,

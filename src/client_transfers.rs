@@ -45,6 +45,7 @@ impl Drop for FinishDisplay {
 }
 struct Link<'a> {
     http: &'a Http,
+    security: ConnectionSecurity,
     endpoint: &'a str,
     token: &'a str,
     parallelism: usize,
@@ -102,7 +103,7 @@ impl Link<'_> {
                         } else {
                             req.body(b)
                         };
-                        res.send_io()?.error_for_status()?;
+                        native_http_once(res)?.error_for_status()?;
                         client_native_progress::acknowledge(progress, &ledger, i);
                         if let Some(cb) = cloud_batch {
                             cb.advance_file(source, c.len as u64, true);
@@ -136,13 +137,14 @@ impl Link<'_> {
                 let http = self.http;
                 let url = format!("{}/v1/chunk", self.endpoint);
                 let token = self.token;
+                let security = self.security;
                 let completed = transfer::parallel_until(
                     missing.len(),
                     self.parallelism.min(transfer::threads_for(mf.size)),
                     || interrupt.is_some_and(|f| f()),
                     |n| {
                         let c = &mf.chunks[missing[n]];
-                        let response = http
+                        let request = http
                             .get(&url)
                             .bearer_auth(token)
                             .header("x-cloudsync-accept-encoding", "zstd")
@@ -152,9 +154,8 @@ impl Link<'_> {
                                 ("offset", c.offset.to_string()),
                                 ("len", c.len.to_string()),
                                 ("chunk_hash", c.hash.clone()),
-                            ])
-                            .send_io()?
-                            .error_for_status()?;
+                            ]);
+                        let response = native_http_read(http, request, security)?.error_for_status()?;
                         let b = bounded_chunk(response, c)?;
                         // Positional writes on the already checked object.
                         use std::io::Write;
@@ -182,6 +183,7 @@ impl Client {
     fn link(&self) -> Link<'_> {
         Link {
             http: &self.http,
+            security: self.security,
             endpoint: &self.endpoint,
             token: &self.token,
             parallelism: self.parallelism,

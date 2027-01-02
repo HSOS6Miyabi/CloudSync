@@ -3,6 +3,105 @@ use anyhow::{ensure,Context,Result};
 use crate::transfer::explorer::{display as display_transfer, DisplayPhase};
 use reqwest::Client as Http;
 use cloudsync_transfer_io::http::{Response, RequestIo};
+use cloudsync_transfer_io::http_security::{reqwest12_builder,send_read12};
+use crate::storage_config::ConnectionSecurity;
+
+// The native wire's generic reads may follow explicitly qualified redirects;
+// mutations must be sent once, and a 3xx/upgrade is never an acknowledgement.
+fn native_terminal_response(response:Response)->Result<Response>{
+    let status=response.status();
+    ensure!(status.is_success()||status.is_client_error()||status.is_server_error(),
+        "Native server response did not reach a terminal request status");
+    Ok(response)
+}
+pub(crate) fn native_http_read(http:&Http,request:reqwest::RequestBuilder,security:ConnectionSecurity)->Result<Response>{
+    let response=cloudsync_transfer_io::wait(send_read12(http,request.build()?,security,&[]))?;
+    native_terminal_response(response.into())
+}
+fn native_http_once(request:reqwest::RequestBuilder)->Result<Response>{
+    native_terminal_response(request.send_io()?)
+}
+
+#[cfg(test)]
+#[test]
+fn native_http_policy_preserves_anonymous_reads_and_never_replays_mutations()->Result<()>{
+    use std::{io::{Read,Write},net::TcpListener,thread,time::Instant};
+    fn fixture(responses:Vec<String>)->Result<(String,thread::JoinHandle<Vec<String>>)>{
+        let listener=TcpListener::bind(("127.0.0.1",0))?;
+        listener.set_nonblocking(true)?;
+        let url=format!("http://{}",listener.local_addr()?);
+        let join=thread::spawn(move||{
+            let mut captured=Vec::new();
+            for response in responses{
+                let deadline=Instant::now()+Duration::from_secs(5);
+                let mut socket=loop{
+                    match listener.accept(){
+                        Ok((s,_))=>break s,
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&Instant::now()<deadline=>thread::sleep(Duration::from_millis(5)),
+                        Err(e)=>panic!("owned Native fixture accept: {e}"),
+                    }
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut buf=Vec::new();
+                let mut byte=[0;1];
+                while !buf.ends_with(b"\r\n\r\n"){
+                    socket.read_exact(&mut byte).unwrap();
+                    buf.push(byte[0]);assert!(buf.len()<16384);
+                }
+                let header=String::from_utf8(buf).unwrap();
+                let len=header.lines().filter_map(|line|line.split_once(':')).find_map(|(k,v)|
+                    k.eq_ignore_ascii_case("content-length").then(||v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                assert!(len<=4096);
+                socket.read_exact(&mut vec![0;len]).unwrap();
+                captured.push(header);
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+            captured
+        });
+        Ok((url,join))
+    }
+    fn redirect(location:&str)->String{format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")}
+    fn okay()->String{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into()}
+    fn auth(header:&str)->bool{header.lines().any(|line|line.split_once(':').is_some_and(|(k,v)|k.eq_ignore_ascii_case("authorization")&&v.trim()=="Bearer dummy-native-token"))}
+    let default=ConnectionSecurity::default();
+    for forward in [false,true]{
+        let policy=ConnectionSecurity{allow_credential_forwarding:forward,..default};
+        let client=reqwest12_builder(policy).no_proxy().timeout(Duration::from_secs(5)).build()?;
+        let (url,join)=fixture(vec![redirect("/next"),okay()])?;
+        let response=native_http_read(&client,client.get(format!("{url}/snapshot")).bearer_auth("dummy-native-token"),policy)?;
+        assert_eq!(response.status(),reqwest::StatusCode::OK);
+        let logs=join.join().unwrap();
+        assert!(auth(&logs[0]));assert_eq!(auth(&logs[1]),forward);
+    }
+    let disabled=ConnectionSecurity{follow_redirects:false,..default};
+    let client=reqwest12_builder(disabled).no_proxy().timeout(Duration::from_secs(5)).build()?;
+    let (url,join)=fixture(vec![redirect("/not-followed")])?;
+    assert!(native_http_read(&client,client.get(format!("{url}/snapshot")).bearer_auth("dummy-native-token"),disabled).is_err());
+    assert_eq!(join.join().unwrap().len(),1);
+
+    let not_admitted=TcpListener::bind(("127.0.0.1",0))?;
+    not_admitted.set_nonblocking(true)?;
+    let (url,join)=fixture(vec![redirect(&format!("http://{}/external",not_admitted.local_addr()?))])?;
+    let client=reqwest12_builder(default).no_proxy().timeout(Duration::from_secs(5)).build()?;
+    assert!(native_http_read(&client,client.get(format!("{url}/snapshot")).bearer_auth("dummy-native-token"),default).is_err());
+    assert_eq!(join.join().unwrap().len(),1);
+    assert!(not_admitted.accept().is_err());
+    let (target,target_join)=fixture(vec![okay()])?;
+    let (url,join)=fixture(vec![redirect(&format!("{target}/external"))])?;
+    let allowed=ConnectionSecurity{allow_cross_domain_redirects:true,..default};
+    let client=reqwest12_builder(allowed).no_proxy().timeout(Duration::from_secs(5)).build()?;
+    assert!(native_http_read(&client,client.get(format!("{url}/snapshot")).bearer_auth("dummy-native-token"),allowed)?.status().is_success());
+    assert!(auth(&join.join().unwrap()[0]));
+    assert!(!auth(&target_join.join().unwrap()[0]));
+
+    let all=ConnectionSecurity{ignore_tls_certificate_errors:true,follow_redirects:true,allow_cross_domain_redirects:true,allow_credential_forwarding:true};
+    let client=reqwest12_builder(all).no_proxy().timeout(Duration::from_secs(5)).build()?;
+    let (url,join)=fixture(vec![redirect("/must-not-replay")])?;
+    assert!(native_http_once(client.post(format!("{url}/commit")).bearer_auth("dummy-native-token").body("dummy-commit")).is_err());
+    let logs=join.join().unwrap();
+    assert_eq!(logs.len(),1);assert!(logs[0].starts_with("POST /commit "));
+    Ok(())
+}
 use serde::de::DeserializeOwned;
 use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},path::{Path,PathBuf},time::Duration};
 
@@ -636,6 +735,7 @@ pub struct Client{
     registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,
     pub db:Index,
     http:Http,
+    security:ConnectionSecurity,
     endpoint:String,
     token:String,
     id:String,
@@ -694,31 +794,40 @@ impl Client{
         Ok(())
     }
     pub fn open_with_pause_hydration(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_with_pause_hydration_and_security(root,state,endpoint,token,cloud,pause_hydration,ConnectionSecurity::default())
+    }
+    pub fn open_with_pause_hydration_and_security(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         Self::validate_connection_options(&endpoint,&token)?;
-        Self::open_with_owned_workspace(Workspace::open(root,state)?,endpoint,token,cloud,pause_hydration)
+        Self::open_with_owned_workspace(Workspace::open(root,state)?,endpoint,token,cloud,pause_hydration,security)
     }
     /// Qualified production startup retains the actual family owner and exact
     /// canonical transport route. The bearer token is never part of its seal.
     pub fn open_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_registered_with_security(route,endpoint,token,cloud,pause_hydration,ConnectionSecurity::default())
+    }
+    pub fn open_registered_with_security(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         Self::validate_connection_options(&endpoint,&token)?;
         let (w,verified)=route.open_native_client(&endpoint)?;
         verified.verify_native_client_workspace(&w,&endpoint)?;
         // The protocol/index endpoint must be the same canonical address
         // verified by the family route. Preserve the server's base subpath.
         let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
-        let mut c=Self::open_with_owned_workspace(w,endpoint,token,cloud,pause_hydration)?;
+        let mut c=Self::open_with_owned_workspace(w,endpoint,token,cloud,pause_hydration,security)?;
         c.registered_family=Some(verified);Ok(c)
     }
     /// Explicit existing Native online-only mode change, never an automatic
     /// reconnect. Keep the exact exclusive owner through provider transition,
     /// final physical readback and the registry CAS.
     pub fn open_registered_cloud_mode_transition(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,target_cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_registered_cloud_mode_transition_with_security(route,endpoint,token,target_cloud,pause_hydration,ConnectionSecurity::default())
+    }
+    pub fn open_registered_cloud_mode_transition_with_security(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:String,target_cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         Self::validate_connection_options(&endpoint,&token)?;
         let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
         let (w,verified,transition)=route.open_native_client_for_runtime_transition(&endpoint,target_cloud)?;
         verified.verify_native_client_workspace(&w,&endpoint)?;
         if target_cloud{
-            let mut client=Self::open_with_owned_workspace(w,endpoint.clone(),token,true,pause_hydration)?;
+            let mut client=Self::open_with_owned_workspace(w,endpoint.clone(),token,true,pause_hydration,security)?;
             ensure!(client.cloud.is_some(),"Native cloud provider attachment unavailable");
             transition.commit_native_client(&client.w,&verified,&endpoint)?;
             client.registered_family=Some(verified);Ok(client)
@@ -726,9 +835,9 @@ impl Client{
             // Hydration/reversion remains under the same held Workspace.
             // The existing cloud operation refuses dehydrated data if it
             // cannot actually fetch it. CAS only after positive plain readback.
-            crate::cloud::detach(&w.root,Some(endpoint.clone()),Some(token.clone()))?;
+            crate::cloud::detach_with_security(&w.root,Some(endpoint.clone()),Some(token.clone()),security)?;
             transition.commit_native_client(&w,&verified,&endpoint)?;
-            let mut c=Self::open_with_owned_workspace(w,endpoint,token,false,pause_hydration)?;
+            let mut c=Self::open_with_owned_workspace(w,endpoint,token,false,pause_hydration,security)?;
             c.registered_family=Some(verified);Ok(c)
         }
     }
@@ -736,12 +845,15 @@ impl Client{
     /// for local-only reversion. Existing plain mode is idempotent; cloud
     /// mode requires same-owner transition and real absence before CAS.
     pub fn detach_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:Option<String>,transition_needed:bool)->Result<()>{
+        Self::detach_registered_with_security(route,endpoint,token,transition_needed,ConnectionSecurity::default())
+    }
+    pub fn detach_registered_with_security(route:crate::processor_family_gate::RegisteredWorkspaceRoute,endpoint:String,token:Option<String>,transition_needed:bool,security:ConnectionSecurity)->Result<()>{
         let endpoint=reqwest::Url::parse(&endpoint)?.as_str().trim_end_matches('/').to_string();
         if let Some(token)=token.as_deref(){Self::validate_connection_options(&endpoint,token)?;}
         if transition_needed{
             let (w,verified,transition)=route.open_native_client_for_runtime_transition(&endpoint,false)?;
             verified.verify_native_client_workspace(&w,&endpoint)?;
-            crate::cloud::detach(&w.root,token.as_ref().map(|_|endpoint.clone()),token)?;
+            crate::cloud::detach_with_security(&w.root,token.as_ref().map(|_|endpoint.clone()),token,security)?;
             transition.commit_native_client(&w,&verified,&endpoint)?;
         }else{
             let (w,verified)=route.open_native_client(&endpoint)?;
@@ -751,7 +863,7 @@ impl Client{
         }
         Ok(())
     }
-    fn open_with_owned_workspace(w:Workspace,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    fn open_with_owned_workspace(w:Workspace,endpoint:String,token:String,cloud:bool,pause_hydration:crate::pause_hydration::Policy,security:ConnectionSecurity)->Result<Self>{
         w.require_exclusive_owner()?;w.verify()?;
         Self::validate_connection_options(&endpoint,&token)?;
         let endpoint=endpoint.trim_end_matches('/').to_string();
@@ -765,7 +877,7 @@ impl Client{
         let want_joint=false;
         let provider=if cloud{
             let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
-            Some(Provider::start_with_options(&w.root,endpoint.clone(),token.clone(),initial,want_joint)?)
+            Some(Provider::start_with_connection_security(&w.root,endpoint.clone(),token.clone(),initial,want_joint,security)?)
         }else{None};
         #[cfg(windows)]
         let joint=if want_joint{
@@ -776,11 +888,11 @@ impl Client{
         #[cfg(not(windows))]
         let tagged=false;
         if !tagged {db.recover(&w)?;}
-        let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
+        let http=reqwest12_builder(security).pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).build()?;
         #[allow(unused_mut)]
         let mut client=Self{
             review:Default::default(),
-            w,registered_family:None,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
+            w,registered_family:None,db,http,security,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
             idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,advisory:None,
             cloud_progress:std::sync::Arc::new(std::sync::Mutex::new(None)),
             joint_diagnostics:std::sync::Mutex::new(HashMap::new()),
@@ -820,7 +932,8 @@ impl Client{
         started
     }
     fn req(&self,method:reqwest::Method,route:&str)->reqwest::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
-    fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send_io()?.error_for_status()?.json()?)}
+    fn read_request(&self,request:reqwest::RequestBuilder)->Result<Response>{native_http_read(&self.http,request,self.security)}
+    fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.read_request(self.req(reqwest::Method::GET,route).query(q))?.error_for_status()?.json()?)}
     // Owner-only Native indexed metadata observation. Bind to the already
     // verified client cursor; no full snapshot, original read, or hydration.
     pub(crate) fn native_preview_indexed_observation(&self,path:&str)->Result<NativeIndexedPreview>{
@@ -837,7 +950,7 @@ impl Client{
         let q=NativePreviewQuery{epoch,seq,checkpoint,path:path.to_owned(),object_id:item.object_id.clone(),
             directory_id:directory.object_id.clone(),parent_id:parent_entry.object_id.clone(),revision:item.revision,hash:item.hash.clone(),size:item.size,modified:item.modified};
         let expected=NativeIndexedPreview{query:q.clone(),item,directory,parent:parent_entry};expected.check(&q)?;
-        let response=self.req(reqwest::Method::GET,"/v1/preview/item").query(&q).send_io()?.error_for_status()?;
+        let response=self.read_request(self.req(reqwest::Method::GET,"/v1/preview/item").query(&q))?.error_for_status()?;
         // An advertised length can reject early but cannot authorize more reads.
         ensure!(response.content_length().is_none_or(|n|n<=NATIVE_PREVIEW_METADATA_MAX),"Native preview metadata response exceeds advertised limit");
         let response=read_native_preview_metadata(response)?;
@@ -859,7 +972,7 @@ impl Client{
     fn post<T:DeserializeOwned>(&self,route:&str,b:&impl serde::Serialize)->Result<T>{
         let request=self.req(reqwest::Method::POST,route).json(b);
         let request=if matches!(route,"/v1/upload"|"/v1/commit"|"/v1/move"){self.mutation_request(request)?}else{request};
-        Ok(request.send_io()?.error_for_status()?.json()?)
+        Ok(native_http_once(request)?.error_for_status()?.json()?)
     }
     pub fn fetch(&self,s:&mut ClientState)->Result<()>{
         ensure!(crate::clientdb::cursor(&self.db)?==(s.epoch.clone(),s.seq),"remote cursor changed");
@@ -879,7 +992,7 @@ impl Client{
     fn stream_snapshot(&self,epoch:&str,seq:u64,visit:&mut dyn FnMut(String,Entry)->Result<()>)->Result<()>{
         let mut after=String::new();
         loop{
-            let response=self.req(reqwest::Method::GET,"/v1/snapshot/page").query(&[("epoch",epoch.into()),("seq",seq.to_string()),("after",after.clone()),("limit","1024".into())]).send_io()?;
+            let response=self.read_request(self.req(reqwest::Method::GET,"/v1/snapshot/page").query(&[("epoch",epoch.into()),("seq",seq.to_string()),("after",after.clone()),("limit","1024".into())]))?;
             if after.is_empty()&&response.status()==reqwest::StatusCode::NOT_FOUND{
                 let v:Snapshot=self.get("/v1/snapshot",&[])?;
                 ensure!(v.epoch==epoch&&v.seq==seq,"snapshot changed");
@@ -966,7 +1079,7 @@ impl Client{
     }
     fn try_range_recovery(&self,epoch:&str,seq:u64)->Result<Option<(String,u64)>>{
         use crate::range_tree as tree;
-        let response=self.req(reqwest::Method::GET,"/v1/tree").send_io()?;
+        let response=self.read_request(self.req(reqwest::Method::GET,"/v1/tree"))?;
         if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(None);}
         let summary:tree::TreeSummary=response.error_for_status()?.json()?;
         ensure!(summary.epoch==epoch&&summary.seq>=seq&&summary.branches.values().all(|h|valid_hash(h)),"invalid range summary");
@@ -997,7 +1110,7 @@ impl Client{
         let mut start=0usize;let mut count=64usize;
         while start<MAX_CELLS{
             count=count.min(MAX_CELLS-start);
-            let r=self.req(reqwest::Method::GET,"/v1/sketch").query(&[("epoch",summary.epoch.clone()),("seq",summary.seq.to_string()),("start",start.to_string()),("count",count.to_string())]).send_io()?.error_for_status()?;
+            let r=self.read_request(self.req(reqwest::Method::GET,"/v1/sketch").query(&[("epoch",summary.epoch.clone()),("seq",summary.seq.to_string()),("start",start.to_string()),("count",count.to_string())]))?.error_for_status()?;
             let mut bytes=Vec::with_capacity(count*CELL_BYTES);
             r.take((count*CELL_BYTES+1) as u64).read_to_end(&mut bytes)?;
             start+=count;
@@ -1458,7 +1571,7 @@ impl Client{
                 if !d::verify_tree(&self.w,&self.db,&to)?{continue;}
                 let id=digest(&serde_json::to_vec(&(&self.id,&epoch,&from,&to,&basis.1))?);
                 let request=MoveRequest{id,epoch:epoch.clone(),source:from.clone(),destination:to,basis:basis.1};
-                let response=self.mutation_request(self.req(reqwest::Method::POST,"/v1/move").json(&request))?.send_io()?;
+                let response=native_http_once(self.mutation_request(self.req(reqwest::Method::POST,"/v1/move").json(&request))?)?;
                 if matches!(response.status(),reqwest::StatusCode::NOT_FOUND|reqwest::StatusCode::NOT_IMPLEMENTED){return Ok((epoch,seq));}
                 let _:MoveReceipt=response.error_for_status()?.json()?;
                 pushed=true;d::mark_move_handled(&self.db,&from)?;
@@ -1786,13 +1899,13 @@ impl Client{
             fn drop(&mut self) { self.0.abort(); }
         }
         let _events=if mode!="poll"{
-            let endpoint=self.endpoint.clone();let token=self.token.clone();let mode=mode.to_string();
+            let endpoint=self.endpoint.clone();let token=self.token.clone();let mode=mode.to_string();let security=self.security;
             let events=tx.clone();
             Some(EventTask(cloudsync_transfer_io::runtime()?.spawn(async move {
                 use futures_util::{StreamExt, TryStreamExt};
                 use tokio::io::AsyncBufReadExt;
                 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-                let http=Http::builder().connect_timeout(Duration::from_secs(10)).build();
+                let http=reqwest12_builder(security).connect_timeout(Duration::from_secs(10)).build();
                 loop {
                     if events.is_closed() { break; }
                     if mode=="websocket"{
@@ -1804,11 +1917,15 @@ impl Client{
                             }
                         }
                     } else if let Ok(h)=&http {
-                        if let Ok(response)=h.get(format!("{endpoint}/v1/events")).bearer_auth(&token).send().await.and_then(reqwest::Response::error_for_status) {
-                            let bytes=response.bytes_stream().map_err(std::io::Error::other);
-                            let mut lines=tokio_util::io::StreamReader::new(bytes).lines();
-                            while let Ok(Some(line))=lines.next_line().await {
-                                if line.starts_with("data: "){let _=events.try_send(());}
+                        if let Ok(request)=h.get(format!("{endpoint}/v1/events")).bearer_auth(&token).build(){
+                            if let Ok(response)=send_read12(h,request,security,&[]).await {
+                                if response.status().is_success(){
+                                    let bytes=response.bytes_stream().map_err(std::io::Error::other);
+                                    let mut lines=tokio_util::io::StreamReader::new(bytes).lines();
+                                    while let Ok(Some(line))=lines.next_line().await {
+                                        if line.starts_with("data: "){let _=events.try_send(());}
+                                    }
+                                }
                             }
                         }
                     }
