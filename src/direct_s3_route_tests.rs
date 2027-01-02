@@ -370,6 +370,37 @@ fn reference_singleton_replacement_actual_loopback_p6_no_old_payload_rewrite()->
         assert_eq!(o.puts,sent,"terminal recovery must never replay an upload");
         assert_eq!(o.objects.get(&old_key).unwrap().0,old_payload);assert!(!o.pack_get_keys.contains(&old_key),"old shared payload must not be read");
         assert!(o.deletes.is_empty());
+        drop(o);
+        // Synthetic selected CS-owned route qualification, only for this
+        // actual loopback reference-only lifecycle. No native provider
+        // recycle/archive capability is asserted and no payload is moved.
+        let scope=[1;32];
+        let recycle_on=recycle_status_for_strategy(false,scope,RecycleAdvertisement{native_presence:NativeRecyclePresence::Absent,operations:RecycleOperations::all(RecycleOpEvidence::Unsupported)},None,
+            Some(cloudsync_base::remote_recycle::ScopedOwnedRecycleCapabilities{scope,operations:RecycleOperations::all(RecycleOpEvidence::Qualified)}),
+            RecycleStrategy::MoveToOwnedTrash,Some(true),RecycleViewOrigin::Unavailable);
+        let (before_puts,before_reads,before_pack_objects)={let o=oracle.lock().unwrap();(o.puts,o.pack_get_keys.len(),o.objects.keys().filter(|k|k.contains("/packs/")).count())};
+        let result=reopened.publish_reference_current_owned_recycle(&history,&recycle_on,&id,2,"docs/a",&new_b3,&hash_b3(b"prior replacement projection fixture"),codec,
+            PackFaultBoundary::DisconnectAtHeadLostResponse,&||Ok(()),&mut |_,_|bail!("lost group response must not project"))?;
+        assert!(matches!(result,PackPublishOutcome::InterruptedHold{..}));
+        let sent=oracle.lock().unwrap().puts;
+        assert_eq!(sent-before_puts,2,"reference-only group recycle writes exactly manifest and head");
+        let reopened=adapter.open_pack_session()?;
+        let mut confirmed_group=None;
+        let terminal=reopened.resolve_reference_interrupted(codec,|action,observed,head|{
+            let group=action.owned_group_id().context("owned group identity missing")?.to_owned();
+            assert_eq!(action.logical_id(),id);assert_eq!(action.revision(),2);assert!(!action.projection_receipt(head)?.is_empty());
+            let members:Vec<_>=observed.catalog().references().iter().filter(|r|r.member.identity.logical_id==id).collect();
+            assert_eq!(members.len(),if capture{2}else{1});
+            assert!(members.iter().all(|r|matches!(&r.class,ReferenceClass::Trash{group_id,was_current} if group_id==&group&&*was_current==(r.member.identity.logical_revision==2))));
+            assert_eq!(observed.catalog().select(&sibling,1,&observed.manifest().packs)?.0,combined.catalog().select(&sibling,1,&combined.manifest().packs)?.0);
+            assert_eq!(observed.manifest().packs,combined.manifest().packs,"entire group retains its original immutable pack descriptors");
+            confirmed_group=Some(group);Ok(())
+        })?;
+        assert!(matches!(terminal,ReferenceMetadataRecovery::Settled(_)));assert!(confirmed_group.is_some());
+        let o=oracle.lock().unwrap();assert_eq!(o.puts,sent,"metadata terminal recovery never replays");
+        assert_eq!(o.pack_get_keys.len(),before_reads,"group operation does not read any pack payload");
+        assert_eq!(o.objects.keys().filter(|k|k.contains("/packs/")).count(),before_pack_objects);
+        assert!(o.deletes.is_empty());assert_eq!(o.objects.get(&old_key).unwrap().0,old_payload);
     }
     Ok(())
 }
