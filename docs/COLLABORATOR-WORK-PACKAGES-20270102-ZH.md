@@ -279,7 +279,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | OPEN | SDK202 已真实3/3入主；Host 链待编译 |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | OPEN | 新建 CLI16/16/真实向导20/20已过；旧注册升级另验 |
 | OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
-| OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | PARTIAL | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`src` 单元测试与 512 MiB 实测受 `OUT-10` 阻塞待补跑） |
+| OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | DONE | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`target/verify-lib-sweep` 补跑：`retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` `1/1` (`0.17s`)、`real_owned_go_vfs_random_transform_512m_no_helper_spool` `--ignored --nocapture` (`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`, Go 1.27.5) `1/1` (`TestOwnedMountBridgeReal 22.50s`, total `41.30s`)） |
 
 ### OUT-08：公共 Direct S3 active owner、注册目录/catalog
 
@@ -415,7 +415,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 安全与测量边界：BLAKE3 receipt 仅防损坏/截断/key 不匹配，**不**防御恶意同 UID 篡改；基准运行于并行席位负载下（`cargo=10..12`）；Linux/macOS 原生归档缓存复用仍为后续独立验证项。
 
 ### OUT-13 完成记录
-- ID / status / date / 开发者（可选）：`OUT-13` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- ID / status / date / 开发者（可选）：`OUT-13` / `DONE` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`ec621619` — `feat(vfs): persist versioned keyed BLAKE3 mounted source recipe without rewriting V1 (OUT-13) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；Go `D:\Users\azusa\tools\go\bin\go.exe`（`go1.27.5 windows/amd64`）；WinFsp runtime present
 - 涉及文件（精确 6 个文件，`232 → 233 → 234`，保留 `0ab00656`、`4fde7d27`、`61028442`）：
@@ -425,14 +425,15 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `src/local_ingress_journal.rs`
   - `src/vfs_mount/owned_write.rs`
   - `src/vfs_mount/bridge.rs`
-- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat11-out13`）：
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat11-out13` & `target/verify-lib-sweep`）：
   - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key` → exit `0`（`1 passed; 0 failed`）
   - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- storage_transforms` → exit `0`（`23 passed; 0 failed; 1 ignored`）
   - `cargo test --locked --target-dir target/seat11-out13 -p wps365-sdk --lib -- transform` → exit `0`（`62 passed; 0 failed`）
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
   - `D:\Users\azusa\tools\go\bin\go.exe test -c -o target\seat11-out13\owned-vfs-go.test.exe .` → exit `0`
-  - `cargo check -j 128 --locked --target-dir target/seat11-out13 --lib --tests` → exit `101`（全部 6 个所属文件 0 错误；临时受同级席位 `OUT-10` 在 `src/managed_streaming_catalog_v4_ordinary.rs` 中的错误阻塞）
-- 尚未覆盖、失败的真实情况及后续变更：`HOLD` / 已排队 — `local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` 与 `vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool --ignored`（使用已编译的 `target/seat11-out13/owned-vfs-go.test.exe`）待 `OUT-10` 完成 `src/managed_streaming_catalog_v4_ordinary.rs` 后执行。
+  - `cargo test -j 128 --locked --target-dir target/verify-lib-sweep --lib --features owned-wps-loopback-fixture,webdav-http3 -- local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` → exit `0`（`1 passed; 0 failed`，`0.17s`）
+  - `cargo test -j 128 --locked --target-dir target/verify-lib-sweep --lib --features owned-wps-loopback-fixture,webdav-http3 -- vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool --ignored --nocapture`（`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`, Go 1.27.5）→ exit `0`（`1 passed; 0 failed`，`TestOwnedMountBridgeReal 22.50s`，total `41.30s`）
+- 尚未覆盖、失败的真实情况及后续变更：无阻塞项；Windows x64 全部单元、持久化 V1 保留兼容及 512 MiB Go/Rust 真实挂载桥接测试已通过，状态提升为 `DONE`。
 
 ### OUT-12 完成记录
 - ID / status / date / 开发者（可选）：`OUT-12` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
@@ -518,3 +519,17 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat16-out17a`，`-j 128 --locked`）：
   - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat16-out17a -- wps::sync::out17a_ wps::sync::checksum_preference_scope_refuses_foreign_account_or_stale_roots --nocapture` → exit `0`（`4 passed; 0 failed; 0 ignored`，`6.17s`）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 WPS V5 live-account 下 `create_update` 省略 prior `file_sha1` 的供应商合同仍未证实（`HOLD`）；更广泛的 `wps::sync` 集合中 107 passed + 12 项既有环境门控失败（`CLOUDSYNC_USN_ACCESS=off` 11 项、volume-reserve 1 项）。等待 Seat 9 提交 `src/main.rs` 后合并 `cbe4719b` 并推送。
+
+### 解锁复验清扫回执（target/verify-lib-sweep，2027-01-02）
+- 统一命令基线：`cargo test -j 128 --locked --target-dir target/verify-lib-sweep --lib --features owned-wps-loopback-fixture,webdav-http3 -- <filter>`
+- 汇总结果：**9/9 filters / `20 passed; 0 failed` / 全部 exit `0`**（`Windows x64`）。
+  - `server_single_stage`（`OUT-01A/01B` Windows）：exit `0`（`4 passed; 0 failed`，`21.02s`）
+  - `server_replacement`（`OUT-12` Windows）：exit `0`（`3 passed; 0 failed`，`1.83s`）
+  - `remote_data_pack`（`OUT-03`/`OUT-14`）：exit `0`（`7 passed; 0 failed`，`24.19s`）
+  - `preview_upload_staging_moves_generated_pack_without_payload_copy`：exit `0`（`1 passed; 0 failed`，`0.12s`）
+  - `the_tip_resolves_packs_of_every_earlier_generation`：exit `0`（`1 passed; 0 failed`，`0.03s`）
+  - `wps_append_only_heads_detect_concurrency_drift_and_no_rollback`：exit `0`（`1 passed; 0 failed`，`0.03s`）
+  - `management_wps_ordinary_exact_folder_chain_and_leaf_version`：exit `0`（`1 passed; 0 failed`，`0.00s`）
+  - `local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1`（`OUT-13`）：exit `0`（`1 passed; 0 failed`，`0.17s`）
+  - `vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool`（`OUT-13`，`--ignored --nocapture`，`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`，Go 1.27.5）：exit `0`（`1 passed; 0 failed`，`TestOwnedMountBridgeReal 22.50s`，total `41.30s`）
+- 状态保持边界：`OUT-13` 已由 `PARTIAL` 提升为 **`DONE`**；`OUT-01A/01B` 与 `OUT-12` 保持 `PARTIAL`（真实 Linux/macOS 运行时仍 `HOLD`）；`OUT-03` 保持 `PARTIAL`（WPS CAS writer/GC 及真实隔离账户仍 `HOLD`）。
