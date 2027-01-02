@@ -169,27 +169,26 @@ fn hex_lower(bytes: &[u8]) -> String {
 pub(super) struct SentHashes {
     pub(super) blake3: blake3::Hasher,
     quick_xor: QuickXorHash,
-    sha256: protocol_digest::Sha256,
-    sha1: protocol_digest::Sha1,
 }
 impl SentHashes {
     pub(super) fn new() -> Self {
-        Self { blake3: blake3::Hasher::new(), quick_xor: QuickXorHash::new(), sha256: protocol_digest::Sha256::new(), sha1: protocol_digest::Sha1::new() }
+        Self { blake3: blake3::Hasher::new(), quick_xor: QuickXorHash::new() }
     }
     pub(super) fn update(&mut self, bytes: &[u8], track_blake3: bool) {
         if track_blake3 { self.blake3.update(bytes); }
+        // Graph v1 documents QuickXor as the only guaranteed native hash
+        // across OneDrive home/work. Do not precompute speculative SHA.
         self.quick_xor.update(bytes);
-        self.sha256.update(bytes);
-        self.sha1.update(bytes);
     }
-    pub(super) fn verify(self, expected: &FileHashes) -> Result<()> {
-        if let Some(hash) = &expected.quick_xor { ensure!(self.quick_xor.finalize_base64() == *hash, "OneDrive quickXorHash verification failed"); }
-        if let Some(hash) = &expected.sha256 { ensure!(hex_lower(&self.sha256.finalize()) == *hash, "OneDrive sha256Hash verification failed"); }
-        if let Some(hash) = &expected.sha1 { ensure!(hex_lower(&self.sha1.finalize()) == *hash, "OneDrive sha1Hash verification failed"); }
-        Ok(())
+    /// True only when the selected native receipt was actually present and
+    /// matched. Missing requires independent exact BLAKE3 readback; conflict
+    /// is never rescued by a different algorithm.
+    pub(super) fn verify(self,expected:&FileHashes)->Result<bool>{
+        let Some(hash)=&expected.quick_xor else{return Ok(false)};
+        ensure!(self.quick_xor.finalize_base64()==*hash,"OneDrive quickXorHash verification failed");
+        Ok(true)
     }
 }
-
 /// Computes only the native Graph hashes present on an item and verifies them
 /// in a single streaming pass.
 pub(super) struct Verifier<'a> {
@@ -428,10 +427,13 @@ mod tests {
             let mut sent = SentHashes::new();
             for block in payload.chunks(777) { sent.update(block, track); }
             assert_eq!(sent.blake3.finalize(), if track { blake3::hash(&payload) } else { blake3::hash(b"") });
-            sent.verify(&expected).unwrap();
+            assert!(sent.verify(&expected).unwrap());
         }
         let mut wrong = SentHashes::new(); wrong.update(b"different bytes", true);
         assert!(wrong.verify(&expected).is_err());
+        let mut missing=expected.clone();missing.quick_xor=None;
+        let mut sent=SentHashes::new();sent.update(&payload,true);
+        assert!(!sent.verify(&missing).unwrap(),"other native fields cannot replace selected upload proof");
     }
 
     #[test]

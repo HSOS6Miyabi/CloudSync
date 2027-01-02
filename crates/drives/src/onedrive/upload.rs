@@ -421,8 +421,8 @@ impl Drive {
             }
         }
         let sent_digest = file.stream_digest()?.unwrap_or_else(|| sent.blake3.finalize());
-        sent.verify(&item.hashes)?;
-        if verify {
+        let native_verified=sent.verify(&item.hashes)?;
+        if verify || !native_verified {
             let mut remote = blake3::Hasher::new();
             self.download(&item, 0, item.size, &mut remote)?;
             ensure!(
@@ -859,6 +859,63 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn selected_upload_qx_or_exact_readback_no_unsafe_replay()->Result<()>{
+        use super::super::http::Http;
+        use axum::{body::Body,extract::Request,http::Response as AxumResponse,Router};
+        use std::{collections::HashMap,sync::{Arc,atomic::{AtomicUsize,Ordering}}};
+        cloudsync_base::storage_config::initialize_tls();
+        let runtime=tokio::runtime::Runtime::new()?;
+        let socket=runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1",0)))?;
+        let origin=format!("http://{}",socket.local_addr()?);
+        let mode=Arc::new(AtomicUsize::new(0));
+        let put=Arc::new(AtomicUsize::new(0));
+        let get=Arc::new(AtomicUsize::new(0));
+        let app=Router::new().fallback({
+            let (mode,put,get)=(mode.clone(),put.clone(),get.clone());
+            move |req:Request|{
+                let (mode,put,get)=(mode.load(Ordering::SeqCst),put.clone(),get.clone());
+                async move{
+                    assert_eq!(req.headers()[header::AUTHORIZATION],"Bearer test");
+                    let path=req.uri().path().to_owned();
+                    let method=req.method().clone();
+                    let meta=json!({
+                        "id":"owned","name":"owned.bin","size":7,"eTag":"\"v1\"",
+                        "file":{"hashes":if mode==0{super::super::hashes::compute_all(b"payload")}else{json!({})}},
+                        "parentReference":{"driveId":"drive","id":if mode==3{"foreign"}else{"root"}},
+                        "fileSystemInfo":{"lastModifiedDateTime":"2026-01-02T03:04:05Z"}
+                    });
+                    if method==Method::PUT{
+                        assert_eq!(path,"/v1.0/drives/drive/items/root:/owned.bin:/content");
+                        put.fetch_add(1,Ordering::SeqCst);
+                        let body=axum::body::to_bytes(req.into_body(),64).await.unwrap();
+                        assert_eq!(&body[..],b"payload");
+                        return AxumResponse::builder().status(201).body(Body::from(meta.to_string())).unwrap()
+                    }
+                    assert_eq!(method,Method::GET);
+                    get.fetch_add(1,Ordering::SeqCst);
+                    let body=if path.ends_with("/content"){
+                        assert_eq!(path,"/v1.0/drives/drive/items/owned/content");
+                        if mode==2{b"changed".to_vec()}else{b"payload".to_vec()}
+                    }else{assert_eq!(path,"/v1.0/drives/drive/items/owned");meta.to_string().into_bytes()};
+                    AxumResponse::builder().status(200).body(Body::from(body)).unwrap()
+                }
+            }
+        });
+        runtime.spawn(async move{axum::serve(socket,app).await.unwrap()});
+        let drive=Drive{http:Http::new(&HashMap::from([
+            ("test_endpoint".into(),format!("{origin}/v1.0")),("access_token".into(),"test".into())
+        ]))?,drive_id:"drive".into(),root_id:"root".into(),drive_root_id:"root".into(),actual_drive_type:None};
+        for (m,ok,gets) in [(0,true,0),(1,true,3),(2,false,3),(3,false,0)]{
+            mode.store(m,Ordering::SeqCst);
+            let before=get.load(Ordering::SeqCst);
+            let mut source=UploadSource::from_projection(Bytes::from_static(b"payload"));
+            assert_eq!(drive.upload("root","owned.bin",None,&mut source).is_ok(),ok);
+            assert_eq!(get.load(Ordering::SeqCst)-before,gets,"mode {m}");
+            assert_eq!(put.load(Ordering::SeqCst),m+1,"no retry after ambiguous receipt");
+        }
+        Ok(())
+    }
     #[test]
     fn upload_session_resumes_from_next_expected_ranges_after_503() -> Result<()> {
         use super::super::http::Http;
