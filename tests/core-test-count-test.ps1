@@ -38,6 +38,12 @@ Check ($failed.Executed -eq 2 -and $failed.FailedPrograms -eq 1 -and $failed.Fai
 Must-Fail { Assert-CoreTestCounts $failed 'synthetic' 2 2 } 'failed parent cannot pass'
 $crash = Count-Lines @('Counting one test program', 'running 2 tests', 'Finished counting one test program: exit 1')
 Must-Fail { Assert-CoreTestCounts $crash 'synthetic' 0 } 'missing summary fails'
+$overflow = Count-Lines @('Counting one test program', 'running 2 tests', 'Finished counting one test program: exit 3221225725',
+    'Counting one test program', 'running 1 test',
+    'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+    'Finished counting one test program: exit 0')
+Check ($overflow.Programs -eq 2 -and $overflow.FailedPrograms -eq 1 -and $overflow.Executed -eq 1) 'a Windows crash code does not stop the count'
+Must-Fail { Assert-CoreTestCounts $overflow 'synthetic' 0 } 'a crashed program fails'
 $contradiction = Count-Lines @('Counting one test program', 'running 2 tests',
     'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;',
     'Finished counting one test program: exit 0')
