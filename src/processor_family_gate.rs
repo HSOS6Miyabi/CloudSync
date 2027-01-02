@@ -18,7 +18,7 @@ const VERSION:i64=2;
 /// The same owner gate accepts either a transport Config or a native role.
 /// Only canonical nonsecret destination facts are hashed; listener addresses
 /// and rotating auth credentials are not server identity.
-struct ProcessorRouteSpec{family:ProcessorFamily,scope:String}
+struct ProcessorRouteSpec{family:ProcessorFamily,scope:String,creation_checksum_seed:Option<crate::large_file_chunk_policy::ExternalHashCompatibility>}
 impl ProcessorRouteSpec{
  fn config(config:&crate::remote_store::Config)->Result<Self>{
   let destination=config.destination_fingerprint()?;
@@ -28,15 +28,15 @@ impl ProcessorRouteSpec{
    let format=config.require_restic_repository_format()?;
    blake3::hash(&serde_json::to_vec(&("CS/restic-family-repository-format/v1",destination,format))?).to_hex().to_string()
   }else{destination};
-  Ok(Self{family:config.processor_family,scope})
+  Ok(Self{family:config.processor_family,scope,creation_checksum_seed:config.cloudsync_checksum_compatibility_seed})
  }
  fn native_client(endpoint:&str)->Result<Self>{
   let url=reqwest::Url::parse(endpoint)?;
   ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid native client endpoint");
   let endpoint=url.as_str().trim_end_matches('/');
-  Ok(Self{family:ProcessorFamily::CloudSync,scope:blake3::hash(&serde_json::to_vec(&("native-client-v1",endpoint))?).to_hex().to_string()})
+  Ok(Self{family:ProcessorFamily::CloudSync,scope:blake3::hash(&serde_json::to_vec(&("native-client-v1",endpoint))?).to_hex().to_string(),creation_checksum_seed:None})
  }
- fn native_server()->Result<Self>{Ok(Self{family:ProcessorFamily::CloudSync,scope:blake3::hash(&serde_json::to_vec(&("native-exclusive-server-v1",))?).to_hex().to_string()})}
+ fn native_server()->Result<Self>{Ok(Self{family:ProcessorFamily::CloudSync,scope:blake3::hash(&serde_json::to_vec(&("native-exclusive-server-v1",))?).to_hex().to_string(),creation_checksum_seed:None})}
  fn require_family(&self,family:ProcessorFamily)->Result<()>{ensure!(self.family==family,"processor route family mismatch");Ok(())}
 }
 
@@ -49,6 +49,7 @@ pub(crate) struct FamilyOwnerBinding{
  root_full_native:String,
  state_full_native:String,
  destination_scope:String,
+ #[serde(default,skip_serializing_if="Option::is_none")] creation_checksum_seed:Option<crate::large_file_chunk_policy::ExternalHashCompatibility>,
 }
 impl FamilyOwnerBinding{
  // Product adapter must supply actual checked registration or explicitly
@@ -56,11 +57,11 @@ impl FamilyOwnerBinding{
  fn from_verified_owner(owner_id:&str,root_native:&str,state_native:&str,destination_scope:&str)->Result<Self>{
   ensure!([owner_id,root_native,state_native].iter().all(|v|!v.is_empty()&&v.len()<=512&&!v.chars().any(char::is_control)),"invalid processor owner binding");
   ensure!(destination_scope.len()==64&&destination_scope.bytes().all(|v|v.is_ascii_hexdigit()&&!v.is_ascii_uppercase()),"invalid destination scope fingerprint");
-  Ok(Self{owner_id:owner_id.into(),root_native:root_native.into(),state_native:state_native.into(),root_full_native:root_native.into(),state_full_native:state_native.into(),destination_scope:destination_scope.into()})
+  Ok(Self{owner_id:owner_id.into(),root_native:root_native.into(),state_native:state_native.into(),root_full_native:root_native.into(),state_full_native:state_native.into(),destination_scope:destination_scope.into(),creation_checksum_seed:None})
  }
- fn from_registered_owner(owner_id:&str,root_legacy:&str,state_legacy:&str,workspace:&crate::model::Workspace,destination_scope:&str)->Result<Self>{
+ fn from_registered_owner(owner_id:&str,root_legacy:&str,state_legacy:&str,workspace:&crate::model::Workspace,spec:&ProcessorRouteSpec)->Result<Self>{
   workspace.verify()?;
-  let mut binding=Self::from_verified_owner(owner_id,root_legacy,state_legacy,destination_scope)?;
+  let mut binding=Self::from_verified_owner(owner_id,root_legacy,state_legacy,&spec.scope)?;binding.creation_checksum_seed=spec.creation_checksum_seed;
   binding.root_full_native=full_directory_identity(&workspace.root)?;
   binding.state_full_native=full_directory_identity(&workspace.state)?;
   workspace.verify()?;binding.verify_registered_physical(workspace)?;Ok(binding)
@@ -118,7 +119,7 @@ pub struct OwnerControlObservation{
 impl OwnerControlObservation{
  pub(crate) fn endpoint(&self)->OwnerControlEndpoint{self.endpoint}
  pub(crate) fn verify_current(&self)->Result<()>{
-  let spec=ProcessorRouteSpec{family:self.family,scope:self.scope.clone()};
+  let spec=ProcessorRouteSpec{family:self.family,scope:self.scope.clone(),creation_checksum_seed:self.binding.creation_checksum_seed};
   let owner=self.registry.inspect_registered_family(&self.profile,&self.root,&self.state,self.family)?;
   owner.verify_runtime_mode(&self.mode,self.cloud)?;
   let actual=inspect_registered_spec(&owner,&spec)?;
@@ -201,7 +202,7 @@ impl VerifiedProcessorFamily{
  pub fn require_config(&self,config:&crate::remote_store::Config)->Result<()>{
   self.require_spec(&ProcessorRouteSpec::config(config)?)
  }
- fn require_spec(&self,spec:&ProcessorRouteSpec)->Result<()>{spec.require_family(self.family)?;ensure!(spec.scope==self.binding.destination_scope,"processor transport binding changed");Ok(())}
+ fn require_spec(&self,spec:&ProcessorRouteSpec)->Result<()>{spec.require_family(self.family)?;ensure!(spec.scope==self.binding.destination_scope&&spec.creation_checksum_seed==self.binding.creation_checksum_seed,"processor transport or immutable creation seed changed");Ok(())}
  fn verify_workspace_spec(&self,w:&crate::model::Workspace,spec:&ProcessorRouteSpec)->Result<()>{
    self.require_spec(spec)?;let registry=self.registry.as_ref().context("actual registry owner binding absent")?;
    let owner=registry.registered_family_owner(&self.binding.owner_id,w,self.family)?;
@@ -216,7 +217,7 @@ impl VerifiedProcessorFamily{
   let registry=self.registry.as_ref().context("actual registry owner binding absent")?;
   let owner=registry.registered_family_owner(&self.binding.owner_id,w,self.family)?;
   owner.verify_current()?;spec.require_family(owner.family())?;
-  let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
+  let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec)?;
   let actual=inspect_existing_bound_owner(owner.workspace(),&binding,spec.family,owner.family())?;
   owner.verify_current()?;actual.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
   actual.verify_registration_physical(owner.workspace())?;self.require_same_owner(&actual.binding)
@@ -241,7 +242,14 @@ impl VerifiedProcessorFamily{
   let proof=crate::workspace_policy_state::owned_state_scope_supplier(&w.state)?;
   let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&w.state,p.as_ref())).transpose()?;
   let (seal,verified)=cloudsync_workspace_state::inspect_qualified_authority_scoped(&w.state,scope.as_ref(),|tx,seal|{
-    ensure!(seal.schema_modules.len()==1&&seal.schema_modules.get(MODULE)==Some(&VERSION),"other state components prevent fresh-only qualification");
+    ensure!(seal.schema_modules.get(MODULE)==Some(&VERSION),"family authority schema differs");
+    match config.cloudsync_checksum_compatibility_seed {
+     None=>ensure!(seal.schema_modules.len()==1,"other state components prevent fresh-only qualification"),
+     Some(seed)=>{
+      #[cfg(windows)] {ensure!(seal.schema_modules.len()==2&&seal.schema_modules.get("processor_policy")==Some(&2),"nonpristine seeded family schema");crate::managed_local_profile::processor_policy_control::verify_pristine_fresh_checksum_policy(tx,w,config,seed)?;}
+      #[cfg(not(windows))] {let _=seed;anyhow::bail!("checksum creation seed fresh proof unavailable")}
+     }
+    }
     load_bound_owner(tx,&self.binding,config.processor_family,Some(owner.family()))
   })?;
   self.require_same_owner(&verified.binding)?;self.verify_registration_physical(w)?;owner.verify_current()?;Ok(seal)
@@ -267,10 +275,13 @@ impl ResticFamilyRoute<'_>{
 /// Idempotent only for exact same already enrolled family and owner. No SQL
 /// update path exists; any different owner or family is a refusal.
 fn enroll_created_owner(conn:&mut Connection,fresh:&FreshProcessorEnrollment)->Result<VerifiedProcessorFamily>{
+ enroll_created_owner_and_policy(conn,fresh,|_|Ok(()))
+}
+fn enroll_created_owner_and_policy(conn:&mut Connection,fresh:&FreshProcessorEnrollment,init:impl FnOnce(&rusqlite::Transaction<'_>)->Result<()>)->Result<VerifiedProcessorFamily>{
  let raw=serde_json::to_vec(&fresh.binding)?;let digest=fresh.binding.digest()?;let family=family_text(fresh.family);
  cloudsync_workspace_state::ensure_schema(conn,MODULE,VERSION,|tx|{
   tx.execute_batch("CREATE TABLE processor_family_binding(id INTEGER PRIMARY KEY CHECK(id=1),owner BLOB NOT NULL,owner_b3 TEXT NOT NULL,family TEXT NOT NULL CHECK(family IN ('cloudsync','restic')));")?;
-  tx.execute("INSERT INTO processor_family_binding VALUES(1,?1,?2,?3)",params![raw,digest,family])?;Ok(())
+  tx.execute("INSERT INTO processor_family_binding VALUES(1,?1,?2,?3)",params![raw,digest,family])?;init(tx)?;Ok(())
  })?;
  let mut verified=load_bound_owner(conn,&fresh.binding,fresh.family,None)?;verified.created=true;Ok(verified)
 }
@@ -302,7 +313,7 @@ pub(crate) struct ProcessorFamilyPreflight{binding:FamilyOwnerBinding,family:Pro
 impl ProcessorFamilyPreflight{
  pub(crate) fn require_cloudsync_config(&self,config:&crate::remote_store::Config)->Result<()>{
   config.require_processor_family(ProcessorFamily::CloudSync)?;
-  ensure!(self.family==ProcessorFamily::CloudSync&&config.destination_fingerprint()?==self.binding.destination_scope,"auxiliary CloudSync family binding changed");Ok(())
+  ensure!(self.family==ProcessorFamily::CloudSync&&config.destination_fingerprint()?==self.binding.destination_scope&&config.cloudsync_checksum_compatibility_seed==self.binding.creation_checksum_seed,"auxiliary CloudSync family binding changed");Ok(())
  }
  pub(crate) fn verify_locked(&self,verified:&VerifiedProcessorFamily)->Result<()>{
   ensure!(self.family==verified.family&&self.binding==verified.binding,"processor authority changed after startup inspection");Ok(())
@@ -312,7 +323,7 @@ pub(crate) fn inspect_registered(owner:&crate::workspaces::RegisteredFamilyInspe
 fn inspect_registered_spec(owner:&crate::workspaces::RegisteredFamilyInspection<'_>,spec:&ProcessorRouteSpec)->Result<ProcessorFamilyPreflight>{
  owner.verify_current()?;
  spec.require_family(owner.family())?;
- let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
+ let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),spec)?;
  let verified=inspect_existing_bound_owner(owner.workspace(),&binding,spec.family,owner.family())?;
  owner.verify_current()?;
  verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
@@ -345,14 +356,24 @@ fn open_authority(workspace:&crate::model::Workspace,create:bool)->Result<Connec
 /// Creation-only actual typed handoff. FreshRegisteredOwner is issued only
 /// by the pending registration creation transaction with its actual owner
 /// lease. A caller cannot substitute an unrelated state connection.
-pub(crate) fn enroll_registered(owner:&crate::workspaces::FreshRegisteredOwner<'_>,config:&crate::remote_store::Config)->Result<VerifiedProcessorFamily>{enroll_registered_spec(owner,&ProcessorRouteSpec::config(config)?)}
-fn enroll_registered_spec(owner:&crate::workspaces::FreshRegisteredOwner<'_>,spec:&ProcessorRouteSpec)->Result<VerifiedProcessorFamily>{
+pub(crate) fn enroll_registered(owner:&crate::workspaces::FreshRegisteredOwner<'_>,config:&crate::remote_store::Config)->Result<VerifiedProcessorFamily>{enroll_registered_spec_with_config(owner,&ProcessorRouteSpec::config(config)?,Some(config))}
+fn enroll_registered_spec_with_config(owner:&crate::workspaces::FreshRegisteredOwner<'_>,spec:&ProcessorRouteSpec,config:Option<&crate::remote_store::Config>)->Result<VerifiedProcessorFamily>{
  owner.verify_current()?;
  spec.require_family(owner.family())?;
- let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
+ let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),spec)?;
  let fresh=FreshProcessorEnrollment::from_fresh_owner(binding,spec.family,Some(owner.family()))?;
  let mut conn=open_authority(owner.workspace(),true)?;
- let mut verified=enroll_created_owner(&mut conn,&fresh)?;verified.registry=Some(owner.registry().clone());
+ let mut verified=match config.and_then(|c|c.cloudsync_checksum_compatibility_seed.map(|seed|(c,seed))){
+  None=>enroll_created_owner(&mut conn,&fresh)?,
+  Some((config,seed))=>{
+   #[cfg(windows)] {
+    ensure!(owner.family()==ProcessorFamily::CloudSync,"checksum creation seed belongs only to CloudSync");
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module=?1)",[MODULE],|r|r.get::<_,bool>(0))?,"existing family evidence cannot admit a fresh checksum seed");
+    enroll_created_owner_and_policy(&mut conn,&fresh,|tx|crate::managed_local_profile::processor_policy_control::seed_fresh_checksum_policy(tx,owner.workspace(),config,seed))?
+   }
+   #[cfg(not(windows))] {let _=(config,seed);anyhow::bail!("explicit checksum creation seed requires qualified workspace policy enrollment")}
+  }
+ };verified.registry=Some(owner.registry().clone());
  owner.verify_current()?;
  verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
  verified.verify_registration_physical(owner.workspace())?;
@@ -364,7 +385,7 @@ pub(crate) fn load_registered(owner:&crate::workspaces::RegisteredFamilyOwner<'_
 fn load_registered_spec(owner:&crate::workspaces::RegisteredFamilyOwner<'_>,spec:&ProcessorRouteSpec)->Result<VerifiedProcessorFamily>{
  owner.verify_current()?;
  spec.require_family(owner.family())?;
- let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec.scope)?;
+ let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),spec)?;
  let conn=open_authority(owner.workspace(),false)?;
  let mut verified=load_bound_owner(&conn,&binding,spec.family,Some(owner.family()))?;verified.registry=Some(owner.registry().clone());
  owner.verify_current()?;
@@ -433,7 +454,7 @@ impl VerifiedProcessorFamily{
 pub struct RegisteredWorkspaceRoute{
  registry:crate::workspaces::Registry,
  profile:String,root:std::path::PathBuf,state:std::path::PathBuf,mode:String,cloud:bool,
- family:ProcessorFamily,destination_scope:String,plan:WorkspaceRoutePlan,intent:WorkspaceRouteIntent,
+ family:ProcessorFamily,destination_scope:String,creation_checksum_seed:Option<crate::large_file_chunk_policy::ExternalHashCompatibility>,plan:WorkspaceRoutePlan,intent:WorkspaceRouteIntent,
 }
 enum WorkspaceRoutePlan{Fresh,Existing(ProcessorFamilyPreflight)}
 #[derive(Clone,Copy,PartialEq,Eq)]enum WorkspaceRouteIntent{Owner,Auxiliary,Maintenance,Transition(bool)}
@@ -498,7 +519,7 @@ impl RegisteredWorkspaceRoute{
    owner.verify_runtime_mode(mode,cloud)?;
    WorkspaceRoutePlan::Existing(inspect_registered_spec(&owner,spec)?)
   };
-  Ok(Self{registry,profile:profile.into(),root:std::path::absolute(root)?,state:std::path::absolute(state)?,mode:mode.into(),cloud,family,destination_scope,plan,intent:WorkspaceRouteIntent::Owner})
+  Ok(Self{registry,profile:profile.into(),root:std::path::absolute(root)?,state:std::path::absolute(state)?,mode:mode.into(),cloud,family,destination_scope,creation_checksum_seed:spec.creation_checksum_seed,plan,intent:WorkspaceRouteIntent::Owner})
  }
  /// For qualified special existing-owner openers (e.g. saved seed), retain
  /// the same actual Workspace and validate it rather than reopening/locking.
@@ -569,19 +590,19 @@ impl RegisteredWorkspaceRoute{
  pub fn open_native_client_for_runtime_transition(self,endpoint:&str,target_cloud:bool)->Result<(crate::model::Workspace,VerifiedProcessorFamily,RuntimeModeTransition)>{self.open_for_transition_spec(&ProcessorRouteSpec::native_client(endpoint)?,target_cloud)}
  fn open_for_transition_spec(self,spec:&ProcessorRouteSpec,target_cloud:bool)->Result<(crate::model::Workspace,VerifiedProcessorFamily,RuntimeModeTransition)>{
   self.require_existing()?;ensure!(self.intent==WorkspaceRouteIntent::Transition(target_cloud)&&self.cloud!=target_cloud,"runtime transition target differs from explicit request");let old_mode=self.mode.clone();let old_cloud=self.cloud;
-  let (workspace,verified)=self.open_spec(spec)?;let pending=verified.prepare_runtime_transition_spec(&workspace,spec,&old_mode,old_cloud,target_cloud)?;Ok((workspace,verified,pending))
+  let (workspace,verified)=self.open_spec(spec,None)?;let pending=verified.prepare_runtime_transition_spec(&workspace,spec,&old_mode,old_cloud,target_cloud)?;Ok((workspace,verified,pending))
  }
  fn require_owner_intent(&self)->Result<()>{ensure!(matches!(self.intent,WorkspaceRouteIntent::Owner|WorkspaceRouteIntent::Maintenance),"ordinary owner opener cannot consume auxiliary or transition intent");Ok(())}
- pub fn open(self,config:&crate::remote_store::Config)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{self.require_owner_intent()?;self.open_spec(&ProcessorRouteSpec::config(config)?)}
- pub fn open_native_client(self,endpoint:&str)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{self.require_owner_intent()?;self.open_spec(&ProcessorRouteSpec::native_client(endpoint)?)}
- pub fn open_native_server(self)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{self.require_owner_intent()?;self.open_spec(&ProcessorRouteSpec::native_server()?)}
- fn open_spec(self,spec:&ProcessorRouteSpec)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{
+ pub fn open(self,config:&crate::remote_store::Config)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{self.require_owner_intent()?;self.open_spec(&ProcessorRouteSpec::config(config)?,Some(config))}
+ pub fn open_native_client(self,endpoint:&str)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{self.require_owner_intent()?;self.open_spec(&ProcessorRouteSpec::native_client(endpoint)?,None)}
+ pub fn open_native_server(self)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{self.require_owner_intent()?;self.open_spec(&ProcessorRouteSpec::native_server()?,None)}
+ fn open_spec(self,spec:&ProcessorRouteSpec,config:Option<&crate::remote_store::Config>)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{
   spec.require_family(self.family)?;
-  ensure!(spec.scope==self.destination_scope,"workspace transport binding changed after family preflight");
+  ensure!(spec.scope==self.destination_scope&&spec.creation_checksum_seed==self.creation_checksum_seed,"workspace transport or creation seed changed after family preflight");
   match self.plan{
    WorkspaceRoutePlan::Fresh=>{
     let pending=self.registry.begin_fresh_family_registration(&self.profile,&self.root,&self.state,&self.mode,self.cloud,self.family)?;
-    let verified={let owner=pending.fresh_owner()?;enroll_registered_spec(&owner,spec)?};
+    let verified={let owner=pending.fresh_owner()?;enroll_registered_spec_with_config(&owner,spec,config)?};
     let workspace=pending.commit(&verified)?;
     Ok((workspace,verified))
    }
@@ -616,6 +637,7 @@ impl FileTreeFamilyScope{
   ensure!(explicit,"explicit --standalone-storage required for raw transport; workspace processor needs actual enrolled owner");
   config.require_processor_family(ProcessorFamily::CloudSync)?;
   ensure!(!config.options.keys().chain(config.credentials.keys()).any(|k|k.starts_with("transform_")||matches!(k.as_str(),"extension_rules"|"processor_policy"|"preprocessor")),"standalone raw transport refuses configured processor; explicit standalone processor enrollment required");
+  ensure!(config.cloudsync_checksum_compatibility_seed.is_none(),"standalone raw transport refuses a registered checksum creation seed");
   Ok(Self::Raw{destination_scope:config.destination_fingerprint()?})
  }
  pub(crate) fn registered(profile:&str,root:&std::path::Path,state:&std::path::Path,mode:&str,config:&crate::remote_store::Config)->Result<Self>{

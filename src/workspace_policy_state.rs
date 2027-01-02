@@ -343,6 +343,37 @@ pub(crate) fn open_initial_pair_for_owned_seed(w:&crate::model::Workspace)->Resu
     })?;
     w.verify()?;Ok(conn)
 }
+/// Only the exact original untouched seed may accompany a never-used family.
+#[cfg(windows)]
+pub(crate) fn verify_pristine_fresh_checksum_bundle(conn:&Connection,w:&crate::model::Workspace,policy:&Policy,key_ready:bool,seed:crate::large_file_chunk_policy::ExternalHashCompatibility)->Result<()>{
+    require_no_seed_evidence(conn,&w.state)?;
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"prior policy evidence prevents fresh index");
+    let (p,s)=read_bundle(conn)?;
+    let p=p.context("seeded policy absent")?;let s=s.context("seeded split absent")?;
+    ensure!(p.control_generation==1&&p.policy.revision()==1&&p.key_ready==key_ready&&serde_json::to_vec(&p.policy)?==serde_json::to_vec(policy)?
+        &&s.binding()==policy.binding()&&s.revision()==1&&s.checksum_compatibility()==seed&&s.rules().is_empty()&&s.default_setting()==crate::large_file_chunk_policy::SplitSettingV2::Off,
+        "seeded policy is not untouched initial state");
+    Ok(())
+}
+/// Called only inside the actual fresh registered family enrollment transaction.
+#[cfg(windows)]
+pub(crate) fn seed_fresh_checksum_bundle(conn:&Connection,w:&crate::model::Workspace,policy:Policy,key_ready:bool,seed:crate::large_file_chunk_policy::ExternalHashCompatibility)->Result<()>{
+    ensure!(!conn.is_autocommit()&&policy.revision()==1,"fresh checksum policy requires actual enrollment transaction");
+    w.require_exclusive_owner()?;w.verify()?;
+    require_no_seed_evidence(conn,&w.state)?;
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module=?1) OR EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('processor_policy_bundle','processor_legacy_import'))",[MODULE],|r|r.get::<_,bool>(0))?,"existing processor metadata cannot admit a fresh checksum seed");
+    conn.execute_batch("CREATE TABLE processor_policy_bundle(id INTEGER PRIMARY KEY CHECK(id=1),policy BLOB,split BLOB); CREATE TABLE processor_legacy_import(name TEXT PRIMARY KEY,digest TEXT NOT NULL,physical_id TEXT NOT NULL,phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 2)) WITHOUT ROWID;")?;
+    conn.execute("INSERT INTO schema_versions(module,version) VALUES (?1,2)",[MODULE])?;
+    let split=LargeFileSplitPolicyV2::new(policy.binding().clone(),1,crate::large_file_chunk_policy::SplitSettingV2::Off,vec![])?.with_checksum_compatibility_draft(seed);
+    let digest=ManagedWriteRecipe::policy_digest(&policy).map_err(|e|anyhow::anyhow!("initial policy digest: {e}"))?;
+    let cfg=ExplorerProcessorPolicyConfig{policy,policy_digest:digest,control_generation:1,key_ready};validate(&cfg)?;
+    let p=serde_json::to_vec(&cfg)?;let s=serde_json::to_vec(&split)?;
+    ensure!(p.len()as u64<=MAX_BYTES&&s.len()as u64<=MAX_BYTES,"fresh checksum policy exceeds bounds");
+    conn.execute("INSERT INTO processor_policy_bundle(id,policy,split) VALUES(1,?1,?2)",rusqlite::params![p,s])?;
+    let (seen,q)=read_bundle(conn)?;
+    ensure!(seen.is_some_and(|v|v.policy_digest==cfg.policy_digest&&v.control_generation==1&&v.key_ready==key_ready) && q.is_some_and(|v|v.revision()==1&&v.checksum_compatibility()==seed&&v.binding()==cfg.policy.binding()),"fresh policy readback differs");
+    w.verify()
+}
 #[cfg(windows)]
 pub(crate) fn insert_initial_pair(conn:&Connection,w:&crate::model::Workspace,policy:Policy,key_ready:bool)->Result<()>{
     ensure!(!conn.is_autocommit()&&policy.revision()==1,"initial policy requires active owner transaction and revision one");

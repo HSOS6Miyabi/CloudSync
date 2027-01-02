@@ -1918,6 +1918,23 @@ fn initial_ordinary_policy_draft(binding:Binding,config:&crate::remote_store::Co
     Ok((policy,key_ready))
 }
 
+#[cfg(windows)]
+pub(crate) fn verify_pristine_fresh_checksum_policy(tx:&rusqlite::Transaction<'_>,w:&crate::model::Workspace,config:&crate::remote_store::Config,seed:crate::large_file_chunk_policy::ExternalHashCompatibility)->Result<()>{
+    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;
+    ensure!(state==w.state&&config.cloudsync_checksum_compatibility_seed==Some(seed),"fresh checksum owner/seed differs");
+    let (policy,key_ready)=initial_ordinary_policy_draft(binding,config)?;
+    crate::workspace_policy_state::verify_pristine_fresh_checksum_bundle(tx,w,&policy,key_ready,seed)
+}
+/// Actual fresh family owner only; config seed is never read by the runtime
+/// policy writer or applied on registered restart.
+#[cfg(windows)]
+pub(crate) fn seed_fresh_checksum_policy(tx:&rusqlite::Transaction<'_>,w:&crate::model::Workspace,config:&crate::remote_store::Config,seed:crate::large_file_chunk_policy::ExternalHashCompatibility)->Result<()>{
+    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;
+    ensure!(state==w.state&&config.cloudsync_checksum_compatibility_seed==Some(seed),"fresh checksum owner/seed differs");
+    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+    let (policy,key_ready)=initial_ordinary_policy_draft(binding,config)?;
+    crate::workspace_policy_state::seed_fresh_checksum_bundle(tx,w,policy,key_ready,seed)
+}
 /// Explicit generation-zero initial ordinary policy metadata. No external
 /// configuration rewrite, no history/recycle activation or group mutation.
 #[cfg(windows)]
