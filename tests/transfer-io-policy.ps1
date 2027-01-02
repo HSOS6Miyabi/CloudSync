@@ -8,6 +8,7 @@ $failures = [Collections.Generic.List[string]]::new()
 # The cfg for these external test modules lives on their parent declaration.
 $fixtures = @{
     'crates/server/src/client_conflict_repin_owned_actual.rs' = 'crates/server/src/client_conflict_repin.rs'
+    'crates/drives/src/google_drive/tests.rs' = 'crates/drives/src/google_drive/mod.rs'
     'crates/direct/src/direct_shard_parallel_model.rs' = 'crates/direct/src/direct.rs'
     'crates/formats/src/large_file_chunk_writer_official_oracle.rs' = 'crates/formats/src/large_file_chunk_local.rs'
     'crates/managed/src/preview_http_viewport_fixture.rs' = 'crates/managed/src/preview_pack_repository_tests.rs'
@@ -117,8 +118,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
         $source = [IO.File]::ReadAllText($file.FullName)
         if ($fixtures.ContainsKey($path)) {
             $parent = [IO.File]::ReadAllText((Join-Path $root $fixtures[$path]))
-            $decl = if ($path -eq 'sdk/rust/src/sync/safety_tests.rs') { 'mod\s+safety_tests\s*;' }
-                    else { '#\[path\s*=\s*"' + [regex]::Escape($file.Name) + '"\]' }
+            $decl = '(?:mod\s+' + [regex]::Escape($file.BaseName) + '\s*;|#\[path\s*=\s*"' + [regex]::Escape($file.Name) + '"\])'
             if ($parent -cmatch ("#\[$testCfg\]\s*" + $decl)) { continue }
         }
         $rules = $general.Clone()
