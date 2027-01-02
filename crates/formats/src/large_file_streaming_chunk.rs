@@ -449,6 +449,20 @@ impl<'a> ContentKeyMaterial<'a> {
         tag.strip_prefix("keyed_b3_v1:").is_some_and(|id|cloudsync_base::model::valid_hash(id)&&id.bytes().any(|b|b!=b'0'))
     }
     #[doc(hidden)] pub fn key_tag(&self)->&str{&self.key_tag}
+    /// The key mark that builds up to 2 January 2027 stored, to read their
+    /// encrypted content. New content always gets the keyed mark of `new`.
+    #[doc(hidden)] pub fn with_old_mark(key_version:u32,crypt:&'a RcloneCrypt,password:&str,salt:Option<&str>)->Self{
+        let mut h=blake3::Hasher::new();
+        h.update(b"CloudSync/p5-key-tag-v4\0");
+        h.update(&key_version.to_le_bytes());
+        h.update(blake3::hash(password.as_bytes()).as_bytes());
+        h.update(blake3::hash(salt.unwrap_or("").as_bytes()).as_bytes());
+        Self{key_version,crypt,key_tag:h.finalize().to_hex().to_string()}
+    }
+    #[doc(hidden)] pub fn is_old_mark(tag:&str)->bool{
+        cloudsync_base::model::valid_hash(tag)&&tag.bytes().any(|b|b!=b'0')
+    }
+    #[doc(hidden)] pub fn is_stored_tag(tag:&str)->bool{Self::is_native_tag(tag)||Self::is_old_mark(tag)}
 }
 
 #[cfg(test)]
