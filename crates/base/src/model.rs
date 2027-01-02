@@ -887,6 +887,13 @@ impl Workspace {
                     ensure!(lookup(&name)?.is_none_or(|entry|!entry.exists()),"owned transaction leaf was previously indexed; retain");
                     continue;
                 }
+                #[cfg(windows)]
+                if crate::native_replacement::is_target_parent_candidate_name(&full)&&!self.is_shared_observation(){
+                    if native_client_replacement::observe_owned_candidate(self,&full)?{
+                        ensure!(lookup(&name)?.is_none_or(|entry|!entry.exists()),"owned client replacement leaf was previously indexed; retain");
+                        continue;
+                    }
+                }
                 let md=match fs::symlink_metadata(&full){
                     Ok(md)=>md,
                     Err(error)=>{
@@ -1474,7 +1481,13 @@ impl Workspace{
     #[doc(hidden)] pub fn verify_prepared_history(&self,target:&Path,e:&Entry)->Result<()>{
         self.verify()?;ensure!(e.kind=="file"&&e.valid()&&!e.file_key.is_empty(),"history source identity was not journaled");
         let mut f=open_history_read(target)?;let (id,links)=history_handle_key(&f)?;
-        ensure!(id!=e.file_key&&links==1,"published history is not independent");
+        #[cfg(windows)]
+        let single_inode_committed=id==e.file_key
+            &&links==1
+            &&native_client_replacement::is_committed_single_inode_archive(self,target,&f,e)?;
+        #[cfg(not(windows))]
+        let single_inode_committed=false;
+        ensure!((id!=e.file_key||single_inode_committed)&&links==1,"published history is not independent");
         #[cfg(windows)] crate::managed_local_security::private_file_locked(&f)?;
         #[cfg(unix)] {use std::os::unix::fs::MetadataExt;ensure!(f.metadata()?.mode()&0o077==0,"history is not private");}
         let stamp=f.metadata()?.modified()?;
@@ -1585,6 +1598,23 @@ pub struct Apply { pub path:String,pub old:Entry,pub new:Entry,pub stage:String,
 impl Workspace {
     pub fn apply(&self,a:&Apply)->Result<()>{
         self.apply_inner(a,false)
+    }
+    /// Execute or recover a single-inode native client download replacement
+    /// bound to the shared `ReplacementJournal` (`state.db`). Retires the
+    /// original old physical inode in place (`old -> quarantine -> archive`)
+    /// and promotes the received stage inode (`stage -> target`) with zero
+    /// full-file secondary copies.
+    #[cfg(windows)]
+    #[doc(hidden)] pub fn apply_native_client_replacement(
+        &self,
+        a:&Apply,
+        after_phase:&mut dyn FnMut(crate::native_replacement_journal::Phase)->Result<()>,
+    )->Result<(
+        crate::native_replacement::NativeReplacementIntent,
+        crate::native_replacement::NativeReplacementReceipt,
+        native_client_replacement::ClientDownloadReplacementBasis,
+    )>{
+        native_client_replacement::execute_or_recover(self,a,after_phase)
     }
     // Fresh Native client replacement only. Bind the private history
     // creator to the exact download key before any old bytes are copied.
@@ -1760,6 +1790,11 @@ impl Workspace {
     }
     fn apply_inner(&self,a:&Apply,native_private_history:bool)->Result<()>{
         #[cfg(not(windows))] let _=native_private_history;
+        #[cfg(windows)]
+        if crate::history_id::native_client_replacement_op(&a.stage).is_some(){
+            native_client_replacement::execute_or_recover(self,a,&mut |_|Ok(()))?;
+            return Ok(());
+        }
         let p=self.path(&a.path)?;
         let before=self.inspect_apply_destination(a)?;
         let backup=self.work.join(&a.backup);
@@ -2332,6 +2367,852 @@ fn saved_seed_only_owner_holds_directory_and_lock_names_until_drop()->Result<()>
         }
     }
     Ok(())
+}
+
+/// Windows Native Client single-inode download replacement and old-history
+/// retirement adapter over the shared `NativeReplacementReservation` /
+/// `NativeReplacementIntent` / `ReplacementJournal` (`state.db`) contract.
+///
+/// Guarantees:
+/// - Zero full-file secondary copies of either old or new content:
+///   `old_active_inode == archived_history_inode` and
+///   `received_stage_inode == new_active_inode`.
+/// - Explicit same-volume NTFS, non-reparse ancestry, owner/ACL, DELETE
+///   admission, no-clobber, and pending-overlap qualification before any
+///   mutation; unsupported, cross-volume, or wrong-ACL paths HOLD without
+///   falling back to `independent_history_copy`.
+/// - History ON retains the retired original inode at `.cloudsync-work/retired-<id>`
+///   with a protected private ACL; history OFF still retires safely through
+///   `Phase::Committed` + `Phase::Projected` and disposes only that exact
+///   verified inode post-projection via held-handle deletion.
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod native_client_replacement {
+    use super::{
+        digest, new_id, ordinary_directory_full_identity, valid_hash, valid_path, Apply, Entry,
+        Manifest, Workspace,
+    };
+    use crate::history_id::{
+        native_client_replacement_op, native_client_replacement_stage, no_history_backup_name,
+        single_inode_history_id,
+    };
+    use crate::managed_local_security as security;
+    use crate::native_replacement::{
+        self, NativeBoundCandidate, NativeCandidateProvenance, NativeReplacementIntent,
+        NativeReplacementReceipt, NativeReplacementReservation,
+    };
+    use crate::native_replacement_journal::{Phase, ReplacementJournal};
+    use anyhow::{ensure, Context, Result};
+    use serde::{Deserialize, Serialize};
+    use std::{
+        fmt,
+        fs::{self, File},
+        path::{Path, PathBuf},
+    };
+
+    const BASIS_KIND: &str = "native-client-download-v1";
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum ClientReplacementHoldReason {
+        CrossVolume {
+            work_volume: String,
+            target_volume: String,
+        },
+        UnqualifiedPath {
+            detail: String,
+        },
+        WrongAclOrOwner {
+            detail: String,
+        },
+    }
+
+    impl fmt::Display for ClientReplacementHoldReason {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::CrossVolume {
+                    work_volume,
+                    target_volume,
+                } => write!(
+                    f,
+                    "native client single-inode replacement HOLD: cross-volume path (work_volume={work_volume}, target_volume={target_volume}); refusing full-file copy fallback"
+                ),
+                Self::UnqualifiedPath { detail } => write!(
+                    f,
+                    "native client single-inode replacement HOLD: unqualified or reparse path ({detail}); refusing full-file copy fallback"
+                ),
+                Self::WrongAclOrOwner { detail } => write!(
+                    f,
+                    "native client single-inode replacement HOLD: unsupported owner or ACL ({detail}); refusing full-file copy fallback"
+                ),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ClientReplacementHoldError(pub ClientReplacementHoldReason);
+
+    impl fmt::Display for ClientReplacementHoldError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    impl std::error::Error for ClientReplacementHoldError {}
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ClientDownloadReplacementBasis {
+        pub kind: String,
+        pub path: String,
+        pub backup: String,
+        pub history_id: String,
+        pub keep_history: bool,
+        pub old_hash: String,
+        pub old_size: u64,
+        pub old_file_key: String,
+        pub new_hash: String,
+        pub new_size: u64,
+        pub new_revision: u64,
+    }
+
+    pub struct PreparedClientStage {
+        pub op: String,
+        pub basis: ClientDownloadReplacementBasis,
+        pub reservation: NativeReplacementReservation<serde_json::Value>,
+        pub bound: NativeBoundCandidate,
+        pub exclusive: cloudsync_transfer_io::file::Exclusive,
+        pub stage_path: PathBuf,
+    }
+
+    fn owner_check(w: &Workspace) -> Result<()> {
+        w.require_exclusive_owner()?;
+        w.verify()
+    }
+
+    pub fn scope(w: &Workspace) -> Result<String> {
+        owner_check(w)?;
+        let physical = ordinary_directory_full_identity(&w.root)?;
+        let state = ordinary_directory_full_identity(&w.state)?;
+        let value = digest(&serde_json::to_vec(&(
+            "native-client-replacement-v1",
+            physical,
+            state,
+        ))?);
+        owner_check(w)?;
+        Ok(value)
+    }
+
+    pub fn open_journal(w: &Workspace, create: bool) -> Result<Option<ReplacementJournal>> {
+        let s = scope(w)?;
+        let Some(conn) = crate::owned_workspace_state::open_owned_workspace_state(w, create)? else {
+            return Ok(None);
+        };
+        if create {
+            Ok(Some(ReplacementJournal::open(conn, &s)?))
+        } else {
+            ReplacementJournal::open_existing_module(conn, &s)
+        }
+    }
+
+    fn volume_prefix(full_id: &str) -> Result<&str> {
+        let (vol, obj) = full_id
+            .split_once(':')
+            .context("native full identity missing volume separator")?;
+        ensure!(
+            vol.len() == 16
+                && obj.len() == 32
+                && vol.bytes().any(|b| b != b'0')
+                && obj.bytes().any(|b| b != b'0'),
+            "invalid native full identity"
+        );
+        Ok(vol)
+    }
+
+    /// Explicit same-volume qualification using 64-bit NTFS `VolumeSerialNumber`.
+    /// Cross-volume paths HOLD explicitly and never fall back to full copy.
+    pub fn verify_same_volume_ids(
+        work_full_id: &str,
+        target_parent_full_id: &str,
+        target_file_full_id: &str,
+    ) -> Result<()> {
+        let work_vol = volume_prefix(work_full_id)?;
+        let parent_vol = volume_prefix(target_parent_full_id)?;
+        if work_vol != parent_vol {
+            return Err(ClientReplacementHoldError(
+                ClientReplacementHoldReason::CrossVolume {
+                    work_volume: work_vol.to_owned(),
+                    target_volume: parent_vol.to_owned(),
+                },
+            )
+            .into());
+        }
+        let file_vol = volume_prefix(target_file_full_id)?;
+        if work_vol != file_vol {
+            return Err(ClientReplacementHoldError(
+                ClientReplacementHoldReason::CrossVolume {
+                    work_volume: work_vol.to_owned(),
+                    target_volume: file_vol.to_owned(),
+                },
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Explicitly qualify same-volume NTFS, ordinary non-reparse ancestry,
+    /// current-user owner/ACL compatibility, and absence of overlapping
+    /// unsettled native replacement intents before reserving any stage.
+    pub fn qualify_same_volume_replacement(
+        w: &Workspace,
+        rel_path: &str,
+        old: &Entry,
+        new: &Entry,
+    ) -> Result<()> {
+        owner_check(w)?;
+        ensure!(
+            valid_path(rel_path)
+                && old.kind == "file"
+                && new.kind == "file"
+                && old.valid()
+                && new.valid()
+                && !old.same(new)
+                && !old.file_key.is_empty(),
+            "native client replacement requires distinct existing ordinary file"
+        );
+        let work_full = ordinary_directory_full_identity(&w.work).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::UnqualifiedPath {
+                    detail: format!("work directory: {e:#}"),
+                },
+            ))
+        })?;
+        security::local_ntfs(&w.work).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::UnqualifiedPath {
+                    detail: format!("work volume: {e:#}"),
+                },
+            ))
+        })?;
+        let mut cursor = w.root.clone();
+        let mut parent_full = ordinary_directory_full_identity(&cursor).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::UnqualifiedPath {
+                    detail: format!("workspace root: {e:#}"),
+                },
+            ))
+        })?;
+        security::local_ntfs(&cursor).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::UnqualifiedPath {
+                    detail: format!("workspace volume: {e:#}"),
+                },
+            ))
+        })?;
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            cursor.push(part);
+            let meta = fs::symlink_metadata(&cursor).map_err(|e| {
+                anyhow::Error::new(ClientReplacementHoldError(
+                    ClientReplacementHoldReason::UnqualifiedPath {
+                        detail: format!("parent metadata: {e}"),
+                    },
+                ))
+            })?;
+            use std::os::windows::fs::MetadataExt;
+            if !meta.is_dir()
+                || meta.file_type().is_symlink()
+                || meta.file_attributes() & 0x400 != 0
+            {
+                return Err(ClientReplacementHoldError(
+                    ClientReplacementHoldReason::UnqualifiedPath {
+                        detail: format!(
+                            "reparse or non-ordinary directory ancestor (attrs=0x{:08x})",
+                            meta.file_attributes()
+                        ),
+                    },
+                )
+                .into());
+            }
+            security::local_ntfs(&cursor).map_err(|e| {
+                anyhow::Error::new(ClientReplacementHoldError(
+                    ClientReplacementHoldReason::UnqualifiedPath {
+                        detail: format!("parent volume: {e:#}"),
+                    },
+                ))
+            })?;
+            parent_full = ordinary_directory_full_identity(&cursor).map_err(|e| {
+                anyhow::Error::new(ClientReplacementHoldError(
+                    ClientReplacementHoldReason::UnqualifiedPath {
+                        detail: format!("parent identity: {e:#}"),
+                    },
+                ))
+            })?;
+            let work_vol = volume_prefix(&work_full)?;
+            let dir_vol = volume_prefix(&parent_full)?;
+            if work_vol != dir_vol {
+                return Err(ClientReplacementHoldError(
+                    ClientReplacementHoldReason::CrossVolume {
+                        work_volume: work_vol.to_owned(),
+                        target_volume: dir_vol.to_owned(),
+                    },
+                )
+                .into());
+            }
+        }
+        let target_path = cursor.join(parts.last().context("missing target leaf")?);
+        let tmeta = fs::symlink_metadata(&target_path)?;
+        use std::os::windows::fs::MetadataExt;
+        if !tmeta.is_file()
+            || tmeta.file_type().is_symlink()
+            || tmeta.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0
+        {
+            return Err(ClientReplacementHoldError(
+                ClientReplacementHoldReason::UnqualifiedPath {
+                    detail: format!(
+                        "target is not an ordinary resident file (attrs=0x{:08x})",
+                        tmeta.file_attributes()
+                    ),
+                },
+            )
+            .into());
+        }
+        let opened = security::open_regular_read(&target_path).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::UnqualifiedPath {
+                    detail: format!("open target: {e:#}"),
+                },
+            ))
+        })?;
+        let target_full = security::full_file_identity_handle(&opened).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::UnqualifiedPath {
+                    detail: format!("target identity: {e:#}"),
+                },
+            ))
+        })?;
+        verify_same_volume_ids(&work_full, &parent_full, &target_full)?;
+        security::acl_fingerprint_handle(&opened).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::WrongAclOrOwner {
+                    detail: format!("{e:#}"),
+                },
+            ))
+        })?;
+        security::history_acl_plan(&opened).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::WrongAclOrOwner {
+                    detail: format!("{e:#}"),
+                },
+            ))
+        })?;
+        drop(opened);
+        let s = scope(w)?;
+        if let Some(conn) = crate::owned_workspace_state::open_owned_workspace_state(w, false)? {
+            ReplacementJournal::require_path_clear_existing(&conn, &s, rel_path)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare_candidate(
+        w: &Workspace,
+        rel_path: &str,
+        old: &Entry,
+        new: &Entry,
+        keep_history: bool,
+    ) -> Result<PreparedClientStage> {
+        qualify_same_volume_replacement(w, rel_path, old, new)?;
+        let raw_id = new_id();
+        let backup = if keep_history {
+            format!("retired-{raw_id}")
+        } else {
+            no_history_backup_name(&raw_id).context("invalid no-history backup identifier")?
+        };
+        let (history_id, resolved_keep) =
+            single_inode_history_id(&backup).context("invalid single-inode history identifier")?;
+        ensure!(resolved_keep == keep_history, "history mode mismatch");
+        let op = digest(&serde_json::to_vec(&(
+            "native-client-download-op-v1",
+            rel_path,
+            &old.file_key,
+            &old.hash,
+            &new.hash,
+            &raw_id,
+        ))?);
+        let basis = ClientDownloadReplacementBasis {
+            kind: BASIS_KIND.into(),
+            path: rel_path.into(),
+            backup,
+            history_id: history_id.clone(),
+            keep_history,
+            old_hash: old.hash.clone(),
+            old_size: old.size,
+            old_file_key: old.file_key.clone(),
+            new_hash: new.hash.clone(),
+            new_size: new.size,
+            new_revision: new.revision,
+        };
+        let canonical = serde_json::to_value(&basis)?;
+        let s = scope(w)?;
+        let authority = || owner_check(w);
+        let reservation = NativeReplacementReservation::capture(
+            &w.root,
+            &w.work,
+            &s,
+            &op,
+            rel_path,
+            &history_id,
+            old,
+            canonical,
+            &authority,
+        )?;
+        let mut journal =
+            open_journal(w, true)?.context("shared state.db replacement journal unavailable")?;
+        reservation.reserve_name(&mut journal)?;
+        let (exclusive, bound, stage_path) =
+            reservation.create_candidate(&mut journal, &authority)?;
+        let work_full = ordinary_directory_full_identity(&w.work)?;
+        let parent_full = ordinary_directory_full_identity(
+            stage_path.parent().context("stage parent missing")?,
+        )?;
+        let stage_full = security::full_file_identity_handle(&exclusive)?;
+        verify_same_volume_ids(&work_full, &parent_full, &stage_full)?;
+        Ok(PreparedClientStage {
+            op,
+            basis,
+            reservation,
+            bound,
+            exclusive,
+            stage_path,
+        })
+    }
+
+    /// Cleanly dispose only an exact bound unpublished candidate (`phase == -1`)
+    /// before any publication dispatch, releasing `target_guard` to `phase = -3`.
+    /// Unknown or already-sealed candidates are retained without modification.
+    pub fn discard_unpublished(w: &Workspace, stage: PreparedClientStage) -> Result<()> {
+        let physical = security::full_file_identity_handle(&stage.exclusive)?;
+        let private_acl = security::acl_fingerprint_handle(&stage.exclusive)?;
+        ensure!(
+            stage.bound.matches_bound_identity(&physical, &private_acl),
+            "unpublished client candidate identity changed"
+        );
+        drop(stage.exclusive);
+        let mut journal =
+            open_journal(w, false)?.context("shared state.db replacement journal absent")?;
+        let authority = || owner_check(w);
+        stage.reservation.discard_bound_unpublished(
+            &mut journal,
+            &physical,
+            &private_acl,
+            &authority,
+        )
+    }
+
+    /// Seal a completely downloaded candidate into durable `Phase::Prepared (0)`.
+    /// If pre-seal validation fails (e.g., external mutation/replacement of the
+    /// old target during download), disposes the exact unpublished stage if it
+    /// is still bound and private, and returns the original error.
+    pub fn seal_candidate(
+        w: &Workspace,
+        stage: PreparedClientStage,
+        manifest: &Manifest,
+    ) -> Result<(String, NativeReplacementIntent)> {
+        let physical = security::full_file_identity_handle(&stage.exclusive)?;
+        let private_acl = security::acl_fingerprint_handle(&stage.exclusive)?;
+        let mut journal =
+            open_journal(w, false)?.context("shared state.db replacement journal absent")?;
+        let authority = || owner_check(w);
+        if let Err(err) = stage.exclusive.sync_all() {
+            drop(stage.exclusive);
+            let _ = stage.reservation.discard_bound_unpublished(
+                &mut journal,
+                &physical,
+                &private_acl,
+                &authority,
+            );
+            return Err(err.into());
+        }
+        match stage.reservation.seal_candidate_manifest(
+            &mut journal,
+            &stage.bound,
+            &stage.exclusive,
+            manifest,
+            &authority,
+        ) {
+            Ok(intent) => {
+                drop(stage.exclusive);
+                let token = native_client_replacement_stage(&stage.op)
+                    .context("invalid native client replacement stage token")?;
+                Ok((token, intent))
+            }
+            Err(err) => {
+                drop(stage.exclusive);
+                // Safe best-effort cleanup ONLY if still phase -1 with exact private ACL.
+                let _ = stage.reservation.discard_bound_unpublished(
+                    &mut journal,
+                    &physical,
+                    &private_acl,
+                    &authority,
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub fn load_prepared_basis_and_intent(
+        w: &Workspace,
+        op: &str,
+        rel_path: &str,
+    ) -> Result<(ClientDownloadReplacementBasis, NativeReplacementIntent, Phase)> {
+        let journal =
+            open_journal(w, false)?.context("shared state.db replacement journal absent")?;
+        let (reservation, _, _) = journal
+            .inspect_candidate::<NativeReplacementReservation<serde_json::Value>, NativeBoundCandidate>(
+                op, rel_path,
+            )?;
+        let basis: ClientDownloadReplacementBasis =
+            serde_json::from_value(reservation.remote_basis().clone())?;
+        ensure!(
+            basis.kind == BASIS_KIND && basis.path == rel_path,
+            "client replacement durable basis differs"
+        );
+        let record = journal.load::<NativeReplacementIntent, NativeReplacementReceipt>(op, rel_path)?;
+        Ok((basis, record.intent, record.phase))
+    }
+
+    pub fn execute_or_recover(
+        w: &Workspace,
+        a: &Apply,
+        after_phase: &mut dyn FnMut(Phase) -> Result<()>,
+    ) -> Result<(
+        NativeReplacementIntent,
+        NativeReplacementReceipt,
+        ClientDownloadReplacementBasis,
+    )> {
+        owner_check(w)?;
+        let op = native_client_replacement_op(&a.stage)
+            .context("invalid native client replacement stage token")?;
+        let (expected_history_id, expected_keep_history) =
+            single_inode_history_id(&a.backup).context("invalid single-inode backup name")?;
+        let mut journal =
+            open_journal(w, false)?.context("shared state.db replacement journal absent")?;
+        let (reservation, _, _) = journal
+            .inspect_candidate::<NativeReplacementReservation<serde_json::Value>, NativeBoundCandidate>(
+                op, &a.path,
+            )?;
+        let basis: ClientDownloadReplacementBasis =
+            serde_json::from_value(reservation.remote_basis().clone())?;
+        ensure!(
+            basis.kind == BASIS_KIND
+                && basis.path == a.path
+                && basis.backup == a.backup
+                && basis.history_id == expected_history_id
+                && basis.keep_history == expected_keep_history
+                && basis.old_hash == a.old.hash
+                && basis.old_size == a.old.size
+                && basis.old_file_key == a.old.file_key
+                && basis.new_hash == a.new.hash
+                && basis.new_size == a.new.size,
+            "native client replacement Apply basis differs from durable journal"
+        );
+        let record =
+            journal.load::<NativeReplacementIntent, NativeReplacementReceipt>(op, &a.path)?;
+        let history_leaf = format!("retired-{expected_history_id}");
+        record
+            .intent
+            .validate_projection(op, &a.path, &history_leaf, &a.old, &a.new)?;
+        let authority = || owner_check(w);
+        let receipt = record.intent.recover(&mut journal, &authority, after_phase)?;
+        Ok((record.intent, receipt, basis))
+    }
+
+    fn receipt_archive_witness(
+        receipt: &NativeReplacementReceipt,
+    ) -> Result<(String, String, String, String, u64, String)> {
+        let v = serde_json::to_value(receipt)?;
+        let leaf = v
+            .get("old_history_leaf")
+            .and_then(|x| x.as_str())
+            .context("receipt missing old_history_leaf")?
+            .to_owned();
+        let old = v
+            .get("old_archived")
+            .context("receipt missing old_archived")?;
+        let full_id = old
+            .get("full_id")
+            .and_then(|x| x.as_str())
+            .context("receipt missing old_archived.full_id")?
+            .to_owned();
+        let legacy_key = old
+            .get("legacy_key")
+            .and_then(|x| x.as_str())
+            .context("receipt missing old_archived.legacy_key")?
+            .to_owned();
+        let acl = old
+            .get("acl")
+            .and_then(|x| x.as_str())
+            .context("receipt missing old_archived.acl")?
+            .to_owned();
+        let bytes = old
+            .get("bytes")
+            .and_then(|x| x.as_u64())
+            .context("receipt missing old_archived.bytes")?;
+        let b3 = old
+            .get("b3")
+            .and_then(|x| x.as_str())
+            .context("receipt missing old_archived.b3")?
+            .to_owned();
+        Ok((leaf, full_id, legacy_key, acl, bytes, b3))
+    }
+
+    /// Extract canonical `(old_archived_full_id, new_visible_full_id, old_history_leaf)`
+    /// from a committed `NativeReplacementReceipt`.
+    pub fn receipt_native_identities(
+        receipt: &NativeReplacementReceipt,
+    ) -> Result<(String, String, String)> {
+        let v = serde_json::to_value(receipt)?;
+        let old_id = v
+            .pointer("/old_archived/full_id")
+            .and_then(|x| x.as_str())
+            .context("receipt missing old_archived.full_id")?
+            .to_owned();
+        let new_id = v
+            .pointer("/new_visible/full_id")
+            .and_then(|x| x.as_str())
+            .context("receipt missing new_visible.full_id")?
+            .to_owned();
+        let leaf = v
+            .get("old_history_leaf")
+            .and_then(|x| x.as_str())
+            .context("receipt missing old_history_leaf")?
+            .to_owned();
+        Ok((old_id, new_id, leaf))
+    }
+
+    fn dispose_committed_no_history_archive(
+        w: &Workspace,
+        receipt: &NativeReplacementReceipt,
+    ) -> Result<()> {
+        owner_check(w)?;
+        let (leaf, full_id, _legacy_key, acl, bytes, _b3) = receipt_archive_witness(receipt)?;
+        let archive_path = w.work.join(&leaf);
+        match fs::symlink_metadata(&archive_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let _parent = super::ordinary_directory_lease(&w.work)?;
+        let held = security::open_move_locked(&archive_path, false)?;
+        ensure!(
+            security::full_file_identity_handle(&held)? == full_id
+                && security::acl_fingerprint_handle(&held)? == acl
+                && held.metadata()?.len() == bytes,
+            "committed no-history retired archive identity or ACL changed; retained"
+        );
+        security::locked_path_matches(&held, &archive_path)?;
+        security::delete_locked(&held)?;
+        drop(held);
+        ensure!(
+            fs::symlink_metadata(&archive_path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "committed no-history retired archive absence not confirmed"
+        );
+        super::sync_dir(&w.work)?;
+        owner_check(w)?;
+        Ok(())
+    }
+
+    pub fn mark_projected_and_finalize(
+        w: &Workspace,
+        op: &str,
+        rel_path: &str,
+        receipt: &NativeReplacementReceipt,
+        projection_digest: &str,
+        keep_history: bool,
+    ) -> Result<()> {
+        owner_check(w)?;
+        ensure!(valid_hash(projection_digest), "invalid projection digest");
+        let mut journal =
+            open_journal(w, false)?.context("shared state.db replacement journal absent")?;
+        let record =
+            journal.load::<NativeReplacementIntent, NativeReplacementReceipt>(op, rel_path)?;
+        ensure!(
+            record.receipt.as_ref() == Some(receipt),
+            "native client replacement receipt differs at projection"
+        );
+        if record.phase == Phase::Projected {
+            ensure!(
+                record.projection.as_deref() == Some(projection_digest),
+                "native client replacement projection digest differs"
+            );
+        } else {
+            journal.projected(op, receipt, projection_digest)?;
+        }
+        drop(journal);
+        if !keep_history {
+            dispose_committed_no_history_archive(w, receipt)?;
+        }
+        Ok(())
+    }
+
+    /// Verify that `target` (`.cloudsync-work/retired-<id>`) holding `file`
+    /// with `id == expected.file_key && links == 1` is genuinely the durably
+    /// committed single-inode retired archive recorded in `ReplacementJournal`.
+    pub fn is_committed_single_inode_archive(
+        w: &Workspace,
+        target: &Path,
+        file: &File,
+        expected: &Entry,
+    ) -> Result<bool> {
+        if target.parent() != Some(w.work.as_path()) || w.is_shared_observation() {
+            return Ok(false);
+        }
+        let Some(leaf) = target.file_name().and_then(|s| s.to_str()) else {
+            return Ok(false);
+        };
+        if crate::history_id::backup_id(leaf).is_none() {
+            return Ok(false);
+        }
+        let Some(journal) = open_journal(w, false)? else {
+            return Ok(false);
+        };
+        let actual_full = security::full_file_identity_handle(file)?;
+        let actual_acl = security::acl_fingerprint_handle(file)?;
+        security::locked_path_matches(file, target)?;
+        let mut after = String::new();
+        loop {
+            let page = journal.active_target_page(&after)?;
+            if page.is_empty() {
+                break;
+            }
+            for (op, rel_path) in page {
+                after = op.clone();
+                let Ok(record) =
+                    journal.load::<NativeReplacementIntent, NativeReplacementReceipt>(&op, &rel_path)
+                else {
+                    continue;
+                };
+                if record.phase != Phase::Committed {
+                    continue;
+                }
+                if record.intent.history_leaf_for_projection() != leaf {
+                    continue;
+                }
+                let Some(receipt) = record.receipt.as_ref() else {
+                    continue;
+                };
+                let (r_leaf, r_full, r_legacy, r_acl, r_bytes, r_b3) =
+                    receipt_archive_witness(receipt)?;
+                if r_leaf == leaf
+                    && r_full == actual_full
+                    && r_legacy == expected.file_key
+                    && r_acl == actual_acl
+                    && r_bytes == expected.size
+                    && r_b3 == expected.hash
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn observe_owned_candidate(w: &Workspace, path: &Path) -> Result<bool> {
+        if !native_replacement::is_target_parent_candidate_name(path) {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let Ok(s) = scope(w) else {
+            return Ok(false);
+        };
+        match native_replacement::inspect_existing_target_parent_candidate(w, &s, path)? {
+            NativeCandidateProvenance::OwnedActive => Ok(true),
+            NativeCandidateProvenance::NotTransactionName => Ok(false),
+            NativeCandidateProvenance::UnqualifiedRetain => Ok(false),
+        }
+    }
+
+    /// Reconcile any `Phase::Committed (7)` client replacement records whose
+    /// `index.db` settlement completed via `Index::recover` after a crash.
+    pub fn reconcile_committed_projections<F>(
+        w: &Workspace,
+        has_pending: bool,
+        mut history_row_verified: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str, &ClientDownloadReplacementBasis) -> Result<bool>,
+    {
+        if has_pending {
+            return Ok(0);
+        }
+        let Some(journal) = open_journal(w, false)? else {
+            return Ok(0);
+        };
+        let mut to_project = Vec::new();
+        let mut after = String::new();
+        loop {
+            let page = journal.active_target_page(&after)?;
+            if page.is_empty() {
+                break;
+            }
+            for (op, rel_path) in page {
+                after = op.clone();
+                let Ok((reservation, _, phase_i64)) = journal.inspect_candidate::<
+                    NativeReplacementReservation<serde_json::Value>,
+                    NativeBoundCandidate,
+                >(&op, &rel_path) else {
+                    continue;
+                };
+                if phase_i64 != Phase::Committed as i64 {
+                    continue;
+                }
+                let Ok(basis) =
+                    serde_json::from_value::<ClientDownloadReplacementBasis>(reservation.remote_basis().clone())
+                else {
+                    continue;
+                };
+                if basis.kind != BASIS_KIND {
+                    continue;
+                }
+                let record =
+                    journal.load::<NativeReplacementIntent, NativeReplacementReceipt>(&op, &rel_path)?;
+                if record.phase != Phase::Committed {
+                    continue;
+                }
+                let Some(receipt) = record.receipt else {
+                    continue;
+                };
+                if basis.keep_history && !history_row_verified(&basis.history_id, &basis)? {
+                    continue;
+                }
+                let projection_digest = digest(&serde_json::to_vec(&(
+                    "native-client-recovered-projection-v1",
+                    &op,
+                    &rel_path,
+                    &receipt,
+                ))?);
+                to_project.push((op, rel_path, receipt, projection_digest, basis.keep_history));
+            }
+        }
+        drop(journal);
+        let mut count = 0usize;
+        for (op, rel_path, receipt, projection_digest, keep_history) in to_project {
+            mark_projected_and_finalize(
+                w,
+                &op,
+                &rel_path,
+                &receipt,
+                &projection_digest,
+                keep_history,
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    }
 }
 
 /// Unix existing-target overwrite, deletion, and in-place history retirement
