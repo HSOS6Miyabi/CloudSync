@@ -3,18 +3,12 @@
 //! immutable group. No provider mutation, catalog activation, physical
 //! namespace publication, overwrite, public path or writable handle.
 #[cfg(test)]
-use crate::allow_roots::Binding;
-use crate::{
-    large_file_chunk::{Plan, WireHashers, WireHashes},
-    large_file_chunk_local::RootLease,
-    large_file_chunk_manifest_v2::{
+use cloudsync_base::allow_roots::Binding;
+use cloudsync_base::{large_file_chunk::{Plan, WireHashers, WireHashes},logical_object::ObjectRef,managed_local_security as security};
+use crate::{large_file_chunk_local::RootLease,large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ChunkManifestV2, DataPartV2, ManifestContextV2, ManifestLimitsV2,
         MarkerRefV2, WireGroupV2, WireRecipeV2, WireRoleV2, SEALED_V2_MAX,
-    },
-    logical_object::ObjectRef,
-    managed_local_security as security,
-    streaming_object::{PreparedStream, PreparedWireSourceV2, StreamingObjectStore},
-};
+    },streaming_object::{PreparedStream, PreparedWireSourceV2, StreamingObjectStore}};
 use anyhow::{ensure, Context, Result};
 #[cfg(test)]
 use protocol_digest::{Digest as _, Md5, Sha1, Sha256};
@@ -67,15 +61,15 @@ impl WholeHash {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreparedMemberKindV2 {
+pub enum PreparedMemberKindV2 {
     DataPart,
     Marker,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PreparedMemberKeyV2 {
-    pub(crate) role: WireRoleV2,
-    pub(crate) kind: PreparedMemberKindV2,
-    pub(crate) index: usize,
+pub struct PreparedMemberKeyV2 {
+    pub role: WireRoleV2,
+    pub kind: PreparedMemberKindV2,
+    pub index: usize,
 }
 struct GeneratedMarker{path:PathBuf,id:String,file:File}
 impl GeneratedMarker{
@@ -247,7 +241,7 @@ fn prepare_group<'a>(
 
 /// Complete candidate immutable group, not publication. Metadata is a sealed
 /// snapshot; member byte capability is live-grant-bound and read-only.
-pub(crate) struct PreparedChunkV2<'a> {
+pub struct PreparedChunkV2<'a> {
     store: &'a dyn StreamingObjectStore,
     ctx: ManifestContextV2,
     manifest: ChunkManifestV2,
@@ -278,11 +272,11 @@ impl PreparedChunkV2<'_> {
     }
     /// Publication only: every immutable member must have been consumed by
     /// the actual sink, including exact producer EOF for each wire role.
-    pub(crate) fn verify_consumed(&mut self)->Result<()>{
+    pub fn verify_consumed(&mut self)->Result<()>{
         self.check()?;ensure!(self.member_consumed.iter().all(|x|*x)&&self.role_eof_verified.iter().all(|x|*x),"prepared bytes not fully consumed/settled");
         for original in &self.originals{original.input.verify_available()?;}self.check()
     }
-    pub(crate) fn manifest_snapshot(&mut self) -> Result<(ChunkManifestV2, Vec<u8>)> {
+    pub fn manifest_snapshot(&mut self) -> Result<(ChunkManifestV2, Vec<u8>)> {
         let result = (|| -> Result<_> {
             self.check()?;
             for original in &self.originals{original.input.verify_available()?;}
@@ -299,7 +293,7 @@ impl PreparedChunkV2<'_> {
         result
     }
 }
-pub(crate) struct PreparedMemberReadV2<'p, 'a> {
+pub struct PreparedMemberReadV2<'p, 'a> {
     owner: &'p mut PreparedChunkV2<'a>,
     index: usize,
     consumed:u64,
@@ -307,7 +301,7 @@ pub(crate) struct PreparedMemberReadV2<'p, 'a> {
     complete:bool,
 }
 impl<'a> PreparedChunkV2<'a> {
-    pub(crate) fn open_member(
+    pub fn open_member(
         &mut self,
         key: PreparedMemberKeyV2,
     ) -> Result<PreparedMemberReadV2<'_, 'a>> {
@@ -338,7 +332,7 @@ impl<'a> PreparedChunkV2<'a> {
     }
 }
 impl PreparedMemberReadV2<'_, '_> {
-    pub(crate) fn reference(&mut self) -> Result<ObjectRef> {
+    pub fn reference(&mut self) -> Result<ObjectRef> {
         if let Err(e) = self.owner.check_member(self.index) {
             self.owner.retire();
             return Err(e);
@@ -392,7 +386,7 @@ impl Drop for PreparedMemberReadV2<'_, '_>{
 /// source root and separate canonical private destination remain independent.
 /// Only exact operation-owned temporary members are cleaned on ordinary drop;
 /// no generated candidate/remote receipt or foreign path is deleted.
-pub(crate) fn prepare_verified_chunks<'a>(
+pub fn prepare_verified_chunks<'a>(
     store: &'a impl StreamingObjectStore,
     prepared: &PreparedStream,
     codec: &ChunkManifestCodecV2,
@@ -522,11 +516,8 @@ pub(crate) fn prepare_verified_chunks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        logical_object::{Layout, PlainNaming, StreamMode},
-        repository_key_codec::PublicParameters,
-        streaming_object,
-    };
+    use cloudsync_base::logical_object::{Layout, PlainNaming, StreamMode};
+    use crate::{repository_key_codec::PublicParameters,streaming_object};
     use std::{cell::Cell, fs, io::Cursor};
     use wps365_sdk::transform::{ExpectedLogical, RcloneCrypt, RCLONE_COMPRESS_MODE_GZIP};
 
@@ -846,7 +837,7 @@ mod tests {
         let original=owned.path().join("origin.bin");let input=bytes();fs::write(&original,&input)?;
         let c=context();let mk=codec(&c)?;let grant=Grant::new(&c);
         let key=RcloneCrypt::new("synthetic-replay-manifest",Some("owned-fixture"))?;
-        let stable=crate::upload_source::StableUploadSource::open(&original)?;
+        let stable=cloudsync_base::upload_source::StableUploadSource::open(&original)?;
         let p=streaming_object::prepare_stream_from_stable_source(c.binding.clone(),&c.logical_path,stable,
             ExpectedLogical{len:input.len() as u64,blake3:*blake3::hash(&input).as_bytes()},
             StreamMode::Gzip,PlainNaming::RcloneBinSuffix,true,Some(&key),Some(1),1,
@@ -1068,11 +1059,11 @@ mod tests {
         assert!(journal.join("intent-v2.json").is_file()&&journal.join("attempt-v2.json").is_file());
         // Independent post-return ordinary reader of the exact standard names
         // and actual marker bytes. No private stage or source fallback.
-        let mut members=Vec::new();for e in fs::read_dir(&root)?{let e=e?;members.push(crate::large_file_chunk::Member{path:e.file_name().into_string().unwrap(),size:e.metadata()?.len(),is_file:e.file_type()?.is_file()});}
+        let mut members=Vec::new();for e in fs::read_dir(&root)?{let e=e?;members.push(cloudsync_base::large_file_chunk::Member{path:e.file_name().into_string().unwrap(),size:e.metadata()?.len(),is_file:e.file_type()?.is_file()});}
         assert_eq!(members.len(),4);
         let metadata=fs::read(&sentinel)?;
-        let p=crate::large_file_chunk::read_rclone(&observer.marker,65536,&crate::large_file_chunk::RcloneFormat::default(),&metadata,&members,
-            crate::large_file_chunk::Limits{max_object_bytes:l.max_wire_object,max_part_bytes:l.max_part,max_parts:l.max_members as u32,max_name_bytes:l.max_name_bytes})?;
+        let p=cloudsync_base::large_file_chunk::read_rclone(&observer.marker,65536,&cloudsync_base::large_file_chunk::RcloneFormat::default(),&metadata,&members,
+            cloudsync_base::large_file_chunk::Limits{max_object_bytes:l.max_wire_object,max_part_bytes:l.max_part,max_parts:l.max_members as u32,max_name_bytes:l.max_name_bytes})?;
         let mut actual=Vec::new();p.reassemble(|n|Ok(File::open(root.join(n))?),&mut actual,Some(*blake3::hash(&input).as_bytes()))?;assert_eq!(actual,input);
         // Even an exact retry after a lost observer result must not publish
         // again; retain the same marker and the durable attempt.

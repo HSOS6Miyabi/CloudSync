@@ -2,13 +2,8 @@
 //! No existing V1 record/codec is modified, no catalog/store/activation path
 //! calls this module. Structural validation is not a current grant, actual
 //! immutable readback, logical decode, or proof of external namespace atomicity.
-use crate::{
-    allow_roots::Binding,
-    large_file_chunk as chunk,
-    logical_object::{recorded_content_key_version_valid, Layout, ObjectRef, PlainNaming, Record},
-    model::valid_path,
-    repository_key_codec::{pack_binding, PublicParameters},
-};
+use cloudsync_base::{allow_roots::Binding,large_file_chunk as chunk,logical_object::{recorded_content_key_version_valid, Layout, ObjectRef, PlainNaming, Record},model::valid_path};
+use crate::repository_key_codec::{pack_binding, PublicParameters};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, io::Write};
@@ -257,7 +252,7 @@ fn validate_base(r: &Record, ctx: &ManifestContextV2, l: ManifestLimitsV2) -> Re
         && matches!(
             r.layout,
             Layout::LegacySingle {
-                mode: crate::logical_object::StreamMode::Raw
+                mode: cloudsync_base::logical_object::StreamMode::Raw
             } | Layout::CompatibleSingle
         )
     {
@@ -625,7 +620,7 @@ impl ChunkManifestCodecV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logical_object::StreamMode;
+    use cloudsync_base::logical_object::StreamMode;
     use protocol_digest::Digest as _;
     fn context() -> ManifestContextV2 {
         ManifestContextV2 {

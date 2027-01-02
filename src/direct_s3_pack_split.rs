@@ -1491,7 +1491,7 @@ impl PackCapacityHold {
 // Strong ETags allow printable ASCII including backslashes. Both the quotes
 // and every backslash cost two bytes in JSON, in either serialization mode.
 pub(crate) fn max_json_etag() -> String {
-    format!("\"{}\"", "\\".repeat(super::S3_STRONG_ETAG_MAX_BYTES - 2))
+    format!("\"{}\"", "\\".repeat(crate::s3_data_pack_head::S3_STRONG_ETAG_MAX_BYTES - 2))
 }
 
 impl RemoteDataPackHeadWire {

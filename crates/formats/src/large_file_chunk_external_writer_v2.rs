@@ -1,15 +1,12 @@
 //! Explicit fresh-only raw standard Local writer; no product caller or active
 //! configuration. A retained intent/attempt is HOLD, never resume or cleanup.
 use super::*;
-use crate::{
-    large_file_chunk as chunk,
-    large_file_chunk_manifest_v2::ChunkManifestV2,
-    large_file_chunk_prepare_v2::{PreparedChunkV2, PreparedMemberKeyV2, PreparedMemberKindV2},
-};
+use cloudsync_base::large_file_chunk as chunk;
+use crate::{large_file_chunk_manifest_v2::ChunkManifestV2,large_file_chunk_prepare_v2::{PreparedChunkV2, PreparedMemberKeyV2, PreparedMemberKindV2}};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 #[derive(Default)]
-pub(crate) enum FreshLocalPublicationV2 {
+pub enum FreshLocalPublicationV2 {
     #[default]
     Off,
     Explicit {
@@ -43,7 +40,7 @@ impl FreshLocalPublicationV2 {
     }
 }
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FreshLocalOutcomeV2 {
+pub enum FreshLocalOutcomeV2 {
     CommittedRaw {
         marker_id: String,
         wire_digest: String,
@@ -275,7 +272,7 @@ fn reassemble(
 }
 // Only this internal typed entry can source data. No arbitrary reader/path
 // input and no published authority from a caller's asserted checksum.
-pub(crate) fn publish_fresh_raw_v2(
+pub fn publish_fresh_raw_v2(
     config: &FreshLocalPublicationV2,
     prepared: &mut PreparedChunkV2<'_>,
     codec: &ChunkManifestCodecV2,

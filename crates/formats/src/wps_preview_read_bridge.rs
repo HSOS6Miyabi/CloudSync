@@ -10,20 +10,20 @@ use std::cell::{Cell,RefCell};
 use wps365_sdk::client::{ApprovedRawStorageV2,ExpectedRawObjectV2,FreshCodecReadOnlyOwnerV2,StrictRawRangeGrantV2};
 
 #[derive(Clone,PartialEq,Eq)]
-pub(crate) struct VerifiedWpsPreviewGrant {
-    pub(crate) namespace_identity:String,
-    pub(crate) group:i64,
-    pub(crate) parent:i64,
-    pub(crate) view:RemotePreviewReadView,
-    pub(crate) manifest:ExpectedRawObjectV2,
-    pub(crate) pack:ExpectedRawObjectV2,
+#[doc(hidden)] pub struct VerifiedWpsPreviewGrant {
+    #[doc(hidden)] pub namespace_identity:String,
+    #[doc(hidden)] pub group:i64,
+    #[doc(hidden)] pub parent:i64,
+    #[doc(hidden)] pub view:RemotePreviewReadView,
+    #[doc(hidden)] pub manifest:ExpectedRawObjectV2,
+    #[doc(hidden)] pub pack:ExpectedRawObjectV2,
     // Full immutable object digest from the prior owner/publisher receipt,
     // not inferred from a cold range or provider SHA-1 alone.
-    pub(crate) manifest_full_blake3:String,
-    pub(crate) pack_full_blake3:String,
+    #[doc(hidden)] pub manifest_full_blake3:String,
+    #[doc(hidden)] pub pack_full_blake3:String,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum WpsPreviewObject{SealedManifest,ExactPackRange}
+#[doc(hidden)] pub enum WpsPreviewObject{SealedManifest,ExactPackRange}
 impl VerifiedWpsPreviewGrant {
     fn exact_raw_grant(&self,object:WpsPreviewObject)->Result<StrictRawRangeGrantV2>{
         match object{
@@ -59,7 +59,7 @@ pub(crate) trait WpsPreviewGrantAuthority {
         anyhow::bail!("WPS managed preview storage authority unavailable")
     }
 }
-pub(crate) trait AuthenticatedWpsPreviewRead {
+#[doc(hidden)] pub trait AuthenticatedWpsPreviewRead {
     fn current_wps_preview_grant(&self)->Result<Option<VerifiedWpsPreviewGrant>>{Ok(None)}
     fn read_exact(&self,_grant:&VerifiedWpsPreviewGrant,_object:WpsPreviewObject)->Result<Vec<u8>>{
         anyhow::bail!("WPS managed preview read owner unavailable")
@@ -159,7 +159,7 @@ impl<P:AuthenticatedWpsPreviewRead> RemotePreviewReadTransport for WpsManagedPre
 // production issuer can establish the dedicated head from authenticated
 // provider observations this entry is unavailable, never a local/vendor
 // fallback. No operation is triggered merely by selecting a workspace.
-pub(crate) fn read_explicit_wps_managed_preview(
+#[doc(hidden)] pub fn read_explicit_wps_managed_preview(
     inspect:bool,
     provider:&impl AuthenticatedWpsPreviewRead,
     index:&impl crate::preview_pack::AuthorizedPreviewIndex,

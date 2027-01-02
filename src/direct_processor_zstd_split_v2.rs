@@ -201,6 +201,20 @@ impl<'s> HeldZstdSplitStageV2<'s>{
     }
 }
 
+impl crate::large_file_streaming_chunk::StagedZstdPair for HeldZstdSplitStageV2<'_>{
+    fn verify(&self)->Result<()>{self.verify()}
+    fn verify_source(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>{self.verify_source(path,id,bytes,hash)}
+    fn reader(&self)->Result<File>{self.reader()}
+    fn metadata(&self)->&[u8]{self.metadata()}
+    fn primary(&self)->crate::large_file_streaming_chunk::StagedWire<'_>{
+        crate::large_file_streaming_chunk::StagedWire{name:&self.recipe.wire_name,bytes:self.recipe.wire_bytes,blake3:&self.recipe.wire_blake3}
+    }
+    fn sidecar(&self)->crate::large_file_streaming_chunk::StagedWire<'_>{
+        crate::large_file_streaming_chunk::StagedWire{name:&self.recipe.sidecar_name,bytes:self.recipe.sidecar_bytes,blake3:&self.recipe.sidecar_blake3}
+    }
+    fn primary_parts(&self)->u32{self.recipe.primary_parts}
+}
+
 #[cfg(test)]
 #[test]
 fn zstd_v2_recipe_geometry_requires_actual_mode_primary_and_bounded_sidecar()->Result<()>{

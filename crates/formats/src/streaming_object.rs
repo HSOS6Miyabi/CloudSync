@@ -2,7 +2,7 @@
  //! enabled. Compatible pair and legacy/small Record schema are shared unchanged.
  use anyhow::{ensure,Context,Result};
  use std::{fs::{self,File},io::{Read,Seek,Write},path::Path};
- use crate::{allow_roots::Binding,logical_object::{Layout,Manifest,ManifestCodec,ObjectRef,PlainNaming,Record,StreamMode},model::valid_path};
+ use cloudsync_base::{allow_roots::Binding,logical_object::{Layout,Manifest,ManifestCodec,ObjectRef,PlainNaming,Record,StreamMode},model::valid_path};
  use wps365_sdk::transform::{self,CompressMode,CompressModeV2,DecodeStageLimits,ExpectedLogical,RcloneCrypt,PreparedRclonePairReplay,RclonePairReplayDialect,Transform,TransformConfig,VerifiedDecoded};
  const MAX_METADATA:usize=256*1024;
  const MAX_MANIFEST:usize=48*1024+1024;
@@ -20,7 +20,7 @@
  /// An operation-owned final wire stage may be promoted directly by a local
  /// repository. Existing external adapters keep their verified upload route.
  fn create_immutable_prepared(&self,r:&ObjectRef,source:&Path,_file:&File)->Result<()>{self.create_immutable_file(r,source)}
- fn create_immutable_stable(&self,r:&ObjectRef,source:&crate::upload_source::StableUploadSource)->Result<()>{source.verify_unchanged()?;self.create_immutable_file(r,source.path())?;source.verify_unchanged()?;Ok(())}
+ fn create_immutable_stable(&self,r:&ObjectRef,source:&cloudsync_base::upload_source::StableUploadSource)->Result<()>{source.verify_unchanged()?;self.create_immutable_file(r,source.path())?;source.verify_unchanged()?;Ok(())}
  /// Consume exact planned reader directly into the one final immutable candidate.
  /// Unsupported adapters must HOLD, never materialize a compatibility spool.
  fn create_immutable_reader(&self,_r:&ObjectRef,_reader:&mut dyn Read)->Result<()>{anyhow::bail!("direct immutable reader publication unavailable")}
@@ -45,7 +45,7 @@
  fn wire(name:&str,naming:PlainNaming)->String{if naming==PlainNaming::RcloneBinSuffix{format!("{name}.bin")}else{name.to_owned()}}
  fn private_tmp(dir:&Path)->Result<tempfile::NamedTempFile>{
   let m=fs::symlink_metadata(dir)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid private staging directory");
-  #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"staging reparse point");let path=std::path::absolute(dir)?.join(format!("wire-{}.tmp",uuid::Uuid::new_v4().simple()));let file=crate::managed_local_security::create_owned_staging_file(&path)?;return Ok(tempfile::NamedTempFile::from_parts(file,tempfile::TempPath::try_from_path(path)?));}
+  #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"staging reparse point");let path=std::path::absolute(dir)?.join(format!("wire-{}.tmp",uuid::Uuid::new_v4().simple()));let file=cloudsync_base::managed_local_security::create_owned_staging_file(&path)?;return Ok(tempfile::NamedTempFile::from_parts(file,tempfile::TempPath::try_from_path(path)?));}
   #[cfg(not(windows))]{Ok(tempfile::NamedTempFile::new_in(dir)?)}
  }
  struct DigestWrite<W>{out:W,hash:blake3::Hasher,total:u64,cap:u64,failed:bool}
@@ -74,12 +74,12 @@
   }
   fn file(&self)->&tempfile::NamedTempFile{self.file.as_ref().expect("owned wire stage")}
  }
- #[cfg(windows)] impl Drop for OwnedWireStage{fn drop(&mut self){if let Some(file)=self.file.take(){crate::managed_local_security::close_owned_generated_temp(file);}}}
+ #[cfg(windows)] impl Drop for OwnedWireStage{fn drop(&mut self){if let Some(file)=self.file.take(){cloudsync_base::managed_local_security::close_owned_generated_temp(file);}}}
  #[derive(Clone)]
  enum WireBacking{
   Stage(std::sync::Arc<OwnedWireStage>),
-  Stable(std::sync::Arc<crate::upload_source::StableUploadSource>),
-  Replay{plan:std::sync::Arc<PreparedRclonePairReplay>,source:std::sync::Arc<crate::upload_source::StableUploadSource>},
+  Stable(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>),
+  Replay{plan:std::sync::Arc<PreparedRclonePairReplay>,source:std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>},
   Metadata(std::sync::Arc<[u8]>),
  }
  impl WireBacking{
@@ -89,14 +89,14 @@
   fn open_reader(&self)->Result<Box<dyn Read+Send>>{
    self.verify_available()?;
    match self{
-    Self::Stage(s)=>{let f=File::open(s.file().path())?;#[cfg(windows)]{use crate::managed_local_security as sec;ensure!(sec::full_file_identity_handle(&f)?==sec::full_file_identity_handle(s.file().as_file())?,"prepared stage reopened different generation");sec::locked_path_matches(&f,s.file().path())?;}Ok(Box::new(f))},
+    Self::Stage(s)=>{let f=File::open(s.file().path())?;#[cfg(windows)]{use cloudsync_base::managed_local_security as sec;ensure!(sec::full_file_identity_handle(&f)?==sec::full_file_identity_handle(s.file().as_file())?,"prepared stage reopened different generation");sec::locked_path_matches(&f,s.file().path())?;}Ok(Box::new(f))},
     Self::Stable(s)=>Ok(Box::new(s.open_reader()?)),
     Self::Replay{plan,..}=>plan.start(),
     Self::Metadata(b)=>Ok(Box::new(std::io::Cursor::new(b.clone()))),
    }
   }
  }
- pub struct PreparedStream{record:Record,data:WireBacking,sidecar:Option<WireBacking>,stable_source:Option<std::sync::Arc<crate::upload_source::StableUploadSource>>}
+ pub struct PreparedStream{record:Record,data:WireBacking,sidecar:Option<WireBacking>,stable_source:Option<std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>>}
  impl PreparedStream{
   pub fn record(&self)->&Record{&self.record}
   #[cfg(windows)]
@@ -106,7 +106,7 @@
   }
   #[cfg(windows)]
   pub(crate) fn open_wire_source_v2<'a>(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2,source_root:&Path,store:&'a dyn StreamingObjectStore,ctx:&crate::large_file_chunk_manifest_v2::ManifestContextV2)->Result<PreparedWireSourceV2<'a>>{
-   use crate::managed_local_security as security;
+   use cloudsync_base::managed_local_security as security;
    ensure!(self.record.binding==ctx.binding&&self.record.logical_path==ctx.logical_path&&store.permits(&ctx.binding,&ctx.logical_path),"V2 original prepared scope denied");
    let(reference,backing)=self.wire_backing(role)?;
    let(root,id)=if let WireBacking::Stage(s)=backing{
@@ -125,11 +125,11 @@
    ensure!(held.reference.size>0,"synthetic source empty");
    let WireBacking::Stage(stage)=&held.backing else{anyhow::bail!("fixture requires owned explicit wire stage")};
    let mut f=fs::OpenOptions::new().write(true).open(stage.file().path())?;
-   ensure!(crate::managed_local_security::full_file_identity_handle(&f)?==*held.id.as_ref().context("fixture identity")?,"synthetic source changed");
+   ensure!(cloudsync_base::managed_local_security::full_file_identity_handle(&f)?==*held.id.as_ref().context("fixture identity")?,"synthetic source changed");
    f.write_all(&[0xff])?;f.sync_all()?;held.check()
   }
-  pub(crate) fn direct_raw_source(&self)->Option<&crate::upload_source::StableUploadSource>{match &self.data{WireBacking::Stable(s)=>Some(s.as_ref()),_=>None}}
-  pub(crate) fn verify_source(&self)->Result<()>{if let Some(s)=&self.stable_source{s.verify_unchanged()?;}Ok(())}
+  pub(crate) fn direct_raw_source(&self)->Option<&cloudsync_base::upload_source::StableUploadSource>{match &self.data{WireBacking::Stable(s)=>Some(s.as_ref()),_=>None}}
+  #[doc(hidden)] pub fn verify_source(&self)->Result<()>{if let Some(s)=&self.stable_source{s.verify_unchanged()?;}Ok(())}
  }
  // Verify actual input bytes while encrypting directly into the one final
  // wire stage. No complete plaintext staging file is created for Raw+Crypt.
@@ -140,7 +140,7 @@
  /// Historical LegacySingle is still an explicit authenticated format, not
  /// extension sniffing. Decode the same old codec contract from one pinned
  /// reader, stream crypt authentication and cap logical output independently.
- pub(crate) fn verify_legacy_wire_reader_to<R:Read>(reader:R,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()> {
+ #[doc(hidden)] pub fn verify_legacy_wire_reader_to<R:Read>(reader:R,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()> {
   let expected=record_expected(r,limits.checked()?)?;
   let Layout::LegacySingle{mode}=r.layout else{anyhow::bail!("not a legacy single-object readback")};
   ensure!(r.naming==PlainNaming::LegacyOriginal&&r.sidecar.is_none()&&r.data.wire_name==r.logical_name,"legacy descriptor mismatch");
@@ -164,7 +164,7 @@
   ensure!(wire.read(&mut[0u8;1])?==0&&wire.total==wire_expected.len&&wire.hash.finalize().as_bytes()==&wire_expected.blake3,"legacy immutable wire proof mismatch");
   let(n,h)=logical.checked()?;ensure!(n==expected.len&&h.as_bytes()==&expected.blake3,"legacy logical size or digest mismatch");logical.flush()?;Ok(())
  }
- pub(crate) fn verify_single_wire_reader_to<R:Read>(reader:R,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()> {
+ #[doc(hidden)] pub fn verify_single_wire_reader_to<R:Read>(reader:R,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()> {
   let expected=record_expected(r,limits.checked()?)?;ensure!(r.layout==Layout::CompatibleSingle&&r.sidecar.is_none()&&r.data.wire_name==wire(&r.logical_name,r.naming),"not a direct single-object readback");
   validate_ref(&r.data,limits.max_stored)?;
   let wire_expected=ExpectedLogical{len:r.data.size,blake3:*blake3::Hash::from_hex(&r.data.id)?.as_bytes()};
@@ -179,7 +179,7 @@
   }
   ensure!(input.total==wire_expected.len&&input.hash.finalize().as_bytes()==&wire_expected.blake3,"direct immutable wire readback mismatch");Ok(())
  }
- pub(crate) fn verify_pair_wire_readers_to<R:Read,S:Read>(data:R,side:S,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()>{
+ #[doc(hidden)] pub fn verify_pair_wire_readers_to<R:Read,S:Read>(data:R,side:S,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()>{
   let limits=limits.checked()?;let expected=record_expected(r,limits)?;
   let Layout::CompatiblePair{actual_mode}=r.layout else{anyhow::bail!("not a compatible pair")};
   let side_ref=r.sidecar.as_ref().context("missing compatible sidecar")?;
@@ -205,10 +205,10 @@
   ensure!(decoded==(expected.len,expected.blake3)&&wire_reader.total==wire_expected.len&&wire_reader.hash.finalize().as_bytes()==&wire_expected.blake3,"actual pair readback differs");
   Ok(())
  }
- pub(crate) fn prepare_stream_from_stable_source(binding:Binding,logical_path:&str,source:crate::upload_source::StableUploadSource,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path,compression_level:u8)->Result<PreparedStream>{
+ #[doc(hidden)] pub fn prepare_stream_from_stable_source(binding:Binding,logical_path:&str,source:cloudsync_base::upload_source::StableUploadSource,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path,compression_level:u8)->Result<PreparedStream>{
   prepare_stream_from_shared_stable_source(binding,logical_path,std::sync::Arc::new(source),expected,requested,naming,encrypted,key,key_version,policy_revision,limits,dir,compression_level)
  }
- pub(crate) fn prepare_stream_from_shared_stable_source(binding:Binding,logical_path:&str,source:std::sync::Arc<crate::upload_source::StableUploadSource>,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,_dir:&Path,compression_level:u8)->Result<PreparedStream>{
+ #[doc(hidden)] pub fn prepare_stream_from_shared_stable_source(binding:Binding,logical_path:&str,source:std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,_dir:&Path,compression_level:u8)->Result<PreparedStream>{
   let limits=limits.checked()?;source.verify_unchanged()?;ensure!(source.len()==expected.len&&expected.len<=limits.max_logical,"stable source size differs");
   ensure!(valid_path(logical_path)&&naming!=PlainNaming::LegacyOriginal,"invalid logical write path");
   let name=logical_path.rsplit('/').next().context("logical name")?;leaf(name)?;
@@ -256,7 +256,7 @@
   pub(crate) fn position(&self)->u64{self.position}
   pub(crate) fn retire(&mut self){self.failed.set(true);drop(self.reader.take());}
   pub(crate) fn check(&self)->Result<()>{
-   use crate::managed_local_security as security;
+   use cloudsync_base::managed_local_security as security;
    let checked=(||->Result<()>{ensure!(!self.failed.get()&&self.store.permits(&self.ctx.binding,&self.ctx.logical_path),"V2 original source unavailable or revoked");
     match &self.backing{
      WireBacking::Stable(s)|WireBacking::Replay{source:s,..}=>s.verify_identity_only()?,
@@ -342,13 +342,13 @@
  impl VerifiedObject{
   pub fn path(&self)->&Path{match &self.stage{PrivateDecoded::File(f)=>f.path(),PrivateDecoded::Pair(p)=>p.path()}}
   pub fn len(&self)->u64{self.expected.len}pub fn is_empty(&self)->bool{self.expected.len==0}pub fn digest(&self)->[u8;32]{self.expected.blake3}
-   pub(crate) fn into_temp_path(self)->tempfile::TempPath{match self.stage{PrivateDecoded::File(f)=>f.into_temp_path(),PrivateDecoded::Pair(p)=>p.into_temp_path()}}
+   #[doc(hidden)] pub fn into_temp_path(self)->tempfile::TempPath{match self.stage{PrivateDecoded::File(f)=>f.into_temp_path(),PrivateDecoded::Pair(p)=>p.into_temp_path()}}
  }
  fn verify_plain(stage:tempfile::NamedTempFile,expected:ExpectedLogical)->Result<VerifiedObject>{let(n,h)=digest_path(stage.path(),expected.len)?;ensure!(n==expected.len&&h.as_bytes()==&expected.blake3,"logical size or authenticated strong digest mismatch");Ok(VerifiedObject{stage:PrivateDecoded::File(stage),expected})}
  fn record_expected(r:&Record,limits:Limits)->Result<ExpectedLogical>{
   ensure!(r.version==1&&r.logical_size<=limits.max_logical&&valid_path(&r.logical_path)&&r.logical_path.rsplit('/').next()==Some(r.logical_name.as_str()),"unsupported or invalid logical record");
   leaf(&r.logical_name)?;ensure!(r.content_crypt||r.naming!=PlainNaming::RcloneBinSuffix,"inconsistent naming");
-  ensure!(crate::logical_object::recorded_content_key_version_valid(r),"invalid content key version");
+  ensure!(cloudsync_base::logical_object::recorded_content_key_version_valid(r),"invalid content key version");
   let hash=blake3::Hash::from_hex(&r.logical_digest).context("invalid logical digest")?;Ok(ExpectedLogical{len:r.logical_size,blake3:*hash.as_bytes()})
  }
  fn decode_record_preflight(store:&impl StreamingObjectStore,r:&Record,key:Option<&RcloneCrypt>,limits:Limits)->Result<ExpectedLogical>{
@@ -362,7 +362,7 @@
   }
    Ok(expected)
  }
- pub(crate) fn decode_record_to_owned_output(store:&impl StreamingObjectStore,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<ExpectedLogical>{
+ #[doc(hidden)] pub fn decode_record_to_owned_output(store:&impl StreamingObjectStore,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<ExpectedLogical>{
    let limits=limits.checked()?;
    let expected=decode_record_preflight(store,r,key,limits)?;
    ensure!(store.decode_record_direct_to(r,key,limits,out)?,"direct decode unavailable; no full-file intermediate fallback");

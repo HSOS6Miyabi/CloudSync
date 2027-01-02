@@ -52,7 +52,7 @@
 ## OUT-03：WPS 普通数据 Packing 接入共享层
 
 ### 已核实的当前缺口
-`src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `src/immutable_pack.rs::PackStore`、`src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
+`src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
 
 ### 交付与验收
 - 抽取普通 Data 路径在公共 PackStore 中的目录索引、成员 range 读取/更新/删除、版本发布和生命周期。WPS 驱动仅负责真实 selected folder/account、authenticated head/manifest/object binding、严格 range 206/长度/B3、不可变对象传输原语；Data 成员读取可复用 `immutable_pack.rs::read_bound_data_record`、参考 `managed_packed_catalog_successor.rs::read_selected_packed_data`，不要使用 Preview reader。不下载整 pack 读取一个成员，不制作整源二次副本。
@@ -63,7 +63,7 @@
 ## OUT-04：公共物理 Pack GC
 
 ### 当前真实边界
-`src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
+`crates/formats/src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`crates/formats/src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
 
 ### 交付与验收
 - 选择 Local 或确有条件操作的 S3 首个资格后端。现有 immutable_pack.rs 中 Local PackStore 是测试模块而非生产；可参考 Windows 真实 ordinary primitive `remote_history_transport/local.rs::purge_version` 与 `common_native_permanent_leaf_stale_refuses_unrelated_survives`，S3 才间接需实际 versioning/exact-version permanent delete 或可证的无版本条件，通用层维护 authenticated exact head/version/CAS、live/history/trash/retained/unknown 完整闭包、精确 owned permanent delete authorization、durable intent 和正向 absence 回读；未证明 provider 原语的能力 HOLD。不能以 S3 delete marker、普通 remove、account delete 或元数据不见冒充永久删除。
@@ -230,8 +230,8 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - main 提交 SHA（多段可列）：`e7d204799ee5a2c1a3cd3e057f60d12721bf5af0`（`e7d20479`）— `feat(pack-gc): implement sealed QualifiedPackGc, durable PackGcJournal, and Local NTFS adapter (OUT-04) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；真实 owned NTFS fixture 测试（`local_physical_gc::LocalPhysicalPackGcAdapter`）；S3 显式 `HOLD`（`PACK_GC_HOLD`）
 - 涉及文件（精确 3 个文件）：
-  - `src/immutable_pack.rs`：sealed `QualifiedPackGc` 结构体（要求 5 项类型化见证）。
-  - `src/pack_reference_lifecycle.rs`：`state.db` 中的 SQLite `PackGcJournal`、`execute_qualified_whole_pack_gc`、生产级 `local_physical_gc` NTFS/Unix 适配器、4 项真实 NTFS fixture 测试。
+  - `crates/formats/src/immutable_pack.rs`：sealed `QualifiedPackGc` 结构体（要求 5 项类型化见证）。
+  - `crates/formats/src/pack_reference_lifecycle.rs`：`state.db` 中的 SQLite `PackGcJournal`、`execute_qualified_whole_pack_gc`、生产级 `local_physical_gc` NTFS/Unix 适配器、4 项真实 NTFS fixture 测试。
   - `src/direct_s3_route_runtime.rs`：保持 `require_pack_gc_authority(None)?` HELD，并记录 5 项缺失的 S3 原语。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat4-out04`）：
   - `cargo check --locked --lib --features webdav-http3 --target-dir target/seat4-out04` → exit `0`

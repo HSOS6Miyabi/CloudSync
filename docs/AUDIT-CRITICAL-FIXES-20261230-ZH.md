@@ -315,8 +315,8 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | 级别 | 问题 | 位置 |
 |---|---|---|
 | HIGH | Restic `--snapshot-path` 子目录挂载的提交会用子目录替换整个工作区快照 | `src/restic_workspace.rs:233-595`；`src/restic.rs:625-825` |
-| HIGH | 恢复中断的流式导出会先销毁一个更新的已提交分片组，然后才报告冲突（目前没有生产调用方走 resume） | `src/large_file_streaming_chunk.rs` |
-| HIGH | 失败的直通导出在最终文件名处留下截断文件，原始导入会接受它 | `src/large_file_streaming_chunk.rs` |
+| HIGH | 恢复中断的流式导出会先销毁一个更新的已提交分片组，然后才报告冲突（目前没有生产调用方走 resume） | `crates/formats/src/large_file_streaming_chunk.rs` |
+| HIGH | 失败的直通导出在最终文件名处留下截断文件，原始导入会接受它 | `crates/formats/src/large_file_streaming_chunk.rs` |
 | HIGH | managed Desktop：批准跨目录移动可以为同一个目标路径提交两条有效记录 | `src/managed_packed_catalog_desktop.rs:3448-3629` |
 | HIGH | managed Desktop：两个不同目录各自凑满一个新的 pack 组时，整轮失败 | `src/managed_packed_catalog_desktop.rs:1272-1314,2708-3067` |
 | HIGH | WPS P5：跨策略移动在并发编辑之后按过期 ID 删除源文件 | `src/wps/remote_preview_pack.rs`；`src/wps/controlled_path_policy.rs` |
@@ -324,7 +324,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | 桌面程序：OneDrive 冲突的「保留本地副本」用截断到 90 个字符的前缀去匹配文件，可能替换一个不相关的文件 | `windows/conflict_pending_decision_route.h:1515-1555,1810-1834` |
 | HIGH | 桌面程序：创建第二个云盘工作区会覆盖第一个工作区的默认 JSON（`configs/onedrive.json`、`google-drive.json`） | `windows/setup_wizard.h` |
 | MEDIUM | 仅大小写的目录重命名让 Windows 上的 Restic 刷新在重启后仍然卡住 | `src/restic_changes.rs:11-45`；`src/restic_workspace.rs` |
-| MEDIUM | 标准的 4096 分片 V4 清单装不进 512 KiB 的预算，但导出会先发布标记再检查 | `src/large_file_streaming_chunk.rs` |
+| MEDIUM | 标准的 4096 分片 V4 清单装不进 512 KiB 的预算，但导出会先发布标记再检查 | `crates/formats/src/large_file_streaming_chunk.rs` |
 | MEDIUM | Split 分片大小允许配置到 256 MiB，而 S3 发布端的上限是 64 MiB | `src/direct_s3_route_runtime.rs:245-303,1342-1377` |
 | MEDIUM | managed：恢复时对合法的 packed 文件套用 4 MiB + 64 K 的元数据大小上限；V4 在第一次 runner 认领之前停止后没有可用的重启路径；V4 后台启动在 worker 已经失败后仍然报告 running；有手动同步在进行时就确认了暂停；每次成功的 Split V3 冷读都在持久状态里多留一份完整副本；并发的策略编辑会丢失其中一个 | `src/managed_packed_catalog_desktop.rs`；`src/managed_streaming_catalog_v4_*.rs`；`src/managed_split_catalog_v3_cold.rs`；`src/managed_processor_policy_control.rs` |
 | MEDIUM | Explorer / IPC：每次转发「文件版本历史」都留下一个 IPC 服务进程；盘符被复用后，Explorer 可能断开另一个网络驱动器；机器级自动更新在持有安装程序所需的锁时启动安装程序；推迟的自动更新每次下载都留下一个安装包 | `windows/shell_command.cpp`；`windows/main.cpp`；`src/update.rs` |

@@ -63,7 +63,7 @@ impl PackReferenceCatalog{
         let mut spans=BTreeMap::new();
         for r in &self.refs{
             let e=&r.member;let i=&e.identity;
-            ensure!(crate::model::valid_path(&r.relative)&&!crate::model::has_reserved_dot_segment(&r.relative)&&i.domain==Domain::Data&&
+            ensure!(cloudsync_base::model::valid_path(&r.relative)&&!cloudsync_base::model::has_reserved_dot_segment(&r.relative)&&i.domain==Domain::Data&&
                 opaque_exact(&i.logical_id)&&self.claimed_ids.contains(&i.logical_id)&&opaque_exact(&i.source_version)&&opaque_exact(&e.pack_id)&&
                 opaque_exact(&e.stored_digest)&&opaque_exact(&i.plain_digest)&&i.plain_len<=super::MAX_RECORD as u64&&versions.insert((&i.logical_id,i.logical_revision)),
                 "invalid/duplicate lifecycle member identity");
@@ -174,7 +174,7 @@ impl PackReferenceCatalog{
                 let original=current.relative.clone();
                 let target=match choice{GroupRestoreChoice::Original=>original.clone(),
                     GroupRestoreChoice::Alternate{relative,explicit_user_choice}=>{
-                        ensure!(*explicit_user_choice&&relative.to_lowercase()!=original.to_lowercase()&&crate::model::valid_path(relative)&&!crate::model::has_reserved_dot_segment(relative),"explicit valid alternate Pack group target required");relative.clone()
+                        ensure!(*explicit_user_choice&&relative.to_lowercase()!=original.to_lowercase()&&cloudsync_base::model::valid_path(relative)&&!cloudsync_base::model::has_reserved_dot_segment(relative),"explicit valid alternate Pack group target required");relative.clone()
                     }};
                 ensure!(!next.refs.iter().any(|r|r.class==ReferenceClass::Live&&(r.relative.to_lowercase()==target.to_lowercase()||r.member.identity.logical_id==id)),"Pack group restore target or logical ID occupied");
                 for r in &mut next.refs{
@@ -246,7 +246,7 @@ impl ReferenceManifest{
     }
     pub fn manifest(&self)->&Manifest{&self.manifest}
     pub fn catalog(&self)->&PackReferenceCatalog{&self.reference_catalog}
-    pub(crate) fn validate(&self)->Result<()>{
+    #[doc(hidden)] pub fn validate(&self)->Result<()>{
         ensure!(self.schema==2&&self.manifest.generation>0&&self.manifest.entries.values().all(|e|e.identity.domain==Domain::Data)&&self.manifest.packs.values().all(|p|p.domain==Domain::Data)&&self.manifest.tombstones.keys().all(|k|k.starts_with("data:")),"reference manifest schema/domain differs");
         self.reference_catalog.validate(&self.manifest.packs)?;
         self.reference_catalog.verify_current_head(&self.manifest)?;
@@ -268,8 +268,8 @@ impl ReferenceManifest{
 /// Native packing never invokes the provider's whole-object recycle/history.
 /// Existing CS-owned groups/versions keep their origin across route changes.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum PackedCurrentManagement{NativeUnlist,Owned{capture_history:bool,recycle:bool}}
-pub(crate) fn packed_current_management(history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus)->Result<PackedCurrentManagement>{
+#[doc(hidden)] pub enum PackedCurrentManagement{NativeUnlist,Owned{capture_history:bool,recycle:bool}}
+#[doc(hidden)] pub fn packed_current_management(history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus)->Result<PackedCurrentManagement>{
     use cloudsync_base::remote_history::HistoryAvailability;
     use cloudsync_base::remote_recycle::{RecycleRoute,RecycleStrategy,RecycleOpEvidence};
     ensure!(history.availability!=HistoryAvailability::ResticSnapshots&&recycle.route!=RecycleRoute::ResticQualificationHold,"Restic is not a CloudSync Pack lifecycle");
@@ -292,7 +292,7 @@ impl ReferenceManifest{
     /// descriptors. Use only actual verified prior combined manifest. No
     /// legacy conversion, no physical write or deletion, no path-derived IDs.
     /// Existing immutable bytes never need to be regenerated for an edit.
-    pub(crate) fn plan_generation(&self,expected_generation:u64,edit:ReferenceEdit<'_>,new_packs:&[PackInfo])->Result<Self>{
+    #[doc(hidden)] pub fn plan_generation(&self,expected_generation:u64,edit:ReferenceEdit<'_>,new_packs:&[PackInfo])->Result<Self>{
         self.validate()?;
         let mut all=self.manifest.packs.clone();
         let mut supplied=BTreeSet::new();
@@ -326,14 +326,14 @@ impl ReferenceManifest{
         // Never manufacture legacy tombstones for a recoverable recycle group.
         Self::new(manifest,next)
     }
-    pub(crate) fn plan_owned_group_restore(&self,expected_generation:u64,id:&str,group_id:&str,choice:&cloudsync_base::remote_history::GroupRestoreChoice)->Result<Self>{
+    #[doc(hidden)] pub fn plan_owned_group_restore(&self,expected_generation:u64,id:&str,group_id:&str,choice:&cloudsync_base::remote_history::GroupRestoreChoice)->Result<Self>{
         self.plan_generation(expected_generation,ReferenceEdit::RestoreCsOwnedGroupTo{id,group_id,choice},&[])
     }
-    pub(crate) fn plan_current_replace(&self,mode:PackedCurrentManagement,expected_generation:u64,id:&str,revision:u64,new_live:&MemberReference,new_pack:&PackInfo)->Result<Self>{
+    #[doc(hidden)] pub fn plan_current_replace(&self,mode:PackedCurrentManagement,expected_generation:u64,id:&str,revision:u64,new_live:&MemberReference,new_pack:&PackInfo)->Result<Self>{
         let keep_old_history=matches!(mode,PackedCurrentManagement::Owned{capture_history:true,..});
         self.plan_generation(expected_generation,ReferenceEdit::ReplaceLive{id,revision,new_live,keep_old_history},std::slice::from_ref(new_pack))
     }
-    pub(crate) fn plan_current_delete(&self,mode:PackedCurrentManagement,expected_generation:u64,id:&str,revision:u64,group_id:Option<&str>)->Result<Self>{
+    #[doc(hidden)] pub fn plan_current_delete(&self,mode:PackedCurrentManagement,expected_generation:u64,id:&str,revision:u64,group_id:Option<&str>)->Result<Self>{
         let edit=match mode{
             PackedCurrentManagement::NativeUnlist=>{ensure!(group_id.is_none(),"native Packed unlist cannot create recycle group");ReferenceEdit::UnlistNativeCurrent{id,revision}},
             PackedCurrentManagement::Owned{recycle:true,..}=>ReferenceEdit::RecycleCsOwnedCurrent{id,revision,group_id:group_id.context("qualified new owned group ID absent")?},
@@ -346,7 +346,7 @@ impl ReferenceManifest{
 /// enrollment. Only the newly changed logical payload is encoded, and no
 /// old pack bytes are read or staged. The existing P6 publisher must bind
 /// this plan to the actual prior authenticated head before dispatch.
-pub(crate) struct PreparedReferenceReplacement{
+#[doc(hidden)] pub struct PreparedReferenceReplacement{
     stage:super::MemoryPack,
     live:MemberReference,
     next:ReferenceManifest,
@@ -355,11 +355,11 @@ impl PreparedReferenceReplacement{
     pub(crate) fn stage(&self)->&super::MemoryPack{&self.stage}
     pub(crate) fn live(&self)->&MemberReference{&self.live}
     pub(crate) fn next(&self)->&ReferenceManifest{&self.next}
-    pub(crate) fn into_parts(self)->(super::MemoryPack,MemberReference,ReferenceManifest){(self.stage,self.live,self.next)}
+    #[doc(hidden)] pub fn into_parts(self)->(super::MemoryPack,MemberReference,ReferenceManifest){(self.stage,self.live,self.next)}
 }
 impl ReferenceManifest{
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_current_replacement(&self,mode:PackedCurrentManagement,expected_generation:u64,
+    #[doc(hidden)] pub fn prepare_current_replacement(&self,mode:PackedCurrentManagement,expected_generation:u64,
         logical_id:&str,prior_revision:u64,relative:&str,prior_b3:&str,expected_new_b3:&str,policy_revision:u64,
         desired:super::Format,encrypted:bool,key_version:Option<u32>,level:u32,target:usize,plain:&[u8],codec:&impl super::RecordCodec
     )->Result<PreparedReferenceReplacement>{
@@ -1395,8 +1395,8 @@ pub(crate) mod local_physical_gc{
     #[cfg(windows)]
     mod os{
         use super::*;
-        use crate::managed_local_security as security;
-        use crate::remote_store::{direct_local_file_id,direct_local_path_lease};
+        use cloudsync_base::managed_local_security as security;
+        use cloudsync_base::storage_path::{direct_local_file_id,direct_local_path_lease};
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE,FILE_FLAG_OPEN_NO_RECALL,FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1417,7 +1417,7 @@ pub(crate) mod local_physical_gc{
 
         pub(super) fn dir_identity(path:&Path)->Result<String>{
             security::ordinary(path,true)?;
-            crate::model::ordinary_directory_full_identity(path)
+            cloudsync_base::model::ordinary_directory_full_identity(path)
         }
 
         pub(super) fn open_observe(path:&Path)->Result<File>{
@@ -1475,8 +1475,8 @@ pub(crate) mod local_physical_gc{
             marker.write_all(&bytes)?;
             marker.sync_all()?;
             drop(marker);
-            crate::model::sync_dir(&packs_dir)?;
-            crate::model::sync_dir(root)?;
+            cloudsync_base::model::sync_dir(&packs_dir)?;
+            cloudsync_base::model::sync_dir(root)?;
             let (proof,_lease)=inspect_owner_marker(root,workspace_scope,owner_id,binding_id,Some(nonce))?;
             ensure!(proof.root_id==root_id&&proof.packs_dir_id==packs_dir_id,"created pack owner marker identity mismatch");
             Ok(proof)
@@ -1535,7 +1535,7 @@ pub(crate) mod local_physical_gc{
             let (path,parents)=direct_local_path_lease(root,&rel)?
                 .context("local pack ancestor unavailable")?;
             let held_parent=parents.last().context("local pack held parent missing")?;
-            let parent_id=crate::model::ordinary_directory_full_identity_handle(held_parent)?;
+            let parent_id=cloudsync_base::model::ordinary_directory_full_identity_handle(held_parent)?;
             ensure!(parent_id==expected_packs_dir_id,"local packs directory identity changed");
             let file=open_observe(&path)?;
             ensure!(path.canonicalize()?==path,"local pack path spelling or reparse target differs");
@@ -1566,7 +1566,7 @@ pub(crate) mod local_physical_gc{
             let (path,parents)=direct_local_path_lease(root,&rel)?
                 .context("local pack delete ancestor unavailable")?;
             let held_parent=parents.last().context("local pack delete held parent missing")?;
-            ensure!(crate::model::ordinary_directory_full_identity_handle(held_parent)?==expected_packs_dir_id,
+            ensure!(cloudsync_base::model::ordinary_directory_full_identity_handle(held_parent)?==expected_packs_dir_id,
                 "local packs directory changed before permanent delete");
             let file=open_mutation(&path)?;
             ensure!(path.canonicalize()?==path,"local pack path spelling differs before permanent delete");
@@ -1579,7 +1579,7 @@ pub(crate) mod local_physical_gc{
             on_verified_before_syscall();
             security::delete_locked(&file)?;
             drop(file);
-            crate::model::sync_dir(path.parent().context("local packs dir path")?)?;
+            cloudsync_base::model::sync_dir(path.parent().context("local packs dir path")?)?;
             ensure!(path_absent(&path)?,"local pack permanent absence readback failed");
             drop(parents);
             Ok(())

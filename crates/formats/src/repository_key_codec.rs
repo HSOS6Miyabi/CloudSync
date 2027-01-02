@@ -4,7 +4,8 @@
  use serde::{Serialize,Deserialize};
  use std::io::Write;
  use wps365_sdk::transform::RcloneCrypt;
- use crate::{allow_roots::Binding, immutable_pack::{self,Domain,Identity,PackClass,RecordCodec},logical_object};
+ use cloudsync_base::{allow_roots::Binding,logical_object};
+ use crate::immutable_pack::{self,Domain,Identity,PackClass,RecordCodec};
  const MIB:usize=1024*1024;
  const MAX_CONTEXT:usize=16*1024;
  const MAX_RECORD:usize=9*MIB;

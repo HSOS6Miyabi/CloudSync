@@ -5,7 +5,7 @@
  use anyhow::{ensure,Context,Result};
  use serde::{Serialize,Deserialize};
  use std::collections::BTreeSet;
- use crate::{allow_roots::Binding,large_file_chunk::{self,Limits},model::valid_path,
+ use cloudsync_base::{allow_roots::Binding,large_file_chunk::{self,Limits},model::valid_path,
    processor_policy::{self,Effective,Kind,Preview}};
 
  const SCHEMA:u32=2;
@@ -156,7 +156,7 @@
  impl LargeFileSplitPolicyV2{
    /// Whole split payload incl revision and checksum selection. Binding stays
    /// separately verified; no conversion or permission is imparted.
-   pub(crate) fn same_projected_policy(&self,other:&Self)->bool{
+   #[doc(hidden)] pub fn same_projected_policy(&self,other:&Self)->bool{
       let Self{schema,binding:_,revision,default,rules,checksum_compatibility,checksum_only_since}=self;
       *schema==other.schema&&*revision==other.revision&&*default==other.default&&rules==&other.rules&&*checksum_compatibility==other.checksum_compatibility&&*checksum_only_since==other.checksum_only_since
    }
@@ -171,24 +171,24 @@
    pub fn rules(&self)->&[SplitRuleV2]{&self.rules}
    pub fn checksum_compatibility(&self)->ExternalHashCompatibility{self.checksum_compatibility}
    /// See `Policy::for_owner`.
-   pub(crate) fn for_owner(&self,binding:Binding)->Self{let mut own=self.project_for_binding(&binding);own.revision=own.revision.max(1);own}
+   #[doc(hidden)] pub fn for_owner(&self,binding:Binding)->Self{let mut own=self.project_for_binding(&binding);own.revision=own.revision.max(1);own}
    /// Draft only: actual owner CAS assigns a new split revision when changed.
    /// Pure route configuration projection to its independently verified
    /// selection/catalog binding. Does not mutate policy authority.
-   pub(crate) fn project_for_binding(&self,binding:&Binding)->Self{
+   #[doc(hidden)] pub fn project_for_binding(&self,binding:&Binding)->Self{
       let mut projected=self.clone();projected.binding=binding.clone();projected
    }
    pub fn with_checksum_compatibility_draft(mut self,mode:ExternalHashCompatibility)->Self{self.checksum_compatibility=mode;self}
    /// Explicit owner-only draft of a compatibility checksum change. Existing
    /// committed bytes retain their actual format; new writes use next mode.
-   pub(crate) fn checksum_change_draft(&self,mode:ExternalHashCompatibility)->Result<Self>{
+   #[doc(hidden)] pub fn checksum_change_draft(&self,mode:ExternalHashCompatibility)->Result<Self>{
       ensure!(self.revision>0&&mode!=self.checksum_compatibility,"actual compatibility change requires existing generation");
       let mut next=self.clone();next.revision=next.revision.checked_add(1).context("split revision exhausted")?;
       next.checksum_compatibility=mode;next.checksum_only_since=Some(self.checksum_only_since.unwrap_or(self.revision));next.checked()
    }
    /// Reuse ONLY unchanged committed records, never pending operations or
    /// new publication receipts, after an explicitly verified checksum-only edit.
-   #[inline] pub(crate) fn compatible_write_revision(&self,recorded:u64)->u64{
+   #[inline] #[doc(hidden)] pub fn compatible_write_revision(&self,recorded:u64)->u64{
       if self.checksum_only_since.is_some_and(|first|(first..=self.revision).contains(&recorded)){recorded}else{self.revision}
    }
 
@@ -226,7 +226,7 @@
  #[cfg(test)]
  mod tests{
    use super::*;
-   use crate::processor_policy::{Compression,NameMode,Patch};
+   use cloudsync_base::processor_policy::{Compression,NameMode,Patch};
    fn binding()->Binding{Binding::new("managed-local","fixture","fixture-root").unwrap()}
    fn limits()->Limits{Limits{max_object_bytes:16*1024,max_part_bytes:4096,max_parts:16,max_name_bytes:255}}
    fn config(format:SplitFormatV2)->SplitSettingV2{SplitSettingV2::Configured{format,threshold_bytes:4096,part_bytes:2048}}

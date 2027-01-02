@@ -2,8 +2,8 @@
 //! P5 importer may read compatible shared-read handles; do not use the older
 //! Group::open_read exclusive share=0 path in this guard. No active caller.
 use super::*;
-use crate::{large_file_chunk::Limits as ChunkLimits,large_file_chunk_local::RootLease,
-    large_file_streaming_chunk::{ContentKeyMaterial,import_large_streaming_logical},managed_local_security as security};
+use cloudsync_base::{large_file_chunk::Limits as ChunkLimits,managed_local_security as security};
+use crate::{large_file_chunk_local::RootLease,large_file_streaming_chunk::{ContentKeyMaterial,import_large_streaming_logical}};
 use std::{collections::{BTreeMap,BTreeSet},fs::{self,File,OpenOptions},io::{Read,Seek,SeekFrom},os::windows::fs::OpenOptionsExt,path::{Path,PathBuf}};
 // First admission only: explicit bounded simultaneous handles, not a new P5
 // external format/configuration limit. Larger cohorts remain unsupported here.
@@ -79,7 +79,7 @@ impl<'a> HeldP5Members<'a> {
         let cl=ChunkLimits{max_object_bytes:lim.max_wire_bytes,max_part_bytes:lim.max_part_bytes,max_parts:lim.max_data_parts,max_name_bytes:lim.max_name_bytes};
         for member in &all {
             if matches!(member.role,PhysicalMemberRole::CommitMarker|PhysicalMemberRole::SidecarCommitMarker){
-                let cap=match &route.explicit()?.format{ExternalChunkFormat::RcloneChunker{..}=>crate::large_file_chunk::RCLONE_META_READ_MAX as u64,ExternalChunkFormat::OpenListFolder{..}=>1};
+                let cap=match &route.explicit()?.format{ExternalChunkFormat::RcloneChunker{..}=>cloudsync_base::large_file_chunk::RCLONE_META_READ_MAX as u64,ExternalChunkFormat::OpenListFolder{..}=>1};
                 ensure!((1..=cap).contains(&member.bytes),"P5 held marker read bound");
             }
             let pieces:Vec<_>=member.relative_path.split('/').collect();
@@ -145,7 +145,7 @@ impl<'a> HeldP5Members<'a> {
 // importer and without writing a scratch output. Every retained member is
 // fully hashed while held no-write/delete. The sealed manifest/census is
 // authoritative only under the already-authenticated committed row.
-pub(crate) fn with_current_manifest_proof<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,row:&FirstRowV4,
+pub fn with_current_manifest_proof<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,row:&FirstRowV4,
     transform:&CombinedTransformSpec,sealed:&[u8],codec:&LargeChunkManifestCodecV4,
     use_proof:impl FnOnce(&LargeChunkManifestV4,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
     let limits=LargeScaleLimits::standard_large();let manifest=codec.open(sealed,limits)?;
@@ -167,12 +167,12 @@ pub(crate) fn with_current_manifest_proof<T>(path:&Path,route:&StreamingRouteV4,
     }
     held.verify()?;let out=use_proof(m,&||held.verify())?;held.verify()?;Ok(out)
 }
-pub(crate) struct ManifestGroupRef<'a>{
-    pub(crate) path:&'a Path,pub(crate) row:&'a FirstRowV4,pub(crate) transform:&'a CombinedTransformSpec,pub(crate) sealed:&'a [u8],
+pub struct ManifestGroupRef<'a>{
+    #[doc(hidden)] pub path:&'a Path,#[doc(hidden)] pub row:&'a FirstRowV4,#[doc(hidden)] pub transform:&'a CombinedTransformSpec,#[doc(hidden)] pub sealed:&'a [u8],
 }
 // Flat heap-backed multi-generation membership holder (O(1) stack frames across
 // 1..=8 generations while keeping every physical chunk handle locked together).
-pub(crate) fn with_current_manifest_proofs_batch<T>(route:&StreamingRouteV4,binding:&Binding,repo:&str,
+pub fn with_current_manifest_proofs_batch<T>(route:&StreamingRouteV4,binding:&Binding,repo:&str,
     groups:&[ManifestGroupRef<'_>],codec:&LargeChunkManifestCodecV4,
     use_proofs:impl FnOnce(&[&LargeChunkManifestV4],&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
     let limits=LargeScaleLimits::standard_large();
@@ -208,7 +208,7 @@ pub(crate) fn with_current_manifest_proofs_batch<T>(route:&StreamingRouteV4,bind
 // A cold read never reconstructs historical ExportOutcome or its receipt.
 // It opens the actual sealed manifest and verifies current independent members
 // against the authenticated catalog row, then independently decodes to fresh output.
-pub(crate) fn with_cold_verified_read<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,row:&FirstRowV4,
+pub fn with_cold_verified_read<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,row:&FirstRowV4,
     transform:&CombinedTransformSpec,sealed:&[u8],codec:&LargeChunkManifestCodecV4,output:&Path,
     content_key:Option<&ContentKeyMaterial<'_>>,verify:impl FnOnce(&ImportReceipt,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
     let limits=LargeScaleLimits::standard_large();let manifest=codec.open(sealed,limits)?;
@@ -239,7 +239,7 @@ pub(crate) fn with_cold_verified_read<T>(path:&Path,route:&StreamingRouteV4,bind
 // Retain the same actual member/file/root leases across the complete caller
 // transaction. The candidate shape alone is not authority; the caller must
 // hold current selected source, durable pending intent and repository lock.
-pub(crate) fn with_observed_first_candidate<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,
+pub fn with_observed_first_candidate<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,
     logical_path:&str,logical_id:&str,revision:u64,expected_bytes:u64,expected_digest:&str,
     transform:&CombinedTransformSpec,outcome:&ExportOutcome,codec:&LargeChunkManifestCodecV4,
     output:&Path,content_key:Option<&ContentKeyMaterial<'_>>,

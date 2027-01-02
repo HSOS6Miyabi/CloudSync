@@ -10,6 +10,7 @@ pub mod storage_capability;
 pub mod remote_history;
 pub mod remote_recycle;
 #[doc(hidden)] pub mod remote_recycle_transition;
+#[doc(hidden)] pub mod storage_path;
 pub mod sync_coordinator;
 pub mod sync_protocol;
 #[doc(hidden)] pub mod trust_binding;

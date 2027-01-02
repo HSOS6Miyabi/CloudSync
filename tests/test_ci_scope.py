@@ -69,13 +69,13 @@ class Scope(unittest.TestCase):
         self.assertFalse(pick("sdk/rust/src/client.rs")["components"])
 
     def test_large_file_code(self):
-        self.assertTrue(pick("src/large_file_chunk_local.rs")["large_file"])
+        self.assertTrue(pick("crates/formats/src/large_file_chunk_local.rs")["large_file"])
         self.assertTrue(pick("crates/base/src/large_file_chunk.rs")["large_file"])
         self.assertTrue(pick("crates/base/src/native_replacement.rs")["large_file"])
         self.assertFalse(pick("src/links.rs")["large_file"])
         for part in ("large-file", "large-file-rclone"):
             leg = {"os": "windows-latest", "part": part}
-            self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
+            self.assertIn(leg, select(["crates/formats/src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
             self.assertIn(leg, select(None, lambda name: "", True)["library"])
             self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["library"])
 

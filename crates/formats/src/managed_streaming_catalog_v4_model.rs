@@ -5,12 +5,13 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use crate::{allow_roots::Binding, large_file_streaming_chunk::{ExternalChunkFormat, LargeScaleLimits, LargeSplitConfig, WireSplitOutcome}, model::valid_path};
+use cloudsync_base::{allow_roots::Binding,model::valid_path};
+use crate::large_file_streaming_chunk::{ExternalChunkFormat, LargeScaleLimits, LargeSplitConfig, WireSplitOutcome};
 
 #[cfg(windows)]
 #[path = "managed_streaming_catalog_v4_held_members.rs"] mod held_members;
 #[cfg(windows)]
-pub(crate) use held_members::{with_observed_first_candidate,with_cold_verified_read,with_current_manifest_proof,ManifestGroupRef,with_current_manifest_proofs_batch};
+pub use held_members::{with_observed_first_candidate,with_cold_verified_read,with_current_manifest_proof,ManifestGroupRef,with_current_manifest_proofs_batch};
 const VERSION: u32 = 4;
 const MAX_ROWS: usize = 8192;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
@@ -33,19 +34,19 @@ fn digest(s: &str) -> bool {
 // The initial root-only V4 scope is more conservative: every .cloudsync*
 // root leaf is reserved, subsuming current managed work/state/stage/quarantine.
 fn reserved_v4_path(path: &str) -> bool {
-    crate::local_apply_contract::reserved(path)
+    cloudsync_base::local_apply_contract::reserved(path)
         || path.to_ascii_lowercase().starts_with(".cloudsync")
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum StreamingRouteV4 {
+pub enum StreamingRouteV4 {
     #[default]
     Off,
     FreshLocalStreaming { split: LargeSplitConfig },
 }
 impl StreamingRouteV4 {
-    pub(crate) fn explicit(&self) -> Result<&LargeSplitConfig> {
+    pub fn explicit(&self) -> Result<&LargeSplitConfig> {
         let Self::FreshLocalStreaming { split } = self else {
             anyhow::bail!("explicit V4 streaming route required");
         };
@@ -55,7 +56,7 @@ impl StreamingRouteV4 {
 }
 
 // Separate storage identity; the logical external wire leaf is never this ID.
-pub(crate) fn storage_id(logical_id: &str, proposal_id: &str) -> String {
+pub fn storage_id(logical_id: &str, proposal_id: &str) -> String {
     blake3::hash(format!("{DOMAIN}/{logical_id}/{proposal_id}").as_bytes()).to_hex().to_string()
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -75,7 +76,7 @@ impl WireSummaryV4 {
             WireSplitOutcome::PassThrough => ensure!(self.bytes <= threshold && self.metadata_members == 0,
                 "V4 pass-through shape"),
             WireSplitOutcome::OnePartWrapper => ensure!(matches!(&cfg.format, ExternalChunkFormat::RcloneChunker { .. }) && self.bytes > 0 &&
-                self.bytes <= crate::large_file_chunk::RCLONE_META_READ_MAX as u64 &&
+                self.bytes <= cloudsync_base::large_file_chunk::RCLONE_META_READ_MAX as u64 &&
                 self.bytes <= threshold && self.metadata_members == 1, "V4 small wrapper shape"),
             WireSplitOutcome::Split { data_parts } => {
                 ensure!(self.bytes > threshold && data_parts >= 2 &&
@@ -126,7 +127,7 @@ struct EntryV4 {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StreamingCatalogWireV4 {
+pub struct StreamingCatalogWireV4 {
     schema: u32,
     binding: Binding,
     repo_id: String,
@@ -139,20 +140,20 @@ pub(crate) struct StreamingCatalogWireV4 {
 // Private first-row association, not authority to commit or publish.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FirstRowV4 {
-    pub(crate) selection_revision: u64,
-    pub(crate) logical_id: String,
-    pub(crate) path: String,
-    pub(crate) proposal_id: String,
-    pub(crate) storage_id: String,
-    pub(crate) logical_bytes: u64,
-    pub(crate) logical_digest: String,
-    pub(crate) sealed_manifest_digest: String,
-    pub(crate) physical_census_digest: String,
-    pub(crate) terminal_receipt_digest: String,
+pub struct FirstRowV4 {
+    pub selection_revision: u64,
+    pub logical_id: String,
+    pub path: String,
+    pub proposal_id: String,
+    pub storage_id: String,
+    pub logical_bytes: u64,
+    pub logical_digest: String,
+    pub sealed_manifest_digest: String,
+    pub physical_census_digest: String,
+    pub terminal_receipt_digest: String,
 }
 impl StreamingCatalogWireV4 {
-    pub(crate) fn first_row_scope(&self) -> Result<FirstRowV4> {
+    pub fn first_row_scope(&self) -> Result<FirstRowV4> {
         self.validate(&self.route,&self.binding,&self.repo_id,self.selection_revision,1)?;
         let row = self.entries.first().context("V4 first row missing")?;
         let EntryLayoutV4::StreamingV4 { observed } = &row.layout;
@@ -162,7 +163,7 @@ impl StreamingCatalogWireV4 {
             sealed_manifest_digest:observed.sealed_manifest_digest.clone(), physical_census_digest:observed.physical_census_digest.clone(),
             terminal_receipt_digest:observed.terminal_receipt_digest.clone() })
     }
-    pub(crate) fn fresh(
+    pub fn fresh(
         route: StreamingRouteV4, binding: Binding, repo_id: String, selection_revision: u64,
     ) -> Result<Self> {
         route.explicit()?;
@@ -218,7 +219,7 @@ impl StreamingCatalogWireV4 {
 
     /// Canonical bounded *unsealed* bytes only. The actual catalog owner must
     /// apply a new domain-separated authentication scheme and atomic commit.
-    pub(crate) fn canonical_wire(&self) -> Result<Vec<u8>> {
+    pub fn canonical_wire(&self) -> Result<Vec<u8>> {
         self.validate(&self.route, &self.binding, &self.repo_id, self.selection_revision, self.generation)?;
         let bytes = serde_json::to_vec(self)?;
         ensure!(bytes.len() <= MAX_CATALOG_BYTES, "V4 catalog byte limit");
@@ -227,7 +228,7 @@ impl StreamingCatalogWireV4 {
 
     /// Parsing and shape checks are not evidence of a valid authentication
     /// tag, current physical layout, or a committed generation.
-    pub(crate) fn parse_wire_shape(
+    pub fn parse_wire_shape(
         bytes: &[u8], route: StreamingRouteV4, binding: &Binding, repo_id: &str,
         selection_revision: u64, generation: u64,
     ) -> Result<Self> {
@@ -446,7 +447,7 @@ fn candidate_from_p5_verification(route:&StreamingRouteV4,binding:&Binding,repo_
         transform,export,&manifest,observation,None,sealed)
 }
 
-#[cfg(test)]
+#[cfg(any(test,feature="test-fixtures"))]
 mod tests {
     use super::*;
     fn binding() -> Binding { Binding::new("local", "fixture", "root").unwrap() }
@@ -654,7 +655,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn fixture_first_wire_v4() -> (StreamingCatalogWireV4, StreamingRouteV4, Binding, String) {
+#[cfg(any(test,feature="test-fixtures"))]
+pub fn fixture_first_wire_v4() -> (StreamingCatalogWireV4, StreamingRouteV4, Binding, String) {
     let model=tests::sample(); (model.clone(),tests::route(),model.binding.clone(),model.repo_id.clone())
 }

@@ -5,10 +5,10 @@ edition = "2021"
 license-file = "LICENSE"
 
 [workspace]
-members = ["crates/base", "crates/drives", "sdk/rust", "sdk/transfer-io", "sdk/protocol-digest", "sdk/workspace-state"]
+members = ["crates/base", "crates/drives", "crates/formats", "sdk/rust", "sdk/transfer-io", "sdk/protocol-digest", "sdk/workspace-state"]
 exclude = ["sdk/vendor/md-5", "crates/vendor/rustic_core"]
 # The engine crates. A plain cargo build or test at the root covers all of them.
-default-members = [".", "crates/base", "crates/drives"]
+default-members = [".", "crates/base", "crates/drives", "crates/formats"]
 resolver = "2"
 
 # One version and feature set per dependency that several engine crates use, so
@@ -19,6 +19,7 @@ base64 = "0.22"
 blake3 = { version = "1.8", features = ["rayon"] }
 cloudsync-base = { path = "crates/base" }
 cloudsync-drives = { path = "crates/drives" }
+cloudsync-formats = { path = "crates/formats" }
 cloudsync-transfer-io = { path = "sdk/transfer-io" }
 cloudsync-workspace-state = { path = "sdk/workspace-state" }
 hex = "0.4"
@@ -52,6 +53,8 @@ walkdir = "2"
 zstd = "0.13"
 time = { version = "0.3", features = ["parsing"] }
 axum = { version = "0.8", features = ["ws", "http2"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+subtle = "2"
 
 [patch.crates-io]
 # The same cached BMI1 dispatch for protocol adapters pulled in transitively.
@@ -63,7 +66,7 @@ rustic_core = { path = "crates/vendor/rustic_core" }
 # Test-only address-hash counters, not distributable binaries.
 owned-restic-hash-fixture = ["rustic_core/cs-hash-audit"]
 webdav-http3 = ["reqwest013/http3"]
-resident-preview-worker = ["cloudsync-base/resident-preview-worker"]
+resident-preview-worker = ["cloudsync-base/resident-preview-worker", "cloudsync-formats/resident-preview-worker"]
 owned-wps-recycle-fixture = ["cloudsync-base/owned-wps-recycle-fixture"]
 # Debug-only test integration; never enable for a distributable binary.
 owned-wps-loopback-fixture = ["wps365-sdk/owned-wps-loopback-fixture"]
@@ -72,7 +75,7 @@ owned-workspace-family-fixture = []
 
 [dependencies]
 xml-rs = "=0.8.29"
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+image.workspace = true
 anyhow.workspace = true
 aes256ctr_poly1305aes = "=0.2.1"
 getrandom.workspace = true
@@ -106,7 +109,7 @@ serde.workspace = true
 serde_json.workspace = true
 protocol-digest.workspace = true
 hex.workspace = true
-subtle = "2"
+subtle.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -119,6 +122,7 @@ zstd.workspace = true
 wps365-sdk.workspace = true
 cloudsync-base.workspace = true
 cloudsync-drives.workspace = true
+cloudsync-formats.workspace = true
 cloudsync-transfer-io.workspace = true
 cloudsync-workspace-state.workspace = true
 s3s = "0.17"
@@ -138,6 +142,7 @@ openssh-sftp-client = { version = "=0.15.12", default-features = false }
 [dev-dependencies]
 cloudsync-base = { workspace = true, features = ["test-fixtures"] }
 cloudsync-drives = { workspace = true, features = ["test-fixtures"] }
+cloudsync-formats = { workspace = true, features = ["test-fixtures"] }
 # Synchronous HTTP belongs only to test peers, never the worker graph.
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 tower = { version = "0.5", features = ["util"] }

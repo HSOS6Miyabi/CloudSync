@@ -16,13 +16,8 @@
 //!   `Reassemble -> Decrypt -> Decompress` on read, preserving logical filenames
 //!   (`filename_encryption = off`, `.bin` wire suffix when encrypted).
 
-use crate::{
-    allow_roots::Binding,
-    large_file_chunk::{self as chunk, Limits as ChunkLimits, WireHashes},
-    managed_local_security as security,
-    model::valid_path,
-    repository_key_codec::{pack_binding, PublicParameters},
-};
+use cloudsync_base::{allow_roots::Binding,large_file_chunk::{self as chunk, Limits as ChunkLimits, WireHashes},managed_local_security as security,model::valid_path};
+use crate::repository_key_codec::{pack_binding, PublicParameters};
 use anyhow::{bail, ensure, Context, Result};
 use protocol_digest::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
@@ -450,10 +445,10 @@ impl<'a> ContentKeyMaterial<'a> {
         let id=crypt.internal_key_identity(transform::CryptIdentityDomain::VersionedContentKeyTag,&key_version.to_le_bytes()).context("internal keyed content identity unavailable")?;
         Ok(Self{key_version,crypt,key_tag:format!("keyed_b3_v1:{}",id.to_hex())})
     }
-    pub(crate) fn is_native_tag(tag:&str)->bool{
-        tag.strip_prefix("keyed_b3_v1:").is_some_and(|id|crate::model::valid_hash(id)&&id.bytes().any(|b|b!=b'0'))
+    #[doc(hidden)] pub fn is_native_tag(tag:&str)->bool{
+        tag.strip_prefix("keyed_b3_v1:").is_some_and(|id|cloudsync_base::model::valid_hash(id)&&id.bytes().any(|b|b!=b'0'))
     }
-    pub(crate) fn key_tag(&self)->&str{&self.key_tag}
+    #[doc(hidden)] pub fn key_tag(&self)->&str{&self.key_tag}
 }
 
 #[cfg(test)]
@@ -763,13 +758,13 @@ pub(crate) fn v4_resident_attributes(attributes:u32)->bool{
     const REPARSE:u32=0x00000400;const OFFLINE:u32=0x00001000;const RECALL_ON_OPEN:u32=0x00040000;const RECALL_ON_DATA_ACCESS:u32=0x00400000;
     attributes&(REPARSE|OFFLINE|RECALL_ON_OPEN|RECALL_ON_DATA_ACCESS)==0
 }
-pub(crate) fn v4_resident_metadata(meta:&fs::Metadata)->Result<()>{
+#[doc(hidden)] pub fn v4_resident_metadata(meta:&fs::Metadata)->Result<()>{
     ensure!(v4_resident_attributes(meta.file_attributes()),"V4 selected source is reparse, offline or recall-required");Ok(())
 }
-fn open_held_source(path: &Path, max_bytes: u64) -> Result<(crate::upload_source::StableUploadSource,File, String, u64)> {
+fn open_held_source(path: &Path, max_bytes: u64) -> Result<(cloudsync_base::upload_source::StableUploadSource,File, String, u64)> {
     open_held_source_checked(path,max_bytes,false)
 }
-fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Result<(crate::upload_source::StableUploadSource,File,String,u64)>{
+fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Result<(cloudsync_base::upload_source::StableUploadSource,File,String,u64)>{
     let named=security::ordinary(path, false)?;
     if require_resident{v4_resident_metadata(&named)?;}
     security::local_ntfs(path)?;
@@ -778,7 +773,7 @@ fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Res
         "source path must be canonical: {}",
         path.display()
     );
-    let source_guard = crate::upload_source::StableUploadSource::open(path)?;
+    let source_guard = cloudsync_base::upload_source::StableUploadSource::open(path)?;
     let f = source_guard.open_reader()?;
     let id = security::locked_id(&f)?;
     let held=f.metadata()?;if require_resident{v4_resident_metadata(&held)?;security::locked_path_matches(&f,path)?;}
@@ -1387,7 +1382,7 @@ fn promote_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, e
 fn clean_owned_stream_stage(staged:&Path,data:&StagedRoleJournal,side:Option<&StagedRoleJournal>)->Result<()>{
     match fs::symlink_metadata(staged){Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into()),Ok(_)=>{}}
     let dir_id=security::identity(staged,true)?;
-    let lease=crate::model::ordinary_directory_lease(staged)?;
+    let lease=cloudsync_base::model::ordinary_directory_lease(staged)?;
     let check=||->Result<()>{ensure!(security::identity(staged,true)?==dir_id,"stage cleanup directory identity changed");Ok(())};
     for (tag,role) in std::iter::once(("data",data)).chain(side.map(|r|("sidecar",r))){
         for part in &role.parts{
@@ -1593,7 +1588,7 @@ fn publish_role_from_journal(
 /// Exact remote-only V4 metadata + shared replay capability. No local part
 /// inode exists, and therefore remote manifest member file IDs stay empty.
 /// The actual S3 member ETag/readback binds publication separately.
-pub(crate) struct PreparedRemoteSplitV4{
+#[doc(hidden)] pub struct PreparedRemoteSplitV4{
     manifest:LargeChunkManifestV4,
     sealed:Vec<u8>,
     data:StagedRoleJournal,
@@ -1601,9 +1596,9 @@ pub(crate) struct PreparedRemoteSplitV4{
     pair:transform::PreparedRclonePairReplay,
 }
 impl PreparedRemoteSplitV4{
-    pub(crate) fn manifest(&self)->&LargeChunkManifestV4{&self.manifest}
-    pub(crate) fn sealed(&self)->&[u8]{&self.sealed}
-    pub(crate) fn start(&self)->Result<RemoteSplitReplay<'_>>{
+    #[doc(hidden)] pub fn manifest(&self)->&LargeChunkManifestV4{&self.manifest}
+    #[doc(hidden)] pub fn sealed(&self)->&[u8]{&self.sealed}
+    #[doc(hidden)] pub fn start(&self)->Result<RemoteSplitReplay<'_>>{
         Ok(RemoteSplitReplay{plan:self,data:self.pair.start()?,
             sidecar:std::io::Cursor::new(self.pair.metadata()),next:0,data_pos:0,sidecar_pos:0})
     }
@@ -1637,7 +1632,7 @@ fn remote_group(role:&StagedRoleJournal,is_sidecar:bool)->WireGroupDescriptorV4{
         outcome:role.outcome,members}
 }
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_remote_split_v4(logical_name:&str,expected:ExpectedLogical,
+#[doc(hidden)] pub fn prepare_remote_split_v4(logical_name:&str,expected:ExpectedLogical,
     transform:CombinedTransformSpec,content_key:Option<&ContentKeyMaterial<'_>>,
     split_mode:&LargeSplitMode,limits:LargeScaleLimits,
     binding:&Binding,repo_id:&str,codec:&LargeChunkManifestCodecV4,
@@ -1673,7 +1668,7 @@ pub(crate) fn prepare_remote_split_v4(logical_name:&str,expected:ExpectedLogical
     ensure!(reopened==manifest,"remote Split sealed manifest readback differs");
     Ok(PreparedRemoteSplitV4{manifest,sealed,data,sidecar,pair})
 }
-pub(crate) struct RemoteSplitReplay<'a>{
+#[doc(hidden)] pub struct RemoteSplitReplay<'a>{
     plan:&'a PreparedRemoteSplitV4,data:Box<dyn Read+Send>,
     sidecar:std::io::Cursor<&'a [u8]>,next:usize,data_pos:u64,sidecar_pos:u64,
 }
@@ -1681,7 +1676,7 @@ impl RemoteSplitReplay<'_>{
     /// At most one bounded final remote member in memory, no whole role
     /// spool. The final payload member must observe exact EOF *before* its
     /// remote conditional PUT (the producer withholds its final bytes).
-    pub(crate) fn read_member(&mut self,expected:&PhysicalMemberRecord,max_member:u64)->Result<opendal::Buffer>{
+    #[doc(hidden)] pub fn read_member(&mut self,expected:&PhysicalMemberRecord,max_member:u64)->Result<opendal::Buffer>{
         let groups=&self.plan.manifest;
         let data_n=groups.data_group.members.len();
         let (member,role,reader,pos,side)=if self.next<data_n{
@@ -1711,7 +1706,7 @@ impl RemoteSplitReplay<'_>{
             "actual remote member extent/BLAKE3 differs");
         self.next+=1;Ok(opendal::Buffer::from(body))
     }
-    pub(crate) fn finish(&mut self)->Result<()>{
+    #[doc(hidden)] pub fn finish(&mut self)->Result<()>{
         let manifest=&self.plan.manifest;
         let side=manifest.sidecar_group.as_ref();
         ensure!(self.next==manifest.data_group.members.len()+side.map_or(0,|g|g.members.len())
@@ -1742,17 +1737,17 @@ pub fn export_large_streaming_recoverable(
 // Crate-private single-use reservation for a fresh authenticated catalog
 // route. No public caller can supply or replay a prior proposal ID. Existing
 // public exports still generate their ID at the original point.
-pub(crate) struct PreparedStreamingProposal(String);
+#[doc(hidden)] pub struct PreparedStreamingProposal(String);
 impl PreparedStreamingProposal {
-    pub(crate) fn reserve() -> Result<Self> {
+    #[doc(hidden)] pub fn reserve() -> Result<Self> {
         let value=random_proposal_id()?;
         ensure!(value.bytes().any(|b|b!=b'0'),"empty streaming proposal");
         Ok(Self(value))
     }
-    pub(crate) fn id(&self)->&str{&self.0}
+    #[doc(hidden)] pub fn id(&self)->&str{&self.0}
 }
 
-pub(crate) fn export_large_streaming_prepared(
+#[doc(hidden)] pub fn export_large_streaming_prepared(
     source_path: &Path,
     logical_name: &str,
     destination_root: &Path,
@@ -1768,13 +1763,26 @@ pub(crate) fn export_large_streaming_prepared(
     export_large_streaming_impl(source_path,logical_name,destination_root,journal_root,transform,content_key,split_mode,limits,manifest_seal,fault,Some(proposal),None)
 }
 
+/// A compressed primary and its metadata that the caller has staged and keeps locked.
+pub trait StagedZstdPair{
+    fn verify(&self)->Result<()>;
+    fn verify_source(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>;
+    fn reader(&self)->Result<File>;
+    fn metadata(&self)->&[u8];
+    fn primary(&self)->StagedWire<'_>;
+    fn sidecar(&self)->StagedWire<'_>;
+    fn primary_parts(&self)->u32;
+}
+/// Measured name, length and digest of one staged object.
+pub struct StagedWire<'a>{pub name:&'a str,pub bytes:u64,pub blake3:&'a str}
+
 // Private explicit Direct physical-v2 Zstd entry: consume the measured
 // held SDK pair instead of invoking the adaptive encoder a second time.
-pub(crate) fn export_large_streaming_zstd_staged(
+#[doc(hidden)] pub fn export_large_streaming_zstd_staged(
     source_path:&Path,logical_name:&str,destination_root:&Path,journal_root:&Path,
     split_mode:&LargeSplitMode,limits:LargeScaleLimits,
     manifest_seal:(&Binding,&str,&LargeChunkManifestCodecV4),
-    stage:&crate::direct::direct_processor_dispatch::HeldZstdSplitStageV2<'_>,
+    stage:&dyn StagedZstdPair,
 )->Result<ExportOutcome>{
     ensure!(matches!(split_mode,LargeSplitMode::Explicit(_)),"v2 Zstd explicit Split required");
     stage.verify()?;
@@ -1795,7 +1803,7 @@ fn export_large_streaming_impl(
     manifest_seal: Option<(&Binding, &str, &LargeChunkManifestCodecV4)>,
     fault: FaultInjection,
     proposal: Option<PreparedStreamingProposal>,
-    zstd_stage:Option<&crate::direct::direct_processor_dispatch::HeldZstdSplitStageV2<'_>>,
+    zstd_stage:Option<&dyn StagedZstdPair>,
 ) -> Result<ExportOutcome> {
     let started = Instant::now();
     let mem_before = ProcessMemorySnapshot::capture();
@@ -1887,28 +1895,28 @@ fn export_large_streaming_impl(
             &&!transform.encrypt&&content_key.is_none()&&manifest_seal.is_some(),"v2 Zstd staged transform scope");
         let source_b3 = source_digests.as_deref().context("missing staged source digest")?;
         stage.verify_source(source_path,&source_id,source_bytes,source_b3)?;
-        let recipe=stage.recipe();
+        let (primary,sidecar)=(stage.primary(),stage.sidecar());
         let LargeSplitMode::Explicit(cfg)=split_mode else{bail!("v2 Zstd explicit Split required")};
-        ensure!(recipe.wire_bytes()>cfg.threshold_bytes&&recipe.wire_bytes()>cfg.part_bytes
-            &&recipe.sidecar_bytes()<=cfg.threshold_bytes&&recipe.sidecar_bytes()<=cfg.part_bytes,
+        ensure!(primary.bytes>cfg.threshold_bytes&&primary.bytes>cfg.part_bytes
+            &&sidecar.bytes<=cfg.threshold_bytes&&sidecar.bytes<=cfg.part_bytes,
             "v2 Zstd measured primary/sidecar split geometry changed");
-        let mut data_slicer=StreamingPartSlicer::new(&staged_dir,"data",recipe.wire_name().to_owned(),
-            recipe.wire_bytes(),split_mode,limits)?;
+        let mut data_slicer=StreamingPartSlicer::new(&staged_dir,"data",primary.name.to_owned(),
+            primary.bytes,split_mode,limits)?;
         let mut data_reader=stage.reader()?;
-        let mut bounded=Read::by_ref(&mut data_reader).take(recipe.wire_bytes());
-        ensure!(io::copy(&mut bounded,&mut data_slicer)?==recipe.wire_bytes(),"v2 Zstd staged data short");
+        let mut bounded=Read::by_ref(&mut data_reader).take(primary.bytes);
+        ensure!(io::copy(&mut bounded,&mut data_slicer)?==primary.bytes,"v2 Zstd staged data short");
         let mut eof=[0u8;1];ensure!(data_reader.read(&mut eof)?==0,"v2 Zstd staged data exceeds extent");
         let(d_role,p_rss1)=data_slicer.finish()?;peak_rss=peak_rss.max(p_rss1);
-        ensure!(d_role.wire_name==recipe.wire_name()&&d_role.wire_bytes==recipe.wire_bytes()
-            &&d_role.wire_blake3==recipe.wire_blake3()&&matches!(d_role.outcome,WireSplitOutcome::Split{data_parts}
-                if data_parts==recipe.primary_parts())&&d_role.parts.len()==recipe.primary_parts() as usize
+        ensure!(d_role.wire_name==primary.name&&d_role.wire_bytes==primary.bytes
+            &&d_role.wire_blake3==primary.blake3&&matches!(d_role.outcome,WireSplitOutcome::Split{data_parts}
+                if data_parts==stage.primary_parts())&&d_role.parts.len()==stage.primary_parts() as usize
             &&d_role.markers.len()==1,"v2 Zstd staged primary seal/geometry mismatch");
-        let mut side_slicer=StreamingPartSlicer::new(&staged_dir,"sidecar",recipe.sidecar_name().to_owned(),
-            recipe.sidecar_bytes(),split_mode,limits)?;
+        let mut side_slicer=StreamingPartSlicer::new(&staged_dir,"sidecar",sidecar.name.to_owned(),
+            sidecar.bytes,split_mode,limits)?;
         side_slicer.write_all(stage.metadata())?;
         let(s_role,p_rss2)=side_slicer.finish()?;peak_rss=peak_rss.max(p_rss2);
-        ensure!(s_role.wire_name==recipe.sidecar_name()&&s_role.wire_bytes==recipe.sidecar_bytes()
-            &&s_role.wire_blake3==recipe.sidecar_blake3()&&matches!(s_role.outcome,WireSplitOutcome::PassThrough)
+        ensure!(s_role.wire_name==sidecar.name&&s_role.wire_bytes==sidecar.bytes
+            &&s_role.wire_blake3==sidecar.blake3&&matches!(s_role.outcome,WireSplitOutcome::PassThrough)
             &&s_role.parts.len()==1&&s_role.markers.is_empty(),"v2 Zstd staged sidecar must be one plain member");
         stage.verify_source(source_path,&source_id,source_bytes,source_b3)?;
         (Some(RCLONE_COMPRESS_MODE_ZSTD),d_role,Some(s_role))
@@ -2268,7 +2276,7 @@ impl std::fmt::Display for OriginalPrecryptProofHold{
 impl std::error::Error for OriginalPrecryptProofHold{}
 fn regenerate_recovery_data_member(
     dest_root:&Path,staged_dir:&Path,intent:&RecoverableIntentJournal,source:&mut File,
-    source_guard:&crate::upload_source::StableUploadSource,content_key:Option<&ContentKeyMaterial<'_>>,
+    source_guard:&cloudsync_base::upload_source::StableUploadSource,content_key:Option<&ContentKeyMaterial<'_>>,
     limits:LargeScaleLimits,
 )->Result<Option<String>>{
     let role=&intent.data_role;let mut buf=vec![0u8;IO_BUF_BYTES];
@@ -3247,7 +3255,7 @@ fn import_large_streaming_impl(
         None
     };
 
-    let trusted_foreign_identity=opened_manifest.is_none()&&expected_logical_bytes.is_some()&&expected_logical_blake3.is_some_and(crate::model::valid_hash);
+    let trusted_foreign_identity=opened_manifest.is_none()&&expected_logical_bytes.is_some()&&expected_logical_blake3.is_some_and(cloudsync_base::model::valid_hash);
     // A foreign rclone compress object may only use its compulsory legacy
     // MD5 field after explicit external compatibility admission. A native
     // owned sealed record always follows the BLAKE3-only decoder.

@@ -7,7 +7,7 @@ const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Folders made by `tempfile` with one of these prefixes. The caller holds the
 /// exclusive lock of the workspace that owns `parent`.
-pub(crate) fn remove_folders(parent: &Path, prefixes: &[&str]) -> usize {
+pub fn remove_folders(parent: &Path, prefixes: &[&str]) -> usize {
     sweep(parent, prefixes, SystemTime::now())
 }
 fn generated(name: &str, prefixes: &[&str]) -> bool {
@@ -114,7 +114,7 @@ mod tests {
         use std::{io::{BufRead, BufReader, Read}, process::{Command, Stdio}};
         const HELD: &str = "CS_TEST_HELD_STAGE";
         if let Some(path) = std::env::var_os(HELD) {
-            let _held = crate::model::ordinary_directory_lease(Path::new(&path)).unwrap();
+            let _held = cloudsync_base::model::ordinary_directory_lease(Path::new(&path)).unwrap();
             println!("STAGE_HELD");
             let _ = std::io::stdin().read_line(&mut String::new());
             return;

@@ -1,0 +1,46 @@
+[package]
+name = "cloudsync-formats"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+publish = false
+
+[features]
+resident-preview-worker = ["cloudsync-base/resident-preview-worker"]
+# Fixtures that the tests of the crates above share. Only dev-dependencies may enable it.
+test-fixtures = []
+
+# Stored formats: packs, chunks of large files, previews and repository keys. They
+# name neither a storage client nor an index.
+[dependencies]
+cloudsync-base.workspace = true
+image.workspace = true
+anyhow.workspace = true
+getrandom.workspace = true
+blake3.workspace = true
+fs2.workspace = true
+opendal.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+protocol-digest.workspace = true
+hex.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+zstd.workspace = true
+wps365-sdk.workspace = true
+cloudsync-transfer-io.workspace = true
+cloudsync-workspace-state.workspace = true
+time.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+cloudsync-base = { workspace = true, features = ["test-fixtures"] }

@@ -3,13 +3,13 @@
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
 
 #[derive(Clone,Default)]
-pub(crate) struct ObservedPreviewAuthority(Arc<AtomicBool>);
+#[doc(hidden)] pub struct ObservedPreviewAuthority(Arc<AtomicBool>);
 
 impl ObservedPreviewAuthority {
     /// A missing, changed or unobservable authority permanently retires this
     /// lease. Clones (including in-flight request gates) share the same fence.
     /// Only a newly admitted lease may create a new fence.
-    pub(crate) fn check(&self, observe: impl FnOnce()->bool)->bool {
+    #[doc(hidden)] pub fn check(&self, observe: impl FnOnce()->bool)->bool {
         self.check_result(||if observe(){Ok(())}else{Err(())},||()).is_ok()
     }
 

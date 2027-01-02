@@ -7,7 +7,7 @@ use windows_sys::Win32::{Foundation::HANDLE,Storage::FileSystem::{
  FileIdInfo,FILE_ID_INFO,GetFileInformationByHandleEx,DELETE,FILE_GENERIC_READ,
  FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_FLAG_BACKUP_SEMANTICS,
 }};
-use crate::managed_local_security as secure;
+use cloudsync_base::managed_local_security as secure;
 use crate::immutable_pack::ObservedPreviewAuthority;
 
 unsafe extern "C"{
@@ -158,7 +158,7 @@ fn verify_install_ancestors(chain:&[NativeInstallAncestor],root:&Path)->Result<(
 impl NativeWorkerInstallReference{
  // Opaque continuity identity; native rendered bytes are bound to the entire
  // approved package generation, installation and policy, not just renderer v.
- pub(crate) fn local_publication_reference(&self)->Result<[u8;32]>{
+ #[doc(hidden)] pub fn local_publication_reference(&self)->Result<[u8;32]>{
   use std::os::windows::ffi::OsStrExt;
   ensure!(self.valid(),"native worker approval reference invalid");
   let path:Vec<u16>=self.install_root.as_os_str().encode_wide().collect();
@@ -169,7 +169,7 @@ impl NativeWorkerInstallReference{
  }
  // Portable owner-authenticated generation shared by all authorized devices.
  // Local file ID/path/SID are intentionally absent from the packed identity.
- pub(crate) fn shared_publication_reference(&self)->Result<[u8;32]>{
+ #[doc(hidden)] pub fn shared_publication_reference(&self)->Result<[u8;32]>{
   ensure!(self.valid(),"native worker shared approval reference invalid");
   native_shared_publication_reference(&self.shared_publication_scope,self.shared_publication_generation,&self.shared_policy_digest,&self.package_digest)
  }
@@ -207,11 +207,11 @@ impl NativeWorkerInstallReference{
   ensure!(full_identity(&f)?==*identity,"native worker executable path identity changed");self.verify_root()
  }
 }
-pub(crate) trait TrustedNativeWorkerProvision{
+#[doc(hidden)] pub trait TrustedNativeWorkerProvision{
  fn current_native_worker_reference(&self)->Option<NativeWorkerInstallReference>{None}
  fn approved_native_worker(&self)->Option<OwnerNativeWorkerInstall>{None}
 }
-pub(crate) struct NativeRenderer<'a>{
+#[doc(hidden)] pub struct NativeRenderer<'a>{
  owner:&'a dyn TrustedNativeWorkerProvision,reference:NativeWorkerInstallReference,ancestors:Vec<NativeInstallAncestor>,authority:ObservedPreviewAuthority,
  executable:Mutex<File>,identity:HandleIdentity,executable_blake3:[u8;32],sid:Vec<u8>,
  deadline_ms:u32,memory_limit:u64,max_source_bytes:u64,max_decoded_bytes:u64,
@@ -224,7 +224,7 @@ fn installed_digest(file:&File,expected:&HandleIdentity)->Result<[u8;32]>{
 }
 
 // Read only the held object. A matching prefix is never enough for admission.
-pub(crate) fn worker_blake3_exact(file:&File,expected_len:u64)->Result<[u8;32]>{
+#[doc(hidden)] pub fn worker_blake3_exact(file:&File,expected_len:u64)->Result<[u8;32]>{
  ensure!(expected_len>0&&file.metadata()?.len()==expected_len,"native worker file length mismatch");
  let mut reader=cloudsync_transfer_io::file::input(file)?;
  let mut hash=blake3::Hasher::new();let mut buffer=[0u8;65536];let mut total=0u64;
@@ -237,8 +237,8 @@ pub(crate) fn worker_blake3_exact(file:&File,expected_len:u64)->Result<[u8;32]>{
  Ok(*hash.finalize().as_bytes())
 }
 impl<'a> NativeRenderer<'a>{
- pub(crate) fn source_limit(&self)->u64{self.max_source_bytes}
- pub(crate) fn from_owner(owner:&'a impl TrustedNativeWorkerProvision)->Result<Self>{
+ #[doc(hidden)] pub fn source_limit(&self)->u64{self.max_source_bytes}
+ #[doc(hidden)] pub fn from_owner(owner:&'a impl TrustedNativeWorkerProvision)->Result<Self>{
   let reference=owner.current_native_worker_reference().context("approved current native worker package reference unavailable")?;
   ensure!(reference.valid(),"invalid native worker package reference");
   let p=owner.approved_native_worker().context("approved native renderer installation unavailable")?;

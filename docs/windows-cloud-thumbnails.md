@@ -107,7 +107,7 @@ Explorer 的缩略图流水线对 `IThumbnailProvider` 的**进程外隔离宿�
    - 对 `Video` 与 `Document` 拒绝单色/近似单色位图（RGB 最大通道极差 `spread <= 2` → `UniformColor`）。
    - 通过只读 `SHGetFileInfoW(..., SHGFI_USEFILEATTRIBUTES)`（不打开原文件、不触发水合）提取该扩展的 32px / 48px / 256px 系统默认图标，对比整图像素、16×16 特征网格 MAD 及不透明包围盒（捕获居中/留白的默认图标），命中即判 `MatchesDefaultIcon` 并丢弃位图。
    - HTTP 响应头 `x-cloudsync-thumbnail-source` 仅允许 `cloud` / `local` / `managed`，任何 `icon`/`default_icon`/`fallback` 或缺失头均在解码前拒绝。
-2. **Rust 原生渲染与发布端（`src/preview_pack.rs::validate_native_rendered_preview` + `src/native_preview_renderer.rs`）**：
+2. **Rust 原生渲染与发布端（`crates/formats/src/preview_pack.rs::validate_native_rendered_preview` + `crates/formats/src/native_preview_renderer.rs`）**：
    - 每次 `CloudSyncResidentWorker.exe` 返回 PNG 后立即解码像素统计 `visible_pixels`、`luma_min`、`luma_max`、`luma_spread`、`luma_stddev`。
    - 对 `mp4`/`pdf`/`docx`/`xlsx`/`pptx` 强制 `visible_pixels > 0` 且 `luma_spread > 2`，全黑视频帧、纯白空白文档帧与全透明图在打包前即被拒绝，永远不会进入加密 Preview Pack。
 
@@ -127,7 +127,7 @@ Explorer 的缩略图流水线对 `IThumbnailProvider` 的**进程外隔离宿�
 
 - **与 R2-5（WPS 在线加密 Preview Pack 发布）的边界**：
   - WPS 云端 Preview Pack 的在线发布流程由 **R2-5** 负责，R2-6 不重复实现 WPS 云端发布逻辑。
-  - R2-6 仅以只读方式消费 `src/wps_preview_read_bridge.rs`（`WpsManagedPreviewReadBridge` / `read_explicit_wps_managed_preview`）与 `wps365_sdk::client::StrictRawRangeGrantV2` / `ExpectedRawObjectV2` / `ApprovedRawStorageV2` 的严格 HTTP 206 输出契约：当授权过期、内容版本变更或权柄吊销时，明确返回 HOLD / `Failure::Unavailable`，**绝不静默回退到第三方厂商缩略图或触发原文件下载**。
+  - R2-6 仅以只读方式消费 `crates/formats/src/wps_preview_read_bridge.rs`（`WpsManagedPreviewReadBridge` / `read_explicit_wps_managed_preview`）与 `wps365_sdk::client::StrictRawRangeGrantV2` / `ExpectedRawObjectV2` / `ApprovedRawStorageV2` 的严格 HTTP 206 输出契约：当授权过期、内容版本变更或权柄吊销时，明确返回 HOLD / `Failure::Unavailable`，**绝不静默回退到第三方厂商缩略图或触发原文件下载**。
 - **与 R2-7（最终机器级安装包）的边界与核对项**：
   - 核查发现 `windows/installer/register-shell-machine.ps1` 当前在 `Assert-Shape`（第 184 行）中校验 `HKLM\Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a50}` 允许 `DisableProcessIsolation` 值，但在实际写入阶段（第 200–202 行）遗漏了写入 `DisableProcessIsolation = 1`（`DWord`）。
   - R2-6 不跨轨修改机器级安装脚本；**R2-7 在产出最终全局安装包时需同步补齐 `register-shell-machine.ps1` 的 `DisableProcessIsolation = 1` 写入，并与 `tests/windows-machine-stream-hash.ps1` 对齐校验**，确保机器级安装下 Explorer 同样走进程内 `IInitializeWithItem` 路径（与 `register-shell.ps1` / `register-thumbnail-class.ps1` 保持一致）。

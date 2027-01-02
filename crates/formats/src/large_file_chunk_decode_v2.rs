@@ -2,16 +2,10 @@
 //! new catalog authority, namespace publication, or V1/SDK
 //! public contract changes. The only successful result is a live-grant-bound
 //! private Read capability, not a path or a write/rename handle.
-use crate::{
-    large_file_chunk_local::RootLease,
-    large_file_chunk_manifest_v2::{
+use crate::{large_file_chunk_local::RootLease,large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ChunkManifestV2, ManifestContextV2, ManifestLimitsV2, WireRoleV2,
-    },
-    large_file_chunk_read_v2::{read_verified_wire, VerifiedWireV2},
-    logical_object::{Layout, ObjectRef, PlainNaming, Record},
-    managed_local_security as security,
-    streaming_object::{self, StreamingObjectStore},
-};
+    },large_file_chunk_read_v2::{read_verified_wire, VerifiedWireV2},streaming_object::{self, StreamingObjectStore}};
+use cloudsync_base::{logical_object::{Layout, ObjectRef, PlainNaming, Record},managed_local_security as security};
 use anyhow::{ensure, Context, Result};
 use std::{
     cell::Cell,
@@ -69,7 +63,7 @@ impl<S: StreamingObjectStore> ExactWireBridge<'_, S> {
 }
 #[cfg(test)]
 impl<S: StreamingObjectStore> StreamingObjectStore for ExactWireBridge<'_, S> {
-    fn permits(&self, b: &crate::allow_roots::Binding, p: &str) -> bool {
+    fn permits(&self, b: &cloudsync_base::allow_roots::Binding, p: &str) -> bool {
         if *b != self.ctx.binding || p != self.ctx.logical_path {
             self.failed.set(true);
             return false;
@@ -189,7 +183,7 @@ impl Read for VerifiedLogicalV2<'_> {
 /// Authenticated V3 split Raw CompatibleSingle can use the fastest direct held
 /// wire capability. Supported Legacy, crypt and compression/sidecar modes
 /// use the same authenticated bounded decoder; unknown layouts HOLD.
-pub(crate) fn v3_direct_raw_eligible(manifest: &ChunkManifestV2) -> bool {
+pub fn v3_direct_raw_eligible(manifest: &ChunkManifestV2) -> bool {
     let r=&manifest.base;
     let [data]=manifest.groups.as_slice() else {return false;};
     r.version==1
@@ -202,7 +196,7 @@ pub(crate) fn v3_direct_raw_eligible(manifest: &ChunkManifestV2) -> bool {
         && data.parts.len()>=2 && data.parts.iter().all(|p| p.bytes>0)
 }
 enum RawWireRead<'a>{#[cfg(test)] Staged(VerifiedWireV2<'a>),Direct(crate::large_file_chunk_read_v2::VerifiedDirectWireV2<'a>)}
-pub(crate) struct VerifiedRawLogicalV2<'a> {
+pub struct VerifiedRawLogicalV2<'a> {
     wire: RawWireRead<'a>,
     len: u64,
     digest: [u8;32],
@@ -214,13 +208,13 @@ impl Read for VerifiedRawLogicalV2<'_> {
 /// verified to a digest sink over actual held immutable parts, then decoded
 /// again from those same held handles by a bounded producer.
 pub(crate) struct VerifiedStreamedLogicalV2{body:Box<dyn Read+Send>,len:u64,digest:[u8;32]}
-pub(crate) enum VerifiedV3LogicalRead<'a>{
+pub enum VerifiedV3LogicalRead<'a>{
     Raw(VerifiedRawLogicalV2<'a>),
     Streamed(VerifiedStreamedLogicalV2),
 }
 impl VerifiedV3LogicalRead<'_>{
-    pub(crate) fn len(&self)->u64{match self{Self::Raw(r)=>r.len,Self::Streamed(r)=>r.len}}
-    pub(crate) fn digest(&self)->[u8;32]{match self{Self::Raw(r)=>r.digest,Self::Streamed(r)=>r.digest}}
+    pub fn len(&self)->u64{match self{Self::Raw(r)=>r.len,Self::Streamed(r)=>r.len}}
+    pub fn digest(&self)->[u8;32]{match self{Self::Raw(r)=>r.digest,Self::Streamed(r)=>r.digest}}
 }
 impl Read for VerifiedV3LogicalRead<'_>{
     fn read(&mut self,out:&mut[u8])->io::Result<usize>{match self{Self::Raw(r)=>r.read(out),Self::Streamed(r)=>r.body.read(out)}}
@@ -255,7 +249,7 @@ fn direct_budget(private_stage_root:&Path,sealed_len:usize,quota:u64)->Result<()
 }
 /// Actual attached/prospective local candidate logical verification; writes
 /// only into caller's explicit sink, never an internal operation body.
-pub(crate) fn verify_direct_v2_logical_to(
+pub fn verify_direct_v2_logical_to(
  store:&impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
  expected:&ManifestContextV2,content_key:Option<(u32,&RcloneCrypt)>,limits:ManifestLimitsV2,
  private_stage_root:&Path,quota:u64,current:&dyn Fn()->Result<()>,out:&mut dyn Write,
@@ -271,7 +265,7 @@ pub(crate) fn verify_direct_v2_logical_to(
 /// are rewound/detached only after actual EOF. The caller MUST gate every
 /// delivery with its original object and catalog authority; producer's
 /// private bounded queue has no scope publication authority.
-pub(crate) fn read_verified_v3_transformed_logical<'a>(
+pub fn read_verified_v3_transformed_logical<'a>(
  store:&'a impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
  expected:&ManifestContextV2,content_key:Option<(u32,&RcloneCrypt)>,limits:ManifestLimitsV2,
  private_stage_root:&Path,quota:u64,current:&dyn Fn()->Result<()>,
@@ -294,7 +288,7 @@ pub(crate) fn read_verified_v3_transformed_logical<'a>(
 /// before returning a Read-only logical capability. No reconstructed stage. This is
 /// safe only when authenticated logical and Raw wire identities are identical.
 /// The existing V2 manifest cap and 8GiB private-operation ceiling remain.
-pub(crate) fn read_verified_v3_raw_logical<'a>(
+pub fn read_verified_v3_raw_logical<'a>(
     store:&'a impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
     expected:&ManifestContextV2,limits:ManifestLimitsV2,private_stage_root:&Path,
     max_private_operation_bytes:u64,current:&dyn Fn()->Result<()>,
@@ -576,15 +570,10 @@ pub(crate) fn read_verified_logical<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        allow_roots::Binding,
-        large_file_chunk as chunk,
-        large_file_chunk_manifest_v2::{
+    use cloudsync_base::{allow_roots::Binding,large_file_chunk as chunk,logical_object::{Layout, PlainNaming, StreamMode}};
+    use crate::{large_file_chunk_manifest_v2::{
             ChunkManifestV2, DataPartV2, MarkerRefV2, WireGroupV2, WireRecipeV2,
-        },
-        logical_object::{Layout, PlainNaming, StreamMode},
-        repository_key_codec::PublicParameters,
-    };
+        },repository_key_codec::PublicParameters};
     use std::{
         collections::BTreeMap,
         fs::{self, OpenOptions},
