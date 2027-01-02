@@ -11,6 +11,9 @@ pub(crate) struct Oracle {
     pack_puts: usize,
     pack_ranges: usize,
     manifest_gets: usize,
+    reference_page_head_stats:usize,
+    reference_page_head_gets:usize,
+    reference_page_pack_gets:usize,
     fail_manifest_after_ranges: bool,
     long_tags: bool,
     on_manifest_put: Option<Box<dyn FnOnce() + Send>>,
@@ -53,6 +56,12 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     let header = |name: &str| parts.headers.get(name).map(|h| h.to_str().unwrap());
     let mut s = state.lock().unwrap();
     let res = Response::builder();
+    if key.contains("/data-pack/")&&key.ends_with("/head"){
+        if parts.method==Method::HEAD{s.reference_page_head_stats+=1;}
+        if parts.method==Method::GET{s.reference_page_head_gets+=1;}
+    }
+    if parts.method==Method::GET&&key.contains("/data-pack/")&&key.contains("/packs/"){s.reference_page_pack_gets+=1;}
+
     if let Some(prefix) = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("prefix=")) {
         let prefix = format!("/fixture/{}", prefix.replace("%2F", "/"));
         let found: String = s.objects.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, (data, tag))| format!(
@@ -601,3 +610,138 @@ fn direct_s3_prepared_remote_split_no_spool_and_source_fence() -> Result<()> {
 }
 #[path = "direct_s3_maintenance_tests.rs"]
 mod maintenance;
+
+
+// Large synthetic metadata only. Seed a sealed authenticated ReferenceManifest
+// and exact settled local baseline in the existing owned HTTP oracle; no
+// pack object or user payload is created/read. This measures page costs,
+// NOT a product history mutation, restore qualification or physical GC.
+#[test]
+fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Result<()>{
+    use crate::immutable_pack::{self,Domain,Format,Identity,Placement,PackClass,PackInfo,Entry,Manifest};
+    use crate::immutable_pack::reference_lifecycle::{ReferenceClass,ReferenceManifest,PackReferenceCatalog,MemberReference};
+    use crate::immutable_pack::reference_readonly::{ReferencePageQuery as Q,ReferenceMetadataRow as R,take_reference_page_work};
+    use crate::remote_store::s3_data_pack_scope::{Head,HistoricalSeal};
+    use crate::remote_store::direct_s3_pack_split::PackBaselineRecord;
+    use std::collections::{BTreeMap,BTreeSet};
+    use std::time::Instant;
+    let dir=tempfile::tempdir()?;
+    let(adapter,oracle)=fixture(dir.path())?;
+    let codec=adapter.pack_codec()?;
+    let binding=pack_binding(&adapter.config.binding)?;
+    let parent=hash_b3(b"large metadata parent");
+    let directory=hash_b3(b"large metadata directory");
+    let pack_id=hash_b3(b"synthetic pack descriptor only, no payload present");
+    let total_history=6000usize;
+    let total_groups=128usize;
+    let refs_count=total_history+2*total_groups;
+    let pack=PackInfo{domain:Domain::Data,class:PackClass{domain:Domain::Data,binding_id:binding.clone(),parent_id:parent.clone(),
+        directory_id:Some(directory.clone()),policy_revision:1,key_version:None,encrypted:false,temperature:1},
+        id:pack_id.clone(),len:(refs_count*4+128) as u64,payload_len:(refs_count*4) as u64};
+    let mut refs=Vec::with_capacity(refs_count);
+    let mut claimed=BTreeSet::new();
+    let mut add=|id:String,revision:u64,relative:String,class:ReferenceClass|{
+        let label=format!("{id}/{revision}");
+        let digest=hash_b3(label.as_bytes());
+        claimed.insert(id.clone());
+        let offset=(refs.len()*4) as u64;
+        refs.push(MemberReference{relative,class,member:Entry{identity:Identity{logical_id:id,source_version:digest.clone(),
+            logical_revision:revision,binding_id:binding.clone(),directory_id:directory.clone(),policy_revision:1,domain:Domain::Data,
+            format:Format::Raw,encrypted:false,key_version:None,plain_len:4,plain_digest:digest.clone()},
+            placement:Placement{parent_id:parent.clone(),temperature:1},pack_id:pack_id.clone(),offset,stored_len:4,stored_digest:digest}});
+    };
+    for i in 0..60{
+        let id=hash_b3(format!("history-{i:03}").as_bytes());
+        for rev in 1..=100{add(id.clone(),rev,format!("history/file-{i:03}.bin"),ReferenceClass::History);}
+    }
+    for i in 0..total_groups{
+        let id=hash_b3(format!("trash-{i:03}").as_bytes());
+        let group_id=hash_b3(format!("group-{i:03}").as_bytes());
+        for rev in 1..=2{add(id.clone(),rev,format!("trash/file-{i:03}.bin"),ReferenceClass::Trash{group_id:group_id.clone(),was_current:rev==2});}
+    }
+    drop(add);
+    let packs=BTreeMap::from([(pack.id.clone(),pack)]);
+    let generation=2;
+    let manifest=Manifest{generation,binding_id:binding.clone(),entries:BTreeMap::new(),packs,tombstones:BTreeMap::new()};
+    let refs=PackReferenceCatalog::from_complete_observation(binding.clone(),generation,generation,refs,claimed,&manifest.packs,true)?;
+    let combined=ReferenceManifest::new(manifest,refs)?;
+    let sealed=codec.seal_reference_manifest(&combined)?;
+    ensure!(sealed.len()<=16*1024*1024,"large fixture within existing metadata limit");
+    let seal=HistoricalSeal{generation,digest:hash_b3(&sealed),bytes:sealed.len() as u64,etag:"\"large-manifest-v2\"".into()};
+    let pack_etags=BTreeMap::from([(pack_id,"\"synthetic-descriptor-only\"".into())]);
+    let wire=RemoteDataPackHeadWire{schema:1,domain:"data-pack-v1".into(),repo_id:adapter.config.repo_id.clone(),binding_id:binding.clone(),
+        generation,manifest:seal.clone(),predecessor_head_etag:Some("\"synthetic-prior\"".into()),
+        predecessor_manifest_digest:Some(hash_b3(b"synthetic prior metadata")),pack_etags:pack_etags.clone(),reference_schema:Some(2)};
+    let raw=wire.bounded_bytes()?;
+    let head=Head{etag:"\"large-head-v2\"".into(),pointer_digest:hash_b3(&raw),pointer_bytes:raw.len() as u64,manifest:seal.clone()};
+    ensure!(head.valid(),"synthetic metadata head valid");
+    let namespace=format!("/fixture/route/data-pack/{binding}/{}",adapter.config.repo_id);
+    {let mut o=oracle.lock().unwrap();
+     o.objects.insert(format!("{namespace}/head"),(raw,head.etag.clone()));
+     o.objects.insert(format!("{namespace}/generations/{generation:020}/{}",seal.digest),(sealed,seal.etag.clone()));
+     assert_eq!(o.objects.len(),2,"only authenticated metadata objects, no pack payload");}
+    let mut catalog=PersistedAdapterCatalog::default();catalog.schema=ROUTE_CATALOG_SCHEMA;
+    catalog.binding_digest=binding;catalog.repo_id=adapter.config.repo_id.clone();
+    write_json_atomic_replace(&adapter.catalog_path(),&catalog)?;
+    let journal=adapter.pack_state_dir().join("s3-data-pack-journal");fs::create_dir_all(&journal)?;
+    let baseline=PackBaselineRecord{schema:1,proposal_id:hash_b3(b"synthetic metadata fixture"),generation,head:head.clone(),
+        pack_etags,committed_logical_ids:Vec::new()};
+    write_json_atomic_replace(&journal.join("latest-baseline.json"),&baseline)?;
+    let owner_scope=hash_b3(b"owned metadata large fixture scope");
+    let all=crate::allow_roots::Selection::All;
+    let snapshot=||{let o=oracle.lock().unwrap();(o.reference_page_head_stats,o.reference_page_head_gets,o.manifest_gets,o.reference_page_pack_gets,o.puts,o.deletes.len())};
+    let observe=|query:&Q,cursor:Option<&str>,limit:u16,label:&str|->Result<_>{
+        let before=snapshot();let t=Instant::now();
+        let page=adapter.observe_reference_page(&adapter.config,&all,&owner_scope,query,cursor,limit)?.context("actual reference large page absent")?;
+        let work=take_reference_page_work().context("actual reference page counters missing")?;
+        let after=snapshot();
+        assert_eq!((after.0-before.0,after.1-before.1,after.2-before.2),(2,2,1),"exact per-page readback envelope");
+        assert_eq!((after.3-before.3,after.4-before.4,after.5-before.5),(0,0,0),"no pack body, writes or deletion");
+        assert_eq!(work.census_records,refs_count);assert_eq!(work.census_groups,total_groups);
+        assert!(work.candidate_rows<=limit as usize+1);
+        assert_eq!((page.selected_history_versions,page.selected_trash_groups,page.selected_trash_members),(total_history,total_groups,2*total_groups));
+        println!("REFERENCE_PAGE_METADATA label={label} elapsed_ms={} head_stats=2 head_gets=2 manifest_gets=1 pack_gets=0 work={work:?} rows={}",t.elapsed().as_millis(),page.rows.len());
+        Ok(page)
+    };
+    let q=Q::HistoryVersions{logical_id:None};
+    let mut first=observe(&q,None,128,"history-first")?;
+    assert_eq!(first.rows.len(),128);
+    let mut observed=first.rows.len();let mut previous=first.rows.last().cloned();
+    // Traverse every true cursor, never manufacture a late offset. Same
+    // logical revision order is exact independent of timestamp.
+    while let Some(cursor)=first.next_cursor.clone(){
+        let label=if observed+128>=total_history{"history-late"}else{"history-next"};
+        let next=observe(&q,Some(&cursor),128,label)?;
+        if let (Some(R::HistoryVersion{logical_id:a,revision:ar,..}),Some(R::HistoryVersion{logical_id:b,revision:br,..}))=(previous.as_ref(),next.rows.first()){
+            assert!((a,ar)<(b,br));
+        }
+        observed+=next.rows.len();previous=next.rows.last().cloned();first=next;
+    }
+    assert_eq!(observed,total_history);
+    let id=hash_b3(b"history-017");
+    let q=Q::HistoryVersions{logical_id:Some(id.clone())};
+    let page=observe(&q,None,32,"logical-filter")?;
+    assert_eq!(page.rows.len(),32);
+    assert!(page.rows.iter().enumerate().all(|(i,r)|matches!(r,R::HistoryVersion{logical_id,revision,..} if logical_id==&id&&*revision==i as u64+1)));
+    let cursor=page.next_cursor.as_deref().context("filter next cursor")?;
+    let next=observe(&q,Some(cursor),32,"logical-filter-next")?;
+    assert!(matches!(next.rows.first(),Some(R::HistoryVersion{revision:33,..})));
+    assert!(adapter.observe_reference_page(&adapter.config,&all,&hash_b3(b"foreign owner"),&q,Some(cursor),32).is_err());
+    assert!(adapter.observe_reference_page(&adapter.config,&all,&owner_scope,&Q::HistoryVersions{logical_id:None},Some(cursor),32).is_err());
+    let excluded=crate::allow_roots::Selection::Only(vec!["trash".into()]);
+    assert!(adapter.observe_reference_page(&adapter.config,&excluded,&owner_scope,&q,Some(cursor),32).is_err());
+    let groups=observe(&Q::TrashGroups,None,128,"trash-groups")?;
+    assert_eq!(groups.rows.len(),128);
+    let Some(R::TrashGroup{group_token,recycled_unix_ms,stored_bytes,..})=groups.rows.last()else{bail!("late group metadata missing")};
+    assert!(recycled_unix_ms.is_none()&&stored_bytes.is_none());
+    let members=observe(&Q::TrashMembers{group_token:group_token.clone()},None,1,"trash-last-member-first")?;
+    assert_eq!(members.rows.len(),1);
+    let second=observe(&Q::TrashMembers{group_token:group_token.clone()},members.next_cursor.as_deref(),1,"trash-last-member-next")?;
+    assert!(matches!(second.rows.as_slice(),[R::TrashMember{was_current:true,revision:2,..}]));
+    // Change only the remote head validator, without changing selected metadata.
+    // Exact old local baseline/token must fail closed, never return stale rows.
+    {let mut o=oracle.lock().unwrap();o.objects.get_mut(&format!("{namespace}/head")).context("fixture head missing")?.1="\"changed-head\"".into();}
+    assert!(adapter.observe_reference_page(&adapter.config,&all,&owner_scope,&q,Some(cursor),32).is_err());
+    let o=oracle.lock().unwrap();assert_eq!(o.objects.len(),2);assert_eq!(o.reference_page_pack_gets,0);assert_eq!(o.puts,0);assert!(o.deletes.is_empty());
+    Ok(())
+}
