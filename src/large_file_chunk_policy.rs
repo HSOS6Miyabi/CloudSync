@@ -109,6 +109,8 @@
    rules:Vec<SplitRuleV2>,
    #[serde(default,skip_serializing_if="ExternalHashCompatibility::is_off")]
    checksum_compatibility:ExternalHashCompatibility,
+   #[serde(default,skip_serializing_if="Option::is_none")]
+   checksum_only_since:Option<u64>,
  }
  #[derive(Deserialize)]
  #[serde(deny_unknown_fields)]
@@ -119,11 +121,12 @@
    #[serde(default)]default:SplitSettingV2,
    rules:Vec<SplitRuleV2>,
    #[serde(default)]checksum_compatibility:ExternalHashCompatibility,
+   #[serde(default)]checksum_only_since:Option<u64>,
  }
  impl TryFrom<SplitPolicyWireV2> for LargeFileSplitPolicyV2{
    type Error=anyhow::Error;
    fn try_from(w:SplitPolicyWireV2)->Result<Self>{
-      Self{schema:w.schema,binding:w.binding,revision:w.revision,default:w.default,rules:w.rules,checksum_compatibility:w.checksum_compatibility}.checked()
+      Self{schema:w.schema,binding:w.binding,revision:w.revision,default:w.default,rules:w.rules,checksum_compatibility:w.checksum_compatibility,checksum_only_since:w.checksum_only_since}.checked()
    }
  }
  fn normalize(path:&str)->Result<String>{
@@ -139,13 +142,13 @@
    /// Whole split payload incl revision and checksum selection. Binding stays
    /// separately verified; no conversion or permission is imparted.
    pub(crate) fn same_projected_policy(&self,other:&Self)->bool{
-      let Self{schema,binding:_,revision,default,rules,checksum_compatibility}=self;
-      *schema==other.schema&&*revision==other.revision&&*default==other.default&&rules==&other.rules&&*checksum_compatibility==other.checksum_compatibility
+      let Self{schema,binding:_,revision,default,rules,checksum_compatibility,checksum_only_since}=self;
+      *schema==other.schema&&*revision==other.revision&&*default==other.default&&rules==&other.rules&&*checksum_compatibility==other.checksum_compatibility&&*checksum_only_since==other.checksum_only_since
    }
 
-   pub fn off(binding:Binding)->Self{Self{schema:SCHEMA,binding,revision:0,default:SplitSettingV2::Off,rules:vec![],checksum_compatibility:ExternalHashCompatibility::Off}}
+   pub fn off(binding:Binding)->Self{Self{schema:SCHEMA,binding,revision:0,default:SplitSettingV2::Off,rules:vec![],checksum_compatibility:ExternalHashCompatibility::Off,checksum_only_since:None}}
    pub fn new(binding:Binding,revision:u64,default:SplitSettingV2,rules:Vec<SplitRuleV2>)->Result<Self>{
-      Self{schema:SCHEMA,binding,revision,default,rules,checksum_compatibility:ExternalHashCompatibility::Off}.checked()
+      Self{schema:SCHEMA,binding,revision,default,rules,checksum_compatibility:ExternalHashCompatibility::Off,checksum_only_since:None}.checked()
    }
    pub fn revision(&self)->u64{self.revision}
    pub fn binding(&self)->&Binding{&self.binding}
@@ -154,9 +157,22 @@
    pub fn checksum_compatibility(&self)->ExternalHashCompatibility{self.checksum_compatibility}
    /// Draft only: actual owner CAS assigns a new split revision when changed.
    pub fn with_checksum_compatibility_draft(mut self,mode:ExternalHashCompatibility)->Self{self.checksum_compatibility=mode;self}
+   /// Explicit owner-only draft of a compatibility checksum change. Existing
+   /// committed bytes retain their actual format; new writes use next mode.
+   pub(crate) fn checksum_change_draft(&self,mode:ExternalHashCompatibility)->Result<Self>{
+      ensure!(self.revision>0&&mode!=self.checksum_compatibility,"actual compatibility change requires existing generation");
+      let mut next=self.clone();next.revision=next.revision.checked_add(1).context("split revision exhausted")?;
+      next.checksum_compatibility=mode;next.checksum_only_since=Some(self.checksum_only_since.unwrap_or(self.revision));next.checked()
+   }
+   /// Reuse ONLY unchanged committed records, never pending operations or
+   /// new publication receipts, after an explicitly verified checksum-only edit.
+   #[inline] pub(crate) fn compatible_write_revision(&self,recorded:u64)->u64{
+      if self.checksum_only_since.is_some_and(|first|(first..=self.revision).contains(&recorded)){recorded}else{self.revision}
+   }
 
    fn checked(mut self)->Result<Self>{
       ensure!(self.schema==SCHEMA&&self.rules.len()<=RULE_COUNT_MAX,"unsupported split policy schema/bound");
+      ensure!(self.checksum_only_since.is_none_or(|v|v>0&&v<self.revision),"invalid checksum-only revision range");
       self.default.checked()?;
       let mut folded=BTreeSet::new();let mut bytes=0usize;let mut folded_bytes=0usize;
       for rule in &mut self.rules{

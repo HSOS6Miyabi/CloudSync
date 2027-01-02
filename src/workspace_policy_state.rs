@@ -594,8 +594,9 @@ pub(crate) fn commit_inactive_checksum_preference(w:&crate::model::Workspace,
     }
     let next=ExplorerProcessorPolicyConfig{policy:old.policy.clone(),policy_digest:old.policy_digest.clone(),key_ready:old.key_ready,
         control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?};validate(&next)?;
-    let split=LargeFileSplitPolicyV2::new(old.policy.binding().clone(),rev.checked_add(1).context("split revision exhausted")?,
-        old_split.map_or(SplitSettingV2::Off,LargeFileSplitPolicyV2::default_setting),old_split.map_or_else(Vec::new,|s|s.rules().to_vec()))?.with_checksum_compatibility_draft(requested);
+    let split=if let Some(previous)=old_split{previous.checksum_change_draft(requested)?}else{
+        LargeFileSplitPolicyV2::new(old.policy.binding().clone(),rev.checked_add(1).context("split revision exhausted")?,SplitSettingV2::Off,vec![])?.with_checksum_compatibility_draft(requested)
+    };
     let p=serde_json::to_vec(&next)?;let s=serde_json::to_vec(&split)?;
     ensure!(p.len()as u64<=MAX_BYTES&&s.len()as u64<=MAX_BYTES,"checksum policy exceeds bound");
     ensure!(tx.execute("UPDATE processor_policy_bundle SET policy=?1,split=?2 WHERE id=1",rusqlite::params![p,s])?==1,"policy authority row absent");

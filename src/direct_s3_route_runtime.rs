@@ -3020,7 +3020,7 @@ pub fn execute_opted_in_direct_s3_pass(
                     cfg.limits.max_logical_bytes,
                     owner_snapshot.selection_revision,
                     cfg.policy.compatible_write_revision(existing.policy_revision),
-                    owner_snapshot.split_revision,
+                    cfg.split.compatible_write_revision(existing.split_revision),
                 )
                 .unwrap_or(false)
                 {
@@ -3062,7 +3062,7 @@ pub fn execute_opted_in_direct_s3_pass(
                 &held.logical_blake3,
                 owner_snapshot.selection_revision,
                 cfg.policy.compatible_write_revision(existing.policy_revision),
-                owner_snapshot.split_revision,
+                cfg.split.compatible_write_revision(existing.split_revision),
             ) {
                 already_committed_files += 1;
                 let layout_label = match existing.layout {
