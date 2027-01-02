@@ -147,6 +147,19 @@ impl RawJournal{
     params![op,self.scope,self.root_id,parent_id,target,guard,stage,stage.to_lowercase(),admission.op(),admission.reservation_b3(),admission.old_native()])?;
   tx.commit()?;Ok(op)
  }
+ /// Exact same-state reservation plus sealed actual retained source. The
+ /// prepared replacement candidate may not be selected by a path or by
+ /// any other logical source, even if its bytes happen to match.
+ pub(crate) fn require_replacement_source_binding(&self,op:&str,native:&str,len:u64,b3:&str,admission:&crate::native_replacement::NativeReplacementSourceAdmission)->Result<()>{
+  ensure!(admission.scope()==self.scope,"mounted replacement source authority differs");
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let matched:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent i JOIN native_replacement_intent r ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target
+      WHERE i.op=?1 AND i.scope=?2 AND i.target=?3 AND i.native=?4 AND i.len=?5 AND i.b3=?6 AND i.phase=2 AND i.retained_mount_source=1
+      AND i.mount_replacement_op=?7 AND i.mount_replacement_b3=?8 AND i.mount_prior_native=?9
+      AND r.phase=-2 AND r.reserved_b3=?8 AND r.b3=?8 AND r.bound IS NULL AND r.receipt IS NULL)",
+   params![op,self.scope,admission.target(),native,len,b3,admission.op(),admission.reservation_b3(),admission.old_native()],|r|r.get(0))?;
+  ensure!(matched,"sealed mounted source or exact native replacement reserve changed");Ok(())
+ }
  /// Exact sealed logical source transfers its existing target reservation
  /// to the actual final wire inode in the same metadata transaction. Never
  /// exposes a window for another ingress to claim the final target, and

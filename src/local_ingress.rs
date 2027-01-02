@@ -149,6 +149,39 @@ impl LocalIngress{
   revalidate()?;
   final_stage.publish_new(root,relative)
  }
+ /// For actual O_TRUNC replacement, consume the verified new logical source
+ /// through the common adaptive plan directly into the existing native
+ /// replacement actor's sole final-wire stage. No old logical source decode,
+ /// wire intermediate, or generic Store.publish copy is introduced.
+ pub(crate) fn prepare_replacement_wire<R:serde::Serialize+serde::de::DeserializeOwned+PartialEq>(
+  self,logical_path:&str,transforms:&crate::storage_transforms::WorkspaceTransforms,
+  reservation:&crate::native_replacement::NativeReplacementReservation<R>,
+  admission:&crate::native_replacement::NativeReplacementSourceAdmission,
+  journal:&mut crate::native_replacement_journal::ReplacementJournal,
+  owner:&dyn Fn()->Result<()>)->Result<PreparedMountedWire>{
+  use std::io::Write;
+  ensure!(self.replacement_source&&reservation.op()==admission.op(),"mounted replacement actor differs");
+  self.verify_sealed_source()?;
+  let logical_b3=self.hash.finalize().to_hex().to_string();
+  self.journal.require_replacement_source_binding(&self.op,&self.native_id,self.seen,&logical_b3,admission)?;
+  let plan=self.plan_replacement_wire(logical_path,transforms)?;
+  let Some(plan)=plan else{
+   // Do not copy this whole raw source to another final stage. A separately
+   // qualified native ownership handoff must promote the same original inode.
+   return Ok(PreparedMountedWire::PromoteOriginal(self))
+  };
+  let wire_len=plan.wire_len();let codec=plan.codec().to_owned();
+  let (candidate,bound,_path)=reservation.create_candidate(journal,owner)?;
+  let mut reader=plan.start()?;let mut writer=candidate.writer();
+  let measured=crate::ordinary_file::copy_checked(&mut reader,&mut writer,wire_len)?;
+  ensure!(measured.size==wire_len,"mounted replacement wire extent differs");
+  writer.flush()?;drop(writer);drop(reader);cloudsync_transfer_io::file::sync(&candidate)?;
+  self.verify_sealed_source()?;
+  let intent=reservation.seal_candidate(journal,&bound,&candidate,&measured.digest,wire_len,owner)?;
+  drop(candidate);
+  Ok(PreparedMountedWire::Wire{source:self,intent,codec,wire:measured})
+ }
+
  /// Stage content verification occurs before the short parent leases; only
  /// native handle rename and exact postconditions happen under those leases.
  /// Caller has independently checked that its publication rule still allows
@@ -201,6 +234,13 @@ impl LocalIngress{
   let modified=m.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
   Ok(crate::remote_store::Stat{file:true,size:self.seen,modified})
  }
+}
+
+/// A sealed logical source stays native-held until the actual replacement
+/// receipt is durably projected. No-op has no additional wire candidate.
+pub(crate) enum PreparedMountedWire{
+ PromoteOriginal(LocalIngress),
+ Wire{source:LocalIngress,intent:crate::native_replacement::NativeReplacementIntent,codec:String,wire:crate::ordinary_file::Identity},
 }
 
 /// Fresh native mounted write session. It owns the same LocalIngress inode
