@@ -2079,6 +2079,14 @@ impl Direct{
                         let roots=match crate::remote_history_transport::inspect_direct_management_roots(&actual){Ok(roots)=>roots,Err(_)=>return PolicyResult::HeldBeforeAttempt};
                         (roots.as_ref().map(|r|r.history().is_some()),roots.as_ref().map(|r|r.trash().is_some()))
                     };
+                    if matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}){
+                        if let Ok(subject)=self.ordinary_history_metadata_readiness(&command){
+                            if crate::owner_control_ipc::decorate_ordinary_history_metadata(snapshot,&subject).is_err(){return PolicyResult::HeldBeforeAttempt}
+                        }else{
+                            snapshot["ordinary_history_metadata_supported"]=serde_json::json!(false);
+                            snapshot["ordinary_history_metadata_binding"]=serde_json::Value::Null;
+                        }
+                    }
                     snapshot["owned_history_root_verified"]=serde_json::json!(roots.0);
                     snapshot["owned_recycle_root_verified"]=serde_json::json!(roots.1);
                     let initial_seed=snapshot["initial_policy_seed_supported"].as_bool()==Some(true)

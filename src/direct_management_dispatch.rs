@@ -288,6 +288,19 @@ impl Direct{
    let evidence=existing.as_ref().is_some_and(|conn|crate::remote_history_journal::require_no_managed_data_plane_evidence(conn).is_err());
    self.management_requested=Some(evidence);Ok(())
   }
+  /// Only a true borrowed owner read scope may advertise ordinary version
+  /// metadata readiness. No census here; a queued explicit page independently
+  /// performs the same readonly actual native double census.
+  pub(super) fn ordinary_history_metadata_readiness(&self,command:&crate::owner_control_ipc::PolicyEditCommand)->Result<String>{
+   use crate::owner_control_ipc::{PolicyEditWire,HistoryEditWire};
+   ensure!(matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}),"ordinary history readiness observation required");
+   self.with_management_read_snapshot(command,|ctx,_view|{
+    let root=ctx.active.history_root().context("actual readonly history root absent")?;
+    let route=ctx.active.history.as_ref().context("actual readonly history route absent")?;
+    let _=route.history()?;
+    crate::owner_control_ipc::ordinary_history_metadata_subject(ctx.active.scope(),ctx.active.owner(),root,route.stamp())
+   })
+  }
   pub(super) fn prepare_management_pass(&self,writer:&crate::remote_store::StorageLock)->Result<Option<DirectManagementPass>>{
    self.prepare_management_owner(writer,true)
   }

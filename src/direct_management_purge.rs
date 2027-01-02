@@ -59,10 +59,28 @@ impl Direct{
    PolicyEditWire::History{request:HistoryEditWire::Purge{confirm_irreversible:true,..}}=>false,
    _=>return PolicyResult::HeldBeforeAttempt,
   };
-  // ListVersions, PreviewVersion and PreviewPurge are observation-only.
-  // The existing command owner opener has writer/recovery semantics even
-  // with create=false. HOLD before acquiring any destination lock or DB.
-  if preview{return PolicyResult::HeldBeforeAttempt}
+  // Ordinary history pages and purge preview are read-only. The actual
+  // existing owner supplies a borrowed SQLite READONLY snapshot (no recovery
+  // or creation) and native root proof; never take the destination writer.
+  if preview{
+   return self.with_management_read_snapshot(command,|ctx,view|{
+    let root=ctx.active.history_root().context("actual readonly active history root absent")?;
+    let route=ctx.active.history.as_ref().context("actual readonly history route absent")?;
+    let(_,permanent)=route.history()?;permanent.require_scope(ctx.active.scope())?;
+    let scope=ctx.active.scope();let owner=ctx.active.owner();
+    let transport=LocalHistoryTransport::open_readonly(&self.store,view,root,scope,owner)?;
+    let inventory=crate::remote_history_journal::flow::observe_history_inventory_readonly(view,&transport)?;
+    if list{
+     let mut snapshot=crate::owner_control_ipc::observe_owned_history_versions(command,scope,owner,&inventory)?;
+     let subject=crate::owner_control_ipc::ordinary_history_metadata_subject(scope,owner,root,route.stamp())?;
+     crate::owner_control_ipc::decorate_ordinary_history_metadata(&mut snapshot,&subject)?;
+     return Ok(PolicyResult::HistoryObserved{snapshot})
+    }
+    let status=ctx.history_status(&self.store);
+    let envelope=HistoryPurgeOwnerPreview::from_actual_owner(command,scope,owner,&status,&inventory)?;
+    Ok(PolicyResult::HistoryObserved{snapshot:serde_json::to_value(&envelope)?})
+   }).unwrap_or(PolicyResult::HeldBeforeAttempt)
+  }
   let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
   let result=(||->Result<PolicyResult>{
    let mut pass=self.prepare_management_command(&writer)?.context("actual active management owner absent")?;
@@ -72,14 +90,8 @@ impl Direct{
    let scope=pass.active.scope();let owner=pass.active.owner();
    let transport=LocalHistoryTransport::open(&self.store,&pass.journal,root,scope,owner)?;
    let inventory=observe_history_inventory(&pass.journal,&transport)?;
-   if list{
-    let snapshot=crate::owner_control_ipc::observe_owned_history_versions(command,scope,owner,&inventory)?;
-    writer.verify()?;self.w.verify()?;
-    return Ok(PolicyResult::HistoryObserved{snapshot})
-   }
    let status=pass.history_status(&self.store);
    let envelope=HistoryPurgeOwnerPreview::from_actual_owner(command,scope,owner,&status,&inventory)?;
-   if preview{return Ok(PolicyResult::HistoryObserved{snapshot:serde_json::to_value(&envelope)?})}
    // Exact confirmed complete owned archive inventory only, not current
    // objects or recycled groups. Existing common executor owns all dispatch.
    let operations:Vec<String>=(0..envelope.deletion_preview.count).map(|_|uuid::Uuid::new_v4().simple().to_string()).collect();
