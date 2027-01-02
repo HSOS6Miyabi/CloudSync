@@ -19,7 +19,7 @@
 | OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `crates/engine/src/remote_recycle_flow.rs` 阻塞） |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | PARTIAL | `e7d20479`（sealed `QualifiedPackGc` + SQLite `PackGcJournal` + 生产级 `local_physical_gc` NTFS/Unix 适配器 + 4 项真实 owned NTFS fixture 测试通过；S3 精确 `VersionId` 永久删除 GC 显式 `HOLD` (`PACK_GC_HOLD`)；Unix 运行时未在 Windows 主机实测） |
 | OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | PARTIAL | `fe2a8587`（Google Drive 受限原生回收站原语 + 共享组合防护 + 4s 防抖 / 3600s SQLite 近期删除轮转 + loopback HTTP 与临时 `state.db` fixture 通过；真实供应商账号资格仍为 HOLD） |
-| OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | PARTIAL | `411f11b5`（有界 as-of 浏览快照缓存 + UI 取消/代次防写入保护 + 真实 NTFS 6,000 项基准通过：首屏中位 `40,843.052 ms`，后续 187 页合计中位 `337.257 ms` / `1.80 ms/page`；WinUI 实机截图与生产异步 observe 端点待 `windows/main.cpp` 稳定及 `OUT-16` 后续跟进） |
+| OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | PARTIAL | `411f11b5` + `8fdfd7eb`（Seat F 合并 `2ee648b7`：原生批量枚举 `BatchDirIter` + 父句柄相对 `NtCreateFile` 将真实 NTFS 6,000 项冷首屏 p50 从 `35.9–40.8s` 降至 **`3.19–3.42s`（10.5×–12.8×）**，保留完整双遍原生校验 `12,000` leaves；接入 `DetachedLocalRecycleRead` 与 `qualify_recycle_with_groups`；`transfer-io` 48/48、`owner_browse_recycle_status` 2/2、`owner_control_ipc` 11/11、`local` 21/21；WinUI 实机截图与远端供应商账户仍 `HOLD`） |
 | OUT-07 | P1 | 跨存储驱动下载与前处理哈希/重复复制收尾，完整组合实测 | PARTIAL | 4fde7d27 OneDrive 预发布双读移除及512 MiB冷文件证据；99905822/82c5c3be 修复并实测WPS custom非exact路径双512 MiB同卷旧/新inode、无额外完整副本；b533af68 Direct Local去冗余哈希真实11/11。新同级0be2afa0/af0d5141 WPS自身上传版本保留/恢复源码已主线。真实账号仍待。 `951fe26c` WPS retained version 原生身份绑定与恢复 R3 实际 base7/7 + WPS9/9，原 R2 失败保留并修复，含相同字节异 inode/legacy HOLD、阶段恢复、512 MiB 单 stage；无新整文件复制；真实 CF 注册/非 Windows 未验。 独立 WPS saved-seed 限定路径在 `0ec6285c` 实际 cloudsync-wps 6/6（同字节换 inode、preupload 投影变化、单 raw 非根目标 admission、download no-clobber、archive 私有父目录及最终身份、未知/foreign 拒绝）；生产 upload 前置 gate 仍明确 HOLD，旧 archive 身份测试不是无复制上传资格。 |
 
 建议多人并行：01A/01B 是同一主题的两个子包；02、03、04、05、06、07 可独立推进。04 的实际物理 GC 依赖已经具备精确对象版本与引用闭包的驱动，非必依赖 WPS 03；05 仅采用实际供应商原语。任意任务若现有 provider 固有限制无法支持完整变更，应提交真实可用子项和明确能力限制，不伪造功能；未满足验收项标记 PARTIAL/HOLD、注明原因及可进一步工作，不能一律 DONE。
@@ -732,3 +732,17 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 已通过（4/4）：`CloudSyncR27WorkspaceOptionsTest`（`0.04s`）、`CloudSyncDualCapacityViewTest`（`0.03s`）、`CloudSyncCloudDriveConfigTest`（453/453，`0.12s`）、`CloudSyncOdGdUiUxAuditTest`（`0.15s`）全 exit `0`。
 - 检出 1 处静态误报：`tests/windows-theme-colors.ps1 -IncludeDeferred` 命中 `windows/theme_brush_real_ui_fixture.h:77`（`->Windows::UI::Color{` lambda 返回类型触发 `\bColor\s*\{` 正则），其余文件 0 违规。
 - `HOLD`：完整 WinUI `--smoke-theme-brushes-only` 运行与真实桌面 Light/Dark 像素截图待授权交互式桌面会话。
+
+### Seat F `OUT-06/16` 6,000 项冷首屏加速与 detached 回收站组 owner 路由（2027-01-02，PARTIAL）
+- ID / status / date / 开发者：`OUT-06/16` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Seat F Neon）
+- 提交 SHA：`8fdfd7ebe92cd47525962fa819a47e496d3d493d`（`8fdfd7eb`，主线语义合并 **`2ee648b7`**，适配 `crates/engine` 与 `crates/direct`）。
+- 关键改动：
+  - `sdk/transfer-io/src/source.rs`：新增 `ordinary_identity_and_generation_handle` 单次句柄同时返回 `(native_id, generation_digest, logical_len)`。
+  - `crates/engine/src/remote_history_transport/local.rs` & `local_browse_read.rs`：引入 64 KiB 对齐 `BatchDirIter`（`GetFileInformationByHandleEx`）与父句柄相对 `NtCreateFile`，消除每文件 ~25+ 冗余系统调用；新增 `DetachedLocalRecycleRead` / `CompletedLocalRecycleRead`；完整保留双遍原生校验（`12,000` leaves）。
+  - `crates/engine/src/owner_browse_recycle_status.rs`、`owner_control_ipc.rs`、`crates/direct/src/direct_management_dispatch.rs`、`direct.rs`：接入 `DetachedRecycleBrowsePlan`、`qualify_recycle_with_groups`（`managed`/`native` 严格匹配）与 `service_with_recycle`。
+- 5 次真实 NTFS 6,000 项基准（Seat F `8fdfd7eb`，Debug）：
+  - 同步冷首屏 p50/p95：`35,920–40,843 ms` → **`3,421.2 / 3,545.2 ms`**（**10.5×–11.9×**）。
+  - 异步 detached 冷首屏 p50/p95：**`3,188.5 / 3,272.4 ms`**（**11.3×–12.9×**）；300 项冷首屏 **`222.1 ms`**。
+  - 缓存第 2..188 页总计 p50：`337.5 ms`（同步）/ `321.7 ms`（异步），0 次 NTFS leaf 访问；显式刷新 p50 **`3,303.7 ms`**；active cancel（epoch 20→21）保留兄弟回收站缓存与 `workspace_generation`。
+- 合并后复验（`--locked --target-dir target/slow-f-out06-16 -j 64`）：`cloudsync-transfer-io` **48/48**、`owner_browse_recycle_status` **2/2**、`owner_control_ipc::tests` **11/11**、`remote_history_transport::local` **21/21**（3 ignored）、`cloudsync-direct --lib --no-run` exit `0`。
+- `HOLD`：真实交互式 Release WinUI 桌面截图及非 Local 远端供应商账户资格。
