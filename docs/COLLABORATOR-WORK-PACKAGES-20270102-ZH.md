@@ -329,7 +329,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | PARTIAL | `b7c4000f`（Windows x64 2 文件合入；full ancestor fence + 真实生产读/水合调用方 + `scrypt-datapack-v2` KDF + 共享 `state.db` 锚点 + 独立回读通过；544 MiB 2-client loopback fixture 7/7 + 2/2 + 1/1；真实 WPS 账号、writer 与 GC 仍 `HOLD`） |
 | OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已本地提交，待与上游 `19fdf60b` 语义合并后推送；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
 | OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
-| OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | OPEN | 1–3h+ / 取决隔离账户可用性 |
+| OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过；待 `OUT-17A` 与真实隔离 WPS 账户资格验收，`atomic_provider_cas: false`） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
 
@@ -495,3 +495,15 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14 -- ordinary_data_pack_transfer_tests --nocapture` → exit `0`（`2 passed; 0 failed`）
   - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14 -- wps_ordinary_data_pack_capabilities_gate_read_vs_writer_gc_hold --nocapture` → exit `0`（`1 passed; 0 failed`）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 WPS 账户验证、普通 WPS DataPack writer（缺乏已证明的原子 CAS）以及物理 GC 仍保持 `HOLD`。
+
+### OUT-17B 完成记录
+- ID / status / date / 开发者（可选）：`OUT-17B`（`OUT-17` 子项） / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`70cf0e24` — `feat(wps): add remote preview publication loopback fixture and remove duplicate staging digest (OUT-17B) [skip ci]`（本地提交，待与上游 `origin/main` 的 `cbe4719b` 解决 `src/main.rs` / `src/wps/sync.rs` 本地脏改重叠后合并推送）
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 `127.0.0.1` HTTP/protocol loopback fixture（**非**真实 WPS 账户）
+- 涉及文件（精确 1 个文件）：
+  - `src/wps/remote_preview_pack.rs`（`+2395/-132`）
+  - 主要改动：精确 owner 绑定与完整文件夹祖先链校验；`upload_owned_raw_bytes_b3_observed` 严格提交核验（分离 64-hex BLAKE3 与 40-hex `fsha` SHA-1）；消除重复 pack staging 摘要遍历；新增 `StorageApprovalMode`；新增 3 项端到端 loopback 测试，覆盖 Gen1→Gen2 冷严格 HTTP 206 回读、未知/丢失提交 HOLD（零重放）、异主/异对象/祖先移动/双 tip/回读损坏拒绝。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat17-out17b`，`-j 128 --locked`）：
+  - `cargo check -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat17-out17b` → exit `0`
+  - `cargo test -j 128 --locked --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat17-out17b -- remote_preview_pack` → exit `0`（`9 passed; 0 failed`，`5.39s`）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 WPS 账户资格验收仍保持 `HOLD`（`atomic_provider_cas: false`）；`OUT-17` 整体保持 `PARTIAL`，待 `OUT-17A` 与真实隔离 WPS 账户验收闭合。
