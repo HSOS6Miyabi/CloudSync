@@ -12,6 +12,11 @@ impl Direct{
    _=>return PolicyResult::HeldBeforeAttempt,
   };
   if origin!=RecycledGroupOrigin::Managed{return PolicyResult::HeldBeforeAttempt}
+  // A readonly preview must not create a Local lock file, claim a remote
+  // writer lock or open recoverable writer SQLite state. The actual
+  // noncreating readonly owner snapshot path is not yet connected here.
+  // Confirmed mutation below retains exactly its existing owner/lock gate.
+  if preview{return PolicyResult::HeldBeforeAttempt}
   let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
   let result=(||->Result<PolicyResult>{
    // Same current actual owner boundary as restore; read-only preview does
@@ -54,6 +59,10 @@ impl Direct{
    PolicyEditWire::History{request:HistoryEditWire::Purge{confirm_irreversible:true,..}}=>false,
    _=>return PolicyResult::HeldBeforeAttempt,
   };
+  // ListVersions, PreviewVersion and PreviewPurge are observation-only.
+  // The existing command owner opener has writer/recovery semantics even
+  // with create=false. HOLD before acquiring any destination lock or DB.
+  if preview{return PolicyResult::HeldBeforeAttempt}
   let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
   let result=(||->Result<PolicyResult>{
    let mut pass=self.prepare_management_command(&writer)?.context("actual active management owner absent")?;

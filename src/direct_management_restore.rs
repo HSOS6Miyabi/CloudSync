@@ -88,6 +88,13 @@ impl Direct{
   use crate::remote_recycle_transport::RecycleTransport;
   use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycleViewOrigin};
   if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
+  // List/PreviewGroup/PreviewRestore cannot borrow a mutation lock or
+  // existing writer SQLite opener. Missing noncreating readonly command
+  // authority is HOLD before any backend operation. Restore confirmation
+  // retains the existing full native owner, writer and receipt gates.
+  if !matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Restore{..}}){
+   return PolicyResult::HeldBeforeAttempt
+  }
   let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock") else{return PolicyResult::HeldBeforeAttempt};
   // Preview/observation must not finish any prior operation, provision
   // schema or create directories. Same serialized owner as the ordinary pass.
