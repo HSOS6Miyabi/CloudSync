@@ -13,6 +13,7 @@ pub(crate) use group::{ArmedHistoryGroupMember,ArmedHistoryReactivationMember,Ar
 #[path="remote_history_flow.rs"] pub(crate) mod flow;
 #[path="remote_history_new_publication.rs"] pub(crate) mod new_publication;
 #[path="remote_history_restore_projection.rs"] pub(crate) mod restore_projection;
+#[path="remote_history_local_native.rs"] pub(crate) mod local_native;
 #[path="remote_recycle_flow.rs"] pub(crate) mod recycle_flow;
 #[path="remote_management_namespace.rs"] pub(crate) mod namespace;
 pub(crate) use trash::{TrashRootProof,FreshTrashRootReservation,TrashDirectoryReservation,OwnedTrashAuthority,OwnedTrashRoute,RecentHistoryAuthority};
@@ -299,6 +300,7 @@ impl HistoryJournal{
   crate::remote_history_logical_identity::ensure_schema(&mut conn)?;
   group::ensure_group_schema(&mut conn)?;
   restore_projection::ensure_schema(&mut conn)?;
+  local_native::ensure_schema(&mut conn)?;
   trash::ensure_trash_schema(&mut conn)?;
   flow::ensure_workflow_schema(&mut conn)?;
   cloudsync_workspace_state::ensure_schema(&mut conn,"remote_history_logical_index",1,|tx|{tx.execute_batch("CREATE INDEX remote_history_logical_order ON remote_history_archive(scope,logical_guard,unix_ms);")?;Ok(())})?;

@@ -448,6 +448,7 @@ impl HistoryJournal{
    _=>anyhow::bail!("reactivation uses its own terminal transaction")
   };
   let current=ids::settle(&tx,&prior,id_action,new_member,actual.proof)?;
+  if action==HistoryGroupAction::Recycle&&owned_origin.is_some(){super::local_native::capture_recycled(&tx,&prior,op,actual.proof,confirmed_now_ms)?;}
   if action==HistoryGroupAction::Restore{
    let local:Option<(Vec<u8>,String)>=tx.query_row("SELECT plan,plan_b3 FROM remote_history_restore_projection WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=0",
     params![scope,hex(self.owner),op],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
