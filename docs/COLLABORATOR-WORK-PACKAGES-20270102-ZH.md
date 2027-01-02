@@ -277,7 +277,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 | OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | OPEN | F6 已隔离全目标编译0，正在合入；Fresh16 源码检查0 |
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | OPEN | 依赖 OUT-08；已有候选，D191 界面另有实际验收 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | OPEN | SDK202 已真实3/3入主；Host 链待编译 |
-| OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | OPEN | 新建 CLI16/16/真实向导20/20已过；旧注册升级另验 |
+| OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；外部 Go `restic.exe` 交叉互操作与完整 WinUI GUI 向导 EXE 链接运行仍 `HOLD`） |
 | OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
 | OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | DONE | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`target/verify-lib-sweep` 补跑：`retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` `1/1` (`0.17s`)、`real_owned_go_vfs_random_transform_512m_no_helper_spool` `--ignored --nocapture` (`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`, Go 1.27.5) `1/1` (`TestOwnedMountBridgeReal 22.50s`, total `41.30s`)） |
 
@@ -533,3 +533,25 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1`（`OUT-13`）：exit `0`（`1 passed; 0 failed`，`0.17s`）
   - `vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool`（`OUT-13`，`--ignored --nocapture`，`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`，Go 1.27.5）：exit `0`（`1 passed; 0 failed`，`TestOwnedMountBridgeReal 22.50s`，total `41.30s`）
 - 状态保持边界：`OUT-13` 已由 `PARTIAL` 提升为 **`DONE`**；`OUT-01A/01B` 与 `OUT-12` 保持 `PARTIAL`（真实 Linux/macOS 运行时仍 `HOLD`）；`OUT-03` 保持 `PARTIAL`（WPS CAS writer/GC 及真实隔离账户仍 `HOLD`）。
+
+### OUT-11 完成记录
+- ID / status / date / 开发者（可选）：`OUT-11` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`b33d2db6` — `feat(restic): add read-only prove-format and repository ID upgrade verification (OUT-11) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有本地标准（`restic_sha256`）与私有（`native_blake3`）仓库，经原生 `rustic_core` 与构建出的 `cloudsync.exe` 实测（主机未安装外部 Go `restic.exe`）
+- 涉及文件（精确 7 个文件，`242 → 247` + 边界升级测试）：
+  - `src/main.rs`
+  - `src/processor_family_gate.rs`
+  - `src/remote_store.rs`
+  - `src/restic.rs`
+  - `src/restic_backup_profile.rs`
+  - `src/restic_workspace.rs`
+  - `windows/main.cpp`
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat9-out11`，`-j 128 --locked`）：
+  - `cargo check -j 128 --locked --target-dir target/seat9-out11 --bin cloudsync` → exit `0`
+  - `cargo test -j 128 --locked --target-dir target/seat9-out11 --lib restic::format_proof_tests -- --nocapture` → exit `0`（`3 passed; 0 failed`）
+  - `cargo test -j 128 --locked --target-dir target/seat9-out11 --lib processor_family_gate::` → exit `0`（`9 passed; 0 failed`）
+  - `cargo test -j 128 --locked --target-dir target/seat9-out11 --lib restic::backup_profile` → exit `0`（`1 passed; 0 failed`）
+  - Real `cloudsync.exe` CLI `prove-format` E2E → exit `0`（`8/8 checks passed`，`FILES_UNCHANGED=True`，`LOCKS_MTIME_UNCHANGED=True`，`PARENT_EXISTS=False`）
+  - MSVC C++20 `/Zs /W4` on `windows/main.cpp` → exit `0`
+  - `tests/no-classic-messageboxes.ps1` & `tests/no-classic-notifications.ps1` → exit `0`
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 主机未安装外部 Go `restic.exe` 二进制交叉互操作验证，且完整 WinUI GUI 向导 EXE 链接与运行未在此主机执行。
