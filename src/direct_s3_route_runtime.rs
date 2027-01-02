@@ -889,6 +889,27 @@ struct PersistedAdapterCatalog {
     /// with its existing catalog row removal. No additional database.
     #[serde(default,skip_serializing_if="Option::is_none")]
     reference_projection_receipt:Option<String>,
+    // Remote group restore is not a locally hydrated source. Keep exact
+    // terminal mapping in the existing catalog, block new mutation until
+    // actual local hydration can settle it; never fabricate a live local row.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    reference_restore_pending:Option<ReferenceRestorePending>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceRestorePending{
+    logical_id:String,revision:u64,group_id:String,target:String,logical_b3:String,
+    target_absence_proof:String,terminal:Head,projection_receipt:String,
+}
+impl ReferenceRestorePending{
+    fn from_action(action:&crate::remote_store::direct_s3_pack_split::ReferenceUnlistIntent,head:&Head)->Result<Self>{
+        Ok(Self{logical_id:action.logical_id().into(),revision:action.revision(),group_id:action.owned_group_id().context("reference restore group absent")?.into(),
+            target:action.restore_target().context("reference restore target absent")?.into(),logical_b3:action.logical_b3().into(),
+            target_absence_proof:action.prior_projection_b3().into(),terminal:head.clone(),projection_receipt:action.projection_receipt(head)?})
+    }
+    fn require_absent(&self,cat:&PersistedAdapterCatalog)->Result<()>{
+        ensure!(!cat.records.contains_key(&canonical_logical_path(&self.target)?)&&!cat.pack_revisions.contains_key(&self.logical_id)&&!cat.records.values().any(|r|r.logical_id==self.logical_id),"reference group restore target or stable logical ID already projected");Ok(())
+    }
 }
 
 // Size a standalone one-record catalog in the writer's encoding. Summing these
@@ -1167,6 +1188,7 @@ impl P6SessionCatalogAdapter {
                 records: BTreeMap::new(),
                 pack_revisions: BTreeMap::new(),
                 reference_projection_receipt:None,
+                reference_restore_pending:None,
             };
             *cache_guard = None;
             return Ok(f(&empty));
@@ -1193,7 +1215,10 @@ impl P6SessionCatalogAdapter {
         Ok(out)
     }
 
-    fn reserve_catalog_update(&self, growth: u64) -> Result<CatalogUpdate<'_>> {
+    fn reserve_catalog_update(&self,growth:u64)->Result<CatalogUpdate<'_>>{
+        self.reserve_catalog_update_kind(growth,false)
+    }
+    fn reserve_catalog_update_kind(&self, growth: u64,restore_projection:bool) -> Result<CatalogUpdate<'_>> {
         let cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
         let bind_digest = pack_binding(&self.config.binding)?;
@@ -1210,6 +1235,7 @@ impl P6SessionCatalogAdapter {
                 records: BTreeMap::new(),
                 pack_revisions: BTreeMap::new(),
                 reference_projection_receipt:None,
+                reference_restore_pending:None,
             }
         } else {
             let stamp = Self::file_stamp(&p);
@@ -1237,6 +1263,7 @@ impl P6SessionCatalogAdapter {
                 loaded
             }
         };
+        ensure!(restore_projection||cat.reference_restore_pending.is_none(),"reference Pack remote restore awaits actual local hydration; HOLD catalog mutation");
         let bytes = serde_json::to_vec_pretty(&cat)?.len() as u64;
         PackCapacityHold::check("committed catalog", bytes.saturating_add(growth), MAX_JSON_FILE_BYTES)?;
         let prior_digest=if existed{
@@ -1386,6 +1413,7 @@ impl P6SessionCatalogAdapter {
         let codec=self.pack_codec()?;let session=self.open_pack_session()?;
         session.resolve_reference_interrupted(codec,|action,combined,head|{
             self.verify_owner_snapshot_fields(owner)?;
+            ensure!(action.restore_choice().is_none(),"reference Pack restore requires explicit pending hydration projection");
             ensure!(!combined.catalog().references().iter().any(|r|r.member.identity.logical_id==action.logical_id()&&r.class==crate::immutable_pack::reference_lifecycle::ReferenceClass::Live),"confirmed unlisted Pack logical member still live");
             let receipt=action.projection_receipt(head)?;
             let reserved=self.reserve_catalog_update(256)?;
@@ -1466,6 +1494,64 @@ impl P6SessionCatalogAdapter {
                 return Ok(())
             }
             reserved.commit(|cat|replace_exact_reference_projection(cat,action,&next,&receipt,false))
+        })
+    }
+
+    /// Restore remote references only. Caller proves actual scoped absence
+    /// (local/ordinary remote namespace as well as the packed catalog) and
+    /// explicit alternate choice. The durable projection is pending hydration,
+    /// not an invented local source record.
+    pub(crate) fn restore_reference_group(&self,owner:&RouteOwnerSnapshot,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+        logical_id:&str,revision:u64,original:&str,logical_b3:&str,group_id:&str,choice:cloudsync_base::remote_history::GroupRestoreChoice,
+        target_absence:&dyn Fn(&str)->Result<String>,
+    )->Result<Head>{
+        use cloudsync_base::remote_history::GroupRestoreChoice;
+        self.verify_owner_snapshot(owner)?;
+        let target=match &choice{GroupRestoreChoice::Original=>original,GroupRestoreChoice::Alternate{relative,explicit_user_choice}=>{ensure!(*explicit_user_choice,"explicit alternate Pack restore target required");relative}};
+        let key=canonical_logical_path(target)?;
+        let absence=target_absence(target)?;
+        ensure!(is_hex64(&absence)&&absence!="0".repeat(64),"reference restore actual target absence proof required");
+        let codec=self.pack_codec()?;let session=self.open_pack_session()?;
+        let reserved=self.reserve_catalog_update(4096u64.saturating_add(target.len() as u64*8))?;
+        ensure!(reserved.prior_digest.is_some()&&!reserved.catalog.records.contains_key(&key)&&!reserved.catalog.pack_revisions.contains_key(logical_id)&&!reserved.catalog.records.values().any(|r|r.logical_id==logical_id),"reference Pack restore exact target or stable ID occupied");
+        let update=std::cell::RefCell::new(Some(reserved));
+        let fence=||->Result<()>{self.verify_owner_snapshot_fields(owner)?;update.borrow().as_ref().context("reference restore projection consumed")?.verify_current()?;ensure!(target_absence(target)?==absence,"reference restore actual target absence changed");Ok(())};
+        let mut confirmed=None;
+        let mut settle=|action:&crate::remote_store::direct_s3_pack_split::ReferenceUnlistIntent,head:&Head|->Result<()>{
+            self.verify_owner_snapshot_fields(owner)?;
+            let pending=ReferenceRestorePending::from_action(action,head)?;
+            ensure!(pending.target==target&&pending.group_id==group_id&&pending.target_absence_proof==absence,"reference restore terminal action differs from target proof");
+            update.borrow_mut().take().context("reference restore projection consumed")?.commit(|cat|{
+                pending.require_absent(cat)?;ensure!(cat.reference_restore_pending.is_none(),"another reference restore awaits hydration");
+                cat.reference_projection_receipt=Some(pending.projection_receipt.clone());cat.reference_restore_pending=Some(pending);Ok(())
+            })?;
+            confirmed=Some(head.clone());Ok(())
+        };
+        let outcome=session.publish_reference_group_restore(recycle,logical_id,revision,original,logical_b3,group_id,choice.clone(),&absence,codec,PackFaultBoundary::None,&fence,&mut settle)?;
+        ensure!(matches!(outcome,PackPublishOutcome::Committed(_)),"reference group restore HOLD");
+        confirmed.context("reference restore actual terminal head absent")
+    }
+    /// Recover only actual confirmed remote restore and its pending hydration
+    /// projection. Never retry the reference move or claim local bytes exist.
+    pub(crate) fn recover_reference_group_restore(&self,owner:&RouteOwnerSnapshot)->Result<crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery>{
+        self.verify_owner_snapshot(owner)?;
+        let codec=self.pack_codec()?;let session=self.open_pack_session()?;
+        session.resolve_reference_interrupted(codec,|action,combined,head|{
+            self.verify_owner_snapshot_fields(owner)?;
+            let pending=ReferenceRestorePending::from_action(action,head)?;
+            let(current,_)=combined.catalog().select(action.logical_id(),action.revision(),&combined.manifest().packs)?;
+            ensure!(current.class==crate::immutable_pack::reference_lifecycle::ReferenceClass::Live&&current.relative==pending.target&&current.member.identity.plain_digest==pending.logical_b3,"reference restore actual live projection differs");
+            let reserved=self.reserve_catalog_update_kind(4096u64.saturating_add(pending.target.len() as u64*8),true)?;
+            ensure!(reserved.prior_digest.is_some(),"reference restore existing catalog absent");
+            pending.require_absent(&reserved.catalog)?;
+            if let Some(actual)=reserved.catalog.reference_restore_pending.as_ref(){
+                reserved.verify_current()?;
+                ensure!(actual==&pending&&reserved.catalog.reference_projection_receipt.as_deref()==Some(pending.projection_receipt.as_str()),"reference restore pending projection drift");
+                return Ok(())
+            }
+            reserved.commit(|cat|{
+                cat.reference_projection_receipt=Some(pending.projection_receipt.clone());cat.reference_restore_pending=Some(pending);Ok(())
+            })
         })
     }
 
