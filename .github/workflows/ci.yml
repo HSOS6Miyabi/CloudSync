@@ -110,10 +110,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./tests/prune-old-builds-receipt-policy.ps1
-      - name: Check how the core test count is taken
+      - name: Check fixture selection and core test counts
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: ./tests/core-test-count-test.ps1
+        run: |
+          ./tests/core-test-count-test.ps1
+          ./tests/gated-fixtures-test.ps1
       - name: Check how the Explorer tests select and observe files
         if: ${{ !cancelled() }}
         shell: pwsh
