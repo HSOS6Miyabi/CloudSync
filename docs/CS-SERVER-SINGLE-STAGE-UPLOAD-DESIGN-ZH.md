@@ -13,7 +13,7 @@
 ## Additive v2 新数据路径与恢复约束
 1. 上传ID对应一个实际数据 inode，完成所有块的blake3、长度、清单核验及fsync。记录native file identity、物理卷、目标父路径身份和预期版本；目标保留。
 2. 持久化独立版本的提交意图（新 schema/version，不迁移旧未决记录）：稳定 upload ID、mutation/path、old/new revision、stage volume+file ID、已校验 digest/size、目标前版本 ID、预期安全属性/ACL、历史目标 ID 和随机命名。所有路径受原有工作区拥有权约束。禁止远端传入自由路径。
-3. 若存在目标旧版本，需要保留历史时，将已验证旧 inode 移入私有、已拥有的 history 目的地。只读共享打开或未知PID探测不单独阻断；对实际分享/读写争用、身份或内容漂移等待/HOLD，而非剥夺用户应用访问。重命名必须不覆盖；成功后当前old位置是history，同一物理 inode，无第二old备份。
+3. 若存在目标旧版本，需要保留历史时，将已验证旧 inode 移入私有、已拥有的 history 目的地。只读共享打开或未知PID探测不单独阻断；对实际分享/读写争用、身份或内容漂移等待/HOLD，而非剥夺用户应用访问。重命名必须不覆盖；成功后当前old位置是history，同一物理 inode，无第二old备份。Windows 上若旧文件属于 Administrators 组且进程已提升权限，替换预留时其所有者先改为当前用户（权限不变），因此保留的旧版本也属于当前用户，而不是原所有者。
 4. 将唯一完整 upload inode 原子无覆盖移入最终目标。发布候选的最终ACL、所有者、继承与Unix权限要按此前原生Server/WebDAV各自语义安全设定。若不能不复制地实现该元数据迁移，保守HOLD（不破坏旧版）。
 5. 两次 move 之间若出现其他应用新建目标，禁止覆盖；保留历史和仍然存在的upload，报告冲突并等待用户决策。Windows短暂变更句柄需共享READ|WRITE|DELETE；不能将其他应用锁在外面。实际读写/rename被拒或不能核实同一身份/完整BLAKE3才等待；单纯目录/只读打开或探测未知不能作为占用证据。目录或卷变化同理。
 6. 成功后凭准确file-ID、长度和实际digest/readback确认最终目标且历史确切；持久提交 receipt 并使索引/版本事务结算。此后不再需要保留已消耗的原上传路径。其他应用后续合法编辑是新generation，不可被迟到重放覆盖。

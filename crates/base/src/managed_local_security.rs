@@ -69,7 +69,8 @@
    ensure!(GetTokenInformation(token.0,TokenUser,data.as_mut_ptr().cast(),n,&mut n)!=0,"cannot read process identity");
    let sid=(*(data.as_ptr() as *const TOKEN_USER)).User.Sid;ensure!(!sid.is_null()&&IsValidSid(sid)!=0,"invalid process SID");Ok(UserSid{_data:data,sid})
   }}
-  fn sid_string()->Result<String>{let user=user_sid()?;unsafe{let mut ptr=null_mut();ensure!(ConvertSidToStringSidW(user.sid,&mut ptr)!=0&&!ptr.is_null(),"cannot encode process SID");let _free=Local(ptr.cast());let mut n=0;while n<512&&*ptr.add(n)!=0{n+=1;}ensure!(n<512,"invalid SID string");let s=String::from_utf16(std::slice::from_raw_parts(ptr,n))?;ensure!(s.starts_with("S-")&&s.bytes().all(|b|b.is_ascii_digit()||b==b'S'||b==b'-'),"invalid SID string");Ok(s)}}
+  fn sid_string()->Result<String>{let user=user_sid()?;sid_text(user.sid)}
+  fn sid_text(sid:PSID)->Result<String>{unsafe{let mut ptr=null_mut();ensure!(ConvertSidToStringSidW(sid,&mut ptr)!=0&&!ptr.is_null(),"cannot encode SID");let _free=Local(ptr.cast());let mut n=0;while n<512&&*ptr.add(n)!=0{n+=1;}ensure!(n<512,"invalid SID string");let s=String::from_utf16(std::slice::from_raw_parts(ptr,n))?;ensure!(s.starts_with("S-")&&s.bytes().all(|b|b.is_ascii_digit()||b==b'S'||b==b'-'),"invalid SID string");Ok(s)}}
   pub fn ordinary(p:&Path,dir:bool)->Result<fs::Metadata>{let m=fs::symlink_metadata(p)?;let attrs=m.file_attributes();ensure!((if dir{m.is_dir()}else{m.is_file()})&&!m.file_type().is_symlink()&&attrs&(0x1000|0x40000|0x400000)==0&&(attrs&0x400==0||(crate::cloud_native::path_is_work_or_child(p)&&crate::cloud_native::is_local_excluded_path(p))),"unsafe local file type");Ok(m)}
   pub fn open_regular_read(p:&Path)->Result<File>{ordinary(p,false)?;let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe opened regular file");Ok(f)}
   fn handle(p:&Path)->Result<File>{Ok(fs::OpenOptions::new().read(true).access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(p)?)}
@@ -1420,8 +1421,48 @@
   pub fn acl_fingerprint_handle(f:&File)->Result<String>{
    use windows_sys::Win32::Security::{GROUP_SECURITY_INFORMATION};use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
    let user=user_sid()?;unsafe{let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
-    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _d=Local(sd);ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null()&&EqualSid(owner,user.sid)!=0,"unsupported owner or ACL");let mut text=null_mut();let mut len=0;ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"cannot identify ACL");let _t=Local(text.cast());ensure!(len>0&&len<=65536,"ACL size bound");let text=std::slice::from_raw_parts(text,len as usize);let mut h=blake3::Hasher::new();for c in text{h.update(&c.to_le_bytes());}Ok(h.finalize().to_hex().to_string())
+    let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _d=Local(sd);ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null(),"unsupported owner or ACL");if EqualSid(owner,user.sid)==0{anyhow::bail!("unsupported owner or ACL: the file belongs to {}",sid_text(owner)?)}let mut text=null_mut();let mut len=0;ensure!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd,SDDL_REVISION_1,flags,&mut text,&mut len)!=0&&!text.is_null(),"cannot identify ACL");let _t=Local(text.cast());ensure!(len>0&&len<=65536,"ACL size bound");let text=std::slice::from_raw_parts(text,len as usize);let mut h=blake3::Hasher::new();for c in text{h.update(&c.to_le_bytes());}Ok(h.finalize().to_hex().to_string())
    }
+  }
+  /// Windows makes the Administrators group the owner of what an elevated
+  /// program creates. Before such a file is replaced, an elevated process makes
+  /// the running user its owner, so that every later check stays as strict as
+  /// for a file of the user. One handle that lets nobody write covers the
+  /// identity, the content and the change. The permissions stay the same, and
+  /// stopping afterwards leaves an ordinary file of the user.
+  /// Everything else is left alone; `acl_fingerprint_handle` refuses it.
+  pub fn take_over_from_administrators(p:&Path,bytes:u64,b3:&str,key:&str)->Result<()>{
+   use windows_sys::Win32::Security::{CheckTokenMembership,Authorization::SetSecurityInfo};
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_SHARE_READ,FILE_SHARE_DELETE,WRITE_OWNER};
+   fn elevated_owner(f:&File)->Result<bool>{unsafe{
+    let(mut owner,mut sd):(PSID,*mut c_void)=(null_mut(),null_mut());
+    let error=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,&mut owner,null_mut(),null_mut(),null_mut(),&mut sd);
+    let _descriptor=Local(sd);ensure!(error==0&&!sd.is_null()&&!owner.is_null(),"file owner unavailable");
+    // True only if the group is enabled in this process, not for an
+    // administrator whose programs run without elevation.
+    let mut member=0;
+    Ok(IsWellKnownSid(owner,WinBuiltinAdministratorsSid)!=0&&CheckTokenMembership(null_mut(),owner,&mut member)!=0&&member!=0)
+   }}
+   fn dacl(f:&File)->Result<Vec<u16>>{unsafe{
+    let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());
+    let error=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);
+    let _descriptor=Local(sd);ensure!(error==0&&!sd.is_null()&&!acl.is_null(),"file permissions unavailable");
+    history_descriptor_text(sd,DACL_SECURITY_INFORMATION)
+   }}
+   ordinary(p,false)?;
+   if !elevated_owner(&handle(p)?)?{return Ok(())}
+   let file=fs::OpenOptions::new().access_mode(FILE_GENERIC_READ|WRITE_OWNER).share_mode(FILE_SHARE_READ|FILE_SHARE_DELETE)
+    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+   let id=locked_id(&file)?;locked_path_matches(&file,p)?;
+   ensure!(crate::model::file_key(p,&file.metadata()?)==key&&file.metadata()?.len()==bytes,"the file changed before its replacement");
+   let content=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),bytes)?;
+   ensure!(content.size==bytes&&content.digest==b3,"the file changed before its replacement");
+   if !elevated_owner(&file)?{return Ok(())}
+   let(user,before)=(user_sid()?,dacl(&file)?);
+   let error=unsafe{SetSecurityInfo(file.as_raw_handle() as _,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,user.sid,null_mut(),null_mut(),null_mut())};
+   ensure!(error==0,"cannot take over a file of the Administrators group: {}",std::io::Error::from_raw_os_error(error as i32));
+   ensure!(dacl(&file)?==before&&locked_id(&file)?==id,"taking over a file of the Administrators group changed more than its owner");
+   Ok(())
   }
   /// Move-only history transition; persisted before any old-file rename.
   /// Never apply an arbitrary descriptor supplied by the journal.

@@ -2704,6 +2704,13 @@ pub mod native_client_replacement {
             )
             .into());
         }
+        security::take_over_from_administrators(&target_path,old.size,&old.hash,&old.file_key).map_err(|e| {
+            anyhow::Error::new(ClientReplacementHoldError(
+                ClientReplacementHoldReason::WrongAclOrOwner {
+                    detail: format!("{e:#}"),
+                },
+            ))
+        })?;
         let opened = security::open_regular_read(&target_path).map_err(|e| {
             anyhow::Error::new(ClientReplacementHoldError(
                 ClientReplacementHoldReason::UnqualifiedPath {

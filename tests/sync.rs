@@ -7,7 +7,7 @@ fn get(root:&Path,p:&str)->Vec<u8>{fs::read(root.join(p)).unwrap()}
 /// the body, endpoint, path, token, operation ID, or arbitrary error text.
 fn commit_409_category(body:&[u8])->&'static str{
     match body{
-        b"unsupported owner or ACL"=>"owner_or_acl",
+        body if body.starts_with(b"unsupported owner or ACL")=>"owner_or_acl",
         b"managed directory must be owned by current user"=>"managed_owner",
         b"managed ACL not protected"=>"managed_acl_not_protected",
         b"managed directory ACL grants another principal"=>"managed_acl_scope",

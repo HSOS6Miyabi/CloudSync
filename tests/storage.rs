@@ -511,7 +511,7 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
         let detail=if success.1.len()>4096{"body_oversize"}else{
             match success.1.as_slice(){
                 b"managed directory must be owned by current user"=>"owner_current_user",
-                b"unsupported owner or ACL"=> "owner_or_acl",
+                body if body.starts_with(b"unsupported owner or ACL")=> "owner_or_acl",
                 b"local ACL unavailable"|b"managed ACL not protected"|b"unsupported directory ACL"|
                 b"cannot inspect directory ACL"|b"unexpected directory ACL entry"|b"invalid directory ACL SID"|
                 b"managed directory ACL grants another principal"|b"managed directory has no owner permission"=> "private_acl",

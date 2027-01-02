@@ -211,6 +211,7 @@ impl FileWitness{
     // exact old object/ACL, then closed *before* digesting or network work.
     // This is a current capability observation, never a future move permit.
     fn observe_replaceable(p:&Path,bytes:u64,b3:&str,prior_id:&str)->Result<Self>{
+        security::take_over_from_administrators(p,bytes,b3,prior_id)?;
         Self::observe_inner(p,bytes,b3,Some(prior_id),true)
     }
     fn observe_inner(p:&Path,bytes:u64,b3:&str,prior_id:Option<&str>,probe_move:bool)->Result<Self>{
