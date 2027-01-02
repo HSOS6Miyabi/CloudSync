@@ -211,6 +211,17 @@ impl TransformPolicyV2 {
     }
 
     pub fn with_levels(base: TransformConfigV2, rules: Vec<TransformPathRuleV2>, levels: Option<WriteLevels>) -> Result<Self> {
+        Self::with_levels_inner(base,rules,levels,false)
+    }
+    /// Explicit CS-internal keyed metadata identity policy. The ordinary
+    /// external SDK constructors and legacy persisted fingerprint readers do
+    /// not derive a digest key; only consumers of the new identity opt in.
+    pub fn with_internal_identity(base:TransformConfigV2,rules:Vec<TransformPathRuleV2>,
+        levels:Option<WriteLevels>)->Result<Self>{
+        Self::with_levels_inner(base,rules,levels,true)
+    }
+    fn with_levels_inner(base:TransformConfigV2,rules:Vec<TransformPathRuleV2>,
+        levels:Option<WriteLevels>,internal:bool)->Result<Self>{
         if let Some(levels) = &levels { levels.validate()?; }
         ensure!(valid_compression_level(base.compress,base.gzip_level), "invalid base compression level");
         ensure!(rules.len() <= TRANSFORM_POLICY_MAX_RULES, "transform rule count exceeds limit");
@@ -240,7 +251,11 @@ impl TransformPolicyV2 {
                 !base.crypt_password.is_empty(),
                 "transform encryption rule requires transform_crypt_password (option) or credentials.transform_crypt_password (environment variable name)"
             );
-            Some(RcloneCrypt::new(&base.crypt_password, base.crypt_password2.as_deref())?)
+            Some(if internal{
+                RcloneCrypt::new_with_internal_digest_key(&base.crypt_password,base.crypt_password2.as_deref())?
+            }else{
+                RcloneCrypt::new(&base.crypt_password,base.crypt_password2.as_deref())?
+            })
         } else {
             None
         };
@@ -332,6 +347,18 @@ impl TransformPolicyV2 {
         Self::with_levels(base, rules, levels)
     }
 
+    /// Load the actual config/secret resolution once, with the explicitly
+    /// selected internal identity schema. No password hash on the keyed API.
+    pub fn from_sources_with_resolver_internal(
+        option:impl Fn(&str)->Option<String>,
+        credential:impl Fn(&str)->Option<String>,
+        resolve_secret:impl Fn(&str,&str)->Result<Option<String>>,
+    )->Result<Self>{
+        let rules=Self::parse_rules_json(option("transform_rules").as_deref())?;
+        let levels=option("transform_write_levels").as_deref().map(WriteLevels::from_json).transpose()?;
+        let base=TransformConfigV2::from_sources_with_resolver(option,credential,resolve_secret)?;
+        Self::with_internal_identity(base,rules,levels)
+    }
     pub fn from_options(options: &BTreeMap<String, String>, credentials: &BTreeMap<String, String>) -> Result<Self> {
         Self::from_sources(|k| options.get(k).cloned(), |k| credentials.get(k).cloned())
     }
@@ -475,6 +502,29 @@ impl TransformPolicyV2 {
         Some(hasher.finalize().to_hex().to_string())
     }
 
+    /// Version 2 key identity from the already qualified crypt engine.
+    /// Different password/salt inputs defining the same actual derived key
+    /// have identical keyed identity. Never infer or fall back to legacy
+    /// fingerprint_v1; callers must select their durable schema explicitly.
+    pub fn crypt_key_identity_v2(&self)->Result<Option<blake3::Hash>>{
+        let Some(crypt)=self.shared_crypt.as_ref() else{
+            ensure!(self.base.crypt_password.is_empty(),"crypt key not admitted");
+            return Ok(None)
+        };
+        Ok(Some(crypt.internal_key_identity(CryptIdentityDomain::ContentKeyIdentity,b"")
+            .context("internal keyed identity constructor required")?))
+    }
+    /// Policy-only identity where an encrypted policy has already been
+    /// independently authorized. No logical/payload digest changes. Separate
+    /// domain from key identity so one is not an alternate verifier for the
+    /// other. Preserve compression-level/rule bytes explicitly.
+    pub fn encrypted_policy_identity_v2(&self)->Result<Option<blake3::Hash>>{
+        if !self.any_active(){return Ok(None)}
+        let Some(crypt)=self.shared_crypt.as_ref() else{return Ok(None)};
+        let raw=serde_json::to_vec(&(self.base.encrypt,self.base.compress,self.base.gzip_level,&self.rules,self.levels.as_deref()))?;
+        Ok(Some(crypt.internal_key_identity(CryptIdentityDomain::TransformPolicyIdentity,&raw)
+            .context("internal keyed identity constructor required")?))
+    }
     pub fn has_crypt_key(&self) -> bool {
         !self.base.crypt_password.is_empty()
     }
@@ -875,4 +925,24 @@ mod transform_policy_tests {
             TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Off }
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_internal_transform_identity_reuses_crypt_key_and_not_legacy_password_hash()->Result<()>{
+    let base=TransformConfigV2{encrypt:true,compress:CompressModeV2::Zstd,
+        crypt_password:"internal fixture password".into(),crypt_password2:None,gzip_level:3};
+    let legacy=TransformPolicyV2::new(base.clone(),Vec::new())?;
+    let internal=TransformPolicyV2::with_internal_identity(base.clone(),Vec::new(),None)?;
+    assert!(legacy.crypt_key_identity_v2().is_err());
+    let key=internal.crypt_key_identity_v2()?.context("keyed identity expected")?;
+    assert_ne!(legacy.crypt_key_fingerprint().as_deref(),Some(key.to_hex().as_str()));
+    assert_ne!(internal.encrypted_policy_identity_v2()?,Some(key));
+    let other=TransformPolicyV2::with_internal_identity(TransformConfigV2{gzip_level:4,..base},Vec::new(),None)?;
+    assert_eq!(other.crypt_key_identity_v2()?,Some(key));
+    assert_ne!(other.encrypted_policy_identity_v2()?,internal.encrypted_policy_identity_v2()?);
+    let off=TransformPolicyV2::with_internal_identity(TransformConfigV2::default(),Vec::new(),None)?;
+    assert!(off.crypt_key_identity_v2()?.is_none());
+    assert!(off.encrypted_policy_identity_v2()?.is_none());
+    Ok(())
 }
