@@ -1094,7 +1094,7 @@ fn lib_remote_store_config_onedrive_read_fingerprint_and_open_guards() -> Result
     for bad_drive in [None, Some(""), Some("   ")] {
         let mut cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([("access_token".into(), MISSING_ACCESS_ENV.into())]),
@@ -1132,7 +1132,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     ] {
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([(key.into(), value.into())]),
             credentials: BTreeMap::new(),
@@ -1150,7 +1150,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     // 2. Wrong backend rejected.
     let wrong_backend = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "local".into(),
         options: BTreeMap::new(),
         credentials: BTreeMap::new(),
@@ -1165,7 +1165,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     for bad_type in ["", "enterprise", "PERSONAL"] {
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([("account_type".into(), bad_type.into())]),
             credentials: BTreeMap::new(),
@@ -1195,7 +1195,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     ] {
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([("root".into(), bad_root.into())]),
             credentials: BTreeMap::new(),
@@ -1214,7 +1214,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     for bad_id in ["", "..", ".", "a/b", "a\\b", "a%2fb", "x?query", "x#frag"] {
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([("drive_id".into(), bad_id.into())]),
             credentials: BTreeMap::new(),
@@ -1238,7 +1238,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     ] {
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([(cred_key.into(), env_name.into())]),
@@ -1256,7 +1256,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     // 7. Missing credential env var fails cleanly without network.
     let missing_cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([("drive_id".into(), "drive-1".into())]),
         credentials: BTreeMap::from([("access_token".into(), MISSING_ACCESS_ENV.into())]),
@@ -1269,7 +1269,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     // 8. Drive::sign_in rejects configured credentials and missing client_id offline.
     let sign_in_with_creds = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([("client_id".into(), "public-app".into())]),
         credentials: BTreeMap::from([("access_token".into(), MISSING_ACCESS_ENV.into())]),
@@ -1282,7 +1282,7 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
 
     let sign_in_no_client = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "onedrive".into(),
         options: BTreeMap::new(),
         credentials: BTreeMap::new(),
@@ -1303,7 +1303,7 @@ fn lib_direct_pack_split_qualify_local_baseline_and_onedrive_non_bypass() -> Res
 
     let local_cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), local_root.to_str().unwrap().into())]),
         credentials: BTreeMap::new(),
@@ -1322,7 +1322,7 @@ fn lib_direct_pack_split_qualify_local_baseline_and_onedrive_non_bypass() -> Res
     // outside unit tests (preserving production HTTPS-only Microsoft Graph security).
     let forged_od = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("drive_id".into(), "drive-1".into()),

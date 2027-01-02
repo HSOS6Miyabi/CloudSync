@@ -1254,7 +1254,7 @@ mod tests{
         let t=tempfile::tempdir()?;
         let root=t.path().join("source");let state=t.path().join("state");
         fs::create_dir(&root)?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:std::collections::BTreeMap::from([
             ("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="isolated-restic-mmap-repository";
         init(&config,password)?;
@@ -1370,7 +1370,7 @@ mod tests{
         fs::write(root.join("dir/keep.txt"),b"preserved remote file").unwrap();
         fs::write(root.join("dir/remove.txt"),b"deleted remote file").unwrap();
         fs::write(root.join("edit.txt"),b"old").unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="preserve-test";
         init(&config,password).unwrap();
         let a=backup(&root,&state,&config,password,"preserve").unwrap().unwrap();
@@ -1390,7 +1390,7 @@ mod tests{
     fn a_foreign_hard_link_holds_only_its_own_file_in_a_snapshot()->Result<()>{
         let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir_all(root.join("dir"))?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="held-test";init(&config,password)?;
         for (p,b) in [("dir/linked","one"),("other","one")]{fs::write(root.join(p),b)?;}
         let read=|id:&str,p:&str,len:usize|Session::open(&config,password,None)?.read_range(id,&format!("workspace/{p}"),0,len);
@@ -1432,7 +1432,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="empty-test";
         init(&config,password).unwrap();
         let mut head=backup(&root,&state,&config,password,"empty").unwrap().unwrap().id;
@@ -1453,7 +1453,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("source");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="native-test-repository-password";
         init(&config,password).unwrap();
         fs::write(root.join("file"),b"original-data").unwrap();
@@ -1536,7 +1536,7 @@ fn native_restic_family_and_password_reject_before_source_state_or_repo_creation
     let config:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync",
       "options":{"root":repo.to_str().unwrap()}}))?;
     assert!(init(&config,"native-password").is_err());assert!(backup(&source,&state,&config,"native-password","label").is_err());
-    let config:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic",
+    let config:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic","restic_repository_format":"restic_sha256",
       "options":{"root":repo.to_str().unwrap()}}))?;
     assert!(init(&config,"").is_err());assert!(backup(&source,&state,&config,"","label").is_err());
     assert!(!source.exists()&&!state.exists()&&!repo.exists());
@@ -1549,7 +1549,7 @@ fn native_restic_family_and_password_reject_before_source_state_or_repo_creation
 fn native_restic_init_compression_does_not_rewrite_attached_repository()->Result<()>{
     let d=tempfile::tempdir()?;let path=d.path().join("repo");
     let mut config:Config=serde_json::from_value(serde_json::json!({"backend":"local",
-        "processor_family":"restic","restic_native_compression":0,
+        "processor_family":"restic","restic_repository_format":"restic_sha256","restic_native_compression":0,
         "options":{"root":path.to_str().unwrap()}}))?;
     let pw="isolated-native-compression-fixture";
     init(&config,pw)?;

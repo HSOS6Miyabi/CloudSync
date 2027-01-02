@@ -2013,7 +2013,7 @@ pub(crate) fn observe_owned_remote_management_unqualified(w:&crate::model::Works
     command.validate_wire()?;verified.verify_workspace_readonly(w,config)?;
     let scope=*blake3::Hash::from_hex(authenticated_scope)?.as_bytes();
     let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"actual policy state differs");
-    let same_config=|current:&crate::remote_store::Config| current.processor_family==config.processor_family&&current.backend==config.backend&&current.restic_native_compression==config.restic_native_compression&&current.options==config.options&&current.credentials==config.credentials;
+    let same_config=|current:&crate::remote_store::Config| current.processor_family==config.processor_family&&current.backend==config.backend&&current.restic_native_compression==config.restic_native_compression&&current.restic_repository_format==config.restic_repository_format&&current.options==config.options&&current.credentials==config.credentials;
     ensure!(same_config(&crate::remote_store::Config::read(storage)?),"storage configuration changed before observation");
     let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
     let generation=policy.as_ref().map_or(0,|p|p.control_generation);let revision=policy.as_ref().map_or(0,|p|p.policy.revision());let split_revision=split.as_ref().map_or(0,|p|p.revision());

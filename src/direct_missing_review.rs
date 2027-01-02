@@ -228,7 +228,7 @@ mod tests {
         }
         let config = Config {
             processor_family: crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression: None,
+            restic_native_compression: None,restic_repository_format:None,
             backend: "local".into(),
             options: std::collections::BTreeMap::from([("root".into(), remote.to_string_lossy().into_owned())]),
             credentials: Default::default(),
@@ -292,7 +292,7 @@ mod tests {
         }
         let config = Config {
             processor_family: crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression: None,
+            restic_native_compression: None,restic_repository_format:None,
             backend: "local".into(),
             options: std::collections::BTreeMap::from([("root".into(), remote.to_string_lossy().into_owned())]),
             credentials: Default::default(),
@@ -334,7 +334,7 @@ mod tests {
         let(root,state,remote)=(t.path().join("root"),t.path().join("state"),t.path().join("remote"));
         for dir in [&root,&state,&remote]{fs::create_dir(dir)?;}
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,backend:"local".into(),
+            restic_native_compression:None,restic_repository_format:None,backend:"local".into(),
             options:std::collections::BTreeMap::from([("root".into(),remote.to_string_lossy().into_owned())]),
             credentials:Default::default()};
         let mut d=Direct::open(&root,&state,&config,true,true,false)?;

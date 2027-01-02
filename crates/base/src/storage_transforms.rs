@@ -666,7 +666,7 @@ impl TransformReloader {
         self.set_storage_path(path);
         let (actual,stamp)=Self::read_config_stamp(self.storage_path.as_deref().expect("set path"))?;
         ensure!(actual.backend==expected.backend&&actual.processor_family==expected.processor_family
-            &&actual.restic_native_compression==expected.restic_native_compression
+            &&actual.restic_native_compression==expected.restic_native_compression&&actual.restic_repository_format==expected.restic_repository_format
             &&actual.options==expected.options&&actual.credentials==expected.credentials,
             "storage configuration changed from admitted owner snapshot");
         self.last_stamp=Some(stamp);Ok(())

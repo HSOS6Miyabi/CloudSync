@@ -259,7 +259,7 @@ fn direct_local_small_files_incremental_sync() -> Result<()> {
 
     let cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), remote.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),

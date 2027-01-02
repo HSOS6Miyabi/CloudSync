@@ -882,7 +882,7 @@ mod tests {
         options.insert("root".into(), peer.to_string_lossy().into_owned());
         Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "local".into(),
             options,
             credentials: BTreeMap::new(),

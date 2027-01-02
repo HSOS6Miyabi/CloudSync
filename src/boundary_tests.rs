@@ -98,7 +98,7 @@ fn onedrive_generic_destination_requires_drive_and_ignores_credential_rotation()
     use crate::remote_store::{Config, OpenDirectStore, OpenStore};
     let mut config = Config {
         processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "onedrive".into(),
         options: Default::default(),
         credentials: [("access_token".into(), "OLD".into())].into(),

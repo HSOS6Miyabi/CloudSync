@@ -343,7 +343,7 @@ fn parse_restic_s3_uri(raw: &str) -> Result<Config> {
     }
     Ok(Config {
         processor_family:crate::processor_family::ProcessorFamily::Restic,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),
         backend: "s3".into(),
         options,
         credentials,
@@ -401,7 +401,7 @@ pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) ->
         options.insert("endpoint".into(), endpoint);
         let config = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "webdav".into(),
             options,
             credentials: BTreeMap::new(),
@@ -1116,7 +1116,7 @@ mod tests {
 
         let mut cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "s3".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("http://{addr}")),
@@ -1253,7 +1253,7 @@ mod tests {
     fn report_storage_config_handles_onedrive_and_google_drive_errors_without_leaking_secrets() {
         let od_cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([(
@@ -1276,7 +1276,7 @@ mod tests {
 
         let gd_cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "google-drive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([(

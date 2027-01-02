@@ -957,7 +957,7 @@ fn ordinary_wps_retirement_config(mut config:cloudsync::remote_store::Config)->R
 fn retirement_ignores_dormant_key_references_but_rejects_active_transforms()->Result<()>{
     let mut saved=cloudsync::remote_store::Config{
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend:"wps".into(),options:Default::default(),credentials:Default::default(),
     };
     for (key,letter) in [("cookie","a"),("transform_crypt_password","b"),("transform_crypt_password2","c")]{
@@ -2982,7 +2982,7 @@ fn direct_s3_catalog_enrollment_cli_requires_explicit_execute_or_inspect(){
 #[test]
 fn restic_family_init_requires_explicit_selection_and_rejects_workspace_enroll()->Result<()>{
     let args=Args::try_parse_from(["cloudsync","restic","--storage","missing.json","init"])?;
-    let cfg:cloudsync::remote_store::Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic","options":{"root":"synthetic-repo"}}))?;
+    let cfg:cloudsync::remote_store::Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic","restic_repository_format":"restic_sha256","options":{"root":"synthetic-repo"}}))?;
     assert!(preflight_restic_workspace(&args,&cfg,"synthetic-native-password").is_err());
     let args=Args::try_parse_from(["cloudsync","--processor-family","restic","--enroll-processor-family","restic","--storage","missing.json","init"])?;
     assert!(preflight_restic_workspace(&args,&cfg,"synthetic-native-password").is_err());

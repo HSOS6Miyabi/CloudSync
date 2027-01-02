@@ -692,7 +692,7 @@ fn google_drive_shared_storage_root_alias_and_destination_fingerprint() -> Resul
         credentials.insert("access_token".to_string(), cred_var.to_string());
         Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "google-drive".to_string(),
             options,
             credentials,

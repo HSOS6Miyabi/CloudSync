@@ -166,7 +166,7 @@ fn vfs_bridge_lists_with_stat_streams_large_reads_and_serves_concurrent_requests
     let cfg_path = dir.path().join("storage.json");
     let cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), store_root.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -629,7 +629,7 @@ fn restic_backend_list_with_size_and_batched_wal_speedup() {
 
     let cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::Restic,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:Some(cloudsync::remote_store::ResticRepositoryFormat::ResticSha256),
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), repo_dir.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),

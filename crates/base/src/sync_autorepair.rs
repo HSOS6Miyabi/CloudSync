@@ -355,7 +355,7 @@ fn write_config_atomic(storage_path: &Path, config: &Config, observed: &[u8]) ->
     anyhow::ensure!(
         reread.backend == config.backend
             && reread.processor_family == config.processor_family
-            && reread.restic_native_compression == config.restic_native_compression
+            && reread.restic_native_compression == config.restic_native_compression&&reread.restic_repository_format==config.restic_repository_format
             && reread.options == config.options
             && reread.credentials == config.credentials,
         "repaired storage config readback differs from candidate"
@@ -1104,7 +1104,7 @@ fn auto_repair_storage_config_impl(storage_path:&Path,state_dir:Option<&Path>,ca
             if let Ok(before)=serde_json::from_value::<Config>(original){
                 anyhow::ensure!(before.backend==caller_config.backend
                     &&before.options==caller_config.options&&before.credentials==caller_config.credentials
-                    &&before.restic_native_compression==caller_config.restic_native_compression,
+                    &&before.restic_native_compression==caller_config.restic_native_compression&&before.restic_repository_format==caller_config.restic_repository_format,
                     "storage config changed after caller read");
             }
             let backup = backup_storage_config(storage_path, state_dir, &raw_bytes)?;
@@ -1867,7 +1867,7 @@ mod tests {
     fn cfg(backend: &str, opts: &[(&str, &str)]) -> Config {
         Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: backend.into(),
             options: opts
                 .iter()
@@ -2216,7 +2216,7 @@ mod tests {
         // Candidate-first repair: persist + strict readback updates caller config.
         let mut cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "s3".into(),
             options: BTreeMap::from([
                 ("check_seconds".into(), "1".into()),

@@ -612,7 +612,7 @@ mod tests {
     fn rejects_unsafe_configuration_before_connecting() {
         let mut config = Config {
             processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "google-drive".into(),
             options: [("root_id".into(), "root".into())].into(),
             credentials: [("access_token".into(), "literal.secret".into())].into(),
@@ -972,7 +972,7 @@ mod tests {
         creds.insert("transform_crypt_password".into(), "UNUSED_GD_TRANSFORM_KEY_ENV".into());
         let cfg = Config {
             processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "google-drive".into(),
             options: opts,
             credentials: creds,

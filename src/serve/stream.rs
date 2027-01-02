@@ -545,7 +545,7 @@ mod tests {
         if compress { options.insert("transform_compress".into(), "zstd".into()); }
         let config = crate::remote_store::Config {
             processor_family: crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression: None,
+            restic_native_compression: None,restic_repository_format:None,
             backend: "local".into(),
             options,
             credentials: BTreeMap::new(),

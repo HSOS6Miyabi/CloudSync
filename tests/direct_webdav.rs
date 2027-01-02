@@ -28,7 +28,7 @@ fn direct_webdav_refuses_unsafe_deletion_and_preserves_baselines() {
     let url = rx.recv().unwrap();
     let config = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("{url}/dav/webdav-direct")),
@@ -40,7 +40,7 @@ fn direct_webdav_refuses_unsafe_deletion_and_preserves_baselines() {
     {
         let store = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{url}/dav")),
@@ -135,7 +135,7 @@ fn direct_webdav_protocol_capabilities_strict_and_ca_gates() {
     // Plaintext HTTP must reject custom CA certificate
     let err = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), "http://127.0.0.1:1/dav".into()),
@@ -152,7 +152,7 @@ fn direct_webdav_protocol_capabilities_strict_and_ca_gates() {
     // HTTPS with invalid CA bytes must fail closed
     let err = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), "https://127.0.0.1:1/dav".into()),
@@ -170,7 +170,7 @@ fn direct_webdav_protocol_capabilities_strict_and_ca_gates() {
     {
         let err = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), "https://127.0.0.1:1/dav".into()),
@@ -193,7 +193,7 @@ fn direct_webdav_protocol_capabilities_strict_and_ca_gates() {
         // HTTP/3 requires HTTPS
         let err = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), "http://127.0.0.1:1/dav".into()),
@@ -217,7 +217,7 @@ fn direct_webdav_protocol_capabilities_strict_and_ca_gates() {
         drop(udp);
         let store = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("https://127.0.0.1:{port}/dav")),
@@ -309,7 +309,7 @@ fn direct_webdav_move_condition_412_lost_response_and_digest_mismatch_hold() {
     let url = rx.recv().unwrap();
     let base_store = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("{url}/dav")),
@@ -330,7 +330,7 @@ fn direct_webdav_move_condition_412_lost_response_and_digest_mismatch_hold() {
         base_store.mkdir(case_name).unwrap();
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{url}/dav/{case_name}")),

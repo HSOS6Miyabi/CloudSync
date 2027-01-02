@@ -404,7 +404,7 @@ impl Fixture {
         let origin = format!("http://{}", socket.local_addr()?);
         let config = Config {
             processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([
                 ("test_endpoint".into(), format!("{origin}/v1.0")),
@@ -1717,7 +1717,7 @@ fn multipage_delta_pagination_cross_page_hierarchy_and_failed_page_safety() -> R
 
     let config = Config {
         processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("test_endpoint".into(), format!("{origin}/v1.0")),
@@ -1842,7 +1842,7 @@ fn same_name_replacement_preserves_both_and_403_fails_closed() -> Result<()> {
     denied_runtime.spawn(async move { axum::serve(socket, denied_router).await.unwrap() });
     let denied_cfg = Config {
         processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("test_endpoint".into(), format!("{denied_origin}/v1.0")),

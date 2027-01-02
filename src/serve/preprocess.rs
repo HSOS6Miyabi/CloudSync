@@ -2930,7 +2930,7 @@ mod tests {
     fn local_cfg(root: &Path) -> Config {
         Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "local".into(),
             options: [(
                 "root".into(),
@@ -3469,7 +3469,7 @@ mod tests {
 
         let cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "local".into(),
             options: BTreeMap::from([("root".into(), root.to_string_lossy().into_owned())]),
             credentials: BTreeMap::new(),
@@ -3521,7 +3521,7 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         let cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "local".into(),
             options: BTreeMap::from([
                 ("root".into(), root.to_string_lossy().into_owned()),
@@ -3664,7 +3664,7 @@ mod tests {
             runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
             let store = Config {
                 processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-                restic_native_compression:None,
+                restic_native_compression:None,restic_repository_format:None,
                 backend: "webdav".into(),
                 options: [("endpoint".to_owned(), endpoint)].into(),
                 credentials: Default::default(),

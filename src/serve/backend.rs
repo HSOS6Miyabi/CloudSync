@@ -469,7 +469,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let mut config = crate::remote_store::Config {
                     processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-                    restic_native_compression:None,
+                    restic_native_compression:None,restic_repository_format:None,
                     backend: "local".into(),
                     options: BTreeMap::from([("root".into(), dir.path().to_str().unwrap().into())]),
                     credentials: BTreeMap::new(),
@@ -512,7 +512,7 @@ mod tests {
         let (dir, store) = store(&[("a.txt", "whole file"), ("a.txt.rclone_chunk.001", "old part"), ("a.txt.rclone_chunk.002", "x")]);
         let config = crate::remote_store::Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "local".into(),
             options: BTreeMap::from([
                 ("root".into(), dir.path().to_str().unwrap().into()),
@@ -533,7 +533,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::remote_store::Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "local".into(),
             options: BTreeMap::from([("root".into(), dir.path().to_str().unwrap().into())]),
             credentials: BTreeMap::new(),
@@ -569,7 +569,7 @@ mod tests {
    }});
    let _=axum::serve(listener,app).await;
   });
-  let config=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"s3".into(),options:std::collections::BTreeMap::from([
+  let config=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"s3".into(),options:std::collections::BTreeMap::from([
    ("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),
    ("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
   let store=config.open()?;seen.store(0,Ordering::SeqCst);
@@ -578,7 +578,7 @@ mod tests {
   assert_eq!(seen.load(Ordering::SeqCst),0);let all=bytes.lock().unwrap();assert_eq!(all["source"],b"source exact");assert_eq!(all["old"],b"old exact");server.abort();Ok(())
  }
  #[test]fn grouped_logical_move_refuses_before_old_destination_removal()->Result<()>{
-  let dir=tempfile::tempdir()?;let cfg=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),dir.path().to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into())]),credentials:Default::default()};
+  let dir=tempfile::tempdir()?;let cfg=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),dir.path().to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into())]),credentials:Default::default()};
   let store=cfg.open()?;let pp=super::super::preprocess::Preprocessor::load(&cfg,&Default::default(),&store,"")?;
   let file=tempfile::NamedTempFile::new()?;let old=b"old predecessor distinct ".repeat(5000);let new=b"new source distinct ".repeat(6000);
   std::fs::write(file.path(),&old)?;pp.write_logical_file(&store,"old.txt",file.path())?;

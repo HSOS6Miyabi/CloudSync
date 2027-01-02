@@ -410,7 +410,7 @@ mod schema_tests{
     #[test]
     fn local_recovery_readonly_binding_refuses_missing_or_changed_fingerprints()->Result<()>{
         let db=fixture()?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:[("root".into(),"synthetic-peer".into())].into_iter().collect(),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"local".into(),options:[("root".into(),"synthetic-peer".into())].into_iter().collect(),credentials:Default::default()};
         let fp=config.fingerprint()?;
         let dest=config.destination_fingerprint()?;
         let schema:i64=db.query_row("PRAGMA main.schema_version",[],|r|r.get(0))?;

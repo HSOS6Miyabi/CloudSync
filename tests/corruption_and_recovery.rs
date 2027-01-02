@@ -114,7 +114,7 @@ fn partial_transform_rules_salvage_and_s3_multipart_clamping() -> Result<()> {
 
     let mut cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:None,
         backend: "s3".into(),
         options: BTreeMap::from([
             (

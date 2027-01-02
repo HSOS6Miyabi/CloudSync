@@ -417,7 +417,7 @@ impl Drop for LocalIngress{fn drop(&mut self){
  fn owned_mounted_otrunc_transformed_existing_512m_actual_projection_no_old_copy()->Result<()>{
   let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;let root=base.join("storage");
   security::create_private(&root)?;security::create_private(&root.join("files"))?;
-  let config=crate::remote_store::Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,
+  let config=crate::remote_store::Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,
    options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into()),
     ("transform_encrypt".into(),"true".into()),("transform_crypt_password".into(),"owned-O_TRUNC-fixture-crypt-key".into())]),credentials:Default::default()};
   let transforms=crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?.context("actual fixture transform absent")?;
@@ -493,7 +493,7 @@ impl Drop for LocalIngress{fn drop(&mut self){
  fn owned_mounted_otrunc_existing_keeps_old_native_wire_and_new_exact_source()->Result<()>{
   let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;let root=base.join("storage");
   security::create_private(&root)?;security::create_private(&root.join("files"))?;
-  let config=crate::remote_store::Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,
+  let config=crate::remote_store::Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,
    options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned())]),credentials:Default::default()};
   let state=base.join("owned-state");
   let owner=crate::processor_family_gate::StandaloneLocalProcessorOwner::enroll_vfs(&config,"files",&state)?;

@@ -14,7 +14,7 @@ fn restic_watch_retains_paused_refresh_until_snapshot_after_reconnect() {
     }
     let cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::Restic,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:Some(cloudsync::remote_store::ResticRepositoryFormat::ResticSha256),
         backend: "local".into(),
         options: std::collections::BTreeMap::from([("root".into(), repo.to_str().unwrap().into())]),
         credentials: Default::default(),
@@ -117,7 +117,7 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     }
     let cfg = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::Restic,
-        restic_native_compression:None,
+        restic_native_compression:None,restic_repository_format:Some(cloudsync::remote_store::ResticRepositoryFormat::ResticSha256),
         backend: "local".into(),
         options: std::collections::BTreeMap::from([("root".into(), repo.to_str().unwrap().into())]),
         credentials: Default::default(),

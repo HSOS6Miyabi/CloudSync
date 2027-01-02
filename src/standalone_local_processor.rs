@@ -220,7 +220,7 @@ impl StandaloneLocalProcessorOwner{
 mod tests{
  use super::*;
  fn local(root:&Path)->Config{
-  Config{backend:"local".into(),processor_family:ProcessorFamily::CloudSync,restic_native_compression:None,
+  Config{backend:"local".into(),processor_family:ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,
    options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned())]),credentials:Default::default()}
  }
  #[test]

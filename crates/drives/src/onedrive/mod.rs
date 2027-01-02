@@ -923,7 +923,7 @@ mod tests {
         creds.insert("transform_crypt_password".into(), "NONEXISTENT_ONEDRIVE_TEST_KEY".into());
         let cfg = Config {
             processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
+            restic_native_compression:None,restic_repository_format:None,
             backend: "onedrive".into(),
             options: opts,
             credentials: creds,

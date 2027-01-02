@@ -301,7 +301,7 @@ impl LocalPair{
    // this checks that the Direct preflight/normal entry still enforces it.
    let t=tempfile::tempdir().unwrap();let l=t.path().join("L");let r=t.path().join("R");let ordinary_state=t.path().join("pair-index");let direct_state=t.path().join("direct-index");let dest=t.path().join("direct-peer");
    fs::create_dir(&l).unwrap();fs::create_dir(&r).unwrap();fs::write(l.join("sentinel"),b"owned cross-mode fixture").unwrap();
-   let cfg=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),dest.to_str().unwrap().into())]),credentials:Default::default()};
+   let cfg=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),dest.to_str().unwrap().into())]),credentials:Default::default()};
    let direct=crate::direct::Direct::open(&l,&direct_state,&cfg,true,false,false).unwrap();
    let owner=fs::read(dest.join(".cloudsync-direct/owner.json")).unwrap();
    // Direct owns the common root; ordinary must refuse before creating its
