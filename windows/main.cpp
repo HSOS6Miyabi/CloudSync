@@ -2554,6 +2554,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
+    ::connection_security_ui::Settings activeNativeConnectionSecurity{};
     AgentLineFramer pending;
     std::optional<std::chrono::steady_clock::time_point> exitObserved;
     agent_exit::Evidence agentExit;
@@ -5601,7 +5602,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(enrollProcessorFamily)cmd+=L" --enroll-processor-family";
         if(explicitTransition)cmd+=L" --transition-cloud-mode";
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);
-            cmd+=::connection_security_ui::native_cli_arguments(nativeSecurity->value());if(cloud.IsOn())cmd+=L" --cloud-files";}
+            // Freeze the exact policy sent to the running Native child. A
+            // subsequent unsaved/applied draft is not its active authority.
+            activeNativeConnectionSecurity=nativeSecurity->value();
+            cmd+=::connection_security_ui::native_cli_arguments(activeNativeConnectionSecurity);if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(validated.remoteCheck);}
         else if(selectedMode==driveMode){cmd+=L" google-drive"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}

@@ -694,11 +694,8 @@ fn unique_header<'a>(
     Ok(first)
 }
 
-fn build_no_retry_http_client() -> Result<reqwest013::Client> {
-    Ok(reqwest013::Client::builder()
-        .no_proxy()
-        .redirect(reqwest013::redirect::Policy::none())
-        .retry(reqwest013::retry::never())
+fn build_no_retry_http_client(security:crate::storage_config::ConnectionSecurity) -> Result<reqwest013::Client> {
+    Ok(crate::remote_store::storage_http_builder(security).no_proxy()
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
@@ -707,12 +704,14 @@ fn build_no_retry_http_client() -> Result<reqwest013::Client> {
         .build()?)
 }
 
-fn shared_no_retry_http_client() -> Result<reqwest013::Client> {
+fn shared_no_retry_http_client(security:crate::storage_config::ConnectionSecurity) -> Result<reqwest013::Client> {
+    // Only the existing verified default client can be shared process-wide.
+    if security!=crate::storage_config::ConnectionSecurity::default(){return build_no_retry_http_client(security)}
     static CLIENT: OnceLock<reqwest013::Client> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
-    let built = build_no_retry_http_client()?;
+    let built = build_no_retry_http_client(security)?;
     Ok(CLIENT.get_or_init(|| built).clone())
 }
 
@@ -778,6 +777,7 @@ struct OneShotCasPutGate<T: HttpTransport> {
 
 impl<T: HttpTransport> HttpTransport for OneShotCasPutGate<T> {
     async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        if req.extensions().get::<opendal::HttpRedirect>().is_some(){return Err(transport_err("cached S3 redirect target refused"))}
         if self.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
             return Err(transport_err("S3 conditional PUT retry refused"));
         }
@@ -870,6 +870,7 @@ struct OneShotCasGetGate<T: HttpTransport> {
 
 impl<T: HttpTransport> HttpTransport for OneShotCasGetGate<T> {
     async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        if req.extensions().get::<opendal::HttpRedirect>().is_some(){return Err(transport_err("cached S3 redirect target refused"))}
         if self.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
             return Err(transport_err("S3 conditional GET retry refused"));
         }
@@ -1035,12 +1036,17 @@ pub struct OpenDalS3PublicationAdapter {
 }
 
 impl OpenDalS3PublicationAdapter {
+    /// Explicit raw Operator entry uses verified default transport only. The
+    /// live Store entry carries the complete immutable configuration.
     pub fn new(op: Operator, runtime: Arc<tokio::runtime::Runtime>) -> Result<Self> {
+        Self::new_with_security(op,runtime,crate::storage_config::ConnectionSecurity::default())
+    }
+    fn new_with_security(op: Operator,runtime:Arc<tokio::runtime::Runtime>,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
         ensure!(
             op.info().scheme() == "s3",
             "OpenDalS3PublicationAdapter requires an 's3' Operator"
         );
-        let http_client = shared_no_retry_http_client()?;
+        let http_client = shared_no_retry_http_client(security)?;
         Ok(Self {
             op,
             runtime,
@@ -1052,7 +1058,7 @@ impl OpenDalS3PublicationAdapter {
         let Store::Remote { op, runtime, .. } = store else {
             bail!("OpenDalS3PublicationAdapter requires Store::Remote(s3)");
         };
-        Self::new(op.clone(), runtime.clone())
+        Self::new_with_security(op.clone(),runtime.clone(),store.remote_http_security().context("S3 connection policy unavailable")?)
     }
 
     pub fn operator(&self) -> &Operator {

@@ -320,7 +320,7 @@ mod hydration_progress {
             sync.sync(true)?;
             let source = root.join("Team").join(NAME);
             ensure!(cloud::owned_root(&root)? && cloud::is_placeholder(&source));
-            ensure!(cloud::placeholder_on_disk_bytes(&source)? == Some(0) && mock.blob_requests().is_empty(),
+            ensure!(cloud::placeholder_on_disk_bytes(&source)? == Some(0) && content_requests(&mock).is_empty(),
                     "fixture was hydrated before the seek");
             if let Some((_before, outside_before)) = index_before {
                 let value = index_scope(&root)?;
@@ -337,7 +337,7 @@ mod hydration_progress {
                 while idle.elapsed() < Duration::from_secs(budget) {
                     thread::sleep(Duration::from_millis(250));
                     ensure!(cloud::placeholder_on_disk_bytes(&source)? == Some(0)
-                        && mock.blob_requests().is_empty(), "unexpected background hydration before copy");
+                        && content_requests(&mock).is_empty(), "unexpected background hydration before copy");
                 }
                 eprintln!("WPS_INDEX_IDLE_COLD resident=0 requests=0 elapsed_ms={}", idle.elapsed().as_millis());
             }
@@ -350,14 +350,14 @@ mod hydration_progress {
                 stream.read_exact(&mut tail)?;
                 drop(stream);
                 ensure!(tail == bytes[bytes.len() - TAIL..], "ZIP central directory read differs");
-                let fetched = mock.blob_requests().len();
+                let fetched = content_requests(&mock).len();
                 let resident = cloud::placeholder_on_disk_bytes(&source)?;
                 eprintln!("WPS_COPY_TAIL start={at} length={TAIL} requests={fetched} resident={resident:?}");
                 ensure!(fetched > 0 && resident.is_some_and(|n|n < bytes.len() as u64),
                         "tail seek did not leave an online range for the copy");
                 fetched
             } else {
-                ensure!(cloud::placeholder_on_disk_bytes(&source)? == Some(0) && mock.blob_requests().is_empty(),
+                ensure!(cloud::placeholder_on_disk_bytes(&source)? == Some(0) && content_requests(&mock).is_empty(),
                         "fully dehydrated copy must start without a cached range");
                 eprintln!("WPS_COPY_FULLY_DEHYDRATED resident=0 requests=0");
                 0
@@ -387,7 +387,7 @@ mod hydration_progress {
                 external_copy(temp.path(), shell, false, started)?;
                 ensure!(equal_file(&outside.join(NAME), &bytes)?, "consumer output differs from parent ZIP");
             }
-            let requests = mock.blob_requests();
+            let requests = content_requests(&mock);
             ensure!(requests.len() > fetched && requests.iter().all(|r|
                 r.file_id == id && r.status == 206 && r.cookie.is_none() && r.range.is_some()),
                 "copy must fetch authenticated-object ranges without forwarding credentials");

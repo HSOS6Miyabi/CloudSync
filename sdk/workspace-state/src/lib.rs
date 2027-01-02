@@ -304,11 +304,16 @@ fn sidecars(path: &Path,scope:Option<&LocalExcludedScope<'_>>) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut name=path.as_os_str().to_os_string();name.push(suffix);
         let leaf=PathBuf::from(name);
-        if present(&leaf)? {
-            if let Err(e)=checked_open_scoped(&leaf,false,scope) {
-                // The last connection removes its sidecars when it closes.
-                if present(&leaf)?{return Err(e)}
-            }
+        // The last connection removes its sidecars when it closes. Until every
+        // handle is gone, Windows refuses to open such a file (access denied).
+        let end=std::time::Instant::now()+Duration::from_secs(1);
+        loop {
+            let opened=present(&leaf).and_then(|there|if there{checked_open_scoped(&leaf,false,scope).map(drop)}else{Ok(())});
+            let Err(e)=opened else{break};
+            let denied=e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied);
+            if cfg!(windows)&&denied&&std::time::Instant::now()<end{std::thread::sleep(Duration::from_millis(5));continue}
+            if present(&leaf)?{return Err(e)}
+            break;
         }
     }
     Ok(())
@@ -844,6 +849,26 @@ mod existing_initializer_wait_tests{
         creator.join().unwrap()?;for t in observers{t.join().unwrap()?;}
         assert_eq!(checked_open_scoped(&d.path().join(AUTHORITY_WITNESS),false,None)?.1,original_witness);
         assert!(path.is_file());Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_sidecar_that_is_still_being_deleted_does_not_fail_the_open()->Result<()>{
+        use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{SetFileInformationByHandle,FileDispositionInfo,FILE_DISPOSITION_INFO,DELETE,
+            FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+        let d=tempfile::tempdir()?;drop(open(d.path())?);
+        let wal=d.path().join("state.db-wal");fs::write(&wal,b"")?;
+        // Another connection has deleted the file, but a handle is still open:
+        // Windows answers every further open with "access denied".
+        let closing=fs::OpenOptions::new().access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&wal)?;
+        let delete=FILE_DISPOSITION_INFO{DeleteFile:1};
+        assert_ne!(unsafe{SetFileInformationByHandle(closing.as_raw_handle() as _,FileDispositionInfo,
+            (&delete as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of_val(&delete) as u32)},0);
+        assert_eq!(fs::File::open(&wal).unwrap_err().kind(),std::io::ErrorKind::PermissionDenied);
+        let closer=std::thread::spawn(move||{std::thread::sleep(Duration::from_millis(100));drop(closing)});
+        check_identity(&open_existing(d.path())?)?;
+        closer.join().unwrap();Ok(())
     }
     #[test]
     fn fresh_witness_without_winner_waits_bounded_and_never_creates()->Result<()>{

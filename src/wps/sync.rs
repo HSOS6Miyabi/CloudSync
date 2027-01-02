@@ -27,6 +27,11 @@ pub(crate) use transfers::range_part;
 use upload_confirmation::{MetadataMismatch, UploadAttempt};
 #[cfg(windows)]
 mod local_replace;
+#[cfg(windows)]
+mod replacement_recovery;
+#[cfg(all(windows,debug_assertions))]
+#[doc(hidden)]
+pub use replacement_recovery::stop_after as stop_replacement_after;
 use wps365_sdk::client::{TransferProgress, WpsClient, WpsFile, WpsIdentity, WpsSpace};
 use crate::transfer::explorer::{Direction,ExplorerPlan};
 use crate::cloud::{self, wps_placeholder_at, WpsCloud};
@@ -5958,6 +5963,7 @@ impl WpsSync {
             }
         };
         let receipt=owned.receipt.clone();
+        if let Err(stopped)=replacement_recovery::stop_here(-1){drop(owned.into_stage()?);return Err(stopped)}
         let checked=(||->Result<()>{
         Self::verify_listed_payload(path,node,receipt.stored_size,&receipt.stored_sha1)?;
         if receipt.codec=="plain"{
@@ -5996,30 +6002,15 @@ impl WpsSync {
             return Err(error)
         }
         let(file,_,_)=owned.into_stage()?.into_held()?;
-        let intent=reservation.seal_candidate(&mut journal,&bound,&file,&receipt.hash,receipt.size,&authority)?;
+        // The codec belongs to the sealed intent: a restart needs it for the baseline.
+        let intent=reservation.seal_download_candidate(&mut journal,&bound,&file,&receipt.hash,receipt.size,
+            receipt.stored_size,receipt.codec,&authority)?;
         drop(file);
-        let native=intent.recover(&mut journal,&authority,&mut |_|Ok(()))?;
+        replacement_recovery::stop_here(0)?;
+        let native=intent.recover(&mut journal,&authority,&mut |phase|replacement_recovery::stop_here(phase as i64))?;
+        replacement_recovery::stop_here(7)?;
         let local=intent.verify_visible_entry(&native,w,&authority)?;
-        let mut base=Baseline::from_parts(&local,&node.as_file(),node.parent_id);
-        base.stored_codec=Some(receipt.codec.to_owned());
-        if let Some(old)=self.baseline.get(path){
-            if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){
-                base.upload_revision=old.upload_revision.clone();
-            }
-        }
-        if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,node)?;}
-        let raw=serde_json::to_string(&base)?;
-        let tx=self.db.transaction()?;
-        let n=if let Some(previous)=&prior{
-            tx.execute("UPDATE wps_base SET data=?1 WHERE path=?2 COLLATE BINARY AND data=?3 COLLATE BINARY",params![raw,path,previous])?
-        }else{tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)",params![path,raw])?};
-        ensure!(n==1,"replacement exact derived baseline CAS failed");tx.commit()?;
-        let readback:String=self.db.query_row("SELECT data FROM wps_base WHERE path=?1 COLLATE BINARY",[path],|r|r.get(0))?;
-        ensure!(readback==raw&&intent.verify_visible_entry(&native,w,&authority)?==local,"replacement baseline/final readback differs");
-        journal.projected(reservation.op(),&native,&blake3::hash(raw.as_bytes()).to_hex().to_string())?;
-        self.baseline.insert(path.to_owned(),base);
-        let _=crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state,path);
-        self.discovered_codecs.remove(&path.replace('\\',"/").to_lowercase());
+        self.project_native_replacement(&mut journal,reservation.op(),&intent,&native,node,local.clone(),receipt.codec,prior.as_deref(),true)?;
         if self.provider.is_some()&&Self::placeholder_eligible(path){
             if receipt.codec=="plain"&&self.placeholder_identity(path,node).is_some_and(|id|id.size==local.size){
                 let mut mark=false;let _=self.mark_observed_file(path,&local,node,&mut mark);
@@ -7692,6 +7683,9 @@ impl WpsSync {
         self.client.check_bound_sync_session()?;
         self.w.verify()?;
         remote_namespace::require_clear(&self.db)?;
+        // Before the scan, so that the plan sees the finished file.
+        #[cfg(windows)]
+        if self.seed_only_scope.is_none(){self.settle_open_replacements()?;}
         let delete_intent=remote_delete::Intent::load(&self.db)?;
         let original_tombstones=remote_original_receipt::has_deleted(&self.db)?;
         ensure!(delete_intent.is_none()||self.seed_only_scope.is_none(),"pending WPS deletion requires ordinary reconciliation");

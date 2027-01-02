@@ -276,6 +276,7 @@ pub(crate) struct S3DirectReader<A: S3DirectReadOwner> {
     rt: Arc<tokio::runtime::Runtime>,
     owner: Arc<A>,
     grant: S3DirectReadGrant,
+    security:crate::storage_config::ConnectionSecurity,
 }
 impl<A: S3DirectReadOwner + 'static> S3DirectReader<A> {
     pub(crate) fn open(
@@ -283,6 +284,9 @@ impl<A: S3DirectReadOwner + 'static> S3DirectReader<A> {
         rt: Arc<tokio::runtime::Runtime>,
         owner: Arc<A>,
     ) -> Result<Self> {
+        Self::open_with_security(op,rt,owner,crate::storage_config::ConnectionSecurity::default())
+    }
+    pub(crate) fn open_with_security(op:Arc<Operator>,rt:Arc<tokio::runtime::Runtime>,owner:Arc<A>,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
         let grant = owner
             .current_direct_s3_grant(&op)?
             .context("ordinary Direct S3 owner grant absent")?;
@@ -292,6 +296,7 @@ impl<A: S3DirectReadOwner + 'static> S3DirectReader<A> {
             rt,
             owner,
             grant,
+            security,
         };
         this.check()?;
         Ok(this)
@@ -397,10 +402,7 @@ impl<A: S3DirectReadOwner + 'static> S3DirectReader<A> {
     // or baseline adoption on observation. One reusable strict HTTP client.
     fn client(&self) -> Result<ReqwestTransport> {
         self.check()?;
-        let client = reqwest013::Client::builder()
-            .no_proxy()
-            .redirect(reqwest013::redirect::Policy::none())
-            .retry(reqwest013::retry::never())
+        let client = crate::remote_store::storage_http_builder(self.security).no_proxy()
             .no_gzip()
             .no_brotli()
             .no_deflate()
