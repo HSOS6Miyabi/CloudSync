@@ -2678,11 +2678,12 @@ fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profil
  let args=Args::try_parse_from(exact.clone()).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::FreshRawExport{
   path,expected:1,part_profile:ManagedFreshRawPartProfile::Legacy64KiB,max_operation_bytes:2097152,execute:true,..},..}if path=="fresh.bin"));
- exact[14]="standard-4-mib";
+ let profile=exact.iter().position(|arg|*arg=="--part-profile").unwrap()+1;
+ exact[profile]="standard-4-mib";
  let args=Args::try_parse_from(exact.clone()).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::FreshRawExport{
   part_profile:ManagedFreshRawPartProfile::Standard4MiB,execute:true,..},..}));
- exact[14]="16-mib";
+ exact[profile]="16-mib";
  assert!(Args::try_parse_from(exact).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","sync-once","--execute"]).is_err());
  });
