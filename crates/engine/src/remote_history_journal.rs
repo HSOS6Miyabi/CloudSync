@@ -845,7 +845,7 @@ impl RetainedHistoryBinding{
  pub(crate) fn scope(&self)->[u8;32]{self.scope}
  pub(crate) fn owner(&self)->[u8;32]{self.owner}
  pub(crate) fn root(&self)->&ScopeProof{&self.root}
- pub fn probe(&self)->[u8;32]{self.probe}
+ pub(crate) fn probe(&self)->[u8;32]{self.probe}
  pub(crate) fn stamp(&self)->&ActiveManagementPolicyStamp{&self.stamp}
  pub(crate) fn native_warning_confirmed(&self)->bool{self.native_warning_confirmed}
 }
@@ -872,7 +872,7 @@ impl RetainedTrashBinding{
  pub(crate) fn scope(&self)->[u8;32]{self.scope}
  pub(crate) fn owner(&self)->[u8;32]{self.owner}
  pub(crate) fn root(&self)->&TrashRootProof{&self.root}
- pub fn probe(&self)->[u8;32]{self.probe}
+ pub(crate) fn probe(&self)->[u8;32]{self.probe}
  pub(crate) fn stamp(&self)->&ActiveManagementPolicyStamp{&self.stamp}
  pub(crate) fn transition(&self)->[u8;32]{self.transition}
 }

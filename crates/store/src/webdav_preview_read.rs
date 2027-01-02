@@ -41,7 +41,7 @@ pub(crate) struct WebDavPreviewReadBridge<A:WebDavPreviewOwner>{
 #[derive(Clone,Copy)]
 enum Object{Head,Pack}
 impl<A:WebDavPreviewOwner> WebDavPreviewReadBridge<A>{
- #[doc(hidden)] pub fn open(session:Arc<EmptyCollection>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
+ pub(crate) fn open(session:Arc<EmptyCollection>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
   let grant=owner.current_read_grant(&session).map_err(|_|anyhow::anyhow!("WebDAV preview authority unavailable"))?.context("no authenticated WebDAV preview read grant")?;
   ensure!(grant.valid(&session),"invalid WebDAV preview grant");
   let this=Self{session,runtime,owner,grant,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)

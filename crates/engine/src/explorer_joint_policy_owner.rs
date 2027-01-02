@@ -305,7 +305,7 @@ fn pending_scope_permitted(owner:&impl JointOwner,row:Row,next:FullVector)->bool
 }
 /// Store only complete current authenticated positive vectors. Unknown, stale,
 /// unsupported clear and uncertain attempts leave durable prior bytes untouched.
-pub fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>)->Result<Decision>{
+pub(crate) fn observe(q:&mut JointQueue,owner:&impl JointOwner,p:Option<VerifiedPolicyGlyphState>)->Result<Decision>{
  q.verify(owner)?;let lease=q.lease;let reopened=q.reopened;let path=&q.path;let held=&q.held;let c=&mut q.c;
  let Some(v)=current(owner,lease,p)else{return Ok(Decision::UnknownRetained)};
  let t=c.transaction_with_behavior(TransactionBehavior::Immediate)?;

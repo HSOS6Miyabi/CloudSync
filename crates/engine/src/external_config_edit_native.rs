@@ -133,7 +133,7 @@ fn rename_exact(from:&Path,to:&Path,expected:&FileSeal,lease:&File,r:&Reservatio
 /// DB-only seed with exact held config identity and ACL proof before commit.
 /// An unrelated config writer is not authorized; a postcommit drift yields
 /// unknown/re-observe, never an automatic rollback of the durable generation.
-pub fn publish_owned_initial_policy_metadata(path:&Path,w:&model::Workspace,verified:&VerifiedProcessorFamily,before:&Config,
+pub(crate) fn publish_owned_initial_policy_metadata(path:&Path,w:&model::Workspace,verified:&VerifiedProcessorFamily,before:&Config,
     authenticated_scope:&str,policy:cloudsync_base::processor_policy::Policy,key_ready:bool)->Result<()>{
     verified.verify_workspace(w,before)?;
     ensure!(authenticated_scope.len()==64&&model::valid_hash(authenticated_scope),"initial owner scope unavailable");

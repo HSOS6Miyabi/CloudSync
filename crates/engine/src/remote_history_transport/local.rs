@@ -460,7 +460,7 @@ impl LocalOwnedTrashTransport{
   }
   Ok(parent)
  }
- pub fn observe_fresh_directory(&self,journal:&HistoryJournal,relative:&str)->Result<Option<(String,[u8;32])>>{
+ pub(crate) fn observe_fresh_directory(&self,journal:&HistoryJournal,relative:&str)->Result<Option<(String,[u8;32])>>{
   trash_directory_valid(relative)?;
   let _root=self.lease()?;
   let full=format!("{}/{}",LocalOwnedNamespace::Trash.directory(),relative);
@@ -470,7 +470,7 @@ impl LocalOwnedTrashTransport{
   if !absent(&path)?{return Ok(None)}
   Ok(Some((id.clone(),observation_digest(("owned-trash-dir-absence-v1",self.scope,self.owner,relative,&id))?)))
  }
- pub fn create_owned_directory(&self,journal:&HistoryJournal,ticket:&TrashDirectoryReservation)->Result<(String,[u8;32])>{
+ pub(crate) fn create_owned_directory(&self,journal:&HistoryJournal,ticket:&TrashDirectoryReservation)->Result<(String,[u8;32])>{
   ensure!(ticket.scope()==self.scope&&ticket.owner()==self.owner,"trash directory ticket scope changed");
   let relative=ticket.relative();trash_directory_valid(relative)?;let _root=self.lease()?;
   let full=format!("{}/{}",LocalOwnedNamespace::Trash.directory(),relative);

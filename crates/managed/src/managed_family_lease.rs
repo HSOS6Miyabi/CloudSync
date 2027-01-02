@@ -89,7 +89,7 @@ impl ManagedFamilyPreflight {
         Ok(())
     }
     pub(crate) fn root(&self)->&Path { &self.root }
-    #[doc(hidden)] pub fn state(&self)->&Path { &self.state }
+    pub(crate) fn state(&self)->&Path { &self.state }
     pub(crate) fn repository(&self)->&Path { &self.repository }
     pub fn open_existing(self) -> Result<ManagedFamilyLease> {
         ensure!(!self.fresh_enrollment,"existing Managed operation cannot consume fresh enrollment");

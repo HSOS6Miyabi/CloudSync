@@ -488,7 +488,7 @@ impl WpsSync {
     }
 }
 
-#[doc(hidden)] pub fn finish(db: &Connection) -> Result<()> {
+pub(super) fn finish(db: &Connection) -> Result<()> {
     db.execute("DELETE FROM wps_meta WHERE key=?1", [RESTORE_KEY])?;
     Ok(())
 }

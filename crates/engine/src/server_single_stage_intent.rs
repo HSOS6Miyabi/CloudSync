@@ -18,7 +18,7 @@ pub struct Witness{pub physical:String,pub size:u64,pub digest:String,pub acl:St
     pub source_owner:Option<super::server_upload_state::StageOwner>,
 }
 impl NewCreateIntent{
-    pub fn stage_name(&self)->String{format!("single-stage-v2-{}",self.upload_id)}
+    pub(super) fn stage_name(&self)->String{format!("single-stage-v2-{}",self.upload_id)}
     pub(crate) fn validate_receipt(&self,m:&crate::index::Mutation)->Result<()>{
         ensure!(self.version==2&&cloudsync_base::model::valid_hash(&m.id)&&self.upload_id==m.id&&self.target==m.path&&
             m.entry.kind=="file"&&m.entry.valid()&&self.source.size==m.entry.size&&self.source.digest==m.entry.hash&&
@@ -26,7 +26,7 @@ impl NewCreateIntent{
             "invalid v2 create receipt binding");
         Ok(())
     }
-    pub fn upload_name(&self)->String{format!("upload-{}",self.upload_id)}
+    pub(super) fn upload_name(&self)->String{format!("upload-{}",self.upload_id)}
     pub(crate) fn validate(&self,p:&crate::index::Pending)->Result<()>{
         let m=p.mutation.as_ref().context("v2 creation mutation missing")?;
         ensure!(self.version==2&&cloudsync_base::model::valid_hash(&self.upload_id)&&self.upload_id==m.id&&

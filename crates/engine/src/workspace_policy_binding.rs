@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use cloudsync_formats::large_file_chunk_policy::SplitSettingV2;
 #[cfg(windows)] use cloudsync_formats::large_file_chunk_policy::LargeFileSplitPolicyV2;
 #[cfg(windows)]
-#[doc(hidden)] pub const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
 #[cfg(windows)]
-#[doc(hidden)] pub const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
 #[cfg(windows)]
 #[doc(hidden)] pub fn is_cloud_filter_reparse_tag(tag: u32) -> bool {
     (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
@@ -452,7 +452,7 @@ impl OwnedManagementPolicySnapshot{
     }
 }
 #[cfg(windows)]
-#[doc(hidden)] pub fn owner_management_policy_seal(authenticated_scope:&str,policy:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split_revision:u64,config_seal:[u8;32])->Result<[u8;32]>{
+fn owner_management_policy_seal(authenticated_scope:&str,policy:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split_revision:u64,config_seal:[u8;32])->Result<[u8;32]>{
     let raw=serde_json::to_vec(&(authenticated_scope,&policy.policy_digest,policy.control_generation,policy.policy.revision(),split_revision,config_seal))?;
     let mut h=blake3::Hasher::new_derive_key("CloudSync qualification current owner seal v1");h.update(&raw);Ok(*h.finalize().as_bytes())
 }

@@ -10,7 +10,7 @@ pub(super) struct Observation{
  pub(super) dirs:BTreeMap<String,String>,
  pub(super) ids:BTreeMap<String,String>,
 }
-#[doc(hidden)] pub fn observe(s:&ManagedSession,db:&IndexDb,gate:&ManagedScopeGate,initial:&crate::local_managed_repository::Catalog,allow_all:bool,expected:Option<&ManagedWorkspaceContext>)->Result<Observation>{
+pub(super) fn observe(s:&ManagedSession,db:&IndexDb,gate:&ManagedScopeGate,initial:&crate::local_managed_repository::Catalog,allow_all:bool,expected:Option<&ManagedWorkspaceContext>)->Result<Observation>{
  // Actual existing per-workspace IndexDb lock is borrowed. No read() of
  // payload, recovery, index writes or provider mutation in this function.
  db.check_history_dirs()?;security::locked_path_matches(&db._lock,&db.root.join("sync.lock"))?;

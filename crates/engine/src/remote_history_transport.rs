@@ -57,7 +57,7 @@ impl DirectRemoteManagementOwner<'_>{
  #[doc(hidden)] pub fn config(&self)->&Config{self.config}
  #[doc(hidden)] pub fn store(&self)->&Store{self.store}
  #[doc(hidden)] pub fn storage(&self)->&Path{self.storage}
- #[doc(hidden)] pub fn owner_marker(&self)->&[u8]{self.owner_marker}
+ pub(crate) fn owner_marker(&self)->&[u8]{self.owner_marker}
  #[doc(hidden)] pub fn epoch(&self)->&str{&self.epoch}
  #[doc(hidden)] pub fn destination(&self)->&str{&self.destination}
  #[doc(hidden)] pub fn config_scope(&self)->&str{&self.config_scope}

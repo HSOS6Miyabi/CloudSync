@@ -34,7 +34,7 @@ impl<'p,'g> CurrentDirectV2Layout<'p,'g>{
     #[doc(hidden)] pub fn group_proof(&self)->&CurrentV2ReadOnlyGroupProof{self.proof}
     pub(crate) fn relative(&self)->&str{self.source.relative()}
     pub(crate) fn source_fid(&self)->&str{self.source.physical_id()}
-    #[doc(hidden)] pub fn logical_id(&self)->&str{self.source.logical_id()}
+    pub(crate) fn logical_id(&self)->&str{self.source.logical_id()}
     pub(crate) fn operation(&self)->&str{self.group.operation()}
     pub(crate) fn repository_id(&self)->&str{self.group.repository_id()}
     pub(crate) fn head_etag(&self)->&str{self.proof.head_etag()}

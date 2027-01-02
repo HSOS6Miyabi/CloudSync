@@ -81,7 +81,7 @@ impl SettledLocalRestoreProjection{
 pub(crate) struct ArmedLocalRestore{plan:LocalRestorePlan,terminal:[u8;32],actor:LocalRestoreActor}
  impl ArmedLocalRestore{
   #[doc(hidden)] pub fn plan(&self)->&LocalRestorePlan{&self.plan}
-  #[doc(hidden)] pub fn actor(&self)->LocalRestoreActor{self.actor}
+  pub(crate) fn actor(&self)->LocalRestoreActor{self.actor}
  }
  impl HistoryJournal{
   #[doc(hidden)] pub fn local_restore_intent_exists(&self,op:&str)->Result<bool>{
