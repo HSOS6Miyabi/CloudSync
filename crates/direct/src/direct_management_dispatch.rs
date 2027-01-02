@@ -354,6 +354,44 @@ impl Direct{
      view:cloudsync_base::remote_recycle::RecycleViewOrigin::ManagedScopedInventory,origin_label:"managed".into(),as_of_unix_ms:now_ms()?})
    })
   }
+  fn recycle_browse_context_in(&self,ctx:&DirectManagementReadContext,workspace:[u8;32])->Result<cloudsync_engine::owner_control_ipc::RecycleObserveContext>{
+   let _=ctx.active.trash_root().context("actual active owned trash absent")?;
+   let _=ctx.active.managed_recycle()?;
+   ensure!(ctx.recycle_status(&self.store).effective_enabled==Some(true),"actual owned recycle status not enabled");
+   Ok(cloudsync_engine::owner_control_ipc::RecycleObserveContext{owner:ctx.active.owner(),workspace,scope:ctx.active.scope(),revisions:ctx.revisions,
+    view:cloudsync_base::remote_recycle::RecycleViewOrigin::ManagedScopedInventory,origin_label:"managed".into(),as_of_unix_ms:now_ms()?})
+  }
+  pub(super) fn capture_recycle_browse(&self,context:&cloudsync_engine::owner_control_ipc::RecycleObserveContext,
+   origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,cancel:&cloudsync_engine::owner_control_ipc::BrowseCancelToken)
+   ->Result<cloudsync_engine::remote_history_transport::local::DetachedLocalRecycleRead>{
+   use cloudsync_engine::owner_control_ipc::{PolicyEditCommand,PolicyEditWire,RecycleEditWire,same_recycle_status_context};
+   ensure!(self.encryption_key_admitted()&&!cancel.is_cancelled()&&origin==cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed,
+    "actual recycle group browse held");
+   let command=PolicyEditCommand{expected_control_generation:context.revisions.0,expected_revision:context.revisions.1,
+    expected_split_revision:context.revisions.2,target:None,edit:PolicyEditWire::Recycle{request:RecycleEditWire::Observe}};
+   self.with_management_read_snapshot(&command,|ctx,view|{
+    ensure!(same_recycle_status_context(context,&self.recycle_browse_context_in(ctx,context.workspace)?)&&!cancel.is_cancelled(),
+     "actual recycle browse context changed");
+    let root=ctx.active.trash_root().context("actual active owned trash absent")?;
+    let owned=view.require_owned_trash_root(root)?;
+    LocalOwnedRecycleAdapter::open_readonly(&self.store,view,&owned,ctx.ready.roots().history())?
+     .prepare_detached_recycle_read(view,||cancel.is_cancelled())
+   })
+  }
+  pub(super) fn finish_recycle_browse(&self,context:&cloudsync_engine::owner_control_ipc::RecycleObserveContext,
+   origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,cancel:&cloudsync_engine::owner_control_ipc::BrowseCancelToken,
+   completed:cloudsync_engine::remote_history_transport::local::CompletedLocalRecycleRead)->Result<cloudsync_base::remote_recycle::RecycleGroupInventory>{
+   use cloudsync_engine::owner_control_ipc::{PolicyEditCommand,PolicyEditWire,RecycleEditWire,same_recycle_status_context};
+   ensure!(self.encryption_key_admitted()&&!cancel.is_cancelled()&&origin==cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed,
+    "actual recycle group browse held");
+   let command=PolicyEditCommand{expected_control_generation:context.revisions.0,expected_revision:context.revisions.1,
+    expected_split_revision:context.revisions.2,target:None,edit:PolicyEditWire::Recycle{request:RecycleEditWire::Observe}};
+   self.with_management_read_snapshot(&command,|ctx,view|{
+    ensure!(same_recycle_status_context(context,&self.recycle_browse_context_in(ctx,context.workspace)?)&&!cancel.is_cancelled(),
+     "actual recycle browse context changed");
+    completed.finish(view,||cancel.is_cancelled())
+   })
+  }
   pub(super) fn prepare_management_pass(&self,writer:&crate::remote_store::StorageLock)->Result<Option<DirectManagementPass>>{
    self.prepare_management_owner(writer,true)
   }

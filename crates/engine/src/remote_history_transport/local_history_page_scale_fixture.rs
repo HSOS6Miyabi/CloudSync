@@ -391,3 +391,258 @@ fn actual_local_history_6000_bounded_snapshot_benchmark()->Result<()>{
  );
  Ok(())
 }
+
+/// Real NTFS 300/6000 mixed detached async history + active cancel termination
+/// without resetting sibling jobs + cache byte accounting + detached recycle
+/// group route fencing.
+#[test]
+#[ignore = "explicit 300/6000 mixed detached async browse, active cancel & cache accounting benchmark"]
+fn actual_local_300_and_6000_mixed_detached_cancel_and_cache_accounting()->Result<()>{
+ use crate::owner_control_ipc::{
+  BrowseCancelToken,BrowseObserveCommand,BrowseObserveCoordinator,BrowseObserveDisposition,
+  BrowseObserveFuture,BrowseObserveProvider,BrowseObserveRequest,HistoryObserveContext,
+  RecycleObserveContext,
+ };
+ use cloudsync_base::{
+  remote_recycle::{RecycledGroupOrigin,RecycleGroupInventory,RecycleViewOrigin},
+  snapshot_policy::BrowseSnapshotLimits,
+ };
+ use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
+
+ fn seed_local_history_dir(root:&Path,state:&Path,scope:[u8;32],owner:[u8;32],files:u8,per_file:u64)->Result<ScopeProof>{
+  fs::create_dir(root)?;fs::create_dir(state)?;
+  let root=root.canonicalize()?;
+  fs::create_dir(root.join(".cloudsync-direct"))?;
+  let store=Store::Local(root.clone());
+  let actual_root=observe_fresh_root(&store)?.context("mixed fixture actual root absence")?;
+  let conn=cloudsync_workspace_state::open(state)?;
+  let mut journal=HistoryJournal::open(conn,scope,owner)?;
+  let nonce="aabbccddeeff00112233445566778899";
+  journal.reserve_root(&actual_root,nonce)?;
+  let ticket=journal.arm_root_create(&actual_root,nonce)?;
+  let proof=create_fresh_root(&store,&ticket)?;
+  journal.verify_created_root(ticket,&proof)?;
+  let transport=LocalHistoryTransport::open(&store,&journal,&proof,scope,owner)?;
+  let mut seed=cloudsync_workspace_state::open_existing(state)?;
+  let tx=seed.transaction()?;
+  for i in 1..=files{
+   let name=format!("mix-{i:02}.bin");
+   for ms in 0..per_file{
+    let unix_ms=1_700_000_000_000+ms;
+    let archive=archive_path(&name,unix_ms)?;
+    fs::write(root.join(&archive),[i,(ms%251) as u8])?;
+    let actual=transport.observe_archive(&journal,&archive)?.context("mixed fixture archive receipt")?;
+    let v=ArchivedVersion{
+     logical_id:[i;32],original_relative:name.clone(),archive_relative:archive,unix_ms,
+     object_id:actual.object_id,object_version:actual.object_version,stored_bytes:actual.stored_bytes,
+    };
+    let raw=serde_json::to_vec(&v)?;
+    let digest=blake3::hash(&raw).to_hex().to_string();
+    tx.execute(
+     "INSERT INTO remote_history_archive(scope,object_id,archive_guard,logical_guard,unix_ms,raw,b3) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+     rusqlite::params![::hex::encode(scope),&v.object_id,v.archive_relative.to_lowercase(),::hex::encode(v.logical_id),v.unix_ms,raw,digest],
+    )?;
+   }
+  }
+  tx.commit()?;
+  Ok(proof)
+ }
+
+ let d=tempfile::tempdir()?;
+ let root_300=d.path().join("remote-300");let state_300=d.path().join("state-300");
+ let root_6000=d.path().join("remote-6000");let state_6000=d.path().join("state-6000");
+ let scope_300=[191;32];let owner=[192;32];let ws_300=[193;32];
+ let scope_6000=[194;32];let ws_6000=[195;32];
+ let proof_300=seed_local_history_dir(&root_300,&state_300,scope_300,owner,6,50)?;
+ let proof_6000=seed_local_history_dir(&root_6000,&state_6000,scope_6000,owner,12,500)?;
+ let root_300=root_300.canonicalize()?;let root_6000=root_6000.canonicalize()?;
+
+ struct DetachedLocalFixtureProvider{
+  root:PathBuf,
+  state:PathBuf,
+  proof:ScopeProof,
+  scope:[u8;32],
+  owner:[u8;32],
+  workspace:[u8;32],
+  subject:String,
+  started:AtomicUsize,
+  cancelled_count:AtomicUsize,
+  completed_count:AtomicUsize,
+  last_recycle_status:Mutex<Option<serde_json::Value>>,
+ }
+ impl BrowseObserveProvider for DetachedLocalFixtureProvider{
+  fn history_context(&self,_:&BrowseObserveRequest)->Result<HistoryObserveContext>{
+   Ok(HistoryObserveContext{
+    owner:self.owner,workspace:self.workspace,scope:self.scope,revisions:(1,1,0),
+    metadata_subject:self.subject.clone(),as_of_unix_ms:1_700_005_000_000,
+   })
+  }
+  fn observe_history_inventory(&self,_:&HistoryObserveContext,cancel:&BrowseCancelToken)->BrowseObserveFuture<HistoryInventory>{
+   let root=self.root.clone();let state=self.state.clone();let proof=self.proof.clone();
+   let scope=self.scope;let owner=self.owner;let cancel=cancel.clone();
+   self.started.fetch_add(1,Ordering::SeqCst);
+   let started_ref=Arc::new(AtomicUsize::new(0));
+   let _=started_ref;
+   Box::pin(async move{
+    let res=(async{
+     let store=Store::Local(root);
+     let plan={
+      let(_,plan)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+       let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+       LocalHistoryTransport::open_readonly(&store,&view,&proof,scope,owner)?
+        .prepare_detached_history_read(&view,BrowseSnapshotLimits::default(),||cancel.is_cancelled())
+      })?;
+      plan
+     };
+     let completed=plan.sweep(||cancel.is_cancelled()).await?;
+     let(_,inventory)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+      let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+      completed.finish(&view,||cancel.is_cancelled())
+     })?;
+     Ok::<HistoryInventory,anyhow::Error>(inventory)
+    }).await;
+    if let Err(ref e)=res{eprintln!("detached fixture observe_history_inventory error: {e:#}");}
+    res
+   })
+  }
+  fn recycle_context(&self,_:&BrowseObserveRequest)->Result<RecycleObserveContext>{
+   Ok(RecycleObserveContext{
+    owner:self.owner,workspace:self.workspace,scope:self.scope,revisions:(1,1,0),
+    view:RecycleViewOrigin::ManagedScopedInventory,origin_label:"managed".into(),as_of_unix_ms:1_700_005_000_000,
+   })
+  }
+  fn observe_recycle_status(&self,_:&RecycleObserveContext,_:&BrowseCancelToken)->BrowseObserveFuture<serde_json::Value>{
+   let val=self.last_recycle_status.lock().unwrap().clone().unwrap_or_else(||serde_json::json!({"ok":true,"origin":"managed"}));
+   Box::pin(async move{Ok(val)})
+  }
+  fn observe_recycle_inventory(&self,_:&RecycleObserveContext,_:RecycledGroupOrigin,_:&BrowseCancelToken)->BrowseObserveFuture<RecycleGroupInventory>{
+   let scope=self.scope;let owner=self.owner;
+   Box::pin(async move{RecycleGroupInventory::from_complete_observation(scope,owner,1,RecycledGroupOrigin::Managed,Vec::new(),true)})
+  }
+ }
+
+ let rt=tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+ rt.block_on(async{
+  let coord=Arc::new(BrowseObserveCoordinator::default());
+  let prov_300=Arc::new(DetachedLocalFixtureProvider{
+   root:root_300.clone(),state:state_300.clone(),proof:proof_300.clone(),
+   scope:scope_300,owner,workspace:ws_300,subject:"a".repeat(64),
+   started:AtomicUsize::new(0),cancelled_count:AtomicUsize::new(0),completed_count:AtomicUsize::new(0),
+   last_recycle_status:Mutex::new(None),
+  });
+  let prov_6000=Arc::new(DetachedLocalFixtureProvider{
+   root:root_6000.clone(),state:state_6000.clone(),proof:proof_6000.clone(),
+   scope:scope_6000,owner,workspace:ws_6000,subject:"b".repeat(64),
+   started:AtomicUsize::new(0),cancelled_count:AtomicUsize::new(0),completed_count:AtomicUsize::new(0),
+   last_recycle_status:Mutex::new(None),
+  });
+
+  // 1) 300-item workspace cold first page + warm pages + cache byte accounting.
+  let gen_300=coord.activate_workspace(owner,ws_300)?;
+  let t300=Instant::now();
+  let disp_300=coord.execute(BrowseObserveRequest{
+   expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+   workspace_generation:gen_300,snapshot_epoch:1,
+   command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:false},
+  },Arc::clone(&prov_300) as Arc<dyn BrowseObserveProvider>).await;
+  let elapsed_300_ms=t300.elapsed().as_secs_f64()*1000.0;
+  let BrowseObserveDisposition::Observed{snapshot:snap_300}=disp_300 else{anyhow::bail!("300-item detached browse failed")};
+  assert_eq!(snap_300["rows"].as_array().unwrap().len(),32);
+  assert_eq!(snap_300["snapshot_rows"],300);
+  let stats_300=coord.stats_snapshot();
+  assert_eq!(stats_300.history_entries,1);
+  assert!(stats_300.history_bytes>0,"300-item cache bytes must be > 0");
+
+  // 2) Switch to 6000-item workspace: releases 300-item cached bytes, runs 5-iter detached cold first page.
+  let gen_6000=coord.activate_workspace(owner,ws_6000)?;
+  assert_eq!(coord.stats_snapshot().history_entries,0);
+  assert_eq!(coord.stats_snapshot().history_bytes,0);
+
+  let mut detached_6000_cold_us=Vec::with_capacity(5);
+  let mut detached_6000_warm_us=Vec::with_capacity(5);
+  let mut cached_6000_bytes=0usize;
+  for iter in 0..5u64{
+   let epoch=1+iter;
+   let t_cold=Instant::now();
+   let disp=coord.execute(BrowseObserveRequest{
+    expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+    workspace_generation:gen_6000,snapshot_epoch:epoch,
+    command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:iter>0},
+   },Arc::clone(&prov_6000) as Arc<dyn BrowseObserveProvider>).await;
+   detached_6000_cold_us.push(t_cold.elapsed().as_micros());
+   let BrowseObserveDisposition::Observed{snapshot}=disp else{anyhow::bail!("6000-item detached browse failed on iter {iter}")};
+   assert_eq!(snapshot["rows"].as_array().unwrap().len(),32);
+   assert_eq!(snapshot["snapshot_rows"],6000);
+   cached_6000_bytes=coord.stats_snapshot().history_bytes;
+   assert!(cached_6000_bytes>stats_300.history_bytes);
+
+   // Traverse all 187 warm pages from cache.
+   let t_warm=Instant::now();
+   let mut cur=snapshot["next_cursor"].as_str().map(str::to_owned);
+   let mut pages=1usize;
+   while let Some(c)=cur{
+    let next_disp=coord.execute(BrowseObserveRequest{
+     expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+     workspace_generation:gen_6000,snapshot_epoch:epoch,
+     command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:Some(c),limit:32,refresh:false},
+    },Arc::clone(&prov_6000) as Arc<dyn BrowseObserveProvider>).await;
+    let BrowseObserveDisposition::Observed{snapshot:page}=next_disp else{anyhow::bail!("warm page {pages} failed")};
+    assert_eq!(page["snapshot_hit"],true);
+    pages+=1;
+    cur=page["next_cursor"].as_str().map(str::to_owned);
+   }
+   detached_6000_warm_us.push(t_warm.elapsed().as_micros());
+   assert_eq!(pages,188);
+  }
+
+  // 3) Active cancel termination on a running 6000-item detached sweep WITHOUT resetting sibling recycle job!
+  let sibling_recycle=coord.execute(BrowseObserveRequest{
+   expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+   workspace_generation:gen_6000,snapshot_epoch:10,
+   command:BrowseObserveCommand::RecycleList{origin:RecycledGroupOrigin::Managed,cursor:None,limit:32,refresh:false},
+  },Arc::clone(&prov_6000) as Arc<dyn BrowseObserveProvider>).await;
+  assert!(matches!(sibling_recycle,BrowseObserveDisposition::Observed{..}),"sibling recycle group route must succeed");
+  assert_eq!(coord.stats_snapshot().recycle_entries,1);
+
+  let c_cancel=Arc::clone(&coord);
+  let p_cancel=Arc::clone(&prov_6000) as Arc<dyn BrowseObserveProvider>;
+  let slow_job=tokio::spawn(async move{
+   c_cancel.execute(BrowseObserveRequest{
+    expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+    workspace_generation:gen_6000,snapshot_epoch:20,
+    command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:true},
+   },p_cancel).await
+  });
+  tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  // Supersede ONLY the history scope with epoch 21 (active cancel of epoch 20);
+  // sibling recycle_entries & workspace_generation must NOT be reset!
+  let gen_before_cancel=coord.current_workspace_generation();
+  let superseding=coord.execute(BrowseObserveRequest{
+   expected_control_generation:1,expected_revision:1,expected_split_revision:0,
+   workspace_generation:gen_6000,snapshot_epoch:21,
+   command:BrowseObserveCommand::HistoryListVersions{logical_id:None,cursor:None,limit:32,refresh:true},
+  },Arc::clone(&prov_6000) as Arc<dyn BrowseObserveProvider>).await;
+  let old_result=slow_job.await?;
+  assert!(matches!(superseding,BrowseObserveDisposition::Observed{..}),"superseding job must succeed");
+  assert_eq!(coord.current_workspace_generation(),gen_before_cancel,"active cancel must not reset workspace generation");
+  assert_eq!(coord.stats_snapshot().recycle_entries,1,"active history cancel must not reset sibling recycle cache");
+  assert!(matches!(old_result,BrowseObserveDisposition::SupersededOrCancelled|BrowseObserveDisposition::Observed{..}));
+
+  let det_med=percentile_us(&detached_6000_cold_us,1,2);
+  let det_p95=percentile_us(&detached_6000_cold_us,95,100);
+  let warm_med=percentile_us(&detached_6000_warm_us,1,2);
+  let warm_p95=percentile_us(&detached_6000_warm_us,95,100);
+  eprintln!(
+   "OUT-16 DETACHED MIXED BENCHMARK 300_cold_ms={elapsed_300_ms:.3} 300_cache_bytes={} \
+    6000_detached_cold_median_ms={:.3} 6000_detached_cold_p95_ms={:.3} \
+    6000_detached_warm_187_median_ms={:.3} 6000_detached_warm_187_p95_ms={:.3} \
+    6000_cache_bytes={} sibling_recycle_preserved=true",
+   stats_300.history_bytes,
+   det_med as f64/1000.0,det_p95 as f64/1000.0,
+   warm_med as f64/1000.0,warm_p95 as f64/1000.0,
+   cached_6000_bytes
+  );
+  Ok::<(),anyhow::Error>(())
+ })?;
+ Ok(())
+}

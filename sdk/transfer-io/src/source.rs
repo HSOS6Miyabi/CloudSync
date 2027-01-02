@@ -163,6 +163,19 @@ pub fn ordinary_generation_handle(file:&File)->Result<String>{
     if before!=after||usn!=after_usn{return Err(UploadSourceError::Changed)}
     Ok(generation_digest(&before,None,false,Some(usn)))
 }
+/// Combined strict metadata-only native identity + generation + logical length
+/// on an already-held ordinary synchronous handle. Performs the exact same
+/// before/after identity and USN readback stability proof as
+/// `ordinary_generation_handle` without redundant extra handle queries.
+pub fn ordinary_identity_and_generation_handle(file:&File)->Result<(String,String,u64)>{
+    let before=identity(file,false)?;
+    if before.links!=1||before.created==0||before.cloud_tag!=0{return Err(UploadSourceError::Changed)}
+    let usn=source_usn(file).ok_or_else(||UploadSourceError::Unknown("actual native generation USN unavailable".into()))?;
+    let after=identity(file,false)?;
+    let after_usn=source_usn(file).ok_or_else(||UploadSourceError::Unknown("actual native generation USN readback unavailable".into()))?;
+    if before!=after||usn!=after_usn{return Err(UploadSourceError::Changed)}
+    Ok((format_native_identity(&before),generation_digest(&before,None,false,Some(usn)),before.size))
+}
 /// Compact, handle-free witness for reopening a previously admitted source.
 /// Private native identity includes full file ID and volume, kind, length and
 /// timestamps. This alone is NOT a content proof; use verify_generation_content
