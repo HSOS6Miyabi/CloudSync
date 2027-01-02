@@ -3,6 +3,8 @@
 pub mod allocation_retry;
 pub mod transfer_intent;
 mod wps_legacy_artifact;
+#[cfg(unix)]
+mod unix_ro_vfs;
 pub use wps_legacy_artifact::{WpsLegacyArtifact,WpsLegacyArtifactAnchor,read_wps_legacy_artifact,observe_wps_legacy_artifact,wps_legacy_artifact_name};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
@@ -516,8 +518,10 @@ pub fn inspect_authority_readonly(dir:&Path)->Result<AuthoritySeal>{
 // Immutable SQLite is safe only for a checkpointed main file with no
 // sidecar evidence. This is a read-only preflight, not a substitute for the
 // caller repeating qualification while holding the real workspace owner lease.
+#[cfg(not(unix))]
 #[derive(Debug,PartialEq,Eq)]
 struct MainObservation{identity:String,length:u64,modified:std::time::SystemTime,header:[u8;100]}
+#[cfg(not(unix))]
 fn checkpointed_main(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<MainObservation>{
     for suffix in ["-wal","-shm","-journal"]{
         let mut name=path.as_os_str().to_os_string();name.push(suffix);
@@ -531,6 +535,7 @@ fn checkpointed_main(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<M
     ensure!(checked_open_scoped(path,false,scope)?.1==identity,"checkpointed state replaced");
     Ok(MainObservation{identity,length:m.len(),modified:m.modified()?,header})
 }
+#[cfg(not(unix))]
 fn immutable_uri(path:&Path)->Result<String>{
     let canon=path.canonicalize()?;
     let raw=canon.to_str().context("SQLite immutable path not Unicode")?;
@@ -552,6 +557,12 @@ pub fn inspect_qualified_authority<T>(dir:&Path,
 }
 pub fn inspect_qualified_authority_scoped<T>(dir:&Path,scope:Option<&LocalExcludedScope<'_>>,
     qualify:impl FnOnce(&Transaction<'_>,&AuthoritySeal)->Result<T>)->Result<(AuthoritySeal,T)>{
+    #[cfg(unix)]
+    {
+        return unix_ro_vfs::inspect_checkpointed_authority(dir, scope, qualify);
+    }
+    #[cfg(not(unix))]
+    {
     if let Some(sc)=scope{ensure!(sc.state_dir==dir,"scope root mismatch");}
     let directory_id=directory_identity_scoped(dir,scope)?;
     ensure!(authority_witness_present_scoped(dir,scope)?,"state authority witness absent");
@@ -585,27 +596,29 @@ pub fn inspect_qualified_authority_scoped<T>(dir:&Path,scope:Option<&LocalExclud
         &&checked_open_scoped(&dir.join(AUTHORITY_WITNESS),false,scope)?.1==seal.witness_id
         &&checkpointed_main(&path,scope)?==before,"state authority changed during read");
     Ok((seal,result))
+    }
 }
 /// Identity of a database file that may be in use. Unix drops every lock this
 /// process holds on a file as soon as any descriptor of it is closed, and
 /// SQLite relies on those locks. Read the name there instead of opening it.
+#[cfg(not(unix))]
 fn live_identity(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
-    #[cfg(not(unix))]{Ok(checked_open_scoped(path,false,scope)?.1)}
-    #[cfg(unix)]{
-        use std::os::unix::fs::MetadataExt;
-        ordinary(path,false,scope)?;
-        let m=fs::symlink_metadata(path)?;
-        ensure!(m.is_file()&&m.nlink()==1,"nonordinary state identity");
-        Ok(format!("unix:{}:{}",m.dev(),m.ino()))
-    }
+    Ok(checked_open_scoped(path,false,scope)?.1)
 }
 /// Noncreating checkpoint or live-state observation. Existing live WAL, in use
 /// or left by a process that was killed, requires *both* ordinary sidecars.
-/// Windows holds their names with short leases, Unix compares the identities
-/// before and after; no stale checkpoint, orphan sidecar, or unknown restart
-/// is accepted.
+/// Windows holds their names with short leases; Unix uses a pinned directory fd
+/// and non-creating read-only SQLite VFS (`unix_ro_vfs`) so disappearing
+/// sidecars never create `-wal`/`-shm` or trigger disk recovery. No stale
+/// checkpoint, orphan sidecar, or unknown restart is accepted.
 pub fn inspect_live_or_checkpointed_authority_scoped<T>(dir:&Path,scope:Option<&LocalExcludedScope<'_>>,
     qualify:impl FnOnce(&Transaction<'_>,&AuthoritySeal)->Result<T>)->Result<(AuthoritySeal,T)>{
+    #[cfg(unix)]
+    {
+        return unix_ro_vfs::inspect_live_or_checkpointed_authority(dir, scope, qualify);
+    }
+    #[cfg(not(unix))]
+    {
     let main=dir.join(DATABASE_FILE);let wal=dir.join("state.db-wal");let shm=dir.join("state.db-shm");
     ensure!(!present(&dir.join("state.db-journal"))?,"unexpected rollback journal; HOLD");
     let (have_wal,have_shm)=(present(&wal)?,present(&shm)?);
@@ -665,6 +678,7 @@ pub fn inspect_live_or_checkpointed_authority_scoped<T>(dir:&Path,scope:Option<&
         &&live_identity(&wal,scope)?==wal_id&&live_identity(&shm,scope)?==shm_id
         &&!present(&dir.join("state.db-journal"))?,"live state scope changed during snapshot");
     Ok((seal,result))
+    }
 }
 /// Initialize a named component schema exactly once in a short IMMEDIATE
 /// transaction. No component owns global user_version. Version mismatch or a
