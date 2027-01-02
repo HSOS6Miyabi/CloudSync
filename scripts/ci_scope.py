@@ -65,7 +65,7 @@ def select(files, hunks, full, moved=()):
             if not (part == "lib" and system in windows or part == "wps" and system == "macos-latest")]
     library = [{"os": system, "part": part} for system in windows for part in ("lib", "managed", "sync", "extra")]
     if large_file and windows:
-        library.append({"os": "windows-latest", "part": "large-file"})
+        library += [{"os": "windows-latest", "part": part} for part in ("large-file", "large-file-rclone")]
     return {
         "full": full,
         "code": code,

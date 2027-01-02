@@ -3,17 +3,17 @@
 # them, so the skip list and the exact runs cannot drift apart.
 #   -Core   lib (the unit tests), integration (every other target) or all, minus
 #           the tests that have their own exact run. On Windows lib leaves out
-#           the slow modules, which managed and sync run
+#           the slow modules, which managed, sync and extra run
 #   -Suite  the listed tests only, one process each or one for a Batch entry.
 #           Required coverage: a renamed, ignored or filtered-out test fails here
 #           instead of passing with zero tests run
-#   -Parts  checks on the built library that lib, managed and sync together run every
+#   -Parts  checks on the built library that lib and the slow parts together run every
 #           test that has no exact run, each of them once, and notes how many each
 #           part has to start. A module that moved to another crate fails here
 #   -List   prints the names that -Core skips, or that -Suite runs, and stops
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','managed','sync','integration')][string]$Core,
+    [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','managed','sync','extra','integration')][string]$Core,
     [Parameter(Mandatory, ParameterSetName = 'Suite')][string]$Suite,
     [Parameter(Mandatory, ParameterSetName = 'Parts')][switch]$Parts,
     # Without debug assertions and with the features of the shipping agent.
@@ -48,17 +48,25 @@ $active = @($table | Where-Object { $_.Platform -cin $platforms })
 # --workspace finds a test in whichever member its module or file lives.
 $options = @('test', '--locked', '--workspace')
 $skips = @($active | Where-Object { $_.Skip -ne $false -and $_.Tests } | ForEach-Object { $_.Tests })
-# Windows runs the slow modules of the library beside the rest of it. $least is the
-# smallest believable number of tests for each part.
+# Windows runs the slow modules of the library beside the rest of it. A part leaves out
+# what another one takes from its module. $least is the smallest believable number of
+# tests for each part.
 $slow = [ordered]@{
-    managed = @('local_managed_repository::', 'managed_local_profile::managed_preview_sync::')
+    managed = @('local_managed_repository::', 'managed_local_profile::managed_preview_sync::',
+        'managed_local_profile::managed_sync_tests::managed_selected_')
     sync = @('managed_local_profile::managed_sync_tests::')
+    extra = @('direct_s3_processor_route::runtime::')
 }
-$least = @{ lib = 1400; managed = 80; sync = 30; integration = 250; all = 1650 }
+$least = @{ lib = 1400; managed = 80; sync = 30; extra = 30; integration = 250; all = 1650 }
 function Get-CoreFilter([string]$Part) {
     $skips | ForEach-Object { '--skip'; $_ }
     if ($Part -ceq 'lib' -and $IsWindows) { $slow.Values | ForEach-Object { $_ } | ForEach-Object { '--skip'; $_ } }
-    if ($slow.Contains($Part)) { $slow[$Part] }
+    if (!$slow.Contains($Part)) { return }
+    $slow.Keys | Where-Object { $_ -cne $Part } | ForEach-Object { $slow[$_] } | ForEach-Object {
+        $taken = $_
+        if (@($slow[$Part] | Where-Object { $taken.StartsWith($_) }).Count) { '--skip'; $taken }
+    }
+    $slow[$Part]
 }
 # The names of the library tests that these filters leave, with their program.
 function Get-LibraryTest([string[]]$Filters) {
@@ -103,7 +111,7 @@ if ($Core) {
     # One failing binary must not hide the results of the others.
     $targets = @(switch ($Core) {
         'all' { '--all-targets' }
-        { $_ -cin 'lib', 'managed', 'sync' } { '--lib' }
+        { $_ -cin 'lib', 'managed', 'sync', 'extra' } { '--lib' }
         # --benches would select the library again. --test=* is one word because
         # PowerShell on Unix expands a separate * to file names.
         'integration' { '--bins', '--examples', '--test=*' }
