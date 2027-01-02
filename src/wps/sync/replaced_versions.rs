@@ -45,6 +45,18 @@ pub(super) enum OwnVersion {
     OnlyLocal { version: i64, copy: String },
 }
 
+/// Why replacing a file loses no uploaded version that only this computer
+/// has. Whoever settles a replacement must name one.
+#[derive(Clone, Copy)]
+pub(super) enum OldFile<'a> {
+    /// `own_version_at_stake` looked at this file and found nothing at stake.
+    Checked(&'a OwnVersion),
+    /// There is no complete local file that could be replaced.
+    NotOnDisk,
+    /// The caller keeps the local file itself as a conflict copy.
+    MovedAside,
+}
+
 /// One replaced version, for the listing.
 #[derive(Debug, Serialize)]
 pub struct ReplacedVersion {
@@ -102,7 +114,10 @@ impl WpsSync {
             None => base.fsha.clone(),
         };
         let found = self.history_has(base.group_id, base.remote_id, version, &stored)
-            .map_err(|error| error.context(OwnUploadKept { path: path.into() }))?;
+            .map_err(|error| {
+                let refused = error.downcast_ref::<wps365_sdk::client::ApiError>().map(|e| e.status).filter(|status| matches!(status, 401 | 403));
+                error.context(OwnUploadKept { path: path.into(), refused })
+            })?;
         Ok(if found { OwnVersion::InHistory { version } } else {
             OwnVersion::OnlyLocal { version, copy: retained_copy_path(path, &own.id)? }
         })

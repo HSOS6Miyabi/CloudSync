@@ -10,7 +10,7 @@
 - 变换时先以 `StreamingUploadPlan::prepare_replay` 完整校验逻辑输入、产生确定的 wire digest/长度与有界 proof 元数据，再以一次 consuming 第二遍流传输，无 plaintext/wire 文件副本。加密重演只有逐组压缩后明文字节证明相等才允许同 nonce 加密，变化即拒绝；不借 nonce 重新编码不同明文。direct 最终 chunk 前强制验证 EOF；block 窗口限定 64MiB，wire BLAKE3/完整 EOF 后才 merge/commit；提供者需要超出窗口的单段则 HOLD。Rapid hit 以已完整预飞证据及最终源资格为准。
 - `wps_upload_revision` 原 DDL 不变；新增 `wps_meta.upload_source_v2_<id>` 与短小独占 `wps-upload-source-v2/<id>.json` witness，先于可见提交；成功和明确未提交在事务完成后仅退休该实际归属、逐字节匹配的 v2 证据文件，错误保留。DB loss 时 pending witness 禁止盲目重建。新 `upload_wire_v2_<id>` 区分逻辑明文 digest 和实际 stored codec、size、SHA1、真正 remote file/version。新 baseline 仍引用元数据 revision，不伪装物理归档。
 - 旧物理归档仍被旧恢复路径保护。新 pending 要求实际 commit receipt、当前逻辑源精确内容、远端身份及 checksum 独立复验才结算；未知保留，不重放。纯明文缺 checksum 可用 SDK exact current version readback 直接流入 digest sink；变换或其它未知条件若缺资格则 HOLD。metadata-only 历史不冒充 legacy archive。
-- 本机上传后未再修改、云端又有更新版本时：下载前先查 WPS 历史中是否仍有本机上传的版本（版本号与存储 SHA-1）。有则正常替换；完整列表中确实没有、或服务端没有历史接口，则把本地旧文件同卷改名（不覆盖）为 `.cloudsync-retained` 下可见的冲突副本，再放入新版本；请求失败或列表不完整时本轮不替换、不下载，下轮重试，不影响其他文件。每次替换都有一条持久记录，可用 `wps-replaced` 查看；记录和旧版本都不会自动删除，中断后重启会完成或撤销。不产生第二份整文件副本。
+- 本机上传后未再修改、云端又有更新版本时：下载前先查 WPS 历史中是否仍有本机上传的版本（版本号与存储 SHA-1）。有则正常替换；完整列表中确实没有、或服务端没有历史接口，则把本地旧文件同卷改名（不覆盖）为 `.cloudsync-retained` 下可见的冲突副本，再放入新版本；请求失败或列表不完整时本轮不替换、不下载，下轮重试，不影响其他文件。每次替换都有一条持久记录，可用 `wps-replaced` 查看；记录和旧版本都不会自动删除，中断后重启会完成或撤销。上传后本机又修改过的，按普通冲突处理（修改内容成为冲突副本）；本机已删除的，只有云端更新的版本才会下载。不产生第二份整文件副本。
 - 显式 saved-seed 测试写入模式旧专用双落盘资格未迁移，当前新上传 fail-closed；已存在的历史下载/恢复不删、不改。Standalone 老 SDK 普通 path/held/memory 兼容入口亦已迁移；当前源级实现与实际整体验收分开，不能仅凭代码称通过。
 
 ## 其他实际可达路径（22:25 源级）

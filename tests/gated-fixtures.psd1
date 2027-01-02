@@ -240,7 +240,7 @@
             Name = 'wps-loopback'
             Platform = 'any'
             Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
-            Except = @('wps-hold', 'wps-large')
+            Except = @('wps-large')
             Least = 100
         }
         # Beside the other tests these outlive the session of the fixture.
@@ -260,30 +260,6 @@
             Platform = 'windows'
             Select = @('--test', 'native_archive_cache')
             Tests = @('real_two_output_qualification::native_cache_real_isolated_two_output_qualification')
-        }
-        # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
-        # holds instead of overwriting: docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md, line 13.
-        # Without the feature these tests belong to the core run.
-        @{
-            Name = 'wps-hold'
-            Platform = 'any'
-            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
-            Skip = $false
-            Expect = 'must be preserved by a qualified atomic conflict move'
-            Tests = @(
-                'owned_loopback_batch_offline_restart_and_changed_version_delete_preservation'
-            )
-        }
-        # The same hold in a test that exists only on Windows.
-        @{
-            Name = 'wps-hold'
-            Platform = 'windows'
-            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
-            Skip = $false
-            Expect = 'must be preserved by a qualified atomic conflict move'
-            Tests = @(
-                'owned_loopback_late_checksum_must_match_verified_upload_before_local_edit'
-            )
         }
         @{
             Name = 'retirement-volume'

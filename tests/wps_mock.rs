@@ -471,7 +471,7 @@ impl CommitRace {
 }
 /// How the server answers the question for older versions of a file.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum History { Complete, OnlyCurrent, NoEndpoint, Fails, Repeats }
+enum History { Complete, OnlyCurrent, NoEndpoint, Fails, Refused, Repeats }
 struct MockState {
     history: History,
     older: BTreeMap<i64, Vec<Node>>,
@@ -1408,6 +1408,7 @@ fn handle_histories(st: &mut MockState, req: &HttpRequest, id: i64) -> Result<Ht
     match st.history {
         History::NoEndpoint => return Ok(HttpResponse::json(404, json!({"result": "NotFound", "msg": "no such endpoint"}))),
         History::Fails => return Ok(HttpResponse::json(500, json!({"result": "InternalError", "msg": "try later"}))),
+        History::Refused => return Ok(HttpResponse::json(403, json!({"result": "PermissionDenied", "msg": "not allowed"}))),
         _ => {}
     }
     let mut versions = vec![node.clone()];
@@ -5114,26 +5115,21 @@ fn owned_loopback_late_checksum_must_match_verified_upload_before_local_edit() {
         h.write_local(path, b"modified");
         let mut reopened = h.open_upload();
         if changed {
-            // The original uploaded bytes exist in neither the modified
-            // local file nor the contrary remote revision. With metadata-only
-            // retention there is no payload to reconstruct. Preserve both
-            // current objects and allow an independent sibling to progress.
+            // The uploaded bytes exist in neither file, so an ordinary
+            // conflict loses nothing. Siblings are not affected.
             h.write_local("Root/healthy-sibling.bin",b"healthy sibling");
-            let e=reopened.sync(false).expect_err("missing original payload requires per-file HOLD");
-            assert!(format!("{e:#}").contains("Prior metadata-only upload must be preserved"));
-        } else { sync_ok(&h,&mut reopened); }
+        }
+        sync_ok(&h,&mut reopened);
         let tree = local_files(&h.root);
         let copies: Vec<_> = tree.iter()
             .filter(|(p, _)| p.starts_with("Root/late-sha (conflict copy "))
             .collect();
         if changed {
-            let commits=h.server.commits();assert_eq!(commits.len(),2);
-            assert_eq!(commits[0].id,id);assert_eq!(commits[1].name,"healthy-sibling.bin");
             assert_eq!(h.server.node(id).unwrap().content,b"contrary");
-            assert_eq!(h.read_local(path),b"modified");
+            assert_eq!(h.read_local(path),b"contrary");
             assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/healthy-sibling.bin").map(Vec::as_slice),Some(&b"healthy sibling"[..]));
-            assert!(copies.is_empty(),"no phantom or copied missing original");
-            assert!(!h.root.join(".cloudsync-retained").exists(),"HOLD must not create empty retained storage");
+            assert_eq!(copies.len(),1);assert_eq!(copies[0].1,b"modified","the edit is the copy");
+            assert!(!h.root.join(".cloudsync-retained").exists(),"no phantom of the missing original");
         } else {
             assert!(copies.is_empty(), "a late matching digest is not a remote edit");
             sync_ok(&h, &mut reopened);
@@ -7361,9 +7357,8 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
     expected_ids.insert("Root/batch/odd/small-01-renamed.bin".into(), renamed_id);
 
     // (c) Local offline deletion of small-02.bin WHILE remote small-02.bin advanced to fver+1:
-    //     Remote version change MUST prevent remote deletion, restore newer remote bytes,
-    //     and retain the prior uploaded history archive under `.cloudsync-retained/`.
-    let original_02 = expected.get("Root/batch/even/small-02.bin").cloned().unwrap();
+    //     Remote version change MUST prevent remote deletion and restore newer remote
+    //     bytes. The uploaded version was deleted here: there is nothing to keep.
     fs::remove_file(h.root.join("Root/batch/even/small-02.bin")).unwrap();
     let remote_newer_02 = b"remote fver+1 update must not be deleted by stale local removal\n".to_vec();
     let new_fver_02 = h.server.fixture_update(node_02.id, &remote_newer_02);
@@ -7402,9 +7397,7 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
             (k, v)
         })
         .collect();
-    assert_eq!(retained.len(), 1, "prior uploaded archive copy must be preserved under .cloudsync-retained");
-    assert!(retained[0].0.starts_with(".cloudsync-retained/Root/batch/even/small-02 (conflict copy upload "));
-    assert_eq!(retained[0].1, original_02);
+    assert!(retained.is_empty(), "no copy of a version that is not on this computer");
     assert_eq!(actual, expected);
     assert_eq!(h.server.delete_requests().len(), deletes_before, "changed remote fver must not issue remote delete");
     assert_eq!(h.server.node(node_02.id).unwrap().content, remote_newer_02);
@@ -7454,8 +7447,9 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
     let logical_index = || -> Vec<Vec<Vec<rusqlite::types::Value>>> {
         let db = rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        // Every pass records the time of its scan and the files too new for it.
         ["SELECT path,data FROM wps_base ORDER BY path",
-         "SELECT key,value FROM wps_meta ORDER BY key",
+         "SELECT key,value FROM wps_meta WHERE key NOT IN ('last_scan','scan_unproven') ORDER BY key",
          "SELECT id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver FROM wps_upload_revision ORDER BY id"]
             .iter().map(|sql| {
                 let mut query = db.prepare(sql).unwrap();
@@ -9426,7 +9420,7 @@ fn assert_kept_copy(h: &Harness, what: &str) {
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn an_unclear_history_keeps_the_own_upload_and_does_not_stop_others() {
-    for history in [History::Fails, History::Repeats] {
+    for history in [History::Fails, History::Refused, History::Repeats] {
         let h = Harness::empty();
         let mut sync = h.open_upload();
         let id = own_upload_then_newer(&h, &mut sync, history);
@@ -9439,6 +9433,7 @@ fn an_unclear_history_keeps_the_own_upload_and_does_not_stop_others() {
         for _ in 0..2 {
             let error = format!("{:#}", sync.sync(false).unwrap_err());
             assert!(error.contains("Root/shared.txt") && error.contains("the local file is kept"), "{history:?}: {error}");
+            assert_eq!(error.contains("WPS refuses access to the version history: HTTP 403"), history == History::Refused, "{error}");
         }
         assert_eq!(h.read_local("Root/shared.txt"), b"uploaded from here");
         assert_eq!(transfers(), before, "{history:?}: the newer version was transferred for nothing");
@@ -9473,6 +9468,53 @@ fn an_interrupted_replacement_of_an_own_upload_keeps_both_versions() {
         for _ in 0..2 { sync_ok(&h, &mut sync); }
         assert_kept_copy(&h, &format!("step {step}"));
         assert!(h.server.delete_requests().is_empty(), "step {step}");
+    }
+}
+
+/// Edited here and newer in the cloud: an ordinary conflict, whatever the
+/// history says. The uploaded version is no longer on this computer.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn an_edited_own_upload_becomes_an_ordinary_conflict() {
+    for history in [History::Complete, History::OnlyCurrent, History::Fails] {
+        let h = Harness::empty();
+        let mut sync = h.open_upload();
+        own_upload_then_newer(&h, &mut sync, history);
+        h.write_local("Root/shared.txt", b"edited here after the upload");
+        for _ in 0..2 { sync_ok(&h, &mut sync); }
+        assert_eq!(h.read_local("Root/shared.txt"), b"newer version from another client", "{history:?}");
+        let files = local_files(&h.root);
+        let copies: Vec<_> = files.iter().filter(|(name, _)| name.starts_with("Root/shared (conflict copy ")).collect();
+        assert_eq!(copies.len(), 1, "{history:?}: {:?}", files.keys());
+        assert_eq!(copies[0].1, b"edited here after the upload", "{history:?}");
+        assert_eq!(h.server.remote_tree(ROOT_ID, "Root").get(copies[0].0), Some(copies[0].1), "the copy is uploaded");
+        assert!(replaced(&h).is_empty(), "{history:?}");
+    }
+}
+
+/// Deleted here: a newer cloud version arrives, the deleted version does not
+/// come back.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn a_deleted_own_upload_returns_only_as_a_newer_version() {
+    for newer in [true, false] {
+        let h = Harness::empty();
+        let mut sync = h.open_upload();
+        h.write_local("Root/shared.txt", b"uploaded from here");
+        sync_ok(&h, &mut sync);
+        let id = baseline_rows(&h.state)["Root/shared.txt"]["remote_id"].as_i64().unwrap();
+        if newer { h.server.fixture_update(id, b"newer version from another client"); }
+        fs::remove_file(h.root.join("Root/shared.txt")).unwrap();
+        for _ in 0..2 { sync_ok(&h, &mut sync); }
+        let files = local_files(&h.root);
+        if newer {
+            assert_eq!(files.len(), 1, "{:?}", files.keys());
+            assert_eq!(files["Root/shared.txt"], b"newer version from another client");
+            assert!(h.server.delete_requests().is_empty());
+        } else {
+            assert!(files.is_empty(), "the deleted file came back: {:?}", files.keys());
+            assert!(h.server.node(id).is_none(), "the deletion did not reach the cloud");
+        }
     }
 }
 
