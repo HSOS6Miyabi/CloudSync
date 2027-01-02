@@ -321,6 +321,52 @@ impl ReferenceManifest{
         self.plan_generation(expected_generation,edit,&[])
     }
 }
+/// Bounded output of a single **replacement**, never a fresh singleton
+/// enrollment. Only the newly changed logical payload is encoded, and no
+/// old pack bytes are read or staged. The existing P6 publisher must bind
+/// this plan to the actual prior authenticated head before dispatch.
+pub(crate) struct PreparedReferenceReplacement{
+    stage:super::MemoryPack,
+    live:MemberReference,
+    next:ReferenceManifest,
+}
+impl PreparedReferenceReplacement{
+    pub(crate) fn stage(&self)->&super::MemoryPack{&self.stage}
+    pub(crate) fn live(&self)->&MemberReference{&self.live}
+    pub(crate) fn next(&self)->&ReferenceManifest{&self.next}
+    pub(crate) fn into_parts(self)->(super::MemoryPack,MemberReference,ReferenceManifest){(self.stage,self.live,self.next)}
+}
+impl ReferenceManifest{
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_current_replacement(&self,mode:PackedCurrentManagement,expected_generation:u64,
+        logical_id:&str,prior_revision:u64,relative:&str,prior_b3:&str,expected_new_b3:&str,policy_revision:u64,
+        desired:super::Format,encrypted:bool,key_version:Option<u32>,level:u32,target:usize,plain:&[u8],codec:&impl super::RecordCodec
+    )->Result<PreparedReferenceReplacement>{
+        self.validate()?;
+        ensure!(expected_generation==self.catalog().generation()&&policy_revision>0&&opaque_exact(expected_new_b3)&&expected_new_b3!=prior_b3&&!plain.is_empty()&&plain.len()<=super::MAX_RECORD&&super::PackBuilder::supports_target(Domain::Data,target),
+            "reference singleton replacement plan extent/revision/changed source differs");
+        let(prior,_)=self.catalog().select(logical_id,prior_revision,&self.manifest.packs)?;
+        ensure!(prior.class==ReferenceClass::Live&&prior.relative==relative&&prior.member.identity.plain_digest==prior_b3,
+            "reference singleton exact live predecessor differs");
+        let last=self.catalog().refs.iter().filter(|r|r.member.identity.logical_id==logical_id).map(|r|r.member.identity.logical_revision).max().context("reference logical revision absent")?;
+        ensure!(last==prior_revision,"reference singleton predecessor is not latest stable logical revision");
+        let revision=last.checked_add(1).context("reference logical revision exhausted")?;
+        // Preserve actual authenticated placement. The visible path and ID
+        // come from the verified predecessor, never derive either from a
+        // mutable path or the new content digest.
+        let encoded=super::prepare_scoped_at_level(logical_id.to_owned(),None,revision,policy_revision,
+            self.manifest.binding_id.clone(),prior.member.identity.directory_id.clone(),prior.member.placement.clone(),Domain::Data,
+            desired,encrypted,key_version,plain,codec,level)?;
+        let(mut packs,mut entries)=super::PackBuilder::build_owned_data_parts(target,vec![encoded],super::GroupMode::Directory,codec)?;
+        ensure!(packs.len()==1&&entries.len()==1,"reference replacement must produce exactly one new immutable member pack");
+        let stage=packs.pop().context("reference singleton stage absent")?;
+        let entry=entries.pop().context("reference singleton member absent")?;
+        ensure!(entry.identity.logical_id==logical_id&&entry.identity.logical_revision==revision&&entry.identity.plain_digest==expected_new_b3&&entry.identity.plain_len==plain.len() as u64&&entry.pack_id==stage.info().id&&!self.manifest.packs.contains_key(&entry.pack_id),"reference singleton actual new payload differs");
+        let live=MemberReference{relative:prior.relative.clone(),member:entry,class:ReferenceClass::Live};
+        let next=self.plan_current_replace(mode,expected_generation,logical_id,prior_revision,&live,stage.info())?;
+        Ok(PreparedReferenceReplacement{stage,live,next})
+    }
+}
 pub enum ReferenceEdit<'a>{
     PutNew{new_live:&'a MemberReference},
     /// Policy chooses capture only when history is actually supported in the
@@ -506,6 +552,48 @@ mod tests{
     let purged=deleted.plan_generation(2,ReferenceEdit::PurgeCsOwnedGroup{id:&id,group_id:&group},&[])?;
     assert!(purged.manifest().packs.is_empty());assert!(purged.catalog().claimed_logical_ids().contains(&id));
     assert!(combined.plan_generation(1,ReferenceEdit::RecycleCsOwnedCurrent{id:&id,revision:2,group_id:&group},std::slice::from_ref(&new)).is_err());
+    Ok(())
+ }
+ #[test]
+ fn singleton_replacement_encodes_only_new_member_and_preserves_old_pack_refs()->Result<()>{
+    use crate::immutable_pack::{PackBuilder,GroupMode,TestCodec,prepare_scoped_at_level,decode_data_record_with_range_digest};
+    let codec=TestCodec::new(true)?;
+    let id=ident("stable existing");let sibling=ident("stable sibling");
+    let binding=ident("binding");let directory=ident("directory");let placement=Placement{parent_id:ident("parent"),temperature:1};
+    let old_bytes=b"old payload";let sibling_bytes=b"unchanged sibling";
+    let old=prepare_scoped_at_level(id.clone(),None,1,1,binding.clone(),directory.clone(),placement.clone(),Domain::Data,Format::Raw,false,None,old_bytes,&codec,6)?;
+    let other=prepare_scoped_at_level(sibling.clone(),None,1,1,binding.clone(),directory.clone(),placement,Domain::Data,Format::Raw,false,None,sibling_bytes,&codec,6)?;
+    let(old_packs,entries)=PackBuilder::build_owned_data_parts(8*1024*1024,vec![old,other],GroupMode::Directory,&codec)?;
+    assert_eq!(old_packs.len(),1);assert_eq!(entries.len(),2);
+    let old_pack=&old_packs[0];let old_id=old_pack.info().id.clone();
+    let refs:Vec<_>=entries.iter().map(|e|MemberReference{relative:if e.identity.logical_id==id{"dir/edited"}else{"dir/sibling"}.into(),member:e.clone(),class:ReferenceClass::Live}).collect();
+    let manifest=Manifest{generation:1,binding_id:binding.clone(),entries:entries.into_iter().map(|e|(record_key(&e.identity.logical_id,Domain::Data),e)).collect(),packs:BTreeMap::from([(old_id.clone(),old_pack.info().clone())]),tombstones:BTreeMap::new()};
+    let catalog=PackReferenceCatalog::from_complete_observation(binding,1,1,refs,BTreeSet::from([id.clone(),sibling.clone()]),&manifest.packs,true)?;
+    let original=ReferenceManifest::new(manifest,catalog)?;
+    let newer=b"changed singleton";
+    let next_b3=blake3::hash(newer).to_hex().to_string();let old_b3=blake3::hash(old_bytes).to_hex().to_string();
+    let owned=PackedCurrentManagement::Owned{capture_history:true,recycle:true};
+    let prepared=original.prepare_current_replacement(owned,1,&id,1,"dir/edited",&old_b3,&next_b3,1,Format::Raw,false,None,6,8*1024*1024,newer,&codec)?;
+    assert_eq!(prepared.live().member.identity.logical_id,id);assert_eq!(prepared.live().member.identity.logical_revision,2);
+    assert_ne!(prepared.stage().info().id,old_id);
+    assert_eq!(prepared.stage().parts().len(),3,"one new record plus sealed footer/trailer");
+    let entry=&prepared.live().member;let stored=&prepared.stage().parts()[0];
+    let actual_range_b3=blake3::hash(stored).to_hex().to_string();
+    assert_eq!(actual_range_b3,entry.stored_digest);
+    assert_eq!(decode_data_record_with_range_digest(entry,prepared.stage().info(),stored,&actual_range_b3,&codec)?.as_slice(),newer);
+    let physical_b3=|stage:&crate::immutable_pack::MemoryPack|{let mut h=blake3::Hasher::new();for part in stage.parts(){h.update(part);}h.finalize().to_hex().to_string()};
+    assert_eq!(physical_b3(prepared.stage()),prepared.stage().info().id);
+    assert_eq!(physical_b3(old_pack),old_id,"original shared immutable Pack payload still exact");
+    assert_eq!(prepared.next().manifest().packs.get(&old_id),Some(old_pack.info()));
+    let(old_ref,_)=prepared.next().catalog().select(&id,1,&prepared.next().manifest().packs)?;
+    assert_eq!(old_ref.class,ReferenceClass::History);assert_eq!(old_ref.member,original.catalog().select(&id,1,&original.manifest().packs)?.0.member);
+    assert_eq!(prepared.next().catalog().select(&sibling,1,&prepared.next().manifest().packs)?.0,original.catalog().select(&sibling,1,&original.manifest().packs)?.0);
+    let native=original.prepare_current_replacement(PackedCurrentManagement::NativeUnlist,1,&id,1,"dir/edited",&old_b3,&next_b3,1,Format::Raw,false,None,6,8*1024*1024,newer,&codec)?;
+    assert!(native.next().catalog().select(&id,1,&native.next().manifest().packs).is_err());
+    assert_eq!(native.next().manifest().packs.get(&old_id),Some(old_pack.info()),"sibling still pins old pack");
+    assert!(original.prepare_current_replacement(owned,1,&id,2,"dir/edited",&old_b3,&next_b3,1,Format::Raw,false,None,6,8*1024*1024,newer,&codec).is_err());
+    assert!(original.prepare_current_replacement(owned,1,&id,1,"dir/wrong",&old_b3,&next_b3,1,Format::Raw,false,None,6,8*1024*1024,newer,&codec).is_err());
+    assert!(original.prepare_current_replacement(owned,1,&id,1,"dir/edited",&old_b3,&old_b3,1,Format::Raw,false,None,6,8*1024*1024,newer,&codec).is_err());
     Ok(())
  }
  #[test]
