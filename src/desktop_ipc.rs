@@ -862,6 +862,10 @@ struct DesktopBrowseObserve{
     refresh:bool,
     #[serde(default)]
     history_metadata_binding:Option<String>,
+    #[serde(default)]
+    recycle_metadata_binding:Option<String>,
+    #[serde(default)]
+    recycle_origin_label:Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1004,12 +1008,17 @@ fn owner_browse_request(req:&ProcessorPolicyRequest,action:&str)->Result<crate::
         "history-list-versions"=>{
             let metadata=flags.history_metadata_binding.as_deref().context("ordinary archive metadata binding required")?;
             ensure!(crate::model::valid_hash(metadata)&&metadata.bytes().any(|b|b!=b'0'),"invalid archive metadata binding");
-            ensure!(req.history_refresh.is_none_or(|flag|flag==flags.refresh)&&req.recycle_refresh.is_none()&&
+            ensure!(flags.recycle_metadata_binding.is_none()&&flags.recycle_origin_label.is_none()&&
+                req.history_refresh.is_none_or(|flag|flag==flags.refresh)&&req.recycle_refresh.is_none()&&
                 req.recycle_origin.is_none()&&req.recycle_cursor.is_none()&&req.recycle_page_limit.is_none(),"mixed or conflicting history browse request");
             Command::HistoryListVersions{logical_id:req.history_logical_id.clone(),cursor:req.history_cursor.clone(),
                 limit:req.history_page_limit.context("history page limit required")?,refresh:flags.refresh}
         }
         "recycle-observe"|"recycle-list"=>{
+            let binding=flags.recycle_metadata_binding.as_deref().context("actual recycle browse metadata binding required")?;
+            let origin_label=flags.recycle_origin_label.as_deref().context("actual recycle browse origin required")?;
+            ensure!(crate::model::valid_hash(binding)&&binding.bytes().any(|b|b!=b'0')&&
+                matches!(origin_label,"managed"|"native"|"unselected"),"invalid recycle metadata binding or origin");
             ensure!(flags.history_metadata_binding.is_none()&&req.history_refresh.is_none()&&
                 req.recycle_refresh.is_none_or(|flag|flag==flags.refresh)&&req.history_logical_id.is_none()&&
                 req.history_cursor.is_none()&&req.history_page_limit.is_none(),"mixed or conflicting recycle browse request");
@@ -1017,8 +1026,10 @@ fn owner_browse_request(req:&ProcessorPolicyRequest,action:&str)->Result<crate::
                 ensure!(req.recycle_origin.is_none()&&req.recycle_cursor.is_none()&&req.recycle_page_limit.is_none(),"recycle status cannot name a page");
                 Command::RecycleObserve{refresh:flags.refresh}
             }else{
-                Command::RecycleList{origin:req.recycle_origin.context("explicit recycle origin required")?,
-                    cursor:req.recycle_cursor.clone(),limit:req.recycle_page_limit.context("recycle page limit required")?,refresh:flags.refresh}
+                let origin=req.recycle_origin.context("explicit recycle origin required")?;
+                ensure!(origin_label==crate::owner_control_ipc::recycle_origin_label(origin),"recycle browse origin differs from qualified inventory");
+                Command::RecycleList{origin,cursor:req.recycle_cursor.clone(),
+                    limit:req.recycle_page_limit.context("recycle page limit required")?,refresh:flags.refresh}
             }
         }
         _=>bail!("only read-only ordinary history and recycle browse requests accepted"),
@@ -1051,6 +1062,12 @@ fn bind_owner_browse_snapshot(snapshot:&mut serde_json::Value,request:&crate::ow
             snapshot.get("ordinary_history_metadata_supported").and_then(serde_json::Value::as_bool)==Some(true)&&
             !snapshot.contains_key("reference_inventory_origin"),"ordinary history owner metadata binding differs");
     }
+    if let Some(ref binding)=flags.recycle_metadata_binding{
+        ensure!(snapshot.get("recycle_browse_binding").and_then(serde_json::Value::as_str)==Some(binding.as_str())&&
+            snapshot.get("recycle_browse_origin").and_then(serde_json::Value::as_str)==flags.recycle_origin_label.as_deref()&&
+            snapshot.get("recycle_browse_readonly").and_then(serde_json::Value::as_bool)==Some(true)&&
+            !snapshot.contains_key("reference_inventory_origin"),"recycle owner metadata binding or origin differs");
+    }
     ensure!(snapshot.get("browse_workspace_generation").is_none_or(|v|v.as_u64()==Some(request.workspace_generation)),"owner browse workspace generation differs");
     snapshot.insert("browse_workspace_generation".into(),request.workspace_generation.into());
     Ok(())
@@ -1058,6 +1075,12 @@ fn bind_owner_browse_snapshot(snapshot:&mut serde_json::Value,request:&crate::ow
 
 #[cfg(windows)]
 fn dispatch_owner_browse(req:&ProcessorPolicyRequest,action:&str)->Response{
+    let runtime=match cloudsync_transfer_io::runtime(){Ok(r)=>r,Err(_)=>return error(STATUS_ERROR,"owner browse runtime unavailable")};
+    cloudsync_transfer_io::wait_on(runtime,dispatch_owner_browse_async(req,action))
+}
+
+#[cfg(windows)]
+async fn dispatch_owner_browse_async(req:&ProcessorPolicyRequest,action:&str)->Response{
     use crate::owner_control_ipc::{self as ipc,BrowseObserveClientOutcome as Outcome,BrowseObserveDisposition as Disposition};
     let request=match owner_browse_request(req,action){
         Ok(request)=>request,
@@ -1068,7 +1091,7 @@ fn dispatch_owner_browse(req:&ProcessorPolicyRequest,action:&str)->Response{
         Ok(observation)=>observation,
         Err(_)=>return error(STATUS_ERROR,"verified live browse owner unavailable"),
     };
-    match ipc::call_browse_observe(&observation,request.clone(),None){
+    match ipc::call_browse_observe_async(&observation,request.clone(),None).await{
         Ok(Outcome::Reply(Disposition::Observed{mut snapshot}))=>{
             if bind_owner_browse_snapshot(&mut snapshot,&request,flags).is_err(){
                 return error(STATUS_ERROR,"owner browse observation scope or epoch changed");
@@ -1085,11 +1108,9 @@ fn dispatch_owner_browse(req:&ProcessorPolicyRequest,action:&str)->Response{
     }
 }
 
-fn dispatch_processor_policy(payload: &[u8]) -> Response {
-    let req: ProcessorPolicyRequest = match serde_json::from_slice(payload) {
-        Ok(r) => r,
-        Err(e) => return error(STATUS_BAD_REQUEST, format!("invalid processor-policy JSON request: {e}")),
-    };
+fn parse_processor_policy_request(payload:&[u8])->std::result::Result<ProcessorPolicyRequest,Response>{
+    let req:ProcessorPolicyRequest=serde_json::from_slice(payload)
+        .map_err(|e|error(STATUS_BAD_REQUEST,format!("invalid processor-policy JSON request: {e}")))?;
     if let Err(e) = (|| -> Result<()> {
         ensure!(!req.root.trim().is_empty(), "processor-policy root is empty");
         ensure!(!req.state.trim().is_empty(), "processor-policy state is empty");
@@ -1106,9 +1127,14 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         }
         Ok(())
     })() {
-        return error(STATUS_BAD_REQUEST, format!("{e:#}"));
+        return Err(error(STATUS_BAD_REQUEST, format!("{e:#}")));
     }
-
+    Ok(req)
+}
+fn dispatch_processor_policy(payload:&[u8])->Response{
+    match parse_processor_policy_request(payload){Ok(req)=>dispatch_processor_policy_request(req),Err(response)=>response}
+}
+fn dispatch_processor_policy_request(req:ProcessorPolicyRequest)->Response{
     #[cfg(not(windows))]
     {
         let _ = req;
@@ -2007,16 +2033,32 @@ async fn serve_connection(
             conn.flush().await.context("flush private IPC response")?;
             continue;
         }
-        let job = move || dispatch(op, payload.as_slice());
-        // Status reads no shared index. Suspend loopback probes on the
-        // bounded visitor pool without holding the service's SQLite slot.
-        let task = if op == OP_MOUNT_STATUS {
-            crate::transfer::dispatch::spawn(job)
-        } else {
-            crate::transfer::dispatch::indexed(job)
+        let response=if op==OP_PROCESSOR_POLICY{
+            match parse_processor_policy_request(payload.as_slice()){
+                Err(response)=>response,
+                Ok(req) if req.browse_observe.is_some()=>{
+                    // A typed request has exactly one fresh owner proof and
+                    // one async owner pipe. No indexed visitor slot is held
+                    // for the long sweep; closing this GUI handle drops the
+                    // owner pipe and cancels only that observation.
+                    let action=req.action.trim().to_ascii_lowercase();
+                    let mut disconnect=[0u8;1];
+                    tokio::select!{
+                        response=dispatch_owner_browse_async(&req,&action)=>response,
+                        _=conn.read(&mut disconnect)=>return Ok(false),
+                        _=shutdown_notify.notified()=>return Ok(true),
+                    }
+                }
+                Ok(req)=>crate::transfer::dispatch::indexed(move||dispatch_processor_policy_request(req)).await
+                    .unwrap_or_else(|e|error(STATUS_ERROR,format!("IPC worker task failed: {e}"))),
+            }
+        }else{
+            let job=move||dispatch(op,payload.as_slice());
+            // Preserve the existing fast/ordinary/mutation routing.
+            let task=if op==OP_MOUNT_STATUS{crate::transfer::dispatch::spawn(job)}
+                else{crate::transfer::dispatch::indexed(job)};
+            task.await.unwrap_or_else(|e|error(STATUS_ERROR,format!("IPC worker task failed: {e}")))
         };
-        let response = task.await
-            .unwrap_or_else(|e| error(STATUS_ERROR, format!("IPC worker task failed: {e}")));
         let frame = encode_response_frame(op, &response)?;
         conn.write_all(&frame).await.context("write IPC response")?;
         conn.flush().await.context("flush IPC response")?;
@@ -2538,10 +2580,18 @@ mod tests {
         let recycle=json!({"action":"recycle-list","root":"C:/isolated/root","state":"C:/isolated/state",
             "expected_control_generation":3,"expected_revision":4,"expected_split_revision":5,
             "recycle_origin":"managed","recycle_page_limit":32,
-            "browse_observe":{"workspace_generation":1,"snapshot_epoch":11,"refresh":false}});
+            "browse_observe":{"workspace_generation":1,"snapshot_epoch":11,"refresh":false,
+                "recycle_metadata_binding":"cd".repeat(32),"recycle_origin_label":"managed"}});
         let req=parse(&recycle);
-        assert!(matches!(owner_browse_request(&req,&req.action).unwrap().command,
-            crate::owner_control_ipc::BrowseObserveCommand::RecycleList{..}));
+        let parsed=owner_browse_request(&req,&req.action).unwrap();
+        assert!(matches!(&parsed.command,crate::owner_control_ipc::BrowseObserveCommand::RecycleList{..}));
+        let mut recycle_snapshot=json!({"expected_control_generation":3,"expected_revision":4,"expected_split_revision":5,
+            "snapshot_epoch":11,"recycle_browse_binding":"cd".repeat(32),"recycle_browse_origin":"managed","recycle_browse_readonly":true});
+        bind_owner_browse_snapshot(&mut recycle_snapshot,&parsed,req.browse_observe.as_ref().unwrap()).unwrap();
+        recycle_snapshot["recycle_browse_origin"]=json!("native");
+        assert!(bind_owner_browse_snapshot(&mut recycle_snapshot,&parsed,req.browse_observe.as_ref().unwrap()).is_err());
+        let mut mismatch=recycle.clone();mismatch["browse_observe"]["recycle_origin_label"]=json!("native");
+        let req=parse(&mismatch);assert!(owner_browse_request(&req,&req.action).is_err());
     }
 
     #[cfg(windows)]

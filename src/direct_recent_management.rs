@@ -41,6 +41,7 @@
    // older archived target directory must remain exact durable owned.
    let archive=cloudsync_base::remote_history::archive_path(p,now)?;
    let tail=archive.strip_prefix(".cloudsync-history/").context("recent archive scope")?;
+   direct.invalidate_owner_browse_cache();
    let mut prefix=String::new();
    if let Some((dirs,_))=tail.rsplit_once('/'){
     for part in dirs.split('/'){
@@ -84,6 +85,7 @@
 impl DirectManagementPass{
  pub(super) fn recover_recent_projections(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock)->Result<()>{
   for p in self.journal.pending_reactivation_projection_paths(256)?{
+   direct.invalidate_owner_browse_cache();
    writer.verify()?;direct.w.verify()?;
    let ticket=self.journal.confirmed_reactivation_projection(&p)?.context("confirmed recent projection absent")?;
    let publication=ticket.publication();

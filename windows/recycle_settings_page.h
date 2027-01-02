@@ -14,6 +14,8 @@ struct RecyclePageControls{
     std::optional<uint64_t> snapshotAsOfUnixMs,snapshotEpoch,snapshotTtlMs;
     uint64_t highestSnapshotEpoch=0;
     std::optional<uint64_t> browseWorkspaceGeneration;
+    std::optional<browse_observe_ui::RecycleIdentity> browseIdentity;
+    bool browseNeedsRequalification=false;
     recycle_settings_ui::Binding browseBinding;
     bool snapshotCached=false,snapshotHit=false,snapshotTruncated=false;
     std::wstring snapshotDegradedReason;
@@ -102,7 +104,7 @@ void recycle_page_update_snapshot_meta(std::optional<uint64_t> asOfUnixMs,std::o
 void recycle_page_workspace_changed(){
     recycle_page_cancel_inflight();
     recyclePage.highestSnapshotEpoch=0;
-    recyclePage.browseWorkspaceGeneration.reset();recyclePage.browseBinding={};
+    recyclePage.browseWorkspaceGeneration.reset();recyclePage.browseIdentity.reset();recyclePage.browseNeedsRequalification=false;recyclePage.browseBinding={};
     recyclePage.retentionBinding={};recyclePage.seedBinding={};recyclePage.qualificationBinding={};
     recyclePage.qualificationSupported=false;recyclePage.qualificationUnknown=false;
     recyclePage.qualificationReceipt.reset();
@@ -319,6 +321,8 @@ winrt::fire_and_forget recycle_page_observe(bool explicitRefresh=false){
     const auto boundRoot=activeRoot.wstring(),boundState=activeState.wstring(),boundStorage=activeProcessorConfig;
     const auto previousBrowseBinding=recyclePage.browseBinding;
     const auto previousBrowseGeneration=recyclePage.browseWorkspaceGeneration;
+    const auto previousBrowseIdentity=recyclePage.browseIdentity;
+    const bool requalify=explicitRefresh&&recyclePage.browseNeedsRequalification;
     const auto priorSnapshotEpoch=recyclePage.highestSnapshotEpoch;
     recyclePage.busy=true;recycle_page_update_snapshot_meta({},{},false,{},false,false,{});recycle_page_update_access();
     const bool previouslyReported=reference_inventory_ui::reported(recyclePage.referenceSummary);
@@ -326,6 +330,8 @@ winrt::fire_and_forget recycle_page_observe(bool explicitRefresh=false){
     recycle_page_reference_inventory(reference);
     Snapshot decoded;Binding qualifiedBinding,seedBinding,retentionBinding,referenceBinding,browseBinding;bool qualifiedSupported=false;
     std::optional<uint64_t> browseGeneration;
+    std::optional<browse_observe_ui::RecycleIdentity> browseIdentity;
+    bool attemptedTyped=false;
     std::optional<uint64_t> asOfUnixMs,snapshotEpoch,snapshotTtlMs;bool snapshotCached=false,snapshotHit=false,snapshotTruncated=false;std::wstring snapshotDegradedReason;
     co_await winrt::resume_background();
     if(cancelToken->load(std::memory_order_acquire))co_return;
@@ -350,7 +356,8 @@ winrt::fire_and_forget recycle_page_observe(bool explicitRefresh=false){
         auto get=[&](J const& j){
             if(cancelToken->load(std::memory_order_acquire))throw std::runtime_error("owner observation cancelled");
             std::string response;std::wstring error;
-            if(!desktop_ipc::processor_policy_json(to_string(j.Stringify()),response,error,60000)||response.empty())
+            if(!desktop_ipc::processor_policy_json(to_string(j.Stringify()),response,error,
+                j.HasKey(L"browse_observe")?150000:60000,j.HasKey(L"browse_observe")?cancelToken.get():nullptr)||response.empty())
                 throw std::runtime_error("owner observation held");
             if(cancelToken->load(std::memory_order_acquire))throw std::runtime_error("owner observation cancelled");
             return J::Parse(to_hstring(response));
@@ -366,11 +373,12 @@ winrt::fire_and_forget recycle_page_observe(bool explicitRefresh=false){
         // A prior actual owner response must have advertised the asynchronous
         // endpoint for this exact current binding. Never synthesize a generation
         // from a local UI counter or fall back after explicit async dispatch.
-        const bool typedBrowse=previousBrowseGeneration&&previousBrowseBinding==observed;
+        const bool typedBrowse=!requalify&&previousBrowseGeneration&&previousBrowseIdentity&&previousBrowseBinding==observed;
+        attemptedTyped=typedBrowse;
         uint64_t requestedEpoch=0;
         if(typedBrowse){
             requestedEpoch=explicitRefresh||!priorSnapshotEpoch?browse_observe_ui::next_epoch(priorSnapshotEpoch):priorSnapshotEpoch;
-            browse_observe_ui::attach(query,*previousBrowseGeneration,requestedEpoch,explicitRefresh);
+            browse_observe_ui::attach(query,*previousBrowseGeneration,requestedEpoch,explicitRefresh,{},previousBrowseIdentity);
         }else if(explicitRefresh){
             query.Insert(L"refresh",V::CreateBooleanValue(true));
             query.Insert(L"recycle_refresh",V::CreateBooleanValue(true));
@@ -379,7 +387,10 @@ winrt::fire_and_forget recycle_page_observe(bool explicitRefresh=false){
         if(typedBrowse&&!browse_observe_ui::matches(result,*previousBrowseGeneration,requestedEpoch))
             throw std::runtime_error("owner browse generation or epoch changed");
         browseGeneration=browse_observe_ui::owner_generation(result);
-        if(browseGeneration)browseBinding=observed;
+        browseIdentity=browse_observe_ui::recycle_identity(result);
+        if(typedBrowse&&browseIdentity!=previousBrowseIdentity)
+            throw std::runtime_error("owner recycle browse metadata binding changed");
+        if(browseGeneration&&browseIdentity)browseBinding=observed;
         if(integer(result,L"expected_control_generation")!=cg||integer(result,L"expected_revision")!=rev||
            integer(result,L"expected_split_revision")!=split)throw std::runtime_error("owner observation revision changed");
         asOfUnixMs=integer(result,L"as_of_unix_ms");
@@ -460,15 +471,20 @@ winrt::fire_and_forget recycle_page_observe(bool explicitRefresh=false){
     recyclePage.busy=false;
     if(!child||activeRoot.wstring()!=boundRoot||activeState.wstring()!=boundState||activeProcessorConfig!=boundStorage){
         recyclePage.highestSnapshotEpoch=0;
-        recyclePage.browseWorkspaceGeneration.reset();recyclePage.browseBinding={};
+        recyclePage.browseWorkspaceGeneration.reset();recyclePage.browseIdentity.reset();recyclePage.browseNeedsRequalification=false;recyclePage.browseBinding={};
         recyclePage.retentionBinding={};recyclePage.seedBinding={};recyclePage.qualificationBinding={};recyclePage.qualificationSupported=false;recyclePage.qualificationReceipt.reset();
         recycle_page_update_snapshot_meta({},{},false,{},false,false,{});
         recycle_page_load({});co_return;
     }
+    if(decoded.observed&&browseGeneration!=recyclePage.browseWorkspaceGeneration)recyclePage.highestSnapshotEpoch=0;
     if(decoded.observed&&snapshotEpoch&&*snapshotEpoch>recyclePage.highestSnapshotEpoch)recyclePage.highestSnapshotEpoch=*snapshotEpoch;
-    // On async HOLD keep its qualification for this binding so another
-    // refresh cannot silently downgrade to a synchronous census.
-    if(decoded.observed){recyclePage.browseWorkspaceGeneration=browseGeneration;recyclePage.browseBinding=browseBinding;}
+    // A held asynchronous request never falls back in that operation. The
+    // next explicit user refresh may re-observe lightweight owner CAPABILITY
+    // (not a synchronous inventory census) to acquire the new qualification.
+    if(decoded.observed){
+        recyclePage.browseWorkspaceGeneration=browseGeneration;recyclePage.browseIdentity=browseIdentity;
+        recyclePage.browseBinding=browseBinding;recyclePage.browseNeedsRequalification=false;
+    }else if(attemptedTyped)recyclePage.browseNeedsRequalification=true;
     recyclePage.qualificationSupported=qualifiedSupported;recyclePage.qualificationBinding=qualifiedBinding;recyclePage.seedBinding=seedBinding;recyclePage.retentionBinding=retentionBinding;
     if(recyclePage.qualificationReceipt&&!recyclePage.qualificationReceipt->matches(qualifiedBinding,recyclePage.qualificationReceipt->purpose,GetTickCount64()))recyclePage.qualificationReceipt.reset();
     // A fresh successful owner observation is required after an unknown
@@ -478,6 +494,8 @@ winrt::fire_and_forget recycle_page_observe(bool explicitRefresh=false){
         decoded.observed&&snapshotTruncated,decoded.observed?snapshotDegradedReason:std::wstring{},
         decoded.observed&&snapshotCached,decoded.observed&&snapshotHit,decoded.observed?snapshotTtlMs:std::nullopt);
     recycle_page_load(decoded,reference,decoded.observed?referenceBinding:reference_page_ui::Binding{});
+    if(!decoded.observed&&recyclePage.browseNeedsRequalification)
+        recyclePage.status.Text(hstring(ui::chinese()?L"异步回收站状态未确认；再次点击刷新可重新核验 Owner 能力，不读取完整清单。":L"Asynchronous recycle status unconfirmed. Refresh again to requalify the owner capability without a full inventory read."));
     if(recyclePage.qualificationReceipt&&(decoded.effectiveEnabled!=true||decoded.selectedStrategy!=Strategy::MoveToOwnedTrash))
         recyclePage.status.Text(hstring(ui::chinese()?L"合成能力验证通过；CloudSync 自有回收站尚未启用。实际启用仍需独立合资格策略预览。":L"Synthetic capability verified; CloudSync-owned recycle not enabled. Activation still requires a separate qualified policy preview."));
 }

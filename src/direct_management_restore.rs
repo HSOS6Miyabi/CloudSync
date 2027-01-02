@@ -69,6 +69,7 @@
   }
   pub(super) fn recover_local_restore_projections(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock)->Result<()>{
    for p in self.journal.pending_local_restore_paths(256)?{
+    direct.invalidate_owner_browse_cache();
     let ticket=self.journal.confirmed_local_restore(&p)?.context("local restore projection absent")?;
     self.project_direct_restore(direct,writer,ticket)?;
    }

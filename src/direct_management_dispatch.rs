@@ -64,6 +64,7 @@
    let op=uuid::Uuid::new_v4().simple().to_string();
    let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
    let transport=transport.with_current(current)?;
+   self.invalidate_owner_browse_cache();
    // Root/parent creation uses shared owned create-only ledger before arm.
    let archive=cloudsync_base::remote_history::archive_path(p,now)?;
    let tail=archive.strip_prefix(".cloudsync-history/").context("archive path scope")?;
@@ -130,6 +131,7 @@
    let op=uuid::Uuid::new_v4().simple().to_string();
    let plan=inventory.plan_current_delete_group(v.clone(),GroupDeleteKind::Recycle)?;
    let adapter=adapter.with_current(current.clone())?;
+   self.invalidate_owner_browse_cache();
    adapter.prepare_group_leaf_parents(journal,&plan,&op,cap)?;
    writer.verify()?;self.w.verify()?;current.recheck(&self.store)?;
    let absent=self.observe_actual_missing(p)?.context("local path reappeared before remote dispatch")?;
@@ -301,6 +303,57 @@ impl Direct{
     crate::owner_control_ipc::ordinary_history_metadata_subject(ctx.active.scope(),ctx.active.owner(),root,route.stamp())
    })
   }
+  fn history_browse_context_in(ctx:&DirectManagementReadContext,workspace:[u8;32])->Result<crate::owner_control_ipc::HistoryObserveContext>{
+   let root=ctx.active.history_root().context("actual readonly history root absent")?;
+   let route=ctx.active.history.as_ref().context("actual readonly history route absent")?;
+   let _=route.history()?;
+   Ok(crate::owner_control_ipc::HistoryObserveContext{owner:ctx.active.owner(),workspace,scope:ctx.active.scope(),revisions:ctx.revisions,
+    metadata_subject:crate::owner_control_ipc::ordinary_history_metadata_subject(ctx.active.scope(),ctx.active.owner(),root,route.stamp())?,as_of_unix_ms:now_ms()?})
+  }
+  pub(super) fn history_browse_context(&self,command:&crate::owner_control_ipc::PolicyEditCommand,workspace:[u8;32])->Result<crate::owner_control_ipc::HistoryObserveContext>{
+   use crate::owner_control_ipc::{PolicyEditWire,HistoryEditWire};
+   ensure!(workspace!=[0;32]&&matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}),"actual history status request required");
+   self.with_management_read_snapshot(command,|ctx,_|Self::history_browse_context_in(ctx,workspace))
+  }
+  pub(super) fn capture_history_browse(&self,context:&crate::owner_control_ipc::HistoryObserveContext,cancel:&crate::owner_control_ipc::BrowseCancelToken)
+   ->Result<crate::remote_history_transport::local::DetachedLocalHistoryRead>{
+   use crate::owner_control_ipc::{PolicyEditCommand,PolicyEditWire,HistoryEditWire,same_history_browse_context};
+   ensure!(self.encryption_key_admitted()&&!cancel.is_cancelled(),"actual history browse held");
+   let command=PolicyEditCommand{expected_control_generation:context.revisions.0,expected_revision:context.revisions.1,
+    expected_split_revision:context.revisions.2,target:None,edit:PolicyEditWire::History{request:HistoryEditWire::Observe}};
+   self.with_management_read_snapshot(&command,|ctx,view|{
+    ensure!(same_history_browse_context(context,&Self::history_browse_context_in(ctx,context.workspace)?)&&!cancel.is_cancelled(),"actual history browse context changed");
+    let root=ctx.active.history_root().context("actual readonly history root absent")?;
+    LocalHistoryTransport::open_readonly(&self.store,view,root,ctx.active.scope(),ctx.active.owner())?
+     .prepare_detached_history_read(view,cloudsync_base::snapshot_policy::BrowseSnapshotLimits::default(),||cancel.is_cancelled())
+   })
+  }
+  pub(super) fn finish_history_browse(&self,context:&crate::owner_control_ipc::HistoryObserveContext,cancel:&crate::owner_control_ipc::BrowseCancelToken,
+   completed:crate::remote_history_transport::local::CompletedLocalHistoryRead)->Result<HistoryInventory>{
+   use crate::owner_control_ipc::{PolicyEditCommand,PolicyEditWire,HistoryEditWire,same_history_browse_context};
+   ensure!(self.encryption_key_admitted()&&!cancel.is_cancelled(),"actual history browse held");
+   let command=PolicyEditCommand{expected_control_generation:context.revisions.0,expected_revision:context.revisions.1,
+    expected_split_revision:context.revisions.2,target:None,edit:PolicyEditWire::History{request:HistoryEditWire::Observe}};
+   self.with_management_read_snapshot(&command,|ctx,view|{
+    ensure!(same_history_browse_context(context,&Self::history_browse_context_in(ctx,context.workspace)?)&&!cancel.is_cancelled(),"actual history browse context changed");
+    completed.finish(view,||cancel.is_cancelled())
+   })
+  }
+  /// Qualification only: no inventory census, no writer lock, no activation.
+  /// The shared status endpoint cannot infer its authority from a desktop
+  /// request or from a generic backend advertisement.
+  pub(super) fn recycle_status_browse_context(&self,command:&crate::owner_control_ipc::PolicyEditCommand,
+   workspace:[u8;32])->Result<crate::owner_control_ipc::RecycleObserveContext>{
+   use crate::owner_control_ipc::{PolicyEditWire,RecycleEditWire,RecycleObserveContext};
+   ensure!(workspace!=[0;32]&&matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Observe}),"actual recycle status request required");
+   self.with_management_read_snapshot(command,|ctx,_|{
+    let _=ctx.active.trash_root().context("actual active owned trash absent")?;
+    let _=ctx.active.managed_recycle()?;
+    ensure!(ctx.recycle_status(&self.store).effective_enabled==Some(true),"actual owned recycle status not enabled");
+    Ok(RecycleObserveContext{owner:ctx.active.owner(),workspace,scope:ctx.active.scope(),revisions:ctx.revisions,
+     view:cloudsync_base::remote_recycle::RecycleViewOrigin::ManagedScopedInventory,origin_label:"managed".into(),as_of_unix_ms:now_ms()?})
+   })
+  }
   pub(super) fn prepare_management_pass(&self,writer:&crate::remote_store::StorageLock)->Result<Option<DirectManagementPass>>{
    self.prepare_management_owner(writer,true)
   }
@@ -462,6 +515,7 @@ impl DirectManagementPass{
   // Bounded confirmed recovery only, indexed known paths; unknown/armed
   // attempts remain untouched and post-recovery runtime fence holds.
   for p in self.journal.pending_history_projection_paths(256)?{
+   direct.invalidate_owner_browse_cache();
    writer.verify()?;direct.w.verify()?;
    let ticket=self.journal.confirmed_history_projection(&p)?.context("confirmed history projection absent")?;
    let publication=ticket.publication();
@@ -502,6 +556,7 @@ impl DirectManagementPass{
    self.recovered=true;
   }
   for p in self.delay.pending_group_projection_paths(256)?{
+   direct.invalidate_owner_browse_cache();
    writer.verify()?;direct.w.verify()?;
    let ticket=self.delay.confirmed_group_projection(&p)?.context("confirmed group projection absent")?;
    let prior=self.journal.validate_confirmed_delete_projection(&ticket)?;

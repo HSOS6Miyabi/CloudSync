@@ -142,3 +142,10 @@ impl CompletedLocalHistoryRead{
   HistoryInventory::from_complete_observation(scope,owner,sequence,self.metadata.into_versions(),true)
  }
 }
+
+impl crate::owner_control_ipc::DetachedHistoryBrowsePlan for DetachedLocalHistoryRead{
+ type Completed=CompletedLocalHistoryRead;
+ fn sweep(self,cancel:crate::owner_control_ipc::BrowseCancelToken)->crate::owner_control_ipc::BrowseObserveFuture<Self::Completed>{
+  Box::pin(async move{DetachedLocalHistoryRead::sweep(self,||cancel.is_cancelled()).await})
+ }
+}

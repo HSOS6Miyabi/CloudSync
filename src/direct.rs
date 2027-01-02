@@ -343,7 +343,9 @@ impl std::fmt::Display for DirectFamilyRouteHold{
     }
 }
 impl std::error::Error for DirectFamilyRouteHold{}
-pub struct Direct{key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+#[cfg(windows)]
+type DirectOwnerReadBrowse=crate::owner_control_ipc::OwnerReadBrowse<crate::remote_history_transport::local::DetachedLocalHistoryRead>;
+pub struct Direct{#[cfg(windows)] browse_invalidation:Option<crate::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 /// Opaque borrowed actual Direct owner observation, constructed only after
 /// the registered runtime/config and existing remote owner marker are
 /// verified in the current request. Config scope is not an owned history
@@ -573,7 +575,7 @@ impl Direct{
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-            let d=Self{key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -612,7 +614,7 @@ impl Direct{
             crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
         let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-        Ok(Self{key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn set_storage_config_path(&mut self, path: std::path::PathBuf) {
@@ -2125,53 +2127,8 @@ impl Direct{
         if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
     }
     #[cfg(windows)]
-    fn service_remote_management_owner(&mut self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
+    fn observe_remote_management_status(&self,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
-        if !self.encryption_key_admitted(){return false}
-        let mut refresh=false;
-        queue.service_policy(|command|{
-            let may_change=command.edit.may_change_durable_management_state();
-            let result=(||{
-            if matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){
-                if self.s3_processor_route.is_some(){return self.service_active_checksum_projection(&command)}
-                if self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}
-                let Ok(actual)=self.observe_actual_direct_owner()else{return PolicyResult::HeldBeforeAttempt};
-                return crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command)
-            }
-            if self.s3_processor_route.is_some(){
-                return self.observe_packed_reference_owner(&command).unwrap_or(PolicyResult::HeldBeforeAttempt)
-            }
-            if matches!(&command.edit,PolicyEditWire::Qualification{..}){return self.service_explicit_management_qualification(slot,&command)}
-            if matches!(&command.edit,PolicyEditWire::ManagementPolicy{..}){return self.service_inactive_retention_setting(slot,&command)}
-            if matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::ListVersions{..}|HistoryEditWire::PreviewVersion{..}|HistoryEditWire::PreviewPurge|HistoryEditWire::Purge{..}}){
-                return self.service_direct_history_purge_owner(&command)
-            }
-            if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{..}|RecycleEditWire::PermanentDelete{..}|RecycleEditWire::PreviewEmpty{..}|RecycleEditWire::Empty{..}}){
-                return self.service_direct_purge_owner(&command)
-            }
-            if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::List{..}|RecycleEditWire::PreviewGroup{..}|RecycleEditWire::PreviewRestore{..}|RecycleEditWire::Restore{..}}){
-                return self.service_direct_restore_owner(&command)
-            }
-            if matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy){
-                if self.mode!=DirectMode::OneWay||!matches!(&self.store,Store::Local(_))||command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
-                let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
-                let result=match self.observe_remote_management_owner(){
-                    Ok(actual)=>{
-                        // No row is not actual remote absence. An existing
-                        // unowned or previously enrolled root cannot seed a
-                        // new policy generation.
-                        match crate::remote_history_transport::inspect_direct_management_roots(&actual){
-                            Ok(Some(roots)) if roots.history().is_none()&&roots.trash().is_none()=>{
-                                match crate::managed_local_profile::processor_policy_control::initialize_owned_ordinary_policy(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope()){
-                                    Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
-                            }
-                            _=>PolicyResult::HeldBeforeAttempt,
-                        }
-                    }
-                    Err(_)=>PolicyResult::HeldBeforeAttempt,
-                };
-                return if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
-            }
             let observe=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}
                 |PolicyEditWire::Recycle{request:RecycleEditWire::Observe});
             if !observe{return PolicyResult::HeldBeforeAttempt}
@@ -2223,6 +2180,142 @@ impl Direct{
                 _=>return PolicyResult::HeldBeforeAttempt
             }
             observed
+    }
+    #[cfg(windows)]
+    fn invalidate_owner_browse_cache(&self){
+        if let Some(invalidation)=self.browse_invalidation.as_ref(){invalidation.invalidate_cache();}
+    }
+    #[cfg(windows)]
+    fn service_owner_read_browse(&self,browse:&mut DirectOwnerReadBrowse){
+        use crate::owner_control_ipc::{PolicyEditCommand,PolicyEditWire,RecycleEditWire,PolicyResult,same_recycle_status_context};
+        browse.service(|context,cancel|{
+            ensure!(self.encryption_key_admitted()&&!cancel.is_cancelled(),"actual recycle status held");
+            let command=PolicyEditCommand{expected_control_generation:context.revisions.0,expected_revision:context.revisions.1,
+                expected_split_revision:context.revisions.2,target:None,edit:PolicyEditWire::Recycle{request:RecycleEditWire::Observe}};
+            let before=self.recycle_status_browse_context(&command,context.workspace)?;
+            ensure!(same_recycle_status_context(&before,context)&&!cancel.is_cancelled(),"actual recycle status context changed");
+            let PolicyResult::RecycleObserved{snapshot}=self.observe_remote_management_status(&command) else{
+                anyhow::bail!("actual recycle status unavailable")
+            };
+            let after=self.recycle_status_browse_context(&command,context.workspace)?;
+            ensure!(same_recycle_status_context(&after,context)&&!cancel.is_cancelled(),"actual recycle status changed during observation");
+            Ok(snapshot)
+        },|context,cancel|self.capture_history_browse(context,cancel),
+         |context,cancel,completed|self.finish_history_browse(context,cancel,completed));
+    }
+    #[cfg(windows)]
+    fn service_remote_management_owner(&mut self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot,
+        browse_status:&mut Option<DirectOwnerReadBrowse>,wake:&tokio::sync::mpsc::Sender<()>)->bool{
+        use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
+        if !self.encryption_key_admitted(){
+            if let Some(browse)=browse_status.as_ref(){browse.invalidate();}
+            return false
+        }
+        let mut refresh=false;
+        queue.service_policy(|command|{
+            let may_change=command.edit.may_change_durable_management_state();
+            if may_change{if let Some(browse)=browse_status.as_ref(){browse.invalidate();}}
+            let result=(||{
+            if matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){
+                if self.s3_processor_route.is_some(){return self.service_active_checksum_projection(&command)}
+                if self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}
+                let Ok(actual)=self.observe_actual_direct_owner()else{return PolicyResult::HeldBeforeAttempt};
+                return crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command)
+            }
+            if self.s3_processor_route.is_some(){
+                return self.observe_packed_reference_owner(&command).unwrap_or(PolicyResult::HeldBeforeAttempt)
+            }
+            if matches!(&command.edit,PolicyEditWire::Qualification{..}){return self.service_explicit_management_qualification(slot,&command)}
+            if matches!(&command.edit,PolicyEditWire::ManagementPolicy{..}){return self.service_inactive_retention_setting(slot,&command)}
+            if matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::ListVersions{..}|HistoryEditWire::PreviewVersion{..}|HistoryEditWire::PreviewPurge|HistoryEditWire::Purge{..}}){
+                return self.service_direct_history_purge_owner(&command)
+            }
+            if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{..}|RecycleEditWire::PermanentDelete{..}|RecycleEditWire::PreviewEmpty{..}|RecycleEditWire::Empty{..}}){
+                return self.service_direct_purge_owner(&command)
+            }
+            if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::List{..}|RecycleEditWire::PreviewGroup{..}|RecycleEditWire::PreviewRestore{..}|RecycleEditWire::Restore{..}}){
+                return self.service_direct_restore_owner(&command)
+            }
+            if matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy){
+                if self.mode!=DirectMode::OneWay||!matches!(&self.store,Store::Local(_))||command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
+                let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};
+                let result=match self.observe_remote_management_owner(){
+                    Ok(actual)=>{
+                        // No row is not actual remote absence. An existing
+                        // unowned or previously enrolled root cannot seed a
+                        // new policy generation.
+                        match crate::remote_history_transport::inspect_direct_management_roots(&actual){
+                            Ok(Some(roots)) if roots.history().is_none()&&roots.trash().is_none()=>{
+                                match crate::managed_local_profile::processor_policy_control::initialize_owned_ordinary_policy(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope()){
+                                    Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
+                            }
+                            _=>PolicyResult::HeldBeforeAttempt,
+                        }
+                    }
+                    Err(_)=>PolicyResult::HeldBeforeAttempt,
+                };
+                return if writer.release().is_ok(){result}else{PolicyResult::UnknownAfterAttempt}
+            }
+            let mut observed=self.observe_remote_management_status(&command);
+            if matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}){
+                if let PolicyResult::HistoryObserved{snapshot}=&mut observed{
+                    let capability=(||->Result<u64>{
+                        let binding=snapshot["ordinary_history_metadata_binding"].as_str().context("actual history metadata binding absent")?;
+                        ensure!(snapshot["ordinary_history_metadata_supported"].as_bool()==Some(true),"actual history metadata unavailable");
+                        if let Some(browse)=browse_status.as_ref(){
+                            let context=self.history_browse_context(&command,browse.workspace())?;
+                            ensure!(context.metadata_subject==binding,"actual history metadata binding changed");
+                            return browse.qualify_history(context);
+                        }
+                        let verified=self.registered_family.as_ref().context("actual registered owner absent")?;
+                        let config=self.admitted_config.as_ref().context("actual admitted config absent")?;
+                        let host=verified.owner_control_host(&self.w,config,"direct",false)?;
+                        let context=self.history_browse_context(&command,host.endpoint().bytes())?;
+                        ensure!(context.metadata_subject==binding,"actual history metadata binding changed");
+                        let browse=DirectOwnerReadBrowse::start(host,wake.clone())?;
+                        let generation=browse.qualify_history(context)?;
+                        self.browse_invalidation=Some(browse.invalidation());
+                        *browse_status=Some(browse);
+                        Ok(generation)
+                    })();
+                    match capability{
+                        Ok(generation)=>snapshot["browse_workspace_generation"]=serde_json::json!(generation),
+                        Err(_)=>{if let Some(browse)=browse_status.as_ref(){browse.invalidate();}}
+                    }
+                }
+            }
+            if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Observe}){
+                if let PolicyResult::RecycleObserved{snapshot}=&mut observed{
+                    // Only a positively qualified active Local owner starts
+                    // the status-only endpoint; no qualified inventory claim.
+                    let capability=(||->Result<(u64,String)>{
+                        if let Some(browse)=browse_status.as_ref(){
+                            let context=self.recycle_status_browse_context(&command,browse.workspace())?;
+                            let binding=crate::owner_control_ipc::recycle_browse_metadata_binding(context.owner,context.workspace,context.scope,context.revisions,&context.origin_label)?;
+                            return Ok((browse.qualify_recycle(context)?,binding));
+                        }
+                        let verified=self.registered_family.as_ref().context("actual registered owner absent")?;
+                        let config=self.admitted_config.as_ref().context("actual admitted config absent")?;
+                        let host=verified.owner_control_host(&self.w,config,"direct",false)?;
+                        let context=self.recycle_status_browse_context(&command,host.endpoint().bytes())?;
+                        let binding=crate::owner_control_ipc::recycle_browse_metadata_binding(context.owner,context.workspace,context.scope,context.revisions,&context.origin_label)?;
+                        let browse=DirectOwnerReadBrowse::start(host,wake.clone())?;
+                        let generation=browse.qualify_recycle(context)?;
+                        self.browse_invalidation=Some(browse.invalidation());
+                        *browse_status=Some(browse);
+                        Ok((generation,binding))
+                    })();
+                    match capability{
+                        Ok((generation,binding))=>{
+                            if crate::owner_control_ipc::decorate_recycle_browse_metadata(snapshot,&binding,"managed").is_ok(){
+                                snapshot["browse_workspace_generation"]=serde_json::json!(generation);
+                            }else if let Some(browse)=browse_status.as_ref(){browse.invalidate();}
+                        }
+                        Err(_)=>{if let Some(browse)=browse_status.as_ref(){browse.invalidate();}}
+                    }
+                }
+            }
+            observed
             })();
             // A definite no-attempt result does not invalidate anything.
             // Unknown after an admitted mutating command still refreshes so
@@ -2234,9 +2327,15 @@ impl Direct{
     }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
+        #[cfg(windows)]
+        {self.browse_invalidation=None;}
         let (local_tx, mut local_rx) = crate::observer::wake_channel();
         #[cfg(windows)]
         let mut qualification_slot=crate::owner_control_ipc::QualificationPreviewSlot::default();
+        #[cfg(windows)]
+        let mut browse_status:Option<DirectOwnerReadBrowse>=None;
+        #[cfg(windows)]
+        let browse_wake=local_tx.clone();
         #[cfg(windows)]
         let mut policy_queue=if matches!(self.mode,DirectMode::OneWay|DirectMode::Bidirectional){
             match (&self.registered_family,&self.admitted_config){
@@ -2276,7 +2375,9 @@ impl Direct{
             // The ordinary stop marker above still lets the user disconnect.
             if sftp_identity_hold||webdav_move_hold||s3_publication_hold{cloudsync_transfer_io::sleep(Duration::from_millis(250));continue;}
             #[cfg(windows)]
-            if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot)&&self.s3_processor_route.is_none(){self.refresh_management_request()?;}}
+            if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot,&mut browse_status,&browse_wake)&&self.s3_processor_route.is_none(){self.refresh_management_request()?;}}
+            #[cfg(windows)]
+            if let Some(browse)=browse_status.as_mut(){self.service_owner_read_browse(browse);}
             if controls.observe_pause(&mut paused)?{
                 if !paused{verify_boundary=true;}
                 sync_protocol::emit_sync_paused(paused);
@@ -2341,6 +2442,10 @@ impl Direct{
                         }
                     }else{self.sync_with_journal_boundary(force,verify_boundary)};
                     result=self.classify_publication_result(result);
+                    #[cfg(windows)]
+                    if self.mutated_in_pass.load(Ordering::Relaxed)||result.is_err(){
+                        if let Some(browse)=browse_status.as_ref(){browse.invalidate_cache();}
+                    }
                     if let Err(e)=&result{
                         if cloudsync_base::content_key_check::is_mismatch(e){return result}
                         if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
@@ -2490,7 +2595,10 @@ impl Direct{
                 }
                 let signaled=local_rx.wait(Duration::from_millis(250));
                 #[cfg(windows)]
-                if signaled{if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot)&&self.s3_processor_route.is_none(){self.refresh_management_request()?;}}}
+                if signaled{
+                    if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot,&mut browse_status,&browse_wake)&&self.s3_processor_route.is_none(){self.refresh_management_request()?;}}
+                    if let Some(browse)=browse_status.as_mut(){self.service_owner_read_browse(browse);}
+                }
                 if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
                     local_rx.clear();
                     local_rx.debounce(

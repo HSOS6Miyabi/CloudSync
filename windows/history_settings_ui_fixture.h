@@ -246,8 +246,11 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 PF::num(asyncReply,L"snapshot_epoch",static_cast<double>(asyncQuery.snapshotEpoch-1));
                 require(!OH::decode(asyncReply,asyncScope,asyncQuery));
                 require(!OH::decode(makeOrdinaryPage(asyncQuery),asyncScope,asyncQuery));
-                auto recycleQuery=J();browse_observe_ui::attach(recycleQuery,1,asyncQuery.snapshotEpoch,true);
-                require(!recycleQuery.GetNamedObject(L"browse_observe").HasKey(L"history_metadata_binding"));
+                auto recycleQuery=J();browse_observe_ui::RecycleIdentity recycleIdentity{PF::digest(L'c'),L"managed"};
+                browse_observe_ui::attach(recycleQuery,1,asyncQuery.snapshotEpoch,true,{},recycleIdentity);
+                require(!recycleQuery.GetNamedObject(L"browse_observe").HasKey(L"history_metadata_binding")&&
+                    recycleQuery.GetNamedObject(L"browse_observe").GetNamedString(L"recycle_metadata_binding")==hstring(recycleIdentity.binding)&&
+                    recycleQuery.GetNamedObject(L"browse_observe").GetNamedString(L"recycle_origin_label")==L"managed");
                 unsigned ordinaryReads=0;bool ordinaryCallback=true,ordinaryEmpty=false;
                 ordinary->requestPage=[&](auto q,auto selectedScope,uint64_t attempt){
                     ++ordinaryReads;

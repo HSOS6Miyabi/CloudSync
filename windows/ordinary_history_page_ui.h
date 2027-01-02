@@ -215,7 +215,8 @@ inline std::optional<Page> fetch(Scope const& scope,Query const& q,CancelToken c
     try{
         if(cancel.is_cancelled())return {};
         auto j=request(scope,q);std::string response;std::wstring error;
-        if(!desktop_ipc::processor_policy_json(winrt::to_string(j.Stringify()),response,error,60000)||response.empty())return {};
+        if(!desktop_ipc::processor_policy_json(winrt::to_string(j.Stringify()),response,error,
+            scope.browseWorkspaceGeneration?150000:60000,scope.browseWorkspaceGeneration?cancel.cancelled.get():nullptr)||response.empty())return {};
         if(cancel.is_cancelled())return {};
         return decode(J::Parse(winrt::to_hstring(response)),scope,q);
     }catch(...){return {};}

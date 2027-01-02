@@ -53,6 +53,7 @@ impl DirectManagementPass{
    Some(prior)=>self.journal.arm_recycle_only_new_publication(&op,plan,prior)?,
    None=>self.journal.arm_first_new_publication(&op,plan)?,
   };
+  direct.invalidate_owner_browse_cache();
   direct.mutated_in_pass.store(true,Ordering::Relaxed);
   let dispatch=crate::remote_store::DirectDispatch::default();
   let lease=direct.store.direct_publish_local_new_bound_parent(&stored,&parent_id,&src.held,&expected,&dispatch)?;
@@ -72,6 +73,7 @@ impl DirectManagementPass{
  }
  pub(super) fn recover_confirmed_new_projections(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock)->Result<()>{
   for ticket in self.journal.pending_new_publication_projections(256)?{
+   direct.invalidate_owner_browse_cache();
    writer.verify()?;direct.w.verify()?;let current=&ticket.current().member;let p=&current.logical_relative;
    let StoredMember::Ordinary{stored_relative,object_id,object_version,stored_bytes}=&current.stored else{anyhow::bail!("new packed projection unqualified")};
    let expected=crate::ordinary_file::Identity{size:current.logical_len,digest: ::hex::encode(current.logical_b3)};
