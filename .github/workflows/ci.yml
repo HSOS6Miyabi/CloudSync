@@ -313,7 +313,10 @@ jobs:
       - name: Verify WPS detach ownership, offline retries and request handling
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
         shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite wps-detach
+        # Explorer accepts no sync folder below AppData, where TEMP is.
+        run: |
+          ./tests/hosted-core-temp.ps1
+          ./tests/gated-fixtures.ps1 -Suite wps-detach
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_USN_ACCESS: 'off'
