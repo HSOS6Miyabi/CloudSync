@@ -254,9 +254,11 @@ impl VerifiedProcessorFamily{
   let scope=proof.as_ref().map(|p|cloudsync_workspace_state::LocalExcludedScope::new(&w.state,p.as_ref())).transpose()?;
   let (seal,verified)=cloudsync_workspace_state::inspect_qualified_authority_scoped(&w.state,scope.as_ref(),|tx,seal|{
     ensure!(seal.schema_modules.get(MODULE)==Some(&VERSION),"family authority schema differs");
+    let expected_ws=crate::workspaces::CURRENT_WORKSPACE_SCHEMA_VERSION as i64;
+    ensure!(seal.schema_modules.get(WORKSPACE_SCHEMA_MODULE)==Some(&expected_ws),"workspace schema version differs");
     match config.cloudsync_checksum_compatibility_seed {
      None=>{
-      ensure!(seal.schema_modules.len()==1,"other state components prevent fresh-only qualification");
+      ensure!(seal.schema_modules.len()==2,"other state components prevent fresh-only qualification");
       // A module registry is not by itself proof of a pristine schema. An
       // interrupted or foreign writer may have left an unregistered table,
       // view, trigger or index. No such object belongs to a sole family seal.
@@ -268,7 +270,7 @@ impl VerifiedProcessorFamily{
       ensure!(rows==1,"unexpected processor-family rows prevent fresh-only qualification");
      },
      Some(seed)=>{
-      #[cfg(windows)] {ensure!(seal.schema_modules.len()==2&&seal.schema_modules.get("processor_policy")==Some(&2),"nonpristine seeded family schema");crate::workspace_policy_binding::verify_pristine_fresh_checksum_policy(tx,w,config,seed)?;}
+      #[cfg(windows)] {ensure!(seal.schema_modules.len()==3&&seal.schema_modules.get("processor_policy")==Some(&2),"nonpristine seeded family schema");crate::workspace_policy_binding::verify_pristine_fresh_checksum_policy(tx,w,config,seed)?;}
       #[cfg(not(windows))] {let _=seed;anyhow::bail!("checksum creation seed fresh proof unavailable")}
      }
     }
@@ -299,12 +301,30 @@ impl ResticFamilyRoute<'_>{
 fn enroll_created_owner(conn:&mut Connection,fresh:&FreshProcessorEnrollment)->Result<VerifiedProcessorFamily>{
  enroll_created_owner_and_policy(conn,fresh,|_|Ok(()))
 }
+const WORKSPACE_SCHEMA_MODULE:&str="workspace_schema";
+fn ensure_workspace_schema_version(conn:&mut Connection)->Result<()>{
+ let expected=crate::workspaces::CURRENT_WORKSPACE_SCHEMA_VERSION as i64;
+ let existing:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[WORKSPACE_SCHEMA_MODULE],|r|r.get(0)).optional()?;
+ match existing{
+  Some(v) if v==expected=>Ok(()),
+  Some(v) if v==crate::workspaces::WORKSPACE_SCHEMA_V2_UNVERSIONED_FAMILY as i64=>{
+   conn.execute("UPDATE schema_versions SET version=?1 WHERE module=?2 AND version=?3",params![expected,WORKSPACE_SCHEMA_MODULE,v])?;
+   Ok(())
+  }
+  Some(v)=>anyhow::bail!("unsupported workspace_schema version {v} (expected {expected}); rebuild workspace required"),
+  None=>{
+   cloudsync_workspace_state::ensure_schema(conn,WORKSPACE_SCHEMA_MODULE,expected,|_|Ok(()))?;
+   Ok(())
+  }
+ }
+}
 fn enroll_created_owner_and_policy(conn:&mut Connection,fresh:&FreshProcessorEnrollment,init:impl FnOnce(&rusqlite::Transaction<'_>)->Result<()>)->Result<VerifiedProcessorFamily>{
  let raw=serde_json::to_vec(&fresh.binding)?;let digest=fresh.binding.digest()?;let family=family_text(fresh.family);
  cloudsync_workspace_state::ensure_schema(conn,MODULE,VERSION,|tx|{
   tx.execute_batch("CREATE TABLE processor_family_binding(id INTEGER PRIMARY KEY CHECK(id=1),owner BLOB NOT NULL,owner_b3 TEXT NOT NULL,family TEXT NOT NULL CHECK(family IN ('cloudsync','restic')));")?;
   tx.execute("INSERT INTO processor_family_binding VALUES(1,?1,?2,?3)",params![raw,digest,family])?;init(tx)?;Ok(())
  })?;
+ ensure_workspace_schema_version(conn)?;
  let mut verified=load_bound_owner(conn,&fresh.binding,fresh.family,None)?;verified.created=true;Ok(verified)
 }
 
@@ -485,6 +505,47 @@ fn load_registered_spec(owner:&crate::workspaces::RegisteredFamilyOwner<'_>,spec
  verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
  verified.verify_registration_physical(owner.workspace())?;
  Ok(verified)
+}
+/// Explicit repair helper for a pre-`processor_family` CloudSync workspace
+/// whose registration is already valid and active, but whose `state.db` does
+/// not yet have a `processor_family` module/row. Never overwrites an existing
+/// binding (returns `Ok(false)` if valid, error if conflicting/corrupt) and
+/// refuses Restic (governed separately by repository-ID upgrade qualification).
+pub fn repair_legacy_cloudsync_binding(
+ registry:&crate::workspaces::Registry,
+ profile:&str,
+ config:Option<&cloudsync_store::remote_store::Config>,
+ endpoint:Option<&str>,
+)->Result<bool>{
+ let record=registry.read_registry_snapshot()?.take(profile)?.context("workspace registration unavailable")?;
+ ensure!(!record.retired,"workspace is retired; processor family binding unchanged");
+ ensure!(record.processor_family==ProcessorFamily::CloudSync,"legacy automatic binding repair applies only to CloudSync workspaces");
+ let spec=match record.mode.as_str(){
+  "native"=>ProcessorRouteSpec::native_client(endpoint.context("native workspace endpoint required for legacy binding repair")?)?,
+  "native-server"=>ProcessorRouteSpec::native_server()?,
+  "wps"|"direct"|"onedrive"|"google-drive"|"managed-local"=>{
+   let cfg=config.context("storage config required for legacy binding repair")?;
+   cfg.require_processor_family(ProcessorFamily::CloudSync)?;
+   ProcessorRouteSpec::config(cfg)?
+  }
+  other=>anyhow::bail!("unsupported mode for legacy binding repair: {other}"),
+ };
+ let workspace=cloudsync_base::model::Workspace::open(&record.root,&record.state)?;
+ let owner=registry.registered_family_owner(profile,&workspace,ProcessorFamily::CloudSync)?;
+ let mut conn=open_authority(&workspace,true)?;
+ let has_module:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module=?1)",[MODULE],|r|r.get(0))?;
+ let has_table:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='processor_family_binding')",[],|r|r.get(0))?;
+ if has_module||has_table{
+  ensure_workspace_schema_version(&mut conn)?;
+  let _=load_registered_spec(&owner,&spec)?;
+  return Ok(false);
+ }
+ let binding=FamilyOwnerBinding::from_registered_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.workspace(),&spec)?;
+ let fresh=FreshProcessorEnrollment::from_fresh_owner(binding,ProcessorFamily::CloudSync,Some(owner.family()))?;
+ let _=enroll_created_owner(&mut conn,&fresh)?;
+ ensure_workspace_schema_version(&mut conn)?;
+ let _=load_registered_spec(&owner,&spec)?;
+ Ok(true)
 }
 /// Combined runtime handoff after the startup preflight, preserving the
 /// caller's actual exclusive Workspace rather than dropping/reopening it.
@@ -953,5 +1014,32 @@ impl FileTreeFamilyScope{
   drop(c);let c=cloudsync_workspace_state::open_existing(dir.path())?;
   assert!(load_bound_owner(&c,&b,ProcessorFamily::CloudSync,Some(ProcessorFamily::CloudSync)).is_err());
   assert!(load_bound_owner(&c,&b,ProcessorFamily::Restic,Some(ProcessorFamily::Restic))?.cloudsync().is_err());Ok(())
+ }
+ #[cfg(windows)]
+ #[test]fn repair_legacy_cloudsync_binding_enrolls_missing_row_and_holds_conflict()->Result<()>{
+  use std::fs;
+  use crate::workspaces::Registry;
+  use cloudsync_store::remote_store::Config;
+  let t=tempfile::tempdir()?;
+  let root=t.path().join("root");let state=t.path().join("state");
+  fs::create_dir(&root)?;fs::create_dir(&state)?;
+  let reg=Registry::owned_fixture(&t)?;
+  reg.register("legacy-wps",&root,&state,"wps",false)?;
+  let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"wps","processor_family":"cloudsync"}))?;
+  // Before repair, existing route preflight must refuse because state.db has no processor_family binding
+  assert!(RegisteredWorkspaceRoute::preflight_in(reg.clone(),"legacy-wps",&root,&state,"wps",false,ProcessorFamily::CloudSync,&cfg,false).is_err());
+  // Repair creates the exact v2 binding once
+  assert!(repair_legacy_cloudsync_binding(&reg,"legacy-wps",Some(&cfg),None)?);
+  // Second repair is idempotent and returns false
+  assert!(!repair_legacy_cloudsync_binding(&reg,"legacy-wps",Some(&cfg),None)?);
+  // Normal preflight now succeeds without enroll flag
+  let route=RegisteredWorkspaceRoute::preflight_in(reg.clone(),"legacy-wps",&root,&state,"wps",false,ProcessorFamily::CloudSync,&cfg,false)?;
+  let (w,verified)=route.open(&cfg)?;
+  verified.verify_workspace(&w,&cfg)?;
+  drop((w,verified));
+  // Conflicting config must fail closed rather than overwrite the binding
+  let other_cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync","options":{"root":t.path().to_string_lossy()}}))?;
+  assert!(repair_legacy_cloudsync_binding(&reg,"legacy-wps",Some(&other_cfg),None).is_err());
+  Ok(())
  }
 }

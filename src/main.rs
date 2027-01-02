@@ -215,6 +215,10 @@ enum Command{
     /// Query local workspace retirement without loading credentials.
     #[cfg(windows)]
     WorkspaceRetirementStatus{#[arg(long)]profile:String},
+    /// Explicitly upgrade/repair a legacy workspace schema to the current version.
+    #[cfg(windows)]
+    #[command(visible_alias="workspace-upgrade")]
+    WorkspaceRepairLegacy{#[arg(long)]profile:String,#[arg(long)]storage:Option<PathBuf>,#[arg(long)]endpoint:Option<String>},
     /// Retire a detached, idle workspace, retaining local files and its original index.
     #[cfg(windows)]
     WorkspaceRetire{#[arg(long)]profile:String,#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]missing_root:bool},
@@ -1525,6 +1529,149 @@ fn run()->Result<()>{
         println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":status}));return Ok(())
     }
     #[cfg(windows)]
+    if let Command::WorkspaceRepairLegacy{profile,storage,endpoint}=&a.command{
+        use std::io::Write as _;
+        let registry=cloudsync::workspaces::Registry::user()?;
+        let current_version=cloudsync::workspaces::CURRENT_WORKSPACE_SCHEMA_VERSION;
+        let mut steps:Vec<&'static str>=Vec::new();
+        let mut repaired=false;
+        let mut from_version=current_version;
+        let mut decision="current";
+        let reg_path=std::env::var_os("LOCALAPPDATA")
+            .map(|base|PathBuf::from(base).join("CloudSync").join("Workspaces").join(format!("{profile}.json")));
+        let reg_exists=reg_path.as_ref().is_some_and(|p|p.exists());
+        if reg_exists{
+            match registry.upgrade_workspace_schema(profile)?{
+                cloudsync::workspaces::WorkspaceSchemaUpgradeOutcome::RebuildRequired{detected_version,current_version,reason}=>{
+                    let mut preserved=serde_json::Map::new();
+                    if let Some(rp)=reg_path.as_ref().filter(|p|p.is_file()){
+                        if let Ok(bytes)=std::fs::read(rp){
+                            if let Ok(serde_json::Value::Object(map))=serde_json::from_slice::<serde_json::Value>(&bytes){
+                                for key in ["mode","root","state"]{
+                                    if let Some(v)=map.get(key).and_then(serde_json::Value::as_str){
+                                        preserved.insert(key.into(),serde_json::Value::String(v.to_owned()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut has_credentials=false;
+                    if let Some(sp)=storage.as_ref().filter(|p|p.is_file()){
+                        if let Ok(bytes)=std::fs::read(sp){
+                            if let Ok(serde_json::Value::Object(map))=serde_json::from_slice::<serde_json::Value>(&bytes){
+                                if let Some(v)=map.get("backend").and_then(serde_json::Value::as_str){
+                                    preserved.insert("backend".into(),serde_json::Value::String(v.to_owned()));
+                                }
+                                let is_secret_key=|k:&str|{
+                                    let lower=k.to_ascii_lowercase();
+                                    ["credential","secret","token","cookie","password","access_key","refresh_token","wps_sid","session"]
+                                        .iter().any(|needle|lower.contains(needle))
+                                };
+                                let non_empty=|v:&serde_json::Value|match v{
+                                    serde_json::Value::String(s)=>!s.trim().is_empty(),
+                                    serde_json::Value::Object(o)=>!o.is_empty(),
+                                    serde_json::Value::Array(a)=>!a.is_empty(),
+                                    serde_json::Value::Null|serde_json::Value::Bool(false)=>false,
+                                    _=>true,
+                                };
+                                for (k,v) in &map{
+                                    if is_secret_key(k)&&non_empty(v){has_credentials=true;}
+                                }
+                                if !has_credentials{
+                                    if let Some(serde_json::Value::Object(opts))=map.get("options"){
+                                        for (k,v) in opts{
+                                            if is_secret_key(k)&&non_empty(v){has_credentials=true;break;}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    preserved.insert("has_credentials".into(),serde_json::Value::Bool(has_credentials));
+                    println!("{}",serde_json::json!({
+                        "schema":1,
+                        "profile":profile,
+                        "decision":"rebuild_required",
+                        "rebuild_required":true,
+                        "status":"rebuild_required",
+                        "detected_version":detected_version,
+                        "workspace_version":current_version,
+                        "credentials_preserved":true,
+                        "local_files_preserved":true,
+                        "preserved_settings":serde_json::Value::Object(preserved),
+                        "repaired":false,
+                        "steps":[],
+                        "reason":reason
+                    }));
+                    return Ok(());
+                }
+                cloudsync::workspaces::WorkspaceSchemaUpgradeOutcome::Upgraded{from_version:fv,..}=>{
+                    from_version=fv;
+                    decision="upgraded";
+                    repaired=true;
+                    steps.push("registration_upgrade");
+                }
+                cloudsync::workspaces::WorkspaceSchemaUpgradeOutcome::Current(_)=>{}
+            }
+        }
+        let mut loaded_config:Option<cloudsync::remote_store::Config>=None;
+        if let Some(cfg_path)=storage.as_ref().filter(|p|p.is_file()){
+            match cloudsync::remote_store::Config::read(cfg_path){
+                Ok(cfg)=>{loaded_config=Some(cfg);}
+                Err(read_err)=>{
+                    let raw=std::fs::read(cfg_path)?;
+                    let mut val:serde_json::Value=serde_json::from_slice(&raw).map_err(|_|read_err)?;
+                    let obj=val.as_object_mut().context("storage config is not a JSON object")?;
+                    let backend=obj.get("backend").and_then(serde_json::Value::as_str).unwrap_or("");
+                    let missing_family=!obj.contains_key("processor_family");
+                    ensure!(missing_family&&matches!(backend,"wps"|"local"|"s3"|"webdav"|"ftp"|"sftp"|"onedrive"|"google-drive"),
+                        "storage config cannot be auto-repaired (backend={backend})");
+                    let backup=cfg_path.with_file_name(format!("{}.pre-upgrade-v1.bak",
+                        cfg_path.file_name().and_then(|n|n.to_str()).unwrap_or("storage.json")));
+                    match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup){
+                        Ok(mut f)=>{f.write_all(&raw)?;f.sync_all()?;}
+                        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{}
+                        Err(e)=>return Err(e.into()),
+                    }
+                    obj.insert("processor_family".into(),serde_json::json!("cloudsync"));
+                    let upgraded_bytes=serde_json::to_vec_pretty(&val)?;
+                    let upgraded:cloudsync::remote_store::Config=serde_json::from_slice(&upgraded_bytes)?;
+                    upgraded.validate_processor_family()?;
+                    let parent=cfg_path.parent().context("storage config parent missing")?;
+                    let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
+                    tmp.write_all(&upgraded_bytes)?;tmp.as_file().sync_all()?;
+                    tmp.persist(cfg_path).map_err(|e|e.error)?;
+                    cloudsync::model::sync_dir(parent)?;
+                    repaired=true;steps.push("storage_config");
+                    loaded_config=Some(upgraded);
+                }
+            }
+        }
+        let status=registry.retirement_status(profile)?;
+        if status=="active"{
+            if let Some(record)=registry.read_registry_snapshot()?.take(profile)?{
+                if record.processor_family==cloudsync::processor_family::ProcessorFamily::CloudSync{
+                    let enrolled=cloudsync::processor_family_gate::repair_legacy_cloudsync_binding(
+                        &registry,profile,loaded_config.as_ref(),endpoint.as_deref())?;
+                    if enrolled{repaired=true;steps.push("family_binding");}
+                }
+            }
+        }
+        println!("{}",serde_json::json!({
+            "schema":1,
+            "profile":profile,
+            "decision":decision,
+            "rebuild_required":false,
+            "status":status,
+            "from_version":from_version,
+            "workspace_version":current_version,
+            "repaired":repaired,
+            "steps":steps,
+            "reason":""
+        }));
+        return Ok(())
+    }
+    #[cfg(windows)]
     if let Command::WorkspaceRetire{profile,root,state,missing_root}=&a.command{
         ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
         if *missing_root{
@@ -1924,7 +2071,7 @@ fn run()->Result<()>{
         #[cfg(windows)]
         Command::MachineUninstallCensus{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
-        Command::ExplorerSchemaStatus{..}|Command::WorkspaceCheckReconnect{..}|Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
+        Command::ExplorerSchemaStatus{..}|Command::WorkspaceCheckReconnect{..}|Command::WorkspaceRetirementStatus{..}|Command::WorkspaceRepairLegacy{..}|Command::WorkspaceRetire{..}|Command::WorkspaceRemoveLocal{..}|Command::WorkspaceFinishRetiredKeepLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
         Command::ManagedLocal{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]

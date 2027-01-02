@@ -298,7 +298,7 @@ Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
 
 [Run]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\Repair-UserShellShadow.ps1"" -Quiet"; Flags: runhidden waituntilterminated runasoriginaluser skipifsilent
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\Restart-Explorer.ps1"""; Description: "{cm:RestartExplorerAfterInstall}"; Flags: runhidden nowait postinstall runasoriginaluser skipifsilent unchecked
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\Restart-Explorer.ps1"""; Description: "{cm:RestartExplorerAfterInstall}"; Flags: runhidden waituntilterminated postinstall runasoriginaluser skipifsilent unchecked
 Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--installer-launch"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 
 #include "CpuPreflight.iss.inc"

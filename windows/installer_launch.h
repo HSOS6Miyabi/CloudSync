@@ -132,10 +132,18 @@ inline std::optional<int> handle(bool admitted) noexcept {
     LocalFree(argv);
     if(!broker&&!child)return std::nullopt;
     if(count!=2||!admitted)return ERROR_INVALID_PARAMETER;
-    Desktop desktop;
-    if(desktop.verify(child)){
-        if(child)return std::nullopt;
-        if(delegate_to_desktop(desktop))return 0;
+    for(int attempt=0;attempt<20;++attempt){
+        Desktop desktop;
+        if(!child&&desktop.verify(true))return std::nullopt;
+        if(desktop.verify(child)){
+            if(child)return std::nullopt;
+            if(delegate_to_desktop(desktop))return 0;
+        }else if(desktop.window&&desktop.process.value){
+            // Explorer is present and running, so retrying will not resolve a
+            // permanent SID, session, or integrity mismatch.
+            break;
+        }
+        if(attempt+1<20)Sleep(200);
     }
     const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
     modern_dialog::alert(nullptr,L"CloudSync",

@@ -671,7 +671,8 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
         for(auto const& item:std::vector<std::wstring>{L"LOCALAPPDATA="+std::wstring(local,ln),L"Path="+system+L"\\System32",L"SystemDrive="+systemDrive,L"SystemRoot="+system,L"WINDIR="+system}){env.insert(env.end(),item.begin(),item.end());env.push_back(0);}env.push_back(0);
         if(mutation&&!process_runner::UniqueHandle::is_valid(lifetimeGuard)){result.terminal=true;return result;}
         auto opts=companion_command_options(exe,4096);
-        opts.timeout=std::chrono::milliseconds{!recoveryCredential.empty()?300000:(mutation?20000:3500)};
+        const bool isLegacyRepair=!mutation&&arguments.starts_with(L"workspace-repair-legacy --profile ");
+        opts.timeout=std::chrono::milliseconds{!recoveryCredential.empty()?300000:((mutation||isLegacyRepair)?20000:15000)};
         opts.terminate_on_interrupt=false;
         opts.abandon_on_interrupt=!mutation&&!retainSchemaInspection;
         if(!opts.abandon_on_interrupt)opts.natural_exit_grace=std::chrono::seconds{10};
@@ -1634,6 +1635,115 @@ std::wstring trim_copy(std::wstring value){
 }
 std::string narrow_text(std::wstring const& value){return to_string(hstring(value));}
 std::wstring widen_text(std::string const& value){auto text=to_hstring(value);return std::wstring(text.c_str(),text.size());}
+std::wstring read_profile_string_raw(std::wstring const& id,wchar_t const* name) noexcept {
+    try{
+        HKEY key{};
+        if(RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_QUERY_VALUE,&key)!=ERROR_SUCCESS)return {};
+        struct Close{HKEY key;~Close(){RegCloseKey(key);}} close{key};
+        DWORD bytes=0;
+        if(RegGetValueW(key,nullptr,name,RRF_RT_REG_SZ,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||bytes<sizeof(wchar_t)||bytes>131072)return {};
+        std::vector<wchar_t> buf(bytes/sizeof(wchar_t)+1);
+        if(RegGetValueW(key,nullptr,name,RRF_RT_REG_SZ,nullptr,buf.data(),&bytes)!=ERROR_SUCCESS)return {};
+        return std::wstring(buf.data());
+    }catch(...){return {};}
+}
+bool repair_legacy_hkcu_profile(std::wstring const& id) noexcept {
+    try{
+        if(!workspace_name_ui::valid_syntax(id))return false;
+        HKEY key{};
+        if(RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_QUERY_VALUE|KEY_SET_VALUE,&key)!=ERROR_SUCCESS)return false;
+        struct Close{HKEY key;~Close(){RegCloseKey(key);}} close{key};
+        DWORD familyBytes=0;
+        auto famStatus=RegQueryValueExW(key,L"ProcessorFamily",nullptr,nullptr,nullptr,&familyBytes);
+        if(famStatus!=ERROR_FILE_NOT_FOUND)return false;
+        wchar_t modeToken[2]{};DWORD modeBytes=sizeof(modeToken),modeType=0;
+        if(RegQueryValueExW(key,L"Mode",nullptr,&modeType,reinterpret_cast<BYTE*>(modeToken),&modeBytes)!=ERROR_SUCCESS||
+           modeType!=REG_SZ||modeBytes!=sizeof(modeToken)||modeToken[1]!=L'\0')return false;
+        auto driver=setup_ui::checked_persisted_mode(setup_ui::PersistedModeRead::Present,std::wstring_view(modeToken,1));
+        if(!driver||!processor_family_ui::permitted(processor_family_ui::Family::CloudSync,*driver))return false;
+        auto hasWorkspaceHint=
+            !read_profile_string_raw(id,L"Root").empty()||
+            !read_profile_string_raw(id,L"RegisteredRoot").empty()||
+            !read_profile_string_raw(id,L"StorageConfig").empty();
+        if(!hasWorkspaceHint)return false;
+        constexpr wchar_t csFamily[]=L"cloudsync";
+        if(RegSetValueExW(key,L"ProcessorFamily",0,REG_SZ,reinterpret_cast<BYTE const*>(csFamily),sizeof(csFamily))!=ERROR_SUCCESS)return false;
+        RegFlushKey(key);
+        return true;
+    }catch(...){return false;}
+}
+bool stamp_workspace_schema_version_hkcu(std::wstring const& id,std::wstring const& version) noexcept {
+    try{
+        if(!workspace_name_ui::valid_syntax(id)||version.empty()||version.size()>16)return false;
+        HKEY key{};
+        if(RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_SET_VALUE,&key)!=ERROR_SUCCESS)return false;
+        struct Close{HKEY key;~Close(){RegCloseKey(key);}} close{key};
+        auto bytes=static_cast<DWORD>((version.size()+1)*sizeof(wchar_t));
+        if(RegSetValueExW(key,L"WorkspaceSchemaVersion",0,REG_SZ,reinterpret_cast<BYTE const*>(version.c_str()),bytes)!=ERROR_SUCCESS)return false;
+        RegFlushKey(key);
+        return true;
+    }catch(...){return false;}
+}
+bool try_repair_legacy_workspace(std::wstring const& id,std::wstring& reasonOut,bool& rebuildRequiredOut) noexcept {
+    try{
+        reasonOut.clear();
+        rebuildRequiredOut=false;
+        if(!workspace_name_ui::valid_syntax(id))return false;
+        std::wstring cmd=L"workspace-repair-legacy --profile "+quote(id);
+        auto storage=read_profile_string_raw(id,L"StorageConfig");
+        if(!storage.empty()){
+            std::error_code ec;
+            if(fs::is_regular_file(storage,ec)&&!ec)cmd+=L" --storage "+quote(storage);
+        }
+        auto endpoint=read_profile_string_raw(id,L"Server");
+        if(!endpoint.empty())cmd+=L" --endpoint "+quote(endpoint);
+        auto response=retirement_command(cmd,false);
+        if(!response.terminal||response.output.empty()){
+            reasonOut=ui::chinese()?L"旧工作区自动升级/修复未完成（CLI 未返回有效结果）。":L"Legacy workspace upgrade/repair did not complete.";
+            return false;
+        }
+        auto reply=Windows::Data::Json::JsonObject::Parse(to_hstring(response.output));
+        if(reply.GetNamedNumber(L"schema")!=1||std::wstring(reply.GetNamedString(L"profile"))!=id)return false;
+        if(reply.HasKey(L"rebuild_required")&&reply.GetNamedBoolean(L"rebuild_required")){
+            rebuildRequiredOut=true;
+            std::wstring prefix;
+            if(reply.HasKey(L"workspace_version")){
+                auto cur=static_cast<uint32_t>(reply.GetNamedNumber(L"workspace_version"));
+                if(reply.HasKey(L"detected_version")&&reply.Lookup(L"detected_version").ValueType()==Windows::Data::Json::JsonValueType::Number){
+                    auto det=static_cast<uint32_t>(reply.GetNamedNumber(L"detected_version"));
+                    prefix=ui::chinese()?
+                        (L"检测到工作区内部版本 v"+std::to_wstring(det)+L"，当前要求 v"+std::to_wstring(cur)+L"；"):
+                        (L"Detected workspace schema v"+std::to_wstring(det)+L", current required v"+std::to_wstring(cur)+L"; ");
+                }else{
+                    prefix=ui::chinese()?
+                        (L"工作区内部版本无法识别（当前要求 v"+std::to_wstring(cur)+L"）；"):
+                        (L"Unrecognized workspace schema (current required v"+std::to_wstring(cur)+L"); ");
+                }
+            }
+            reasonOut=prefix;
+            if(reply.HasKey(L"reason"))reasonOut+=std::wstring(reply.GetNamedString(L"reason"));
+            return false;
+        }
+        auto status=reply.GetNamedString(L"status");
+        if(status==L"active"||status==L"unregistered"||status==L"retired"||status==L"retired_pending"){
+            repair_legacy_hkcu_profile(id);
+            if(reply.HasKey(L"workspace_version")){
+                auto ver=static_cast<uint32_t>(reply.GetNamedNumber(L"workspace_version"));
+                if(ver>0)stamp_workspace_schema_version_hkcu(id,std::to_wstring(ver));
+            }
+            return true;
+        }
+        reasonOut=ui::chinese()?L"工作区状态仍无法确认：":L"Workspace status could not be confirmed: ";
+        reasonOut+=std::wstring(status);
+        return false;
+    }catch(std::exception const& e){
+        reasonOut=widen_text(e.what());
+        return false;
+    }catch(...){
+        reasonOut=ui::chinese()?L"旧工作区自动升级/修复失败。":L"Legacy workspace upgrade/repair failed.";
+        return false;
+    }
+}
 std::wstring lower_copy(std::wstring value){for(auto& c:value)c=static_cast<wchar_t>(towlower(c));return value;}
 bool same_text_ci(std::wstring const& a,std::wstring const& b){
     return a.size()==b.size()&&CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE)==CSTR_EQUAL;
@@ -17047,11 +17157,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(chooserState->busy||chooserState->closed.load()||quitting||!workspace_name_ui::valid_syntax(id))co_return;
         if(action==ChooserAction::create&&id==L"default")co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;chooserState->busy=true;refresh_chooser_actions(chooserState);
-        bool done=false,restored=false,packedBlocked=false;auto result=WorkspaceRetireStatus::unknown;
+        bool done=false,restored=false,packedBlocked=false,rebuildRequired=false;auto result=WorkspaceRetireStatus::unknown;
+        std::wstring repairReason;
         co_await winrt::resume_background();
         try{
             result=query_workspace_retirement(id); if(chooserState->closed.load())throw std::runtime_error("Workspace chooser closed");
-            if(action==ChooserAction::create){
+            if(action==ChooserAction::open&&result==WorkspaceRetireStatus::unknown){
+                if(try_repair_legacy_workspace(id,repairReason,rebuildRequired)){
+                    result=query_workspace_retirement(id);
+                }
+            }else if(action==ChooserAction::open&&(result==WorkspaceRetireStatus::active||result==WorkspaceRetireStatus::unregistered)&&read_profile_string_raw(id,L"ProcessorFamily").empty()){
+                try_repair_legacy_workspace(id,repairReason,rebuildRequired);
+            }
+            if(rebuildRequired){result=WorkspaceRetireStatus::unknown;}
+            else if(action==ChooserAction::create){
                 if(result==WorkspaceRetireStatus::unregistered&&strictly_absent_workspace_name(id)){open_new_named_workspace(id);done=true;}
                 else if(result==WorkspaceRetireStatus::retired){open_replacement_workspace(id,[&packedBlocked]{packedBlocked=true;});done=true;}
             }else if(action==ChooserAction::review){
@@ -17087,7 +17206,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             set_chooser_status(chooserState,ui::chinese()?L"已确认工作区未移除。自动启动已关闭，可手动打开。":L"Removal did not commit. Automatic startup is off. You can open the workspace manually.",InfoBarSeverity::Success);
         }else if(!done){
             if(action==ChooserAction::create)set_chooser_status(chooserState,ui::chinese()?L"名称不可用或尚未确认注册状态，请选择不同名称。":L"Name unavailable or registration state unconfirmed; choose a different name.",InfoBarSeverity::Warning);
+            else if(rebuildRequired){
+                std::wstring fullMsg=ui::chinese()?
+                    L"此工作区内部版本不支持自动升级，需要重建工作区（原本地文件、旧索引、已保存凭据及已知可读取设置均已保留，重建时可直接沿用）。":
+                    L"This workspace's internal version does not support automatic upgrade and requires rebuilding the workspace (your local files, prior index, saved credentials, and known readable settings are preserved for rebuild).";
+                if(!repairReason.empty())fullMsg+=(ui::chinese()?L" 详情：":L" Details: ")+repairReason;
+                set_chooser_status(chooserState,fullMsg,InfoBarSeverity::Error);
+            }
             else if(result==WorkspaceRetireStatus::retired)set_chooser_status(chooserState,ui::chinese()?L"该工作区已移除，不会重新打开。":L"This workspace was removed and will not reopen.",InfoBarSeverity::Warning);
+            else if(!repairReason.empty())set_chooser_status(chooserState,(ui::chinese()?L"无法确认工作区操作；保持停用，不会自动连接。原因：":L"Workspace action could not be confirmed; it stays inactive. Reason: ")+repairReason,InfoBarSeverity::Error);
             else set_chooser_status(chooserState,ui::chinese()?L"无法确认工作区操作；保持停用，不会自动连接。":L"Workspace action could not be confirmed; it stays inactive without automatic connection.",InfoBarSeverity::Error);
         }
         refresh_chooser_actions(chooserState);
@@ -18666,6 +18793,20 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     }else if(!workspaceChooserRequested){
         try{
             auto state=query_workspace_retirement(profileId);
+            bool rebuildRequired=false;
+            std::wstring repairReason;
+            if(state==WorkspaceRetireStatus::unknown){
+                if(try_repair_legacy_workspace(profileId,repairReason,rebuildRequired))state=query_workspace_retirement(profileId);
+            }
+            if(rebuildRequired){
+                if(smoke)return 1;
+                std::wstring msg=ui::chinese()?
+                    L"此工作区内部版本不支持自动升级，需要重建工作区（原本地文件、旧索引、已保存凭据及已知可读取设置均已保留，重建时可直接沿用）。":
+                    L"This workspace's internal version does not support automatic upgrade and requires rebuilding the workspace (your local files, prior index, saved credentials, and known readable settings are preserved for rebuild).";
+                if(!repairReason.empty())msg+=L"\n\n"+repairReason;
+                modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"需要重建工作区":L"Workspace rebuild required",msg.c_str(),modern_dialog::icon::error);
+                return 1;
+            }
             if(profile_retired_marker(profileId)||profile_retirement_pending(profileId)||state==WorkspaceRetireStatus::retired||state==WorkspaceRetireStatus::retired_pending){if(workspaceEntryRequested)return workspace_entry_unavailable();if(workspaceBackgroundRequested)return 0;workspaceChooserRequested=true;}
             else if(state==WorkspaceRetireStatus::unknown){trace("startup: paired retirement status unknown");if(smoke)return 1;modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"暂时无法打开工作区":L"Workspace temporarily unavailable",ui::chinese()?L"无法确认工作区退役状态，请确认配套 CLI。":L"Cannot confirm workspace retirement status with the paired CLI.",modern_dialog::icon::warning);return 1;}
         }catch(...){return historySelection.empty()?1:historyFailure();}
@@ -18673,9 +18814,25 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #endif
     if(!historySelection.empty()&&(workspaceChooserRequested||workspacePendingRecoveryRequested||packed_marker2_blocks_ordinary(profileId)||profile_is_managed_manual(profileId)))return historyFailure();
     if(!workspaceChooserRequested&&!workspacePendingRecoveryRequested&&!managedLocalSetupRequested&&!managedPackedSetupRequested&&!packed_marker2_blocks_ordinary(profileId)&&!profile_is_managed_manual(profileId)&&!read_checked_profile_mode()){
-        auto message=unsupported_profile_mode_message();
-        modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"工作区配置不受支持":L"Unsupported workspace configuration",message.c_str(),modern_dialog::icon::error);
-        return 1;
+        std::wstring repairReason;
+        bool rebuildRequired=false;
+        if(read_profile_string_raw(profileId,L"ProcessorFamily").empty()){
+            try_repair_legacy_workspace(profileId,repairReason,rebuildRequired);
+        }
+        if(rebuildRequired){
+            std::wstring msg=ui::chinese()?
+                L"此工作区内部版本不支持自动升级，需要重建工作区（原本地文件、旧索引、已保存凭据及已知可读取设置均已保留，重建时可直接沿用）。":
+                L"This workspace's internal version does not support automatic upgrade and requires rebuilding the workspace (your local files, prior index, saved credentials, and known readable settings are preserved for rebuild).";
+            if(!repairReason.empty())msg+=L"\n\n"+repairReason;
+            modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"需要重建工作区":L"Workspace rebuild required",msg.c_str(),modern_dialog::icon::error);
+            return 1;
+        }
+        if(!read_checked_profile_mode()){
+            auto message=unsupported_profile_mode_message();
+            if(!repairReason.empty())message+=L"\n\n"+repairReason;
+            modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"工作区配置不受支持":L"Unsupported workspace configuration",message.c_str(),modern_dialog::icon::error);
+            return 1;
+        }
     }
     HANDLE presence=CreateMutexW(nullptr,FALSE,L"Local\\CloudSync.Desktop");
     auto mutexName=smokeCleanup?L"Local\\CloudSync.Desktop.SmokeChooser."+profileId:workspaceChooserRequested?std::wstring(L"Local\\CloudSync.Desktop.WorkspaceChooser"):workspacePendingRecoveryRequested?L"Local\\CloudSync.Desktop.PendingRecovery."+profileId:L"Local\\CloudSync.Desktop.Profile."+profileId;HANDLE instance=CreateMutexW(nullptr,TRUE,mutexName.c_str());

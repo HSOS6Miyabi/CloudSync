@@ -3,8 +3,16 @@ use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
 
+/// Unversioned pre-`processor_family` workspace registration layout.
+pub const WORKSPACE_SCHEMA_V1_PRE_FAMILY:u32=1;
+/// Unversioned workspace registration layout that already records `processor_family`.
+pub const WORKSPACE_SCHEMA_V2_UNVERSIONED_FAMILY:u32=2;
+/// Current internal workspace registration & state schema version (strictly required at runtime).
+pub const CURRENT_WORKSPACE_SCHEMA_VERSION:u32=3;
+
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Registration{
+    pub schema_version:u32,
     pub profile:String,pub root:PathBuf,pub state:PathBuf,pub mode:String,pub cloud:bool,
     pub processor_family:cloudsync_base::processor_family::ProcessorFamily,
     #[doc(hidden)] pub root_id:String,#[doc(hidden)] pub state_id:String,
@@ -481,6 +489,55 @@ fn unix_registry_scope_no_create_private_and_no_follow()->Result<()>{
     assert!(qualify_unix_registry(&base,&directory,true).is_err());
     assert!(fs::symlink_metadata(&directory)?.file_type().is_symlink());Ok(())
 }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[serde(tag="decision",rename_all="snake_case")]
+pub enum WorkspaceUpgradeDecision{
+    Current{version:u32},
+    Upgradeable{from_version:u32,to_version:u32},
+    RebuildRequired{detected_version:Option<u32>,current_version:u32,reason:String},
+}
+#[derive(Debug,Clone)]
+pub enum WorkspaceSchemaUpgradeOutcome{
+    Current(Registration),
+    Upgraded{from_version:u32,to_version:u32,record:Registration},
+    RebuildRequired{detected_version:Option<u32>,current_version:u32,reason:String},
+}
+#[derive(Debug,Clone)]
+pub enum LegacyRegistrationRepair{
+    AlreadyValid(Registration),
+    Repaired(Registration),
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRegistrationV1{
+    profile:String,
+    root:PathBuf,
+    state:PathBuf,
+    mode:String,
+    cloud:bool,
+    root_id:String,
+    state_id:String,
+    #[serde(default)]
+    retired:bool,
+    #[serde(default)]
+    cleanup_pending:bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRegistrationV2{
+    profile:String,
+    root:PathBuf,
+    state:PathBuf,
+    mode:String,
+    cloud:bool,
+    processor_family:cloudsync_base::processor_family::ProcessorFamily,
+    root_id:String,
+    state_id:String,
+    #[serde(default)]
+    retired:bool,
+    #[serde(default)]
+    cleanup_pending:bool,
+}
 impl Registry{
     /// Integration tests use a private new registry in an owned TempDir, not
     /// LOCALAPPDATA or a caller-provided path. Clones share only locator, not
@@ -650,7 +707,8 @@ impl Registry{
             let Some(profile)=path.file_stem().and_then(|s|s.to_str()).filter(|s|valid_profile(s)) else{continue;};
             let (folders,reason)=match Self::record_bytes(&path){
                 Ok(bytes)=>match serde_json::from_slice::<Registration>(&bytes){
-                    Ok(v) if v.profile==profile&&valid_mode_family(&v.mode,v.cloud,v.processor_family)=>{out.usable.push(v);continue}
+                    Ok(v) if v.profile==profile&&v.schema_version==CURRENT_WORKSPACE_SCHEMA_VERSION&&valid_mode_family(&v.mode,v.cloud,v.processor_family)=>{out.usable.push(v);continue}
+                    Ok(v) if v.schema_version!=CURRENT_WORKSPACE_SCHEMA_VERSION=>(Folders::read(&bytes),format!("unsupported workspace schema version {} (expected {})",v.schema_version,CURRENT_WORKSPACE_SCHEMA_VERSION)),
                     Ok(_)=>(Folders::read(&bytes),"profile, mode or processor family is invalid".to_owned()),
                     Err(e)=>(Folders::read(&bytes),e.to_string()),
                 },
@@ -659,6 +717,219 @@ impl Registry{
             out.held.push(HeldRegistration{profile:profile.to_owned(),record:path,folders,reason});
         }
         Ok(out)
+    }
+    fn classify_registration_bytes(profile:&str,bytes:&[u8])->WorkspaceUpgradeDecision{
+        let raw_version=serde_json::from_slice::<serde_json::Value>(bytes).ok()
+            .and_then(|v|v.get("schema_version").cloned());
+        if let Some(rv)=raw_version{
+            match rv.as_u64().and_then(|n|u32::try_from(n).ok()){
+                Some(v) if v>CURRENT_WORKSPACE_SCHEMA_VERSION=>return WorkspaceUpgradeDecision::RebuildRequired{
+                    detected_version:Some(v),
+                    current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                    reason:format!("workspace schema version {v} is newer than supported version {CURRENT_WORKSPACE_SCHEMA_VERSION}; rebuild workspace or upgrade CloudSync"),
+                },
+                Some(v) if v<CURRENT_WORKSPACE_SCHEMA_VERSION=>return WorkspaceUpgradeDecision::RebuildRequired{
+                    detected_version:Some(v),
+                    current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                    reason:format!("no upgrade path from workspace schema version {v} to {CURRENT_WORKSPACE_SCHEMA_VERSION}; rebuild workspace required"),
+                },
+                Some(_)=>{
+                    if let Ok(v)=serde_json::from_slice::<Registration>(bytes){
+                        if v.profile==profile&&v.schema_version==CURRENT_WORKSPACE_SCHEMA_VERSION&&valid_mode_family(&v.mode,v.cloud,v.processor_family){
+                            return WorkspaceUpgradeDecision::Current{version:CURRENT_WORKSPACE_SCHEMA_VERSION};
+                        }
+                    }
+                    return WorkspaceUpgradeDecision::RebuildRequired{
+                        detected_version:Some(CURRENT_WORKSPACE_SCHEMA_VERSION),
+                        current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                        reason:"workspace profile, mode, or processor family is invalid; rebuild workspace required".to_owned(),
+                    };
+                }
+                None=>return WorkspaceUpgradeDecision::RebuildRequired{
+                    detected_version:None,
+                    current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                    reason:"workspace schema_version field is invalid; rebuild workspace required".to_owned(),
+                },
+            }
+        }
+        // Unversioned layouts are accepted ONLY by the explicit upgrade path,
+        // never by runtime deserialization (`Registration.schema_version` is required).
+        if let Ok(v2)=serde_json::from_slice::<LegacyRegistrationV2>(bytes){
+            if v2.profile==profile&&v2.root.is_absolute()&&v2.state.is_absolute()
+                &&!v2.root_id.is_empty()&&!v2.state_id.is_empty()
+                &&valid_mode_family(&v2.mode,v2.cloud,v2.processor_family){
+                return WorkspaceUpgradeDecision::Upgradeable{
+                    from_version:WORKSPACE_SCHEMA_V2_UNVERSIONED_FAMILY,
+                    to_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                };
+            }
+        }
+        if let Ok(v1)=serde_json::from_slice::<LegacyRegistrationV1>(bytes){
+            if v1.profile==profile&&v1.root.is_absolute()&&v1.state.is_absolute()
+                &&!v1.root_id.is_empty()&&!v1.state_id.is_empty()
+                &&valid_mode(&v1.mode,v1.cloud){
+                if v1.mode=="restic"{
+                    return WorkspaceUpgradeDecision::RebuildRequired{
+                        detected_version:Some(WORKSPACE_SCHEMA_V1_PRE_FAMILY),
+                        current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                        reason:"legacy Restic workspace has no automatic schema upgrader; verify repository format or rebuild workspace".to_owned(),
+                    };
+                }
+                return WorkspaceUpgradeDecision::Upgradeable{
+                    from_version:WORKSPACE_SCHEMA_V1_PRE_FAMILY,
+                    to_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                };
+            }
+        }
+        WorkspaceUpgradeDecision::RebuildRequired{
+            detected_version:None,
+            current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+            reason:"workspace registration is unreadable or contains unrecognized fields; rebuild workspace required".to_owned(),
+        }
+    }
+    /// Read-only inspection of whether a workspace registration is current,
+    /// has a supported automatic upgrade path, or requires a workspace rebuild.
+    pub fn inspect_schema_upgrade(&self,profile:&str)->Result<WorkspaceUpgradeDecision>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let path=self.directory.join(format!("{profile}.json"));
+        match Self::record_bytes(&path){
+            Ok(bytes)=>Ok(Self::classify_registration_bytes(profile,&bytes)),
+            Err(e)=>{
+                if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::NotFound){
+                    return Ok(WorkspaceUpgradeDecision::Current{version:CURRENT_WORKSPACE_SCHEMA_VERSION});
+                }
+                Ok(WorkspaceUpgradeDecision::RebuildRequired{
+                    detected_version:None,
+                    current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                    reason:format!("{e:#}"),
+                })
+            }
+        }
+    }
+    fn upgrade_v1_to_v2(profile:&str,legacy:LegacyRegistrationV1)->Result<LegacyRegistrationV2>{
+        ensure!(legacy.profile==profile&&legacy.root.is_absolute()&&legacy.state.is_absolute()
+            &&!legacy.root_id.is_empty()&&!legacy.state_id.is_empty()
+            &&valid_mode(&legacy.mode,legacy.cloud)&&legacy.mode!="restic",
+            "legacy v1 CloudSync registration fields invalid; retained");
+        if !legacy.retired{
+            ensure!(identity(&legacy.root)?==legacy.root_id,"legacy workspace root identity changed; retained");
+            ensure!(identity(&legacy.state)?==legacy.state_id,"legacy workspace index identity changed; retained");
+        }
+        Ok(LegacyRegistrationV2{
+            profile:legacy.profile,
+            root:legacy.root,
+            state:legacy.state,
+            mode:legacy.mode,
+            cloud:legacy.cloud,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
+            root_id:legacy.root_id,
+            state_id:legacy.state_id,
+            retired:legacy.retired,
+            cleanup_pending:legacy.cleanup_pending,
+        })
+    }
+    fn upgrade_v2_to_v3(profile:&str,legacy:LegacyRegistrationV2)->Result<Registration>{
+        ensure!(legacy.profile==profile&&legacy.root.is_absolute()&&legacy.state.is_absolute()
+            &&!legacy.root_id.is_empty()&&!legacy.state_id.is_empty()
+            &&valid_mode_family(&legacy.mode,legacy.cloud,legacy.processor_family),
+            "legacy v2 registration fields invalid; retained");
+        if !legacy.retired{
+            ensure!(identity(&legacy.root)?==legacy.root_id,"legacy workspace root identity changed; retained");
+            ensure!(identity(&legacy.state)?==legacy.state_id,"legacy workspace index identity changed; retained");
+        }
+        Ok(Registration{
+            schema_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+            profile:legacy.profile,
+            root:legacy.root,
+            state:legacy.state,
+            mode:legacy.mode,
+            cloud:legacy.cloud,
+            processor_family:legacy.processor_family,
+            root_id:legacy.root_id,
+            state_id:legacy.state_id,
+            retired:legacy.retired,
+            cleanup_pending:legacy.cleanup_pending,
+        })
+    }
+    /// Step-chainable workspace schema upgrade. Creates a one-time backup before
+    /// persisting an upgraded version. Unsupported versions or changes without an
+    /// upgrade step return `RebuildRequired` without mutating any file.
+    pub fn upgrade_workspace_schema(&self,profile:&str)->Result<WorkspaceSchemaUpgradeOutcome>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let _primary=self.profile_lock(profile,false,true)?;
+        let _aux=self.profile_lock(profile,true,true)?;
+        let _lock=self.retirement_registry_lock()?;
+        let path=self.directory.join(format!("{profile}.json"));
+        let bytes=match Self::record_bytes(&path){
+            Ok(b)=>b,
+            Err(e)=>{
+                if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::NotFound){
+                    return Err(e);
+                }
+                return Ok(WorkspaceSchemaUpgradeOutcome::RebuildRequired{
+                    detected_version:None,
+                    current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                    reason:format!("{e:#}"),
+                });
+            }
+        };
+        match Self::classify_registration_bytes(profile,&bytes){
+            WorkspaceUpgradeDecision::RebuildRequired{detected_version,current_version,reason}=>{
+                Ok(WorkspaceSchemaUpgradeOutcome::RebuildRequired{detected_version,current_version,reason})
+            }
+            WorkspaceUpgradeDecision::Current{..}=>{
+                let record:Registration=serde_json::from_slice(&bytes)?;
+                Ok(WorkspaceSchemaUpgradeOutcome::Current(record))
+            }
+            WorkspaceUpgradeDecision::Upgradeable{from_version,to_version}=>{
+                let mut current_version=from_version;
+                let mut staged_v2:Option<LegacyRegistrationV2>=None;
+                let mut upgraded:Option<Registration>=None;
+                while current_version<to_version{
+                    match current_version{
+                        WORKSPACE_SCHEMA_V1_PRE_FAMILY=>{
+                            let v1:LegacyRegistrationV1=serde_json::from_slice(&bytes)
+                                .context("legacy v1 registration unreadable; retained")?;
+                            staged_v2=Some(Self::upgrade_v1_to_v2(profile,v1)?);
+                            current_version=WORKSPACE_SCHEMA_V2_UNVERSIONED_FAMILY;
+                        }
+                        WORKSPACE_SCHEMA_V2_UNVERSIONED_FAMILY=>{
+                            let v2=match staged_v2.take(){
+                                Some(v)=>v,
+                                None=>serde_json::from_slice::<LegacyRegistrationV2>(&bytes)
+                                    .context("legacy v2 registration unreadable; retained")?,
+                            };
+                            upgraded=Some(Self::upgrade_v2_to_v3(profile,v2)?);
+                            current_version=CURRENT_WORKSPACE_SCHEMA_VERSION;
+                        }
+                        v=>return Ok(WorkspaceSchemaUpgradeOutcome::RebuildRequired{
+                            detected_version:Some(v),
+                            current_version:CURRENT_WORKSPACE_SCHEMA_VERSION,
+                            reason:format!("no upgrade path from workspace schema version {v} to {CURRENT_WORKSPACE_SCHEMA_VERSION}; rebuild workspace required"),
+                        }),
+                    }
+                }
+                let record=upgraded.context("upgrade step did not produce a registration")?;
+                let backup=self.directory.join(format!("{profile}.json.pre-upgrade-v{from_version}.bak"));
+                match OpenOptions::new().write(true).create_new(true).open(&backup){
+                    Ok(mut f)=>{f.write_all(&bytes)?;f.sync_all()?;cloudsync_base::model::sync_dir(&self.directory)?;}
+                    Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{}
+                    Err(e)=>return Err(e.into()),
+                }
+                self.save(&record)?;
+                let actual=self.list_unlocked()?.take(profile)?.context("upgraded registration readback unavailable")?;
+                ensure!(serde_json::to_vec(&actual)?==serde_json::to_vec(&record)?,"upgraded registration readback differs");
+                Ok(WorkspaceSchemaUpgradeOutcome::Upgraded{from_version,to_version:CURRENT_WORKSPACE_SCHEMA_VERSION,record})
+            }
+        }
+    }
+    /// Backwards-compatible wrapper delegating to `upgrade_workspace_schema`.
+    pub fn repair_legacy_registration(&self,profile:&str)->Result<LegacyRegistrationRepair>{
+        match self.upgrade_workspace_schema(profile)?{
+            WorkspaceSchemaUpgradeOutcome::Current(r)=>Ok(LegacyRegistrationRepair::AlreadyValid(r)),
+            WorkspaceSchemaUpgradeOutcome::Upgraded{record,..}=>Ok(LegacyRegistrationRepair::Repaired(record)),
+            WorkspaceSchemaUpgradeOutcome::RebuildRequired{reason,..}=>anyhow::bail!("{reason}"),
+        }
     }
     /// The complete registry, or the first record that cannot be used.
     pub fn list(&self)->Result<Vec<Registration>>{let _lock=self.lock()?;self.list_unlocked()?.all_usable()}
@@ -821,7 +1092,7 @@ impl Registry{
         }
         Ok(retained)
     }
-    fn read_registry_snapshot(&self)->Result<Records>{
+    #[doc(hidden)] pub fn read_registry_snapshot(&self)->Result<Records>{
         if !self.qualify_user_directory(false)?{return Ok(Records::default())}
         match fs::symlink_metadata(&self.directory){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Records::default()),
@@ -1233,7 +1504,7 @@ impl Registry{
         if let Some(old)=prior.filter(|old|old.cloud){
             ensure!(old.root_id==root_id&&old.state_id==state_id,"workspace or index changed during registration");
         }
-        Ok(Registration{profile:profile.into(),root,state,mode:mode.into(),cloud,processor_family:family,root_id,state_id,retired:false,cleanup_pending:false})
+        Ok(Registration{schema_version:CURRENT_WORKSPACE_SCHEMA_VERSION,profile:profile.into(),root,state,mode:mode.into(),cloud,processor_family:family,root_id,state_id,retired:false,cleanup_pending:false})
     }
     /// Fresh projection is committed only after durable family enrollment.
     /// A noncooperating process can still occupy the destination despite our
@@ -1861,6 +2132,124 @@ mod retirement_tests{
         }
         assert_eq!(fs::read(beta_root.join("beta.txt"))?,b"beta-untouched");
         assert_eq!(fs::read(alpha_root.join("alpha.txt"))?,b"alpha-kept");
+        Ok(())
+    }
+    #[test]
+    fn repair_legacy_registration_upgrades_valid_v0_and_refuses_corrupt_or_drifted()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
+        for (name,mode) in [("wps-old","wps"),("direct-old","direct"),("od-old","onedrive"),("gd-old","google-drive"),("nat-old","native")]{
+            let root=t.path().join(format!("{name}-root"));let state=t.path().join(format!("{name}-state"));
+            fs::create_dir(&root)?;fs::create_dir(&state)?;
+            reg.register(name,&root,&state,mode,false)?;
+            let path=reg.directory.join(format!("{name}.json"));
+            let mut val:serde_json::Value=serde_json::from_slice(&fs::read(&path)?)?;
+            val.as_object_mut().unwrap().remove("processor_family");
+            val.as_object_mut().unwrap().remove("schema_version");
+            let legacy_bytes=serde_json::to_vec(&val)?;
+            fs::write(&path,&legacy_bytes)?;
+            assert!(reg.retirement_status(name).is_err(),"read-only status must keep legacy v1 held");
+            assert_eq!(fs::read(&path)?,legacy_bytes);
+            assert!(matches!(reg.inspect_schema_upgrade(name)?,WorkspaceUpgradeDecision::Upgradeable{from_version:1,to_version:3}));
+            match reg.repair_legacy_registration(name)?{
+                LegacyRegistrationRepair::Repaired(r)=>{
+                    assert_eq!(r.schema_version,CURRENT_WORKSPACE_SCHEMA_VERSION);
+                    assert_eq!(r.mode,mode);
+                    assert_eq!(r.processor_family,cloudsync_base::processor_family::ProcessorFamily::CloudSync);
+                }
+                LegacyRegistrationRepair::AlreadyValid(_)=>panic!("expected Repaired for {name}"),
+            }
+            assert_eq!(reg.retirement_status(name)?,"active");
+            let bak=reg.directory.join(format!("{name}.json.pre-upgrade-v1.bak"));
+            assert_eq!(fs::read(&bak)?,legacy_bytes);
+            let saved_json:serde_json::Value=serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(saved_json.get("schema_version").and_then(serde_json::Value::as_u64),Some(CURRENT_WORKSPACE_SCHEMA_VERSION as u64));
+            assert!(matches!(reg.repair_legacy_registration(name)?,LegacyRegistrationRepair::AlreadyValid(_)));
+        }
+        // Unversioned v2 (has processor_family, missing schema_version) is strictly rejected at runtime
+        // and cleanly upgraded to explicit v3 via the upgrade chain.
+        let v2root=t.path().join("v2-root");let v2state=t.path().join("v2-state");
+        fs::create_dir(&v2root)?;fs::create_dir(&v2state)?;
+        reg.register("v2-old",&v2root,&v2state,"wps",false)?;
+        let v2path=reg.directory.join("v2-old.json");
+        let mut v2val:serde_json::Value=serde_json::from_slice(&fs::read(&v2path)?)?;
+        v2val.as_object_mut().unwrap().remove("schema_version");
+        let v2bytes=serde_json::to_vec(&v2val)?;fs::write(&v2path,&v2bytes)?;
+        assert!(reg.retirement_status("v2-old").is_err(),"missing schema_version must be strictly rejected at runtime");
+        assert!(matches!(reg.inspect_schema_upgrade("v2-old")?,WorkspaceUpgradeDecision::Upgradeable{from_version:2,to_version:3}));
+        assert!(matches!(reg.upgrade_workspace_schema("v2-old")?,WorkspaceSchemaUpgradeOutcome::Upgraded{from_version:2,to_version:3,..}));
+        assert_eq!(fs::read(reg.directory.join("v2-old.json.pre-upgrade-v2.bak"))?,v2bytes);
+        assert_eq!(reg.retirement_status("v2-old")?,"active");
+        // Retired legacy v1 record preserves retired flag without requiring existing root
+        let rroot=t.path().join("ret-root");let rstate=t.path().join("ret-state");
+        fs::create_dir(&rroot)?;fs::create_dir(&rstate)?;
+        reg.register("ret-old",&rroot,&rstate,"wps",false)?;
+        let rpath=reg.directory.join("ret-old.json");
+        let mut rval:serde_json::Value=serde_json::from_slice(&fs::read(&rpath)?)?;
+        rval.as_object_mut().unwrap().remove("processor_family");
+        rval.as_object_mut().unwrap().remove("schema_version");
+        rval.as_object_mut().unwrap().insert("retired".into(),serde_json::json!(true));
+        fs::write(&rpath,serde_json::to_vec(&rval)?)?;
+        fs::remove_dir_all(&rroot)?;
+        assert!(matches!(reg.repair_legacy_registration("ret-old")?,LegacyRegistrationRepair::Repaired(r) if r.retired));
+        assert_eq!(reg.retirement_status("ret-old")?,"retired");
+
+        // Unsupported schema versions (0, 99) and legacy Restic v1 require rebuild with zero mutation
+        for (uname,ver) in [("ver-zero",0u32),("ver-future",99u32)]{
+            let uroot=t.path().join(format!("{uname}-root"));let ustate=t.path().join(format!("{uname}-state"));
+            fs::create_dir(&uroot)?;fs::create_dir(&ustate)?;
+            reg.register(uname,&uroot,&ustate,"wps",false)?;
+            let upath=reg.directory.join(format!("{uname}.json"));
+            let mut uval:serde_json::Value=serde_json::from_slice(&fs::read(&upath)?)?;
+            uval.as_object_mut().unwrap().insert("schema_version".into(),serde_json::json!(ver));
+            let ubytes=serde_json::to_vec(&uval)?;fs::write(&upath,&ubytes)?;
+            assert!(reg.retirement_status(uname).is_err(),"unsupported schema version must be held");
+            assert!(matches!(reg.inspect_schema_upgrade(uname)?,WorkspaceUpgradeDecision::RebuildRequired{detected_version:Some(v),..} if v==ver));
+            assert!(matches!(reg.upgrade_workspace_schema(uname)?,WorkspaceSchemaUpgradeOutcome::RebuildRequired{detected_version:Some(v),..} if v==ver));
+            assert_eq!(fs::read(&upath)?,ubytes);
+        }
+        let rsroot=t.path().join("rs-root");let rsstate=t.path().join("rs-state");
+        fs::create_dir(&rsroot)?;fs::create_dir(&rsstate)?;
+        reg.register("rs-old",&rsroot,&rsstate,"wps",false)?;
+        let rspath=reg.directory.join("rs-old.json");
+        let mut rsval:serde_json::Value=serde_json::from_slice(&fs::read(&rspath)?)?;
+        rsval.as_object_mut().unwrap().insert("mode".into(),serde_json::json!("restic"));
+        rsval.as_object_mut().unwrap().remove("processor_family");
+        rsval.as_object_mut().unwrap().remove("schema_version");
+        let rsbytes=serde_json::to_vec(&rsval)?;fs::write(&rspath,&rsbytes)?;
+        assert!(matches!(reg.upgrade_workspace_schema("rs-old")?,WorkspaceSchemaUpgradeOutcome::RebuildRequired{detected_version:Some(1),..}));
+        assert_eq!(fs::read(&rspath)?,rsbytes);
+
+        let eroot=t.path().join("extra-root");let estate=t.path().join("extra-state");
+        fs::create_dir(&eroot)?;fs::create_dir(&estate)?;
+        reg.register("extra",&eroot,&estate,"wps",false)?;
+        let epath=reg.directory.join("extra.json");
+        let mut eval:serde_json::Value=serde_json::from_slice(&fs::read(&epath)?)?;
+        eval.as_object_mut().unwrap().remove("processor_family");
+        eval.as_object_mut().unwrap().remove("schema_version");
+        eval.as_object_mut().unwrap().insert("unknown_field".into(),serde_json::json!(1));
+        let ebytes=serde_json::to_vec(&eval)?;fs::write(&epath,&ebytes)?;
+        assert!(matches!(reg.upgrade_workspace_schema("extra")?,WorkspaceSchemaUpgradeOutcome::RebuildRequired{..}));
+        assert!(reg.repair_legacy_registration("extra").is_err());
+        assert_eq!(fs::read(&epath)?,ebytes);
+
+        let droot=t.path().join("drift-root");let dstate=t.path().join("drift-state");
+        fs::create_dir(&droot)?;fs::create_dir(&dstate)?;
+        reg.register("drift",&droot,&dstate,"wps",false)?;
+        let dpath=reg.directory.join("drift.json");
+        let mut dval:serde_json::Value=serde_json::from_slice(&fs::read(&dpath)?)?;
+        dval.as_object_mut().unwrap().remove("processor_family");
+        dval.as_object_mut().unwrap().remove("schema_version");
+        let dbytes=serde_json::to_vec(&dval)?;fs::write(&dpath,&dbytes)?;
+        fs::remove_dir_all(&droot)?;
+        assert!(reg.repair_legacy_registration("drift").is_err());
+        assert_eq!(fs::read(&dpath)?,dbytes);
+
+        // Corrupt JSON fails closed untouched (placed last so sibling registration checks remain strict)
+        let bad=reg.directory.join("bad.json");fs::write(&bad,b"{")?;
+        assert!(matches!(reg.upgrade_workspace_schema("bad")?,WorkspaceSchemaUpgradeOutcome::RebuildRequired{..}));
+        assert!(reg.repair_legacy_registration("bad").is_err());
+        assert_eq!(fs::read(&bad)?,b"{");
         Ok(())
     }
 }
