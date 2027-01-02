@@ -140,6 +140,21 @@ impl Drive {
         Ok(())
     }
 
+    /// Explicit metadata-only inspection. Duplicate/incomplete listing fails
+    /// through the existing scoped walk; version is not an eTag substitute.
+    #[doc(hidden)] pub fn store_observe_existing_object(&self,path:&str)->Result<cloudsync_base::storage_object_metadata::UnqualifiedStoredObjectMetadata>{
+        use cloudsync_base::storage_object_metadata::{strong_condition,UnqualifiedStoredObjectMetadata};
+        let found=self.walk(path,false)?.context("Google Drive scoped object unavailable")?;
+        let actual=self.client.get(&found.id)?;
+        ensure!(actual.same(&found)&&!actual.trashed&&actual.parents.len()==1&&actual.drive_id==self.scope.drive_id,
+            "Google Drive observed object changed");
+        let stored_bytes=file_size(&actual)?;
+        let condition=actual.etag.as_deref().and_then(strong_condition);
+        let observation=UnqualifiedStoredObjectMetadata{relative:path.into(),root_id:self.scope.root_id.clone(),
+            parent_id:actual.parents[0].clone(),object_id:actual.id,version:actual.version,condition,stored_bytes};
+        observation.validate()?;Ok(observation)
+    }
+
     #[doc(hidden)] pub fn store_stat(&self, path: &str) -> Result<Option<Stat>> {
         let Some(item) = self.walk(path, false)? else {
             return Ok(None);

@@ -82,6 +82,21 @@ impl Drive {
         Ok(q.used_bytes.zip(q.total_bytes))
     }
 
+    /// Explicit metadata-only inspection; no create, no payload read, no
+    /// capability mint. A missing item is not an authoritative absence receipt.
+    #[doc(hidden)] pub fn store_observe_existing_object(&self,path:&str)->Result<cloudsync_base::storage_object_metadata::UnqualifiedStoredObjectMetadata>{
+        use cloudsync_base::storage_object_metadata::{strong_condition,UnqualifiedStoredObjectMetadata};
+        let root=self.get(&self.root_id)?.context("OneDrive selected root unavailable")?;
+        ensure!(root.folder&&root.id==self.root_id,"OneDrive selected root changed");
+        let found=self.store_file(path)?;
+        let actual=self.get(&found.id)?.context("OneDrive observed object unavailable")?;
+        ensure!(!actual.folder&&actual.id==found.id&&actual.parent_id==found.parent_id&&actual.name==found.name
+            &&actual.etag==found.etag&&actual.size==found.size,"OneDrive observed object changed");
+        let observation=UnqualifiedStoredObjectMetadata{relative:path.into(),root_id:root.id,parent_id:actual.parent_id,
+            object_id:actual.id,condition:strong_condition(&actual.etag),version:actual.etag,stored_bytes:actual.size};
+        observation.validate()?;Ok(observation)
+    }
+
     #[doc(hidden)] pub fn store_stat(&self, path: &str) -> Result<Option<Stat>> {
         Ok(self.lookup(path)?.map(|item| Stat {
             file: !item.folder,

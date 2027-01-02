@@ -3,6 +3,16 @@
 use crate::remote_store::Store;
 use cloudsync_base::remote_history::{HistoryTransportAdvertisement,NativeHistoryProtocol,PermanentDeleteAvailability,ProviderHistory};
 impl Store {
+ /// Metadata-only provider observation for an explicit qualification request.
+ /// None means no adapter, never confirmed absence; no qualification is minted.
+ #[inline]
+ pub(crate) fn observe_management_existing_object(&self,path:&str)->anyhow::Result<Option<cloudsync_base::storage_object_metadata::UnqualifiedStoredObjectMetadata>>{
+  match self{
+   Self::OneDrive(drive)=>drive.store_observe_existing_object(path).map(Some),
+   Self::GoogleDrive(drive)=>drive.store_observe_existing_object(path).map(Some),
+   _=>Ok(None),
+  }
+ }
  #[inline]
  pub(crate) fn history_transport_advertisement(&self)->HistoryTransportAdvertisement{
   match self{

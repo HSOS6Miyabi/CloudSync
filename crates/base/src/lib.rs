@@ -6,6 +6,7 @@
 pub mod large_file_chunk;
 pub mod snapshot_policy;
 pub mod storage_capability;
+#[doc(hidden)] pub mod storage_object_metadata;
 pub mod remote_history;
 pub mod remote_recycle;
 pub mod sync_coordinator;
