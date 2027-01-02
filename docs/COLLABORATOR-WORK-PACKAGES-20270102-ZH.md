@@ -276,7 +276,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 |---|---|---|---|---|---|
 | OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | OPEN | F6 已隔离全目标编译0，正在合入；Fresh16 源码检查0 |
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | OPEN | 依赖 OUT-08；已有候选，D191 界面另有实际验收 |
-| OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | OPEN | SDK202 已真实3/3入主；Host 链待编译 |
+| OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb`（Windows x64 26 文件合入；core、512 MiB torn crypt、OpenList >1 GiB 及实机官方 `rclone v1.76.1` 双向 >1 GiB 全部通过；`p5_02`/`p5_04`/`p5_06`/`p6_live_s3` 未运行） |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；外部 Go `restic.exe` 交叉互操作与完整 WinUI GUI 向导 EXE 链接运行仍 `HOLD`） |
 | OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
 | OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | DONE | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`target/verify-lib-sweep` 补跑：`retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` `1/1` (`0.17s`)、`real_owned_go_vfs_random_transform_512m_no_helper_spool` `--ignored --nocapture` (`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`, Go 1.27.5) `1/1` (`TestOwnedMountBridgeReal 22.50s`, total `41.30s`)） |
@@ -555,3 +555,19 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - MSVC C++20 `/Zs /W4` on `windows/main.cpp` → exit `0`
   - `tests/no-classic-messageboxes.ps1` & `tests/no-classic-notifications.ps1` → exit `0`
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 主机未安装外部 Go `restic.exe` 二进制交叉互操作验证，且完整 WinUI GUI 向导 EXE 链接与运行未在此主机执行。
+
+### OUT-10 完成记录
+- ID / status / date / 开发者（可选）：`OUT-10` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`9180cecb` — `feat(v4): integrate keyed BLAKE3 identity, cold marker receipts, and single-digest compat reads (OUT-10) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；实机互操作使用官方 `rclone v1.76.1`（`D:\Users\azusa\cs-rclone-official-v1.76.1-x64-qualification-r1\rclone.exe`）
+- 涉及文件（精确 26 个文件；应用 `01-34FA4A2F` .. `10-50C1EF7F` 共 10 份补丁）：保留 `086ceebc`（`F6`）与 `e7d20479`（`OUT-04` `PACK_GC_HOLD`）；在 `ContentSecret` 上恢复 `password`/`salt` 用于 detached worker 环境变量传递，同时保持 `ContentKeyMaterial::new` 仅接受派生密钥。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat20-out10`，`-j 128`）：
+  - `tests/transfer-io-policy.ps1` → exit `0`
+  - `cargo check --target-dir target/seat20-out10 -j 128 -p cloudsync --lib --tests` → exit `0`
+  - `cargo test -p cloudsync-base large_file_chunk` → exit `0`（`7 passed; 0 failed`）
+  - `cargo test -p cloudsync --lib -- <14 OUT-10 tests>` → exit `0`（`13 passed; 0 failed; 1 ignored`）
+  - `managed_atomic_promotion_torn_crypt_member_512m_actual --ignored` → exit `0`（`1 passed`，`bytes=536870929`，`reused=2`，`retransmitted=31`，`125.94s`）
+  - `p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge` → exit `0`（`1 passed`，`351.77s`）
+  - `p5_01` + `p5_03`（实机官方 `rclone v1.76.1` 双向 >1 GiB）→ exit `0`（`2 passed`，`470.83s`）
+  - `p6_direct_pack_split_acceptance` → exit `0`（`2 passed; 0 failed; 1 ignored`，`3.02s`）
+- 尚未覆盖、失败的真实情况及后续变更：本轮未运行 `p5_02`、`p5_04`、`p5_06`（外部 Go OpenList bridge）与 `p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix`（Moto 5.2.2），因此状态保持 `PARTIAL`。
