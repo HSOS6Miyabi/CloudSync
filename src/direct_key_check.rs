@@ -4,14 +4,10 @@
 use super::*;
 use crate::storage_transforms::WorkspaceTransforms;
 use crate::workspace_policy_state::open_owned_workspace_state;
-use std::collections::BTreeSet;
 use wps365_sdk::transform::{CRYPT_BLOCK_SIZE,CRYPT_HEADER_SIZE};
 
 const MODULE:&str="content_key";
 const VERSION:i64=1;
-/// Files read to prove a key that was never recorded: the newest and an even
-/// spread, because one run of CloudSync writes all its files with one key.
-const MAX_PROOF_FILES:usize=256;
 const SHOWN_FILES:usize=10;
 const LEDGERS:[&str;2]=["direct_oneway_transform_v1","direct_bidirectional_transform_v1"];
 
@@ -59,15 +55,6 @@ fn encrypted_rows(db:&Connection)->Result<String>{
 }
 fn paths(db:&Connection,sql:&str)->Result<Vec<String>>{
     Ok(db.prepare(sql)?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
-}
-fn proof_sample(db:&Connection,rows:&str,total:usize)->Result<Vec<String>>{
-    if total<=MAX_PROOF_FILES{return paths(db,rows);}
-    let half=MAX_PROOF_FILES/2;
-    let newest=paths(db,&format!("SELECT e.path FROM ({rows}) e LEFT JOIN direct_files f ON f.path=e.path
-        ORDER BY CASE WHEN json_valid(f.entry) THEN json_extract(f.entry,'$.modified') END DESC,e.path LIMIT {half}"))?;
-    let spread=paths(db,&format!("SELECT path FROM (SELECT path,row_number() OVER (ORDER BY path)-1 AS n FROM ({rows}))
-        WHERE n%{}=0 LIMIT {half}",total/half))?;
-    Ok(newest.into_iter().chain(spread).collect::<BTreeSet<_>>().into_iter().collect())
 }
 fn shown(files:&[String])->String{
     let mut text=files.iter().take(SHOWN_FILES).map(|p|format!("{p:?}")).collect::<Vec<_>>().join(", ");
@@ -140,8 +127,12 @@ impl Direct{
             return Err(refused(format!("The encryption password or salt changed, but the storage holds {total} files encrypted with the original one. Restore the original password and salt, or use a new workspace for the new key.")));
         }
 
-        let sample=proof_sample(db,&rows,total)?;
-        let proof=self.prove_key(key,&sample)?;
+        // No existing durable key identity: every recorded encrypted member must
+        // affirmatively authenticate. A bounded sample cannot establish a uniform
+        // workspace key. This runs only on adoption, not recorded-key starts.
+        let members=paths(db,&rows)?;
+        ensure!(members.len()==total,"Direct encrypted membership changed during key adoption");
+        let proof=self.prove_key(key,&members)?;
         if !proof.other.is_empty(){
             return Err(refused(if proof.fits==0{
                 format!("The configured encryption password or salt does not read the files already stored by this workspace, for example {}. Restore the original password and salt.",shown(&proof.other))
@@ -150,11 +141,11 @@ impl Direct{
                     proof.fits,proof.fits+proof.other.len(),shown(&proof.other))
             }));
         }
-        if proof.fits==0{
-            // Empty, replaced or missing files fit every key, so nothing speaks
-            // against this one. The next start tries again.
-            eprintln!("Direct encryption key could not be confirmed: none of the {total} encrypted files has content that proves it. Synchronization continues.");
-            return Ok(());
+        if proof.unreadable!=0 {
+            anyhow::bail!("the encryption key could not be checked because stored files could not be read; nothing was changed");
+        }
+        if proof.fits!=total {
+            return Err(refused(format!("Only {} of {total} recorded encrypted files positively authenticate the configured key. Empty, missing or replaced files are not proof. Restore the missing evidence or use --once --accept-encryption-key to explicitly keep the configured key.",proof.fits)));
         }
         write_record(&self.w,&record)?;
         eprintln!("Direct encryption key confirmed with {} of {total} encrypted files and recorded.",proof.fits);
@@ -369,12 +360,17 @@ mod tests{
         f.start(&right,false)?;
         assert!(f.wire("empty.txt").starts_with(wps365_sdk::transform::CRYPT_MAGIC));
         f.forget_record()?;
-        f.start(&right,false)?;
+        let before=f.snapshot()?;
+        let error=f.start(&right,false).unwrap_err();
+        assert!(is_mismatch(&error)&&format!("{error:#}").contains("Only 0 of 1"));
         assert_eq!(f.record()?,None,"an empty file fits every key");
+        assert!(f.snapshot()?==before,"unknown key must not authorize synchronization");
+        f.start(&right,true)?;
+        assert!(f.record()?.is_some(),"explicit acceptance is a separate path");
 
         #[cfg(unix)]{
             let f=Fixture::new(false)?;
-            f.write("a.txt","a")?;f.start(&right,false)?;f.forget_record()?;
+            f.write("a.txt","a")?;f.write("b.txt","independently authenticated member")?;f.start(&right,false)?;f.forget_record()?;
             // A storage entry that cannot be read is no proof either way. The
             // workspace opens, transfers nothing, and continues by itself once
             // the file can be read again.
@@ -393,6 +389,39 @@ mod tests{
             drop(direct);
             assert!(f.record()?.is_some());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_key_adoption_checks_more_than_the_old_sample_and_rejects_missing_members()->Result<()>{
+        let right=key(PASSWORD,SALT);
+        let wrong=key("owned-other-password",SALT);
+        let f=Fixture::new(false)?;
+        for i in 0..257 {f.write(&format!("member-{i:03}.txt"),"owned fixture content")?;}
+        f.start_unchecked(&right)?;
+        assert_eq!(f.record()?,None);
+        // One actual encrypted member is changed under a second key, beyond the
+        // old bounded sample's permissible census. All members must be checked.
+        f.write("member-256.txt","changed under another test key")?;
+        f.start_unchecked(&wrong)?;
+        let before=f.snapshot()?;
+        let err=f.start(&right,false).unwrap_err();
+        assert!(is_mismatch(&err)&&format!("{err:#}").contains("member-256.txt"));
+        assert!(f.snapshot()?==before);
+        f.write("member-256.txt","new correct key content")?;
+        f.start_unchecked(&right)?;
+        // One missing member among otherwise positively authenticated content
+        // must not silently turn the remaining set into proof of all members.
+        let missing=f.remote.join("files/member-001.txt");
+        let held=f.remote.join("kept-fixture-member");
+        fs::rename(&missing,&held)?;
+        let before=f.snapshot()?;
+        let err=f.start(&right,false).unwrap_err();
+        assert!(is_mismatch(&err)&&format!("{err:#}").contains("Only 256 of 257"));
+        assert!(f.snapshot()?==before);
+        fs::rename(&held,&missing)?;
+        f.start(&right,false)?;
+        assert!(f.record()?.is_some_and(|r|r.identity.is_some()));
         Ok(())
     }
 
@@ -436,16 +465,20 @@ mod tests{
     }
 
     #[test]
-    fn large_ledgers_are_sampled_over_time_and_path()->Result<()>{
+    fn large_ledgers_require_complete_membership_not_a_sample()->Result<()>{
         let db=Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE direct_files(path TEXT PRIMARY KEY,entry TEXT);
             CREATE TABLE direct_oneway_transform_v1(path TEXT PRIMARY KEY,codec TEXT);
             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9999)
             INSERT INTO direct_oneway_transform_v1 SELECT printf('%05d',i),'crypt' FROM n;
             INSERT INTO direct_files SELECT path,json_object('modified',CASE WHEN path='04999' THEN 2 ELSE 1 END) FROM direct_oneway_transform_v1;")?;
-        let sample=proof_sample(&db,&encrypted_rows(&db)?,10_000)?;
-        assert!(sample.len()<=MAX_PROOF_FILES&&sample.iter().any(|p|p=="04999"));
-        for tenth in 0..10{assert!(sample.iter().any(|p|p.starts_with(&format!("0{tenth}"))),"{tenth}");}
+        // Every member of the original 10k ledger is required on first
+        // adoption, including the old newest item and every path range.
+        let members=paths(&db,&encrypted_rows(&db)?)?;
+        assert_eq!(members.len(),10_000);
+        let actual=members.into_iter().collect::<std::collections::BTreeSet<_>>();
+        let expected=(0..10_000).map(|i|format!("{i:05}")).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(actual,expected);
         Ok(())
     }
 }
