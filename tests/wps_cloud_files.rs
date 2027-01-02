@@ -4100,6 +4100,21 @@ mod windows_cloud {
         Ok(())
     }
 
+    /// Turns an unconfirmed upload into what version 0.1.0 left: the row and a
+    /// private copy of the bytes, without any newer evidence.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn as_version_0_1_0_recorded(state:&Path,path:&str,bytes:&[u8])->anyhow::Result<usize>{
+        let index=rusqlite::Connection::open(state.join("wps-sync.db"))?;
+        let id:String=index.query_row("SELECT id FROM wps_upload_revision WHERE path=?1 AND confirmed_id IS NULL AND confirmed_ver IS NULL",[path],|r|r.get(0))?;
+        let removed=index.execute("DELETE FROM wps_meta WHERE key='upload_attempt_v1_'||?1",[&id])?;
+        anyhow::ensure!(index.execute("DELETE FROM wps_meta WHERE key='upload_source_v2_'||?1",[&id])?==1,"the upload left no source record");
+        anyhow::ensure!(rusqlite::Connection::open(state.join("state.db"))?.execute("DELETE FROM transfer_intent WHERE op=?1",[&id])?==1,"the upload left no journal entry");
+        let archive=state.join("wps-upload-history-v1");
+        if !archive.exists(){cloudsync_base::managed_local_security::create_private(&archive)?;}
+        fs::write(archive.join(format!("{id}.revision")),bytes)?;
+        Ok(removed)
+    }
+
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
@@ -4258,11 +4273,7 @@ mod windows_cloud {
             if history.is_empty() {checkpoint("held-new");}
             mock.set_commit_bad_fsha(false);
             drop(resolved);
-            let db=rusqlite::Connection::open(state.join("wps-sync.db"))?;
-            let removed=db.execute("DELETE FROM wps_meta WHERE key IN
-                (SELECT 'upload_attempt_v1_' || id FROM wps_upload_revision
-                 WHERE path='Team/legacy.jpg' AND confirmed_id IS NULL AND confirmed_ver IS NULL)",[])?;
-            drop(db);
+            let removed=as_version_0_1_0_recorded(&state,"Team/legacy.jpg",contents)?;
             let mut recovered=open_upload(&temp,&fixture_family,&mock,true);
             let before_get=mock.blob_body_downloads();
             let recheck=recovered.sync(true);
