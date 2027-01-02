@@ -32,6 +32,22 @@ impl Drop for ExclusiveLock {
 #[derive(Clone)]
 pub struct Workspace { pub root: PathBuf, pub state: PathBuf, pub work: PathBuf, identity: String, work_identity: String, internal_state_identity: Option<String>, _locks: Option<std::sync::Arc<(ExclusiveLock,ExclusiveLock)>>, clock: std::sync::Arc<ScanClock> }
 
+/// The scanner's SQL lookup already owns Entry. A proven cache hit may
+/// move that allocation into the visitor; public borrowed inspections still
+/// clone exactly as before. Static monomorphization, no runtime dispatch.
+trait KnownScanEntry {
+    fn as_entry(&self)->&Entry;
+    fn into_entry(self)->Entry;
+}
+impl KnownScanEntry for Entry{
+    #[inline] fn as_entry(&self)->&Entry{self}
+    #[inline] fn into_entry(self)->Entry{self}
+}
+impl KnownScanEntry for &Entry{
+    #[inline] fn as_entry(&self)->&Entry{*self}
+    #[inline] fn into_entry(self)->Entry{(*self).clone()}
+}
+
 pub const INTERNAL_INDEX: &str="index";
 #[doc(hidden)]
 pub const INTERNAL_MARKER: &str=".cloudsync-index-v1";
@@ -694,7 +710,7 @@ impl Workspace {
     pub fn inspect_content(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool)->Result<(Entry,Option<Manifest>)>{
         self.inspect_known(name,old,force,catalog,verify_root,false)
     }
-    fn inspect_known(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool,trust_time:bool)->Result<(Entry,Option<Manifest>)>{
+    fn inspect_known<K:KnownScanEntry>(&self,name:&str,old:Option<K>,force:bool,catalog:bool,verify_root:bool,trust_time:bool)->Result<(Entry,Option<Manifest>)>{
         let Some(p)=self.checked_path(name,verify_root,true)? else{return Ok((Entry::default(),None));};
         let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if let Some((_,_,entry))=crate::links::read_symlink_strm_for_rel(&self.root,name)?{let mf=catalog.then(||Manifest::for_link(&entry));return Ok((entry,mf));}return Ok((Entry::default(),None));},Err(e)=>return Err(e.into())};
         if m.file_type().is_symlink() {
@@ -718,11 +734,12 @@ impl Workspace {
         // kernel reports IN_SYNC with the exact matching resident hash. Dirty
         // placeholders always fall through to hash the real bytes on disk.
         if !force {
-            if let Some(e)=old {
+            if let Some(known)=old {
+                let e=known.as_entry();
                 // Windows itself reports a change to a synchronized placeholder.
                 if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key&&(cloud||trust_time||self.proven(name,modified)){
                     if !cloud || crate::cloud_native::resident_placeholder_clean_hash(&p,m.len()).ok().flatten().as_deref()==Some(e.hash.as_str()){
-                        return Ok((e.clone(),None));
+                        return Ok((known.into_entry(),None));
                     }
                 }
             }
@@ -888,7 +905,7 @@ impl Workspace {
                     continue;
                 }
                 let old = if force { None } else { lookup(&name)? };
-                match self.inspect_content(&name,old.as_ref(),force,true,false){
+                match self.inspect_known(&name,old,force,true,false,false){
                     Ok((e,m)) if e.exists()=>visit(name,e,m)?,
                     Ok(_)=>defer(name,&full,changed())?,
                     Err(error)=>defer(name,&full,error)?,
