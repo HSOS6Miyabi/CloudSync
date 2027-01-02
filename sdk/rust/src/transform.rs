@@ -463,10 +463,55 @@ fn increment_nonce(nonce: &mut [u8; 24]) {
     }
 }
 
+/// Independent CS-internal crypt metadata domains. These are not the
+/// ordinary sync/content IDs, provider wire checksums, an AEAD replacement,
+/// or any part of the external rclone format.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum CryptIdentityDomain {
+    ContentKeyIdentity,
+    TransformPolicyIdentity,
+    VersionedContentKeyTag,
+}
+impl CryptIdentityDomain {
+    fn label(self)->&'static [u8]{
+        match self{
+            Self::ContentKeyIdentity=>b"CS/internal/crypt/content-key-identity/v2",
+            Self::TransformPolicyIdentity=>b"CS/internal/crypt/transform-policy-identity/v2",
+            Self::VersionedContentKeyTag=>b"CS/internal/crypt/versioned-content-key-tag/v5",
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn crypt_internal_keyed_metadata_domains_are_explicit_and_wire_compatible()->Result<()>{
+    let plain=b"actual synthetic rclone payload";
+    let legacy=RcloneCrypt::new("fixture-password",Some("fixture-salt"))?;
+    let crypt=RcloneCrypt::new_with_internal_digest_key("fixture-password",Some("fixture-salt"))?;
+    let same=RcloneCrypt::new_with_internal_digest_key("fixture-password",Some("fixture-salt"))?;
+    let wrong=RcloneCrypt::new_with_internal_digest_key("different-password",Some("fixture-salt"))?;
+    let different_salt=RcloneCrypt::new_with_internal_digest_key("fixture-password",Some("different-salt"))?;
+    use CryptIdentityDomain::*;
+    assert!(legacy.internal_key_identity(ContentKeyIdentity,b"").is_none());
+    let id=crypt.internal_key_identity(ContentKeyIdentity,b"").context("internal identity")?;
+    assert_eq!(same.internal_key_identity(ContentKeyIdentity,b""),Some(id));
+    assert_ne!(crypt.internal_key_identity(TransformPolicyIdentity,b""),Some(id));
+    assert_ne!(crypt.internal_key_identity(VersionedContentKeyTag,b""),Some(id));
+    assert_ne!(crypt.internal_key_identity(ContentKeyIdentity,b"context"),Some(id));
+    assert_ne!(wrong.internal_key_identity(ContentKeyIdentity,b""),Some(id));
+    assert_ne!(different_salt.internal_key_identity(ContentKeyIdentity,b""),Some(id));
+    let mut a=Vec::new();let mut b=Vec::new();
+    legacy.encrypt_with_nonce(&plain[..],&mut a,[7;24])?;
+    crypt.encrypt_with_nonce(&plain[..],&mut b,[7;24])?;
+    assert_eq!(a,b);
+    let mut output=Vec::new();legacy.decrypt(&b[..],&mut output)?;assert_eq!(output,plain);
+    b[CRYPT_HEADER_SIZE]^=1;assert!(crypt.decrypt(&b[..],std::io::sink()).is_err());
+    Ok(())
+}
 /// rclone crypt content cipher (XSalsa20-Poly1305, 64 KiB blocks).
 #[derive(Clone)]
 pub struct RcloneCrypt {
     cipher: XSalsa20Poly1305,
+    internal_digest_key: Option<std::sync::Arc<zeroize::Zeroizing<[u8;32]>>>,
 }
 
 impl RcloneCrypt {
@@ -475,6 +520,17 @@ impl RcloneCrypt {
     /// `password2` maps to rclone `password2` / OpenList crypt `salt`; `None`
     /// or `Some("")` selects rclone's built-in default salt.
     pub fn new(password: &str, password2: Option<&str>) -> Result<Self> {
+        Self::new_inner(password,password2,false)
+    }
+    /// Explicit internal mode only for a caller that already requires an
+    /// independent crypt metadata identity. Reuse the standard scrypt output
+    /// once, without retaining that AEAD key as an extra raw key copy. The
+    /// separate digest subkey and all output domains are CloudSync-specific;
+    /// the existing rclone cipher/nonce/framing bytes are unchanged.
+    pub fn new_with_internal_digest_key(password:&str,password2:Option<&str>)->Result<Self>{
+        Self::new_inner(password,password2,true)
+    }
+    fn new_inner(password:&str,password2:Option<&str>,need_internal_digest:bool)->Result<Self>{
         ensure!(!password.is_empty(), "rclone crypt password must not be empty");
         let salt: &[u8] = match password2 {
             Some(salt) if !salt.is_empty() => salt.as_bytes(),
@@ -484,7 +540,25 @@ impl RcloneCrypt {
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
         scrypt::scrypt(password.as_bytes(), salt, &params, &mut key[..]).context("derive rclone crypt key")?;
         let cipher = XSalsa20Poly1305::new_from_slice(&key[..]).map_err(|_| anyhow::anyhow!("invalid rclone crypt key length"))?;
-        Ok(Self { cipher })
+        let internal_digest_key=need_internal_digest.then(||{
+            let mut subkey=zeroize::Zeroizing::new([0u8;32]);
+            blake3::Hasher::new_keyed(&*key).update(b"CS/internal/crypt/independent-digest-subkey/v1")
+                .finalize_xof().fill(&mut subkey[..]);
+            std::sync::Arc::new(subkey)
+        });
+        Ok(Self { cipher,internal_digest_key })
+    }
+    /// A required metadata identity uses one keyed BLAKE3, domain-separated
+    /// from all other purposes. No payload hashing/reading, no additional
+    /// scrypt, no fallback to fast password hashing. Legacy constructors do
+    /// not allocate/derive the optional digest key.
+    pub fn internal_key_identity(&self,domain:CryptIdentityDomain,context:&[u8])->Option<blake3::Hash>{
+        let key=self.internal_digest_key.as_ref()?;
+        let mut hasher=blake3::Hasher::new_keyed(&***key);
+        let label=domain.label();
+        hasher.update(&(label.len()as u64).to_le_bytes());hasher.update(label);
+        hasher.update(&(context.len()as u64).to_le_bytes());hasher.update(context);
+        Some(hasher.finalize())
     }
 
     /// Encrypt a reader into a writer with a fresh random nonce.
