@@ -182,9 +182,94 @@ winrt::fire_and_forget smoke_history_settings_only(){
                     std::wstring(list->status.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
                 list->requestPage={};panel->load_reference_inventory({});require(list->root.Visibility()==Visibility::Collapsed);
                 ++cases;
+                stage=8;predicate=0;
+                namespace OH=ordinary_history_page_ui;
+                auto ordinary=panel->ordinaryPage;require(bool(ordinary));
+                auto ordinaryBinding=PF::scope(L"ordinary-history-synthetic-root");
+                auto ordinaryReady=[&](){
+                    J j;PF::flag(j,L"ordinary_history_metadata_supported",true);PF::flag(j,L"ordinary_history_metadata_readonly",true);
+                    PF::put(j,L"ordinary_history_metadata_origin",L"cloudsync_owned_archive");
+                    PF::put(j,L"ordinary_history_metadata_binding",PF::digest(L'f'));
+                    PF::num(j,L"expected_control_generation",3);PF::num(j,L"expected_revision",4);PF::num(j,L"expected_split_revision",5);
+                    return j;
+                };
+                auto ordinaryScope=OH::decode_scope(ordinaryReady(),ordinaryBinding);require(OH::ready(ordinaryScope));
+                require(!OH::ready(OH::decode_scope(J::Parse(LR"({})"),ordinaryBinding)));
+                require(!OH::ready(OH::decode_scope(PF::summary(),ordinaryBinding)));
+                auto held=ordinaryReady();PF::flag(held,L"ordinary_history_metadata_supported",false);
+                require(!OH::ready(OH::decode_scope(held,ordinaryBinding)));
+                ordinary->bind({});require(!ordinary->load.IsEnabled()&&ordinary->rows.Items().Size()==0);
+                auto makeOrdinaryPage=[&](OH::Query const& q,bool empty=false){
+                    auto j=ordinaryReady();PF::flag(j,L"complete_owned_inventory",true);
+                    PF::put(j,L"inventory_digest",PF::digest(L'd'));
+                    const bool second=!q.cursor.empty()||(q.kind==OH::Kind::Version&&q.versionToken==PF::digest(L'b'));
+                    J row;PF::put(row,L"logical_id",PF::digest(L'e'));PF::put(row,L"version_token",PF::digest(second?L'b':L'a'));
+                    PF::put(row,L"original_relative",L"docs/alpha.txt");PF::num(row,L"unix_ms",1700000000000.0+(second?1.0:0.0));
+                    if(second)PF::num(row,L"stored_bytes",20);else row.Insert(L"stored_bytes",V::CreateNullValue());
+                    if(q.kind==OH::Kind::Version){j.Insert(L"version",row);PF::flag(j,L"content_preview_available",false);}
+                    else{
+                        winrt::Windows::Data::Json::JsonArray rows;if(!empty)rows.Append(row);j.Insert(L"rows",rows);
+                        if(!empty&&!second)PF::put(j,L"next_cursor",L"1:"+PF::digest(L'c'));else j.Insert(L"next_cursor",V::CreateNullValue());
+                    }return j;
+                };
+                unsigned ordinaryReads=0;bool ordinaryCallback=true,ordinaryEmpty=false;
+                ordinary->requestPage=[&](auto q,auto selectedScope,uint64_t attempt){
+                    ++ordinaryReads;
+                    auto request=OH::request(selectedScope,q);
+                    ordinaryCallback=ordinaryCallback&&selectedScope==ordinaryScope&&
+                        request.GetNamedString(L"action")== (q.kind==OH::Kind::Version?L"history-preview-version":L"history-list-versions")&&
+                        request.GetNamedString(L"root")==hstring(ordinaryBinding.root)&&
+                        request.GetNamedNumber(L"expected_control_generation")==3&&!request.HasKey(L"confirm_irreversible")&&!request.HasKey(L"management_preview_token");
+                    if(q.kind==OH::Kind::Version)ordinaryCallback=ordinaryCallback&&
+                        request.GetNamedString(L"history_logical_id")==hstring(q.logicalId)&&request.GetNamedString(L"history_version_token")==hstring(q.versionToken);
+                    else ordinaryCallback=ordinaryCallback&&request.GetNamedNumber(L"history_page_limit")==32;
+                    ordinary->finish(attempt,OH::decode(makeOrdinaryPage(q,ordinaryEmpty),selectedScope,q));
+                };
+                ordinary->bind(ordinaryScope);require(ordinary->load.IsEnabled()&&!ordinary->next.IsEnabled()&&!ordinary->details.IsEnabled());
+                ordinary->load.StartBringIntoView();host.UpdateLayout();
+                for(int i=0;i<50&&ordinary->load.ActualWidth()<=0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;host.UpdateLayout();}
+                require(ordinary->load.ActualWidth()>0&&Automation::AutomationProperties::GetAutomationId(ordinary->load)==L"HistoryOrdinaryLoad");
+                invoke(ordinary->load);
+                for(int i=0;i<50&&ordinaryReads<1;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(ordinaryReads==1&&ordinaryCallback&&ordinary->page&&ordinary->rows.Items().Size()==1&&ordinary->next.IsEnabled());
+                require(!ordinary->page->rows[0].storedBytes&&std::wstring(ordinary->rows.Items().GetAt(0).as<TextBlock>().Text()).find(ui::chinese()?L"占用空间未知":L"stored size unknown")!=std::wstring::npos);
+                ordinary->next.StartBringIntoView();host.UpdateLayout();invoke(ordinary->next);
+                for(int i=0;i<50&&ordinaryReads<2;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(ordinaryReads==2&&ordinaryCallback&&ordinary->page&&ordinary->page->rows[0].storedBytes==20&&!ordinary->next.IsEnabled());
+                ordinary->rows.SelectedIndex(0);ordinary->refresh_controls();require(ordinary->details.IsEnabled()&&ordinary->filter.IsEnabled());
+                ordinary->details.StartBringIntoView();host.UpdateLayout();invoke(ordinary->details);
+                for(int i=0;i<50&&ordinaryReads<3;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(ordinaryReads==3&&ordinaryCallback&&ordinary->current.kind==OH::Kind::Version&&ordinary->page&&
+                    ordinary->page->rows[0].versionToken==PF::digest(L'b')&&!ordinary->details.IsEnabled()&&!ordinary->filter.IsEnabled());
+                require(!panel->enable.IsEnabled()&&!panel->manage.IsEnabled()&&!panel->saveRetention.IsEnabled());
+                ordinary->back.StartBringIntoView();host.UpdateLayout();invoke(ordinary->back);
+                for(int i=0;i<50&&ordinaryReads<4;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                ordinary->rows.SelectedIndex(0);ordinary->refresh_controls();ordinary->filter.StartBringIntoView();host.UpdateLayout();invoke(ordinary->filter);
+                for(int i=0;i<50&&ordinaryReads<5;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(ordinaryReads==5&&ordinaryCallback&&ordinary->current.logicalId==PF::digest(L'e')&&ordinary->current.inventoryDigest==PF::digest(L'd'));
+                auto ordinaryQuery=ordinary->current;
+                auto malformed=makeOrdinaryPage(ordinaryQuery);PF::put(malformed,L"inventory_digest",PF::digest(L'6'));
+                require(!OH::decode(malformed,ordinaryScope,ordinaryQuery));
+                malformed=makeOrdinaryPage(ordinaryQuery);PF::put(malformed,L"ordinary_history_metadata_binding",PF::digest(L'7'));
+                require(!OH::decode(malformed,ordinaryScope,ordinaryQuery));
+                malformed=makeOrdinaryPage(ordinaryQuery);PF::num(malformed,L"expected_revision",99);require(!OH::decode(malformed,ordinaryScope,ordinaryQuery));
+                malformed=makeOrdinaryPage(ordinaryQuery);PF::flag(malformed,L"complete_owned_inventory",false);require(!OH::decode(malformed,ordinaryScope,ordinaryQuery));
+                malformed=makeOrdinaryPage(ordinaryQuery);PF::put(malformed.GetNamedArray(L"rows").GetAt(0).GetObject(),L"object_id",L"provider-id");
+                require(!OH::decode(malformed,ordinaryScope,ordinaryQuery));
+                require(!OH::valid_cursor(L"01:"+PF::digest(L'c'))&&!OH::valid_cursor(PF::cursor()));
+                auto previousSerial=ordinary->serial;auto changed=ordinaryScope;changed.binding.root=L"changed-root";
+                ordinary->bind(changed);ordinary->finish(previousSerial,OH::decode(makeOrdinaryPage(ordinaryQuery),ordinaryScope,ordinaryQuery));
+                require(ordinary->rows.Items().Size()==0&&!ordinary->details.IsEnabled()&&!ordinary->next.IsEnabled());
+                ordinary->bind(ordinaryScope);ordinaryEmpty=true;ordinary->dispatch({});
+                require(ordinaryReads==6&&ordinaryCallback&&ordinary->rows.Items().Size()==0&&
+                    std::wstring(ordinary->status.Text()).find(ui::chinese()?L"没有旧版本":L"No old versions")!=std::wstring::npos);
+                ordinary->bind({});require(!ordinary->load.IsEnabled()&&ordinary->rows.Items().Size()==0&&
+                    std::wstring(ordinary->status.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
+                ordinary->requestPage={};++cases;
+
             }
         }
-        stage=8;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==28&&dpi>0);passed=true;
+        stage=9;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==32&&dpi>0);passed=true;
     }catch(...){trace("history settings fixture: fixed assertion failure");}
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
     if(n&&n<32768){
