@@ -5,7 +5,8 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     using State=processor_history_ui::State;
     using Capability=processor_history_ui::Capability;
     StackPanel root{nullptr};ToggleSwitch enable{nullptr};ComboBox strategy{nullptr};
-    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr},seedPolicy{nullptr},saveRetention{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr};
+    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr},seedPolicy{nullptr},saveRetention{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr},referenceInventory{nullptr};
+    reference_inventory_ui::Summary referenceSummary;
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
     bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
@@ -33,6 +34,10 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         Automation::AutomationProperties::SetAutomationId(self->capabilities,L"HistoryCapabilityStatus");self->root.Children().Append(self->capabilities);
         self->inventoryStatus=raw_text(hstring(tr_text(L"No verified history inventory; this does not mean there are zero archives.",L"尚无已核验历史清单；这不表示归档为零。")),12);
         self->inventoryStatus.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(self->inventoryStatus,L"HistoryInventoryStatus");self->root.Children().Append(self->inventoryStatus);
+        self->referenceInventory=raw_text(L"",12);self->referenceInventory.TextWrapping(TextWrapping::Wrap);
+        apply_secondary_foreground(self->referenceInventory);
+        Automation::AutomationProperties::SetAutomationId(self->referenceInventory,L"HistoryPackedReferenceInventory");
+        self->root.Children().Append(self->referenceInventory);
         self->manage=button(hstring(tr_text(L"Preview and delete all CloudSync history",L"预览并删除全部 CloudSync 历史")));
         Automation::AutomationProperties::SetAutomationId(self->manage,L"HistoryPurgePreview");self->root.Children().Append(self->manage);
         self->recentWindow=TextBox();self->recentWindow.Header(box_value(hstring(tr_text(L"Recent same-path history window (seconds)",L"近期同路径历史窗口（秒）"))));
@@ -59,6 +64,11 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
             live->requestPurgePreview();});
         self->load({}, {}, false);return self;
     }
+    void load_reference_inventory(reference_inventory_ui::Summary const& summary){
+        referenceSummary=summary;
+        referenceInventory.Text(hstring(reference_inventory_ui::history_text(summary,ui::chinese())));
+        referenceInventory.Visibility(reference_inventory_ui::reported(summary)?Visibility::Visible:Visibility::Collapsed);
+    }
     void load_recent(std::optional<uint64_t> seconds,std::wstring_view status){
         recentWindow.Text(hstring(std::to_wstring(seconds.value_or(3600))));recentWindow.IsEnabled(false);
         if(status==L"active")recentHint.Text(hstring(tr_text(L"Qualified CloudSync-owned recycle and history combination active; window observed. Editing requires a qualified policy owner.",L"已核验 CloudSync 自有回收站与历史组合生效，已读取近期窗口；编辑须经过合资格策略 Owner。")));
@@ -68,7 +78,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     }
     void load(State const& current,Capability const& observed,bool qualified){
         committed=current;facts=observed;ownerQualified=qualified;loading=true;
-        if(!observed.observed)load_recent({},L"unqualified");
+        if(!observed.observed){load_recent({},L"unqualified");load_reference_inventory({});}
         enable.IsOn(current.enabled);strategy.SelectedIndex(current.strategy?0:-1);
         maximum.Text(current.maxVersions?hstring(std::to_wstring(*current.maxVersions)):hstring{});
         loading=false;refresh();

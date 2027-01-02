@@ -1,6 +1,7 @@
 #pragma once
 #include "incompressible_extensions.h"
 #include "processor_history_ui.h"
+#include "reference_inventory_ui.h"
 #include "owner_qualification_ui.h"
 #include "owner_management_policy_ui.h"
 // Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
@@ -2007,6 +2008,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
            workspace.empty()||stateDir.empty()||storageConfig.empty())co_return;
         auto root=workspace.wstring(),state=stateDir.wstring(),storage=storageConfig;
         auto epoch=requestEpoch;panel->busy=true;panel->qualificationAvailable=false;panel->seedAvailable=false;panel->retentionAvailable=false;historyQualificationBinding={};historySeedBinding={};historyRetentionBinding={};panel->refresh();
+        const bool previouslyReported=reference_inventory_ui::reported(panel->referenceSummary);
+        auto reference=previouslyReported?reference_inventory_ui::held():reference_inventory_ui::Summary{};
+        panel->load_reference_inventory(reference);
         processor_history_ui::State current;processor_history_ui::Capability facts;
         bool accepted=false,nativeDocumented=false,effective=false,inventory=false,probeSupported=false;
         owner_qualification_ui::Binding qualifiedBinding,seedBinding,retentionBinding;
@@ -2051,6 +2055,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             facts.observed=true;
             effective=status.GetNamedBoolean(L"enabled");
             inventory=result.GetNamedBoolean(L"history_inventory_qualified");
+            reference=reference_inventory_ui::decode(result);
+            if(previouslyReported&&!reference_inventory_ui::reported(reference))reference=reference_inventory_ui::held();
             nativeDocumented=result.GetNamedString(L"native_history_protocol",L"unknown")==L"documented";
             seconds=exactInt(saved,L"history_recent_delete_seconds");if(!seconds||!*seconds||*seconds>604800)throw std::runtime_error("history recent range");
             recent=std::wstring(result.GetNamedString(L"recent_reactivation_status"));
@@ -2060,7 +2066,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             if(owner_management_policy_ui::seed_supported(result,observed))seedBinding=observed;
             if(!current.enabled&&owner_management_policy_ui::inactive_retention_supported(result,observed))retentionBinding=observed;
             accepted=true;
-        }catch(...){}
+        }catch(...){reference=previouslyReported||reference_inventory_ui::reported(reference)?reference_inventory_ui::held():reference_inventory_ui::Summary{};}
         co_await uiThread;
         if(closed||historyPanel!=panel||requestEpoch!=epoch||workspace.wstring()!=root||stateDir.wstring()!=state||storageConfig!=storage||!isConnected){
             panel->busy=false;panel->qualificationAvailable=false;panel->refresh();co_return;
@@ -2069,6 +2075,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         // Actual Observe is not an owner mutation/retention authorization.
         // Keep all controls disabled until explicit live preview/apply routes.
         panel->load(accepted?current:processor_history_ui::State{},accepted?facts:processor_history_ui::Capability{},false);
+        panel->load_reference_inventory(reference);
         historyQualificationBinding=qualifiedBinding;historySeedBinding=seedBinding;historyRetentionBinding=retentionBinding;
         panel->seedAvailable=owner_management_policy_ui::seed_scope(seedBinding);
         panel->retentionAvailable=owner_qualification_ui::valid_scope(retentionBinding);
