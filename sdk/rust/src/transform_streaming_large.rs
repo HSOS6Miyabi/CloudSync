@@ -260,9 +260,9 @@ fn encode_large_inner<R: Read + Seek>(
             "compression block count exceeds metadata budget"
         );
     }
-    let mut stage = tempfile::NamedTempFile::new_in(stage_dir)?;
+    let mut stage = Some(tempfile::NamedTempFile::new_in(stage_dir)?);
     let mut reader = InputDigest::with_pin(&mut source, len, pin);
-    let mut writer = LimitedStored::new(payload::Writer::new(stage.as_file(), 0)?, limits.max_stored, mode != CompressModeV2::Off);
+    let mut writer = LimitedStored::new(payload::Writer::new(stage.as_ref().expect("stage file").as_file(), 0)?, limits.max_stored, mode != CompressModeV2::Off);
     let mut representable = true;
     let (mut gzip, mut zstd) = match mode {
         CompressModeV2::Off => {
@@ -323,6 +323,9 @@ fn encode_large_inner<R: Read + Seek>(
         }
     } else {
         if mode != CompressModeV2::Off {
+            // Drop the discarded compressed stage before allocating the raw
+            // fallback file so peak temporary disk usage never doubles.
+            drop(stage.take());
             // The compressed attempt is private and may be an incomplete
             // unrepresentable prefix. Rewind, re-read and verify the entire
             // logical source before publishing the independent raw stage.
@@ -344,7 +347,7 @@ fn encode_large_inner<R: Read + Seek>(
             hash = None;
             drop(raw_writer);
             drop(fresh);
-            stage = raw;
+            stage = Some(raw);
         }
         if mode == CompressModeV2::Gzip {
             gzip = Some(RcloneGzipMetadata {
@@ -380,6 +383,7 @@ fn encode_large_inner<R: Read + Seek>(
         metadata.len() <= limits.max_metadata,
         "rclone sidecar exceeds caller limit"
     );
+    let stage = stage.expect("staged file");
     stage.as_file().sync_all()?;
     let data_name = rclone_compress_data_name(name, len, actual)?;
     Ok(StagedRclonePair {
