@@ -540,6 +540,52 @@ impl InitialManagementPolicyDraft{
  }
 }
 
+/// Explicit owner editing of a future split checksum preference *before*
+/// any packed route/catalog or history/recycle authority exists. No file
+/// publication, external configuration rewrite or processor activation.
+#[cfg(windows)]
+pub(crate) fn commit_inactive_checksum_preference(w:&crate::model::Workspace,
+ old:&ExplorerProcessorPolicyConfig,old_split:Option<&LargeFileSplitPolicyV2>,requested:crate::large_file_chunk_policy::ExternalHashCompatibility,
+ check:impl Fn()->Result<()>)->Result<(ExplorerProcessorPolicyConfig,LargeFileSplitPolicyV2)>{
+    use crate::large_file_chunk_policy::{SplitSettingV2,ExternalHashCompatibility};
+    w.require_exclusive_owner()?;w.verify()?;
+    ensure!(!old.policy.history_enabled()&&old.policy.recycle_enabled()!=Some(true),"active management policy requires full stamp restatement");
+    let require_route_absent=||->Result<()>{
+        ensure!(!present(&crate::direct_s3_processor_route::DirectS3RouteConfig::config_path(&w.state))?
+         &&!present(&w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR))?,"existing packed route evidence requires explicit projection intent");
+        Ok(())
+    };
+    require_route_absent()?;check()?;
+    let mut conn=open_owned_workspace_state(w,false)?.context("existing split policy authority absent")?;
+    let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_no_seed_evidence(&tx,&w.state)?;
+    ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"prior legacy policy evidence requires migration");
+    let current=read_bundle(&tx)?;
+    verify_binding(current.0.as_ref(),current.1.as_ref(),Some(old.policy.binding()))?;
+    ensure!(serde_json::to_vec(&(current.0.as_ref(),current.1.as_ref()))?==serde_json::to_vec(&(Some(old),old_split))?,"actual policy pair changed");
+    let previous=old_split.map_or(ExternalHashCompatibility::Off,LargeFileSplitPolicyV2::checksum_compatibility);
+    let rev=old_split.map_or(0,LargeFileSplitPolicyV2::revision);
+    // Explicit migration from no split row records even Off. A no-change
+    // existing row returns the exact current generation without a write.
+    if old_split.is_some()&&previous==requested{
+        require_route_absent()?;check()?;w.verify()?;tx.commit()?;
+        return Ok((old.clone(),old_split.unwrap().clone()))
+    }
+    let next=ExplorerProcessorPolicyConfig{policy:old.policy.clone(),policy_digest:old.policy_digest.clone(),key_ready:old.key_ready,
+        control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?};validate(&next)?;
+    let split=LargeFileSplitPolicyV2::new(old.policy.binding().clone(),rev.checked_add(1).context("split revision exhausted")?,
+        old_split.map_or(SplitSettingV2::Off,LargeFileSplitPolicyV2::default_setting),old_split.map_or_else(Vec::new,|s|s.rules().to_vec()))?.with_checksum_compatibility_draft(requested);
+    let p=serde_json::to_vec(&next)?;let s=serde_json::to_vec(&split)?;
+    ensure!(p.len()as u64<=MAX_BYTES&&s.len()as u64<=MAX_BYTES,"checksum policy exceeds bound");
+    ensure!(tx.execute("UPDATE processor_policy_bundle SET policy=?1,split=?2 WHERE id=1",rusqlite::params![p,s])?==1,"policy authority row absent");
+    let readback=read_bundle(&tx)?;
+    ensure!(serde_json::to_vec(&(readback.0.as_ref(),readback.1.as_ref()))?==serde_json::to_vec(&(Some(&next),Some(&split)))?,"checksum policy readback differs");
+    require_route_absent()?;check()?;w.verify()?;tx.commit()?;
+    // A postcommit config drift or route appearance is unknown, never
+    // rollback/replay a durable generation.
+    require_route_absent()?;check()?;w.verify()?;Ok((next,split))
+}
+
 pub fn load_pair(dir:&Path)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     let Some(conn)=policy_db(dir,None,false,false)?else{return Ok((None,None))};
     read_bundle(&conn)
