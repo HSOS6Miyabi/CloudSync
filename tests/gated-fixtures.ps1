@@ -53,7 +53,9 @@ if ($Core) {
     if ($IsWindows) { & "$PSScriptRoot/hosted-core-temp.ps1" }
     $filters = @($skips | ForEach-Object { '--skip'; $_ })
     # One failing binary must not hide the results of the others.
-    $managed = 'local_managed_repository::', 'managed_local_profile::managed_preview_sync::'
+    # Both parts build the library. This share of the slow tests makes them take equally long.
+    $managed = 'local_managed_repository::', 'managed_local_profile::managed_preview_sync::',
+        'managed_local_profile::managed_sync_tests::managed_sync_'
     if ($Core -ceq 'lib' -and $IsWindows) { $filters += $managed | ForEach-Object { '--skip'; $_ } }
     if ($Core -ceq 'managed') { $filters += $managed }
     $targets = @(switch ($Core) {
