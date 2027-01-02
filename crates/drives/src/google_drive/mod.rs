@@ -16,9 +16,9 @@ use std::{
 pub use store::Drive;
 #[doc(hidden)]
 pub use trash_observation::{
-    forbid_account_wide_empty_trash, parse_scoped_native_trash_op, NativeTrashOpGuard,
-    NativeTrashPermanentDeleteReceipt, NativeTrashRestoreReceipt, ScopedNativeTrashMutation,
-    ScopedNativeTrashOp,
+    forbid_account_wide_empty_trash, parse_scoped_native_trash_op, NativeTrashAuthorityPermit,
+    NativeTrashCommitState, NativeTrashPermanentDeleteReceipt, NativeTrashRestoreReceipt,
+    NativeTrashUnknownCommitRecord, NativeTrashUnknownCommitStore, ScopedNativeTrashOp,
 };
 #[cfg(test)]
 use sync::sync_once;
@@ -105,22 +105,24 @@ impl OwnerObservation<'_>{
         verified.verify_workspace_readonly(self.workspace,config)?;
         Ok(items)
     }
-    /// Native restore remains unqualified in production. Read-only owner
-    /// observation, raw request fields and a process-local guard cannot grant
-    /// a durable group mutation, atomic no-clobber or source-version authority.
+    /// Native restore remains unqualified in production until real isolated
+    /// Google Drive account evidence is established. Consumes the opaque
+    /// single-use `NativeTrashAuthorityPermit` by value and holds before any
+    /// provider or owner I/O (preserves 056f86dd).
     #[doc(hidden)]
     pub fn restore_native_trash_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
-        request:&ScopedNativeTrashMutation,op_guard:&mut NativeTrashOpGuard)->Result<NativeTrashRestoreReceipt>{
-        let _=(verified,config,request,op_guard);
+        permit:NativeTrashAuthorityPermit,unknown_commit_store:&mut NativeTrashUnknownCommitStore)->Result<NativeTrashRestoreReceipt>{
+        let _=(verified,config,permit,unknown_commit_store);
         anyhow::bail!("Google Drive native recycle restoration unqualified; no provider request or mutation")
     }
-    /// Native permanent deletion requires separate actual durable group and
-    /// provider-conditional dispatch authority. Optional ETag, raw confirmation
-    /// and negative readback do not establish it. Never call `emptyTrash`.
+    /// Native permanent deletion remains unqualified in production until real
+    /// isolated Google Drive account evidence is established. Consumes the
+    /// opaque single-use `NativeTrashAuthorityPermit` by value and holds before
+    /// any provider or owner I/O (preserves 056f86dd). Never call `emptyTrash`.
     #[doc(hidden)]
     pub fn permanently_delete_native_trash_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
-        request:&ScopedNativeTrashMutation,op_guard:&mut NativeTrashOpGuard)->Result<NativeTrashPermanentDeleteReceipt>{
-        let _=(verified,config,request,op_guard);
+        permit:NativeTrashAuthorityPermit,unknown_commit_store:&mut NativeTrashUnknownCommitStore)->Result<NativeTrashPermanentDeleteReceipt>{
+        let _=(verified,config,permit,unknown_commit_store);
         anyhow::bail!("Google Drive native recycle permanent deletion unqualified; no provider request or mutation")
     }
     #[doc(hidden)]

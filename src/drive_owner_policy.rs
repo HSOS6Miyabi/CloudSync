@@ -80,6 +80,11 @@ fn decorate_drive_observe_snapshot(
         snapshot["deleted_facet_only_not_restorable_proof"]=serde_json::json!(
             matches!(kind,DriveNativeRecycleObservationKind::OneDriveDeletedFacetPersonalReadonly)
         );
+        snapshot["native_recycle_strict_leaf_etag_required"]=serde_json::json!(
+            matches!(kind,DriveNativeRecycleObservationKind::GoogleDriveScopedReadonly)
+        );
+        snapshot["native_recycle_leaf_etag_is_whole_subtree_cas"]=serde_json::json!(false);
+        snapshot["native_recycle_real_account_evidence_hold"]=serde_json::json!(true);
     }
 }
 
@@ -179,6 +184,9 @@ mod tests{
         assert_eq!(snapshot["recycle_inventory_qualified"],false);
         assert_eq!(snapshot["selected_scope_native_trash_observe_available"],true);
         assert_eq!(snapshot["deleted_facet_only_not_restorable_proof"],false);
+        assert_eq!(snapshot["native_recycle_strict_leaf_etag_required"],true);
+        assert_eq!(snapshot["native_recycle_leaf_etag_is_whole_subtree_cas"],false);
+        assert_eq!(snapshot["native_recycle_real_account_evidence_hold"],true);
 
         let mut od=PolicyResult::RecycleObserved{snapshot:serde_json::json!({"recycle_inventory_qualified":false})};
         decorate_drive_observe_snapshot(&mut od,DriveNativeRecycleObservationKind::OneDriveDeletedFacetPersonalReadonly,None,None);
@@ -188,5 +196,8 @@ mod tests{
         assert_eq!(snapshot["account_wide_empty_trash_forbidden"],true);
         assert_eq!(snapshot["selected_scope_native_trash_observe_available"],false);
         assert_eq!(snapshot["deleted_facet_only_not_restorable_proof"],true);
+        assert_eq!(snapshot["native_recycle_strict_leaf_etag_required"],false);
+        assert_eq!(snapshot["native_recycle_leaf_etag_is_whole_subtree_cas"],false);
+        assert_eq!(snapshot["native_recycle_real_account_evidence_hold"],true);
     }
 }
