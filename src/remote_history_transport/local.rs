@@ -940,6 +940,9 @@ pub(crate) fn inspect_direct_local_ordinary_member(observed:&crate::direct::Dire
 }
 #[cfg(test)]
 #[path="local_retained_history_fixture.rs"] mod local_retained_history_fixture;
+
+#[cfg(test)]
+#[path="local_owned_history_purge_fixture.rs"] mod local_owned_history_purge_fixture;
 /// Single current ordinary member. Construct only from actual held B3 and
 /// persisted exact committed identity; this is not a group policy or grant.
 #[derive(Clone)]
