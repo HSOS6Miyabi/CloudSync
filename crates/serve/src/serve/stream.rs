@@ -333,6 +333,14 @@ async fn write(
     }).await?;
     #[cfg(windows)]
     if !raw_route && _fresh && matches!(db.0.as_ref(),Store::Local(_)) {
+        let pp=db.3.preprocess.clone();let logical=p.clone();let admitted=rule.clone();
+        let mapped=db.call(move|s|{
+            admitted.check_with_preprocess(s,&logical,&pp)?;
+            pp.local_fresh_name_mapped_ingress_target(s,&logical)
+        }).await?;
+        if let Some(target)=mapped{
+            return write_fresh_local_raw(db,p,target,rx,commit,len,rule,true).await;
+        }
         // A fresh ordinary PUT may use the same no-clobber transaction as an
         // explicit create. Recheck the actual request conditions before any
         // staging and again at commit; a concurrent destination is never
@@ -403,24 +411,8 @@ async fn write(
         Store::Local(root) => {
             #[cfg(windows)]
             if new {
-                let begin_path=p.clone();
-                let journal=db.3.raw_ingress.clone().context("qualified durable Local create unavailable")?;
-                let mut stage=db.call(move|s|{
-                    let Store::Local(root)=s else{anyhow::bail!("local ingress provider changed")};
-                    cloudsync_engine::local_ingress::LocalIngress::begin(root,&begin_path,journal)
-                }).await?;
-                let mut buf=vec![0u8;BLOCK];
-                loop{let n=rx.read(&mut buf).await?;if n==0{break}stage.append(&buf[..n],len).await?;}
-                commit.await?;
-                // Consume exact ingress stage readback outside global publish lock.
-                let stage=db.call(move |_|stage.seal(len)).await?;
-                let pp=db.3.preprocess.clone();
-                return db.write(move|s|{
-                    ensure!(pp.raw_upload_route(s,&p)?,DestinationChanged);
-                    rule.check_with_preprocess(s,&p,&pp)?;
-                    let Store::Local(root)=s else{anyhow::bail!("local ingress provider changed")};
-                    stage.publish_new(root,&p)
-                }).await;
+                let target=p.clone();
+                return write_fresh_local_raw(db,p,target,rx,commit,len,rule,false).await;
             }
             let target = local_path(&root, &p)?;
             let (file, path) = tempfile::Builder::new()
@@ -1191,6 +1183,38 @@ async fn write_fresh_webdav_crypt(
     .await
 }
 
+// One native stage for both literal and reversibly mapped fresh raw names.
+// Only the already-admitted physical leaf changes; the journal, held stage,
+// independent readback and no-clobber publication remain the same operation.
+#[cfg(windows)]
+async fn write_fresh_local_raw(db:Backend,p:String,target:String,mut rx:DuplexStream,commit:oneshot::Receiver<()>,len:Option<u64>,rule:Publication,mapped:bool)->Result<Stat>{
+    let begin_path=target.clone();
+    let journal=db.3.raw_ingress.clone().context("qualified durable Local create unavailable")?;
+    let mut stage=db.call(move|s|{
+        let Store::Local(root)=s else{anyhow::bail!("local ingress provider changed")};
+        if mapped{if let Some((parent,_))=begin_path.rsplit_once('/'){s.mkdir(parent)?;}}
+        cloudsync_engine::local_ingress::LocalIngress::begin(root,&begin_path,journal)
+    }).await?;
+    let mut buf=vec![0u8;BLOCK];
+    loop{let n=rx.read(&mut buf).await?;if n==0{break}stage.append(&buf[..n],len).await?;}
+    commit.await?;
+    // Consume exact ingress stage readback outside global publish lock.
+    let stage=db.call(move |_|stage.seal(len)).await?;
+    let pp=db.3.preprocess.clone();
+    db.write(move|s|{
+        if mapped{
+            rule.check_with_preprocess(s,&p,&pp)?;
+            ensure!(pp.local_fresh_name_mapped_ingress_target(s,&p)?.as_deref()==Some(target.as_str()),DestinationChanged);
+        }else{
+            ensure!(pp.raw_upload_route(s,&p)?,DestinationChanged);
+            rule.check_with_preprocess(s,&p,&pp)?;
+        }
+        let Store::Local(root)=s else{anyhow::bail!("local ingress provider changed")};
+        let stored=stage.publish_new(root,&target)?;
+        if mapped{pp.verify_fresh_encoded_mapping(s,&p,&target,stored.size,false)}else{Ok(stored)}
+    }).await
+}
+
 #[cfg(windows)]
 async fn write_fresh_local_encoded(db:Backend,p:String,target:String,rx:DuplexStream,commit:oneshot::Receiver<()>,len:Option<u64>,rule:Publication,encrypted:bool,strategy:Option<super::preprocess::OneShotCompression>)->Result<Stat>{
     // This private path is admitted only for an actually absent logical target; final publication is native no-clobber.
@@ -1292,7 +1316,12 @@ mod tests {
         service_with_strategy(root,state,compress,encrypt,None)
     }
     fn service_with_strategy(root: &Path,state: &Path,compress:bool,encrypt:bool,strategy:Option<&str>) -> Backend {
+        service_with_extension_strategy(root,state,compress,encrypt,strategy,None)
+    }
+
+    fn service_with_extension_strategy(root: &Path,state: &Path,compress:bool,encrypt:bool,strategy:Option<&str>,extension_rules:Option<&str>) -> Backend {
         let mut options = BTreeMap::from([("root".into(), root.to_str().unwrap().into())]);
+        if let Some(rules)=extension_rules{options.insert("extension_rules".into(),rules.into());}
         if compress { options.insert("transform_compress".into(), "zstd".into()); }
         if let Some(mode)=strategy{options.insert("transform_one_shot_compression".into(),mode.into());}
         if encrypt {
@@ -1328,6 +1357,79 @@ mod tests {
             webdav_ingress: None,
             preprocess: Arc::new(preprocess),
         }))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    async fn ordinary_fresh_name_mapped_local_upload_uses_one_native_inode()->Result<()>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL};
+        let base=tempfile::tempdir()?;let base=base.path().canonicalize()?;
+        let root=base.join("root");let state=base.join("state");let directory=root.join("reports");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&state)?;std::fs::create_dir(&directory)?;
+        let db=service_with_extension_strategy(&root,&state,false,false,None,Some("txt=dat,*=blob"));
+        let temp=std::env::temp_dir();
+        let old_temp=std::fs::read_dir(&temp)?.filter_map(|e|e.ok().map(|e|e.file_name())).collect::<std::collections::BTreeSet<_>>();
+        let payload=b"owned normal plain extension mapped report bytes".repeat(1<<18);
+        let n=payload.len() as u64;let digest=blake3::hash(&payload).to_hex().to_string();
+        for (logical,physical,publication,already) in [("reports/report.txt","reports/report.txt.dat",Publication::Create,0usize),
+            ("reports/README","reports/README.blob",Publication::Replace,1usize)]{
+            let mut pipe=Pipe::start(db.clone(),logical.into(),Some(n),publication).with_s3_checksum(false);
+            let mut admitted=None;let mut observed:Option<(std::path::PathBuf,String)>=None;let mut peak=0;
+            for (i,chunk) in payload.chunks(BLOCK).enumerate(){
+                pipe.push(chunk).await?;
+                assert!(!root.join(physical).exists());
+                if i==payload.len()/(2*BLOCK){
+                    let conn=cloudsync_workspace_state::open_existing(&state)?;
+                    let (relative,native):(String,String)=conn.query_row("SELECT stage,native FROM local_ingress_intent WHERE target=?1 AND phase=1",[physical],|row|Ok((row.get(0)?,row.get(1)?)))?;
+                    let stage_path=root.join(&relative);
+                    assert_eq!(stage_path.parent(),Some(directory.as_path()));
+                    admitted=Some((stage_path,native));
+                }
+                let mut staged=0;let mut stage_count=0;
+                for item in std::fs::read_dir(&directory)?{
+                    let item=item?;
+                    if item.file_name().to_string_lossy().starts_with(".cloudsync-local-ingress-"){
+                        // A Windows DirEntry carries cached directory-enumeration
+                        // size, which can lag the already-written exclusive stage.
+                        // Observe the actual same native object via the existing
+                        // read-attributes-only, share-all mode used by is_active;
+                        // never open a second data reader or change its sharing.
+                        let path=item.path();
+                        let attributes=std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+                            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(&path)?;
+                        let meta=attributes.metadata()?;assert!(meta.is_file());
+                        let native=cloudsync_store::remote_store::direct_local_file_id(&attributes)?;
+                        let witness=(path,native);
+                        if let Some(prior)=observed.as_ref(){assert_eq!(prior,&witness)}
+                        if let Some(bound)=admitted.as_ref(){assert_eq!(bound,&witness)}
+                        observed=Some(witness);stage_count+=1;staged+=meta.len();
+                    }
+                }
+                assert!(stage_count<=1);assert!(std::fs::read_dir(&directory)?.count()<=already+1);peak=peak.max(staged);
+                for item in std::fs::read_dir(&temp)?{let item=item?;if !old_temp.contains(&item.file_name())&&item.file_type()?.is_file(){assert!(item.metadata()?.len()<=1<<20,"unexpected full-size OS temp spool");}}
+            }
+            let(st,got)=pipe.finish(None).await?;assert_eq!(st.size,n);assert_eq!(got.as_deref(),Some(digest.as_str()));
+            assert!(peak>n/2,"actual native stage peak {peak} must exceed half of logical {n}");
+            assert_eq!(observed,admitted,"live native stage does not match durable owned receipt");
+            assert_eq!(std::fs::read_dir(&directory)?.count(),already+1);
+            assert!(!root.join(logical).exists());
+            let file=std::fs::File::open(root.join(physical))?;
+            let native=cloudsync_store::remote_store::direct_local_file_id(&file)?;
+            let conn=cloudsync_workspace_state::open_existing(&state)?;
+            let (recorded,extent,phase):(String,u64,i64)=conn.query_row("SELECT native,len,phase FROM local_ingress_intent WHERE target=?1",[physical],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+            assert_eq!(admitted.as_ref().map(|(_,id)|id.as_str()),Some(native.as_str()));assert_eq!((recorded,extent,phase),(native,n,4));
+            assert_eq!(std::fs::read(root.join(physical))?,payload);
+            let pp=db.3.preprocess.clone();let logical=logical.to_owned();
+            let bytes=db.call(move|store|{assert_eq!(pp.stat_logical(store,&logical)?.context("mapped logical object missing")?.size,n);pp.read_logical_range(store,&logical,0,n)}).await?;
+            assert_eq!(bytes.as_ref(),payload.as_slice());
+            eprintln!("ordinary mapped {physical} logical={n} actual_native_stage_peak={peak} receipt_verified=true");
+        }
+        assert_eq!(std::fs::read_dir(&root)?.count(),1,"directory name was not preserved");
+        for item in std::fs::read_dir(&temp)?{let item=item?;if !old_temp.contains(&item.file_name())&&item.file_type()?.is_file(){assert!(item.metadata()?.len()<=1<<20,"unexpected full-size OS temp spool");}}
+        eprintln!("ordinary name-map two single native receipt paths each logical={n}; explicit and wildcard");
+        Ok(())
     }
 
     #[cfg(windows)]

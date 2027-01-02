@@ -816,6 +816,29 @@ impl Preprocessor {
         self.local_fresh_crypt_target(store,full_path,true)
     }
 
+    /// Only ordinary, actually absent Local files whose public filename mapping
+    /// is reversible can use the native raw ingress at a different wire leaf.
+    /// The existing transformed/packed/split/reserved routes remain held.
+    #[cfg(windows)]
+    pub(super) fn local_fresh_name_mapped_ingress_target(&self,store:&Store,full_path:&str)->Result<Option<String>>{
+        if !matches!(store,Store::Local(_))||!self.active()||super::backend::temporary(full_path)||
+            cloudsync_base::links::strm_logical_name(full_path).is_some()||
+            self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
+            self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
+        let rel=self.rel_path(full_path);
+        if rel.is_empty()||self.effective_for_rel(rel).active(){return Ok(None)}
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        if Self::directory_has_finite_upload_limit(store,&parent){return Ok(None)}
+        let mapped=self.wire_leaf(&leaf)?;
+        if mapped==leaf||self.0.ext_rules.logical(&mapped,PolicyNameMode::Plain,None)?!=leaf{return Ok(None)}
+        ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
+            "fresh name-mapped ingress destination occupied; existing objects preserved");
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
+        let target=join_child(&parent,&mapped);
+        ensure!(raw_stat(store,&target)?.is_none(),"fresh name-mapped physical target occupied; existing object preserved");
+        Ok(Some(target))
+    }
+
     /// Compression-only objects larger than the legacy pair limit already
     /// use a single self-describing or plain object in the existing format.
     /// Small rclone data/metadata pairs require a separate multi-object
