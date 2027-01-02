@@ -174,7 +174,7 @@ pub mod sync;
 pub mod transform;
 pub mod bounded_producer;
 
-pub use client::{parse_folders, ApiError, Download, HistoryDownloadBudget, HistoryPrivateStage, OwnedFinalDownload, OwnedDownloadReceipt, OwnedFinalDownloadStage, LoginInfo, UploadOutcome, ObservedUploadOutcome, CommitIdentityHint, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsRecycleEntry, WpsRecycleScan, WpsRecycleTarget, WpsSpace};
+pub use client::{parse_folders, ApiError, Download, B3Download, HistoryDownloadBudget, HistoryPrivateStage, OwnedFinalDownload, OwnedDownloadReceipt, OwnedB3FinalDownload, OwnedB3DownloadReceipt, OwnedFinalDownloadStage, LoginInfo, UploadOutcome, ObservedUploadOutcome, CommitIdentityHint, WpsClient, WpsFile, WpsHistoryEntry, WpsIdentity, WpsRecycleEntry, WpsRecycleScan, WpsRecycleTarget, WpsSpace};
 pub use cloud_media::{CloudFileProperties, CloudGroupInfo, CloudMedia, CloudMediaOptions, CloudStorageZone, CloudThumbnail, ThumbnailFormat, ThumbnailInfo, ThumbnailPolicy, ThumbnailSource};
 pub use cloudpush::CloudPushAuthProbe;
 pub use config::{Config, WpsConfig};

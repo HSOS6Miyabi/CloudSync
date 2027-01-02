@@ -98,6 +98,28 @@ pub struct OwnedDownloadReceipt{
     pub size:u64,pub hash:String,pub sha1:String,
     pub stored_size:u64,pub stored_sha1:String,pub stored_blake3:String,pub codec:&'static str,
 }
+/// Current owned-readback receipt. Logical integrity is BLAKE3, while
+/// stored SHA1 remains the actual WPS protocol identity.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct OwnedB3DownloadReceipt{
+    pub size:u64,pub hash:String,
+    pub stored_size:u64,pub stored_sha1:String,pub stored_blake3:String,pub codec:&'static str,
+}
+struct DecodedDownloadReceipt{
+    b3:OwnedB3DownloadReceipt,
+    legacy_logical_sha1:Option<String>,
+}
+impl DecodedDownloadReceipt{
+    fn into_b3(self)->Result<OwnedB3DownloadReceipt>{
+        ensure!(self.legacy_logical_sha1.is_none(),"unexpected legacy logical SHA1 in B3 receipt");
+        Ok(self.b3)
+    }
+    fn into_legacy(self)->Result<OwnedDownloadReceipt>{
+        let b=self.b3;
+        Ok(OwnedDownloadReceipt{size:b.size,hash:b.hash,sha1:self.legacy_logical_sha1.context("legacy logical SHA1 unavailable")?,
+            stored_size:b.stored_size,stored_sha1:b.stored_sha1,stored_blake3:b.stored_blake3,codec:b.codec})
+    }
+}
 /// Verified logical bytes in the very same owned native stage. Publication
 /// is a separate host transaction. Drop retains uncertain stages; only an
 /// explicit positively-unpublished abort requests exact native cleanup.
@@ -113,6 +135,35 @@ impl<S:OwnedFinalDownloadStage> OwnedFinalDownload<S>{
     pub fn abort(self)->Result<()>{
         self.guard.stage().verify_identity()?;
         Ok(self.guard.abort()?)
+    }
+}
+/// B3-only equivalent of the legacy owned download. Same native owner,
+/// independently read back final inode, explicit abort and no publication.
+pub struct OwnedB3FinalDownload<S:OwnedFinalDownloadStage>{
+    pub receipt:OwnedB3DownloadReceipt,guard:OwnedFinalStageGuard<S>,
+}
+impl<S:OwnedFinalDownloadStage> OwnedB3FinalDownload<S>{
+    pub fn stage(&self)->Result<&S>{Ok(self.guard.stage())}
+    pub fn into_stage(self)->Result<S>{
+        self.guard.stage().verify_identity()?;Ok(self.guard.take())
+    }
+    pub fn abort(self)->Result<()>{
+        self.guard.stage().verify_identity()?;Ok(self.guard.abort()?)
+    }
+}
+struct OwnedDecodedDownload<S:OwnedFinalDownloadStage>{
+    receipt:DecodedDownloadReceipt,guard:OwnedFinalStageGuard<S>,
+}
+impl<S:OwnedFinalDownloadStage> OwnedDecodedDownload<S>{
+    fn stage(&self)->Result<&S>{Ok(self.guard.stage())}
+    fn abort(self)->Result<()>{
+        self.guard.stage().verify_identity()?;Ok(self.guard.abort()?)
+    }
+    fn into_legacy(self)->Result<OwnedFinalDownload<S>>{
+        Ok(OwnedFinalDownload{receipt:self.receipt.into_legacy()?,guard:self.guard})
+    }
+    fn into_b3(self)->Result<OwnedB3FinalDownload<S>>{
+        Ok(OwnedB3FinalDownload{receipt:self.receipt.into_b3()?,guard:self.guard})
     }
 }
 // Additive adapter: the public HistoryPrivateStage contract and its
@@ -190,7 +241,7 @@ fn publish_history_copy_from_declared_stream_engine<S:HistoryPrivateStage>(
     let owned=HistoryOwnedFinalStage{owner:stage,file,cap:capacity};
     let mut decode_budget=budget.transform_budget();
     if transform.is_some(){decode_budget.max_peak_bytes=length+capacity;}
-    let verified=consume_complete_download_to_owner(source,Some(length),None,Some(digest),None,owned,|reader,writer|{
+    let verified=consume_complete_download_b3_to_owner(source,Some(length),None,Some(digest),None,owned,|reader,writer|{
         if let Some(transform)=transform{
             // Strict selected codec; no adaptive policy changes in recovery.
             let n=transform.decode_reader_bounded(reader,length,writer,None,decode_budget)?;
@@ -1635,10 +1686,11 @@ impl<R:Read> Read for CompleteDownloadReader<'_,R>{
     }
 }
 struct CompleteDownloadWriter<W>{
-    output:W,total:u64,blake:blake3::Hasher,sha1:protocol_digest::Sha1,failed:bool,max:Option<u64>,
+    output:W,total:u64,blake:blake3::Hasher,sha1:Option<protocol_digest::Sha1>,failed:bool,max:Option<u64>,
 }
 impl<W> CompleteDownloadWriter<W>{
-    fn new(output:W)->Self{Self{output,total:0,blake:blake3::Hasher::new(),sha1:protocol_digest::Sha1::new(),failed:false,max:None}}
+    fn new(output:W,legacy_logical_sha1:bool)->Self{Self{output,total:0,blake:blake3::Hasher::new(),
+        sha1:legacy_logical_sha1.then(protocol_digest::Sha1::new),failed:false,max:None}}
 }
 impl<W:Write> Write for CompleteDownloadWriter<W>{
     fn write(&mut self,b:&[u8])->std::io::Result<usize>{
@@ -1647,7 +1699,7 @@ impl<W:Write> Write for CompleteDownloadWriter<W>{
         }
         match self.output.write(b){
             Ok(n) if n<=b.len()=>{self.total=self.total.checked_add(n as u64).ok_or_else(||std::io::Error::other("download output overflow"))?;
-                self.blake.update(&b[..n]);self.sha1.update(&b[..n]);Ok(n)}
+                self.blake.update(&b[..n]);if let Some(sha)=&mut self.sha1{sha.update(&b[..n]);}Ok(n)}
             Ok(_)=>{self.failed=true;Err(std::io::Error::other("invalid download write count"))}
             Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>Err(e),
             Err(e)=>{self.failed=true;Err(e)}
@@ -1698,9 +1750,16 @@ fn consume_decoded_download<R:Read,W:Write>(response:R,output:W,expected_len:Opt
     progress:Option<&TransferProgress>,logical_cap:Option<u64>,
     decode:impl FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<W>)->Result<(u64,&'static str)>,
 )->std::result::Result<OwnedDownloadReceipt,CompleteDownloadAttemptError>{
+    consume_decoded_download_mode(response,output,expected_len,display_total,progress,logical_cap,true,decode)?
+        .into_legacy().map_err(CompleteDownloadAttemptError::Terminal)
+}
+fn consume_decoded_download_mode<R:Read,W:Write>(response:R,output:W,expected_len:Option<u64>,display_total:Option<u64>,
+    progress:Option<&TransferProgress>,logical_cap:Option<u64>,legacy_logical_sha1:bool,
+    decode:impl FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<W>)->Result<(u64,&'static str)>,
+)->std::result::Result<DecodedDownloadReceipt,CompleteDownloadAttemptError>{
     use CompleteDownloadAttemptError::{Retry,Terminal};
     let mut input=CompleteDownloadReader::new(response,expected_len,progress,display_total);
-    let mut writer=CompleteDownloadWriter::new(output);writer.max=logical_cap;
+    let mut writer=CompleteDownloadWriter::new(output,legacy_logical_sha1);writer.max=logical_cap;
     let (size,codec)=match decode(&mut input,&mut writer){
         Ok(v)=>v,
         Err(e) if writer.failed=>return Err(Terminal(e.context(LocalDownloadWriteFailure))),
@@ -1712,42 +1771,78 @@ fn consume_decoded_download<R:Read,W:Write>(response:R,output:W,expected_len:Opt
     }
     if writer.total!=size{return Err(Terminal(anyhow!("WPS decoded output extent differs")))}
     writer.flush().map_err(|e|Terminal(anyhow!(e).context(LocalDownloadWriteFailure)))?;
-    Ok(OwnedDownloadReceipt{size,codec,hash:writer.blake.finalize().to_hex().to_string(),sha1:hex(&writer.sha1.finalize()),
-        stored_size:input.total,stored_sha1:hex(&input.sha1.finalize()),stored_blake3:input.blake.finalize().to_hex().to_string()})
+    Ok(DecodedDownloadReceipt{b3:OwnedB3DownloadReceipt{size,codec,hash:writer.blake.finalize().to_hex().to_string(),
+        stored_size:input.total,stored_sha1:hex(&input.sha1.finalize()),stored_blake3:input.blake.finalize().to_hex().to_string()},
+        legacy_logical_sha1:writer.sha1.map(|h|hex(&h.finalize()))})
 }
 fn consume_complete_download_body<R:Read>(response:R,expected_len:Option<u64>,display_total:Option<u64>,
     work:&Path,progress:Option<&TransferProgress>,decode:impl FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<payload::Writer>)->Result<(u64,&'static str)>,
 )->std::result::Result<(Download,&'static str),CompleteDownloadAttemptError>{
+    let (tmp,receipt)=consume_complete_download_body_mode(response,expected_len,display_total,work,progress,true,decode)?;
+    let r=receipt.into_legacy().map_err(CompleteDownloadAttemptError::Terminal)?;
+    Ok((Download{file:tmp,size:r.size,hash:r.hash,sha1:r.sha1,stored_size:r.stored_size,stored_sha1:r.stored_sha1},r.codec))
+}
+fn consume_complete_download_b3_body<R:Read>(response:R,expected_len:Option<u64>,display_total:Option<u64>,
+    work:&Path,progress:Option<&TransferProgress>,decode:impl FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<payload::Writer>)->Result<(u64,&'static str)>,
+)->std::result::Result<(B3Download,&'static str),CompleteDownloadAttemptError>{
+    let (tmp,receipt)=consume_complete_download_body_mode(response,expected_len,display_total,work,progress,false,decode)?;
+    let r=receipt.into_b3().map_err(CompleteDownloadAttemptError::Terminal)?;
+    Ok((B3Download{file:tmp,size:r.size,hash:r.hash,stored_size:r.stored_size,stored_sha1:r.stored_sha1},r.codec))
+}
+fn consume_complete_download_body_mode<R:Read>(response:R,expected_len:Option<u64>,display_total:Option<u64>,
+    work:&Path,progress:Option<&TransferProgress>,legacy_logical_sha1:bool,
+    decode:impl FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<payload::Writer>)->Result<(u64,&'static str)>,
+)->std::result::Result<(tempfile::NamedTempFile,DecodedDownloadReceipt),CompleteDownloadAttemptError>{
     use CompleteDownloadAttemptError::Terminal;
     let mut tmp=tempfile::NamedTempFile::new_in(work).map_err(|e|Terminal(e.into()))?;
-    let receipt=consume_decoded_download(response,payload::Writer::new(tmp.as_file(),0).map_err(|e|Terminal(e.into()))?,
-        expected_len,display_total,progress,None,decode)?;
+    let receipt=consume_decoded_download_mode(response,payload::Writer::new(tmp.as_file(),0).map_err(|e|Terminal(e.into()))?,
+        expected_len,display_total,progress,None,legacy_logical_sha1,decode)?;
     tmp.flush().map_err(|e|Terminal(e.into()))?;tmp.as_file().sync_all().map_err(|e|Terminal(e.into()))?;
-    if receipt.codec!="plain"{
-        let actual=hash_file_blake3(tmp.as_file()).map_err(Terminal)?;
-        if actual!=(receipt.size,receipt.hash.clone(),receipt.sha1.clone()){return Err(Terminal(anyhow!("decoded download physical readback differs")))}
+    if receipt.b3.codec!="plain"{
+        verify_logical_download_readback(payload::Reader::new(tmp.as_file(),0).map_err(|e|Terminal(e.into()))?,&receipt).map_err(Terminal)?;
     }
-    Ok((Download{file:tmp,size:receipt.size,hash:receipt.hash,sha1:receipt.sha1,stored_size:receipt.stored_size,stored_sha1:receipt.stored_sha1},receipt.codec))
+    Ok((tmp,receipt))
 }
-fn verify_owned_download_readback(stage:&impl OwnedFinalDownloadStage,receipt:&OwnedDownloadReceipt)->Result<()>{
-    stage.verify_identity()?;
-    let mut reader=stage.readback()?;
-    let mut h=blake3::Hasher::new();let mut sha=protocol_digest::Sha1::new();let mut remaining=receipt.size;let mut buf=[0u8;65536];
+fn verify_logical_download_readback(mut reader:impl Read,receipt:&DecodedDownloadReceipt)->Result<()>{
+    let mut h=blake3::Hasher::new();let mut sha=receipt.legacy_logical_sha1.is_some().then(protocol_digest::Sha1::new);
+    let mut remaining=receipt.b3.size;let mut buf=[0u8;65536];
     while remaining>0{
         let cap=remaining.min(buf.len() as u64) as usize;
         let n=reader.read(&mut buf[..cap])?;
         ensure!(n!=0,"owned download physical stage truncated");
-        remaining-=n as u64;h.update(&buf[..n]);sha.update(&buf[..n]);
+        remaining-=n as u64;h.update(&buf[..n]);if let Some(sha)=&mut sha{sha.update(&buf[..n]);}
     }
-    let mut extra=[0u8;1];ensure!(reader.read(&mut extra)?==0&&h.finalize().to_hex().as_str()==receipt.hash&&
-        hex(&sha.finalize())==receipt.sha1,"owned download physical stage readback differs");
-    drop(reader);Ok(stage.verify_identity()?)
+    let mut extra=[0u8;1];
+    ensure!(reader.read(&mut extra)?==0&&h.finalize().to_hex().as_str()==receipt.b3.hash&&
+        sha.map(|sha|hex(&sha.finalize()))==receipt.legacy_logical_sha1,"owned download physical stage readback differs");
+    Ok(())
+}
+fn verify_owned_download_readback(stage:&impl OwnedFinalDownloadStage,receipt:&DecodedDownloadReceipt)->Result<()>{
+    stage.verify_identity()?;
+    verify_logical_download_readback(stage.readback()?,receipt)?;
+    Ok(stage.verify_identity()?)
 }
 fn consume_complete_download_to_owner<R:Read,S:OwnedFinalDownloadStage>(
     response:R,expected_len:Option<u64>,display_total:Option<u64>,expected_sha1:Option<&str>,
     progress:Option<&TransferProgress>,stage:S,
     decode:impl for<'w> FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<Box<dyn Write+'w>>)->Result<(u64,&'static str)>,
 )->std::result::Result<OwnedFinalDownload<S>,CompleteDownloadAttemptError>{
+    consume_complete_download_to_owner_mode(response,expected_len,display_total,expected_sha1,progress,stage,true,decode)?
+        .into_legacy().map_err(CompleteDownloadAttemptError::Terminal)
+}
+fn consume_complete_download_b3_to_owner<R:Read,S:OwnedFinalDownloadStage>(
+    response:R,expected_len:Option<u64>,display_total:Option<u64>,expected_sha1:Option<&str>,
+    progress:Option<&TransferProgress>,stage:S,
+    decode:impl for<'w> FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<Box<dyn Write+'w>>)->Result<(u64,&'static str)>,
+)->std::result::Result<OwnedB3FinalDownload<S>,CompleteDownloadAttemptError>{
+    consume_complete_download_to_owner_mode(response,expected_len,display_total,expected_sha1,progress,stage,false,decode)?
+        .into_b3().map_err(CompleteDownloadAttemptError::Terminal)
+}
+fn consume_complete_download_to_owner_mode<R:Read,S:OwnedFinalDownloadStage>(
+    response:R,expected_len:Option<u64>,display_total:Option<u64>,expected_sha1:Option<&str>,
+    progress:Option<&TransferProgress>,stage:S,legacy_logical_sha1:bool,
+    decode:impl for<'w> FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<Box<dyn Write+'w>>)->Result<(u64,&'static str)>,
+)->std::result::Result<OwnedDecodedDownload<S>,CompleteDownloadAttemptError>{
     use CompleteDownloadAttemptError::Terminal;
     let mut guard=OwnedFinalStageGuard::new(stage);
     let result=(||{
@@ -1755,8 +1850,8 @@ fn consume_complete_download_to_owner<R:Read,S:OwnedFinalDownloadStage>(
         if cap==u64::MAX{return Err(Terminal(anyhow!("owned final download requires finite capacity")))}
         guard.stage().verify_identity().map_err(|e|Terminal(e.into()))?;
         let writer=guard.stage_mut().writer().map_err(|e|Terminal(e.into()))?;
-        let receipt=consume_decoded_download(response,writer,expected_len,display_total,progress,Some(cap),decode)?;
-        if expected_sha1.is_some_and(|sha|!sha.eq_ignore_ascii_case(&receipt.stored_sha1)){
+        let receipt=consume_decoded_download_mode(response,writer,expected_len,display_total,progress,Some(cap),legacy_logical_sha1,decode)?;
+        if expected_sha1.is_some_and(|sha|!sha.eq_ignore_ascii_case(&receipt.b3.stored_sha1)){
             return Err(Terminal(anyhow!("owned final download stored SHA-1 differs")))
         }
         guard.stage().sync().map_err(|e|Terminal(e.into()))?;
@@ -1764,7 +1859,7 @@ fn consume_complete_download_to_owner<R:Read,S:OwnedFinalDownloadStage>(
         Ok(receipt)
     })();
     match result{
-        Ok(receipt)=>Ok(OwnedFinalDownload{receipt,guard}),
+        Ok(receipt)=>Ok(OwnedDecodedDownload{receipt,guard}),
         Err(error)=>{
             if let Err(e)=guard.stage().verify_identity(){
                 return Err(Terminal(anyhow::Error::from(e).context("owned download stage identity uncertain; retain and no retry")))
@@ -1954,6 +2049,14 @@ pub struct Download {
     pub stored_size: u64,
     /// SHA-1 used by WPS for the stored object (ciphertext when transforms are on).
     pub stored_sha1: String,
+}
+
+/// Download with strong logical BLAKE3 only and the real WPS wire checksum.
+#[derive(Debug)]
+pub struct B3Download{
+    pub file:tempfile::NamedTempFile,
+    pub size:u64,pub hash:String,
+    pub stored_size:u64,pub stored_sha1:String,
 }
 
 /// Result of an upload that may pass through the transparent transform
@@ -4868,6 +4971,13 @@ impl WpsClient {
     pub fn download_to_for_path_with_codec_report(&self, group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<(Download, &'static str)>{
         self.download_to_inner(group_id, file_id, Some(relative_path), recorded_codec, work, progress)
     }
+    /// Exact same codec/extent/physical BLAKE3 readback, without an old
+    /// logical SHA1 on either decoded writing or independent readback.
+    pub fn download_b3_to_for_path_with_codec_report(&self,group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<(B3Download,&'static str)>{
+        let (tmp,receipt)=self.download_to_mode(group_id,file_id,Some(relative_path),recorded_codec,work,progress,false)?;
+        let r=receipt.into_b3()?;
+        Ok((B3Download{file:tmp,size:r.size,hash:r.hash,stored_size:r.stored_size,stored_sha1:r.stored_sha1},r.codec))
+    }
     /// Decode the actual complete response into one caller-owned protected
     /// final stage. The SDK never chooses a scratch file or publishes a path.
     /// A known listing extent and digest are checked before releasing the
@@ -4877,8 +4987,22 @@ impl WpsClient {
     pub fn download_owned_for_path<S:OwnedFinalDownloadStage>(
         &self,group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,
         known_stored_size:Option<u64>,known_stored_sha1:Option<&str>,
-        mut create:impl FnMut(Option<u64>)->Result<S>,progress:Option<&TransferProgress>,
+        create:impl FnMut(Option<u64>)->Result<S>,progress:Option<&TransferProgress>,
     )->Result<OwnedFinalDownload<S>>{
+        self.download_owned_for_path_mode(group_id,file_id,relative_path,recorded_codec,known_stored_size,known_stored_sha1,create,progress,true)?.into_legacy()
+    }
+    pub fn download_owned_b3_for_path<S:OwnedFinalDownloadStage>(
+        &self,group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,
+        known_stored_size:Option<u64>,known_stored_sha1:Option<&str>,
+        create:impl FnMut(Option<u64>)->Result<S>,progress:Option<&TransferProgress>,
+    )->Result<OwnedB3FinalDownload<S>>{
+        self.download_owned_for_path_mode(group_id,file_id,relative_path,recorded_codec,known_stored_size,known_stored_sha1,create,progress,false)?.into_b3()
+    }
+    fn download_owned_for_path_mode<S:OwnedFinalDownloadStage>(
+        &self,group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,
+        known_stored_size:Option<u64>,known_stored_sha1:Option<&str>,
+        mut create:impl FnMut(Option<u64>)->Result<S>,progress:Option<&TransferProgress>,legacy_logical_sha1:bool,
+    )->Result<OwnedDecodedDownload<S>>{
         ensure!(!self.seed_only_ephemeral,"ordinary owned download unavailable for saved-seed scope");
         ensure!(known_stored_sha1.is_none_or(|v|v.len()==40&&v.bytes().all(|b|b.is_ascii_hexdigit())),"invalid expected stored SHA-1");
         let (legacy_opt,policy_opt)=self.snapshot_transforms();
@@ -4891,7 +5015,7 @@ impl WpsClient {
             }
             let len=known_stored_size.or(advertised);
             let owned=create(len).map_err(Terminal)?;
-            consume_complete_download_to_owner(response,len,display_total,known_stored_sha1,progress,owned,|reader,writer|{
+            consume_complete_download_to_owner_mode(response,len,display_total,known_stored_sha1,progress,owned,legacy_logical_sha1,|reader,writer|{
                 decode_complete_download(reader,len,writer,relative_path,recorded_codec,legacy_transform.as_ref(),policy_opt.as_ref())
             })
         })
@@ -4904,6 +5028,18 @@ impl WpsClient {
         &self,expected:&CommitMetadataObservation,relative_path:&str,recorded_codec:Option<&str>,
         timeout:Duration,create:impl FnOnce(u64)->Result<S>,progress:Option<&TransferProgress>,
     )->Result<OwnedFinalDownload<S>>{
+        self.download_owned_exact_mode(expected,relative_path,recorded_codec,timeout,create,progress,true)?.into_legacy()
+    }
+    pub fn download_owned_b3_exact_for_path<S:OwnedFinalDownloadStage>(
+        &self,expected:&CommitMetadataObservation,relative_path:&str,recorded_codec:Option<&str>,
+        timeout:Duration,create:impl FnOnce(u64)->Result<S>,progress:Option<&TransferProgress>,
+    )->Result<OwnedB3FinalDownload<S>>{
+        self.download_owned_exact_mode(expected,relative_path,recorded_codec,timeout,create,progress,false)?.into_b3()
+    }
+    fn download_owned_exact_mode<S:OwnedFinalDownloadStage>(
+        &self,expected:&CommitMetadataObservation,relative_path:&str,recorded_codec:Option<&str>,
+        timeout:Duration,create:impl FnOnce(u64)->Result<S>,progress:Option<&TransferProgress>,legacy_logical_sha1:bool,
+    )->Result<OwnedDecodedDownload<S>>{
         ensure!(!self.seed_only_ephemeral&&!timeout.is_zero()&&timeout<=Duration::from_secs(86400),
             "owned exact download scope or deadline invalid");
         let size=commit_metadata_readback_size(expected)?;
@@ -4914,7 +5050,7 @@ impl WpsClient {
         let legacy_transform=select_path_transform(legacy_opt.as_ref(),policy_opt.as_ref(),relative_path)?.cloned();
         let response=self.open_version_readback(expected,size,deadline)?;
         let stage=create(size)?;
-        let owned=consume_complete_download_to_owner(response,Some(size),Some(size),expected_sha,progress,stage,|reader,writer|{
+        let owned=consume_complete_download_to_owner_mode(response,Some(size),Some(size),expected_sha,progress,stage,legacy_logical_sha1,|reader,writer|{
             decode_complete_download(reader,Some(size),writer,relative_path,recorded_codec,legacy_transform.as_ref(),policy_opt.as_ref())
         }).map_err(download_attempt_error)?;
         let final_check=(||->Result<()>{
@@ -4923,7 +5059,7 @@ impl WpsClient {
                 let second=self.open_version_readback(expected,size,deadline)?;
                 let (b3,sha)=hash_exact_version_bytes(second,std::io::sink(),size,deadline)?;
                 self.finish_version_readback(expected,deadline)?;
-                ensure!(b3==owned.receipt.stored_blake3&&sha.eq_ignore_ascii_case(&owned.receipt.stored_sha1),
+                ensure!(b3==owned.receipt.b3.stored_blake3&&sha.eq_ignore_ascii_case(&owned.receipt.b3.stored_sha1),
                     "owned exact download independent wire receipt differs");
             }
             owned.stage()?.verify_identity()?;Ok(())
@@ -4935,10 +5071,15 @@ impl WpsClient {
         Ok(owned)
     }
     fn download_to_inner(&self, group_id:i64,file_id:i64,relative_path:Option<&str>,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<(Download, &'static str)>{
+        let (file,receipt)=self.download_to_mode(group_id,file_id,relative_path,recorded_codec,work,progress,true)?;
+        let r=receipt.into_legacy()?;
+        Ok((Download{file,size:r.size,hash:r.hash,sha1:r.sha1,stored_size:r.stored_size,stored_sha1:r.stored_sha1},r.codec))
+    }
+    fn download_to_mode(&self,group_id:i64,file_id:i64,relative_path:Option<&str>,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>,legacy_logical_sha1:bool)->Result<(tempfile::NamedTempFile,DecodedDownloadReceipt)>{
         let (legacy_opt,policy_opt)=self.snapshot_transforms();
         let legacy_transform=select_path_transform(legacy_opt.as_ref(),policy_opt.as_ref(),relative_path)?.cloned();
         self.download_complete_with_consumer(group_id,file_id,None,None,|response,expected_len,display_total|{
-            consume_complete_download_body(response,expected_len,display_total,work,progress,|reader,writer|{
+            consume_complete_download_body_mode(response,expected_len,display_total,work,progress,legacy_logical_sha1,|reader,writer|{
                 decode_complete_download(reader,expected_len,writer,relative_path,recorded_codec,legacy_transform.as_ref(),policy_opt.as_ref())
                     .with_context(||format!("decode WPS file {group_id}/{file_id}"))
             })
@@ -4951,6 +5092,13 @@ impl WpsClient {
     pub fn download_ordinary_with_listing_progress(&self,group_id:i64,file_id:i64,work:&Path,listing_size:u64,progress:Option<&TransferProgress>)->Result<Download>{
         ensure!(!self.seed_only_ephemeral&&!self.transform_active(),"ordinary listing progress requires an untransformed download");
         self.download_stored(group_id,file_id,work,progress,None,Some(listing_size))
+    }
+    #[doc(hidden)]
+    pub fn download_ordinary_b3_with_listing_progress(&self,group_id:i64,file_id:i64,work:&Path,listing_size:u64,progress:Option<&TransferProgress>)->Result<B3Download>{
+        ensure!(!self.seed_only_ephemeral&&!self.transform_active(),"ordinary listing progress requires an untransformed download");
+        let (file,receipt)=self.download_stored_mode(group_id,file_id,work,progress,None,Some(listing_size),false)?;
+        let r=receipt.into_b3()?;
+        Ok(B3Download{file,size:r.size,hash:r.hash,stored_size:r.stored_size,stored_sha1:r.stored_sha1})
     }
     /// Saved-seed dedicated scope using the same sole final-stage capability.
     /// No relaxation of its exact stored extent, credential or codec guard.
@@ -5009,13 +5157,18 @@ impl WpsClient {
 
     /// Download the raw stored object (ciphertext when transforms are on).
     fn download_stored(&self, group_id: i64, file_id: i64, work: &Path, progress:Option<&TransferProgress>,seed_expected:Option<u64>,listing_progress_size:Option<u64>) -> Result<Download> {
+        let(file,receipt)=self.download_stored_mode(group_id,file_id,work,progress,seed_expected,listing_progress_size,true)?;
+        let r=receipt.into_legacy()?;
+        Ok(Download{file,size:r.size,hash:r.hash,sha1:r.sha1,stored_size:r.stored_size,stored_sha1:r.stored_sha1})
+    }
+    fn download_stored_mode(&self,group_id:i64,file_id:i64,work:&Path,progress:Option<&TransferProgress>,seed_expected:Option<u64>,listing_progress_size:Option<u64>,legacy_logical_sha1:bool)->Result<(tempfile::NamedTempFile,DecodedDownloadReceipt)>{
         self.download_complete_with_consumer(group_id,file_id,seed_expected,listing_progress_size,|response,expected_len,display_total|{
-            consume_complete_download_body(response,seed_expected.or(expected_len),display_total,work,progress,|reader,writer|{
+            consume_complete_download_body_mode(response,seed_expected.or(expected_len),display_total,work,progress,legacy_logical_sha1,|reader,writer|{
                 // Retain the prior bounded download scratch throughput.
                 let mut buffer=vec![0u8;download_scratch_len(seed_expected.or(expected_len))];let mut n=0u64;
                 loop{let count=reader.read(&mut buffer)?;if count==0{break}writer.write_all(&buffer[..count])?;n=n.checked_add(count as u64).context("download extent overflow")?;}
                 Ok((n,"plain"))
-            }).map(|(download,_)|download)
+            })
         })
     }
     fn download_complete_with_consumer<T>(&self,group_id:i64,file_id:i64,seed_expected:Option<u64>,listing_progress_size:Option<u64>,
@@ -10225,7 +10378,7 @@ mod complete_download_no_spool_tests {
         let wire=prepared.start()?;
         // Absent transport length is valid chunked framing. The producer
         // supplies an exact wire EOF and independent planned SHA1 oracle.
-        let (download,codec)=consume_complete_download_body(wire,None,None,&out,None,|r,w|{
+        let (download,codec)=consume_complete_download_b3_body(wire,None,None,&out,None,|r,w|{
             decode_complete_download(r,None,w,Some("source.bin"),None,Some(&tx),None)
         }).map_err(|e|match e{CompleteDownloadAttemptError::Retry(e)|CompleteDownloadAttemptError::Terminal(e)=>e})?;
         assert_eq!(codec,"gzip+crypt");assert_eq!(download.size,n);assert_eq!(download.hash,expected.to_hex().as_str());
@@ -10382,7 +10535,7 @@ mod owned_final_download_stage_tests{
         let path=dir.path().join("final-owned");
         let stage=Stage::create(&path,512*1024*1024)?;
         let id=stage.id.clone();
-        let owned=consume_complete_download_to_owner(payload::Reader::new(wire.as_file(),0)?,Some(stored_size),None,Some(&wire_sha),None,stage,
+        let owned=consume_complete_download_b3_to_owner(payload::Reader::new(wire.as_file(),0)?,Some(stored_size),None,Some(&wire_sha),None,stage,
             |r,w|decode_complete_download(r,Some(stored_size),w,Some("source.txt"),None,Some(&transform),None))
             .map_err(|e|match e{CompleteDownloadAttemptError::Terminal(e)|CompleteDownloadAttemptError::Retry(e)=>e})?;
         assert_eq!((&owned.receipt.hash,&owned.receipt.stored_blake3),(&expected,&wire_b3));
@@ -10400,6 +10553,43 @@ mod owned_final_download_stage_tests{
         let file=File::open(&output)?;assert_eq!(hash_file_blake3(&file)?.1,expected);drop(file);
         assert_eq!(fs::read_dir(dir.path())?.count(),3);eprintln!("PHASE done");
         Ok(())
+    }
+    #[test]
+    fn sdk_owned_b3_stage_keeps_wire_sha_and_independent_physical_b3_readback()->Result<()>{
+        struct Corrupt(Stage);
+        impl OwnedFinalDownloadStage for Corrupt{
+            fn max_logical_bytes(&self)->u64{self.0.max_logical_bytes()}
+            fn writer(&mut self)->std::io::Result<Box<dyn Write+'_>>{self.0.writer()}
+            fn readback(&self)->std::io::Result<Box<dyn Read+'_>>{self.0.readback()}
+            fn sync(&self)->std::io::Result<()>{
+                // Same physical stage, changed after actual decoder writes.
+                // Independent B3 readback must catch it; no SHA is required.
+                let mut writer=self.0.file.writer();writer.write_all(b"x")?;drop(writer);
+                self.0.sync()
+            }
+            fn verify_identity(&self)->std::io::Result<()>{self.0.verify_identity()}
+            fn discard(self)->std::io::Result<()>{self.0.discard()}
+        }
+        let dir=tempfile::tempdir()?;let path=dir.path().join("owned");
+        let data=b"actual bytes";let sha=hex(&protocol_digest::Sha1::digest(data));
+        let n=data.len() as u64;
+        let decoded=consume_decoded_download_mode(data.as_slice(),std::io::sink(),Some(n),None,None,Some(n),false,
+            |r,w|Ok((std::io::copy(r,w)?,"plain"))).map_err(download_attempt_error)?;
+        assert!(decoded.legacy_logical_sha1.is_none());
+        assert_eq!(decoded.b3.stored_sha1,sha);
+        let owned=consume_complete_download_b3_to_owner(data.as_slice(),Some(n),None,Some(&sha),None,Stage::create(&path,n)?,
+            |r,w|decode_complete_download(r,Some(n),w,None,None,None,None)).map_err(download_attempt_error)?;
+        assert_eq!(owned.receipt.hash,blake3::hash(data).to_hex().as_str());
+        assert_eq!(owned.receipt.stored_sha1,sha);
+        owned.abort()?;assert!(!path.exists());
+        let err=consume_complete_download_b3_to_owner(data.as_slice(),Some(n),None,Some(&sha),None,Corrupt(Stage::create(&path,n)?),
+            |r,w|decode_complete_download(r,Some(n),w,None,None,None,None)).err().context("corrupt physical output accepted")?;
+        assert!(matches!(err,CompleteDownloadAttemptError::Terminal(_)));
+        assert!(!path.exists());
+        let legacy=consume_complete_download_to_owner(data.as_slice(),Some(n),None,Some(&sha),None,Stage::create(&path,n)?,
+            |r,w|decode_complete_download(r,Some(n),w,None,None,None,None)).map_err(download_attempt_error)?;
+        assert_eq!(legacy.receipt.sha1,sha);
+        legacy.abort()?;assert!(!path.exists());Ok(())
     }
     #[test]
     fn sdk_owned_final_stage_refuses_short_wrong_sha_and_capacity()->Result<()>{
