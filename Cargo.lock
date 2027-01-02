@@ -641,6 +641,7 @@ dependencies = [
  "cloudsync-base",
  "cloudsync-drives",
  "cloudsync-formats",
+ "cloudsync-store",
  "cloudsync-transfer-io",
  "cloudsync-workspace-state",
  "crc32fast",
@@ -794,6 +795,41 @@ dependencies = [
  "windows-sys 0.59.0",
  "wps365-sdk",
  "zstd",
+]
+
+[[package]]
+name = "cloudsync-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "cloudsync-base",
+ "cloudsync-drives",
+ "cloudsync-formats",
+ "cloudsync-transfer-io",
+ "fs2",
+ "futures-util",
+ "image",
+ "libc",
+ "opendal",
+ "opendal-http-transport-reqwest",
+ "openssh-sftp-client",
+ "reqwest 0.12.28",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "ssh2",
+ "suppaftp",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "windows-sys 0.59.0",
+ "xml-rs",
 ]
 
 [[package]]

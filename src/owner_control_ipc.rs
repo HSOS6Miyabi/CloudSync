@@ -15,6 +15,10 @@ const REQUEST_LEN:usize=32+16+1+1+8+8+32+32+1;
 const REPLY_LEN:usize=32+16+1+1+8+8+32+32+1;
 const FRAME_TIMEOUT:Duration=Duration::from_secs(5);
 const CONTROL_TIMEOUT:Duration=Duration::from_secs(30);
+// Only bounded read-only native browse may run longer than ordinary policy/mutation.
+const BROWSE_CONTROL_TIMEOUT:Duration=Duration::from_secs(120);
+#[path="owner_browse_recycle_status.rs"] mod owner_browse_recycle_status;
+pub(crate) use owner_browse_recycle_status::{OwnerReadBrowse,OwnerBrowseInvalidation,DetachedHistoryBrowsePlan,same_history_browse_context,same_recycle_status_context};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Action{Status,Pause,Wake,Stop,Resume}
@@ -1494,6 +1498,10 @@ impl BrowseCancelToken{
  }
 }
 
+/// Cancellation also follows a dropped pipe/timeout future, not only a
+/// newer epoch or mutation. It never cancels a different admitted job.
+struct BrowseJobDropCancel(BrowseCancelToken);
+impl Drop for BrowseJobDropCancel{fn drop(&mut self){self.0.cancel();}}
 /// Typed read-only browse observe commands accepted by the owner-scoped
 /// asynchronous observe endpoint. Never carries mutation or preview-confirm
 /// authority; write/delete/restore/purge paths remain strictly separate.
@@ -1828,6 +1836,7 @@ impl BrowseObserveCoordinator{
      }
     };
 
+    let _cancel_on_drop=BrowseJobDropCancel(cancel.clone());
     let observed=if cancel.is_cancelled(){
      Err(anyhow::anyhow!("browse observe cancelled before sweep"))
     }else{
@@ -1920,6 +1929,7 @@ impl BrowseObserveCoordinator{
      }
     };
 
+    let _cancel_on_drop=BrowseJobDropCancel(cancel.clone());
     let observed=if cancel.is_cancelled(){
      Err(anyhow::anyhow!("recycle observe cancelled before sweep"))
     }else{
@@ -2012,6 +2022,7 @@ impl BrowseObserveCoordinator{
      }
     };
 
+    let _cancel_on_drop=BrowseJobDropCancel(cancel.clone());
     let observed=if cancel.is_cancelled(){
      Err(anyhow::anyhow!("recycle list cancelled before sweep"))
     }else{
@@ -2153,9 +2164,15 @@ async fn browse_observe_serve_one(
  let wire_req:BrowseObserveWireRequest=serde_json::from_slice(&payload)?;
  ensure!(wire_req.endpoint==endpoint&&wire_req.id!=[0;16],"owner browse observe endpoint/correlation differs");
  let id=wire_req.id;
- let disposition=match tokio::time::timeout(CONTROL_TIMEOUT,coordinator.execute(wire_req.request,Arc::clone(provider))).await{
-  Ok(d)=>d,
-  Err(_)=>BrowseObserveDisposition::SupersededOrCancelled,
+ // This endpoint serves exactly one request per handle. A closed handle
+ // or unsolicited extra byte drops this exact execution future; its
+ // scoped cancellation guard immediately cancels the detached sweep.
+ let mut disconnect=[0u8;1];
+ let disposition=tokio::select!{
+  result=tokio::time::timeout(BROWSE_CONTROL_TIMEOUT,coordinator.execute(wire_req.request,Arc::clone(provider)))=>match result{
+   Ok(d)=>d,Err(_)=>BrowseObserveDisposition::SupersededOrCancelled,
+  },
+  _=pipe.read(&mut disconnect)=>return Ok(()),
  };
  let mut raw=serde_json::to_vec(&BrowseObserveWireReply{endpoint,id,disposition})?;
  if raw.len()>POLICY_REPLY_CAP{
@@ -2204,7 +2221,7 @@ async fn call_browse_observe_policy_endpoint_async(
  }
  let _=tokio::time::timeout(FRAME_TIMEOUT,pipe.flush()).await;
  let mut head=[0u8;frame::HEADER_LEN];
- if !matches!(tokio::time::timeout(CONTROL_TIMEOUT+FRAME_TIMEOUT,pipe.read_exact(&mut head)).await,Ok(Ok(_))){
+ if !matches!(tokio::time::timeout(BROWSE_CONTROL_TIMEOUT+FRAME_TIMEOUT,pipe.read_exact(&mut head)).await,Ok(Ok(_))){
   return Ok(BrowseObserveClientOutcome::UnknownAfterDispatch);
  }
  if cancel.is_some_and(BrowseCancelToken::is_cancelled){return Ok(BrowseObserveClientOutcome::Cancelled);}
@@ -2231,11 +2248,21 @@ pub(crate) fn call_browse_observe(
  request:BrowseObserveRequest,
  cancel:Option<&BrowseCancelToken>,
 )->Result<BrowseObserveClientOutcome>{
+ let runtime=cloudsync_transfer_io::runtime()?;
+ cloudsync_transfer_io::wait_on(runtime,call_browse_observe_async(observation,request,cancel))
+}
+pub(crate) async fn call_browse_observe_async(
+ observation:&OwnerControlObservation,
+ request:BrowseObserveRequest,
+ cancel:Option<&BrowseCancelToken>,
+)->Result<BrowseObserveClientOutcome>{
  observation.verify_current()?;
  request.validate_wire()?;
  let policy_endpoint=observation.endpoint().with_role(OwnerControlRole::OrdinaryPolicy).bytes();
- let runtime=cloudsync_transfer_io::runtime()?;
- let result=cloudsync_transfer_io::wait_on(runtime,call_browse_observe_policy_endpoint_async(policy_endpoint,request,cancel))?;
+ let call=call_browse_observe_policy_endpoint_async(policy_endpoint,request,cancel);
+ let result=if let Some(token)=cancel{
+  tokio::select!{result=call=>result?,_=token.cancelled()=>BrowseObserveClientOutcome::Cancelled}
+ }else{call.await?};
  if observation.verify_current().is_err(){
   return Ok(match result{
    BrowseObserveClientOutcome::UnavailableBeforeDispatch|BrowseObserveClientOutcome::Cancelled=>result,
@@ -3316,5 +3343,67 @@ mod tests{
   assert_eq!(final_stats.recycle_bytes,0);
   assert_eq!(final_stats.recycle_status_bytes,0);
   Ok(())
+ }
+ #[test]
+ fn owner_browse_pipe_disconnect_cancels_exact_live_job_without_resetting_owner()->Result<()>{
+  use cloudsync_base::{remote_history::HistoryInventory,remote_recycle::{RecycleGroupInventory,RecycledGroupOrigin,RecycleViewOrigin}};
+  struct Probe{
+   token:Mutex<Option<BrowseCancelToken>>,
+   saw_first:AtomicBool,
+  }
+  impl BrowseObserveProvider for Probe{
+   fn history_context(&self,_:&BrowseObserveRequest)->Result<HistoryObserveContext>{anyhow::bail!("not a history fixture")}
+   fn observe_history_inventory(&self,_:&HistoryObserveContext,_:&BrowseCancelToken)->BrowseObserveFuture<HistoryInventory>{
+    Box::pin(async{anyhow::bail!("not a history fixture")})
+   }
+   fn recycle_context(&self,_:&BrowseObserveRequest)->Result<RecycleObserveContext>{
+    Ok(RecycleObserveContext{owner:[91;32],workspace:[92;32],scope:[93;32],revisions:(1,2,3),
+     view:RecycleViewOrigin::ManagedScopedInventory,origin_label:"managed".into(),as_of_unix_ms:1_700_200_000_000})
+   }
+   fn observe_recycle_status(&self,_:&RecycleObserveContext,cancel:&BrowseCancelToken)->BrowseObserveFuture<serde_json::Value>{
+    if !self.saw_first.swap(true,Ordering::AcqRel){
+     *self.token.lock().unwrap()=Some(cancel.clone());
+     Box::pin(std::future::pending())
+    }else{
+     Box::pin(async{Ok(serde_json::json!({
+      "current":{"recycle_enabled":true,"recycle_strategy":"move_to_owned_trash","recycle_retention":{},"recycle_delete_delay_seconds":4},
+      "status":{"route":"managed_enabled","native_presence":"absent","effective_enabled":true}
+     }))})
+    }
+   }
+   fn observe_recycle_inventory(&self,_:&RecycleObserveContext,_:RecycledGroupOrigin,_:&BrowseCancelToken)->BrowseObserveFuture<RecycleGroupInventory>{
+    Box::pin(async{anyhow::bail!("not a group fixture")})
+   }
+  }
+  let mut endpoint=[0u8;32];getrandom::fill(&mut endpoint).map_err(|_|anyhow::anyhow!("test endpoint nonce"))?;
+  let coord=Arc::new(BrowseObserveCoordinator::default());
+  let provider=Arc::new(Probe{token:Mutex::new(None),saw_first:AtomicBool::new(false)});
+  let generation=coord.activate_workspace([91;32],[92;32])?;
+  let server=OwnerBrowseObserveServer::start_for_policy_endpoint(endpoint,None,Arc::clone(&coord),provider.clone())?;
+  let request=|epoch|BrowseObserveRequest{expected_control_generation:1,expected_revision:2,expected_split_revision:3,
+   workspace_generation:generation,snapshot_epoch:epoch,command:BrowseObserveCommand::RecycleObserve{refresh:true}};
+  let runtime=cloudsync_transfer_io::runtime()?;
+  cloudsync_transfer_io::wait_on(runtime,async{
+   tokio::time::timeout(Duration::from_secs(15),async{
+    let first=request(1);
+    let client=tokio::spawn(async move{call_browse_observe_policy_endpoint_async(endpoint,first,None).await});
+    let token=loop{
+     let token=provider.token.lock().unwrap().clone();
+     if let Some(token)=token{break token;}
+     tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // The first actual named-pipe call is still in native-equivalent work.
+    // Drop only its handle. Observe the exact token before admitting another
+    // request so the test cannot accidentally pass because of supersession.
+    assert!(!token.is_cancelled());client.abort();assert!(client.await.unwrap_err().is_cancelled());
+    token.cancelled().await;
+    assert!(token.is_cancelled());assert_eq!(coord.stats_snapshot().recycle_status_entries,0);
+    let later=call_browse_observe_policy_endpoint_async(endpoint,request(2),None).await?;
+    assert!(matches!(later,BrowseObserveClientOutcome::Reply(BrowseObserveDisposition::Observed{..})));
+    assert_eq!(coord.stats_snapshot().workspace_generation,generation);
+    Ok::<(),anyhow::Error>(())
+   }).await.context("actual browse pipe cancellation test timed out")?
+  })?;
+  drop(server);Ok(())
  }
 }

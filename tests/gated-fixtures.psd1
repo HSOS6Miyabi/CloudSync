@@ -275,11 +275,11 @@
                 'wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib'
             )
         }
-        # Exists only on x64. The feature is the one that its job builds everything with.
+        # Exists only on x64. Compiles the native sources several times.
         @{
             Name = 'native-archives'
             Platform = 'windows'
-            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'native_archive_cache')
+            Select = @('--test', 'native_archive_cache')
             Tests = @('real_two_output_qualification::native_cache_real_isolated_two_output_qualification')
         }
         # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
@@ -500,6 +500,9 @@
                 'windows_cloud::wps_fod_internal_index_is_hidden_and_never_synchronized'
                 'windows_cloud::wps_desktop_reconnect_existing_placeholders'
                 'windows_cloud::wps_fod_scope_shortcut_created_during_watch'
+                'windows_cloud::wps_renaming_online_only_files_and_folders_downloads_nothing'
+                'windows_cloud::wps_cloud_changes_respect_pinned_edited_and_open_files'
+                'windows_cloud::wps_program_starts_again_and_detaches_with_the_index_inside_the_folder'
             )
         }
         # These need the Explorer registration of the sync folder.
@@ -515,6 +518,18 @@
                 'windows_cloud::wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move'
                 'windows_cloud::wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png'
                 'windows_cloud::wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes'
+            )
+        }
+        # Measures which bytes Windows asks for, so it runs in a process of its own.
+        @{
+            Name = 'wps-cloud-files'
+            Platform = 'windows-client'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_cloud_files')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_USN_ACCESS = 'off' }
+            Skip = $false
+            Ignored = $true
+            Tests = @(
+                'windows_cloud::wps_fod_online_zip_tail_then_copy_progress'
             )
         }
         # Checks what Windows refuses to a user who is no administrator.

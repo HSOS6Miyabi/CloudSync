@@ -1,7 +1,7 @@
 //! Streaming ordinary file staging and verified publication candidate.
 //! No real provider or coordinator is wired. The transfer layer never publishes
 //! a partially-read object or overwrites a local destination.
-use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Seek,Write},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
 use anyhow::{bail,ensure,Context,Result};
 use crate::upload_source::StableUploadSource;
 #[derive(Debug,Clone,PartialEq,Eq,Hash)]
@@ -104,10 +104,129 @@ pub fn copy_checked(input:&mut impl Read,output:&mut impl Write,limit:u64)->Resu
     }
     Ok(Identity{size:total,digest:h.finalize().to_hex().to_string()})
 }
+/// Copy one exact extent, never writing a byte beyond the admitted size.
+/// This does NOT prove content. Used only in the combined held-candidate
+/// readback path below; it must not replace copy_checked on streaming or
+/// remote publications that need actual consumed-byte evidence.
+fn copy_exact_extent(input:&mut impl Read,output:&mut impl Write,expected:u64)->Result<()>{
+    let mut buf=[0u8;64*1024];
+    let mut remaining=expected;
+    while remaining>0{
+        let n=remaining.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n]).context("held source shorter than admitted extent")?;
+        output.write_all(&buf[..n])?;
+        remaining-=n as u64;
+    }
+    let mut extra=[0u8;1];
+    let n=loop{
+        match input.read(&mut extra){
+            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+            result=>break result?,
+        }
+    };
+    ensure!(n==0,"held source exceeds admitted extent");
+    Ok(())
+}
+
+/// The caller already authorized two distinct held ordinary file handles:
+/// an observed source with a trusted BLAKE3 identity and a newly created,
+/// unpublished sole destination inode. Read the source once for this copy,
+/// enforce exact extent and EOF, flush the candidate, then hash only the
+/// actual independent candidate readback. The returned Identity is from that
+/// readback, not a claim about precomputed or assumed consumed bytes.
+///
+/// This helper grants no namespace/ACL/move authority and opens no new file
+/// or staging path. The caller retains its source/owner generation checks,
+/// later publication and independent post-publication verification. On any
+/// error the unpublished candidate may contain partial or unexpected bytes;
+/// only the owner may clean it by its exact held identity.
+pub fn copy_to_verified_held_candidate(source:&mut File,candidate:&mut File,expected:&Identity)->Result<Identity>{
+    ensure!(valid_digest(&expected.digest),"invalid held candidate expected digest");
+    let before=source.metadata()?;
+    let modified=before.modified()?;
+    let empty=candidate.metadata()?;
+    ensure!(before.is_file()&&before.len()==expected.size&&empty.is_file()&&empty.len()==0,
+        "held source extent or empty candidate changed");
+    source.rewind()?;
+    candidate.rewind()?;
+    copy_exact_extent(source,candidate,expected.size)?;
+    candidate.sync_all()?;
+
+    ensure!(candidate.metadata()?.len()==expected.size,"held candidate extent changed");
+    candidate.rewind()?;
+    let actual=copy_checked(candidate,&mut io::sink(),expected.size)?;
+    ensure!(&actual==expected&&candidate.metadata()?.len()==expected.size,
+        "held candidate independent readback differs");
+    let after=source.metadata()?;
+    ensure!(after.is_file()&&after.len()==expected.size&&after.modified()?==modified,
+        "held source metadata changed before candidate publication");
+    Ok(actual)
+}
 #[cfg(test)] mod tests{
 use super::*;
 use std::io::Cursor;
 fn fixture()->tempfile::TempDir{tempfile::tempdir().unwrap()}
+#[test]fn exact_extent_copy_checks_short_and_long_without_overflow(){
+    let mut out=Vec::new();
+    assert!(copy_exact_extent(&mut Cursor::new(b"ab"),&mut out,3).is_err());
+    assert!(out.len()<=3);
+    out.clear();
+    assert!(copy_exact_extent(&mut Cursor::new(b"abcd"),&mut out,3).is_err());
+    assert_eq!(out,b"abc");
+    out.clear();
+    copy_exact_extent(&mut Cursor::new(b"abc"),&mut out,3).unwrap();
+    assert_eq!(out,b"abc");
+    out.clear();
+    copy_exact_extent(&mut Cursor::new(b""),&mut out,0).unwrap();
+    assert!(out.is_empty());
+    assert!(copy_exact_extent(&mut Cursor::new(b"x"),&mut out,0).is_err());
+    assert!(out.is_empty());
+}
+#[test]fn verified_held_candidate_retains_readback_identity_and_rejects_same_size_change(){
+    let root=fixture();
+    let source_path=root.path().join("held-source");
+    let known=(0..(3*64*1024+19)).map(|i|((i*39+7)%251) as u8).collect::<Vec<_>>();
+    fs::write(&source_path,&known).unwrap();
+    let expected=Identity{size:known.len() as u64,digest:blake3::hash(&known).to_hex().to_string()};
+    let mut source=File::open(&source_path).unwrap();
+    let stage_path=root.path().join("owned-final-stage");
+    let mut candidate=OpenOptions::new().read(true).write(true).create_new(true).open(&stage_path).unwrap();
+    assert_eq!(copy_to_verified_held_candidate(&mut source,&mut candidate,&expected).unwrap(),expected);
+    assert_eq!(fs::read(&stage_path).unwrap(),known);
+    assert!(copy_to_verified_held_candidate(&mut source,&mut candidate,&expected).is_err(),"nonempty candidate reused");
+    assert_eq!(fs::read(&stage_path).unwrap(),known);
+    drop(candidate);drop(source);
+
+    // Same-size change after the initially observed source identity: the
+    // destination readback must reject this, even though extent is exact.
+    let mut changed=known;
+    changed[123]^=1;
+    fs::write(&source_path,&changed).unwrap();
+    let mut source=File::open(&source_path).unwrap();
+    let rejected=root.path().join("unpublished-rejected-stage");
+    let mut candidate=OpenOptions::new().read(true).write(true).create_new(true).open(&rejected).unwrap();
+    let error=copy_to_verified_held_candidate(&mut source,&mut candidate,&expected).unwrap_err();
+    assert!(error.to_string().contains("independent readback differs"));
+    assert_eq!(fs::read(&rejected).unwrap(),changed);
+    assert!(!root.path().join("published").exists());
+}
+#[test]fn verified_held_candidate_handles_empty_and_extent_mismatch(){
+    let root=fixture();
+    for (name,bytes,size) in [("empty",b"".as_slice(),0u64),("short",b"a".as_slice(),2),("long",b"ab".as_slice(),1)]{
+        let src=root.path().join(format!("{name}-source"));
+        let dest=root.path().join(format!("{name}-candidate"));
+        fs::write(&src,bytes).unwrap();
+        let mut source=File::open(&src).unwrap();
+        let mut candidate=OpenOptions::new().read(true).write(true).create_new(true).open(&dest).unwrap();
+        let expected=Identity{size,digest:blake3::hash(bytes).to_hex().to_string()};
+        if name=="empty"{
+            assert_eq!(copy_to_verified_held_candidate(&mut source,&mut candidate,&expected).unwrap(),expected);
+        }else{
+            assert!(copy_to_verified_held_candidate(&mut source,&mut candidate,&expected).is_err());
+            assert_eq!(candidate.metadata().unwrap().len(),0);
+        }
+    }
+}
 #[test]fn real_large_snapshot_and_publish_no_overwrite(){
  let root=fixture();let src=root.path().join("original");let area=StagingArea::create(&root.path().join("stage")).unwrap();
  let bytes=(0..(8*1024*1024+43)).map(|i|((i*31+9)%253) as u8).collect::<Vec<_>>();

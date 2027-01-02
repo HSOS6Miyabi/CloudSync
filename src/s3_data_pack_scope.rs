@@ -6,7 +6,7 @@
 //! An authenticated owner must prove the exact Operator, namespace, and observed
 //! head; a successful PUT never establishes a baseline without independent readback.
 
-use super::{s3_preview_strong_etag, S3_PREVIEW_MANIFEST_MAX, S3_PREVIEW_PACK_MAX};
+use crate::s3_data_pack_head::{s3_preview_strong_etag, S3_PREVIEW_MANIFEST_MAX, S3_PREVIEW_PACK_MAX};
 pub(crate) use crate::s3_data_pack_head::digest;
 pub use crate::s3_data_pack_head::{Head, HistoricalSeal};
 use crate::immutable_pack::{self, Domain, Entry, Manifest, PackInfo, RecordCodec};

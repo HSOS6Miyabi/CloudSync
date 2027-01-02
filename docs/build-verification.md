@@ -27,7 +27,7 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 - 改动范围从上一个真正跑过平台任务的提交算起。被取消、被跳过或没有编译成功的运行不算，所以其中的改动不会漏测。只移动、未修改的文件不会触发其他平台。
 - 平台任务只等待 `tracked-sources`。策略检查和编译检查失败不会隐藏平台结果，但仍会阻止打包。
 - 新推送会取消同一分支上尚未结束的推送运行。每晚、手动和签名运行各自分组，不会被取消。
-- `core` 在每个平台拆成并行任务：`lib`（单元测试，Linux 和 macOS）、`integration`（其余目标）和 `wps`（带夹具特性的 WPS 用例，Linux 和 Windows）。它们编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
+- `core` 在每个平台拆成并行任务：`lib`（单元测试，Linux 和 macOS）、`integration`（其余目标）、`wps`（带夹具特性的 WPS 用例，Linux 和 Windows）和 `native`（两组只需要少量代码的慢用例，Windows x64）。它们编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
 - Windows 的单元测试每种 CPU 编译一次：x64 由 `library-build`，ARM64 由 `library-build-arm64`。`library` 和 `library-arm64` 的各部分直接运行这些程序，不再编译。两条链分开，因为 GitHub 让任务等待整个矩阵，而 ARM64 的编译要多几分钟。`scripts/test-programs.mjs` 负责打包、解包和运行。库里只有 Windows 测试版本带夹具特性（x64 为 `owned-wps-loopback-fixture` 与 `owned-wps-recycle-fixture`，ARM64 只有前者），Linux 和 macOS 用不带特性的库运行同样的用例。正式程序始终不带夹具特性。
 - `library-build` 用 `gated-fixtures.ps1 -Parts` 核对 `lib`、`managed`、`sync` 和 `extra` 合起来正好是全部单元测试：没有遗漏，没有重复，每部分不少于下限。各部分运行后再核对实际启动的数量。
 - `desktop-agent` 构建正式代理（ThinLTO），`desktop-build` 同时构建桌面端并运行 C++ 测试，`desktop` 只负责打包。安装器、`installer-smoke` 和更新测试使用的就是这个正式代理。

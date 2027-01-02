@@ -57,7 +57,7 @@
 use super::{check_identity, AuthoritySeal, LocalExcludedScope, APPLICATION_ID, DATABASE_FILE};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{ffi, Connection, OpenFlags, Transaction, TransactionBehavior};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -67,7 +67,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 const UNIX_RO_VFS_NAME: &str = "cs_unix_ro_nocreate";
@@ -455,6 +455,52 @@ impl Drop for ScopeGuard {
 
 fn current_scope() -> Option<Arc<LivePinScope>> {
     CURRENT_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+/// Observations hold this shared, a connection for writing holds it exclusively while
+/// it opens.
+///
+/// All connections of a process to one database share one mapping of `-shm`, and the
+/// first of them decides its mode. If that is an observer (`readonly_shm=1`), a writer
+/// that joins gets `SQLITE_READONLY` for every change until it is closed. A writer that
+/// is already open has a writable mapping, which observers can share, so neither waits
+/// for the other.
+static OPENING: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    static OBSERVATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One observation of this thread. Only the outermost holds the lock: a second
+/// request would wait for a writer that waits for the first one.
+struct Observing {
+    _lock: Option<RwLockReadGuard<'static, ()>>,
+}
+
+impl Observing {
+    fn enter() -> Self {
+        let outer = OBSERVATIONS.get();
+        let _lock =
+            (outer == 0).then(|| OPENING.read().unwrap_or_else(PoisonError::into_inner));
+        OBSERVATIONS.set(outer + 1);
+        Self { _lock }
+    }
+}
+
+impl Drop for Observing {
+    fn drop(&mut self) {
+        OBSERVATIONS.set(OBSERVATIONS.get() - 1);
+    }
+}
+
+/// Keep the guard until the new connection has read the database once.
+pub(super) fn opening_for_writing() -> Result<RwLockWriteGuard<'static, ()>> {
+    // This thread would wait for itself.
+    ensure!(
+        OBSERVATIONS.get() == 0,
+        "workspace state opened for writing during its own observation; HOLD"
+    );
+    Ok(OPENING.write().unwrap_or_else(PoisonError::into_inner))
 }
 
 #[cfg(test)]
@@ -1297,6 +1343,7 @@ pub(super) fn inspect_checkpointed_authority<T>(
     if let Some(sc) = scope {
         ensure!(sc.state_dir == dir, "scope root mismatch");
     }
+    let _observing = Observing::enter();
     let pinned = PinnedDir::open(dir)?;
     inspect_checkpointed_pinned(dir, pinned, qualify)
 }
@@ -1363,6 +1410,7 @@ pub(super) fn inspect_live_or_checkpointed_authority<T>(
     if let Some(sc) = scope {
         ensure!(sc.state_dir == dir, "scope root mismatch");
     }
+    let _observing = Observing::enter();
     let pinned = PinnedDir::open(dir)?;
     ensure!(
         pinned.stat_leaf(JOURNAL_LEAF)?.is_none(),
@@ -1795,6 +1843,8 @@ mod tests {
         done.store(true, Ordering::Relaxed);
         let _ = reader.join().unwrap()?;
 
+        // A writer cannot remove the sidecars while it is observed, the next one does.
+        drop(open_existing(d.path())?);
         // After writer closed cleanly and reader exited, zero sidecars may exist.
         let final_entries = dir_census(d.path())?;
         assert!(
@@ -1808,6 +1858,117 @@ mod tests {
         assert_eq!(final_v, 25);
         assert_eq!(dir_census(d.path())?, final_entries);
         Ok(())
+    }
+
+    #[test]
+    fn unix_writer_opened_during_an_observation_can_write() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let dir = d.path();
+        let observe = || {
+            inspect_live_or_checkpointed_authority_scoped(dir, None, |tx, _| {
+                Ok(tx.query_row("SELECT v FROM fixture", [], |r| r.get::<_, i64>(0))?)
+            })
+        };
+        let mut writer = open(dir)?;
+        ensure_schema(&mut writer, "fixture", 1, |tx| {
+            tx.execute_batch("CREATE TABLE fixture(v INTEGER); INSERT INTO fixture VALUES(1);")?;
+            Ok(())
+        })?;
+        // A writer that closes during an observation leaves both sidecars.
+        inspect_live_or_checkpointed_authority_scoped(dir, None, |_, _| {
+            drop(writer);
+            Ok(())
+        })?;
+        assert!(present(&dir.join("state.db-wal"))? && present(&dir.join("state.db-shm"))?);
+
+        // So this observation is the first connection that maps -shm.
+        let path = dir.to_path_buf();
+        let (_, opening) = inspect_live_or_checkpointed_authority_scoped(dir, None, |tx, _| {
+            let opening = std::thread::spawn(move || -> Result<()> {
+                open_existing(&path)?.execute("UPDATE fixture SET v=2", [])?;
+                Ok(())
+            });
+            // Time to open in the middle of the observation if nothing prevents it.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(open_existing(dir).is_err(), "must refuse instead of waiting for itself");
+            assert_eq!(tx.query_row("SELECT v FROM fixture", [], |r| r.get::<_, i64>(0))?, 1);
+            Ok(opening)
+        })?;
+        opening.join().unwrap()?;
+        assert_eq!(observe()?.1, 2);
+        assert!(sidecar_names(&dir_census(dir)?).is_empty());
+        Ok(())
+    }
+
+    /// A deadlock here would also stop the other tests of this process, so the cases
+    /// run in a process of their own.
+    #[test]
+    fn unix_observation_lock_worker() -> Result<()> {
+        let Some(case) = std::env::var_os("CS_UNIX_OBSERVATION_LOCK") else {
+            return Ok(());
+        };
+        let d = tempfile::tempdir()?;
+        let dir = d.path();
+        drop(open(dir)?);
+        if case == "open" {
+            inspect_qualified_authority_scoped(dir, None, |_, _| {
+                assert!(open_existing(dir).is_err());
+                Ok(())
+            })?;
+            let panicked = std::panic::catch_unwind(|| {
+                inspect_qualified_authority_scoped(dir, None, |_, _| -> Result<()> {
+                    panic!("expected by this test")
+                })
+            });
+            assert!(panicked.is_err());
+            drop(open_existing(dir)?);
+            return Ok(());
+        }
+        let path = dir.to_path_buf();
+        let (_, opening) = inspect_qualified_authority_scoped(dir, None, |_, _| {
+            let opening = std::thread::spawn(move || open_existing(&path).map(drop));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!opening.is_finished(), "the writer must wait");
+            inspect_qualified_authority_scoped(dir, None, |_, _| Ok(()))?;
+            inspect_live_or_checkpointed_authority_scoped(dir, None, |_, _| Ok(()))?;
+            Ok(opening)
+        })?;
+        opening.join().unwrap()
+    }
+
+    fn observation_lock_case_ends(case: &str) -> Result<()> {
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "unix_ro_vfs::tests::unix_observation_lock_worker",
+                "--nocapture",
+            ])
+            .env("CS_UNIX_OBSERVATION_LOCK", case)
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                ensure!(status.success(), "case {case} failed: {status}");
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                child.kill()?;
+                child.wait()?;
+                bail!("case {case} waits for itself");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn unix_opening_for_writing_inside_a_checkpointed_observation_is_refused() -> Result<()> {
+        observation_lock_case_ends("open")
+    }
+
+    #[test]
+    fn unix_nested_observation_ends_while_a_writer_waits() -> Result<()> {
+        observation_lock_case_ends("nested")
     }
 
     #[test]

@@ -45,7 +45,7 @@ impl Mode{
         }
     }
 }
-use crate::trust_binding::TrustSnapshot;
+use cloudsync_base::trust_binding::TrustSnapshot;
 use cloudsync_transfer_io::{connection_security::ConnectionSecurity,http_security::{is_redirect_status,redirect_hop}};
 #[cfg(test)]
 const MAX_CA_BYTES:usize=1024*1024;
@@ -58,7 +58,7 @@ fn parse_ca(bytes:&[u8])->Result<Vec<reqwest013::Certificate>>{transport_certifi
 fn load_ca(path:Option<&str>)->Result<Vec<reqwest013::Certificate>>{transport_certificates(&TrustSnapshot::load(path)?)}
 /// Reqwest 0.13 counterpart of transfer-io's reqwest12_builder. Do not add
 /// credentials or cookie storage to the client itself; they belong to hops.
-pub(crate) fn reqwest13_builder(security:ConnectionSecurity)->reqwest013::ClientBuilder{
+#[doc(hidden)] pub fn reqwest13_builder(security:ConnectionSecurity)->reqwest013::ClientBuilder{
     reqwest013::Client::builder()
         .redirect(reqwest013::redirect::Policy::none())
         .referer(false)
@@ -369,7 +369,7 @@ use super::*;
 #[test]fn default_and_consumes_only_protocol_options(){let mut o=HashMap::from([("root".into(),"/own".into())]);assert_eq!(Prefs::take(&mut o).unwrap(),Prefs::default());assert_eq!(o.get("root").unwrap(),"/own");}
 #[test]fn explicit_h1_and_strict_h2_only(){let mut o=HashMap::from([("http2_enabled".into(),"false".into()),("http3_enabled".into(),"false".into())]);assert_eq!(Prefs::take(&mut o).unwrap(),Prefs{http2:false,http3:false,strict:false});assert!(o.is_empty());let mut o=HashMap::from([("http_strict".into(),"true".into())]);assert_eq!(Prefs::take(&mut o).unwrap(),Prefs{http2:true,http3:false,strict:true});}
 #[test]fn unknown_and_unavailable_not_silent(){let mut o=HashMap::from([("http3_enabled".into(),"true".into())]);let p=Prefs::take(&mut o);if cfg!(feature="webdav-http3"){assert!(p.unwrap().http3);}else{assert!(p.unwrap_err().to_string().contains("unavailable"))}let mut o=HashMap::from([("http2_enabled".into(),"maybe".into())]);assert!(Prefs::take(&mut o).is_err());}
-#[test]fn protocol_tuning_does_not_rebind_workspace(){let mut c=super::super::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([("endpoint".into(),"https://fixture.invalid/dav".into()),("root".into(),"/own".into())]),credentials:Default::default()};let original=c.fingerprint().unwrap();let destination=c.destination_fingerprint().unwrap();c.options.insert("http2_enabled".into(),"false".into());c.options.insert("http3_enabled".into(),"false".into());c.options.insert("http_strict".into(),"true".into());assert_eq!(c.fingerprint().unwrap(),original);assert_eq!(c.destination_fingerprint().unwrap(),destination);c.options.insert("root".into(),"/different".into());assert_ne!(c.destination_fingerprint().unwrap(),destination);}
+#[test]fn protocol_tuning_does_not_rebind_workspace(){let mut c=super::super::Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([("endpoint".into(),"https://fixture.invalid/dav".into()),("root".into(),"/own".into())]),credentials:Default::default()};let original=c.fingerprint().unwrap();let destination=c.destination_fingerprint().unwrap();c.options.insert("http2_enabled".into(),"false".into());c.options.insert("http3_enabled".into(),"false".into());c.options.insert("http_strict".into(),"true".into());assert_eq!(c.fingerprint().unwrap(),original);assert_eq!(c.destination_fingerprint().unwrap(),destination);c.options.insert("root".into(),"/different".into());assert_ne!(c.destination_fingerprint().unwrap(),destination);}
 #[test]fn explicit_ca_invalid_and_size_fail_closed(){
     assert!(parse_ca(b"not a certificate").is_err());
     assert!(parse_ca(b"-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----").is_err());
@@ -380,8 +380,8 @@ use super::*;
 }
 #[test]fn immutable_plan_trust_marker_tracks_der_not_path(){
     let t=tempfile::tempdir().unwrap();let a=t.path().join("a.der");let b=t.path().join("b.der");
-    let first=include_bytes!("../tests/fixtures/trust-binding-a.der");
-    let other=include_bytes!("../tests/fixtures/trust-binding-b.der");
+    let first=include_bytes!("../../../tests/fixtures/trust-binding-a.der");
+    let other=include_bytes!("../../../tests/fixtures/trust-binding-b.der");
     std::fs::write(&a,first).unwrap();std::fs::write(&b,first).unwrap();
     let plan=ProtocolPlan::new_with_ca(Prefs::default(),"https://fixture.invalid/dav",a.to_str()).unwrap();
     let moved=ProtocolPlan::new_with_ca(Prefs::default(),"https://fixture.invalid/dav",b.to_str()).unwrap();
@@ -483,7 +483,7 @@ fn assert_owned_status(reply:opendal::Result<http::Response<HttpBody>>,expected:
 #[tokio::test]
 #[ignore="requires per-case owned loopback fixture and manifest, no external network"]
 async fn owned_reqwest13_policy_adapter(){
-    crate::storage_config::initialize_tls();
+    cloudsync_base::storage_config::initialize_tls();
     let(manifest,policy,route,trust,expected)=owned_fixture();
     let mut builder=reqwest13_builder(policy).no_proxy().http1_only();
     if trust{

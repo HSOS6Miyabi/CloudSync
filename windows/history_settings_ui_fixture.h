@@ -226,6 +226,31 @@ winrt::fire_and_forget smoke_history_settings_only(){
                         if(!empty&&!second)PF::put(j,L"next_cursor",L"1:"+PF::digest(L'c'));else j.Insert(L"next_cursor",V::CreateNullValue());
                     }return j;
                 };
+                // A legacy observation does not opt into the async endpoint.
+                auto legacyQuery=OH::request(ordinaryScope,OH::Query{});require(!legacyQuery.HasKey(L"browse_observe"));
+                auto advertised=ordinaryReady();PF::num(advertised,L"browse_workspace_generation",1);
+                auto asyncScope=OH::decode_scope(advertised,ordinaryBinding);
+                require(OH::ready(asyncScope)&&asyncScope.browseWorkspaceGeneration==1);
+                auto badGeneration=ordinaryReady();PF::num(badGeneration,L"browse_workspace_generation",0);
+                require(!OH::ready(OH::decode_scope(badGeneration,ordinaryBinding)));
+                OH::Query asyncQuery;asyncQuery.refresh=true;asyncQuery.snapshotEpoch=browse_observe_ui::next_epoch();
+                require(browse_observe_ui::next_epoch(asyncQuery.snapshotEpoch)>asyncQuery.snapshotEpoch);
+                auto asyncRequest=OH::request(asyncScope,asyncQuery);
+                auto browseArgs=asyncRequest.GetNamedObject(L"browse_observe");
+                require(browseArgs.GetNamedNumber(L"workspace_generation")==1&&browseArgs.GetNamedBoolean(L"refresh")&&
+                    browseArgs.GetNamedNumber(L"snapshot_epoch")==static_cast<double>(asyncQuery.snapshotEpoch)&&
+                    browseArgs.GetNamedString(L"history_metadata_binding")==hstring(asyncScope.subject));
+                auto asyncReply=makeOrdinaryPage(asyncQuery);
+                PF::num(asyncReply,L"browse_workspace_generation",1);PF::num(asyncReply,L"snapshot_epoch",static_cast<double>(asyncQuery.snapshotEpoch));
+                require(OH::decode(asyncReply,asyncScope,asyncQuery).has_value());
+                PF::num(asyncReply,L"snapshot_epoch",static_cast<double>(asyncQuery.snapshotEpoch-1));
+                require(!OH::decode(asyncReply,asyncScope,asyncQuery));
+                require(!OH::decode(makeOrdinaryPage(asyncQuery),asyncScope,asyncQuery));
+                auto recycleQuery=J();browse_observe_ui::RecycleIdentity recycleIdentity{PF::digest(L'c'),L"managed"};
+                browse_observe_ui::attach(recycleQuery,1,asyncQuery.snapshotEpoch,true,{},recycleIdentity);
+                require(!recycleQuery.GetNamedObject(L"browse_observe").HasKey(L"history_metadata_binding")&&
+                    recycleQuery.GetNamedObject(L"browse_observe").GetNamedString(L"recycle_metadata_binding")==hstring(recycleIdentity.binding)&&
+                    recycleQuery.GetNamedObject(L"browse_observe").GetNamedString(L"recycle_origin_label")==L"managed");
                 unsigned ordinaryReads=0;bool ordinaryCallback=true,ordinaryEmpty=false;
                 ordinary->requestPage=[&](auto q,auto selectedScope,uint64_t attempt){
                     ++ordinaryReads;

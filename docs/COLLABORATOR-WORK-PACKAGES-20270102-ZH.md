@@ -274,10 +274,10 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 
 | ID | 优先级 | 指派 | 完整交付 | 状态 | 实际基线 |
 |---|---|---|---|---|---|
-| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | `8ae56ee7`（Fresh16 已合入 & Windows x64 owned synthetic 全量验证通过；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10`、`OUT-12` `finish_server_replacement`）+ 同级 `a64fdec8` / `f50e046c`（实际 Pack/Split 重启与策略缺失处理）+ `eda046b0`（小文件源内容变化在任何远端请求或 journal 建立前拒绝，3 个 pre-dispatch 分支均 0 requests/0 journal，正向与读回异常/HOLD 保护仍通过）；真实 S3 生产账户资格仍 `HOLD` |
-| OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 兼容偏好界面已实际 synthetic UI 32/32；同级 `f50e046c` / `d7b4e28e` 已在主线，已有 Pack/Split 旧策略缺失处理及 CLI 测试源码推进（不冒称本次新增测试已执行）。pristine 原始 owner 后续启用、只读完整资格、真实 GUI later-enable 仍依赖 OUT-08，未闭合。 |
+| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | `8ae56ee7`（Fresh16 已合入 & Windows x64 owned synthetic 全量验证通过；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10`、`OUT-12` `finish_server_replacement`）+ active-owner checksum policy `086ceebc` + 同级 `a64fdec8` / `f50e046c`（实际 Pack/Split 重启与策略缺失处理）+ `eda046b0`（小文件源内容变化在任何远端请求或 journal 建立前拒绝，3 个 pre-dispatch 分支均 0 requests/0 journal，正向与读回异常/HOLD 保护仍通过）；真实 S3 生产账户资格仍 `HOLD` |
+| OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 兼容设置真实 synthetic UI 32/32；同级 `f50e046c` / `d7b4e28e` 已在主线；`0c4aad3c` / `81f9bf7e` pristine 底层 authority 及离线范围状态（真实 Rust 3/3、独立 C++ 1/1、main `/Zs` 通过）+ `86519c85` noncreating Direct SQLite route status + `b5c03ed6` atomic initial route promotion policy & receipt CAS + `e19d8c56` Phase 1 真实注册普通 owner 持久化并在首次普通派发前消费原始布局标记（15/15 实测通过）；phase 2 显式 live-owner 后续启用接线、完整在线只读状态与真实 GUI later-enable 仍未闭合 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb`（Windows x64 26 文件合入；core、512 MiB torn crypt、OpenList >1 GiB 及实机官方 `rclone v1.76.1` 双向 >1 GiB 全部通过；`p5_02`/`p5_04`/`p5_06`/`p6_live_s3` 未运行） |
-| OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；外部 Go `restic.exe` 交叉互操作与完整 WinUI GUI 向导 EXE 链接运行仍 `HOLD`） |
+| OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；2027-01-02 已补官方 Go Restic 0.20.0 兼容实测与稳定旧仓只读 proof；最新 integrated `52326689` 注册 ID 升级测试 3/3 实测通过；实际旧注册 WinUI 最终回调仍 `HOLD`（见下方追加凭据）） |
 | OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
 | OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | DONE | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`target/verify-lib-sweep` 补跑：`retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` `1/1` (`0.17s`)、`real_owned_go_vfs_random_transform_512m_no_helper_spool` `--ignored --nocapture` (`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`, Go 1.27.5) `1/1` (`TestOwnedMountBridgeReal 22.50s`, total `41.30s`)） |
 
@@ -327,12 +327,12 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | ID | 优先级 | 指派 | 完整交付范围 | 状态 | 预计工作量 |
 |---|---|---|---|---|---|
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | PARTIAL | `b7c4000f`（Windows x64 2 文件合入；full ancestor fence + 真实生产读/水合调用方 + `scrypt-datapack-v2` KDF + 共享 `state.db` 锚点 + 独立回读通过；544 MiB 2-client loopback fixture 7/7 + 2/2 + 1/1；真实 WPS 账号、writer 与 GC 仍 `HOLD`） |
-| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已合并并推送主线（2027-01-02 16:44 核实）；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
-| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | PARTIAL | `9eb03f83`（Windows x64 8 文件合入：`BD199` retained-extent/epoch fence + `BrowseObserveCoordinator`/异步 named pipe + UI `refresh`/单调代次防护；`src/desktop_ipc.rs` 转发与实机 WinUI 截图验收待 `windows/main.cpp`/`OUT-09` 稳定后跟进） |
+| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072` + `e770a934` 已合入；`dfbdb7f0` 新增已知正收据重启本地结算，真实 9/9 测试含13组SQLite切点：4可信正结算、9缺失或无效证据HOLD、重复派发0。真实隔离供应商资格仍HOLD。 |
+| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | PARTIAL | 9eb03f83 base25/25、owner pipe9/9；31319a70 显式 IPC 转发；d4148ff8 修复 IPC/CLI family parity，实际 IPC smoke66/66；fc9b7a2a 真实 GUI 历史48/48、a7e257c5 回收站44/44；d3cc732a 只读 detach22/22；aca81bff C/D/F/G 真实 Local Direct 普通历史 owner、状态、pipe 断连取消组合34/34，编译及 WinUI /Zs 通过。其他 provider、回收站 group 与6000项性能仍待验收（2项 ignored 未计通过）。 |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`）；两项提交均已包含于主线（2027-01-02 16:44 核实） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
-| OUT-20 | P0 | Neon | Native Client 普通已有文件替换时旧历史单 inode 归档与共享事务 | PARTIAL | `0324d04e`（Windows x64 真实 512 MiB ordinary + batch 单 inode 验证通过；真实 Linux/macOS 运行时仍 `HOLD`） |
+| OUT-20 | P0 | Neon | Native Client 普通已有文件替换时旧历史单 inode 归档与共享事务 | PARTIAL | `17fcd72f`（17:19 独立复现旧 3-inode/1.5 GiB 复制基线）+ `0324d04e` / `afddf1d4`（Windows x64 `native_client_replacement` 共享 `ReplacementJournal` 单旧 inode 归档修复，真实 512 MiB ordinary + batch 单 inode 验证通过）；真实 Linux/macOS 运行时仍 `HOLD` |
 
 ### OUT-14 — WPS DataPack 的真实 production caller 与资格（扩展 OUT-03）
 
@@ -542,7 +542,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 涉及文件（精确 7 个文件，`242 → 247` + 边界升级测试）：
   - `src/main.rs`
   - `src/processor_family_gate.rs`
-  - `src/remote_store.rs`
+  - `crates/store/src/remote_store.rs`
   - `src/restic.rs`
   - `src/restic_backup_profile.rs`
   - `src/restic_workspace.rs`
@@ -635,6 +635,10 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 2. 接入 Native Client 真正 ordinary + batch 的生产调用方；按 Windows-first 维持既有快路径的无额外 dispatch/IO/alloc 开销，抽公共策略和轻量平台静态原语；Linux/macOS 可以分段提交有资格部分，真实平台验收分别标识。不要重做或覆盖同级 OUT-01B/12 Server 修复。
 3. 在独立 owned synthetic Windows x64、以及可用的真实 Linux/macOS 验收至少 512 MiB 旧文件和 512 MiB 新文件，记录物理同卷/native inode、每一步实际 stage/rollback/history/active 路径、大小、BLAKE3 与实测读写/复制证据，旧原 inode 归档、新接收 inode 发布，整个流程不得有任何额外完整 old/new 内容副本。测试普通更新及 batch、同内容、历史开关、外部替换/变更、错 ACL/跨卷、失败注入/重启和未知提交，保原旧文件/待处理证据；保真实独立读回，严禁用打印或纯模型测试冒称真实磁盘验收。用同一共享 state.db/既有 journal，不再建随机旁路DB。
 4. 遵守同级授权：每一可编译小步直接 main `[skip ci]` 正常提交推送；记录具体 commit、实际 test exit、耗时、通过/失败及剩余范围。若暂时只有安全限定平台，标 PARTIAL，未资格的其余路径 HOLD。禁止实际用户文件、真实供应商账户及无授权生产操作。
+**17:19 独立实际旧行为复现（修复前历史基线；`17fcd72f`）**：Windows NTFS 自有临时 `Workspace::apply_fresh_client_download`，旧、新各 512 MiB，完整 BLAKE3 校验。原旧 inode 与 rollback 相同，另有独立旧 history inode，两者 hardlink count 均1；new stage/visible 同 inode。三份不同 inode 的实际逻辑 payload 总长 1,610,612,736 B；不声称物理块占用计数或真实供应商/Unix验收。实际 build 141s / test 21.80s / natural exit0 / 1/1，TEMP0。测试仅用于复现旧错误，生产修复后已将断言改成合理的单旧 inode + 单新 inode，不把“旧 copy 必须出现”的诊断断言永久加入测试套件。
+
+- 隔离复现补丁：[OUT20-NATIVE-CLIENT-COPY-WITNESS.zip](OUT20-NATIVE-CLIENT-COPY-WITNESS.zip) 内的 `out20-copy-witness-test-only.diff`（3729 B，SHA256 `2BE480F524C037B66B737DFBE8B34C293FB99040C0B2C1FAD3AB461ED947D2B5`，对基准 `52873d8a` 独立副本 `git apply -p2 --check --whitespace=error` 再 apply）。
+- 同一证据包内 `out20-copy-witness-receipt.json`：确切测试命令、selector、实际退出、合成内容 BLAKE3、原始/回滚/历史/最终 native IDs、binary 与 log digest。不要运行真实用户工作区。
 
 ### OUT-20 完成记录
 - ID / status / date / 开发者（可选）：`OUT-20` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
@@ -653,3 +657,10 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - Ordinary（`512 MiB` old + `512 MiB` new）：`old_active_inode == archived_history_inode`（`f850a56450a529f8:b29f4000000009000000000000000000`），`received_stage_inode == new_active_inode`（`f850a56450a529f8:86ae400000000f000000000000000000`），精确 2 个文件（`unmanaged_bytes=0`，`staging_bytes=0`）。
   - Batch（`512 MiB` + `4 MiB`）：精确 4 个文件（2 active + 2 archived），`unmanaged_bytes=0`，`staging_bytes=0`。
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — Unix（Linux/macOS）shared-UID 退休路径仍保持 `HOLD`（`NoAtomicTargetIdentityCas`，无复制 fallback），待真实 Linux/macOS 运行时验收。
+
+### OUT-11 补充实际资格（2027-01-02，仍 PARTIAL）
+- 官方 Go Restic 0.20.0 Windows x64：官方 SHA256SUMS 中 ZIP SHA256 `BBA9061C3DCE081701AB353EC8CB73A78BE73B71A538AAD560F2D1067602B7FE`，实际重核一致；此前 GPG GOODSIG/VALIDSIG fingerprint `CF8F18F2844575973F79D4E191A6868BD3F7A907`（未信任签名链），从该 ZIP 新解出的 PE SHA `2683EB2B061F11568B9132AC0242F183BA4B3A0ED7630F1186A57E889C82A0E2`。CS 实际 D1 product CLI PE `C17AB2C8F2FC44B6BB1F9DF5137B664DE2AD896C1D076CAEF676E2C7F26EA8CB`，旧 proof/restic.rs 模块与当前一致，不宣称最新完整产品重编。
+- Windows x64 本地 owned Go repo A/B/C `init --repository-version 2`、`backup` 自然 exit 0；CS legacy `prove-format` exit 0、stdout `restic_sha256`。初次 A/B census 异常及 B/C pre-proof baseline locks 目录时间戳变化保留：fresh C 在任何 proof 前观察到仅 locks timestamp 变动；待连续两次完整 census 相同才运行 proof，立即后和延迟复核 delta 均 0，locks mtime `639344792105200640` 不变。stable before/after/after2 SHA 同为 `D8C1223955774E65B218B6FEB59BA054CC83357EDB276A1127A75C2987A7D025`。不冒称首次均无差异。
+- CS Go 备份 `snapshots`、`check --read-data`、`tree`、`export` 全 exit 0，导出 256B SHA 与原始相等；CS 标准 `init` → Go backup/check → CS check 全 exit 0。先前实际 official interop fixture 1/1（14.63s）已证 CS 写入 payload 后 Go snapshots/check/restore、Go 写入后 CS read/export，private 被 Go 拒且 270 对象不变；不与新 proof 重复计数。
+- stable wrong password exit 1、census delta0；missing parent exit1 且未创建；private native BLAKE3 init exit0，legacy proof/官方 Go snapshots 皆 exit1 且稳定前后 delta0。新 integrated `52326689` + test-only D1 fix PE `EC4445E59C6ACF1665606C41F63FBF5F1A66CD204F6BFE075B6D664D1BF7306B` 实际 `restic::format_proof_tests::` 3/3 PASS、natural0、12.78s、TEMP0（log SHA `1B25F6B6901314CABC948203A6395C8D20B3241AFA1C883B4F0DF3181451F72D`），含实际独立旧挂载注册不同 ID 拒绝/原 A 成功迁移与重开及真实持有 operation lock 的 proof。
+- **HOLD**：`windows/main.cpp` 约 10868–10880 实际 final callback `run_agent(... prove-format)` + 伴随程序身份与精确 stdout 认证 + 配置字段写回，现有 synthetic wizard-only fixture 未跑完整旧注册 GUI 最终回调。需独立真实 Go A/B + durable 旧 owner，验证同地址/密码不同 ID 拒绝、恢复 A 成功、拒绝时 config/authority/repository 不变；不把新建 GUI 或后台 ID 测试冒称旧 GUI。全部本地 owned fixture，无真实用户数据/账户。完整复现记录 SHA256 `EDC521984BF4A0E5B5556CAA9C6E98EE14003B523A9B00660C59DFA6FEF2060E`。

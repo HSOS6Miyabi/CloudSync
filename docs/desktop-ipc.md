@@ -199,11 +199,12 @@ numeric fields.
 
 ```
 profile:str, root:str, state:str, mode:str, cloud:bool,
-root_id:str, state_id:str, relative:str, excluded:bool, repository_path:str
+root_id:str, state_id:str, relative:str, excluded:bool, repository_path:str,
+processor_family:str
 ```
 
 Equivalent to the CLI `shell-lookup --path ...` JSON object's `workspace.*`
-fields plus `relative`, `excluded`, `repository_path`.  Paths use UTF-8 with lossy conversion for non-Unicode Windows paths. The desktop reports shell lookup failures directly.
+fields plus `relative`, `excluded`, `repository_path`. `processor_family` is mandatory (`cloudsync` or `restic`) and must agree with whether the registered mode is `restic`. This replaces the older op 2 payload that omitted the family: a missing or unknown family fails decoding, never implicitly becomes CloudSync. The paired Desktop and CLI must be updated together; other operation layouts are unchanged. Paths use UTF-8 with lossy conversion for non-Unicode Windows paths. The desktop reports shell lookup failures directly.
 
 ## Desktop integration details
 

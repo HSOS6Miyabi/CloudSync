@@ -36,19 +36,19 @@ fn run_qualified_standard_read_scope_negative(
     let temp=std::env::temp_dir().canonicalize()?;
     let expected_root=temp.join(format!("cs-owned-sftp-read-scope-{fixture_nonce}")).join("server-root");
     ensure!(physical==expected_root&&physical.canonicalize()?==physical,"exact owned physical scope differs");
-    let _root=crate::large_file_chunk_local::RootLease::open(physical)?;
+    let _root=cloudsync_formats::large_file_chunk_local::RootLease::open(physical)?;
     ensure!(native.root==root_path(visible_root)?,"qualified visible root differs");
     let mut names=fs::read_dir(physical)?.map(|e|Ok(e?.file_name())).collect::<Result<Vec<_>>>()?;
     names.sort();
     let mut expected_names=vec![std::ffi::OsString::from(FILE),std::ffi::OsString::from(NEIGHBOR)];expected_names.sort();
     ensure!(names==expected_names,"owned fixture census differs");
     let local=physical.join(FILE);let neighbor=physical.join(NEIGHBOR);
-    let local_meta=crate::managed_local_security::ordinary(&local,false)?;
-    let neighbor_meta=crate::managed_local_security::ordinary(&neighbor,false)?;
+    let local_meta=cloudsync_base::managed_local_security::ordinary(&local,false)?;
+    let neighbor_meta=cloudsync_base::managed_local_security::ordinary(&neighbor,false)?;
     ensure!(local_meta.len()==PRIOR.len() as u64&&neighbor_meta.len()==NEIGHBOR_BYTES.len() as u64,"owned fixture extent differs");
     ensure!(fs::read(&local)?==PRIOR&&fs::read(&neighbor)?==NEIGHBOR_BYTES,"owned fixture content differs");
-    let identity=crate::managed_local_security::identity(&local,false)?;
-    let neighbor_id=crate::managed_local_security::identity(&neighbor,false)?;
+    let identity=cloudsync_base::managed_local_security::identity(&local,false)?;
+    let neighbor_id=cloudsync_base::managed_local_security::identity(&neighbor,false)?;
     let exact=Exact{size:PRIOR.len() as u64,blake3:blake3::hash(PRIOR).to_hex().to_string()};
     // Positive initial read binds this synthetic exact body before the
     // separate negative case. One natural local action, only after the
@@ -60,14 +60,14 @@ fn run_qualified_standard_read_scope_negative(
         ensure!(h.borrow().is_none(),"prior fixture hook remains");
         *h.borrow_mut()=Some(Box::new(move|path|{
             ensure!(path==FILE&&!v.replace(true),"wrong or repeated owned fixture hook");
-            ensure!(crate::managed_local_security::identity(&source,false)?==old_id&&fs::read(&source)?==PRIOR,"owned fixture source changed before injection");
+            ensure!(cloudsync_base::managed_local_security::identity(&source,false)?==old_id&&fs::read(&source)?==PRIOR,"owned fixture source changed before injection");
             let mut f=match fs::OpenOptions::new().append(true).open(&source){
                 Ok(file)=>file,Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied||e.raw_os_error()==Some(32)=>return Ok(()),Err(e)=>return Err(e.into())
             };
-            ensure!(crate::model::ordinary_handle_identity(&f,false)?==old_id,"held owned fixture source changed");
+            ensure!(cloudsync_base::model::ordinary_handle_identity(&f,false)?==old_id,"held owned fixture source changed");
             f.write_all(b"!")?;f.sync_all()?;drop(f);
             let mut want=PRIOR.to_vec();want.push(b'!');
-            ensure!(crate::managed_local_security::identity(&source,false)?==old_id&&fs::read(&source)?==want,"owned fixture append was not exact");
+            ensure!(cloudsync_base::managed_local_security::identity(&source,false)?==old_id&&fs::read(&source)?==want,"owned fixture append was not exact");
             c.set(true);Ok(())
         }));Ok(())
     })?;
@@ -77,8 +77,8 @@ fn run_qualified_standard_read_scope_negative(
     ensure!(tokio::runtime::Handle::try_current().is_err(),"fixture requires synchronous owner thread");
     let result=native.rt.block_on(native.matches_path(FILE,&exact));
     ensure!(visited.get(),"owned standard body/EOF did not reach named observation");
-    ensure!(crate::managed_local_security::identity(&neighbor,false)?==neighbor_id&&fs::read(&neighbor)?==NEIGHBOR_BYTES,"owned neighbor changed");
-    ensure!(crate::managed_local_security::identity(&local,false)?==identity,"owned file identity changed");
+    ensure!(cloudsync_base::managed_local_security::identity(&neighbor,false)?==neighbor_id&&fs::read(&neighbor)?==NEIGHBOR_BYTES,"owned neighbor changed");
+    ensure!(cloudsync_base::managed_local_security::identity(&local,false)?==identity,"owned file identity changed");
     _root.verify()?;
     if !changed.get(){
         ensure!(fs::read(&local)?==PRIOR,"unqualified drift changed bytes");

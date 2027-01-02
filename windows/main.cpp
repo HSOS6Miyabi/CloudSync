@@ -245,6 +245,9 @@ std::wstring smokeRetiredName;
 bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false,smokeHistoryOnly=false,smokeNativeConnectionOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+bool smokeResticLegacyFinalOnly=false;
+#endif
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath,shellReconcileProcessorsPath,shellConflictDecisionPath;
 std::wstring shellFreeSpacePath,shellDownloadDevicePath,shellAlwaysKeepPath,shellExcludeBatchPath,shellIncludeBatchPath;
@@ -14386,6 +14389,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         smokePassed=passed;try{settings.Close();}catch(...){smokePassed=false;}Application::Current().Exit();
     }
     #include "processor_family_real_ui_fixture.h"
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+    #include "restic_registered_final_ui_fixture.h"
+#endif
     #include "history_settings_ui_fixture.h"
     winrt::fire_and_forget smoke_test(){
         auto lifetime=get_strong();winrt::apartment_context ui;
@@ -17783,6 +17789,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
             settings.Activate();smoke_recycle_settings_only();return;
         }
+#ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
+        if(smokeResticLegacyFinalOnly){
+            smoke=!smokeDirectory.empty();
+            if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("Restic developer fixture admission missing");
+            smoke_restic_registered_final();return;
+        }
+#endif
         if(smokeFamilyWizardOnly){
             smoke=!smokeDirectory.empty();
             if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("family wizard fixture admission missing");
@@ -18055,6 +18068,18 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
         // Before production profile loading, trace, shell actions or global registry handling.
         if(!isolated_first_use::authorize(args))return 78;
+        if(args[2]==L"--first-use-restic-legacy-final-test"){
+            // Only the disposable-principal developer executable has this entry.
+            // Keep its own volatile registry, local appdata and test-owned root.
+            try{
+                isolation.initialize();smoke=true;smokeResticLegacyFinalOnly=true;
+                smokeRetainDirectory=true; // runner retains until actual detach/readback
+                check_hresult(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010));
+                struct Runtime{~Runtime(){MddBootstrapShutdown();}} runtime;
+                Application::Start([](auto&&){make<App>();});
+                return smokePassed?0:1;
+            }catch(...){isolated_first_use::report("FAIL: Restic developer fixture startup");return 1;}
+        }
 #endif
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};

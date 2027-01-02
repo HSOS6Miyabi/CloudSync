@@ -51,7 +51,7 @@ struct CapacityInfo{
 };
 struct ShellSelection{
     bool valid=false;
-    std::wstring profile,root,state,mode,rootId,stateId,relative,repositoryPath,error;
+    std::wstring profile,root,state,mode,rootId,stateId,relative,repositoryPath,error,processorFamily;
     bool cloud=false,excluded=false;
 };
 
@@ -341,16 +341,31 @@ inline std::vector<wchar_t> sanitized_environment(std::wstring const& profile){
     if(out.empty())out.push_back(0);out.push_back(0);
     return out;
 }
-inline bool write_all_handle(HANDLE pipe,HANDLE event,const uint8_t* data,size_t len,DWORD timeout_ms){
+inline bool browse_cancelled(std::atomic<bool> const* cancel) noexcept{
+    return cancel&&cancel->load(std::memory_order_acquire);
+}
+inline DWORD wait_io(HANDLE event,DWORD timeout_ms,std::atomic<bool> const* cancel){
+    if(!cancel)return WaitForSingleObject(event,timeout_ms);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
+    for(;;){
+        if(browse_cancelled(cancel))return WAIT_TIMEOUT;
+        const auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
+        if(remaining<=0)return WAIT_TIMEOUT;
+        const DWORD wait=WaitForSingleObject(event,static_cast<DWORD>(std::min<int64_t>(remaining,50)));
+        if(wait!=WAIT_TIMEOUT)return wait;
+    }
+}
+inline bool write_all_handle(HANDLE pipe,HANDLE event,const uint8_t* data,size_t len,DWORD timeout_ms,std::atomic<bool> const* cancel=nullptr){
     size_t offset=0;
     while(offset<len){
+        if(browse_cancelled(cancel))return false;
         OVERLAPPED ov{};ov.hEvent=event;ResetEvent(event);
         DWORD chunk=static_cast<DWORD>(std::min<size_t>(len-offset,1u<<20));DWORD written=0;
         BOOL ok=WriteFile(pipe,data+offset,chunk,&written,&ov);
         if(!ok){
             DWORD err=GetLastError();
             if(err!=ERROR_IO_PENDING)return false;
-            DWORD wait=WaitForSingleObject(event,timeout_ms);
+            DWORD wait=wait_io(event,timeout_ms,cancel);
             if(wait!=WAIT_OBJECT_0){CancelIoEx(pipe,&ov);DWORD ignored=0;(void)GetOverlappedResult(pipe,&ov,&ignored,TRUE);return false;}
             if(!GetOverlappedResult(pipe,&ov,&written,FALSE))return false;
         }
@@ -359,10 +374,11 @@ inline bool write_all_handle(HANDLE pipe,HANDLE event,const uint8_t* data,size_t
     }
     return true;
 }
-inline bool read_exact_handle(HANDLE pipe,HANDLE event,uint8_t* data,size_t len,DWORD timeout_ms){
+inline bool read_exact_handle(HANDLE pipe,HANDLE event,uint8_t* data,size_t len,DWORD timeout_ms,std::atomic<bool> const* cancel=nullptr){
     auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);
     size_t offset=0;
     while(offset<len){
+        if(browse_cancelled(cancel))return false;
         OVERLAPPED ov{};ov.hEvent=event;ResetEvent(event);
         DWORD chunk=static_cast<DWORD>(std::min<size_t>(len-offset,1u<<20));DWORD got=0;
         BOOL ok=ReadFile(pipe,data+offset,chunk,&got,&ov);
@@ -371,7 +387,7 @@ inline bool read_exact_handle(HANDLE pipe,HANDLE event,uint8_t* data,size_t len,
             if(err!=ERROR_IO_PENDING)return false;
             auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
             if(remaining<=0){CancelIoEx(pipe,&ov);DWORD ignored=0;(void)GetOverlappedResult(pipe,&ov,&ignored,TRUE);return false;}
-            DWORD wait=WaitForSingleObject(event,static_cast<DWORD>(remaining));
+            DWORD wait=wait_io(event,static_cast<DWORD>(remaining),cancel);
             if(wait!=WAIT_OBJECT_0){CancelIoEx(pipe,&ov);DWORD ignored=0;(void)GetOverlappedResult(pipe,&ov,&ignored,TRUE);return false;}
             if(!GetOverlappedResult(pipe,&ov,&got,FALSE))return false;
         }
@@ -418,9 +434,10 @@ inline bool server_dead_for_gen(uint64_t gen){
     if(g_retirement_quiesced||g_server_gen!=gen||!g_process)return true;
     return WaitForSingleObject(g_process,0)==WAIT_OBJECT_0;
 }
-inline HANDLE connect_pipe_handle(std::wstring const& pipeName,uint64_t gen,std::wstring& error){
+inline HANDLE connect_pipe_handle(std::wstring const& pipeName,uint64_t gen,std::wstring& error,std::atomic<bool> const* cancel=nullptr){
     auto started=std::chrono::steady_clock::now();
     for(;;){
+        if(browse_cancelled(cancel)){error=L"IPC observation cancelled";return INVALID_HANDLE_VALUE;}
         HANDLE pipe=CreateFileW(pipeName.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
         if(pipe!=INVALID_HANDLE_VALUE)return pipe;
         DWORD err=GetLastError();
@@ -443,24 +460,24 @@ inline void reset_server_if_gen_locked(uint64_t failedGen){
     g_pipe_name.clear();
 }
 enum class Rpc{Ok,ServerError,BadRequest,Transport};
-inline Rpc rpc_on_handle(HANDLE pipe,HANDLE event,uint8_t op,const std::vector<uint8_t>& payload,std::vector<uint8_t>& response,std::wstring& error,DWORD timeout_ms){
+inline Rpc rpc_on_handle(HANDLE pipe,HANDLE event,uint8_t op,const std::vector<uint8_t>& payload,std::vector<uint8_t>& response,std::wstring& error,DWORD timeout_ms,std::atomic<bool> const* cancel=nullptr){
     if(payload.size()>MAX_REQUEST_PAYLOAD){error=L"IPC request payload is too large";return Rpc::BadRequest;}
     std::vector<uint8_t> frame;frame.reserve(HEADER_LEN+payload.size());
     frame.insert(frame.end(),{'C','S','I','P',PROTOCOL_VERSION,op,0,0});
     uint32_t length=static_cast<uint32_t>(payload.size());
     for(int i=0;i<4;++i)frame.push_back(static_cast<uint8_t>(length>>(8*i)));
     frame.insert(frame.end(),payload.begin(),payload.end());
-    const bool wrote=write_all_handle(pipe,event,frame.data(),frame.size(),2500);
+    const bool wrote=write_all_handle(pipe,event,frame.data(),frame.size(),2500,cancel);
     wipe_bytes(frame);
     if(!wrote){error=L"IPC request write failed";return Rpc::Transport;}
     uint8_t header[HEADER_LEN]{};
-    if(!read_exact_handle(pipe,event,header,HEADER_LEN,timeout_ms)){error=L"IPC response timed out or disconnected";return Rpc::Transport;}
+    if(!read_exact_handle(pipe,event,header,HEADER_LEN,timeout_ms,cancel)){error=L"IPC response timed out or disconnected";return Rpc::Transport;}
     if(memcmp(header,"CSRP",4)!=0||header[4]!=PROTOCOL_VERSION||header[7]!=0){error=L"IPC response header is invalid";return Rpc::Transport;}
     uint8_t status=header[5];if(header[6]!=op){error=L"IPC response operation mismatch";return Rpc::Transport;}
     uint32_t response_length=0;for(int i=0;i<4;++i)response_length|=static_cast<uint32_t>(header[8+i])<<(8*i);
     if(response_length>MAX_RESPONSE_PAYLOAD||(op==OP_PROCESSOR_KEY_BACKUP&&response_length>16384)){error=L"IPC response is too large";return Rpc::Transport;}
     response.resize(response_length);
-    if(response_length&&!read_exact_handle(pipe,event,response.data(),response_length,timeout_ms)){error=L"IPC response payload was truncated";return Rpc::Transport;}
+    if(response_length&&!read_exact_handle(pipe,event,response.data(),response_length,timeout_ms,cancel)){error=L"IPC response payload was truncated";return Rpc::Transport;}
     if(status!=STATUS_OK){
         if(op==OP_PROCESSOR_KEY_BACKUP)return Rpc::ServerError;
         std::wstring message;
@@ -519,8 +536,11 @@ inline bool call_fast(uint8_t op,const std::vector<uint8_t>& payload,std::vector
 // OP_PROCESSOR_POLICY, OP_WPS_INSPECT, OP_CLI_JSON_RPC).
 // Executes pipe I/O completely outside both g_fast_mutex and g_mutex so slow
 // network/disk queries never stall fast UI calls or sibling concurrent calls.
-inline bool call_concurrent(uint8_t op,const std::vector<uint8_t>& payload,std::vector<uint8_t>& response,std::wstring& error,DWORD timeout_ms){
-    for(int attempt=0;attempt<2;++attempt){
+inline bool call_concurrent(uint8_t op,const std::vector<uint8_t>& payload,std::vector<uint8_t>& response,std::wstring& error,DWORD timeout_ms,std::atomic<bool> const* cancel=nullptr){
+    // A typed read-only browse owns this one physical request. Cancel/timeout
+    // retires only its aux handle, never restarts the resident process or retries.
+    for(int attempt=0;attempt<(cancel?1:2);++attempt){
+        if(browse_cancelled(cancel)){error=L"IPC observation cancelled";return false;}
         response.clear();
         std::wstring pipeName;uint64_t gen=0;
         AuxChannel ch{};
@@ -555,10 +575,11 @@ inline bool call_concurrent(uint8_t op,const std::vector<uint8_t>& payload,std::
                 error=L"cannot create IPC event";
                 return false;
             }
-            ch.pipe=connect_pipe_handle(pipeName,gen,error);
+            ch.pipe=connect_pipe_handle(pipeName,gen,error,cancel);
             if(ch.pipe==INVALID_HANDLE_VALUE){
                 ch.close();
                 inflight.release_now();
+                if(cancel)return false;
                 std::lock_guard<std::mutex> fastGuard(g_fast_mutex);
                 std::lock_guard<std::mutex> guard(g_mutex);
                 reset_server_if_gen_locked(gen);
@@ -586,7 +607,8 @@ inline bool call_concurrent(uint8_t op,const std::vector<uint8_t>& payload,std::
                 ch.close();return false;
             }
         }
-        Rpc result=rpc_on_handle(ch.pipe,ch.event,op,payload,response,error,timeout_ms);
+        Rpc result=rpc_on_handle(ch.pipe,ch.event,op,payload,response,error,timeout_ms,cancel);
+        if(browse_cancelled(cancel)){error=L"IPC observation cancelled";ch.close();return false;}
         if(op==OP_PROCESSOR_KEY_BACKUP&&result!=Rpc::Ok){
             wipe_bytes(response);ch.close();return false;
         }
@@ -605,6 +627,7 @@ inline bool call_concurrent(uint8_t op,const std::vector<uint8_t>& payload,std::
 
         ch.close();
         inflight.release_now();
+        if(cancel)return false;
         {
             std::lock_guard<std::mutex> fastGuard(g_fast_mutex);
             std::lock_guard<std::mutex> guard(g_mutex);
@@ -703,6 +726,8 @@ inline bool decode_shell_selection(std::vector<uint8_t> const& payload,ShellSele
     if(!reader.str(selection.profile)||!reader.str(selection.root)||!reader.str(selection.state)||!reader.str(selection.mode))return false;
     if(!reader.boolean(selection.cloud)||!reader.str(selection.rootId)||!reader.str(selection.stateId))return false;
     if(!reader.str(selection.relative)||!reader.boolean(selection.excluded)||!reader.str(selection.repositoryPath))return false;
+    if(!reader.str(selection.processorFamily)||(selection.processorFamily!=L"cloudsync"&&selection.processorFamily!=L"restic"))return false;
+    if((selection.mode==L"restic")!=(selection.processorFamily==L"restic"))return false;
     if(!reader.finish())return false;
     selection.valid=true;out=std::move(selection);return true;
 }
@@ -872,7 +897,7 @@ inline bool processor_policy_json(
     std::string const& requestJsonUtf8,
     std::string& responseJsonUtf8,
     std::wstring& errorOut,
-    DWORD timeoutMs=20000){
+    DWORD timeoutMs=20000,std::atomic<bool> const* cancel=nullptr){
     responseJsonUtf8.clear();errorOut.clear();
     if(requestJsonUtf8.empty()||requestJsonUtf8.size()>MAX_REQUEST_PAYLOAD){
         errorOut=L"invalid processor_policy request size";
@@ -881,7 +906,7 @@ inline bool processor_policy_json(
     auto started=detail::now_ms();
     std::vector<uint8_t> payload(requestJsonUtf8.begin(),requestJsonUtf8.end());
     std::vector<uint8_t> response;
-    bool ok=detail::call_concurrent(OP_PROCESSOR_POLICY,payload,response,errorOut,timeoutMs);
+    bool ok=detail::call_concurrent(OP_PROCESSOR_POLICY,payload,response,errorOut,timeoutMs,cancel);
     if(ok){
         responseJsonUtf8.assign(reinterpret_cast<const char*>(response.data()),response.size());
         std::lock_guard<std::mutex> guard(detail::g_mutex);

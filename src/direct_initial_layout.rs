@@ -12,6 +12,16 @@ use crate::{model,model::Workspace,index::Index,remote_store::Config,processor_f
 
 const MODULE:&str="direct_initial_layout";
 const VERSION:i64=1;
+/// Same authenticated owner correlation used by live Direct management. Call
+/// only after the exact remote owner marker was authenticated under the writer.
+/// This digest is not a substitute for that remote authentication or a permit.
+pub(crate) fn authenticated_owner_scope(epoch:&str,destination:&str,owner:&[u8])->Result<String>{
+    let mut digest=blake3::Hasher::new();digest.update(b"CS/direct-authenticated-config-owner/v1");
+    for v in [epoch.as_bytes(),destination.as_bytes(),owner]{
+        digest.update(&u64::try_from(v.len())?.to_le_bytes());digest.update(v);
+    }
+    Ok(digest.finalize().to_hex().to_string())
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeIndexProof{
@@ -134,3 +144,56 @@ pub(crate) fn verify_for_promotion(conn:&Connection,digest:&str)->Result<()>{
     Ok(())
 }
 pub(crate) fn consume_for_promotion(conn:&Connection,digest:&str)->Result<()>{consume_in_tx(conn,digest,2)}
+
+#[cfg(test)]
+mod diagnostic_owned_tests{
+ use super::*;
+ use crate::{processor_family::ProcessorFamily,processor_family_gate::RegisteredWorkspaceRoute,workspaces::Registry};
+ #[test]
+ fn actual_owned_original_marker_native_identity_and_monotonic_consume()->Result<()>{
+  for promote in [false,true]{
+   let t=tempfile::tempdir()?;let parent=t.path().canonicalize()?;
+   let root=parent.join("root");let state=parent.join("state");let remote=parent.join("remote");
+   std::fs::create_dir(&root)?;std::fs::create_dir(&remote)?;
+   let registry=Registry::owned_fixture(&t)?;
+   let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync","options":{"root":remote.to_string_lossy()}}))?;
+   let route=RegisteredWorkspaceRoute::preflight_in(registry.clone(),"layout-original",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,true)?;
+   let(w,verified)=route.open(&cfg)?;
+   let index=Index::open(&w.state.join("direct.db"),&w.root)?;
+   let scope=model::digest(b"synthetic qualified fixture scope");
+   let proof=NativeIndexProof::observe(&w,&index,&scope)?;
+   assert!(inspect(&w,||panic!("absent marker must not observe index"))?.is_none());
+   create_original(&w,&verified,&cfg,&proof)?;
+   assert!(create_original(&w,&verified,&cfg,&proof).is_err());
+   let mut foreign=proof.clone();foreign.owner_subject=model::digest(b"foreign synthetic scope");
+   assert!(inspect(&w,||Ok(foreign.clone()))?.unwrap().require_eligible().is_err());
+   let mut foreign=proof.clone();foreign.native_id=format!("{}:{}", "0".repeat(16),"0".repeat(32));
+   assert!(inspect(&w,||Ok(foreign.clone()))?.unwrap().require_eligible().is_err());
+   let mark=inspect(&w,||NativeIndexProof::observe(&w,&index,&scope))?.unwrap();
+   let digest=mark.require_eligible()?.to_string();
+   if promote{
+    let mut c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.unwrap();
+    let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    assert!(verify_for_promotion(&tx,&model::digest(b"wrong receipt")).is_err());
+    verify_for_promotion(&tx,&digest)?;
+    consume_for_promotion(&tx,&digest)?;
+    assert!(verify_for_promotion(&tx,&digest).is_err());
+    tx.commit()?;
+   }else{
+    consume_before_ordinary(&w,&mark)?;
+    assert!(consume_before_ordinary(&w,&mark).is_err());
+   }
+   assert!(inspect(&w,||panic!("consumed marker must not reobserve index"))?.is_none());
+   drop(index);drop(verified);drop(w);
+   let route=RegisteredWorkspaceRoute::preflight_in(registry,"layout-original",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,false)?;
+   let(w,verified)=route.open(&cfg)?;
+   let index=Index::open(&w.state.join("direct.db"),&w.root)?;
+   let proof=NativeIndexProof::observe(&w,&index,&scope)?;
+   assert!(!verified.was_fresh_enrollment());
+   assert!(create_original(&w,&verified,&cfg,&proof).is_err());
+   assert!(inspect(&w,||panic!("reopened consumed marker must not reobserve"))?.is_none());
+   println!("OUT09A_MARKER_WITNESS phase={} actual_native_id={} actual_epoch={} no_auto_reenroll=true",if promote{2}else{1},proof.native_id,proof.epoch);
+  }
+  Ok(())
+ }
+}

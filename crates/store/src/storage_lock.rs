@@ -11,7 +11,7 @@ fn ticket(name: &str) -> Option<(u64, &str)> {
     (number != 0).then_some((number, id))
 }
 fn choosing(name: &str) -> bool { name.strip_prefix("choosing-").is_some_and(claim_id) }
-pub(crate) fn staging(name: &str) -> bool { name.strip_prefix(".cloudsync-upload-").is_some_and(claim_id) }
+#[doc(hidden)] pub fn staging(name: &str) -> bool { name.strip_prefix(".cloudsync-upload-").is_some_and(claim_id) }
 
 // A lock owner token must be the whole observed object. A ranged read of a
 // declared length can match a prefix without proving actual EOF or retaining
@@ -53,7 +53,7 @@ impl StorageLock {
         Ok(())
     }
     /// When the storage, by its own clock, stored this lock.
-    pub(crate) fn stored_at(&self) -> Result<std::time::SystemTime> {
+    #[doc(hidden)] pub fn stored_at(&self) -> Result<std::time::SystemTime> {
         let Store::Remote{op,runtime,..}=&self.store else {anyhow::bail!("local storage has no clock of its own")};
         let meta=cloudsync_transfer_io::wait_on(runtime, async{op.stat(&self.record).await})?;
         Ok(meta.last_modified().context("the storage reports no modification time")?.into())
@@ -84,7 +84,7 @@ impl Store {
     /// from untrusted remote length; a definite wrong ordinary extent/content
     /// is false, while missing/type/transport/drift remain errors as before.
     /// This is only a current observation, not an atomic remote CAS.
-    pub(crate) fn direct_owner_marker_matches(&self, record:&str, expected:&[u8])->Result<bool>{
+    #[doc(hidden)] pub fn direct_owner_marker_matches(&self, record:&str, expected:&[u8])->Result<bool>{
         checked_relative(record)?;
         let size=expected.len() as u64;
         if let Store::Remote{op,runtime,..}=self{
@@ -166,7 +166,7 @@ impl Store {
     pub fn lock(&self, path: &str) -> Result<StorageLock> {
         checked_relative(path)?;
         if let Some((parent,_)) = path.rsplit_once('/') { self.mkdir_lock_parent(parent)?; }
-        let id = crate::model::new_id();
+        let id = cloudsync_base::model::new_id();
         let owner = serde_json::to_vec(&serde_json::json!({"version":1,"owner":id,"pid":std::process::id()}))?;
         let (record,local) = match self {
             Self::Local(root) => {
@@ -260,7 +260,7 @@ mod tests {
     fn local_mutex_and_ticket_ordering() {
         let t=tempfile::tempdir().unwrap();let store=Store::Local(t.path().into());let path="locks/test";
         let guard=store.lock(path).unwrap();assert!(store.lock(path).is_err());assert!(store.unlock(path,true).is_err());guard.release().unwrap();
-        let id=crate::model::new_id();let other=crate::model::new_id();let record=store.claim_ticket("tickets",&id,b"one").unwrap();
+        let id=cloudsync_base::model::new_id();let other=cloudsync_base::model::new_id();let record=store.claim_ticket("tickets",&id,b"one").unwrap();
         assert!(store.claim_ticket("tickets",&other,b"two").is_err());assert_eq!(store.list("tickets").unwrap(),vec![record.clone()]);
         store.delete_file(&record).unwrap();assert!(store.claim_ticket("tickets",&other,b"two").is_ok());
         assert!(!choosing("choosing-../escape"));assert!(ticket("ticket-00000000000000000001-invalid").is_none());

@@ -192,7 +192,10 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 // Actual recycle controls, synthetic observe callback only. No provider/owner.
                 stage=9;predicate=0;
                 unsigned refreshCalls=0;
-                v.observe=[&]{++refreshCalls;recycle_page_cancel_inflight();v.activeCancel=std::make_shared<std::atomic<bool>>(false);v.busy=true;recycle_page_update_access();};
+                auto syntheticObserve=[&]{++refreshCalls;recycle_page_cancel_inflight();v.activeCancel=std::make_shared<std::atomic<bool>>(false);v.busy=true;recycle_page_update_access();};
+                // The actual Refresh click prefers observeRefresh; replace
+                // both callbacks with the same owned synthetic handler.
+                v.observe=syntheticObserve;v.observeRefresh=syntheticObserve;
                 auto oldCancel=std::make_shared<std::atomic<bool>>(false);v.activeCancel=oldCancel;v.busy=true;v.mutating=false;recycle_page_update_access();
                 require(v.refresh.IsEnabled()&&v.loadingBar.IsIndeterminate()&&v.loadingBar.Visibility()==Visibility::Visible);
                 v.refresh.StartBringIntoView();host.UpdateLayout();
@@ -211,12 +214,12 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 v.mutating=true;v.busy=true;v.activeCancel=std::make_shared<std::atomic<bool>>(false);auto mutation=v.activeCancel;recycle_page_update_access();
                 require(!v.refresh.IsEnabled()&&v.loadingBar.IsIndeterminate());recycle_page_cancel_inflight();
                 require(mutation->load(std::memory_order_acquire)&&v.busy&&v.mutating&&!v.refresh.IsEnabled());
-                v.mutating=false;v.busy=false;v.observe={};recycle_page_update_access();require(v.loadingBar.Visibility()==Visibility::Collapsed);++cases;
+                v.mutating=false;v.busy=false;v.observe={};v.observeRefresh={};recycle_page_update_access();require(v.loadingBar.Visibility()==Visibility::Collapsed);++cases;
             }
         }
         dpi=GetDpiForWindow(hwnd(settings));require(cases==44&&dpi>0);passed=true;
     }catch(...){trace("recycle settings fixture: fixed assertion failure");}
-    recyclePage.savePolicy={};recyclePage.observe={};
+    recyclePage.savePolicy={};recyclePage.observe={};recyclePage.observeRefresh={};
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
     if(n&&n<32768){
         auto file=CreateFileW(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);

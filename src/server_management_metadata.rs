@@ -60,7 +60,7 @@ fn registered_native_server_metadata_uses_actual_root_parent_and_file_generation
     assert!(server.observe_management_existing_object("sub/item.txt").is_err(),"same-content different native identity was accepted as recorded server member");
     assert_eq!(fs::read(&path)?,b"own body");assert_eq!(fs::read(&preserved)?,b"own body");
     let store=crate::remote_store::Store::Local(server.w.root.clone());
-    let Some(UnqualifiedStoredObjectObservation::Hierarchy(replacement))=store.observe_management_existing_object("sub/item.txt")? else{panic!("native Store metadata unavailable")};
+    let Some(UnqualifiedStoredObjectObservation::Hierarchy(replacement))=crate::remote_history_transport::observe_management_existing_object(&store,"sub/item.txt")? else{panic!("native Store metadata unavailable")};
     assert_ne!(replacement.object_id,first.object_id);
     // Standalone ordinary Server (no actual family registration token) is not
     // upgraded to a management owner merely by exposing a local directory.

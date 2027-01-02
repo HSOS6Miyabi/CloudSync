@@ -143,7 +143,71 @@ impl HistoryJournal{
   Ok((seq,Vec::new()))
  }
 }
+/// Persisted follow-up authority, used only for local receipt settlement.
+/// Never produces a new operation ticket or adopts a provider object.
+pub(super) struct PositiveRecycleRecoveryGroup{
+ pub(super) authority:GroupHistoryAuthority,
+ pub(super) plan:HistoryDeleteGroup,
+ pub(super) action:HistoryGroupAction,
+ pub(super) origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,
+ pub(super) followup_proof:[u8;32],
+ pub(super) trash:Option<TrashRootProof>,
+}
+pub(super) struct PositiveRecycleRecoveryMember{
+ pub(super) receipt:HistoryGroupReceipt,
+ pub(super) object_id:String,
+ pub(super) object_version:String,
+ pub(super) locator:String,
+ pub(super) stored_bytes:Option<u64>,
+}
 impl HistoryJournal{
+ pub(super) fn positive_recycle_recovery_group(&self,op:&str)->Result<PositiveRecycleRecoveryGroup>{
+  ensure!(op_id(op),"invalid durable recycle recovery op");
+  let scope=hex(self.scope);let owner=hex(self.owner);
+  let(raw,b3,phase,logical,preflight):(Vec<u8>,String,i64,String,String)=self.conn.query_row(
+   "SELECT raw,b3,phase,logical_guard,followup_proof FROM remote_history_recycle_group WHERE scope=?1 AND owner=?2 AND op=?3",
+   params![scope,owner,op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+  let plan:HistoryDeleteGroup=decode(&raw,&b3)?;
+  ensure!(plan.kind==GroupDeleteKind::Recycle&&plan.scope==self.scope&&plan.owner==self.owner&&plan.logical_id!=[0;32]
+   &&logical==hex(plan.logical_id)&&!plan.members.is_empty(),"durable recycle recovery group differs");
+  let phase=Phase::decode(phase)?;
+  ensure!(matches!(phase,Phase::Restoring|Phase::Purging),"recycle recovery group is not an active follow-up");
+  let action=phase.active_action(plan.kind)?;
+  let (r,b):(Vec<u8>,String)=self.conn.query_row("SELECT history_binding,history_binding_b3 FROM remote_history_group_origin WHERE scope=?1 AND owner=?2 AND op=?3",
+   params![scope,owner,op],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  let authority=GroupHistoryAuthority{scope:self.scope,owner:self.owner,binding:decode(&r,&b)?};
+  self.require_group_binding(&authority)?;
+  ensure!(self.group(&authority,op,&plan)?==phase,"recycle recovery phase drift");
+  let trash=self.group_owned_trash(op)?;
+  ensure!(trash.as_ref().is_none_or(|p|p.root_id==authority.root_id()),"recycle recovery trash root differs");
+  let origin=if trash.is_some(){cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed}else{cloudsync_base::remote_recycle::RecycledGroupOrigin::Native};
+  let prior=self.settled_group_action_receipt(op,HistoryGroupAction::Recycle)?;
+  ensure!(prior.scope==self.scope&&prior.owner==self.owner&&prior.group_op==op&&prior.origin==Some(origin),"recycle recovery original receipt differs");
+  self.require_no_reactivation(op)?;
+  logical_group_version(&self.conn,self.scope,self.owner,&plan,crate::remote_history_logical_identity::IdentityState::Recycled)?;
+  let followup_proof=*blake3::Hash::from_hex(preflight)?.as_bytes();
+  ensure!(followup_proof!=[0;32],"recycle recovery follow-up proof absent");
+  if action==HistoryGroupAction::Restore{self.group_restore_binding(op,&plan)?;}
+  Ok(PositiveRecycleRecoveryGroup{authority,plan,action,origin,followup_proof,trash})
+ }
+ pub(super) fn positive_recycle_recovery_member(&self,group:&PositiveRecycleRecoveryGroup,op:&str,ordinal:usize)->Result<Option<PositiveRecycleRecoveryMember>>{
+  let member=group.plan.members.get(ordinal).context("recycle recovery ordinal out of range")?;
+  let(state,col,col_b3)=columns(group.action);
+  let(m,mb,n,r,rb):(Vec<u8>,String,i64,Option<Vec<u8>>,Option<String>)=self.conn.query_row(
+   &format!("SELECT raw,b3,{state},{col},{col_b3} FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=?3"),
+   params![hex(self.scope),op,ordinal],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+  ensure!(&decode::<HistoryGroupMember>(&m,&mb)?==member,"recycle recovery member plan differs");
+  if n==0||n==1{ensure!(r.is_none()&&rb.is_none(),"recycle recovery incomplete member has a receipt");return Ok(None)}
+  ensure!(n==2,"invalid recycle recovery member state");
+  let receipt:HistoryGroupReceipt=decode(&r.context("positive recycle recovery receipt absent")?,&rb.context("positive recycle recovery digest absent")?)?;
+  let(object_id,object_version,locator)=self.member_source(op,ordinal,group.action,member)?;
+  if group.action==HistoryGroupAction::Restore{
+   let target=self.group_restore_plan(op,&group.plan)?;
+   receipt.validate_restore_to(&object_id,&object_version,member,target.target_relatives.get(ordinal).context("recycle recovery restore target absent")?)?;
+  }else{receipt.validate(group.action,&object_id,&object_version,member)?;}
+  let stored_bytes=match member{HistoryGroupMember::Current(v)=>v.stored_bytes,HistoryGroupMember::Archived(v)=>v.stored_bytes};
+  Ok(Some(PositiveRecycleRecoveryMember{receipt,object_id,object_version,locator:locator.context("recycle recovery locator absent")?,stored_bytes}))
+ }
  fn group(&self,authority:&GroupHistoryAuthority,op:&str,plan:&HistoryDeleteGroup)->Result<Phase>{
   self.read_view().group(authority,op,plan)
  }
@@ -379,17 +443,20 @@ impl HistoryJournal{
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   let count:usize=tx.query_row(&format!("SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND {state}=2"),params![scope,op],|r|r.get(0))?;
   ensure!(count==plan.members.len(),"history group incomplete; retain");
+  let fence_origin=if owned_origin.is_some(){cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed}else{cloudsync_base::remote_recycle::RecycledGroupOrigin::Native};
+  let fences=super::recycle_flow::positive_recovery::terminal_recycle_fences(&tx,self.scope,self.owner,op,action,plan.members.len(),authority.root_id(),fence_origin)?;
   let mut member_receipts=Vec::new();let mut restored_current=None;
   for (ordinal,member) in plan.members.iter().enumerate(){
    let(raw,b3):(Vec<u8>,String)=tx.query_row(&format!("SELECT {col},{col_b3} FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=?3 AND {state}=2"),params![scope,op,ordinal],|r|Ok((r.get(0)?,r.get(1)?)))?;
    let receipt:HistoryGroupReceipt=decode(&raw,&b3)?;member_receipts.push(b3.clone());
    // Reconstruct prior exact receipt source on follow-up, authenticate
    // persisted result context again before adjusting durable metadata.
-   let(id,version)=if matches!(action,HistoryGroupAction::Recycle|HistoryGroupAction::PermanentDelete){(member.object_id().to_owned(),member.object_version().to_owned())}
+   let(id,version,prior_locator)=if matches!(action,HistoryGroupAction::Recycle|HistoryGroupAction::PermanentDelete){(member.object_id().to_owned(),member.object_version().to_owned(),None)}
     else{let(r,b):(Vec<u8>,String)=tx.query_row("SELECT deleted,deleted_b3 FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=?3",params![scope,op,ordinal],|r|Ok((r.get(0)?,r.get(1)?)))?;
      let old:HistoryGroupReceipt=decode(&r,&b)?;old.validate(HistoryGroupAction::Recycle,member.object_id(),member.object_version(),member)?;
-     match old.location{HistoryGroupLocation::Recycled{object_id,object_version,..}=>(object_id,object_version),_=>anyhow::bail!("history group recycle receipt missing")}}
+     match old.location{HistoryGroupLocation::Recycled{locator,object_id,object_version}=>(object_id,object_version,Some(locator)),_=>anyhow::bail!("history group recycle receipt missing")}}
    ;
+   if let Some(fences)=&fences{fences[ordinal].verify_receipt(&receipt,prior_locator.as_deref())?;}
    if let Some(target)=&restore{receipt.validate_restore_to(&id,&version,member,target.target_relatives.get(ordinal).context("restore target ordinal")?)?;}else{receipt.validate(action,&id,&version,member)?;}
    if let HistoryGroupMember::Current(_)=member{
     if let HistoryGroupLocation::Restored{relative,object_id,object_version,stored_bytes}=&receipt.location{

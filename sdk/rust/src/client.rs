@@ -4910,7 +4910,13 @@ impl WpsClient {
     fn commit_readonly_json(&self,path:&str,query:&[(String,String)],timeout:Duration)->Result<Value>{
         ensure!(self.exact_download_supported(),"WPS ordinary direct readback policy unavailable");
         let client=self.strict_control_client().map_err(|_|anyhow!("WPS readback metadata client unavailable"))?;
-        let response=client.get(format!("{}{path}",self.ordinary_control_origin()?)).query(query).timeout(timeout)
+        self.read_bound_control_json(client,self.ordinary_control_origin()?,path,query,timeout,false)
+    }
+    // The caller supplies an already qualified exact configured authority.
+    // No refresh, generic redirects, signed-storage credentials, or replay.
+    fn read_bound_control_json(&self,client:&Client,origin:&str,path:&str,query:&[(String,String)],timeout:Duration,unique_keys:bool)->Result<Value>{
+        self.check_bound_sync_session()?;
+        let response=client.get(format!("{origin}{path}")).query(query).timeout(timeout)
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .send_io().map_err(seed_only_dynamic_transport_error)?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS readback metadata request unverified");
@@ -4919,7 +4925,11 @@ impl WpsClient {
         let advertised=lengths.next().map(|v|v.to_str().ok().and_then(|s|s.parse::<u64>().ok()).context("WPS metadata length invalid")).transpose()?;
         ensure!(lengths.next().is_none(),"WPS metadata length ambiguous");
         let bytes=read_seed_only_metadata_body(response,advertised)?;
-        let value:Value=serde_json::from_slice(&bytes).map_err(|_|anyhow!("WPS readback metadata JSON invalid"))?;
+        let value:Value=if unique_keys{
+            parse_strict_unique_json(&bytes).map_err(|_|anyhow!("WPS readback metadata JSON invalid or ambiguous"))?
+        }else{
+            serde_json::from_slice(&bytes).map_err(|_|anyhow!("WPS readback metadata JSON invalid"))?
+        };
         ensure!(value.is_object()&&value.get("result").is_none_or(|v|v.as_str()==Some("ok")),"WPS readback metadata result unverified");
         Ok(value)
     }
@@ -4927,9 +4937,14 @@ impl WpsClient {
         self.observe_commit_metadata_and_listing(group_id,file_id,scope_parent,timeout,false,None).map(|(meta,_)|meta)
     }
     fn observe_commit_metadata_and_listing(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration,require_listing:bool,expected_version:Option<i64>)->Result<(CommitMetadataObservation,Option<String>)>{
+        self.observe_metadata_and_listing_with(group_id,file_id,scope_parent,timeout,require_listing,expected_version,
+            |path,query,remaining|self.commit_readonly_json(path,query,remaining))
+    }
+    fn observe_metadata_and_listing_with(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration,require_listing:bool,expected_version:Option<i64>,
+        mut read:impl FnMut(&str,&[(String,String)],Duration)->Result<Value>)->Result<(CommitMetadataObservation,Option<String>)>{
         ensure!(group_id>0&&file_id>0&&scope_parent.is_none_or(|p|p>=0)&&!timeout.is_zero(),"WPS stable identity unavailable");
         let deadline=Instant::now().checked_add(timeout).context("WPS metadata deadline unavailable")?;
-        let raw=self.commit_readonly_json(&format!("/api/v5/files/{file_id}/metadata"),&[("include".into(),"group".into())],timeout)?;
+        let raw=read(&format!("/api/v5/files/{file_id}/metadata"),&[("include".into(),"group".into())],timeout)?;
         let mut meta=decode_commit_metadata_exact(&raw,group_id,file_id)?;
         // A positive metadata version contradicting the receipt cannot be
         // rescued by listing evidence. Preserve the typed contradiction and
@@ -4946,7 +4961,7 @@ impl WpsClient {
             let mut collector=StrictDirectoryCollector::new(group_id,parent)?;
             let mut offset=0;
             loop {
-                let page=self.commit_readonly_json(&format!("/api/v5/groups/{group_id}/files"),
+                let page=read(&format!("/api/v5/groups/{group_id}/files"),
                     &[("parentid".into(),parent.to_string()),("offset".into(),offset.to_string()),("count".into(),"200".into())],
                     commit_readback_remaining(deadline)?)?;
                 match collector.ingest(offset,&page)? {
@@ -4986,6 +5001,31 @@ impl WpsClient {
     pub fn observe_download_metadata_exact(&self,group_id:i64,file_id:i64)->Result<CommitMetadataObservation>{
         self.observe_commit_metadata_with_timeout(group_id,file_id,None,Duration::from_secs(90))
     }
+    /// Corroborate a custom configured WPS origin for a read-only download.
+    /// This does not extend official commit/readback support or qualify a
+    /// signed-provider storage ticket. The actual metadata and complete
+    /// exact-parent listing must agree and the listing must supply a valid
+    /// protocol checksum. The generic owned download checks that checksum on
+    /// its live body; the caller brackets it with this observation again.
+    pub fn observe_configured_download_metadata(&self,group_id:i64,parent_id:i64,file_id:i64)->Result<CommitMetadataObservation>{
+        ensure!(!self.seed_only_ephemeral&&!self.exact_download_supported(),"configured WPS download observation unavailable");
+        self.check_bound_sync_session()?;
+        let url=reqwest::Url::parse(&self.drive_base).map_err(|_|anyhow!("configured WPS control origin invalid"))?;
+        ensure!(matches!(url.scheme(),"https"|"http")&&url.has_host()&&url.username().is_empty()
+            &&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),
+            "configured WPS control origin invalid");
+        // The configured ordinary client already has automatic redirects and
+        // retries disabled; retain its per-connection proxy/TLS setting but
+        // use this direct exact control request, not the generic hop executor.
+        let (mut meta,listing_sha)=self.observe_metadata_and_listing_with(group_id,file_id,Some(parent_id),
+            Duration::from_secs(90),true,None,
+            |path,query,remaining|self.read_bound_control_json(&self.http,&self.drive_base,path,query,remaining,true))?;
+        let sha=listing_sha.context("configured WPS replacement requires an authoritative listing SHA-1; original retained")?;
+        ensure!(sha.len()==40&&sha.bytes().all(|b|b.is_ascii_hexdigit()),"configured WPS replacement listing checksum invalid");
+        meta.sha1=Some(sha.to_ascii_lowercase());
+        Ok(meta)
+    }
+
     /// Read a positive upload identity inside a known parent with one budget
     /// for the metadata request and all corroborating directory pages.
     pub fn observe_upload_metadata_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<CommitMetadataObservation>{

@@ -2,7 +2,7 @@
 // Existing S3PreviewOwner contract remains the source of namespace/head authority;
 // no production implementation is supplied. No configuration or credential load.
 use super::*;
-use crate::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,ObservedPreviewAuthority,DEFAULT_PREVIEW_HARD};
+use cloudsync_formats::immutable_pack::{RemotePreviewReadTransport,RemotePreviewReadView,ObservedPreviewAuthority,DEFAULT_PREVIEW_HARD};
 use axum::http::{self,header};
 use opendal::{Buffer,HttpBody,HttpTransport,HttpTransporter,OperationContext};
 use opendal::raw::oio::ReadStream;use futures_util::StreamExt;
@@ -112,13 +112,13 @@ impl<T:HttpTransport> HttpTransport for Gate<T>{
  }
 }
 pub(crate) struct S3PreviewReadBridge<A:S3PreviewReadOwner>{
- op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,authority:ObservedPreviewAuthority,security:crate::storage_config::ConnectionSecurity,
+ op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,authority:ObservedPreviewAuthority,security:cloudsync_base::storage_config::ConnectionSecurity,
 }
 impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
- pub(crate) fn open(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
-  Self::open_with_security(op,runtime,owner,crate::storage_config::ConnectionSecurity::default())
+ #[doc(hidden)] pub fn open(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
+  Self::open_with_security(op,runtime,owner,cloudsync_base::storage_config::ConnectionSecurity::default())
  }
- pub(crate) fn open_with_security(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
+ pub(crate) fn open_with_security(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,security:cloudsync_base::storage_config::ConnectionSecurity)->Result<Self>{
   let info=op.info();let cap=info.capability();
   ensure!(info.scheme()=="s3"&&cap.read&&cap.read_with_if_match,"conditional S3 preview read unavailable");
   let scope=owner.current_namespace(&op)?.context("no authenticated preview S3 namespace")?;
@@ -152,10 +152,10 @@ impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
  /// Confirm the exact head written by the pending conditional publication.
  /// This is a fresh independent read grant for an actual selected preview
  /// record; empty/new unselected manifests still have no receipt route.
- pub(crate) fn confirm_pending_head(&self,pending:S3PreviewPendingHead,codec:&impl crate::immutable_pack::RecordCodec)->Result<S3PreviewHeadReceipt>{
+ pub(crate) fn confirm_pending_head(&self,pending:S3PreviewPendingHead,codec:&impl cloudsync_formats::immutable_pack::RecordCodec)->Result<S3PreviewHeadReceipt>{
   self.confirm_pending_head_with(pending,codec,||self.strict_read(&self.grant.view,Object::Head))
  }
- fn confirm_pending_head_with<F:FnOnce()->Result<Vec<u8>>>(&self,pending:S3PreviewPendingHead,codec:&impl crate::immutable_pack::RecordCodec,readback:F)->Result<S3PreviewHeadReceipt>{
+ fn confirm_pending_head_with<F:FnOnce()->Result<Vec<u8>>>(&self,pending:S3PreviewPendingHead,codec:&impl cloudsync_formats::immutable_pack::RecordCodec,readback:F)->Result<S3PreviewHeadReceipt>{
   self.check()?;ensure!(codec.authenticated_manifest(),"receipt requires authenticated manifest codec");
   let old=&pending.previous;let new=&self.scope;let head=new.head.as_ref().context("receipt has no observed current head")?;
   ensure!(old.valid()&&old.owner_incarnation==new.owner_incarnation&&old.remote_epoch==new.remote_epoch&&
@@ -165,21 +165,21 @@ impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
    pending.next.generation==head.generation&&pending.next.binding_id==new.binding_id&&
    pending.sealed_digest==head.sealed_digest&&pending.sealed_len==head.sealed_len,
    "pending S3 write does not match freshly observed head");
-  crate::immutable_pack::validate_manifest(&pending.next)?;
+  cloudsync_formats::immutable_pack::validate_manifest(&pending.next)?;
   // Reuse the existing selected-record authorization predicate; a current
   // grant not represented by this head cannot authorize a receipt.
-  let store=crate::immutable_pack::RemotePreviewReadStore::open(self)?;
+  let store=cloudsync_formats::immutable_pack::RemotePreviewReadStore::open(self)?;
   let entry=pending.next.entries.get(&format!("preview:{}",self.grant.view.logical_id))
    .context("receipt selected record absent")?;
   let pack=pending.next.packs.get(&entry.pack_id).context("receipt selected pack absent")?;
-  ensure!(crate::immutable_pack::PackStore::permits_selected_record_v1(&store,entry,pack),"receipt selected record grant differs");
+  ensure!(cloudsync_formats::immutable_pack::PackStore::permits_selected_record_v1(&store,entry,pack),"receipt selected record grant differs");
   ensure!(self.owner.authorizes_manifest_receipt(&self.op,old,new,&pending.next)?,"fresh owner has not authorized receipt graph/pins");
   self.check()?;
   let sealed=readback()?;
   ensure!(sealed.len() as u64==pending.sealed_len&&blake3::hash(&sealed).to_hex().as_str()==pending.sealed_digest,
    "authoritative S3 head bytes differ from pending write");
   let decoded=codec.open_manifest(&sealed,head.generation)?;
-  crate::immutable_pack::validate_manifest(&decoded)?;
+  cloudsync_formats::immutable_pack::validate_manifest(&decoded)?;
   ensure!(decoded==pending.next,"authoritative S3 manifest graph differs");
   ensure!(self.owner.authorizes_manifest_receipt(&self.op,old,new,&decoded)?,"fresh owner receipt authorization changed");
   self.check()?;
@@ -205,7 +205,7 @@ impl<A:S3PreviewReadOwner+'static> RemotePreviewReadTransport for S3PreviewReadB
 #[cfg(test)]
 mod tests{
  use super::*;
- use crate::immutable_pack::{Domain,PackClass,PackInfo};
+ use cloudsync_formats::immutable_pack::{Domain,PackClass,PackInfo};
  use std::sync::atomic::AtomicBool;
  fn opaque(b:&[u8])->String{blake3::hash(b).to_hex().to_string()}
  struct Owner{op:Arc<Operator>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,active:Arc<AtomicBool>}
@@ -331,24 +331,24 @@ mod tests{
      .header(header::CONTENT_LENGTH,"0").body(HttpBody::new(futures_util::stream::empty::<opendal::Result<Buffer>>(),Some(0))).unwrap())
   }
  }
- struct ReceiptPublisher{op:Arc<Operator>,scope:S3PreviewNamespace,next:crate::immutable_pack::Manifest}
+ struct ReceiptPublisher{op:Arc<Operator>,scope:S3PreviewNamespace,next:cloudsync_formats::immutable_pack::Manifest}
  impl S3PreviewOwner for ReceiptPublisher{
   fn current_namespace(&self,op:&Operator)->Result<Option<S3PreviewNamespace>>{
    Ok(std::ptr::eq(op,self.op.as_ref()).then(||self.scope.clone()))
   }
-  fn authorizes_manifest_transition(&self,op:&Operator,scope:&S3PreviewNamespace,next:&crate::immutable_pack::Manifest)->Result<bool>{
+  fn authorizes_manifest_transition(&self,op:&Operator,scope:&S3PreviewNamespace,next:&cloudsync_formats::immutable_pack::Manifest)->Result<bool>{
    Ok(std::ptr::eq(op,self.op.as_ref())&&scope==&self.scope&&next==&self.next)
   }
  }
  struct ReceiptReader{
   op:Arc<Operator>,previous:S3PreviewNamespace,current:S3PreviewNamespace,grant:S3PreviewReadGrant,
-  expected:crate::immutable_pack::Manifest,active:Arc<AtomicBool>,pack_and_pins_observed:bool,calls:Arc<AtomicUsize>,
+  expected:cloudsync_formats::immutable_pack::Manifest,active:Arc<AtomicBool>,pack_and_pins_observed:bool,calls:Arc<AtomicUsize>,
  }
  impl S3PreviewOwner for ReceiptReader{
   fn current_namespace(&self,op:&Operator)->Result<Option<S3PreviewNamespace>>{
    Ok((std::ptr::eq(op,self.op.as_ref())&&self.active.load(Ordering::SeqCst)).then(||self.current.clone()))
   }
-  fn authorizes_manifest_receipt(&self,op:&Operator,old:&S3PreviewNamespace,new:&S3PreviewNamespace,m:&crate::immutable_pack::Manifest)->Result<bool>{
+  fn authorizes_manifest_receipt(&self,op:&Operator,old:&S3PreviewNamespace,new:&S3PreviewNamespace,m:&cloudsync_formats::immutable_pack::Manifest)->Result<bool>{
    self.calls.fetch_add(1,Ordering::SeqCst);
    Ok(std::ptr::eq(op,self.op.as_ref())&&self.active.load(Ordering::SeqCst)&&self.pack_and_pins_observed&&
      old==&self.previous&&new==&self.current&&m==&self.expected)
@@ -362,9 +362,9 @@ mod tests{
 
  #[test]
  fn s3_preview_pending_head_requires_fresh_authoritative_receipt()->Result<()>{
-  use crate::allow_roots::Binding;
-  use crate::immutable_pack::{Manifest,PackBuilder,Placement,Format,GroupMode,RecordCodec,prepare_scoped};
-  use crate::repository_key_codec::{KeySuite,PublicParameters,pack_binding};
+  use cloudsync_base::allow_roots::Binding;
+  use cloudsync_formats::immutable_pack::{Manifest,PackBuilder,Placement,Format,GroupMode,RecordCodec,prepare_scoped};
+  use cloudsync_formats::repository_key_codec::{KeySuite,PublicParameters,pack_binding};
   use std::collections::BTreeMap;
   // This fixture uses synthetic pack bytes and an injected HTTP transport,
   // not a workspace or the USN journal; no environment mode is required.
@@ -388,13 +388,13 @@ mod tests{
   let directory_id=opaque(b"receipt directory");let logical=opaque(b"receipt item");
   let encoded=prepare_scoped(logical.clone(),opaque(b"receipt version"),1,1,binding_id.clone(),directory_id.clone(),
    Placement{parent_id:opaque(b"receipt parent"),temperature:1},Domain::Preview,Format::Raw,true,Some(1),b"owned synthetic preview bytes",&codec)?;
-  let (stages,entries)=PackBuilder::new(dir.path().to_path_buf(),crate::immutable_pack::DEFAULT_PREVIEW_SOFT)?
+  let (stages,entries)=PackBuilder::new(dir.path().to_path_buf(),cloudsync_formats::immutable_pack::DEFAULT_PREVIEW_SOFT)?
    .build(Domain::Preview,&[encoded],GroupMode::Directory,&codec)?;
   ensure!(stages.len()==1&&entries.len()==1,"synthetic pack graph");
   let pack=stages[0].info().clone();let entry=entries[0].clone();
   let manifest=Manifest{generation:1,binding_id:binding_id.clone(),entries:BTreeMap::from([(format!("preview:{logical}"),entry.clone())]),
    packs:BTreeMap::from([(pack.id.clone(),pack.clone())]),tombstones:BTreeMap::new()};
-  crate::immutable_pack::validate_manifest(&manifest)?;
+  cloudsync_formats::immutable_pack::validate_manifest(&manifest)?;
   let sealed=codec.seal_manifest(&manifest)?;
   let make_pending=|mode:u8|->Result<(Result<S3PreviewPendingOutcome>,S3PreviewNamespace,Option<Vec<u8>>,usize)>{
    let written=Arc::new(Mutex::new(None));let requests=Arc::new(AtomicUsize::new(0));
@@ -465,9 +465,9 @@ mod tests{
  #[test]
  #[ignore="requires separately approved owned standard loopback S3 fixture"]
  fn standard_s3_pending_head_authoritative_receipt_and_cold_preview()->Result<()>{
-  use crate::allow_roots::Binding;
-  use crate::immutable_pack::{Manifest,PackBuilder,Placement,Format,GroupMode,RecordCodec,prepare_scoped,RemotePreviewReadStore,read_committed_record};
-  use crate::repository_key_codec::{KeySuite,PublicParameters,pack_binding};
+  use cloudsync_base::allow_roots::Binding;
+  use cloudsync_formats::immutable_pack::{Manifest,PackBuilder,Placement,Format,GroupMode,RecordCodec,prepare_scoped,RemotePreviewReadStore,read_committed_record};
+  use cloudsync_formats::repository_key_codec::{KeySuite,PublicParameters,pack_binding};
   use std::collections::BTreeMap;
   let required=|n:&str|std::env::var(format!("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_{n}")).context("owned loopback fixture input required");
   let endpoint=required("ENDPOINT")?;
@@ -504,7 +504,7 @@ mod tests{
    let mut png=std::io::Cursor::new(Vec::new());image.write_to(&mut png,image::ImageFormat::Png)?;let png=png.into_inner();
    let encoded=prepare_scoped(logical.clone(),opaque(&png),revision,1,binding_id.clone(),directory_id.clone(),
     Placement{parent_id:opaque(b"standard receipt parent"),temperature:1},Domain::Preview,Format::Raw,true,Some(1),&png,&codec)?;
-   let (stages,entries)=PackBuilder::new(dir.path().to_path_buf(),crate::immutable_pack::DEFAULT_PREVIEW_SOFT)?
+   let (stages,entries)=PackBuilder::new(dir.path().to_path_buf(),cloudsync_formats::immutable_pack::DEFAULT_PREVIEW_SOFT)?
     .build(Domain::Preview,&[encoded],GroupMode::Directory,&codec)?;
    ensure!(stages.len()==1&&entries.len()==1,"fixture pack stage");
    let pack=stages[0].info().clone();let entry=entries[0].clone();
@@ -515,11 +515,11 @@ mod tests{
   let old_pack=old.packs.values().next().context("old fixture pack")?.clone();
   let new_pack=next.packs.values().next().context("new fixture pack")?.clone();
   next.packs.insert(old_pack.id.clone(),old_pack.clone());
-  crate::immutable_pack::validate_manifest(&old)?;crate::immutable_pack::validate_manifest(&next)?;
+  cloudsync_formats::immutable_pack::validate_manifest(&old)?;cloudsync_formats::immutable_pack::validate_manifest(&next)?;
   let old_sealed=codec.seal_manifest(&old)?;let sealed=codec.seal_manifest(&next)?;
-  let pack_key=|p:&crate::immutable_pack::PackInfo|format!("preview/{binding_id}/packs/{}",p.id);
+  let pack_key=|p:&cloudsync_formats::immutable_pack::PackInfo|format!("preview/{binding_id}/packs/{}",p.id);
   let head_key=format!("preview/{binding_id}/head");
-  let staged=|p:&crate::immutable_pack::PackInfo|->Result<Vec<u8>>{Ok(std::fs::read(dir.path().join(format!("{}.pack",p.id)))?)};
+  let staged=|p:&cloudsync_formats::immutable_pack::PackInfo|->Result<Vec<u8>>{Ok(std::fs::read(dir.path().join(format!("{}.pack",p.id)))?)};
   ensure!(rt.block_on(a.stat(&head_key)).is_err_and(|e|e.kind()==ErrorKind::NotFound),"fixture head must be absent");
   let genesis=S3PreviewNamespace{owner_incarnation:opaque(nonce.as_bytes()),remote_epoch:opaque(b"standard receipt epoch"),binding_id:binding_id.clone(),
     operator_name:a.info().name().to_owned(),operator_root:a.info().root().to_owned(),head:None};

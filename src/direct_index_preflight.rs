@@ -64,6 +64,7 @@ fn read_original(path:&Path)->Result<File> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
         opts.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(unix)] std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts,libc::O_NOFOLLOW|libc::O_NONBLOCK);
     let f=opts.open(path).context("read existing Direct index without modification")?;
     ordinary(path,&f.metadata()?,false)?;
     Ok(f)
@@ -81,12 +82,21 @@ fn root_identity(root:&Path)->Result<String> {
 fn query_meta(db:&Connection,key:&str)->Result<Option<String>> {
     Ok(db.query_row("SELECT value FROM meta WHERE key=?1",[key],|r|r.get(0)).optional()?)
 }
+/// Windows denies writing while the files are held. Unix can only notice it:
+/// `changed` cannot be set back like the other values, and the copies are made
+/// between two complete checks of all files, which repeat under the workspace lock.
 #[derive(PartialEq,Eq)]
-struct Fingerprint {id:String,len:u64,modified:SystemTime}
+struct Fingerprint {id:String,len:u64,modified:SystemTime,changed:(i64,i64)}
 fn fingerprint(path:&Path)->Result<Fingerprint>{
     let m=fs::symlink_metadata(path)?;ordinary(path,&m,false)?;
     let id=model::file_key(path,&m);ensure!(!id.is_empty(),"cannot determine Direct index file identity");
-    Ok(Fingerprint{id,len:m.len(),modified:m.modified()?})
+    #[cfg(unix)] let changed={
+        use std::os::unix::fs::MetadataExt;
+        ensure!(m.nlink()==1,"Direct index file has another name; original retained");
+        (m.ctime(),m.ctime_nsec())
+    };
+    #[cfg(not(unix))] let changed=(0,0);
+    Ok(Fingerprint{id,len:m.len(),modified:m.modified()?,changed})
 }
 struct Held {name:&'static str,file:File,original:Fingerprint,hash:String}
 impl Held {
@@ -94,7 +104,7 @@ impl Held {
         let path=state.join(name);let original=fingerprint(&path)?;let mut file=read_original(&path)?;
         let m=file.metadata()?;ensure!(m.len()==original.len&&m.modified()?==original.modified,"Direct index changed during preflight; original retained");
         // Empty only while SQLite writes the first page; its journal tells.
-        if name==DB&&!(cfg!(windows)&&original.len==0&&sidecars(state)?==[JOURNAL]){
+        if name==DB&&!(original.len==0&&sidecars(state)?==[JOURNAL]){
             let mut header=[0u8;16];ensure!(file.read_exact(&mut header).is_ok()&&&header==b"SQLite format 3\0","Direct index is not a database; original retained");
         }
         let hash=hash_open(&mut file)?;
@@ -145,12 +155,33 @@ fn private_file(path:&Path)->Result<File>{
     }
     #[cfg(not(any(windows,unix)))] {anyhow::bail!("private Direct snapshot file is unavailable on this platform")}
 }
+/// On Linux the ordinary temporary folder is often kept in memory, and a copy
+/// of a large index would use it up. A folder the user chose is respected.
+fn stage_parents(chosen:Option<&std::ffi::OsStr>)->Vec<PathBuf>{
+    let mut parents=Vec::new();
+    if cfg!(target_os="linux")&&chosen.is_none_or(|v|v.is_empty()){parents.push(PathBuf::from("/var/tmp"));}
+    parents.push(std::env::temp_dir());parents
+}
+fn require_space(parent:&Path,needed:u64,free:u64)->Result<()>{
+    ensure!(free>=needed,"checking the Direct index needs {} MiB of free space in {}, but only {} MiB are free; nothing was changed. Free some space there, or set {} to another folder",
+        needed.div_ceil(1<<20),parent.display(),free>>20,if cfg!(windows){"TEMP"}else{"TMPDIR"});
+    Ok(())
+}
 struct PrivateStage {root:PathBuf,id:String,children:Vec<(PathBuf,String)>}
 impl PrivateStage{
-    fn new()->Result<Self>{
-        let parent=std::env::temp_dir().canonicalize()?;
-        let root=parent.join(format!("cloudsync-direct-index-check-{}",model::new_id()));
-        let id=create_private_dir(&root)?;Ok(Self{root,id,children:Vec::new()})
+    /// `log` is the length of the WAL or journal: then the index is copied with
+    /// and without it, and SQLite may write all of it into the copy.
+    fn new(index:u64,log:u64)->Result<Self>{
+        let needed=if log==0{index}else{index.saturating_add(log).saturating_mul(2)}.saturating_add(1<<20);
+        let mut failed=None;
+        for parent in stage_parents(std::env::var_os("TMPDIR").as_deref()){
+            let root=match parent.canonicalize(){Ok(p)=>p,Err(e)=>{failed=Some(e.into());continue}};
+            // Too little space is an answer: the next folder may be in memory.
+            require_space(&root,needed,fs2::available_space(&root)?)?;
+            let root=root.join(format!("cloudsync-direct-index-check-{}",model::new_id()));
+            match create_private_dir(&root){Ok(id)=>return Ok(Self{root,id,children:Vec::new()}),Err(e)=>failed=Some(e)}
+        }
+        Err(failed.context("no temporary folder")?)
     }
     fn child(&mut self,name:&str)->Result<PathBuf>{
         ensure!(verify_private_dir(&self.root)?==self.id,"Direct snapshot directory changed");
@@ -225,8 +256,7 @@ fn snapshot_view(path:&Path,root:&Path,root_id:&str,write_clone:bool)->Result<(C
         let first:Option<String>=rows.next()?.map(|r|r.get(0)).transpose()?;
         ensure!(first.as_deref()==Some("ok")&&rows.next()?.is_none(),"Direct index integrity check failed; original retained");
     }
-    // Linux and macOS keep refusing it, like every other interrupted write there.
-    if cfg!(windows)&&never_used(&db,root,root_id)?{return Ok((db,None));}
+    if never_used(&db,root,root_id)?{return Ok((db,None));}
     let bound=query_meta(&db,"root")?.context("existing Direct index has no root binding; original retained")?;
     ensure!(bound==root.to_string_lossy(),"state belongs to another root");
     let id=query_meta(&db,"root_identity")?.context("existing Direct index has no root identity; original retained")?;
@@ -357,7 +387,6 @@ fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,
 
 /// A rollback journal exists only while a new file is switched to WAL, before
 /// its first table. Anything else with a journal stays held.
-#[cfg(windows)]
 fn admit_unfinished_new_file(main:&mut Held,journal:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<()>{
     let full=stage.child("full")?;stage.verify_child(&full)?;main.copy_to(&full)?;journal.copy_to(&full)?;
     let empty=snapshot_view(&full.join(DB),root,root_id,true).is_ok_and(|(db,binding)|binding.is_none()
@@ -396,15 +425,15 @@ impl DirectIndexPreflight {
                 ordinary(&path,&m,false)?;
                 let mut main=Held::open(&state,DB)?;
                 let seen=sidecars(&state)?;
-                let unfinished=cfg!(windows)&&seen==[JOURNAL];
+                let unfinished=seen==[JOURNAL];
                 ensure!(unfinished||!seen.contains(&JOURNAL)&&(!seen.contains(&SHM)||seen.contains(&WAL)),"unverified Direct index recovery sidecars; all retained");
-                let mut stage=PrivateStage::new()?;
+                let log=if unfinished{Some(JOURNAL)}else{seen.contains(&WAL).then_some(WAL)};
+                let log=log.map(|name|metadata_if_present(&state.join(name))).transpose()?.flatten().map_or(0,|m|m.len());
+                let mut stage=PrivateStage::new(main.original.len,log)?;
                 if unfinished{
-                    #[cfg(windows)]{
-                        let mut journal=Held::open(&state,JOURNAL)?;
-                        admit_unfinished_new_file(&mut main,&mut journal,&mut stage,&root,&root_id)?;never_used=true;
-                        files.push(main);files.push(journal);
-                    }
+                    let mut journal=Held::open(&state,JOURNAL)?;
+                    admit_unfinished_new_file(&mut main,&mut journal,&mut stage,&root,&root_id)?;never_used=true;
+                    files.push(main);files.push(journal);
                 }else if seen.contains(&WAL)&&metadata_if_present(&state.join(WAL))?.is_some_and(|m|m.len()==0){
                     // Zero bytes hold no frame, so the main file is complete and
                     // SQLite drops both sidecars on its next open. They are
@@ -419,17 +448,12 @@ impl DirectIndexPreflight {
                     older=wal_was_longer(wal,shm.first_mut(),0)?;
                     never_used=admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.insert(0,main);
                 } else if seen.contains(&WAL){
-                    // On non-Windows the original held read handles are not
-                    // mandatory share-deny handles: keep the WAL recovery HOLD.
-                    #[cfg(not(windows))] anyhow::bail!("Direct WAL recovery requires verified stable original handles; all retained");
-                    #[cfg(windows)] {
-                        let mut wal=Held::open(&state,WAL)?;
-                        let mut shm=if seen.contains(&SHM){Some(Held::open(&state,SHM)?)}else{None};
-                        ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
-                        let frames;(never_used,frames)=validate_wal(&mut main,&mut wal,&mut stage,&root,&root_id)?;
-                        older=wal_was_longer(&mut wal,shm.as_mut(),frames)?;
-                        files.push(main);files.push(wal);if let Some(shm)=shm{files.push(shm);}
-                    }
+                    let mut wal=Held::open(&state,WAL)?;
+                    let mut shm=if seen.contains(&SHM){Some(Held::open(&state,SHM)?)}else{None};
+                    ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
+                    let frames;(never_used,frames)=validate_wal(&mut main,&mut wal,&mut stage,&root,&root_id)?;
+                    older=wal_was_longer(&mut wal,shm.as_mut(),frames)?;
+                    files.push(main);files.push(wal);if let Some(shm)=shm{files.push(shm);}
                 } else {
                     never_used=admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.push(main);
                 }
@@ -458,9 +482,9 @@ impl DirectIndexPreflight {
         // enrollment. Ordinary inspect has already qualified only a private
         // clone; never checkpoint or change the original here.
         ensure!(checked.sidecars.is_empty(),"Direct S3 processor enrollment refuses historical recovery sidecars; originals retained");
-        let mut stage=PrivateStage::new()?;
-        let base=stage.child("base")?;stage.verify_child(&base)?;
         let main=checked.files.iter_mut().find(|f|f.name==DB).context("Direct main held proof missing")?;
+        let mut stage=PrivateStage::new(main.original.len,0)?;
+        let base=stage.child("base")?;stage.verify_child(&base)?;
         main.copy_to(&base)?;
         let (db,_)=snapshot_view(&base.join(DB),&checked.root,&checked.root_id,false)?;
         let version:i64=db.query_row("PRAGMA main.user_version",[],|r|r.get(0))?;
@@ -520,6 +544,40 @@ impl DirectIndexPreflight {
 }
 
 #[cfg(test)]
+mod stage_tests {
+    use super::*;
+    #[test]
+    fn copies_avoid_memory_unless_the_user_chose_the_folder(){
+        let usual=vec![std::env::temp_dir()];
+        assert_eq!(stage_parents(Some(std::ffi::OsStr::new("/chosen"))),usual);
+        for unset in [None,Some(std::ffi::OsStr::new(""))]{
+            let found=stage_parents(unset);
+            if cfg!(target_os="linux"){assert_eq!(found[0],Path::new("/var/tmp"));}
+            assert_eq!(found.last(),usual.last());
+        }
+    }
+    #[test]
+    fn too_little_space_is_refused_before_anything_is_created(){
+        let error=format!("{:#}",require_space(Path::new("somewhere"),3<<20,(3<<20)-1).unwrap_err());
+        assert!(["3 MiB","somewhere","2 MiB","nothing was changed"].iter().all(|part|error.contains(part)),"{error}");
+        require_space(Path::new("somewhere"),3<<20,3<<20).unwrap();
+        // More than any disk has; also where the sum does not fit in 64 bits.
+        for index in [1<<60,u64::MAX]{
+            let error=format!("{:#}",PrivateStage::new(index,1).err().unwrap());
+            assert!(error.contains("free space in"),"{error}");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_is_private_and_removed(){
+        use std::os::unix::fs::MetadataExt;
+        let mut stage=PrivateStage::new(1,0).unwrap();let root=stage.root.clone();
+        drop(private_file(&stage.child("base").unwrap().join(DB)).unwrap());
+        assert_eq!(fs::metadata(&root).unwrap().mode()&0o777,0o700);
+        drop(stage);assert!(!root.exists());
+    }
+}
+#[cfg(test)]
 mod empty_wal_tests {
     use super::*;
     // What an interrupted read-only probe leaves behind: no frame in the WAL.
@@ -571,8 +629,9 @@ mod empty_wal_tests {
     }
 }
 
-#[cfg(all(test,windows))]
+#[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     include!("direct_s3_preflight_wal_fixture.rs");
     use super::*;
     fn fixture()->(tempfile::TempDir,PathBuf,PathBuf){
@@ -580,6 +639,7 @@ mod tests {
         let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
         (t,root.canonicalize().unwrap(),state)
     }
+    #[cfg(windows)]
     #[test]
     fn direct_private_snapshot_child_owner_group_dacl_noclobber_readback()->Result<()>{
         use std::io::Write;
@@ -591,7 +651,7 @@ mod tests {
         drop(db);
         let original_bytes=fs::read(&original)?;
         let mut held=Held::open(&state,DB)?;
-        let mut stage=PrivateStage::new()?;
+        let mut stage=PrivateStage::new(held.original.len,0)?;
         let base=stage.child("base")?;stage.verify_child(&base)?;
         // The default-created sibling is used ONLY to compare inherited
         // group/DACL. It need not have the correct current-user owner.
@@ -975,6 +1035,7 @@ mod tests {
         let before=inventory(&state);assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err());
         assert_eq!(inventory(&state),before);assert!(!root.join(model::WORK).exists());
     }
+    #[cfg(windows)]
     #[test]
     fn direct_s3_processor_fresh_opt_in_preserves_legacy_index_and_sidecars()->Result<()>{
         let(_t,root,state)=fixture();

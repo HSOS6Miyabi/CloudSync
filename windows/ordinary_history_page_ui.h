@@ -1,5 +1,6 @@
 #pragma once
 #include "reference_page_ui.h" // shared bounded integer/digest/display-path primitives only
+#include "browse_observe_ui.h"
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -21,6 +22,7 @@ constexpr uint64_t maxExact=9007199254740991ULL;
 struct Scope{
     Binding binding;
     std::wstring subject;
+    std::optional<uint64_t> browseWorkspaceGeneration;
     bool operator==(Scope const&) const=default;
 };
 struct CancelToken{
@@ -48,7 +50,7 @@ inline Scope decode_scope(J const& response,Binding const& binding) noexcept{
            response.GetNamedString(L"ordinary_history_metadata_origin")!=L"cloudsync_owned_archive")return {};
         // A packed reference head must never become the ordinary archive route.
         if(response.HasKey(L"reference_inventory_origin"))return {};
-        Scope out{binding,std::wstring(response.GetNamedString(L"ordinary_history_metadata_binding"))};
+        Scope out{binding,std::wstring(response.GetNamedString(L"ordinary_history_metadata_binding")),browse_observe_ui::owner_generation(response)};
         return ready(out)?out:Scope{};
     }catch(...){return {};}
 }
@@ -57,6 +59,7 @@ struct Query{
     Kind kind=Kind::List;
     std::wstring logicalId,versionToken,cursor,inventoryDigest;
     bool refresh=false;
+    uint64_t snapshotEpoch=0;
     bool operator==(Query const&) const=default;
 };
 struct Row{
@@ -90,7 +93,8 @@ inline bool valid_cursor(std::wstring const& cursor){
     return offset>0;
 }
 inline bool valid_query(Query const& q){
-    if(!valid_cursor(q.cursor)||(!q.inventoryDigest.empty()&&!exact_digest(q.inventoryDigest)))return false;
+    if(!valid_cursor(q.cursor)||(!q.inventoryDigest.empty()&&!exact_digest(q.inventoryDigest))||
+       q.snapshotEpoch>maxExact||(q.kind==Kind::Version&&q.snapshotEpoch))return false;
     if(q.refresh&&(!q.cursor.empty()||q.kind!=Kind::List||!q.versionToken.empty()))return false;
     if(q.kind==Kind::Version)return q.cursor.empty()&&exact_digest(q.logicalId)&&
         exact_digest(q.versionToken)&&exact_digest(q.inventoryDigest);
@@ -109,9 +113,14 @@ inline J request(Scope const& scope,Query const& q){
         put(L"action",L"history-list-versions");j.Insert(L"history_page_limit",V::CreateNumberValue(32));
         if(!q.logicalId.empty())put(L"history_logical_id",q.logicalId);
         if(!q.cursor.empty())put(L"history_cursor",q.cursor);
-        if(q.refresh){
-            j.Insert(L"refresh",V::CreateBooleanValue(true));
-            j.Insert(L"history_refresh",V::CreateBooleanValue(true));
+        if(scope.browseWorkspaceGeneration){
+            browse_observe_ui::attach(j,*scope.browseWorkspaceGeneration,q.snapshotEpoch,q.refresh,scope.subject);
+        }else{
+            if(q.snapshotEpoch)throw std::runtime_error("asynchronous archive browse capability unavailable");
+            if(q.refresh){
+                j.Insert(L"refresh",V::CreateBooleanValue(true));
+                j.Insert(L"history_refresh",V::CreateBooleanValue(true));
+            }
         }
     }else{
         put(L"action",L"history-preview-version");put(L"history_logical_id",q.logicalId);put(L"history_version_token",q.versionToken);
@@ -162,8 +171,13 @@ inline bool decode_snapshot_meta(J const& response,Page& out) noexcept{
 }
 inline std::optional<Page> decode(J const& response,Scope const& scope,Query const& q) noexcept{
     try{
-        if(!ready(scope)||!valid_query(q)||decode_scope(response,scope.binding)!=scope||
-           !response.GetNamedBoolean(L"complete_owned_inventory"))return {};
+        if(!ready(scope)||!valid_query(q)||!response.GetNamedBoolean(L"complete_owned_inventory"))return {};
+        auto observed=decode_scope(response,scope.binding);
+        if(q.kind==Kind::Version&&!observed.browseWorkspaceGeneration)
+            observed.browseWorkspaceGeneration=scope.browseWorkspaceGeneration; // exact version preview remains on the existing qualified readonly route
+        if(observed!=scope)return {};
+        if(q.kind==Kind::List&&scope.browseWorkspaceGeneration&&
+           (!q.snapshotEpoch||!browse_observe_ui::matches(response,*scope.browseWorkspaceGeneration,q.snapshotEpoch)))return {};
         Page out;out.inventoryDigest=std::wstring(response.GetNamedString(L"inventory_digest"));
         if(!exact_digest(out.inventoryDigest)||(!q.inventoryDigest.empty()&&!q.refresh&&q.inventoryDigest!=out.inventoryDigest))return {};
         if(!decode_snapshot_meta(response,out))return {};
@@ -201,7 +215,8 @@ inline std::optional<Page> fetch(Scope const& scope,Query const& q,CancelToken c
     try{
         if(cancel.is_cancelled())return {};
         auto j=request(scope,q);std::string response;std::wstring error;
-        if(!desktop_ipc::processor_policy_json(winrt::to_string(j.Stringify()),response,error,60000)||response.empty())return {};
+        if(!desktop_ipc::processor_policy_json(winrt::to_string(j.Stringify()),response,error,
+            scope.browseWorkspaceGeneration?150000:60000,scope.browseWorkspaceGeneration?cancel.cancelled.get():nullptr)||response.empty())return {};
         if(cancel.is_cancelled())return {};
         return decode(J::Parse(winrt::to_hstring(response)),scope,q);
     }catch(...){return {};}

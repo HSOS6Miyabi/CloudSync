@@ -62,6 +62,8 @@ def select(files, hunks, full, moved=()):
     core = [{"os": system, "part": part} for system in systems
             for part in ("lib", "integration", "wps")
             if not (part == "lib" and system.startswith("windows") or part == "wps" and system == "macos-latest")]
+    if "windows-latest" in systems:
+        core.append({"os": "windows-latest", "part": "native"})
 
     def library(system, *more):
         return [{"os": system, "part": part} for part in ("lib", "managed", "sync", "extra", *more) if system in systems]

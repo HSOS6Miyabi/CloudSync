@@ -4,15 +4,15 @@ use anyhow::{bail,ensure,Context,Result};
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,HashMap},fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},sync::{Arc,Mutex},time::Duration};
 use opendal::{Operator,ErrorKind};
-pub use crate::storage_config::{Config,ResticRepositoryFormat,Stat,initialize_tls};
-pub(crate) use crate::storage_config::SftpHostIdentityError;
-use crate::storage_config::{DIRECT_SFTP_CONFINEMENT_HOLD,ConnectionSecurity};
+pub use cloudsync_base::storage_config::{Config,ResticRepositoryFormat,Stat,initialize_tls};
+#[doc(hidden)] pub use cloudsync_base::storage_config::SftpHostIdentityError;
+use cloudsync_base::storage_config::{DIRECT_SFTP_CONFINEMENT_HOLD,ConnectionSecurity};
 #[path="webdav_transport.rs"]
 mod webdav_transport;
-pub(crate) use webdav_transport::reqwest13_builder as storage_http_builder;
-pub(crate) use cloudsync_base::storage_path::local_path;
+#[doc(hidden)] pub use webdav_transport::reqwest13_builder as storage_http_builder;
+#[doc(hidden)] pub use cloudsync_base::storage_path::local_path;
 use cloudsync_base::storage_path::{checked_relative,MAX_DELETE_DEPTH};
-#[cfg(windows)] pub(crate) use cloudsync_base::storage_path::{direct_local_file_id,direct_local_path_lease};
+#[cfg(windows)] #[doc(hidden)] pub use cloudsync_base::storage_path::{direct_local_file_id,direct_local_path_lease};
 #[path="sftp_path_mapping.rs"]
 mod sftp_path_mapping;
 #[path="remote_full_read.rs"]
@@ -21,6 +21,13 @@ mod remote_full_read;
 #[cfg(all(test,windows))]
 #[path="direct_local_recycle_held.rs"]
 mod direct_local_recycle_held;
+/// The storage directory lies inside the workspace or its state, or the other way round.
+#[doc(hidden)] #[derive(Debug)]
+pub struct DestinationOverlap;
+impl std::fmt::Display for DestinationOverlap{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("storage, source and state must not overlap")}
+}
+impl std::error::Error for DestinationOverlap{}
 /// Opens the store that a `Config` names. A trait, because `Config` belongs to a
 /// lower layer than `Store`.
 pub trait OpenStore{
@@ -34,7 +41,7 @@ impl OpenStore for Config{
 /// Keep ordinary Windows ancestor handles during the read. On Unix reobserve
 /// the actual held directory identities after the read; this is not a writer
 /// lease or a claim that external namespace writers are excluded.
-pub(crate) fn inspect_existing_store<T>(config:&Config,inspect:impl FnOnce(&Store)->Result<T>)->Result<T>{
+#[doc(hidden)] pub fn inspect_existing_store<T>(config:&Config,inspect:impl FnOnce(&Store)->Result<T>)->Result<T>{
     config.validate_processor_family()?;
     if config.backend!="local"{return inspect(&config.open()?)}
     let value=if let Some(reference)=config.credentials.get("root"){
@@ -45,7 +52,7 @@ pub(crate) fn inspect_existing_store<T>(config:&Config,inspect:impl FnOnce(&Stor
     let ancestors=root.ancestors().filter(|p|p.is_absolute()).collect::<Vec<_>>();
     ensure!(!ancestors.is_empty()&&ancestors.len()<=128,"existing Local root ancestry unavailable");
     #[cfg(windows)]
-    let leases=ancestors.iter().rev().map(|p|crate::model::ordinary_directory_lease(p)).collect::<Result<Vec<_>>>()?;
+    let leases=ancestors.iter().rev().map(|p|cloudsync_base::model::ordinary_directory_lease(p)).collect::<Result<Vec<_>>>()?;
     #[cfg(unix)]
     let leases={
         use std::os::unix::fs::OpenOptionsExt;
@@ -57,7 +64,7 @@ pub(crate) fn inspect_existing_store<T>(config:&Config,inspect:impl FnOnce(&Stor
         let verify=||->Result<()>{
             for (path,held) in ancestors.iter().rev().zip(&leases){
                 #[cfg(windows)]
-                ensure!(crate::model::ordinary_directory_full_identity_handle(held)?==crate::model::ordinary_directory_full_identity(path)?,"existing Local directory identity changed");
+                ensure!(cloudsync_base::model::ordinary_directory_full_identity_handle(held)?==cloudsync_base::model::ordinary_directory_full_identity(path)?,"existing Local directory identity changed");
                 #[cfg(unix)]{
                     use std::os::unix::fs::MetadataExt;
                     let a=held.metadata()?;let b=fs::symlink_metadata(path)?;
@@ -71,7 +78,7 @@ pub(crate) fn inspect_existing_store<T>(config:&Config,inspect:impl FnOnce(&Stor
         verify()?;Ok(result)
     }
 }
-pub(crate) trait OpenDirectStore{
+#[doc(hidden)] pub trait OpenDirectStore{
     fn open_direct(&self)->Result<Store>;
     fn reopen_sftp_direct(&self,previous:&Store)->Result<Store>;
 }
@@ -90,12 +97,12 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
     if config.backend=="onedrive"{
         ensure!(!direct,"use the native onedrive command for OneDrive synchronization");
         config.destination_fingerprint()?;
-        return Ok(Store::OneDrive(Arc::new(crate::onedrive::Drive::open(config)?)));
+        return Ok(Store::OneDrive(Arc::new(cloudsync_drives::onedrive::Drive::open(config)?)));
     }
     if config.backend=="google-drive"{
         ensure!(!direct,"use the native google-drive command for Google Drive synchronization");
         config.destination_fingerprint()?;
-        return Ok(Store::GoogleDrive(Arc::new(crate::google_drive::Drive::open(config)?)));
+        return Ok(Store::GoogleDrive(Arc::new(cloudsync_drives::google_drive::Drive::open(config)?)));
     }
     // Strict lexical mapping validation precedes credential resolution and
     // connection. The mapping is saved only; ordinary SFTP stays in use.
@@ -163,7 +170,7 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
 }
 
 /// Read-only RFC 4331 probe. Do not print transport diagnostics in storage-usage JSON.
-pub(crate) fn webdav_capacity(config:&Config)->Result<Option<(u64,u64)>>{
+#[doc(hidden)] pub fn webdav_capacity(config:&Config)->Result<Option<(u64,u64)>>{
     ensure!(config.backend=="webdav","quota-config-invalid");
     let store=config.open().map_err(|_|anyhow::anyhow!("quota-config-invalid"))?;
     let Store::Remote{runtime,webdav_empty:Some(control),..}=store else{bail!("quota-config-invalid")};
@@ -171,7 +178,7 @@ pub(crate) fn webdav_capacity(config:&Config)->Result<Option<(u64,u64)>>{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum S3UsageOutcome{
+#[doc(hidden)] pub enum S3UsageOutcome{
     Complete{used_bytes:u64},
     Truncated,
     Timeout,
@@ -183,11 +190,11 @@ const S3_USAGE_DEFAULT_TIMEOUT:Duration=Duration::from_secs(15);
 /// Bounded, read-only S3 prefix listing to sum remote object byte sizes.
 /// Never fabricates a bucket/account total quota and stops cleanly on object
 /// count or timeout caps.
-pub(crate) fn s3_used_bytes(config:&Config)->Result<S3UsageOutcome>{
+#[doc(hidden)] pub fn s3_used_bytes(config:&Config)->Result<S3UsageOutcome>{
     s3_used_bytes_bounded(config,S3_USAGE_DEFAULT_MAX_OBJECTS,S3_USAGE_DEFAULT_TIMEOUT)
 }
 
-pub(crate) fn s3_used_bytes_bounded(config:&Config,max_objects:u64,total_timeout:Duration)->Result<S3UsageOutcome>{
+#[doc(hidden)] pub fn s3_used_bytes_bounded(config:&Config,max_objects:u64,total_timeout:Duration)->Result<S3UsageOutcome>{
     ensure!(config.backend=="s3","quota-config-invalid");
     let mut cfg=config.clone();
     // Avoid EC2 IMDS or ambient profile hangs during read-only usage probes
@@ -255,23 +262,23 @@ pub(crate) fn s3_used_bytes_bounded(config:&Config,max_objects:u64,total_timeout
     })
 }
 
-pub(crate) struct DirectWebdavMoveWitness{
+#[doc(hidden)] pub struct DirectWebdavMoveWitness{
     pub stage:String,pub target:String,pub size:u64,pub digest:String,
     pub stage_strong_etag:Option<String>,pub prior_observation:String,
 }
-pub(crate) struct DirectWebdavStage{
+#[doc(hidden)] pub struct DirectWebdavStage{
     verified:DirectWebdavMoveWitness,prepared:webdav_empty::PreparedDirectMove,
 }
-pub(crate) struct DirectWebdavPublished{
+#[doc(hidden)] pub struct DirectWebdavPublished{
     pub stamp:Stat,target:String,digest:String,strong_etag:Option<String>,
 }
 /// Exact single-PUT body already consumed and checked against the scan.
 /// Private fields ensure the same verified buffer, held source, target and
 /// operator are used for dispatch; no reopened file or second content pass.
-pub(crate) struct PreparedDirectS3Small{
+#[doc(hidden)] pub struct PreparedDirectS3Small{
     store:Store,
     target:String,
-    source:Arc<crate::upload_source::StableUploadSource>,
+    source:Arc<cloudsync_base::upload_source::StableUploadSource>,
     body:Vec<u8>,
     additions:bool,
 }
@@ -280,7 +287,7 @@ impl PreparedDirectS3Small{
     /// durable file-publication witness. No network mutations before arm.
     /// All failures *after* arm, even a later source change or refusal, retain
     /// the existing conservative uncertainty fence. Never infer safe replay.
-    pub(crate) fn publish<T>(self,arm:impl FnOnce()->Result<T>)->Result<T>{
+    #[doc(hidden)] pub fn publish<T>(self,arm:impl FnOnce()->Result<T>)->Result<T>{
         let Self{store,target,source,body,additions}=self;
         let Store::Remote{op,runtime,..}=&store else{bail!("prepared S3 store unavailable")};
         source.verify_unchanged()?;
@@ -300,7 +307,7 @@ impl PreparedDirectS3Small{
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Multipart{part:usize,concurrency:usize}
+pub struct Multipart{#[doc(hidden)] pub part:usize,#[doc(hidden)] pub concurrency:usize}
 /// Additive diagnostic for the configured and size-adjusted S3 wire upload.
 /// Does not describe portable split chunks, change upload behavior, or reserve memory.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -371,16 +378,16 @@ fn s3_multipart_abort_notice(s3:bool,abort_confirmed:bool)->Option<&'static str>
     (s3&&!abort_confirmed).then_some("S3 multipart upload failed; cleanup of temporary upload state could not be confirmed.")
 }
 impl Multipart{
-    fn from_options(options:&mut HashMap<String,String>)->Result<Self>{
+    #[doc(hidden)] pub fn from_options(options:&mut HashMap<String,String>)->Result<Self>{
         let part=options.remove("multipart_part_mib").map(|v|v.parse::<usize>()).transpose().context("S3 multipart part size must be an integer in MiB")?.unwrap_or(16);
         let concurrency=options.remove("multipart_concurrency").map(|v|v.parse::<usize>()).transpose().context("S3 multipart concurrency must be an integer")?
-            .unwrap_or_else(||crate::transfer::configured_limits().map_or(4,|_|16.min(1024/part.max(1))));
+            .unwrap_or_else(||cloudsync_base::transfer::configured_limits().map_or(4,|_|16.min(1024/part.max(1))));
         ensure!((5..=512).contains(&part),"S3 multipart part size must be 5–512 MiB");
         ensure!((1..=16).contains(&concurrency),"S3 multipart concurrency must be 1–16");
         ensure!(part*concurrency<=1024,"S3 multipart buffers must not exceed 1024 MiB");
         Ok(Self{part:part*1024*1024,concurrency})
     }
-    fn for_size(self,size:u64)->Result<Self>{
+    #[doc(hidden)] pub fn for_size(self,size:u64)->Result<Self>{
         const MIB:u64=1024*1024;
         let required=size.div_ceil(10000).div_ceil(MIB)*MIB;
         let part=self.part.max(usize::try_from(required)?);
@@ -388,7 +395,7 @@ impl Multipart{
         // An explicitly configured backend limit is a ceiling. Account for the
         // aggregate buffers of a full file window as well as part geometry.
         let mut concurrency=self.concurrency.min((1024*1024*1024/part).max(1));
-        if let Some(policy)=crate::transfer::configured_limits(){
+        if let Some(policy)=cloudsync_base::transfer::configured_limits(){
             concurrency=concurrency.min(policy.threads_for(size))
                 .min(size.div_ceil(part as u64).max(1) as usize)
                 .min((1024*1024*1024/part/policy.files).max(1));
@@ -424,10 +431,10 @@ impl Multipart{
 // One journal attempt, one target. Mark immediately before the first call
 // that can mutate that target, never for a probe, stage or archive copy.
 #[derive(Default)]
-pub(crate) struct DirectDispatch(std::cell::Cell<bool>);
+#[doc(hidden)] pub struct DirectDispatch(std::cell::Cell<bool>);
 impl DirectDispatch{
-    pub(crate) fn begin(&self){self.0.set(true)}
-    pub(crate) fn started(&self)->bool{self.0.get()}
+    #[doc(hidden)] pub fn begin(&self){self.0.set(true)}
+    #[doc(hidden)] pub fn started(&self)->bool{self.0.get()}
 }
 
 // Bind the S3 mutation to the freshly verified strong object validator.
@@ -460,11 +467,11 @@ pub(crate) fn s3_session_probe_path(p:&str)->bool{
 }
 #[cfg(test)]
 async fn conditional_direct_s3_publish(op:&Operator,p:&str,source:&Path,
-    desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool)->Result<Option<String>>{
+    desired:&cloudsync_base::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool)->Result<Option<String>>{
     conditional_direct_s3_publish_tracked(op,p,source,desired,prior,multipart,probe,&DirectDispatch::default(),None,None,None,ConnectionSecurity::default()).await
 }
 async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
-    desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool,dispatch:&DirectDispatch,held_source:Option<&crate::upload_source::StableUploadSource>,mut wire:Option<&mut(dyn Read+Send)>,remote_source:Option<(&str,&str)>,security:ConnectionSecurity)->Result<Option<String>>{
+    desired:&cloudsync_base::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool,dispatch:&DirectDispatch,held_source:Option<&cloudsync_base::upload_source::StableUploadSource>,mut wire:Option<&mut(dyn Read+Send)>,remote_source:Option<(&str,&str)>,security:ConnectionSecurity)->Result<Option<String>>{
     checked_relative(p)?;
     let info=op.info();let caps=info.capability();
     let owned_archive=p.strip_prefix(".cloudsync-direct/bidirectional-archive/").is_some_and(|leaf|
@@ -495,7 +502,7 @@ async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
             }else if let Some(wire)=wire.as_deref_mut(){remote_store_parts::read_wire_small(wire,desired)?}else{
                 read_small_publish_source(source.as_mut().context("S3 source missing")?,desired.size).await?
             };
-            ensure!(crate::model::digest(&data)==desired.digest,"S3 source digest changed");
+            ensure!(cloudsync_base::model::digest(&data)==desired.digest,"S3 source digest changed");
             if let Some(s)=held_source{s.verify_unchanged()?;}
             if let Some((path,tag))=remote_source{
                 let stat=isolated.stat(path).await?;
@@ -559,7 +566,7 @@ async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
     }
 }
 #[derive(Default,Debug)]
-pub struct S3ConditionQualification { small:Option<bool>, multipart:Option<bool>, delete:Option<bool> }
+pub struct S3ConditionQualification { small:Option<bool>, #[doc(hidden)] pub multipart:Option<bool>, delete:Option<bool> }
 // Prove conditions on this exact authenticated operator, not merely its static backend flags.
 // Unknown/refused service keeps its own synthetic probe evidence, never touches ordinary files.
 #[cfg(test)]
@@ -572,7 +579,7 @@ async fn qualify_s3_session_conditions_with_security(op:&Operator,multipart:bool
     let info=op.info();let caps=info.capability();
     ensure!(info.scheme()=="s3"&&caps.stat&&caps.read_with_if_match&&caps.write_with_if_match
         &&caps.write_with_if_not_exists,"S3 session condition support unavailable");
-    let key=format!(".cloudsync-direct/s3-condition-probe/{}/object",crate::model::new_id());
+    let key=format!(".cloudsync-direct/s3-condition-probe/{}/object",cloudsync_base::model::new_id());
     ensure!(s3_session_probe_path(&key),"invalid S3 probe scope");
     match op.stat(&key).await{
         Err(e) if e.kind()==ErrorKind::NotFound=>{},
@@ -584,8 +591,8 @@ async fn qualify_s3_session_conditions_with_security(op:&Operator,multipart:bool
     let initial_multipart=if multipart{Some(vec![0x19u8;5*1024*1024+1])}else{None};
     let a=initial_multipart.as_deref().unwrap_or(b"cloudsync-condition-probe-a");let b=b"cloudsync-condition-probe-b";
     let alternate=if multipart{vec![0x37u8;5*1024*1024+1]}else{b"cloudsync-condition-probe-c".to_vec()};
-    let id=|bytes:&[u8]|crate::ordinary_file::Identity{size:bytes.len() as u64,digest:crate::model::digest(bytes)};
-    async fn read_tag(op:&Operator,security:ConnectionSecurity,key:&str,want:&crate::ordinary_file::Identity,tag:Option<&str>)->Result<String>{
+    let id=|bytes:&[u8]|cloudsync_base::ordinary_file::Identity{size:bytes.len() as u64,digest:cloudsync_base::model::digest(bytes)};
+    async fn read_tag(op:&Operator,security:ConnectionSecurity,key:&str,want:&cloudsync_base::ordinary_file::Identity,tag:Option<&str>)->Result<String>{
         let o=s3_copy_conditional_observed_with_security(op,security,key,want.size,tag,&mut std::io::sink()).await?;
         ensure!(o.digest==want.digest,"S3 probe bytes changed");
         o.strong_etag.context("S3 probe did not return a strong validator")
@@ -627,30 +634,30 @@ pub enum Store{
     Local(PathBuf),
     Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,multipart:Option<Multipart>,webdav_empty:Option<Arc<webdav_empty::EmptyCollection>>,webdav_trust:Option<(String,bool)>,connection_security:ConnectionSecurity,s3_condition_qualification:Arc<tokio::sync::Mutex<S3ConditionQualification>>},
     Sftp(Arc<Sftp>),
-    GoogleDrive(Arc<crate::google_drive::Drive>),
-    OneDrive(Arc<crate::onedrive::Drive>),
+    GoogleDrive(Arc<cloudsync_drives::google_drive::Drive>),
+    OneDrive(Arc<cloudsync_drives::onedrive::Drive>),
     Ftp(Arc<Ftp>),
 }
 // A prepared local Direct removal owns the exact open regular file and
 // non-delete/non-write-shared ordinary ancestor handles until disposition.
 // Empty/unsupported backends never receive a pathname-only unlink fallback.
-pub(crate) enum DirectDeleteLease {
+#[doc(hidden)] pub enum DirectDeleteLease {
     #[cfg(windows)]
     Local { file:cloudsync_transfer_io::file::Exclusive, path:PathBuf, _parents:Vec<File>, physical:String },
 }
 impl DirectDeleteLease {
-    pub(crate) fn held_handles(&self)->usize {
+    #[doc(hidden)] pub fn held_handles(&self)->usize {
         #[cfg(windows)]
         {match self{Self::Local{_parents,..}=>1+_parents.len()}}
         #[cfg(not(windows))]
         {let _=self;0}
     }
-    pub(crate) fn commit(self)->Result<()> {
+    #[doc(hidden)] pub fn commit(self)->Result<()> {
         match self {
             #[cfg(windows)]
             Self::Local{file,path,_parents,physical}=>{
                 ensure!(direct_local_file_id(&file)?==physical,"Direct locked file identity changed");
-                crate::managed_local_security::delete_locked(&file)?;
+                cloudsync_base::managed_local_security::delete_locked(&file)?;
                 drop(file);
                 ensure!(fs::symlink_metadata(&path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
                     "Direct file disappearance not confirmed; retain pending baseline");
@@ -661,7 +668,7 @@ impl DirectDeleteLease {
     }
 }
 #[cfg(windows)]
-fn direct_local_delete_lease(root:&Path,p:&str,expected:&crate::ordinary_file::Identity,
+fn direct_local_delete_lease(root:&Path,p:&str,expected:&cloudsync_base::ordinary_file::Identity,
     physical:&str)->Result<Option<DirectDeleteLease>>{
     let Some((path,parents))=direct_local_path_lease(root,p)? else{return Ok(None)};
     // The final file uses share_mode(0) before digest read and cannot be
@@ -671,10 +678,10 @@ fn direct_local_delete_lease(root:&Path,p:&str,expected:&crate::ordinary_file::I
         Err(e)=>return Err(e.into()),
         Ok(_)=>{}
     }
-    let file=crate::managed_local_security::open_move_io(&path,false)?;
+    let file=cloudsync_base::managed_local_security::open_move_io(&path,false)?;
     let id=direct_local_file_id(&file)?;
     ensure!(physical==id,"Direct physical generation changed; preserve current object");
-    let actual=crate::ordinary_file::copy_checked(&mut file.reader(),&mut std::io::sink(),expected.size)?;
+    let actual=cloudsync_base::ordinary_file::copy_checked(&mut file.reader(),&mut std::io::sink(),expected.size)?;
     ensure!(&actual==expected&&direct_local_file_id(&file)?==id,
         "Direct content identity changed; preserve current object");
     Ok(Some(DirectDeleteLease::Local{file,path,_parents:parents,physical:id}))
@@ -682,15 +689,15 @@ fn direct_local_delete_lease(root:&Path,p:&str,expected:&crate::ordinary_file::I
 // The publication handle and every ancestor remain pinned through the
 // caller's baseline transaction. No pathname stat or reopened object can
 // manufacture a successful new-generation acknowledgement.
-pub(crate) struct DirectPublishedLease {
+#[doc(hidden)] pub struct DirectPublishedLease {
     #[cfg(windows)] file:cloudsync_transfer_io::file::Exclusive,
     #[cfg(windows)] _parents:Vec<File>,
     #[cfg(windows)] physical:String,
     #[cfg(windows)] _retained_predecessor:Option<cloudsync_transfer_io::file::Exclusive>,
-    #[cfg(windows)] expected:crate::ordinary_file::Identity,
+    #[cfg(windows)] expected:cloudsync_base::ordinary_file::Identity,
 }
 impl DirectPublishedLease {
-    pub(crate) fn physical(&self)->Result<&str>{
+    #[doc(hidden)] pub fn physical(&self)->Result<&str>{
         #[cfg(windows)]
         {ensure!(direct_local_file_id(&self.file)?==self.physical,"Direct published identity changed");Ok(&self.physical)}
         #[cfg(not(windows))]
@@ -702,13 +709,13 @@ impl DirectPublishedLease {
     /// compare B3 under a new read-only, write/delete-excluding handle. This
     /// explicit management operation never writes another payload copy.
     #[cfg(windows)]
-    pub(crate) fn history_publication_receipt(self,root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity)
-      ->Result<(Self,crate::remote_history_transport::HistoryObjectReceipt)>{
+    #[doc(hidden)] pub fn history_publication_receipt(self,root:&Path,logical:&str,stored:&str,expected:&cloudsync_base::ordinary_file::Identity)
+      ->Result<(Self,cloudsync_base::remote_history::HistoryObjectReceipt)>{
         use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OVERLAPPED,FILE_FLAG_OPEN_REPARSE_POINT};
-        ensure!(crate::extension_rules::ordinary_files_namespace_path(logical)?==stored,"history published stored path differs");
+        ensure!(cloudsync_base::extension_rules::ordinary_files_namespace_path(logical)?==stored,"history published stored path differs");
         let dest=local_path(root,stored)?;
-        crate::managed_local_security::locked_path_matches(&self.file,&dest)?;
+        cloudsync_base::managed_local_security::locked_path_matches(&self.file,&dest)?;
         let _=self.baseline_stamp(expected)?;
         let before=self.file.metadata()?;
         ensure!(self._retained_predecessor.is_none(),"history requires fresh no-clobber publisher");
@@ -721,7 +728,7 @@ impl DirectPublishedLease {
         let file=unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(raw)}?;
         let lease=Self{file,_parents,physical,_retained_predecessor,expected:identity};
         let _=lease.physical()?;
-        crate::managed_local_security::locked_path_matches(&lease.file,&dest)?;
+        cloudsync_base::managed_local_security::locked_path_matches(&lease.file,&dest)?;
         let meta=lease.file.metadata()?;
         ensure!(meta.is_file()&&meta.len()==expected.size&&meta.creation_time()==before.creation_time()
           &&meta.file_attributes()==before.file_attributes(),
@@ -730,32 +737,32 @@ impl DirectPublishedLease {
         // actual read-only post-close stamp is committed.
         let stamp=lease.baseline_stamp(expected)?;
         let version=cloudsync_transfer_io::source::ordinary_generation_exclusive(&lease.file)?;
-        let actual=crate::ordinary_file::copy_checked(&mut lease.file.reader(),&mut std::io::sink(),expected.size)?;
+        let actual=cloudsync_base::ordinary_file::copy_checked(&mut lease.file.reader(),&mut std::io::sink(),expected.size)?;
         ensure!(&actual==expected&&lease.baseline_stamp(expected)?==stamp
           &&cloudsync_transfer_io::source::ordinary_generation_exclusive(&lease.file)?==version,
           "history published content or generation changed after close");
-        crate::managed_local_security::locked_path_matches(&lease.file,&dest)?;
+        cloudsync_base::managed_local_security::locked_path_matches(&lease.file,&dest)?;
         let physical=lease.physical()?.to_owned();
-        let receipt=crate::remote_history_transport::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version:version,stored_bytes:Some(stamp.size)};
+        let receipt=cloudsync_base::remote_history::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version:version,stored_bytes:Some(stamp.size)};
         Ok((lease,receipt))
     }
     #[cfg(windows)]
-    pub(crate) fn verify_history_publication_receipt(&self,root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity)
-      ->Result<crate::remote_history_transport::HistoryObjectReceipt>{
-        ensure!(crate::extension_rules::ordinary_files_namespace_path(logical)?==stored,"history publication stored path differs");
+    #[doc(hidden)] pub fn verify_history_publication_receipt(&self,root:&Path,logical:&str,stored:&str,expected:&cloudsync_base::ordinary_file::Identity)
+      ->Result<cloudsync_base::remote_history::HistoryObjectReceipt>{
+        ensure!(cloudsync_base::extension_rules::ordinary_files_namespace_path(logical)?==stored,"history publication stored path differs");
         let dest=local_path(root,stored)?;
-        crate::managed_local_security::locked_path_matches(&self.file,&dest)?;
+        cloudsync_base::managed_local_security::locked_path_matches(&self.file,&dest)?;
         let stamp=self.baseline_stamp(expected)?;
         let physical=self.physical()?.to_owned();
         let object_version=cloudsync_transfer_io::source::ordinary_generation_exclusive(&self.file)?;
-        crate::managed_local_security::locked_path_matches(&self.file,&dest)?;
-        Ok(crate::remote_history_transport::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version,stored_bytes:Some(stamp.size)})
+        cloudsync_base::managed_local_security::locked_path_matches(&self.file,&dest)?;
+        Ok(cloudsync_base::remote_history::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version,stored_bytes:Some(stamp.size)})
     }
     /// Recovery of a positively settled publication only: read back exact
     /// already-committed content under the held destination without replay.
     #[cfg(windows)]
-    pub(crate) fn open_committed_history(root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
-      committed:&crate::remote_history_transport::HistoryObjectReceipt)->Result<Self>{
+    #[doc(hidden)] pub fn open_committed_history(root:&Path,logical:&str,stored:&str,expected:&cloudsync_base::ordinary_file::Identity,
+      committed:&cloudsync_base::remote_history::HistoryObjectReceipt)->Result<Self>{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OVERLAPPED,FILE_FLAG_OPEN_REPARSE_POINT};
         let(dest,parents)=direct_local_path_lease(root,stored)?.context("confirmed publication ancestor absent")?;
@@ -770,21 +777,21 @@ impl DirectPublishedLease {
     /// stage or bounded sink. Positive B3 and native version before/after
     /// body are mandatory; no wire spool or path re-open.
     #[cfg(windows)]
-    pub(crate) fn stream_committed_history(&self,root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
-      committed:&crate::remote_history_transport::HistoryObjectReceipt,mut out:&mut dyn Write)->Result<crate::ordinary_file::Identity>{
+    #[doc(hidden)] pub fn stream_committed_history(&self,root:&Path,logical:&str,stored:&str,expected:&cloudsync_base::ordinary_file::Identity,
+      committed:&cloudsync_base::remote_history::HistoryObjectReceipt,mut out:&mut dyn Write)->Result<cloudsync_base::ordinary_file::Identity>{
         ensure!(&self.verify_history_publication_receipt(root,logical,stored,expected)?==committed,"confirmed publication native receipt changed");
-        let actual=crate::ordinary_file::copy_checked(&mut self.file.reader(),&mut out,expected.size)?;
+        let actual=cloudsync_base::ordinary_file::copy_checked(&mut self.file.reader(),&mut out,expected.size)?;
         ensure!(&actual==expected&&&self.verify_history_publication_receipt(root,logical,stored,expected)?==committed,"confirmed publication content changed");
         Ok(actual)
     }
     #[cfg(windows)]
-    pub(crate) fn reobserve_committed_history(root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
-      committed:&crate::remote_history_transport::HistoryObjectReceipt)->Result<Self>{
+    #[doc(hidden)] pub fn reobserve_committed_history(root:&Path,logical:&str,stored:&str,expected:&cloudsync_base::ordinary_file::Identity,
+      committed:&cloudsync_base::remote_history::HistoryObjectReceipt)->Result<Self>{
         let lease=Self::open_committed_history(root,logical,stored,expected,committed)?;
         lease.stream_committed_history(root,logical,stored,expected,committed,&mut std::io::sink())?;
         Ok(lease)
     }
-    pub(crate) fn baseline_stamp(&self,expected:&crate::ordinary_file::Identity)->Result<Stat>{
+    #[doc(hidden)] pub fn baseline_stamp(&self,expected:&cloudsync_base::ordinary_file::Identity)->Result<Stat>{
         #[cfg(windows)]
         {
             ensure!(&self.expected==expected,"Direct baseline content differs from verified publication");
@@ -799,38 +806,38 @@ impl DirectPublishedLease {
     }
 }
 #[cfg(windows)]
-fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,
-    held_source:Option<&crate::upload_source::StableUploadSource>, mut wire:Option<&mut dyn Read>, expected_parent:Option<&str>)->Result<DirectPublishedLease>{
+fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch,
+    held_source:Option<&cloudsync_base::upload_source::StableUploadSource>, mut wire:Option<&mut dyn Read>, expected_parent:Option<&str>)->Result<DirectPublishedLease>{
     let Some((dest,parents))=direct_local_path_lease(root,p)? else{bail!("Direct publish parent absent")};
     // A management publication must consume the actual preflight parent
     // native identity, not merely reopen a same-named destination. These
     // existing ancestor handles deny DELETE through final projection.
     if let Some(expected)=expected_parent{
-        ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("Direct bound publish parent")?)?==expected,
+        ensure!(cloudsync_base::model::ordinary_directory_full_identity_handle(parents.last().context("Direct bound publish parent")?)?==expected,
             "Direct bound publication parent changed");
     }
     ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
         "Direct new target already exists or is unknown; no replacement");
     let parent=dest.parent().context("Direct publish parent")?;
-    let stage_path=parent.join(format!(".cloudsync-upload-{}",crate::model::new_id()));
+    let stage_path=parent.join(format!(".cloudsync-upload-{}",cloudsync_base::model::new_id()));
     // create_new, regular single-link, non-reparse, read/write/DELETE
     // handle with share_mode(0); no reopening of a path to adopt identity.
-    let stage=crate::managed_local_security::open_move_io(&stage_path,true)?;
+    let stage=cloudsync_base::managed_local_security::open_move_io(&stage_path,true)?;
     let prepare=(||->Result<String>{
         let id=direct_local_file_id(&stage)?;
         let actual=if let Some(reader)=wire.as_mut(){
-            crate::ordinary_file::copy_checked(reader,&mut stage.writer(),expected.size)?
+            cloudsync_base::ordinary_file::copy_checked(reader,&mut stage.writer(),expected.size)?
         }else{
             let input=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
-            crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&input)?,&mut stage.writer(),expected.size)?
+            cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&input)?,&mut stage.writer(),expected.size)?
         };
         if &actual!=expected{
-            if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            if held_source.is_some(){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
             bail!("Direct source differs from staged identity")
         }
         if let Some(s)=held_source{s.verify_unchanged()?;}
         cloudsync_transfer_io::file::sync(&stage)?;
-        let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),expected.size)?;
+        let readback=cloudsync_base::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),expected.size)?;
         ensure!(&readback==expected&&direct_local_file_id(&stage)?==id,"Direct publication stage changed");
         if let Some(s)=held_source{s.verify_unchanged()?;}
         Ok(id)
@@ -839,7 +846,7 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
         Ok(p)=>p,
         Err(e)=>{
             // Only the never-published newly owned handle may be disposed.
-            if crate::managed_local_security::delete_locked(&stage).is_err(){
+            if cloudsync_base::managed_local_security::delete_locked(&stage).is_err(){
                 return Err(e.context("Direct preparation failed; owned stage retained"));
             }
             return Err(e)
@@ -850,17 +857,17 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
     // Any uncertain outcome retains both candidate/target; never clean up a
     // pathname or invoke an overwrite fallback.
     dispatch.begin();
-    crate::managed_local_security::rename_locked(&stage,&dest)?;
+    cloudsync_base::managed_local_security::rename_locked(&stage,&dest)?;
     ensure!(direct_local_file_id(&stage)?==physical,"Direct published stage identity changed");
-    crate::model::sync_dir(parent)?;
+    cloudsync_base::model::sync_dir(parent)?;
     Ok(DirectPublishedLease{file:stage,_parents:parents,physical,expected:expected.clone(),_retained_predecessor:None})
 }
 // Bidir Local replacement moves the verified predecessor itself to history;
 // it never copies an old name then overwrites a potentially newer pathname.
 #[cfg(windows)]
-fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
+fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&cloudsync_base::ordinary_file::Identity,
     prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch,
-    held_source:Option<&crate::upload_source::StableUploadSource>,mut wire:Option<&mut dyn Read>)->Result<Option<DirectPublishedLease>>{
+    held_source:Option<&cloudsync_base::upload_source::StableUploadSource>,mut wire:Option<&mut dyn Read>)->Result<Option<DirectPublishedLease>>{
     checked_relative(p)?;
     ensure!(p.starts_with("files/")&&op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
         "invalid Local peer replacement scope");
@@ -882,52 +889,52 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
         "Local peer archive occupied or unknown; preserve it");
     let parent=dest.parent().context("missing Local peer target parent")?;
     let candidate=parent.join(format!(".cloudsync-upload-{op_id}-candidate"));
-    let stage=crate::managed_local_security::open_move_io(&candidate,true)?;
+    let stage=cloudsync_base::managed_local_security::open_move_io(&candidate,true)?;
     let physical=direct_local_file_id(&stage)?;
     // Nothing was published or moved until `dispatch.begin()`. Every way out before
     // it removes the candidate: another program may hold the target for hours, and
     // each attempt would leave a full copy behind.
     let prepare=(||->Result<Option<cloudsync_transfer_io::file::Exclusive>>{
         let actual=if let Some(reader)=wire.as_mut(){
-            crate::ordinary_file::copy_checked(reader,&mut stage.writer(),desired.size)?
+            cloudsync_base::ordinary_file::copy_checked(reader,&mut stage.writer(),desired.size)?
         }else{
             let source=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
-            crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&source)?,&mut stage.writer(),desired.size)?
+            cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&source)?,&mut stage.writer(),desired.size)?
         };
         if &actual!=desired{
-            if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            if held_source.is_some(){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
             bail!("Local peer staged source changed")
         }
         if let Some(s)=held_source{s.verify_unchanged()?;}
         cloudsync_transfer_io::file::sync(&stage)?;
-        let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),desired.size)?;
+        let readback=cloudsync_base::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),desired.size)?;
         ensure!(&readback==desired&&direct_local_file_id(&stage)?==physical,"Local peer publication stage changed");
-        let old=crate::managed_local_security::open_move_io(&dest,false)?;
+        let old=cloudsync_base::managed_local_security::open_move_io(&dest,false)?;
         if direct_local_file_id(&old)?!=prior_physical||old.metadata()?.len()!=prior.identity.size{return Ok(None)}
-        let actual_old=crate::ordinary_file::copy_checked(&mut old.reader(),&mut std::io::sink(),prior.identity.size)?;
+        let actual_old=cloudsync_base::ordinary_file::copy_checked(&mut old.reader(),&mut std::io::sink(),prior.identity.size)?;
         if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{return Ok(None)}
         if let Some(s)=held_source{s.verify_unchanged()?;}
         Ok(Some(old))
     })();
     let old=match prepare{
         Ok(Some(old))=>old,
-        Ok(None)=>{crate::managed_local_security::delete_locked(&stage)?;return Ok(None)}
+        Ok(None)=>{cloudsync_base::managed_local_security::delete_locked(&stage)?;return Ok(None)}
         Err(error)=>{
-            if crate::managed_local_security::delete_locked(&stage).is_err(){return Err(error.context("owned candidate retained"))}
+            if cloudsync_base::managed_local_security::delete_locked(&stage).is_err(){return Err(error.context("owned candidate retained"))}
             return Err(error)
         }
     };
     // Both no-replace moves use exclusively held files. If interrupted,
     // candidate and predecessor remain recoverable; never overwrite a recreated target.
     dispatch.begin();
-    crate::managed_local_security::rename_locked(&old,&archive)?;
-    crate::managed_local_security::rename_locked(&stage,&dest)?;
-    crate::model::sync_dir(parent)?;
-    crate::model::sync_dir(&archive_dir)?;
+    cloudsync_base::managed_local_security::rename_locked(&old,&archive)?;
+    cloudsync_base::managed_local_security::rename_locked(&stage,&dest)?;
+    cloudsync_base::model::sync_dir(parent)?;
+    cloudsync_base::model::sync_dir(&archive_dir)?;
     Ok(Some(DirectPublishedLease{file:stage,_parents:parents,physical,expected:desired.clone(),_retained_predecessor:Some(old)}))
 }
 #[cfg(windows)]
-pub(crate) struct DirectPeerArchiveLease{_file:cloudsync_transfer_io::file::Exclusive,_parents:Vec<File>}
+#[doc(hidden)] pub struct DirectPeerArchiveLease{_file:cloudsync_transfer_io::file::Exclusive,_parents:Vec<File>}
 #[cfg(windows)]
 fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPeerArchiveLease>>{
     checked_relative(p)?;
@@ -949,14 +956,14 @@ fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_
     parents.extend(archive_parents);
     ensure!(fs::symlink_metadata(&archive).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
         "Local peer archive occupied or unknown; preserve it");
-    let held=crate::managed_local_security::open_move_io(&target,false)?;
+    let held=cloudsync_base::managed_local_security::open_move_io(&target,false)?;
     if direct_local_file_id(&held)?!=prior_physical||held.metadata()?.len()!=prior.identity.size{return Ok(None)}
-    let actual=crate::ordinary_file::copy_checked(&mut held.reader(),&mut std::io::sink(),prior.identity.size)?;
+    let actual=cloudsync_base::ordinary_file::copy_checked(&mut held.reader(),&mut std::io::sink(),prior.identity.size)?;
     if actual!=prior.identity||direct_local_file_id(&held)?!=prior_physical{return Ok(None)}
     dispatch.begin();
-    crate::managed_local_security::rename_locked(&held,&archive)?;
-    crate::model::sync_dir(target.parent().context("missing Local target parent")?)?;
-    crate::model::sync_dir(&archive_dir)?;
+    cloudsync_base::managed_local_security::rename_locked(&held,&archive)?;
+    cloudsync_base::model::sync_dir(target.parent().context("missing Local target parent")?)?;
+    cloudsync_base::model::sync_dir(&archive_dir)?;
     Ok(Some(DirectPeerArchiveLease{_file:held,_parents:parents}))
 }
 impl Store {
@@ -964,7 +971,7 @@ impl Store {
     /// No token is produced by an unqualified ordinary overwrite or by any
     /// remotely observed same-content replacement.
     pub(crate) fn direct_publish_local_new(&self,p:&str,source:&Path,
-        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
+        expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
         #[cfg(windows)]
         if let Self::Local(root)=self {
             checked_relative(p)?;
@@ -977,8 +984,8 @@ impl Store {
     /// Same final native stage and no-clobber move, conditioned on an
     /// already verified real destination parent; never creates ancestors.
     #[cfg(windows)]
-    pub(crate) fn direct_publish_local_new_bound_parent(&self,p:&str,parent_id:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<DirectPublishedLease>{
+    #[doc(hidden)] pub fn direct_publish_local_new_bound_parent(&self,p:&str,parent_id:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<DirectPublishedLease>{
         let Self::Local(root)=self else{bail!("actual bound Local publisher unavailable")};
         checked_relative(p)?;
         ensure!(!parent_id.is_empty(),"bound publication parent identity absent");
@@ -988,15 +995,15 @@ impl Store {
     /// and exact held destination parent. Never creates a missing parent or
     /// falls back to an ordinary overwrite after unknown publication.
     #[cfg(windows)]
-    pub(crate) fn direct_publish_local_new_wire_bound_parent(&self,p:&str,parent_id:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,wire:&mut dyn Read)->Result<DirectPublishedLease>{
+    pub(crate) fn direct_publish_local_new_wire_bound_parent(&self,p:&str,parent_id:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch,wire:&mut dyn Read)->Result<DirectPublishedLease>{
         let Self::Local(root)=self else{bail!("actual bound Local wire publisher unavailable")};
         checked_relative(p)?;
         ensure!(!parent_id.is_empty(),"bound wire publication parent identity absent");
         direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),Some(wire),Some(parent_id))
     }
-    pub(crate) fn direct_publish_local_new_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
+    #[doc(hidden)] pub fn direct_publish_local_new_checked(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
         #[cfg(windows)]
         if let Self::Local(root)=self{
             checked_relative(p)?;
@@ -1006,8 +1013,8 @@ impl Store {
         let _=(p,source,expected,dispatch);
         Ok(None)
     }
-    pub(crate) fn direct_publish_local_new_wire(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,wire:&mut dyn Read)->Result<Option<DirectPublishedLease>>{
+    #[doc(hidden)] pub fn direct_publish_local_new_wire(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch,wire:&mut dyn Read)->Result<Option<DirectPublishedLease>>{
         #[cfg(windows)]
         if let Self::Local(root)=self{
             checked_relative(p)?;
@@ -1018,26 +1025,26 @@ impl Store {
         Ok(None)
     }
     #[cfg(windows)]
-    pub(crate) fn direct_publish_local_peer_replacement(&self,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
+    #[doc(hidden)] pub fn direct_publish_local_peer_replacement(&self,p:&str,source:&Path,desired:&cloudsync_base::ordinary_file::Identity,
         prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
         let Self::Local(root)=self else{bail!("Local peer replacement requires Local backend")};
         direct_local_publish_replacement(root,p,source,desired,prior,op_id,dispatch,None,None)
     }
     #[cfg(windows)]
-    pub(crate) fn direct_publish_local_peer_replacement_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,desired:&crate::ordinary_file::Identity,
+    #[doc(hidden)] pub fn direct_publish_local_peer_replacement_checked(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,desired:&cloudsync_base::ordinary_file::Identity,
         prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch,wire:Option<&mut dyn Read>)->Result<Option<DirectPublishedLease>>{
         let Self::Local(root)=self else{bail!("Local peer replacement requires Local backend")};
         direct_local_publish_replacement(root,p,source.path(),desired,prior,op_id,dispatch,Some(source),wire)
     }
     #[cfg(windows)]
-    pub(crate) fn local_peer_replacement_archive(&self,op_id:&str)->Result<Option<crate::ordinary_file::Identity>>{
+    #[doc(hidden)] pub fn local_peer_replacement_archive(&self,op_id:&str)->Result<Option<cloudsync_base::ordinary_file::Identity>>{
         let Self::Local(_)=self else{bail!("Local peer archive requires Local backend")};
         ensure!(op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
             "invalid Local peer history operation");
         Ok(self.observe_direct_verified(&format!(".cloudsync-direct/bidirectional-archive/previous-{op_id}"),4*1024*1024*1024)?.map(|v|v.identity))
     }
     #[cfg(windows)]
-    pub(crate) fn direct_archive_local_peer_delete(&self,p:&str,prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPeerArchiveLease>>{
+    #[doc(hidden)] pub fn direct_archive_local_peer_delete(&self,p:&str,prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPeerArchiveLease>>{
         let Self::Local(root)=self else{bail!("Local peer removal requires Local backend")};
         direct_local_peer_delete(root,p,prior,op_id,dispatch)
     }
@@ -1055,21 +1062,21 @@ impl Store {
         }
     }
     #[cfg(windows)]
-    pub(crate) fn local_peer_delete_archive_present(&self,op_id:&str)->Result<bool>{
+    #[doc(hidden)] pub fn local_peer_delete_archive_present(&self,op_id:&str)->Result<bool>{
         self.local_peer_archive_present("deleted",op_id)
     }
     #[cfg(windows)]
-    pub(crate) fn local_peer_replacement_archive_present(&self,op_id:&str)->Result<bool>{
+    #[doc(hidden)] pub fn local_peer_replacement_archive_present(&self,op_id:&str)->Result<bool>{
         self.local_peer_archive_present("previous",op_id)
     }
     /// Return `true` when this store supports qualified identity-bound remote
     /// file deletion in Direct one-way mode (currently Local storage; remote
     /// S3/WebDAV/SFTP/FTP backends retain deleted files rather than stranding
     /// `client_pending`).
-    pub(crate) fn direct_identity_delete_supported(&self)->bool{
+    #[doc(hidden)] pub fn direct_identity_delete_supported(&self)->bool{
         matches!(self,Self::Local(_))
     }
-    pub(crate) fn direct_prepare_delete(&self,p:&str,expected:&crate::ordinary_file::Identity,
+    #[doc(hidden)] pub fn direct_prepare_delete(&self,p:&str,expected:&cloudsync_base::ordinary_file::Identity,
         physical:Option<&str>)->Result<Option<DirectDeleteLease>>{
         #[cfg(windows)]
         if let Self::Local(root)=self {
@@ -1092,7 +1099,7 @@ fn bidirectional_local_peer_held_replace_rejects_new_generation_and_retains_arch
     let root=root.canonicalize()?;let store=Store::Local(root.clone());
     let item=root.join("files/item");let old_elsewhere=temp.path().join("old");
     let src=temp.path().join("source");fs::write(&item,b"predecessor")?;fs::write(&src,b"new-version")?;
-    let desired=crate::ordinary_file::Identity{size:11,digest:crate::model::digest(b"new-version")};
+    let desired=cloudsync_base::ordinary_file::Identity{size:11,digest:cloudsync_base::model::digest(b"new-version")};
     let prior=store.observe_direct_verified("files/item",64)?.context("missing predecessor")?;
     fs::rename(&item,&old_elsewhere)?;fs::write(&item,b"predecessor")?;
     let op1="0123456789abcdef0123456789abcdef";
@@ -1121,7 +1128,7 @@ fn bidirectional_local_peer_held_replace_rejects_new_generation_and_retains_arch
 fn a_failed_identity_bound_publication_leaves_nothing_behind()->Result<()>{
     use cloudsync_transfer_io::fault::{arm,hold_open,Fault};
     let new=vec![b'n';300_000];
-    let desired=crate::ordinary_file::Identity{size:new.len() as u64,digest:crate::model::digest(&new)};
+    let desired=cloudsync_base::ordinary_file::Identity{size:new.len() as u64,digest:cloudsync_base::model::digest(&new)};
     for replace in [false,true]{
         // None: another program holds the old file open.
         for fault in [Some(Fault::Full(0)),Some(Fault::Full(200_000)),Some(Fault::NoProgress),Some(Fault::Sync),None]{
@@ -1209,7 +1216,7 @@ fn direct_local_new_publish_token_does_not_adopt_same_byte_replacement()->Result
     let t=tempfile::tempdir()?;
     let root=t.path().join("remote");fs::create_dir(&root)?;
     let source=t.path().join("source");fs::write(&source,b"same new bytes")?;
-    let expected=crate::ordinary_file::copy_checked(&mut File::open(&source)?,&mut std::io::sink(),14)?;
+    let expected=cloudsync_base::ordinary_file::copy_checked(&mut File::open(&source)?,&mut std::io::sink(),14)?;
     let store=Store::Local(root.canonicalize()?);
     let lease=store.direct_publish_local_new("files/name",&source,&expected,&Default::default())?
         .context("missing actual native publication lease")?;
@@ -1238,14 +1245,14 @@ fn required<'a>(opts:&'a HashMap<String,String>,key:&str)->Result<&'a str>{
     Ok(opts.get(key).filter(|s|!s.is_empty()).with_context(||format!("missing storage option {key}"))?)
 }
 #[derive(Debug)]
-pub(crate) struct SftpLockParentDisconnected;
+#[doc(hidden)] pub struct SftpLockParentDisconnected;
 impl std::fmt::Display for SftpLockParentDisconnected{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("SFTP transport disconnected before lock parent mutation")}
 }
 impl std::error::Error for SftpLockParentDisconnected{}
 /// Read the selected SFTP filesystem, never an account quota. Reject other
 /// backends before dispatch: opening a local store may create directories.
-pub(crate) fn sftp_capacity(config:&Config)->anyhow::Result<Option<(u64,u64)>>{
+#[doc(hidden)] pub fn sftp_capacity(config:&Config)->anyhow::Result<Option<(u64,u64)>>{
     ensure!(config.backend=="sftp","SFTP capacity requires an SFTP configuration");
     #[cfg(not(windows))]
     {Ok(None)}
@@ -1349,7 +1356,7 @@ impl Sftp{
         if !valid_pin{return Err(SftpHostIdentityError::Unverified.into());}
         Ok(())
     }
-    fn verify_configured_host(session:&ssh2::Session,path:&Path,host:&str,port:u16,key:&[u8],security:crate::storage_config::ConnectionSecurity)->Result<()>{
+    fn verify_configured_host(session:&ssh2::Session,path:&Path,host:&str,port:u16,key:&[u8],security:cloudsync_base::storage_config::ConnectionSecurity)->Result<()>{
         let mut known=session.known_hosts()?;
         if !security.ignore_tls_certificate_errors{
             known.read_file(path,ssh2::KnownHostFileKind::OpenSSH)?;
@@ -1372,7 +1379,7 @@ impl Sftp{
     }
     fn require_reconnect_host_key(key:&[u8],expected:Option<&str>)->Result<()>{
         if let Some(expected)=expected{
-            if crate::model::digest(key)!=expected{return Err(SftpHostIdentityError::Changed.into());}
+            if cloudsync_base::model::digest(key)!=expected{return Err(SftpHostIdentityError::Changed.into());}
         }
         Ok(())
     }
@@ -1441,7 +1448,7 @@ impl Sftp{
         }
         Err(last_error.unwrap_or_else(||Error::new(ErrorKind::TimedOut,format!("{protocol} TCP connection budget exhausted"))))
     }
-    fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>,security:crate::storage_config::ConnectionSecurity)->Result<(ssh2::Session,crate::ssh_io::Socket)>{
+    fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>,security:cloudsync_base::storage_config::ConnectionSecurity)->Result<(ssh2::Session,crate::ssh_io::Socket)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
         ensure!(endpoint.scheme()=="sftp"&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none()&&matches!(endpoint.path(),""|"/"),"invalid SFTP endpoint");
         let host=Self::endpoint_host(&endpoint)?;
@@ -1467,11 +1474,11 @@ impl Sftp{
         ensure!(session.authenticated(),"SFTP authentication failed");
         Ok((session,control))
     }
-    fn connect(opts:&HashMap<String,String>,direct:bool,report:bool,previous:Option<&Self>,mapping:Option<sftp_path_mapping::LexicalMapping>,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
+    fn connect(opts:&HashMap<String,String>,direct:bool,report:bool,previous:Option<&Self>,mapping:Option<sftp_path_mapping::LexicalMapping>,security:cloudsync_base::storage_config::ConnectionSecurity)->Result<Self>{
         // A private alternate caller must not bypass Direct admission.
         ensure!(!direct,"{DIRECT_SFTP_CONFINEMENT_HOLD}");
         let (session,control)=Self::connect_verified_session(opts,previous.map(|old|old.host_binding.as_str()),security)?;
-        let host_binding=crate::model::digest(session.host_key().context("missing verified SSH host key")?.0);
+        let host_binding=cloudsync_base::model::digest(session.host_key().context("missing verified SSH host key")?.0);
         let sftp=crate::ssh_io::Sftp::open_session(&session,control)?;
         let root=required(opts,"root")?.to_owned();
         ensure!(root.starts_with('/')&&!root.contains('\\')&&!root.chars().any(char::is_control),"SFTP root must be absolute");
@@ -1495,7 +1502,7 @@ impl Sftp{
             let prior_native=previous.and_then(|old|old.native_binding.as_ref().map(|(binding,_)|binding.as_str()));
             let expected_native=Self::native_expected_host_binding(&host_binding,prior_native)?;
             match Self::connect_verified_session(opts,Some(expected_native),security).and_then(|(session,control)|{
-                let binding=crate::model::digest(session.host_key().context("missing verified native SSH host key")?.0);
+                let binding=cloudsync_base::model::digest(session.host_key().context("missing verified native SSH host key")?.0);
                 ensure!(binding==expected_native,"native SFTP paired host identity changed");
                 let client=crate::sftp_native::NativeSftp::open_with_mapped_root(session,control,&root,mapped_root.as_deref())?;
                 // Each session separately checks the configured/mapped root.
@@ -1567,9 +1574,9 @@ impl Sftp{
 struct FtpUploadReader<R>{inner:R,expected:u64,remaining:u64,hash:blake3::Hasher,eof:bool}
 impl<R:Read> FtpUploadReader<R>{
     fn new(inner:R,size:u64)->Self{Self{inner,expected:size,remaining:size,hash:blake3::Hasher::new(),eof:false}}
-    fn finish(self,sent:u64)->Result<crate::ordinary_file::Identity>{
+    fn finish(self,sent:u64)->Result<cloudsync_base::ordinary_file::Identity>{
         ensure!(self.remaining==0&&self.eof&&sent==self.expected,"FTP upload source length not confirmed");
-        Ok(crate::ordinary_file::Identity{size:self.expected,digest:self.hash.finalize().to_hex().to_string()})
+        Ok(cloudsync_base::ordinary_file::Identity{size:self.expected,digest:self.hash.finalize().to_hex().to_string()})
     }
 }
 impl<R:Read> Read for FtpUploadReader<R>{
@@ -1592,14 +1599,14 @@ impl<R:Read> Read for FtpUploadReader<R>{
         Ok(n)
     }
 }
-fn publish_verified_ftp_stage(expected:&crate::ordinary_file::Identity,observed:Result<crate::ordinary_file::Identity>,publish:impl FnOnce()->Result<()>)->Result<()>{
+fn publish_verified_ftp_stage(expected:&cloudsync_base::ordinary_file::Identity,observed:Result<cloudsync_base::ordinary_file::Identity>,publish:impl FnOnce()->Result<()>)->Result<()>{
     let observed=observed.context("FTP stage readback failed; preserve stage and prior target")?;
     ensure!(&observed==expected,"FTP stage content differs; preserve stage and prior target");
     // Ordinary FTP has no version-bound rename CAS. This verifies the stage
     // before publication, without claiming protection against later writers.
     publish()
 }
-pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,security:crate::storage_config::ConnectionSecurity,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:tokio::sync::Mutex<Option<NativeControl>>}
+pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,security:cloudsync_base::storage_config::ConnectionSecurity,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:tokio::sync::Mutex<Option<NativeControl>>}
 impl Ftp{
     fn endpoint_parts(endpoint:&str,scheme:&str)->Result<(String,u16)>{
         let u=reqwest::Url::parse(endpoint)?;
@@ -1629,16 +1636,16 @@ impl Ftp{
         // address. IPv4 retains its existing PASV/NAT compatibility.
         if peer.is_ipv6(){suppaftp::Mode::ExtendedPassive}else{suppaftp::Mode::Passive}
     }
-    fn new(opts:&HashMap<String,String>,scheme:&str,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
+    fn new(opts:&HashMap<String,String>,scheme:&str,security:cloudsync_base::storage_config::ConnectionSecurity)->Result<Self>{
         let (host,port)=Self::endpoint_parts(required(opts,"endpoint")?,scheme)?;
         let root=opts.get("root").cloned().unwrap_or_else(||"/".into());
         ensure!(root.starts_with('/')&&!root.chars().any(char::is_control),"FTP root must be absolute");
         let trust=if scheme=="ftps"{
-            let snapshot=crate::trust_binding::TrustSnapshot::load(opts.get("tls_ca_file").map(String::as_str))?;
+            let snapshot=cloudsync_base::trust_binding::TrustSnapshot::load(opts.get("tls_ca_file").map(String::as_str))?;
             if snapshot.has_explicit_roots(){
                 if let Some(environment)=std::env::var_os("SSL_CERT_FILE"){
                     let environment=environment.to_str().context("invalid FTPS subprocess trust reference")?;
-                    let reference=crate::trust_binding::TrustSnapshot::load(Some(environment))?;
+                    let reference=cloudsync_base::trust_binding::TrustSnapshot::load(Some(environment))?;
                     ensure!(reference.identity()==snapshot.identity(),"FTPS custom CA does not match the subprocess trust file");
                 }
                 ensure!(std::env::var_os("SSL_CERT_DIR").is_none_or(|v|v.is_empty()),"FTPS custom CA cannot use an unrelated SSL_CERT_DIR");
@@ -1713,7 +1720,7 @@ impl Ftp{
                     // restore it; if restoration fails, the error names where the
                     // old contents remain. Staging (`from`) is also never removed
                     // here, so both versions survive a failed overwrite.
-                    let backup=format!("{to}.cloudsync-old-{}",crate::model::new_id());
+                    let backup=format!("{to}.cloudsync-old-{}",cloudsync_base::model::new_id());
                     c.rename(to,&backup).map_err(|e|anyhow::anyhow!("FTP rename {from} -> {to}: destination exists but could not be staged at {backup}: {e}"))?;
                     match c.rename(from,to){
                         Ok(())=>{if c.rm(&backup).is_err(){reusable=false;let _=writeln!(std::io::stderr().lock(),"FTP/FTPS replacement was acknowledged; cleanup of the previous destination copy could not be confirmed.");}Ok(())}
@@ -1751,12 +1758,12 @@ impl Ftp{
     /// drops the possibly desynchronized control connection and retries once
     /// with a fresh session (STOR truncates the staging object, so a retry
     /// is safe before it is renamed into place).
-    fn upload(&self,path:&str,source:&Path,mut progress:Option<&mut crate::transfer::FileProgress>,
-        held_source:Option<&crate::upload_source::StableUploadSource>)->Result<crate::ordinary_file::Identity>{
+    fn upload(&self,path:&str,source:&Path,mut progress:Option<&mut cloudsync_base::transfer::FileProgress>,
+        held_source:Option<&cloudsync_base::upload_source::StableUploadSource>)->Result<cloudsync_base::ordinary_file::Identity>{
         let size=match held_source{Some(s)=>s.len(),None=>fs::metadata(source)?.len()};
         let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
         for attempt in 0..2{
-            let result=(||->Result<crate::ordinary_file::Identity>{
+            let result=(||->Result<cloudsync_base::ordinary_file::Identity>{
                 let mut c=match guard.take(){Some(c)=>c,None=>self.connect()?};
                 let file=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
                 let mut reader=FtpUploadReader::new(cloudsync_transfer_io::file::Reader::new(&file,0)?,size);
@@ -1784,7 +1791,7 @@ impl Store{
             s.mkdir_impl(p,true)
         }else{self.mkdir(p)}
     }
-    pub(crate) fn same_sftp_binding(&self,next:&Self)->bool{
+    #[doc(hidden)] pub fn same_sftp_binding(&self,next:&Self)->bool{
         let (Self::Sftp(old),Self::Sftp(new))=(self,next) else{return false};
         if old.root!=new.root||old.canonical_root!=new.canonical_root||old.host_binding!=new.host_binding||old.mapping!=new.mapping{return false}
         #[cfg(windows)]if old.native_binding!=new.native_binding{return false}
@@ -1794,12 +1801,12 @@ impl Store{
     pub(crate) fn webdav_trust_binding(&self)->Option<(&str,bool)>{
         match self{Self::Remote{webdav_trust:Some((marker,explicit)),..}=>Some((marker,*explicit)),_=>None}
     }
-    pub(crate) fn tls_trust_binding(&self)->Option<(&str,bool)>{
+    #[doc(hidden)] pub fn tls_trust_binding(&self)->Option<(&str,bool)>{
         match self{Self::Ftp(ftp)=>ftp.trust.as_ref().map(|(id,explicit)|(id.as_str(),*explicit)),_=>self.webdav_trust_binding()}
     }
     pub fn check_disjoint(&self,root:&Path,state:&Path)->Result<()>{
         if let Self::Local(p)=self{
-            for d in [root,state]{ensure!(!p.starts_with(d)&&!d.starts_with(p),crate::direct::StartupIssue::DestinationOverlap);}
+            for d in [root,state]{ensure!(!p.starts_with(d)&&!d.starts_with(p),DestinationOverlap);}
         }
         Ok(())
     }
@@ -1851,7 +1858,7 @@ impl Store{
         if let Self::Remote{op,runtime,..}=self{
             let (parent,_)=p.rsplit_once('/').unwrap_or(("",p));
             let prefix=if parent.is_empty(){String::new()}else{format!("{parent}/")};
-            let entries=crate::storage_capability::observed_directory_listing(
+            let entries=cloudsync_base::storage_capability::observed_directory_listing(
                 cloudsync_transfer_io::wait_on(&runtime,op.list(&prefix)),
                 |e|e.kind()==ErrorKind::NotFound)?;
             if entries.is_some_and(|entries|entries.into_iter().any(|e|e.path().trim_end_matches('/')==p&&e.metadata().is_dir())){
@@ -2012,17 +2019,17 @@ impl Store{
     /// Direct selection-aware deletion must never recursively remove a
     /// directory. Only expose backends with a known non-recursive primitive;
     /// other remote schemes keep data rather than risk deleting descendants.
-    pub(crate) fn direct_nonrecursive_remove_supported(&self)->bool{
+    #[doc(hidden)] pub fn direct_nonrecursive_remove_supported(&self)->bool{
         match self{
             Self::OneDrive(_)|Self::GoogleDrive(_)=>false,
             Self::Local(_)|Self::Sftp(_)|Self::Ftp(_)=>true,
             Self::Remote{op,runtime,webdav_empty,..}=>{let scheme=op.info().scheme();scheme=="s3"||webdav_empty.as_ref().is_some_and(|v|v.supported(runtime))}
         }
     }
-    pub(crate) fn direct_list_children(&self,p:&str)->Result<Vec<(String,bool)>>{
+    #[doc(hidden)] pub fn direct_list_children(&self,p:&str)->Result<Vec<(String,bool)>>{
         Ok(self.direct_list_existing_children(p)?.unwrap_or_default())
     }
-    pub(crate) fn direct_list_existing_children(&self,p:&str)->Result<Option<Vec<(String,bool)>>>{
+    #[doc(hidden)] pub fn direct_list_existing_children(&self,p:&str)->Result<Option<Vec<(String,bool)>>>{
         checked_relative(p)?;
         let prefix=format!("{p}/");let mut seen=std::collections::BTreeSet::new();
         let Some(entries)=self.list_existing_typed(p)? else{return Ok(None)};
@@ -2032,7 +2039,7 @@ impl Store{
         }
         Ok(Some(entries))
     }
-    pub(crate) fn direct_remove_empty_dir(&self,p:&str)->Result<()>{
+    #[doc(hidden)] pub fn direct_remove_empty_dir(&self,p:&str)->Result<()>{
         checked_relative(p)?;
         ensure!(self.direct_nonrecursive_remove_supported(),"non-recursive directory deletion is not supported by this storage backend");
         ensure!(self.direct_list_children(p)?.is_empty(),"remote directory is not empty; refusing recursive removal: {p}");
@@ -2185,7 +2192,7 @@ impl Store{
         }?;
         Ok(Some(entries))
     }
-    pub(crate) fn qualify_s3_addition(&self,size:u64)->Result<()>{
+    #[doc(hidden)] pub fn qualify_s3_addition(&self,size:u64)->Result<()>{
         ensure!(size<=8*1024*1024,"Direct additions supports S3 uploads up to 8 MiB");
         ensure!(matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3"&&op.info().capability().write_with_if_not_exists),"conditional S3 creation unavailable");
         Ok(())
@@ -2193,10 +2200,10 @@ impl Store{
     pub(crate) fn create_s3_addition(&self,p:&str,source:&Path,size:u64)->Result<()>{
         self.create_s3_addition_inner(p,source,size,None)
     }
-    pub(crate) fn create_s3_addition_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,expected:&crate::ordinary_file::Identity)->Result<()>{
+    #[doc(hidden)] pub fn create_s3_addition_checked(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,expected:&cloudsync_base::ordinary_file::Identity)->Result<()>{
         self.create_s3_addition_inner(p,source.path(),expected.size,Some((source,expected)))
     }
-    fn create_s3_addition_inner(&self,p:&str,source:&Path,size:u64,checked:Option<(&crate::upload_source::StableUploadSource,&crate::ordinary_file::Identity)>)->Result<()>{
+    fn create_s3_addition_inner(&self,p:&str,source:&Path,size:u64,checked:Option<(&cloudsync_base::upload_source::StableUploadSource,&cloudsync_base::ordinary_file::Identity)>)->Result<()>{
         self.qualify_s3_addition(size)?;
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"invalid Direct S3 creation target");
@@ -2205,7 +2212,7 @@ impl Store{
             let file=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
             let data=read_small_publish_source(payload_read(&file)?,size).await?;
             if let Some((held,wanted))=checked{
-                if !(crate::model::digest(&data)==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                if !(cloudsync_base::model::digest(&data)==wanted.digest){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                 held.verify_unchanged()?;
             }
             op.write_with(p,data).if_not_exists(true).await?;
@@ -2214,7 +2221,7 @@ impl Store{
     }
     /// A control connection cannot interleave FTP data commands. Give each
     /// worker a separate TLS/session state while retaining the same trust plan.
-    pub(crate) fn file_worker(&self)->Self{
+    #[doc(hidden)] pub fn file_worker(&self)->Self{
         match self {
             Self::Ftp(f)=>Self::Ftp(Arc::new(Ftp{port:f.port,host:f.host.clone(),root:f.root.clone(),
                 user:f.user.clone(),password:f.password.clone(),tls:f.tls,security:f.security,ca:f.ca.clone(),trust:f.trust.clone(),
@@ -2222,8 +2229,8 @@ impl Store{
             _=>self.clone(),
         }
     }
-    pub(crate) fn direct_capabilities(&self)->crate::transfer::Capabilities{
-        use crate::transfer::{Capabilities,Method::*};
+    #[doc(hidden)] pub fn direct_capabilities(&self)->cloudsync_base::transfer::Capabilities{
+        use cloudsync_base::transfer::{Capabilities,Method::*};
         match self {
             Self::Remote{op,multipart,..}=>Capabilities{
                 files:self.is_s3()||self.direct_webdav_supported(),
@@ -2236,11 +2243,11 @@ impl Store{
             _=>Capabilities{files:false,upload:WholeObject,download:WholeObject},
         }
     }
-    pub(crate) fn remote_http_security(&self)->Option<ConnectionSecurity>{
+    #[doc(hidden)] pub fn remote_http_security(&self)->Option<ConnectionSecurity>{
         match self{Self::Remote{connection_security,..}=>Some(*connection_security),_=>None}
     }
-    pub(crate) fn is_s3(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3")}
-    pub(crate) fn serve_write_stream(&self,path:&str,mut input:impl Read)->Result<()>{
+    #[doc(hidden)] pub fn is_s3(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3")}
+    #[doc(hidden)] pub fn serve_write_stream(&self,path:&str,mut input:impl Read)->Result<()>{
         checked_relative(path)?;
         match self {
             Self::Sftp(s)=>{
@@ -2260,7 +2267,7 @@ impl Store{
         }
         Ok(())
     }
-    pub(crate) fn check_serve_path(&self,p:&str)->Result<()>{
+    #[doc(hidden)] pub fn check_serve_path(&self,p:&str)->Result<()>{
         if let Self::Sftp(s)=self { s.direct_path(p,true)?; }
         Ok(())
     }
@@ -2268,15 +2275,15 @@ impl Store{
     /// instruction to emulate move with copying/deleting. This only reports
     /// whether this adapter can issue its native operation. It does not
     /// claim a conditional overwrite or remote success.
-    pub(crate) fn native_move_availability(&self)->crate::storage_capability::NativeMoveAvailability{
-        use crate::storage_capability::NativeMoveAvailability::*;
+    #[doc(hidden)] pub fn native_move_availability(&self)->cloudsync_base::storage_capability::NativeMoveAvailability{
+        use cloudsync_base::storage_capability::NativeMoveAvailability::*;
         match self{
             Self::Local(_)|Self::Ftp(_)|Self::Sftp(_)=>Advertised,
             Self::Remote{op,..} if op.info().capability().rename=>Advertised,
             _=>Unsupported,
         }
     }
-    pub(crate) fn serve_native_move(&self,from:&str,to:&str)->Result<bool>{
+    #[doc(hidden)] pub fn serve_native_move(&self,from:&str,to:&str)->Result<bool>{
         checked_relative(from)?;
         checked_relative(to)?;
         match self {
@@ -2296,7 +2303,7 @@ impl Store{
     /// completion and equal length are not evidence of the current body.
     /// This full read verifies observed bytes, not a write CAS or protection
     /// from a writer after our final observation.
-    pub(crate) fn supports_direct_s3_conditional_publish(&self,prior:Option<&str>,size:u64)->bool{
+    #[doc(hidden)] pub fn supports_direct_s3_conditional_publish(&self,prior:Option<&str>,size:u64)->bool{
         let Self::Remote{op,runtime,multipart:Some(plan),s3_condition_qualification,connection_security,..}=self else{return false};
         let info=op.info();let caps=info.capability();
         if !(info.scheme()=="s3"&&caps.read_with_if_match&&match prior{
@@ -2320,39 +2327,39 @@ impl Store{
         }
         qualification.multipart==Some(true)
     }
-    pub(crate) fn supports_direct_s3_conditional_delete(&self)->bool{
+    #[doc(hidden)] pub fn supports_direct_s3_conditional_delete(&self)->bool{
         if !self.supports_direct_s3_conditional_publish(None,0){return false}
         let Self::Remote{s3_condition_qualification,..}=self else{return false};
         cloudsync_transfer_io::wait(s3_condition_qualification.lock()).delete==Some(true)
     }
     pub(crate) fn direct_s3_conditional_publish(&self,p:&str,source:&Path,
-        desired:&crate::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch)->Result<Option<String>>{
+        desired:&cloudsync_base::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch)->Result<Option<String>>{
         ensure!(self.supports_direct_s3_conditional_publish(prior,desired.size),"S3 endpoint conditional semantics not qualified; preserve objects");
         let Self::Remote{op,runtime,multipart:Some(multipart),connection_security,..}=self else{bail!("S3 conditional publication unavailable")};
         cloudsync_transfer_io::wait_on(&runtime, conditional_direct_s3_publish_tracked(op,p,source,desired,prior,*multipart,false,dispatch,None,None,None,*connection_security))
     }
-    pub(crate) fn direct_s3_conditional_publish_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        desired:&crate::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch,wire:Option<&mut(dyn Read+Send)>)->Result<Option<String>>{
+    #[doc(hidden)] pub fn direct_s3_conditional_publish_checked(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        desired:&cloudsync_base::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch,wire:Option<&mut(dyn Read+Send)>)->Result<Option<String>>{
         ensure!(self.supports_direct_s3_conditional_publish(prior,desired.size),"S3 endpoint conditional semantics not qualified; preserve objects");
         let Self::Remote{op,runtime,multipart:Some(multipart),connection_security,..}=self else{bail!("S3 conditional publication unavailable")};
         source.verify_unchanged()?;
         cloudsync_transfer_io::wait_on(&runtime,conditional_direct_s3_publish_tracked(op,p,source.path(),desired,prior,*multipart,false,dispatch,Some(source),wire,None,*connection_security))
     }
-    pub(crate) fn direct_s3_archive_stream(&self,p:&str,remote_source:&str,observed:&DirectRemoteObservation)->Result<Option<String>>{
+    #[doc(hidden)] pub fn direct_s3_archive_stream(&self,p:&str,remote_source:&str,observed:&DirectRemoteObservation)->Result<Option<String>>{
         let tag=observed.strong_etag.as_deref().context("archive requires exact original S3 generation")?;
         ensure!(self.supports_direct_s3_conditional_publish(None,observed.identity.size),"S3 archive route unqualified");
         let Self::Remote{op,runtime,multipart:Some(multipart),connection_security,..}=self else{bail!("S3 archive unavailable")};
         cloudsync_transfer_io::wait_on(runtime,conditional_direct_s3_publish_tracked(op,p,Path::new(""),&observed.identity,None,*multipart,false,
             &DirectDispatch::default(),None,None,Some((remote_source,tag)),*connection_security))
     }
-    pub(crate) fn verify_direct_s3_receipt(&self,p:&str,desired:&crate::ordinary_file::Identity,tag:&str)->Result<DirectRemoteObservation>{
+    #[doc(hidden)] pub fn verify_direct_s3_receipt(&self,p:&str,desired:&cloudsync_base::ordinary_file::Identity,tag:&str)->Result<DirectRemoteObservation>{
         let Self::Remote{op,runtime,connection_security,..}=self else{bail!("S3 receipt verification unavailable")};
         ensure!(op.info().scheme()=="s3"&&remote_full_read::strong_etag(tag),"S3 actual strong publication receipt required");
         let observed=cloudsync_transfer_io::wait_on(&runtime, s3_copy_conditional_observed_with_security(op,*connection_security,p,desired.size,Some(tag),&mut std::io::sink()))?;
         ensure!(observed.digest==desired.digest&&observed.strong_etag.as_deref()==Some(tag),"S3 publication receipt no longer matches exact bytes");
         Ok(DirectRemoteObservation{identity:desired.clone(),strong_etag:observed.strong_etag,modified:observed.modified,local_file_id:None})
     }
-    pub(crate) fn direct_s3_published_stamp(&self,p:&str,expected:&crate::ordinary_file::Identity)->Result<Stat>{
+    #[doc(hidden)] pub fn direct_s3_published_stamp(&self,p:&str,expected:&cloudsync_base::ordinary_file::Identity)->Result<Stat>{
         let Self::Remote{op,runtime,connection_security,..}=self else{bail!("Direct S3 readback unavailable")};
         ensure!(op.info().scheme()=="s3"&&p.strip_prefix("files/").is_some_and(|v|!v.is_empty()),"Direct S3 readback scope unavailable");
         checked_relative(p)?;
@@ -2363,35 +2370,35 @@ impl Store{
             Ok::<_,anyhow::Error>(Stat{file:true,size:expected.size,modified:observed.modified})
         }).context("Direct S3 publication not verified; retain local baseline and pending work")
     }
-    pub(crate) fn is_webdav(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="webdav")}
-    pub(crate) fn direct_webdav_supported(&self)->bool{matches!(self,Self::Remote{op,webdav_empty:Some(_),..} if op.info().scheme()=="webdav"&&op.info().capability().rename)}
+    #[doc(hidden)] pub fn is_webdav(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="webdav")}
+    #[doc(hidden)] pub fn direct_webdav_supported(&self)->bool{matches!(self,Self::Remote{op,webdav_empty:Some(_),..} if op.info().scheme()=="webdav"&&op.info().capability().rename)}
     /// Direct data-file publication only. Generic publication and Restic
     /// retain their existing routes. The callback must commit intent before
     /// this function sends the one prepared MOVE; no local pre-dispatch
     /// failure invokes it. Once invoked, unknown outcome survives restart.
-    pub(crate) fn direct_webdav_publish<T>(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool,
+    pub(crate) fn direct_webdav_publish<T>(&self,p:&str,source:&Path,expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool,
         before_move:impl FnOnce(&DirectWebdavMoveWitness)->Result<T>)->Result<(T,DirectWebdavPublished)>{
         let stage=self.direct_webdav_stage(p,source,expected,overwrite)?;
         self.direct_webdav_finish(stage,before_move)
     }
-    pub(crate) fn direct_webdav_stage(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool)->Result<DirectWebdavStage>{
+    pub(crate) fn direct_webdav_stage(&self,p:&str,source:&Path,expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool)->Result<DirectWebdavStage>{
         self.direct_webdav_stage_inner(p,source,expected,overwrite,None,None)
     }
-    pub(crate) fn direct_webdav_stage_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,overwrite:bool)->Result<DirectWebdavStage>{
+    #[doc(hidden)] pub fn direct_webdav_stage_checked(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool)->Result<DirectWebdavStage>{
         self.direct_webdav_stage_inner(p,source.path(),expected,overwrite,Some(source),None)
     }
-    pub(crate) fn direct_webdav_stage_wire(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,overwrite:bool,wire:Box<dyn Read+Send>)->Result<DirectWebdavStage>{
+    #[doc(hidden)] pub fn direct_webdav_stage_wire(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool,wire:Box<dyn Read+Send>)->Result<DirectWebdavStage>{
         self.direct_webdav_stage_inner(p,source.path(),expected,overwrite,Some(source),Some(wire))
     }
-    fn direct_webdav_stage_inner(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool,
-        held_source:Option<&crate::upload_source::StableUploadSource>,wire:Option<Box<dyn Read+Send>>)->Result<DirectWebdavStage>{
+    fn direct_webdav_stage_inner(&self,p:&str,source:&Path,expected:&cloudsync_base::ordinary_file::Identity,overwrite:bool,
+        held_source:Option<&cloudsync_base::upload_source::StableUploadSource>,wire:Option<Box<dyn Read+Send>>)->Result<DirectWebdavStage>{
         let Self::Remote{op,runtime,webdav_empty:Some(session),..}=self else{bail!("Direct WebDAV authenticated stage unavailable")};
         ensure!(op.info().scheme()=="webdav"&&op.info().capability().rename,"Direct WebDAV MOVE unavailable");
         checked_relative(p)?;let (parent,_)=p.rsplit_once('/').context("Direct WebDAV target parent missing")?;
         self.mkdir(parent)?;
-        let stage=format!("{parent}/.cloudsync-upload-{}",crate::model::new_id());
+        let stage=format!("{parent}/.cloudsync-upload-{}",cloudsync_base::model::new_id());
         let (verified,prepared)=cloudsync_transfer_io::wait_on(&runtime, async{
             match op.stat(&stage).await{
                 Err(e) if e.kind()==ErrorKind::NotFound=>{},
@@ -2411,13 +2418,13 @@ impl Store{
             }else{
             let f=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
             if f.metadata()?.len()!=size{
-                if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                if held_source.is_some(){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                 bail!("Direct WebDAV stage source changed")
             }
             if size<=8*1024*1024{
                 let data=read_small_publish_source(payload_read(&f)?,size).await?;ensure!(data.len() as u64==size,"Direct WebDAV stage source changed");
-                if crate::model::digest(&data)!=expected.digest{
-                    if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                if cloudsync_base::model::digest(&data)!=expected.digest{
+                    if held_source.is_some(){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                     bail!("Direct WebDAV source differs before stage")
                 }
                 if let Some(s)=held_source{s.verify_unchanged()?;}
@@ -2425,7 +2432,7 @@ impl Store{
             }else{
                 let digest=session.stage_large_put(&stage,f,size).await?;
                 if digest!=expected.digest{
-                    if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    if held_source.is_some(){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                     bail!("Direct WebDAV stage source digest changed")
                 }
             }
@@ -2445,12 +2452,12 @@ impl Store{
         })?;
         Ok(DirectWebdavStage{verified,prepared})
     }
-    pub(crate) fn direct_webdav_finish<T>(&self,stage:DirectWebdavStage,
+    #[doc(hidden)] pub fn direct_webdav_finish<T>(&self,stage:DirectWebdavStage,
         before_move:impl FnOnce(&DirectWebdavMoveWitness)->Result<T>)->Result<(T,DirectWebdavPublished)>{
         let Self::Remote{op,runtime,webdav_empty:Some(session),..}=self else{bail!("Direct WebDAV authenticated stage unavailable")};
         let DirectWebdavStage{verified,prepared}=stage;
         let p=verified.target.as_str();
-        let expected=crate::ordinary_file::Identity{size:verified.size,digest:verified.digest.clone()};
+        let expected=cloudsync_base::ordinary_file::Identity{size:verified.size,digest:verified.digest.clone()};
         // No await or request-building work between committing the intent
         // and executing the prepared request. A process crash in this
         // tiny window remains conservatively unknown, never auto-retired.
@@ -2473,7 +2480,7 @@ impl Store{
         }).context("Direct WebDAV MOVE protective conflict; preserve local and remote versions and witness")?;
         Ok((attempt,published))
     }
-    pub(crate) fn verify_direct_webdav_published(&self,published:&DirectWebdavPublished)->Result<()>{
+    #[doc(hidden)] pub fn verify_direct_webdav_published(&self,published:&DirectWebdavPublished)->Result<()>{
         let Self::Remote{op,runtime,..}=self else{bail!("Direct WebDAV verification unavailable")};
         ensure!(op.info().scheme()=="webdav","Direct WebDAV verification unavailable");
         cloudsync_transfer_io::wait_on(&runtime, async{
@@ -2498,14 +2505,14 @@ impl Store{
         self.publish_tracked_observed(p,source,dispatch,None)
     }
     pub(crate) fn publish_tracked_observed(&self,p:&str,source:&Path,dispatch:&DirectDispatch,
-        progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
+        progress:Option<&mut cloudsync_base::transfer::FileProgress>)->Result<()>{
         self.publish_tracked_observed_inner(p,source,dispatch,progress,None)
     }
     /// Only the serial ordinary S3 single-PUT route can consume its existing
     /// bounded payload buffer before predecessor observation and journaling.
     /// Multipart and other protocols keep their existing streaming contracts.
-    pub(crate) fn prepare_direct_s3_small(&self,p:&str,source:Arc<crate::upload_source::StableUploadSource>,
-        expected:&crate::ordinary_file::Identity,additions:bool)->Result<Option<PreparedDirectS3Small>>{
+    #[doc(hidden)] pub fn prepare_direct_s3_small(&self,p:&str,source:Arc<cloudsync_base::upload_source::StableUploadSource>,
+        expected:&cloudsync_base::ordinary_file::Identity,additions:bool)->Result<Option<PreparedDirectS3Small>>{
         let Self::Remote{op,runtime,multipart,..}=self else{return Ok(None)};
         if op.info().scheme()!="s3"{return Ok(None)}
         checked_relative(p)?;
@@ -2521,12 +2528,12 @@ impl Store{
             multipart.map(|v|v.for_size(expected.size)).transpose()?.map_or(8*1024*1024,|v|v.part) as u64
         };
         if expected.size>threshold{return Ok(None)}
-        if source.len()!=expected.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+        if source.len()!=expected.size{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
         let body=cloudsync_transfer_io::wait_on(runtime,async{
             let file=source.open_reader()?;
-            if file.metadata()?.len()!=expected.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            if file.metadata()?.len()!=expected.size{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
             let body=read_small_publish_source(payload_read(&file)?,expected.size).await?;
-            if crate::model::digest(&body)!=expected.digest{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            if cloudsync_base::model::digest(&body)!=expected.digest{return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
             source.verify_unchanged()?;
             Ok::<_,anyhow::Error>(body)
         })?;
@@ -2535,37 +2542,37 @@ impl Store{
     // An ordinary Direct source is not an immutable local spool. Every
     // candidate-producing route validates the transmitted logical/wire digest
     // and rechecks the shared held source BEFORE replacement/finish.
-    pub(crate) fn publish_direct_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
-        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,
-        progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
-        if !(source.len()==expected.size){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+    #[doc(hidden)] pub fn publish_direct_checked(&self,p:&str,source:&cloudsync_base::upload_source::StableUploadSource,
+        expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch,
+        progress:Option<&mut cloudsync_base::transfer::FileProgress>)->Result<()>{
+        if !(source.len()==expected.size){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
         source.verify_unchanged()?;
         self.publish_tracked_observed_inner(p,source.path(),dispatch,progress,Some((source,expected)))
     }
     fn publish_tracked_observed_inner(&self,p:&str,source:&Path,dispatch:&DirectDispatch,
-        mut progress:Option<&mut crate::transfer::FileProgress>,
-        checked:Option<(&crate::upload_source::StableUploadSource,&crate::ordinary_file::Identity)>)->Result<()>{
+        mut progress:Option<&mut cloudsync_base::transfer::FileProgress>,
+        checked:Option<(&cloudsync_base::upload_source::StableUploadSource,&cloudsync_base::ordinary_file::Identity)>)->Result<()>{
         checked_relative(p)?;
         if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
-        let name=match p.rsplit_once('/'){Some((d,_))=>format!("{d}/.cloudsync-upload-{}",crate::model::new_id()),None=>format!(".cloudsync-upload-{}",crate::model::new_id())};
+        let name=match p.rsplit_once('/'){Some((d,_))=>format!("{d}/.cloudsync-upload-{}",cloudsync_base::model::new_id()),None=>format!(".cloudsync-upload-{}",cloudsync_base::model::new_id())};
         match self{
             Self::Local(root)=>{
                 let dest=local_path(root,p)?;
                 let parent=dest.parent().context("storage path has no parent")?;
                 // A recognizable name for inspection. A killed run may leave it;
                 // without a durable same-object owner receipt it stays untouched.
-                let stage=format!("{DIRECT_STAGE}{}",crate::model::new_id());
+                let stage=format!("{DIRECT_STAGE}{}",cloudsync_base::model::new_id());
                 let tmp=tempfile::Builder::new().prefix(&stage).rand_bytes(0).tempfile_in(parent)?;
                 let input=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
                 let mut reader=cloudsync_transfer_io::file::input(&input)?;
                 let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
                 if let Some((held,wanted))=checked{
                     let actual=if let Some(meter)=progress.as_deref_mut(){
-                        crate::ordinary_file::copy_checked(&mut reader,&mut meter.writer(&mut output),wanted.size)?
+                        cloudsync_base::ordinary_file::copy_checked(&mut reader,&mut meter.writer(&mut output),wanted.size)?
                     }else{
-                        crate::ordinary_file::copy_checked(&mut reader,&mut output,wanted.size)?
+                        cloudsync_base::ordinary_file::copy_checked(&mut reader,&mut output,wanted.size)?
                     };
-                    if !(&actual==wanted){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    if !(&actual==wanted){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                     held.verify_unchanged()?;
                 }else if let Some(meter)=progress.as_deref_mut(){
                     std::io::copy(&mut reader,&mut meter.writer(&mut output))?;
@@ -2577,7 +2584,7 @@ impl Store{
                 if let Some((held,_))=checked{held.verify_unchanged()?;}
                 dispatch.begin();
                 tmp.persist(&dest).map_err(|e|e.error)?;
-                crate::model::sync_dir(parent)?;
+                cloudsync_base::model::sync_dir(parent)?;
                 Ok(())
             }
             Self::Sftp(s)=>{
@@ -2599,7 +2606,7 @@ impl Store{
             Self::Ftp(ftp)=>{
                 let expected=ftp.upload(&name,source,progress.as_deref_mut(),checked.map(|(held,_)|held))?;
                 if let Some((held,wanted))=checked{
-                    if !(&expected==wanted){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    if !(&expected==wanted){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                     held.verify_unchanged()?;
                 }
                 let observed=ftp.copy_full_checked(&name,expected.size,&mut std::io::sink());
@@ -2625,7 +2632,7 @@ impl Store{
                     if size<=threshold{
                         let data=read_small_publish_source(&mut f,size).await?;
                         if let Some((held,wanted))=checked{
-                            if !(crate::model::digest(&data)==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                            if !(cloudsync_base::model::digest(&data)==wanted.digest){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                             held.verify_unchanged()?;
                         }
                         op.write(dest,data).await?;
@@ -2639,7 +2646,7 @@ impl Store{
                         }
                         let digest=session.stage_large_put(&name,held,size).await.with_context(||format!("WebDAV large staging PUT: {name}"))?;
                         if let Some((held,wanted))=checked{
-                            if !(digest==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                            if !(digest==wanted.digest){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                             held.verify_unchanged()?;
                         }
                         let mut sink=std::io::sink();
@@ -2661,7 +2668,7 @@ impl Store{
                                     if let Some(meter)=progress.as_deref_mut(){meter.position(size-remaining);}
                                 }
                                 if let Some((held,wanted))=checked{
-                                    if !(digest.expect("checked source hasher").finalize().to_hex().as_str()==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                                    if !(digest.expect("checked source hasher").finalize().to_hex().as_str()==wanted.digest){return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into())}
                                     held.verify_unchanged()?;
                                 }
                             }else{
@@ -2704,7 +2711,7 @@ mod remote_store_parts;
 #[path="storage_lock.rs"]
 mod storage_lock;
 pub use storage_lock::StorageLock;
-pub(crate) use storage_lock::staging as is_upload_stage;
+#[doc(hidden)] pub use storage_lock::staging as is_upload_stage;
 
 #[cfg(test)]
 mod multipart_tests{
@@ -2735,7 +2742,7 @@ mod multipart_tests{
     #[test]
     fn ftps_shared_connection_security_binds_trust_and_file_workers(){
         use super::{Config,OpenStore,Store};
-        use crate::storage_config::ConnectionSecurity;
+        use cloudsync_base::storage_config::ConnectionSecurity;
         let mut cfg:Config=serde_json::from_value(serde_json::json!({
             "backend":"ftps","processor_family":"cloudsync",
             "options":{"endpoint":"ftps://fixture.invalid:2121","user":"dummy","password":"dummy"}
@@ -2744,7 +2751,7 @@ mod multipart_tests{
         let Store::Ftp(strict)=&strict_store else{panic!("FTPS store required")};
         assert!(strict.tls&&strict.security==ConnectionSecurity::default());
         let strict_trust=strict_store.tls_trust_binding().unwrap();
-        assert_eq!(strict_trust.0,crate::trust_binding::TrustSnapshot::system_only().identity());
+        assert_eq!(strict_trust.0,cloudsync_base::trust_binding::TrustSnapshot::system_only().identity());
         assert!(!strict_trust.1);
         cfg.options.insert("ignore_tls_certificate_errors".into(),"true".into());
         let relaxed_store=cfg.open().unwrap();
@@ -2837,12 +2844,12 @@ mod multipart_tests{
     fn ftp_stage_mismatch_never_admits_rename(){
         use super::publish_verified_ftp_stage;
         use std::{cell::Cell,io};
-        let expected=crate::ordinary_file::copy_checked(&mut &b"old/new stage"[..],&mut io::sink(),13).unwrap();
+        let expected=cloudsync_base::ordinary_file::copy_checked(&mut &b"old/new stage"[..],&mut io::sink(),13).unwrap();
         let renamed=Cell::new(0);
-        let changed=crate::ordinary_file::copy_checked(&mut &b"bad/new stage"[..],&mut io::sink(),13).unwrap();
+        let changed=cloudsync_base::ordinary_file::copy_checked(&mut &b"bad/new stage"[..],&mut io::sink(),13).unwrap();
         assert_eq!(changed.size,expected.size);
         assert!(publish_verified_ftp_stage(&expected,Ok(changed),||{renamed.set(renamed.get()+1);Ok(())}).is_err());
-        let short=crate::ordinary_file::copy_checked(&mut &b"short"[..],&mut io::sink(),expected.size).unwrap();
+        let short=cloudsync_base::ordinary_file::copy_checked(&mut &b"short"[..],&mut io::sink(),expected.size).unwrap();
         assert!(publish_verified_ftp_stage(&expected,Ok(short),||{renamed.set(renamed.get()+1);Ok(())}).is_err());
         assert!(publish_verified_ftp_stage(&expected,Err(anyhow::anyhow!("synthetic readback loss")),||{renamed.set(renamed.get()+1);Ok(())}).is_err());
         assert_eq!(renamed.get(),0);
@@ -2873,7 +2880,7 @@ mod multipart_tests{
         assert_eq!(attempts,[(v6a,Duration::from_millis(3750)),(v4a,Duration::from_millis(3750))]);
         // The verification phase happens only after this helper returned.
         // A changed pin must be a terminal identity error, not another dial.
-        assert!(super::Sftp::require_reconnect_host_key(b"synthetic changed key",Some(&crate::model::digest(b"synthetic prior key"))).is_err());
+        assert!(super::Sftp::require_reconnect_host_key(b"synthetic changed key",Some(&cloudsync_base::model::digest(b"synthetic prior key"))).is_err());
         assert_eq!(attempts.len(),2);
     }
     #[test]
@@ -2942,7 +2949,7 @@ mod multipart_tests{
             let err=super::Sftp::verify_known_host(&known,host,port,key).unwrap_err();
             assert!(matches!(err.downcast_ref::<super::SftpHostIdentityError>(),Some(super::SftpHostIdentityError::Unverified)));
         }
-        assert!(super::Sftp::require_reconnect_host_key(&different,Some(&crate::model::digest(&pinned))).is_err());
+        assert!(super::Sftp::require_reconnect_host_key(&different,Some(&cloudsync_base::model::digest(&pinned))).is_err());
         // Existing IPv4 port-specific and DNS default-port pin syntax stays
         // unchanged, with no DNS resolution or network socket in this test.
         known.read_str(&format!("[127.0.0.1]:22222 ssh-ed25519 {encoded}\n"),KnownHostFileKind::OpenSSH).unwrap();
@@ -2958,7 +2965,7 @@ mod multipart_tests{
     #[test]
     fn sftp_explicit_changed_known_pin_accepts_fresh_connection_only(){
         use base64::Engine as _;
-        use crate::storage_config::ConnectionSecurity;
+        use cloudsync_base::storage_config::ConnectionSecurity;
         fn public_blob(marker:u8)->Vec<u8>{
             let mut blob=Vec::new();
             blob.extend(11u32.to_be_bytes());blob.extend(b"ssh-ed25519");
@@ -2988,7 +2995,7 @@ mod multipart_tests{
         for (host,port) in [("::1",22223),("example.invalid",22222),("unknown.invalid",22)]{
             assert!(super::Sftp::verify_configured_host(&session,&path,host,port,&changed,relaxed).is_err());
         }
-        let previous=crate::model::digest(&old);let actual=crate::model::digest(&changed);
+        let previous=cloudsync_base::model::digest(&old);let actual=cloudsync_base::model::digest(&changed);
         assert_ne!(previous,actual);
         assert!(super::Sftp::require_reconnect_host_key(&changed,None).is_ok());
         assert!(matches!(super::Sftp::require_reconnect_host_key(&changed,Some(&previous)).unwrap_err().downcast_ref::<super::SftpHostIdentityError>(),Some(super::SftpHostIdentityError::Changed)));
@@ -2999,7 +3006,7 @@ mod multipart_tests{
     #[test]
     fn sftp_changed_pin_option_rejects_missing_and_malformed_trust_evidence(){
         use base64::Engine as _;
-        use crate::storage_config::ConnectionSecurity;
+        use cloudsync_base::storage_config::ConnectionSecurity;
         let mut actual=vec![];actual.extend(11u32.to_be_bytes());
         actual.extend(b"ssh-ed25519");actual.extend(32u32.to_be_bytes());actual.extend([0x52;32]);
         let relaxed=ConnectionSecurity{ignore_tls_certificate_errors:true,..ConnectionSecurity::default()};
@@ -3024,8 +3031,8 @@ mod multipart_tests{
     fn sftp_reconnect_requires_previously_authenticated_host_key(){
         let main=b"synthetic prior primary public key";
         let native=b"synthetic prior native public key";
-        let main_binding=crate::model::digest(main);
-        let native_binding=crate::model::digest(native);
+        let main_binding=cloudsync_base::model::digest(main);
+        let native_binding=cloudsync_base::model::digest(native);
         assert!(super::Sftp::require_reconnect_host_key(main,None).is_ok());
         assert!(super::Sftp::require_reconnect_host_key(main,Some(&main_binding)).is_ok());
         assert!(super::Sftp::require_reconnect_host_key(native,Some(&native_binding)).is_ok());
@@ -3034,8 +3041,8 @@ mod multipart_tests{
     }
     #[test]
     fn native_sftp_initial_and_reconnect_share_exact_ordinary_host_pin(){
-        let ordinary=crate::model::digest(b"synthetic ordinary host");
-        let other=crate::model::digest(b"synthetic other host");
+        let ordinary=cloudsync_base::model::digest(b"synthetic ordinary host");
+        let other=cloudsync_base::model::digest(b"synthetic other host");
         let first=super::Sftp::native_expected_host_binding(&ordinary,None).unwrap();
         assert_eq!(first,ordinary);
         assert!(super::Sftp::require_reconnect_host_key(b"synthetic ordinary host",Some(first)).is_ok());
@@ -3054,8 +3061,8 @@ mod multipart_tests{
     use super::*;
     #[test]
     fn ordinary_local_empty_and_absent_listing_are_not_remote_deletion_proof(){
-        use crate::ordinary_file::Identity;
-        use crate::ordinary_reconcile::{plan,DeletePolicy,Plan,Seen};
+        use cloudsync_base::ordinary_file::Identity;
+        use cloudsync_base::ordinary_reconcile::{plan,DeletePolicy,Plan,Seen};
         let t=tempfile::tempdir().unwrap();
         let remote=t.path().join("remote");let local=t.path().join("local");
         fs::create_dir(&remote).unwrap();fs::create_dir(&local).unwrap();
@@ -3071,7 +3078,7 @@ mod multipart_tests{
         let present=store.stat("empty").unwrap().expect("actual empty directory");
         assert!(!present.file);assert!(store.stat("not-created").unwrap().is_none());
         assert!(store.list("neighbor").unwrap().iter().any(|p|p=="neighbor/retained.bin"));
-        let base=Identity{digest:crate::model::digest(retained),size:retained.len() as u64};
+        let base=Identity{digest:cloudsync_base::model::digest(retained),size:retained.len() as u64};
         // No complete remote generation/version was exposed by either listing.
         // Even with deletion opted in, the existing ordinary planner must
         // preserve an unknown remote observation, not manufacture Missing.
@@ -3152,7 +3159,7 @@ mod multipart_tests{
     }
     #[test]
     fn tuning_preserves_storage_identity(){
-        let mut config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:BTreeMap::from([("bucket".into(),"test".into())]),credentials:BTreeMap::new()};
+        let mut config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:BTreeMap::from([("bucket".into(),"test".into())]),credentials:BTreeMap::new()};
         let identity=config.fingerprint().unwrap();
         config.options.insert("multipart_part_mib".into(),"32".into());
         config.options.insert("multipart_concurrency".into(),"4".into());
@@ -3170,13 +3177,13 @@ mod webdav_empty;
 // buffer. Finalize exactly one data transfer on the native authenticated
 // control session; any failure returns error, never replays a partial output.
 impl Ftp{
- fn copy_full_checked(&self,path:&str,size:u64,out:&mut impl Write)->Result<crate::ordinary_file::Identity>{
+ fn copy_full_checked(&self,path:&str,size:u64,out:&mut impl Write)->Result<cloudsync_base::ordinary_file::Identity>{
     let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
     let mut connection=match guard.take(){Some(c)=>c,None=>self.connect()?};
-    let result=(||->Result<crate::ordinary_file::Identity>{
+    let result=(||->Result<cloudsync_base::ordinary_file::Identity>{
        ensure!(connection.size(path)? as u64==size,"FTP object length changed before full read");
        let mut stream=connection.retr_as_stream(path)?;
-       let identity=crate::ordinary_file::copy_checked(&mut stream,out,size)?;
+       let identity=cloudsync_base::ordinary_file::copy_checked(&mut stream,out,size)?;
        ensure!(identity.size==size,"short FTP complete read");
        connection.finalize_retr_stream(stream)?;
        ensure!(connection.size(path)? as u64==size,"FTP object length changed during full read");
@@ -3198,24 +3205,24 @@ impl Ftp{
 impl Store{
  /// Stream/hash one exact ordinary object without materializing it in memory.
  /// This is content verification, not a server-native conditional read.
- pub(crate) fn copy_full_checked(&self,p:&str,size:u64,out:&mut impl Write)->Result<crate::ordinary_file::Identity>{
+ #[doc(hidden)] pub fn copy_full_checked(&self,p:&str,size:u64,out:&mut impl Write)->Result<cloudsync_base::ordinary_file::Identity>{
     checked_relative(p)?;
     // HTTP object reads have their own exact metadata/stream verification to
     // avoid one separate GET per MiB and preserve an available ETag witness.
     if let Self::Remote{op,runtime,..}=self{
         let digest=cloudsync_transfer_io::wait_on(&runtime, remote_full_read::copy(op,p,size,out))?;
-        return Ok(crate::ordinary_file::Identity{size,digest})
+        return Ok(cloudsync_base::ordinary_file::Identity{size,digest})
     }
     let before=self.stat(p)?.context("storage file missing")?;
     ensure!(before.file&&before.size==size,"storage file length changed");
     let identity=match self{
       Self::Local(root)=>{
          let mut f=cloudsync_transfer_io::file::input(&File::open(local_path(root,p)?)?)?;
-         crate::ordinary_file::copy_checked(&mut f,out,size)?
+         cloudsync_base::ordinary_file::copy_checked(&mut f,out,size)?
       },
       Self::Sftp(s)=>{
          let mut f=s.session.open(&s.path(p))?;
-         let identity=crate::ordinary_file::copy_checked(&mut f,out,size)?;
+         let identity=cloudsync_base::ordinary_file::copy_checked(&mut f,out,size)?;
          f.close()?;
          identity
       },
@@ -3261,19 +3268,19 @@ impl Sftp {
         }
         Ok(Some(self.path(p)))
     }
-    fn direct_observe_legacy(&self,p:&str,limit:u64)->Result<Option<crate::ordinary_file::Identity>>{
+    fn direct_observe_legacy(&self,p:&str,limit:u64)->Result<Option<cloudsync_base::ordinary_file::Identity>>{
         let Some(path)=self.direct_path(p,true)? else{return Ok(None)};
         let stat=self.session.lstat(&path)?;
         let size=stat.size.context("SFTP file length unavailable")?;
         ensure!(stat.is_file()&&size<=limit,"SFTP existing object not regular or exceeds bound");
         let mut file=self.session.open(&path)?;
-        let identity=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),limit)?;
+        let identity=cloudsync_base::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),limit)?;
         file.close()?;
         let after=self.session.lstat(&path)?;
         ensure!(identity.size==size&&after.is_file()&&after.size==stat.size&&after.mtime==stat.mtime&&self.direct_path(p,false)?.is_some(),"SFTP object changed during verified read");
         Ok(Some(identity))
     }
-    fn direct_stage_legacy(&self,p:&str,work:&Path,source:&Path,expected:&crate::ordinary_file::Identity)->Result<()>{
+    fn direct_stage_legacy(&self,p:&str,work:&Path,source:&Path,expected:&cloudsync_base::ordinary_file::Identity)->Result<()>{
         let canonical_work=work.canonicalize()?;
         let source_parent=source.parent().context("missing stage source parent")?.canonicalize()?;
         let metadata=fs::symlink_metadata(source)?;
@@ -3285,13 +3292,13 @@ impl Sftp {
         let stage=self.path(p);
         let mut reader=cloudsync_transfer_io::file::input(&File::open(source)?)?;
         let mut remote=self.session.open_mode(&stage,ssh2::OpenFlags::CREATE|ssh2::OpenFlags::EXCLUSIVE|ssh2::OpenFlags::WRITE,0o600,ssh2::OpenType::File)?;
-        let actual=crate::ordinary_file::copy_checked(&mut reader,&mut remote,expected.size)?;
+        let actual=cloudsync_base::ordinary_file::copy_checked(&mut reader,&mut remote,expected.size)?;
         remote.flush()?;remote.close()?;
         ensure!(&actual==expected&&self.direct_observe_legacy(p,expected.size)?.as_ref()==Some(expected),"incomplete owned candidate retained");
         Ok(())
     }
     fn qualify_direct_no_replace(&self)->Result<()>{
-        let nonce=crate::model::new_id();
+        let nonce=cloudsync_base::model::new_id();
         ensure!(self.direct_path(".cloudsync-direct",false)?.is_some(),"SFTP Direct metadata scope unavailable");
         let dir=format!(".cloudsync-direct/rename-probe-{nonce}");
         self.session.mkdir(&self.path(&dir),0o700)?;
@@ -3299,14 +3306,14 @@ impl Sftp {
         let a=format!("{dir}/source");let b=format!("{dir}/occupied");let c=format!("{dir}/moved");
         let first=format!("CloudSync synthetic rename probe source {nonce}");
         let second=format!("CloudSync synthetic rename probe occupied {nonce}");
-        let identity=|data:&str|crate::ordinary_file::Identity{size:data.len() as u64,digest:crate::model::digest(data.as_bytes())};
+        let identity=|data:&str|cloudsync_base::ordinary_file::Identity{size:data.len() as u64,digest:cloudsync_base::model::digest(data.as_bytes())};
         let ia=identity(&first);let ib=identity(&second);
         for (name,data) in [(&a,first.as_bytes()),(&b,second.as_bytes())]{
             ensure!(self.direct_path(name,true)?.is_none(),"SFTP rename probe name occupied");
             let mut file=self.session.open_mode(&self.path(name),ssh2::OpenFlags::CREATE|ssh2::OpenFlags::EXCLUSIVE|ssh2::OpenFlags::WRITE,0o600,ssh2::OpenType::File)?;
             file.write_all(data)?;file.flush()?;file.close()?;
         }
-        let matches=|name:&str,id:&crate::ordinary_file::Identity|->Result<bool>{Ok(self.direct_observe_legacy(name,id.size)?.as_ref()==Some(id))};
+        let matches=|name:&str,id:&cloudsync_base::ordinary_file::Identity|->Result<bool>{Ok(self.direct_observe_legacy(name,id.size)?.as_ref()==Some(id))};
         ensure!(matches(&a,&ia)?&&matches(&b,&ib)?,"SFTP rename probe bytes not verified");
         let rejected=self.session.rename(&self.path(&a),&self.path(&b),Some(ssh2::RenameFlags::empty())).is_err();
         ensure!(rejected&&matches(&a,&ia)?&&matches(&b,&ib)?,"SFTP server did not prove no-replace rename");
@@ -3324,7 +3331,7 @@ impl Sftp {
         ensure!(self.direct_path(&dir,true)?.is_none(),"SFTP rename probe directory cleanup unconfirmed");
         Ok(())
     }
-    fn direct_quarantine(&self,p:&str,archive:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
+    fn direct_quarantine(&self,p:&str,archive:&str,expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
         let supported=*self.no_replace_rename.get_or_init(||self.qualify_direct_no_replace().is_ok());
         ensure!(supported,"SFTP server no-replace quarantine unavailable; preserve remote file");
         let old= self.direct_observe_legacy(p,expected.size)?;
@@ -3355,7 +3362,7 @@ impl Sftp {
         }
         bail!("SFTP concurrent change during quarantine; preserve both versions and pending operation")
     }
-    fn direct_create_legacy(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
+    fn direct_create_legacy(&self,stage:&str,target:&str,expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
         ensure!(self.direct_observe_legacy(stage,expected.size)?.as_ref()==Some(expected),"unverified staged candidate");
         if let Some(found)=self.direct_observe_legacy(target,expected.size)?{ensure!(&found==expected,"new SFTP target already occupied");return Ok(())}
         ensure!(self.direct_path(target.rsplit_once('/').context("owned target parent")?.0,false)?.is_some(),"SFTP target parent missing");
@@ -3391,23 +3398,23 @@ fn direct_sftp_quarantine_path_is_operation_bound_reserved_sibling(){
 impl Store{
     // Reopen recovery must prove the exact operation-owned sibling archive;
     // merely observing source absence does not qualify a successful deletion.
-    pub(crate) fn sftp_delete_quarantine_observation(&self,p:&str,op_id:&str)->Result<Option<crate::ordinary_file::Identity>>{
+    #[doc(hidden)] pub fn sftp_delete_quarantine_observation(&self,p:&str,op_id:&str)->Result<Option<cloudsync_base::ordinary_file::Identity>>{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         s.direct_observe_legacy(&sftp_delete_quarantine_path(p,op_id)?,4*1024*1024*1024)
     }
-    pub(crate) fn is_sftp(&self)->bool{matches!(self,Self::Sftp(_))}
-    pub(crate) fn sftp_owned_observe(&self,p:&str,limit:u64)->Result<Option<crate::ordinary_file::Identity>>{
+    #[doc(hidden)] pub fn is_sftp(&self)->bool{matches!(self,Self::Sftp(_))}
+    #[doc(hidden)] pub fn sftp_owned_observe(&self,p:&str,limit:u64)->Result<Option<cloudsync_base::ordinary_file::Identity>>{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         // A missing ancestor is an explicit legacy lstat NoSuchFile, not a
         // failed native scope check defaulting to missing.
         let Some(known_path)=s.direct_path(p,true)? else{return Ok(None)};let meta=s.session.lstat(&known_path)?;ensure!(meta.is_file()&&meta.size.is_some_and(|v|v<=limit),"SFTP existing object differs from the expected regular file or size; preserve both versions");
         #[cfg(windows)]if let Some(native)=&s.native{
             let native=cloudsync_transfer_io::wait(native.lock());
-            return Ok(native.observe_exact(p,limit)?.map(|v|crate::ordinary_file::Identity{size:v.size,digest:v.blake3}));
+            return Ok(native.observe_exact(p,limit)?.map(|v|cloudsync_base::ordinary_file::Identity{size:v.size,digest:v.blake3}));
         }
         s.direct_observe_legacy(p,limit)
     }
-    pub(crate) fn sftp_owned_stage(&self,p:&str,work:&Path,source:&Path,expected:&crate::ordinary_file::Identity)->Result<()>{
+    #[doc(hidden)] pub fn sftp_owned_stage(&self,p:&str,work:&Path,source:&Path,expected:&cloudsync_base::ordinary_file::Identity)->Result<()>{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         #[cfg(windows)]if let Some(native)=&s.native{
             use crate::sftp_native::{Exact,StageCopy};
@@ -3419,20 +3426,20 @@ impl Store{
         }
         s.direct_stage_legacy(p,work,source,expected)
     }
-    #[cfg(test)]
-    pub(crate) fn sftp_owned_create(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity)->Result<()>{
+    #[cfg(any(test,feature="test-fixtures"))]
+    #[doc(hidden)] pub fn sftp_owned_create(&self,stage:&str,target:&str,expected:&cloudsync_base::ordinary_file::Identity)->Result<()>{
         self.sftp_owned_create_tracked(stage,target,expected,&DirectDispatch::default())
     }
-    pub(crate) fn sftp_owned_create_tracked(&self,stage:&str,target:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
+    #[doc(hidden)] pub fn sftp_owned_create_tracked(&self,stage:&str,target:&str,expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         s.direct_create_legacy(stage,target,expected,dispatch)
     }
-    pub(crate) fn sftp_owned_replace(&self,stage:&str,target:&str,history:&str,new:&crate::ordinary_file::Identity,old:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
+    #[doc(hidden)] pub fn sftp_owned_replace(&self,stage:&str,target:&str,history:&str,new:&cloudsync_base::ordinary_file::Identity,old:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<()>{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         #[cfg(windows)]if let Some(native)=&s.native{
             use crate::sftp_native::{Exact,Publish};
             let native=cloudsync_transfer_io::wait(native.lock());
-            let exact=|v:&crate::ordinary_file::Identity|Exact{size:v.size,blake3:v.digest.clone()};
+            let exact=|v:&cloudsync_base::ordinary_file::Identity|Exact{size:v.size,blake3:v.digest.clone()};
             // The native operation combines history and replacement; Pending can mean either.
             dispatch.begin();
             return match native.publish_with_history(stage,target,history,&exact(new),&exact(old))?{
@@ -3450,7 +3457,7 @@ impl Store{
         checked_relative(p)?;
         s.mapping.as_ref().map(|m|m.lexical_relative(p)).transpose()
     }
-    pub(crate) fn sftp_server_side_copy_verified(&self,src_rel:&str,dst_rel:&str,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<bool>{
+    #[doc(hidden)] pub fn sftp_server_side_copy_verified(&self,src_rel:&str,dst_rel:&str,expected:&cloudsync_base::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<bool>{
         let Self::Sftp(s)=self else{return Ok(false)};
         checked_relative(src_rel)?;checked_relative(dst_rel)?;
         if let Some(m)=&s.mapping{let _=m.lexical_relative(src_rel)?;let _=m.lexical_relative(dst_rel)?;}
@@ -3459,8 +3466,8 @@ impl Store{
             use crate::sftp_native::{Exact,RangePart,StageCopy};
             if let Some((parent,_))=dst_rel.rsplit_once('/'){self.mkdir(parent)?;}
             let stage=match dst_rel.rsplit_once('/'){
-                Some((parent,_))=>format!("{parent}/.cloudsync-upload-{}",crate::model::new_id()),
-                None=>format!(".cloudsync-upload-{}",crate::model::new_id()),
+                Some((parent,_))=>format!("{parent}/.cloudsync-upload-{}",cloudsync_base::model::new_id()),
+                None=>format!(".cloudsync-upload-{}",cloudsync_base::model::new_id()),
             };
             let exact=Exact{size:expected.size,blake3:expected.digest.clone()};
             let copied={
@@ -3484,8 +3491,8 @@ impl Store{
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct DirectRemoteObservation{
-    pub identity:crate::ordinary_file::Identity,
+#[doc(hidden)] pub struct DirectRemoteObservation{
+    pub identity:cloudsync_base::ordinary_file::Identity,
     pub strong_etag:Option<String>,
     pub modified:Option<String>,
     pub local_file_id:Option<String>,
@@ -3496,13 +3503,13 @@ const S3_CONDITIONAL_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
 // ordinary verified download, but bounded pull-based reads instead of a
 // whole object spool. A Local peer holds the original shared source guard.
 // Remote read capabilities are qualified once, per object, not each block.
-pub(crate) struct DirectDecodeRanges<'a>{
+#[doc(hidden)] pub struct DirectDecodeRanges<'a>{
     store:&'a Store,path:String,expected:DirectRemoteObservation,
-    local:Option<crate::upload_source::StableUploadSource>,
+    local:Option<cloudsync_base::upload_source::StableUploadSource>,
     remote:Option<(Operator,Arc<tokio::runtime::Runtime>)>,
 }
 impl DirectDecodeRanges<'_>{
-    pub(crate) fn stat(&self)->Result<Option<Stat>>{
+    #[doc(hidden)] pub fn stat(&self)->Result<Option<Stat>>{
         self.store.sftp_validate_mapped_relative(&self.path)?;
         let stamp=if let Some(held)=&self.local{
             held.verify_unchanged()?;
@@ -3531,7 +3538,7 @@ impl DirectDecodeRanges<'_>{
         }
         Ok(stamp)
     }
-    pub(crate) fn fetch(&self,offset:u64,len:u64)->Result<Vec<u8>>{
+    #[doc(hidden)] pub fn fetch(&self,offset:u64,len:u64)->Result<Vec<u8>>{
         ensure!(len<=S3_CONDITIONAL_RANGE_CHUNK&&offset.checked_add(len).is_some_and(|end|end<=self.expected.identity.size),
             "invalid Direct decode range");
         if len==0{return Ok(Vec::new())}
@@ -3557,11 +3564,11 @@ impl DirectDecodeRanges<'_>{
     }
 }
 impl Store{
-    pub(crate) fn prepare_direct_decode_ranges<'a>(&'a self,path:&str,expected:&DirectRemoteObservation)->Result<DirectDecodeRanges<'a>>{
+    #[doc(hidden)] pub fn prepare_direct_decode_ranges<'a>(&'a self,path:&str,expected:&DirectRemoteObservation)->Result<DirectDecodeRanges<'a>>{
         checked_relative(path)?;
         self.sftp_validate_mapped_relative(path)?;
         let local=match self{
-            Self::Local(root)=>Some(crate::upload_source::StableUploadSource::open(&local_path(root,path)?)?),
+            Self::Local(root)=>Some(cloudsync_base::upload_source::StableUploadSource::open(&local_path(root,path)?)?),
             _=>None,
         };
         let remote=match self{
@@ -3632,7 +3639,7 @@ async fn s3_copy_conditional_observed_with_security(
         return Ok(obs);
     }
     let tag = strong.as_deref().unwrap();
-    let parallel = size > S3_CONDITIONAL_RANGE_CHUNK && crate::transfer::threads_for(size)>1;
+    let parallel = size > S3_CONDITIONAL_RANGE_CHUNK && cloudsync_base::transfer::threads_for(size)>1;
     let mut offset = if parallel {size} else {0};
     let mut hash = if parallel {
         remote_full_read::copy_version_ranges(&isolated,path,size,tag,out).await?
@@ -3697,7 +3704,7 @@ impl Store{
             _=>Ok(None),
         }
     }
-    pub(crate) fn observe_direct_verified(&self,p:&str,limit:u64)->Result<Option<DirectRemoteObservation>>{
+    #[doc(hidden)] pub fn observe_direct_verified(&self,p:&str,limit:u64)->Result<Option<DirectRemoteObservation>>{
         checked_relative(p)?;
         let _=self.sftp_validate_mapped_relative(p)?;
         if let Self::Remote{op,runtime,connection_security,..}=self{
@@ -3718,7 +3725,7 @@ impl Store{
                     remote_full_read::copy_observed(op,p,size,&mut std::io::sink()).await?
                 };
                 Ok(Some(DirectRemoteObservation{
-                    identity:crate::ordinary_file::Identity{size,digest:obs.digest},
+                    identity:cloudsync_base::ordinary_file::Identity{size,digest:obs.digest},
                     strong_etag:obs.strong_etag,
                     modified:obs.modified,
                     local_file_id:None,
@@ -3752,14 +3759,14 @@ impl Store{
             let fid=Some(direct_local_file_id(&f)?);
             #[cfg(not(windows))]
             let fid=None;
-            let identity=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&f)?,&mut std::io::sink(),meta.len())?;
+            let identity=cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&f)?,&mut std::io::sink(),meta.len())?;
             ensure!(identity.size==meta.len(),"Local storage file length changed while reading");
             let modified=f.metadata()?.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
             return Ok(Some(DirectRemoteObservation{identity,strong_etag:None,modified,local_file_id:fid}));
         }
         bail!("Direct bidirectional verified observation unsupported for this legacy backend")
     }
-    pub(crate) fn read_direct_verified(&self,p:&str,expected:&DirectRemoteObservation,out:&mut impl Write)->Result<DirectRemoteObservation>{
+    #[doc(hidden)] pub fn read_direct_verified(&self,p:&str,expected:&DirectRemoteObservation,out:&mut impl Write)->Result<DirectRemoteObservation>{
         checked_relative(p)?;
         let _=self.sftp_validate_mapped_relative(p)?;
         if let Self::Remote{op,runtime,connection_security,..}=self{
@@ -3773,7 +3780,7 @@ impl Store{
                 ensure!(obs.strong_etag.as_ref()==Some(tag),"remote strong ETag changed during download: {p}");
             }
             return Ok(DirectRemoteObservation{
-                identity:crate::ordinary_file::Identity{size:expected.identity.size,digest:obs.digest},
+                identity:cloudsync_base::ordinary_file::Identity{size:expected.identity.size,digest:obs.digest},
                 strong_etag:obs.strong_etag,
                 modified:obs.modified,
                 local_file_id:None,
@@ -3787,7 +3794,7 @@ impl Store{
     }
     // A refused Local archive is a conflict (false), not a completed delete
     // or an uncertain I/O outcome (Err).
-    pub(crate) fn delete_direct_bidirectional_file(&self,p:&str,expected:&crate::ordinary_file::Identity,op_id:&str,original_tag:Option<&str>,dispatch:&DirectDispatch)->Result<bool>{
+    #[doc(hidden)] pub fn delete_direct_bidirectional_file(&self,p:&str,expected:&cloudsync_base::ordinary_file::Identity,op_id:&str,original_tag:Option<&str>,dispatch:&DirectDispatch)->Result<bool>{
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"Direct bidirectional delete outside files namespace");
         let _=self.sftp_validate_mapped_relative(p)?;
@@ -3805,7 +3812,7 @@ impl Store{
                         "invalid Local peer deletion scope");
                     let dir=".cloudsync-direct/bidirectional-archive";
                     self.mkdir(dir)?;
-                    crate::model::sync_dir(&root.join(".cloudsync-direct"))?;
+                    cloudsync_base::model::sync_dir(&root.join(".cloudsync-direct"))?;
                     let key=format!("{dir}/deleted-{op_id}");
                     let verified=|name:&str|->Result<bool>{
                         if !self.stat(name)?.is_some_and(|s|s.file&&s.size==expected.size){return Ok(false)}
@@ -3816,7 +3823,7 @@ impl Store{
                     // No-replace also syncs both parents. Other errors (including sync
                     // failures after rename) must leave the journal pending.
                     dispatch.begin();
-                    if let Err(e)=crate::moves::rename_no_replace(&path,&archive){
+                    if let Err(e)=cloudsync_base::rename::rename_no_replace(&path,&archive){
                         if e.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists){return Ok(false)}
                         return Err(e)
                     }
@@ -3825,7 +3832,7 @@ impl Store{
                     let archive_matches=verified(&key)?;
                     if self.stat(p)?.is_some(){return Ok(false)}
                     if !archive_matches{
-                        crate::moves::rename_no_replace(&archive,&path).context("changed Local peer file could not be restored")?;
+                        cloudsync_base::rename::rename_no_replace(&archive,&path).context("changed Local peer file could not be restored")?;
                     }
                     return Ok(archive_matches);
                 }
@@ -3866,8 +3873,8 @@ impl Store{
 #[cfg(test)]
 #[test]
 fn direct_capability_table(){
-    use crate::transfer::Method::{self,*};
-    let config=|backend:&str,options:&[(&str,&str)]|Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:backend.into(),
+    use cloudsync_base::transfer::Method::{self,*};
+    let config=|backend:&str,options:&[(&str,&str)]|Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:backend.into(),
         options:options.iter().map(|(k,v)|((*k).into(),(*v).into())).collect(),credentials:BTreeMap::new()};
     let s3=|concurrency|config("s3",&[("endpoint","http://127.0.0.1:1"),("bucket","b"),("region","us-east-1"),
         ("access_key_id","a"),("secret_access_key","s"),("disable_config_load","true"),("disable_ec2_metadata","true"),
@@ -3899,11 +3906,11 @@ fn direct_capability_table(){
         ("webdav",plain_dav,false,false,(true,WholeObject,ConditionalRanges)),
         ("webdav with empty-only delete",empty_dav,false,true,(true,WholeObject,ConditionalRanges)),
         ("ftp",config("ftp",&[("endpoint","ftp://127.0.0.1:1"),("user","u"),("password","p")]).open().unwrap(),false,true,(true,WholeObject,WholeObject)),
-        ("onedrive",Store::OneDrive(Arc::new(crate::onedrive::Drive::offline())),false,false,(false,WholeObject,WholeObject)),
-        ("google-drive",Store::GoogleDrive(Arc::new(crate::google_drive::Drive::offline())),false,false,(false,WholeObject,WholeObject)),
+        ("onedrive",Store::OneDrive(Arc::new(cloudsync_drives::onedrive::Drive::offline())),false,false,(false,WholeObject,WholeObject)),
+        ("google-drive",Store::GoogleDrive(Arc::new(cloudsync_drives::google_drive::Drive::offline())),false,false,(false,WholeObject,WholeObject)),
     ];
     let mut wrong=Vec::new();
-    let expected=crate::ordinary_file::Identity{size:1,digest:crate::model::digest(b"x")};
+    let expected=cloudsync_base::ordinary_file::Identity{size:1,digest:cloudsync_base::model::digest(b"x")};
     for (name,store,delete,remove_dir,transfer) in table{
         if store.direct_identity_delete_supported()!=delete{wrong.push(format!("{name}: identity delete"));}
         // Only Windows can hold the exact file until it is gone. Elsewhere a
@@ -3942,7 +3949,7 @@ fn generic_webdav_direct_delete_refuses_before_any_request(){
     ].into_iter().map(|(k,v)|(k.to_owned(),v))).unwrap();
     drop(guard);
     let store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust:None,connection_security:ConnectionSecurity::default(),s3_condition_qualification:Default::default()};
-    let expected=crate::ordinary_file::Identity{size:5,digest:crate::model::digest(b"owned")};
+    let expected=cloudsync_base::ordinary_file::Identity{size:5,digest:cloudsync_base::model::digest(b"owned")};
     let error=store.delete_direct_bidirectional_file("files/item",&expected,"0123456789abcdef0123456789abcdef",None,&Default::default()).unwrap_err();
     assert!(error.to_string().contains("provider-qualified strong version semantics"));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst),0);
@@ -3970,7 +3977,7 @@ fn ftp_machine_entry(line:&str)->Result<Option<FtpMetaEntry>>{
     }
     let kind=fields.get("type").context("FTP MLSD type missing")?.to_ascii_lowercase();
     if matches!(kind.as_str(),"cdir"|"pdir"){ensure!(matches!(name,"."|".."),"unexpected FTP directory marker");return Ok(None)}
-    ensure!(crate::model::valid_path(name)&&matches!(kind.as_str(),"file"|"dir"),"unsupported FTP MLSD object");
+    ensure!(cloudsync_base::model::valid_path(name)&&matches!(kind.as_str(),"file"|"dir"),"unsupported FTP MLSD object");
     let file=kind=="file";
     let size=if file{fields.get("size").context("FTP file length missing")?.parse::<u64>()?}else{0};
     let modified=fields.get("modify").and_then(|v|parse_ftp_mlsd_modify(v));
@@ -4242,7 +4249,7 @@ mod direct_inventory_observation_tests {
             }else{(axum::http::StatusCode::NOT_FOUND,"")}
         });
         rt.spawn(async move{axum::serve(listener,router).await.unwrap()});
-        let store=super::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint)]),
+        let store=super::Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint)]),
             credentials:Default::default()}.open()?;
         assert!(store.direct_list_children("files")?.is_empty());
         assert_eq!(store.direct_list_existing_children("files")?,None);
@@ -4283,23 +4290,23 @@ mod direct_inventory_observation_tests {
 // No production grant provider is wired; default unsupported. A successful PUT
 // is not an authoritative manifest acceptance until the owner verifies readback.
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(crate) struct S3PreviewHead {
-    pub(crate) generation:u64,
-    pub(crate) etag:String,
-    pub(crate) sealed_digest:String,
-    pub(crate) sealed_len:u64,
+#[doc(hidden)] pub struct S3PreviewHead {
+    #[doc(hidden)] pub generation:u64,
+    #[doc(hidden)] pub etag:String,
+    #[doc(hidden)] pub sealed_digest:String,
+    #[doc(hidden)] pub sealed_len:u64,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(crate) struct S3PreviewNamespace {
-    pub(crate) owner_incarnation:String,
-    pub(crate) remote_epoch:String,
-    pub(crate) binding_id:String,
-    pub(crate) operator_name:String,
-    pub(crate) operator_root:String,
-    pub(crate) head:Option<S3PreviewHead>,
+#[doc(hidden)] pub struct S3PreviewNamespace {
+    #[doc(hidden)] pub owner_incarnation:String,
+    #[doc(hidden)] pub remote_epoch:String,
+    #[doc(hidden)] pub binding_id:String,
+    #[doc(hidden)] pub operator_name:String,
+    #[doc(hidden)] pub operator_root:String,
+    #[doc(hidden)] pub head:Option<S3PreviewHead>,
 }
 fn s3_preview_opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}
-use crate::s3_data_pack_head::{s3_preview_strong_etag,S3_PREVIEW_MANIFEST_MAX,S3_PREVIEW_PACK_MAX};
+use cloudsync_formats::s3_data_pack_head::{s3_preview_strong_etag,S3_PREVIEW_MANIFEST_MAX,S3_PREVIEW_PACK_MAX};
 impl S3PreviewNamespace {
     fn valid(&self)->bool{
         s3_preview_opaque(&self.owner_incarnation)&&s3_preview_opaque(&self.remote_epoch)&&s3_preview_opaque(&self.binding_id)&&
@@ -4311,19 +4318,19 @@ impl S3PreviewNamespace {
 // Implementer must prove this *exact operator* was opened by the authenticated
 // managed owner for a dedicated namespace, never infer it from names or S3 auth.
 // It must independently authorize the current generation. No UI-deserialized grant.
-pub(crate) trait S3PreviewOwner {
+#[doc(hidden)] pub trait S3PreviewOwner {
     fn current_namespace(&self,_op:&Operator)->Result<Option<S3PreviewNamespace>>{Ok(None)}
     // The owner must validate the full manifest graph, referenced immutable
     // packs, source/policy authority and exact next transition before any PUT.
-    fn authorizes_manifest_transition(&self,_op:&Operator,_scope:&S3PreviewNamespace,_next:&crate::immutable_pack::Manifest)->Result<bool>{Ok(false)}
+    fn authorizes_manifest_transition(&self,_op:&Operator,_scope:&S3PreviewNamespace,_next:&cloudsync_formats::immutable_pack::Manifest)->Result<bool>{Ok(false)}
     // After a successful conditional PUT, a separately authenticated fresh
     // owner must independently authorize the exact new head and full graph,
     // including referenced immutable objects and retained reader pins. The
     // old transition grant alone can never establish this receipt.
-    fn authorizes_manifest_receipt(&self,_op:&Operator,_previous:&S3PreviewNamespace,_current:&S3PreviewNamespace,_manifest:&crate::immutable_pack::Manifest)->Result<bool>{Ok(false)}
+    fn authorizes_manifest_receipt(&self,_op:&Operator,_previous:&S3PreviewNamespace,_current:&S3PreviewNamespace,_manifest:&cloudsync_formats::immutable_pack::Manifest)->Result<bool>{Ok(false)}
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum S3PreviewCasOutcome {
+#[doc(hidden)] pub enum S3PreviewCasOutcome {
     Conflict,
     WrittenAwaitingAuthoritativeReadback,
 }
@@ -4331,7 +4338,7 @@ pub(crate) enum S3PreviewCasOutcome {
 /// Consuming it requires a fresh, separately observed strict readback.
 pub(crate) struct S3PreviewPendingHead {
     previous: S3PreviewNamespace,
-    next: crate::immutable_pack::Manifest,
+    next: cloudsync_formats::immutable_pack::Manifest,
     sealed_len: u64,
     sealed_digest: String,
 }
@@ -4353,9 +4360,9 @@ impl S3PreviewHeadReceipt {
         self.previous.head.as_ref().map_or(0,|h|h.generation)
     }
 }
-pub(crate) struct S3PreviewCas<'a,A:S3PreviewOwner>{op:&'a Operator,runtime:&'a tokio::runtime::Runtime,owner:&'a A,scope:S3PreviewNamespace}
+#[doc(hidden)] pub struct S3PreviewCas<'a,A:S3PreviewOwner>{op:&'a Operator,runtime:&'a tokio::runtime::Runtime,owner:&'a A,scope:S3PreviewNamespace}
 impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
-    pub(crate) fn open(op:&'a Operator,runtime:&'a tokio::runtime::Runtime,owner:&'a A)->Result<Self>{
+    #[doc(hidden)] pub fn open(op:&'a Operator,runtime:&'a tokio::runtime::Runtime,owner:&'a A)->Result<Self>{
         let info=op.info();let cap=info.capability();
         ensure!(info.scheme()=="s3"&&cap.stat&&cap.read&&cap.read_with_if_match&&cap.write&&cap.write_with_if_match&&cap.write_with_if_not_exists,"native S3 preview condition capability unavailable");
         let scope=owner.current_namespace(op)?.context("no authenticated dedicated S3 preview namespace")?;
@@ -4397,12 +4404,12 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
     }
     // Only the fixed head key and a sealed, authenticated next generation.
     // No fallback PUT, retry, replacement of immutable packs, or cleanup.
-    pub(crate) fn cas_head(&self,expected:u64,sealed:&[u8],codec:&impl crate::immutable_pack::RecordCodec)->Result<S3PreviewCasOutcome>{
+    #[doc(hidden)] pub fn cas_head(&self,expected:u64,sealed:&[u8],codec:&impl cloudsync_formats::immutable_pack::RecordCodec)->Result<S3PreviewCasOutcome>{
         Ok(self.cas_head_inner(expected,sealed,codec,false)?.0)
     }
     /// Opt-in typed handoff. Preserve the existing raw CAS outcome API, but
     /// validate the graph before a write when a receipt will be requested.
-    pub(crate) fn cas_head_pending(&self,expected:u64,sealed:&[u8],codec:&impl crate::immutable_pack::RecordCodec)->Result<S3PreviewPendingOutcome>{
+    pub(crate) fn cas_head_pending(&self,expected:u64,sealed:&[u8],codec:&impl cloudsync_formats::immutable_pack::RecordCodec)->Result<S3PreviewPendingOutcome>{
         let (outcome,next)=self.cas_head_inner(expected,sealed,codec,true)?;
         match outcome{
             S3PreviewCasOutcome::Conflict=>Ok(S3PreviewPendingOutcome::Conflict),
@@ -4412,14 +4419,14 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
             })),
         }
     }
-    fn cas_head_inner(&self,expected:u64,sealed:&[u8],codec:&impl crate::immutable_pack::RecordCodec,validate_graph:bool)
-        ->Result<(S3PreviewCasOutcome,crate::immutable_pack::Manifest)>{
+    fn cas_head_inner(&self,expected:u64,sealed:&[u8],codec:&impl cloudsync_formats::immutable_pack::RecordCodec,validate_graph:bool)
+        ->Result<(S3PreviewCasOutcome,cloudsync_formats::immutable_pack::Manifest)>{
         self.check()?;
         ensure!(expected==self.scope.head.as_ref().map_or(0,|v|v.generation)&&!sealed.is_empty()&&sealed.len() as u64<=S3_PREVIEW_MANIFEST_MAX&&codec.authenticated_manifest(),"wrong expected S3 preview generation");
         let next=expected.checked_add(1).context("preview generation overflow")?;
         let manifest=codec.open_manifest(sealed,next)?;
         ensure!(manifest.generation==next&&manifest.binding_id==self.scope.binding_id,"sealed preview manifest binding mismatch");
-        if validate_graph{crate::immutable_pack::validate_manifest(&manifest)?;}
+        if validate_graph{cloudsync_formats::immutable_pack::validate_manifest(&manifest)?;}
         ensure!(self.owner.authorizes_manifest_transition(self.op,&self.scope,&manifest)?,"S3 preview manifest transition not authorized");
         let path=self.head_path();
         // The grant must bind the authenticated content identity. Independently
@@ -4445,7 +4452,7 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
             Err(e)=>Err(e.into()), // Outcome unknown: no retry or cleanup; no pending receipt.
         }
     }
-    pub(crate) fn create_pack(&self,id:&str,bytes:&[u8])->Result<()>{
+    #[doc(hidden)] pub fn create_pack(&self,id:&str,bytes:&[u8])->Result<()>{
         self.check()?;ensure!(s3_preview_opaque(id)&&!bytes.is_empty()&&bytes.len() as u64<=S3_PREVIEW_PACK_MAX&&blake3::hash(bytes).to_hex().as_str()==id,"invalid immutable S3 preview pack");
         let path=self.pack_path(id);
         let result=cloudsync_transfer_io::wait_on(&self.runtime, async{self.op.write_with(&path,bytes.to_vec()).if_not_exists(true).await});
@@ -4587,7 +4594,7 @@ fn standard_s3_conditional_publication_preserves_predecessor_for_put_and_multipa
  let object="files/conditional-publication/object";let neighbor="files/conditional-publication/neighbor";
  let empty_key="files/conditional-publication/empty";
  let empty_temp=tempfile::NamedTempFile::new().unwrap();
- let empty=crate::ordinary_file::Identity{size:0,digest:crate::model::digest(b"")};
+ let empty=cloudsync_base::ordinary_file::Identity{size:0,digest:cloudsync_base::model::digest(b"")};
  let empty_tag=rt.block_on(conditional_direct_s3_publish(&a,empty_key,empty_temp.path(),&empty,None,Multipart{part:5*1024*1024,concurrency:1},false)).unwrap().expect("empty publication receipt");
  let empty_result=rt.block_on(s3_copy_conditional_observed(&a,empty_key,0,Some(&empty_tag),&mut std::io::sink())).unwrap();
  assert_eq!(empty_result.digest,empty.digest);
@@ -4615,7 +4622,7 @@ fn standard_s3_conditional_publication_preserves_predecessor_for_put_and_multipa
  let plan=Multipart{part:5*1024*1024,concurrency:2};
  let put=|data:&[u8],prior:Option<&str>|{
   fs::write(&source,data).unwrap();
-  let desired=crate::ordinary_file::Identity{size:data.len() as u64,digest:crate::model::digest(data)};
+  let desired=cloudsync_base::ordinary_file::Identity{size:data.len() as u64,digest:cloudsync_base::model::digest(data)};
   rt.block_on(conditional_direct_s3_publish(&a,object,&source,&desired,prior,plan,false)).unwrap()
  };
  let initial_receipt=put(initial,None).expect("initial receipt");
@@ -4640,7 +4647,7 @@ fn standard_s3_conditional_publication_preserves_predecessor_for_put_and_multipa
  let actual_tag=observed(&rt,&a,object,&large);assert_eq!(actual_tag,receipt);
  // Distinct multipart layouts produce a distinguishable S3 version even
  // when application bytes are equal. A stale receipt must not adopt it.
- let exact_large=crate::ordinary_file::Identity{size:large.len() as u64,digest:crate::model::digest(&large)};
+ let exact_large=cloudsync_base::ordinary_file::Identity{size:large.len() as u64,digest:cloudsync_base::model::digest(&large)};
  let alternate_plan=Multipart{part:6*1024*1024,concurrency:1};
  fs::write(&source,&large).unwrap();
  let newer=rt.block_on(conditional_direct_s3_publish(&b,object,&source,&exact_large,Some(&receipt),alternate_plan,false)).unwrap().expect("alternate multipart response receipt");
@@ -4655,11 +4662,11 @@ fn standard_s3_conditional_publication_preserves_predecessor_for_put_and_multipa
 
  let archive=format!(".cloudsync-direct/bidirectional-archive/previous-{nonce}");
  fs::write(&source,nearby).unwrap();
- let archived=crate::ordinary_file::Identity{size:nearby.len() as u64,digest:crate::model::digest(nearby)};
+ let archived=cloudsync_base::ordinary_file::Identity{size:nearby.len() as u64,digest:cloudsync_base::model::digest(nearby)};
  let archive_receipt=rt.block_on(conditional_direct_s3_publish(&a,&archive,&source,&archived,None,plan,false)).unwrap().expect("archive receipt");
  let archive_tag=observed(&rt,&a,&archive,nearby);assert_eq!(archive_tag,archive_receipt);
  fs::write(&source,candidate).unwrap();
- let other=crate::ordinary_file::Identity{size:candidate.len() as u64,digest:crate::model::digest(candidate)};
+ let other=cloudsync_base::ordinary_file::Identity{size:candidate.len() as u64,digest:cloudsync_base::model::digest(candidate)};
  assert!(rt.block_on(conditional_direct_s3_publish(&a,&archive,&source,&other,None,plan,false)).unwrap().is_none());
  assert!(rt.block_on(conditional_direct_s3_publish(&a,&archive,&source,&other,Some(&archive_tag),plan,false)).is_err());
  assert_eq!(observed(&rt,&a,&archive,nearby),archive_tag);
@@ -4717,7 +4724,7 @@ fn standard_s3_multipart_current_predecessor_rejects_stale_complete_and_exactly_
     let len = 11*1024*1024 + 17;
     let first = vec![0x19u8;len]; let current = vec![0x37u8;len]; let next = vec![0x5au8;len];
     let sentinel = b"owned unrelated neighbor";
-    let identity = |data:&[u8]| crate::ordinary_file::Identity { size:data.len() as u64, digest:crate::model::digest(data) };
+    let identity = |data:&[u8]| cloudsync_base::ordinary_file::Identity { size:data.len() as u64, digest:cloudsync_base::model::digest(data) };
     let publish = |op:&Operator, key:&str, data:&[u8], tag:Option<&str>, parts:Multipart| -> Result<Option<String>> {
         fs::write(&source,data)?;
         rt.block_on(conditional_direct_s3_publish(op,key,&source,&identity(data),tag,parts,false))
@@ -4790,7 +4797,7 @@ fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receip
  let neighbor="files/conditional-publication/neighbor";
  let temp=tempfile::tempdir().unwrap();let source=temp.path().join("source");
  let original=b"owned original";let nearby=b"owned neighbor";let next=b"owned revised";
- let id=|bytes:&[u8]|crate::ordinary_file::Identity{size:bytes.len() as u64,digest:crate::model::digest(bytes)};
+ let id=|bytes:&[u8]|cloudsync_base::ordinary_file::Identity{size:bytes.len() as u64,digest:cloudsync_base::model::digest(bytes)};
  let write=|path:&str,bytes:&[u8],prior:Option<&str>|{
   fs::write(&source,bytes).unwrap();
   store.direct_s3_conditional_publish(path,&source,&id(bytes),prior,&Default::default())
@@ -4830,10 +4837,6 @@ fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receip
 #[allow(dead_code)]
 mod s3_direct_read;
 
-#[path="s3_data_pack_scope.rs"]
-pub mod s3_data_pack_scope;
-#[path="direct_s3_pack_split.rs"]
-pub mod direct_s3_pack_split;
 
 #[cfg(test)]
 mod od_gd_destination_tests {
@@ -4842,7 +4845,7 @@ mod od_gd_destination_tests {
     #[test]
     fn google_drive_destination_fingerprint_requires_explicit_folder_and_refuses_direct() {
         let mut cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "google-drive".into(),
             options: BTreeMap::new(),
@@ -4874,7 +4877,7 @@ mod od_gd_destination_tests {
     #[test]
     fn onedrive_destination_fingerprint_requires_drive_id_and_refuses_direct() {
         let mut cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
@@ -4927,7 +4930,7 @@ fn s3_parent_listing_error_is_not_absence()->Result<()>{
   }});
   let _=axum::serve(listener,app).await;
  });
- let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
+ let cfg=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
  let store=cfg.open()?;
  let result=store.stat_dir_or_file("parent/absent");
  assert!(result.is_err(),"unknown parent directory listing became false absence: {result:?}");
@@ -4941,16 +4944,16 @@ fn bound_direct_publish_rejects_replaced_parent_before_staging()->Result<()>{
     let root=d.path().join("remote");let data=d.path().join("source.bin");
     fs::create_dir(&root)?;fs::create_dir(root.join("files"))?;
     fs::write(&data,b"actual source")?;
-    let parent=crate::model::ordinary_directory_full_identity(&root.join("files"))?;
+    let parent=cloudsync_base::model::ordinary_directory_full_identity(&root.join("files"))?;
     fs::rename(root.join("files"),root.join("old-files"))?;
     fs::create_dir(root.join("files"))?;
     fs::write(root.join("files/foreign"),b"foreign")?;
     let store=Store::Local(root.clone());
-    let held=crate::upload_source::StableUploadSource::open(&data)?;
-    let expected=crate::ordinary_file::Identity{size:13,digest:blake3::hash(b"actual source").to_hex().to_string()};
+    let held=cloudsync_base::upload_source::StableUploadSource::open(&data)?;
+    let expected=cloudsync_base::ordinary_file::Identity{size:13,digest:blake3::hash(b"actual source").to_hex().to_string()};
     assert!(store.direct_publish_local_new_bound_parent("files/target",&parent,&held,&expected,&DirectDispatch::default()).is_err());
     assert_eq!(fs::read_dir(root.join("files"))?.count(),1);
-    let actual=crate::model::ordinary_directory_full_identity(&root.join("files"))?;
+    let actual=cloudsync_base::model::ordinary_directory_full_identity(&root.join("files"))?;
     let lease=store.direct_publish_local_new_bound_parent("files/target",&actual,&held,&expected,&DirectDispatch::default())?;
     assert_eq!(lease.baseline_stamp(&expected)?.size,13);
     drop(lease);

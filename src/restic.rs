@@ -1774,6 +1774,110 @@ mod format_proof_tests{
         route(&storage,PASSWORD,false)?.open(&storage,PASSWORD)?;
         assert!(route(&other,PASSWORD,false).is_err());Ok(())
     }
+    /// Requires an independently verified disposable non-admin Windows principal,
+    /// exact developer Desktop with that SID compiled in, paired real cloudsync.exe,
+    /// and the already verified official Restic executable. No product-user CF root.
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires isolated interactive non-admin Windows SID and official Restic oracle"]
+    fn actual_gui_registered_legacy_final_callback()->Result<()>{
+        use std::{process::{Command,Stdio},time::{Duration,Instant}};
+        use protocol_digest::{Digest,Sha256};
+        use std::os::windows::fs::OpenOptionsExt;
+        let desktop=PathBuf::from(std::env::var_os("CLOUDSYNC_OWNED_RESTIC_GUI_DESKTOP").context("explicit developer Desktop path required")?).canonicalize()?;
+        ensure!(desktop.file_name().and_then(|n|n.to_str())==Some("CloudSyncDesktopFirstUseTest.exe")&&desktop.with_file_name("cloudsync.exe").is_file(),"exact paired developer Desktop/CLI required");
+        let oracle=PathBuf::from(std::env::var_os("CLOUDSYNC_OWNED_RESTIC_ORACLE").context("explicit official Restic oracle required")?).canonicalize()?;
+        let mut oracle_file=fs::OpenOptions::new().read(true).share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ).open(&oracle)?;
+        let mut sha=Sha256::new();let mut buffer=vec![0u8;1024*1024];
+        loop{let n=oracle_file.read(&mut buffer)?;if n==0{break}sha.update(&buffer[..n]);}
+        ensure!(oracle_file.metadata()?.len()==40_002_560&&hex::encode(sha.finalize())=="2683eb2b061f11568b9132ac0242f183ba4b3a0ed7630f1186a57e889c82a0e2","unverified Restic oracle");
+        let _held_oracle=oracle_file;
+        const PW:&str="owned-restic-legacy-gui-password";
+        let appdata=PathBuf::from(std::env::var_os("LOCALAPPDATA").context("disposable appdata required")?);
+        let parent=appdata.join("CloudSyncFirstUseScratch");fs::create_dir_all(&parent)?;
+        fn wait_for<T>(child:&mut std::process::Child,timeout:Duration,mut read:impl FnMut()->Option<T>)->Result<T>{
+            let start=Instant::now();loop{if let Some(value)=read(){return Ok(value)}
+                ensure!(child.try_wait()?.is_none(),"developer GUI stopped before required handshake");
+                ensure!(start.elapsed()<timeout,"developer GUI handshake timed out; retain owned scope");
+                std::thread::sleep(Duration::from_millis(100));}
+        }
+        fn row(state:&Path)->Result<(Vec<u8>,String,String)>{
+            let db=rusqlite::Connection::open_with_flags(state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Ok(db.query_row("SELECT owner,owner_b3,family FROM processor_family_binding WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        }
+        fn census(path:&Path)->Result<Vec<(PathBuf,Option<String>)>>{
+            names(path)?.into_iter().map(|p|{let relative=p.strip_prefix(path)?.to_owned();let ty=fs::symlink_metadata(&p)?.file_type();
+                ensure!(ty.is_file()||ty.is_dir(),"unexpected fixture repository entry");
+                Ok((relative,if ty.is_file(){Some(model::digest(&fs::read(&p)?))}else{None}))}).collect()
+        }
+        fn write_new(path:&Path,bytes:&[u8])->Result<()>{let mut f=fs::OpenOptions::new().create_new(true).write(true).open(path)?;f.write_all(bytes)?;f.sync_all()?;Ok(())}
+        for case in ["wrong-password","wrong-id","original"]{
+            // Create ONLY the exact fresh scratch required by the existing C++
+            // gate. The GUI validates its own actual SID, non-admin status,
+            // KnownFolder and empty scratch before emitting a handshake.
+            let requested=format!("dot-first-use-test-restic-legacy-{}",uuid::Uuid::new_v4().simple());
+            let scratch=parent.join(&requested);fs::create_dir(&scratch)?;
+            let mut gui=Command::new(&desktop).args(["--profile",&requested,"--first-use-restic-legacy-final-test"])
+                .env("TEMP",&scratch).env("TMP",&scratch)
+                .env("CLOUDSYNC_UI_TEST_RESULT",scratch.join("result.txt"))
+                .env("CLOUDSYNC_UI_TEST_TRACE",scratch.join("trace.txt"))
+                .env("CLOUDSYNC_OWNED_RESTIC_GUI_CASE",case).stdin(Stdio::null()).spawn()?;
+            let request=wait_for(&mut gui,Duration::from_secs(60),||fs::read(scratch.join("restic-ui-request.json")).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok()))?;
+            let profile=request["profile"].as_str().context("fixture profile")?;
+            ensure!(profile.starts_with("smoke-")&&profile.len()==38&&profile[6..].bytes().all(|b|b.is_ascii_hexdigit()),"unexpected smoke profile");
+            let base=PathBuf::from(request["directory"].as_str().context("fixture directory")?).canonicalize()?;
+            ensure!(base.parent()==Some(scratch.canonicalize()?.as_path())&&base.file_name().and_then(|n|n.to_str())==Some(format!("cloudsync-{profile}").as_str())&&fs::read_dir(&base)?.next().is_none(),"GUI did not supply its own fresh isolated appdata");
+            let root=base.join("legacy-root");let state=base.join("legacy-index");let repository=base.join("legacy-repository");
+            fs::create_dir(&root)?;
+            let init_go=|repo:&Path|->Result<()>{let mut cmd=Command::new(&oracle);cmd.current_dir(&base).env_clear().env("RESTIC_PASSWORD",PW)
+                .env("TEMP",&base).env("TMP",&base).env("USERPROFILE",&base).env("HOME",&base)
+                .arg("--repo").arg(repo).args(["--no-cache","--no-lock","init","--repository-version","2"]);
+                for key in ["SystemRoot","WINDIR","SystemDrive"]{if let Some(v)=std::env::var_os(key){cmd.env(key,v);}}
+                let result=cmd.output()?;ensure!(result.status.success(),"owned Go Restic init failed: {}",String::from_utf8_lossy(&result.stderr));Ok(())};
+            init_go(&repository)?;
+            let cfg=config(&repository)?;let original=prove_standard_format(&cfg,PW)?.repository;
+            // Only the verified fresh child directory is selected; never use the
+            // real account's registry. The legacy rewrite is test-only.
+            let saved=std::env::var_os("LOCALAPPDATA");std::env::set_var("LOCALAPPDATA",&base);
+            let registry=Registry::user();match saved{Some(v)=>std::env::set_var("LOCALAPPDATA",v),None=>std::env::remove_var("LOCALAPPDATA")};let registry=registry?;
+            let w=RegisteredWorkspaceRoute::preflight_in(registry.clone(),profile,&root,&state,&cfg,PW,true,true)?.open(&cfg,PW)?;
+            {let db=crate::index::Index::open(&w.state.join("restic-workspace.db"),&w.root)?;persist_mounted_repository_binding(&db,&original,"owned-legacy-gui",None,None)?;}
+            gate::forget_restic_format(&registry,profile,&w,&cfg)?;drop(w);
+            ensure!(gate::restic_scope_lacks_format(&registry,profile,&root,&state,&cfg)?,"real old format scope unavailable");
+            let registration=base.join("CloudSync").join("Workspaces").join(format!("{profile}.json"));let registration_before=fs::read(&registration)?;
+            let before_row=row(&state)?;
+            if case=="wrong-id"{fs::rename(&repository,base.join("original-kept"))?;init_go(&repository)?;
+                ensure!(prove_standard_format(&cfg,PW)?.repository!=original,"independent repository ID expected");}
+            let config_path=base.join("legacy-storage.json");let bytes=serde_json::to_vec(&serde_json::json!({"backend":"local","processor_family":"restic","options":{"root":repository.to_str().context("fixture repo path")?}}))?;write_new(&config_path,&bytes)?;
+            let before=census(&repository)?;
+            // Actual standalone product proof does not write the GUI config or
+            // repository. Preserve the independent before/after object census.
+            let proof=Command::new(desktop.with_file_name("cloudsync.exe")).env("LOCALAPPDATA",&base).env("RESTIC_PASSWORD",PW)
+                .args(["--processor-family","restic","restic","--storage"]).arg(&config_path).arg("prove-format").output()?;
+            ensure!(proof.status.success()&&(proof.stdout==b"restic_sha256\n"||proof.stdout==b"restic_sha256\r\n"),"actual companion proof failed");
+            assert_eq!(census(&repository)?,before);assert_eq!(fs::read(&registration)?,registration_before);assert_eq!(row(&state)?,before_row);assert_eq!(fs::read(&config_path)?,bytes);
+            write_new(&scratch.join("restic-ui-seeded"),b"seeded\n")?;
+            if case=="original"{
+                wait_for(&mut gui,Duration::from_secs(180),||scratch.join("restic-ui-mounted").is_file().then_some(()))?;
+                ensure!(!gate::restic_scope_lacks_format(&registry,profile,&root,&state,&cfg)?,"GUI did not migrate original registered owner");
+                assert_ne!(row(&state)?,before_row);assert_eq!(fs::read(&registration)?,registration_before);assert_eq!(fs::read(&config_path)?,bytes);
+                let db=rusqlite::Connection::open_with_flags(state.join("restic-workspace.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let saved:String=db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0))?;
+                assert_eq!(serde_json::from_str::<(String,String)>(&saved)?,(original.clone(),"owned-legacy-gui".into()));drop(db);
+                write_new(&scratch.join("restic-ui-detach"),b"detach\n")?;
+            }
+            let start=Instant::now();let status=loop{if let Some(s)=gui.try_wait()?{break s}ensure!(start.elapsed()<Duration::from_secs(180),"GUI did not exit naturally; retain disposable scope");std::thread::sleep(Duration::from_millis(100));};
+            let result=fs::read_to_string(scratch.join("result.txt"))?;
+            ensure!(status.success()&&result.contains(if case=="original"{"PASS: Restic registered final stage=7"}else{"PASS: Restic registered final stage=5"}),"actual GUI {case} failed; retain scratch: {result}");
+            assert_eq!(fs::read(&config_path)?,bytes);
+            if case!="original"{assert_eq!(row(&state)?,before_row);assert_eq!(fs::read(&registration)?,registration_before);assert_eq!(census(&repository)?,before);assert!(gate::restic_scope_lacks_format(&registry,profile,&root,&state,&cfg)?);}
+            // Independent root readback, actual unregister only via the real
+            // positive detach. Preserve all scratch/evidence for QA inspection.
+            crate::cloud::ensure_retirement_unregistered_root(&root)?;
+            println!("RESTIC LEGACY GUI {case} actual result={result} scratch={}",scratch.display());
+        }
+        Ok(())
+    }
     #[test]
     fn legacy_upgrade_rejects_unresolved_evidence_and_missing_local_root()->Result<()>{
         let d=tempfile::tempdir()?;let base=d.path().canonicalize()?;

@@ -291,8 +291,7 @@ pub fn adopt_existing(state_dir:&Path,expected_directory_identity:&str,
 pub fn adopt_existing_scoped(state_dir:&Path,expected_directory_identity:&str,
     scope:Option<&LocalExcludedScope<'_>>,qualify:impl FnOnce(&Connection)->Result<()>)->Result<Connection>{
     ensure!(directory_identity_scoped(state_dir,scope)?==expected_directory_identity,"adoption directory differs");
-    let path=state_dir.join(DATABASE_FILE);let id=checked_main_header(&path,scope)?;
-    let conn=connect(&path,scope)?;check_identity(&conn)?;
+    let path=state_dir.join(DATABASE_FILE);let (conn,id)=connect_main(&path,scope)?;
     qualify(&conn)?;
     ensure!(checked_open_scoped(&path,false,scope)?.1==id&&directory_identity_scoped(state_dir,scope)?==expected_directory_identity,
         "adoption owner changed");
@@ -337,6 +336,15 @@ fn connect(path: &Path,scope:Option<&LocalExcludedScope<'_>>) -> Result<Connecti
     conn.pragma_update(None,"trusted_schema",false)?;
     conn.pragma_update(None,"synchronous","FULL")?;
     Ok(conn)
+}
+/// Open the published main for writing, and return it with its physical identity.
+fn connect_main(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<(Connection,String)>{
+    // check_identity reads the database, which maps -shm for writing.
+    #[cfg(unix)] let _gate=unix_ro_vfs::opening_for_writing()?;
+    let id=checked_main_header(path,scope)?;
+    let conn=connect(path,scope)?;
+    check_identity(&conn)?;
+    Ok((conn,id))
 }
 fn check_identity(conn: &Connection) -> Result<()> {
     let id: i64=conn.pragma_query_value(None,"application_id",|r|r.get(0))?;
@@ -497,9 +505,7 @@ fn open_mode(state_dir:&Path, allow_create:bool,scope:Option<&LocalExcludedScope
         }
     }
     ensure!(authority_witness_present_scoped(state_dir,scope)?,"existing state main lacks authority witness; qualified adoption required");
-    let main_id=checked_main_header(&path,scope)?;
-    let conn=connect(&path,scope)?;
-    check_identity(&conn)?;
+    let (conn,main_id)=connect_main(&path,scope)?;
     ensure!(checked_open_scoped(&path,false,scope)?.1==main_id,"main replaced during open");
     let mode:String=conn.query_row("PRAGMA journal_mode",[],|r|r.get(0))?;
     ensure!(mode.eq_ignore_ascii_case("wal"),"workspace state durable WAL unavailable");

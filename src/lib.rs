@@ -27,7 +27,7 @@ mod remote_history_logical_identity;
 mod remote_delete_delay;
 pub(crate) mod remote_history_transport;
 pub(crate) mod remote_recycle_transport;
-pub(crate) mod storage_management_advertisement;
+pub(crate) use cloudsync_store::storage_management_advertisement;
 pub(crate) use cloudsync_base::rename;
 pub mod storage;
 pub mod update;
@@ -121,10 +121,10 @@ mod key_backup;
 
 pub mod range_tree;
 
-pub mod remote_store;
+#[path="remote_store_direct.rs"] pub mod remote_store;
 pub(crate) use cloudsync_base::storage_config;
 pub use cloudsync_base::db_recovery;
-mod ssh_io;
+pub(crate) use cloudsync_store::ssh_io;
 pub use cloudsync_drives::onedrive;
 pub use cloudsync_drives::google_drive;
 pub mod direct;
@@ -159,13 +159,11 @@ pub(crate) mod managed_tree_executor;
 #[cfg(test)] mod managed_authority_http;
 #[cfg(test)] mod history_metadata_codec;
 
-#[cfg(windows)]
-pub(crate) mod sftp_native;
+#[cfg(windows)] pub(crate) use cloudsync_store::sftp_native;
 pub(crate) use cloudsync_base::trust_binding;
 
 // Reverse sync has no default dispatcher. Native moves remain fixture-only.
-#[allow(dead_code)]
-mod direct_reverse_plan;
+pub(crate) use cloudsync_store::direct_reverse_plan;
 #[allow(dead_code)]
 mod direct_reverse_pull;
 #[allow(dead_code)]

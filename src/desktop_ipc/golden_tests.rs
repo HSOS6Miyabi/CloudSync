@@ -124,10 +124,33 @@ fn responses_match_the_golden_frames() {
         relative: "报告.txt".into(), excluded: false, repository_path: "报告.txt".into(),
     };
     assert_eq!(frame(OP_SHELL_LOOKUP, encode_shell_selection(&selection).unwrap()), golden("response-shell-lookup"));
-    let wire = decode_shell_selection(&response("response-shell-lookup", OP_SHELL_LOOKUP)).unwrap();
+    let payload = response("response-shell-lookup", OP_SHELL_LOOKUP);
+    let wire = decode_shell_selection(&payload).unwrap();
+    assert_eq!(wire.processor_family, crate::processor_family::ProcessorFamily::CloudSync);
+    let legacy = &payload[..payload.len() - (4 + "cloudsync".len())];
+    assert!(decode_shell_selection(legacy).is_err());
+    let mut unknown = payload.clone();
+    unknown[legacy.len() + 4..].copy_from_slice(b"undefined");
+    assert!(decode_shell_selection(&unknown).is_err());
+    let mut mismatch = legacy.to_vec();
+    mismatch.extend_from_slice(&6u32.to_le_bytes());
+    mismatch.extend_from_slice(b"restic");
+    assert!(decode_shell_selection(&mismatch).is_err());
+    let mut trailing = payload.clone(); trailing.push(0);
+    assert!(decode_shell_selection(&trailing).is_err());
     assert_eq!((wire.root.as_str(), wire.state.as_str(), wire.cloud, wire.root_id.as_str(), wire.state_id.as_str()),
         ("D:\\同步", "C:\\state", true, "root-id", "state-id"));
     assert_eq!((wire.relative.as_str(), wire.excluded, wire.repository_path.as_str()), ("报告.txt", false, "报告.txt"));
+    let mut restic = selection;
+    restic.workspace.mode = "restic".into();
+    restic.workspace.cloud = false;
+    restic.workspace.processor_family = crate::processor_family::ProcessorFamily::Restic;
+    assert_eq!(frame(OP_SHELL_LOOKUP, encode_shell_selection(&restic).unwrap()), golden("response-shell-lookup-restic"));
+    let wire = decode_shell_selection(&response("response-shell-lookup-restic", OP_SHELL_LOOKUP)).unwrap();
+    assert_eq!(wire.processor_family, crate::processor_family::ProcessorFamily::Restic);
+    assert_eq!((wire.mode.as_str(), wire.cloud), ("restic", false));
+    restic.workspace.mode = "native".into();
+    assert!(encode_shell_selection(&restic).is_err());
 
     for (name, status, message) in [
         ("response-error", STATUS_ERROR, "云端不可用"),

@@ -11,6 +11,8 @@ const MODULE:&str="remote_history";
 pub(crate) use group::{ArmedHistoryGroupMember,ArmedHistoryReactivationMember,ArmedHistoryReactivationPublish,GroupHistoryAuthority};
 #[path="remote_trash_authority.rs"] mod trash;
 #[path="remote_history_flow.rs"] pub(crate) mod flow;
+#[cfg(windows)]
+#[path="remote_history_detached_read.rs"] pub(crate) mod detached_read;
 #[path="remote_history_new_publication.rs"] pub(crate) mod new_publication;
 #[path="remote_history_restore_projection.rs"] pub(crate) mod restore_projection;
 #[path="remote_history_local_native.rs"] pub(crate) mod local_native;
@@ -135,6 +137,16 @@ impl<'a> HistoryReadView<'a>{
   ensure!(saved.as_deref()==Some(directory_id),"history directory not owned or identity changed");Ok(())
  }
  pub(crate) fn archive_metadata_census(&self,proof:&ScopeProof)->Result<(u64,Vec<ArchivedVersion>)>{
+  let mut versions=Vec::new();
+  let sequence=self.archive_metadata_visit(proof,||false,|version|{versions.push(version);Ok(())})?;
+  Ok((sequence,versions))
+ }
+ /// Shared exact metadata cursor. The detached read consumer can compare
+ /// the second qualified snapshot one row at a time, rather than retaining
+ /// a second entire inventory. Existing synchronous callers keep one Vec.
+ fn archive_metadata_visit(&self,proof:&ScopeProof,cancelled:impl Fn()->bool,
+  mut visit:impl FnMut(ArchivedVersion)->Result<()>)->Result<u64>{
+  ensure!(!cancelled(),"history metadata observation cancelled");
   self.require_owned_root(proof)?;
   let scope=hex(self.scope);
   let tx=self.conn;
@@ -152,13 +164,14 @@ impl<'a> HistoryReadView<'a>{
     +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND restore_state=2)
     +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND purge_state=2)
     +(SELECT count(*) FROM remote_history_reactivation_member WHERE scope=?1 AND state=2)",params![scope],|r|r.get(0))?;
-  let versions={
-   let mut stmt=tx.prepare("SELECT a.raw,a.b3 FROM remote_history_archive a WHERE a.scope=?1 AND a.purged=0 AND NOT EXISTS(SELECT 1 FROM remote_history_group_member m JOIN remote_history_recycle_group g ON m.scope=g.scope AND m.op=g.op WHERE m.scope=a.scope AND m.archive_guard=a.archive_guard AND g.phase=1) ORDER BY a.logical_guard,a.unix_ms")?;
-   let rows=stmt.query_map(params![scope],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?)))?;
-   let mut versions=Vec::new();for row in rows{let(raw,b3)=row?;versions.push(decode::<ArchivedVersion>(&raw,&b3)?);}
-   versions
-  };
-  Ok((sequence,versions))
+  let mut stmt=tx.prepare("SELECT a.raw,a.b3 FROM remote_history_archive a WHERE a.scope=?1 AND a.purged=0 AND NOT EXISTS(SELECT 1 FROM remote_history_group_member m JOIN remote_history_recycle_group g ON m.scope=g.scope AND m.op=g.op WHERE m.scope=a.scope AND m.archive_guard=a.archive_guard AND g.phase=1) ORDER BY a.logical_guard,a.unix_ms")?;
+  let rows=stmt.query_map(params![scope],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?)))?;
+  for row in rows{
+   ensure!(!cancelled(),"history metadata observation cancelled");
+   let(raw,b3)=row?;visit(decode::<ArchivedVersion>(&raw,&b3)?)?;
+  }
+  ensure!(!cancelled(),"history metadata observation cancelled");
+  Ok(sequence)
  }
 }
 impl HistoryJournal{
@@ -373,7 +386,11 @@ impl HistoryJournal{
   trash::ensure_trash_schema(&mut conn)?;
   flow::ensure_workflow_schema(&mut conn)?;
   cloudsync_workspace_state::ensure_schema(&mut conn,"remote_history_logical_index",1,|tx|{tx.execute_batch("CREATE INDEX remote_history_logical_order ON remote_history_archive(scope,logical_guard,unix_ms);")?;Ok(())})?;
-  Ok(Self{conn,scope,owner})
+  let mut journal=Self{conn,scope,owner};
+  // Recovery is local metadata settlement of verified, previously positive
+  // provider receipts only. No remote request or new operation authority.
+  recycle_flow::positive_recovery::recover_after_open(&mut journal)?;
+  Ok(journal)
  }
  pub(crate) fn reserve_root(&mut self,root_id:&str,marker_nonce:&str)->Result<()>{
   ensure!(identity(root_id)&&op_id(marker_nonce),"history fresh root reservation invalid");

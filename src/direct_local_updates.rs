@@ -162,15 +162,24 @@ impl Direct {
         let stage_path = target.with_file_name(format!(".cloudsync-upload-{id}"));
         let mut stage = sec::open_move_locked(&stage_path, true)?;
         let prepared = (|| -> Result<String> {
-            source.rewind()?;
-            let copied = crate::ordinary_file::copy_checked(source, &mut stage, desired.size)?;
+            // The first held-side observation already supplied desired B3.
+            // Consume the same source into this sole future destination inode,
+            // then trust the independent synchronized stage readback, not a
+            // second digest of the same source stream. Keep all authority and
+            // post-rename content checks; no additional sharing lock or spool.
+            let source_id=direct_local_file_id(source)?;
+            let old_id=direct_local_file_id(old)?;
+            let stage_id=direct_local_file_id(&stage)?;
+            let source_modified=source.metadata()?.modified()?;
+            ensure!(source_id!=old_id&&source_id!=stage_id&&old_id!=stage_id,
+                "Direct Local update objects are not distinct");
+            let expected=crate::ordinary_file::Identity{size:desired.size,digest:desired.hash.clone()};
+            let verified=crate::ordinary_file::copy_to_verified_held_candidate(source,&mut stage,&expected)
+                .context("Direct Local source or stage changed")?;
             ensure!(
-                copied.digest == desired.hash && copied.size == desired.size,
-                "Direct Local source changed"
-            );
-            stage.sync_all()?;
-            ensure!(
-                content(&mut stage)?.same(&desired) && content(old)?.same(base),
+                verified==expected && content(old)?.same(base)
+                    && direct_local_file_id(source)?==source_id && source.metadata()?.modified()?==source_modified
+                    && direct_local_file_id(old)?==old_id && direct_local_file_id(&stage)?==stage_id,
                 "Direct Local prepublication drift"
             );
             self.w.verify()?;
@@ -181,8 +190,8 @@ impl Direct {
             );
             let receipt = serde_json::to_string(&serde_json::json!({
                 "id":id,"path":p,"upload":upload,"epoch":self.db.epoch()?,
-                "source_id":direct_local_file_id(source)?,"old_id":direct_local_file_id(old)?,
-                "stage_id":direct_local_file_id(&stage)?,"old":base,"new":desired
+                "source_id":source_id,"old_id":old_id,
+                "stage_id":stage_id,"old":base,"new":desired
             }))?;
             Ok(receipt)
         })();

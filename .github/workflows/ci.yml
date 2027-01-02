@@ -183,7 +183,8 @@ jobs:
     # repeats no work: the unit tests, the other tests, and the WPS fixture builds.
     # Windows has its unit tests in library, which several jobs share. The about 90
     # programs of integration need 700 MB and only one job, so they stay where they
-    # are built. macOS has one WPS test and runs it in integration.
+    # are built. macOS has one WPS test and runs it in integration. native has two slow
+    # tests of x64 Windows that need little of the workspace.
     # Every leg finishes, because the next push is compared with what was tested.
     strategy:
       fail-fast: false
@@ -216,7 +217,12 @@ jobs:
           switch ('${{ matrix.part }}') {
             lib { cargo test --locked --workspace --lib --no-run }
             integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
-            wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --test native_archive_cache --no-run }
+            wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --no-run }
+            native {
+              cargo test --locked --workspace --test native_archive_cache --no-run
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers --no-run
+            }
           }
       - name: Wait for the OpenSSH server
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && env.OPENSSH_INSTALL }}
@@ -227,7 +233,7 @@ jobs:
       # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
       # here run one by one below, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && (matrix.part == 'lib' || matrix.part == 'integration') }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
       - name: Run the scale tests at a small size
@@ -274,7 +280,7 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.arch == 'X64' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-hold
-      # Four of these need the client system, which only the ARM64 image has.
+      # Five of these need the client system, which only the ARM64 image has.
       - name: Verify WPS files on demand
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' }}
         shell: pwsh
@@ -286,10 +292,8 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-large
-      # Not a WPS test. It compiles the native sources several times, which takes more
-      # than a minute, and integration is the longest part without it.
       - name: Reuse compiled native archives only for the same inputs
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'native' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite native-archives
       # Only the Windows 11 desktop image on ARM64 can prove Explorer registration.
@@ -330,9 +334,8 @@ jobs:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
           CLOUDSYNC_USN_ACCESS: limited
       - name: Test the Windows file backend with the ARM64 coroutines
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        run: |
-          cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'native' }}
+        run: cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers
       - name: Verify native Windows 11 Explorer menu and availability status
         id: explorer
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'ARM64' && needs.tracked-sources.outputs.full == 'true' }}

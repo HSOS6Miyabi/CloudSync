@@ -55,7 +55,7 @@ class Scope(unittest.TestCase):
     def test_core_parts_by_system(self):
         scope = select(None, lambda name: "", True)
         parts = {system: [leg["part"] for leg in scope["core"] if leg["os"] == system] for system in ALL}
-        self.assertEqual(parts, {"ubuntu-latest": ["lib", "integration", "wps"], "windows-latest": ["integration", "wps"],
+        self.assertEqual(parts, {"ubuntu-latest": ["lib", "integration", "wps"], "windows-latest": ["integration", "wps", "native"],
                                  "windows-11-arm": ["integration", "wps"], "macos-latest": ["lib", "integration"]})
         legs = [(leg["os"], leg["part"]) for leg in scope["library"] + scope["library_arm64"]]
         self.assertEqual(legs, [("windows-latest", part) for part in ("lib", "managed", "sync", "extra", "large-file", "large-file-rclone")]

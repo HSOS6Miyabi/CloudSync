@@ -171,10 +171,14 @@ fn advance(db:&mut Connection,r:&mut Record,phase:&str,stage:Option<Fact>,direct
     tx.commit()?;verify_record(db,&next)?;*r=next;Ok(())
 }
 
+// Retain the old writer only to construct legacy-journal recovery fixtures.
+// Production replacements use the common native owned-stage journal.
+#[cfg(test)]
 pub(super) struct Published{
     r:Record,names:Names,parents:HeldDirs,private_dir:HeldDirs,
     old:ExclusiveStage,stage:ExclusiveStage,
 }
+#[cfg(test)]
 impl Published{
     fn check(&mut self,w:&Workspace,authority:&impl Fn()->Result<()>)->Result<()>{
         w.verify()?;authority()?;self.parents.verify()?;self.private_dir.verify()?;
@@ -223,10 +227,10 @@ impl Published{
     }
 }
 
-/// Real same-volume ordinary Windows replacement. The test hook is absent
-/// from production call sites; a synthetic late creator runs after old has
-/// moved and the destination absence was observed, immediately before the
-/// kernel no-replace publication.
+/// Legacy same-volume replacement fixture used only to exercise recovery
+/// of existing old journal rows. No production writer or fallback may
+/// create another payload inode through this path.
+#[cfg(test)]
 pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,Baseline>,path:&str,expected:&Entry,
     download:tempfile::NamedTempFile,hash:&str,size:u64,remote:RemoteRevision,authority:&impl Fn()->Result<()>,
     before_publish:impl FnOnce(&Path)->Result<()>)->Result<Published>{

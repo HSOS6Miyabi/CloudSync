@@ -62,6 +62,10 @@ Handle open(const wchar_t* p,DWORD access,DWORD share){
     return Handle(CreateFileW(p,access,share,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
 }
 constexpr DWORD sharing=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE;
+// For changing the label or state of a file, not for reading it. On Windows 11
+// build 26300 any open with read access downloads an online-only file completely,
+// even if nothing is read. Other versions of Windows are not measured.
+constexpr DWORD relabel=GENERIC_WRITE|FILE_READ_ATTRIBUTES;
 struct UsnVolume{
     HANDLE value=INVALID_HANDLE_VALUE;
     DWORD control=FSCTL_READ_USN_JOURNAL;
@@ -1075,7 +1079,7 @@ int32_t cs_cache_async(const wchar_t* path,const uint8_t* identity,uint32_t len,
     try {
         auto job=std::make_unique<CacheRequest>();
         job->path=path;job->user=user;job->complete=complete;job->release=release;
-        job->file=Handle(CreateFileW(path,release?GENERIC_READ|GENERIC_WRITE:FILE_READ_ATTRIBUTES,
+        job->file=Handle(CreateFileW(path,release?relabel:FILE_READ_ATTRIBUTES,
             release?0:sharing,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OVERLAPPED,nullptr));
         if(!job->file)return HRESULT_FROM_WIN32(GetLastError());
         if(!placeholder(job->file))return S_FALSE;
@@ -1462,7 +1466,7 @@ int32_t cs_provider_explorer_health(void* ptr,int32_t force,int32_t* outcome_out
 }
 int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* identity,uint32_t len,uint64_t size){
     ShellRefresh refresh(path);
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    auto h=open(path,relabel,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     if(!placeholder(h))return S_FALSE;
     std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
     BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
@@ -1800,7 +1804,7 @@ int32_t cs_create(const wchar_t* dir,const wchar_t* name,int64_t size,const uint
 }
 int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const uint8_t* id,uint32_t len,int64_t size,int remove){
     ShellRefresh refresh(path);
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE|DELETE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    auto h=open(path,relabel|DELETE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     if(!placeholder(h))return S_FALSE;
     std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* i=nullptr;auto hr=info(h,buf,i);if(FAILED(hr))return hr;
     if(i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC)return S_FALSE;

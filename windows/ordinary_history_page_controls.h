@@ -124,6 +124,11 @@ struct View:std::enable_shared_from_this<View>{
     }
     void dispatch(Query q){
         if(!available()||outerBusy||(busy&&!q.refresh)||!requestPage||!valid_query(q))return;
+        if(scope.browseWorkspaceGeneration&&q.kind==Kind::List){
+            // Keep pagination/filtering on the same epoch. A fresh load or
+            // explicit refresh obtains a new monotonic UI epoch.
+            q.snapshotEpoch=q.refresh||!highestSnapshotEpoch?browse_observe_ui::next_epoch(highestSnapshotEpoch):highestSnapshotEpoch;
+        }
         // Cancel any superseded in-flight request before issuing the new generation.
         activeToken.cancel();
         activeToken=CancelToken{};
@@ -140,7 +145,7 @@ struct View:std::enable_shared_from_this<View>{
     void finish(uint64_t attempt,std::optional<Page> result){
         if(closed||attempt!=serial||!busy||activeToken.is_cancelled())return;
         // Never overwrite UI with an older-epoch snapshot after a newer epoch was observed.
-        if(result&&!epoch_accepted(result->snapshotEpoch,highestSnapshotEpoch))return;
+        if(result&&!epoch_accepted(result->snapshotEpoch,highestSnapshotEpoch))result.reset();
         busy=false;clear_rows();
         if(!result){
             scope={};current={};status.Text(hstring(zh?L"普通历史清单已失效或未核验，数量未知；请刷新历史能力。":

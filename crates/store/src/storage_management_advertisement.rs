@@ -3,19 +3,6 @@
 use crate::remote_store::Store;
 use cloudsync_base::remote_history::{HistoryTransportAdvertisement,NativeHistoryProtocol,PermanentDeleteAvailability,ProviderHistory};
 impl Store {
- /// Metadata-only provider observation for an explicit qualification request.
- /// None means no adapter, never confirmed absence; no qualification is minted.
- #[inline]
- pub(crate) fn observe_management_existing_object(&self,path:&str)->anyhow::Result<Option<cloudsync_base::storage_object_metadata::UnqualifiedStoredObjectObservation>>{
-  match self{
-   Self::OneDrive(drive)=>drive.store_observe_existing_object(path).map(|v|Some(v.into())),
-   Self::GoogleDrive(drive)=>drive.store_observe_existing_object(path).map(|v|Some(v.into())),
-   #[cfg(windows)] Self::Local(root)=>crate::remote_history_transport::local::observe_local_management_existing_object(root,path,None).map(|v|Some(v.into())),
-   Self::Remote{op,runtime,..} if op.info().scheme()=="s3"=>
-     cloudsync_transfer_io::wait_on(runtime,observe_s3_key_metadata(op,path,None)).map(|v|Some(v.into())),
-   _=>Ok(None),
-  }
- }
  /// Explicit conditional HEAD only; no body, qualification, probe lock, or
  /// mutation. A matching returned observation is not a provider CAS guarantee.
  #[inline]
@@ -24,7 +11,7 @@ impl Store {
   cloudsync_transfer_io::wait_on(runtime,observe_s3_key_metadata(op,&expected.relative_key,Some(expected)))
  }
  #[inline]
- pub(crate) fn history_transport_advertisement(&self)->HistoryTransportAdvertisement{
+ pub fn history_transport_advertisement(&self)->HistoryTransportAdvertisement{
   match self{
    Self::OneDrive(drive)=>drive.history_transport_advertisement(),
    Self::GoogleDrive(drive)=>drive.history_transport_advertisement(),
@@ -46,7 +33,7 @@ impl Store {
 use cloudsync_base::remote_recycle::{RecycleAdvertisement,RecycleOperations,NativeRecyclePresence,RecycleOpEvidence};
 impl Store{
  #[inline]
- pub(crate) fn recycle_advertisement(&self)->RecycleAdvertisement{
+ pub fn recycle_advertisement(&self)->RecycleAdvertisement{
   use NativeRecyclePresence::{Absent,Unknown};
   match self{
    Self::OneDrive(drive)=>drive.recycle_advertisement(),
@@ -64,7 +51,7 @@ impl Store{
 // x-amz-version-id in Metadata::version(). It neither reads nor lists objects.
 // Do not call supports_direct_s3_conditional_publish: that path can write a
 // synthetic probe, which is not authorized by this observational request.
-async fn observe_s3_key_metadata(op:&opendal::Operator,path:&str,
+#[doc(hidden)] pub async fn observe_s3_key_metadata(op:&opendal::Operator,path:&str,
  expected:Option<&cloudsync_base::storage_object_metadata::UnqualifiedKeyObjectMetadata>)
  ->anyhow::Result<cloudsync_base::storage_object_metadata::UnqualifiedKeyObjectMetadata>{
  use anyhow::{ensure,Context};
