@@ -4741,6 +4741,39 @@ fn a_refused_folder_rename_or_move_holds_back_only_that_folder() {
     }
 }
 
+/// The same for a single file.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn a_refused_file_rename_or_move_holds_back_only_that_file() {
+    for (refused, new) in [("rename", "folder/new.txt"), ("move", "target/a.txt"), ("rename", "target/new.txt"), ("move", "target/new.txt")] {
+        let case = format!("{refused} refused on the way to {new}");
+        let (h, mut sync) = synced_folder(false);
+        let file = h.server.child(h.server.child(ROOT_ID, "folder").unwrap().id, "a.txt").unwrap().id;
+        let commits = h.server.commits().len();
+        state_lock(&h.server.state).namespace_refusals.insert(refused, (403, "permissionDenied"));
+        fs::rename(h.root.join("Root/folder/a.txt"), h.root.join("Root").join(new)).unwrap();
+        h.write_local("Root/target/other.txt", b"has nothing to do with it");
+        let mut seen = None;
+        for pass in 0..3 {
+            if pass == 2 { drop(sync); sync = h.open_upload(); }
+            let error = format!("{:#}", sync.sync(false).expect_err("the cloud refused it"));
+            assert!(error.contains("WPS file Root/folder/") && error.contains("permissionDenied (HTTP 403)"), "{case}: {error}");
+            assert_eq!(h.server.commits().len() - commits, 1, "{case}: only the other file is uploaded");
+            let now = both_trees(&h);
+            assert!(now.0.contains(&new.to_owned()), "{case}: {now:?}");
+            assert_eq!(*seen.get_or_insert(now.clone()), now, "{case}: pass {pass} changed something again");
+        }
+        state_lock(&h.server.state).namespace_refusals.clear();
+        sync_ok(&h, &mut sync);
+        sync_ok(&h, &mut sync);
+        let (here, there) = both_trees(&h);
+        assert!(here == there && here.contains(&new.to_owned()) && !here.contains(&"folder/a.txt".to_owned()), "{case}: {here:?} {there:?}");
+        assert_eq!(h.server.node(file).unwrap().name, new.rsplit('/').next().unwrap(), "{case}");
+        assert!(h.server.delete_requests().is_empty(), "{case}");
+        assert_eq!((h.server.commits().len() - commits, h.server.blob_downloads().len()), (1, 0), "{case}");
+    }
+}
+
 /// The program ends after the folder was moved and before its state was saved.
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]

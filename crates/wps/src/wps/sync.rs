@@ -4413,9 +4413,10 @@ impl WpsSync {
         local: &mut BTreeMap<String, Entry>,
         remote: &mut BTreeMap<String, RemoteNode>,
         recycle:&mut LocalRecycleShield,
-        held:&BTreeSet<String>,
-        review_absences:bool,
-    ) -> Result<()> {
+        report:&mut PassReport,
+    ) -> Result<Option<anyhow::Error>> {
+        let review_absences=report.ask_missing;
+        let mut waiting=None;
         let root_display: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
         let parent_ready_local = |parent: &str, local: &BTreeMap<String, Entry>| {
             parent.is_empty() || root_display.iter().any(|r| r == parent) || local.get(parent).is_some_and(|e| e.kind == "dir")
@@ -4454,7 +4455,7 @@ impl WpsSync {
             };
             let Some(local_old) = local.get(old).cloned() else { continue };
             if local_old.kind != "file" || local.contains_key(&new_path)
-                || scan_hold_intersects(held, old) || scan_hold_intersects(held, &new_path) {
+                || scan_hold_intersects(&report.scan_deferred_paths, old) || scan_hold_intersects(&report.scan_deferred_paths, &new_path) {
                 continue;
             }
             if recycle.target(old,base.group_id,base.parent_id,&base.remote_name,base.remote_id)||
@@ -4560,7 +4561,7 @@ impl WpsSync {
             }
             let old = old_paths[0].clone();
             let new_path = candidates[0].clone();
-            if scan_hold_intersects(held, &old) || scan_hold_intersects(held, &new_path) { continue; }
+            if scan_hold_intersects(&report.scan_deferred_paths, &old) || scan_hold_intersects(&report.scan_deferred_paths, &new_path) { continue; }
             let Some(base) = self.baseline.get(&old).cloned() else { continue };
             let Some(entry) = local.get(&new_path).cloned() else { continue };
             if review_absences && (base.local_file_key.is_empty() || base.local_file_key != entry.file_key) {
@@ -4629,16 +4630,43 @@ impl WpsSync {
                 #[cfg(not(feature="owned-wps-loopback-fixture"))]
                 remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,false)?;
             }
-            if renamed {
-                self.client.rename_node_once(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
-                if moved {
-                    let intermediate=self.confirm_rename_move(base.remote_id,new_segment,base.parent_id,base.group_id)?;
-                    let observed=RemoteNode::from_file(old.clone(),&intermediate,base.parent_id,false);
-                    ensure!(rename_content_unchanged(&base,&observed),"WPS rename intermediate content unproved; move held");
+            // Where a refused second request has left the file in the cloud.
+            let mut reached=None;
+            let mut submit=||->Result<()>{
+                if renamed {
+                    self.client.rename_node_once(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
+                    if moved {
+                        let intermediate=self.confirm_rename_move(base.remote_id,new_segment,base.parent_id,base.group_id)?;
+                        let observed=RemoteNode::from_file(old.clone(),&intermediate,base.parent_id,false);
+                        ensure!(rename_content_unchanged(&base,&observed),"WPS rename intermediate content unproved; move held");
+                        reached=Some(observed);
+                    }
                 }
-            }
-            if moved {
-                self.client.move_node_once(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
+                if moved {
+                    self.client.move_node_once(base.group_id, base.remote_id, target_group, target_parent).with_context(|| format!("move WPS file {old} -> {new_path}"))?;
+                }
+                Ok(())
+            };
+            if let Err(error)=submit() {
+                // Never sent or refused is a known result. Only this file waits,
+                // and the next pass looks at the cloud before it asks again.
+                if !wps365_sdk::client::is_namespace_unchanged_error(&error){return Err(error);}
+                let renamed_only=format!("{}/{}",split_parent(&old).0,split_parent(&new_path).1);
+                match reached.filter(|_|!self.baseline.contains_key(&renamed_only)) {
+                    Some(node)=>{
+                        let (updated,_)=rebind_rename_baseline(&base,&node,&entry)?;
+                        #[cfg(feature="owned-wps-loopback-fixture")]
+                        remote_namespace::settle(&mut self.db,&old,&renamed_only,&updated,false)?;
+                        #[cfg(not(feature="owned-wps-loopback-fixture"))]
+                        remote_namespace::settle(&mut self.db,&old,&renamed_only,&updated)?;
+                        self.baseline.remove(&old);
+                        self.baseline.insert(renamed_only.clone(),updated);
+                    }
+                    None=>remote_namespace::clear(&self.db)?,
+                }
+                for path in [&old,&new_path,&renamed_only]{report.hold(path);}
+                waiting.get_or_insert(error);
+                continue;
             }
             if renamed || moved {
                 let metadata = self.confirm_rename_move(base.remote_id, &new_segment, target_parent, target_group)?;
@@ -4678,7 +4706,7 @@ impl WpsSync {
                 }
             }
         }
-        Ok(())
+        Ok(waiting)
     }
 
     /// Rename/move API calls may be eventually consistent. Require metadata to
@@ -7804,7 +7832,8 @@ impl WpsSync {
                     in_use=self.reconcile_folder_moves(&mut local,&mut remote,report).context("reconcile WPS folder moves")?;
                 }
                 observed.retain(|path|!scan_hold_intersects(&report.scan_deferred_paths,path));
-                self.reconcile_file_renames(&mut local,&mut remote,&mut recycle,&report.scan_deferred_paths,report.ask_missing).context("reconcile WPS renames")?;
+                let waiting=self.reconcile_file_renames(&mut local,&mut remote,&mut recycle,report).context("reconcile WPS renames")?;
+                in_use=in_use.or(waiting);
             }
             failure
         }else{None};
