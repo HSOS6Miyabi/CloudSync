@@ -112,6 +112,7 @@ tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util.workspace = true
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+webpki-roots = "0.26"
 uuid.workspace = true
 walkdir.workspace = true
 zstd.workspace = true

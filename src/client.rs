@@ -111,6 +111,7 @@ use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},path::{Pat
 #[allow(dead_code)]
 #[path="client_native_progress.rs"] mod client_native_progress;
 #[path="client_transfers.rs"] mod client_transfers;
+#[path="native_websocket_security.rs"] mod native_websocket_security;
 #[cfg(windows)]
 #[path="client_conflict_repin.rs"] mod conflict_repin;
 
@@ -1904,17 +1905,12 @@ impl Client{
             Some(EventTask(cloudsync_transfer_io::runtime()?.spawn(async move {
                 use futures_util::{StreamExt, TryStreamExt};
                 use tokio::io::AsyncBufReadExt;
-                use tokio_tungstenite::tungstenite::client::IntoClientRequest;
                 let http=reqwest12_builder(security).connect_timeout(Duration::from_secs(10)).build();
                 loop {
                     if events.is_closed() { break; }
                     if mode=="websocket"{
-                        let url=if let Some(x)=endpoint.strip_prefix("https://"){format!("wss://{x}/v1/ws")}else{format!("ws://{}/v1/ws",endpoint.trim_start_matches("http://"))};
-                        if let Ok(mut req)=url.into_client_request(){
-                            if let Ok(value)=format!("Bearer {token}").parse(){req.headers_mut().insert("authorization",value);}
-                            if let Ok((mut socket,_))=tokio_tungstenite::connect_async(req).await{
-                                while let Some(Ok(msg))=socket.next().await{if msg.is_text(){let _=events.try_send(());}}
-                            }
+                        if let Ok(mut socket)=native_websocket_security::connect(&endpoint,&token,security).await{
+                            while let Some(Ok(msg))=socket.next().await{if msg.is_text(){let _=events.try_send(());}}
                         }
                     } else if let Ok(h)=&http {
                         if let Ok(request)=h.get(format!("{endpoint}/v1/events")).bearer_auth(&token).build(){
