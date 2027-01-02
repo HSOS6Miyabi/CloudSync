@@ -188,6 +188,7 @@ impl StableUploadSource{
     pub fn len(&self)->u64{self.source.len()}
     pub fn is_empty(&self)->bool{self.source.is_empty()}
     pub fn legacy_file_key(&self)->&str{self.source.legacy_file_key()}
+    #[inline] pub fn cached_ordinary_native_id(&self)->Option<String>{self.source.cached_ordinary_native_id()}
     pub fn modified_ns(&self)->u64{self.source.modified_ns()}
     pub fn open_reader(&self)->Result<File>{self.publish_busy(self.source.open_reader())}
     pub fn verify_unchanged(&self)->Result<()>{self.publish_busy(self.source.verify_unchanged())}

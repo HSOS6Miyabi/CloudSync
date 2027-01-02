@@ -118,12 +118,16 @@ struct Identity {
 /// transport representation. It is a handle fact, not path authorization:
 /// callers must themselves prove no-follow opening, owned path and policy.
 pub fn full_file_identity_handle(file:&File)->Result<String>{
-    use std::fmt::Write as _;
     let id=identity(file,false)?;
     if id.links!=1{return Err(UploadSourceError::Changed)}
+    Ok(format_native_identity(&id))
+}
+
+fn format_native_identity(id:&Identity)->String{
+    use std::fmt::Write as _;
     let mut out=format!("{:016x}:",id.volume);
     for byte in id.object{write!(&mut out,"{byte:02x}").expect("write to String");}
-    Ok(out)
+    out
 }
 
 /// Explicit extension for a caller that owns the provider-specific scope.
@@ -228,6 +232,16 @@ impl StableSource{
     /// The same legacy key representation as model::file_key/cloud::file_id.
     /// This value came from the admitted handle, not a second path lookup.
     pub fn legacy_file_key(&self)->&str { &self.legacy_file_key }
+    /// Optional native ordinary identity already obtained during admission.
+    /// This is a cached handle fact, not proof that the path remains current.
+    /// Callers may record it ONLY alongside the actual successful content
+    /// and generation fence; no syscall, second reader or payload hash.
+    #[inline]
+    pub fn cached_ordinary_native_id(&self)->Option<String>{
+        let id=&self.identity;
+        (self.scope.is_none()&&!self.caller_path&&id.links==1&&id.cloud_tag==0&&id.volume!=0&&id.object!=[0;16])
+            .then(||format_native_identity(id))
+    }
     /// Same nanoseconds-since-Unix-epoch representation as model::Entry.
     pub fn modified_ns(&self)->u64{
         #[cfg(windows)]
