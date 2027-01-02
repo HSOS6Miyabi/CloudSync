@@ -329,7 +329,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | PARTIAL | `b7c4000f`（Windows x64 2 文件合入；full ancestor fence + 真实生产读/水合调用方 + `scrypt-datapack-v2` KDF + 共享 `state.db` 锚点 + 独立回读通过；544 MiB 2-client loopback fixture 7/7 + 2/2 + 1/1；真实 WPS 账号、writer 与 GC 仍 `HOLD`） |
 | OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已本地提交，待与上游 `19fdf60b` 语义合并后推送；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
 | OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
-| OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过；待 `OUT-17A` 与真实隔离 WPS 账户资格验收，`atomic_provider_cas: false`） |
+| OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`），待合并 `cbe4719b` 并推送 |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
 
@@ -507,3 +507,14 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `cargo check -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat17-out17b` → exit `0`
   - `cargo test -j 128 --locked --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat17-out17b -- remote_preview_pack` → exit `0`（`9 passed; 0 failed`，`5.39s`）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 WPS 账户资格验收仍保持 `HOLD`（`atomic_provider_cas: false`）；`OUT-17` 整体保持 `PARTIAL`，待 `OUT-17A` 与真实隔离 WPS 账户验收闭合。
+
+### OUT-17A 完成记录
+- ID / status / date / 开发者（可选）：`OUT-17A`（`OUT-17` 子项） / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`60263932` — `test(wps): add live-worker OP11 named-pipe fixture and checksumless create_update audit (OUT-17A) [skip ci]`（本地提交，待 Seat 9 提交 `src/main.rs` 后合并上游 `cbe4719b` 并一并推送）
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 live-worker loopback fixture，经真实 Windows Named Pipe 执行 `OP_OWNER_POLICY_EDIT` / OP11（**非**真实 WPS 账户）
+- 涉及文件（精确 1 个文件，保留 Dot 的 `f2fe131a`）：
+  - `src/wps/sync.rs`（`+1916`）
+  - 主要改动：新增 `out17a_live_owner_op11_toggle_cas_guards_restart_and_zero_extra_file_http`、`out17a_op11_refuses_nonregistered_standalone_seed_and_restore_workspaces` 及 `out17a_checksumless_create_update_same_content_strict_denied_and_synthetic_capable_audit`（覆盖 `StrictDenied` 与 `SyntheticCapableMockOnly`）。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat16-out17a`，`-j 128 --locked`）：
+  - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat16-out17a -- wps::sync::out17a_ wps::sync::checksum_preference_scope_refuses_foreign_account_or_stale_roots --nocapture` → exit `0`（`4 passed; 0 failed; 0 ignored`，`6.17s`）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 WPS V5 live-account 下 `create_update` 省略 prior `file_sha1` 的供应商合同仍未证实（`HOLD`）；更广泛的 `wps::sync` 集合中 107 passed + 12 项既有环境门控失败（`CLOUDSYNC_USN_ACCESS=off` 11 项、volume-reserve 1 项）。等待 Seat 9 提交 `src/main.rs` 后合并 `cbe4719b` 并推送。
