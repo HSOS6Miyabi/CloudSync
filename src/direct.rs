@@ -1197,6 +1197,13 @@ impl Direct{
                         }
                     }
                 }
+                // The single-target S3 PUT already needs a bounded payload
+                // buffer. Consume and verify it once, before remote observation
+                // or arming. Do not prehash multipart or transformed sources.
+                let prepared_small_s3=if self.store.is_s3()&&src.wire.is_none(){
+                    let expected=crate::ordinary_file::Identity{size:wire_entry.size,digest:wire_entry.hash.clone()};
+                    self.store.prepare_direct_s3_small(&dest,src.held.clone(),&expected,self.mode.discovers())?
+                }else{None};
                 if let Some(gap)=gap.as_deref_mut(){gap.verify_us+=gap_lap(&mut at);}
                 // Only pending HTTP publications pay for a full predecessor
                 // read, even with the optional pass-wide Stat scan disabled.
@@ -1246,6 +1253,15 @@ impl Direct{
                     src.held.verify_unchanged()?;
                     let (attempt,published)=self.store.direct_webdav_finish(stage,|w|direct_webdav_move::begin_with_wire(&self.db.db,p,old,e,&wire_entry,w))?;
                     webdav_attempt=Some(attempt);webdav_published=Some(published);
+                }else if let Some(prepared)=prepared_small_s3{
+                    // The prepared body owns the exact checked source and bytes.
+                    // Its last local check precedes durable arm. Dispatch and
+                    // independent readback below remain covered by that witness.
+                    s3_attempt=Some(prepared.publish(||{
+                        let attempt=direct_s3_publication::begin_with_wire(&self.db.db,p,&dest,old,e,&wire_entry,force_reupload,&self.owner)?;
+                        self.mutated_in_pass.store(true,Ordering::Relaxed);
+                        Ok(attempt)
+                    })?);
                 }else{
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
                     if self.store.is_s3(){

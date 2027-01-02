@@ -262,6 +262,40 @@ pub(crate) struct DirectWebdavStage{
 pub(crate) struct DirectWebdavPublished{
     pub stamp:Stat,target:String,digest:String,strong_etag:Option<String>,
 }
+/// Exact single-PUT body already consumed and checked against the scan.
+/// Private fields ensure the same verified buffer, held source, target and
+/// operator are used for dispatch; no reopened file or second content pass.
+pub(crate) struct PreparedDirectS3Small{
+    store:Store,
+    target:String,
+    source:Arc<crate::upload_source::StableUploadSource>,
+    body:Vec<u8>,
+    additions:bool,
+}
+impl PreparedDirectS3Small{
+    /// Recheck the shared source after predecessor observation, then arm the
+    /// durable file-publication witness. No network mutations before arm.
+    /// All failures *after* arm, even a later source change or refusal, retain
+    /// the existing conservative uncertainty fence. Never infer safe replay.
+    pub(crate) fn publish<T>(self,arm:impl FnOnce()->Result<T>)->Result<T>{
+        let Self{store,target,source,body,additions}=self;
+        let Store::Remote{op,runtime,..}=&store else{bail!("prepared S3 store unavailable")};
+        source.verify_unchanged()?;
+        let attempt=arm()?;
+        if !additions{
+            // Preserve the ordinary explicit S3 directory marker behavior,
+            // but never create it before the verified single-PUT admission.
+            if let Some((parent,_))=target.rsplit_once('/'){store.mkdir(parent)?;}
+        }
+        source.verify_unchanged()?;
+        cloudsync_transfer_io::wait_on(runtime,async{
+            if additions{op.write_with(&target,body).if_not_exists(true).await?;}
+            else{op.write(&target,body).await?;}
+            Ok::<_,anyhow::Error>(())
+        })?;
+        Ok(attempt)
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Multipart{part:usize,concurrency:usize}
 /// Additive diagnostic for the configured and size-adjusted S3 wire upload.
@@ -2523,6 +2557,37 @@ impl Store{
     pub(crate) fn publish_tracked_observed(&self,p:&str,source:&Path,dispatch:&DirectDispatch,
         progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
         self.publish_tracked_observed_inner(p,source,dispatch,progress,None)
+    }
+    /// Only the serial ordinary S3 single-PUT route can consume its existing
+    /// bounded payload buffer before predecessor observation and journaling.
+    /// Multipart and other protocols keep their existing streaming contracts.
+    pub(crate) fn prepare_direct_s3_small(&self,p:&str,source:Arc<crate::upload_source::StableUploadSource>,
+        expected:&crate::ordinary_file::Identity,additions:bool)->Result<Option<PreparedDirectS3Small>>{
+        let Self::Remote{op,runtime,multipart,..}=self else{return Ok(None)};
+        if op.info().scheme()!="s3"{return Ok(None)}
+        checked_relative(p)?;
+        ensure!(p.starts_with("files/"),"prepared Direct S3 target outside file namespace");
+        let cap=op.info().capability();
+        let threshold=if additions{
+            self.qualify_s3_addition(expected.size)?;
+            8*1024*1024
+        }else{
+            // Do not change a provider's distinct stage/rename or multipart
+            // route. Only the exact single-target PUT already used by S3.
+            if cap.rename||!cap.copy{return Ok(None)}
+            multipart.map(|v|v.for_size(expected.size)).transpose()?.map_or(8*1024*1024,|v|v.part) as u64
+        };
+        if expected.size>threshold{return Ok(None)}
+        if source.len()!=expected.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+        let body=cloudsync_transfer_io::wait_on(runtime,async{
+            let file=source.open_reader()?;
+            if file.metadata()?.len()!=expected.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            let body=read_small_publish_source(payload_read(&file)?,expected.size).await?;
+            if crate::model::digest(&body)!=expected.digest{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            source.verify_unchanged()?;
+            Ok::<_,anyhow::Error>(body)
+        })?;
+        Ok(Some(PreparedDirectS3Small{store:self.clone(),target:p.to_owned(),source,body,additions}))
     }
     // An ordinary Direct source is not an immutable local spool. Every
     // candidate-producing route validates the transmitted logical/wire digest
