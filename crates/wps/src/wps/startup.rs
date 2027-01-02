@@ -483,3 +483,119 @@ fn desktop_stop_pipe_is_latched_and_rejects_wrong_objects()->Result<()>{
     }
     Ok(())
 }
+
+#[cfg(all(windows, test))]
+#[test]
+fn desktop_stop_local_only_named_pipe_is_latched() -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, GENERIC_READ, HANDLE,
+            INVALID_HANDLE_VALUE,
+        },
+        Storage::FileSystem::{
+            CreateFileW, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+        },
+        System::{
+            Pipes::{
+                CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeInfo,
+                PIPE_READMODE_BYTE, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+            },
+            Threading::{GetCurrentProcess, GetCurrentProcessId},
+        },
+    };
+
+    struct Owned(HANDLE);
+    impl Owned {
+        fn new(handle: HANDLE) -> Result<Self> {
+            anyhow::ensure!(!handle.is_null() && handle != INVALID_HANDLE_VALUE,
+                "owned named stop pipe handle unavailable");
+            Ok(Self(handle))
+        }
+        fn inheritable(&self, access: u32, options: u32) -> Result<Self> {
+            let mut duplicate = std::ptr::null_mut();
+            let process = unsafe { GetCurrentProcess() };
+            anyhow::ensure!(unsafe {
+                DuplicateHandle(process, self.0, process, &mut duplicate, access, 1, options)
+            } != 0, "owned named stop pipe inheritance unavailable");
+            Self::new(duplicate)
+        }
+        fn pipe_flags(&self) -> Result<u32> {
+            let mut flags = 0;
+            anyhow::ensure!(unsafe {
+                GetNamedPipeInfo(self.0, &mut flags, std::ptr::null_mut(),
+                    std::ptr::null_mut(), std::ptr::null_mut())
+            } != 0, "owned named stop pipe flags unavailable");
+            Ok(flags)
+        }
+    }
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0); }
+        }
+    }
+
+    fn local_pair(kind: u32) -> Result<(Owned, Owned)> {
+        // Match the desktop's outbound, first-instance, local-only pipe and
+        // self-connected synchronous client. No existing/foreign pipe is opened.
+        // The test writes only one-byte signals via a synchronous parent writer.
+        let name: Vec<u16> = format!(r"\\.\pipe\cloudsync-wps-stop-test-{}", uuid::Uuid::new_v4())
+            .encode_utf16().chain(std::iter::once(0)).collect();
+        let writer = Owned::new(unsafe {
+            CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                kind | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 0, 0, std::ptr::null())
+        })?;
+        let client = Owned::new(unsafe {
+            CreateFileW(name.as_ptr(), GENERIC_READ, 0, std::ptr::null(), OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut())
+        })?;
+        let mut pid = 0;
+        anyhow::ensure!(unsafe {
+            GetNamedPipeClientProcessId(writer.0, &mut pid) != 0 && pid == GetCurrentProcessId()
+        }, "owned named stop pipe does not belong to this test process");
+        Ok((writer, client))
+    }
+
+    let (writer, client) = local_pair(PIPE_TYPE_BYTE | PIPE_READMODE_BYTE)?;
+    assert!(inherited_stop_status(client.0 as usize).is_err()); // not inheritable
+    // Same access rights as the child endpoint in child_pipe_iocp::Stream::In.
+    let reader = client.inheritable(SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA, 0)?;
+    drop(client);
+    assert_ne!(reader.pipe_flags()? & PIPE_REJECT_REMOTE_CLIENTS, 0);
+    assert!(!inherited_stop_status(reader.0 as usize)?);
+
+    {
+        let wrong = writer.inheritable(0, DUPLICATE_SAME_ACCESS)?;
+        assert!(inherited_stop_status(wrong.0 as usize).is_err()); // inherited, but write-only
+    }
+
+    let signal = [1u8];
+    let mut written = 0;
+    anyhow::ensure!(unsafe {
+        WriteFile(writer.0, signal.as_ptr(), 1, &mut written, std::ptr::null_mut())
+    } != 0 && written == 1, "owned named pipe stop signal write failed");
+    assert!(inherited_stop_status(reader.0 as usize)?);
+    assert!(inherited_stop_status(reader.0 as usize)?); // no consumption
+    anyhow::ensure!(unsafe {
+        WriteFile(writer.0, signal.as_ptr(), 1, &mut written, std::ptr::null_mut())
+    } != 0 && written == 1, "owned named pipe excess signal write failed");
+    assert!(inherited_stop_status(reader.0 as usize).is_err());
+
+    // The local-only flag must not admit an inherited message-mode pipe.
+    let (_message_writer, message_client) = local_pair(PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE)?;
+    let message = message_client.inheritable(SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA, 0)?;
+    assert_eq!(message.pipe_flags()? & (PIPE_REJECT_REMOTE_CLIENTS | PIPE_TYPE_MESSAGE),
+        PIPE_REJECT_REMOTE_CLIENTS | PIPE_TYPE_MESSAGE);
+    assert!(inherited_stop_status(message.0 as usize).is_err());
+
+    // A parent that disappears before sending the byte is not permission to continue.
+    let (empty_writer, empty_client) = local_pair(PIPE_TYPE_BYTE | PIPE_READMODE_BYTE)?;
+    let disconnected = empty_client.inheritable(SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA, 0)?;
+    drop(empty_client);
+    assert!(!inherited_stop_status(disconnected.0 as usize)?);
+    drop(empty_writer);
+    assert!(inherited_stop_status(disconnected.0 as usize).is_err());
+    Ok(())
+}
