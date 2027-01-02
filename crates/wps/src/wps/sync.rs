@@ -16,6 +16,8 @@
 mod remote_delete;
 mod remote_original_receipt;
 mod remote_namespace;
+mod folder_moves;
+pub(super) use remote_namespace::FolderMoveUnconfirmed;
 mod management_metadata;
 mod replaced_versions;
 pub use replaced_versions::{replaced_versions, ReplacedVersion};
@@ -509,6 +511,22 @@ impl RemoteNode {
             is_root,
         }
     }
+    /// A folder that this pass has just created.
+    fn created(path: &str, base: &Baseline) -> Self {
+        Self {
+            path: path.to_owned(),
+            group_id: base.group_id,
+            id: base.remote_id,
+            parent_id: base.parent_id,
+            kind: "dir".into(),
+            remote_name: base.remote_name.clone(),
+            size: 0,
+            mtime: base.remote_mtime,
+            fver: base.fver,
+            fsha: String::new(),
+            is_root: false,
+        }
+    }
     fn as_file(&self) -> WpsFile {
         WpsFile {
             id: self.id,
@@ -553,6 +571,13 @@ struct PassReport {
 impl PassReport {
     fn retain_missing(&mut self, path: &str, target: retained::Target) {
         self.missing_items.insert(path.to_owned(), target);
+        self.protect_ancestors(path);
+    }
+
+    /// Nothing at or below this path may be changed by this pass.
+    fn hold(&mut self, path: &str) {
+        self.scan_deferred_paths.insert(path.to_owned());
+        self.retry_paths.insert(path.to_owned());
         self.protect_ancestors(path);
     }
 
@@ -3453,7 +3478,7 @@ impl WpsSync {
              CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
         )?;
         let tx=db.transaction()?;
-        remote_namespace::require_clear(&tx)?;
+        remote_namespace::require_clear_or_folder(&tx)?;
         let _pending_delete = remote_delete::Intent::load(&tx)?;
         let previous: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0)).optional()?;
         if let Some(previous) = previous {
@@ -4388,6 +4413,7 @@ impl WpsSync {
         local: &mut BTreeMap<String, Entry>,
         remote: &mut BTreeMap<String, RemoteNode>,
         recycle:&mut LocalRecycleShield,
+        held:&BTreeSet<String>,
         review_absences:bool,
     ) -> Result<()> {
         let root_display: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
@@ -4427,7 +4453,8 @@ impl WpsSync {
                 continue;
             };
             let Some(local_old) = local.get(old).cloned() else { continue };
-            if local_old.kind != "file" || local.contains_key(&new_path) {
+            if local_old.kind != "file" || local.contains_key(&new_path)
+                || scan_hold_intersects(held, old) || scan_hold_intersects(held, &new_path) {
                 continue;
             }
             if recycle.target(old,base.group_id,base.parent_id,&base.remote_name,base.remote_id)||
@@ -4533,6 +4560,7 @@ impl WpsSync {
             }
             let old = old_paths[0].clone();
             let new_path = candidates[0].clone();
+            if scan_hold_intersects(held, &old) || scan_hold_intersects(held, &new_path) { continue; }
             let Some(base) = self.baseline.get(&old).cloned() else { continue };
             let Some(entry) = local.get(&new_path).cloned() else { continue };
             if review_absences && (base.local_file_key.is_empty() || base.local_file_key != entry.file_key) {
@@ -4597,9 +4625,9 @@ impl WpsSync {
                 #[cfg(feature="owned-wps-loopback-fixture")]
                 let fail_arm=self.take_namespace_fixture_fault(NamespaceFixtureFault::Arm);
                 #[cfg(feature="owned-wps-loopback-fixture")]
-                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,fail_arm)?;
+                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,false,fail_arm)?;
                 #[cfg(not(feature="owned-wps-loopback-fixture"))]
-                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment)?;
+                remote_namespace::arm(&mut self.db,&old,&new_path,&base,target_group,target_parent,new_segment,false)?;
             }
             if renamed {
                 self.client.rename_node_once(base.group_id, base.remote_id, new_segment).with_context(|| format!("rename WPS file {old} -> {new_segment}"))?;
@@ -7669,6 +7697,7 @@ impl WpsSync {
         cloudsync_base::sync_protocol::emit_sync_start();
         self.client.check_bound_sync_session()?;
         self.w.verify()?;
+        if self.seed_only_scope.is_none(){self.settle_observed_folder_move()?;}
         remote_namespace::require_clear(&self.db)?;
         // Before the scan, so that the plan sees the finished file.
         #[cfg(windows)]
@@ -7766,10 +7795,16 @@ impl WpsSync {
             report.refresh_after_repair = true;
             return Ok(());
         }
+        // Something here is open in another program. Only what depends on it waits too.
+        let mut in_use:Option<anyhow::Error>=None;
         let recheck_failure=if complete_scan&&self.seed_only_scope.is_none() {
             let failure=self.recheck_pending_uploads(&mut local,&remote,&recycle,&requested.uploads)?;
             if recovering.is_empty() {
-                self.reconcile_file_renames(&mut local,&mut remote,&mut recycle,report.ask_missing).context("reconcile WPS renames")?;
+                if !recycle.active() && !delete_pending && delete_intent.is_none() && !original_tombstones {
+                    in_use=self.reconcile_folder_moves(&mut local,&mut remote,report).context("reconcile WPS folder moves")?;
+                }
+                observed.retain(|path|!scan_hold_intersects(&report.scan_deferred_paths,path));
+                self.reconcile_file_renames(&mut local,&mut remote,&mut recycle,&report.scan_deferred_paths,report.ask_missing).context("reconcile WPS renames")?;
             }
             failure
         }else{None};
@@ -7971,19 +8006,7 @@ impl WpsSync {
                 }
                 if created_remote_dir {
                     if let Some(base) = self.baseline.get(&action_path).filter(|b| b.kind == "dir") {
-                        remote.insert(action_path.clone(), RemoteNode {
-                            path: action_path.clone(),
-                            group_id: base.group_id,
-                            id: base.remote_id,
-                            parent_id: base.parent_id,
-                            kind: "dir".into(),
-                            remote_name: base.remote_name.clone(),
-                            size: 0,
-                            mtime: base.remote_mtime,
-                            fver: base.fver,
-                            fsha: String::new(),
-                            is_root: false,
-                        });
+                        remote.insert(action_path.clone(), RemoteNode::created(&action_path, base));
                     }
                 } else if created_local_dir {
                     if let Some(base) = self.baseline.get(&action_path).filter(|b| b.kind == "dir") {
@@ -8093,7 +8116,7 @@ impl WpsSync {
         if pass_mutated || !self.active_reconcile_jobs.is_empty() {
             self.badges_dirty = true;
         }
-        if let Some(error) = failed.or(first_deferred) {
+        if let Some(error) = failed.or(first_deferred).or(in_use) {
             #[cfg(windows)]
             {
                 for remaining in queue {
@@ -8494,7 +8517,7 @@ impl WpsSync {
                         let state = super::explorer_progress::failure_state(&error);
                         let msg = if !startup_succeeded {
                             let fault=super::startup::retry_failure(&error);
-                            if error.is::<OwnUploadKept>(){super::startup::public_watch_failure(fault.stage,&error)}else{fault.to_string()}
+                            if error.is::<OwnUploadKept>()||error.is::<FolderMoveUnconfirmed>(){super::startup::public_watch_failure(fault.stage,&error)}else{fault.to_string()}
                         } else {
                             super::startup::public_watch_failure(super::startup::Stage::Synchronization, &error)
                         };

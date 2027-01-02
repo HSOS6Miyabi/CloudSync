@@ -10,8 +10,25 @@ inline bool token(std::string_view s){
     for(char c:s)if(!((c>='a'&&c<='z')||c=='-'))return false;
     return true;
 }
+// WPS has not confirmed the rename or move of this folder. Names both places.
+struct FolderMove{std::string_view from,to;};
+constexpr std::optional<FolderMove> unconfirmed_folder(std::string_view line){
+    constexpr std::string_view start="(reconciliation-required): folder ",arrow=" -> ",end=" is not confirmed by WPS; ";
+    auto from=line.find(start);
+    if(from==std::string_view::npos)return {};
+    from+=start.size();
+    auto middle=line.find(arrow,from);
+    auto last=line.rfind(end);
+    if(middle==std::string_view::npos||last==std::string_view::npos||last<=middle+arrow.size()||middle==from)return {};
+    auto to=middle+arrow.size();
+    return FolderMove{line.substr(from,middle-from),line.substr(to,last-to)};
+}
+static_assert(unconfirmed_folder("SYNC ERROR: WPS watch stage synchronization (reconciliation-required): folder Team/a b -> Team/c is not confirmed by WPS; rename")->from=="Team/a b");
+static_assert(unconfirmed_folder("SYNC ERROR: WPS watch stage synchronization (reconciliation-required): folder Team/a b -> Team/c is not confirmed by WPS; rename")->to=="Team/c");
+static_assert(!unconfirmed_folder("SYNC ERROR: WPS watch stage synchronization (reconciliation-required)"));
 inline std::optional<Fault> parse(std::string_view line){
-    if(line.size()>384)return {};
+    // Two paths can be longer than any other diagnostic.
+    if(line.size()>(unconfirmed_folder(line)?8192:384))return {};
     Operation op;std::string_view prefix;
     if(line.starts_with("SYNC ERROR WPS watch stage ")){op=Operation::watch;prefix="SYNC ERROR WPS watch stage ";}
     else if(line.starts_with("SYNC ERROR: WPS watch stage ")){op=Operation::watch;prefix="SYNC ERROR: WPS watch stage ";}

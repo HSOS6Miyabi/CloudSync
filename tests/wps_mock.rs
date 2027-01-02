@@ -564,6 +564,9 @@ struct MockState {
     sdk_delete_503_once: bool,
     #[cfg(feature="owned-wps-loopback-fixture")]
     namespace_rename_503_after_apply: bool,
+    /// Answer "rename" or "move" with this status and reason, and change nothing.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    namespace_refusals: BTreeMap<&'static str, (u16, &'static str)>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     namespace_duplicate_result_after_apply: bool,
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -695,6 +698,8 @@ impl MockState {
             sdk_delete_503_once: false,
             #[cfg(feature="owned-wps-loopback-fixture")]
             namespace_rename_503_after_apply: false,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            namespace_refusals: BTreeMap::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             namespace_duplicate_result_after_apply: false,
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -2257,6 +2262,10 @@ fn handle_create_folder(st: &mut MockState, req: &HttpRequest) -> Result<HttpRes
 fn handle_rename(st: &mut MockState, req: &HttpRequest, group: i64, file_id: i64) -> Result<HttpResponse, String> {
     let body = json_object(req)?;
     st.rename_requests.push((group, file_id, body.clone()));
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if let Some((status, reason)) = st.namespace_refusals.get("rename") {
+        return Ok(HttpResponse::json(*status, json!({"result":reason})));
+    }
     let new_name = req_json_str(&body, "fname")?;
     validate_file_name(&new_name)?;
     let node = st.nodes.get(&file_id).cloned().ok_or_else(|| format!("rename of unknown file {file_id}"))?;
@@ -2293,6 +2302,10 @@ fn handle_rename(st: &mut MockState, req: &HttpRequest, group: i64, file_id: i64
 fn handle_move(st: &mut MockState, req: &HttpRequest, group: i64) -> Result<HttpResponse, String> {
     let body = json_object(req)?;
     st.move_requests.push(body.clone());
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if let Some((status, reason)) = st.namespace_refusals.get("move") {
+        return Ok(HttpResponse::json(*status, json!({"result":reason})));
+    }
     let fileids = body
         .get("fileids")
         .and_then(Value::as_array)
@@ -4506,6 +4519,259 @@ fn folder_names(value: &Value) -> Vec<String> {
 
 fn reset_requests(harness: &Harness) {
     state_lock(&harness.server.state).requests.clear();
+}
+
+/// Every folder and file below the synchronized folder, here and in the cloud.
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn both_trees(h: &Harness) -> (Vec<String>, Vec<String>) {
+    let team = h.root.join("Root");
+    let local = walkdir::WalkDir::new(&team).min_depth(1).sort_by_file_name().into_iter()
+        .map(|e| e.unwrap().path().strip_prefix(&team).unwrap().to_str().unwrap().replace('\\', "/")).collect::<BTreeSet<_>>();
+    let state = state_lock(&h.server.state);
+    let cloud = state.nodes.values().filter_map(|node| {
+        let (mut names, mut node) = (Vec::new(), node);
+        while node.id != ROOT_ID {
+            names.push(node.name.clone());
+            node = state.nodes.get(&node.parent_id)?;
+        }
+        names.reverse();
+        (!names.is_empty()).then(|| names.join("/"))
+    }).collect::<BTreeSet<_>>();
+    (local.into_iter().collect(), cloud.into_iter().collect())
+}
+
+/// A synchronized folder with a file, a subfolder and a file in that.
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn synced_folder(empty: bool) -> (Harness, WpsSync) {
+    let h = Harness::empty();
+    fs::create_dir_all(h.root.join("Root/target")).unwrap();
+    fs::create_dir(h.root.join("Root/folder")).unwrap();
+    if !empty {
+        h.write_local("Root/folder/a.txt", b"first file");
+        h.write_local("Root/folder/sub/b.txt", b"second file");
+    }
+    let mut sync = h.open_upload();
+    sync_ok(&h, &mut sync);
+    sync_ok(&h, &mut sync);
+    (h, sync)
+}
+
+/// A renamed or moved folder is the same folder: the other side follows in one
+/// step, without a transfer, and with everything that was in it.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn renamed_folders_follow_with_everything_inside() {
+    for here in [true, false] {
+        for state in ["plain", "edited", "extra", "nested", "empty", "case", "existing", "new-parent", "reused"] {
+            let (h, mut sync) = synced_folder(state == "empty");
+            let team = h.root.join("Root");
+            let folder = h.server.child(ROOT_ID, "folder").unwrap().id;
+            let ids = |h: &Harness| state_lock(&h.server.state).nodes.keys().copied().collect::<BTreeSet<_>>();
+            let before = (ids(&h), h.server.commits().len(), h.server.blob_downloads().len());
+            let new = match state { "case" => "Folder", "existing" => "target/new", "new-parent" => "archive/2027/new", _ => "new" };
+            let sub = if state == "nested" { "renamed-sub" } else { "sub" };
+            if state == "edited" { h.write_local("Root/folder/a.txt", b"my edit"); }
+            if state == "extra" { h.write_local("Root/folder/mine.txt", b"not synchronized yet"); }
+            if here {
+                fs::create_dir_all(team.join(new).parent().unwrap()).unwrap();
+                fs::rename(team.join("folder"), team.join(new)).unwrap();
+                if state == "nested" { fs::rename(team.join("new/sub"), team.join("new").join(sub)).unwrap(); }
+                if state == "reused" { fs::create_dir(team.join("folder")).unwrap(); }
+            } else {
+                let mut parent = ROOT_ID;
+                let (path, name) = new.rsplit_once('/').unwrap_or(("", new));
+                for (index, part) in path.split('/').filter(|part| !part.is_empty()).enumerate() {
+                    parent = match h.server.child(parent, part) {
+                        Some(node) => node.id,
+                        None => { let id = 900 + index as i64; add_mock_folder(&h.server.state, id, parent, part); id }
+                    };
+                }
+                h.server.fixture_move(folder, parent);
+                h.server.fixture_rename(folder, name);
+                if state == "nested" { let id = h.server.child(folder, "sub").unwrap().id; h.server.fixture_rename(id, sub); }
+                if state == "reused" { add_mock_folder(&h.server.state, 950, ROOT_ID, "folder"); }
+            }
+            let case = format!("{state}, renamed {}", if here { "here" } else { "in the cloud" });
+            for pass in 0..3 {
+                sync.sync(false).unwrap_or_else(|error| panic!("{case}, pass {pass}: {error:#}"));
+            }
+            let mut expected: BTreeSet<String> = ["target".into(), new.to_owned()].into();
+            expected.extend(new.match_indices('/').map(|(at, _)| new[..at].to_owned()));
+            if state != "empty" { expected.extend([format!("{new}/a.txt"), format!("{new}/{sub}"), format!("{new}/{sub}/b.txt")]); }
+            if state == "extra" { expected.insert(format!("{new}/mine.txt")); }
+            if state == "reused" { expected.insert("folder".into()); }
+            let expected: Vec<String> = expected.into_iter().collect();
+            assert_eq!(both_trees(&h), (expected.clone(), expected), "{case}");
+            assert!(ids(&h).is_superset(&before.0), "{case}: a cloud item was replaced");
+            let changed = usize::from(matches!(state, "edited" | "extra"));
+            assert_eq!((h.server.commits().len() - before.1, h.server.blob_downloads().len() - before.2), (changed, 0), "{case}");
+            if state == "edited" {
+                assert_eq!(h.read_local(&format!("Root/{new}/a.txt")), b"my edit", "{case}");
+                assert_eq!(h.server.child(folder, "a.txt").unwrap().content, b"my edit", "{case}");
+            }
+            assert!(h.server.delete_requests().is_empty() && h.server.protocol_errors().is_empty(), "{case}: {:?}", h.server.protocol_errors());
+            // A restart finds both sides settled.
+            drop(sync);
+            let requests = h.server.mutations().len();
+            sync_ok(&h, &mut h.open_upload());
+            assert_eq!(h.server.mutations().len(), requests, "{case}: changed again after a restart");
+        }
+    }
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn a_folder_renamed_on_both_sides_takes_the_name_of_the_cloud() {
+    let (h, mut sync) = synced_folder(false);
+    let folder = h.server.child(ROOT_ID, "folder").unwrap().id;
+    let before = (h.server.commits().len(), h.server.blob_downloads().len());
+    h.write_local("Root/folder/a.txt", b"my edit");
+    fs::rename(h.root.join("Root/folder"), h.root.join("Root/mine")).unwrap();
+    h.server.fixture_rename(folder, "theirs");
+    sync_ok(&h, &mut sync);
+    sync_ok(&h, &mut sync);
+    let expected: Vec<String> = ["target", "theirs", "theirs/a.txt", "theirs/sub", "theirs/sub/b.txt"].map(String::from).into();
+    assert_eq!(both_trees(&h), (expected.clone(), expected));
+    assert_eq!(h.read_local("Root/theirs/a.txt"), b"my edit");
+    assert_eq!((h.server.commits().len() - before.0, h.server.blob_downloads().len() - before.1), (1, 0));
+    assert!(h.server.rename_requests().is_empty());
+}
+
+/// Earlier versions moved the files one by one and left the old folder behind.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn an_emptied_folder_of_an_earlier_rename_goes_but_never_with_content() {
+    for unknown in [false, true] {
+        let (h, mut sync) = synced_folder(true);
+        fs::create_dir(h.root.join("Root/folder/sub")).unwrap();
+        sync_ok(&h, &mut sync);
+        sync_ok(&h, &mut sync);
+        let folder = h.server.child(ROOT_ID, "folder").unwrap().id;
+        h.server.fixture_rename(folder, "new");
+        fs::create_dir_all(h.root.join("Root/new/sub")).unwrap();
+        if unknown { h.write_local("Root/folder/sub/.hidden", b"not synchronized, so nobody knows it"); }
+        // The state such a version has saved: both names with the same cloud id.
+        drop(sync);
+        {
+            let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+            for (old, new, name) in [("Root/folder", "Root/new", "new"), ("Root/folder/sub", "Root/new/sub", "sub")] {
+                let raw: String = db.query_row("SELECT data FROM wps_base WHERE path=?1", [old], |r| r.get(0)).unwrap();
+                let mut row: Value = serde_json::from_str(&raw).unwrap();
+                row["remote_name"] = name.into();
+                row["local_file_key"] = "".into();
+                db.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)", [new, &row.to_string()]).unwrap();
+            }
+        }
+        sync = h.open_upload();
+        let _ = sync.sync(false);
+        assert_eq!(h.root.join("Root/folder").exists(), unknown);
+        if unknown { assert_eq!(h.read_local("Root/folder/sub/.hidden"), b"not synchronized, so nobody knows it"); }
+        assert!(h.server.child(ROOT_ID, "new").is_some() && h.root.join("Root/new/sub").is_dir());
+        assert!(h.server.delete_requests().is_empty());
+    }
+}
+
+/// The answer never arrived, or says that an equal request is still running.
+/// Then only the cloud itself can tell whether the folder was renamed.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn an_unclear_folder_rename_is_looked_up_and_never_sent_again() {
+    for answer in ["lost", "running"] {
+        let (h, mut sync) = synced_folder(false);
+        let folder = h.server.child(ROOT_ID, "folder").unwrap().id;
+        let commits = h.server.commits().len();
+        fs::rename(h.root.join("Root/folder"), h.root.join("Root/new")).unwrap();
+        if answer == "lost" { state_lock(&h.server.state).namespace_rename_503_after_apply = true; }
+        else { state_lock(&h.server.state).namespace_refusals.insert("rename", (403, "fileTaskDuplicated")); }
+        sync.sync(false).expect_err("the answer is unclear");
+        assert_eq!(h.server.rename_requests().len(), 1);
+        h.server.fixture_rename(folder, "folder");
+        // Also after a restart: it stops, names the folder and the way out.
+        for restart in [false, true] {
+            if restart { drop(sync); sync = h.open_upload(); }
+            let stopped = format!("{:#}", sync.sync(false).expect_err("the cloud still shows the old name"));
+            assert!(stopped.contains("folder Root/folder -> Root/new is not confirmed by WPS; rename or move the folder"), "{stopped}");
+            assert!(h.server.commits().len() == commits && h.server.child(ROOT_ID, "folder").unwrap().id == folder);
+        }
+        // Done late by the cloud, or by the user in the cloud: both are fine.
+        h.server.fixture_rename(folder, "new");
+        drop(sync);
+        sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        sync_ok(&h, &mut sync);
+        let expected: Vec<String> = ["new", "new/a.txt", "new/sub", "new/sub/b.txt", "target"].map(String::from).into();
+        assert_eq!(both_trees(&h), (expected.clone(), expected));
+        assert_eq!((h.server.child(ROOT_ID, "new").unwrap().id, h.server.commits().len()), (folder, commits));
+        assert!(h.server.rename_requests().len() == 1 && h.server.delete_requests().is_empty());
+    }
+}
+
+/// A refusal is a known result: the folder waits where the user has put it,
+/// everything else goes on, and no pass moves it back.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn a_refused_folder_rename_or_move_holds_back_only_that_folder() {
+    for (refused, new) in [("rename", "new"), ("move", "target/folder"), ("rename", "target/new"), ("move", "target/new")] {
+        let case = format!("{refused} refused on the way to {new}");
+        let (h, mut sync) = synced_folder(false);
+        let folder = h.server.child(ROOT_ID, "folder").unwrap().id;
+        let commits = h.server.commits().len();
+        state_lock(&h.server.state).namespace_refusals.insert(refused, (403, "permissionDenied"));
+        fs::rename(h.root.join("Root/folder"), h.root.join("Root").join(new)).unwrap();
+        h.write_local("Root/target/other.txt", b"has nothing to do with it");
+        let mut seen = None;
+        for pass in 0..3 {
+            if pass == 2 { drop(sync); sync = h.open_upload(); }
+            let error = format!("{:#}", sync.sync(false).expect_err("the cloud refused it"));
+            assert!(error.contains("rename WPS folder Root/") && error.contains("permissionDenied (HTTP 403)"), "{case}: {error}");
+            assert_eq!(h.server.commits().len() - commits, 1, "{case}: only the other file is uploaded");
+            let now = both_trees(&h);
+            assert!(now.0.contains(&format!("{new}/sub/b.txt")), "{case}: {now:?}");
+            assert_eq!(*seen.get_or_insert(now.clone()), now, "{case}: pass {pass} changed something again");
+        }
+        let renamed = refused == "move" && new == "target/new";
+        assert_eq!(h.server.child(ROOT_ID, if renamed { "new" } else { "folder" }).unwrap().id, folder, "{case}");
+        state_lock(&h.server.state).namespace_refusals.clear();
+        sync_ok(&h, &mut sync);
+        sync_ok(&h, &mut sync);
+        let (here, there) = both_trees(&h);
+        assert!(here == there && here.contains(&format!("{new}/a.txt")) && !here.contains(&"folder".to_owned()), "{case}: {here:?} {there:?}");
+        assert!(h.server.node(folder).is_some() && h.server.delete_requests().is_empty(), "{case}");
+        assert_eq!((h.server.commits().len() - commits, h.server.blob_downloads().len()), (1, 0), "{case}");
+    }
+}
+
+/// The program ends after the folder was moved and before its state was saved.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn a_folder_move_interrupted_before_saving_finishes_after_the_restart() {
+    for (fault, here, new) in [
+        (OwnedSyncFixture::NamespaceSettlementFailure, false, "new"),
+        (OwnedSyncFixture::NamespaceSettlementFailure, true, "new"),
+        (OwnedSyncFixture::NamespaceSettlementFailure, true, "target/new"),
+        (OwnedSyncFixture::NamespaceArmFailure, true, "new"),
+    ] {
+        let (h, sync) = synced_folder(false);
+        drop(sync);
+        let folder = h.server.child(ROOT_ID, "folder").unwrap().id;
+        let before = (h.server.commits().len(), h.server.blob_downloads().len());
+        let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.family, &h.server.fixture_listener, fault).unwrap();
+        if here { fs::rename(h.root.join("Root/folder"), h.root.join("Root").join(new)).unwrap(); }
+        else { h.server.fixture_rename(folder, new); }
+        let error = format!("{:#}", sync.sync(false).expect_err("interrupted"));
+        assert!(error.contains("interrupted"), "{error}");
+        drop(sync);
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        sync_ok(&h, &mut sync);
+        let mut expected: Vec<String> = ["a.txt", "sub", "sub/b.txt"].map(|name| format!("{new}/{name}")).into();
+        expected.extend([new.to_owned(), "target".into()]);
+        expected.sort();
+        assert_eq!(both_trees(&h), (expected.clone(), expected));
+        assert_eq!((h.server.commits().len(), h.server.blob_downloads().len()), before);
+        assert!(h.server.node(folder).is_some() && h.server.delete_requests().is_empty());
+        assert_eq!(h.server.rename_requests().len(), usize::from(here));
+    }
 }
 
 #[cfg(feature="owned-wps-loopback-fixture")]

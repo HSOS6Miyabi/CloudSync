@@ -6505,6 +6505,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings_message(message,2);
         }
     }
+    static std::wstring wps_reconcile_detail(std::string const& line){
+        if(auto folder=wps_watch_ui::unconfirmed_folder(line)){
+            const std::wstring from(to_hstring(folder->from)),to(to_hstring(folder->to));
+            return ui::chinese()
+                ?L"WPS 没有确认文件夹“"+from+L"”已变为“"+to+L"”，因此同步已停止。请在 WPS 中将该文件夹改名或移动到这个位置，同步会自动继续。本机文件没有变化，请勿删除索引。"
+                :L"Synchronization has stopped because WPS did not confirm that the folder \""+from+L"\" is now \""+to+L"\". Rename or move the folder to this place in WPS, and synchronization continues by itself. Nothing was changed on this computer. Keep the index.";
+        }
+        auto copy=wps_watch_ui::attention_copy(wps_watch_ui::Attention::Reconcile);
+        return std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
+    }
     void log_wps_child_line(std::string const& line,bool detach=false){
         if(!current_wps_diagnostic_child()){
             if(line.starts_with("Error: ")&&line.size()>7){
@@ -6522,7 +6532,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto reason=wps_startup_ui::code_text(fault->code);
             std::wstring message=ui::chinese()?L"WPS 诊断：":L"WPS diagnostic: ";
             message+=ui::tr(phase);message+=L" — ";
-            if(fault->code==L"reconciliation-required"&&fault->stage==L"synchronization"){auto copy=wps_watch_ui::attention_copy(wps_watch_ui::Attention::Reconcile);message+=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);}
+            if(fault->code==L"reconciliation-required"&&fault->stage==L"synchronization")message+=wps_reconcile_detail(line);
             else message+=ui::tr(reason);
             message+=L" ["+fault->stage+L"/"+fault->code+L"]";
             if(!detach&&line.starts_with("SYNC ERROR"))show_wps_pass_error(message);
@@ -7113,7 +7123,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(wpsAttention!=wps_watch_ui::Attention::None){
                 auto copy=wps_watch_ui::attention_copy(wpsAttention);
                 auto title=std::wstring(ui::chinese()?copy.title.zh:copy.title.en);
-                auto detail=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
+                auto detail=wpsAttention==wps_watch_ui::Attention::Reconcile?wps_reconcile_detail(line):std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);
                 // Activity is historical; a typed reconciliation fault may
                 // concern a rename, local replacement or another item.
                 // Never substitute an unrelated pending upload path.
