@@ -329,6 +329,9 @@ fn trash_directory_valid(relative:&str)->Result<()>{
 pub(crate) struct LocalOwnedTrashTransport{root:PathBuf,proof:TrashRootProof,scope:[u8;32],owner:[u8;32]}
 impl LocalOwnedTrashTransport{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,authority:&OwnedTrashAuthority)->Result<Self>{
+  Self::open_readonly(store,&journal.read_view(),authority)
+ }
+ fn open_readonly(store:&Store,journal:&crate::remote_history_journal::HistoryReadView<'_>,authority:&OwnedTrashAuthority)->Result<Self>{
   let root=root_for(store)?;
   let proof=authority.proof().clone();let scope=authority.scope();let owner=authority.owner();
   let current=journal.require_owned_trash_root(&proof)?;
@@ -340,6 +343,9 @@ impl LocalOwnedTrashTransport{
   ensure!(trash_receipt(native)==self.proof,"owned trash marker/root changed");Ok(lease)
  }
  fn verify_directory(&self,journal:&HistoryJournal,relative:&str)->Result<String>{
+  self.verify_directory_readonly(&journal.read_view(),relative)
+ }
+ fn verify_directory_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,relative:&str)->Result<String>{
   let current=journal.require_owned_trash_root(&self.proof)?;
   ensure!(current.scope()==self.scope&&current.owner()==self.owner,"trash journal scope changed");
   if relative.is_empty(){return Ok(self.proof.trash_folder_id.clone());}
@@ -482,12 +488,15 @@ use crate::remote_recycle_transport::{GroupMutationTransport,RecycleTransport,Re
 
 impl LocalOwnedTrashTransport {
  fn census_leaves(&self,journal:&HistoryJournal)->Result<Vec<HistoryObjectReceipt>>{
+  self.census_leaves_readonly(&journal.read_view())
+ }
+ fn census_leaves_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>)->Result<Vec<HistoryObjectReceipt>>{
   let _root=self.lease()?;
-  fn walk(t:&LocalOwnedTrashTransport,j:&HistoryJournal,inside:&str,depth:usize,seen:&mut usize,out:&mut Vec<HistoryObjectReceipt>)->Result<()>{
+  fn walk(t:&LocalOwnedTrashTransport,j:&crate::remote_history_journal::HistoryReadView<'_>,inside:&str,depth:usize,seen:&mut usize,out:&mut Vec<HistoryObjectReceipt>)->Result<()>{
    ensure!(depth<=128,"trash census depth exceeds bound");
    let prefix=LocalOwnedNamespace::Trash.directory();
    let relative=if inside.is_empty(){prefix.to_owned()}else{format!("{prefix}/{inside}")};
-   let expected=t.verify_directory(j,inside)?;
+   let expected=t.verify_directory_readonly(j,inside)?;
    let(folder,_parents)=direct_local_path_lease(&t.root,&relative)?.context("trash census ancestor unavailable")?;
    let held=crate::model::ordinary_directory_lease(&folder)?;
    ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected,"trash census directory changed");
@@ -500,7 +509,7 @@ impl LocalOwnedTrashTransport {
     if entry.file_type()?.is_dir(){walk(t,j,&child,depth+1,seen,out)?;}
     else{
      let(parent,_)=child.rsplit_once('/').context("trash leaf lacks owned group directory")?;
-     let expected_parent=t.verify_directory(j,parent)?;
+     let expected_parent=t.verify_directory_readonly(j,parent)?;
      let(path,parents)=direct_local_path_lease(&t.root,&full)?.context("trash leaf parent unavailable")?;
      ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("trash leaf held parent")?)?==expected_parent,"trash census parent changed");
      let file=open_observe(&path)?;let record=receipt(&file,&full)?;
@@ -524,8 +533,11 @@ pub(crate) struct LocalOwnedRecycleAdapter{
 }
 impl LocalOwnedRecycleAdapter{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,authority:&OwnedTrashAuthority,history_proof:Option<&ScopeProof>)->Result<Self>{
-  let trash=LocalOwnedTrashTransport::open(store,journal,authority)?;
-  let history=history_proof.map(|p|LocalHistoryTransport::open(store,journal,p,authority.scope(),authority.owner())).transpose()?;
+  Self::open_readonly(store,&journal.read_view(),authority,history_proof)
+ }
+ pub(crate) fn open_readonly(store:&Store,journal:&crate::remote_history_journal::HistoryReadView<'_>,authority:&OwnedTrashAuthority,history_proof:Option<&ScopeProof>)->Result<Self>{
+  let trash=LocalOwnedTrashTransport::open_readonly(store,journal,authority)?;
+  let history=history_proof.map(|p|LocalHistoryTransport::open_readonly(store,journal,p,authority.scope(),authority.owner())).transpose()?;
   if let Some(h)=&history{ensure!(h.proof.root_id==trash.proof.root_id,"local history/trash scope differs");}
   Ok(Self{trash,history,advertisement:store.recycle_advertisement(),current:None,destination:None})
  }
@@ -566,6 +578,20 @@ impl LocalOwnedRecycleAdapter{
  fn current_records(&self,journal:&HistoryJournal)->Result<(u64,Vec<RecycledGroupRecord>)>{
   let _trash=self.trash.lease()?;let _history=self.history.as_ref().map(|h|h.lease()).transpose()?;
   journal.recycle_group_metadata_census(&self.trash.proof.root_id,self.history.as_ref().map(|h|&h.proof),RecycledGroupOrigin::Managed)
+ }
+ fn current_records_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>)->Result<(u64,Vec<RecycledGroupRecord>)>{
+  let _trash=self.trash.lease()?;let _history=self.history.as_ref().map(|h|h.lease()).transpose()?;
+  journal.recycle_group_metadata_census(&self.trash.proof.root_id,self.history.as_ref().map(|h|&h.proof),RecycledGroupOrigin::Managed)
+ }
+ pub(crate) fn census_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>)->Result<RecycleGroupInventory>{
+  ensure!(journal.scope()==self.scope()&&journal.owner()==self.owner(),"readonly recycle scope differs");
+  let before=self.current_records_readonly(journal)?;
+  let actual=self.trash.census_leaves_readonly(journal)?;
+  let after=self.current_records_readonly(journal)?;
+  ensure!(before==after,"trash metadata changed during physical census");
+  let inventory=owned_recycle_inventory(self.scope(),self.owner(),after.0,after.1,actual)?;
+  inventory.require_binding(self.scope(),self.owner(),RecycledGroupOrigin::Managed)?;
+  Ok(inventory)
  }
  fn plan_archive_parents(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<Option<crate::remote_recycle_transport::RestoreArchiveParents>>{
   if plan.target_relatives.len()==1{return Ok(None)}
