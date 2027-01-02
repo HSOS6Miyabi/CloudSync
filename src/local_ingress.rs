@@ -395,6 +395,82 @@ impl Drop for LocalIngress{fn drop(&mut self){
 #[cfg(test)] mod tests{
  use super::*;
  #[test]
+ fn owned_mounted_otrunc_transformed_existing_512m_actual_projection_no_old_copy()->Result<()>{
+  let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;let root=base.join("storage");
+  security::create_private(&root)?;security::create_private(&root.join("files"))?;
+  let config=crate::remote_store::Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,
+   options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into()),
+    ("transform_encrypt".into(),"true".into()),("transform_crypt_password".into(),"owned-O_TRUNC-fixture-crypt-key".into())]),credentials:Default::default()};
+  let transforms=crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?.context("actual fixture transform absent")?;
+  let state=base.join("owned-state");let owner=crate::processor_family_gate::StandaloneLocalProcessorOwner::enroll_vfs(&config,"files",&state)?;
+  let scope=owner.ingress_scope()?;let journal=RawJournal::open(&state,&root,"files",&scope)?;
+  let target="files/file.bin";let logical="file.bin";
+  let recipe=transforms.held_source_recipe_stamp(logical)?;
+  let mut initial=RandomLocalIngress::begin(&root,target,journal.clone())?;
+  let initial_op=initial.session_id().to_owned();journal.bind_mounted_recipe(target,&initial_op,logical,&recipe)?;
+  let old_logical=vec![0x37;1024*1024];let old_logical_b3=blake3::hash(&old_logical).to_hex().to_string();
+  initial.write_at(0,&old_logical)?;initial.seal(old_logical.len()as u64)?.publish_transformed_new(&root,target,logical,&transforms,||Ok(()))?;
+  let prior=journal.committed_mounted_basis(target,logical)?;
+  assert_eq!(prior.logical_b3(),old_logical_b3);assert_eq!(prior.logical_len(),old_logical.len()as u64);
+  // Old content is actual previously committed wire. O_TRUNC only uses
+  // native metadata and the old stored B3 required by shared replacement.
+  let old_entry=prior.observe_old_entry(&root,target)?;
+  assert!(old_entry.size<old_logical.len()as u64);
+  let old_id=prior.wire_native().to_owned();
+  let proof=owner.replacement_control_proof()?;
+  let authority=||owner.verify_current(&config,"files");
+  let op=blake3::hash(b"actual transform O_TRUNC existing 512MiB").to_hex().to_string();let history=crate::model::new_id();
+  let reservation=crate::native_replacement::NativeReplacementReservation::capture_standalone_exact_old(&root,&scope,&op,target,&history,&old_entry,
+   prior.wire_native(),prior.clone(),&proof,&authority)?;
+  let mut native=crate::native_replacement_journal::ReplacementJournal::open(cloudsync_workspace_state::open_existing(&state)?,&scope)?;
+  reservation.reserve_name(&mut native)?;
+  let admission=reservation.standalone_source_admission(&proof,prior.wire_native())?;
+  let mut source=RandomLocalIngress::begin_replacement(&root,target,journal.clone(),&admission)?;
+  let source_op=source.session_id().to_owned();journal.bind_mounted_recipe(target,&source_op,logical,&recipe)?;
+  let source_path=source.inner.path.clone();let source_native=source.inner.native_id.clone();
+  assert_eq!(source.len()?,0); // O_TRUNC: never materializes old logical body
+  let n=512*1024*1024u64;let mut block=vec![0x55;1024*1024];
+  for i in (0..512u64).rev(){block[..8].copy_from_slice(&i.to_le_bytes());source.write_at(i*block.len()as u64,&block)?;}
+  source.write_at(17,b"overlap")?;source.write_at(n,b"tail not committed")?;source.truncate(n)?;
+  let mut expected=blake3::Hasher::new();
+  for i in 0..512u64{block[..8].copy_from_slice(&i.to_le_bytes());if i==0{block[17..24].copy_from_slice(b"overlap");}else{block[17..24].fill(0x55);}expected.update(&block);}
+  let expected=expected.finalize().to_hex().to_string();
+  let sealed=source.seal(n)?;
+  assert_eq!(sealed.hash.finalize().to_hex().as_str(),expected);
+  let prepared=sealed.prepare_replacement_wire(logical,&transforms,&reservation,&admission,&mut native,&authority)?;
+  let (wire_id,wire_len,wire_b3)=match &prepared{PreparedMountedWire::Wire{codec,wire,wire_native,..}=>{
+   assert_eq!(codec,"zstd+crypt");assert!(wire.size<n);(wire_native.clone(),wire.size,wire.digest.clone())
+  },_=>anyhow::bail!("actual fixture transform declined unexpectedly")};
+  assert_ne!(source_native,wire_id);assert_ne!(old_id,wire_id);
+  assert_eq!(crate::remote_store::direct_local_file_id(&std::fs::File::open(root.join(target))?)?,old_id);
+  let committed=prepared.commit_wire(&mut native,&proof,&authority)?;
+  assert!(source_path.exists()); // distinct source remains until projection
+  let event=committed.project(&prior,&mut native,&proof)?;
+  assert_eq!(event.wire_native(),wire_id);assert_eq!(event.wire_b3(),wire_b3);assert_eq!(event.wire_len(),wire_len);
+  assert!(!source_path.exists());
+  let current=journal.committed_mounted_basis(target,logical)?;
+  assert_eq!(current.logical_len(),n);assert_eq!(current.logical_b3(),expected);assert_eq!(current.wire_native(),wire_id);
+  let file=std::fs::File::open(root.join(target))?;
+  assert_eq!(crate::remote_store::direct_local_file_id(&file)?,wire_id);
+  let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),wire_len)?;
+  assert_eq!(actual.digest,wire_b3);
+  struct Digest(blake3::Hasher);impl std::io::Write for Digest{
+   fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.update(b);Ok(b.len())}
+   fn flush(&mut self)->std::io::Result<()>{Ok(())}
+  }
+  let mut output=Digest(blake3::Hasher::new());
+  let (len,codec)=crate::storage_transforms::decode_any_reader_with_logical_limit(Some(&transforms),logical,None,cloudsync_transfer_io::file::input(&file)?,wire_len,&mut output,Some(n))?;
+  assert_eq!((len,codec),(n,"zstd+crypt"));assert_eq!(output.0.finalize().to_hex().as_str(),expected);drop(file);
+  let archive=root.join(".cloudsync-direct").join(format!("retired-{history}"));let archived=std::fs::File::open(&archive)?;
+  assert_eq!(crate::remote_store::direct_local_file_id(&archived)?,old_id);
+  assert_eq!(crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&archived)?,&mut std::io::sink(),old_entry.size)?.digest,old_entry.hash);
+  drop(archived);assert_eq!(std::fs::read_dir(root.join("files"))?.count(),1);
+  drop(native);drop(journal);let journal=RawJournal::open(&state,&root,"files",&scope)?;
+  assert_eq!(journal.committed_mounted_basis(target,logical)?,current);
+  assert!(RandomLocalIngress::resume(&root,target,journal,&source_op).is_err());Ok(())
+ }
+
+ #[test]
  fn owned_mounted_otrunc_existing_keeps_old_native_wire_and_new_exact_source()->Result<()>{
   let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;let root=base.join("storage");
   security::create_private(&root)?;security::create_private(&root.join("files"))?;
