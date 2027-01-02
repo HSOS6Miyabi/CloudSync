@@ -610,6 +610,8 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
  }
  #[test]fn real_verified_member_final_receipt_no_replay_or_foreign_same_bytes()->Result<()>{
   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;
+  // Use the actual journal canonical root, not the pre-open TempDir locator.
+  let root=j.root.clone();
   let bytes=b"authenticated bounded restored member";let len=bytes.len() as u64;let b3=blake3::hash(bytes).to_hex().to_string();
   assert!(j.inspect_single_publication(&root,"restore.bin",len,&b3)?.is_none());
   let stage=crate::local_ingress::LocalIngress::begin(&root,"restore.bin",j.clone())?;
