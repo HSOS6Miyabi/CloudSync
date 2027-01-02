@@ -62,6 +62,8 @@ pub(super) struct ShareView {
     pub created_at: u64,
     pub expires_at: Option<u64>,
     pub has_password: bool,
+    /// Existing record retained but inaccessible unless explicitly upgraded.
+    pub requires_legacy_hash_upgrade: bool,
     pub max_downloads: Option<u64>,
     pub downloads: u64,
     pub allow_zip: bool,
@@ -93,6 +95,7 @@ pub(super) enum ShareError {
     LimitReached,
     PasswordRequired,
     WrongPassword,
+    LegacyUpgradeFailed,
 }
 
 impl std::fmt::Display for ShareError {
@@ -103,6 +106,7 @@ impl std::fmt::Display for ShareError {
             Self::LimitReached => "share download limit reached",
             Self::PasswordRequired => "share password required",
             Self::WrongPassword => "invalid share password",
+            Self::LegacyUpgradeFailed => "share hash upgrade could not be persisted",
         })
     }
 }
@@ -118,6 +122,7 @@ impl ShareError {
             Self::LimitReached => C::TOO_MANY_REQUESTS,
             Self::PasswordRequired => C::UNAUTHORIZED,
             Self::WrongPassword => C::FORBIDDEN,
+            Self::LegacyUpgradeFailed => C::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -130,6 +135,7 @@ pub(super) struct AuthorizedShare {
 pub(super) struct ShareStore {
     file: PathBuf,
     inner: Mutex<ShareFile>,
+    upgrade_legacy_hashes: bool,
 }
 
 fn now_secs() -> u64 {
@@ -157,7 +163,22 @@ fn hash_token(salt: &str, token: &str) -> String {
     format!("blake3:{}", h.finalize().to_hex())
 }
 
-// Read-only verification of existing shares. Never retry a tagged hash as v1.
+// Verification for explicit legacy upgrades only. Never retry a tagged hash as v1.
+fn is_legacy_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_native_token_hash(value: &str) -> bool {
+    value.strip_prefix("blake3:").is_some_and(is_legacy_hash)
+}
+
+impl ShareEntry {
+    fn requires_legacy_hash_upgrade(&self) -> bool {
+        is_legacy_hash(&self.token_hash)
+            || self.password_hash.as_deref().is_some_and(is_legacy_hash)
+    }
+}
+
 fn legacy_hash_token(salt: &str, token: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"cloudsync-share-token-v1:");
@@ -223,6 +244,7 @@ fn to_view(e: &ShareEntry, now: u64) -> ShareView {
         created_at: e.created_at,
         expires_at: e.expires_at,
         has_password: e.password_hash.is_some(),
+        requires_legacy_hash_upgrade: e.requires_legacy_hash_upgrade(),
         max_downloads: e.max_downloads,
         downloads: e.downloads,
         allow_zip: e.allow_zip,
@@ -272,6 +294,16 @@ pub(super) fn resolve_subpath(share_path: &str, is_dir: bool, sub: &str) -> Resu
 
 impl ShareStore {
     pub fn open(state_dir: &Path) -> Result<Self> {
+        Self::open_mode(state_dir, false)
+    }
+
+    /// Local administrator opt-in: verify old credentials only to upgrade the
+    /// authenticated record. Opening/listing never modifies legacy records.
+    pub fn open_for_legacy_hash_upgrade(state_dir: &Path) -> Result<Self> {
+        Self::open_mode(state_dir, true)
+    }
+
+    fn open_mode(state_dir: &Path, upgrade_legacy_hashes: bool) -> Result<Self> {
         std::fs::create_dir_all(state_dir)?;
         let file = state_dir.join("shares.json");
         let bak = state_dir.join("shares.json.bak");
@@ -309,6 +341,7 @@ impl ShareStore {
         Ok(Self {
             file,
             inner: Mutex::new(loaded),
+            upgrade_legacy_hashes,
         })
     }
 
@@ -420,10 +453,21 @@ impl ShareStore {
             let data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut matched = None;
             for entry in &data.shares {
-                let candidate = if entry.token_hash.len() == 64 {
+                if !self.upgrade_legacy_hashes && entry.requires_legacy_hash_upgrade() {
+                    continue;
+                }
+                // A prefix match is only a prefilter, never authentication.
+                // It also avoids hashing unrelated entries during explicit
+                // migration, without calculating a second fingerprint.
+                if entry.token_prefix != token[..8] {
+                    continue;
+                }
+                let candidate = if is_native_token_hash(&entry.token_hash) {
+                    hash_token(&entry.token_salt, token)
+                } else if self.upgrade_legacy_hashes && is_legacy_hash(&entry.token_hash) {
                     legacy_hash_token(&entry.token_salt, token)
                 } else {
-                    hash_token(&entry.token_salt, token)
+                    continue;
                 };
                 if ct_eq_hex(&candidate, &entry.token_hash) {
                     matched = Some(entry);
@@ -434,11 +478,15 @@ impl ShareStore {
         if entry.expires_at.is_some_and(|exp| now_secs() >= exp) {
             return Err(ShareError::Expired);
         }
+        let mut upgraded_password = None;
         match (&entry.password_salt, &entry.password_hash) {
             (None, None) => {}
             (Some(salt), Some(expected)) => {
                 let pw = password.filter(|s| !s.is_empty()).ok_or(ShareError::PasswordRequired)?;
-                let legacy = expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit());
+                let legacy = is_legacy_hash(expected);
+                if legacy && !self.upgrade_legacy_hashes {
+                    return Err(ShareError::NotFound);
+                }
                 if !legacy && !expected.starts_with(SCRYPT_PREFIX) {
                     return Err(ShareError::WrongPassword);
                 }
@@ -447,15 +495,77 @@ impl ShareStore {
                 if !ct_eq_hex(&actual, expected) {
                     return Err(ShareError::WrongPassword);
                 }
+                if legacy {
+                    // Explicit migration uses the authenticated password for a
+                    // new memory-hard verifier; no legacy grant is published.
+                    let salt = random_hex(16).map_err(|_| ShareError::LegacyUpgradeFailed)?;
+                    let hash = password_digest(salt.clone(), pw, false).await
+                        .map_err(|_| ShareError::LegacyUpgradeFailed)?;
+                    upgraded_password = Some((salt, hash));
+                }
             }
             _ => return Err(ShareError::WrongPassword),
         }
+        let entry = if entry.requires_legacy_hash_upgrade() {
+            let upgraded_token = if is_legacy_hash(&entry.token_hash) {
+                let salt = random_hex(16).map_err(|_| ShareError::LegacyUpgradeFailed)?;
+                let hash = hash_token(&salt, token);
+                Some((salt, hash))
+            } else {
+                None
+            };
+            self.upgrade_verified_hashes(&entry, upgraded_token, upgraded_password)?
+        } else {
+            entry
+        };
         let mut grant = AuthorizedShare {
             view: to_view(&entry, now_secs()),
             token_hash: entry.token_hash,
         };
         grant.view = self.check_grant(&grant, false)?;
         Ok(grant)
+    }
+
+    // Requalify the exact credential tuple after the KDF, preserving any
+    // concurrent quota updates. Never recreate a removed or changed record.
+    fn upgrade_verified_hashes(
+        &self,
+        expected: &ShareEntry,
+        token: Option<(String, String)>,
+        password: Option<(String, String)>,
+    ) -> Result<ShareEntry, ShareError> {
+        if !self.upgrade_legacy_hashes
+            || is_legacy_hash(&expected.token_hash) != token.is_some()
+            || expected.password_hash.as_deref().is_some_and(is_legacy_hash) != password.is_some()
+        {
+            return Err(ShareError::LegacyUpgradeFailed);
+        }
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = data.shares.iter().position(|e| {
+            e.id == expected.id
+                && e.token_prefix == expected.token_prefix
+                && e.token_salt == expected.token_salt
+                && ct_eq_hex(&e.token_hash, &expected.token_hash)
+                && e.password_salt == expected.password_salt
+                && e.password_hash == expected.password_hash
+        }).ok_or(ShareError::NotFound)?;
+        if data.shares[idx].expires_at.is_some_and(|exp| now_secs() >= exp) {
+            return Err(ShareError::Expired);
+        }
+        let old = data.shares[idx].clone();
+        if let Some((salt, hash)) = token {
+            data.shares[idx].token_salt = salt;
+            data.shares[idx].token_hash = hash;
+        }
+        if let Some((salt, hash)) = password {
+            data.shares[idx].password_salt = Some(salt);
+            data.shares[idx].password_hash = Some(hash);
+        }
+        if self.persist_locked(&data).is_err() {
+            data.shares[idx] = old;
+            return Err(ShareError::LegacyUpgradeFailed);
+        }
+        Ok(data.shares[idx].clone())
     }
 
     pub fn consume(&self, grant: &AuthorizedShare) -> Result<ShareView, ShareError> {
@@ -746,7 +856,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_share_remains_valid_and_revocation_invalidates_grants() -> Result<()> {
+    async fn legacy_share_default_holds_and_explicit_authenticated_upgrade_preserves_identity() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let token = "b".repeat(48);
         let mut file = serde_json::json!({"version":1,"shares":[{
@@ -754,20 +864,47 @@ mod tests {
             "token_hash":"d7cf4509b9e2278f8d3664ae68fef493e6bcdda924518a10e69c4a6d32869006",
             "password_salt":"c".repeat(32),
             "password_hash":"5b3caa88d27508c4ee13be5a3609a11b290cbdcc13331f04771030b4e2488b80",
-            "path":"test", "is_dir":false, "created_at":1, "downloads":0, "allow_zip":false
+            "path":"test", "is_dir":false, "created_at":1, "downloads":3,
+            "max_downloads":8, "allow_zip":false
         }]});
         let path = dir.path().join("shares.json");
-        std::fs::write(&path, serde_json::to_vec(&file)?)?;
+        let legacy_bytes = serde_json::to_vec(&file)?;
+        std::fs::write(&path, &legacy_bytes)?;
+        let store = ShareStore::open(dir.path())?;
+        assert!(store.list()[0].requires_legacy_hash_upgrade);
+        assert_eq!(store.authorize(&token, Some("test")).await.err(), Some(ShareError::NotFound));
+        assert_eq!(std::fs::read(&path)?, legacy_bytes);
+        drop(store);
+
+        let store = ShareStore::open_for_legacy_hash_upgrade(dir.path())?;
+        assert_eq!(store.authorize(&token, Some("wrong")).await.err(), Some(ShareError::WrongPassword));
+        assert_eq!(std::fs::read(&path)?, legacy_bytes);
+        let grant = store.authorize(&token, Some("test")).await?;
+        assert!(!grant.view.requires_legacy_hash_upgrade);
+        assert_eq!(grant.view.id, "old");
+        assert_eq!(grant.view.created_at, 1);
+        assert_eq!(grant.view.path, "test");
+        assert_eq!(grant.view.downloads, 3);
+        assert_eq!(grant.view.max_downloads, Some(8));
+        assert_eq!(std::fs::read(path.with_extension("json.bak"))?, legacy_bytes);
+        let upgraded: ShareFile = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert!(upgraded.shares[0].token_hash.starts_with("blake3:"));
+        assert!(upgraded.shares[0].password_hash.as_deref().unwrap().starts_with(SCRYPT_PREFIX));
+        drop(store);
+
         let store = ShareStore::open(dir.path())?;
         let grant = store.authorize(&token, Some("test")).await?;
-        assert_eq!(store.consume(&grant)?.downloads, 1);
+        assert_eq!(store.consume(&grant)?.downloads, 4);
         assert!(store.revoke("old")?);
         assert_eq!(store.consume(&grant).unwrap_err(), ShareError::NotFound);
+        drop(store);
 
         file["shares"][0]["password_salt"] = serde_json::Value::Null;
-        std::fs::write(&path, serde_json::to_vec(&file)?)?;
-        let store = ShareStore::open(dir.path())?;
+        let malformed = serde_json::to_vec(&file)?;
+        std::fs::write(&path, &malformed)?;
+        let store = ShareStore::open_for_legacy_hash_upgrade(dir.path())?;
         assert_eq!(store.authorize(&token, None).await.err(), Some(ShareError::WrongPassword));
+        assert_eq!(std::fs::read(&path)?, malformed);
         Ok(())
     }
 

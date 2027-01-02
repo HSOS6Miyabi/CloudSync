@@ -119,6 +119,10 @@ pub struct Args {
     /// Optional explicit Sync Drive workspace JSON config (enables /_cloudsync/sync/v1).
     #[arg(long)]
     sync_workspace: Option<PathBuf>,
+    /// Temporarily permit authenticated legacy share hash upgrades. Existing
+    /// SHA-256 share records are retained but inaccessible by default.
+    #[arg(long)]
+    upgrade_legacy_share_hashes: bool,
     /// Administrator password and S3 secret. Prefer the environment variable.
     #[arg(long, env = "CLOUDSYNC_SERVE_PASSWORD", hide_env_values = true)]
     password: String,
@@ -326,7 +330,11 @@ pub fn run(a: Args) -> Result<()> {
         pp_opts.pack = a.pack;
     }
     let preprocessor = Arc::new(preprocess::Preprocessor::load(&cfg, &pp_opts, &store, &prefix)?);
-    let shares = Arc::new(share::ShareStore::open(&state)?);
+    let shares = Arc::new(if a.upgrade_legacy_share_hashes {
+        share::ShareStore::open_for_legacy_hash_upgrade(&state)?
+    } else {
+        share::ShareStore::open(&state)?
+    });
 
     #[cfg(windows)]
     let raw_ingress=match &store{
