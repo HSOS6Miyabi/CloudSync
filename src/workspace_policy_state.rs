@@ -412,6 +412,79 @@ pub(crate) fn prepare_route_policy(w:&crate::model::Workspace,owner:&Binding,rou
     let generation=route_policy_generation(route,owner,&pair)?;
     Ok((pair,generation))
 }
+/// Exact complete next common policy projection. The journal stores only its
+/// digest and generation, while the actual live owner retains these typed
+/// values until independent route/catalog file readback and atomic settlement.
+#[cfg(windows)]
+pub(crate) struct InitialRoutePolicyProjection{
+    policy:ExplorerProcessorPolicyConfig,split:LargeFileSplitPolicyV2,
+}
+#[cfg(windows)]
+fn initial_route_revisions(pair:&StoredPair)->(u64,u64,u64){
+    (pair.0.as_ref().map_or(0,|p|p.control_generation),pair.0.as_ref().map_or(0,|p|p.policy.revision()),pair.1.as_ref().map_or(0,|s|s.revision()))
+}
+#[cfg(windows)]
+fn initial_route_pair_digest(pair:&StoredPair)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(pair)?).to_hex().to_string())}
+#[cfg(windows)]
+fn initial_route_next_pair(next:&InitialRoutePolicyProjection)->StoredPair{(Some(next.policy.clone()),Some(next.split.clone()))}
+/// The live owner supplies a reviewed exact route draft and current physical
+/// owner binding. Ordinary dormant compatibility preference is retained by
+/// the existing common route preparation; layout activation always advances
+/// control generation, even if all selected policy settings already match.
+#[cfg(windows)]
+pub(crate) fn prepare_initial_route_promotion_policy(w:&crate::model::Workspace,owner:&Binding,route:&mut DirectS3RouteConfig,
+    original_digest:&str)->Result<(crate::external_config_edit::InitialRoutePolicyTransition,InitialRoutePolicyProjection)>{
+    w.require_exclusive_owner()?;w.verify()?;
+    let (seen,_)=prepare_route_policy(w,owner,route)?;
+    verify_binding(seen.0.as_ref(),seen.1.as_ref(),Some(owner))?;
+    ensure!(seen.0.is_some()||seen.1.is_none(),"initial route split exists without an owner policy");
+    let old=initial_route_revisions(&seen);
+    let (policy,split)=route.stored_policy(owner);
+    let generation=old.0.checked_add(1).context("initial route owner generation exhausted")?;
+    let policy_digest=ManagedWriteRecipe::policy_digest(&policy).map_err(|e|anyhow::anyhow!("compute processor policy digest: {e}"))?;
+    let key_ready=seen.0.as_ref().map_or(route.key_params.is_some(),|p|p.key_ready);
+    let next=InitialRoutePolicyProjection{policy:ExplorerProcessorPolicyConfig{policy,policy_digest,control_generation:generation,key_ready},split};
+    validate(&next.policy)?;check_pair(Some(&next.policy),Some(&next.split))?;
+    ensure!(!next.policy.policy.history_enabled()&&next.policy.policy.recycle_enabled()!=Some(true),"initial route cannot activate history/recycle");
+    let selected=next.policy.policy.default_effective().pack||next.policy.policy.rules().iter().any(|r|r.patch.pack==Some(true))
+        ||next.split.default_setting()!=crate::large_file_chunk_policy::SplitSettingV2::Off||next.split.rules().iter().any(|r|r.setting!=crate::large_file_chunk_policy::SplitSettingV2::Off);
+    ensure!(selected,"explicit Pack or Split selection required; no Raw activation");
+    let pair=initial_route_next_pair(&next);
+    let transition=crate::external_config_edit::InitialRoutePolicyTransition{original_digest:original_digest.to_owned(),old_digest:initial_route_pair_digest(&seen)?,
+        new_digest:initial_route_pair_digest(&pair)?,old_revisions:old,new_revisions:initial_route_revisions(&pair)};
+    w.verify()?;Ok((transition,next))
+}
+/// Only the owner-confirmed initial route operation may read the raw policy
+/// bundle while its common external-file reservation is pending.
+#[cfg(windows)]
+pub(crate) fn verify_initial_route_promotion(conn:&Connection,c:&crate::external_config_edit::InitialRoutePolicyTransition)->Result<()>{
+    ensure!(!conn.is_autocommit(),"initial route policy requires actual receipt transaction");
+    crate::direct_initial_layout::verify_for_promotion(conn,&c.original_digest)?;
+    crate::remote_history_journal::require_no_remote_management_evidence_for_policy_seed(conn)?;
+    let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
+    ensure!(version==Some(2),"initial route common policy schema not explicitly prepared");
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"legacy policy evidence requires migration");
+    let pair=read_bundle_raw(conn)?;
+    ensure!(initial_route_revisions(&pair)==c.old_revisions&&initial_route_pair_digest(&pair)?==c.old_digest,"exact original common policy changed; initial route pending retained");
+    ensure!(pair.0.as_ref().is_none_or(|p|!p.policy.history_enabled()&&p.policy.recycle_enabled()!=Some(true))&&(pair.0.is_some()||pair.1.is_none()),"initial route conflicts with current management policy");
+    Ok(())
+}
+#[cfg(windows)]
+pub(crate) fn apply_initial_route_promotion(conn:&Connection,c:&crate::external_config_edit::InitialRoutePolicyTransition,next:&InitialRoutePolicyProjection)->Result<()>{
+    verify_initial_route_promotion(conn,c)?;
+    let old=read_bundle_raw(conn)?;
+    validate(&next.policy)?;check_pair(Some(&next.policy),Some(&next.split))?;
+    verify_binding(Some(&next.policy),Some(&next.split),old.0.as_ref().map(|p|p.policy.binding()))?;
+    ensure!(!next.policy.policy.history_enabled()&&next.policy.policy.recycle_enabled()!=Some(true),"initial route policy contains active management");
+    let pair=initial_route_next_pair(next);
+    ensure!(initial_route_pair_digest(&pair)?==c.new_digest&&initial_route_revisions(&pair)==c.new_revisions,"exact new initial route policy differs");
+    let p=serde_json::to_vec(&next.policy)?;let s=serde_json::to_vec(&next.split)?;
+    ensure!(p.len()as u64<=MAX_BYTES&&s.len()as u64<=MAX_BYTES,"initial route policy exceeds bound");
+    ensure!(conn.execute("UPDATE processor_policy_bundle SET policy=?1,split=?2 WHERE id=1",rusqlite::params![p,s])?==1,"initial route common policy row absent");
+    let current=read_bundle_raw(conn)?;ensure!(initial_route_pair_digest(&current)?==c.new_digest,"initial route common policy readback differs");
+    crate::direct_initial_layout::consume_for_promotion(conn,&c.original_digest)?;
+    Ok(())
+}
 /// One transaction, and only over exactly what the caller has seen.
 pub(crate) fn store_route_policy(w:&crate::model::Workspace,owner:&Binding,route:&DirectS3RouteConfig,seen:&StoredPair,generation:u64)->Result<()>{
     w.require_exclusive_owner()?;w.verify()?;
