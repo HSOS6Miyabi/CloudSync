@@ -321,7 +321,7 @@ fn prove_checkpointed_main(pinned: &PinnedDir) -> Result<CheckpointedProof> {
             .context("unable to verify no active POSIX lock on checkpointed state.db; HOLD");
     }
     ensure!(
-        fl.l_type == libc::F_UNLCK as _,
+        fl.l_type == libc::F_UNLCK as libc::c_short,
         "active POSIX lock detected on state.db; refuse immutable=1; HOLD"
     );
 

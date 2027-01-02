@@ -32,7 +32,7 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 - `library-build` 用 `gated-fixtures.ps1 -Parts` 核对 `lib`、`managed` 和 `sync` 合起来正好是全部单元测试：没有遗漏，没有重复，每部分不少于下限。各部分运行后再核对实际启动的数量。
 - `desktop-agent` 构建正式代理（ThinLTO），`desktop-build` 同时构建桌面端并运行 C++ 测试，`desktop` 只负责打包。安装器、`installer-smoke` 和更新测试使用的就是这个正式代理。
 - 只需要一个可用代理的任务不等待 ThinLTO 链接：`linux-interop` 和存储协议使用 `linux-agent` 的开发版本，`desktop-behavior` 使用 `library-build` 的程序。它们失败时不会跳过其他任务，但签名发布仍需要 `linux-interop` 和 `desktop-behavior` 通过。
-- `nightly` 的规模测试和退役卷测试使用 `ci` profile：优化依赖，没有调试断言，也没有 LTO。
+- `nightly` 的规模测试和退役卷测试使用 `ci` profile：优化级别与 release 相同，没有调试断言，也没有 LTO。
 - 各测试二进制按顺序运行。同时运行四个可以省一分钟左右，但部分用例对负载敏感，每轮都有不同的用例失败。
 - `tracked-sources` 运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
 - 各测试任务先编译（`compile` 步骤），编译失败时跳过后续用例，只留下编译错误。
