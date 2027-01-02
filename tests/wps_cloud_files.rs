@@ -2361,6 +2361,8 @@ mod windows_cloud {
 
         // The cloud deletes three files; only the unused one may go.
         fs::write(team.join("edited.bin"), b"my edit").unwrap();
+        // Downloaded first: what was never here cannot be read after the deletion.
+        assert_eq!(fs::read(team.join("open.bin")).unwrap(), data(7, 300_000));
         let reader = fs::File::open(team.join("open.bin")).unwrap();
         for id in [unused, edited, open] { mock.fixture_delete(id); }
         let refused = format!("{:#}", sync.sync(true).expect_err("an open file cannot follow the cloud yet"));
