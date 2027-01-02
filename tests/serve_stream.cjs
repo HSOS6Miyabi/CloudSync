@@ -172,7 +172,7 @@ function sign(s, method, key, status, data, headers = []) {
   for (const h of headers) args.push('-H', h)
   if (data) args.push('-H', 'Expect:', '--data-binary', '@-')
   const out = execFileSync('curl', args, { input: data, windowsHide: true, encoding: 'utf8' })
-  assert.equal(out.slice(-3), String(status), out.slice(0, 500))
+  assert.ok([status].flat().map(String).includes(out.slice(-3)), out.slice(0, 500))
   return out
 }
 // Hold a conditional PUT open long enough for a different client to win.
@@ -207,6 +207,38 @@ async function conditionalWrite(s) {
   } finally {
     if (slow.exitCode === null) { slow.kill(); await done }
   }
+}
+// Narrow owned localhost fixture. Test exact BLAKE3 output using the
+// independent published BLAKE3 test vector for "abc", not an MD5 ETag guess.
+function checksumContract(s) {
+  const b3 = '6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85'
+  const md5 = '900150983cd24fb0d6963f7d28e17f72'
+  const md5Header = 'Content-MD5: kAFQmDzST7DWlj99KOF/cg=='
+  const wrongHeader = 'Content-MD5: 1B2M2Y8AsgTpgAmY7PhCfg=='
+  const tagOf = reply => reply.match(/etag:\s*("([^"]+)")/i)[1]
+  const key = 'checksum-contract'
+  const tag = tagOf(sign(s, 'PUT', key, 200, 'abc'))
+  assert.equal(tag, '"' + b3 + '"')
+  assert.equal(tagOf(sign(s,'GET',key,200,null,['If-Match: '+tag])),tag)
+  sign(s, 'PUT', key, [400,500], 'different', [wrongHeader])
+  assert.equal(fs.readFileSync(path.join(share,key),'utf8'),'abc')
+  assert.equal(tagOf(sign(s,'PUT',key,200,'abc',[md5Header])),'"' + md5 + '"')
+  sign(s,'GET',key,412,null,['If-Match: '+tag])
+  assert.equal(tagOf(sign(s,'PUT',key,200,'abc',['If-Match: "'+md5+'"'])),tag)
+
+  const multi='checksum-parts'
+  const upload=sign(s,'POST',multi+'?uploads',200).match(/<UploadId>([^<]+)/)[1]
+  const part=multi+'?partNumber=1&uploadId='+upload
+  sign(s,'PUT',part,[400,500],'abc',[wrongHeader])
+  const ptag=tagOf(sign(s,'PUT',part,200,'abc',[md5Header]))
+  assert.equal(ptag,tag) // request MD5 checked; part proof still BLAKE3.
+  const completed=sign(s,'POST',multi+'?uploadId='+upload,200,
+    '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>'+ptag+'</ETag></Part></CompleteMultipartUpload>')
+  const combined=completed.match(/<ETag>"([^"]+)"<\/ETag>/)[1]
+  assert.match(combined,/^[0-9a-f]{64}-1$/)
+  assert.equal(tagOf(sign(s,'GET',multi,200,null,['If-Match: "'+combined+'"'])),'"' + combined + '"')
+  assert.equal(fs.readFileSync(path.join(share,multi),'utf8'),'abc')
+  console.log('S3_CHECKSUM_CONTRACT_PASS')
 }
 async function recovery(s, name, options) {
   const key = 'resume-' + name
@@ -514,6 +546,7 @@ async function run() {
   const each = Number(process.env.SERVE_EACH_MIB || 8) * mb + 17
   const mode = process.env.SERVE_TEST || 'all'
   if (mode === 'browser') await browserCheck(upstream)
+  if (['checksums','all'].includes(mode)) checksumContract(upstream)
   if (['limits', 'all'].includes(mode)) await failureChecks()
   if (['conditional', 'local', 'all'].includes(mode)) await conditionalWrite(upstream)
   if (['local', 'all'].includes(mode)) {
