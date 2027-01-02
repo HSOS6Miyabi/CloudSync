@@ -274,7 +274,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 
 | ID | 优先级 | 指派 | 完整交付 | 状态 | 实际基线 |
 |---|---|---|---|---|---|
-| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | F6 已隔离全目标编译0，active-owner checksum policy 部分 `086ceebc` 已在主线；同级 `a64fdec8` / `f50e046c` 推进实际 Pack/Split 重启与策略缺失处理。Fresh16 完整首次注册、真实资格及 readback 旧 fixture 故障仍待闭合。 |
+| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | F6 已隔离全目标编译0，active-owner checksum policy 部分 `086ceebc` 已在主线；同级 `a64fdec8` / `f50e046c` 推进实际 Pack/Split 重启与策略缺失处理。`eda046b0` 已实测并合入：小文件源内容变化在任何远端请求或 journal 建立前拒绝（3 个 pre-dispatch 分支均 0 requests/0 journal；正向与读回异常/HOLD 保护仍通过）。Fresh16 完整首次注册、真实供应商资格仍待闭合，不以该窄修复冒称 OUT-08 完成。 |
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 兼容偏好界面已实际 synthetic UI 32/32；同级 `f50e046c` / `d7b4e28e` 已在主线，已有 Pack/Split 旧策略缺失处理及 CLI 测试源码推进（不冒称本次新增测试已执行）。pristine 原始 owner 后续启用、只读完整资格、真实 GUI later-enable 仍依赖 OUT-08，未闭合。 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb`（Windows x64 26 文件合入；core、512 MiB torn crypt、OpenList >1 GiB 及实机官方 `rclone v1.76.1` 双向 >1 GiB 全部通过；`p5_02`/`p5_04`/`p5_06`/`p6_live_s3` 未运行） |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；外部 Go `restic.exe` 交叉互操作与完整 WinUI GUI 向导 EXE 链接运行仍 `HOLD`） |
@@ -332,6 +332,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`）；两项提交均已包含于主线（2027-01-02 16:44 核实） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
+| OUT-20 | P0 | Neon | Native Client 普通已有文件替换时旧历史单 inode 归档与共享事务 | OPEN | 2027-01-02 17:12 源码审计已确认 Windows/Unix ordinary 与 batch 旧内容完整复制路径；预计超过20分钟，独立同级接手。尚未实施、未作真实磁盘验收。 |
 
 ### OUT-14 — WPS DataPack 的真实 production caller 与资格（扩展 OUT-03）
 
@@ -594,3 +595,13 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `tests/transfer-io-policy.ps1`、`tests/no-classic-messageboxes.ps1`、`tests/no-classic-notifications.ps1` → 全部 exit `0`
   - MSVC C++20 `/std:c++20 /EHsc /utf-8 /W4 /WX /Zs` 独立检查 `ordinary_history_page_ui.h` + `ordinary_history_page_controls.h` → exit `0`（0 errors, 0 warnings）；完整 `main.cpp` 包含上下文 → 全部 4 个头文件 0 errors
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — `src/desktop_ipc.rs` 转发与实机 WinUI `CloudSyncDesktop.exe` 截图验收待 `windows/main.cpp` / `OUT-09` 稳定后跟进。
+### OUT-20 — Native Client 普通下载替换中旧历史不再复制（P0）
+
+与 OUT-01B/12 的 **Server** 端 Unix retirement 不同，本包处理 **Native Client** 及其共享 `Workspace::apply_inner` 路由。2027-01-02 17:12 在实际主线 `bd74142d` / `eda046b0` 的横向静态审计发现：`src/client_transfers.rs:407–443`（`retired-{new_id}`，批次调用约 `536–545`）进入 `crates/base/src/model.rs::apply_fresh_client_download` / `apply`（约 1586–1595）。`crates/base/src/history_id.rs:2–7` 为该 ID 派生独立历史；`model.rs::apply_inner` 约 1761–1818 对旧文件存在且内容变化没有用户历史开关前置约束，先 `independent_history_copy[_inner]`（约 1493、1566）全读旧内容并创建新历史 inode，然后又将原旧 inode 移至 backup。新下载 stage 通过 hardlink 发布，本身无第二份新内容；**问题是完整旧历史数据形成两份物理副本**。Windows ordinary 与 Unix ordinary 均可达；Unix 仅显式 `CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2` 时限制此路径，CF-only hydration 另有路径，不能混称。以上是实际源码证据，不是已运行用户数据的证明。原始内容和回滚/历史证据不可删除以“消除复制”。
+
+交付目标：
+
+1. 优先复用公共原生 replacement/retirement 的已鉴定目录、实际文件 native identity、durable transaction intent 及 same-volume 原 inode 移动能力（参考共享 `native_replacement.rs:921/940/963` 和 Managed `remote_replace_from` 的旧→quarantine→archive 流程）。明确旧文件归档的单物理 inode 生命周期、独立 durable readback 证明和失败恢复语义，保留旧内容、ACL、baseline、历史 ID、no-clobber、pending/unknown HOLD、并发外部访问及写入事件；不新增全量备份或完整二次复制，不制造虚假的原子 CAS 或验证。新文件仍一次接收写到单一 owned 最终 stage。历史关闭时按现有用户策略处理，不能借此丢弃未经确认的旧证据；有真实既有历史者需证明其 owner/id/path，避免碰撞。跨卷不能默默退回 copy；明确资格/支持的路径和 HOLD。
+2. 接入 Native Client 真正 ordinary + batch 的生产调用方；按 Windows-first 维持既有快路径的无额外 dispatch/IO/alloc 开销，抽公共策略和轻量平台静态原语；Linux/macOS 可以分段提交有资格部分，真实平台验收分别标识。不要重做或覆盖同级 OUT-01B/12 Server 修复。
+3. 在独立 owned synthetic Windows x64、以及可用的真实 Linux/macOS 验收至少 512 MiB 旧文件和 512 MiB 新文件，记录物理同卷/native inode、每一步实际 stage/rollback/history/active 路径、大小、BLAKE3 与实测读写/复制证据，旧原 inode 归档、新接收 inode 发布，整个流程不得有任何额外完整 old/new 内容副本。测试普通更新及 batch、同内容、历史开关、外部替换/变更、错 ACL/跨卷、失败注入/重启和未知提交，保原旧文件/待处理证据；保真实独立读回，严禁用打印或纯模型测试冒称真实磁盘验收。用同一共享 state.db/既有 journal，不再建随机旁路DB。
+4. 遵守同级授权：每一可编译小步直接 main `[skip ci]` 正常提交推送；记录具体 commit、实际 test exit、耗时、通过/失败及剩余范围。若暂时只有安全限定平台，标 PARTIAL，未资格的其余路径 HOLD。禁止实际用户文件、真实供应商账户及无授权生产操作。
