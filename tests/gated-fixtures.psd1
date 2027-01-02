@@ -58,6 +58,21 @@
                 'restic::tests::full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop'
             )
         }
+        # One to five minutes each, half of the time of the Windows unit tests. They
+        # belong to the full tier.
+        @{
+            Name = 'managed-preview'
+            Platform = 'windows'
+            Select = @('--lib')
+            Batch = $true
+            Threads = 4
+            Tests = @(
+                'managed_local_profile::managed_preview_sync::managed_preview_pass::tests::repeated_edits_keep_the_pack_count_bounded'
+                'managed_local_profile::managed_preview_sync::managed_preview_pass::tests::one_pass_batches_previews_reuses_moved_ones_and_drops_deleted_ones'
+                'managed_local_profile::managed_preview_sync::managed_preview_pass::tests::moving_the_clock_never_shortens_the_wait_to_one_jump'
+                'managed_local_profile::managed_preview_sync::managed_preview_pass::tests::a_reader_on_another_device_never_sees_damage_while_packs_are_removed'
+            )
+        }
         # Needs the restic program.
         @{
             Name = 'restic-library'
