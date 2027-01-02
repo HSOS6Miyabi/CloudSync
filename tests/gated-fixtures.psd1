@@ -48,27 +48,6 @@
                 'p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge'
             )
         }
-        # Each of these wrote 512 MiB and ran apart from the other unit tests. With
-        # 64 MiB they are quick, so this suite can go together with its CI step.
-        @{
-            Name = 'large-file-library'
-            Platform = 'windows'
-            Select = @('--lib')
-            Batch = $true
-            Threads = 4
-            Tests = @(
-                'client::complete_download_no_spool_tests::actual_64mib_wire_to_single_final_logical_file'
-                'client::owned_final_download_stage_tests::sdk_owned_final_download_64mib_adaptive_legacy_and_strict_owner'
-                'client::transformed_history_single_stage_tests::actual_64mib_transformed_history_one_final_stage'
-                'direct::direct_bidirectional::tests::direct_transformed_pull_64mib_uses_only_final_private_inode'
-                'remote_store::remote_store_parts::tests::local_direct_held_source_64mib_no_input_spool'
-                'server::server_single_stage::tests::v2_move_real_64mib_same_inode_no_second_stage'
-                'server::server_v2_fresh_create_64mib_exact_quota_same_inode'
-                'native_replacement::same_parent_replacement_tests::native_target_parent_reserve_bind_seal_64mib_same_stage_and_old_inode'
-                'transform::pair_replay_no_spool_tests::actual_64mib_compatible_crypt_gzip_replay'
-                'restic::tests::full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop'
-            )
-        }
         # One to five minutes each, half of the time of the Windows unit tests. They
         # belong to the full tier.
         @{

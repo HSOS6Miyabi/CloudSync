@@ -44,7 +44,7 @@
 | `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach`。macOS 的 `wps-namespace` 也在这里 |
 | `core` `wps`（Linux、Windows） | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold`；Windows 另有 `wps-cloud-files`（其中 5 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` |
 | `core` `native`（Windows x64） | `native-archives`（用真实 MSVC 编译器验证原生库缓存）；另运行带 `windows-fibers` 特性的 `cloudsync-transfer-io` 单元测试 |
-| `library` `extra`（Windows） | `direct_s3_processor_route::runtime` 的单元测试；`usn-off`；`large-file-library`（推送档只在改动大文件代码时运行）；完整档加 `managed-preview`（4 个用例各需 1 到 5 分钟）。x64 另有 `wps-recycle`、`wps-sdk` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`），改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例）。ARM64 另有 `shell-lifetime-library` |
+| `library` `extra`（Windows） | `direct_s3_processor_route::runtime` 的单元测试；`usn-off`；完整档加 `managed-preview`（4 个用例各需 1 到 5 分钟）。x64 另有 `wps-recycle`、`wps-sdk` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`），改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例）。ARM64 另有 `shell-lifetime-library` |
 | `library` `large-file`、`large-file-rclone`（Windows x64） | 同名套件，只在改动大文件代码时和完整档运行 |
 | `desktop-behavior` `explorer`（ARM64） | `explorer-joint`、`explorer-icons`、`desktop-wps` |
 | `nightly` | `small-files`，优化版本（`ci` profile）的 `retirement-volume`、`unstarted-retirement`，以及内置 `rustic_core` 自带的用例 |
