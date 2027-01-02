@@ -11,7 +11,8 @@ use crate::{
     BytesList, Progress,
     backend::{FileType, ReadBackend, WriteBackend},
     blob::BlobLocation,
-    crypto::{CryptoKey, hasher::hash},
+    crypto::CryptoKey,
+    RepositoryHashAlgorithm,
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::{RepoFile, RepoId},
@@ -23,6 +24,12 @@ pub fn max_compression_level() -> i32 {
     *compression_level_range().end()
 }
 
+// CS-vendor: algorithm is an immutable fact of the actual repository backend,
+// including every threaded actor and dry-run wrapper. No default method on a
+// new wrapper: it must explicitly retain the same digest scope.
+pub trait RepositoryDigestBackend{
+    fn repository_hash_algorithm(&self)->RepositoryHashAlgorithm;
+}
 /// A backend that can decrypt data.
 /// This is a trait that is implemented by all backends that can decrypt data.
 /// It is implemented for all backends that implement `DecryptWriteBackend` and `DecryptReadBackend`.
@@ -33,7 +40,7 @@ impl<T: DecryptWriteBackend + DecryptReadBackend> DecryptFullBackend for T {}
 
 type StreamResult<Id, F> = RusticResult<Receiver<RusticResult<(Id, F)>>>;
 
-pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
+pub trait DecryptReadBackend: ReadBackend + RepositoryDigestBackend + Clone + 'static {
     /// Decrypts the given data.
     ///
     /// # Arguments
@@ -206,7 +213,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     }
 }
 
-pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
+pub trait DecryptWriteBackend: WriteBackend + RepositoryDigestBackend + Clone + 'static {
     /// The type of the key.
     type Key: CryptoKey;
 
@@ -253,7 +260,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
     /// The hash of the written data.
     fn hash_write_full_uncompressed(&self, tpe: FileType, data: &[u8]) -> RusticResult<Id> {
         let data = self.key().encrypt_data(data)?;
-        let id = hash(&data);
+        let id = self.repository_hash_algorithm().hash(&data);
         self.write_bytes(tpe, &id, false, data.into())?;
         Ok(id)
     }
@@ -283,7 +290,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
         if F::ENCRYPTED {
             self.hash_write_full(F::TYPE, &data)
         } else {
-            let id = hash(&data);
+            let id = self.repository_hash_algorithm().hash(&data);
 
             self.write_bytes(F::TYPE, &id, false, data.into())?;
             Ok(id)
@@ -386,6 +393,7 @@ pub struct DecryptBackend<C: CryptoKey> {
     be: Arc<dyn WriteBackend>,
     /// The key to decrypt the backend with.
     key: C,
+    hash_algorithm: RepositoryHashAlgorithm,
     /// The compression level to use for zstd.
     zstd: Option<i32>,
     /// Whether to do an extra verification by decompressing and decrypting the data
@@ -408,9 +416,13 @@ impl<C: CryptoKey> DecryptBackend<C> {
     ///
     /// The new decrypt backend.
     pub fn new(be: Arc<dyn WriteBackend>, key: C) -> Self {
+        Self::new_with_hash_algorithm(be,key,RepositoryHashAlgorithm::Sha256)
+    }
+    pub(crate) fn new_with_hash_algorithm(be:Arc<dyn WriteBackend>,key:C,hash_algorithm:RepositoryHashAlgorithm)->Self{
         Self {
             be,
             key,
+            hash_algorithm,
             // zstd and extra_verify are directly set, where needed.
             zstd: None,
             extra_verify: false,
@@ -529,6 +541,9 @@ impl<C: CryptoKey> DecryptBackend<C> {
     }
 }
 
+impl<C:CryptoKey> RepositoryDigestBackend for DecryptBackend<C>{
+    fn repository_hash_algorithm(&self)->RepositoryHashAlgorithm{self.hash_algorithm}
+}
 impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
     /// The type of the key.
     type Key = C;
@@ -557,7 +572,7 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
 
         self.very_file(&data_encrypted, data)?;
 
-        let id = hash(&data_encrypted);
+        let id = self.repository_hash_algorithm().hash(&data_encrypted);
 
         self.write_bytes(tpe, &id, false, data_encrypted.into())?;
         Ok(id)

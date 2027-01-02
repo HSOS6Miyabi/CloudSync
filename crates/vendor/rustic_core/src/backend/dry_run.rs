@@ -4,7 +4,7 @@ use zstd::decode_all;
 use crate::{
     backend::{
         BytesList, FileType, ReadBackend, WriteBackend,
-        decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend},
+        decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend,RepositoryDigestBackend},
     },
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
@@ -35,6 +35,11 @@ impl<BE: DecryptFullBackend> DryRunBackend<BE> {
     }
 }
 
+impl<BE:DecryptFullBackend> RepositoryDigestBackend for DryRunBackend<BE>{
+    fn repository_hash_algorithm(&self)->crate::RepositoryHashAlgorithm{
+        self.be.repository_hash_algorithm()
+    }
+}
 impl<BE: DecryptFullBackend> DecryptReadBackend for DryRunBackend<BE> {
     fn decrypt(&self, data: &[u8]) -> RusticResult<Vec<u8>> {
         self.be.decrypt(data)
