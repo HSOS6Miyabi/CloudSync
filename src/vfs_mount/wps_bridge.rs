@@ -116,33 +116,34 @@ impl SdkOps {
     }
 
     fn upload_live_mount_source(&self,group_id:i64,parent_id:i64,relative:&str,name:&str,source:&Path,existing:Option<&WpsFile>)->Result<Option<WpsFile>>{
-        use protocol_digest::Digest;
         use std::io::Read;
         // This is the finalized original virtual write stage, not a file
         // copied in anticipation of uploading. No second payload stage.
         let stable=Arc::new(crate::upload_source::StableUploadSource::open(source)?);
         let file=stable.open_reader()?;
         let mut reader=cloudsync_transfer_io::file::Reader::new(&file,0)?;
-        let mut b=vec![0u8;1024*1024];let mut hash=blake3::Hasher::new();let mut sha1=protocol_digest::Sha1::new();let mut len=0u64;
-        loop{let n=reader.read(&mut b)?;if n==0{break}len=len.checked_add(n as u64).context("mount upload length overflow")?;ensure!(len<=stable.len(),"mount upload source grew");hash.update(&b[..n]);sha1.update(&b[..n]);}
+        let mut b=vec![0u8;1024*1024];
+        let mut proof=cloudsync_transfer_io::source::ContentProofObserver::new(stable.len());
+        loop{let n=reader.read(&mut b)?;if n==0{break}proof.observe(&b[..n])?;}
         drop(reader);stable.verify_unchanged()?;
-        ensure!(len==stable.len(),"mount upload source shortened");
-        let hash=hash.finalize().to_hex().to_string();
-        let sha1=sha1.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let digest=proof.finish()?.digest();
+        let len=digest.bytes;let hash=blake3::Hash::from_bytes(digest.blake3);
+        let identity=wps365_sdk::client::LogicalUploadIdentity::new(len,hash);
         let opener={let stable=stable.clone();Arc::new(move||Ok(stable.open_reader()?))};
         let verify=||Ok(stable.verify_unchanged()?);
-        let result=self.client.upload_ordinary_live_source_observed_with_codec(group_id,parent_id,relative,name,&file,len,&hash,&sha1,existing,None,false,&verify,opener,false);
+        let result=self.client.upload_ordinary_live_source_b3_observed_with_codec(group_id,parent_id,relative,name,&file,identity,existing,None,false,&verify,opener,false);
         let (outcome,_)=match result{
             Ok(outcome)=>outcome,
             Err(e) if wps365_sdk::client::is_unpublished_upload_error(&e)||wps365_sdk::client::is_pre_upload_ticket_fault(&e)=>return Err(e),
             Err(e)=>return Err(e.context(MountUploadOutcomeUnknown)),
         };
-        stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(len,blake3::Hash::from_hex(&hash)?)).map_err(anyhow::Error::from).context(MountUploadOutcomeUnknown)?;
+        stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(len,hash)).map_err(anyhow::Error::from).context(MountUploadOutcomeUnknown)?;
         let hint=outcome.commit_identity_hint.context(MountUploadOutcomeUnknown)?;
         let committed=outcome.file.context(MountUploadOutcomeUnknown)?;
         ensure!(committed.id>0&&committed.fver>0&&committed.id==hint.file_id&&committed.fver==hint.version,
             MountUploadOutcomeUnknown);
-        let stored_sha1=if outcome.stored_sha1.is_empty(){sha1.as_str()}else{outcome.stored_sha1.as_str()};
+        let stored_sha1=outcome.stored_sha1.as_str();
+        ensure!(stored_sha1.len()==40&&stored_sha1.bytes().all(|b|b.is_ascii_hexdigit()),MountUploadOutcomeUnknown);
         self.client.verify_and_settle_positive_block_receipt(group_id,parent_id,name,outcome.stored_size,stored_sha1,hint.file_id,hint.version).context(MountUploadOutcomeUnknown)?;
         Ok(Some(committed))
     }
@@ -224,7 +225,7 @@ impl WpsMountOps for SdkOps {
         }
         // Size inspection needs a verified logical extent, not a plaintext
         // file. Use the same no-spool decoder as transformed range requests.
-        let decoded = match self.client.observe_logical_for_path(group_id, file.id, rel_path) {
+        let decoded = match self.client.observe_logical_b3_for_path(group_id, file.id, rel_path) {
             Ok(d) => d,
             Err(err) => {
                 if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {

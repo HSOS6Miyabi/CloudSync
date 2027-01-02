@@ -13,23 +13,31 @@ pub(super) struct Upload {
     existing: Option<RemoteNode>,
     source: UploadSource,
     actual_hash: String,
-    actual_sha1: String,
     actual_size: u64,
     upload_revision: UploadRevision,
     transfer:Option<(transfer_intent::Journal,transfer_intent::Source)>,
 }
 
+enum HeldLiveInput{
+    Logical(fs::File),
+    Raw(wps365_sdk::client::ObservedRawWireSha1),
+}
 enum UploadSource {
     SeedOnly(tempfile::NamedTempFile),
-    Live(std::sync::Arc<crate::upload_source::StableUploadSource>,fs::File),
-    Projection{root:PathBuf,path:String,bytes:Vec<u8>,file_key:String},
+    Live(std::sync::Arc<crate::upload_source::StableUploadSource>,HeldLiveInput),
+    Projection{root:PathBuf,path:String,bytes:Vec<u8>,file_key:String,raw:Option<wps365_sdk::client::ObservedRawGeneratedSha1>},
 }
 impl UploadSource {
-    fn file(&self)->Result<&fs::File> {match self{Self::SeedOnly(t)=>Ok(t.as_file()),Self::Live(_,f)=>Ok(f),Self::Projection{..}=>bail!("projection is an in-memory generated source")}}
+    fn file(&self)->Result<&fs::File> {match self{Self::SeedOnly(t)=>Ok(t.as_file()),Self::Live(_,HeldLiveInput::Logical(f))=>Ok(f),
+        Self::Live(_,HeldLiveInput::Raw(raw))=>Ok(raw.held_file()),Self::Projection{..}=>bail!("projection is an in-memory generated source")}}
+    fn raw_sha1_for_equal_update(&self)->Option<&str>{match self{
+        Self::Live(_,HeldLiveInput::Raw(raw))=>Some(raw.sha1()),
+        Self::Projection{raw:Some(raw),..}=>Some(raw.sha1()),_=>None
+    }}
     fn verify(&self)->Result<()> {
         match self{
             Self::Live(s,_)=>s.verify_unchanged()?,
-            Self::Projection{root,path,bytes,file_key}=>{
+            Self::Projection{root,path,bytes,file_key,..}=>{
                 let Some((_,current,entry))=crate::links::read_symlink_strm_for_rel(root,path)? else{return Err(crate::upload_source::UploadSourceError::Changed.into())};
                 if current!=*bytes||entry.file_key!=*file_key{return Err(crate::upload_source::UploadSourceError::Changed.into())}
             },
@@ -90,7 +98,6 @@ impl Upload {
             source,
             actual_size,
             actual_hash,
-            actual_sha1,
             ..
         } = self;
         source.verify().context(PreSendSourceUnavailable)?;
@@ -99,13 +106,24 @@ impl Upload {
             && pathless_ordinary_transfer_shortcut(client.transform_active(),client.transform_policy().is_some())
             && actual_size>=20*1024*1024 && progress.is_some();
         let existing=existing.as_ref().map(|n|n.as_file());
-        let result=if let UploadSource::Projection{bytes,..}=source{
-            client.upload_generated_memory_observed_with_codec(
-                group_id,parent_id,path,remote_name,bytes,actual_hash,actual_sha1,existing.as_ref(),progress,&||source.verify())
-        }else{
-            client.upload_ordinary_live_source_observed_with_codec(
-                group_id,parent_id,path,remote_name,source.file()?,actual_size,actual_hash,actual_sha1,
-                existing.as_ref(),progress,block_transport_display,&||source.verify(),source.opener()?,self.was_wps_placeholder)
+        let identity=wps365_sdk::client::LogicalUploadIdentity::from_hex(actual_size,actual_hash).context(PreSendSourceUnavailable)?;
+        let result=match source{
+            UploadSource::Projection{bytes,raw:Some(raw),..}=>{
+                ensure!(raw.logical()==identity,PreSendSourceUnavailable);
+                client.upload_generated_memory_b3_with_raw_observation(
+                    group_id,parent_id,path,remote_name,bytes,raw,existing.as_ref(),progress,&||source.verify())
+            }
+            UploadSource::Projection{bytes,..}=>client.upload_generated_memory_b3_observed_with_codec(
+                group_id,parent_id,path,remote_name,bytes,identity,existing.as_ref(),progress,&||source.verify()),
+            UploadSource::Live(stable,HeldLiveInput::Raw(raw))=>{
+                ensure!(raw.logical()==identity,PreSendSourceUnavailable);
+                client.upload_ordinary_live_source_b3_with_raw_observation(
+                    group_id,parent_id,path,remote_name,stable.shared_source(),raw,existing.as_ref(),progress,block_transport_display,
+                    &||source.verify(),source.opener()?,self.was_wps_placeholder)
+            }
+            _=>client.upload_ordinary_live_source_b3_observed_with_codec(
+                group_id,parent_id,path,remote_name,source.file()?,identity,
+                existing.as_ref(),progress,block_transport_display,&||source.verify(),source.opener()?,self.was_wps_placeholder),
         };
         result.with_context(||format!("upload {path} to WPS"))
     }
@@ -290,38 +308,53 @@ impl WpsSync {
         if self.seed_only_scope.is_some() {
             self.seed_only_diag_phase = SeedOnlyDiagnosticPhase::OriginalStaging;
         }
-        let (mut source,actual_hash,actual_sha1,actual_size,held_original)=if self.seed_only_scope.is_some(){
-            let (t,h,s,n,held)=self.snapshot_local(&path,&le)?;
-            (UploadSource::SeedOnly(t),h,s,n,held)
+        // WPS may coalesce a byte-identical raw update. Only a real eligible
+        // equal-size raw candidate requires a local protocol SHA1 before
+        // dispatch; keep its actual held observation to reuse if bytes differ.
+        let raw_compare=self.seed_only_scope.is_none()&&Self::placeholder_eligible(&path)
+            &&existing.as_ref().is_some_and(|node|node.size==le.size&&
+                (if node.fsha.is_empty(){self.client.ordinary_commit_metadata_supported()}else{node.fsha.len()==40&&node.fsha.bytes().all(|b|b.is_ascii_hexdigit())}))
+            &&!self.client.resolve_transform_for_path(&path)?.active();
+        let (mut source,actual_hash,actual_size,held_original)=if self.seed_only_scope.is_some(){
+            let (t,h,_old_seed_sha,n,held)=self.snapshot_local(&path,&le)?;
+            (UploadSource::SeedOnly(t),h,n,held)
         }else if let Some((_,bytes,strm_entry))=crate::links::read_symlink_strm_for_rel(&self.w.root,&path)?{
-            use protocol_digest::Digest;
             if strm_entry.size!=le.size||strm_entry.hash!=le.hash||strm_entry.file_key!=le.file_key{
                 return Err(crate::upload_source::UploadSourceError::Changed.into())
             }
-            let sha1=::hex::encode(protocol_digest::Sha1::digest(&bytes));
-            (UploadSource::Projection{root:self.w.root.clone(),path:path.clone(),bytes,file_key:strm_entry.file_key},strm_entry.hash,sha1,strm_entry.size,None)
+            let raw=if raw_compare{Some(wps365_sdk::client::ObservedRawGeneratedSha1::observe(&bytes)?)}else{None};
+            if raw.as_ref().is_some_and(|proof|proof.logical().bytes()!=strm_entry.size||proof.logical().blake3().to_hex().as_str()!=strm_entry.hash){
+                return Err(crate::upload_source::UploadSourceError::Changed.into());
+            }
+            (UploadSource::Projection{root:self.w.root.clone(),path:path.clone(),bytes,file_key:strm_entry.file_key,raw},strm_entry.hash,strm_entry.size,None)
         }else{
-            use protocol_digest::Digest;
             use std::io::Read;
             let stable=if was_wps_placeholder{crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(&source_path,&self.w.root)?}else if crate::links::is_approved_hardlink(&source_path,&self.w.root){crate::upload_source::StableUploadSource::open_approved_hardlink(&source_path,&self.w.root)?}else{crate::upload_source::StableUploadSource::open(&source_path)?};
-            let file=stable.open_reader()?;
-            let mut input=cloudsync_transfer_io::file::Reader::new(&file,0)?;
-            let mut b=vec![0u8;1024*1024];let mut h=blake3::Hasher::new();let mut sha=protocol_digest::Sha1::new();let mut size=0u64;
-            loop{let got=input.read(&mut b)?;if got==0{break;}size=size.checked_add(got as u64).context("upload source length overflow")?;if size>stable.len(){return Err(crate::upload_source::UploadSourceError::Changed.into());}h.update(&b[..got]);sha.update(&b[..got]);}
-            drop(input);stable.verify_unchanged()?;
-            let hash=h.finalize().to_hex().to_string();
             let synthetic=wps_placeholder_at(&source_path,&path).ok().flatten().is_some_and(|id|id.hash()==le.hash&&id.size==le.size);
+            let (held,hash,size)=if raw_compare&&!synthetic{
+                let observed=wps365_sdk::client::ObservedRawWireSha1::observe(stable.shared_source())?;
+                let identity=observed.logical();
+                (HeldLiveInput::Raw(observed),identity.blake3().to_hex().to_string(),identity.bytes())
+            }else{
+                let file=stable.open_reader()?;
+                let mut input=cloudsync_transfer_io::file::Reader::new(&file,0)?;
+                let mut b=vec![0u8;1024*1024];
+                let mut proof=cloudsync_transfer_io::source::ContentProofObserver::new(stable.len());
+                loop{let got=input.read(&mut b)?;if got==0{break;}proof.observe(&b[..got])?;}
+                drop(input);let digest=proof.finish()?.digest();
+                (HeldLiveInput::Logical(file),blake3::Hash::from_bytes(digest.blake3).to_hex().to_string(),digest.bytes)
+            };
+            stable.verify_unchanged()?;
             if size!=stable.len()||size!=le.size||(!synthetic&&hash!=le.hash){return Err(crate::upload_source::UploadSourceError::Changed.into());}
-            let sha1=sha.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
-            (UploadSource::Live(std::sync::Arc::new(stable),file),hash,sha1,size,None)
+            (UploadSource::Live(std::sync::Arc::new(stable),held),hash,size,None)
         };
-        if let Some(node) = existing.as_ref() {
+        if let (Some(node),Some(actual_sha1))=(existing.as_ref(),source.raw_sha1_for_equal_update()) {
             if self.already_current_upload(
                 &path,
                 &le,
                 node,
                 &actual_hash,
-                &actual_sha1,
+                actual_sha1,
                 actual_size,
             )? {
                 // No request body was consumed: the current source must
@@ -358,7 +391,7 @@ impl WpsSync {
                 UploadSource::Projection{..}=>(None,true),
                 _=>bail!("ordinary WPS source admission changed"),
             };
-            let (r,journal,evidence)=self.stage_metadata_upload_revision(&path,&le.file_key,group_id,parent_id,&remote_name,existing.as_ref(),&actual_hash,&actual_sha1,actual_size,generation,generated,le.modified)?;
+            let (r,journal,evidence)=self.stage_metadata_upload_revision(&path,&le.file_key,group_id,parent_id,&remote_name,existing.as_ref(),&actual_hash,actual_size,generation,generated,le.modified)?;
             (r,Some((journal,evidence)))
         };
         if let Some(original) = self.seed_only_upload_original.as_mut() {
@@ -375,7 +408,6 @@ impl WpsSync {
             existing,
             source,
             actual_hash,
-            actual_sha1,
             actual_size,
             upload_revision,transfer,
         }))
@@ -449,7 +481,6 @@ impl WpsSync {
             existing,
             source,
             actual_hash,
-            actual_sha1,
             actual_size,
             upload_revision,mut transfer,
         } = stage;
@@ -489,17 +520,12 @@ impl WpsSync {
         // (compressed/encrypted when transforms are on). The local
         // entry stays plaintext: hash/size below are of the local file.
         let stored_size = outcome.stored_size;
-        let stored_sha1 = if outcome.stored_sha1.is_empty()
-            && !self.client.resolve_transform_for_path(&path)?.active()
-        {
-            actual_sha1.clone()
-        } else {
-            outcome.stored_sha1.clone()
-        };
+        let stored_sha1 = outcome.stored_sha1.clone();
+        ensure!(stored_sha1.len()==40&&stored_sha1.bytes().all(|b|b.is_ascii_hexdigit()),"actual WPS stored-wire SHA1 unavailable; retain unconfirmed upload");
         if self.seed_only_scope.is_none(){
             // Positive observed response is a separate durable stored-wire
-            // witness. For transformed uploads plaintext SHA-1 and stored
-            // SHA-1/size differ; recovery must never compare the wrong domain.
+            // witness. Logical BLAKE3/size and stored SHA-1/size are distinct;
+            // recovery must never compare a transformed body in the wrong domain.
             if let Some(hint)=outcome.commit_identity_hint.as_ref(){
                 validate_observed_commit_hint(hint,group_id,parent_id,&remote_name,stored_size,&stored_sha1)?;
                 let wire=serde_json::json!({"revision_id":upload_revision.id,"group":group_id,"parent":parent_id,"name":remote_name,

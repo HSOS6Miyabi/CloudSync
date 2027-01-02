@@ -11,23 +11,40 @@ use serde_json::{json,Value};
 pub(super) struct Source {
     // Scope is the actual bound workspace/account/root selection and the
     // logical source remains distinct from transformed wire digest.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    schema:Option<u8>,
     pub revision:UploadRevision,
     pub path:String,pub file_key:String,pub group_id:i64,pub parent_id:i64,
     pub remote_name:String,pub expected_id:i64,pub expected_ver:i64,
-    pub sha1:String,pub metadata_only:bool,pub native_generation:Option<String>,pub generated_link:bool,pub local_modified:u64,pub prior_baseline_b3:Option<String>,
+    // Precisely the old serialization shape is retained on read; no new
+    // logical SHA1 is persisted or silently computed for these old sources.
+    #[serde(default,rename="sha1",skip_serializing_if="Option::is_none")]
+    legacy_sha1:Option<String>,
+    pub metadata_only:bool,pub native_generation:Option<String>,pub generated_link:bool,pub local_modified:u64,pub prior_baseline_b3:Option<String>,
 }
 impl Source {
     pub fn new(revision:&UploadRevision,path:&str,file_key:&str,group_id:i64,parent_id:i64,
-        remote_name:&str,expected_id:i64,expected_ver:i64,sha1:&str,native_generation:Option<String>,generated_link:bool,local_modified:u64,prior_baseline_b3:Option<String>)->Result<Self>{
-        ensure!(model::valid_path(path)&&!file_key.is_empty()&&group_id>0&&parent_id>=0&&
-            !remote_name.is_empty()&&remote_name.len()<=4096&&
-            ((expected_id==0&&expected_ver==0)||(expected_id>0&&expected_ver>0))&&
-            revision.id.len()==32&&revision.id.bytes().all(|v|v.is_ascii_digit()||matches!(v,b'a'..=b'f'))&&
-            crate::ordinary_file::valid_digest(&revision.hash)&&sha1.len()==40&&sha1.bytes().all(|v|v.is_ascii_hexdigit())&&
-            generated_link==native_generation.is_none()&&native_generation.as_ref().is_none_or(|h|crate::ordinary_file::valid_digest(h))&&prior_baseline_b3.as_ref().is_none_or(|h|crate::ordinary_file::valid_digest(h)),
+        remote_name:&str,expected_id:i64,expected_ver:i64,native_generation:Option<String>,generated_link:bool,local_modified:u64,prior_baseline_b3:Option<String>)->Result<Self>{
+        let source=Self{schema:Some(2),revision:revision.clone(),path:path.into(),file_key:file_key.into(),group_id,parent_id,
+            remote_name:remote_name.into(),expected_id,expected_ver,legacy_sha1:None,metadata_only:true,native_generation,generated_link,local_modified,prior_baseline_b3};
+        source.validate_schema()?;Ok(source)
+    }
+    pub fn validate_schema(&self)->Result<()>{
+        ensure!(self.metadata_only&&matches!((self.schema,self.legacy_sha1.is_some()),(None,true)|(Some(2),false))
+            &&self.legacy_sha1.as_deref().is_none_or(|v|v.len()==40&&v.bytes().all(|b|b.is_ascii_hexdigit())),
+            "unknown or mixed WPS transfer source schema; retained");
+        ensure!(model::valid_path(&self.path)&&!self.file_key.is_empty()&&self.group_id>0&&self.parent_id>=0&&
+            !self.remote_name.is_empty()&&self.remote_name.len()<=4096&&
+            ((self.expected_id==0&&self.expected_ver==0)||(self.expected_id>0&&self.expected_ver>0))&&
+            self.revision.id.len()==32&&self.revision.id.bytes().all(|v|v.is_ascii_digit()||matches!(v,b'a'..=b'f'))&&
+            crate::ordinary_file::valid_digest(&self.revision.hash)&&
+            self.generated_link==self.native_generation.is_none()&&self.native_generation.as_ref().is_none_or(|h|crate::ordinary_file::valid_digest(h))&&self.prior_baseline_b3.as_ref().is_none_or(|h|crate::ordinary_file::valid_digest(h)),
             "unqualified WPS transfer source");
-        Ok(Self{revision:revision.clone(),path:path.into(),file_key:file_key.into(),group_id,parent_id,
-            remote_name:remote_name.into(),expected_id,expected_ver,sha1:sha1.to_ascii_lowercase(),metadata_only:true,native_generation,generated_link,local_modified,prior_baseline_b3})
+        Ok(())
+    }
+    pub fn legacy_sha1(&self)->Result<Option<&str>>{self.validate_schema()?;Ok(self.legacy_sha1.as_deref())}
+    fn require_new(&self)->Result<()>{
+        self.validate_schema()?;ensure!(self.schema==Some(2),"legacy transfer source is evidence only; no dispatch");Ok(())
     }
     pub fn verify_prior_baseline(&self,index:&Connection)->Result<()>{
         let found=exact_baseline_raw(index,&self.path)?.map(|raw|model::digest(raw.as_bytes()));
@@ -67,10 +84,11 @@ impl Journal {
         Ok(Some(Self{inner:TransferIntentJournal::open(conn,&scope)?}))
     }
     pub fn prepare(&mut self,s:&Source)->Result<()>{
+        s.require_new()?;
         let object=s.object()?;
         self.inner.prepare(&s.revision.id,&s.path,&s.slot()?,object.as_deref(),s)
     }
-    pub fn load(&self,id:&str)->Result<Row>{self.inner.load(id)}
+    pub fn load(&self,id:&str)->Result<Row>{let row:Row=self.inner.load(id)?;row.source.validate_schema()?;Ok(row)}
     pub fn find(&self,id:&str)->Result<Option<Row>>{
         match self.load(id){
             Ok(row)=>Ok(Some(row)),
@@ -78,7 +96,7 @@ impl Journal {
             Err(e)=>Err(e),
         }
     }
-    pub fn arm(&mut self,s:&Source)->Result<()>{self.inner.arm(&s.revision.id,s)}
+    pub fn arm(&mut self,s:&Source)->Result<()>{s.require_new()?;self.inner.arm(&s.revision.id,s)}
     pub fn active_operations(&self)->Result<Vec<String>>{self.inner.active_operations()}
     pub fn require_path_clear(&self,path:&str)->Result<()>{self.inner.require_clear(path,None,None)}
     pub fn require_clear(&self,path:&str,group:i64,parent:i64,name:&str,id:i64)->Result<()>{
@@ -92,6 +110,7 @@ impl Journal {
     /// worker. Even a response with no valid identity cannot become a receipt.
     /// Never persist arbitrary error text, a signed URL or a credential.
     pub fn record_transport(&mut self,s:&Source,result:&Result<(wps365_sdk::ObservedUploadOutcome,&'static str)>)->Result<()>{
+        s.require_new()?;
         match result{
             Err(e) if wps365_sdk::client::is_unpublished_upload_error(e)||e.is::<super::transfers::PreSendSourceUnavailable>()||wps365_sdk::client::is_pre_upload_ticket_fault(e)=>{
                 self.inner.record_confirmed_unpublished(&s.revision.id,s,&json!({"kind":if e.is::<super::transfers::PreSendSourceUnavailable>(){"host-confirmed-before-send"}else if wps365_sdk::client::is_pre_upload_ticket_fault(e){"sdk-confirmed-direct-ticket-preput"}else{"sdk-confirmed-unpublished"}}))
@@ -109,7 +128,7 @@ impl Journal {
                 self.inner.record_outcome(&s.revision.id,s,&json!({"kind":"unknown-result","postcommit_actual":receipt}),TransportObservation::Unknown)
             },
             Ok((out,c))=>{
-                let stored_sha1=if out.stored_sha1.is_empty()&&*c=="plain"{s.sha1.as_str()}else{out.stored_sha1.as_str()};
+                let stored_sha1=out.stored_sha1.as_str();
                 let hint=out.commit_identity_hint.as_ref().filter(|h|
                     super::validate_observed_commit_hint(h,s.group_id,s.parent_id,&s.remote_name,out.stored_size,stored_sha1).is_ok()&&
                     (s.expected_id==0||(h.file_id==s.expected_id&&h.version>s.expected_ver)));
@@ -148,6 +167,25 @@ impl Journal {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn wps_source_b3_schema_preserves_legacy_json_and_refuses_legacy_dispatch()->Result<()>{
+        let r=UploadRevision{id:"a".repeat(32),hash:"b".repeat(64),size:12};
+        let source=Source::new(&r,"Root/a","physical",7,8,"a",0,0,Some("c".repeat(64)),false,9,None)?;
+        let value=serde_json::to_value(&source)?;
+        assert_eq!(value["schema"],2);assert!(value.get("sha1").is_none());
+        assert!(source.legacy_sha1()?.is_none());source.require_new()?;
+        // Recreate the exact old field layout, then round-trip old source
+        // bytes without imposing schema2, erasing a SHA1 or admitting replay.
+        let mut legacy=source.clone();legacy.schema=None;legacy.legacy_sha1=Some("d".repeat(40));
+        let raw=serde_json::to_string(&legacy)?;
+        let loaded:Source=serde_json::from_str(&raw)?;
+        assert_eq!(serde_json::to_string(&loaded)?,raw);
+        assert_eq!(loaded.legacy_sha1()?,Some("dddddddddddddddddddddddddddddddddddddddd"));
+        assert!(loaded.require_new().is_err());
+        let mut mixed=loaded.clone();mixed.schema=Some(2);assert!(mixed.validate_schema().is_err());
+        let mut missing=loaded;missing.legacy_sha1=None;assert!(missing.validate_schema().is_err());
+        Ok(())
+    }
     #[test]
     fn wps_slot_and_object_are_separate_stable_aliases()->Result<()>{
         assert_eq!(slot(7,9,"Foo")?,slot(7,9,"foo")?);

@@ -5270,14 +5270,14 @@ impl WpsSync {
     // Ordinary writes retain the small attempt metadata, not a local copy of
     // uploaded plaintext. The immutable v1 archive is available only to old
     // revisions and the narrowly scoped synthetic seed-only fixture.
-    fn stage_metadata_upload_revision(&mut self,path:&str,file_key:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,hash:&str,sha1:&str,size:u64,native_generation:Option<String>,generated_link:bool,local_modified:u64)->Result<(UploadRevision,transfer_intent::Journal,transfer_intent::Source)>{
+    fn stage_metadata_upload_revision(&mut self,path:&str,file_key:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,hash:&str,size:u64,native_generation:Option<String>,generated_link:bool,local_modified:u64)->Result<(UploadRevision,transfer_intent::Journal,transfer_intent::Source)>{
         ensure!(self.seed_only_scope.is_none()&&size<=i64::MAX as u64,"invalid metadata-only upload revision");
         let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
         ensure!(pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?.is_none(),"A previous upload remains unconfirmed. Reconcile its stored revision before any retry; pending evidence preserved.");
         self.w.verify()?;
         let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};
         let prior_baseline_b3=exact_baseline_raw(&self.db,path)?.map(|raw|model::digest(raw.as_bytes()));
-        let evidence=transfer_intent::Source::new(&r,path,file_key,group_id,parent_id,remote_name,expected_id,expected_ver,sha1,native_generation,generated_link,local_modified,prior_baseline_b3)?;
+        let evidence=transfer_intent::Source::new(&r,path,file_key,group_id,parent_id,remote_name,expected_id,expected_ver,native_generation,generated_link,local_modified,prior_baseline_b3)?;
         let mut journal=transfer_intent::Journal::open(&self.w,&self.db,true)?.context("WPS shared transfer authority unavailable")?;
         // The source in state.db is authoritative. The existing sync index
         // keys below are DERIVED compatibility projections, not an authority
@@ -5677,7 +5677,7 @@ impl WpsSync {
         }
         // Full verification is needed only without the normal provider
         // checksum; avoid doubling every ordinary upload's network transfer.
-        let downloaded=self.client.observe_logical_for_path(group,file.id,path)?;
+        let downloaded=self.client.observe_logical_b3_for_path(group,file.id,path)?;
         ensure!(downloaded.group_id==group&&downloaded.file_id==file.id&&downloaded.version==file.fver,
             "unconfirmed upload observation revision changed");
         ensure!(downloaded.hash==logical_hash&&downloaded.size==logical_size&&downloaded.stored_size==stored_size,"unconfirmed upload content differs");

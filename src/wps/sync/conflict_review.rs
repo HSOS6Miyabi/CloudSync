@@ -50,7 +50,7 @@ impl WpsSync {
             {
                 let download =
                     self.client
-                        .observe_logical_for_path(re.group_id, re.id, path)?;
+                        .observe_logical_b3_for_path(re.group_id, re.id, path)?;
                 ensure!(download.group_id==re.group_id&&download.file_id==re.id&&download.version==re.fver,
                     "WPS conflict review observation revision changed");
                 Self::verify_listed_payload(path,re,download.stored_size,&download.stored_sha1)?;

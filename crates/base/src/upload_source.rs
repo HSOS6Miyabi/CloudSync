@@ -198,6 +198,9 @@ impl StableUploadSource{
     pub fn verify_identity_only(&self)->Result<()>{self.source.verify_identity_only()}
     pub fn verify_consumed_content(&self,mode:ContentProofMode,witness:ActualConsumedContent)->Result<()>{self.publish_busy(self.source.verify_consumed_content(mode,witness))}
     pub fn verify_no_body_content(&self,expected:ContentDigest)->Result<()>{self.publish_busy(self.source.verify_no_body_content(expected))}
+    /// Thin reference for a protocol adapter that must own and independently
+    /// verify a native source-generation witness on the admitted object.
+    #[doc(hidden)] #[inline] pub fn shared_source(&self)->&StableSource{&self.source}
     pub fn generation_fingerprint(&self)->Result<String>{self.publish_busy(self.source.generation_fingerprint())}
     pub fn generation_token(&self)->Result<SourceGenerationToken>{self.publish_busy(self.source.generation_token())}
     pub fn verify_generation_content(&self,token:&SourceGenerationToken,expected:ContentDigest)->Result<()>{self.publish_busy(self.source.verify_generation_content(token,expected))}

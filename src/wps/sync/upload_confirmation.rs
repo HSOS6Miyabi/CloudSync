@@ -807,10 +807,12 @@ impl WpsSync {
     /// generation, without any local history payload. A fresh current file
     /// may be adopted only after actual shared full-BLAKE3 verification.
     #[cfg(windows)]
-    fn reconcile_shared_historical_positive(&mut self,row:&Pending,entry:&Entry,target:&Path,remote:&BTreeMap<String,RemoteNode>)->Result<()>{
+    fn reconcile_shared_historical_positive(&mut self,row:&Pending,entry:&Entry,target:&Path,remote:&BTreeMap<String,RemoteNode>,explicit_check:bool)->Result<()>{
         use cloudsync_workspace_state::transfer_intent::TransferPhase;
         let marker:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{}",row.revision.id)],|r|r.get(0))?;
         let source:transfer_intent::Source=serde_json::from_str(&marker)?;
+        let legacy_sha1=source.legacy_sha1()?;
+        ensure!(legacy_sha1.is_none()||explicit_check,"legacy WPS logical SHA1 evidence requires explicit Verify; retained");
         let mut journal=transfer_intent::Journal::open(&self.w,&self.db,false)?.context("new WPS durable source missing")?;
         let recorded=journal.load(&row.revision.id)?;
         ensure!(recorded.phase==TransferPhase::Positive&&recorded.source==source&&source.revision==row.revision&&source.path==row.path&&
@@ -834,9 +836,22 @@ impl WpsSync {
             first.name.as_deref()==Some(row.name.as_str())&&first.kind.as_deref()==Some("file")&&first.deleted==Some(false)&&
             first.size==Some(stored_size)&&first.mtime==Some(node.mtime)&&(first.sha1.as_deref().is_some_and(|s|s.eq_ignore_ascii_case(stored_sha1))||(codec=="plain"&&first.sha1.as_deref().is_none_or(str::is_empty))),
             "original WPS exact metadata differs");
-        let actual=self.client.observe_logical_exact_size_for_path(row.group,id,&row.path,row.revision.size)?;
+        let actual=if let Some(legacy)=legacy_sha1.filter(|_|codec!="plain"){
+            // Only explicit Verify of a real retained transformed old
+            // receipt may recompute its historical logical checksum.
+            let old=self.client.observe_logical_exact_size_for_path(row.group,id,&row.path,row.revision.size)?;
+            ensure!(old.sha1.eq_ignore_ascii_case(legacy),"legacy WPS logical SHA1 evidence differs; retained");
+            wps365_sdk::client::LogicalB3ObjectObservation{group_id:old.group_id,file_id:old.file_id,version:old.version,
+                size:old.size,hash:old.hash,stored_size:old.stored_size,stored_sha1:old.stored_sha1,stored_hash:old.stored_hash,codec:old.codec}
+        }else{
+            let actual=self.client.observe_logical_b3_exact_size_for_path(row.group,id,&row.path,row.revision.size)?;
+            if let Some(legacy)=legacy_sha1{
+                ensure!(codec=="plain"&&actual.stored_sha1.eq_ignore_ascii_case(legacy),"legacy raw WPS protocol evidence differs; retained");
+            }
+            actual
+        };
         ensure!(actual.group_id==row.group&&actual.file_id==id&&actual.version==version&&actual.size==row.revision.size&&actual.hash==row.revision.hash&&
-            actual.sha1.eq_ignore_ascii_case(&source.sha1)&&actual.stored_size==stored_size&&actual.stored_sha1.eq_ignore_ascii_case(stored_sha1)&&actual.codec==codec,
+            actual.stored_size==stored_size&&actual.stored_sha1.eq_ignore_ascii_case(stored_sha1)&&actual.codec==codec,
             "original WPS actual logical/stored bytes differ");
         ensure!(self.client.observe_upload_metadata_exact(row.group,row.parent,id,Duration::from_secs(15))?==first,"original WPS remote version changed during digest");
         // The old submitted source facts come only from the durable source.
@@ -1058,7 +1073,7 @@ impl WpsSync {
             }
             let dl = self
                 .client
-                .observe_logical_for_path(node.group_id, node.id, path)
+                .observe_logical_b3_for_path(node.group_id, node.id, path)
                 .context("WPS flexible pending upload readback failed")?;
             ensure!(dl.group_id==node.group_id&&dl.file_id==node.id&&dl.version==node.fver,
                 "WPS flexible pending upload readback revision changed");
@@ -1378,7 +1393,7 @@ impl WpsSync {
                     let new_authority=marker.get("native_generation").is_some()||marker.get("generated_link").is_some();
                     if new_authority{
                         if !recycle.retain_baseline(path){if let Some(entry)=entry_opt.as_ref(){
-                            match self.reconcile_shared_historical_positive(row,entry,&target,remote){
+                            match self.reconcile_shared_historical_positive(row,entry,&target,remote,check){
                                 Ok(())=>{Self::activity(path,"wps-upload-verified",crate::sync_protocol::ItemKind::File,entry.size);continue;},
                                 Err(error)=>{first_failure.get_or_insert(error);}
                             }
