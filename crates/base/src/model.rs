@@ -3733,8 +3733,7 @@ pub mod unix_native_retirement {
                     before.mtime_nsec(),
                     before.ctime(),
                     before.ctime_nsec(),
-                    before_btime,
-                    before_gen,
+                    (before_btime, before_gen),
                 ) == (
                     after.dev(),
                     after.ino(),
@@ -3747,8 +3746,7 @@ pub mod unix_native_retirement {
                     after.mtime_nsec(),
                     after.ctime(),
                     after.ctime_nsec(),
-                    after_btime,
-                    after_gen,
+                    (after_btime, after_gen),
                 ),
             "Unix inode bytes or generation changed during observation"
         );
@@ -3810,8 +3808,7 @@ pub mod unix_native_retirement {
                     before.mtime_nsec(),
                     before.ctime(),
                     before.ctime_nsec(),
-                    before_btime,
-                    before_gen,
+                    (before_btime, before_gen),
                 ) == (
                     after.dev(),
                     after.ino(),
@@ -3820,8 +3817,7 @@ pub mod unix_native_retirement {
                     after.mtime_nsec(),
                     after.ctime(),
                     after.ctime_nsec(),
-                    after_btime,
-                    after_gen,
+                    (after_btime, after_gen),
                 ),
             "Unix inode content or generation changed; preserve all files"
         );
