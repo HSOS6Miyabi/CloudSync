@@ -330,7 +330,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | OPEN | 1–3h+ / 有真实隔离供应商资格才测 |
 | OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | OPEN | 1–3h+ / 取决隔离账户可用性 |
-| OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | OPEN | 45–120min |
+| OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | OPEN | 45–120min |
 
 ### OUT-14 — WPS DataPack 的真实 production caller 与资格（扩展 OUT-03）
@@ -384,3 +384,16 @@ Windows A500 已实际36/36并入主：真实 native share violation、同时SQL
 
 ### OUT-03 / OUT-14 独立隔离验收补记（2027-01-02 14:50）
 Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F16074DD29F06BCE9753F164FC6A5CB347B0E3597D42A`）使用正常 test profile、`-j128` 独立实际编译 14m05.60s / exit0，6/6 真实合成 localhost 通过：原四失败全复验成功、新增 delayed-fragment HTTP、512 MiB 双客户端语料（10.3277s），PE SHA256 `A46D1D81C0178E585CA077A215C5530742F9065FF2ACA1EF673BF4785A4A611D`，TEMP0。旧失败证据仍保留。该修订仅修合成测试已接受 socket 的阻塞模式及边界，不改变生产权限或真实供应商合同；运行通过不等于普通生产水合接线及实际账号资格。当前同级正在修改 remote_data_pack fixture，原254的重叠 hunk不再可直接应用；请在当前同级版本保留等价的显式阻塞 accepted socket、有限超时及实际 fixture 错误日志/分段测试，若已独立实现则不要再应用254。此补记不改变原任务状态或要求同级经 Dot 审批。
+
+### OUT-18 完成记录
+- ID / status / date / 开发者（可选）：`OUT-18` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`3b76815a` — `fix(workspace-state): add non-creating Unix read-only SQLite wrapper VFS for WAL/SHM races (OUT-18) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1；无 WSL、无 macOS、无 `x86_64-linux-gnu-gcc`）
+- 涉及文件（精确 2 个文件）：
+  - `sdk/workspace-state/src/unix_ro_vfs.rs`（新增）：自定义非默认 `"cs_unix_ro_nocreate"` SQLite wrapper VFS，剥离 `SQLITE_OPEN_CREATE`/RW 标志，强制 `readonly_shm=1` 与 `O_RDONLY|O_NOFOLLOW`，拒绝 `bExtend != 0`/write/truncate/sync/delete，`PinnedDir`（`O_DIRECTORY|O_NOFOLLOW` + `(dev, ino)` + `st_nlink==1`），严格 checkpointed `immutable=1` 证明；含 7 项 `#[cfg(all(test, unix))]` 测试（含 SIGKILL 重开、pre-connect 与 post-stat sidecar 消失竞态、churn、symlink/root 替换、unknown receipt 不重放）。
+  - `sdk/workspace-state/src/lib.rs`：接入 Unix wrapper VFS（Windows A500 快路径未改动）。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `cargo test -j 128 --locked --target-dir target/seat18-out18 -p cloudsync-workspace-state` → exit `0`（`38 passed; 0 failed; 0 ignored`）
+  - `rustfmt --edition 2021 --emit stdout`（上述 2 个文件）→ exit `0`
+  - `cargo check --target x86_64-unknown-linux-gnu -p cloudsync-workspace-state` → blocked（`libsqlite3-sys` C build script 缺少 `x86_64-linux-gnu-gcc`，主机工具链缺口）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译及执行 `unix_ro_vfs::tests` + `live_wal_observation_tests` 待对应 Linux/macOS 主机验收。
