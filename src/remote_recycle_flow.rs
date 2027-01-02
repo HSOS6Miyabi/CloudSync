@@ -3,7 +3,7 @@
 //! lives in a storage driver. Generic static interface, no runtime vtable.
 use super::*;
 use crate::remote_history_transport::HistoryObjectReceipt;
-use crate::remote_recycle_transport::{forbid_account_wide_empty_trash_locator,GroupMutationTransport,HistoryPruneContract,HistoryPruneMode,RecycleTransport};
+use crate::remote_recycle_transport::{preflight_recycle_purge_batch,GroupMutationTransport,HistoryPruneContract,HistoryPruneMode,RecycleTransport};
 use crate::remote_history_transport::HistoryTransport;
 use cloudsync_base::remote_history::{CurrentFileVersion,HistoryInventory,HistoryStatus,HistoryDeleteGroup,HistoryGroupAction,HistoryGroupLocation,GroupDeleteKind,GroupRestoreChoice,QualifiedHistoryGroup,QualifiedHistoryReactivation,QualifiedPermanentDelete,PurgePreview,RecentDeleteDecision,RecentDeletedGroup,ReactivateHistoryPlan,recent_window_ms};
 use cloudsync_base::remote_recycle::{RecycleStatus,RecycleRoute,RecycleStrategy,RecycledGroupOrigin,RecycleGroupInventory,RecyclePurgeSelection,RecyclePurgePreview,RecycleOpEvidence,RecentReactivationStatus,SettledGroupActionReceipt,recent_reactivation_status};
@@ -178,13 +178,13 @@ pub(crate) fn purge_recycled_groups_from_observed<T:RecycleTransport>(
  let ObservedRecycleInventory{inventory,transport}=observed;
  require_transport(journal,transport)?;inventory.require_binding(transport.scope(),transport.owner(),transport.origin())?;
  cap.require(journal.scope,GroupDeleteKind::Permanent)?;
- let records=inventory.confirmed_purge(selection,preview,irreversible_confirmed)?;let mut receipts=Vec::new();
+ let records=inventory.confirmed_purge(selection,preview,irreversible_confirmed)?;
+ // Reject predictable locator/origin mismatches in the entire selected
+ // batch before arming an earlier irreversible group. Actual leaf capability,
+ // same-owner readback and durable per-group receipts remain mandatory.
+ preflight_recycle_purge_batch(transport.origin(),&records)?;
+ let mut receipts=Vec::new();
  for record in &records{
-  for receipt in &record.receipts{
-   if let HistoryGroupLocation::Recycled{locator,..}=&receipt.location{
-    forbid_account_wide_empty_trash_locator(locator)?;
-   }
-  }
   let authority=journal.resume_group_history_authority(&record.group_op,transport.root_id(),transport.history_proof())?;
   // Bind independent fresh exact inventory digest and actual group ID; each
   // irreversible member must then verify exact live locator before dispatch.
@@ -288,13 +288,16 @@ pub(crate) fn evaluate_reappearance_route(
    }
    Ok(ReappearanceRoute::OverwriteSameLogical{archive_old_current:history_status.enabled})
   }
-  Reappeared::PendingDispatchHold=>Ok(ReappearanceRoute::Hold),
-  Reappeared::NoPending|Reappeared::ConfirmedDeletionNewOrRecentLogical=>{
-   // Native recycle route gets ONLY the first tier; strictly never uses
-   // second-tier SQLite recent-deletion lookup or auto-migration.
-   let status=recent_reactivation_status(history_status,recycle_status);
-   if status!=RecentReactivationStatus::Active{
-    return Ok(ReappearanceRoute::NewLogicalFile);
+  Reappeared::PendingDispatchHold|Reappeared::NoPending=>Ok(ReappearanceRoute::Hold),
+  Reappeared::ConfirmedDeletionNewOrRecentLogical=>{
+   // Only an actual confirmed delayed deletion can reach this planning
+   // branch. Explicit non-applicability avoids recent lookup, but a new
+   // logical file still requires the independent stable identity admission.
+   match recent_reactivation_status(history_status,recycle_status){
+    RecentReactivationStatus::Unqualified=>return Ok(ReappearanceRoute::Hold),
+    RecentReactivationStatus::NotApplicableNative|RecentReactivationStatus::NotApplicableDisabled=>
+     return Ok(ReappearanceRoute::NewLogicalFile),
+    RecentReactivationStatus::Active=>{}
    }
    let Some(authority)=recent_authority else{return Ok(ReappearanceRoute::Hold)};
    match journal.recent_delete_decision(Some(authority),&intent.relative,now_ms,window_seconds)?{
@@ -342,12 +345,12 @@ mod remote_recycle_combination_tests{
  use crate::remote_history_logical_identity::{self as ids,NewIdentityAdmission,PublishedMember,StoredMember};
  use crate::remote_history_transport::{HistoryObjectReceipt,HistoryTransport,VerifiedNativeArchive};
  use crate::remote_recycle_transport::{
-  native_group_leaf_plan,native_recycle_inventory,owned_group_leaf_plan,owned_reactivation_leaf_plan,
+  forbid_account_wide_empty_trash_locator,native_group_leaf_plan,native_recycle_inventory,owned_group_leaf_plan,owned_reactivation_leaf_plan,
   owned_recycle_inventory,NativeRecycleLeafPlan,OwnedRecycleLeafPlan,PackedReferenceClosure,
   RecycleCombinationPolicy,RecycledObject,
  };
  use cloudsync_base::remote_history::{
-  HistoryFamily,HistoryGroupObservation,HistoryGroupReceipt,HistoryMoveObservation,
+  HistoryFamily,HistoryGroupMember,HistoryGroupObservation,HistoryGroupReceipt,HistoryMoveObservation,
   HistoryReactivationObservation,PermanentDeleteObservation,ProviderHistory,QualifiedHistoryMove,
   DEFAULT_RECENT_DELETE_WINDOW_SECONDS,history_status,
  };
@@ -623,9 +626,74 @@ mod remote_recycle_combination_tests{
   assert!(native_recycle_inventory(SCOPE,OWNER,1,ROOT_ID,vec![],vec![deleted_facet]).is_err());
 
   // 5. Account-wide emptyTrash locators strictly rejected.
-  for bad in ["emptyTrash","empty_trash","/drive/v3/files/trash","native://account/trash"]{
+  for bad in ["emptyTrash","empty_trash","/drive/v3/files/trash","native://account/trash","https://fixture.invalid/drive/v3/files/trash/"]{
    assert!(forbid_account_wide_empty_trash_locator(bad).is_err());
   }
+  assert!(forbid_account_wide_empty_trash_locator("native://item/emptyTrash-example").is_ok());
+  Ok(())
+ }
+
+ #[test]
+ fn recycle_purge_batch_preflights_entire_selection_and_preserves_managed_user_name()->Result<()>{
+  let dir=tempfile::tempdir()?;
+  let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(dir.path())?,SCOPE,OWNER)?;
+  let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(dir.path())?,SCOPE,OWNER)?;
+  let ops=RecycleOperations::all(RecycleOpEvidence::Qualified);
+  let owned_cap=ScopedOwnedRecycleCapabilities{scope:SCOPE,operations:ops};
+  let native_cap=ScopedRecycleCapabilities{scope:SCOPE,native_presence:NativeRecyclePresence::Present,operations:ops,native_permanent_bypass:RecycleOpEvidence::Qualified};
+  let ad=RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,operations:ops};
+  let(h_proof,t_proof)=enroll_roots(&mut journal,&owned_cap)?;
+  let historical=history_status(HistoryFamily::CloudSync,ProviderHistory::Unsupported,NativeMoveAvailability::Advertised,SCOPE,Some(&qualified_move(SCOPE)),false,Some(2),false);
+  let managed_status=cloudsync_base::remote_recycle::recycle_status_for_strategy(false,SCOPE,ad,Some(native_cap),Some(owned_cap),RecycleStrategy::MoveToOwnedTrash,Some(true),RecycleViewOrigin::ManagedScopedInventory);
+  let native_status=cloudsync_base::remote_recycle::recycle_status_for_strategy(false,SCOPE,ad,Some(native_cap),Some(owned_cap),RecycleStrategy::NativeProvider,Some(true),RecycleViewOrigin::NativeScopedInventory);
+  let owned_route=journal.bind_owned_trash_route(&t_proof,&owned_cap,&managed_status)?;
+  let authority=journal.bind_group_owned_history(&h_proof)?;
+  let cap=qualified_group(SCOPE);
+  let mut id_conn=cloudsync_workspace_state::open(dir.path())?;
+  ids::ensure_schema(&mut id_conn)?;
+  let managed=MockTransport::new(RecycledGroupOrigin::Managed,h_proof.clone(),ad);
+  let current=enroll_live_file(&mut id_conn,"emptyTrash.txt","managed-user","v1",12,[0x82;32])?;
+  managed.put(&current.relative,&current.object_id,&current.object_version,12);
+  let intent=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),expected_remote_version:current.object_version.clone(),baseline_proof:[0x82;32]};
+  delay.observe_missing(&intent,10_000,4,[0x91;32])?;
+  let armed=delay.arm_due(&intent,15_000,4,[0x92;32],[0x93;32])?;
+  let inv=super::flow::observe_history_inventory(&journal,&managed)?;
+  recycle_current_group(&mut journal,&managed,&authority,&inv,&historical,&managed_status,Some(&owned_route),None,&cap,armed,&op_hex(9),current,||Ok(16_000),3600)?;
+  let observed=observe_recycle_inventory(&journal,&managed)?;
+  let preview=observed.inventory().purge_preview(&RecyclePurgeSelection::All)?;
+  let location=match &observed.inventory().records()[0].receipts[0].location{
+   HistoryGroupLocation::Recycled{locator,..}=>locator.clone(),_=>anyhow::bail!("managed fixture missing recycle locator")
+  };
+  assert!(location.ends_with("/emptyTrash.txt")&&managed.objects.borrow().contains_key(&location));
+  assert_eq!(purge_recycled_groups_from_observed(&mut journal,observed,&cap,&RecyclePurgeSelection::All,&preview,true,||Ok(17_000),3600)?.len(),1);
+  assert!(!managed.objects.borrow().contains_key(&location));
+
+  let native=MockTransport::new(RecycledGroupOrigin::Native,h_proof,ad);
+  let current=enroll_live_file(&mut id_conn,"native.txt","native-valid","v1",17,[0x84;32])?;
+  native.put(&current.relative,&current.object_id,&current.object_version,17);
+  let intent=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),expected_remote_version:current.object_version.clone(),baseline_proof:[0x84;32]};
+  delay.observe_missing(&intent,20_000,4,[0x94;32])?;
+  let armed=delay.arm_due(&intent,25_000,4,[0x95;32],[0x96;32])?;
+  let inv=super::flow::observe_history_inventory(&journal,&native)?;
+  recycle_current_group(&mut journal,&native,&authority,&inv,&historical,&native_status,None,None,&cap,armed,&op_hex(10),current,||Ok(26_000),3600)?;
+  let observed=observe_recycle_inventory(&journal,&native)?;
+  let mut records=observed.inventory().records().to_vec();
+  let mut bad=records[0].clone();bad.group_op=op_hex(255);bad.plan.logical_id=[0x53;32];
+  let HistoryGroupMember::Current(member)=&mut bad.plan.members[0] else{anyhow::bail!("native fixture member missing")};
+  member.logical_id=bad.plan.logical_id;member.object_id="fixture-invalid-prior".into();member.relative="other.txt".into();
+  bad.receipts[0].source_id=member.object_id.clone();
+  let HistoryGroupLocation::Recycled{locator,object_id,..}=&mut bad.receipts[0].location else{anyhow::bail!("native invalid fixture location missing")};
+  *locator="native://account/trash".into();*object_id="fixture-invalid-trashed".into();
+  records.push(bad);
+  let counterfeit=RecycleGroupInventory::from_complete_observation(SCOPE,OWNER,observed.inventory().sequence(),RecycledGroupOrigin::Native,records,true)?;
+  let preview=counterfeit.purge_preview(&RecyclePurgeSelection::All)?;
+  let staged=ObservedRecycleInventory{inventory:counterfeit,transport:&native};
+  assert!(purge_recycled_groups_from_observed(&mut journal,staged,&cap,&RecyclePurgeSelection::All,&preview,true,||Ok(27_000),3600).is_err());
+  // First group is a real durable group ahead of the malformed second
+  // record. It must still have its original trash receipt and object.
+  assert!(native.native_trash.borrow().contains_key("native-valid"));
+  let again=observe_recycle_inventory(&journal,&native)?;
+  assert_eq!(again.inventory().records().len(),1);
   Ok(())
  }
 
@@ -651,6 +719,7 @@ mod remote_recycle_combination_tests{
   // --- Part A: Adjustable 4s fast debounce (4000ms) -> same-name reappearance treated as overwrite ---
   let logical_debounce=[0x33;32];
   let intent_fast=PendingDeleteIntent{logical_id:logical_debounce,relative:"doc.txt".into(),expected_remote_id:"obj-fast".into(),expected_remote_version:"v1".into(),baseline_proof:[0x81;32]};
+  assert_eq!(evaluate_reappearance_route(&mut delay,&mut journal,&intent_fast,[0x90;32],&h_on,&rs_nat,None,9_000,3600)?,ReappearanceRoute::Hold);
   assert_eq!(delay.observe_missing(&intent_fast,10_000,DEFAULT_RECYCLE_DELETE_DELAY_SECONDS,[0x91;32])?,DelayObservation::Waiting{due_ms:14_000});
   // Reappears within 4s -> Replace/overwrite on BOTH CS-own and Native without any recycle roundtrip.
   let route_fast=evaluate_reappearance_route(&mut delay,&mut journal,&intent_fast,[0x92;32],&h_on,&rs_nat,None,12_000,DEFAULT_RECENT_DELETE_WINDOW_SECONDS)?;
@@ -677,6 +746,8 @@ mod remote_recycle_combination_tests{
   let armed_nat2=delay.arm_due(&intent_nat2,35_000,4,[0x97;32],[0x98;32])?;
   let h_inv=super::flow::observe_history_inventory(&journal,&native_transport)?;
   recycle_current_group(&mut journal,&native_transport,&g_auth,&h_inv,&h_on,&rs_nat,None,None,&g_cap,armed_nat2,&op_hex(2),cur_nat2,||Ok(36_000),3600)?;
+  let unqualified=cloudsync_base::remote_recycle::recycle_status_for_strategy(false,SCOPE,native_ad,None,None,RecycleStrategy::MoveToOwnedTrash,Some(true),RecycleViewOrigin::Unavailable);
+  assert_eq!(evaluate_reappearance_route(&mut delay,&mut journal,&intent_nat2,[0x99;32],&h_on,&unqualified,None,37_000,3600)?,ReappearanceRoute::Hold);
   // Reappearing after confirmed native recycle MUST be NewLogicalFile (no second-tier lookup).
   assert_eq!(evaluate_reappearance_route(&mut delay,&mut journal,&intent_nat2,[0x99;32],&h_on,&rs_nat,Some(&recent_auth),37_000,3600)?,ReappearanceRoute::NewLogicalFile);
   let lookup_count:i64=id_conn.query_row("SELECT count(*) FROM remote_history_recent_lookup",[],|r|r.get(0))?;

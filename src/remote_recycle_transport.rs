@@ -182,10 +182,19 @@ use cloudsync_base::remote_recycle::{NativeDeletionObservation,NativeRecyclePres
 /// Strictly forbid account-wide provider `emptyTrash` endpoints or locators
 /// anywhere in the shared recycle transport layer.
 pub(crate) fn forbid_account_wide_empty_trash_locator(locator:&str)->Result<()>{
+ // Only reserved operation names or actual endpoint shapes are forbidden,
+ // not substrings of ordinary opaque item identifiers or user filenames.
+ // This guard never supplies native endpoint or conditional-write authority.
  let lower=locator.to_ascii_lowercase();
+ let endpoint=if lower.starts_with("http://")||lower.starts_with("https://")||lower.starts_with("native://"){
+  Some(reqwest::Url::parse(&lower)?)
+ }else{None};
+ let route=endpoint.as_ref().map(|url|url.path()).unwrap_or(&lower).trim_end_matches('/');
+ let account_route=endpoint.as_ref().is_some_and(|url|url.scheme()=="native"&&url.host_str()==Some("account")
+  &&matches!(route,"/trash"|"/emptytrash"|"/empty_trash"|"/empty-trash"));
  ensure!(
-  !lower.contains("emptytrash")&&!lower.contains("empty_trash")&&!lower.contains("empty-trash")
-   &&!lower.contains("/files/trash")&&!lower.ends_with("/trash"),
+  !matches!(lower.as_str(),"emptytrash"|"empty_trash"|"empty-trash")&&!account_route
+   &&!matches!(route,"/drive/v3/files/trash"|"/files/trash"|"files/trash"),
   "account-wide provider emptyTrash is strictly forbidden"
  );
  Ok(())
@@ -199,6 +208,24 @@ pub(crate) enum NativeRecycleLeafPlan{
  Trash{source_id:String,source_version:String,relative:String},
  Restore{source_id:String,source_version:String,locator:String,target:String},
  PermanentDelete{source_id:String,source_version:String,locator:String},
+}
+/// All selected groups' locator evidence is checked before any durable
+/// purge arm. Managed locators are the exact generated member paths, never
+/// subjected to heuristic provider-endpoint string tests. Native locators
+/// still require each provider's separately qualified leaf action and
+/// fresh member observation before dispatch; this is only an early refusal.
+pub(crate) fn preflight_recycle_purge_batch(origin:RecycledGroupOrigin,records:&[RecycledGroupRecord])->Result<()>{
+ for record in records{
+  ensure!(record.origin==origin&&record.receipts.len()==record.plan.members.len(),"recycle selected origin or member count changed");
+  for(member,receipt)in record.plan.members.iter().zip(&record.receipts){
+   let HistoryGroupLocation::Recycled{locator,..}=&receipt.location else{anyhow::bail!("exact recycle receipt missing")};
+   match origin{
+    RecycledGroupOrigin::Managed=>ensure!(locator==&own_member_path(&record.group_op,member)?,"owned recycle purge locator differs"),
+    RecycledGroupOrigin::Native=>forbid_account_wide_empty_trash_locator(locator)?,
+   }
+  }
+ }
+ Ok(())
 }
 pub(crate) fn native_group_leaf_plan(ticket:&ArmedHistoryGroupMember)->Result<NativeRecycleLeafPlan>{
  ensure!(ticket.owned_trash().is_none(),"CS-owned trash origin cannot use native recycle leaf plan");
