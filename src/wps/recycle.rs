@@ -20,6 +20,10 @@
 //!    detecting any TOCTOU server auto-rename as an explicit `HOLD` error.
 
 use anyhow::{bail, ensure, Context, Result};
+use cloudsync_base::remote_recycle::{
+    recycle_status_for_strategy, NativeRecyclePresence, RecycleAdvertisement, RecycleOpEvidence,
+    RecycleOperations, RecycleStatus, RecycleStrategy, RecycleViewOrigin,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(test)]
@@ -120,6 +124,79 @@ impl ScopedRecycleEntryView {
             },
         }
     }
+}
+
+/// Static WPS 365 native recycle capability boundary.
+///
+/// Audit invariant:
+/// - `GET /api/v5/recycles` is a corp-wide / account-wide listing filtered
+///   client-side by `(group_id, parent_id)` — it is NOT a workspace-scoped
+///   provider bin enumeration and NEVER authorizes workspace-scoped purge/empty.
+/// - `POST /api/v3/recycles/batch/recover` carries no server-side `fver`/`fsha`
+///   or `If-None-Match` guard and silently auto-renames on active name collision;
+///   single-shot guarded restore requires `restore_original_once` preflight,
+///   durable intent journal, and post-flight readback.
+/// - Workspace-scoped native `permanent_delete` and `purge` lack protocol proof
+///   and remain strictly `Unsupported` (HOLD).
+pub fn wps_native_recycle_advertisement() -> RecycleAdvertisement {
+    RecycleAdvertisement {
+        native_presence: NativeRecyclePresence::Present,
+        operations: RecycleOperations {
+            send: RecycleOpEvidence::Advertised,
+            list: RecycleOpEvidence::Advertised,
+            preview: RecycleOpEvidence::Unknown,
+            restore: RecycleOpEvidence::Advertised,
+            permanent_delete: RecycleOpEvidence::Unsupported,
+            purge: RecycleOpEvidence::Unsupported,
+        },
+    }
+}
+
+/// Evaluate WPS native recycle status without fabricating workspace qualification.
+/// Unproven workspace-scoped native purge/permanent-delete always stays HOLD.
+pub fn wps_workspace_recycle_status(
+    scope: [u8; 32],
+    strategy: RecycleStrategy,
+    requested: Option<bool>,
+) -> RecycleStatus {
+    recycle_status_for_strategy(
+        false,
+        scope,
+        wps_native_recycle_advertisement(),
+        None,
+        None,
+        strategy,
+        requested,
+        RecycleViewOrigin::Unavailable,
+    )
+}
+
+/// Explicitly reject any attempt to derive workspace-scoped purge/empty
+/// authorization from a corp-wide `ScopedRecycleScanView`.
+pub fn refuse_wps_corp_list_as_workspace_purge(view: &ScopedRecycleScanView) -> Result<()> {
+    bail!(
+        "WPS corp-wide recycle listing (corp_id={:?}, matched={}) is read-only observation only and cannot authorize workspace-scoped purge or unguarded restore",
+        view.corp_id,
+        view.matched_count
+    );
+}
+
+/// Verify that a single-shot guarded restore target matches the expected
+/// authenticated workspace `(group_id, parent_id)` before preflight.
+pub fn verify_wps_restore_target_workspace_scope(
+    target: &WpsRecycleTarget,
+    expected_group_id: i64,
+    expected_parent_id: i64,
+) -> Result<()> {
+    target.validate()?;
+    ensure!(
+        expected_group_id > 0
+            && expected_parent_id >= 0
+            && target.group_id == expected_group_id
+            && target.parent_id == expected_parent_id,
+        "WPS restore target escapes selected workspace group/parent scope"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1106,5 +1183,59 @@ mod tests {
         let journal_text = fs::read_to_string(&journal).unwrap();
         assert!(journal_text.contains("\"hold-postflight-renamed\""));
         assert!(journal_text.contains("\"doc(1).txt\""));
+    }
+
+    #[test]
+    fn wps_corp_wide_list_cannot_authorize_workspace_purge_or_foreign_scope_restore() {
+        let ad = wps_native_recycle_advertisement();
+        assert_eq!(ad.native_presence, NativeRecyclePresence::Present);
+        assert_eq!(ad.operations.permanent_delete, RecycleOpEvidence::Unsupported);
+        assert_eq!(ad.operations.purge, RecycleOpEvidence::Unsupported);
+        assert_ne!(ad.operations.restore, RecycleOpEvidence::Qualified);
+        assert_ne!(ad.operations.list, RecycleOpEvidence::Qualified);
+
+        let scope = *blake3::hash(b"wps-workspace-a").as_bytes();
+        for strategy in [
+            RecycleStrategy::ProviderDefault,
+            RecycleStrategy::NativeProvider,
+            RecycleStrategy::MoveToOwnedTrash,
+        ] {
+            let status = wps_workspace_recycle_status(scope, strategy, Some(true));
+            assert_eq!(status.view, RecycleViewOrigin::Unavailable);
+            assert!(!status.native_operations.can_purge_scope(true, status.view));
+            assert_eq!(
+                status.native_operations.permanent_delete,
+                RecycleOpEvidence::Unsupported
+            );
+            assert_eq!(status.native_operations.purge, RecycleOpEvidence::Unsupported);
+            assert_ne!(status.effective_enabled, Some(true));
+        }
+
+        let scan = ScopedRecycleScanView {
+            corp_id: Some(77),
+            group_filter: Some(100),
+            parent_filter: Some(300),
+            expire_window: Some(7_776_000),
+            terminal: true,
+            total_scanned: 5,
+            matched_count: 1,
+            entries: vec![],
+        };
+        assert!(refuse_wps_corp_list_as_workspace_purge(&scan).is_err());
+
+        let target = WpsRecycleTarget::new(
+            100,
+            601,
+            300,
+            "doc.txt",
+            "file",
+            1,
+            10,
+            Some("0".repeat(40)),
+        )
+        .unwrap();
+        verify_wps_restore_target_workspace_scope(&target, 100, 300).unwrap();
+        assert!(verify_wps_restore_target_workspace_scope(&target, 101, 300).is_err());
+        assert!(verify_wps_restore_target_workspace_scope(&target, 100, 301).is_err());
     }
 }

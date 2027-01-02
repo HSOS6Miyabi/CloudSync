@@ -14,6 +14,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use store::Drive;
+#[doc(hidden)]
+pub use trash_observation::{
+    forbid_account_wide_empty_trash, parse_scoped_native_trash_op, NativeTrashOpGuard,
+    NativeTrashPermanentDeleteReceipt, NativeTrashRestoreReceipt, ScopedNativeTrashMutation,
+    ScopedNativeTrashOp,
+};
 #[cfg(test)]
 use sync::sync_once;
 
@@ -88,6 +94,37 @@ impl OwnerObservation<'_>{
         let observed=self.client.observe_native_trash_member(self.scope,self.account,object_id,object_version,parent_id)?;
         verified.verify_workspace_readonly(self.workspace,config)?;
         Ok(observed)
+    }
+    /// Read-only scoped native trash listing strictly under the authenticated
+    /// selected root (`scope.root_id`, `scope.drive_id`). Never enumerates
+    /// account-wide trash or authorizes any mutation.
+    #[doc(hidden)]
+    pub fn list_selected_scope_trash(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<Vec<cloudsync_base::remote_recycle::UnqualifiedNativeTrashMember>>{
+        self.authenticated_owner_observation(verified,config)?;
+        let items=self.client.list_selected_scope_trash(self.scope,self.account)?;
+        verified.verify_workspace_readonly(self.workspace,config)?;
+        Ok(items)
+    }
+    /// Workspace-scoped single-member native restore gated by exact scope,
+    /// account, object/version/parent, reverse readback, and single-shot op_guard.
+    #[doc(hidden)]
+    pub fn restore_native_trash_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
+        request:&ScopedNativeTrashMutation,op_guard:&mut NativeTrashOpGuard)->Result<NativeTrashRestoreReceipt>{
+        self.authenticated_owner_observation(verified,config)?;
+        let receipt=self.client.restore_native_trash_member(self.scope,self.account,request,op_guard)?;
+        verified.verify_workspace_readonly(self.workspace,config)?;
+        Ok(receipt)
+    }
+    /// Workspace-scoped single-member permanent deletion gated by irreversible
+    /// confirmation, exact scope/account/object/version/parent, reverse readback,
+    /// single-shot op_guard, and 404 absence readback. Forbids `emptyTrash`.
+    #[doc(hidden)]
+    pub fn permanently_delete_native_trash_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
+        request:&ScopedNativeTrashMutation,op_guard:&mut NativeTrashOpGuard)->Result<NativeTrashPermanentDeleteReceipt>{
+        self.authenticated_owner_observation(verified,config)?;
+        let receipt=self.client.permanently_delete_native_trash_member(self.scope,self.account,request,op_guard)?;
+        verified.verify_workspace_readonly(self.workspace,config)?;
+        Ok(receipt)
     }
     #[doc(hidden)]
     pub fn authenticated_owner_observation(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<(&Workspace,String)>{

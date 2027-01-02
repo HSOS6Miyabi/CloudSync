@@ -176,8 +176,228 @@ pub(crate) fn owned_reactivation_leaf_plan(ticket:&ArmedHistoryReactivationMembe
 // stored version, ID, and known extent, refusing duplicate or foreign leaves.
 use crate::remote_history_transport::HistoryObjectReceipt;
 use crate::remote_history_journal::{HistoryJournal,RecentHistoryAuthority,ScopeProof};
-use cloudsync_base::remote_history::{HistoryGroupLocation,HistoryGroupRestorePlan,ReactivateHistoryPlan,QualifiedHistoryReactivation};
-use cloudsync_base::remote_recycle::{RecycledGroupRecord,RecycleGroupInventory,RecycledGroupOrigin};
+use cloudsync_base::remote_history::{HistoryGroupLocation,HistoryGroupRestorePlan,HistoryStatus,ReactivateHistoryPlan,QualifiedHistoryReactivation,recent_window_ms};
+use cloudsync_base::remote_recycle::{NativeDeletionObservation,NativeRecyclePresence,PackedManagementDisposition,RecentReactivationStatus,RecycledGroupRecord,RecycleGroupInventory,RecycledGroupOrigin,RecycleOpEvidence,RecycleRoute,RecycleStatus,RecycleStrategy,ScopedOwnedRecycleCapabilities,ScopedRecycleCapabilities,UnqualifiedNativeTrashMember,packed_management_disposition,recent_reactivation_status,recycle_delete_delay_ms,recycle_status_for_strategy};
+
+/// Strictly forbid account-wide provider `emptyTrash` endpoints or locators
+/// anywhere in the shared recycle transport layer.
+pub(crate) fn forbid_account_wide_empty_trash_locator(locator:&str)->Result<()>{
+ let lower=locator.to_ascii_lowercase();
+ ensure!(
+  !lower.contains("emptytrash")&&!lower.contains("empty_trash")&&!lower.contains("empty-trash")
+   &&!lower.contains("/files/trash")&&!lower.ends_with("/trash"),
+  "account-wide provider emptyTrash is strictly forbidden"
+ );
+ Ok(())
+}
+
+/// Shared native-origin per-member leaf action plan. Unlike CS-owned trash,
+/// native recycle never supports second-tier reactivation (`ReactivateHistory`)
+/// and never maps to an account-wide `emptyTrash` call.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum NativeRecycleLeafPlan{
+ Trash{source_id:String,source_version:String,relative:String},
+ Restore{source_id:String,source_version:String,locator:String,target:String},
+ PermanentDelete{source_id:String,source_version:String,locator:String},
+}
+pub(crate) fn native_group_leaf_plan(ticket:&ArmedHistoryGroupMember)->Result<NativeRecycleLeafPlan>{
+ ensure!(ticket.owned_trash().is_none(),"CS-owned trash origin cannot use native recycle leaf plan");
+ ensure!(!ticket.source_id().is_empty()&&!ticket.source_version().is_empty(),"native recycle leaf requires exact source ID and version");
+ match ticket.action(){
+  HistoryGroupAction::Recycle=>Ok(NativeRecycleLeafPlan::Trash{
+   source_id:ticket.source_id().into(),source_version:ticket.source_version().into(),relative:ticket.member().relative().into(),
+  }),
+  HistoryGroupAction::Restore=>{
+   let locator=ticket.recycle_locator().ok_or_else(||anyhow::anyhow!("native recycle locator absent"))?;
+   forbid_account_wide_empty_trash_locator(locator)?;
+   let target=ticket.restore_target().ok_or_else(||anyhow::anyhow!("durable native restore target absent"))?;
+   Ok(NativeRecycleLeafPlan::Restore{
+    source_id:ticket.source_id().into(),source_version:ticket.source_version().into(),locator:locator.into(),target:target.into(),
+   })
+  }
+  HistoryGroupAction::PurgeRecycle=>{
+   let locator=ticket.recycle_locator().ok_or_else(||anyhow::anyhow!("native recycle purge locator absent"))?;
+   forbid_account_wide_empty_trash_locator(locator)?;
+   Ok(NativeRecycleLeafPlan::PermanentDelete{
+    source_id:ticket.source_id().into(),source_version:ticket.source_version().into(),locator:locator.into(),
+   })
+  }
+  HistoryGroupAction::ReactivateHistory=>anyhow::bail!("native recycle origin strictly forbids second-tier history reactivation"),
+  _=>anyhow::bail!("not a native recycle group action"),
+ }
+}
+
+/// One-click history pruning contract. Versioning is toggleable, retention
+/// count is configurable (positive integer), and one-click pruning of old
+/// CS-owned history permanently deletes archived versions directly without
+/// ever entering the recycle bin or touching current files / native versions.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum HistoryPruneMode{
+ ExcessAboveLimit(u32),
+ PruneAllOwnedOldVersions,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct HistoryPruneContract{
+ pub versioning_enabled:bool,
+ pub configured_max_versions:Option<u32>,
+ pub mode:HistoryPruneMode,
+ pub bypasses_recycle_bin:bool,
+}
+impl HistoryPruneContract{
+ pub(crate) fn new(versioning_enabled:bool,configured_max_versions:Option<u32>,mode:HistoryPruneMode)->Result<Self>{
+  ensure!(configured_max_versions!=Some(0),"history retention count must be positive when configured");
+  if let HistoryPruneMode::ExcessAboveLimit(limit)=mode{
+   ensure!(limit>0,"history prune retention limit must be positive");
+  }
+  Ok(Self{versioning_enabled,configured_max_versions,mode,bypasses_recycle_bin:true})
+ }
+}
+
+/// Reference closure guard for CS-owned Data Packing. Physical pack GC is
+/// strictly blocked while ANY live, history, trash, unknown/pending, or
+/// retained-generation reference exists, and never routes a pack into a
+/// provider native recycle bin.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct PackedReferenceClosure{
+ pub live_refs:usize,
+ pub history_refs:usize,
+ pub trash_refs:usize,
+ pub unknown_or_pending_refs:usize,
+ pub retained_generation_refs:usize,
+}
+impl PackedReferenceClosure{
+ pub(crate) fn total_active_refs(self)->usize{
+  self.live_refs
+   .saturating_add(self.history_refs)
+   .saturating_add(self.trash_refs)
+   .saturating_add(self.unknown_or_pending_refs)
+   .saturating_add(self.retained_generation_refs)
+ }
+ pub(crate) fn can_gc_physical_pack(self,permanent_delete_qualified:bool)->bool{
+  permanent_delete_qualified&&self.total_active_refs()==0
+ }
+}
+
+/// Complete evaluated shared recycle mode & preprocessor combination policy.
+/// Enforces:
+/// - Native-capable defaults to NativeProvider (switchable to CS-own);
+///   non-native defaults to CS-own OFF (user can opt in).
+/// - Adjustable first-tier delete delay (default 4s / 4000ms) for all routes;
+///   native recycle route gets ONLY this first tier.
+/// - Adjustable second-tier SQLite recent-deletion lookup (default 3600s)
+///   ONLY for active CS-own + history ON.
+/// - Packing interaction: native recycle route disables history/recycle on
+///   packed members (unlist logical ref only for qualified GC); CS-own uses
+///   full reference closure protection.
+/// - Account-wide `emptyTrash` is strictly forbidden.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct RecycleCombinationPolicy{
+ pub recycle_status:RecycleStatus,
+ pub history_status:HistoryStatus,
+ pub delete_delay_ms:u64,
+ pub recent_delete_window_ms:u64,
+ pub recent_reactivation:RecentReactivationStatus,
+ pub second_tier_sqlite_lookup_active:bool,
+ pub packed_disposition:PackedManagementDisposition,
+ pub is_packed_member:bool,
+ pub account_wide_empty_trash_forbidden:bool,
+}
+impl RecycleCombinationPolicy{
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn evaluate(
+  restic_family:bool,scope:[u8;32],native_ad:RecycleAdvertisement,
+  actual_native:Option<ScopedRecycleCapabilities>,owned_cap:Option<ScopedOwnedRecycleCapabilities>,
+  requested_strategy:RecycleStrategy,recycle_requested:Option<bool>,view:RecycleViewOrigin,
+  history_status:HistoryStatus,delete_delay_seconds:u32,recent_delete_window_seconds:u32,
+  is_packed_member:bool,
+ )->Result<Self>{
+  let delete_delay_ms=recycle_delete_delay_ms(delete_delay_seconds)?;
+  let recent_delete_window_ms=recent_window_ms(recent_delete_window_seconds)?;
+  let recycle_status=recycle_status_for_strategy(
+   restic_family,scope,native_ad,actual_native,owned_cap,requested_strategy,recycle_requested,view,
+  );
+  let recent_reactivation=recent_reactivation_status(&history_status,&recycle_status);
+  let packed_disposition=packed_management_disposition(&history_status,&recycle_status);
+  let second_tier_sqlite_lookup_active=!is_packed_member
+   &&recent_reactivation==RecentReactivationStatus::Active
+   &&recycle_status.selected_strategy==Some(RecycleStrategy::MoveToOwnedTrash)
+   &&recycle_status.route==RecycleRoute::ManagedEnabled
+   &&recycle_status.effective_enabled==Some(true)
+   &&history_status.enabled;
+  if recycle_status.selected_strategy==Some(RecycleStrategy::NativeProvider){
+   ensure!(!second_tier_sqlite_lookup_active&&recent_reactivation==RecentReactivationStatus::NotApplicableNative,
+    "native recycle route must never activate second-tier SQLite recent lookup");
+  }
+  Ok(Self{
+   recycle_status,history_status,delete_delay_ms,recent_delete_window_ms,
+   recent_reactivation,second_tier_sqlite_lookup_active,packed_disposition,
+   is_packed_member,account_wide_empty_trash_forbidden:true,
+  })
+ }
+ /// Packed members on native recycle route do NOT support history or recycle;
+ /// they may only unlist their logical reference for qualified physical GC.
+ pub(crate) fn allows_ordinary_group_recycle(&self)->bool{
+  !self.is_packed_member
+   &&self.recycle_status.effective_enabled==Some(true)
+   &&self.recycle_status.operations.send==RecycleOpEvidence::Qualified
+ }
+ /// Packed members on CS-own route use reference-based history/recycle;
+ /// native route drops logical ref only.
+ pub(crate) fn packed_allows_history_or_recycle(&self)->(bool,bool){
+  match self.packed_disposition{
+   PackedManagementDisposition::ManagedReferences{history,recycle}=>(history,recycle),
+   PackedManagementDisposition::UnlistOnlyNoHistoryOrRecycle|PackedManagementDisposition::Hold=>(false,false),
+  }
+ }
+ /// True when provider reports native recycle absent and default leaves CS-own OFF.
+ pub(crate) fn is_non_native_default_off(&self)->bool{
+  self.recycle_status.native_presence==NativeRecyclePresence::Absent
+   &&self.recycle_status.selected_strategy==Some(RecycleStrategy::MoveToOwnedTrash)
+   &&self.recycle_status.route==RecycleRoute::ManagedOff
+   &&self.recycle_status.effective_enabled==Some(false)
+ }
+}
+
+/// Shared middle-layer native-origin census join. Rejects OneDrive-style
+/// `DeletedFacetOnly` observations (read-only evidence, never restorable or
+/// purgeable proof), rejects `emptyTrash` locators, and requires exact
+/// selected-root ancestor chains matching durable group receipts.
+pub(crate) fn native_recycle_inventory(
+ scope:[u8;32],owner:[u8;32],sequence:u64,root_id:&str,
+ records:Vec<RecycledGroupRecord>,observed:Vec<UnqualifiedNativeTrashMember>,
+)->Result<RecycleGroupInventory>{
+ ensure!(!root_id.is_empty()&&root_id.len()<=256,"native recycle root ID required");
+ let mut by_id=std::collections::BTreeMap::new();
+ for member in observed{
+  ensure!(member.observation==NativeDeletionObservation::ProviderTrash,
+   "DeletedFacetOnly observation cannot qualify a native recycle inventory");
+  ensure!(member.root_id==root_id,"native recycle observed member outside selected root");
+  ensure!(member.chain.first().is_some_and(|root|root.object_id==root_id&&root.directory&&!root.deleted_or_trashed),
+   "native recycle ancestor chain does not start at live selected root");
+  let leaf=member.chain.last().ok_or_else(||anyhow::anyhow!("native recycle leaf missing"))?;
+  ensure!(leaf.deleted_or_trashed&&!leaf.object_id.is_empty()&&!leaf.object_version.is_empty(),
+   "native recycle leaf is not positively trashed");
+  ensure!(by_id.insert(leaf.object_id.clone(),(leaf.object_version.clone(),member.stored_bytes)).is_none(),
+   "duplicate native recycle observed object ID");
+ }
+ for record in &records{
+  ensure!(record.origin==RecycledGroupOrigin::Native&&record.receipts.len()==record.plan.members.len(),
+   "native recycle group metadata differs");
+  for(member,receipt)in record.plan.members.iter().zip(&record.receipts){
+   let HistoryGroupLocation::Recycled{locator,object_id,object_version}=&receipt.location else{
+    anyhow::bail!("native recycle member receipt is not recycled");
+   };
+   forbid_account_wide_empty_trash_locator(locator)?;
+   let(obs_ver,obs_bytes)=by_id.remove(object_id).ok_or_else(||anyhow::anyhow!("native recycle observed member absent"))?;
+   let expected_bytes=match member{HistoryGroupMember::Current(v)=>v.stored_bytes,HistoryGroupMember::Archived(v)=>v.stored_bytes};
+   ensure!(&obs_ver==object_version&&expected_bytes.is_none_or(|n|obs_bytes==Some(n)),
+    "native recycle observed version or extent differs");
+  }
+ }
+ ensure!(by_id.is_empty(),"unregistered native recycle member in selected scope");
+ RecycleGroupInventory::from_complete_observation(scope,owner,sequence,RecycledGroupOrigin::Native,records,true)
+}
+
 pub(crate) fn owned_recycle_inventory(scope:[u8;32],owner:[u8;32],sequence:u64,
  records:Vec<RecycledGroupRecord>,actual:Vec<HistoryObjectReceipt>)->Result<RecycleGroupInventory>{
  let mut by_path=std::collections::BTreeMap::new();
