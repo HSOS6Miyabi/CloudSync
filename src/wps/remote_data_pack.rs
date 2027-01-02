@@ -45,6 +45,7 @@ use crate::allow_roots::Binding;
 use crate::immutable_pack::{
     self, Domain, Entry, Format, Manifest, PackClass, PackInfo, PackStore, RecordCodec,
 };
+#[cfg(windows)]
 use crate::local_managed_repository::packed_catalog_successor::{
     self as managed_packed_catalog_successor, PackedCatalogReadOwner,
 };
@@ -1169,6 +1170,8 @@ impl WpsOrdinaryDataPackStore {
 
     /// Read one exact catalog-selected `Domain::Data` member via the shared
     /// [`managed_packed_catalog_successor::read_selected_packed_data`] path.
+    /// The managed catalog exists only on Windows.
+    #[cfg(windows)]
     #[allow(dead_code)]
     pub(crate) fn read_selected_packed_member(
         &self,
@@ -1436,11 +1439,13 @@ impl PackStore for WpsOrdinaryDataPackStore {
 mod tests {
     use super::*;
     use crate::immutable_pack::{GroupMode, PackBuilder, Placement};
+    #[cfg(windows)]
     use crate::local_managed_repository::packed_catalog_successor::{
         PackedDataAnchorSuccessor, SelectedPackedCatalogObservation,
     };
     use crate::repository_key_codec::DataPackKeySuite;
     use protocol_digest::{Digest, Sha1};
+    #[cfg(windows)]
     use std::cell::{Cell, RefCell};
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -2023,12 +2028,14 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
     struct FixtureCatalogOwner {
         observed: RefCell<Option<SelectedPackedCatalogObservation>>,
         calls: Cell<usize>,
         retire_after: Cell<Option<usize>>,
     }
 
+    #[cfg(windows)]
     impl PackedCatalogReadOwner for FixtureCatalogOwner {
         fn current_selected(&self) -> Result<Option<SelectedPackedCatalogObservation>> {
             let n = self.calls.get() + 1;
@@ -2451,37 +2458,40 @@ mod tests {
             assert_eq!(got_a, expected_plain);
 
             // Client A also reads via shared `managed_packed_catalog_successor::read_selected_packed_data`
-            let anchor = PackedDataAnchorSuccessor::candidate(
-                repo_id.clone(),
-                blake3_hex(b"proposal"),
-                rel.clone(),
-                1,
-                2,
-                sealed_g2_digest.clone(),
-                entry.clone(),
-                pack.clone(),
-            )?;
-            let cat_owner = FixtureCatalogOwner {
-                observed: RefCell::new(Some(SelectedPackedCatalogObservation {
-                    catalog_generation: 1,
-                    catalog_seal_digest: blake3_hex(b"cat-seal"),
-                    baseline_seal_digest: blake3_hex(b"base-seal"),
-                    owner_incarnation: blake3_hex(b"owner-inc"),
-                    live_path: rel.clone(),
-                    anchor,
-                })),
-                calls: Cell::new(0),
-                retire_after: Cell::new(None),
-            };
-            let got_selected = client_a.read_selected_packed_member(
-                &cat_owner,
-                &codec,
-                &repo_id,
-                1,
-                rel,
-                logical_id,
-            )?;
-            assert_eq!(got_selected, expected_plain);
+            #[cfg(windows)]
+            {
+                let anchor = PackedDataAnchorSuccessor::candidate(
+                    repo_id.clone(),
+                    blake3_hex(b"proposal"),
+                    rel.clone(),
+                    1,
+                    2,
+                    sealed_g2_digest.clone(),
+                    entry.clone(),
+                    pack.clone(),
+                )?;
+                let cat_owner = FixtureCatalogOwner {
+                    observed: RefCell::new(Some(SelectedPackedCatalogObservation {
+                        catalog_generation: 1,
+                        catalog_seal_digest: blake3_hex(b"cat-seal"),
+                        baseline_seal_digest: blake3_hex(b"base-seal"),
+                        owner_incarnation: blake3_hex(b"owner-inc"),
+                        live_path: rel.clone(),
+                        anchor,
+                    })),
+                    calls: Cell::new(0),
+                    retire_after: Cell::new(None),
+                };
+                let got_selected = client_a.read_selected_packed_member(
+                    &cat_owner,
+                    &codec,
+                    &repo_id,
+                    1,
+                    rel,
+                    logical_id,
+                )?;
+                assert_eq!(got_selected, expected_plain);
+            }
 
             // Client B independently hydrates to an owned file (zero whole-source copy, zero full-pack download)
             let hydrated = client_b.hydrate_bound_data_member_to_file(
@@ -2505,7 +2515,8 @@ mod tests {
         // Verify strict telemetry on BOTH clients and server HTTP log:
         let tel_a = client_a.telemetry();
         let tel_b = client_b.telemetry();
-        assert_eq!(tel_a.member_206_requests, (sampled_members.len() * 2) as u64);
+        let reads_a = if cfg!(windows) { 2 } else { 1 };
+        assert_eq!(tel_a.member_206_requests, (sampled_members.len() * reads_a) as u64);
         assert_eq!(tel_b.member_206_requests, sampled_members.len() as u64);
         assert!(tel_a.max_member_range_bytes_requested > 0);
         assert!(tel_a.max_member_range_bytes_requested <= DEFAULT_MAX_MEMBER_RANGE_BYTES);
