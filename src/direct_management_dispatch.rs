@@ -184,6 +184,88 @@ impl ActiveDirectManagementRoutes{
   Ok(Some((authority,cap)))
  }
 }
+// Read-only command scope. This owns no SQLite connection or destination
+// writer lease. Native readiness handles stay live for the bounded callback.
+struct DirectManagementReadContext{
+ ready:crate::remote_history_transport::local::DirectLocalProbeReadiness,
+ active:ActiveDirectManagementRoutes,
+ policy:crate::processor_policy::Policy,
+ revisions:(u64,u64,u64),
+}
+impl ActiveDirectManagementRoutes{
+ fn history_status(&self,store:&Store,policy:&crate::processor_policy::Policy)->HistoryStatus{
+  use cloudsync_base::remote_history::{history_status,HistoryFamily};
+  let ad=store.history_transport_advertisement();
+  history_status(HistoryFamily::CloudSync,ad.workspace_native_history,ad.native_move,self.scope(),
+   self.history().ok().map(|(move_cap,_)|move_cap),policy.history_enabled(),policy.history_max_versions(),self.native_warning_confirmed())
+ }
+ fn recycle_status(&self,store:&Store,policy:&crate::processor_policy::Policy)->RecycleStatus{
+  use cloudsync_base::remote_recycle::{recycle_status_for_strategy,RecycleViewOrigin};
+  recycle_status_for_strategy(false,self.scope(),store.recycle_advertisement(),None,
+   self.managed_recycle().ok().map(|(cap,_)|cap),policy.recycle_strategy(),policy.recycle_enabled(),RecycleViewOrigin::ManagedScopedInventory)
+ }
+}
+
+impl DirectManagementReadContext{
+ fn history_status(&self,store:&Store)->HistoryStatus{self.active.history_status(store,&self.policy)}
+ fn recycle_status(&self,store:&Store)->RecycleStatus{self.active.recycle_status(store,&self.policy)}
+}
+impl Direct{
+ fn with_management_read_snapshot<T>(&self,command:&crate::owner_control_ipc::PolicyEditCommand,
+  callback:impl FnOnce(&DirectManagementReadContext,&crate::remote_history_journal::HistoryReadView<'_>)->Result<T>)->Result<T>{
+  command.validate_wire()?;
+  // Reject remote transports before even observing their owner marker.
+  ensure!(matches!(&self.store,Store::Local(_))&&self.mode==DirectMode::OneWay&&self.s3_processor_route.is_none(),
+   "actual Local ordinary readonly management unavailable");
+  self.w.require_exclusive_owner()?;
+  let observed=self.observe_remote_management_owner()?;
+  let snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(
+   observed.workspace(),observed.verified(),observed.storage(),observed.config(),observed.config_scope())?;
+  let revisions=snapshot.revisions();
+  ensure!(revisions==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"actual readonly owner generation changed");
+  let cfg=snapshot.policy();let policy=cfg.policy.clone();
+  ensure!(policy.history_enabled()||policy.recycle_enabled()==Some(true),"actual active readonly management absent");
+  ensure!(policy.recycle_enabled()!=Some(true)||policy.recycle_strategy()==cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash,
+   "actual readonly CS owned recycle unqualified");
+  let ready=crate::remote_history_transport::local::inspect_direct_local_runtime_readiness(&observed)?;
+  let stamp=crate::remote_history_journal::ActiveManagementPolicyStamp{
+   control_generation:revisions.0,policy_revision:revisions.1,split_revision:revisions.2,
+   policy_digest:cfg.policy_digest.clone(),actual_config_owner_seal:snapshot.seal(),readiness:ready.binding_proof(),
+  };
+  let scope=ready.scope();let owner=ready.owner();
+  let result=crate::workspace_policy_state::with_owned_state_scope(&self.w,|dir,excluded|{
+   let (_,result)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,excluded,|tx,_|{
+    crate::remote_delete_delay::require_delay_policy_transition_settled(tx,scope,owner,true)?;
+    let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+    let routes=crate::remote_history_transport::local::probe::load_active_management_routes(tx,&ready,&stamp)?;
+    let mut active=ActiveDirectManagementRoutes{scope,owner,history:None,trash:None};
+    for route in routes{
+     use crate::remote_history_journal::EnrolledManagementRoot;
+     let target=match route.root(){EnrolledManagementRoot::History(_)=>&mut active.history,EnrolledManagementRoot::Trash(_)=>&mut active.trash};
+     ensure!(target.is_none(),"duplicate active readonly management root");*target=Some(route);
+    }
+    ensure!(active.history.is_some()==policy.history_enabled()&&active.trash.is_some()==(policy.recycle_enabled()==Some(true)),
+     "actual active readonly roots differ from requested policy");
+    let context=DirectManagementReadContext{ready,active,policy,revisions};
+    ensure!(!context.policy.history_enabled()||context.history_status(&self.store).enabled,"actual readonly history status unqualified");
+    ensure!(context.policy.recycle_enabled()!=Some(true)||context.recycle_status(&self.store).effective_enabled==Some(true),"actual readonly recycle status unqualified");
+    let value=callback(&context,&view)?;
+    Ok((value,context.ready))
+   })?;Ok(result)
+  })?;
+  // No snapshot or native lease survives a UI roundtrip; authenticate the
+  // same owner/config/root again before returning any observed data.
+  let(value,held_ready)=result;
+  let after=self.observe_remote_management_owner()?;
+  ensure!(after.config_scope()==observed.config_scope(),"readonly management owner changed");
+  let after_policy=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(
+   after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope())?;
+  ensure!(after_policy.revisions()==revisions&&after_policy.seal()==stamp.actual_config_owner_seal,"readonly management policy changed");
+  let after_ready=crate::remote_history_transport::local::inspect_direct_local_runtime_readiness(&after)?;
+  ensure!(after_ready.binding_proof()==held_ready.binding_proof(),"readonly management native root changed");
+  self.w.verify()?;Ok(value)
+ }
+}
 /// Active pass state is constructed only from the actual owner/current policy
  /// and durable resulting activation receipt, never a policy request alone.
  pub(super) struct DirectManagementPass{
@@ -261,17 +343,8 @@ impl ActiveDirectManagementRoutes{
   }
  }
  impl DirectManagementPass{
-  fn history_status(&self,store:&Store)->HistoryStatus{
-   use cloudsync_base::remote_history::{history_status,HistoryFamily};
-   let ad=store.history_transport_advertisement();
-   history_status(HistoryFamily::CloudSync,ad.workspace_native_history,ad.native_move,self.active.scope(),
-    self.active.history().ok().map(|(move_cap,_)|move_cap),self.policy.history_enabled(),self.policy.history_max_versions(),self.active.native_warning_confirmed())
-  }
-  fn recycle_status(&self,store:&Store)->RecycleStatus{
-   use cloudsync_base::remote_recycle::{recycle_status_for_strategy,RecycleViewOrigin};
-   recycle_status_for_strategy(false,self.active.scope(),store.recycle_advertisement(),None,
-    self.active.managed_recycle().ok().map(|(cap,_)|cap),self.policy.recycle_strategy(),self.policy.recycle_enabled(),RecycleViewOrigin::ManagedScopedInventory)
-  }
+  fn history_status(&self,store:&Store)->HistoryStatus{self.active.history_status(store,&self.policy)}
+  fn recycle_status(&self,store:&Store)->RecycleStatus{self.active.recycle_status(store,&self.policy)}
   fn actual_history_inventory(&self,store:&Store)->Result<(GroupHistoryAuthority,HistoryInventory,Vec<cloudsync_base::remote_history::ArchivedVersion>)>{
    let (authority,inventory)=if let Some(root)=self.ready.roots().history(){
     let t=LocalHistoryTransport::open(store,&self.journal,root,self.active.scope(),self.active.owner())?;
