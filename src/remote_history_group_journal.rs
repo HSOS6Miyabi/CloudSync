@@ -267,7 +267,16 @@ impl HistoryJournal{
   self.begin_group_restore_bound(authority,cap,op,plan,target,preflight,None)
  }
  pub(crate) fn begin_group_restore_bound(&mut self,authority:&GroupHistoryAuthority,cap:&QualifiedHistoryGroup,op:&str,plan:&HistoryDeleteGroup,target:&HistoryGroupRestorePlan,preflight:[u8;32],layout:Option<RestoreStoredLayout>)->Result<()>{
+  self.begin_group_restore_with_local_projection(authority,cap,op,plan,target,preflight,layout,None)
+ }
+ pub(crate) fn begin_group_restore_with_local_projection(&mut self,authority:&GroupHistoryAuthority,cap:&QualifiedHistoryGroup,op:&str,plan:&HistoryDeleteGroup,target:&HistoryGroupRestorePlan,preflight:[u8;32],layout:Option<RestoreStoredLayout>,local:Option<super::restore_projection::LocalRestorePlan>)->Result<()>{
   let prior=logical_group_version(&self.conn,self.scope,self.owner,plan,crate::remote_history_logical_identity::IdentityState::Recycled)?;
+  if let Some(local)=&local{
+   local.validate()?;
+   ensure!(self.group_owned_trash(op)?.is_some()&&local.scope==self.scope&&local.owner==self.owner&&local.group_op==op
+    &&local.logical_id==prior.logical_id&&local.bytes==prior.member.logical_len&&local.blake3==prior.member.logical_b3
+    &&target.target_relatives.last()==Some(&local.relative),"local restore intent differs from exact group/target");
+  }
   let crate::remote_history_logical_identity::StoredMember::Ordinary{stored_relative,..}=&prior.member.stored else{anyhow::bail!("packed restore requires catalog")};
   if let Some(l)=&layout{
    let logical=target.target_relatives.last().context("restore logical target absent")?;
@@ -282,6 +291,7 @@ impl HistoryJournal{
   let(raw,b3)=match layout{Some(layout)=>canonical(&StoredRestorePlan{plan:target.clone(),layout})?,None=>canonical(target)?};let scope=hex(self.scope);
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   tx.execute("INSERT INTO remote_history_group_restore(scope,op,raw,b3) VALUES(?1,?2,?3,?4)",params![scope,op,raw,b3])?;
+  if let Some(local)=local.as_ref(){super::restore_projection::reserve(&tx,local)?;}
   ensure!(tx.execute("UPDATE remote_history_recycle_group SET phase=3,followup_proof=?3 WHERE scope=?1 AND op=?2 AND phase=1",params![scope,op,hex(preflight)])?==1,"history group restore CAS refused");
   tx.commit()?;Ok(())
  }
@@ -437,7 +447,15 @@ impl HistoryJournal{
    }
    _=>anyhow::bail!("reactivation uses its own terminal transaction")
   };
-  ids::settle(&tx,&prior,id_action,new_member,actual.proof)?;
+  let current=ids::settle(&tx,&prior,id_action,new_member,actual.proof)?;
+  if action==HistoryGroupAction::Restore{
+   let local:Option<(Vec<u8>,String)>=tx.query_row("SELECT plan,plan_b3 FROM remote_history_restore_projection WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=0",
+    params![scope,hex(self.owner),op],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+   if let Some((raw,b3))=local{
+    let local:super::restore_projection::LocalRestorePlan=decode(&raw,&b3)?;
+    super::restore_projection::confirm_remote(&tx,&local,&current,actual.proof)?;
+   }
+  }
   if next==Phase::Recycled&&recent.is_some(){
    let current=match plan.members.last(){Some(HistoryGroupMember::Current(v))=>v,_=>anyhow::bail!("recent group current absent")};
    let receipt=RecentDeletedGroup{scope:self.scope,owner:self.owner,logical_id:plan.logical_id,original_relative:current.relative.clone(),group_op:op.into(),confirmed_unix_ms:confirmed_now_ms};

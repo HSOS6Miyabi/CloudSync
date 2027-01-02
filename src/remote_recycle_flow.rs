@@ -98,6 +98,16 @@ pub(crate) fn restore_group_from_observed<T:RecycleTransport>(
  journal:&mut HistoryJournal,observed:ObservedRecycleInventory<'_,T>,cap:&QualifiedHistoryGroup,
  group_op:&str,expected_inventory_digest:&str,expected_preflight:[u8;32],choice:GroupRestoreChoice,confirmed_now_ms:impl FnOnce()->Result<u64>,window_seconds:u32,
 )->Result<SettledGroupActionReceipt>{
+ restore_group_from_observed_with_local_projection(journal,observed,cap,group_op,expected_inventory_digest,expected_preflight,choice,confirmed_now_ms,window_seconds,None)
+}
+/// Owner-qualified local projection plan is bound BEFORE any remote member
+/// is dispatched. Remote group terminal and local projection phase1 are
+/// written in the same authority transaction, never two separate journals.
+pub(crate) fn restore_group_from_observed_with_local_projection<T:RecycleTransport>(
+ journal:&mut HistoryJournal,observed:ObservedRecycleInventory<'_,T>,cap:&QualifiedHistoryGroup,
+ group_op:&str,expected_inventory_digest:&str,expected_preflight:[u8;32],choice:GroupRestoreChoice,confirmed_now_ms:impl FnOnce()->Result<u64>,window_seconds:u32,
+ local:Option<super::restore_projection::LocalRestorePlan>,
+)->Result<SettledGroupActionReceipt>{
  let ObservedRecycleInventory{inventory,transport}=observed;
  require_transport(journal,transport)?;inventory.require_binding(transport.scope(),transport.owner(),transport.origin())?;
  ensure!(inventory.purge_preview(&RecyclePurgeSelection::All)?.digest==expected_inventory_digest,"recycle inventory changed");
@@ -106,7 +116,7 @@ pub(crate) fn restore_group_from_observed<T:RecycleTransport>(
  let plan=record.plan.restore_plan(choice)?;
  let(preflight,layout)=transport.restore_preflight_bound(journal,&record,&plan)?;
  ensure!(preflight!=[0;32]&&preflight==expected_preflight,"restore preflight changed from confirmed exact absent target/parent proof");
- journal.begin_group_restore_bound(&authority,cap,group_op,&record.plan,&plan,preflight,layout)?;
+ journal.begin_group_restore_with_local_projection(&authority,cap,group_op,&record.plan,&plan,preflight,layout,local)?;
  execute_members(journal,transport,&authority,cap,group_op,&record.plan)?;
  journal.finish_group_phase(&authority,group_op,&record.plan,confirmed_now_ms()?,window_seconds,None)?;
  journal.settled_group_action_receipt(group_op,HistoryGroupAction::Restore)
