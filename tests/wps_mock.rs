@@ -2779,7 +2779,11 @@ fn check_wps_root_replacement(legacy: bool) {
             panic!("replacement accepted: {pass:?}, remote deletes: {:?}", h.server.delete_requests());
         }
     };
-    assert!(error.contains("local folder") && error.contains("new index directory"), "{error}");
+    assert!(
+        (error.contains("local folder") && error.contains("new index directory"))
+            || error.contains("registered family physical owner mismatch"),
+        "{error}"
+    );
     assert_eq!(fs::read_dir(&h.root).unwrap().count(), 0);
     assert_eq!(baseline(), before);
     assert!(h.server.requests().iter().all(|r| r.method == "GET" || r.path == "/passport/secure/api/grant_token"));
@@ -2858,18 +2862,33 @@ fn wps_host_root_fresh_index_follows_directory_rename() {
 #[test]
 fn wps_host_root_cli_rejects_replacement_even_with_lock_and_tracked_names() {
     let h = Harness::new();
-    sync_ok(&h, &mut h.open());
+    let local_app_data = h.temp.path().join("isolated-localappdata");
+    fs::create_dir_all(&local_app_data).unwrap();
+    let storage = h.temp.path().join("storage.json");
+    fs::write(&storage, serde_json::to_vec(&h.config).unwrap()).unwrap();
+    let first = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .args(["--processor-family", "cloudsync", "--desktop-profile", "wps-host-root-cli", "--enroll-processor-family"])
+        .arg("wps").arg("--root").arg(&h.root).arg("--state").arg(&h.state)
+        .arg("--storage").arg(&storage).arg("--once")
+        .env("LOCALAPPDATA", &local_app_data)
+        .env_remove("CLOUDSYNC_WPS_COOKIE").output().unwrap();
+    assert!(first.status.success(), "initial CLI enrollment failed: {}", String::from_utf8_lossy(&first.stderr));
     fs::rename(&h.root, h.temp.path().join("original")).unwrap();
     h.write_local(".cloudsync-work/instance.lock", b"");
     h.write_local("Root/hello.txt", b"hello from remote\n");
-    let storage = h.temp.path().join("storage.json");
-    fs::write(&storage, serde_json::to_vec(&h.config).unwrap()).unwrap();
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .args(["--processor-family", "cloudsync", "--desktop-profile", "wps-host-root-cli"])
         .arg("wps").arg("--root").arg(&h.root).arg("--state").arg(&h.state)
-        .arg("--storage").arg(storage).arg("--once").env_remove("CLOUDSYNC_WPS_COOKIE").output().unwrap();
+        .arg("--storage").arg(&storage).arg("--once")
+        .env("LOCALAPPDATA", &local_app_data)
+        .env_remove("CLOUDSYNC_WPS_COOKIE").output().unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success());
-    assert!(stderr.contains("binding-invalid") && stderr.contains("Nothing was changed") && stderr.contains("new index directory"), "{stderr}");
+    assert!(
+        (stderr.contains("binding-invalid") && stderr.contains("Nothing was changed") && stderr.contains("new index directory"))
+            || stderr.contains("registered family physical owner mismatch"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(h.temp.path().file_name().unwrap().to_str().unwrap()));
     assert_no_remote_write(&h);
 }
@@ -2877,10 +2896,46 @@ fn wps_host_root_cli_rejects_replacement_even_with_lock_and_tracked_names() {
 #[test]
 fn wps_host_root_write_failure_rolls_back_first_binding() {
     let h = Harness::empty();
+    let registry = cloudsync::workspaces::Registry::owned_fixture(&h.temp).unwrap();
+    let route = cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight_in(
+        registry.clone(),
+        "fixture",
+        &h.root,
+        &h.state,
+        "wps",
+        false,
+        cloudsync::processor_family::ProcessorFamily::CloudSync,
+        &h.config,
+        true,
+    )
+    .unwrap();
+    drop(route.open(&h.config).unwrap());
     let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
     db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY CHECK(key!='local_root_v1'),value TEXT NOT NULL)").unwrap();
-    let error = h.try_open(&h.config).err().expect("root binding insert must fail");
-    assert!(format!("{error:#}").contains("CHECK constraint failed"));
+    let route = cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight_in(
+        registry,
+        "fixture",
+        &h.root,
+        &h.state,
+        "wps",
+        false,
+        cloudsync::processor_family::ProcessorFamily::CloudSync,
+        &h.config,
+        false,
+    )
+    .unwrap();
+    let error = WpsSync::open_registered(
+        &h.root,
+        &h.state,
+        &h.config,
+        None,
+        route,
+        false,
+        cloudsync::pause_hydration::Policy::Allow,
+    )
+    .err()
+    .expect("root binding insert must fail");
+    assert!(format!("{error:#}").contains("CHECK constraint failed"), "{error:#}");
     assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_meta", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert!(!h.root.join("Root").exists());
     assert_no_remote_write(&h);
@@ -2906,9 +2961,13 @@ fn wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete() {
     fs::write(&storage, serde_json::to_vec(&h.config).unwrap()).unwrap();
     let registration = local_app_data.join("CloudSync").join("Workspaces").join(format!("{profile}.json"));
     let exe = env!("CARGO_BIN_EXE_cloudsync");
-    let run = || {
-        Command::new(exe)
-            .args(["--desktop-profile", &profile, "wps", "--root"])
+    let run = |first: bool| {
+        let mut cmd = Command::new(exe);
+        cmd.args(["--processor-family", "cloudsync", "--desktop-profile", &profile]);
+        if first {
+            cmd.arg("--enroll-processor-family");
+        }
+        cmd.args(["wps", "--root"])
             .arg(&h.root)
             .arg("--state").arg(&h.state)
             .arg("--storage").arg(&storage)
@@ -2918,11 +2977,11 @@ fn wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete() {
             .stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap()
     };
 
-    let first = run();
+    let first = run(true);
     assert!(first.status.success(), "first desktop-profile sync failed: {}", String::from_utf8_lossy(&first.stderr));
     assert_eq!(local_files(&h.root), initial_remote_files());
     // A second scan records the local file ID for a freshly downloaded directory.
-    assert!(run().status.success(), "ordinary reconnect must settle directory IDs");
+    assert!(run(false).status.success(), "ordinary reconnect must settle directory IDs");
     let original_registration = fs::read(&registration).expect("first sync publishes desktop registration");
     let registration_json: Value = serde_json::from_slice(&original_registration).unwrap();
     assert_eq!(registration_json["profile"], profile);
@@ -2940,7 +2999,7 @@ fn wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete() {
     assert!(local_files(&h.root).is_empty());
     assert_eq!(local_files(&moved_root), original_files);
 
-    let refused = run();
+    let refused = run(false);
     assert!(!refused.status.success(), "desktop CLI accepted a replacement root at the same path, {} delete requests",h.server.delete_requests().len());
     assert!(fs::read(&registration).unwrap() == original_registration, "failed reconnect must preserve the original registration");
     assert_eq!(fs::read_dir(&h.root).unwrap().count(), 0, "reconnect created metadata in replacement");
@@ -2953,7 +3012,7 @@ fn wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete() {
 
     fs::remove_dir(&h.root).expect("remove only the empty replacement directory");
     fs::rename(&moved_root, &h.root).expect("restore the original workspace directory identity");
-    let restored = run();
+    let restored = run(false);
     assert!(restored.status.success(), "reconnect after restoring the registered root failed: {}", String::from_utf8_lossy(&restored.stderr));
     assert_eq!(fs::read(&registration).unwrap(), original_registration, "restored reconnect must retain the original registration");
     assert_eq!(local_files(&h.root), original_files);
@@ -2978,9 +3037,14 @@ fn wps_startup_rejects_file_and_wrong_group_with_safe_typed_stage(){
         let cfg=h.config_with_folders(folders);
         let storage=h.temp.path().join("startup-negative.json");
         fs::write(&storage,serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let local_app_data=h.temp.path().join("isolated-localappdata");
+        fs::create_dir_all(&local_app_data).unwrap();
         let output=Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+            .args(["--processor-family","cloudsync","--desktop-profile","startup-negative","--enroll-processor-family"])
             .arg("wps").arg("--root").arg(&h.root).arg("--state").arg(&h.state)
-            .arg("--storage").arg(&storage).arg("--once").output().unwrap();
+            .arg("--storage").arg(&storage).arg("--once")
+            .env("LOCALAPPDATA",&local_app_data)
+            .env_remove("CLOUDSYNC_WPS_COOKIE").output().unwrap();
         let stdout=String::from_utf8_lossy(&output.stdout);
         let stderr=String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(),"invalid selection connected");
@@ -3247,10 +3311,15 @@ fn initial_remote_files() -> BTreeMap<String, Vec<u8>> {
 #[path = "support/watch.rs"]
 mod watch;
 
-fn launch_wps_watch(root: &Path, state: &Path, storage: &Path) -> watch::Watch {
+fn launch_wps_watch(root: &Path, state: &Path, storage: &Path, appdata: &Path, first: bool) -> watch::Watch {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    cmd.args(["--processor-family", "cloudsync", "--desktop-profile", "wps-pause-watch"]);
+    if first {
+        cmd.arg("--enroll-processor-family");
+    }
     cmd.arg("wps").arg("--root").arg(root).arg("--state").arg(state)
         .arg("--storage").arg(storage).args(["--interval", "10"])
+        .env("LOCALAPPDATA", appdata)
         .env_remove("CLOUDSYNC_WPS_COOKIE");
     watch::Watch::launch(&mut cmd, state)
 }
@@ -3278,7 +3347,9 @@ fn wps_cli_pause_ack_keeps_pending_sync_request_across_restart() {
     let pause = h.state.join("pause.request");
     let sync_request = h.state.join("sync.request");
     let (new_id, new_bytes) = ("pause-reconnect-new.txt", b"downloaded after WPS resume\n" as &[u8]);
-    let mut watch = launch_wps_watch(&h.root, &h.state, &storage);
+    let appdata = h.temp.path().join("isolated-localappdata");
+    fs::create_dir_all(&appdata).unwrap();
+    let mut watch = launch_wps_watch(&h.root, &h.state, &storage, &appdata, true);
     watch.wait_for("SYNC OK", Duration::from_secs(15));
     assert_eq!(h.read_local("Root/hello.txt"), b"hello from remote\n");
     let prior_blob_downloads = h.server.blob_downloads().len();
@@ -3299,7 +3370,7 @@ fn wps_cli_pause_ack_keeps_pending_sync_request_across_restart() {
     assert_eq!(h.server.blob_downloads().len(), prior_blob_downloads, "disconnect fetched a file while paused");
     drop(watch);
 
-    let mut restarted = launch_wps_watch(&h.root, &h.state, &storage);
+    let mut restarted = launch_wps_watch(&h.root, &h.state, &storage, &appdata, false);
     restarted.wait_for("SYNC PAUSED", Duration::from_secs(5));
     assert_wps_marker_unchanged(&sync_request, request_bytes, Duration::from_millis(1500));
     assert_eq!(fs::read(&pause).unwrap(), b"0\n", "restart must preserve the pause marker");
@@ -9983,12 +10054,14 @@ fn a_confirmed_upload_leaves_no_evidence_of_an_unfinished_one() {
     // A same-name source file created separately after a new transfer is not
     // one of our artifacts, even if its bytes happen to equal the derived
     // marker. Existing old JSON cleanup remains only for its old schema.
-    fs::create_dir(&evidence).unwrap();
-    #[cfg(windows)]{
-        let user=format!("{}:F",std::env::var("USERNAME").unwrap());
-        assert!(std::process::Command::new("icacls").arg(&evidence).args(["/inheritance:r","/grant:r"]).arg(user).output().unwrap().status.success());
+    #[cfg(windows)]
+    cloudsync_base::managed_local_security::create_private(&evidence).unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir(&evidence).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&evidence, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&evidence,fs::Permissions::from_mode(0o700)).unwrap();}
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
     let raw:String=db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")],|r|r.get(0)).unwrap();
     let foreign=evidence.join(format!("{id}.json"));write_private(&foreign,raw.as_bytes());

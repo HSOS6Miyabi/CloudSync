@@ -149,6 +149,19 @@ impl Journal {
         ensure!(&row.source==s&&row.phase==TransferPhase::Positive,"WPS durable transfer source or phase changed");
         self.inner.verified(&s.revision.id,s,&row.outcome.context("actual transport outcome missing")?,confirmation)
     }
+    /// Explicit user-triggered Verify/Restore after an ambiguous commit reply.
+    /// Preserves the original transport outcome bytes while recording the
+    /// independently read-back verification.
+    pub fn verified_explicit(&mut self,s:&Source,confirmation:&Value)->Result<()>{
+        let row=self.load(&s.revision.id)?;
+        ensure!(&row.source==s&&matches!(row.phase,TransferPhase::Positive|TransferPhase::Unknown),"WPS durable transfer source or phase changed");
+        self.inner.verified(&s.revision.id,s,&row.outcome.context("actual transport outcome missing")?,confirmation)
+    }
+    /// Clear an exact unconfirmed operation only after explicit user review
+    /// digest + `--confirm-user-decision`.
+    pub fn clear_user_confirmed(&mut self,op:&str)->Result<bool>{
+        self.inner.clear_user_confirmed(op)
+    }
     /// Projection is a derived SQLite row, not another durable authority.
     /// Read back exact committed raw bytes before releasing the active aliases.
     pub fn phase(&self,s:&Source)->Result<TransferPhase>{

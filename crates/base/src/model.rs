@@ -2260,7 +2260,11 @@ fn handle_identity(file:&File,directory:bool,reparse:impl FnOnce()->bool)->Resul
     full_identity_of_qualified_directory(&file)
 }
 #[cfg(windows)]
-fn has_cloud_filter_tag(file:&File)->bool{
+pub(crate) fn directory_handle_identity_in_cloud_root(file:&File,root:&Path)->Result<String>{
+    handle_identity(file,true,||has_cloud_filter_tag(file)&&crate::cloud_native::owned_root(root).unwrap_or(false))
+}
+#[cfg(windows)]
+pub(crate) fn has_cloud_filter_tag(file:&File)->bool{
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{Storage::FileSystem::{GetFileInformationByHandleEx,FILE_ATTRIBUTE_TAG_INFO,FileAttributeTagInfo},
         System::SystemServices::{IO_REPARSE_TAG_CLOUD,IO_REPARSE_TAG_CLOUD_MASK}};

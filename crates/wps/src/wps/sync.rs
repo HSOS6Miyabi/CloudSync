@@ -2999,6 +2999,12 @@ impl OwnedWpsFixtureFamily{
         Ok(Self{registry:cloudsync_engine::workspaces::Registry::owned_fixture(temp)?,
             owner:temp.path().canonicalize()?,fresh:std::sync::Mutex::new(true),transition:std::sync::Mutex::new(None)})
     }
+    /// Reopen an already-enrolled owned fixture registry (for example, in the
+    /// parent process after a simulated crash/restart of a child process).
+    pub fn reopen(temp:&tempfile::TempDir,registry_dir:&Path)->Result<Self>{
+        Ok(Self{registry:cloudsync_engine::workspaces::Registry::reopen_owned_fixture(temp,registry_dir)?,
+            owner:temp.path().canonicalize()?,fresh:std::sync::Mutex::new(false),transition:std::sync::Mutex::new(None)})
+    }
     /// Explicit synthetic fixture mode change, not a fallback on a failed
     /// ordinary reopen. The shared registered owner must already exist.
     pub fn request_cloud_mode_transition(&self,target_cloud:bool)->Result<()>{
@@ -3108,6 +3114,15 @@ impl WpsSync {
     #[doc(hidden)]
     pub fn open_owned_loopback_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener)->Result<Self>{
         Self::open_owned_sync_fixture(temp,family,listener,OwnedSyncFixture::Ordinary)
+    }
+    #[cfg(all(debug_assertions,feature="owned-wps-loopback-fixture"))]
+    #[doc(hidden)]
+    pub fn open_owned_loopback_fixture_at(temp:&tempfile::TempDir,root:&Path,state:&Path,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener)->Result<Self>{
+        let config=Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::from([
+            ("scope".into(),"folders".into()),("folders".into(),"100:200".into()),
+            ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
+        let client=WpsClient::from_owned_loopback_fixture(listener)?;
+        Self::open_staged_inner_with_storage(root,state,&config,None,false,cloudsync_engine::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,root,state,&config)?))
     }
     /// Debug owned-loopback regression only: construct the real former
     /// private archive layout for an already observed synthetic pending row.
@@ -9219,6 +9234,12 @@ pub fn clear_reviewed_pending_reconciliation(
     }
     tx.commit()?;
     if !deleted_ids.is_empty() {
+        #[cfg(windows)]
+        if let Ok(Some(mut journal)) = transfer_intent::Journal::open(&ws, &db, false) {
+            for id in &deleted_ids {
+                let _ = journal.clear_user_confirmed(id)?;
+            }
+        }
         let archive_dir = state.join("wps-upload-history-v1");
         for id in deleted_ids {
             if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
