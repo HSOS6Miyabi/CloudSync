@@ -15,7 +15,7 @@
 |---|---|---|---|---|
 | OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | OPEN | — |
 | OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | OPEN | — |
-| OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | OPEN | — |
+| OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | PARTIAL | `4fb88e7d`（源码 + `ISCC.exe` 隔离编译 + 隔离 NTFS/ACL/native file ID fixture 204/204；真实主机交互安装未执行） |
 | OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | OPEN | — |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | OPEN | — |
 | OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | OPEN | — |
@@ -114,3 +114,17 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - 尚未覆盖、失败的真实情况及后续变更：
 
 以实际主线提交和可核对证据为准。任务完成后无需额外批准，直接推进下一未完成项。
+
+### OUT-02 完成记录
+- ID / status / date / 开发者（可选）：`OUT-02` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`4fb88e7d261d8a4746619b77251042b0c5e20410`（`4fb88e7d`）— `fix(installer): hold interactive repair on unknown machine evidence (OUT-02) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；`ISCC.exe` 隔离 dummy stage 编译检查 + 隔离临时 NTFS/ACL/HKCU 沙盒 fixture（**未**在开发机运行真实 Setup EXE、**未**触碰真实 `HKLM` 或 `%ProgramData%\CloudSync`）
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `D:\Users\azusa\AppData\Local\Programs\Inno Setup 6\ISCC.exe` 编译检查 → exit `0`
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/windows-installer-repair-evidence-hold.ps1` → exit `0`（204 assertions，9 scenarios）
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/windows-machine-installer-smoke.ps1 -SelfTest` → exit `0`（95 checks）
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/windows-installer-launch.ps1` → exit `0`
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/no-classic-messageboxes.ps1` 与 `-SelfTest` → exit `0`（28 cases）
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/windows-installer-shell-features.ps1` → exit `0`（42 assertions）
+- 关键数据安全、性能、可用性证据（可公开且去敏；不要提交真实凭据、用户路径或数据）：`windows/installer/CloudSyncMachine.iss` 的 interactive repair fallback 在机器权威存在或状态不明时于首个可变动作前清晰 HOLD；严格区分不存在与访问失败；禁止按名称重建未知 marker 或递归删除未知 store；保留实际 bytes / native file ID / ACL；outer helper 的生成、执行、exact exit 与预期状态校验通过前不得开放 admission 或删除证据。
+- 尚未覆盖、失败的真实情况及后续变更：未在一次性干净 Windows VM / hosted runner 上执行针对真实 `HKLM` / `%ProgramData%\CloudSync` 的交互式 Setup EXE 实装与修复验收，因此状态保持 `PARTIAL`（待干净环境实测后转 `DONE`）。
