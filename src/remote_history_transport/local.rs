@@ -1033,6 +1033,12 @@ impl BoundOrdinaryDestination{
 pub(crate) struct LocalHistoryTransport{root:PathBuf,proof:ScopeProof,scope:[u8;32],owner:[u8;32],current:Option<BoundOrdinaryCurrent>,destination:Option<BoundOrdinaryDestination>}
 impl LocalHistoryTransport{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,proof:&ScopeProof,scope:[u8;32],owner:[u8;32])->Result<Self>{
+  Self::open_readonly(store,&journal.read_view(),proof,scope,owner)
+ }
+ /// Same native read proof, borrowing the actual existing state snapshot.
+ /// Does not open SQLite, acquire a writer lock or create any metadata.
+ pub(crate) fn open_readonly(store:&Store,journal:&crate::remote_history_journal::HistoryReadView<'_>,proof:&ScopeProof,scope:[u8;32],owner:[u8;32])->Result<Self>{
+  ensure!(journal.scope()==scope&&journal.owner()==owner,"history read owner/scope differs");
   journal.require_owned_root(proof)?;
   let root=root_for(store)?;
   let(current,_lease)=inspect_marker(&root,scope,owner,None)?;
@@ -1066,6 +1072,9 @@ impl LocalHistoryTransport{
   local_path(&self.root,relative)
  }
  fn verify_directory(&self,journal:&HistoryJournal,relative:&str)->Result<String>{
+  self.verify_directory_readonly(&journal.read_view(),relative)
+ }
+ fn verify_directory_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,relative:&str)->Result<String>{
   journal.require_owned_root(&self.proof)?;
   if relative.is_empty(){return Ok(self.proof.history_folder_id.clone());}
   ensure!(crate::model::valid_path(relative)&&!crate::model::has_reserved_dot_segment(relative)&&relative.split('/').count()<=128,"invalid archive directory");
@@ -1079,8 +1088,11 @@ impl LocalHistoryTransport{
   Ok(parent)
  }
  fn verify_archive_parent(&self,journal:&HistoryJournal,relative:&str)->Result<String>{
+  self.verify_archive_parent_readonly(&journal.read_view(),relative)
+ }
+ fn verify_archive_parent_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,relative:&str)->Result<String>{
   let tail=relative.strip_prefix(&format!("{HISTORY_ROOT}/")).context("archive outside history root")?;
-  self.verify_directory(journal,tail.rsplit_once('/').map_or("",|(parent,_)|parent))
+  self.verify_directory_readonly(journal,tail.rsplit_once('/').map_or("",|(parent,_)|parent))
  }
  /// Positive absence under a held, exactly bound parent before journaling.
  pub(crate) fn observe_fresh_directory(&self,journal:&HistoryJournal,relative:&str)->Result<Option<String>>{
@@ -1104,15 +1116,53 @@ impl LocalHistoryTransport{
   ensure!(crate::model::ordinary_directory_full_identity(&path)?==id,"new history child name changed");
   crate::model::sync_dir(path.parent().context("archive child parent")?)?;Ok(id)
  }
- fn observe(&self,relative:&str,path:&Path,journal:Option<&HistoryJournal>)->Result<Option<HistoryObjectReceipt>>{
+ fn observe_readonly(&self,relative:&str,path:&Path,journal:Option<&crate::remote_history_journal::HistoryReadView<'_>>)->Result<Option<HistoryObjectReceipt>>{
   let _owner=self.lease()?;
   let Some((actual,_parents))=direct_local_path_lease(&self.root,relative)? else{return Ok(None)};
   ensure!(&actual==path,"history observation path changed");
-  if let Some(journal)=journal{let parent=self.verify_archive_parent(journal,relative)?;ensure!(crate::model::ordinary_directory_full_identity_handle(_parents.last().context("archive parent")?)?==parent,"archive observation parent changed");}
+  if let Some(journal)=journal{let parent=self.verify_archive_parent_readonly(journal,relative)?;ensure!(crate::model::ordinary_directory_full_identity_handle(_parents.last().context("archive parent")?)?==parent,"archive observation parent changed");}
   if absent(path)?{return Ok(None)}
   let f=open_observe(path)?;let r=receipt(&f,relative)?;
   security::locked_path_matches(&f,path)?;
   ensure!(receipt(&f,relative)?==r,"history observation changed");Ok(Some(r))
+ }
+ pub(crate) fn observe_archive_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,relative:&str)->Result<Option<HistoryObjectReceipt>>{
+  self.observe_readonly(relative,&self.archive_path(relative)?,Some(journal))
+ }
+ pub(crate) fn list_complete_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>)->Result<Vec<HistoryObjectReceipt>>{
+  let _owner=self.lease()?;journal.require_owned_root(&self.proof)?;
+  // Two bounded metadata observations. Not a content hash or snapshot, and
+  // not a license to delete a newly arriving entry. Every later mutation
+  // rechecks durable receipt and exact held native generation.
+  fn census(this:&LocalHistoryTransport,journal:&crate::remote_history_journal::HistoryReadView<'_>,inside:&str,depth:usize,rows:&mut Vec<HistoryObjectReceipt>,seen:&mut usize)->Result<()>{
+   ensure!(depth<=128,"history census depth exceeds bound");
+   let relative=if inside.is_empty(){HISTORY_ROOT.to_owned()}else{format!("{HISTORY_ROOT}/{inside}")};
+   let expected=this.verify_directory_readonly(journal,inside)?;
+   let(folder,_parents)=direct_local_path_lease(&this.root,&relative)?.context("history census parent unavailable")?;
+   let held=crate::model::ordinary_directory_lease(&folder)?;
+   ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected,"history census directory changed");
+   for entry in fs::read_dir(&folder)?{
+    let entry=entry?;let leaf=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("non-Unicode history entry"))?;
+    if inside.is_empty()&&leaf==MARKER{continue;}
+    *seen=seen.checked_add(1).context("history census count overflow")?;
+    ensure!(*seen<=MAX_HISTORY_ENTRIES,"history census count exceeds bound");
+    let child=if inside.is_empty(){leaf}else{format!("{inside}/{leaf}")};
+    ensure!(crate::model::valid_path(&child)&&!crate::model::has_reserved_dot_segment(&child),"unrecognized history entry");
+    let child_rel=format!("{HISTORY_ROOT}/{child}");
+    if entry.file_type()?.is_dir(){census(this,journal,&child,depth+1,rows,seen)?;}
+    else{
+     #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_leaf();
+     rows.push(this.observe_archive_readonly(journal,&child_rel)?.context("history census file vanished")?);
+    }
+   }
+   ensure!(crate::model::ordinary_directory_full_identity(&folder)?==expected,"history census directory replaced");Ok(())
+  }
+  let read=||->Result<Vec<HistoryObjectReceipt>>{
+   #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_pass();
+   let mut rows=Vec::new();let mut seen=0;census(self,journal,"",0,&mut rows,&mut seen)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)
+  };
+  let first=read()?;let second=read()?;
+  ensure!(first==second,"history census changed; no purge preview");let _=self.lease()?;Ok(second)
  }
  fn require_ticket(&self,scope:[u8;32],owner:[u8;32])->Result<()>{
   ensure!(scope==self.scope&&owner==self.owner,"history armed ticket scope changed");Ok(())
@@ -1129,45 +1179,13 @@ impl HistoryTransport for LocalHistoryTransport{
   ensure!(self.live_locator(logical)?==stored,"published actual stored locator differs");Ok(())
  }
  fn observe_original(&self,relative:&str)->Result<Option<HistoryObjectReceipt>>{
-  let mut result=self.observe(self.live_locator(relative)?,&self.source_path(relative)?,None)?;
+  let mut result=self.observe_readonly(self.live_locator(relative)?,&self.source_path(relative)?,None)?;
   if let Some(item)=result.as_mut(){item.relative=relative.into();}
   Ok(result)
  }
- fn observe_archive(&self,journal:&HistoryJournal,relative:&str)->Result<Option<HistoryObjectReceipt>>{self.observe(relative,&self.archive_path(relative)?,Some(journal))}
+ fn observe_archive(&self,journal:&HistoryJournal,relative:&str)->Result<Option<HistoryObjectReceipt>>{self.observe_archive_readonly(&journal.read_view(),relative)}
  fn list_complete(&self,journal:&HistoryJournal)->Result<Vec<HistoryObjectReceipt>>{
-  let _owner=self.lease()?;journal.require_owned_root(&self.proof)?;
-  // Two bounded metadata observations. Not a content hash or snapshot, and
-  // not a license to delete a newly arriving entry. Every later mutation
-  // rechecks durable receipt and exact held native generation.
-  fn census(this:&LocalHistoryTransport,journal:&HistoryJournal,inside:&str,depth:usize,rows:&mut Vec<HistoryObjectReceipt>,seen:&mut usize)->Result<()>{
-   ensure!(depth<=128,"history census depth exceeds bound");
-   let relative=if inside.is_empty(){HISTORY_ROOT.to_owned()}else{format!("{HISTORY_ROOT}/{inside}")};
-   let expected=this.verify_directory(journal,inside)?;
-   let(folder,_parents)=direct_local_path_lease(&this.root,&relative)?.context("history census parent unavailable")?;
-   let held=crate::model::ordinary_directory_lease(&folder)?;
-   ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected,"history census directory changed");
-   for entry in fs::read_dir(&folder)?{
-    let entry=entry?;let leaf=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("non-Unicode history entry"))?;
-    if inside.is_empty()&&leaf==MARKER{continue;}
-    *seen=seen.checked_add(1).context("history census count overflow")?;
-    ensure!(*seen<=MAX_HISTORY_ENTRIES,"history census count exceeds bound");
-    let child=if inside.is_empty(){leaf}else{format!("{inside}/{leaf}")};
-    ensure!(crate::model::valid_path(&child)&&!crate::model::has_reserved_dot_segment(&child),"unrecognized history entry");
-    let child_rel=format!("{HISTORY_ROOT}/{child}");
-    if entry.file_type()?.is_dir(){census(this,journal,&child,depth+1,rows,seen)?;}
-    else{
-     #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_leaf();
-     rows.push(this.observe_archive(journal,&child_rel)?.context("history census file vanished")?);
-    }
-   }
-   ensure!(crate::model::ordinary_directory_full_identity(&folder)?==expected,"history census directory replaced");Ok(())
-  }
-  let read=||->Result<Vec<HistoryObjectReceipt>>{
-   #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_pass();
-   let mut rows=Vec::new();let mut seen=0;census(self,journal,"",0,&mut rows,&mut seen)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)
-  };
-  let first=read()?;let second=read()?;
-  ensure!(first==second,"history census changed; no purge preview");let _=self.lease()?;Ok(second)
+  self.list_complete_readonly(&journal.read_view())
  }
  fn move_old(&self,journal:&HistoryJournal,ticket:ArmedHistoryMove,qualification:&QualifiedHistoryMove)->Result<VerifiedNativeArchive>{
   self.require_ticket(ticket.scope(),ticket.owner())?;qualification.require_scope(self.scope)?;journal.require_owned_root(&self.proof)?;
