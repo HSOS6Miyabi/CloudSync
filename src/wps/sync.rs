@@ -11725,3 +11725,1919 @@ mod p0_sync_regression_tests {
         assert_eq!(ordered, vec!["MoeTeam/a/b/c", "MoeTeam/a/b", "MoeTeam/a"]);
     }
 }
+
+#[cfg(all(test, windows, feature = "owned-wps-loopback-fixture"))]
+mod out17a_live_owner_op11_and_checksumless_tests {
+    use super::*;
+    use crate::large_file_chunk_policy::{ExternalHashCompatibility, SplitSettingV2};
+    use crate::owner_control_ipc::{
+        HistoryEditWire, OwnerControlRole, PolicyEditCommand, PolicyEditWire, PolicyResult,
+        RecycleEditWire,
+    };
+    use crate::processor_family::ProcessorFamily;
+    use crate::processor_family_gate::RegisteredWorkspaceRoute;
+    use crate::workspaces::Registry;
+    use protocol_digest::Digest as _;
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const GROUP_ID: i64 = 100;
+    const ROOT_ID: i64 = 200;
+    const OTHER_ROOT_ID: i64 = 201;
+    const OWNER_USER_ID: i64 = 10001;
+    const FOREIGN_USER_ID: i64 = 20002;
+    const OWNER_COMPANY_ID: i64 = 1001;
+    const OWNER_KSO: &str = "fixture-owner";
+    const FIXTURE_KSO: &str = "fixture-fixed";
+    const SYNTHETIC_CAPABLE_MOCK_DISCLAIMER: &str = "SYNTHETIC_CAPABLE_MOCK_ONLY: validates CloudSync client/sync boundary behavior when a mock accepts omitted prior file_sha1; does NOT prove real WPS V5 provider contract.";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ChecksumlessCreateUpdateMode {
+        /// Strict server contract: rejects `PUT /api/v5/files/upload/create_update`
+        /// with HTTP 400 whenever an existing-file update omits prior `file_sha1`.
+        StrictDenied,
+        /// Synthetic capable mock ONLY: accepts `create_update` without prior `file_sha1`
+        /// when `file_id`/`file_version` match and new content `sha1`/`sha256` are valid.
+        /// IMPORTANT: Does NOT prove the real WPS V5 server contract for omitting prior `file_sha1`.
+        SyntheticCapableMockOnly,
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockNode {
+        id: i64,
+        group_id: i64,
+        parent_id: i64,
+        name: String,
+        is_folder: bool,
+        content: Vec<u8>,
+        fver: i64,
+        ctime: i64,
+        mtime: i64,
+    }
+
+    impl MockNode {
+        fn sha1(&self) -> String {
+            if self.is_folder {
+                String::new()
+            } else {
+                ::hex::encode(protocol_digest::Sha1::digest(&self.content))
+            }
+        }
+        fn listing_json(&self, hide_sha: bool) -> Value {
+            json!({
+                "id": self.id,
+                "groupid": self.group_id,
+                "parentid": self.parent_id,
+                "fname": self.name,
+                "fsize": self.content.len() as i64,
+                "ftype": if self.is_folder { "folder" } else { "file" },
+                "ctime": self.ctime,
+                "mtime": self.mtime,
+                "fver": self.fver,
+                "fsha": if hide_sha { String::new() } else { self.sha1() },
+                "deleted": false,
+            })
+        }
+        fn metadata_json(&self, hide_sha: bool) -> Value {
+            json!({
+                "fileid": self.id,
+                "groupid": self.group_id,
+                "parentid": self.parent_id,
+                "fname": self.name,
+                "fsize": self.content.len() as i64,
+                "ftype": if self.is_folder { "folder" } else { "file" },
+                "ctime": self.ctime,
+                "mtime": self.mtime,
+                "fver": self.fver,
+                "fsha": if hide_sha { String::new() } else { self.sha1() },
+                "deleted": false,
+                "groupname": "Mock Team",
+            })
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedHttpReq {
+        method: String,
+        path: String,
+        query: Vec<(String, String)>,
+        cookie: Option<String>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct PendingMockUpload {
+        token: String,
+        group_id: i64,
+        parent_id: i64,
+        name: String,
+        size: usize,
+        sha1: String,
+        sha256: String,
+        existing_id: Option<i64>,
+        etag: String,
+        uploaded: Option<Vec<u8>>,
+    }
+
+    struct MockWpsState {
+        addr: SocketAddr,
+        userid: i64,
+        companyid: i64,
+        expected_kso: String,
+        reject_islogin_401: bool,
+        nodes: BTreeMap<i64, MockNode>,
+        next_id: i64,
+        clock: i64,
+        next_token: u64,
+        empty_checksum_names: BTreeSet<String>,
+        checksumless_mode: ChecksumlessCreateUpdateMode,
+        pending_uploads: BTreeMap<String, PendingMockUpload>,
+        requests: Vec<RecordedHttpReq>,
+        create_update_bodies: Vec<Value>,
+        strict_400_create_update_rejections: usize,
+        upload_put_count: usize,
+        commit_count: usize,
+        blob_downloads: Vec<i64>,
+        protocol_errors: Vec<String>,
+    }
+
+    struct MockHttpResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl MockHttpResponse {
+        fn json(status: u16, value: Value) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: value.to_string().into_bytes(),
+            }
+        }
+        fn with_header(mut self, k: &str, v: impl Into<String>) -> Self {
+            self.headers.push((k.into(), v.into()));
+            self
+        }
+    }
+
+    struct ParsedHttpReq {
+        method: String,
+        path: String,
+        query: Vec<(String, String)>,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl ParsedHttpReq {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+        fn query(&self, name: &str) -> Option<&str> {
+            self.query
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    fn cookie_field<'a>(cookie: &'a str, key: &str) -> Option<&'a str> {
+        cookie
+            .split(';')
+            .map(str::trim)
+            .find_map(|part| part.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v.trim()))
+    }
+
+    fn read_http_req(stream: &mut TcpStream) -> std::io::Result<Option<ParsedHttpReq>> {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte)? {
+                0 => return Ok(None),
+                _ => {
+                    buf.push(byte[0]);
+                    if buf.len() > 64 * 1024 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "loopback headers too large",
+                        ));
+                    }
+                }
+            }
+        }
+        let head = std::str::from_utf8(&buf)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 headers"))?;
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let target = parts.next().unwrap_or("/");
+        let (path, query_raw) = target.split_once('?').unwrap_or((target, ""));
+        let query = if query_raw.is_empty() {
+            Vec::new()
+        } else {
+            reqwest::Url::parse(&format!("http://127.0.0.1/?{query_raw}"))
+                .map(|u| u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
+                .unwrap_or_default()
+        };
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim().to_owned();
+                let v = v.trim().to_owned();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.parse::<usize>().unwrap_or(0);
+                }
+                headers.push((k, v));
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            stream.read_exact(&mut body)?;
+        }
+        Ok(Some(ParsedHttpReq {
+            method,
+            path: path.to_owned(),
+            query,
+            headers,
+            body,
+        }))
+    }
+
+    fn write_http_resp(stream: &mut TcpStream, resp: &MockHttpResponse) -> std::io::Result<()> {
+        let reason = match resp.status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            _ => "Error",
+        };
+        write!(stream, "HTTP/1.1 {} {}\r\n", resp.status, reason)?;
+        for (k, v) in &resp.headers {
+            write!(stream, "{k}: {v}\r\n")?;
+        }
+        write!(
+            stream,
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.body.len()
+        )?;
+        stream.write_all(&resp.body)?;
+        stream.flush()
+    }
+
+    fn handle_loopback_wps(state: &Arc<Mutex<MockWpsState>>, req: &ParsedHttpReq) -> MockHttpResponse {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let cookie = req.header("cookie").map(str::to_owned);
+        st.requests.push(RecordedHttpReq {
+            method: req.method.clone(),
+            path: req.path.clone(),
+            query: req.query.clone(),
+            cookie: cookie.clone(),
+        });
+
+        let needs_auth = !req.path.starts_with("/blob/") && !req.path.starts_with("/upload/");
+        if needs_auth {
+            let raw_cookie = cookie.as_deref().unwrap_or("");
+            let valid = cookie_field(raw_cookie, "wps_sid") == Some("test")
+                && cookie_field(raw_cookie, "kso_sid") == Some(st.expected_kso.as_str());
+            if !valid || (req.path == "/api/v3/islogin" && st.reject_islogin_401) {
+                return MockHttpResponse::json(
+                    401,
+                    json!({"result": "userNotLogin", "msg": "foreign or rejected session cookie"}),
+                );
+            }
+        }
+
+        let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
+        let outcome: std::result::Result<MockHttpResponse, String> = (|| match (req.method.as_str(), parts.as_slice()) {
+            ("GET", ["api", "v3", "islogin"]) => Ok(MockHttpResponse::json(
+                200,
+                json!({
+                    "result": "ok",
+                    "userid": st.userid,
+                    "companyid": st.companyid,
+                    "account_num": st.userid,
+                    "is_company_account": true,
+                    "is_plus": true,
+                    "loginmode": "company",
+                }),
+            )),
+            ("POST", ["passport", "secure", "api", "grant_token"]) => {
+                let kso = st.expected_kso.clone();
+                Ok(MockHttpResponse::json(200, json!({"result": "ok"}))
+                    .with_header("Set-Cookie", format!("kso_sid={kso}; Path=/; HttpOnly"))
+                    .with_header("Set-Cookie", "exp=600; Path=/; Max-Age=600")
+                    .with_header("Set-Cookie", "nexp=600; Path=/; Max-Age=600"))
+            }
+            ("GET", ["api", "v3", "events", "status_info"]) => Ok(MockHttpResponse::json(
+                200,
+                json!({"result": "ok", "groups": [{"id": GROUP_ID, "last_event": st.clock}]}),
+            )),
+            ("GET", ["3rd", "plus", "groups", "v1", "companies", _, "users", "self", "groups", "private"]) => {
+                Ok(MockHttpResponse::json(200, json!({"result": "ok", "groups": []})))
+            }
+            ("GET", ["api", "v5", "groups"]) => {
+                let offset = req.query("offset").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let groups = if offset == 0 {
+                    json!([{
+                        "id": GROUP_ID,
+                        "group_id": GROUP_ID,
+                        "corpid": st.companyid,
+                        "company_id": st.companyid,
+                        "name": "Mock Team",
+                        "type": "team",
+                        "group_type": "team",
+                    }])
+                } else {
+                    json!([])
+                };
+                Ok(MockHttpResponse::json(200, json!({"result": "ok", "groups": groups})))
+            }
+            ("GET", ["api", "v3", "groups"]) => Ok(MockHttpResponse::json(
+                200,
+                json!({"result": "ok", "groups": [{"id": GROUP_ID, "name": "Mock Team"}]}),
+            )),
+            ("GET", ["api", "v5", "files", file_id, "metadata"]) => {
+                let id = file_id.parse::<i64>().map_err(|_| format!("bad metadata file_id {file_id}"))?;
+                let node = st.nodes.get(&id).ok_or_else(|| format!("unknown file {id}"))?;
+                let hide = !node.is_folder && st.empty_checksum_names.contains(&node.name);
+                Ok(MockHttpResponse::json(
+                    200,
+                    json!({"result": "ok", "fileinfo": node.metadata_json(hide)}),
+                ))
+            }
+            ("GET", ["api", "v5", "groups", group, "files"]) => {
+                let gid = group.parse::<i64>().map_err(|_| format!("bad group {group}"))?;
+                let parent = req
+                    .query("parentid")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or_else(|| "missing parentid".to_owned())?;
+                let offset = req.query("offset").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                let files: Vec<Value> = if offset == 0 {
+                    st.nodes
+                        .values()
+                        .filter(|n| n.group_id == gid && n.parent_id == parent)
+                        .map(|n| {
+                            let hide = !n.is_folder && st.empty_checksum_names.contains(&n.name);
+                            n.listing_json(hide)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(MockHttpResponse::json(
+                    200,
+                    json!({"result": "ok", "files": files, "next_offset": -1}),
+                ))
+            }
+            ("GET", ["api", "v5", "groups", group, "files", file_id, "download"]) => {
+                let gid = group.parse::<i64>().map_err(|_| format!("bad group {group}"))?;
+                let id = file_id.parse::<i64>().map_err(|_| format!("bad file_id {file_id}"))?;
+                let node = st.nodes.get(&id).ok_or_else(|| format!("unknown file {id}"))?;
+                if node.is_folder || node.group_id != gid {
+                    return Ok(MockHttpResponse::json(400, json!({"result": "InvalidArgument", "msg": "bad download target"})));
+                }
+                Ok(MockHttpResponse::json(
+                    200,
+                    json!({
+                        "result": "ok",
+                        "url": format!("http://{}/blob/{id}", st.addr),
+                        "fver": node.fver,
+                        "fsize": node.content.len() as i64,
+                    }),
+                ))
+            }
+            ("GET", ["blob", file_id]) => {
+                let id = file_id.parse::<i64>().map_err(|_| format!("bad blob id {file_id}"))?;
+                let node = st.nodes.get(&id).ok_or_else(|| format!("unknown blob {id}"))?.clone();
+                st.blob_downloads.push(id);
+                Ok(MockHttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                    body: node.content,
+                })
+            }
+            ("PUT", ["api", "v5", "files", "upload", "create_update"]) => {
+                let body: Value = serde_json::from_slice(&req.body)
+                    .map_err(|e| format!("create_update invalid json: {e}"))?;
+                st.create_update_bodies.push(body.clone());
+                let str_field = |k: &str| -> std::result::Result<String, String> {
+                    body.get(k)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("missing string field {k}"))
+                };
+                let int_field = |k: &str| -> std::result::Result<i64, String> {
+                    str_field(k)?.parse::<i64>().map_err(|_| format!("non-int {k}"))
+                };
+                let group_id = int_field("group_id")?;
+                let parent_id = int_field("parent_id")?;
+                let name = str_field("name")?;
+                let size = usize::try_from(int_field("size")?).map_err(|_| "negative size".to_owned())?;
+                let sha1 = str_field("sha1")?;
+                let sha256 = str_field("sha256")?;
+                if sha1.len() != 40
+                    || !sha1.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(format!("invalid new content sha1: {sha1:?}"));
+                }
+                if sha256.len() != 64
+                    || !sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(format!("invalid new content sha256: {sha256:?}"));
+                }
+                let existing = st
+                    .nodes
+                    .values()
+                    .find(|n| !n.is_folder && n.group_id == group_id && n.parent_id == parent_id && n.name == name)
+                    .cloned();
+                let existing_id = match (&existing, body.get("file_id")) {
+                    (Some(file), Some(_)) => {
+                        let file_id = int_field("file_id")?;
+                        let fileid = int_field("fileid")?;
+                        let file_version = int_field("file_version")?;
+                        let fver = int_field("fver")?;
+                        if file_id != file.id || fileid != file.id || file_version != file.fver || fver != file.fver {
+                            return Err("update target id/version mismatch".into());
+                        }
+                        match body.get("file_sha1").and_then(Value::as_str) {
+                            Some(prior_sha1) => {
+                                if !prior_sha1.eq_ignore_ascii_case(&file.sha1()) {
+                                    return Err(format!("prior file_sha1 mismatch: {prior_sha1}"));
+                                }
+                            }
+                            None => match st.checksumless_mode {
+                                ChecksumlessCreateUpdateMode::StrictDenied => {
+                                    st.strict_400_create_update_rejections += 1;
+                                    return Ok(MockHttpResponse::json(
+                                        400,
+                                        json!({
+                                            "result": "invalidParam",
+                                            "msg": "strict mock requires prior file_sha1 on update",
+                                        }),
+                                    ));
+                                }
+                                ChecksumlessCreateUpdateMode::SyntheticCapableMockOnly => {
+                                    if !st.empty_checksum_names.contains(&name) {
+                                        return Err("synthetic capable mock only permits omitted file_sha1 when prior checksum was hidden".into());
+                                    }
+                                }
+                            },
+                        }
+                        Some(file.id)
+                    }
+                    (Some(_), None) => return Err("collision with existing file without file_id".into()),
+                    (None, Some(_)) => return Err("update for missing file".into()),
+                    (None, None) => None,
+                };
+                st.next_token += 1;
+                let token = format!("tok{}", st.next_token);
+                let etag = format!("etag-{token}");
+                let url = format!("http://{}/upload/{token}", st.addr);
+                st.pending_uploads.insert(
+                    token.clone(),
+                    PendingMockUpload {
+                        token,
+                        group_id,
+                        parent_id,
+                        name,
+                        size,
+                        sha1,
+                        sha256,
+                        existing_id,
+                        etag,
+                        uploaded: None,
+                    },
+                );
+                Ok(MockHttpResponse::json(
+                    200,
+                    json!({
+                        "result": "ok",
+                        "method": "PUT",
+                        "url": url,
+                        "store": "ks3",
+                        "request": {"headers": {}},
+                        "response": {
+                            "expect_code": [200],
+                            "args_etag": "header.ETag",
+                            "args_key": "header.x-obs-save-key",
+                        },
+                    }),
+                ))
+            }
+            ("PUT", ["upload", token]) => {
+                st.upload_put_count += 1;
+                let pending = st
+                    .pending_uploads
+                    .get(*token)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown upload token {token}"))?;
+                if pending.uploaded.is_some() {
+                    return Err("upload token reused".into());
+                }
+                if req.body.len() != pending.size {
+                    return Err("uploaded body length differs from ticket".into());
+                }
+                let got_sha1 = ::hex::encode(protocol_digest::Sha1::digest(&req.body));
+                let got_sha256 = ::hex::encode(protocol_digest::Sha256::digest(&req.body));
+                if got_sha1 != pending.sha1 || got_sha256 != pending.sha256 {
+                    return Err("uploaded body digest differs from ticket".into());
+                }
+                st.pending_uploads
+                    .get_mut(*token)
+                    .expect("pending upload present")
+                    .uploaded = Some(req.body.clone());
+                Ok(MockHttpResponse::json(
+                    200,
+                    json!({"newfilename": pending.sha1, "sha1": pending.sha1, "md5": pending.etag}),
+                )
+                .with_header("ETag", format!("\"{}\"", pending.etag))
+                .with_header("x-obs-save-key", pending.sha1))
+            }
+            ("POST", ["api", "v5", "files", "file"]) => {
+                st.commit_count += 1;
+                let body: Value = serde_json::from_slice(&req.body)
+                    .map_err(|e| format!("commit invalid json: {e}"))?;
+                let etag = body.get("etag").and_then(Value::as_str).ok_or("missing etag")?;
+                let group_id = body.get("groupid").and_then(Value::as_i64).ok_or("missing groupid")?;
+                let parent_id = body.get("parentid").and_then(Value::as_i64).ok_or("missing parentid")?;
+                let name = body.get("name").and_then(Value::as_str).ok_or("missing name")?;
+                let sha1 = body.get("sha1").and_then(Value::as_str).ok_or("missing sha1")?;
+                let size = body.get("size").and_then(Value::as_i64).ok_or("missing size")?;
+                let pending = st
+                    .pending_uploads
+                    .values()
+                    .find(|p| p.etag == etag && p.uploaded.is_some())
+                    .cloned()
+                    .ok_or_else(|| format!("commit etag {etag:?} has no completed upload"))?;
+                if (group_id, parent_id, name, sha1, size as usize)
+                    != (pending.group_id, pending.parent_id, pending.name.as_str(), pending.sha1.as_str(), pending.size)
+                {
+                    return Err("commit target differs from ticket".into());
+                }
+                let bytes = pending.uploaded.clone().ok_or("missing uploaded bytes")?;
+                let existing = st
+                    .nodes
+                    .values()
+                    .find(|n| !n.is_folder && n.group_id == group_id && n.parent_id == parent_id && n.name == name)
+                    .cloned();
+                let (id, fver, updated) = match (&existing, pending.existing_id) {
+                    (Some(file), Some(expected)) if file.id == expected => (file.id, file.fver + 1, true),
+                    (None, None) => {
+                        let id = st.next_id;
+                        st.next_id += 1;
+                        (id, 1, false)
+                    }
+                    _ => return Err("commit target existence mismatch".into()),
+                };
+                st.clock += 1;
+                let mtime = st.clock;
+                if updated {
+                    let node = st.nodes.get_mut(&id).expect("existing node");
+                    node.content = bytes;
+                    node.fver = fver;
+                    node.mtime = mtime;
+                } else {
+                    st.nodes.insert(
+                        id,
+                        MockNode {
+                            id,
+                            group_id,
+                            parent_id,
+                            name: name.to_owned(),
+                            is_folder: false,
+                            content: bytes,
+                            fver: 1,
+                            ctime: mtime,
+                            mtime,
+                        },
+                    );
+                }
+                st.pending_uploads.remove(&pending.token);
+                let hide = st.empty_checksum_names.contains(name);
+                let info = st.nodes.get(&id).expect("committed node").metadata_json(hide);
+                Ok(MockHttpResponse::json(200, json!({"result": "ok", "fileinfo": info})))
+            }
+            _ => Err(format!("unexpected loopback endpoint {} {}", req.method, req.path)),
+        })();
+
+        match outcome {
+            Ok(resp) => resp,
+            Err(msg) => {
+                st.protocol_errors.push(format!("{} {}: {}", req.method, req.path, msg));
+                MockHttpResponse::json(400, json!({"result": "InvalidArgument", "msg": msg}))
+            }
+        }
+    }
+
+    struct LoopbackWpsServer {
+        addr: SocketAddr,
+        fixture_listener: TcpListener,
+        state: Arc<Mutex<MockWpsState>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackWpsServer {
+        fn start(expected_kso: &str, checksumless_mode: ChecksumlessCreateUpdateMode) -> Result<Self> {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            listener.set_nonblocking(true)?;
+            let addr = listener.local_addr()?;
+            let fixture_listener = listener.try_clone()?;
+            let mut nodes = BTreeMap::new();
+            nodes.insert(
+                ROOT_ID,
+                MockNode {
+                    id: ROOT_ID,
+                    group_id: GROUP_ID,
+                    parent_id: 0,
+                    name: "Root".into(),
+                    is_folder: true,
+                    content: Vec::new(),
+                    fver: 1,
+                    ctime: 1_700_000_000,
+                    mtime: 1_700_000_000,
+                },
+            );
+            nodes.insert(
+                OTHER_ROOT_ID,
+                MockNode {
+                    id: OTHER_ROOT_ID,
+                    group_id: GROUP_ID,
+                    parent_id: 0,
+                    name: "OtherRoot".into(),
+                    is_folder: true,
+                    content: Vec::new(),
+                    fver: 1,
+                    ctime: 1_700_000_000,
+                    mtime: 1_700_000_000,
+                },
+            );
+            let state = Arc::new(Mutex::new(MockWpsState {
+                addr,
+                userid: OWNER_USER_ID,
+                companyid: OWNER_COMPANY_ID,
+                expected_kso: expected_kso.to_owned(),
+                reject_islogin_401: false,
+                nodes,
+                next_id: 300,
+                clock: 1_700_000_010,
+                next_token: 0,
+                empty_checksum_names: BTreeSet::new(),
+                checksumless_mode,
+                pending_uploads: BTreeMap::new(),
+                requests: Vec::new(),
+                create_update_bodies: Vec::new(),
+                strict_400_create_update_rejections: 0,
+                upload_put_count: 0,
+                commit_count: 0,
+                blob_downloads: Vec::new(),
+                protocol_errors: Vec::new(),
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+            let st_clone = state.clone();
+            let stop_clone = stop.clone();
+            let thread = std::thread::spawn(move || {
+                while !stop_clone.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, peer)) => {
+                            if !peer.ip().is_loopback() {
+                                continue;
+                            }
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            if let Ok(Some(req)) = read_http_req(&mut stream) {
+                                let resp = handle_loopback_wps(&st_clone, &req);
+                                let _ = write_http_resp(&mut stream, &resp);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Ok(Self {
+                addr,
+                fixture_listener,
+                state,
+                stop,
+                thread: Some(thread),
+            })
+        }
+
+        fn origin(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn seed_file(&self, id: i64, name: &str, content: &[u8], hide_checksum: bool) -> MockNode {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.clock += 1;
+            let mtime = st.clock;
+            let node = MockNode {
+                id,
+                group_id: GROUP_ID,
+                parent_id: ROOT_ID,
+                name: name.to_owned(),
+                is_folder: false,
+                content: content.to_vec(),
+                fver: 1,
+                ctime: mtime,
+                mtime,
+            };
+            st.nodes.insert(id, node.clone());
+            if hide_checksum {
+                st.empty_checksum_names.insert(name.to_owned());
+            }
+            node
+        }
+    }
+
+    impl Drop for LoopbackWpsServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    struct WirePolicyRequest {
+        endpoint: [u8; 32],
+        id: [u8; 16],
+        command: PolicyEditCommand,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WirePolicyReply {
+        endpoint: [u8; 32],
+        id: [u8; 16],
+        result: PolicyResult,
+    }
+
+    enum PipeCallOutcome {
+        Unavailable,
+        Reply(PolicyResult),
+        RejectedOrClosed,
+    }
+
+    fn call_op11_pipe_once(
+        pipe_endpoint: [u8; 32],
+        wire_endpoint: [u8; 32],
+        command: PolicyEditCommand,
+    ) -> Result<PipeCallOutcome> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let pipe_name = format!(
+            r"\\.\pipe\CloudSync!OwnerControlV1!{}",
+            blake3::Hash::from_bytes(pipe_endpoint).to_hex()
+        );
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|_| anyhow!("random id unavailable"))?;
+        let raw = serde_json::to_vec(&WirePolicyRequest {
+            endpoint: wire_endpoint,
+            id,
+            command,
+        })?;
+        let frame = crate::desktop_ipc::encode_request(crate::desktop_ipc::OP_OWNER_POLICY_EDIT, &raw)?;
+        let runtime = cloudsync_transfer_io::runtime()?;
+        let outcome = cloudsync_transfer_io::wait_on(runtime, async move {
+            let mut pipe = match ClientOptions::new().open(&pipe_name) {
+                Ok(p) => p,
+                Err(_) => return PipeCallOutcome::Unavailable,
+            };
+            if tokio::time::timeout(Duration::from_secs(5), pipe.write_all(&frame))
+                .await
+                .is_err()
+            {
+                return PipeCallOutcome::RejectedOrClosed;
+            }
+            let mut head = [0u8; crate::desktop_ipc::HEADER_LEN];
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(10), pipe.read_exact(&mut head)).await,
+                Ok(Ok(_))
+            ) {
+                return PipeCallOutcome::RejectedOrClosed;
+            }
+            let Ok(head) = crate::desktop_ipc::decode_response_header(&head) else {
+                return PipeCallOutcome::RejectedOrClosed;
+            };
+            if head.status != crate::desktop_ipc::STATUS_OK
+                || head.op != crate::desktop_ipc::OP_OWNER_POLICY_EDIT
+                || head.payload_len == 0
+                || head.payload_len > 1024 * 1024
+            {
+                return PipeCallOutcome::RejectedOrClosed;
+            }
+            let mut payload = vec![0u8; head.payload_len];
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), pipe.read_exact(&mut payload)).await,
+                Ok(Ok(_))
+            ) {
+                return PipeCallOutcome::RejectedOrClosed;
+            }
+            match serde_json::from_slice::<WirePolicyReply>(&payload) {
+                Ok(reply) if reply.endpoint == wire_endpoint && reply.id == id => {
+                    PipeCallOutcome::Reply(reply.result)
+                }
+                _ => PipeCallOutcome::RejectedOrClosed,
+            }
+        });
+        Ok(outcome)
+    }
+
+    fn call_op11_live(endpoint: [u8; 32], command: PolicyEditCommand) -> Result<PolicyResult> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match call_op11_pipe_once(endpoint, endpoint, command.clone())? {
+                PipeCallOutcome::Reply(result) => return Ok(result),
+                PipeCallOutcome::Unavailable if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                PipeCallOutcome::Unavailable => bail!("live OP11 owner pipe did not become available"),
+                PipeCallOutcome::RejectedOrClosed => bail!("live OP11 owner pipe closed unexpectedly"),
+            }
+        }
+    }
+
+    fn registered_wps_config(origin: &str, folders: &str, kso: &str, seed: ExternalHashCompatibility) -> Config {
+        Config {
+            processor_family: ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            restic_repository_format: None,
+            cloudsync_checksum_compatibility_seed: Some(seed),
+            backend: "wps".into(),
+            options: BTreeMap::from([
+                ("drive_base".into(), origin.to_owned()),
+                ("account_base".into(), origin.to_owned()),
+                ("plus_base".into(), origin.to_owned()),
+                ("scope".into(), "folders".into()),
+                ("folders".into(), folders.to_owned()),
+                ("cloud_files".into(), "false".into()),
+                ("delete_remote".into(), "false".into()),
+                ("delete_local".into(), "false".into()),
+                (
+                    "cookie".into(),
+                    format!("wps_sid=test; kso_sid={kso}; exp=600; nexp=600"),
+                ),
+            ]),
+            credentials: BTreeMap::new(),
+        }
+    }
+
+    fn cmd(gen: u64, rev: u64, split: u64, edit: PolicyEditWire) -> PolicyEditCommand {
+        PolicyEditCommand {
+            expected_control_generation: gen,
+            expected_revision: rev,
+            expected_split_revision: split,
+            target: None,
+            edit,
+        }
+    }
+
+    #[test]
+    fn out17a_live_owner_op11_toggle_cas_guards_restart_and_zero_extra_file_http() -> Result<()> {
+        let server = LoopbackWpsServer::start(OWNER_KSO, ChecksumlessCreateUpdateMode::StrictDenied)?;
+        let seeded_nodes = [
+            server.seed_file(251, "alpha.txt", b"out17a-alpha-content", false),
+            server.seed_file(252, "beta.txt", b"out17a-beta-content", false),
+            server.seed_file(253, "gamma.txt", b"out17a-gamma-content", false),
+        ];
+
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("workspace");
+        let state = base.join("state");
+        let storage_path = base.join("storage.json");
+        fs::create_dir_all(root.join("Root"))?;
+        fs::create_dir_all(&state)?;
+        for node in &seeded_nodes {
+            fs::write(root.join("Root").join(&node.name), &node.content)?;
+        }
+
+        let config = registered_wps_config(
+            &server.origin(),
+            &format!("{GROUP_ID}:{ROOT_ID}"),
+            OWNER_KSO,
+            ExternalHashCompatibility::Off,
+        );
+        let original_storage_bytes = serde_json::to_vec_pretty(&config)?;
+        fs::write(&storage_path, &original_storage_bytes)?;
+
+        let registry = Registry::owned_fixture(&temp)?;
+        let seeded_for_worker = seeded_nodes.clone();
+        let root_w1 = root.clone();
+        let state_w1 = state.clone();
+        let storage_w1 = storage_path.clone();
+        let config_w1 = config.clone();
+        let registry_w1 = registry.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<[u8; 32]>>(1);
+
+        // Launch the REAL live WpsSync::run() worker hosting OwnerControlQueue (OP11) on its own thread
+        // (WpsSync stays thread-affine, matching production single-owner thread lifetime).
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let setup = (|| -> Result<(WpsSync, [u8; 32])> {
+                let route = RegisteredWorkspaceRoute::preflight_in(
+                    registry_w1,
+                    "wps-out17a-live",
+                    &root_w1,
+                    &state_w1,
+                    "wps",
+                    false,
+                    ProcessorFamily::CloudSync,
+                    &config_w1,
+                    true,
+                )?;
+                let mut sync = WpsSync::open_registered(
+                    &root_w1,
+                    &state_w1,
+                    &config_w1,
+                    Some(&storage_w1),
+                    route,
+                    false,
+                    crate::pause_hydration::Policy::Allow,
+                )?;
+                sync.set_storage_config_path(storage_w1.clone());
+                ensure!(
+                    sync.owner_policy_storage.as_deref() == Some(storage_w1.as_path()),
+                    "registered live owner missing owner_policy_storage"
+                );
+                // Verify persisted root selection witness in wps-sync.db matches bound account & selected root.
+                let persisted_binding: String =
+                    sync.db.query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0))?;
+                ensure!(
+                    qualify_checksum_scope(
+                        OWNER_USER_ID,
+                        OWNER_COMPANY_ID,
+                        &sync.options.scope,
+                        &sync.roots,
+                        &persisted_binding,
+                    )? == persisted_binding,
+                    "persisted root selection witness mismatch"
+                );
+                // Seed matching baseline rows for the 3 already-synced files so ordinary sync ticks perform
+                // only folder listing and zero per-file metadata/download/upload HTTP calls.
+                for node in &seeded_for_worker {
+                    let rel = format!("Root/{}", node.name);
+                    let local_entry = sync.w.inspect(&rel, None, true)?;
+                    let remote_file = WpsFile {
+                        id: node.id,
+                        groupid: node.group_id,
+                        parentid: node.parent_id,
+                        fname: node.name.clone(),
+                        fsize: node.content.len() as i64,
+                        ftype: "file".into(),
+                        ctime: node.ctime,
+                        mtime: node.mtime,
+                        fver: node.fver,
+                        fsha: node.sha1(),
+                        deleted: false,
+                    };
+                    let mut base_row = Baseline::from_parts(&local_entry, &remote_file, node.parent_id);
+                    base_row.stored_codec = Some("plain".into());
+                    sync.save_baseline(&rel, &base_row)?;
+                    sync.baseline.insert(rel, base_row);
+                }
+                let endpoint = sync
+                    .processor_family
+                    .owner_control_host(&sync.w, &sync.family_config, "wps", false)?
+                    .endpoint()
+                    .with_role(OwnerControlRole::OrdinaryPolicy)
+                    .bytes();
+                Ok((sync, endpoint))
+            })();
+            let (mut sync, endpoint) = match setup {
+                Ok(pair) => {
+                    let _ = ready_tx.send(Ok(pair.1));
+                    pair
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return Ok(());
+                }
+            };
+            let _ = endpoint;
+            sync.run(Duration::from_secs(60))
+        });
+        let endpoint = ready_rx
+            .recv_timeout(Duration::from_secs(15))
+            .context("live worker 1 startup timed out")??;
+
+        // Wait until first sync cycle completes and live OP11 pipe is accepting requests.
+        let islogin_before_obs = {
+            let st = server.state.lock().unwrap();
+            st.requests.iter().filter(|r| r.path == "/api/v3/islogin").count()
+        };
+        let obs = call_op11_live(endpoint, cmd(1, 1, 1, PolicyEditWire::ObserveChecksumCompatibility))?;
+        let PolicyResult::ChecksumCompatibilityObserved { snapshot } = obs else {
+            bail!("expected ChecksumCompatibilityObserved, got {obs:?}");
+        };
+        assert_eq!(snapshot["expected_control_generation"], json!(1));
+        assert_eq!(snapshot["expected_revision"], json!(1));
+        assert_eq!(snapshot["expected_split_revision"], json!(1));
+        assert_eq!(snapshot["split_checksum_compatibility"], json!("off"));
+        assert_eq!(snapshot["split_checksum_compatibility_editable"], json!(true));
+        assert_eq!(snapshot["split_checksum_preference_only"], json!(true));
+        {
+            let st = server.state.lock().unwrap();
+            let islogin_reqs: Vec<&RecordedHttpReq> = st
+                .requests
+                .iter()
+                .filter(|r| r.path == "/api/v3/islogin")
+                .collect();
+            assert_eq!(
+                islogin_reqs.len(),
+                islogin_before_obs + 1,
+                "OP11 observe must perform exactly one strict bound-account GET /api/v3/islogin"
+            );
+            let last_islogin = islogin_reqs.last().expect("islogin request");
+            assert_eq!(last_islogin.method, "GET");
+            assert!(
+                last_islogin
+                    .cookie
+                    .as_deref()
+                    .is_some_and(|c| c.contains("kso_sid=fixture-owner")),
+                "OP11 account observation must send the bound workspace cookie"
+            );
+        }
+
+        // Toggle On (RcloneSha1OpenListSha256) via real OP11 named pipe and verify shared CAS state.
+        let set_on = call_op11_live(
+            endpoint,
+            cmd(
+                1,
+                1,
+                1,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::RcloneSha1OpenListSha256,
+                },
+            ),
+        )?;
+        let PolicyResult::Applied { snapshot } = set_on else {
+            bail!("expected Applied on toggle On, got {set_on:?}");
+        };
+        assert_eq!(snapshot["expected_control_generation"], json!(2));
+        assert_eq!(snapshot["expected_revision"], json!(1));
+        assert_eq!(snapshot["expected_split_revision"], json!(2));
+        assert_eq!(
+            snapshot["split_checksum_compatibility"],
+            json!("rclone_sha1_open_list_sha256")
+        );
+        assert_eq!(snapshot["split_checksum_preference_only"], json!(true));
+        {
+            let (policy, split) = crate::workspace_policy_state::load_pair(&state)?;
+            let policy = policy.context("persisted policy missing after OP11 On")?;
+            let split = split.context("persisted split missing after OP11 On")?;
+            assert_eq!(policy.control_generation, 2);
+            assert_eq!(split.revision(), 2);
+            assert_eq!(
+                split.checksum_compatibility(),
+                ExternalHashCompatibility::RcloneSha1OpenListSha256
+            );
+            assert!(!policy.policy.default_effective().pack);
+            assert!(!policy.policy.default_effective().self_preview);
+            assert_eq!(split.default_setting(), SplitSettingV2::Off);
+        }
+
+        // Toggle Off via OP11 -> generation 3, split_revision 3.
+        let set_off = call_op11_live(
+            endpoint,
+            cmd(
+                2,
+                1,
+                2,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::Off,
+                },
+            ),
+        )?;
+        let PolicyResult::Applied { snapshot } = set_off else {
+            bail!("expected Applied on toggle Off, got {set_off:?}");
+        };
+        assert_eq!(snapshot["expected_control_generation"], json!(3));
+        assert_eq!(snapshot["expected_split_revision"], json!(3));
+        assert_eq!(snapshot["split_checksum_compatibility"], json!("off"));
+
+        // Toggle On to RcloneMd5OpenListSha256 -> generation 4, split_revision 4 (for restart persistence check).
+        let set_md5 = call_op11_live(
+            endpoint,
+            cmd(
+                3,
+                1,
+                3,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::RcloneMd5OpenListSha256,
+                },
+            ),
+        )?;
+        let PolicyResult::Applied { snapshot } = set_md5 else {
+            bail!("expected Applied on toggle RcloneMd5OpenListSha256, got {set_md5:?}");
+        };
+        assert_eq!(snapshot["expected_control_generation"], json!(4));
+        assert_eq!(snapshot["expected_split_revision"], json!(4));
+        assert_eq!(
+            snapshot["split_checksum_compatibility"],
+            json!("rclone_md5_open_list_sha256")
+        );
+
+        // Trigger a real ordinary sync tick on the live worker and assert ZERO extra per-file HTTP requests
+        // and ZERO /api/v3/islogin requests on ordinary sync ticks.
+        let reqs_before_tick = server.state.lock().unwrap().requests.len();
+        let list_count_before = server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == format!("/api/v5/groups/{GROUP_ID}/files"))
+            .count();
+        fs::write(state.join("sync.request"), b"ordinary-tick")?;
+        let tick_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let list_count_now = server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|r| r.method == "GET" && r.path == format!("/api/v5/groups/{GROUP_ID}/files"))
+                .count();
+            if list_count_now > list_count_before && !state.join("sync.request").exists() {
+                break;
+            }
+            ensure!(Instant::now() < tick_deadline, "ordinary sync tick did not complete");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Let the tick settle into idle for one boundary interval.
+        std::thread::sleep(Duration::from_millis(300));
+        {
+            let st = server.state.lock().unwrap();
+            let tick_reqs = &st.requests[reqs_before_tick..];
+            assert!(
+                tick_reqs.iter().any(|r| {
+                    r.method == "GET"
+                        && r.path == format!("/api/v5/groups/{GROUP_ID}/files")
+                        && r.query.iter().any(|(k, v)| k == "parentid" && v == &ROOT_ID.to_string())
+                }),
+                "ordinary sync tick must perform folder listing for selected root"
+            );
+            assert!(
+                !tick_reqs.iter().any(|r| r.path == "/api/v3/islogin"),
+                "ordinary sync tick must not invoke OP11 account GET: {tick_reqs:?}"
+            );
+            assert!(
+                !tick_reqs.iter().any(|r| r.path.contains("/metadata")
+                    || r.path.contains("/download")
+                    || r.path.starts_with("/blob/")
+                    || r.path.contains("/create_update")
+                    || r.path.starts_with("/upload/")
+                    || r.path == "/api/v5/files/file"),
+                "ordinary sync tick must make ZERO per-file HTTP requests: {tick_reqs:?}"
+            );
+        }
+
+        // Reject stale generations and stale split revisions.
+        for stale in [
+            cmd(
+                1,
+                1,
+                1,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::Off,
+                },
+            ),
+            cmd(
+                4,
+                1,
+                3,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::Off,
+                },
+            ),
+            cmd(4, 1, 4, PolicyEditWire::ObserveChecksumCompatibility),
+        ] {
+            let expected_held = stale.expected_control_generation != 4 || stale.expected_split_revision != 4;
+            let reply = call_op11_live(endpoint, stale)?;
+            if expected_held {
+                assert!(
+                    matches!(reply, PolicyResult::HeldBeforeAttempt),
+                    "stale generation/split revision must HOLD, got {reply:?}"
+                );
+            } else {
+                assert!(matches!(reply, PolicyResult::ChecksumCompatibilityObserved { .. }));
+            }
+        }
+
+        // Reject non-checksum OP11 actions on WPS (packing/history/recycle/init stay held).
+        for unsupported in [
+            cmd(0, 0, 0, PolicyEditWire::InitializeOwnerPolicy),
+            cmd(4, 1, 4, PolicyEditWire::History { request: HistoryEditWire::Observe }),
+            cmd(4, 1, 4, PolicyEditWire::Recycle { request: RecycleEditWire::Observe }),
+        ] {
+            let reply = call_op11_live(endpoint, unsupported)?;
+            assert!(
+                matches!(reply, PolicyResult::HeldBeforeAttempt),
+                "unsupported OP11 action must HOLD on WPS, got {reply:?}"
+            );
+        }
+
+        // Reject foreign endpoint correlation on the live OP11 pipe.
+        let mut foreign_endpoint = endpoint;
+        foreign_endpoint[0] ^= 0xff;
+        let foreign_call = call_op11_pipe_once(
+            endpoint,
+            foreign_endpoint,
+            cmd(4, 1, 4, PolicyEditWire::ObserveChecksumCompatibility),
+        )?;
+        assert!(
+            matches!(foreign_call, PipeCallOutcome::RejectedOrClosed),
+            "foreign endpoint correlation must be rejected by OP11 pipe listener"
+        );
+
+        // Reject foreign/expired cookie (HTTP 401 on bound GET /api/v3/islogin).
+        server.state.lock().unwrap().reject_islogin_401 = true;
+        let bad_cookie = call_op11_live(
+            endpoint,
+            cmd(
+                4,
+                1,
+                4,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::Off,
+                },
+            ),
+        )?;
+        assert!(
+            matches!(bad_cookie, PolicyResult::HeldBeforeAttempt),
+            "rejected/foreign cookie must HOLD before mutation, got {bad_cookie:?}"
+        );
+        server.state.lock().unwrap().reject_islogin_401 = false;
+
+        // Reject scope switch in storage.json BEFORE any network /api/v3/islogin call (config seal fence).
+        let switched_config = registered_wps_config(
+            &server.origin(),
+            &format!("{GROUP_ID}:{OTHER_ROOT_ID}"),
+            OWNER_KSO,
+            ExternalHashCompatibility::Off,
+        );
+        fs::write(&storage_path, serde_json::to_vec_pretty(&switched_config)?)?;
+        let islogin_before_scope_switch = server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.path == "/api/v3/islogin")
+            .count();
+        let scope_switch_reply = call_op11_live(
+            endpoint,
+            cmd(
+                4,
+                1,
+                4,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::Off,
+                },
+            ),
+        )?;
+        assert!(
+            matches!(scope_switch_reply, PolicyResult::HeldBeforeAttempt),
+            "scope switch in storage.json must HOLD, got {scope_switch_reply:?}"
+        );
+        assert_eq!(
+            server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|r| r.path == "/api/v3/islogin")
+                .count(),
+            islogin_before_scope_switch,
+            "config seal must reject scope switch before issuing any /api/v3/islogin GET"
+        );
+        // Restore exact admitted storage.json bytes before testing foreign account owner latch.
+        fs::write(&storage_path, &original_storage_bytes)?;
+
+        // Foreign account owner on /api/v3/islogin must HOLD and latch sync_account_unverified.
+        server.state.lock().unwrap().userid = FOREIGN_USER_ID;
+        let foreign_owner = call_op11_live(
+            endpoint,
+            cmd(
+                4,
+                1,
+                4,
+                PolicyEditWire::SetChecksumCompatibility {
+                    requested: ExternalHashCompatibility::Off,
+                },
+            ),
+        )?;
+        assert!(
+            matches!(foreign_owner, PolicyResult::HeldBeforeAttempt),
+            "foreign account userid must HOLD, got {foreign_owner:?}"
+        );
+        // Even after restoring OWNER_USER_ID, latched unverified session refuses further OP11 calls.
+        server.state.lock().unwrap().userid = OWNER_USER_ID;
+        let latched = call_op11_live(endpoint, cmd(4, 1, 4, PolicyEditWire::ObserveChecksumCompatibility))?;
+        assert!(
+            matches!(latched, PolicyResult::HeldBeforeAttempt),
+            "latched unverified session must remain held until clean reopen, got {latched:?}"
+        );
+
+        // Stop live worker #1 cleanly.
+        fs::write(state.join("stop.request"), b"stop")?;
+        worker
+            .join()
+            .expect("live worker thread 1 panicked")
+            .context("live worker 1 exited with error")?;
+
+        // Reopening with switched scope (100:201) must be refused by persisted WPS binding witness.
+        let switched_route = RegisteredWorkspaceRoute::preflight_in(
+            registry.clone(),
+            "wps-out17a-live",
+            &root,
+            &state,
+            "wps",
+            false,
+            ProcessorFamily::CloudSync,
+            &switched_config,
+            false,
+        )?;
+        assert!(
+            WpsSync::open_registered(
+                &root,
+                &state,
+                &switched_config,
+                Some(&storage_path),
+                switched_route,
+                false,
+                crate::pause_hydration::Policy::Allow,
+            )
+            .is_err(),
+            "switched folder scope must be rejected by persisted WPS binding witness on reopen"
+        );
+
+        // Restart & reopen preserves exact bound preference (gen=4, split=4, RcloneMd5OpenListSha256)
+        // WITHOUT enabling unsupported packing readiness.
+        let root_w2 = root.clone();
+        let state_w2 = state.clone();
+        let storage_w2 = storage_path.clone();
+        let config_w2 = config.clone();
+        let registry_w2 = registry.clone();
+        let (ready2_tx, ready2_rx) = std::sync::mpsc::sync_channel::<Result<[u8; 32]>>(1);
+        let worker2 = std::thread::spawn(move || -> Result<()> {
+            let setup = (|| -> Result<(WpsSync, [u8; 32])> {
+                let reopen_route = RegisteredWorkspaceRoute::preflight_in(
+                    registry_w2,
+                    "wps-out17a-live",
+                    &root_w2,
+                    &state_w2,
+                    "wps",
+                    false,
+                    ProcessorFamily::CloudSync,
+                    &config_w2,
+                    false,
+                )?;
+                let mut reopened = WpsSync::open_registered(
+                    &root_w2,
+                    &state_w2,
+                    &config_w2,
+                    Some(&storage_w2),
+                    reopen_route,
+                    false,
+                    crate::pause_hydration::Policy::Allow,
+                )?;
+                reopened.set_storage_config_path(storage_w2);
+                let reopened_endpoint = reopened
+                    .processor_family
+                    .owner_control_host(&reopened.w, &reopened.family_config, "wps", false)?
+                    .endpoint()
+                    .with_role(OwnerControlRole::OrdinaryPolicy)
+                    .bytes();
+                Ok((reopened, reopened_endpoint))
+            })();
+            let (mut reopened, reopened_endpoint) = match setup {
+                Ok(pair) => {
+                    let _ = ready2_tx.send(Ok(pair.1));
+                    pair
+                }
+                Err(err) => {
+                    let _ = ready2_tx.send(Err(err));
+                    return Ok(());
+                }
+            };
+            let _ = reopened_endpoint;
+            reopened.run(Duration::from_secs(60))
+        });
+        let reopened_endpoint = ready2_rx
+            .recv_timeout(Duration::from_secs(15))
+            .context("live worker 2 startup timed out")??;
+        assert_eq!(reopened_endpoint, endpoint);
+        let after_restart = call_op11_live(
+            reopened_endpoint,
+            cmd(4, 1, 4, PolicyEditWire::ObserveChecksumCompatibility),
+        )?;
+        let PolicyResult::ChecksumCompatibilityObserved { snapshot } = after_restart else {
+            bail!("expected ChecksumCompatibilityObserved after restart, got {after_restart:?}");
+        };
+        assert_eq!(snapshot["expected_control_generation"], json!(4));
+        assert_eq!(snapshot["expected_revision"], json!(1));
+        assert_eq!(snapshot["expected_split_revision"], json!(4));
+        assert_eq!(
+            snapshot["split_checksum_compatibility"],
+            json!("rclone_md5_open_list_sha256")
+        );
+        assert_eq!(snapshot["split_checksum_compatibility_editable"], json!(true));
+        assert_eq!(snapshot["split_checksum_preference_only"], json!(true));
+
+        // Verify persisted state.db preserves preference without enabling unsupported packing readiness.
+        let (policy, split) = crate::workspace_policy_state::load_pair(&state)?;
+        let policy = policy.context("reopened policy absent")?;
+        let split = split.context("reopened split absent")?;
+        assert_eq!(policy.control_generation, 4);
+        assert_eq!(policy.policy.revision(), 1);
+        assert_eq!(split.revision(), 4);
+        assert_eq!(
+            split.checksum_compatibility(),
+            ExternalHashCompatibility::RcloneMd5OpenListSha256
+        );
+        assert!(!policy.policy.default_effective().pack, "packing must remain disabled");
+        assert!(!policy.policy.default_effective().self_preview, "self-preview must remain disabled");
+        assert!(!policy.policy.history_enabled(), "history must remain disabled");
+        assert_ne!(policy.policy.recycle_enabled(), Some(true), "recycle must remain disabled");
+        assert_eq!(split.default_setting(), SplitSettingV2::Off);
+        assert!(split.rules().is_empty());
+        assert_eq!(wps_recycle_capabilities_v1().restore_status, "unsupported");
+
+        fs::write(state.join("stop.request"), b"stop")?;
+        worker2
+            .join()
+            .expect("live worker thread 2 panicked")
+            .context("live worker 2 exited with error")?;
+
+        let errs = server.state.lock().unwrap().protocol_errors.clone();
+        assert!(errs.is_empty(), "unexpected mock protocol errors: {errs:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn out17a_op11_refuses_nonregistered_standalone_seed_and_restore_workspaces() -> Result<()> {
+        let server = LoopbackWpsServer::start(FIXTURE_KSO, ChecksumlessCreateUpdateMode::StrictDenied)?;
+
+        // 1. Nonregistered workspace is refused outright by WpsSync::open.
+        {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("workspace");
+            let state = temp.path().join("state");
+            fs::create_dir_all(&root)?;
+            crate::managed_local_security::create_private(&state)?;
+            let config = registered_wps_config(
+                &server.origin(),
+                &format!("{GROUP_ID}:{ROOT_ID}"),
+                FIXTURE_KSO,
+                ExternalHashCompatibility::Off,
+            );
+            assert!(
+                WpsSync::open(&root, &state, &config).is_err(),
+                "nonregistered WPS workspace must be refused"
+            );
+        }
+
+        // 2. Standalone / owned loopback fixture never hosts OP11 checksum mailbox.
+        {
+            let temp = tempfile::tempdir()?;
+            fs::create_dir_all(temp.path().join("workspace"))?;
+            fs::create_dir_all(temp.path().join("state"))?;
+            let family = OwnedWpsFixtureFamily::new(&temp)?;
+            let fixture_sync = WpsSync::open_owned_sync_fixture(
+                &temp,
+                &family,
+                &server.fixture_listener,
+                OwnedSyncFixture::OrdinaryNoRapid,
+            )?;
+            assert!(
+                fixture_sync.owner_policy_storage.is_none(),
+                "owned loopback fixture must not hold owner_policy_storage"
+            );
+            assert!(
+                fixture_sync.start_checksum_policy_owner().is_none(),
+                "owned loopback fixture must not start OP11 checksum policy mailbox"
+            );
+        }
+
+        // 3. Registered workspace without storage_path, with mismatched storage_path, with seed_only_scope,
+        //    and opened via original_restore_only must all refuse hosting OP11 checksum policy mailbox.
+        {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            let root = base.join("workspace");
+            let state = base.join("state");
+            let storage_path = base.join("storage.json");
+            let other_storage = base.join("other-storage.json");
+            fs::create_dir_all(&root)?;
+            crate::managed_local_security::create_private(&state)?;
+            let config = registered_wps_config(
+                &server.origin(),
+                &format!("{GROUP_ID}:{ROOT_ID}"),
+                FIXTURE_KSO,
+                ExternalHashCompatibility::Off,
+            );
+            fs::write(&storage_path, serde_json::to_vec_pretty(&config)?)?;
+            fs::write(&other_storage, serde_json::to_vec_pretty(&config)?)?;
+            let registry = Registry::owned_fixture(&temp)?;
+
+            // Enroll without storage_path -> no OP11 mailbox.
+            let route = RegisteredWorkspaceRoute::preflight_in(
+                registry.clone(),
+                "wps-out17a-neg",
+                &root,
+                &state,
+                "wps",
+                false,
+                ProcessorFamily::CloudSync,
+                &config,
+                true,
+            )?;
+            let no_storage = WpsSync::open_registered(
+                &root,
+                &state,
+                &config,
+                None,
+                route,
+                false,
+                crate::pause_hydration::Policy::Allow,
+            )?;
+            assert!(no_storage.owner_policy_storage.is_none());
+            assert!(no_storage.start_checksum_policy_owner().is_none());
+            let persisted_binding: String = no_storage
+                .db
+                .query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0))?;
+            drop(no_storage);
+
+            // Reopen with storage_path: refused before set_storage_config_path, refused on mismatched path,
+            // and refused when seed_only_scope is active.
+            let route = RegisteredWorkspaceRoute::preflight_in(
+                registry.clone(),
+                "wps-out17a-neg",
+                &root,
+                &state,
+                "wps",
+                false,
+                ProcessorFamily::CloudSync,
+                &config,
+                false,
+            )?;
+            let mut sync = WpsSync::open_registered(
+                &root,
+                &state,
+                &config,
+                Some(&storage_path),
+                route,
+                false,
+                crate::pause_hydration::Policy::Allow,
+            )?;
+            assert!(
+                sync.start_checksum_policy_owner().is_none(),
+                "mailbox must stay inactive until exact reloader storage_path matches"
+            );
+            sync.set_storage_config_path(other_storage);
+            assert!(
+                sync.start_checksum_policy_owner().is_none(),
+                "mismatched storage_path must not start OP11 mailbox"
+            );
+            sync.set_storage_config_path(storage_path.clone());
+            // Seed-only scope fence: even with matching storage_path, seed-only must never host OP11.
+            sync.seed_only_scope = Some(SeedOnlyScope::new(
+                "seed-sample.txt".into(),
+                None,
+                None,
+                None,
+                Vec::new(),
+            )?);
+            assert!(
+                sync.start_checksum_policy_owner().is_none(),
+                "seed-only workspace must never start OP11 mailbox"
+            );
+            drop(sync);
+
+            // Seed an active local recycle intent row so open_registered_existing_original_restore succeeds,
+            // and verify original-restore-only workspaces NEVER host the OP11 mailbox.
+            {
+                let db = Connection::open(state.join("wps-sync.db"))?;
+                db.execute_batch(LOCAL_RECYCLE_SHIELD_DDL)?;
+                let dummy_base = serde_json::to_string(&Baseline {
+                    upload_revision: None,
+                    stored_codec: Some("plain".into()),
+                    kind: "file".into(),
+                    hash: "b".repeat(64),
+                    size: 5,
+                    local_mtime: 1,
+                    local_file_key: "1:3".into(),
+                    group_id: GROUP_ID,
+                    remote_id: 301,
+                    parent_id: ROOT_ID,
+                    remote_name: "orig.txt".into(),
+                    fver: 1,
+                    remote_mtime: 2,
+                    remote_size: 5,
+                    fsha: "c".repeat(40),
+                })?;
+                db.execute(
+                    "INSERT INTO wps_base(path,data) VALUES(?1,?2)",
+                    params!["Root/orig.txt", dummy_base],
+                )?;
+                db.execute(
+                    "INSERT INTO wps_local_recycle_intent_v1 VALUES(?1,?2,?3,?4,301,1,'orig.txt',?5,'1:3','0000000000000001:02020202020202020202020202020202',?6,5,?7,'armed-unknown',NULL)",
+                    params!["Root/orig.txt", persisted_binding, GROUP_ID, ROOT_ID, dummy_base, "b".repeat(64), "d".repeat(32)],
+                )?;
+            }
+            let restore_route = RegisteredWorkspaceRoute::preflight_in(
+                registry,
+                "wps-out17a-neg",
+                &root,
+                &state,
+                "wps",
+                false,
+                ProcessorFamily::CloudSync,
+                &config,
+                false,
+            )?;
+            let restore_sync = WpsSync::open_registered_existing_original_restore(
+                &root,
+                &state,
+                &config,
+                restore_route,
+            )?;
+            assert!(
+                restore_sync.owner_policy_storage.is_none(),
+                "original-restore-only workspace must not hold owner_policy_storage"
+            );
+            assert!(
+                restore_sync.start_checksum_policy_owner().is_none(),
+                "original-restore-only workspace must not start OP11 mailbox"
+            );
+        }
+
+        let errs = server.state.lock().unwrap().protocol_errors.clone();
+        assert!(errs.is_empty(), "unexpected mock protocol errors: {errs:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn out17a_checksumless_create_update_same_content_strict_denied_and_synthetic_capable_audit() -> Result<()> {
+        // Explicit contract audit banner: synthetic capable mock is NOT real WPS V5 server proof.
+        assert!(SYNTHETIC_CAPABLE_MOCK_DISCLAIMER.contains("does NOT prove real WPS V5 provider contract"));
+        eprintln!("OUT-17A CHECKSUMLESS BOUNDARY AUDIT: {SYNTHETIC_CAPABLE_MOCK_DISCLAIMER}");
+
+        let server = LoopbackWpsServer::start(FIXTURE_KSO, ChecksumlessCreateUpdateMode::StrictDenied)?;
+        let v1_bytes = b"out17a-checksumless-v1-exact-bytes-0123456789".to_vec();
+        let node = server.seed_file(261, "doc.bin", &v1_bytes, true);
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        let state = temp.path().join("state");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        let family = OwnedWpsFixtureFamily::new(&temp)?;
+        let mut sync = WpsSync::open_owned_sync_fixture(
+            &temp,
+            &family,
+            &server.fixture_listener,
+            OwnedSyncFixture::OrdinaryNoRapid,
+        )?;
+
+        // Initial sync downloads doc.bin whose remote fsha is hidden (empty string).
+        sync.sync(false)?;
+        let local_doc = root.join("Root").join("doc.bin");
+        assert_eq!(fs::read(&local_doc)?, v1_bytes);
+        assert_eq!(
+            sync.baseline.get("Root/doc.bin").map(|b| (b.remote_id, b.fver, b.fsha.as_str())),
+            Some((node.id, 1, ""))
+        );
+
+        // -----------------------------------------------------------------------
+        // Branch 1: Same-content update against hidden prior fsha under StrictDenied
+        // Record a distinct prior local hash in baseline while remote remains at exact fver=1
+        // (same remote id/version/size/mtime, hidden fsha=""). The planner sees local-changed &&
+        // remote-unchanged -> schedules Action::UpdateFile -> enters prepare_upload ->
+        // already_current_upload -> current_version_matches_bytes, proving equality via one
+        // bounded same-version readback WITHOUT issuing create_update/PUT/commit.
+        // -----------------------------------------------------------------------
+        {
+            let mut prior_base = sync.baseline.get("Root/doc.bin").cloned().expect("baseline row");
+            prior_base.hash = blake3::hash(b"prior-logical-hash-before-identical-convergence")
+                .to_hex()
+                .to_string();
+            sync.save_baseline("Root/doc.bin", &prior_base)?;
+            sync.baseline.insert("Root/doc.bin".into(), prior_base);
+        }
+
+        let (creates_b, puts_b, commits_b, blobs_b, rej_b) = {
+            let st = server.state.lock().unwrap();
+            (
+                st.create_update_bodies.len(),
+                st.upload_put_count,
+                st.commit_count,
+                st.blob_downloads.len(),
+                st.strict_400_create_update_rejections,
+            )
+        };
+        sync.sync(false)?;
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.create_update_bodies.len(), creates_b, "same-content branch must not call create_update");
+            assert_eq!(st.upload_put_count, puts_b, "same-content branch must not PUT object bytes");
+            assert_eq!(st.commit_count, commits_b, "same-content branch must not commit");
+            assert_eq!(st.strict_400_create_update_rejections, rej_b);
+            assert_eq!(
+                &st.blob_downloads[blobs_b..],
+                &[node.id],
+                "same-content branch must prove equality via one bounded same-version readback"
+            );
+            assert_eq!(st.nodes[&node.id].fver, 1);
+            assert_eq!(st.nodes[&node.id].content, v1_bytes);
+        }
+
+        // -----------------------------------------------------------------------
+        // Branch 2A: Differing-size upload with hidden prior file_sha1 under StrictDenied
+        // Must send new content sha1/sha256, omit prior file_sha1 (NO guessing/re-hashing old data),
+        // receive strict HTTP 400 -> HOLD with ZERO blob downloads, ZERO PUTs, ZERO commits,
+        // and NO blind replay/submission.
+        // -----------------------------------------------------------------------
+        let v2_diff_len = b"out17a-checksumless-v2-different-length-payload-abcdef".to_vec();
+        assert_ne!(v2_diff_len.len(), v1_bytes.len());
+        fs::write(&local_doc, &v2_diff_len)?;
+        let expected_v2_sha1 = ::hex::encode(protocol_digest::Sha1::digest(&v2_diff_len));
+        let expected_v2_sha256 = ::hex::encode(protocol_digest::Sha256::digest(&v2_diff_len));
+
+        for attempt in 1..=2 {
+            let (creates_b, puts_b, commits_b, blobs_b, rej_b) = {
+                let st = server.state.lock().unwrap();
+                (
+                    st.create_update_bodies.len(),
+                    st.upload_put_count,
+                    st.commit_count,
+                    st.blob_downloads.len(),
+                    st.strict_400_create_update_rejections,
+                )
+            };
+            let err = sync
+                .sync(false)
+                .expect_err("strict denied HTTP 400 without prior file_sha1 must HOLD");
+            assert!(
+                format!("{err:#}").contains("400")
+                    || wps365_sdk::client::upload_ticket_fault_diagnostic(&err).is_some(),
+                "expected upload ticket HTTP 400 diagnostic on attempt {attempt}, got: {err:#}"
+            );
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.create_update_bodies.len(), creates_b + 1, "exactly one create_update per pass");
+            let req_body = st.create_update_bodies.last().unwrap();
+            assert_eq!(req_body["file_id"], json!(node.id.to_string()));
+            assert_eq!(req_body["fileid"], json!(node.id.to_string()));
+            assert_eq!(req_body["file_version"], json!("1"));
+            assert_eq!(req_body["fver"], json!("1"));
+            assert_eq!(req_body["sha1"], json!(expected_v2_sha1));
+            assert_eq!(req_body["sha256"], json!(expected_v2_sha256));
+            assert!(
+                req_body.get("file_sha1").is_none(),
+                "must NOT guess or fabricate prior file_sha1 when provider hid it: {req_body}"
+            );
+            assert_eq!(st.strict_400_create_update_rejections, rej_b + 1);
+            assert_eq!(
+                st.blob_downloads.len(),
+                blobs_b,
+                "differing-size update must NOT download or re-hash old data to guess prior file_sha1"
+            );
+            assert_eq!(st.upload_put_count, puts_b, "strict HTTP 400 must NOT submit object PUT");
+            assert_eq!(st.commit_count, commits_b, "strict HTTP 400 must NOT commit");
+            assert_eq!(st.nodes[&node.id].fver, 1);
+            assert_eq!(st.nodes[&node.id].content, v1_bytes);
+            drop(st);
+            assert_eq!(fs::read(&local_doc)?, v2_diff_len);
+            let pending_rows: i64 = sync.db.query_row(
+                "SELECT COUNT(*) FROM wps_upload_revision WHERE path='Root/doc.bin' AND confirmed_id IS NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(pending_rows, 0, "KnownUnpublished HTTP 400 must clean untransmitted revision row");
+        }
+
+        // -----------------------------------------------------------------------
+        // Branch 2B: Same-size differing-bytes upload under StrictDenied
+        // Bounded equality check reads old blob ONCE to confirm non-equality, MUST NOT extract or
+        // leak old SHA-1 into create_update's file_sha1, gets strict HTTP 400 -> HOLD, and performs
+        // ZERO second readbacks, ZERO PUTs, ZERO commits.
+        // -----------------------------------------------------------------------
+        let mut v2_same_len = v1_bytes.clone();
+        v2_same_len[0] ^= 0xff;
+        assert_eq!(v2_same_len.len(), v1_bytes.len());
+        fs::write(&local_doc, &v2_same_len)?;
+        let expected_same_len_sha1 = ::hex::encode(protocol_digest::Sha1::digest(&v2_same_len));
+        let expected_same_len_sha256 = ::hex::encode(protocol_digest::Sha256::digest(&v2_same_len));
+        let (creates_b, puts_b, commits_b, blobs_b, rej_b) = {
+            let st = server.state.lock().unwrap();
+            (
+                st.create_update_bodies.len(),
+                st.upload_put_count,
+                st.commit_count,
+                st.blob_downloads.len(),
+                st.strict_400_create_update_rejections,
+            )
+        };
+        assert!(sync.sync(false).is_err(), "same-size differing upload must HOLD on strict HTTP 400");
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(
+                &st.blob_downloads[blobs_b..],
+                &[node.id],
+                "same-size differing upload must read old blob at most once for equality check, never re-read after 400"
+            );
+            assert_eq!(st.create_update_bodies.len(), creates_b + 1);
+            let req_body = st.create_update_bodies.last().unwrap();
+            assert_eq!(req_body["sha1"], json!(expected_same_len_sha1));
+            assert_eq!(req_body["sha256"], json!(expected_same_len_sha256));
+            assert!(
+                req_body.get("file_sha1").is_none(),
+                "equality check must NEVER leak/guess prior file_sha1 into create_update: {req_body}"
+            );
+            assert_eq!(st.strict_400_create_update_rejections, rej_b + 1);
+            assert_eq!(st.upload_put_count, puts_b);
+            assert_eq!(st.commit_count, commits_b);
+            assert_eq!(st.nodes[&node.id].fver, 1);
+            assert_eq!(st.nodes[&node.id].content, v1_bytes);
+        }
+
+        // -----------------------------------------------------------------------
+        // Branch 3: SyntheticCapableMockOnly (explicitly NOT proof of real WPS V5 server contract)
+        // Verifies that if a provider does accept omitted file_sha1, CloudSync sends exact new
+        // sha1/sha256, commits cleanly, and confirms via exact same-id readback.
+        // -----------------------------------------------------------------------
+        fs::write(&local_doc, &v2_diff_len)?;
+        server.state.lock().unwrap().checksumless_mode = ChecksumlessCreateUpdateMode::SyntheticCapableMockOnly;
+        let (creates_b, puts_b, commits_b, blobs_b) = {
+            let st = server.state.lock().unwrap();
+            (
+                st.create_update_bodies.len(),
+                st.upload_put_count,
+                st.commit_count,
+                st.blob_downloads.len(),
+            )
+        };
+        sync.sync(false)?;
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.create_update_bodies.len(), creates_b + 1);
+            let req_body = st.create_update_bodies.last().unwrap();
+            assert!(req_body.get("file_sha1").is_none());
+            assert_eq!(req_body["sha1"], json!(expected_v2_sha1));
+            assert_eq!(req_body["sha256"], json!(expected_v2_sha256));
+            assert_eq!(st.upload_put_count, puts_b + 1);
+            assert_eq!(st.commit_count, commits_b + 1);
+            assert_eq!(
+                &st.blob_downloads[blobs_b..],
+                &[node.id],
+                "checksumless commit confirmation must verify uploaded bytes via exact same-id readback"
+            );
+            assert_eq!(st.nodes[&node.id].fver, 2);
+            assert_eq!(st.nodes[&node.id].content, v2_diff_len);
+        }
+        assert_eq!(
+            sync.baseline.get("Root/doc.bin").map(|b| (b.remote_id, b.fver, b.fsha.as_str())),
+            Some((node.id, 2, ""))
+        );
+        assert_eq!(fs::read(&local_doc)?, v2_diff_len);
+
+        // Follow-up sync must be a clean no-op (zero create_update, zero PUT, zero commit).
+        let (creates_b, puts_b, commits_b) = {
+            let st = server.state.lock().unwrap();
+            (st.create_update_bodies.len(), st.upload_put_count, st.commit_count)
+        };
+        sync.sync(false)?;
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.create_update_bodies.len(), creates_b);
+            assert_eq!(st.upload_put_count, puts_b);
+            assert_eq!(st.commit_count, commits_b);
+            assert!(
+                st.protocol_errors.is_empty(),
+                "unexpected mock protocol errors: {:?}",
+                st.protocol_errors
+            );
+        }
+        Ok(())
+    }
+}
