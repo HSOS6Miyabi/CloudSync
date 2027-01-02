@@ -1266,6 +1266,11 @@ impl Transform {
     pub fn config(&self)->&TransformConfig{&self.config}
     transform_forward_methods!();
 }
+/// Explicit policy for a known-length, non-replayable ingress. This is not
+/// the exact adaptive policy: the chosen codec is fixed before the body is
+/// emitted and no whole-input savings fallback is attempted afterward.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum OneShotCompressionStrategy { Always, BoundedPrefix }
 impl TransformV2 {
     pub fn new(config:TransformConfigV2)->Result<Self>{
         let engine=TransformEngine::new(config.compress,config.gzip_level,config.encrypt,&config.crypt_password,config.crypt_password2.as_deref())?;
@@ -1273,6 +1278,35 @@ impl TransformV2 {
     }
     pub fn config(&self)->&TransformConfigV2{&self.config}
     transform_forward_methods!();
+    /// Encode a one-shot known-length body into the caller's single private
+    /// final sink, with an explicit non-replay policy. BoundedPrefix examines
+    /// at most 64 KiB of the initial bytes, never the complete source or a
+    /// second pass. Wire framing is identical to the configured codec/crypt.
+    /// The caller must still verify transport authorization and final sink
+    /// integrity before publication. The returned boolean is the actual
+    /// selected compression (encryption is never disabled by this choice).
+    pub fn encode_reader_one_shot<R:Read,W:Write>(&self,path:Option<&str>,mut input:R,plain_len:u64,output:W,strategy:OneShotCompressionStrategy)->Result<(u64,bool)>{
+        let configured=self.engine.compress;
+        if configured==CompressModeV2::Off||strategy==OneShotCompressionStrategy::Always{
+            return Ok((self.engine.encode_reader_known_len(input,plain_len,output)?,configured!=CompressModeV2::Off));
+        }
+        let mut prefix=vec![0u8;plain_len.min(64*1024) as usize];
+        input.read_exact(&mut prefix).context("one-shot compression sample incomplete")?;
+        // A raw fallback may itself begin with a transport magic or a legacy
+        // codec header. The verified decoder would interpret it as an
+        // envelope instead of the user's bytes. Wrap that ambiguous prefix
+        // in the configured CSCOMP codec even when entropy/extension skips it.
+        // Reuse the decoder classifier; malformed reserved headers are also
+        // ambiguous, never a reason to expose an undecodable raw object.
+        let legacy=Some(TransformEffectiveV2{encrypt:self.config.encrypt,compress:configured});
+        let ambiguous=prefix.starts_with(CRYPT_MAGIC)||
+            !matches!(detected_auto_compression(&prefix,legacy),Ok(CompressModeV2::Off));
+        let use_compress=ambiguous||should_attempt_compression_for_bytes(path,&prefix);
+        let mode=if use_compress{configured}else{CompressModeV2::Off};
+        let joined=std::io::Cursor::new(prefix).chain(input);
+        let written=self.engine.encode_reader_known_len_mode(mode,joined,plain_len,output)?;
+        Ok((written,use_compress))
+    }
     /// Plan a bounded-memory, no-spool upload from a re-openable verified
     /// source. The opener must revalidate the same physical source and must
     /// not deny other applications sharing. The consumer must exhaust the
@@ -1692,6 +1726,87 @@ mod streaming_upload_tests{
         }
         Ok(())
     }
+    fn auto_decode_fixture(transform:&TransformV2,wire:&[u8],tag:&str)->Result<Vec<u8>>{
+        let config=transform.config();
+        let key=config.encrypt.then(||RcloneCrypt::new(&config.crypt_password,config.crypt_password2.as_deref())).transpose()?;
+        let legacy=Some(TransformEffectiveV2{encrypt:config.encrypt,compress:config.compress});
+        let extent=wire.len() as u64;
+        let budget=BoundedDecodeBudget{max_cipher_bytes:extent,max_decoded_bytes:8<<20,max_intermediate_bytes:extent,max_peak_bytes:extent+(8<<20),max_zstd_window_log:27};
+        let mut decoded=Vec::new();
+        let (len,actual)=decode_self_describing_reader_bounded(wire,extent,&mut decoded,key.as_ref(),legacy,budget)?;
+        assert_eq!(actual,tag);assert_eq!(len,decoded.len() as u64);Ok(decoded)
+    }
+
+    #[test]
+    fn explicit_one_shot_prefix_and_always_have_fixed_compatible_wire()->Result<()>{
+        let transform=TransformV2::new(TransformConfigV2{compress:CompressModeV2::Zstd,encrypt:true,
+            crypt_password:"synthetic one-shot key".into(),crypt_password2:None,gzip_level:3})?;
+        let mut plain=vec![b'Z';2*1024*1024];let mut seed=blake3::Hasher::new();seed.update(b"fixed entropy prefix");seed.finalize_xof().fill(&mut plain[..64*1024]);
+        let mut prefix_wire=Vec::new();let(n,compressed)=transform.encode_reader_one_shot(Some("mixed.txt"),plain.as_slice(),plain.len() as u64,&mut prefix_wire,OneShotCompressionStrategy::BoundedPrefix)?;
+        assert!(!compressed);assert_eq!(n,RcloneCrypt::encrypted_size(plain.len() as u64));assert_eq!(auto_decode_fixture(&transform,&prefix_wire,"crypt")?,plain);
+        let mut always_wire=Vec::new();let(n,compressed)=transform.encode_reader_one_shot(Some("mixed.txt"),plain.as_slice(),plain.len() as u64,&mut always_wire,OneShotCompressionStrategy::Always)?;
+        assert!(compressed&&n<(plain.len()/2) as u64);assert_eq!(auto_decode_fixture(&transform,&always_wire,"zstd+crypt")?,plain);
+        // The declared header extent is a mandatory input, not a guessed or
+        // silently corrected value. Callers must never publish partial output.
+        assert!(transform.encode_reader_one_shot(None,plain.as_slice(),plain.len() as u64+1,&mut std::io::sink(),OneShotCompressionStrategy::Always).is_err());
+        Ok(())
+    }
+    #[test]
+    fn one_shot_wraps_ambiguous_reserved_and_legacy_raw_prefixes()->Result<()>{
+        for encrypt in [false,true]{
+            for mode in [CompressModeV2::Gzip,CompressModeV2::Zstd]{
+                let tx=TransformV2::new(TransformConfigV2{compress:mode,encrypt,
+                    crypt_password:"owned magic fixture".into(),crypt_password2:None,gzip_level:3})?;
+                let legacy=Some(TransformEffectiveV2{encrypt,compress:mode});
+                let key=encrypt.then(||RcloneCrypt::new("owned magic fixture",None)).transpose()?;
+                let matching:&[u8]=if mode==CompressModeV2::Gzip{&[0x1f,0x8b]}else{&[0x28,0xb5,0x2f,0xfd]};
+                for magic in [CS_COMP_MAGIC.as_slice(),CRYPT_MAGIC.as_slice(),matching]{
+                    let mut plain=vec![0u8;128<<10];let mut seed=blake3::Hasher::new();seed.update(b"owned ambiguous prefix");
+                    seed.finalize_xof().fill(&mut plain);plain[..magic.len()].copy_from_slice(magic);
+                    let mut wire=Vec::new();
+                    let (extent,compressed)=tx.encode_reader_one_shot(Some("looks-incompressible.zip"),plain.as_slice(),plain.len() as u64,&mut wire,OneShotCompressionStrategy::BoundedPrefix)?;
+                    assert!(compressed,"ambiguous raw prefix was not wrapped");
+                    assert_eq!(extent,wire.len() as u64);
+                    let mut output=Vec::new();let budget=BoundedDecodeBudget{max_cipher_bytes:extent,max_decoded_bytes:1<<20,max_intermediate_bytes:extent,max_peak_bytes:extent+(1<<20),max_zstd_window_log:27};
+                    let (len,tag)=decode_self_describing_reader_bounded(wire.as_slice(),extent,&mut output,key.as_ref(),legacy,budget)?;
+                    assert_eq!(len,plain.len() as u64);assert_eq!(output,plain);
+                    assert_eq!(tag,match(mode,encrypt){(CompressModeV2::Gzip,false)=>"gzip",(CompressModeV2::Zstd,false)=>"zstd",(CompressModeV2::Gzip,true)=>"gzip+crypt",_=>"zstd+crypt"});
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replayable_file_retains_exact_adaptive_five_percent_fallback_without_spool()->Result<()>{
+        let d=tempfile::tempdir()?;let path=d.path().join("source.txt");
+        let tx=TransformV2::new(TransformConfigV2{compress:CompressModeV2::Zstd,encrypt:true,
+            crypt_password:"synthetic exact adaptive key".into(),crypt_password2:None,gzip_level:3})?;
+        let n=4usize<<20;
+        for savings in [true,false]{
+            let mut data=vec![b'X';n];
+            let mut rng=blake3::Hasher::new();rng.update(b"replayable exact reduction fixture");
+            if savings{rng.finalize_xof().fill(&mut data[..64<<10]);}
+            else{
+                rng.finalize_xof().fill(&mut data);
+                // All three bounded positional windows suggest compression,
+                // but savings over the actual whole stream are under 5%.
+                data[..32<<10].fill(b'X');
+                data[n/2-(8<<10)..n/2+(8<<10)].fill(b'X');
+                data[n-(16<<10)..].fill(b'X');
+            }
+            std::fs::write(&path,&data)?;
+            assert!(should_attempt_compression_for_file(Some("source.txt"),&File::open(&path)?,n as u64)?);
+            let expected=blake3::hash(&data).to_hex().to_string();let source=path.clone();
+            let plan=tx.plan_streaming_upload(Some("source.txt"),n as u64,&expected,move||Ok(File::open(&source)?))?.unwrap();
+            assert_eq!(plan.codec(),if savings{"zstd+crypt"}else{"crypt"});
+            let length=plan.wire_len();let mut wire=Vec::new();plan.start()?.read_to_end(&mut wire)?;
+            assert_eq!(wire.len() as u64,length);assert_eq!(auto_decode_fixture(&tx,&wire,if savings{"zstd+crypt"}else{"crypt"})?,data);
+            assert_eq!(std::fs::read_dir(d.path())?.count(),1,"real source was copied");
+            assert_eq!(std::fs::read(&path)?,data);
+        }
+        Ok(())
+    }
     #[test]
     fn streaming_upload_same_len_changed_source_never_reaches_success()->Result<()> {
         let d=tempfile::tempdir()?;let path=d.path().join("source.txt");let data=vec![b'A';GZIP_BLOCK_SIZE+23];
@@ -1732,11 +1847,15 @@ impl TransformEngine{
     }
     fn active(&self)->bool{self.crypt.is_some()||self.compress!=CompressModeV2::Off}
     fn encode_reader_known_len<R:Read,W:Write>(&self,input:R,len:u64,output:W)->Result<u64>{
+        self.encode_reader_known_len_mode(self.compress,input,len,output)
+    }
+    #[inline]
+    fn encode_reader_known_len_mode<R:Read,W:Write>(&self,mode:CompressModeV2,input:R,len:u64,output:W)->Result<u64>{
         if let Some(crypt)=&self.crypt{
             let mut writer=CryptStreamWriter::new(crypt,output)?;
-            write_known_compression(self.compress,self.level,input,len,&mut writer)?;
+            write_known_compression(mode,self.level,input,len,&mut writer)?;
             writer.finish()
-        }else{write_known_compression(self.compress,self.level,input,len,output)}
+        }else{write_known_compression(mode,self.level,input,len,output)}
     }
     pub(crate) fn plan_streaming_upload(&self,path:Option<&str>,plain_len:u64,expected:&str,open:PlanStreamOpener)->Result<Option<StreamingUploadPlan>>{
         self.plan_streaming_upload_mode(path,plain_len,expected,open,true)

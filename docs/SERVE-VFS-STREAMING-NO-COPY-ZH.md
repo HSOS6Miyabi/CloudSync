@@ -49,3 +49,15 @@ Serve Backend::write / remote_commit 的 Tokio writer lock 与 Direct .cloudsync
 - 非WPS VFS `decode_plan` 替代原raw+decoded两临时文件。小范围完整pin replay后返回private Vec；大范围先全stream验证再pin replay，固定1MiB BufWriter和2-slot channel，不缓存整个逻辑对象，SFTP序列化锁只包单个store read，不跨输出backpressure；最后非空chunk留置至最终proof/stat通过，失败丢弃，使Content-Length无法误报完成。原plain fast path保留。旧 `decode_to_temp` 测试已改用plan/replay。
 - 实际隔离编入新生产adapter文件验证2/2自然0：真实512MiB合成非稀疏伪随机gzip sole wire537368257B，range2097183B；first full decode、独立wire回读和second decode replay（测试比较两种读取流程）墙7.320s，目录仅一个wire文件且范围字节精确。另真实同size/缺mtime的wire变化与短读都拒绝。该fixture用本地产生的gzip及真实本地 range closure，尚非完整Serve/VFS route/远端provider现场证据；SDK最新policy、core生产接线待下一统一构建与旧集成测试。
 - 仍未闭合：Serve preprocess upload ingress/encode/publish重复磁盘副本、VFS普通 transformed writes 和目录rename临时副本、Pair/V4完整wire/plaintext spill；不得以单对象读取模块完成替代这些。
+
+## 一次性 HTTP 输入默认严格单 stage（P0 无全量副本）
+
+原有 exact-adaptive 压缩判断需要预先得到完整输入实际节约率是否达到 5%；真实可重读原文件仍使用公共 SDK `StreamingUploadPlan` 精确全流计数/验证，再流向最终表示，不新建一份逻辑源。不可重读 HTTP 输入若为了相同决策先完整保存 body，会产生逻辑源及最终表示两份全量文件，违反 P0；不再提供这类生产回退。
+
+一次性已知长度输入默认 `bounded-prefix`（`serve --one-shot-compression bounded-prefix` 或公共配置 `transform_one_shot_compression: bounded-prefix`），最多缓冲 64 KiB 首部，按原扩展名/熵规则选择压缩或不压缩；选定后不再按整流节约率回退，因此首部可能不代表后段。`always` 显式固定压缩；两者采用公共 SDK known-length CSCOMP + rclone crypt，wire framing 与既有 decoder 兼容，不默开/关加密。显式 `exact-adaptive` 配置仍能解析，但需要独立已存在的可重读输入：一次性压缩请求直接 HOLD，禁止通过建全量临时源绕过；未配置压缩的 raw/crypt-only 路由不需要做压缩选择，不受影响。
+
+目前严格单 stage 接入范围：Windows Local 的 fresh 单对象 crypt-only / compression+crypt。普通 PUT 即使允许覆盖，也仅在实际目标不存在、原请求条件满足且实际物理目标/逻辑别名无冲突时走同一 native no-clobber；commit 再核验，竞争者不会被覆盖。压缩 HTTP 无准确 Content-Length 时 HOLD，不伪造或后改加密头、也不静默降级；crypt-only 无需明文长度头，保持已有能力。现存 transformed 目标替换、compression-only（现有 rclone 数据/元数据 pair）、transformed multipart 的 begin/part/complete、pack/split/别名及其余未具备实际单 stage 发布能力的路由 HOLD，保留现存文件/会话，不回落完整逻辑 body NamedTempFile。未受转换影响的 raw 路径不变。
+
+资格验收需实际 SDK 编码/解码，与真实原文件 exact-adaptive（包括小于 5% 的真实 fallback）分别验证，Local 512 MiB implicit-default body 中途/终态 native ID、最终逻辑 BLAKE3、唯一有效 receipt 和实际 temp/root census 全部通过；不能据此宣称全后端、替换、compression-only、split/pack、VFS/CF、Unix 等全部闭合。
+
+若首部本身命中CSCOMP保留标识、RCLONE标识或当前legacy压缩codec标识，原始回退在透明解码时会产生歧义，因此已启用压缩的 bounded-prefix 使用已配置CSCOMP包裹原始内容（即使一般扩展名/熵规则跳过）；不重复读body，不改wire format。crypt-only 不静默启用压缩；其明文CSCOMP保留magic目前明确HOLD，避免发布后误解码，后续需共同codec元数据解除歧义。
