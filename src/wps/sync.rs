@@ -9192,8 +9192,8 @@ fn verify_history_local_path(path: &Path, allow_cloud: bool) -> Result<()> {
 }
 
 pub(crate) fn verify_index_path(path:&Path,state:&Path)->Result<()> {
-    // Only the exact registered root above the recommended index can
-    // carry a Cloud Files reparse point. Never exempt the index or DB.
+    // Two reparse points are expected: the exact registered root above the
+    // recommended index, and CloudSync's own local-only mark below it.
     let root=state.parent().and_then(Path::parent)
         .filter(|root|root.join(model::WORK).join(model::INTERNAL_INDEX)==state);
     verify_wps_path(path,false,root)
@@ -9211,6 +9211,9 @@ fn verify_wps_path(path:&Path,allow_cloud:bool,_registered_root:Option<&Path>)->
             ensure!(
                 metadata.file_attributes() & REPARSE_POINT == 0
                     || (allow_cloud && cloud::is_placeholder(item))
+                    // Never a link or a remote file: exactly the local-only mark.
+                    || (_registered_root.is_some_and(|root|item.starts_with(root.join(model::WORK)))
+                        && cloud::is_local_excluded_path(item))
                     || (metadata.is_dir() && _registered_root.is_some_and(|root|
                         crate::workspace_paths::strip_verbatim_prefix(item)==crate::workspace_paths::strip_verbatim_prefix(root))
                         && Some(item.canonicalize()?.as_path())==_registered_root && cloud::owned_root(item)?),

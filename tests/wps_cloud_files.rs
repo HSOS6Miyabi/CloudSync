@@ -1864,6 +1864,30 @@ mod windows_cloud {
         WpsSync::open_test_registered(temp,family,&temp.path().join("workspace"), &temp.path().join("state"), &config(mock, cloud)).unwrap()
     }
 
+    /// The command line with its own workspace registry. Every start names a
+    /// registered profile; only the first one may create the registration.
+    fn cli(app: &Path, profile: &str, first: bool) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        command.env("LOCALAPPDATA", app)
+            .env_remove("CLOUDSYNC_WPS_COOKIE")
+            .env_remove("CLOUDSYNC_DESKTOP_PROFILE")
+            .args(["--processor-family", "cloudsync", "--desktop-profile", profile]);
+        if first {
+            command.arg("--enroll-processor-family");
+        }
+        command
+    }
+
+    /// One pass of a new on-demand workspace, then the agent is gone.
+    fn first_pass(app: &Path, profile: &str, root: &Path, state: &Path, storage: &Path) {
+        fs::create_dir(app).unwrap();
+        cloudsync::cloud::expose_placeholders().unwrap();
+        let output = cli(app, profile, true)
+            .arg("wps").arg("--root").arg(root).arg("--state").arg(state).arg("--storage").arg(storage).arg("--once")
+            .output().unwrap();
+        assert!(output.status.success(), "first pass failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
     struct Cleanup {
         root: PathBuf,
     }
@@ -2174,6 +2198,41 @@ mod windows_cloud {
             .unwrap();
         assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
         assert!(String::from_utf8_lossy(&again.stdout).contains("DETACH OK"));
+    }
+
+    // Every start is a new process, which sees placeholder marks only after it
+    // has asked Windows for them. A test inside one process cannot show that.
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn wps_program_starts_again_and_detaches_with_the_index_inside_the_folder() {
+        require_cloud_files();
+        let mock = MockWps::start();
+        mock.add_file(0, "online.txt", b"stays online until detach");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Cleanup { root: root.clone() };
+        let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let storage = temp.path().join("wps-config.json");
+        fs::write(&storage, serde_json::to_vec(&config(&mock, true)).unwrap()).unwrap();
+        let app = temp.path().join("app");
+        first_pass(&app, "inside", &root, &state, &storage);
+        let file = root.join("Team").join("online.txt");
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
+        assert!(cloudsync::cloud::excluded_placeholder(&state).unwrap());
+
+        let run = |command: &str, extra: &[&str]| {
+            let output = cli(&app, "inside", false).arg(command).arg("--root").arg(&root)
+                .arg("--state").arg(&state).arg("--storage").arg(&storage).args(extra).output().unwrap();
+            assert!(output.status.success(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        run("wps", &["--once"]);
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
+        run("wps-detach", &[]);
+        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        assert_eq!(fs::read(&file).unwrap(), b"stays online until detach");
+        assert!(!cloudsync::cloud::is_placeholder(&state) && state.join("wps-sync.db").is_file());
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
     }
 
     #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
