@@ -1685,6 +1685,22 @@ impl P6SessionCatalogAdapter {
 
     /// Removes packs that only long superseded generations name, or reports them.
     /// `check` has to confirm the exclusive use of the destination.
+    ///
+    /// OUT-04 S3 Physical Pack GC Audit (EXPLICIT HOLD):
+    /// Physical deletion (`apply == true`) MUST remain held via
+    /// `require_pack_gc_authority(None)?` until S3 proves ALL 5 `QualifiedPackGc`
+    /// conditions in production:
+    /// 1. Authenticated V2 `ReferenceManifest` head/CAS witness (current `prune`
+    ///    explicitly rejects `v2_only` and only inspects V1 generations).
+    /// 2. Complete closure across `live` + `history` + `trash` + `retained` +
+    ///    `unknown` refs (current `direct_s3_prune.rs` uses age-based V1
+    ///    heuristics and cannot prove absence of unenumerated V2 refs/external devices).
+    /// 3. Explicit `UserPermanentDeleteScopeWitness` binding exact dead pack IDs,
+    ///    workspace scope, owner ID, and head digest (not a bare `apply: bool`).
+    /// 4. Durable `PackGcJournal` intent persisted in `state.db` before delete.
+    /// 5. Exact versioned-bucket S3 `VersionId` permanent delete qualification
+    ///    (rejecting delete markers and unversioned `if_match` fallback) PLUS
+    ///    post-delete positive absence readback.
     pub(crate) fn prune_packs(
         &self,
         keep: std::time::Duration,
@@ -1693,6 +1709,7 @@ impl P6SessionCatalogAdapter {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PackPruneReport> {
         // Before catalog reservation/projection or any remote write.
+        // S3 physical permanent GC is audited unqualified (see doc above); hold closed.
         if apply{crate::immutable_pack::require_pack_gc_authority(None)?;}
         ensure!(self.store.is_s3(), "packs can only be pruned on S3");
         ensure!(
