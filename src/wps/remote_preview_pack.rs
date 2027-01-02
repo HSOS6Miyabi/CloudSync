@@ -19,6 +19,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Subcommand, ValueEnum};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use protocol_digest::{Digest, Sha1};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,6 +86,7 @@ fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+#[cfg(test)]
 fn sha1_hex(bytes: &[u8]) -> String {
     ::hex::encode(Sha1::digest(bytes))
 }
@@ -452,18 +454,57 @@ fn write_payload(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn digest_payload(file: &File) -> Result<(u64, String, String)> {
+// An original document, generated inode publication and collision readback
+// need only the logical BLAKE3 identity. No protocol SHA1 is constructed.
+fn digest_payload_b3(file: &File) -> Result<(u64, String)> {
     let mut input = payload::Reader::new(file, 0)?;
     let mut buf = vec![0; 128 * 1024];
     let mut blake = blake3::Hasher::new();
-    let mut sha = Sha1::new();
     loop {
         let n = input.read(&mut buf)?;
         if n == 0 { break; }
         blake.update(&buf[..n]);
-        sha.update(&buf[..n]);
     }
-    Ok((input.position(), blake.finalize().to_hex().to_string(), ::hex::encode(sha.finalize())))
+    Ok((input.position(), blake.finalize().to_hex().to_string()))
+}
+
+// The pack builder already qualified its BLAKE3 identity. The typed SDK
+// consumes that exact expected content from its held source, calculating
+// the WPS-required wire SHA1 once at the actual transport boundary.
+fn upload_preview_pack_wire(
+    writer:&WpsClient, group:i64, parent:i64, name:&str, path:&Path, pack:&PackInfo,
+) -> Result<wps365_sdk::ObservedUploadOutcome> {
+    ensure!(!writer.transform_active(),"preview stored wire requires raw client");
+    let stable=Arc::new(cloudsync_transfer_io::source::StableSource::open_caller_path(path)?);
+    ensure!(stable.len()==pack.len,"preview pack extent differs");
+    let held=stable.open_reader()?;
+    let generation=stable.generation_token()?;
+    let verify=||->Result<()>{stable.verify_generation_token(&generation)?;Ok(())};
+    let reopen=stable.clone();
+    let (out,codec)=writer.upload_ordinary_live_source_b3_observed_with_codec(
+        group,parent,name,name,&held,wps365_sdk::client::LogicalUploadIdentity::from_hex(pack.len,&pack.id)?,
+        None,None,false,&verify,Arc::new(move||Ok(reopen.open_reader()?)),false,
+    )?;
+    ensure!(codec=="plain"&&out.stored_size==pack.len&&lower_hex(&out.stored_sha1,40),
+        "WPS preview upload actual stored receipt unavailable; HOLD");
+    Ok(out)
+}
+
+fn preview_wire_reference(
+    group:i64,parent:i64,name:&str,bytes:u64,b3:&str,
+    actual:&wps365_sdk::ObservedUploadOutcome,remote:&WpsFile,
+) -> Result<ObjectRef> {
+    let hint=actual.commit_identity_hint.as_ref().context("WPS preview object commit identity unavailable; HOLD")?;
+    ensure!(lower_hex(b3,64)&&actual.stored_size==bytes&&lower_hex(&actual.stored_sha1,40)
+        &&hint.file_id>0&&hint.version>0&&hint.group_id.is_none_or(|v|v==group)
+        &&hint.parent_id.is_none_or(|v|v==parent)&&hint.name.as_deref().is_none_or(|v|v==name)
+        &&hint.size.is_none_or(|v|v==bytes)&&hint.sha1.as_deref().is_none_or(|v|v.is_empty()||v.eq_ignore_ascii_case(&actual.stored_sha1))
+        &&!remote.deleted&&!remote.is_folder()&&remote.ftype=="file"&&remote.id==hint.file_id&&remote.fver==hint.version
+        &&remote.groupid==group&&remote.parentid==parent&&remote.fname==name
+        &&remote.fsize>=0&&remote.fsize as u64==bytes&&remote.fsha.eq_ignore_ascii_case(&actual.stored_sha1),
+        "WPS preview object actual commit/listing differs; HOLD");
+    Ok(ObjectRef{group,parent,id:remote.id,version:remote.fver,name:name.into(),bytes,
+        blake3:b3.into(),sha1:actual.stored_sha1.clone()})
 }
 
 struct LocalInstanceASource {
@@ -595,7 +636,7 @@ impl PackStore for LocalStagingPackStore {
         ensure!(source_root==root&&dest_dir.parent()==Some(root.as_path()),"preview builder stage is outside its private root");
         let dest=dest_dir.join(format!("pack-{}.pack",p.id));
         let f=stage.file();
-        let (n,hash,_)=digest_payload(f)?;
+        let (n,hash)=digest_payload_b3(f)?;
         ensure!(n==p.len&&hash==p.id,"generated preview pack identity differs");
         #[cfg(windows)]{
             use crate::managed_local_security as sec;
@@ -616,7 +657,7 @@ impl PackStore for LocalStagingPackStore {
             let held=sec::open_regular_read(&dest)?;
             sec::private_file_locked(&held)?;sec::locked_path_matches(&held,&dest)?;
             if moved{ensure!(sec::locked_id(&held)?==id,"preview pack move changed physical identity");}
-            let (n,hash,_)=digest_payload(&held)?;
+            let (n,hash)=digest_payload_b3(&held)?;
             ensure!(n==p.len&&hash==p.id,"immutable preview pack collision");
             src_root.verify()?;dst_root.verify()?;sec::locked_path_matches(&held,&dest)?;
         }
@@ -636,7 +677,7 @@ impl PackStore for LocalStagingPackStore {
             let actual=held.metadata()?;
             ensure!(md.dev()==actual.dev()&&md.ino()==actual.ino(),"preview stage path replaced");
             if linked{let source=f.metadata()?;ensure!(source.dev()==actual.dev()&&source.ino()==actual.ino(),"preview stage inode differs");}
-            let (n,hash,_)=digest_payload(&held)?;
+            let (n,hash)=digest_payload_b3(&held)?;
             ensure!(n==p.len&&hash==p.id,"immutable preview pack collision");
         }
         #[cfg(not(any(windows,unix)))] bail!("preview no-copy stage publication unavailable");
@@ -1169,7 +1210,7 @@ pub fn publish_preview_pack_to_wps(
         let local_file = workspace_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let source = File::open(&local_file)
             .with_context(|| format!("read Instance A local file {}", local_file.display()))?;
-        let (source_len, source_b3, _) = digest_payload(&source)?;
+        let (source_len, source_b3) = digest_payload_b3(&source)?;
         let meta = source.metadata()?;
         let modified_secs = meta
             .modified()
@@ -1269,24 +1310,16 @@ pub fn publish_preview_pack_to_wps(
         "same-directory preview batch must produce 1 multi-entry encrypted pack"
     );
     let (_, (pack_info, staged_pack_path)) = staged_packs.iter().next().unwrap();
-    let (pack_len, pack_b3, pack_sha1) = digest_payload(&File::open(staged_pack_path)?)?;
-    ensure!(
-        pack_len == pack_info.len && pack_b3 == pack_info.id,
-        "staged pack digest mismatch"
-    );
-
     let pack_remote_name = format!("pack-{}.pack", pack_info.id);
+    let manifest_len=sealed_manifest_bytes.len() as u64;
     let manifest_b3 = blake3_hex(&sealed_manifest_bytes);
     let manifest_remote_name = format!("manifest-g{new_gen}-{}.manifest", &manifest_b3[..24]);
 
-    let _ = writer.upload_file_observed_with_stats(
-        group_id,
-        object_folder_id,
-        &pack_remote_name,
-        staged_pack_path,
-        None,
-    )?;
-    writer.upload_bytes(group_id,object_folder_id,&manifest_remote_name,&sealed_manifest_bytes)?;
+    let actual_pack = upload_preview_pack_wire(&writer,group_id,object_folder_id,&pack_remote_name,staged_pack_path,pack_info)?;
+    // Manifest is already generated owned ciphertext. Transfer ownership
+    // directly to the shared SDK and reuse its actual WPS wire receipt.
+    let actual_manifest=writer.upload_owned_raw_bytes_b3_observed(group_id,object_folder_id,&manifest_remote_name,
+        sealed_manifest_bytes,wps365_sdk::client::LogicalUploadIdentity::from_hex(manifest_len,&manifest_b3)?)?;
 
     let (_, _, obj_children) = owner.observe_directory_children_v2(group_id, object_folder_id)?;
     let remote_pack = obj_children
@@ -1298,31 +1331,10 @@ pub fn publish_preview_pack_to_wps(
         .find(|f| !f.deleted && f.fname == manifest_remote_name)
         .context("uploaded preview manifest missing in object_folder")?;
 
-    let pack_ref = ObjectRef {
-        group: group_id,
-        parent: object_folder_id,
-        id: remote_pack.id,
-        version: remote_pack.fver,
-        name: pack_remote_name.clone(),
-        bytes: pack_len,
-        blake3: pack_info.id.clone(),
-        sha1: pack_sha1,
-    };
-    let manifest_ref = ObjectRef {
-        group: group_id,
-        parent: object_folder_id,
-        id: remote_manifest.id,
-        version: remote_manifest.fver,
-        name: manifest_remote_name.clone(),
-        bytes: sealed_manifest_bytes.len() as u64,
-        blake3: manifest_b3.clone(),
-        sha1: sha1_hex(&sealed_manifest_bytes),
-    };
-    ensure!(
-        remote_pack.fsha.eq_ignore_ascii_case(&pack_ref.sha1)
-            && remote_manifest.fsha.eq_ignore_ascii_case(&manifest_ref.sha1),
-        "WPS stored SHA-1 differs from local encrypted preview pack/manifest"
-    );
+    let pack_ref=preview_wire_reference(group_id,object_folder_id,&pack_remote_name,pack_info.len,&pack_info.id,&actual_pack,remote_pack)?;
+    writer.verify_and_settle_positive_block_receipt(group_id,object_folder_id,&pack_remote_name,
+        pack_ref.bytes,&pack_ref.sha1,pack_ref.id,pack_ref.version)?;
+    let manifest_ref=preview_wire_reference(group_id,object_folder_id,&manifest_remote_name,manifest_len,&manifest_b3,&actual_manifest,remote_manifest)?;
 
     let mut op_nonce = [0u8; 16];
     getrandom::fill(&mut op_nonce).map_err(|_| anyhow!("OS CSPRNG unavailable"))?;
@@ -3125,8 +3137,7 @@ mod tests {
         let observed=File::open(&dest)?;
         #[cfg(windows)] {assert_eq!(crate::managed_local_security::locked_id(&observed)?,identity);assert!(!old.exists());}
         #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let m=observed.metadata()?;assert_eq!((m.dev(),m.ino()),identity);}
-        assert_eq!(digest_payload(&observed)?.0,expected.len);
-        assert_eq!(digest_payload(&observed)?.1,expected.id);
+        assert_eq!(digest_payload_b3(&observed)?,(expected.len,expected.id.clone()));
         drop(observed);drop(stage);
         assert!(!old.exists());assert!(dest.exists());
         assert_eq!(fs::read_dir(root.join("store"))?.count(),1);
@@ -3134,6 +3145,46 @@ mod tests {
         let other=root.join("store").join(format!("pack-{}.pack",blake3_hex(b"other")));fs::write(&other,b"x")?;
         drop(store);
         assert!(!dest.exists()&&other.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_local_logical_digest_is_distinct_from_required_stored_wire_sha1() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let path=tmp.path().join("owned-payload");
+        let data=b"synthetic preview source actual bytes";
+        fs::write(&path,data)?;
+        let file=File::open(&path)?;
+        let logical=digest_payload_b3(&file)?;
+        assert_eq!(logical,(data.len() as u64,blake3_hex(data)));
+        assert_eq!(fs::read_dir(tmp.path())?.count(),1);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_wire_reference_requires_actual_positive_commit_and_exact_listing() -> Result<()> {
+        let data=b"synthetic already encoded preview wire";
+        let sha1=sha1_hex(data);
+        let class=PackClass{domain:Domain::Preview,binding_id:blake3_hex(b"binding"),parent_id:blake3_hex(b"parent"),directory_id:None,
+            policy_revision:1,key_version:Some(1),encrypted:true,temperature:1};
+        let pack=PackInfo{domain:Domain::Preview,class,id:blake3_hex(data),len:data.len() as u64,payload_len:data.len() as u64};
+        let name=format!("pack-{}.pack",pack.id);
+        let mut remote=WpsFile{id:17,groupid:7,parentid:8,fname:name.clone(),fsize:pack.len as i64,ftype:"file".into(),fver:2,fsha:sha1.clone(),..WpsFile::default()};
+        let hint=wps365_sdk::CommitIdentityHint{file_id:17,version:2,group_id:Some(7),parent_id:Some(8),name:Some(name.clone()),size:Some(pack.len),sha1:Some(sha1.clone())};
+        let mut outcome=wps365_sdk::ObservedUploadOutcome{file:None,commit_identity_hint:Some(hint.clone()),stored_size:pack.len,stored_sha1:sha1.clone()};
+        let reference=preview_wire_reference(7,8,&name,pack.len,&pack.id,&outcome,&remote)?;
+        assert_eq!(reference.blake3,pack.id);assert_eq!(reference.sha1,sha1);
+        remote.id+=1;
+        assert!(preview_wire_reference(7,8,&name,pack.len,&pack.id,&outcome,&remote).is_err());
+        remote.id-=1;
+        remote.fsha="e".repeat(40);
+        assert!(preview_wire_reference(7,8,&name,pack.len,&pack.id,&outcome,&remote).is_err());
+        remote.fsha=sha1;
+        outcome.commit_identity_hint=None;
+        assert!(preview_wire_reference(7,8,&name,pack.len,&pack.id,&outcome,&remote).is_err());
+        outcome.commit_identity_hint=Some(hint);
+        outcome.stored_size+=1;
+        assert!(preview_wire_reference(7,8,&name,pack.len,&pack.id,&outcome,&remote).is_err());
         Ok(())
     }
 
