@@ -34,7 +34,13 @@ fn copy_restore_stage_file(w:&Workspace,target:&Path,source:&mut impl std::io::R
     }
     #[cfg(not(windows))]
     let _=(w,allow_optional_delete);
-    let mut file=OpenOptions::new().create_new(true).write(true).open(target)?;
+    let mut opts=OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC);
+    }
+    let mut file=opts.open(target)?;
     copy_restore_stage(source,&mut file,e)?;file.sync_all()?;Ok(())
 }
 
@@ -113,6 +119,10 @@ impl SharedIndexLease{
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
             options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|0x00100000);
+        }
+        #[cfg(unix)]{
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC);
         }
         let named=fs::symlink_metadata(path)?;
         ensure!(named.is_file()&&!named.file_type().is_symlink(),"shared index requires existing ordinary file");
@@ -1943,9 +1953,9 @@ impl Server{
             let path=self.upload_path(&m.id)?;
             let held=ScopedUploadStage::open(&self.w,&path,true,false)?;
             meta.owner.as_ref().context("upload stage binding missing")?.verify(&held.file)?;
+            held.file.sync_all()?;
             held.verify(&self.w)?;drop(held);
             verify_manifest(&path,&u.manifest)?;
-            OpenOptions::new().write(true).open(&path)?.sync_all()?;
             crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
             self.prepare_independent_upload_publish(&u)?
         }else{String::new()};

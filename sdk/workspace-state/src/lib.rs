@@ -408,7 +408,13 @@ fn create_first_scoped(dir: &Path,path:&Path,scope:Option<&LocalExcludedScope<'_
         let mut leaf=candidate.as_os_str().to_os_string();leaf.push(suffix);
         ensure!(!present(Path::new(&leaf))?,"first state DB has surviving private sidecar; HOLD");
     }
-    fs::OpenOptions::new().read(true).write(true).open(&candidate)?.sync_all()?;
+    let mut sync_opts=fs::OpenOptions::new();
+    sync_opts.read(true).write(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::OpenOptionsExt;
+        sync_opts.custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC);
+    }
+    sync_opts.open(&candidate)?.sync_all()?;
     ensure!(checked_open_scoped(&candidate,false,private_scope.as_ref())?.1==initial_id,"first state DB publication identity changed");
     match publish_new(candidate,path,&initial_id,private_scope.as_ref()){
         Ok(())=>ensure!(checked_main_header(path,scope)?==initial_id,
@@ -474,7 +480,35 @@ fn publish_new(mut candidate:tempfile::TempPath,path:&Path,expected_id:&str,scop
     }
     Ok(())
 }
-#[cfg(not(windows))]
+#[cfg(any(target_os="linux",target_os="macos"))]
+fn publish_new(mut candidate:tempfile::TempPath,path:&Path,expected_id:&str,scope:Option<&LocalExcludedScope<'_>>)->Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    // Atomic single-link no-clobber rename avoids persist_noclobber's transient
+    // link()+unlink() window (st_nlink == 2) that would permanently HOLD state.db
+    // on a crash between link and unlink.
+    candidate.disable_cleanup(true);
+    ensure!(live_identity(&candidate,scope)?==expected_id,"state publication candidate changed");
+    let src=std::ffi::CString::new(candidate.as_os_str().as_bytes())?;
+    let dst=std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    #[cfg(target_os="linux")]
+    let rc=unsafe{libc::syscall(libc::SYS_renameat2,libc::AT_FDCWD,src.as_ptr(),libc::AT_FDCWD,dst.as_ptr(),libc::RENAME_NOREPLACE)};
+    #[cfg(target_os="macos")]
+    let rc={
+        extern "C"{fn renamex_np(a:*const libc::c_char,b:*const libc::c_char,flags:libc::c_uint)->libc::c_int;}
+        unsafe{renamex_np(src.as_ptr(),dst.as_ptr(),0x00000004)}
+    };
+    if rc!=0 {
+        let error=std::io::Error::last_os_error();
+        if error.kind()==std::io::ErrorKind::AlreadyExists
+            && live_identity(&candidate,scope).is_ok_and(|id|id==expected_id)
+        {
+            let _=fs::remove_file(&candidate);
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+#[cfg(all(not(windows),not(any(target_os="linux",target_os="macos"))))]
 fn publish_new(mut candidate:tempfile::TempPath,path:&Path,_expected_id:&str,_scope:Option<&LocalExcludedScope<'_>>)->Result<()> {
     candidate.persist_noclobber(path)?;Ok(())
 }

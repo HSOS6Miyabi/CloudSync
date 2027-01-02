@@ -247,11 +247,28 @@ fn internal_marker(state:&Path,allow_create:bool)->Result<()>{
                 ensure!(attrs&(0x1000|0x40000|0x400000)==0,"invalid internal index owner marker offline");
                 ensure!(attrs&0x400==0||(crate::cloud_native::path_is_work_or_child(&marker)&&crate::cloud_native::is_local_excluded_path(&marker)),"invalid internal index owner marker reparse point");
             }
-            ensure!(fs::read(&marker)?==INTERNAL_MARKER_CONTENT,"invalid internal index owner marker");
+            #[cfg(unix)]
+            let bytes={
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(&marker)?;
+                ensure!(f.metadata()?.is_file(),"invalid internal index owner marker");
+                let mut buf=Vec::with_capacity(INTERNAL_MARKER_CONTENT.len());
+                f.take(INTERNAL_MARKER_CONTENT.len() as u64 + 1).read_to_end(&mut buf)?;
+                buf
+            };
+            #[cfg(not(unix))]
+            let bytes=fs::read(&marker)?;
+            ensure!(bytes==INTERNAL_MARKER_CONTENT,"invalid internal index owner marker");
         },
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
             ensure!(allow_create&&fs::read_dir(state)?.next().is_none(),"refusing to claim an existing unowned internal index directory");
-            let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
+            let mut opts=fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]{
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC);
+            }
+            let mut f=opts.open(&marker)?;
             f.write_all(INTERNAL_MARKER_CONTENT)?;
             f.sync_all()?;
             sync_dir(state)?;
@@ -503,7 +520,13 @@ impl Workspace {
         ensure!(!identity.is_empty()&&!work_identity.is_empty(),"cannot determine workspace identity");
         fn lock(p:&Path,fresh:bool)->Result<ExclusiveLock>{
             if let Ok(m)=fs::symlink_metadata(p){ensure!(!fresh&&m.is_file()&&!m.file_type().is_symlink(),"invalid/family-existing workspace lock");}
-            let f=fs::OpenOptions::new().create(!fresh).create_new(fresh).truncate(false).read(true).write(true).open(p)?;
+            let mut opts=fs::OpenOptions::new();
+            opts.create(!fresh).create_new(fresh).truncate(false).read(true).write(true);
+            #[cfg(unix)]{
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC);
+            }
+            let f=opts.open(p)?;
             ExclusiveLock::try_new(f).with_context(||format!("workspace or index already in use: {}",p.display()))
         }
         let locks=if shared{None}else{Some(std::sync::Arc::new((lock(&work.join("instance.lock"),fresh_family)?,lock(&state.join("instance.lock"),fresh_family)?)))};
@@ -4052,7 +4075,12 @@ pub mod unix_native_retirement {
                     parents.work.sync_all()?;
                 }
                 (None, Some(q)) => {
+                    // A visible quarantined inode is not proof that both
+                    // directory fsyncs finished before a crash; repeat them.
                     verify_witness(&q, &intent.old, false)?;
+                    q.sync_all()?;
+                    parents.dest()?.sync_all()?;
+                    parents.work.sync_all()?;
                 }
                 _ => bail!(
                     "Unix retirement OldMoveArmed state ambiguous or foreign; preserve all files"
@@ -4114,7 +4142,12 @@ pub mod unix_native_retirement {
                         parents.dest()?.sync_all()?;
                     }
                     (None, Some(t)) => {
+                        // Repeat file and both parent directory fsyncs on crash
+                        // recovery before advancing past NewMoveArmed.
                         verify_witness(&t, new_w, false)?;
+                        t.sync_all()?;
+                        parents.work.sync_all()?;
+                        parents.dest()?.sync_all()?;
                     }
                     _ => bail!(
                         "Unix replacement NewMoveArmed state ambiguous or foreign target; preserve all files"
@@ -4192,9 +4225,9 @@ pub mod unix_native_retirement {
                         verify_witness(&h, &intent.old, true)?;
                         if h.metadata()?.mode() & 0o077 != 0 {
                             h.set_permissions(Permissions::from_mode(0o600))?;
-                            h.sync_all()?;
-                            parents.work.sync_all()?;
                         }
+                        h.sync_all()?;
+                        parents.work.sync_all()?;
                     }
                     _ => bail!(
                         "Unix retirement ArchiveArmed state ambiguous or foreign history; preserve all files"
