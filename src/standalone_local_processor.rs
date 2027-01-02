@@ -5,11 +5,71 @@
 use super::{FamilyOwnerBinding,FreshProcessorEnrollment,VerifiedProcessorFamily,enroll_created_owner,load_bound_owner};
 use crate::{managed_local_security as security,processor_family::ProcessorFamily,remote_store::Config};
 use anyhow::{ensure,Context,Result};
-use std::{fs::{self,File},path::{Path,PathBuf}};
-use std::os::windows::fs::MetadataExt;
+use std::{fs::{self,File},io::{Read,Write},path::{Path,PathBuf}};
+use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
 
 const LOCK:&str="standalone-processor.lock";
 const ROLE:&str="windows-local-vfs-v1";
+// Reuse the actual Direct remote owner arbitration namespace. Its existing
+// exact owner-match check rejects this distinct role marker; an existing
+// Direct owner is never adopted by an auxiliary standalone writer.
+const CONTROL:&str=".cloudsync-direct";
+const MARKER:&str="owner.json";
+const MODULE:&str="standalone_root_owner";
+#[derive(Debug,Clone,PartialEq,Eq)]
+struct RootMarkerReceipt{native:String,parent_full:String,acl:String,digest:String}
+impl RootMarkerReceipt{
+ fn capture(file:&File,path:&Path,parent_full:String,expected:&[u8])->Result<Self>{
+  security::private_file_locked(file)?;security::locked_path_matches(file,path)?;
+  Ok(Self{native:crate::remote_store::direct_local_file_id(file)?,parent_full,acl:security::acl_fingerprint_handle(file)?,digest:blake3::hash(expected).to_hex().to_string()})
+ }
+}
+fn marker_bytes(binding:&FamilyOwnerBinding)->Result<Vec<u8>>{
+ Ok(serde_json::to_vec(&serde_json::json!({"version":2,"role":"standalone-local-processor","binding":binding.digest()?}))?)
+}
+fn capture_marker(destination:&Destination,binding:&FamilyOwnerBinding)->Result<(File,RootMarkerReceipt)>{
+ use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+ let control=destination.root.join(CONTROL);let held=directory_chain(&control)?;
+ let parent_id=full(&control,&held)?;
+ ensure!(security::private_dir_identity(&control)?==crate::model::ordinary_handle_identity(held.last().context("standalone control parent absent")?,true)?,"standalone control directory is not the held private owner");
+ let path=control.join(MARKER);
+ // Hold the existing immutable owner metadata itself, not a general writer
+ // lock in the exported tree. Reads remain permitted. Never modify its ACL.
+ let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+ let expected=marker_bytes(binding)?;
+ let receipt=RootMarkerReceipt::capture(&file,&path,parent_id,&expected)?;
+ let mut bytes=Vec::new();(&file).take(expected.len()as u64+1).read_to_end(&mut bytes)?;
+ ensure!(bytes==expected,"standalone root marker differs; never adopt another role or owner");
+ Ok((file,receipt))
+}
+fn create_marker(destination:&Destination,binding:&FamilyOwnerBinding)->Result<(File,RootMarkerReceipt)>{
+ let held=directory_chain(&destination.root)?;
+ ensure!(full(&destination.root,&held)?==destination.root_full,"standalone actual storage root changed");
+ let control=destination.root.join(CONTROL);
+ ensure!(fs::symlink_metadata(&control).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"existing Direct/standalone root control evidence; no adoption");
+ security::create_private(&control)?;
+ let local=directory_chain(&control)?;let parent_full=full(&control,&local)?;
+ let path=control.join(MARKER);
+ let file=security::create_private_final_stage_io(&path)?;
+ let expected=marker_bytes(binding)?;
+ let receipt=RootMarkerReceipt::capture(&file,&path,parent_full,&expected)?;
+ file.writer().write_all(&expected)?;cloudsync_transfer_io::file::sync(&file)?;
+ drop(file);drop(local);drop(held);
+ let (file,actual)=capture_marker(destination,binding)?;
+ ensure!(actual==receipt,"standalone root marker native receipt changed after creation");Ok((file,actual))
+}
+fn record_marker(conn:&mut rusqlite::Connection,receipt:&RootMarkerReceipt)->Result<()>{
+ cloudsync_workspace_state::ensure_schema(conn,MODULE,1,|tx|{
+  tx.execute_batch("CREATE TABLE standalone_root_owner(id INTEGER PRIMARY KEY CHECK(id=1),native TEXT NOT NULL,parent_full TEXT NOT NULL,acl TEXT NOT NULL,digest TEXT NOT NULL);")?;
+  tx.execute("INSERT INTO standalone_root_owner VALUES(1,?1,?2,?3,?4)",rusqlite::params![receipt.native,receipt.parent_full,receipt.acl,receipt.digest])?;Ok(())
+ })
+}
+fn verify_marker(conn:&rusqlite::Connection,actual:&RootMarkerReceipt)->Result<()>{
+ let version:i64=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).context("standalone root owner receipt missing; preserve marker and state")?;
+ ensure!(version==1,"standalone root owner receipt schema unknown");
+ let stored=conn.query_row("SELECT native,parent_full,acl,digest FROM standalone_root_owner WHERE id=1",[],|r|Ok(RootMarkerReceipt{native:r.get(0)?,parent_full:r.get(1)?,acl:r.get(2)?,digest:r.get(3)?}))?;
+ ensure!(stored==*actual,"standalone root owner marker native receipt differs");Ok(())
+}
 
 /// Existing physical directory chain, never canonicalize through an unproved
 /// original ancestor. The caller releases these short leases before DB I/O.
@@ -70,13 +130,14 @@ impl Destination{
 /// lock. It cannot impersonate a registered workspace token or authorize use
 /// of arbitrary paths or a different exported namespace.
 pub(crate) struct StandaloneLocalProcessorOwner{
- state:PathBuf,destination:Destination,verified:VerifiedProcessorFamily,lock:File,
+ state:PathBuf,destination:Destination,verified:VerifiedProcessorFamily,lock:File,_root_marker:File,marker_receipt:RootMarkerReceipt,
 }
 impl StandaloneLocalProcessorOwner{
  /// Explicit fresh enrollment. The requested state directory must genuinely
  /// not exist; never adopt a prior cache, registered state or partial attempt.
  pub(crate) fn enroll_vfs(config:&Config,prefix:&str,state:&Path)->Result<Self>{
   let destination=Destination::inspect(config,prefix)?;
+  ensure!(fs::symlink_metadata(destination.root.join(CONTROL)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"existing Direct/standalone root owner; no second enrollment");
   ensure!(state.is_absolute(),"explicit standalone state path required");
   let parent=state.parent().context("standalone state parent absent")?;
   let held=directory_chain(parent)?;
@@ -90,8 +151,13 @@ impl StandaloneLocalProcessorOwner{
   let binding=destination.binding(&exact,&state_held,&lock)?;
   drop(state_held);drop(held);
   let fresh=FreshProcessorEnrollment::from_fresh_owner(binding,ProcessorFamily::CloudSync,None)?;
-  let mut conn=cloudsync_workspace_state::open(&exact)?;let verified=enroll_created_owner(&mut conn,&fresh)?;drop(conn);
-  let owner=Self{state:exact,destination,verified,lock};
+  let mut conn=cloudsync_workspace_state::open(&exact)?;let verified=enroll_created_owner(&mut conn,&fresh)?;
+  // State family row and root marker are both required. An interrupted
+  // enrollment retains incomplete owner evidence and is never inferred fresh.
+  // Only this explicit enrollment may create the existing Direct owner leaf.
+  let (marker,marker_receipt)=create_marker(&destination,&verified.binding)?;
+  record_marker(&mut conn,&marker_receipt)?;drop(conn);
+  let owner=Self{state:exact,destination,verified,lock,_root_marker:marker,marker_receipt};
   owner.verify_current(config,prefix)?;Ok(owner)
  }
  /// Existing owner only. Opening the state directory or lock cannot create a
@@ -103,8 +169,11 @@ impl StandaloneLocalProcessorOwner{
   ensure!(security::private_dir_identity(&state)?==state_id,"standalone state not the held private directory");
   let lock=security::existing_exclusive_lock(&state.join(LOCK))?;
   let binding=destination.binding(&state,&held,&lock)?;drop(held);
-  let (_,verified)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|load_bound_owner(tx,&binding,ProcessorFamily::CloudSync,None))?;
-  let owner=Self{state,destination,verified,lock};owner.verify_native(config,prefix)?;Ok(owner)
+  let (marker,marker_receipt)=capture_marker(&destination,&binding)?;
+  let (_,verified)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+   let verified=load_bound_owner(tx,&binding,ProcessorFamily::CloudSync,None)?;verify_marker(tx,&marker_receipt)?;Ok(verified)
+  })?;
+  let owner=Self{state,destination,verified,lock,_root_marker:marker,marker_receipt};owner.verify_native(config,prefix)?;Ok(owner)
  }
  fn verify_native(&self,config:&Config,prefix:&str)->Result<()>{
   self.verified.cloudsync()?;
@@ -116,7 +185,9 @@ impl StandaloneLocalProcessorOwner{
  }
  pub(crate) fn verify_current(&self,config:&Config,prefix:&str)->Result<()>{
   self.verify_native(config,prefix)?;
-  cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&self.state,None,|tx,_|load_bound_owner(tx,&self.verified.binding,ProcessorFamily::CloudSync,None))?;
+  cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&self.state,None,|tx,_|{
+   let v=load_bound_owner(tx,&self.verified.binding,ProcessorFamily::CloudSync,None)?;verify_marker(tx,&self.marker_receipt)?;Ok(v)
+  })?;
   self.verify_native(config,prefix)
  }
  pub(crate) fn root(&self)->&Path{&self.destination.root}
@@ -142,6 +213,8 @@ mod tests{
   assert!(StandaloneLocalProcessorOwner::open_vfs(&cfg,"files",&state).is_err());assert!(!state.exists());
   let owner=StandaloneLocalProcessorOwner::enroll_vfs(&cfg,"files",&state)?;
   let scope=owner.ingress_scope()?;assert_eq!(owner.root(),root.as_path());assert_eq!(owner.prefix(),"files");
+  let second=base.join("second-state");assert!(StandaloneLocalProcessorOwner::enroll_vfs(&cfg,"files",&second).is_err());assert!(!second.exists());
+  let marker_path=root.join(CONTROL).join(MARKER);assert!(marker_path.exists());
   assert!(StandaloneLocalProcessorOwner::open_vfs(&cfg,"files",&state).is_err());drop(owner);
   assert!(StandaloneLocalProcessorOwner::enroll_vfs(&cfg,"files",&state).is_err());
   assert!(StandaloneLocalProcessorOwner::open_vfs(&cfg,"other",&state).is_err());
@@ -154,6 +227,13 @@ mod tests{
   assert!(StandaloneLocalProcessorOwner::enroll_vfs(&cfg,"files",&unknown).is_err());
   assert_eq!(fs::read_dir(&unknown)?.count(),0);assert_eq!(fs::read_dir(root.join("files"))?.count(),0);
   assert!(StandaloneLocalProcessorOwner::enroll_vfs(&cfg,"files",&root.join("state")).is_err());
-  assert!(!root.join("state").exists());Ok(())
+  assert!(!root.join("state").exists());
+  // Same marker bytes under a new native ID are not the historical receipt,
+  // even on the actual original scope. Preserve both bytes and state.
+  let bytes=fs::read(&marker_path)?;fs::remove_file(&marker_path)?;
+  let file=security::create_private_final_stage_io(&marker_path)?;
+  file.writer().write_all(&bytes)?;cloudsync_transfer_io::file::sync(&file)?;drop(file);
+  assert!(StandaloneLocalProcessorOwner::open_vfs(&cfg,"files",&state).is_err());assert_eq!(fs::read(&marker_path)?,bytes);
+  Ok(())
  }
 }
