@@ -2419,15 +2419,23 @@ mod windows_cloud {
     #[test]
     fn wps_program_turns_on_demand_on_again_after_a_detach() {
         require_cloud_files();
+        turns_on_demand_on_again(tempfile::tempdir().unwrap(), true);
+        // Windows registers no folder below AppData with Explorer. Files
+        // On-Demand works there without it, the first time and every time.
+        let local = std::env::var_os("LOCALAPPDATA").unwrap();
+        turns_on_demand_on_again(tempfile::Builder::new().prefix("cloudsync-test-").tempdir_in(local).unwrap(), false);
+    }
+
+    fn turns_on_demand_on_again(temp: tempfile::TempDir, explorer: bool) {
         let mock = MockWps::start();
         mock.add_file(0, "online.txt", b"kept by the detach");
-        let temp = tempfile::tempdir().unwrap();
         let (root, state) = new_root(&temp, "again");
         let _cleanup = Cleanup { root: root.clone() };
         let storage = temp.path().join("wps-config.json");
         fs::write(&storage, serde_json::to_vec(&config(&mock, true)).unwrap()).unwrap();
         let app = temp.path().join("app");
         first_pass(&app, "again", &root, &state, &storage);
+        assert_eq!(cloudsync::cloud::explorer_registered(&root).unwrap(), explorer);
         let run = |command: &str, extra: &[&str]| cli(&app, "again", false).arg(command).arg("--root").arg(&root)
             .arg("--state").arg(&state).arg("--storage").arg(&storage).args(extra).output().unwrap();
         let succeeds = |command: &str, extra: &[&str]| {
@@ -2453,6 +2461,7 @@ mod windows_cloud {
         assert!(!cloudsync::cloud::owned_root(&root).unwrap() && !cloudsync::cloud::is_placeholder(&file));
 
         succeeds("wps", &["--once", "--transition-cloud-mode"]);
+        assert_eq!(cloudsync::cloud::explorer_registered(&root).unwrap(), explorer);
         assert!(cloudsync::cloud::owned_root(&root).unwrap() && cloudsync::cloud::is_placeholder(&file));
         succeeds("wps", &["--once"]);
         assert_eq!(fs::read(&file).unwrap(), b"kept by the detach");

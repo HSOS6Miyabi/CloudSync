@@ -241,7 +241,7 @@ impl PendingRuntimeModeTransition<'_,'_>{
                 self.verified.verify_registration_physical(workspace)?;
                 if self.cloud{
                     let r=crate::cloud::shell_query_sync_root(&workspace.root)?;
-                    ensure!(r.cf_owned&&r.by_id_found&&r.by_folder_found&&crate::cloud::owned_root(&workspace.root)?,
+                    ensure!(r.attached()&&crate::cloud::owned_root(&workspace.root)?,
                         "runtime cloud attachment not positively verified");
                 }else{
                     crate::cloud::ensure_retirement_unregistered_root(&workspace.root)?;

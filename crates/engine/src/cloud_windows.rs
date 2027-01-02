@@ -222,6 +222,33 @@ pub struct SyncRootQueryReport{
     #[serde(default)]
     pub sample_child_provider_state:Option<u32>,
 }
+impl SyncRootQueryReport{
+    /// What a successful connection leaves: our Cloud Filter root, known to
+    /// Explorer completely or not at all. Windows refuses Explorer some
+    /// places, such as AppData, and the first connection accepts that.
+    /// Anything in between, or a registry that cannot be read, is no proof.
+    pub(crate) fn attached(&self)->bool{
+        self.cf_owned&&(self.by_id_found&&self.by_folder_found
+            ||self.registry_hr==0&&!self.registry_present&&!self.by_id_found&&!self.by_folder_found)
+    }
+}
+#[cfg(test)]
+#[test]
+fn only_a_complete_or_absent_explorer_registration_counts_as_attached(){
+    let report=|cf_owned,registry_present,registry_hr,by_id_found,by_folder_found|
+        serde_json::from_value::<SyncRootQueryReport>(serde_json::json!({
+            "expected_id":"","registry_present":registry_present,"registry_hr":registry_hr,
+            "cf_owned":cf_owned,"cf_owned_hr":0,"cf_definitely_absent":false,
+            "by_id_found":by_id_found,"by_id_hr":0,"by_id_id":"","by_id_path":"","by_id_display_name":"",
+            "by_id_icon_resource":"","by_id_version":"","by_id_property_ids":[],
+            "by_folder_found":by_folder_found,"by_folder_hr":0,"by_folder_id":"","by_folder_path":"","by_folder_property_ids":[],
+        })).unwrap().attached();
+    assert!(report(true,true,0,true,true)&&report(true,false,0,false,false));
+    for (registry,error,id,folder) in [(true,0,false,false),(true,0,true,false),(false,0,false,true),(false,5,false,false)]{
+        assert!(!report(true,registry,error,id,folder),"{registry} {error} {id} {folder}");
+    }
+    assert!(!report(false,true,0,true,true)&&!report(false,false,0,false,false),"without our Cloud Filter root");
+}
 pub fn shell_notification_stats(reset:bool)->Result<(u64,u64)>{
     let (mut items,mut dirs)=(0u64,0u64);
     hr(unsafe{cs_shell_notification_stats(&mut items,&mut dirs,i32::from(reset))})?;

@@ -3653,8 +3653,8 @@ impl WpsSync {
         #[cfg(windows)]
         if let Some(transition)=mode_transition{
             // No promotion of an unavailable-provider fallback. The shared
-            // commit independently checks exact same owner/current CF+Explorer
-            // identity or a genuinely plain tree after unregister.
+            // commit independently checks the exact same owner and either the
+            // current Cloud Filter root or a genuinely plain tree.
             ensure!(!options.cloud_files||provider.is_some(),"requested Cloud Files transition unavailable; prior registration retained");
             transition.commit(&w,&processor_family,config)?;
         }
