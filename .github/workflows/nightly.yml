@@ -45,6 +45,18 @@ jobs:
         env:
           CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
+  # The workspace leaves rustic_core out, so no other job runs its tests. Without a
+  # lockfile of its own it gets the versions that CloudSync ships.
+  vendored:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the vendored rustic_core
+        run: |
+          cp Cargo.lock crates/vendor/rustic_core/
+          cargo test --lib --manifest-path crates/vendor/rustic_core/Cargo.toml --target-dir target
   # Every push runs these two fixtures in the dev profile, in the core job.
   retirement-release:
     strategy:

@@ -28,7 +28,7 @@ try {
   put('Cargo.toml', manifest('cloudsync') + `
 [workspace]
 members=["sdk/rust","sdk/transfer-io","sdk/protocol-digest"]
-exclude=["sdk/vendor/sample"]
+exclude=["sdk/vendor/sample", "crates/vendor/cc"]
 [features]
 webdav-http3=[]
 [profile.release-fast]
@@ -40,9 +40,14 @@ wps365-sdk={path="sdk/rust"}
 cloudsync-transfer-io={path="sdk/transfer-io"}
 protocol-digest={path="sdk/protocol-digest"}
 sample={path="sdk/vendor/sample"}
+[patch.crates-io]
+cc={path="crates/vendor/cc"}
 `);
   put('sdk/vendor/sample/Cargo.toml', manifest('sample'));
   put('sdk/vendor/sample/src/lib.rs', '');
+  // A patched registry crate, in a folder next to workspace members.
+  put('crates/vendor/cc/Cargo.toml', manifest('cc').replace('0.1.0', '1.99.0'));
+  put('crates/vendor/cc/src/lib.rs', '');
   put('sdk/transfer-io/Cargo.toml', manifest('cloudsync-transfer-io'));
   put('sdk/transfer-io/src/lib.rs', '');
   put('sdk/protocol-digest/Cargo.toml', manifest('protocol-digest'));
@@ -62,7 +67,7 @@ sample={path="sdk/vendor/sample"}
     const deps = actual.filter(x => x.package_id.startsWith('registry+'));
     assert(deps.some(x => x.target.name === 'itoa'));
     assert(deps.every(x => x.fresh));
-    assert(actual.some(x => x.target.name === 'sample' && x.fresh));
+    for (const name of ['sample', 'cc']) assert(actual.some(x => x.target.name === name && x.fresh), name);
     assert(actual.some(x => x.target.name === 'wps365_sdk' && !x.fresh));
   }
   run(process.execPath, 'scripts/prewarm-deps.mjs', '--offline', '--json', '--tests', '--features=');
