@@ -343,7 +343,7 @@ impl ReferenceManifest{
         desired:super::Format,encrypted:bool,key_version:Option<u32>,level:u32,target:usize,plain:&[u8],codec:&impl super::RecordCodec
     )->Result<PreparedReferenceReplacement>{
         self.validate()?;
-        ensure!(expected_generation==self.catalog().generation()&&policy_revision>0&&opaque_exact(expected_new_b3)&&expected_new_b3!=prior_b3&&!plain.is_empty()&&plain.len()<=super::MAX_RECORD&&super::PackBuilder::supports_target(Domain::Data,target),
+        ensure!(expected_generation==self.catalog().generation()&&opaque_exact(expected_new_b3)&&expected_new_b3!=prior_b3&&!plain.is_empty()&&plain.len()<=super::MAX_RECORD&&super::PackBuilder::supports_target(Domain::Data,target),
             "reference singleton replacement plan extent/revision/changed source differs");
         let(prior,_)=self.catalog().select(logical_id,prior_revision,&self.manifest.packs)?;
         ensure!(prior.class==ReferenceClass::Live&&prior.relative==relative&&prior.member.identity.plain_digest==prior_b3,
