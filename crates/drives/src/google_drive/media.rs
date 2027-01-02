@@ -239,8 +239,10 @@ pub(super) fn snapshot(
     // Link projections are newly generated content, not a file snapshot.
     if let Some((_, bytes, entry)) = cloudsync_base::links::read_symlink_strm_for_rel(&w.root, path)? {
         ensure!(bytes.len() <= 64 * 1024, "generated link projection exceeds 64 KiB");
-        let hashes = write_projected_link(&bytes, entry, expected, io::sink())?;
-        return Ok((super::writes::UploadSource::from_projection(bytes::Bytes::from(bytes)), Some(hashes)));
+        ensure!(expected.valid()&&entry.same(expected),"local Google Drive symlink projection changed");
+        // The bytes are an immutable bounded projection. The actual shared
+        // upload receipt checks selected MD5, without redundant prehashes.
+        return Ok((super::writes::UploadSource::from_projection(bytes::Bytes::from(bytes)), None));
     }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
@@ -252,7 +254,7 @@ pub(super) fn snapshot(
         && !expected.file_key.is_empty() && held.legacy_file_key() == expected.file_key,
         "Google Drive source identity changed");
     // No second scan/hash. The transport's exact committing bytes establish
-    // the expected BLAKE3 and native SHA256/MD5 in the same pass.
+    // the expected BLAKE3 and selected native MD5 in the same pass.
     held.verify_unchanged()?;
     Ok((super::writes::UploadSource::from_stable(held, expected.hash.clone()), None))
 }
@@ -282,8 +284,7 @@ pub(super) fn encode_snapshot(
     ensure!(bytes.len() as u64 == plain_size, "generated projection size changed");
     let Some((encoded, codec)) = transforms.encode_generated_for_path(path, bytes)? else { return Ok(None); };
     let wire_size = encoded.len() as u64;
-    let wire_hashes = transfer(&encoded[..], io::sink(), wire_size)?;
-    Ok(Some((super::writes::UploadSource::from_projection(bytes::Bytes::from(encoded)), wire_size, Some(wire_hashes), codec)))
+    Ok(Some((super::writes::UploadSource::from_projection(bytes::Bytes::from(encoded)), wire_size, None, codec)))
 }
 
 /// Actual logical output digest and extent. The provider's stored digests
@@ -613,7 +614,9 @@ mod tests {
         let w = Workspace::open(&root, &dir.path().join("state"))?;
         let entry = w.inspect(name, None, true)?;
         let (stage, hashes) = snapshot(&w, name, &entry)?;
-        assert!(hashes.unwrap().entry.same(&entry));
+        assert!(hashes.is_none(),"generated upload uses actual selected receipt");
+        assert_eq!(stage.projection().unwrap().len() as u64,entry.size);
+        assert_eq!(blake3::hash(stage.projection().unwrap()).to_hex().as_str(),entry.hash.as_str());
         assert_eq!(stage.projection().unwrap(), format!("{}\n", target.display()).as_bytes());
         Ok(())
     }

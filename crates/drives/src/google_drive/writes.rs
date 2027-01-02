@@ -102,7 +102,6 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[derive(Clone)]
 pub(super) enum NativeSent {
-    Both{sha256:protocol_digest::Sha256,md5:protocol_digest::Md5},
     Sha256(protocol_digest::Sha256),
     Md5(protocol_digest::Md5),
 }
@@ -115,9 +114,9 @@ pub(super) struct StableReceipt {
     deferred: Option<cloudsync_base::upload_source::UploadSourceError>,
 }
 impl NativeSent {
-    // Existing unknown upload receipt contract. Separate from known downloads.
+    // Actual binary-upload contract: Drive publishes MD5; SHA256 is optional.
     #[inline]
-    pub(super) fn new() -> Self { Self::Both{sha256:protocol_digest::Sha256::new(),md5:protocol_digest::Md5::new()} }
+    pub(super) fn new() -> Self { Self::Md5(protocol_digest::Md5::new()) }
     /// The actual version metadata precedes any body read; select one
     /// strongest published checksum, never fallback after selection.
     #[inline]
@@ -129,7 +128,6 @@ impl NativeSent {
     #[inline]
     pub(super) fn update(&mut self,data:&[u8]){
         match self{
-            Self::Both{sha256,md5}=>{sha256.update(data);md5.update(data);}
             Self::Sha256(h)=>h.update(data),
             Self::Md5(h)=>h.update(data),
         }
@@ -137,11 +135,6 @@ impl NativeSent {
     #[inline]
     pub(super) fn verify(self,item:&Item)->Result<()>{
         match self{
-            Self::Both{sha256,md5}=>{
-                ensure!(item.sha256_checksum.is_some()||item.md5_checksum.is_some(),"Google Drive upload returned no content checksum");
-                if let Some(expected)=&item.sha256_checksum{ensure!(hex::encode(sha256.finalize()).eq_ignore_ascii_case(expected),"Google Drive wire SHA256 mismatch");}
-                if let Some(expected)=&item.md5_checksum{ensure!(hex::encode(md5.finalize()).eq_ignore_ascii_case(expected),"Google Drive wire MD5 mismatch");}
-            }
             Self::Sha256(h)=>{
                 let expected=item.sha256_checksum.as_deref().context("Google Drive selected SHA256 missing")?;
                 ensure!(hex::encode(h.finalize()).eq_ignore_ascii_case(expected),"Google Drive wire SHA256 mismatch");
@@ -171,7 +164,7 @@ impl UploadSource {
         Self::Stable(std::sync::Arc::new(source), expected_digest, std::sync::Arc::new(std::sync::Mutex::new(StableReceipt::default())))
     }
     pub(super) fn from_stream(wire: cloudsync_base::storage_transforms::UploadWire, source: Option<std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>>) -> Self {
-        Self::Streaming(std::sync::Arc::new(std::sync::Mutex::new(wire.with_drive_hashes())), source)
+        Self::Streaming(std::sync::Arc::new(std::sync::Mutex::new(wire.with_drive_md5())), source)
     }
     pub(super) fn from_parts(parts: &[bytes::Bytes]) -> Result<Self> {
         Ok(Self::from_stream(cloudsync_base::storage_transforms::UploadWire::from_parts(parts)?, None))
@@ -199,13 +192,18 @@ impl UploadSource {
         result.map_err(|error| self.local_read_failure(error))
     }
     fn verify_wire_receipt(&self, item: &Item) -> Result<()> {
+        if let Self::Projection(bytes)=self{
+            // Generated immutable bounded buffer, not another file read.
+            let expected=item.md5_checksum.as_deref().context("Google Drive selected MD5 missing")?;
+            ensure!(hex::encode(protocol_digest::Md5::digest(bytes)).eq_ignore_ascii_case(expected),"Google Drive wire MD5 mismatch");
+        }
         if let Self::Stable(_, _, receipt) = self {
             receipt.lock().map_err(|_| anyhow::anyhow!("native wire receipt unavailable"))?
                 .native.clone().context("native wire transfer incomplete")?.verify(item)?;
         }
         if let Self::Streaming(wire, _) = self {
             wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?
-                .verify_drive_hashes(item.sha256_checksum.as_deref(), item.md5_checksum.as_deref())?;
+                .verify_drive_md5(item.md5_checksum.as_deref())?;
         }
         Ok(())
     }
@@ -383,8 +381,10 @@ fn held_source_stream_checks_digest_before_last_chunk() -> Result<()> {
         "md5Checksum":hex::encode(protocol_digest::Md5::digest(b"source"))
     }))?;
     source.verify_wire_receipt(&receipt)?;
-    receipt.sha256_checksum = Some("00".repeat(32));
+    receipt.md5_checksum=Some("00".repeat(16));
     assert!(source.verify_wire_receipt(&receipt).is_err());
+    receipt.md5_checksum=None;
+    assert!(source.verify_wire_receipt(&receipt).is_err(),"optional SHA256 cannot replace selected MD5");
     let mut wrong = make(b"change")?.stream_from_zero(6)?;
     assert!(cloudsync_transfer_io::wait(wrong.try_next()).is_err());
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);

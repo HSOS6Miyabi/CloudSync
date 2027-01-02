@@ -51,6 +51,7 @@ struct Drive {
     content: BTreeMap<String, Vec<u8>>,
     generated: u32,
     writes: usize,
+    upload_md5_mode:u8,
     recycle_scope_requests: Option<Vec<(Method,String)>>,
     list_calls: usize,
     change_calls: usize,
@@ -103,9 +104,18 @@ impl Drive {
     }
 
     fn edit(&mut self, id: &str, data: &[u8]) {
+        let mode=self.upload_md5_mode;
         let meta = self.bump(id);
         meta["size"] = json!(data.len().to_string());
         meta["sha256Checksum"] = json!(::hex::encode(Sha256::digest(data)));
+        // Actual binary Drive receipts include the documented MD5; the
+        // optional SHA256 is still reported independently for read fixtures.
+        match mode{
+            1=>{meta.as_object_mut().unwrap().remove("md5Checksum");}
+            2=>{meta["md5Checksum"]=json!("0".repeat(32));}
+            _=>{meta["md5Checksum"]=json!(::hex::encode(protocol_digest::Md5::digest(data)));}
+        }
+        if mode==3{meta["parents"]=json!(["foreign-parent"]);}
         self.content.insert(id.into(), data.to_vec());
     }
 
@@ -1903,6 +1913,23 @@ fn replacing_a_local_folder_does_not_authorize_recursive_deletion() -> Result<()
     Ok(())
 }
 
+#[test]
+fn selected_binary_upload_md5_receipt_and_foreign_scope_no_replay()->Result<()>{
+    for (mode,ok) in [(0,true),(1,false),(2,false),(3,false)]{
+        let f=Fixture::new();
+        f.drive().upload_md5_mode=mode;
+        let id=f.client.generate_id()?;
+        let source=super::writes::UploadSource::from_projection(Bytes::from_static(b"payload"));
+        let result=f.client.upload(&id,ROOT,"selected.bin",None,source,7,None);
+        assert_eq!(result.is_ok(),ok,"mode {mode}");
+        let d=f.drive();
+        assert_eq!(d.content[&id],b"payload");
+        assert_eq!(d.files[&id]["sha256Checksum"],json!(::hex::encode(Sha256::digest(b"payload"))));
+        assert_eq!(d.writes,1,"never replay a published/unknown native receipt");
+        assert_eq!(d.generated,1);
+    }
+    Ok(())
+}
 #[test]
 fn multipart_upload_retries_429_and_streams_cleanly() -> Result<()> {
     let f = Fixture::new();
