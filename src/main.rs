@@ -1838,6 +1838,12 @@ fn run()->Result<()>{
             other=>cloudsync::managed_local_profile::run_registered(take()?,other.action())?,
         };
         println!("{}",serde_json::to_string(&out)?);
+        // The report is complete and the other files are done, but a pass that could not
+        // restore a file must not look like a finished one.
+        if let Some(unreadable)=out["unreadable"].as_object().filter(|u|!u.is_empty()){
+            let named=unreadable.iter().map(|(path,reason)|format!("{path}: {}",reason.as_str().unwrap_or_default())).collect::<Vec<_>>().join("; ");
+            anyhow::bail!("{} file(s) could not be read from the repository; nothing was changed for them. {named}",unreadable.len());
+        }
         if matches!(command,ManagedLocalCommand::SelectedSyncFreshBatch{..}){
             ensure!(out["status"]=="complete_fresh_only","selected fresh batch held; inspect reported completed/uncertain items, no automatic replay");
         }

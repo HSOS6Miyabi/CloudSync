@@ -96,6 +96,7 @@ void managed_message(std::wstring const& message){
 }
 std::wstring managed_error(std::wstring const& code){
     if(code==L"workspace-not-empty")return managed_text(L"Choose a new empty workspace folder.",L"请选择全新空的工作目录。");
+    if(code==L"files-unreadable")return managed_text(L"Some files could not be read from the repository and were not restored. Nothing was deleted or changed for them; the other files were synchronized.",L"部分文件无法从仓库读取，未能恢复。这些文件没有被删除或更改；其他文件已完成同步。");
     if(code==L"master-required")return managed_text(L"Enter the original shared master key.",L"请输入原共享密钥。");
     if(code==L"paths-overlap"||code==L"invalid-local-path")return managed_text(L"Use distinct absolute local workspace, repository and private state paths.",L"请使用彼此独立的绝对本地工作目录、仓库目录和私有状态目录。");
     if(code==L"binding-mismatch")return managed_text(L"The authenticated repository identity does not match this profile. Existing state is retained.",L"认证仓库身份与此配置不匹配，既有状态已保留。");

@@ -44,6 +44,7 @@ inline Result failure(std::wstring code){Result r;r.failure=std::move(code);retu
 inline std::wstring safe_failure(std::string const& raw,DWORD code){
     // Only fixed backend diagnostics are mapped. Unknown output is not
     // rendered or treated as an authentication, conflict or success signal.
+    if(raw.find("could not be read from the repository")!=std::string::npos)return L"files-unreadable";
     if(raw.find("new managed workspace must be empty")!=std::string::npos)return L"workspace-not-empty";
     if(raw.find("managed profile shared master required")!=std::string::npos)return L"master-required";
     if(raw.find("repository identity mismatch")!=std::string::npos||raw.find("managed profile root replaced")!=std::string::npos||raw.find("managed profile identity mismatch")!=std::string::npos||raw.find("workspace identity changed")!=std::string::npos)return L"binding-mismatch";
