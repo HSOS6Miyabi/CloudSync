@@ -243,7 +243,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
-bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false,smokeHistoryOnly=false,smokeNativeConnectionOnly=false;
+bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false,smokeHistoryOnly=false,smokeNativeConnectionOnly=false,smokeThemeBrushesOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
@@ -14360,6 +14360,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         smokePassed=passed;try{settings.Close();}catch(...){smokePassed=false;}Application::Current().Exit();
     }
     #include "processor_family_real_ui_fixture.h"
+    #include "theme_brush_real_ui_fixture.h"
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
     #include "restic_registered_final_ui_fixture.h"
 #endif
@@ -17767,6 +17768,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             smoke_restic_registered_final();return;
         }
 #endif
+        if(smokeThemeBrushesOnly){
+            smoke=!smokeDirectory.empty();
+            if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("theme fixture admission missing");
+            settings=Window();settings.Title(L"CloudSync isolated Light/Dark resource fixture");fit_settings(settings,1140,780);
+            settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
+            settings.Activate();smoke_theme_brushes_only();return;
+        }
         if(smokeFamilyWizardOnly){
             smoke=!smokeDirectory.empty();
             if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("family wizard fixture admission missing");
@@ -18208,13 +18216,14 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         smokeFamilyWizardOnly=has(L"--smoke-family-wizard-only");
         smokeHistoryOnly=has(L"--smoke-history-settings-only");
         smokeNativeConnectionOnly=has(L"--smoke-native-connection-security-only");
-        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly||smokeNativeConnectionOnly;
+        smokeThemeBrushesOnly=has(L"--smoke-theme-brushes-only");
+        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly||smokeNativeConnectionOnly||smokeThemeBrushesOnly;
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
             wchar_t census[16]{};
             auto length=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
-            if(smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly){
+            if(smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly||smokeThemeBrushesOnly){
                 if(length||smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
                 // No profile loading, retirement query, global presence mutex,
                 // shell forwarding, ordinary agent, tray or network setup.
