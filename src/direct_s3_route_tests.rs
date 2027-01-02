@@ -203,8 +203,7 @@ fn storage(endpoint: &str, runtime: Arc<tokio::runtime::Runtime>) -> Result<Stor
     let transport = opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client));
     Ok(Store::Remote {
         op: op.with_context(opendal::OperationContext::new().with_http_transport(transport)),
-        runtime, multipart: None, webdav_empty: None, webdav_trust: None,
-        s3_condition_qualification: Default::default(),
+        runtime, multipart: None, webdav_empty: None, webdav_trust: None, connection_security: Default::default(), s3_condition_qualification: Default::default(),
     })
 }
 

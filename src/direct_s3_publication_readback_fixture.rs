@@ -97,7 +97,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         // Only the apply/acknowledgement boundary is under test. The synthetic
         // local bootstrap above neither delegates remote owner acquisition nor
         // authorizes any external provider or real workspace.
-        d.store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust:None,s3_condition_qualification:Default::default()};
+        d.store=Store::Remote{op,runtime:runtime.clone(),multipart:None,webdav_empty:None,webdav_trust: None, connection_security: Default::default(), s3_condition_qualification:Default::default()};
         // A positively local pre-dispatch verification failure never arms the
         // S3 uncertainty marker and may be retried as before.
         let mut wrong=observed.clone();wrong.hash=model::digest(b"wrong local fixture hash");

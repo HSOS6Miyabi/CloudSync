@@ -241,7 +241,7 @@ mod tests {
         let op=Operator::from_iter::<opendal::services::Webdav>([("endpoint".to_owned(),endpoint)]).unwrap();
         let client=reqwest013::Client::builder().http1_only().no_proxy().redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never()).timeout(Duration::from_secs(10)).build().unwrap();
         let op=op.with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client))));
-        let store=Store::Remote{op,runtime:Arc::new(tokio::runtime::Runtime::new().unwrap()),multipart:None,webdav_empty:None,webdav_trust:None,s3_condition_qualification:Arc::new(tokio::sync::Mutex::new(S3ConditionQualification::default()))};
+        let store=Store::Remote{op,runtime:Arc::new(tokio::runtime::Runtime::new().unwrap()),multipart:None,webdav_empty:None,webdav_trust: None, connection_security: Default::default(), s3_condition_qualification:Arc::new(tokio::sync::Mutex::new(S3ConditionQualification::default()))};
         let positive=verify_remote_owner(&store,"fixture.lock",OWNER);
         changed.store(true,Ordering::SeqCst);
         // The earlier ranged observation can see just the expected prefix.

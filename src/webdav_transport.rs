@@ -222,6 +222,15 @@ impl HttpTransport for StorageHttpTransport{
         fetch_policy(&self.client,req,self.security,self.kind,&[]).await
     }
 }
+/// Strict Direct routes share the user's TLS choice, but the signed identity,
+/// conditional range/commit and unknown-commit contract forbids HTTP replay.
+/// This wrapper also rejects cached redirect-target substitution.
+pub(super) fn strict_s3_transport(client:reqwest013::Client,security:ConnectionSecurity)->HttpTransporter{
+    HttpTransporter::new(StorageHttpTransport{
+        client,kind:StorageHttpKind::S3,
+        security:ConnectionSecurity{follow_redirects:false,..security},
+    })
+}
 fn qualified_url(request:&http::Request<Buffer>)->opendal::Result<reqwest013::Url>{
     let url=reqwest013::Url::parse(&request.uri().to_string()).map_err(|_|safe_error("invalid storage HTTP request URL"))?;
     if !matches!(url.scheme(),"http"|"https")||!url.has_host()||!url.username().is_empty()||url.password().is_some()||url.fragment().is_some(){
