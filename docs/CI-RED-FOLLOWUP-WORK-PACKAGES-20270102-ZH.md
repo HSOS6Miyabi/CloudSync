@@ -141,3 +141,12 @@
 - Ubuntu core integration audit7/1、Direct pause0/2、GD6/5，OD/GD bounds3/1、OneDrive10/5等；首轮 Linux README、browser/DAV/S3、nginx/Unix socket 步骤仍失败；Windows native transport、storage quota restore 及 Managed（99 pass2 fail1 ignored）、server/recycle 等也仍有真实失败。勿把22:08合后的 Windows exact22/22、330/0/4ignored、11/1ignored、WPS12/12+非CF3/3+FOD3/3 误判成该早期 hosted run 已覆盖；该批实际新源及 `827c17fe` debug test cfg/WPS错误文案均在 head 之后，最新全图仍待真实资格。
 
 另 `53308029828`（head23da4ba9）22:09:07终态 cancelled，非本次查看操作；不计作通过或失败根因。上面两个真实终态仍应保留，无需重跑已证明的重复切片。最新主线状态与实际后续独立子范围由[权威账本](COLLABORATOR-WORK-PACKAGES-20270102-ZH.md)持续更新。
+
+
+## 22:20 同行新增横切工作进展（不增加25项权威账本分母）
+
+- [x] **Seat O 公共同步错误分类和有界自动重试源码已合入，实际运行验收待完**：`9a5d21a8 → b9a49585`（11文件338+/19−），`crates/base/src/sync_autorepair.rs` 公共分类和最多3次/120s预算指数退避、Direct/OD/GD/Restic/Native Server/WPS 错误状态映射及 Windows 诊断。新增分类/退避测试源码已经提交，Low正在独立核实际回执。尚不能据源码宣称各驱动真实网络故障、自动恢复、永久错误及未知提交下不误重试均通过；保原安全拒绝、durable Unknown、不可盲重发和旧对象不覆盖。横切进展，不重算 OUT24 或其他 no-copy 资格。
+- [x] **Windows 链接功能源码已合入，隔离实际运行 HOLD**：`51d57985`（2文件186+/87−，`windows/main.cpp`、`windows/shell_links.h`），桌面 registry 键路径修正、同步根外普通 junction/hardlink/symlink 与 CLI locale 初始化。参见[链接功能语义](LINKS-AND-STRM-ZH.md)。当前未找到专用隔离 shell_links suite，现有 workspace_desktop_shortcut 测试不适用；真实入口触实际 HKCU/UI/桌面，未执行。需另有 owned 临时文件与隔离 registry/会话 fixture，验证根外不误登记或写入同步实体标签、根内原唯一性及同卷 native identity、循环/冲突拒绝和原有安全门槛，不混作 OUT20 原对象替换或 installer 资格。
+- [x] **CI-C WPS no-CAS 平台分支：cee1d583 test-only 已正式主线，Windows实际回归1/1，Linux仍HOLD**：共同 paired 2 checks/2 commits/remoteB/localA+B/ack 及原 Windows 完整收敛/copy1/no echo 断言逐字保留；非Windows新增 exact A DownloadFile + native retention HOLD 两次、B quiet、旧 ID/B3/内容与基线/ack/fver、remote/tree/mutation/delete/ticket/rename/commit、URL/GET/mock payload/no copies 皆保全的断言。`tests/wps_mock.rs` 仅+64/-0；实际独立重基2d2c9e03编译248.819s natural0，冻结 PE SHA256 23FB67AD2C7DCC57A1A7321D2BD7F92CA8B31806FC83E7167E7EF5ED67F6FA8D / 41,658,880 B；build B30B3F5DDF051B2E2692E52F567917650E3714F659E070D6AEDFBFDBDAF522D6。独立 Windows exact `wps_no_cas_two_clients_preserve_conflicting_versions` 1/1 natural0（2.30s，owned TEMP0，日志 SHA256 442085A9AD8A13C596A0EB42B9439806B01F34C424CCBF333306963712BF3117）；旧028 Ubuntu post-conflict reconciliation A 的实际FAIL与旧Windows独立baseline4.46s通过均保留（baseline不再重复统计）。新Linux分支仅源码/Windows编译，不曾执行 Linux，真实平台HOLD，不放宽 native retention/no-CAS 条件。
+
+以上勾选只表示指定源码入主或已列的实际局部证明，**未勾选/未证明整体 DONE**。权威账本25项仍按原2 DONE、23 PARTIAL记录；同行可直接补验和更新对应有资格子范围。
