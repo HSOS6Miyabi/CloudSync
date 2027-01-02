@@ -2216,6 +2216,106 @@ mod windows_cloud {
         assert!(String::from_utf8_lossy(&again.stdout).contains("DETACH OK"));
     }
 
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn wps_renaming_online_only_files_and_folders_downloads_nothing() {
+        require_cloud_files();
+        let mock = MockWps::start();
+        let folder = mock.add_folder(0, "folder");
+        let content = data(7, 300_000);
+        let file = mock.add_file(0, "file.bin", &content);
+        mock.add_file(folder, "inside.zip", &content);
+        let other = mock.add_folder(0, "other");
+        mock.add_file(other, "inside.zip", &content);
+        let temp = tempfile::tempdir().unwrap();
+        let family = cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
+        let (root, _) = upload_root(&temp);
+        let _cleanup = Cleanup { root: root.clone() };
+        let team = root.join("Team");
+        let mut sync = open_upload(&temp, &family, &mock, true);
+        sync.sync(true).unwrap();
+        let online = |names: [&str; 3]| for name in names {
+            assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&team.join(name)).unwrap(), Some(0), "{name} was downloaded");
+        };
+        online(["file.bin", "folder/inside.zip", "other/inside.zip"]);
+        fs::rename(team.join("file.bin"), team.join("local.bin")).unwrap();
+        sync.sync(true).unwrap();
+        online(["local.bin", "folder/inside.zip", "other/inside.zip"]);
+        assert_eq!(lock(&mock.state).nodes[&file].name, "local.bin");
+        for (id, name) in [(file, "cloud.bin"), (folder, "cloud")] {
+            let mut state = lock(&mock.state);
+            let node = state.nodes.get_mut(&id).unwrap_or_else(|| panic!("{name} lost its cloud item"));
+            node.name = name.into();
+            node.mtime += 5;
+        }
+        // The emptied old folder is kept and reported. This test is about the files.
+        if let Err(error) = sync.sync(true) {
+            let error = format!("{error:#}");
+            assert!(error.contains("DeleteLocalDir") && error.contains("local item retained"), "{error}");
+        }
+        online(["cloud.bin", "cloud/inside.zip", "other/inside.zip"]);
+        // The same for a folder renamed here: its files may wait, but stay online.
+        fs::rename(team.join("other"), team.join("local")).unwrap();
+        if let Err(error) = sync.sync(true) {
+            let error = format!("{error:#}");
+            assert!(error.contains("upload deferred") || error.contains("local item retained"), "{error}");
+        }
+        online(["cloud.bin", "cloud/inside.zip", "local/inside.zip"]);
+        assert!(content_requests(&mock).is_empty(), "{:?}", content_requests(&mock));
+        assert!(mock.commits().is_empty());
+        sync.detach().unwrap();
+        assert_eq!(fs::read(team.join("cloud.bin")).unwrap(), content);
+        assert_eq!(fs::read(team.join("cloud/inside.zip")).unwrap(), content);
+        assert_eq!(fs::read(team.join("local/inside.zip")).unwrap(), content);
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
+    #[test]
+    fn wps_cloud_changes_respect_pinned_edited_and_open_files() {
+        require_cloud_files();
+        use std::os::windows::fs::MetadataExt;
+        const PINNED: u32 = 0x80000;
+        let mock = MockWps::start();
+        let [pinned, unused, edited, open] = ["pinned.bin", "unused.bin", "edited.bin", "open.bin"]
+            .map(|name| mock.add_file(0, name, &data(7, 300_000)));
+        let temp = tempfile::tempdir().unwrap();
+        let family = cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
+        let (root, _) = upload_root(&temp);
+        let _cleanup = Cleanup { root: root.clone() };
+        let team = root.join("Team");
+        let mut sync = open_upload(&temp, &family, &mock, true);
+        sync.sync(true).unwrap();
+        assert!(std::process::Command::new("attrib.exe").args(["+P", "-U"]).arg(team.join("pinned.bin")).status().unwrap().success());
+        sync.sync(true).unwrap();
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&team.join("pinned.bin")).unwrap(), Some(300_000));
+
+        // A pinned file is replaced, downloaded again and stays pinned.
+        let newer = data(8, 310_000);
+        mock.fixture_update(pinned, &newer);
+        sync.sync(true).unwrap();
+        sync.sync(true).unwrap();
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&team.join("pinned.bin")).unwrap(), Some(310_000));
+        assert_eq!(fs::read(team.join("pinned.bin")).unwrap(), newer);
+        assert_ne!(fs::metadata(team.join("pinned.bin")).unwrap().file_attributes() & PINNED, 0);
+
+        // The cloud deletes three files; only the unused one may go.
+        fs::write(team.join("edited.bin"), b"my edit").unwrap();
+        let reader = fs::File::open(team.join("open.bin")).unwrap();
+        for id in [unused, edited, open] { mock.fixture_delete(id); }
+        let refused = format!("{:#}", sync.sync(true).expect_err("an open file cannot follow the cloud yet"));
+        assert!(refused.contains("open.bin") && refused.contains("0x80070020"), "{refused}");
+        assert_eq!(fs::read(team.join("edited.bin")).unwrap(), b"my edit");
+        assert_eq!(fs::read(team.join("open.bin")).unwrap(), data(7, 300_000));
+        drop(reader);
+        sync.sync(true).unwrap();
+        assert!(!team.join("unused.bin").exists());
+        assert!(!team.join("open.bin").exists(), "a file that is no longer open must follow the cloud");
+        assert_eq!(fs::read(team.join("edited.bin")).unwrap(), b"my edit");
+        sync.detach().unwrap();
+    }
+
     // Every start is a new process, which sees placeholder marks only after it
     // has asked Windows for them. A test inside one process cannot show that.
     #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
