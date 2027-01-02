@@ -107,14 +107,15 @@ if ($Core) {
         $target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
         [Environment]::SetEnvironmentVariable("CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUNNER", "node $runner")
     }
+    . "$PSScriptRoot/core-test-count.ps1"
+    $counts = New-CoreTestCounts
     $times = [Collections.Generic.List[object]]::new()
-    $binary = ''; $test = ''; $started = 0; $counted = $true
+    $binary = ''; $test = ''
     Invoke-CargoTest ($options + $targets + '--no-fail-fast' + '--' + $filters + '-Zunstable-options' + '--report-time') 2>&1 | ForEach-Object {
         # Cargo colours its own lines on hosted runners.
         $line = $_.ToString() -replace '\e\[[0-9;]*m'
         if ($line -cmatch '^\s*Running (?:unittests )?(\S+) \(') { $binary = $Matches[1] }
-        if ($line -ceq 'Counting one test program') { $counted = $false }
-        if (!$counted -and $line -cmatch '^running (\d+) tests?$') { $started += [int]$Matches[1]; $counted = $true }
+        Add-CoreTestCountLine $counts $line
         # Output of the test itself can separate its name from its result.
         if ($line -cmatch '^test (\S+)') { $test = $Matches[1] }
         if ($line -cmatch '(?:ok|FAILED)\S* <(\d+\.\d+)s>$') {
@@ -130,12 +131,19 @@ if ($Core) {
         @("### 20 slowest tests: $Core", '', '| Seconds | Binary | Test |', '|---:|---|---|') +
             @($slowest | ForEach-Object { '| {0:n1} | {1} | `{2}` |' -f $_.Seconds, $_.Binary, $_.Test }) >> $env:GITHUB_STEP_SUMMARY
     }
-    if ($started -lt $least[$Core]) { throw "$Core started only $started tests, at least $($least[$Core]) are expected" }
+    $counts = Complete-CoreTestCounts $counts
+    Write-Output "$Core outer programs $($counts.Programs): selected $($counts.Selected), executed $($counts.Executed), passed $($counts.Passed), failed $($counts.Failed), ignored $($counts.Ignored), measured $($counts.Measured)"
+    if ($code -ne 0) {
+        if ($counts.Errors.Count) { Write-Warning "Incomplete test counts: $($counts.Errors -join '; ')" }
+        exit $code
+    }
+    $expected = $null
     if ($env:CLOUDSYNC_TEST_PROGRAMS) {
         $expected = (Get-Content -LiteralPath $partsFile -Raw | ConvertFrom-Json).$Core
-        if ($started -ne $expected) { throw "$Core started $started tests instead of $expected" }
-        Write-Output "All $expected tests of $Core were started."
+        if ($null -eq $expected) { throw "No selected-test manifest count for $Core" }
     }
+    Assert-CoreTestCounts $counts $Core $least[$Core] $expected
+    if ($null -ne $expected) { Write-Output "All $expected tests of $Core were selected; $($counts.Executed) executed, $($counts.Ignored) ignored." }
     exit $code
 }
 
