@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <string>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shellapi.h>

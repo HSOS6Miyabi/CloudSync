@@ -271,7 +271,7 @@ fn main() {
                 &out_dir,
                 "cloudsync_cf_recycle_fixture",
                 &["../../native/wps_shell_recycle_leaf_candidate.cpp"],
-                &["../../native/wps_shell_restore_owned_fixture.h","../../native/shell_recycle_identity.h"],
+                &["../../native/wps_shell_restore_owned_fixture.h","../../native/shell_restore_sink.h","../../native/shell_recycle_identity.h"],
             );
             for library in ["Shell32", "Ole32", "Uuid"] {
                 println!("cargo:rustc-link-lib={library}");
