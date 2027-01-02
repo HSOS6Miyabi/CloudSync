@@ -13,6 +13,13 @@ pub(crate) struct ResumedMountSource{
  pub(crate) stage:cloudsync_transfer_io::file::Exclusive,pub(crate) path:PathBuf,
  pub(crate) target:PathBuf,pub(crate) parent_id:String,pub(crate) native:String,pub(crate) sealed:Option<(u64,String,Option<String>)>,
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum MountedSourceStatus{
+ Writable,
+ SealedRetry{logical_len:u64},
+ Committed{logical_len:u64},
+ Hold,
+}
 struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn same_native(f:&File,id:&str)->Result<bool>{Ok(crate::remote_store::direct_local_file_id(f)?==id)}
@@ -172,6 +179,44 @@ impl RawJournal{
   self.cas("UPDATE local_ingress_intent SET successor=NULL WHERE op=?1 AND scope=?2 AND native=?3 AND len=?4 AND b3=?5 AND phase=2 AND retained_mount_source=1 AND successor=?6 AND EXISTS(SELECT 1 FROM local_ingress_intent s WHERE s.op=?6 AND s.scope=local_ingress_intent.scope AND s.root_id=local_ingress_intent.root_id AND s.parent_id=local_ingress_intent.parent_id AND s.target=local_ingress_intent.target AND s.phase=5)",params![op,self.scope,native,len,b3,abandoned])
  }
 
+
+ /// An exact logical target can have at most one retained unpublished
+ /// mounted source. This indexed lookup conveys an opaque operation ID,
+ /// never a filesystem pathname, and never substitutes for native resume.
+ pub(crate) fn pending_mounted_op(&self,target:&str)->Result<Option<String>>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let mut q=c.prepare("SELECT op,target FROM local_ingress_intent WHERE scope=?1 AND target_guard=?2 AND retained_mount_source=1 AND phase NOT IN(4,5) LIMIT 2")?;
+  let mut rows=q.query(params![self.scope,target.to_lowercase()])?;
+  let Some(row)=rows.next()? else{return Ok(None)};
+  let op:String=row.get(0)?;let actual:String=row.get(1)?;
+  ensure!(actual==target&&rows.next()?.is_none(),"mounted source spelling or pending operation ambiguous");Ok(Some(op))
+ }
+ /// Existing durable outcome only. A positive COMMITTED receipt means the
+ /// exact operation completed once, not that a later external reader still
+ /// sees those bytes. In particular an armed phase is never replayable.
+ pub(crate) fn mounted_source_status(&self,target:&str,op:&str)->Result<MountedSourceStatus>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  type StatusRow=(i64,Option<u64>,Option<String>,Option<String>,Option<String>,Option<i64>,Option<u64>,Option<String>,Option<String>);
+  let row:StatusRow=c.query_row("SELECT i.phase,i.len,i.b3,i.native,i.successor,s.phase,s.len,s.b3,s.native
+   FROM local_ingress_intent i LEFT JOIN local_ingress_intent s ON s.op=i.successor AND s.scope=i.scope AND s.root_id=i.root_id AND s.parent_id=i.parent_id AND s.target=i.target
+   WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.op=?4 AND i.retained_mount_source=1",
+   params![self.scope,self.root_id,target,op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
+   .optional()?.context("mounted operation absent from selected scope and exact target")?;
+  let (phase,len,b3,native,successor,successor_phase,wire_len,wire_b3,wire_native)=row;
+  if native.as_ref().is_none_or(|id|id.is_empty()){return Ok(MountedSourceStatus::Hold)}
+  if phase==CREATED&&len.is_none()&&b3.is_none()&&successor.is_none(){return Ok(MountedSourceStatus::Writable)}
+  let Some(logical_len)=len else{return Ok(MountedSourceStatus::Hold)};
+  if b3.as_ref().is_none_or(|b|!crate::model::valid_hash(b)){return Ok(MountedSourceStatus::Hold)}
+  if phase==COMMITTED&&successor.is_none(){return Ok(MountedSourceStatus::Committed{logical_len})}
+  if phase==SEALED&&successor.is_none(){return Ok(MountedSourceStatus::SealedRetry{logical_len})}
+  if phase==SEALED&&successor.is_some()&&successor_phase==Some(ABANDONED){return Ok(MountedSourceStatus::SealedRetry{logical_len})}
+  if matches!(phase,SEALED|CLEANUP_ARMED|ABANDONED)&&successor.is_some()&&successor_phase==Some(COMMITTED)
+    &&wire_len.is_some()&&wire_b3.as_ref().is_some_and(|b|crate::model::valid_hash(b))
+    &&wire_native.as_ref().is_some_and(|id|!id.is_empty()&&Some(id)!=native.as_ref()){
+   return Ok(MountedSourceStatus::Committed{logical_len})
+  }
+  Ok(MountedSourceStatus::Hold)
+ }
  pub(crate) fn seal(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET len=?4,b3=?5,phase=2 WHERE op=?1 AND scope=?2 AND phase=1 AND native=?3",params![op,self.scope,native,len,b3])}
  pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5 AND successor IS NULL",params![op,self.scope,native,len,b3])}
  pub(crate) fn commit(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=4 WHERE op=?1 AND scope=?2 AND phase=3 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
@@ -292,6 +337,8 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
   f.writer_at(4).write_all(b"tail")?;f.writer_at(0).write_all(b"head")?;f.sync_all()?;
   assert!(j.arm_cleanup_known_unpublished(&op,&native,false).is_err());drop(f);drop(j);
   let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,CREATED);assert_eq!(std::fs::read(root.join("mounted-stage"))?,b"headtail");
+  assert_eq!(j.pending_mounted_op("target")?,Some(op.clone()));assert_eq!(j.mounted_source_status("target",&op)?,MountedSourceStatus::Writable);
+  assert!(j.pending_mounted_op("TARGET").is_err());assert!(j.mounted_source_status("foreign",&op).is_err());
   assert!(j.reserve(&root,"target","foreign",&parent).is_err());
   let h=blake3::hash(b"headtail").to_hex().to_string();j.seal(&op,&native,8,&h)?;
   let successor=j.reserve_transform_successor(&root,&op,&native,8,&h,"target","wire-stage",&parent)?;
@@ -299,6 +346,7 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
   assert!(j.arm_cleanup_known_unpublished(&op,&native,false).is_err());
   assert!(j.reserve(&root,"target","foreign",&parent).is_err());drop(j);
   let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,SEALED);assert_eq!(phase(&j,&successor)?,ABANDONED);
+  assert_eq!(j.mounted_source_status("target",&op)?,MountedSourceStatus::SealedRetry{logical_len:8});
   assert_eq!(std::fs::read(root.join("mounted-stage"))?,b"headtail");assert!(!root.join("target").exists());Ok(())
  }
 
