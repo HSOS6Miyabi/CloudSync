@@ -828,6 +828,7 @@ struct ProcessorPolicyRequest {
     #[serde(default)]
     expected_split_revision: Option<u64>,
     #[serde(default)] expected_control_generation:Option<u64>,
+    #[cfg(windows)] #[serde(default)] split_checksum_compatibility:Option<crate::large_file_chunk_policy::ExternalHashCompatibility>,
     #[cfg(windows)] #[serde(default)] qualification_purpose:Option<crate::owner_control_ipc::QualificationPurpose>,
     #[cfg(windows)] #[serde(default)] qualification_preview_token:Option<String>,
     #[cfg(windows)] #[serde(default)] confirm_synthetic_probe:bool,
@@ -883,6 +884,8 @@ fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)
         "recycle-preview-empty"=>PolicyEditWire::Recycle{request:RecycleEditWire::PreviewEmpty{origin:origin()?}},
         "recycle-empty"=>PolicyEditWire::Recycle{request:RecycleEditWire::Empty{origin:origin()?,preview_token:token()?,confirm_irreversible:req.confirm_irreversible}},
         "initialize-owner-policy"=>PolicyEditWire::InitializeOwnerPolicy,
+        "checksum-compatibility-observe"=>{ensure!(req.split_checksum_compatibility.is_none(),"observation cannot edit checksum preference");PolicyEditWire::ObserveChecksumCompatibility},
+        "checksum-compatibility-set"=>PolicyEditWire::SetChecksumCompatibility{requested:req.split_checksum_compatibility.context("explicit checksum preference required")?},
         "qualification-preview"=>{
             ensure!(req.qualification_preview_token.is_none()&&!req.confirm_synthetic_probe,"preview cannot confirm a probe");
             PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose:req.qualification_purpose.context("qualification purpose required")?}}
@@ -943,7 +946,7 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         if matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
             return error(STATUS_ERROR, "processor policy edit held: verified workspace writer required");
         }
-        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"|"recycle-list"|"recycle-list-members"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-restore"|"recycle-preview-permanent-delete"|"recycle-permanent-delete"|"recycle-preview-empty"|"recycle-empty"|"history-preview-purge"|"history-purge"|"history-list-versions"|"history-preview-version"){
+        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"checksum-compatibility-observe"|"checksum-compatibility-set"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"|"recycle-list"|"recycle-list-members"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-restore"|"recycle-preview-permanent-delete"|"recycle-permanent-delete"|"recycle-preview-empty"|"recycle-empty"|"history-preview-purge"|"history-purge"|"history-list-versions"|"history-preview-version"){
             use crate::owner_control_ipc::{PolicyClientOutcome,PolicyResult};
             return match forward_owner_management_observation(&req,&action){
                 Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryObserved{snapshot})) if matches!(action.as_str(),"history-observe"|"history-preview-purge"|"history-list-versions"|"history-preview-version")=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
@@ -958,7 +961,8 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                 Ok(PolicyClientOutcome::Reply(PolicyResult::QualificationCompleted{snapshot})) if action=="qualification-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"qualification outcome unknown; inspect actual owner")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::ManagementPolicyPreviewed{snapshot})) if action=="management-policy-preview"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"management policy preview unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::ManagementPolicyApplied{snapshot})) if action=="management-policy-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"management policy outcome unknown; inspect actual owner")),
-                Ok(PolicyClientOutcome::Reply(PolicyResult::Applied{snapshot})) if action=="initialize-owner-policy"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner seed receipt unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::ChecksumCompatibilityObserved{snapshot})) if action=="checksum-compatibility-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"checksum preference observation unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::Applied{snapshot})) if action=="checksum-compatibility-set"||action=="initialize-owner-policy"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner seed receipt unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::UnknownAfterAttempt)|PolicyClientOutcome::UnknownAfterDispatch)=>error(STATUS_ERROR,"owner outcome unknown; reopen and inspect, do not retry automatically"),
                 _=>error(STATUS_ERROR,"verified live workspace owner unavailable or generation changed"),
             };

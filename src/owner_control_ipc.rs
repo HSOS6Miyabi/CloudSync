@@ -252,6 +252,8 @@ pub(crate) enum PolicyEditWire{
  Qualification{request:QualificationEditWire},
  ManagementPolicy{request:ManagementPolicyEditWire},
  InitializeOwnerPolicy,
+ ObserveChecksumCompatibility,
+ SetChecksumCompatibility{requested:crate::large_file_chunk_policy::ExternalHashCompatibility},
 }
 impl PolicyEditWire{
  /// Cache refresh is a writer-admission path, not a side effect of read
@@ -259,7 +261,8 @@ impl PolicyEditWire{
  /// make its read/mutation contract clear at compile time.
  pub(crate) fn may_change_durable_management_state(&self)->bool{
   match self{
-   Self::InitializeOwnerPolicy=>true,
+   Self::InitializeOwnerPolicy|Self::SetChecksumCompatibility{..}=>true,
+   Self::ObserveChecksumCompatibility=>false,
    Self::History{request}=>match request{
     HistoryEditWire::Observe|HistoryEditWire::ListVersions{..}|HistoryEditWire::PreviewVersion{..}|HistoryEditWire::PreviewPurge=>false,
     HistoryEditWire::Purge{..}=>true,
@@ -434,6 +437,7 @@ impl PolicyEditCommand{
    if !matches!(request,RecycleEditWire::Observe){ensure!(self.expected_control_generation>0&&self.expected_revision>0,"actual recycle inventory requires current positive owner policy");}
    request.validate()?;
   }
+  if matches!(self.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){ensure!(self.expected_control_generation>0&&self.expected_revision>0,"checksum preference requires current positive owner policy")}
   if matches!(self.edit,PolicyEditWire::InitializeOwnerPolicy){ensure!((self.expected_control_generation,self.expected_revision,self.expected_split_revision)==(0,0,0),"initial seed requires exact absent generation")}
   if let PolicyEditWire::Qualification{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"qualification requires current positive policy generation");request.validate()?;}
   if let PolicyEditWire::ManagementPolicy{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"policy edit requires current positive owner generation");request.validate()?;}
@@ -929,7 +933,7 @@ impl RecycleMutationReceipt{
 }
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},HistoryPurged{receipt:HistoryPurgeOwnerReceipt},RecycleObserved{snapshot:serde_json::Value},RecycleApplied{receipt:RecycleMutationReceipt},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
+pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},ChecksumCompatibilityObserved{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},HistoryPurged{receipt:HistoryPurgeOwnerReceipt},RecycleObserved{snapshot:serde_json::Value},RecycleApplied{receipt:RecycleMutationReceipt},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyReply{endpoint:[u8;32],id:[u8;16],result:PolicyResult}
@@ -1018,6 +1022,8 @@ mod tests{
    (PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Preview{change,probe_proof:None}},false),
    (PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Confirm{change,probe_proof:None,preview_token:token,confirm_policy_change:true,confirm_native_warning:false}},true),
    (PolicyEditWire::InitializeOwnerPolicy,true),
+   (PolicyEditWire::ObserveChecksumCompatibility,false),
+   (PolicyEditWire::SetChecksumCompatibility{requested:crate::large_file_chunk_policy::ExternalHashCompatibility::Off},true),
   ];
   for (wire,mutation) in variants{assert_eq!(wire.may_change_durable_management_state(),mutation)}
  }

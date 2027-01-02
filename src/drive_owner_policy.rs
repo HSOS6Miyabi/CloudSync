@@ -11,12 +11,14 @@ fn service<'a>(queue:&mut Option<OwnerControlQueue>,verified:&VerifiedProcessorF
     Ok(queue.service_policy(|command|{
         let observe=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}|PolicyEditWire::Recycle{request:RecycleEditWire::Observe});
         let initialize=matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy);
-        if !observe&&!initialize{return PolicyResult::HeldBeforeAttempt}
+        let checksum=matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..});
+        if !observe&&!initialize&&!checksum{return PolicyResult::HeldBeforeAttempt}
         if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
         let Ok((workspace,scope))=actual()else{return PolicyResult::HeldBeforeAttempt};
         let same=(||->Result<()>{let current=Config::read(storage)?;
             ensure!(current.processor_family==config.processor_family&&current.backend==config.backend&&current.restic_native_compression==config.restic_native_compression&&current.restic_repository_format==config.restic_repository_format&&current.cloudsync_checksum_compatibility_seed==config.cloudsync_checksum_compatibility_seed&&current.options==config.options&&current.credentials==config.credentials,"actual configuration changed; owner re-admission required");Ok(())})();
         if same.is_err(){return PolicyResult::HeldBeforeAttempt}
+        if checksum{return crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(workspace,verified,storage,config,&scope,&command)}
         if initialize{return match crate::managed_local_profile::processor_policy_control::initialize_owned_ordinary_policy(workspace,verified,storage,config,&scope){Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}}
         match crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(workspace,verified,storage,config,&scope,&command,recycle(),history()){
             Ok(observed)=>observed,Err(_)=>PolicyResult::HeldBeforeAttempt}

@@ -2005,6 +2005,41 @@ pub(crate) fn observe_owned_management_policy_snapshot(w:&crate::model::Workspac
     let seal=owner_management_policy_seal(authenticated_scope,&policy,split.as_ref().map_or(0,|p|p.revision()),config_seal)?;
     Ok(OwnedManagementPolicySnapshot{policy,split,seal,authenticated_scope:authenticated_scope.to_owned(),config_seal})
 }
+/// Shared future-preference owner callback. The provider supplies the
+/// authenticated live owner/config scope; no raw desktop path is a writer.
+#[cfg(windows)]
+pub(crate) fn service_owned_checksum_preference(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+ storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
+    use crate::owner_control_ipc::{PolicyEditWire,PolicyResult};
+    let observation=(||->Result<_>{
+        command.validate_wire()?;w.require_exclusive_owner()?;
+        let actual=observe_owned_management_policy_snapshot(w,verified,storage,config,authenticated_scope)?;
+        ensure!(actual.revisions()==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"checksum preference scope or generation changed");
+        let p=actual.policy();
+        let editable=!p.policy.history_enabled()&&p.policy.recycle_enabled()!=Some(true)&&
+            crate::workspace_policy_state::inspect_inactive_retention_evidence(w).is_ok()&&
+            matches!(crate::direct_s3_processor_route::DirectS3RouteConfig::config_path(&w.state).try_exists(),Ok(false))&&
+            matches!(w.state.join(crate::direct_s3_processor_route::DIRECT_S3_ROUTE_STATE_DIR).try_exists(),Ok(false));
+        Ok((actual,editable))
+    })();
+    let Ok((actual,editable))=observation else{return PolicyResult::HeldBeforeAttempt};
+    let snapshot=|policy:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split:Option<&LargeFileSplitPolicyV2>|{
+        serde_json::json!({"expected_control_generation":policy.control_generation,"expected_revision":policy.policy.revision(),
+         "expected_split_revision":split.map_or(0,|s|s.revision()),"split_checksum_compatibility":split.map(|s|s.checksum_compatibility()),
+         "split_checksum_compatibility_editable":editable,"split_checksum_preference_only":true})
+    };
+    match &command.edit{
+        PolicyEditWire::ObserveChecksumCompatibility=>PolicyResult::ChecksumCompatibilityObserved{snapshot:snapshot(actual.policy(),actual.split())},
+        PolicyEditWire::SetChecksumCompatibility{requested} if editable=>{
+            let check=||->Result<()>{ensure!(crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config)?==actual.config_seal,"actual config seal changed");Ok(())};
+            match crate::workspace_policy_state::commit_inactive_checksum_preference(w,actual.policy(),actual.split(),*requested,check){
+                Ok((policy,split))=>PolicyResult::Applied{snapshot:snapshot(&policy,Some(&split))},Err(_)=>PolicyResult::UnknownAfterAttempt
+            }
+        }
+        _=>PolicyResult::HeldBeforeAttempt
+    }
+}
+
 #[cfg(windows)]
 fn owner_management_policy_seal(authenticated_scope:&str,policy:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split_revision:u64,config_seal:[u8;32])->Result<[u8;32]>{
     let raw=serde_json::to_vec(&(authenticated_scope,&policy.policy_digest,policy.control_generation,policy.policy.revision(),split_revision,config_seal))?;

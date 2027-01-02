@@ -2057,6 +2057,11 @@ impl Direct{
         queue.service_policy(|command|{
             let may_change=command.edit.may_change_durable_management_state();
             let result=(||{
+            if matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){
+                if self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}
+                let Ok(actual)=self.observe_actual_direct_owner()else{return PolicyResult::HeldBeforeAttempt};
+                return crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command)
+            }
             if self.s3_processor_route.is_some(){
                 return self.observe_packed_reference_owner(&command).unwrap_or(PolicyResult::HeldBeforeAttempt)
             }
