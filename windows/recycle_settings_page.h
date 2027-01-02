@@ -5,6 +5,7 @@ struct RecyclePageControls{
     TextBox days{nullptr},maxBytes{nullptr},deleteDelay{nullptr},historyWindow{nullptr},alternateName{nullptr};
     TextBlock status{nullptr},operationEvidence{nullptr},originEvidence{nullptr},inventory{nullptr},referenceInventory{nullptr},restoreHint{nullptr},historyWindowHint{nullptr};
     reference_inventory_ui::Summary referenceSummary;
+    std::shared_ptr<reference_page_ui::View> referencePage;
     ListView rows{nullptr};Button saveRetention{nullptr},seedPolicy{nullptr},qualify{nullptr},save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
     recycle_settings_ui::Snapshot snapshot;
     bool busy=false,loading=false,qualificationSupported=false,qualificationUnknown=false;
@@ -51,14 +52,16 @@ void recycle_page_update_access(){
     p.preview.IsEnabled(a.preview&&bool(p.previewSelected));p.restore.IsEnabled(a.restore&&bool(p.restoreSelected));
     p.alternateName.IsEnabled(a.restore&&bool(p.restoreSelected));
     p.erase.IsEnabled(a.permanentDelete&&bool(p.previewErase));p.purge.IsEnabled(a.purge&&bool(p.previewPurge));
+    if(p.referencePage)p.referencePage->set_outer_busy(p.busy);
 }
-void recycle_page_reference_inventory(reference_inventory_ui::Summary const& summary){
+void recycle_page_reference_inventory(reference_inventory_ui::Summary const& summary,reference_page_ui::Binding const& scope={}){
     auto& p=recyclePage;p.referenceSummary=summary;
     if(!p.referenceInventory)return;
     p.referenceInventory.Text(hstring(reference_inventory_ui::recycle_text(summary,ui::chinese())));
     p.referenceInventory.Visibility(reference_inventory_ui::reported(summary)?Visibility::Visible:Visibility::Collapsed);
+    if(p.referencePage)p.referencePage->bind(summary,scope);
 }
-void recycle_page_load(recycle_settings_ui::Snapshot const& snapshot,reference_inventory_ui::Summary const& reference={}){
+void recycle_page_load(recycle_settings_ui::Snapshot const& snapshot,reference_inventory_ui::Summary const& reference={},reference_page_ui::Binding const& referenceBinding={}){
     using namespace recycle_settings_ui;
     auto& p=recyclePage;if(!p.enabled)return;p.snapshot=snapshot;p.loading=true;
     p.enabled.IsOn(snapshot.effectiveEnabled.value_or(false));
@@ -108,7 +111,7 @@ void recycle_page_load(recycle_settings_ui::Snapshot const& snapshot,reference_i
     p.originEvidence.Text(hstring(provenance(ui::chinese()?L"原生来源":L"Native origin",snapshot.nativeOperations)+L"\n"+
         provenance(ui::chinese()?L"CloudSync 自有来源":L"CloudSync-owned origin",snapshot.managedOperations)));
     p.inventory.Text(hstring(ui::chinese()?L"尚无已核验的当前工作区清单；列表不可视为零项。":L"No verified current workspace inventory; the list is not proof of zero items."));
-    recycle_page_reference_inventory(reference);
+    recycle_page_reference_inventory(reference,referenceBinding);
     p.loading=false;recycle_page_update_access();
 }
 std::optional<recycle_settings_ui::Policy> recycle_page_draft() const{
@@ -208,6 +211,35 @@ winrt::Windows::Foundation::IAsyncOperation<bool> recycle_confirm_preview(
 // The owner IPC sends exact revision/ControlGeneration fields. The first
 // read-only preview is not mutation authority; no fallback to a standalone
 // CLI or provider account-wide listing. No user account/credentials in JSON.
+// Independent packed reference list. It never fills ordinary recyclePage.rows
+// or binds preview/restore/erase/purge handlers.
+winrt::fire_and_forget recycle_page_reference_read(reference_page_ui::Query query,reference_page_ui::Binding scope,
+    reference_inventory_ui::Summary summary,uint64_t serial){
+    auto lifetime=get_strong();auto view=recyclePage.referencePage;winrt::apartment_context uiThread;
+    if(!view)co_return;
+    const auto epoch=recyclePageEpoch;
+    auto current=[&]{return !quitting&&!rebuilding&&child&&epoch==recyclePageEpoch&&recyclePage.referencePage==view&&
+        activeRoot.wstring()==scope.root&&activeState.wstring()==scope.state&&activeProcessorConfig==scope.storage&&
+        view->serial==serial&&view->binding==scope&&view->summary==summary;};
+    if(recyclePage.busy||!current()||!reference_page_ui::ready(summary,scope,query.kind)){
+        view->finish(serial,{});co_return;
+    }
+    recyclePage.busy=true;recycle_page_update_access();
+    co_await winrt::resume_background();
+    auto result=reference_page_ui::fetch(scope,summary,query);
+    co_await uiThread;
+    if(!current()){
+        if(epoch==recyclePageEpoch&&recyclePage.referencePage==view){
+            recyclePage.busy=false;if(view->serial==serial)recycle_page_reference_inventory(reference_inventory_ui::held());recycle_page_update_access();
+        }
+        co_return;
+    }
+    recyclePage.busy=false;
+    if(result)view->finish(serial,std::move(result));
+    else recycle_page_reference_inventory(reference_inventory_ui::held());
+    recycle_page_update_access();
+}
+
 winrt::fire_and_forget recycle_page_observe(){
     auto lifetime=get_strong();winrt::apartment_context uiThread;
     if(quitting||rebuilding||!recyclePage.enabled||recyclePage.busy)co_return;
@@ -223,7 +255,7 @@ winrt::fire_and_forget recycle_page_observe(){
     const bool previouslyReported=reference_inventory_ui::reported(recyclePage.referenceSummary);
     auto reference=previouslyReported?reference_inventory_ui::held():reference_inventory_ui::Summary{};
     recycle_page_reference_inventory(reference);
-    Snapshot decoded;Binding qualifiedBinding,seedBinding,retentionBinding;bool qualifiedSupported=false;
+    Snapshot decoded;Binding qualifiedBinding,seedBinding,retentionBinding,referenceBinding;bool qualifiedSupported=false;
     co_await winrt::resume_background();
     try{
         auto request=[&](wchar_t const* action){
@@ -316,6 +348,7 @@ winrt::fire_and_forget recycle_page_observe(){
         qualifiedSupported=*cg>0&&owner_qualification_ui::supports(result,owner_qualification_ui::Kind::Recycle);
         if(qualifiedSupported)qualifiedBinding={boundRoot,boundState,boundStorage,{*cg,*rev,*split},true};
         Binding observed{boundRoot,boundState,boundStorage,{*cg,*rev,*split},true};
+        if(reference_page_ui::ready(reference,observed,reference_page_ui::Kind::TrashGroups))referenceBinding=observed;
         if(owner_management_policy_ui::seed_supported(result,observed))seedBinding=observed;
         if(owner_management_policy_ui::inactive_retention_supported(result,observed))retentionBinding=observed;
     }catch(...){decoded={};reference=previouslyReported||reference_inventory_ui::reported(reference)?reference_inventory_ui::held():reference_inventory_ui::Summary{};}
@@ -331,7 +364,7 @@ winrt::fire_and_forget recycle_page_observe(){
     // A fresh successful owner observation is required after an unknown
     // outcome. It grants neither automatic retry nor policy mutation.
     if(decoded.observed)recyclePage.qualificationUnknown=false;
-    recycle_page_load(decoded,reference);
+    recycle_page_load(decoded,reference,decoded.observed?referenceBinding:reference_page_ui::Binding{});
     if(recyclePage.qualificationReceipt&&(decoded.effectiveEnabled!=true||decoded.selectedStrategy!=Strategy::MoveToOwnedTrash))
         recyclePage.status.Text(hstring(ui::chinese()?L"合成能力验证通过；CloudSync 自有回收站尚未启用。实际启用仍需独立合资格策略预览。":L"Synthetic capability verified; CloudSync-owned recycle not enabled. Activation still requires a separate qualified policy preview."));
 }
@@ -446,6 +479,8 @@ StackPanel build_recycle_settings_page(){
     recyclePage.referenceInventory=raw_text(L"",12);recyclePage.referenceInventory.TextWrapping(TextWrapping::Wrap);
     Automation::AutomationProperties::SetAutomationId(recyclePage.referenceInventory,L"RecyclePackedReferenceInventory");
     list.Children().Append(recyclePage.referenceInventory);
+    recyclePage.referencePage=reference_page_ui::View::create(ui::chinese(),false,L"Recycle");
+    list.Children().Append(recyclePage.referencePage->root);
     recyclePage.originPicker=ComboBox();recyclePage.originPicker.Header(box_value(label(L"Original recycle origin (select one)",L"原回收来源（单独选择）")));
     recyclePage.originPicker.Items().Append(box_value(label(L"Provider native",L"供应商原生")));
     recyclePage.originPicker.Items().Append(box_value(label(L"CloudSync-owned",L"CloudSync 自有")));
@@ -497,5 +532,8 @@ StackPanel build_recycle_settings_page(){
     recyclePage.erase.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.previewErase&&recycle_settings_ui::access(self->recyclePage.snapshot,self->recyclePage.rows.SelectedIndex()>=0).permanentDelete)self->recyclePage.previewErase();});
     recyclePage.purge.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.previewPurge&&recycle_settings_ui::access(self->recyclePage.snapshot,false).purge)self->recyclePage.previewPurge();});
     recyclePage.observe=[weak]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_observe();};
+    recyclePage.referencePage->requestPage=[weak](auto query,auto scope,auto summary,uint64_t serial){
+        if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_reference_read(std::move(query),std::move(scope),std::move(summary),serial);
+    };
     recycle_page_load({});return result;
 }
