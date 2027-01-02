@@ -36,7 +36,8 @@ $run = $options + '--no-fail-fast' + $entry.Select + '--' + '--color' + 'never'
 $regular = @(1..$entry.Least | ForEach-Object { "regular_mock_test_$_" })
 
 # Linux: the known Windows-only suite has no selectors on this platform.
-$active = @($table | Where-Object { $_.Platform -cin @('any', 'hosted') })
+$platforms = @('any', 'hosted')
+$active = @($table | Where-Object { $_.Platform -cin $platforms })
 Set-MockCargo $regular $entry.Least
 $reason = Invoke-OtherTests $entry
 Check (!$reason -and $calls.Count -eq 2 -and ($calls[1] -join '|') -ceq ($run -join '|')) 'inactive exclusion runs all tests without skip'
@@ -63,7 +64,8 @@ $reason = Invoke-OtherTests $bad
 Check ($reason -and $calls.Count -eq 0) 'blank test name is not a valid exclusion'
 
 # Windows: the exact two large tests are separately scheduled as before.
-$active = @($table | Where-Object { $_.Platform -cin @('any', 'hosted', 'windows', 'hosted-windows') })
+$platforms = @('any', 'hosted', 'windows', 'hosted-windows')
+$active = @($table | Where-Object { $_.Platform -cin $platforms })
 Set-MockCargo ($regular + $large) $entry.Least
 $reason = Invoke-OtherTests $entry
 $expected = $run + @($large | ForEach-Object { '--skip'; $_ })
