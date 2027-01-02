@@ -14,8 +14,8 @@ inputs:
 runs:
   using: composite
   steps:
-    # One entry per key, OS, CPU, toolchain, profile variables and vendored source,
-    # then per third-party graph. Adding a workspace member does not change it.
+    # One entry per key, OS, CPU, toolchain and profile variables, then per
+    # third-party graph and vendored source. A new workspace member changes neither.
     - id: key
       shell: bash
       run: |
@@ -37,13 +37,11 @@ runs:
         fi
         digest() { tr -d '\r' | git hash-object --stdin | cut -c1-12; }
         build=$({ rustc -vV; echo "$args"; env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL|CARGO_TARGET_|RUSTFLAGS)' | sort
-          git ls-files -s -- sdk/vendor .cargo; } | digest)
-        graph=$(node scripts/prewarm-deps.mjs --graph | digest)
+          git ls-files -s -- .cargo; } | digest)
+        mapfile -t vendored < <(node scripts/prewarm-deps.mjs --vendored | tr -d '\r')
+        graph=$({ node scripts/prewarm-deps.mjs --graph; git ls-files -s -- "${vendored[@]}"; } | digest)
         prefix='deps-${{ inputs.key }}-${{ runner.os }}-${{ runner.arch }}'-$build-
         { echo "args=$args"; echo "prefix=$prefix"; echo "key=$prefix$graph"; } >> "$GITHUB_OUTPUT"
-        # Cargo compares the vendored sources by time, and a checkout makes them
-        # newer than the entry. Their content is part of the prefix instead.
-        git ls-files -z -- sdk/vendor | xargs -0 touch -t 200001010000
     - id: restore
       uses: actions/cache/restore@v4
       with:
@@ -56,6 +54,14 @@ runs:
         # that the saved entry holds no crates of earlier lockfiles.
         restore-keys: ${{ inputs.warm != 'true' && steps.key.outputs.prefix || '' }}
         lookup-only: ${{ inputs.warm == 'true' }}
+    # Cargo compares the vendored sources by time, and a checkout makes them newer
+    # than the entry. Only an exact entry was built from this content. After any
+    # other one they stay newer, and Cargo builds them again.
+    - if: inputs.warm != 'true' && steps.restore.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        mapfile -t vendored < <(node scripts/prewarm-deps.mjs --vendored | tr -d '\r')
+        git ls-files -z -- "${vendored[@]}" | xargs -0 touch -t 200001010000
     # Not bash: on Windows it puts Git's Perl first, which cannot build OpenSSL.
     - if: inputs.warm != 'true' || steps.restore.outputs.cache-hit != 'true'
       shell: pwsh

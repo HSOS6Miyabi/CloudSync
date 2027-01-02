@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-DOCS = re.compile(r"docs/|[^/]+\.md$|(?!sdk/vendor/).*/[^/]+\.md$|LICENSE$")
+DOCS = re.compile(r"docs/|[^/]+\.md$|(?!(?:sdk|crates)/vendor/).*/[^/]+\.md$|LICENSE$")
 # Rust patterns name files, not crates, so that code can move between crates.
 # Inputs of windows/CMakeLists.txt and of the native tests.
 DESKTOP = re.compile(
@@ -19,13 +19,14 @@ DESKTOP = re.compile(
     r"|\.github/actions/configure-desktop/")
 # Build flags, assembly and the code that differs by CPU in every build.
 ARM64 = re.compile(
-    r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|sdk/vendor/"
+    r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|(sdk|crates)/vendor/"
     r"|native/blake3/|native/[^/]+\.c$|.*\.(S|asm)$")
 LARGE_FILE = re.compile(r".*/(large_file_|native_replacement|direct_processor_|p5_|rclone\.|restic\.)[^/]*rs$")
 # transfer-io holds the file backend that macOS implements on its own.
-MACOS = re.compile(r"(.*/)?(build|[^/]*macos[^/]*)\.rs$|(.*/)?transfer-io/src/|\.cargo/|sdk/vendor/")
-# Programs in other languages that no Rust or desktop job builds.
-COMPONENTS = re.compile(r"(mount-helper|sdk/java|sdk/captcha-yolo)/")
+MACOS = re.compile(r"(.*/)?(build|[^/]*macos[^/]*)\.rs$|(.*/)?transfer-io/src/|\.cargo/|(sdk|crates)/vendor/")
+# Programs in other languages that no Rust or desktop job builds, and the service
+# that the mount helper talks to.
+COMPONENTS = re.compile(r"(mount-helper|src/vfs_mount|sdk/java|sdk/captcha-yolo)/")
 ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 VERSION = re.compile(r"^[-+]version *= ", re.M)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")

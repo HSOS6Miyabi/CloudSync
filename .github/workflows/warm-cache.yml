@@ -9,6 +9,7 @@ on:
       - '**/Cargo.toml'
       - .cargo/**
       - sdk/vendor/**
+      - crates/vendor/**
       - scripts/prewarm-deps.mjs
       - .github/actions/**
       - .github/workflows/warm-cache.yml

@@ -73,6 +73,17 @@
                 'managed_local_profile::managed_preview_sync::managed_preview_pass::tests::a_reader_on_another_device_never_sees_damage_while_packs_are_removed'
             )
         }
+        # The caller builds the tests of mount-helper and names the program:
+        # CLOUDSYNC_OWNED_VFS_GO_TEST_EXE. The feature only selects a library that the
+        # job has built already.
+        @{
+            Name = 'mount-helper'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-recycle-fixture', '--lib')
+            Skip = $false
+            Ignored = $true
+            Tests = @('vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool')
+        }
         # Needs the restic program.
         @{
             Name = 'restic-library'

@@ -37,6 +37,7 @@ class Scope(unittest.TestCase):
 
     def test_documentation_that_is_compiled_counts_as_code(self):
         self.assertTrue(pick("sdk/vendor/md-5/README.md")["code"])
+        self.assertTrue(pick("crates/vendor/rustic_core/README.md")["code"])
 
     def test_one_code_file_among_documents_starts_the_platforms(self):
         self.assertEqual(pick("docs/a.md", "src/links.rs")["core"], BOTH)
@@ -55,7 +56,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(parts["windows-latest"], ["lib", "managed", "integration", "wps", "wps-extra"])
 
     def test_components(self):
-        for name in ("mount-helper/vfs.go", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
+        for name in ("mount-helper/vfs.go", "src/vfs_mount/owned_write.rs", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
             self.assertTrue(pick(name)["components"], name)
         self.assertFalse(pick("sdk/rust/src/client.rs")["components"])
 

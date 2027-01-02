@@ -46,7 +46,7 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 | `release-h3` | release 加 HTTP/3 依赖，四个平台各一份 |
 | `windows-app-sdk-*` | WinApp CLI 与 Windows App SDK |
 
-- 每个键对应的编译参数只写在 action 里，调用方只传 `key`。实际的键还包含系统、CPU、工具链、编译变量、`sdk/vendor` 和第三方依赖图的摘要（`node scripts/prewarm-deps.mjs --graph`）。把代码和依赖移到新的工作区成员不会改变键。本仓库的 crate 和测试结果从不缓存。
+- 每个键对应的编译参数只写在 action 里，调用方只传 `key`。实际的键还包含系统、CPU、工具链、编译变量、第三方依赖图（`node scripts/prewarm-deps.mjs --graph`）和内置第三方源码（`--vendored`，即根 `Cargo.toml` 中 `exclude` 的目录）的摘要。修改内置源码后，第一次运行从旧缓存恢复其余依赖，只重新编译这一部分。把代码和依赖移到新的工作区成员不会改变键。本仓库的 crate 和测试结果从不缓存。
 - 只有 main 写入，拉取请求只恢复。新增任务优先复用已有的键。
 - 签名发布的 `linux-release`、`macos-release` 和 `desktop` 不恢复任何缓存，发布文件也不使用 `rust-lld`。
 - 预热和编译步骤在 Windows 上必须用 `pwsh`。`bash` 会优先找到 Git 自带的 Perl，它缺少模块，无法编译 OpenSSL。
@@ -77,7 +77,7 @@ node scripts/prewarm-deps.mjs --profile release
 cargo cached-build --release --features webdav-http3
 ```
 
-预热脚本通过 `cargo metadata --no-deps` 获取工作区成员，复制清单与锁文件，在临时目录中为本地包改名并生成空源码，保留第三方依赖及特性合并关系。`sdk/vendor` 通过目录链接保持相对路径。真实 WPS SDK、协议摘要库、传输库和核心代码只在正常构建时参与编译。离线回归用 `node tests/prewarm-deps.mjs`，需要本机已有 `cc` 和 `itoa` 的 Cargo 源码缓存。
+预热脚本通过 `cargo metadata --no-deps` 获取工作区成员，复制清单与锁文件，在临时目录中为本地包改名并生成空源码，保留第三方依赖及特性合并关系。内置第三方源码通过目录链接保持相对路径。真实 WPS SDK、协议摘要库、传输库和核心代码只在正常构建时参与编译。离线回归用 `node tests/prewarm-deps.mjs`，需要本机已有 `cc` 和 `itoa` 的 Cargo 源码缓存。
 
 ### 0.1.4 缓存复用实测
 

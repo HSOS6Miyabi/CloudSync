@@ -1,7 +1,7 @@
 // Prebuild the real third-party feature graph without compiling project sources.
 // Run Cargo from the checkout so .cargo/config.toml and target flags still apply.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -18,7 +18,16 @@ const { values } = parseArgs({ options: {
   check: { type: 'boolean' },
   json: { type: 'boolean' },
   graph: { type: 'boolean' },
+  vendored: { type: 'boolean' },
 } });
+
+// Third-party sources in this repository are what the workspace excludes.
+const vendored = (readFileSync(join(root, 'Cargo.toml'), 'utf8').match(/^exclude\s*=\s*\[([^\]]*)\]/m)?.[1] ?? '')
+  .split(',').map(path => path.trim().replaceAll('"', '')).filter(Boolean);
+if (values.vendored) {
+  console.log(vendored.join('\n'));
+  process.exit();
+}
 
 const { packages } = JSON.parse(execFileSync('cargo',
   ['metadata', '--locked', '--no-deps', '--format-version', '1'],
@@ -72,9 +81,11 @@ try {
     }
   }
   // Cargo fingerprints path dependencies relative to the workspace root.
-  // Keep that relative path and the source mtimes without copying the vendor tree.
-  const vendor = join(root, 'sdk', 'vendor');
-  if (existsSync(vendor)) symlinkSync(vendor, join(temp, 'sdk', 'vendor'), 'junction');
+  // Keep that relative path and the source mtimes without copying the sources.
+  for (const path of vendored) {
+    mkdirSync(dirname(join(temp, path)), { recursive: true });
+    symlinkSync(join(root, path), join(temp, path), 'junction');
+  }
   const args = [values.check ? 'check' : 'build', '--locked', '--manifest-path', join(temp, 'Cargo.toml'),
     '--target-dir', join(temp, 'artifacts'), '--config', 'build.build-dir=' + JSON.stringify(cache),
     '--profile', values.profile ?? (values.tests ? 'test' : 'release-fast'),

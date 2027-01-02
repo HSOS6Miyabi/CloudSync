@@ -28,7 +28,7 @@ jobs:
           if [ "$count" != 0 ]; then echo "$head is tested or being tested"; exit 0; fi
 
           # The same files as the push trigger of warm-cache.yml.
-          inputs='^(Cargo\.lock|(.*/)?Cargo\.toml|\.cargo/.*|sdk/vendor/.*|scripts/prewarm-deps\.mjs|\.github/actions/.*|\.github/workflows/warm-cache\.yml|windows/winapp\.yaml)$'
+          inputs='^(Cargo\.lock|(.*/)?Cargo\.toml|\.cargo/.*|(sdk|crates)/vendor/.*|scripts/prewarm-deps\.mjs|\.github/actions/.*|\.github/workflows/warm-cache\.yml|windows/winapp\.yaml)$'
           warmed=$(runs warm-cache.yml '[.workflow_runs[] | select(.status != "completed" or .conclusion == "success")][0].head_sha // ""')
           files=$([ -z "$warmed" ] || gh api "repos/$GH_REPO/compare/$warmed...$head" --jq '.files[].filename')
           # GitHub lists at most 300 files, so a longer list proves nothing.
