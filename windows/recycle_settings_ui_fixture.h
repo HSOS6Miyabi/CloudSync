@@ -189,9 +189,32 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                     std::wstring(list->status.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
                 list->requestPage={};recycle_page_load({});require(list->root.Visibility()==Visibility::Collapsed);
                 ++cases;
+                // Actual recycle controls, synthetic observe callback only. No provider/owner.
+                stage=9;predicate=0;
+                unsigned refreshCalls=0;
+                v.observe=[&]{++refreshCalls;recycle_page_cancel_inflight();v.activeCancel=std::make_shared<std::atomic<bool>>(false);v.busy=true;recycle_page_update_access();};
+                auto oldCancel=std::make_shared<std::atomic<bool>>(false);v.activeCancel=oldCancel;v.busy=true;v.mutating=false;recycle_page_update_access();
+                require(v.refresh.IsEnabled()&&v.loadingBar.IsIndeterminate()&&v.loadingBar.Visibility()==Visibility::Visible);
+                v.refresh.StartBringIntoView();host.UpdateLayout();
+                for(int i=0;i<50&&v.refresh.ActualWidth()<=0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;host.UpdateLayout();}
+                require(v.refresh.ActualWidth()>0&&Automation::AutomationProperties::GetAutomationId(v.loadingBar)==L"RecycleLoadingBar");
+                auto priorEpoch=recyclePageEpoch;invoke(v.refresh);
+                for(int i=0;i<50&&refreshCalls<1;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(refreshCalls==1&&oldCancel->load(std::memory_order_acquire)&&recyclePageEpoch>priorEpoch&&v.busy&&v.activeCancel&&!v.activeCancel->load(std::memory_order_acquire));++cases;
+                stage=10;predicate=0;
+                recycle_page_update_snapshot_meta(1700000000000ULL,7,true,L"row_cap_exceeded");
+                require(v.snapshotStatus.Visibility()==Visibility::Visible&&std::wstring(v.snapshotStatus.Text()).find(ui::chinese()?L"代次 #7":L"Epoch #7")!=std::wstring::npos);
+                require(Automation::AutomationProperties::GetAutomationId(v.snapshotStatus)==L"RecycleSnapshotStatus"&&v.snapshotTruncated&&v.snapshotDegradedReason==L"row_cap_exceeded");
+                auto active=v.activeCancel;recycle_page_workspace_changed();
+                require(active->load(std::memory_order_acquire)&&!v.busy&&v.loadingBar.Visibility()==Visibility::Collapsed&&v.snapshotStatus.Visibility()==Visibility::Collapsed&&!v.snapshotEpoch);++cases;
+                stage=11;predicate=0;
+                v.mutating=true;v.busy=true;v.activeCancel=std::make_shared<std::atomic<bool>>(false);auto mutation=v.activeCancel;recycle_page_update_access();
+                require(!v.refresh.IsEnabled()&&v.loadingBar.IsIndeterminate());recycle_page_cancel_inflight();
+                require(mutation->load(std::memory_order_acquire)&&v.busy&&v.mutating&&!v.refresh.IsEnabled());
+                v.mutating=false;v.busy=false;v.observe={};recycle_page_update_access();require(v.loadingBar.Visibility()==Visibility::Collapsed);++cases;
             }
         }
-        dpi=GetDpiForWindow(hwnd(settings));require(cases==32&&dpi>0);passed=true;
+        dpi=GetDpiForWindow(hwnd(settings));require(cases==44&&dpi>0);passed=true;
     }catch(...){trace("recycle settings fixture: fixed assertion failure");}
     recyclePage.savePolicy={};recyclePage.observe={};
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);

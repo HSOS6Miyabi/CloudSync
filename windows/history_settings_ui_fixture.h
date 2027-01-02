@@ -281,9 +281,61 @@ winrt::fire_and_forget smoke_history_settings_only(){
                     std::wstring(ordinary->status.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
                 ordinary->requestPage={};++cases;
 
+                // New OUT06 actual-control fixture: delayed synthetic callbacks,
+                // explicit refresh, snapshot labels and stale generation fences.
+                stage=10;predicate=0;
+                struct PendingOrdinaryRead{OH::RequestTicket ticket;OH::Query query;OH::Scope selected;};
+                std::vector<PendingOrdinaryRead> pending;
+                ordinary->requestPage=[&](auto q,auto selectedScope,uint64_t attempt){
+                    auto ticket=ordinary->current_ticket();require(ticket.generation==attempt&&ticket.scope==selectedScope);
+                    pending.push_back({ticket,q,selectedScope});
+                };
+                ordinary->bind(ordinaryScope);ordinary->load.StartBringIntoView();host.UpdateLayout();invoke(ordinary->load);
+                for(int i=0;i<50&&pending.size()<1;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(pending.size()==1&&ordinary->busy&&ordinary->loadingBar.IsIndeterminate()&&ordinary->loadingBar.Visibility()==Visibility::Visible);
+                require(!ordinary->load.IsEnabled()&&ordinary->refresh.IsEnabled());
+                ordinary->refresh.StartBringIntoView();host.UpdateLayout();
+                for(int i=0;i<50&&ordinary->refresh.ActualWidth()<=0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;host.UpdateLayout();}
+                require(ordinary->refresh.ActualWidth()>0&&Automation::AutomationProperties::GetAutomationId(ordinary->refresh)==L"HistoryOrdinaryRefresh");
+                invoke(ordinary->refresh);
+                for(int i=0;i<50&&pending.size()<2;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(pending.size()==2&&pending[0].ticket.token.is_cancelled()&&!pending[1].ticket.token.is_cancelled());
+                require(pending[1].query.refresh&&OH::request(ordinaryScope,pending[1].query).GetNamedBoolean(L"history_refresh"));
+                ordinary->finish(pending[0].ticket,OH::decode(makeOrdinaryPage(pending[0].query),ordinaryScope,pending[0].query));
+                require(ordinary->busy&&ordinary->rows.Items().Size()==0&&ordinary->loadingBar.Visibility()==Visibility::Visible&&!ordinary->page);++cases;
+
+                stage=11;predicate=0;
+                auto withSnapshot=[&](OH::Query const& q,bool hit){auto j=makeOrdinaryPage(q);
+                    PF::num(j,L"as_of_unix_ms",1700000000000.0);PF::num(j,L"snapshot_epoch",2);PF::num(j,L"snapshot_ttl_ms",60000);
+                    PF::flag(j,L"snapshot_cached",true);PF::flag(j,L"snapshot_hit",hit);PF::flag(j,L"truncated",false);return j;};
+                auto fresh=OH::decode(withSnapshot(pending[1].query,false),ordinaryScope,pending[1].query);require(fresh&&fresh->snapshotEpoch==2);
+                ordinary->finish(pending[1].ticket,std::move(fresh));
+                require(!ordinary->busy&&!ordinary->loadingBar.IsIndeterminate()&&ordinary->loadingBar.Visibility()==Visibility::Collapsed&&ordinary->rows.Items().Size()==1);
+                require(ordinary->snapshotInfo.Visibility()==Visibility::Visible&&std::wstring(ordinary->snapshotInfo.Text()).find(ui::chinese()?L"代次 #2":L"Epoch #2")!=std::wstring::npos);
+                require(ordinary->next.IsEnabled()&&Automation::AutomationProperties::GetAutomationId(ordinary->snapshotInfo)==L"HistoryOrdinarySnapshotInfo");
+                auto malformedSnapshot=withSnapshot(pending[1].query,false);PF::put(malformedSnapshot,L"degraded_reason",L"unknown-reason");require(!OH::decode(malformedSnapshot,ordinaryScope,pending[1].query));++cases;
+
+                stage=12;predicate=0;
+                ordinary->next.StartBringIntoView();host.UpdateLayout();invoke(ordinary->next);
+                for(int i=0;i<50&&pending.size()<3;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(pending.size()==3&&!pending[2].query.refresh&&!pending[2].query.cursor.empty()&&!OH::request(ordinaryScope,pending[2].query).HasKey(L"history_refresh"));
+                ordinary->finish(pending[2].ticket,OH::decode(withSnapshot(pending[2].query,true),ordinaryScope,pending[2].query));
+                require(ordinary->page&&ordinary->page->snapshotHit&&ordinary->page->rows[0].storedBytes==20&&!ordinary->next.IsEnabled());
+                require(ordinary->snapshotInfo.Visibility()==Visibility::Visible&&std::wstring(ordinary->snapshotInfo.Text()).find(ui::chinese()?L"命中绑定快照":L"Bound snapshot page")!=std::wstring::npos);++cases;
+
+                stage=13;predicate=0;
+                ordinary->dispatch({});require(pending.size()==4&&ordinary->busy);
+                ordinary->bind(changed);require(pending[3].ticket.token.is_cancelled()&&!ordinary->busy&&ordinary->rows.Items().Size()==0);
+                ordinary->finish(pending[3].ticket,OH::decode(withSnapshot(pending[3].query,false),ordinaryScope,pending[3].query));
+                require(ordinary->scope==changed&&!ordinary->page&&ordinary->rows.Items().Size()==0&&ordinary->snapshotInfo.Visibility()==Visibility::Collapsed);
+                ordinary->bind(ordinaryScope);ordinary->dispatch({});require(pending.size()==5&&ordinary->busy);
+                ordinary->close();ordinary->finish(pending[4].ticket,OH::decode(withSnapshot(pending[4].query,false),ordinaryScope,pending[4].query));
+                require(pending[4].ticket.token.is_cancelled()&&ordinary->closed&&!ordinary->available()&&!ordinary->page&&!ordinary->load.IsEnabled()&&!ordinary->refresh.IsEnabled()&&ordinary->rows.Items().Size()==0);
+                ordinary->requestPage={};++cases;
+
             }
         }
-        stage=9;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==32&&dpi>0);passed=true;
+        stage=9;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==48&&dpi>0);passed=true;
     }catch(...){trace("history settings fixture: fixed assertion failure");}
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
     if(n&&n<32768){
