@@ -531,7 +531,7 @@ mod tests {
             anyhow!("ReconciliationRequired: unconfirmed empty file"),
             anyhow!("UploadCommitPending: preserve pending empty file"),
             anyhow!("SftpHostIdentityError for empty file"),
-            anyhow::Error::new(crate::content_key_check::KeyMismatch)
+            anyhow::Error::new(crate::content_key_check::KeyMismatch::for_test(false))
                 .context("HTTP 400 empty file"),
             anyhow!("FolderResolutionError: empty file"),
             anyhow!("NoSuchBucket: bucket does not exist (HTTP 400)"),

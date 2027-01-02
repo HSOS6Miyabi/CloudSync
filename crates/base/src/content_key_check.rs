@@ -23,6 +23,10 @@ const SHOWN_FILES:usize=10;
 /// would confirm it are gone.
 #[derive(Debug)]
 pub struct KeyMismatch{unconfirmed:bool}
+#[cfg(test)]
+impl KeyMismatch{
+    pub(crate) fn for_test(unconfirmed:bool)->Self{Self{unconfirmed}}
+}
 impl std::fmt::Display for KeyMismatch{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
         f.write_str(if self.unconfirmed{"the encryption key cannot be confirmed for every file stored by this workspace"}
