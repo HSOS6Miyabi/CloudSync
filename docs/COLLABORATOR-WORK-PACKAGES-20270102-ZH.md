@@ -52,7 +52,7 @@
 ## OUT-03：WPS 普通数据 Packing 接入共享层
 
 ### 已核实的当前缺口
-`src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `src/immutable_pack.rs::PackStore`、`src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
+`src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
 
 ### 交付与验收
 - 抽取普通 Data 路径在公共 PackStore 中的目录索引、成员 range 读取/更新/删除、版本发布和生命周期。WPS 驱动仅负责真实 selected folder/account、authenticated head/manifest/object binding、严格 range 206/长度/B3、不可变对象传输原语；Data 成员读取可复用 `immutable_pack.rs::read_bound_data_record`、参考 `managed_packed_catalog_successor.rs::read_selected_packed_data`，不要使用 Preview reader。不下载整 pack 读取一个成员，不制作整源二次副本。
@@ -63,7 +63,7 @@
 ## OUT-04：公共物理 Pack GC
 
 ### 当前真实边界
-`src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
+`crates/formats/src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`crates/formats/src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
 
 ### 交付与验收
 - 选择 Local 或确有条件操作的 S3 首个资格后端。现有 immutable_pack.rs 中 Local PackStore 是测试模块而非生产；可参考 Windows 真实 ordinary primitive `remote_history_transport/local.rs::purge_version` 与 `common_native_permanent_leaf_stale_refuses_unrelated_survives`，S3 才间接需实际 versioning/exact-version permanent delete 或可证的无版本条件，通用层维护 authenticated exact head/version/CAS、live/history/trash/retained/unknown 完整闭包、精确 owned permanent delete authorization、durable intent 和正向 absence 回读；未证明 provider 原语的能力 HOLD。不能以 S3 delete marker、普通 remove、account delete 或元数据不见冒充永久删除。
@@ -230,8 +230,8 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - main 提交 SHA（多段可列）：`e7d204799ee5a2c1a3cd3e057f60d12721bf5af0`（`e7d20479`）— `feat(pack-gc): implement sealed QualifiedPackGc, durable PackGcJournal, and Local NTFS adapter (OUT-04) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；真实 owned NTFS fixture 测试（`local_physical_gc::LocalPhysicalPackGcAdapter`）；S3 显式 `HOLD`（`PACK_GC_HOLD`）
 - 涉及文件（精确 3 个文件）：
-  - `src/immutable_pack.rs`：sealed `QualifiedPackGc` 结构体（要求 5 项类型化见证）。
-  - `src/pack_reference_lifecycle.rs`：`state.db` 中的 SQLite `PackGcJournal`、`execute_qualified_whole_pack_gc`、生产级 `local_physical_gc` NTFS/Unix 适配器、4 项真实 NTFS fixture 测试。
+  - `crates/formats/src/immutable_pack.rs`：sealed `QualifiedPackGc` 结构体（要求 5 项类型化见证）。
+  - `crates/formats/src/pack_reference_lifecycle.rs`：`state.db` 中的 SQLite `PackGcJournal`、`execute_qualified_whole_pack_gc`、生产级 `local_physical_gc` NTFS/Unix 适配器、4 项真实 NTFS fixture 测试。
   - `src/direct_s3_route_runtime.rs`：保持 `require_pack_gc_authority(None)?` HELD，并记录 5 项缺失的 S3 原语。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat4-out04`）：
   - `cargo check --locked --lib --features webdav-http3 --target-dir target/seat4-out04` → exit `0`
@@ -274,7 +274,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 
 | ID | 优先级 | 指派 | 完整交付 | 状态 | 实际基线 |
 |---|---|---|---|---|---|
-| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | `8ae56ee7`（Fresh16 已合入 & Windows x64 owned synthetic 全量验证通过；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10`、`OUT-12` `finish_server_replacement`；真实 S3 生产账户资格仍 `HOLD`） |
+| OUT-08 | P0 | Neon | 公共 Direct S3 active owner 与注册目录/catalog 全链 | PARTIAL | `8ae56ee7`（Fresh16 已合入 & Windows x64 owned synthetic 全量验证通过；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10`、`OUT-12` `finish_server_replacement`）+ 同级 `a64fdec8` / `f50e046c`（实际 Pack/Split 重启与策略缺失处理）+ `eda046b0`（小文件源内容变化在任何远端请求或 journal 建立前拒绝，3 个 pre-dispatch 分支均 0 requests/0 journal，正向与读回异常/HOLD 保护仍通过）；真实 S3 生产账户资格仍 `HOLD` |
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 兼容偏好界面已实际 synthetic UI 32/32；同级 `f50e046c` / `d7b4e28e` 已在主线，已有 Pack/Split 旧策略缺失处理及 CLI 测试源码推进（不冒称本次新增测试已执行）。pristine 原始 owner 后续启用、只读完整资格、真实 GUI later-enable 仍依赖 OUT-08，未闭合。 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb`（Windows x64 26 文件合入；core、512 MiB torn crypt、OpenList >1 GiB 及实机官方 `rclone v1.76.1` 双向 >1 GiB 全部通过；`p5_02`/`p5_04`/`p5_06`/`p6_live_s3` 未运行） |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；外部 Go `restic.exe` 交叉互操作与完整 WinUI GUI 向导 EXE 链接运行仍 `HOLD`） |
@@ -595,7 +595,6 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `tests/transfer-io-policy.ps1`、`tests/no-classic-messageboxes.ps1`、`tests/no-classic-notifications.ps1` → 全部 exit `0`
   - MSVC C++20 `/std:c++20 /EHsc /utf-8 /W4 /WX /Zs` 独立检查 `ordinary_history_page_ui.h` + `ordinary_history_page_controls.h` → exit `0`（0 errors, 0 warnings）；完整 `main.cpp` 包含上下文 → 全部 4 个头文件 0 errors
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — `src/desktop_ipc.rs` 转发与实机 WinUI `CloudSyncDesktop.exe` 截图验收待 `windows/main.cpp` / `OUT-09` 稳定后跟进。
-
 ### OUT-08 完成记录
 - ID / status / date / 开发者（可选）：`OUT-08` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
 - main 提交 SHA（多段可列）：`8ae56ee7`（`8ae56ee723b021376ec567995069baca56d48c44`）— `feat(direct): integrate Fresh16 active owner, fresh catalog enrollment, and non-creating WAL status (OUT-08) [skip ci]`

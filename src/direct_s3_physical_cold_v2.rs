@@ -102,11 +102,11 @@ impl ColdV2OwnerAnchor{
         let store=self.config.config.open_direct()?;
         let(op,rt)=parts(&store)?;
         ensure!(op.info().scheme()=="s3"&&op.info().root()==self.prefix&&op.info().name()==self.bucket,"v2 cold operator changed");
-        let owner=s3_active_qualification_get_full_once(op,rt,OWNER_KEY,&self.qualification.owner_etag,4096,
+        let owner=s3_active_qualification_get_full_once(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,OWNER_KEY,&self.qualification.owner_etag,4096,
             Some(self.owner_bytes.len() as u64),Some(&digest(&self.owner_bytes)))
             .map_err(|_|anyhow::anyhow!("v2 cold current owner not verified"))?;
         ensure!(owner==self.owner_bytes,"v2 cold current owner bytes changed");
-        let probe=s3_active_qualification_get_full_once(op,rt,&self.qualification.probe_key,&self.qualification.probe_etag,1024,
+        let probe=s3_active_qualification_get_full_once(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,&self.qualification.probe_key,&self.qualification.probe_etag,1024,
             Some(BODY2.len() as u64),Some(&digest(BODY2)))
             .map_err(|_|anyhow::anyhow!("v2 cold retained probe not verified"))?;
         ensure!(probe==BODY2,"v2 cold retained probe bytes changed");

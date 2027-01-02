@@ -4,14 +4,14 @@ use std::{cmp::Reverse, collections::BTreeMap};
 
 /// Current use of one immutable pack. Only packs of the same group may merge.
 #[derive(Clone, Debug)]
-pub(crate) struct PackUse<G> {
+pub struct PackUse<G> {
     pub group: G,
     pub payload: u64,
     pub live: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
+pub struct Limits {
     pub target: u64,
     /// Live bytes one plan may copy.
     pub max_bytes: u64,
@@ -60,7 +60,7 @@ impl<G: Ord + Clone> Plan<G> {
 }
 
 /// Packs to rewrite, by group, in a store that can later delete what it frees.
-pub(crate) fn plan_reclaim<G: Ord + Clone>(
+pub fn plan_reclaim<G: Ord + Clone>(
     packs: &BTreeMap<String, PackUse<G>>,
     limits: Limits,
 ) -> BTreeMap<G, Vec<String>> {
@@ -100,7 +100,7 @@ pub(crate) fn plan_reclaim<G: Ord + Clone>(
 /// Packs to merge, by group, so that about `surplus` fewer packs stay listed,
 /// and how many fewer that is at least. For stores that keep every pack: it
 /// costs space and only buys capacity.
-pub(crate) fn plan_relief<G: Ord + Clone>(
+pub fn plan_relief<G: Ord + Clone>(
     packs: &BTreeMap<String, PackUse<G>>,
     surplus: usize,
     limits: Limits,

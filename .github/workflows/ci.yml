@@ -57,8 +57,8 @@ jobs:
       full: ${{ steps.scope.outputs.full }}
       code: ${{ steps.scope.outputs.code }}
       core: ${{ steps.scope.outputs.core }}
-      library_os: ${{ steps.scope.outputs.library_os }}
       library: ${{ steps.scope.outputs.library }}
+      library_arm64: ${{ steps.scope.outputs.library_arm64 }}
       desktop: ${{ steps.scope.outputs.desktop }}
       large_file: ${{ steps.scope.outputs.large_file }}
       components: ${{ steps.scope.outputs.components }}
@@ -216,7 +216,7 @@ jobs:
           switch ('${{ matrix.part }}') {
             lib { cargo test --locked --workspace --lib --no-run }
             integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
-            wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --no-run }
+            wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --test native_archive_cache --no-run }
           }
       - name: Wait for the OpenSSH server
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && env.OPENSSH_INSTALL }}
@@ -286,6 +286,12 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-large
+      # Not a WPS test. It compiles the native sources several times, which takes more
+      # than a minute, and integration is the longest part without it.
+      - name: Reuse compiled native archives only for the same inputs
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite native-archives
       # Only the Windows 11 desktop image on ARM64 can prove Explorer registration.
       - name: Verify native Cloud Filter synchronization
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
@@ -344,17 +350,17 @@ jobs:
   # Builds the library tests of Windows once for all parts of library, together with
   # the product and the other programs that only run there. The fixture features are
   # on: they add constructors and faults that nothing else uses. Linux and macOS test
-  # the library without them.
+  # the library without them. Each CPU has its own pair of jobs: a job waits for all
+  # systems of a matrix, and ARM64 needs minutes longer.
   library-build:
     needs: tracked-sources
-    if: needs.tracked-sources.outputs.library_os != '[]'
+    if: needs.tracked-sources.outputs.library != '[]'
     strategy:
-      fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.tracked-sources.outputs.library_os) }}
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    steps:
+    steps: &library-build-steps
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-deps
@@ -397,11 +403,18 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+  library-build-arm64:
+    needs: tracked-sources
+    if: needs.tracked-sources.outputs.library_arm64 != '[]'
+    strategy:
+      matrix:
+        os: [windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps: *library-build-steps
   # Runs what library-build made. Nothing is compiled here.
   library:
     needs: [tracked-sources, library-build]
-    # A failed build of one system must not hide the results of the other.
-    if: ${{ !cancelled() && needs.library-build.result != 'skipped' }}
     strategy:
       fail-fast: false
       matrix:
@@ -410,21 +423,21 @@ jobs:
     timeout-minutes: 45
     env:
       CLOUDSYNC_TEST_PROGRAMS: '1'
-    steps:
+    steps: &library-steps
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: library-tests-${{ matrix.os }}
       - id: programs
         run: node scripts/test-programs.mjs unpack library-tests.tar.zst
-      - if: matrix.part == 'extra' || matrix.part == 'large-file'
+      - if: matrix.part == 'extra' || startsWith(matrix.part, 'large-file')
         uses: ./.github/actions/install-rclone
       - name: Qualify Cloud Filter absence on hosted core retirement volumes
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
       - name: Core tests except separately gated owned fixtures
-        if: ${{ !cancelled() && steps.programs.outcome == 'success' && contains(fromJSON('["lib","managed","sync"]'), matrix.part) }}
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && contains(fromJSON('["lib","managed","sync","extra"]'), matrix.part) }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
       # Uses real Registry::register instead of malformed Native CLI startup.
@@ -433,7 +446,7 @@ jobs:
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
       - name: Verify owned fixtures with explicit USN-off
-        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite usn-off
       - name: Verify exact owned WPS private child, history and recovery
@@ -455,11 +468,15 @@ jobs:
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
       # These stream more than 1 GiB and compare the result with rclone, which takes
-      # minutes. The push tier has this part only when the large-file code changed.
+      # minutes. The push tier has these two parts only when the large-file code changed.
       - name: Verify large-file streaming against rclone
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'large-file' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file
+      - name: Exchange large files with rclone in both directions
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'large-file-rclone' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file-rclone
       - name: Verify 512 MiB transfers and backups of the library
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.large_file == 'true' }}
         shell: pwsh
@@ -517,6 +534,17 @@ jobs:
         run: |
           ./tests/hosted-core-temp.ps1
           ./tests/gated-fixtures.ps1 -Suite managed-preview
+  library-arm64:
+    needs: [tracked-sources, library-build-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.tracked-sources.outputs.library_arm64) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CLOUDSYNC_TEST_PROGRAMS: '1'
+    steps: *library-steps
   linux-release:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.code == 'true'
@@ -989,6 +1017,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/protocol-tests"
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
       - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync target/release/storage_mutex ${{ matrix.backend }}'
+      - name: Refuse an untrusted FTPS certificate unless the option allows it
+        if: ${{ !cancelled() && matrix.backend == 'ftps' }}
+        run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/ftps_connection_security_fixture.py target/release/cloudsync'
   nightly:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
@@ -1035,7 +1066,7 @@ jobs:
   # Starts as soon as the desktop is built and uses the agent of library-build. The
   # shipping agent and the package are checked by installer and installer-smoke.
   desktop-behavior:
-    needs: [tracked-sources, desktop-build, library-build]
+    needs: [tracked-sources, desktop-build, library-build, library-build-arm64]
     if: ${{ !cancelled() && needs.tracked-sources.outputs.full == 'true' }}
     strategy:
       fail-fast: false
@@ -1157,7 +1188,7 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [tracked-sources, source-policy, scripts, compile-check, core, library, linux-release, linux-interop, macos-release, desktop-build, desktop, desktop-behavior, components]
+    needs: [tracked-sources, source-policy, scripts, compile-check, core, library, library-arm64, linux-release, linux-interop, macos-release, desktop-build, desktop, desktop-behavior, components]
     if: needs.tracked-sources.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -17,6 +17,9 @@ const DB: &str = "google-drive.db";
 
 pub(super) struct Index(Connection);
 
+const ENCRYPTED: &str =
+    "CASE WHEN json_valid(record) THEN json_extract(record,'$.stored_codec') END LIKE '%crypt%'";
+
 fn ordinary(path: &Path, directory: bool) -> Result<bool> {
     let m = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -374,6 +377,22 @@ impl Index {
             out.insert(path, item);
         }
         Ok(out)
+    }
+
+    pub(super) fn encrypted_count(&self) -> Result<usize> {
+        Ok(self.0.query_row(&format!("SELECT COUNT(*) FROM baseline WHERE {ENCRYPTED}"), [], |r| r.get(0))?)
+    }
+
+    /// Files stored encrypted, in path order, with their local modification time.
+    pub(super) fn each_encrypted(&self, visit: &mut dyn FnMut(&str, i64) -> Result<()>) -> Result<()> {
+        let mut query = self.0.prepare(&format!(
+            "SELECT path,json_extract(record,'$.local.modified') FROM baseline WHERE {ENCRYPTED} ORDER BY path"
+        ))?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            visit(&row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0))?;
+        }
+        Ok(())
     }
 
     pub(super) fn put(&self, path: &str, row: &Record) -> Result<()> {

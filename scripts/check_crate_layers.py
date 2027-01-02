@@ -20,7 +20,8 @@ SDK = {"wps365-sdk", "cloudsync-transfer-io", "protocol-digest", "cloudsync-work
 LAYERS = {
     "cloudsync-base": SDK,
     "cloudsync-drives": SDK | {"cloudsync-base"},
-    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives"},
+    "cloudsync-formats": SDK | {"cloudsync-base"},
+    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats"},
 }
 SEAL = "VerifiedWorkspaceFamilySealed"
 SEAL_TRAIT = "crates/base/src/processor_family.rs"

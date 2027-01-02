@@ -7,56 +7,15 @@
 //! head; a successful PUT never establishes a baseline without independent readback.
 
 use super::{s3_preview_strong_etag, S3_PREVIEW_MANIFEST_MAX, S3_PREVIEW_PACK_MAX};
+pub(crate) use crate::s3_data_pack_head::digest;
+pub use crate::s3_data_pack_head::{Head, HistoricalSeal};
 use crate::immutable_pack::{self, Domain, Entry, Manifest, PackInfo, RecordCodec};
 use anyhow::{ensure, Context, Result};
 use opendal::Operator;
 use serde::{Deserialize, Serialize};
 
-pub(crate) fn digest(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes().any(|b| b != b'0')
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 pub(crate) fn hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoricalSeal {
-    pub generation: u64,
-    pub digest: String,
-    pub bytes: u64,
-    pub etag: String,
-}
-
-impl HistoricalSeal {
-    pub fn valid(&self) -> bool {
-        self.generation > 0
-            && digest(&self.digest)
-            && self.bytes > 0
-            && self.bytes <= S3_PREVIEW_MANIFEST_MAX
-            && s3_preview_strong_etag(&self.etag)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Head {
-    pub etag: String,
-    pub pointer_digest: String,
-    pub pointer_bytes: u64,
-    pub manifest: HistoricalSeal,
-}
-
-impl Head {
-    pub fn valid(&self) -> bool {
-        s3_preview_strong_etag(&self.etag)
-            && digest(&self.pointer_digest)
-            && self.pointer_bytes > 0
-            && self.pointer_bytes <= 65536
-            && self.manifest.valid()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

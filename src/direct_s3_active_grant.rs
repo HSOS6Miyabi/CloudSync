@@ -133,8 +133,8 @@ fn parts(store:&Store)->Result<(&Operator,&tokio::runtime::Runtime)>{
 }
 fn complete_census(store:&Store,expected:&[&str])->Result<()>{
     let(op,rt)=parts(store)?;
-    let client=reqwest013::Client::builder().redirect(reqwest013::redirect::Policy::none()).no_proxy()
-        .retry(reqwest013::retry::never()).connect_timeout(std::time::Duration::from_secs(5))
+    let security=store.remote_http_security().context("S3 connection policy unavailable")?;
+    let client=crate::remote_store::storage_http_builder(security).no_proxy().connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(15)).build()?;
     let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(
         opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client))));
@@ -232,7 +232,8 @@ impl ActiveS3Grant{
     }
     pub(crate) fn verify(&self)->Result<()>{
         self.local_verify()?;let(op,rt)=parts(&self.store)?;
-        let got=s3_active_qualification_get_full_once(op,rt,OWNER_KEY,&self.owner_etag,4096,Some(self.owner_bytes.len() as u64),Some(&digest(&self.owner_bytes)))
+    let security=(&self.store).remote_http_security().context("S3 connection policy unavailable")?;
+        let got=s3_active_qualification_get_full_once(op,security,rt,OWNER_KEY,&self.owner_etag,4096,Some(self.owner_bytes.len() as u64),Some(&digest(&self.owner_bytes)))
             .map_err(|_|anyhow::anyhow!("current dedicated S3 owner not verified"))?;
         ensure!(got==self.owner_bytes,"dedicated owner changed");self.local_verify()
     }
@@ -308,11 +309,12 @@ fn qualify_owned_loopback_draft_scoped(root:&Path,state:&Path,storage:&Path,jour
     journal.append("prepared",serde_json::json!({"reviewed":reviewed,"scope":journal_scope,"nonce":nonce}))?;
     let store=config.config.open_direct()?;
     let(op,rt)=parts(&store)?;
+    let security=(&store).remote_http_security().context("S3 connection policy unavailable")?;
     ensure!(op.info().scheme()=="s3"&&op.info().root()==prefix&&op.info().name()==bucket,"effective fixture S3 scope mismatch");
     complete_census(&store,&[])?;owner.verify()?;config.verify()?;
     if let Some(p)=physical.as_ref(){p.anchor_ids()?;}
     journal.append("armed",serde_json::json!({"step":"owner_create","key":OWNER_KEY,"condition":"If-None-Match:*","bytes":owner_bytes.len(),"digest":digest(&owner_bytes)}))?;
-    let (owner_status,owner_etag)=match s3_active_qualification_put_once(op,rt,OWNER_KEY,&owner_bytes,&Condition::IfNoneMatchStar)?{
+    let (owner_status,owner_etag)=match s3_active_qualification_put_once(op,security,rt,OWNER_KEY,&owner_bytes,&Condition::IfNoneMatchStar)?{
         ConditionalPutOutcome::Committed{status,etag}=>(status,etag),_=>anyhow::bail!("dedicated owner creation refused")
     };
     let mut grant=ActiveS3Grant{owner,config,journal,catalog,store,binding,owner_bytes,owner_etag,owner_incarnation,remote_epoch,bucket,prefix};
@@ -320,27 +322,31 @@ fn qualify_owned_loopback_draft_scoped(root:&Path,state:&Path,storage:&Path,jour
     let key=format!(".cloudsync-direct/processor-v1/probe/{nonce}/object");
     grant.arm("probe_create",&key,"If-None-Match:*",BODY1)?;
     let(op,rt)=parts(&grant.store)?;
-    let (status1,tag1)=match s3_active_qualification_put_once(op,rt,&key,BODY1,&Condition::IfNoneMatchStar)?{ConditionalPutOutcome::Committed{status,etag}=>(status,etag),_=>anyhow::bail!("fresh probe not created")};
+    let security=(&grant.store).remote_http_security().context("S3 connection policy unavailable")?;
+    let (status1,tag1)=match s3_active_qualification_put_once(op,security,rt,&key,BODY1,&Condition::IfNoneMatchStar)?{ConditionalPutOutcome::Committed{status,etag}=>(status,etag),_=>anyhow::bail!("fresh probe not created")};
     grant.observe("probe_create",serde_json::json!({"status":status1,"etag":tag1,"digest":digest(BODY1)}))?;
     grant.arm("probe_occupied_create",&key,"If-None-Match:*",RIVAL)?;
     let(op,rt)=parts(&grant.store)?;
-    ensure!(matches!(s3_active_qualification_put_once(op,rt,&key,RIVAL,&Condition::IfNoneMatchStar)?,ConditionalPutOutcome::PreconditionFailed{status:412}),"occupied create not rejected");
-    let got=s3_active_qualification_get_full_once(op,rt,&key,&tag1,1024,Some(BODY1.len() as u64),Some(&digest(BODY1))).map_err(|_|anyhow::anyhow!("probe v1 current proof"))?;
+    let security=(&grant.store).remote_http_security().context("S3 connection policy unavailable")?;
+    ensure!(matches!(s3_active_qualification_put_once(op,security,rt,&key,RIVAL,&Condition::IfNoneMatchStar)?,ConditionalPutOutcome::PreconditionFailed{status:412}),"occupied create not rejected");
+    let got=s3_active_qualification_get_full_once(op,security,rt,&key,&tag1,1024,Some(BODY1.len() as u64),Some(&digest(BODY1))).map_err(|_|anyhow::anyhow!("probe v1 current proof"))?;
     ensure!(got==BODY1,"probe v1 bytes");grant.observe("probe_occupied_create",serde_json::json!({"status":412,"unchanged_etag":tag1,"digest":digest(BODY1)}))?;
     grant.arm("probe_update",&key,&format!("If-Match:{tag1}"),BODY2)?;
     let(op,rt)=parts(&grant.store)?;
-    let (status2,tag2)=match s3_active_qualification_put_once(op,rt,&key,BODY2,&Condition::IfMatch(tag1.clone()))?{ConditionalPutOutcome::Committed{status,etag}=>(status,etag),_=>anyhow::bail!("conditional update refused")};
+    let security=(&grant.store).remote_http_security().context("S3 connection policy unavailable")?;
+    let (status2,tag2)=match s3_active_qualification_put_once(op,security,rt,&key,BODY2,&Condition::IfMatch(tag1.clone()))?{ConditionalPutOutcome::Committed{status,etag}=>(status,etag),_=>anyhow::bail!("conditional update refused")};
     ensure!(tag2!=tag1,"reused probe validator");grant.observe("probe_update",serde_json::json!({"status":status2,"etag":tag2,"digest":digest(BODY2)}))?;
     grant.arm("probe_stale_update",&key,&format!("If-Match:{tag1}"),RIVAL)?;
     let(op,rt)=parts(&grant.store)?;
-    ensure!(matches!(s3_active_qualification_put_once(op,rt,&key,RIVAL,&Condition::IfMatch(tag1.clone()))?,ConditionalPutOutcome::PreconditionFailed{status:412}),"stale update not rejected");
-    let got=s3_active_qualification_get_full_once(op,rt,&key,&tag2,1024,Some(BODY2.len() as u64),Some(&digest(BODY2))).map_err(|_|anyhow::anyhow!("probe v2 current proof"))?;
+    let security=(&grant.store).remote_http_security().context("S3 connection policy unavailable")?;
+    ensure!(matches!(s3_active_qualification_put_once(op,security,rt,&key,RIVAL,&Condition::IfMatch(tag1.clone()))?,ConditionalPutOutcome::PreconditionFailed{status:412}),"stale update not rejected");
+    let got=s3_active_qualification_get_full_once(op,security,rt,&key,&tag2,1024,Some(BODY2.len() as u64),Some(&digest(BODY2))).map_err(|_|anyhow::anyhow!("probe v2 current proof"))?;
     ensure!(got==BODY2,"probe v2 bytes");
     let expected=&BODY2[8..28];
-    let(got,receipt)=s3_active_qualification_get_range_206_once(op,rt,&key,&tag2,8,20,BODY2.len() as u64,Some(&digest(expected)),None)
+    let(got,receipt)=s3_active_qualification_get_range_206_once(op,security,rt,&key,&tag2,8,20,BODY2.len() as u64,Some(&digest(expected)),None)
         .map_err(|_|anyhow::anyhow!("probe range verification"))?;
     ensure!(got==expected&&receipt.etag==tag2,"probe range bytes/validator");
-    ensure!(matches!(s3_active_qualification_get_range_206_once(op,rt,&key,&tag1,8,20,BODY2.len() as u64,None,None),Err(ConditionalReadError::PreconditionFailed412)),"stale range not rejected");
+    ensure!(matches!(s3_active_qualification_get_range_206_once(op,security,rt,&key,&tag1,8,20,BODY2.len() as u64,None,None),Err(ConditionalReadError::PreconditionFailed412)),"stale range not rejected");
     grant.observe("probe_stale_update",serde_json::json!({"status":412,"unchanged_etag":tag2,"digest":digest(BODY2),"range_receipt":receipt,"stale_range_status":412}))?;
     complete_census(&grant.store,&[OWNER_KEY,key.as_str()])?;
     grant.verify()?;grant.journal.append("qualified",serde_json::json!({"owner":grant.owner_etag,"probe":key,"validator":tag2,"no_replay":true,"probe_retained":true}))?;
@@ -455,7 +461,8 @@ pub(crate) fn open_existing_qualified_prepublication(root:&Path,state:&Path,stor
     grant.verify()?;
     complete_census(&grant.store,&[OWNER_KEY,verified.probe_key.as_str()])?;
     let(op,rt)=parts(&grant.store)?;
-    let got=s3_active_qualification_get_full_once(op,rt,&verified.probe_key,&verified.probe_etag,1024,Some(BODY2.len() as u64),Some(&digest(BODY2)))
+    let security=(&grant.store).remote_http_security().context("S3 connection policy unavailable")?;
+    let got=s3_active_qualification_get_full_once(op,security,rt,&verified.probe_key,&verified.probe_etag,1024,Some(BODY2.len() as u64),Some(&digest(BODY2)))
         .map_err(|_|anyhow::anyhow!("current retained qualification probe not verified"))?;
     ensure!(got==BODY2,"retained qualification probe changed");
     grant.verify()?;

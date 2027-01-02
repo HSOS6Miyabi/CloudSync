@@ -59,12 +59,12 @@ impl<I:CurrentIndex,P:FixedProvider> Proxy<I,P>{
         Ok(Preview{bytes:reply.bytes,mime:reply.mime,width,height,source:reply.source,version:q.version.clone()})
     }
 }
-pub(crate) fn valid_version(v:&Version)->bool{
+#[doc(hidden)] pub fn valid_version(v:&Version)->bool{
     !v.modified.is_empty()&&v.modified.len()<=20&&v.modified.bytes().all(|b|b.is_ascii_digit())&&
         v.modified.parse::<u64>().is_ok()&&v.hash.len()==64&&v.hash.bytes().all(|b|b.is_ascii_hexdigit())
 }
-pub(crate) fn valid_path(path:&str)->bool{
-    crate::model::valid_path(path)&&!path.is_empty()&&path.len()<=4096&&
+#[doc(hidden)] pub fn valid_path(path:&str)->bool{
+    cloudsync_base::model::valid_path(path)&&!path.is_empty()&&path.len()<=4096&&
     path.split('/').all(|part|{
         if part.is_empty()||part=="."||part==".."||part.eq_ignore_ascii_case(".cloudsync-work")||
            part.ends_with('.')||part.ends_with(' ')||part.chars().any(|c|c.is_control()||matches!(c,'\\'|':'|'<'|'>'|'|'|'?'|'*'|'"')){return false}
@@ -72,7 +72,7 @@ pub(crate) fn valid_path(path:&str)->bool{
         !matches!(name.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|"LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9")
     })
 }
-pub(crate) fn validate_image(bytes:&[u8],mime:&str,max_edge:u32)->Result<(u32,u32),Failure>{
+#[doc(hidden)] pub fn validate_image(bytes:&[u8],mime:&str,max_edge:u32)->Result<(u32,u32),Failure>{
     if bytes.is_empty()||bytes.len()>MAX_PREVIEW_BYTES{return Err(Failure::Unavailable)}
     let format=match mime{"image/png"=>image::ImageFormat::Png,"image/jpeg"=>image::ImageFormat::Jpeg,_=>return Err(Failure::Unavailable)};
     if image::guess_format(bytes).ok()!=Some(format){return Err(Failure::Unavailable)}

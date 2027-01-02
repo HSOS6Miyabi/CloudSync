@@ -24,6 +24,18 @@
 # Runner    script that prepares a private volume for the test
 @{
     Suites = @(
+        # Minutes each, so two jobs share them.
+        @{
+            Name = 'large-file-rclone'
+            Platform = 'windows'
+            Select = @('--test', 'p5_large_file_streaming_acceptance')
+            Batch = $true
+            Threads = 2
+            Tests = @(
+                'p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop'
+                'p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib'
+            )
+        }
         @{
             Name = 'large-file'
             Platform = 'windows'
@@ -32,8 +44,6 @@
             Threads = 3
             Tests = @(
                 'p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order'
-                'p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop'
-                'p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib'
                 'p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race'
                 'p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge'
             )
@@ -264,6 +274,13 @@
                 'wps_live_upload_no_plain_or_wire_snapshot_512mib'
                 'wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib'
             )
+        }
+        # Exists only on x64. The feature is the one that its job builds everything with.
+        @{
+            Name = 'native-archives'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'native_archive_cache')
+            Tests = @('real_two_output_qualification::native_cache_real_isolated_two_output_qualification')
         }
         # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
         # holds instead of overwriting: docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md, line 13.
@@ -498,6 +515,18 @@
                 'windows_cloud::wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move'
                 'windows_cloud::wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png'
                 'windows_cloud::wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes'
+            )
+        }
+        # Checks what Windows refuses to a user who is no administrator.
+        @{
+            Name = 'wps-cloud-files'
+            Platform = 'windows-client'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_cloud_files')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_USN_ACCESS = 'off' }
+            Runner = 'standard-user-fixture.ps1'
+            Ignored = $true
+            Skip = $false
+            Tests = @(
                 'windows_cloud::wps_shell_register_overlap_preflight_returns_access_denied_without_crash'
             )
         }

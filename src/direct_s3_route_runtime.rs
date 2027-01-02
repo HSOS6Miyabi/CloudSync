@@ -411,6 +411,68 @@ impl DirectS3RouteConfig {
         Ok(())
     }
 
+    /// These rules as the workspace itself stores them.
+    pub(crate) fn stored_policy(&self, owner: &Binding) -> (ProcessorPolicy, LargeFileSplitPolicyV2) {
+        (self.policy.for_owner(owner.clone()), self.split.for_owner(owner.clone()))
+    }
+
+    /// Whether a stored policy has the same rules and revisions. Files in packs
+    /// remember the revision of the route, so an old route keeps its own.
+    pub(crate) fn matches_stored(&self, policy: &ProcessorPolicy, split: Option<&LargeFileSplitPolicyV2>) -> bool {
+        let own = self.stored_policy(policy.binding());
+        own.0.same_projected_policy(policy) && split.is_none_or(|s| own.1.same_projected_policy(s))
+    }
+
+    /// The route, unless it was never enabled or is disabled.
+    pub(crate) fn load_enabled(state_dir: &Path) -> Result<Option<Self>> {
+        Ok(Self::load_if_present(state_dir)?.filter(|c| c.enabled))
+    }
+
+    /// Enabling again continues this catalog: its packs can only be read with
+    /// the same identity and key parameters.
+    pub(crate) fn continue_into(&self, binding: &Binding, destination_fingerprint: &str, request: &mut DirectS3RouteEnableRequest) -> Result<()> {
+        ensure!(
+            &self.binding == binding && self.destination_digest == hash_b3(destination_fingerprint.as_bytes()),
+            "the existing Pack/Split route belongs to another workspace or destination; nothing was changed"
+        );
+        for (name, own, asked) in [
+            ("repo_id", &self.repo_id, &mut request.repo_id),
+            ("owner_incarnation", &self.owner_incarnation, &mut request.owner_incarnation),
+            ("remote_epoch", &self.remote_epoch, &mut request.remote_epoch),
+        ] {
+            ensure!(
+                asked.as_ref().is_none_or(|v| v == own),
+                "this workspace already has a Pack/Split catalog with another {name}: {own}, requested {}; nothing was changed",
+                asked.as_deref().unwrap_or_default()
+            );
+            *asked = Some(own.clone());
+        }
+        if self.key_params.is_some() {
+            request.key_params = self.key_params.clone();
+        }
+        request.master_key_env = request.master_key_env.take().or_else(|| self.master_key_env.clone());
+        let same = self.policy.default_effective() == request.policy.default_effective()
+            && self.policy.rules() == request.policy.rules()
+            && self.split.default_setting() == request.split.default_setting()
+            && self.split.rules() == request.split.rules();
+        if same {
+            request.policy = self.policy.clone();
+            request.split = self.split.clone();
+            return Ok(());
+        }
+        ensure!(!self.enabled, "Pack/Split is already enabled here with other rules; disable it first, then enable it with the new rules");
+        let next = |revision: u64| revision.checked_add(1).context("policy revision exhausted");
+        request.policy = request.policy.materialize_owner_revision(next(self.policy.revision())?).map_err(|e| anyhow::anyhow!("new processor policy: {e}"))?;
+        request.split = LargeFileSplitPolicyV2::new(
+            binding.clone(),
+            next(self.split.revision())?.max(request.split.revision()),
+            request.split.default_setting(),
+            request.split.rules().to_vec(),
+        )?
+        .with_checksum_compatibility_draft(self.split.checksum_compatibility());
+        Ok(())
+    }
+
     pub fn save_atomic(&self, state_dir: &Path) -> Result<String> {
         self.validate()?;
         write_json_atomic_replace(&Self::config_path(state_dir), self)
@@ -2752,28 +2814,28 @@ impl DirectS3RouteAttachment {
         state_dir: &Path,
         master_key_override: Option<String>,
     ) -> Result<Option<Self>> {
-        Self::load_default_if_enabled_checked(store,state_dir,master_key_override,false,|_|Ok(()))
+        Self::load_default_if_enabled_checked(store,state_dir,master_key_override,false,false,|_|Ok(()))
     }
-    pub(crate) fn load_default_if_enabled_checked(store:&Store,state_dir:&Path,master_key_override:Option<String>,registered:bool,verify:impl FnOnce(&DirectS3RouteConfig)->Result<()>)->Result<Option<Self>> {
+    pub(crate) fn load_default_if_enabled_checked(store:&Store,state_dir:&Path,master_key_override:Option<String>,registered:bool,strict_registered_catalog:bool,verify:impl FnOnce(&DirectS3RouteConfig)->Result<()>)->Result<Option<Self>> {
         let Some(config) = DirectS3RouteConfig::load_if_present(state_dir)? else {
             if registered{
                 match fs::symlink_metadata(state_dir.join(DIRECT_S3_ROUTE_STATE_DIR)){
                     Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},
-                    Ok(_)=>anyhow::bail!("Direct packed catalog exists without route metadata; explicit recovery required"),
+                    Ok(_)=>anyhow::bail!("Direct packed catalog exists without route metadata (its identity is no longer stored); explicit recovery required"),
                     Err(e)=>return Err(e.into()),
                 }
             }
             return Ok(None);
         };
-        verify(&config)?;
         if !config.enabled {
-            ensure!(!registered,"registered Direct route disabled without qualified layout transition; retained");
             return Ok(None);
         }
+        verify(&config)?;
         let resolved_key = resolve_master_key(&config, master_key_override);
-        let adapter = Arc::new(if registered{
-            // Starting an existing route is not catalog initialization. Never
-            // create an empty replacement when a prior catalog root is lost.
+        let adapter = Arc::new(if strict_registered_catalog{
+            // Starting an existing Fresh16-enrolled route is not catalog
+            // initialization. Never create an empty replacement when a prior
+            // catalog root is lost.
             P6SessionCatalogAdapter::reopen_registered_catalog_root(store.clone(),config.clone(),state_dir,resolved_key.clone(),false)?
         }else{
             P6SessionCatalogAdapter::new(store.clone(),config.clone(),state_dir,resolved_key.clone())?
@@ -3817,17 +3879,19 @@ pub fn disable_workspace_route(
     store: Option<&Store>,
     master_key_override: Option<String>,
 ) -> Result<bool> {
-    let path = DirectS3RouteConfig::config_path(state_dir);
-    if !path.exists() {
+    let Some(mut config) = DirectS3RouteConfig::load_enabled(state_dir)? else {
         return Ok(false);
-    }
+    };
     let status = inspect_workspace_route_status(state_dir, store, master_key_override)?;
     ensure!(
         status.unresolved_hold.is_none(),
         "refusing to disable Direct S3 route while unresolved hold exists: {:?}",
         status.unresolved_hold
     );
-    fs::remove_file(path)?;
+    // Keep the identity and key parameters: without them nothing could read the
+    // packs again, not even after the route is enabled once more.
+    config.enabled = false;
+    config.save_atomic(state_dir)?;
     Ok(true)
 }
 

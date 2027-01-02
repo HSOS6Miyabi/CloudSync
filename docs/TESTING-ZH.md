@@ -21,9 +21,9 @@
 | 编译检查 | 全部目标 `cargo check` | – | `compile-check` | 推送 | Linux、macOS、Windows ARM64 |
 | 单元测试（Rust） | 单个模块 | 源文件的 `mod tests` | Linux 与 macOS：`core` 的 `lib`；Windows：`library` | 推送 | Linux 1546、macOS 1541、Windows x64 2135 |
 | 桌面单元与系统测试（C++） | `pure` 只用断言，`system` 使用进程、窗口和测试注册表键 | `pure`、`system` 标签 | `desktop-build`、`desktop` | 改动桌面时、完整 | 66 |
-| 平台集成 | 进程、文件系统、Cloud Filter、USN、WPS 回环服务 | `tests/*.rs`、`tests/gated-fixtures.psd1` | `core` 的 `integration`、`wps`，`library` 的 `large-file` | 推送 | Linux 454、macOS 326、Windows x64 600（另有 `large-file` 5 个） |
+| 平台集成 | 进程、文件系统、Cloud Filter、USN、WPS 回环服务 | `tests/*.rs`、`tests/gated-fixtures.psd1` | `core` 的 `integration`、`wps`，`library` 的 `large-file`、`large-file-rclone` | 推送 | Linux 454、macOS 326、Windows x64 600（另有大文件用例 5 个） |
 | 其他语言 | 挂载助手（Go）、Java SDK、验证码识别器 | `mount-helper`、`sdk/java`、`sdk/captcha-yolo` | `components` | 改动这些目录时、完整 | Go 81、Java 60、Python 9 |
-| 存储协议 | 程序对接本机 S3、WebDAV、SFTP、FTP、FTPS：Direct、Restic 和锁互斥 | `tests/remote_protocols.py` | `storage-protocols` | 推送 | 5 种协议，各 3 段 |
+| 存储协议 | 程序对接本机 S3、WebDAV、SFTP、FTP、FTPS：Direct、Restic 和锁互斥 | `tests/remote_protocols.py`、`tests/ftps_connection_security_fixture.py` | `storage-protocols` | 推送 | 5 种协议，各 3 段；FTPS 另有证书检查 |
 | 程序互通 | README 中的启动命令、网页与 WebDAV/S3 服务、nginx 与 Unix socket、官方 Restic | `tests/readme_start.py`、`tests/serve*.cjs`、`tests/nginx-unix.sh`、`tests/restic-compat.sh` | `linux-interop` | 推送 | 4 + 5 + 2 个脚本 |
 | 桌面 | 界面与语言切换、工作区退役、资源管理器联合图标 | `tests/windows-desktop.ps1` 等 | `desktop-behavior` | 完整 | x64 与 ARM64 各 5 段，ARM64 另有 3 段资源管理器用例 |
 | 安装器 | 安装、重装、卸载、Cloud Filter 生命周期、正式代理的二进制 IPC | `tests/windows-machine-installer-smoke.ps1` | `installer`、`installer-smoke` | 完整 | x64 与 ARM64 |
@@ -39,12 +39,12 @@
 | 任务 | 套件 |
 |---|---|
 | `core` `lib`（Linux、macOS） | `usn-off`；Linux 另有 `restic-library` |
-| `library` `lib`（Windows） | `usn-off`、`retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library` |
+| `library` `lib`（Windows） | `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library` |
 | `library` `managed`、`sync`（Windows） | 无。只运行单元测试中很慢的模块 |
 | `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach`。macOS 的 `wps-namespace` 也在这里 |
-| `core` `wps`（Linux、Windows） | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold`；Windows 另有 `wps-cloud-files`（其中 4 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` |
-| `library` `extra`（Windows） | `large-file-library`（推送档只在改动大文件代码时运行）；完整档加 `managed-preview`（4 个用例各需 1 到 5 分钟）。x64 另有 `wps-recycle`、`wps-sdk` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`），改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例）。ARM64 另有 `shell-lifetime-library` |
-| `library` `large-file`（Windows x64） | `large-file`，只在改动大文件代码时和完整档运行 |
+| `core` `wps`（Linux、Windows） | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold`；Windows 另有 `wps-cloud-files`（其中 4 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` 和 `native-archives`（用真实 MSVC 编译器验证原生库缓存） |
+| `library` `extra`（Windows） | `direct_s3_processor_route::runtime` 的单元测试；`usn-off`；`large-file-library`（推送档只在改动大文件代码时运行）；完整档加 `managed-preview`（4 个用例各需 1 到 5 分钟）。x64 另有 `wps-recycle`、`wps-sdk` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`），改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例）。ARM64 另有 `shell-lifetime-library` |
+| `library` `large-file`、`large-file-rclone`（Windows x64） | 同名套件，只在改动大文件代码时和完整档运行 |
 | `desktop-behavior` `explorer`（ARM64） | `explorer-joint`、`explorer-icons`、`desktop-wps` |
 | `nightly` | `small-files`，优化版本（`ci` profile）的 `retirement-volume`、`unstarted-retirement`，以及内置 `rustic_core` 自带的用例 |
 
@@ -56,7 +56,7 @@
 - **Rust 单个模块**：写在该模块的 `mod tests`，由 `core`（Windows 上是 `library`）运行，无需登记。
 - **Rust 跨模块或启动进程**：新建 `tests/<名称>.rs`，由 `core` 自动运行。
 - **Rust 用例需要特定环境变量、独立进程或专用磁盘**：在 `tests/gated-fixtures.psd1` 登记完整名称，并确认有任务运行该套件。`-Core` 会自动跳过它。同一组用例只共用环境变量时加 `Batch = $true`，整组只启动一次进程，仍逐项核对结果。
-- **其他工作区 crate**：放在该 crate 内即可，CI 用 `--workspace` 运行所有成员，无需登记。很慢的模块由 `tests/gated-fixtures.ps1` 的 `$slow` 分给 `managed` 和 `sync`。模块改名或移走后，`library-build` 会因用例太少而失败，此时同步更新 `$slow`。根目录的 `cargo test` 不带 `--workspace` 时只运行 `default-members`。
+- **其他工作区 crate**：放在该 crate 内即可，CI 用 `--workspace` 运行所有成员，无需登记。很慢的模块由 `tests/gated-fixtures.ps1` 的 `$slow` 分给 `managed`、`sync` 和 `extra`。模块改名或移走后，`library-build` 会因用例太少而失败，此时同步更新 `$slow`。根目录的 `cargo test` 不带 `--workspace` 时只运行 `default-members`。
 - **把模块移到另一个 crate**：同一次提交内更新 `gated-fixtures.psd1` 中的完整名称。名称不再匹配任何用例时 CI 会失败。
 - **C++**：源文件放在 `tests/` 或 `windows/`，在 `windows/CMakeLists.txt` 用 `cloudsync_test_program` 声明程序并用 `cloudsync_test` 登记。只用断言和临时文件的选 `pure`，使用进程、窗口、回环端口或测试注册表键的选 `system`，需要 `cloudsync.exe` 的选 `agent`。这些目标保留 `assert`，Release 配置下同样生效。
 - **Go**：`mount-helper` 内的 `*_test.go`。

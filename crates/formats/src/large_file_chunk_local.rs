@@ -1,7 +1,7 @@
 //! Read-only import of a standard one-wire-object group on private Local NTFS.
 //! No export, existing-object publication, Managed catalog mutation, or provider
 //! capability is exposed. Incomplete private sink files remain unclaimed.
-use crate::{large_file_chunk as chunk, managed_local_security as security, model};
+use cloudsync_base::{large_file_chunk as chunk, managed_local_security as security, model};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,12 +38,12 @@ impl ProjectionQuota {
         Ok(())
     }
 }
-pub(crate) struct RootLease {
+#[doc(hidden)] pub struct RootLease {
     root: PathBuf,
     ancestors: Vec<(PathBuf, File, String)>,
 }
 impl RootLease {
-    pub(crate) fn open(root: &Path) -> Result<Self> {
+    #[doc(hidden)] pub fn open(root: &Path) -> Result<Self> {
         // Explicit canonical local private root only. Never follow an unqualified
         // root alias; hold each ordinary ancestor with deny-delete semantics.
         ensure!(
@@ -78,7 +78,7 @@ impl RootLease {
     /// without delete sharing, so each ancestor path still names its handle. The
     /// handle shows if the directory was turned into a link in place. The lookup
     /// of the whole root path then has to end at the held root.
-    pub(crate) fn verify(&self) -> Result<()> {
+    #[doc(hidden)] pub fn verify(&self) -> Result<()> {
         for (p, f, id) in &self.ancestors {
             ensure!(
                 security::handle_identity(f, p, true)? == *id,

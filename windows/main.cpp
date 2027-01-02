@@ -242,7 +242,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
-bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false,smokeHistoryOnly=false;
+bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false,smokeHistoryOnly=false,smokeNativeConnectionOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
@@ -2555,6 +2555,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
+    ::connection_security_ui::Settings activeNativeConnectionSecurity{};
     AgentLineFramer pending;
     std::optional<std::chrono::steady_clock::time_point> exitObserved;
     agent_exit::Evidence agentExit;
@@ -5633,7 +5634,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(enrollProcessorFamily)cmd+=L" --enroll-processor-family";
         if(explicitTransition)cmd+=L" --transition-cloud-mode";
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);
-            cmd+=::connection_security_ui::native_cli_arguments(nativeSecurity->value());if(cloud.IsOn())cmd+=L" --cloud-files";}
+            // Freeze the exact policy sent to the running Native child. A
+            // subsequent unsaved/applied draft is not its active authority.
+            activeNativeConnectionSecurity=nativeSecurity->value();
+            cmd+=::connection_security_ui::native_cli_arguments(activeNativeConnectionSecurity);if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(validated.remoteCheck);}
         else if(selectedMode==driveMode){cmd+=L" google-drive"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
@@ -12072,6 +12076,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool valid=false;
             int modeIndex=0,transportIndex=0,mountCacheModeIndex=0,pauseHydrationIndex=-1;
             std::wstring serverText,tokenText,rootText,stateText,storageConfigText,repoLabelText,repoPassText;
+            ::connection_security_ui::Settings serverSecurity;
             std::wstring intervalText,driveIntervalText,oneDriveIntervalText,remoteCheckText;
             int files=-1,threads=-1,threshold=-1,growth=-1;
             std::wstring mountPointText,mountCacheSizeText,mountCacheDirText;
@@ -12089,6 +12094,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             snap.modeIndex=driver_mode();
             snap.serverText=std::wstring(server.Text());
             snap.tokenText=token?std::wstring(token.Password()):std::wstring{};
+            if(nativeSecurity)snap.serverSecurity=nativeSecurity->value();
             snap.rootText=std::wstring(root.Text());
             snap.stateText=std::wstring(state.Text());
             snap.storageConfigText=std::wstring(storageConfig.Text());
@@ -12137,6 +12143,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(storageMode)storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(snap.modeIndex),0,5));
             if(server)server.Text(hstring(snap.serverText));
             if(token)token.Password(hstring(snap.tokenText));
+            if(nativeSecurity)nativeSecurity->set(snap.serverSecurity);
             if(root)root.Text(hstring(snap.rootText));
             if(state)state.Text(hstring(snap.stateText));
             if(storageConfig)storageConfig.Text(hstring(snap.storageConfigText));
@@ -12838,6 +12845,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto chooserEntry=button(hstring(ui::chinese()?L"工作区选择器 / 待处理工作区":L"Workspace chooser / pending workspaces"));
         Automation::AutomationProperties::SetAutomationId(chooserEntry,L"OpenWorkspaceChooser");
         chooserEntry.Click([this](auto&&,auto&&){if(!quitting&&!wizardActive&&!workspaceRetireBusy)safe([this]{open_workspace_chooser_process();});});profiles.Children().Append(chooserEntry);
+        if(smoke&&rebuilding)trace("language rebuild: refresh workspace list");
         refresh_workspace_list();
         auto triggerOpenWorkspace=[weak=get_weak()]{
             if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)
@@ -12880,6 +12888,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             storageMode.Items().Append(item);
         }
         storageMode.Items().Append(box_value(hstring(ui::chinese()?L"Microsoft OneDrive（个人版和企业版）":L"Microsoft OneDrive (Personal and Business)")));
+        if(smoke&&rebuilding)trace("language rebuild: read configured mode");
         int configuredMode=require_known_profile_mode();auto savedFamily=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
         if(!load_setting(L"Mode").empty()&&!savedFamily)throw std::runtime_error("Missing preprocessor family");
         processorFamily=savedFamily.value_or(processor_family_ui::Family::CloudSync);savedWorkspaceMode=processor_family_ui::runtime_mode(processorFamily,configuredMode);savedWorkspaceConfigured=!load_setting(L"Root").empty();storageMode.SelectedIndex(std::clamp(setup_ui::settings_combo_index(configuredMode),0,5));connection.Children().Append(storageMode);render_workspace_overview();
@@ -12887,6 +12896,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         token=PasswordBox();token.Header(box_value(ui::htr(L"Access token")));token.PlaceholderText(ui::htr(L"Server access token"));Automation::AutomationProperties::SetAutomationId(token,L"SettingsAccessToken");Automation::AutomationProperties::SetName(token,ui::htr(L"Access token"));auto saved=load_secret();token.Password(hstring(saved));connection.Children().Append(token);
         remember=toggle(L"Remember credentials on this device",!saved.empty());connection.Children().Append(remember);SecureZeroMemory(saved.data(),saved.size()*sizeof(wchar_t));
         nativeSecurity=std::make_unique<connection_security_card_ui::Card>(::connection_security_ui::Transport::Http);
+        if(smoke&&rebuilding)trace("language rebuild: read native connection options");
         if(configuredMode==0)nativeSecurity->set(load_native_connection_security());
         connection.Children().Append(nativeSecurity->panel);
         workspaceConnectGuided=false;connect=button(L"Connect");apply_accent_button(connect);connect.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(connect,L"CurrentWorkspaceConnect");
@@ -12993,6 +13003,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         wps.Children().Append(subdued(L"Dot-prefixed or hidden local files are skipped. Files On-Demand requires an NTFS local folder and Windows Cloud Filter; online-only files may download when opened, while files you create or edit locally remain ordinary files. File renames and moves may be optimized. Recursive folder removal or relocation may be retained pending safe verification; folder rename completion is not guaranteed."));
         wpsConnectionHint=subdued(L"WPS 365 is connected. Disconnect before changing WPS 365 settings.");wpsConnectionHint.TextWrapping(TextWrapping::Wrap);wpsConnectionHint.Visibility(Visibility::Collapsed);wps.Children().Append(wpsConnectionHint);
         wpsCard=setting_section(L"WPS 365",L"Choose a scope, local folder and check interval.",wps);
+        if(smoke&&rebuilding)trace("language rebuild: build provider preview");
         cloudPreview.card=make_cloud_preview_card();
         previewCapabilityNote=subdued(L"");previewCapabilityNote.TextWrapping(TextWrapping::Wrap);previewCapabilityCard=setting_section(L"Cloud thumbnails",L"",previewCapabilityNote);
         Automation::AutomationProperties::SetAutomationId(previewCapabilityCard,L"CloudThumbnailCapabilityNote");
@@ -13023,6 +13034,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         detachButton.Click([this](auto&&,auto&&){confirm_detach();});
         detachCard=setting_section(L"Disconnect Files On-Demand",L"Quitting or disconnecting stops syncing without downloading online-only files. Reconnect to access them. Use this action to restore every placeholder before moving the workspace, switching servers or uninstalling CloudSync.",detachButton);detailsHost.Children().Append(detachCard);update_mode_cards();
         auto saveNote=subdued(L"Save settings when disconnected. If connected, Save and reconnect restarts this workspace connection; the saved pause remains in effect.");saveNote.TextWrapping(TextWrapping::Wrap);detailsHost.Children().Append(saveNote);
+        if(smoke&&rebuilding)trace("language rebuild: build workspace details");
         accountPage.Children().Append(build_workspace_details_expander(detailsHost));
         // Read-only diagnostics and compatibility section at the bottom of Workspaces (collapsed by default).
         auto explorerLegend=StackPanel();explorerLegend.Spacing(6);
@@ -13159,8 +13171,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto code=self->languagePicker.SelectedIndex()==1?L"zh-CN":L"en-US";
             if(ui::language_code()==code)return;
             try{auto pageIndex=self->navigation?self->navigation.SelectedIndex():4;save_setting(L"UiLanguage",code);ui::set_language(code);self->rebuild_ui_for_language(pageIndex);}
-            catch(hresult_error const& e){self->safe([&]{throw e;});}
-            catch(std::exception const& e){self->safe([&]{throw e;});}
+            catch(hresult_error const& e){
+                if(self->smoke)trace("settings language rebuild failed (HRESULT "+std::to_string(static_cast<int32_t>(e.code()))+"): "+to_string(e.message()));
+                self->safe([&]{throw e;});
+            }
+            catch(std::exception const& e){
+                if(self->smoke)trace(std::string("settings language rebuild failed: ")+e.what());
+                self->safe([&]{throw e;});
+            }
         });
         auto languageCard=setting_card(L"Language",L"",languagePanel);
         auto updates=StackPanel();updates.Spacing(12);
@@ -13353,16 +13371,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // actual account settings page and production history dialog.
             for(auto const& viewport:std::vector<std::pair<int,std::wstring>>{{940,L"regular"},{700,L"compact"}}){
                 show_settings(1);fit_settings(settings,viewport.first,viewport.first==940?740:540);
-                storageMode.SelectedIndex(0);cloud.IsOn(false);
+                // Restic is a processor family, not a storage driver. The legacy
+                // combo row remains hidden and disabled; exercise the real valid
+                // Restic + Direct combination rather than forcing driver index 2.
+                auto legacyRestic=storageMode.Items().GetAt(2).try_as<ComboBoxItem>();
+                if(!legacyRestic||legacyRestic.IsEnabled()||legacyRestic.Visibility()!=Visibility::Collapsed||
+                   processor_family_ui::permitted(processor_family_ui::Family::CloudSync,2))
+                    throw std::runtime_error("The legacy Restic storage-driver row must remain unavailable");
                 for(int selected:{1,2}){
-                    storageMode.SelectedIndex(selected);
+                    processorFamily=processor_family_ui::Family::CloudSync;
+                    storageMode.SelectedIndex(0);cloud.IsOn(false);
+                    processorFamily=selected==2?processor_family_ui::Family::Restic:processor_family_ui::Family::CloudSync;
+                    storageMode.SelectedIndex(setup_ui::settings_combo_index(1));
                     co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
-                    if(server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||cloud.IsEnabled()||cloud.IsOn()!=(selected==2)||
+                    if(driver_mode()!=1||mode()!=selected||
+                       server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||
+                       !nativeSecurity||nativeSecurity->panel.Visibility()!=Visibility::Collapsed||cloud.IsEnabled()||cloud.IsOn()!=(selected==2)||
                         initializeDirect.Visibility()!=(selected==1?Visibility::Visible:Visibility::Collapsed)||
                         repositoryPassword.Visibility()!=(selected==2?Visibility::Visible:Visibility::Collapsed)||
                         advancedCard.Visibility()!=Visibility::Collapsed||onDemandCard.Visibility()!=(selected==1?Visibility::Collapsed:Visibility::Visible)||
                         detachCard.Visibility()!=((registered_root().empty()&&!activeCloud)?Visibility::Collapsed:Visibility::Visible))
-                        throw std::runtime_error("Storage mode controls have incorrect visibility or availability");
+                        throw std::runtime_error("Storage mode controls have incorrect visibility or availability (expected runtime "+std::to_string(selected)+", driver "+std::to_string(driver_mode())+", effective runtime "+std::to_string(mode())+")");
                     auto scroll=pageHost.Content().as<ScrollViewer>();auto page=pages[1].as<FrameworkElement>();
                     auto target=storageConfig.TransformToVisual(page).TransformPoint({0,0});
                     auto offset=std::min(std::max(0.0,static_cast<double>(target.Y)-65.0),scroll.ScrollableHeight());
@@ -13453,6 +13482,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                 }
                 // WPS 365 is a dedicated guided setup, not the generic storage editor.
+                processorFamily=processor_family_ui::Family::CloudSync;
                 storageMode.SelectedIndex(3);
                 co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                     if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
@@ -14391,6 +14421,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 report("PASS: replacement wizard opened with independent identity");
                 smokePassed=true;quit();co_return;
             }
+            // Dedicated Native selector runs the same production Native
+            // setup/probe/connection checks below without unrelated visual,
+            // WPS, shell, or language prerequisites. The broad selector still
+            // executes every existing assertion.
+            if(!smokeNativeConnectionOnly){
             auto directory=screenshot_directory();
             if(!directory.empty())co_await visual_test(directory);
             for(int i=0;i<static_cast<int>(pages.size());++i){
@@ -15181,8 +15216,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                     ~RegistryBackup(){try{if(existed)save_setting(name,value);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name);}catch(...){}}
                 };
+                RegistryBackup backupLanguage(L"UiLanguage");
+                {
+                // The deliberately synthetic WPS registration is valid only
+                // for the guard checks below. Restore it before any fresh
+                // profile admission or full language rebuild reads Mode/family.
                 RegistryBackup backupRoot(L"RegisteredRoot"),backupEndpoint(L"RegisteredEndpoint"),backupMode(L"RegisteredMode"),
-                    backupLabel(L"RegisteredLabel"),backupState(L"RegisteredState"),backupCloud(L"Cloud"),backupLanguage(L"UiLanguage");
+                    backupLabel(L"RegisteredLabel"),backupState(L"RegisteredState"),backupCloud(L"Cloud");
                 auto oldStorage=std::wstring(storageConfig.Text()),oldRootText=std::wstring(root.Text()),oldStateText=std::wstring(state.Text());
                 auto cloudPath=managed_storage_directory()/(L"smoke-cloud-"+storage_id()+L".json");
                 auto cloudOffPath=managed_storage_directory()/(L"smoke-cloud-off-"+storage_id()+L".json");
@@ -15215,8 +15255,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("WPS Files-On-Demand disable was not guarded by the registered workspace");
                 fs::remove(cloudPath,smokeEc);fs::remove(cloudOffPath,smokeEc);fs::remove_all(smokeRoot,smokeEc);fs::remove_all(smokeState,smokeEc);
                 storageConfig.Text(hstring(oldStorage));root.Text(hstring(oldRootText));state.Text(hstring(oldStateText));storageMode.SelectedIndex(0);
+                }
+                if(!read_checked_profile_mode()||!registered_root().empty())
+                    throw std::runtime_error("Synthetic WPS registration was not restored before the language test");
+                update_mode_cards();
+                if(!nativeSecurity)throw std::runtime_error("Native connection security controls unavailable for language test");
+                auto priorSecurity=nativeSecurity->value();
+                auto languageSecurity=priorSecurity;
+                languageSecurity.flags[1]=!priorSecurity.flags[1];
+                nativeSecurity->set(languageSecurity);
                 auto languageApplied=[&](bool chinese,const wchar_t* titlePart){
                     if(ui::chinese()!=chinese||!languagePicker||languagePicker.SelectedIndex()!=(chinese?1:0))return false;
+                    if(!nativeSecurity||nativeSecurity->value()!=languageSecurity)return false;
                     if(std::wstring(unbox_value<hstring>(languagePicker.Header())).find(chinese?L"显示语言":L"Display language")==std::wstring::npos)return false;
                     return std::wstring(settings.Title()).find(titlePart)!=std::wstring::npos;
                 };
@@ -15239,7 +15289,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     languagePicker.SelectedIndex(0);
                     for(int i=0;i<50&&!languageApplied(false,L"Settings");++i){co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;}
                     if(!languageApplied(false,L"Settings"))throw std::runtime_error(languageState("Switching back to English did not rebuild the UI"));
-            }
+                }
+                nativeSecurity->set(priorSecurity);
             }
             // OneDrive-style storage capacity + Cloud drive (WinFsp mount) state.
             {
@@ -15572,6 +15623,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!wasSettingsVisible){settings.AppWindow().Hide();settingsVisible=false;}
                 searchReadiness=savedSearch;render_search_readiness();
             }
+            }
             // ---- General Setup Wizard: first-run, validation, review, cancel/skip and a real connect ----
             {
                 struct RegistrySnapshot{
@@ -15736,6 +15788,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 bool menuHasWizard=false;
                 for(auto const& item:settingsMenu.Items())if(auto menuItem=item.try_as<MenuFlyoutItem>())if(std::wstring(menuItem.Text())==ui::tr(L"Setup wizard"))menuHasWizard=true;
                 if(!menuHasWizard)throw std::runtime_error("Help & settings menu has no Setup wizard command");
+                if(!smokeNativeConnectionOnly){
                 // Account fields live under the current workspace expander, not the
                 // Sync page checked above. Select the exact current owned workspace
                 // before waiting for the account page and its realized controls.
@@ -16080,19 +16133,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(std::wstring(setupWizard->title_block().Text())!=ui::tr(L"Setup wizard")||std::wstring(setupWizard->step_block().Text())!=ui::tr(L"Step 1 of 7")||
                     buttonText(setupWizard->next_button())!=ui::tr(L"Next")||buttonText(setupWizard->skip_button())!=ui::tr(L"Skip for now")||setupWizard->back_button().IsEnabled())
                     throw std::runtime_error("wizard Welcome labels, step indicator or navigation are incorrect");
-                for(int i:{0,1,3}){
+                // Wizard card indices are Mode enum values, not Settings
+                // ComboBox indices. WPS is Mode::Wps (2); Restic (3) belongs
+                // to the separate Family step, not the Welcome driver grid.
+                constexpr int serverCardIndex=static_cast<int>(setup_ui::Mode::Server);
+                constexpr int directCardIndex=static_cast<int>(setup_ui::Mode::Direct);
+                constexpr int wpsCardIndex=static_cast<int>(setup_ui::Mode::Wps);
+                constexpr int resticCardIndex=static_cast<int>(setup_ui::Mode::Restic);
+                if(setupWizard->mode_button(resticCardIndex)||setupWizard->mode_card(resticCardIndex))
+                    throw std::runtime_error("Restic must not be a storage driver card");
+                for(int i:{serverCardIndex,directCardIndex,wpsCardIndex}){
                     auto radio=setupWizard->mode_button(i);auto card=setupWizard->mode_card(i);
-                    if(!radio||!card||radio.ActualWidth()<=0||radio.ActualHeight()<=0||card.ActualWidth()<=0)throw std::runtime_error("wizard mode card is not laid out");
+                    if(!radio||!card||radio.ActualWidth()<=0||radio.ActualHeight()<=0||card.ActualWidth()<=0)
+                        throw std::runtime_error("wizard mode card is not laid out: Mode enum "+std::to_string(i));
                     auto name=std::wstring(AutomationProperties::GetName(radio));
-                    if(name.empty()||(ui::chinese()&&i==0&&name.find(L"CloudSync 服务器")==std::wstring::npos))throw std::runtime_error("wizard mode card has no localized accessible name");
+                    if(name.empty()||(ui::chinese()&&i==serverCardIndex&&name.find(L"CloudSync 服务器")==std::wstring::npos))throw std::runtime_error("wizard mode card has no localized accessible name");
                 }
                 auto origin=[&](int i){return setupWizard->mode_card(i).TransformToVisual(setupWizard->root()).TransformPoint({0,0});};
-                const auto p0=origin(0),p1=origin(1),p3=origin(3);
-                if(setupWizard->mode_button(2)||setupWizard->mode_card(2))throw std::runtime_error("Restic must not be a storage driver card");
-                const auto cardsGrid=setupWizard->mode_card(0).Parent().as<Grid>();
+                const auto p0=origin(serverCardIndex),p1=origin(directCardIndex),pWps=origin(wpsCardIndex);
+                const auto cardsGrid=setupWizard->mode_card(serverCardIndex).Parent().as<Grid>();
                 if(cardsGrid.ActualWidth()<560){
-                    if(std::abs(p1.X-p0.X)>=1||std::abs(p3.X-p0.X)>=1||p1.Y<p0.Y+setupWizard->mode_card(0).ActualHeight()||p3.Y<p1.Y+setupWizard->mode_card(1).ActualHeight())throw std::runtime_error("wizard narrow mode cards overlap");
-                }else if(!(p1.X>=p0.X+setupWizard->mode_card(0).ActualWidth()&&p3.Y>=p0.Y+setupWizard->mode_card(0).ActualHeight()&&std::abs(p0.Y-p1.Y)<1))throw std::runtime_error("wizard wide mode cards overlap");
+                    if(std::abs(p1.X-p0.X)>=1||std::abs(pWps.X-p0.X)>=1||p1.Y<p0.Y+setupWizard->mode_card(serverCardIndex).ActualHeight()||pWps.Y<p1.Y+setupWizard->mode_card(directCardIndex).ActualHeight())throw std::runtime_error("wizard narrow mode cards overlap");
+                }else if(!(p1.X>=p0.X+setupWizard->mode_card(serverCardIndex).ActualWidth()&&pWps.Y>=p0.Y+setupWizard->mode_card(serverCardIndex).ActualHeight()&&std::abs(p0.Y-p1.Y)<1))throw std::runtime_error("wizard wide mode cards overlap");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Welcome||setupWizard->error()!=ui::tr(L"Choose how CloudSync should sync your files.")||
                     !setupWizard->error_block()||setupWizard->error_block().Visibility()!=Visibility::Visible)
@@ -16156,7 +16218,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 invoke(setupWizard->skip_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
                 if(setupWizard->active()||load_setting(L"SetupWizardSkipped")!=L"1"||!load_setting(L"SetupWizardCompleted").empty()||wizard_should_auto_open())
                     throw std::runtime_error("wizard Skip did not persist SetupWizardSkipped or still auto-opens");
+                }
                 // Real local server: rejected token -> success -> connect -> Result -> Done.
+                // Shared verbatim Native test path for both selectors.
                 wchar_t census[16]{};
                 auto censusLength=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
                 bool testBusy=censusLength==4&&std::wstring_view(census)==L"busy";
@@ -16176,7 +16240,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 {
                     auto env=child_environment(testToken);
                     STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION info{};
-                    auto command=quote(serverExe)+L" server --root "+quote(serverRoot.wstring())+L" --state "+quote(serverState.wstring())+L" --listen 127.0.0.1:"+std::to_wstring(port);
+                    // The synthetic server and the desktop client are different
+                    // newly enrolled workspace owners, even on one test machine.
+                    // The real client wizard will enroll its own family through
+                    // the ordinary fresh-profile admission path.
+                    auto serverProfile=profileId+L"-server";
+                    auto command=quote(serverExe)+L" --desktop-profile "+quote(serverProfile)+L" --processor-family cloudsync --enroll-processor-family server --root "+quote(serverRoot.wstring())+L" --state "+quote(serverState.wstring())+L" --listen 127.0.0.1:"+std::to_wstring(port);
                     if(!CreateProcessW(serverExe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&startup,&info))
                         throw std::runtime_error("wizard smoke could not start the local CloudSync server");
                     if(!env.empty())SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));
@@ -16467,7 +16536,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 trace("wizard smoke: completed");
             }
-            report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar main status icon, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
+            if(smokeNativeConnectionOnly)
+                report("PASS: Native connection security registry matrix, real wizard controls, rejected and accepted synthetic loopback token, stale draft guards, real client connect, profile readback and wizard rerun/cancel; unrelated broad smoke not run");
+            else
+                report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar main status icon, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
             smokePassed=true;
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
@@ -18139,7 +18211,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         smokeRecycleOnly=has(L"--smoke-recycle-settings-only");
         smokeFamilyWizardOnly=has(L"--smoke-family-wizard-only");
         smokeHistoryOnly=has(L"--smoke-history-settings-only");
-        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly;
+        smokeNativeConnectionOnly=has(L"--smoke-native-connection-security-only");
+        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly||smokeHistoryOnly||smokeNativeConnectionOnly;
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
@@ -18157,6 +18230,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                     return smokePassed?0:1;
                 }catch(...){trace("retry notice smoke: startup failed");return 1;}
             }
+            if(smokeNativeConnectionOnly&&length)return 64; // Never retire a workspace in the focused Native fixture.
             smokeCleanup=length==7&&std::wstring_view(census)==L"cleanup";
             if(smokeCleanup||(length==5&&std::wstring_view(census)==L"reuse")){
                 try{isolation.seed_retired_workspace();}catch(...){trace("smoke: replacement fixture failed");return 1;}

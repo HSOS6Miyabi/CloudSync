@@ -128,6 +128,7 @@ impl Gate {
 
 impl HttpTransport for Gate {
     async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        if req.extensions().get::<opendal::HttpRedirect>().is_some(){return Err(transport_err("cached S3 redirect target refused"))}
         let step = self.check(&req)?;
         let response = self
             .inner
@@ -153,16 +154,17 @@ impl HttpTransport for Gate {
 
 pub(super) fn upload(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     key: &str,
     payload: Vec<u8>,
     digest: &str,
     settings: Option<Multipart>,
 ) -> Result<ConditionalPutOutcome> {
-    upload_buffer(op,runtime,key,Buffer::from(payload),digest,settings)
+    upload_buffer(op,security,runtime,key,Buffer::from(payload),digest,settings)
 }
 
-pub(super) fn upload_buffer(op:&Operator,runtime:&tokio::runtime::Runtime,key:&str,
+pub(super) fn upload_buffer(op:&Operator,security:ConnectionSecurity,runtime:&tokio::runtime::Runtime,key:&str,
     payload:Buffer,digest:&str,settings:Option<Multipart>)->Result<ConditionalPutOutcome>{
     let size = payload.len() as u64;
     let plan = settings.map(|m| m.for_size(size)).transpose()?;
@@ -172,7 +174,7 @@ pub(super) fn upload_buffer(op:&Operator,runtime:&tokio::runtime::Runtime,key:&s
         // A separate full-Buffer pass here would verify the same bytes twice;
         // a mismatch at the gate is PutNotApplied with zero sent requests.
         return s3_conditional_put_buffer_once_scoped(
-            op,runtime,key,payload,Some(digest.to_owned()),&Condition::IfNoneMatchStar,false,
+            op,security,runtime,key,payload,Some(digest.to_owned()),&Condition::IfNoneMatchStar,false,
         );
     };
     // Multipart has no single full-body HTTP request. Qualify the complete
@@ -182,7 +184,7 @@ pub(super) fn upload_buffer(op:&Operator,runtime:&tokio::runtime::Runtime,key:&s
     ensure!(expected.finalize().to_hex().as_str()==digest,"immutable member wire differs from exact plan");
     let state = Arc::new(Mutex::new(State::default()));
     let gate = Gate {
-        inner: ReqwestTransport::new(shared_no_retry_http_client()?),
+        inner: ReqwestTransport::new(shared_no_retry_http_client(security)?),
         op: op.clone(),
         key: key.into(),
         state: state.clone(),
@@ -289,10 +291,10 @@ mod tests {
         let raw=b"owned immutable fixture body";
         let payload=Buffer::from(raw.to_vec());
         let digest=blake3::hash(raw).to_hex().to_string();
-        let failure=upload_buffer(&op,&runtime,key,payload.clone(),&"0".repeat(64),None).unwrap_err();
+        let failure=upload_buffer(&op,ConnectionSecurity::default(),&runtime,key,payload.clone(),&"0".repeat(64),None).unwrap_err();
         assert!(failure.is::<PutNotApplied>(),"wrong body must fail at actual one-shot transport gate before fetch");
         assert!(seen.lock().unwrap().is_empty(),"wrong B3 sent request bytes to owned origin");
-        assert!(matches!(upload_buffer(&op,&runtime,key,payload,&digest,None)?,ConditionalPutOutcome::Committed{..}));
+        assert!(matches!(upload_buffer(&op,ConnectionSecurity::default(),&runtime,key,payload,&digest,None)?,ConditionalPutOutcome::Committed{..}));
         {let requests=seen.lock().unwrap();assert_eq!(requests.len(),1);let r=&requests[0];
             assert_eq!(r.method,Method::PUT);assert_eq!(r.query,None);assert_eq!(r.path,"/fixture/route/data-split/fixture-one-shot/member");
             assert_eq!(r.bytes,raw.len());assert_eq!(r.b3,blake3::hash(raw));assert_eq!(r.if_none_match.as_deref(),Some("*"));
@@ -304,13 +306,13 @@ mod tests {
         let key="data-split/fixture-multipart/member";
         let lengths:Vec<_>=bytes.chunks(plan.part).map(|p|(p.len(),blake3::hash(p))).collect();
         let payload=Buffer::from(bytes);
-        let failure=upload_buffer(&op,&runtime,key,payload.clone(),&"0".repeat(64),Some(settings)).unwrap_err();
+        let failure=upload_buffer(&op,ConnectionSecurity::default(),&runtime,key,payload.clone(),&"0".repeat(64),Some(settings)).unwrap_err();
         assert!(failure.to_string().contains("immutable member wire differs"));
         assert_eq!(seen.lock().unwrap().len(),1,"multipart wrong whole digest must be rejected before initiation");
         // Independently exercise the actual multipart HTTP gate: a body of
         // exactly the declared part length but wrong B3 must not reach the
         // fixture origin even after a synthetic admitted start witness.
-        let gate=Gate{inner:ReqwestTransport::new(shared_no_retry_http_client()?),op:op.clone(),key:key.into(),
+        let gate=Gate{inner:ReqwestTransport::new(shared_no_retry_http_client(ConnectionSecurity::default())?),op:op.clone(),key:key.into(),
             digests:vec![(4,blake3::hash(b"good"))],state:Arc::new(Mutex::new(State{started:true,..State::default()}))};
         let request=http::Request::builder().method(http::Method::PUT)
             .uri(format!("{endpoint}/fixture/route/{key}?uploadId=fixture-id&partNumber=1"))
@@ -318,7 +320,7 @@ mod tests {
             .body(Buffer::from(b"evil".to_vec()))?;
         assert!(runtime.block_on(gate.fetch(request)).is_err());
         assert_eq!(seen.lock().unwrap().len(),1,"multipart bad part must never enter the actual transport");
-        assert!(matches!(upload_buffer(&op,&runtime,key,payload,&expected,Some(settings))?,ConditionalPutOutcome::Committed{..}));
+        assert!(matches!(upload_buffer(&op,ConnectionSecurity::default(),&runtime,key,payload,&expected,Some(settings))?,ConditionalPutOutcome::Committed{..}));
         {let requests=seen.lock().unwrap();assert_eq!(requests.len(),lengths.len()+3);
             assert_eq!(requests[1].method,Method::POST);assert!(requests[1].query.as_deref().is_some_and(|q|matches!(q,"uploads"|"uploads=")));
             for r in requests.iter().filter(|r|r.query.as_deref().is_some_and(|q|q.contains("partNumber="))){

@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -177,6 +178,9 @@ inline winrt::Windows::Data::Json::JsonObject read_storage_json(fs::path const&)
     return winrt::Windows::Data::Json::JsonObject{};
 }
 
+// Use the actual card type in the same private namespace as the product.
+#include "connection_security_ui.h"
+
 // Faithful mirror of struct App in windows/main.cpp hosting dual_capacity_view.h.
 struct HostApp : winrt::implements<HostApp, winrt::Windows::Foundation::IInspectable> {
     bool quitting = false;
@@ -186,6 +190,8 @@ struct HostApp : winrt::implements<HostApp, winrt::Windows::Foundation::IInspect
     fs::path activeRoot;
     fs::path activeState;
     std::wstring activeEndpoint;
+    ::connection_security_ui::Settings activeNativeConnectionSecurity{};
+    std::unique_ptr<connection_security_card_ui::Card> nativeSecurity;
     std::wstring activeConfig;
     CapacityRequestFence capacityFence{};
     CapacityConnection capacityConnection{};
@@ -318,6 +324,15 @@ void test_all_modes_remote_and_local_routing() {
         assert(plan.remote.pass_cloudsync_token_env);
         assert(!plan.remote.pass_restic_password_env);
         assert(plan.remote.arguments == L"storage-usage --server \"https://sync.example.com:8443\" --json");
+        auto explicit_scope=scope;
+        assert(native_security_mask(explicit_scope.server_security)==2);
+        explicit_scope.server_security.flags={true,false,true,true};
+        auto explicit_plan=build_remote_query_plan(explicit_scope);
+        assert(native_security_mask(explicit_scope.server_security)==13);
+        assert(explicit_plan.arguments.find(L"--ignore-tls-certificate-errors=true")!=std::wstring::npos);
+        assert(explicit_plan.arguments.find(L"--follow-redirects=false")!=std::wstring::npos);
+        assert(explicit_plan.arguments.find(L"--allow-cross-domain-redirects=true")!=std::wstring::npos);
+        assert(explicit_plan.arguments.find(L"--allow-credential-forwarding=true")!=std::wstring::npos);
         assert(plan.remote.arguments.find(L"token") == std::wstring::npos);
         assert(plan.remote.arguments.find(L"CLOUDSYNC_TOKEN") == std::wstring::npos);
 

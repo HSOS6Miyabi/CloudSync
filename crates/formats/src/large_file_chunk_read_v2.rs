@@ -1,16 +1,10 @@
 //! Internal verified wire reconstruction for the prospective sealed V2
 //! manifest. No production caller, catalog/activation, immutable writes,
 //! V1 decoder changes, provider mutation, or external physical path lookup.
-use crate::{
-    large_file_chunk as chunk,
-    large_file_chunk_local::RootLease,
-    large_file_chunk_manifest_v2::{
+use cloudsync_base::{large_file_chunk as chunk,logical_object::ObjectRef,managed_local_security as security};
+use crate::{large_file_chunk_local::RootLease,large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, WireRoleV2,
-    },
-    logical_object::ObjectRef,
-    managed_local_security as security,
-    streaming_object::StreamingObjectStore,
-};
+    },streaming_object::StreamingObjectStore};
 use anyhow::{ensure, Context, Result};
 #[cfg(test)]
 use protocol_digest::{Digest as _, Md5, Sha1, Sha256};
@@ -498,15 +492,10 @@ pub(crate) fn read_verified_wire<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        allow_roots::Binding,
-        large_file_chunk as chunk,
-        large_file_chunk_manifest_v2::{
+    use cloudsync_base::{allow_roots::Binding,large_file_chunk as chunk,logical_object::{Layout, PlainNaming, Record, StreamMode}};
+    use crate::{large_file_chunk_manifest_v2::{
             ChunkManifestV2, DataPartV2, MarkerRefV2, WireGroupV2, WireRecipeV2,
-        },
-        logical_object::{Layout, PlainNaming, Record, StreamMode},
-        repository_key_codec::PublicParameters,
-    };
+        },repository_key_codec::PublicParameters};
     use std::{
         cell::Cell,
         collections::BTreeMap,

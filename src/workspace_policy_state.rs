@@ -4,7 +4,7 @@ use anyhow::{ensure,Context,Result};
 use rusqlite::{Connection,OptionalExtension,TransactionBehavior};
 use serde::{Serialize,Deserialize};
 use std::{fs,io::{Read,Seek,SeekFrom},path::{Path,PathBuf}};
-use crate::allow_roots::Binding;
+use crate::{allow_roots::Binding,direct_s3_processor_route::DirectS3RouteConfig};
 use crate::{processor_policy::{Policy,ManagedWriteRecipe},large_file_chunk_policy::LargeFileSplitPolicyV2};
 const MODULE:&str="processor_policy";
 const OLD_POLICY:&str="explorer-processor-policy.json";
@@ -285,7 +285,6 @@ fn policy_db(dir:&Path,owner:Option<&Binding>,create:bool,initialize_empty:bool)
     }
     Ok(Some(conn))
 }
-#[cfg(windows)]
 fn require_no_seed_legacy_paths(dir:&Path)->Result<()>{
     ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor input retained; seed held");
     // Explicit absent observation or initial seed only. Never treat a retired
@@ -296,7 +295,6 @@ fn require_no_seed_legacy_paths(dir:&Path)->Result<()>{
     }
     Ok(())
 }
-#[cfg(windows)]
 fn require_no_seed_evidence(conn:&Connection,dir:&Path)->Result<()>{
     crate::external_config_edit::require_settled(conn)?;
     crate::remote_history_journal::require_no_remote_management_evidence_for_policy_seed(conn)?;
@@ -312,8 +310,12 @@ pub(crate) fn inspect_inactive_retention_evidence(w:&crate::model::Workspace)->R
         Ok(())
     })
 }
-#[cfg(windows)]
-pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Binding)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
+pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Binding)->Result<StoredPair>{
+    inspect_pair_readonly(w,Some(binding))
+}
+pub(crate) type StoredPair=(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>);
+/// Without a binding the caller decides whose policy it accepts.
+fn inspect_pair_readonly(w:&crate::model::Workspace,binding:Option<&Binding>)->Result<StoredPair>{
     with_owned_state_scope(w,|dir,scope|{
         ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor policy retained; explicit owner migration required");
         let (_,pair)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
@@ -324,7 +326,7 @@ pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Bi
                 require_no_seed_evidence(tx,dir)?;return Ok((None,None))
             }
             ensure!(version==Some(2),"processor policy schema unavailable");
-            let pair=read_bundle(tx)?;verify_binding(pair.0.as_ref(),pair.1.as_ref(),Some(binding))?;
+            let pair=read_bundle(tx)?;verify_binding(pair.0.as_ref(),pair.1.as_ref(),binding)?;
             let mut q=tx.prepare("SELECT name,digest,physical_id,phase FROM processor_legacy_import")?;let mut rows=q.query([])?;
             while let Some(row)=rows.next()?{
                 let name:String=row.get(0)?;let digest:String=row.get(1)?;let physical:String=row.get(2)?;let phase:i64=row.get(3)?;
@@ -339,6 +341,97 @@ pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Bi
         ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor policy appeared during observation");
         Ok(pair)
     })
+}
+/// The generation under which the stored policy must be written so that it
+/// describes `route`; None when it already does. An existing Pack/Split route
+/// is the authority for what is missing, never for what differs.
+fn route_policy_generation(route:&DirectS3RouteConfig,owner:&Binding,pair:&StoredPair)->Result<Option<u64>>{
+    let (policy,split)=pair;
+    let Some(policy)=policy else{
+        ensure!(split.is_none(),"a split policy is stored without a processor policy; nothing was changed");
+        return Ok(Some(1))
+    };
+    // The rule editor used to store the policy of a route under the identity
+    // of that route. Only this very route is accepted.
+    let moved=policy.policy.binding()==&route.binding;
+    ensure!(moved||policy.policy.binding()==owner,"the stored processor policy belongs to another workspace; nothing was changed");
+    ensure!(route.matches_stored(&policy.policy,split.as_ref())&&(!moved||split.is_some()),
+        "the Pack/Split route and the stored policy of this workspace differ; nothing was changed. Route: {}. Stored: {}",
+        describe(&route.policy,Some(&route.split)),describe(&policy.policy,split.as_ref()));
+    if !moved&&split.is_some(){return Ok(None)}
+    Ok(Some(policy.control_generation.checked_add(1).context("control generation exhausted")?))
+}
+fn describe(policy:&Policy,split:Option<&LargeFileSplitPolicyV2>)->String{
+    let split=split.map_or("none".into(),|s|format!("revision {}, default {:?}, {} rules, checksums {:?}",s.revision(),s.default_setting(),s.rules().len(),s.checksum_compatibility()));
+    format!("processor revision {}, default {:?}, {} rules; split {split}",policy.revision(),policy.default_effective(),policy.rules().len())
+}
+pub(crate) fn require_route_policy(w:&crate::model::Workspace,owner:&Binding,route:&DirectS3RouteConfig)->Result<()>{
+    let pair=inspect_owned_pair_readonly(w,owner)?;
+    ensure!(route_policy_generation(route,owner,&pair)?.is_none(),"the Pack/Split policy of this workspace is no longer stored; nothing was changed");
+    w.verify()
+}
+/// The current or, for a route not opened since, the first generation.
+#[cfg(windows)]
+pub(crate) fn read_route_policy_generation(dir:&Path,owner:&Binding,route:&DirectS3RouteConfig)->Result<u64>{
+    let pair=load_pair(dir)?;
+    let next=route_policy_generation(route,owner,&pair)?;
+    Ok(pair.0.map(|p|p.control_generation).or(next).unwrap_or(1))
+}
+/// Opening a workspace whose route is older than the stored policy. `identity`
+/// runs only before something is recorded.
+pub(crate) fn settle_route_policy(w:&crate::model::Workspace,owner:&Binding,route:&DirectS3RouteConfig,identity:impl FnOnce()->Result<()>)->Result<()>{
+    let pair=inspect_pair_readonly(w,None)?;
+    let Some(generation)=route_policy_generation(route,owner,&pair)? else{return w.verify()};
+    identity()?;
+    store_route_policy(w,owner,route,&pair,generation)
+}
+/// Settles the revision under which `route` is about to be enabled. Returns
+/// what is stored now, and the generation to write if that must change.
+pub(crate) fn prepare_route_policy(w:&crate::model::Workspace,owner:&Binding,route:&mut DirectS3RouteConfig)->Result<(StoredPair,Option<u64>)>{
+    let pair=inspect_pair_readonly(w,None)?;
+    if let Some(stored)=&pair.0{
+        let (stored,split)=(stored,pair.1.as_ref());
+        ensure!(stored.policy.binding()==owner||stored.policy.binding()==&route.binding,"the stored processor policy belongs to another workspace; nothing was changed");
+        ensure!(!stored.policy.history_enabled()&&stored.policy.recycle_enabled()!=Some(true),"version history or a recycle bin is active here; Pack/Split cannot be enabled");
+        if let Some(split)=split{route.split=route.split.clone().with_checksum_compatibility_draft(split.checksum_compatibility());}
+        if !route.matches_stored(&stored.policy,split){
+            // An explicit request with other rules is a new revision of both.
+            let next=|a:u64,b:u64|a.max(b).checked_add(1).context("policy revision exhausted");
+            let revision=next(stored.policy.revision(),route.policy.revision())?;
+            let policy=stored.policy.transform_rules_draft(route.policy.default_effective(),route.policy.rules().to_vec())
+                .and_then(|p|p.materialize_owner_revision(revision)).map_err(|e|anyhow::anyhow!("new processor policy: {e}"))?;
+            route.policy=policy.for_owner(route.binding.clone());
+            route.split=LargeFileSplitPolicyV2::new(route.binding.clone(),next(split.map_or(0,|s|s.revision()),route.split.revision())?,
+                route.split.default_setting(),route.split.rules().to_vec())?.with_checksum_compatibility_draft(route.split.checksum_compatibility());
+            route.expected_policy_revision=route.policy.revision();
+            route.expected_split_revision=route.split.revision();
+            let generation=stored.control_generation.checked_add(1).context("control generation exhausted")?;
+            return Ok((pair,Some(generation)))
+        }
+    }
+    let generation=route_policy_generation(route,owner,&pair)?;
+    Ok((pair,generation))
+}
+/// One transaction, and only over exactly what the caller has seen.
+pub(crate) fn store_route_policy(w:&crate::model::Workspace,owner:&Binding,route:&DirectS3RouteConfig,seen:&StoredPair,generation:u64)->Result<()>{
+    w.require_exclusive_owner()?;w.verify()?;
+    let mut conn=match policy_db(&w.state,None,false,false)?{
+        Some(conn)=>conn,
+        // Creates the empty table. Interrupted after that, nothing is stored yet.
+        None=>policy_db(&w.state,Some(owner),true,true)?.context("state database unavailable")?,
+    };
+    let (policy,split)=route.stored_policy(owner);
+    let policy_digest=ManagedWriteRecipe::policy_digest(&policy).map_err(|e|anyhow::anyhow!("compute processor policy digest: {e}"))?;
+    let key_ready=seen.0.as_ref().map_or(route.key_params.is_some(),|p|p.key_ready);
+    let next=(ExplorerProcessorPolicyConfig{policy,policy_digest,control_generation:generation,key_ready},split);
+    validate(&next.0)?;
+    let (p,s)=(serde_json::to_vec(&next.0)?,serde_json::to_vec(&next.1)?);
+    ensure!(p.len() as u64<=MAX_BYTES&&s.len() as u64<=MAX_BYTES,"policy exceeds bound");
+    let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::remote_history_journal::require_no_remote_management_evidence_for_policy_seed(&tx)?;
+    ensure!(serde_json::to_vec(&read_bundle(&tx)?)?==serde_json::to_vec(seen)?,"the stored policy changed meanwhile; nothing was changed");
+    ensure!(tx.execute("UPDATE processor_policy_bundle SET policy=?1,split=?2 WHERE id=1",rusqlite::params![p,s])?==1,"policy row missing");
+    w.verify()?;tx.commit()?;Ok(())
 }
 /// Explicit initial owner request only. Existing workspace state authority is
 /// mandatory; creation is limited to the policy module. Unknown evidence is

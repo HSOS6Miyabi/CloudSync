@@ -15,7 +15,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
     assert_eq!(NEW.len(),DIFFERENT.len());
     #[derive(Clone,Copy,PartialEq,Eq)]
     enum Case{Exact,EqualLengthMismatch,ReadError}
-    struct Oracle{body:Vec<u8>,writes:Vec<Vec<u8>>,gets:usize,heads:usize,unexpected:usize,calls:usize}
+    struct Oracle{body:Vec<u8>,writes:Vec<Vec<u8>>,gets:usize,heads:usize,unexpected:usize,calls:usize,requests:Vec<(String,String)>}
     for mode in [Case::Exact,Case::EqualLengthMismatch,Case::ReadError]{
         let t=tempfile::tempdir()?;
         let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("local-init-only");
@@ -31,7 +31,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         let before=baseline(&d)?;
         let observed=d.w.inspect("item.bin",None,true)?;
         ensure!(observed.hash==model::digest(NEW)&&observed.size==NEW.len() as u64,"fixture local source differs");
-        let oracle=Arc::new(Mutex::new(Oracle{body:OLD.to_vec(),writes:Vec::new(),gets:0,heads:0,unexpected:0,calls:0}));
+        let oracle=Arc::new(Mutex::new(Oracle{body:OLD.to_vec(),writes:Vec::new(),gets:0,heads:0,unexpected:0,calls:0,requests:Vec::new()}));
         let runtime=Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?);
         let (endpoint,stop,task)=runtime.block_on(async{
             let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await?;
@@ -43,7 +43,7 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
                     async move{
                         let method=req.method().as_str().to_owned();
                         let path=req.uri().path().to_owned();
-                        oracle.lock().unwrap().calls+=1;
+                        {let mut x=oracle.lock().unwrap();x.calls+=1;x.requests.push((method.clone(),path.clone()));}
                         let response=Response::builder();
                         // S3 may create an explicit directory marker for the
                         // owned prefix. No unrelated object is served.
@@ -102,8 +102,14 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         // S3 uncertainty marker and may be retried as before.
         let mut wrong=observed.clone();wrong.hash=model::digest(b"wrong local fixture hash");
         let pre=d.apply("item.bin",&wrong,&old,&Rules::default()).err().context("bad local source accepted")?;
-        ensure!(pre.to_string()=="local file changed during copy: item.bin"&&direct_s3_publication::gate(&d.db.db).is_ok()&&baseline(&d)?==before&&pending_count(&d)==1,"pre-dispatch error armed or settled");
+        {let x=oracle.lock().unwrap();println!("DIRECT_S3_PREDISPATCH_METHOD_PATH error={:?} requests={:?} heads={} gets={} data_writes={} calls={}",pre.to_string(),x.requests,x.heads,x.gets,x.writes.len(),x.calls);}
+        // The no-copy source layer now returns a typed Changed error rather
+        // than the legacy copy-stage message. Preserve all prior zero-I/O,
+        // no-witness and unchanged baseline/pending assertions.
+        ensure!(matches!(pre.downcast_ref::<crate::upload_source::UploadSourceError>(),Some(crate::upload_source::UploadSourceError::Changed))
+            &&direct_s3_publication::gate(&d.db.db).is_ok()&&baseline(&d)?==before&&pending_count(&d)==1,"pre-dispatch error armed or settled");
         ensure!(!d.db.db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='direct_s3_publication_v1')",[],|r|r.get::<_,bool>(0))?&&oracle.lock().unwrap().calls==0,"pre-dispatch error touched journal or provider");
+        ensure!(oracle.lock().unwrap().requests.is_empty()&&!d.mutated_in_pass.load(Ordering::Relaxed),"pre-dispatch source rejection sent a request or marked mutation");
         let collision=d.apply("item.bin",&observed,&Entry::default(),&Rules::default()).err().context("existing key overwritten")?;
         ensure!(collision.to_string()=="Direct remote create conflict: item.bin","wrong create conflict");
         oracle.lock().unwrap().body=DIFFERENT.to_vec();
@@ -129,7 +135,12 @@ fn direct_s3_publication_exact_readback_before_baseline_settlement()->Result<()>
         let _=stop.send(());runtime.block_on(task)??;
         let after=baseline(&d)?;
         let x=oracle.lock().unwrap();
-        ensure!(x.writes==vec![NEW.to_vec()]&&x.gets==3&&x.unexpected==0,"fixture expected two predecessor reads, one write/readback and no cleanup");
+        let data_puts=x.requests.iter().filter(|(m,p)|m=="PUT"&&matches!(p.as_str(),"/fixture/files/item.bin"|"/files/item.bin")).count();
+        let marker_puts=x.requests.iter().filter(|(m,p)|m=="PUT"&&matches!(p.as_str(),"/fixture/files/"|"/files/")).count();
+        println!("DIRECT_S3_PUBLICATION_METHOD_PATH case={} requests={:?} heads={} gets={} data_puts={} marker_puts={}",
+            match mode{Case::Exact=>"exact",Case::EqualLengthMismatch=>"mismatch",Case::ReadError=>"read_error"},x.requests,x.heads,x.gets,data_puts,marker_puts);
+        ensure!(x.writes==vec![NEW.to_vec()]&&x.gets==3&&x.unexpected==0&&data_puts==1&&marker_puts==1,
+            "fixture expected two predecessor reads, one data write/readback, one directory marker and no cleanup");
         if mode==Case::Exact{
             result?;
             let committed:Entry=serde_json::from_str(&after.0)?;

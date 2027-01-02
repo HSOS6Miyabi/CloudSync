@@ -254,6 +254,9 @@ pub struct StorageUsageArgs {
     /// CloudSync Server base URL (queries authenticated GET /v1/storage/usage).
     #[arg(long, value_name = "URL")]
     pub server: Option<String>,
+    /// Security choices for the Native CloudSync Server API only.
+    #[command(flatten)]
+    pub connection_security: crate::native_connection_security_cli::NativeConnectionSecurityArgs,
     /// Restic repository target (local directory path, storage config JSON, or remote repo URI).
     #[arg(long, value_name = "REPO")]
     pub restic_repo: Option<String>,
@@ -1201,7 +1204,7 @@ pub fn run_storage_usage_with_token(args: StorageUsageArgs, token: Option<String
         bail!("storage-usage requires --server <url>, --storage <config.json>, --restic-repo <repo>, or --root <directory>");
     }
     let report = if let Some(server) = args.server.as_deref() {
-        capacity::report_server(server, token.as_deref(), args.root.as_deref())
+        capacity::report_server_with_security(server, token.as_deref(), args.root.as_deref(), args.connection_security.into())
     } else if let Some(repo) = args.restic_repo.as_deref() {
         capacity::report_restic(repo, args.storage.as_deref(), args.root.as_deref())
     } else {

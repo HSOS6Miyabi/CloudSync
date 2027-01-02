@@ -3,7 +3,8 @@
 //! An actual caller must independently prove the complete current Head and
 //! local live projection; a missing or stale inventory is never empty.
 use super::reference_lifecycle::{MemberReference,ReferenceClass,ReferenceManifest};
-use crate::{allow_roots::{Selection,Scope},remote_store::s3_data_pack_scope::Head};
+use cloudsync_base::allow_roots::{Selection,Scope};
+use crate::s3_data_pack_head::Head;
 use anyhow::{ensure,Context,Result};
 use cloudsync_base::remote_recycle::{inventory_cursor,inventory_cursor_parts,RecycledGroupOrigin};
 use serde::{Deserialize,Serialize};
@@ -69,24 +70,24 @@ pub struct ReferenceMetadataPage{
 }
 /// Test-only counters describe actual view work, not inferred timing or
 /// allocations. They are compiled out of production.
-#[cfg(test)]
+#[cfg(any(test,feature="test-fixtures"))]
 #[derive(Clone,Copy,Debug,Default)]
-pub(crate) struct ReferencePageWork{
+#[doc(hidden)] pub struct ReferencePageWork{
  pub census_records:usize,pub census_groups:usize,pub count_visits:usize,
  pub projection_visits:usize,pub group_token_checks:usize,pub candidate_rows:usize,
 }
-#[cfg(test)]
+#[cfg(any(test,feature="test-fixtures"))]
 std::thread_local!{static LAST_PAGE_WORK:std::cell::Cell<Option<ReferencePageWork>>=const{std::cell::Cell::new(None)};}
-#[cfg(test)]
-pub(crate) fn take_reference_page_work()->Option<ReferencePageWork>{LAST_PAGE_WORK.with(|w|w.take())}
+#[cfg(any(test,feature="test-fixtures"))]
+#[doc(hidden)] pub fn take_reference_page_work()->Option<ReferencePageWork>{LAST_PAGE_WORK.with(|w|w.take())}
 
 #[derive(Default)]
 struct Group<'a>{total:usize,selected:usize,current:Option<&'a MemberReference>}
-pub(crate) struct ScopedReferenceView<'a>{
+#[doc(hidden)] pub struct ScopedReferenceView<'a>{
  head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,scope:String,
  history:usize,groups:BTreeMap<&'a str,Group<'a>>,selected_members:usize,selected_groups:usize,
  first_history_at:Option<(usize,usize)>,
- #[cfg(test)] group_token_checks:std::cell::Cell<usize>,
+ #[cfg(any(test,feature="test-fixtures"))] group_token_checks:std::cell::Cell<usize>,
 }
 impl<'a> ScopedReferenceView<'a>{
  pub(crate) fn new(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,actual_owner_scope:&str)->Result<Self>{
@@ -98,7 +99,7 @@ impl<'a> ScopedReferenceView<'a>{
  /// When the caller already knows an exact global history page cursor,
  /// record just its raw slice offset during the required complete census.
  /// No extra reference index, retained snapshot/cache or additional scan.
- pub(crate) fn with_live_guard_page(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,
+ #[doc(hidden)] pub fn with_live_guard_page(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,
     actual_owner_scope:&str,page_hint:Option<(&ReferencePageQuery,Option<&str>)>,
     mut guard:impl FnMut(&MemberReference)->Result<()>)->Result<Self>{
   ensure!(exact_token(actual_owner_scope)&&head.valid()&&head.manifest.generation==combined.manifest().generation,"reference metadata unknown owner/head");
@@ -116,7 +117,7 @@ impl<'a> ScopedReferenceView<'a>{
    },
    _=>None,
   };
-  let mut out=Self{head,combined,selection,scope,history:0,groups:BTreeMap::new(),selected_members:0,selected_groups:0,first_history_at:None,#[cfg(test)]group_token_checks:std::cell::Cell::new(0)};
+  let mut out=Self{head,combined,selection,scope,history:0,groups:BTreeMap::new(),selected_members:0,selected_groups:0,first_history_at:None,#[cfg(any(test,feature="test-fixtures"))]group_token_checks:std::cell::Cell::new(0)};
   for (raw_index,r) in combined.catalog().references().iter().enumerate(){
    if r.class==ReferenceClass::Live{guard(r)?;}
    let included=out.included(r)?;
@@ -145,7 +146,7 @@ impl<'a> ScopedReferenceView<'a>{
   Ok(out)
  }
  fn included(&self,r:&MemberReference)->Result<bool>{Ok(self.selection.classify(&r.relative,false).map_err(|e|anyhow::anyhow!("reference selection: {e:?}"))?==Scope::Include)}
- pub(crate) fn counts(&self)->(usize,usize,usize){(self.history,self.selected_groups,self.selected_members)}
+ #[doc(hidden)] pub fn counts(&self)->(usize,usize,usize){(self.history,self.selected_groups,self.selected_members)}
  fn correlate(&self,domain:&str,value:impl Serialize)->Result<String>{token((domain,&self.scope,value))}
  fn group_token(&self,id:&str,current:&MemberReference)->Result<String>{
   self.correlate("CS/Pack/readonly-group/v1",(id,&current.member.identity.logical_id,current.member.identity.logical_revision))
@@ -155,7 +156,7 @@ impl<'a> ScopedReferenceView<'a>{
  }
  fn group_for_token(&self,wanted:&str)->Result<(&str,&Group<'a>)>{
   for(id,g)in &self.groups{
-   #[cfg(test)] if g.selected>0{self.group_token_checks.set(self.group_token_checks.get()+1);}
+   #[cfg(any(test,feature="test-fixtures"))] if g.selected>0{self.group_token_checks.set(self.group_token_checks.get()+1);}
    if g.selected>0&&self.group_token(id,g.current.context("reference current missing")?)?==wanted{return Ok((*id,g))}
   }
   anyhow::bail!("reference group token absent, stale or outside selection")
@@ -163,10 +164,10 @@ impl<'a> ScopedReferenceView<'a>{
  fn history_row(&self,r:&MemberReference)->Result<ReferenceMetadataRow>{
   Ok(ReferenceMetadataRow::HistoryVersion{logical_id:r.member.identity.logical_id.clone(),version_token:self.member_token(r)?,relative:r.relative.clone(),revision:r.member.identity.logical_revision,logical_bytes:r.member.identity.plain_len})
  }
- pub(crate) fn page(&self,query:&ReferencePageQuery,cursor:Option<&str>,limit:u16)->Result<ReferenceMetadataPage>{
+ #[doc(hidden)] pub fn page(&self,query:&ReferencePageQuery,cursor:Option<&str>,limit:u16)->Result<ReferenceMetadataPage>{
   query.validate()?;ensure!((1..=REFERENCE_PAGE_ROWS).contains(&limit),"reference metadata page limit");
-  #[cfg(test)] let(mut count_visits,mut projection_visits,mut candidate_rows)=(0usize,0usize,0usize);
-  #[cfg(test)] self.group_token_checks.set(0);
+  #[cfg(any(test,feature="test-fixtures"))] let(mut count_visits,mut projection_visits,mut candidate_rows)=(0usize,0usize,0usize);
+  #[cfg(any(test,feature="test-fixtures"))] self.group_token_checks.set(0);
   // Resolve each scoped query once against the same authenticated view.
   // Global census/live projection above remains complete, including every
   // group; only this second-stage row projection is bounded more tightly.
@@ -180,7 +181,7 @@ impl<'a> ScopedReferenceView<'a>{
     query_refs=logical_range(refs,id);
     let mut seen=false;let mut count=0;
     for r in query_refs{
-     #[cfg(test)]{count_visits+=1;}
+     #[cfg(any(test,feature="test-fixtures"))]{count_visits+=1;}
      if self.included(r)?{seen=true;if r.class==ReferenceClass::History{count+=1;}}
     }
     ensure!(seen,"reference history logical ID absent or outside selected scope");count
@@ -188,7 +189,7 @@ impl<'a> ScopedReferenceView<'a>{
    ReferencePageQuery::HistoryMember{logical_id,version_token}=>{
     query_refs=logical_range(refs,logical_id);
     for r in query_refs{
-     #[cfg(test)]{count_visits+=1;}
+     #[cfg(any(test,feature="test-fixtures"))]{count_visits+=1;}
      if r.class==ReferenceClass::History&&self.included(r)?&&self.member_token(r)?==*version_token{
       ensure!(exact_history.replace(r).is_none(),"multiple reference history member tokens");
      }
@@ -215,7 +216,7 @@ impl<'a> ScopedReferenceView<'a>{
   let mut rows=Vec::with_capacity((limit as usize).min(total-start));
   let mut seen=0usize;let mut bytes=0usize;
   let mut push=|row:ReferenceMetadataRow|->Result<bool>{
-   #[cfg(test)]{candidate_rows+=1;}
+   #[cfg(any(test,feature="test-fixtures"))]{candidate_rows+=1;}
    if rows.len()==limit as usize{return Ok(false)}
    let size=serde_json::to_vec(&row)?.len().saturating_add(1);
    ensure!(size<=REFERENCE_PAGE_BYTES,"reference metadata row exceeds response budget");
@@ -232,7 +233,7 @@ impl<'a> ScopedReferenceView<'a>{
      }
     }
     for r in query_refs{
-     #[cfg(test)]{projection_visits+=1;}
+     #[cfg(any(test,feature="test-fixtures"))]{projection_visits+=1;}
      if r.class!=ReferenceClass::History||!self.included(r)?{continue}
      if seen<start{seen+=1;continue}
      if !push(self.history_row(r)?)?{break}
@@ -241,13 +242,13 @@ impl<'a> ScopedReferenceView<'a>{
    ReferencePageQuery::HistoryMember{..}=>{
     if start==0{
      let r=exact_history.context("reference history member missing")?;
-     #[cfg(test)]{projection_visits+=1;}
+     #[cfg(any(test,feature="test-fixtures"))]{projection_visits+=1;}
      ensure!(push(self.history_row(r)?)?,"reference exact history row exceeds budget");
     }
    },
    ReferencePageQuery::TrashGroups=>{
     for(id,g)in &self.groups{
-     #[cfg(test)]{projection_visits+=1;}
+     #[cfg(any(test,feature="test-fixtures"))]{projection_visits+=1;}
      if g.selected==0{continue}
      if seen<start{seen+=1;continue}
      let current=g.current.context("reference current missing")?;
@@ -257,7 +258,7 @@ impl<'a> ScopedReferenceView<'a>{
    ReferencePageQuery::TrashMembers{..}=>{
     let id=trash_id.context("reference group selection missing")?;
     for r in query_refs{
-     #[cfg(test)]{projection_visits+=1;}
+     #[cfg(any(test,feature="test-fixtures"))]{projection_visits+=1;}
      let ReferenceClass::Trash{group_id,was_current}=&r.class else{continue};
      if group_id!=id{continue}
      if seen<start{seen+=1;continue}
@@ -268,7 +269,7 @@ impl<'a> ScopedReferenceView<'a>{
   let end=start.checked_add(rows.len()).context("reference metadata page overflow")?;
   ensure!(end<=total&&(end==total||end>start),"reference selected metadata page incomplete");
   let next_cursor=if end<total{let i=u64::try_from(end)?;Some(inventory_cursor(i,&self.correlate("CS/Pack/readonly-page/v1",(query,i))?)?)}else{None};
-  #[cfg(test)] LAST_PAGE_WORK.with(|w|w.set(Some(ReferencePageWork{census_records:self.combined.catalog().references().len(),census_groups:self.groups.len(),count_visits,projection_visits,group_token_checks:self.group_token_checks.get(),candidate_rows})));
+  #[cfg(any(test,feature="test-fixtures"))] LAST_PAGE_WORK.with(|w|w.set(Some(ReferencePageWork{census_records:self.combined.catalog().references().len(),census_groups:self.groups.len(),count_visits,projection_visits,group_token_checks:self.group_token_checks.get(),candidate_rows})));
   Ok(ReferenceMetadataPage{origin:RecycledGroupOrigin::Managed,reference_origin:ORIGIN,head_generation:self.head.manifest.generation,
    head_pointer_digest:self.head.pointer_digest.clone(),complete_for_selected_scope:true,rows,next_cursor,
    selected_history_versions:self.history,selected_trash_groups:self.selected_groups,selected_trash_members:self.selected_members,

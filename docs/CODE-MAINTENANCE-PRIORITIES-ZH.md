@@ -23,13 +23,18 @@
 
 相关文档：`STORAGE-POLICY-MAINTAINER-ZH.md`（选择性同步、预处理器与真实布局）；`WINDOWS-CLOUD-RECOVERY-V14-ZH.md`（Windows 业务故障、CFAPI 与实际验收边界）。
 
-## Rust crate 拆分：到此为止及后续顺序（2027-01-02）
+## Rust crate 拆分：顺序与依据（2027-01-02）
 
-`cloudsync-base` 与 `cloudsync-drives` 已拆出，分层见 [目录速览](MAINTAINER-DETAILED-RULES-ZH.md#目录速览)。暂不继续拆 formats、store、wps、direct、managed：
+现有 crate 与职责见 [目录速览](MAINTAINER-DETAILED-RULES-ZH.md#目录速览)。目标是改一行 wps、direct、server 或 managed 时只重新编译该部分，并让 CI 并行编译各 crate。
 
-- **收益有限**：改一行 google_drive 后，单测构建由 44.3 秒降到 4.0 秒（须用 `-p cloudsync-drives`）。继续拆只会加快各新 crate 自己的单测构建（现约 38 秒；估计 wps 6–8 秒、direct 8–10 秒、managed 10–13 秒），`build --bin` 与集成测试仍约 35 秒。以上为 Linux 安静机器实测与估计。
-- **代价较高**：剩余约 21.6 万行中，32 个模块共约 14.9 万行互相循环依赖，需先逐一切断；并行开发会不断带来新的反向依赖。
-- **如需继续**：先拆 formats（`immutable_pack`、`preview_pack`、`large_file_*` 等），再拆 store（`remote_store`、`ssh_io`、`sftp_native`），然后重新测量再决定。wps 不能单独先拆，它依赖 formats、store 和引擎。
+- **自下而上**。`cloudsync` 中 52 个模块共约 19.1 万行互相循环依赖，wps、direct、managed、server 都要用到索引、工作区和存储客户端。因此先拆共同的下层，再拆各个引擎：
+  1. `formats`：数据包、大文件分块、预览与仓库密钥的格式。
+  2. `store`：`remote_store`、`ssh_io`、`sftp_native`。Direct 专用的 S3 分包上传不进入此层。
+  3. `engine`：索引、工作区注册、按需文件、处理器家族准入、历史与回收站日志。
+  4. `wps`：改动最频繁，两周约 190 次提交。
+  5. `direct`，然后 `managed`、`server` 与 `client`、`restic`，最后是 `serve` 与 `vfs_mount`。
+- **前三步本身收益很小**，它们是后面几步的前提。从 `wps` 起，改一行后的单测构建估计由约 38 秒降到 6–8 秒。已有实测：google_drive 拆出后由 44.3 秒降到 4.0 秒（须用 `-p cloudsync-drives`）。
+- **每步只移动代码**。行为、格式、默认值与公共接口不变，测试名不变（只有 crate 前缀不同）。跨 crate 才需要的 `pub` 标记 `#[doc(hidden)]`。需要上层的测试留在 `src/`，用 `#[path]` 保持原模块路径。
 
 ## 2027-01-01 维护性改进的验证边界
 

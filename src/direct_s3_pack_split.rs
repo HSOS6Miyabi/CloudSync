@@ -24,6 +24,7 @@ use super::s3_data_pack_scope::{
 };
 use super::{s3_preview_strong_etag, Store, S3_PREVIEW_MANIFEST_MAX, S3_PREVIEW_PACK_MAX};
 use crate::allow_roots::Binding;
+use crate::storage_config::ConnectionSecurity;
 use crate::immutable_pack::{
     self, Domain, Entry, Format, GroupMode, Manifest, PackBuilder, PackInfo, Placement, RecordCodec,
 };
@@ -156,11 +157,8 @@ fn unique_header<'a>(
     Ok(first)
 }
 
-fn build_no_retry_http_client() -> Result<reqwest013::Client> {
-    Ok(reqwest013::Client::builder()
-        .no_proxy()
-        .redirect(reqwest013::redirect::Policy::none())
-        .retry(reqwest013::retry::never())
+fn build_no_retry_http_client(security:ConnectionSecurity) -> Result<reqwest013::Client> {
+    Ok(super::storage_http_builder(security).no_proxy()
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
@@ -182,12 +180,15 @@ fn active_qualification_probe_key(key: &str) -> bool {
         })
 }
 
-fn shared_no_retry_http_client() -> Result<reqwest013::Client> {
+fn shared_no_retry_http_client(security:ConnectionSecurity) -> Result<reqwest013::Client> {
+    // Strict request scope always forbids redirects, and only a TLS-verified
+    // pool is process-wide. Never cache an opt-in bypass globally.
+    if security.ignore_tls_certificate_errors{return build_no_retry_http_client(security)}
     static CLIENT: OnceLock<reqwest013::Client> = OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
-    let built = build_no_retry_http_client()?;
+    let built = build_no_retry_http_client(security)?;
     Ok(CLIENT.get_or_init(|| built).clone())
 }
 
@@ -296,6 +297,7 @@ struct OneShotConditionalPutGate<T: HttpTransport> {
 
 impl<T: HttpTransport> HttpTransport for OneShotConditionalPutGate<T> {
     async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        if req.extensions().get::<opendal::HttpRedirect>().is_some(){return Err(transport_err("cached S3 redirect target refused"))}
         if self.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
             return Err(transport_err("S3 conditional PUT retry refused"));
         }
@@ -367,16 +369,18 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalPutGate<T> {
 
 pub(crate) fn s3_conditional_put_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     body: &[u8],
     condition: &Condition,
 ) -> Result<ConditionalPutOutcome> {
-    s3_conditional_put_owned_once_scoped(op, runtime, relative_key, body.to_vec(), None, condition, false)
+    s3_conditional_put_owned_once_scoped(op, security, runtime, relative_key, body.to_vec(), None, condition, false)
 }
 
 pub(crate) fn s3_active_qualification_put_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     body: &[u8],
@@ -388,22 +392,24 @@ pub(crate) fn s3_active_qualification_put_once(
                 && matches!(condition, Condition::IfNoneMatchStar)),
         "active qualification PUT key/condition refused"
     );
-    s3_conditional_put_owned_once_scoped(op, runtime, relative_key, body.to_vec(), None, condition, true)
+    s3_conditional_put_owned_once_scoped(op, security, runtime, relative_key, body.to_vec(), None, condition, true)
 }
 
 fn s3_conditional_put_owned_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     payload: Vec<u8>,
     precomputed_digest: Option<String>,
     condition: &Condition,
 ) -> Result<ConditionalPutOutcome> {
-    s3_conditional_put_owned_once_scoped(op, runtime, relative_key, payload, precomputed_digest, condition, false)
+    s3_conditional_put_owned_once_scoped(op, security, runtime, relative_key, payload, precomputed_digest, condition, false)
 }
 
 fn s3_conditional_put_owned_once_scoped(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     payload: Vec<u8>,
@@ -411,10 +417,10 @@ fn s3_conditional_put_owned_once_scoped(
     condition: &Condition,
     active_qualification: bool,
 ) -> Result<ConditionalPutOutcome> {
-    s3_conditional_put_buffer_once_scoped(op,runtime,relative_key,Buffer::from(payload),precomputed_digest,condition,active_qualification)
+    s3_conditional_put_buffer_once_scoped(op,security,runtime,relative_key,Buffer::from(payload),precomputed_digest,condition,active_qualification)
 }
 
-fn s3_conditional_put_buffer_once_scoped(op:&Operator,runtime:&tokio::runtime::Runtime,relative_key:&str,
+fn s3_conditional_put_buffer_once_scoped(op:&Operator,security:ConnectionSecurity,runtime:&tokio::runtime::Runtime,relative_key:&str,
     payload:Buffer,precomputed_digest:Option<String>,condition:&Condition,active_qualification:bool)->Result<ConditionalPutOutcome>{
     let info = op.info();
     let cap = info.capability();
@@ -435,7 +441,7 @@ fn s3_conditional_put_buffer_once_scoped(op:&Operator,runtime:&tokio::runtime::R
     let sent = Arc::new(AtomicUsize::new(0));
     let observed = Arc::new(Mutex::new(None));
     let gate = OneShotConditionalPutGate {
-        inner: ReqwestTransport::new(shared_no_retry_http_client()?),
+        inner: ReqwestTransport::new(shared_no_retry_http_client(security)?),
         op_meta: op.clone(),
         relative_key: relative_key.to_owned(),
         active_qualification,
@@ -542,6 +548,7 @@ struct OneShotConditionalGetGate<T: HttpTransport> {
 
 impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
     async fn fetch(&self, req: http::Request<Buffer>) -> opendal::Result<http::Response<HttpBody>> {
+        if req.extensions().get::<opendal::HttpRedirect>().is_some(){return Err(transport_err("cached S3 redirect target refused"))}
         if self.attempts.fetch_add(1, Ordering::SeqCst) != 0 {
             return Err(transport_err("S3 conditional GET retry refused"));
         }
@@ -715,6 +722,7 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalGetGate<T> {
 
 pub(crate) fn s3_conditional_get_full_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     if_match: &str,
@@ -722,11 +730,12 @@ pub(crate) fn s3_conditional_get_full_once(
     expected_len: Option<u64>,
     expected_digest: Option<&str>,
 ) -> std::result::Result<Vec<u8>, ConditionalReadError> {
-    s3_conditional_get_full_once_scoped(op, runtime, relative_key, if_match, max_len, expected_len, expected_digest, false)
+    s3_conditional_get_full_once_scoped(op, security, runtime, relative_key, if_match, max_len, expected_len, expected_digest, false)
 }
 
 pub(crate) fn s3_active_qualification_get_full_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     if_match: &str,
@@ -737,11 +746,12 @@ pub(crate) fn s3_active_qualification_get_full_once(
     if relative_key != ACTIVE_QUALIFICATION_OWNER_KEY && !active_qualification_probe_key(relative_key) {
         return Err(ConditionalReadError::IntegrityOrTransport("active qualification full GET key refused".into()));
     }
-    s3_conditional_get_full_once_scoped(op, runtime, relative_key, if_match, max_len, expected_len, expected_digest, true)
+    s3_conditional_get_full_once_scoped(op, security, runtime, relative_key, if_match, max_len, expected_len, expected_digest, true)
 }
 
 fn s3_conditional_get_full_once_scoped(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     if_match: &str,
@@ -755,7 +765,7 @@ fn s3_conditional_get_full_once_scoped(
             "strong quoted ETag required for conditional GET".into(),
         ));
     }
-    let client = shared_no_retry_http_client()
+    let client = shared_no_retry_http_client(security)
         .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
     let attempts = Arc::new(AtomicUsize::new(0));
     let sent = Arc::new(AtomicUsize::new(0));
@@ -826,6 +836,7 @@ fn s3_conditional_get_full_once_scoped(
 /// without retaining the full payload buffer.
 fn s3_conditional_verify_full_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     if_match: &str,
@@ -838,7 +849,7 @@ fn s3_conditional_verify_full_once(
             "strong quoted ETag required for conditional GET verify".into(),
         ));
     }
-    let client = shared_no_retry_http_client()
+    let client = shared_no_retry_http_client(security)
         .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
     let attempts = Arc::new(AtomicUsize::new(0));
     let sent = Arc::new(AtomicUsize::new(0));
@@ -893,6 +904,7 @@ fn s3_conditional_verify_full_once(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn s3_conditional_get_range_206_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     if_match: &str,
@@ -902,11 +914,12 @@ pub(crate) fn s3_conditional_get_range_206_once(
     expected_digest: Option<&str>,
     owner_fence: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 ) -> std::result::Result<(Vec<u8>, VerifiedRangeWireReceipt), ConditionalReadError> {
-    s3_conditional_get_range_206_once_scoped(op, runtime, relative_key, if_match, offset, len, total_object_len, expected_digest, owner_fence, false)
+    s3_conditional_get_range_206_once_scoped(op, security, runtime, relative_key, if_match, offset, len, total_object_len, expected_digest, owner_fence, false)
 }
 
 pub(crate) fn s3_active_qualification_get_range_206_once(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     if_match: &str,
@@ -919,11 +932,12 @@ pub(crate) fn s3_active_qualification_get_range_206_once(
     if !active_qualification_probe_key(relative_key) || owner_fence.is_some() {
         return Err(ConditionalReadError::IntegrityOrTransport("active qualification range GET key/fence refused".into()));
     }
-    s3_conditional_get_range_206_once_scoped(op, runtime, relative_key, if_match, offset, len, total_object_len, expected_digest, owner_fence, true)
+    s3_conditional_get_range_206_once_scoped(op, security, runtime, relative_key, if_match, offset, len, total_object_len, expected_digest, owner_fence, true)
 }
 
 fn s3_conditional_get_range_206_once_scoped(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
     relative_key: &str,
     if_match: &str,
@@ -951,7 +965,7 @@ fn s3_conditional_get_range_206_once_scoped(
     }
     let range_header = format!("bytes={}-{}", offset, end_excl - 1);
     let content_range_header = format!("bytes {}-{}/{}", offset, end_excl - 1, total_object_len);
-    let client = shared_no_retry_http_client()
+    let client = shared_no_retry_http_client(security)
         .map_err(|e| ConditionalReadError::IntegrityOrTransport(e.to_string()))?;
     let attempts = Arc::new(AtomicUsize::new(0));
     let sent = Arc::new(AtomicUsize::new(0));
@@ -1066,6 +1080,7 @@ pub fn execute_authorized_data_pack_range<O: DataPackScopeOwner + Send + Sync + 
     fence()?;
     let (bytes, receipt) = s3_conditional_get_range_206_once(
         op,
+        store.remote_http_security().context("S3 connection policy unavailable")?,
         runtime,
         plan.pack_key(),
         plan.if_match(),
@@ -1197,7 +1212,7 @@ pub fn qualify_direct_pack_split_store(
                 reason: "FTP/FTPS lacks conditional CAS semantics and is deferred/untested in this release baseline; kept explicitly disabled".into(),
             },
         },
-        Store::Remote { op, runtime, .. } => {
+        Store::Remote { op, runtime, connection_security,.. } => {
             let scheme = op.info().scheme().to_owned();
             if scheme == "webdav" {
                 return DirectBackendMatrixRow {
@@ -1225,7 +1240,7 @@ pub fn qualify_direct_pack_split_store(
                     },
                 };
             }
-            match run_live_s3_pack_split_wire_probe(op, runtime) {
+            match run_live_s3_pack_split_wire_probe(op,*connection_security,runtime) {
                 Ok(evidence) => DirectBackendMatrixRow {
                     backend_label: backend_label.to_owned(),
                     backend_scheme: "s3".into(),
@@ -1267,6 +1282,7 @@ pub fn qualify_untested_ftp_ftps_row(backend_label: &str) -> DirectBackendMatrix
 
 fn run_live_s3_pack_split_wire_probe(
     op: &Operator,
+    security:ConnectionSecurity,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<S3ConditionalProbeEvidence> {
     let info = op.info();
@@ -1282,6 +1298,7 @@ fn run_live_s3_pack_split_wire_probe(
 
     let (create_status, etag_1) = match s3_conditional_put_once(
         op,
+        security,
         runtime,
         &key,
         body_v1,
@@ -1295,6 +1312,7 @@ fn run_live_s3_pack_split_wire_probe(
 
     let occupied_status = match s3_conditional_put_once(
         op,
+        security,
         runtime,
         &key,
         body_rival,
@@ -1307,6 +1325,7 @@ fn run_live_s3_pack_split_wire_probe(
     };
     let check_v1 = s3_conditional_get_full_once(
         op,
+        security,
         runtime,
         &key,
         &etag_1,
@@ -1319,6 +1338,7 @@ fn run_live_s3_pack_split_wire_probe(
 
     let (update_status, etag_2) = match s3_conditional_put_once(
         op,
+        security,
         runtime,
         &key,
         body_v2,
@@ -1333,6 +1353,7 @@ fn run_live_s3_pack_split_wire_probe(
 
     let stale_status = match s3_conditional_put_once(
         op,
+        security,
         runtime,
         &key,
         body_rival,
@@ -1347,6 +1368,7 @@ fn run_live_s3_pack_split_wire_probe(
     let slice = &body_v2[8..28];
     let (got_slice, range_receipt) = s3_conditional_get_range_206_once(
         op,
+        security,
         runtime,
         &key,
         &etag_2,
@@ -1361,6 +1383,7 @@ fn run_live_s3_pack_split_wire_probe(
 
     let wrong_range = s3_conditional_get_range_206_once(
         op,
+        security,
         runtime,
         &key,
         &etag_1,
@@ -1468,7 +1491,7 @@ impl PackCapacityHold {
 // Strong ETags allow printable ASCII including backslashes. Both the quotes
 // and every backslash cost two bytes in JSON, in either serialization mode.
 pub(crate) fn max_json_etag() -> String {
-    format!("\"{}\"", "\\".repeat(super::S3_STRONG_ETAG_MAX_BYTES - 2))
+    format!("\"{}\"", "\\".repeat(crate::s3_data_pack_head::S3_STRONG_ETAG_MAX_BYTES - 2))
 }
 
 impl RemoteDataPackHeadWire {
@@ -2139,6 +2162,7 @@ impl DirectS3DataPackSession {
         );
         let raw = s3_conditional_get_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &head_key,
             &etag,
@@ -2204,6 +2228,7 @@ impl DirectS3DataPackSession {
         );
         s3_conditional_verify_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             key,
             &etag,
@@ -2251,6 +2276,7 @@ impl DirectS3DataPackSession {
                     let (op, runtime) = self.s3_parts()?;
                     let m_wire = s3_conditional_get_full_once(
                         op,
+                        self.store.remote_http_security().context("S3 connection policy unavailable")?,
                         runtime,
                         &m_key,
                         &r_head.manifest.etag,
@@ -2272,7 +2298,7 @@ impl DirectS3DataPackSession {
                         let entry=&intent.entries[0];let pack=&intent.packs[0];
                         ensure!(manifest.entries.get(&format!("data:{}",action.logical_id()))==Some(entry)&&manifest.packs.get(&pack.id)==Some(pack),"reference replacement committed membership differs");
                         let tag=r_wire.pack_etags.get(&pack.id).context("reference replacement committed Pack ETag absent")?;
-                        s3_conditional_verify_full_once(op,runtime,&scope_with_head.pack_key(&pack.id)?,tag,S3_PREVIEW_PACK_MAX,pack.len,&pack.id)
+                        s3_conditional_verify_full_once(op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&scope_with_head.pack_key(&pack.id)?,tag,S3_PREVIEW_PACK_MAX,pack.len,&pack.id)
                             .map_err(|e|anyhow::anyhow!("reference replacement committed Pack verification failed: {e}"))?;
                         let cold=self.cold_read_with_verified_manifest_kind(&scope_with_head,r_head,&r_head.manifest,&m_wire,&manifest,&r_wire.pack_etags,action.logical_id(),codec,true)?;
                         ensure!(cold.logical_blake3==action.new_b3()&&cold.plaintext.len() as u64==action.new_bytes()&&cold.generation==r_head.manifest.generation,"reference replacement committed logical cold read differs");
@@ -2287,6 +2313,7 @@ impl DirectS3DataPackSession {
                             .context("committed head wire missing pack ETag")?;
                         let (_, _) = s3_conditional_get_range_206_once(
                             op,
+                            self.store.remote_http_security().context("S3 connection policy unavailable")?,
                             runtime,
                             &scope_with_head.pack_key(&pack.id)?,
                             pack_etag,
@@ -2486,7 +2513,7 @@ impl DirectS3DataPackSession {
         let scope=self.build_scope(Some(predecessor.clone()))?;
         let(op,runtime)=self.s3_parts()?;
         let key=scope.historical_key(&predecessor.manifest)?;
-        let prior_wire=s3_conditional_get_full_once(op,runtime,&key,&predecessor.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(predecessor.manifest.bytes),Some(&predecessor.manifest.digest))
+        let prior_wire=s3_conditional_get_full_once(op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&key,&predecessor.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(predecessor.manifest.bytes),Some(&predecessor.manifest.digest))
             .map_err(|e|anyhow::anyhow!("read reference metadata predecessor failed: {e}"))?;
         let prior=s3_data_pack_scope::verify_reference_manifest(&scope,&predecessor.manifest,&prior_wire,codec)?;
         Ok(Some((head,wire,prior,combined)))
@@ -2995,7 +3022,7 @@ impl DirectS3DataPackSession {
             }) {
                 (n, end) = (n + 1, end + e.stored_len);
             }
-            let (bytes, _) = s3_conditional_get_range_206_once(op, runtime, &key, etag, first.offset,
+            let (bytes, _) = s3_conditional_get_range_206_once(op, self.store.remote_http_security().context("S3 connection policy unavailable")?, runtime, &key, etag, first.offset,
                 end - first.offset, pack.len, None, None)
                 .map_err(|e| anyhow::anyhow!("read pack for merge failed: {e}"))?;
             for e in &rest[..n] {
@@ -3044,6 +3071,7 @@ impl DirectS3DataPackSession {
                 let m_key = s.historical_key(&h.manifest)?;
                 let m_bytes = s3_conditional_get_full_once(
                     op,
+                    self.store.remote_http_security().context("S3 connection policy unavailable")?,
                     runtime,
                     &m_key,
                     &h.manifest.etag,
@@ -3209,11 +3237,12 @@ impl DirectS3DataPackSession {
             self.verify_active()?;
             mutation.verify_for_put()?;
             let etag = match member_upload::upload_buffer(
-                op,runtime,&p_key,pack_bytes,&st.info().id,multipart,
+                op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&p_key,pack_bytes,&st.info().id,multipart,
             )? {
                 ConditionalPutOutcome::Committed { etag, .. } => {
                     s3_conditional_verify_full_once(
                         op,
+                        self.store.remote_http_security().context("S3 connection policy unavailable")?,
                         runtime,
                         &p_key,
                         &etag,
@@ -3262,6 +3291,7 @@ impl DirectS3DataPackSession {
         mutation.verify_for_put()?;
         let manifest_etag = match s3_conditional_put_owned_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &hist_key,
             sealed_manifest.clone(),
@@ -3271,6 +3301,7 @@ impl DirectS3DataPackSession {
             ConditionalPutOutcome::Committed { etag, .. } => {
                 s3_conditional_verify_full_once(
                     op,
+                    self.store.remote_http_security().context("S3 connection policy unavailable")?,
                     runtime,
                     &hist_key,
                     &etag,
@@ -3373,6 +3404,7 @@ impl DirectS3DataPackSession {
         }
         let head_etag = match s3_conditional_put_owned_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             head_plan.key(),
             head_wire_bytes.clone(),
@@ -3403,6 +3435,7 @@ impl DirectS3DataPackSession {
 
         s3_conditional_verify_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             head_plan.key(),
             &head_etag,
@@ -3538,7 +3571,7 @@ impl DirectS3DataPackSession {
         let (op,runtime)=self.s3_parts()?;
         let scope=self.build_scope(Some(head.clone()))?;
         let key=scope.historical_key(&head.manifest)?;
-        let bytes=s3_conditional_get_full_once(op,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
+        let bytes=s3_conditional_get_full_once(op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
             .map_err(|e|anyhow::anyhow!("read Data reference manifest failed: {e}"))?;
         let combined=s3_data_pack_scope::verify_reference_manifest(&scope,&head.manifest,&bytes,codec)?;
         ensure!(wire.pack_etags.len()==combined.manifest().packs.len()&&combined.manifest().packs.keys().all(|id|wire.pack_etags.get(id).is_some_and(|etag|s3_preview_strong_etag(etag))),"Data reference head pack ETag closure differs");
@@ -3554,6 +3587,7 @@ impl DirectS3DataPackSession {
         let m_key = scope.historical_key(seal)?;
         let m_wire = s3_conditional_get_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &m_key,
             &seal.etag,
@@ -3585,7 +3619,7 @@ impl DirectS3DataPackSession {
         let(op,runtime)=self.s3_parts()?;
         let scope=self.build_scope(Some(head.clone()))?;
         let key=scope.historical_key(&head.manifest)?;
-        let body=s3_conditional_get_full_once(op,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
+        let body=s3_conditional_get_full_once(op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
             .map_err(|e|anyhow::anyhow!("read current Data Pack reference manifest failed: {e}"))?;
         let combined=s3_data_pack_scope::verify_reference_manifest(&scope,&head.manifest,&body,codec)?;
         wire.require_manifest_pack_closure(combined.manifest())?;
@@ -3602,7 +3636,7 @@ impl DirectS3DataPackSession {
         let(op,runtime)=self.s3_parts()?;
         let scope=self.build_scope(Some(head.clone()))?;
         let key=scope.historical_key(&head.manifest)?;
-        let body=s3_conditional_get_full_once(op,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
+        let body=s3_conditional_get_full_once(op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
             .map_err(|e|anyhow::anyhow!("read restored reference manifest failed: {e}"))?;
         let combined=s3_data_pack_scope::verify_reference_manifest(&scope,&head.manifest,&body,codec)?;
         wire.require_manifest_pack_closure(combined.manifest())?;
@@ -3650,6 +3684,7 @@ impl DirectS3DataPackSession {
         let m_key = scope.historical_key(target_seal)?;
         let m_wire = s3_conditional_get_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &m_key,
             &target_seal.etag,
@@ -4030,6 +4065,7 @@ impl DirectS3SplitV4Session {
         );
         let raw = s3_conditional_get_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &h_key,
             &etag,
@@ -4414,11 +4450,12 @@ impl DirectS3SplitV4Session {
             mutation.verify_for_put()?;
             let receipts=pool.run(bodies, |(pm,bytes)| {
                 let etag = match member_upload::upload_buffer(
-                    op,runtime,&pm.s3_key,bytes,&pm.blake3,multipart,
+                    op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&pm.s3_key,bytes,&pm.blake3,multipart,
                 )? {
                     ConditionalPutOutcome::Committed { etag, .. } => {
                         s3_conditional_verify_full_once(
                             op,
+                            self.store.remote_http_security().context("S3 connection policy unavailable")?,
                             runtime,
                             &pm.s3_key,
                             &etag,
@@ -4486,6 +4523,7 @@ impl DirectS3SplitV4Session {
         mutation.verify_for_put()?;
         let env_etag = match s3_conditional_put_owned_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &env_key,
             env_bytes,
@@ -4495,6 +4533,7 @@ impl DirectS3SplitV4Session {
             ConditionalPutOutcome::Committed { etag, .. } => {
                 s3_conditional_verify_full_once(
                     op,
+                    self.store.remote_http_security().context("S3 connection policy unavailable")?,
                     runtime,
                     &env_key,
                     &etag,
@@ -4557,6 +4596,7 @@ impl DirectS3SplitV4Session {
         }
         let head_etag = match s3_conditional_put_owned_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &self.head_key(),
             head_bytes,
@@ -4586,6 +4626,7 @@ impl DirectS3SplitV4Session {
 
         s3_conditional_verify_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &self.head_key(),
             &head_etag,
@@ -4705,7 +4746,7 @@ impl DirectS3SplitV4Session {
             let [marker]=markers.as_slice() else{bail!("Split V4 exact selected compatibility marker missing or ambiguous")};
             ensure!(marker.bytes>0&&marker.bytes<=max,"Split V4 compatibility marker exceeds exact bound");
             self.verify_active()?;
-            let bytes=s3_conditional_get_full_once(op,runtime,&marker.s3_key,&marker.etag,max,Some(marker.bytes),Some(&marker.blake3))
+            let bytes=s3_conditional_get_full_once(op,self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime,&marker.s3_key,&marker.etag,max,Some(marker.bytes),Some(&marker.blake3))
                 .map_err(|e|anyhow::anyhow!("Split V4 actual compatibility marker read failed: {e}"))?;
             match &cfg.format{
                 ExternalChunkFormat::RcloneChunker{hash_mode,txn,..}=>{
@@ -4756,6 +4797,7 @@ impl DirectS3SplitV4Session {
         let env_key = self.envelope_key(seal.generation, &seal.digest);
         let env_raw = s3_conditional_get_full_once(
             op,
+            self.store.remote_http_security().context("S3 connection policy unavailable")?,
             runtime,
             &env_key,
             &seal.etag,
@@ -4806,6 +4848,7 @@ impl DirectS3SplitV4Session {
         for sp in &sidecar_parts {
             let b = s3_conditional_get_full_once(
                 op,
+                self.store.remote_http_security().context("S3 connection policy unavailable")?,
                 runtime,
                 &sp.s3_key,
                 &sp.etag,
@@ -4838,7 +4881,7 @@ impl DirectS3SplitV4Session {
 
         let range_receipts = Arc::new(Mutex::new(Vec::new()));
         let mut data_stream = split_stream::Reader::new(
-            op.clone(),runtime.clone(),data_parts,range_receipts.clone(),
+            op.clone(),self.store.remote_http_security().context("S3 connection policy unavailable")?,runtime.clone(),data_parts,range_receipts.clone(),
         );
 
         let mut side_cursor = io::Cursor::new(sidecar_wire_buf);

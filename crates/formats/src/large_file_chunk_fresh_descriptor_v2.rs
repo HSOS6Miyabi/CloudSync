@@ -7,27 +7,19 @@ use super::{ExternalRootRequestV2, FreshLocalPartProfileV2};
 #[cfg(test)]
 use super::EXACT_TESTED_PART_BYTES;
 #[cfg(test)]
-use crate::large_file_chunk::WireHashes;
-use crate::{
-    allow_roots::Binding,
-    large_file_chunk::Limits,
-    large_file_chunk_local::RootLease,
-    large_file_chunk_manifest_v2::{
+use cloudsync_base::large_file_chunk::WireHashes;
+use cloudsync_base::{allow_roots::Binding,large_file_chunk::Limits,logical_object::{Layout, PlainNaming, StreamMode},managed_local_security as security,processor_policy::{ManagedWriteRecipe, Policy, Preview}};
+use crate::{large_file_chunk_local::RootLease,large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2,
         WireRecipeV2, WireRoleV2,
-    },
-    large_file_chunk_policy::{LargeFileSplitPolicyV2, SplitDecisionV2, SplitFormatV2, SplitSettingV2},
-    logical_object::{Layout, PlainNaming, StreamMode},
-    managed_local_security as security,
-    processor_policy::{ManagedWriteRecipe, Policy, Preview},
-};
+    },large_file_chunk_policy::{LargeFileSplitPolicyV2, SplitDecisionV2, SplitFormatV2, SplitSettingV2}};
 use anyhow::{ensure, Context, Result};
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 const SPLIT_POLICY_DIGEST_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FreshLocalSplitChoiceV2 {
+pub enum FreshLocalSplitChoiceV2 {
     #[default]
     Off,
     FreshRawRclone,
@@ -37,33 +29,33 @@ pub(crate) enum FreshLocalSplitChoiceV2 {
 /// local owner. A true field is not a current access grant, nor evidence of
 /// an actual catalog absence. There is deliberately no production supplier.
 #[derive(Clone, Copy)]
-pub(crate) struct FreshLocalSplitFactsV2<'a> {
-    pub(crate) choice: FreshLocalSplitChoiceV2,
-    pub(crate) binding: &'a Binding,
-    pub(crate) repo_id: &'a str,
-    pub(crate) configured_profile_token: [u8; 32],
-    pub(crate) observed_profile_token: [u8; 32],
-    pub(crate) observed_catalog_generation: u64,
-    pub(crate) fresh_item_intent: bool,
-    pub(crate) dedicated_local: bool,
-    pub(crate) root: &'a Path,
-    pub(crate) root_id: &'a str,
-    pub(crate) journal: &'a Path,
-    pub(crate) journal_id: &'a str,
-    pub(crate) max_bytes: u64,
-    pub(crate) reserve_bytes: u64,
-    pub(crate) v1_policy: &'a Policy,
-    pub(crate) trusted_v1_revision: u64,
-    pub(crate) trusted_v1_digest: &'a str,
-    pub(crate) split_policy: &'a LargeFileSplitPolicyV2,
-    pub(crate) trusted_split_revision: u64,
-    pub(crate) trusted_split_digest: &'a str,
-    pub(crate) preview_key_ready: bool,
+pub struct FreshLocalSplitFactsV2<'a> {
+    #[doc(hidden)] pub choice: FreshLocalSplitChoiceV2,
+    #[doc(hidden)] pub binding: &'a Binding,
+    #[doc(hidden)] pub repo_id: &'a str,
+    #[doc(hidden)] pub configured_profile_token: [u8; 32],
+    #[doc(hidden)] pub observed_profile_token: [u8; 32],
+    #[doc(hidden)] pub observed_catalog_generation: u64,
+    #[doc(hidden)] pub fresh_item_intent: bool,
+    #[doc(hidden)] pub dedicated_local: bool,
+    #[doc(hidden)] pub root: &'a Path,
+    #[doc(hidden)] pub root_id: &'a str,
+    #[doc(hidden)] pub journal: &'a Path,
+    #[doc(hidden)] pub journal_id: &'a str,
+    #[doc(hidden)] pub max_bytes: u64,
+    #[doc(hidden)] pub reserve_bytes: u64,
+    #[doc(hidden)] pub v1_policy: &'a Policy,
+    #[doc(hidden)] pub trusted_v1_revision: u64,
+    #[doc(hidden)] pub trusted_v1_digest: &'a str,
+    #[doc(hidden)] pub split_policy: &'a LargeFileSplitPolicyV2,
+    #[doc(hidden)] pub trusted_split_revision: u64,
+    #[doc(hidden)] pub trusted_split_digest: &'a str,
+    #[doc(hidden)] pub preview_key_ready: bool,
 }
 
 /// Configuration digest over already validated, canonical typed policy.
 /// Hash streaming is bounded; no arbitrary JSON path or unbounded buffer.
-pub(crate) fn split_policy_digest(policy: &LargeFileSplitPolicyV2) -> Result<String> {
+pub fn split_policy_digest(policy: &LargeFileSplitPolicyV2) -> Result<String> {
     struct Sink { hash: blake3::Hasher, bytes: usize }
     impl Write for Sink {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
@@ -85,7 +77,7 @@ pub(crate) fn split_policy_digest(policy: &LargeFileSplitPolicyV2) -> Result<Str
 /// Once an operation has begun, ordinary empty-root qualification is not
 /// replay/recovery authority. The writer must use its separate live observer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FreshLocalSplitDescriptorV2 {
+pub struct FreshLocalSplitDescriptorV2 {
     request: ExternalRootRequestV2,
     journal: PathBuf,
     journal_id: String,
@@ -105,7 +97,7 @@ pub(crate) struct FreshLocalSplitDescriptorV2 {
     data_parts: u32,
 }
 impl FreshLocalSplitDescriptorV2 {
-    pub(crate) fn qualify(
+    #[doc(hidden)] pub fn qualify(
         facts: FreshLocalSplitFactsV2<'_>,
         codec: &ChunkManifestCodecV2,
         sealed: &[u8],
@@ -224,8 +216,8 @@ impl FreshLocalSplitDescriptorV2 {
         })
     }
 
-    pub(crate) fn request(&self) -> &ExternalRootRequestV2 { &self.request }
-    pub(crate) fn requalify_before_first_write(
+    #[doc(hidden)] pub fn request(&self) -> &ExternalRootRequestV2 { &self.request }
+    #[doc(hidden)] pub fn requalify_before_first_write(
         &self, facts: FreshLocalSplitFactsV2<'_>, codec: &ChunkManifestCodecV2,
         sealed: &[u8], ctx: &ManifestContextV2, limits: ManifestLimitsV2,
     ) -> Result<()> {
@@ -238,12 +230,8 @@ impl FreshLocalSplitDescriptorV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        large_file_chunk_manifest_v2::{ChunkManifestV2, DataPartV2, MarkerRefV2, WireGroupV2},
-        logical_object::{ObjectRef, Record},
-        processor_policy::Effective,
-        repository_key_codec::PublicParameters,
-    };
+    use crate::{large_file_chunk_manifest_v2::{ChunkManifestV2, DataPartV2, MarkerRefV2, WireGroupV2},repository_key_codec::PublicParameters};
+    use cloudsync_base::{logical_object::{ObjectRef, Record},processor_policy::Effective};
     struct Fixture {
         owner: tempfile::TempDir,
         root: PathBuf,

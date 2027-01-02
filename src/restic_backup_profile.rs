@@ -120,11 +120,16 @@ pub(super) fn ready_backup_store(w:&Workspace,config:&Config)->Result<(Config,St
 /// for recovery or incremental writer operations.
 pub(super) fn checked_session_store(config:&Config,session:&SharedSession)->Result<Store>{
     require_restic_family(config)?;
-    let (destination,trust,algorithm)={let prior=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
-        (prior.destination.clone(),prior.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)),prior.repo.repository_hash_algorithm())};
+    let (destination,trust,transport_policy,algorithm)={let prior=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+        (prior.destination.clone(),prior.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)),
+         prior.store.remote_http_security(),prior.repo.repository_hash_algorithm())};
     ensure!(destination==config.destination_fingerprint()?&&repository_algorithm(config)?==algorithm,"repository destination or format changed");
     let store=config.open()?;
     ensure!(trust.as_ref().map(|(marker,explicit)|(marker.as_str(),*explicit))==store.tls_trust_binding(),"repository certificate trust has changed; explicit revalidation is required");
+    // A checked existing writer session is not authority to adopt different
+    // TLS/redirect options (S3 has no WebDAV-style explicit CA marker).
+    // Reopen/authenticate the repository using the new transport snapshot.
+    ensure!(transport_policy==store.remote_http_security(),"repository connection policy changed; reopen the authenticated session");
     Ok(store)
 }
 #[cfg(test)]

@@ -54,11 +54,13 @@ impl EmptyCollection{
         Ok(())
     }
     pub(crate) async fn download_location(&self,path:&str)->Result<Option<String>>{
+        if !self.plan.permits_redirect_handoff(){return Ok(None)}
         let reply=self.file_request(reqwest013::Method::HEAD,path).await?
             .timeout(Duration::from_secs(8)).send().await?;
         if !matches!(reply.status().as_u16(),302|303|307){return Ok(None)}
-        let Some(loc)=reply.headers().get("location") else{return Ok(None)};
-        let url=reply.url().join(loc.to_str()?)?;
+        let Some(url)=self.plan.anonymous_redirect_target(&reply)else{return Ok(None)};
+        // Independent provider-issued signed HTTPS URL, not another request
+        // with the original DAV Authorization or Cookie attached.
         ensure!(url.username().is_empty()&&url.password().is_none()&&url.scheme()=="https"&&url.query().is_some(),"no temporary HTTPS download");
         Ok(Some(url.into()))
     }

@@ -2,13 +2,10 @@
 //! observer is deliberately separate from StreamingObjectStore::permits.
 //! No production observer, mutation authority, provider write, marker move,
 //! resume, cleanup, catalog attachment, or activated route.
-use crate::{
-    large_file_chunk_local::RootLease,
-    large_file_chunk_manifest_v2::{
+use crate::{large_file_chunk_local::RootLease,large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, WireRecipeV2, WireRoleV2,
-    },
-    managed_local_security as security,
-};
+    }};
+use cloudsync_base::managed_local_security as security;
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeSet,
@@ -17,10 +14,10 @@ use std::{
 };
 
 #[path="large_file_chunk_external_writer_v2.rs"]
-pub(crate) mod writer;
+pub mod writer;
 
 #[path="large_file_chunk_fresh_descriptor_v2.rs"]
-pub(crate) mod fresh_descriptor;
+pub mod fresh_descriptor;
 
 const EXACT_TESTED_PART_BYTES: u64 = 64 * 1024;
 const NORMAL_4MIB_PART_BYTES: u64 = 4 * 1024 * 1024;
@@ -29,12 +26,12 @@ const MAX_MEMBERS: usize = 128;
 /// Fixed profiles only. The total member cap includes the metadata marker.
 /// The larger typed constructor is still private and has no shipping caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FreshLocalPartProfileV2 {
+pub enum FreshLocalPartProfileV2 {
     Legacy64KiB,
     Standard4MiB,
 }
 impl FreshLocalPartProfileV2 {
-    pub(crate) fn part_bytes(self) -> u64 {
+    pub fn part_bytes(self) -> u64 {
         match self {
             Self::Legacy64KiB => EXACT_TESTED_PART_BYTES,
             Self::Standard4MiB => NORMAL_4MIB_PART_BYTES,
@@ -47,10 +44,10 @@ impl FreshLocalPartProfileV2 {
             _ => anyhow::bail!("external part profile not admitted"),
         }
     }
-    pub(crate) fn max_data_extent(self) -> u64 {
+    pub fn max_data_extent(self) -> u64 {
         self.part_bytes() * (MAX_MEMBERS as u64 - 1)
     }
-    pub(crate) fn qualify_extent(self, wire_bytes: u64, data_parts: usize) -> Result<()> {
+    pub fn qualify_extent(self, wire_bytes: u64, data_parts: usize) -> Result<()> {
         ensure!(
             wire_bytes > self.part_bytes() && wire_bytes <= self.max_data_extent()
                 && (2..MAX_MEMBERS).contains(&data_parts)
@@ -61,13 +58,13 @@ impl FreshLocalPartProfileV2 {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalFreshBoundaryV2 {
+pub enum ExternalFreshBoundaryV2 {
     BeforePart,
     BeforeMarker,
     AfterMarker,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExternalRootRequestV2 {
+pub struct ExternalRootRequestV2 {
     context: ManifestContextV2,
     profile_token: [u8; 32],
     root: PathBuf,
@@ -95,7 +92,7 @@ fn physical_id(id: &str) -> bool {
     })
 }
 fn portable_leaf(name: &str) -> bool {
-    crate::model::valid_path(name)
+    cloudsync_base::model::valid_path(name)
         && !name.contains('/')
         && name.len() <= 255
         && name.encode_utf16().count() <= 255
@@ -126,7 +123,7 @@ impl ExternalRootRequestV2 {
                 && m.base.sidecar.is_none()
                 && matches!(
                     m.base.layout,
-                    crate::logical_object::Layout::CompatibleSingle
+                    cloudsync_base::logical_object::Layout::CompatibleSingle
                 ),
             "external fresh route requires single original data wire"
         );
@@ -195,17 +192,17 @@ impl ExternalRootRequestV2 {
 /// generic immutable store grant. Shape fields are observations, not authority
 /// to mutate or a claim of current complete data-byte readback.
 #[derive(Clone, Debug)]
-pub(crate) struct ExternalRootObservationV2 {
-    pub(crate) request: ExternalRootRequestV2,
-    pub(crate) current_profile_token: [u8; 32],
-    pub(crate) current_catalog_generation: u64,
-    pub(crate) explicit_opt_in: bool,
-    pub(crate) external_fresh_create_authorized: bool,
-    pub(crate) dedicated_local: bool,
-    pub(crate) replacement: bool,
-    pub(crate) actual_standard_logical_absence: bool,
+pub struct ExternalRootObservationV2 {
+    pub request: ExternalRootRequestV2,
+    pub current_profile_token: [u8; 32],
+    pub current_catalog_generation: u64,
+    pub explicit_opt_in: bool,
+    pub external_fresh_create_authorized: bool,
+    pub dedicated_local: bool,
+    pub replacement: bool,
+    pub actual_standard_logical_absence: bool,
 }
-pub(crate) trait ExternalRootObserverV2 {
+pub trait ExternalRootObserverV2 {
     fn observe(
         &self,
         request: &ExternalRootRequestV2,
@@ -340,13 +337,8 @@ impl QualifiedExternalRootShapeV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        allow_roots::Binding,
-        large_file_chunk::WireHashes,
-        large_file_chunk_manifest_v2::{ChunkManifestV2, DataPartV2, MarkerRefV2, WireGroupV2},
-        logical_object::{Layout, ObjectRef, PlainNaming, Record},
-        repository_key_codec::PublicParameters,
-    };
+    use cloudsync_base::{allow_roots::Binding,large_file_chunk::WireHashes,logical_object::{Layout, ObjectRef, PlainNaming, Record}};
+    use crate::{large_file_chunk_manifest_v2::{ChunkManifestV2, DataPartV2, MarkerRefV2, WireGroupV2},repository_key_codec::PublicParameters};
     use std::{cell::RefCell, io::Write};
     #[test]
     fn fresh_local_normal_typed_4mib_profile_extent_bounds_without_allocation() -> Result<()> {
