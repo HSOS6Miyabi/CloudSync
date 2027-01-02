@@ -144,6 +144,14 @@ impl LocalIngress{
   ensure!(actual.size==self.seen&&actual.digest==digest&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress stage proof differs");
   self.journal.seal(&self.op,&self.native_id,self.seen,&digest)?;self.sealed=true;Ok(self)
  }
+ fn handle_known_unpublished_rejection(&mut self,digest:&str){
+  let result=if self.retained_mount_source{
+   self.journal.disarm_retained_known_unpublished(&self.op,&self.native_id,self.seen,digest)
+  }else{
+   self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,true)
+  };
+  if result.is_ok(){self.dispatched=false;}
+ }
  pub(crate) fn publish_new(mut self,root:&Path,relative:&str)->Result<crate::remote_store::Stat>{
   ensure!(self.sealed&&self.stage()?.metadata()?.len()==self.seen&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress not sealed or native identity changed");
   if self.retained_mount_source{
@@ -162,10 +170,10 @@ impl LocalIngress{
     ensure!(security::private_dir_identity(target.parent().context("mounted publication parent")?)?==self.parent_id,"mounted publication private parent changed");
    }
    ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");Ok((target,parents))})();
-  let(target,parents)=match qualified{Ok(v)=>v,Err(e)=>{if self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,true).is_ok(){self.dispatched=false;}return Err(e)}};
+  let(target,parents)=match qualified{Ok(v)=>v,Err(e)=>{self.handle_known_unpublished_rejection(&digest);return Err(e)}};
   if let Err(e)=security::rename_locked(self.stage()?,&target){
    drop(parents);
-   if matches!(e.downcast_ref::<security::LockedRenameIssue>(),Some(security::LockedRenameIssue::BeforeCall|security::LockedRenameIssue::SystemCallRejected))&&self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,true).is_ok(){self.dispatched=false;}
+   if matches!(e.downcast_ref::<security::LockedRenameIssue>(),Some(security::LockedRenameIssue::BeforeCall|security::LockedRenameIssue::SystemCallRejected)){self.handle_known_unpublished_rejection(&digest);}
    return Err(e)
   }
   ensure!(crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress final native identity differs");
@@ -188,6 +196,10 @@ impl RandomLocalIngress{
  }
  pub(crate) fn resume(root:&Path,relative:&str,journal:Arc<RawJournal>,op:&str)->Result<Self>{
   let saved=journal.resume_retained_mounted_source(root,relative,op)?;
+  ensure!(saved.sealed.is_none(),"mutable mounted resume unexpectedly sealed");
+  Self::from_saved(journal,op,saved)
+ }
+ fn from_saved(journal:Arc<RawJournal>,op:&str,saved:crate::local_ingress_journal::ResumedMountSource)->Result<Self>{
   let registration_key=key(&saved.path)?;
   let mut active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());
   ensure!(!active.contains_key(&registration_key),"mounted retained source already active");
@@ -231,16 +243,29 @@ impl RandomLocalIngress{
  /// read the held final logical extent once, independent of request ordering.
  /// This is verification only, not a logical copy. The existing transform
  /// plan can then use the same verified inode via its positional read lease.
- pub(crate) fn seal(mut self,expected:u64)->Result<LocalIngress>{
+ fn exact_logical_hash(&self,expected:u64)->Result<blake3::Hasher>{
   use std::io::Read;
   self.sync()?;ensure!(self.len()?==expected,"mounted source extent changed");
   let mut reader=self.inner.stage()?.reader();let mut hash=blake3::Hasher::new();let mut buf=[0u8;CHUNK];let mut rem=expected;
   while rem>0{let need=rem.min(buf.len()as u64)as usize;let n=reader.read(&mut buf[..need])?;ensure!(n>0&&n<=need,"mounted source short");hash.update(&buf[..n]);rem-=n as u64;}
   let mut eof=[0u8;1];ensure!(reader.read(&mut eof)?==0,"mounted source exceeds sealed extent");drop(reader);
   ensure!(self.len()?==expected&&crate::remote_store::direct_local_file_id(self.inner.stage()?)?==self.inner.native_id,"mounted source identity changed");
-  security::locked_path_matches(self.inner.stage()?,&self.inner.path)?;
+  security::private_file_locked(self.inner.stage()?)?;security::locked_path_matches(self.inner.stage()?,&self.inner.path)?;Ok(hash)
+ }
+ pub(crate) fn seal(mut self,expected:u64)->Result<LocalIngress>{
+  let hash=self.exact_logical_hash(expected)?;
   self.inner.journal.seal(&self.inner.op,&self.inner.native_id,expected,&hash.finalize().to_hex().to_string())?;
   self.inner.seen=expected;self.inner.hash=hash;self.inner.sealed=true;Ok(self.inner)
+ }
+ pub(crate) fn resume_sealed(root:&Path,relative:&str,journal:Arc<RawJournal>,op:&str,expected:u64)->Result<LocalIngress>{
+  let mut saved=journal.resume_retained_sealed_source(root,relative,op)?;
+  let (len,digest,abandoned)=saved.sealed.take().context("sealed mounted receipt missing")?;
+  ensure!(len==expected,"mounted retry expected extent differs");
+  let mut session=Self::from_saved(journal,op,saved)?;
+  let hash=session.exact_logical_hash(len)?;
+  ensure!(hash.finalize().to_hex().as_str()==digest,"mounted retry sealed content differs");
+  if let Some(abandoned)=abandoned{session.inner.journal.reset_retained_abandoned_successor(op,&session.inner.native_id,len,&digest,&abandoned)?;}
+  session.inner.seen=len;session.inner.hash=hash;session.inner.sealed=true;Ok(session.inner)
  }
 }
 
@@ -254,6 +279,23 @@ impl Drop for LocalIngress{fn drop(&mut self){
 }}
 #[cfg(test)] mod tests{
  use super::*;
+ #[test]
+ fn retained_mounted_known_prearm_rejection_retries_same_raw_inode_once()->Result<()>{
+  let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?.join("owned");security::create_private(&root)?;let state=tempfile::tempdir()?;
+  let scope=blake3::hash(b"owned-mounted-known-prearm").to_hex().to_string();let journal=RawJournal::open(state.path(),&root,"",&scope)?;
+  let mut stage=RandomLocalIngress::begin(&root,"file.bin",journal.clone())?;
+  stage.write_at(0,b"acknowledged")?;let op=stage.session_id().to_owned();let id=stage.inner.native_id.clone();let path=stage.inner.path.clone();
+  let sealed=stage.seal(12)?;std::fs::write(root.join("file.bin"),b"foreign")?;
+  assert!(sealed.publish_new(&root,"file.bin").is_err());assert_eq!(std::fs::read(root.join("file.bin"))?,b"foreign");assert_eq!(std::fs::read(&path)?,b"acknowledged");
+  drop(journal);let journal=RawJournal::open(state.path(),&root,"",&scope)?;
+  assert!(RandomLocalIngress::resume(&root,"file.bin",journal.clone(),&op).is_err());
+  assert!(RandomLocalIngress::resume_sealed(&root,"file.bin",journal.clone(),&op,12).is_err());
+  std::fs::remove_file(root.join("file.bin"))?; // owned synthetic conflicting leaf only
+  let sealed=RandomLocalIngress::resume_sealed(&root,"file.bin",journal.clone(),&op,12)?;
+  assert_eq!(sealed.native_id,id);sealed.publish_new(&root,"file.bin")?;
+  assert!(!path.exists());assert_eq!(std::fs::read(root.join("file.bin"))?,b"acknowledged");
+  assert!(RandomLocalIngress::resume_sealed(&root,"file.bin",journal,&op,12).is_err());Ok(())
+ }
  #[test]
  fn retained_mounted_source_rejects_shared_parent_preserves_private_held_acl()->Result<()>{
   let dir=tempfile::tempdir()?;let parent=dir.path().canonicalize()?;let shared=parent.join("shared");security::fixture_inherited_workspace(&shared)?;

@@ -11,7 +11,7 @@ impl CreatedReceipt{pub(crate) fn native(&self)->&str{&self.native}}
 /// Constructed solely by an exact durable scope/held inode requalification.
 pub(crate) struct ResumedMountSource{
  pub(crate) stage:cloudsync_transfer_io::file::Exclusive,pub(crate) path:PathBuf,
- pub(crate) target:PathBuf,pub(crate) parent_id:String,pub(crate) native:String,
+ pub(crate) target:PathBuf,pub(crate) parent_id:String,pub(crate) native:String,pub(crate) sealed:Option<(u64,String,Option<String>)>,
 }
 struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
@@ -122,13 +122,23 @@ impl RawJournal{
  /// The authenticated mount supplies the opaque operation ID and its canonical
  /// selected target, never any arbitrary local stage pathname.
  pub(crate) fn resume_retained_mounted_source(&self,root:&Path,target_relative:&str,op:&str)->Result<ResumedMountSource>{
+  self.resume_retained_source(root,target_relative,op,false)
+ }
+ /// Sealed retry is read-only source admission, never mutable resume. An
+ /// earlier successor is eligible only when its actual durable phase is
+ /// ABANDONED, not when publication/cleanup outcome might be unknown.
+ pub(crate) fn resume_retained_sealed_source(&self,root:&Path,target_relative:&str,op:&str)->Result<ResumedMountSource>{
+  self.resume_retained_source(root,target_relative,op,true)
+ }
+ fn resume_retained_source(&self,root:&Path,target_relative:&str,op:&str,sealed:bool)->Result<ResumedMountSource>{
   self.verify_root(root)?;
-  let load=||->Result<(String,String,String)>{
+  let load=||->Result<(String,String,String,Option<u64>,Option<String>,Option<String>)>{
    let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
-   c.query_row("SELECT stage,parent_id,native FROM local_ingress_intent WHERE op=?1 AND scope=?2 AND root_id=?3 AND target=?4 AND retained_mount_source=1 AND phase=1 AND successor IS NULL AND native IS NOT NULL AND len IS NULL AND b3 IS NULL",
-    params![op,self.scope,self.root_id,target_relative],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context("mounted source not exactly resumable; retain unknown/published outcome")
+   c.query_row("SELECT stage,parent_id,native,len,b3,successor FROM local_ingress_intent i WHERE op=?1 AND scope=?2 AND root_id=?3 AND target=?4 AND retained_mount_source=1 AND native IS NOT NULL
+   AND ((NOT ?5 AND phase=1 AND successor IS NULL AND len IS NULL AND b3 IS NULL) OR (?5 AND phase=2 AND len IS NOT NULL AND b3 IS NOT NULL AND (successor IS NULL OR EXISTS(SELECT 1 FROM local_ingress_intent s WHERE s.op=i.successor AND s.scope=i.scope AND s.root_id=i.root_id AND s.parent_id=i.parent_id AND s.target=i.target AND s.phase=5))))",
+    params![op,self.scope,self.root_id,target_relative,sealed],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?.context("mounted source not exactly resumable; retain unknown/published outcome")
   };
-  let (relative,parent_id,native)=load()?;
+  let (relative,parent_id,native,len,b3,successor)=load()?;
   let target=crate::remote_store::local_path(&self.root,target_relative)?;let path=crate::remote_store::local_path(&self.root,&relative)?;
   ensure!(path!=target&&path.parent()==target.parent(),"mounted source saved namespace differs");
   let ownership=self.owned_receipt(op,&native,&relative)?;
@@ -144,9 +154,24 @@ impl RawJournal{
   // No DB mutex is held across native operations. The exclusive same inode
   // now denies another native opener, then the exact accumulated row must
   // still be the source we admitted, never a fresh reservation by name.
-  ensure!(load()?==(relative,parent_id.clone(),native.clone()),"mounted source durable phase changed");
-  Ok(ResumedMountSource{stage,path,target,parent_id,native})
+  ensure!(load()?==(relative,parent_id.clone(),native.clone(),len,b3.clone(),successor.clone()),"mounted source durable phase changed");
+  let sealed=if sealed{Some((len.context("sealed mounted extent missing")?,b3.context("sealed mounted digest missing")?,successor))}else{None};
+  Ok(ResumedMountSource{stage,path,target,parent_id,native,sealed})
  }
+
+ /// Only the actual current held actor with positive pre-call or system-call
+ /// rejection may revert this retained raw publication arm. A response loss,
+ /// crash or arbitrary recovery inspection cannot call this transition.
+ pub(crate) fn disarm_retained_known_unpublished(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{
+  self.cas("UPDATE local_ingress_intent SET phase=2 WHERE op=?1 AND scope=?2 AND native=?3 AND len=?4 AND b3=?5 AND phase=3 AND retained_mount_source=1 AND successor IS NULL",params![op,self.scope,native,len,b3])
+ }
+ /// The caller holds and independently readback-verifies the sealed logical
+ /// inode. Return its target reservation only after the linked successor is
+ /// definitively abandoned; the old attempt row itself is never removed.
+ pub(crate) fn reset_retained_abandoned_successor(&self,op:&str,native:&str,len:u64,b3:&str,abandoned:&str)->Result<()>{
+  self.cas("UPDATE local_ingress_intent SET successor=NULL WHERE op=?1 AND scope=?2 AND native=?3 AND len=?4 AND b3=?5 AND phase=2 AND retained_mount_source=1 AND successor=?6 AND EXISTS(SELECT 1 FROM local_ingress_intent s WHERE s.op=?6 AND s.scope=local_ingress_intent.scope AND s.root_id=local_ingress_intent.root_id AND s.parent_id=local_ingress_intent.parent_id AND s.target=local_ingress_intent.target AND s.phase=5)",params![op,self.scope,native,len,b3,abandoned])
+ }
+
  pub(crate) fn seal(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET len=?4,b3=?5,phase=2 WHERE op=?1 AND scope=?2 AND phase=1 AND native=?3",params![op,self.scope,native,len,b3])}
  pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5 AND successor IS NULL",params![op,self.scope,native,len,b3])}
  pub(crate) fn commit(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=4 WHERE op=?1 AND scope=?2 AND phase=3 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
