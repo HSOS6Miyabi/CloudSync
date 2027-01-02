@@ -1027,6 +1027,31 @@ fn reference_absent_projection_requires_exact_terminal_receipt()->Result<()>{
     Ok(())
 }
 
+fn reference_replacement_record(action:&crate::remote_store::direct_s3_pack_split::ReferenceReplaceIntent,head:&Head,entry:&Entry,etag:&str)->Result<CommittedRouteRecord>{
+    ensure!(head.valid()&&!etag.is_empty()&&entry.identity.logical_id==action.logical_id()&&entry.identity.logical_revision==action.new_revision()&&entry.identity.policy_revision==action.policy_revision()&&entry.identity.plain_len==action.new_bytes()&&entry.identity.plain_digest==action.new_b3(),"reference replacement actual terminal pointer differs");
+    Ok(CommittedRouteRecord{
+        relative_path:action.relative().into(),canonical_path:canonical_logical_path(action.relative())?,directory_id:entry.identity.directory_id.clone(),
+        logical_id:action.logical_id().into(),source_identity_digest:action.source_identity_digest().into(),logical_bytes:action.new_bytes(),
+        logical_blake3:action.new_b3().into(),wire_bytes:entry.stored_len,selection_revision:action.selection_revision(),
+        policy_revision:action.policy_revision(),split_revision:action.split_revision(),layout:pack_pointer(entry,head,etag),
+    })
+}
+fn replace_exact_reference_projection(cat:&mut PersistedAdapterCatalog,action:&crate::remote_store::direct_s3_pack_split::ReferenceReplaceIntent,
+    next:&CommittedRouteRecord,terminal:&str,allow_already:bool)->Result<()>{
+    let key=canonical_logical_path(action.relative())?;
+    let row=cat.records.get(&key).context("reference replacement current index row absent")?;
+    ensure!(cat.records.values().filter(|r|r.logical_id==action.logical_id()).count()==1,"reference replacement duplicate stable logical projection");
+    if row==next{
+        ensure!(allow_already&&cat.reference_projection_receipt.as_deref()==Some(terminal)&&cat.pack_revisions.get(action.logical_id())==Some(&action.new_revision()),"reference replacement new row lacks exact terminal projection receipt");
+        return Ok(())
+    }
+    let CommittedLayoutPointer::DataPack{logical_id,logical_revision,..}=&row.layout else{bail!("reference replacement exact old packed projection absent")};
+    ensure!(row.relative_path==action.relative()&&row.canonical_path==key&&row.logical_id==action.logical_id()&&logical_id==action.logical_id()&&*logical_revision==action.prior_revision()&&row.logical_blake3==action.prior_b3()
+        &&blake3::hash(&serde_json::to_vec(row)?).to_hex().as_str()==action.prior_projection_b3()&&cat.pack_revisions.get(action.logical_id())==Some(&action.prior_revision()),"reference replacement prior projection drift; HOLD");
+    cat.records.insert(key,next.clone());cat.pack_revisions.insert(action.logical_id().into(),action.new_revision());
+    cat.reference_projection_receipt=Some(terminal.into());Ok(())
+}
+
 impl CatalogUpdate<'_> {
     // The reservation already owns the non-recursive catalog mutex. Recheck
     // the actual reserved state without attempting another lock. Refuse
@@ -1340,6 +1365,76 @@ impl P6SessionCatalogAdapter {
                 return Ok(());
             }
             reserved.commit(|cat|remove_exact_reference_projection(cat,action.relative(),action.logical_id(),action.revision(),action.logical_b3(),action.prior_projection_b3(),&receipt,false))
+        })
+    }
+
+    /// Existing scoped P6 owner, actual stable held source and exact prior
+    /// committed record. A singleton is eligible only through this explicit
+    /// reference replacement entry, never through fresh Pack grouping.
+    pub(crate) fn replace_reference_current(&self,owner:&RouteOwnerSnapshot,record:&CommittedRouteRecord,held:&RouteHeldSource,
+        history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus)->Result<()>{
+        use crate::immutable_pack::reference_lifecycle::{packed_current_management,PackedCurrentManagement};
+        self.verify_owner_snapshot(owner)?;
+        ensure!(recycle.requested_strategy==self.config.policy.recycle_strategy()&&recycle.requested==self.config.policy.recycle_enabled()&&history.requested==self.config.policy.history_enabled()&&history.history_strategy==self.config.policy.history_strategy(),"reference replacement actual management status is not current durable policy");
+        let mode=packed_current_management(history,recycle)?;
+        if mode==PackedCurrentManagement::NativeUnlist{
+            ensure!(recycle.native_presence==cloudsync_base::remote_recycle::NativeRecyclePresence::Present,"reference replacement native route unqualified");
+        }
+        let CommittedLayoutPointer::DataPack{logical_id,logical_revision,..}=&record.layout else{bail!("reference replacement exact prior packed row required")};
+        ensure!(logical_id==&record.logical_id&&record.relative_path==held.relative&&record.canonical_path==canonical_logical_path(&held.relative)?&&path_identity_digest(&held.root)?==owner.root_identity_digest,"reference replacement actual source/owner path differs");
+        held.verify()?;
+        let new_bytes=held.logical_bytes();let new_b3=held.logical_hash().to_hex().to_string();
+        ensure!(new_bytes>0&&new_bytes<=MAX_RECORD as u64&&new_b3!=record.logical_blake3,"reference replacement changed bounded source required");
+        let phys=held.original_physical_spelling()?;
+        let new_source_b3=hash_b3(format!("{phys}\0{}\0{new_bytes}\0{new_b3}",record.canonical_path).as_bytes());
+        let(_,params)=self.require_key_material()?;
+        let effective=self.config.policy.resolve(&self.config.binding,&record.relative_path,true,true)?;
+        ensure!(effective.pack&&effective.name==NameMode::Plain&&self.config.split.resolve(&self.config.binding,&record.relative_path)?==SplitSettingV2::Off,"reference replacement policy no longer selects ordinary Pack");
+        let desired=compression_to_format(effective.compress);
+        let encrypted=effective.content_crypt;let key_version=encrypted.then_some(params.key_version);
+        let level=wps365_sdk::transform::WriteLevels::encoder(self.config.policy.compression_level(&record.relative_path,false),format_to_v2(desired));
+        let row_digest=blake3::hash(&serde_json::to_vec(record)?).to_hex().to_string();
+        let codec=self.pack_codec()?;let session=self.open_pack_session()?;
+        // Bound the new record and latest projection receipt before sending.
+        let growth=catalog_record_bound(&record.relative_path,&record.canonical_path,&record.directory_id,logical_id,&new_source_b3,None)?.saturating_add(256);
+        let reserved=self.reserve_catalog_update(growth)?;
+        ensure!(reserved.prior_digest.is_some()&&reserved.catalog.records.get(&record.canonical_path)==Some(record)&&reserved.catalog.pack_revisions.get(logical_id)==Some(logical_revision),"reference replacement committed index predecessor drift");
+        let update=std::cell::RefCell::new(Some(reserved));
+        let source_fence=||->Result<()>{
+            self.verify_owner_snapshot_fields(owner)?;update.borrow().as_ref().context("reference replacement projection already consumed")?.verify_current()?;held.verify_no_body()
+        };
+        let bytes=held.read_small(MAX_RECORD as u64)?;
+        let mut settle=|action:&crate::remote_store::direct_s3_pack_split::ReferenceReplaceIntent,head:&Head,entry:&Entry,etag:&str|->Result<()>{
+            self.verify_owner_snapshot_fields(owner)?;
+            ensure!(action.selection_revision()==owner.selection_revision&&action.policy_revision()==owner.policy_revision&&action.split_revision()==owner.split_revision,"reference replacement owner revisions drift");
+            let next=reference_replacement_record(action,head,entry,etag)?;let terminal=action.projection_receipt(head)?;
+            update.borrow_mut().take().context("reference replacement projection already consumed")?.commit(|cat|replace_exact_reference_projection(cat,action,&next,&terminal,false))
+        };
+        let outcome=session.publish_reference_current_replacement(history,recycle,logical_id,*logical_revision,&record.relative_path,&record.logical_blake3,&row_digest,
+            &new_source_b3,&new_b3,owner.selection_revision,owner.policy_revision,owner.split_revision,desired,encrypted,key_version,level,self.config.pack_target_bytes,&bytes,
+            codec,PackFaultBoundary::None,&source_fence,&mut settle)?;
+        ensure!(matches!(outcome,PackPublishOutcome::Committed(_)),"reference singleton replacement HOLD");
+        Ok(())
+    }
+
+    /// Exact terminal projection only, independent of a later local edit.
+    /// A previously projected next row must carry its exact matching receipt.
+    pub(crate) fn recover_reference_current_replacement(&self,owner:&RouteOwnerSnapshot)->Result<crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery>{
+        self.verify_owner_snapshot(owner)?;
+        let codec=self.pack_codec()?;let session=self.open_pack_session()?;
+        session.resolve_reference_replacement_interrupted(codec,|action,head,entry,etag|{
+            self.verify_owner_snapshot_fields(owner)?;
+            ensure!(action.selection_revision()==owner.selection_revision&&action.policy_revision()==owner.policy_revision&&action.split_revision()==owner.split_revision,"reference replacement original owner revisions unavailable; HOLD");
+            let next=reference_replacement_record(action,head,entry,etag)?;let receipt=action.projection_receipt(head)?;
+            let growth=catalog_record_bound(&next.relative_path,&next.canonical_path,&next.directory_id,&next.logical_id,&next.source_identity_digest,None)?.saturating_add(256);
+            let reserved=self.reserve_catalog_update(growth)?;
+            ensure!(reserved.prior_digest.is_some(),"reference replacement existing projection catalog absent");
+            if reserved.catalog.records.get(&next.canonical_path)==Some(&next){
+                reserved.verify_current()?;
+                ensure!(reserved.catalog.reference_projection_receipt.as_deref()==Some(receipt.as_str())&&reserved.catalog.pack_revisions.get(action.logical_id())==Some(&action.new_revision())&&reserved.catalog.records.values().filter(|r|r.logical_id==action.logical_id()).count()==1,"reference replacement already-current row lacks exact projection receipt");
+                return Ok(())
+            }
+            reserved.commit(|cat|replace_exact_reference_projection(cat,action,&next,&receipt,false))
         })
     }
 
