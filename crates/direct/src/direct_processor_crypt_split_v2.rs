@@ -29,8 +29,13 @@ impl SplitWireRecipeV2{
 /// Pure prequalification gate. Source size is not the split decision: the
 /// rclone crypt header and block authentication overhead determine wire extent.
 pub(crate) fn supported_crypt_split_config(setting:SplitSettingV2,source_bytes:u64,leaf:&str)->Result<Option<(SplitWireRecipeV2,LargeSplitConfig)>>{
+    supported_crypt_split_config_with_forced(setting,source_bytes,leaf,false)
+}
+
+#[allow(dead_code)]
+pub(crate) fn supported_crypt_split_config_with_forced(setting:SplitSettingV2,source_bytes:u64,leaf:&str,forced:bool)->Result<Option<(SplitWireRecipeV2,LargeSplitConfig)>>{
     let SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes}=setting else{return Ok(None)};
-    let limits=LargeScaleLimits::standard_large();
+    let limits=split_scale_limits_for(part_bytes,forced);
     if source_bytes==0||source_bytes>MAX_SOURCE||part_bytes<limits.min_part_bytes||part_bytes>64*1024*1024||threshold_bytes<part_bytes{return Ok(None)}
     ensure!(cloudsync_base::model::valid_path(leaf)&&!leaf.contains('/'),"v2 crypt Split logical leaf refused");
     let wire_bytes=RcloneCrypt::encrypted_size(source_bytes);

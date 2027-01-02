@@ -304,6 +304,12 @@ impl Drive {
         let before = file.source_metadata()?;
         ensure!(before.as_ref().is_none_or(|m| m.is_file()), "OneDrive upload requires a regular file");
         let size = file.size()?;
+        cloudsync_base::storage_capability::preflight_unsplit_upload_limit_for_dir(
+            parent_id,
+            name,
+            size,
+            self,
+        )?;
         let local_mtime = before.as_ref().and_then(|m| m.modified().ok())
             .and_then(system_time_to_unix)
             .and_then(|secs| format_rfc3339(secs).ok().map(|rfc| (secs, rfc)));

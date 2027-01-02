@@ -8,6 +8,7 @@
 - checked() 规范化逻辑路径并拒绝相同逻辑路径的重复规则，排序是持久化规范及 policy digest 的一部分。祖先规则总短于子路径；resolution 按广→窄对每个字段独立继承。名称、内容加密、压缩、打包、自托管预览等互相独立；子规则只改变压缩时，不清除祖先的其他字段。规则路径需要完整分隔符边界，data 不匹配 database；单文件规则不能影响同名目录的 compression_level 查询。公共 resolve 仍为文件语义。
 - compression_level 查最近显式算法，再按 WriteLevels 读取相应强度；不应把仅改其他字段的更窄规则当作算法覆盖。强度为编码器参数，与算法或内容格式不是一回事；只有显式证明的 level-only 修订可兼容已记录写入修订，禁止推广到算法、名称、密钥/加密、打包和范围变动。新写入才使用新强度，现有对象按实际格式读。
 - ManagedWriteRecipe 冻结 verified Binding/revision/digest、有效路径、压缩与内容加密等请求，刻意不赋予普通 external sidecar 两文件的原子提交能力。真实布局、range/manifest 和 committed actor 所有权必须另行验证。压缩→内容加密→分片顺序由实际 wire recipe 所约束；小文件 pack 与大文件 split 是不同机制，不能由开关推断 Explorer 实际 ID5/ID7。
+- **按目录强制分块（`DirectoryUploadLimit`）**：上传前按目标父目录查询驱动单文件大小上限（`crates/base/src/storage_capability.rs`，当前所有生产驱动默认返回 `LONG_MAX`）。若某目录返回有限上限且 `file_bytes >= driver_max`，共享中间件自动隐式执行分块前处理器（分块大小取 `min(用户分块大小, driver_max - 4 KiB)`，详见 [P5 大文件分块契约](LARGE-FILE-STREAMING-CHUNK-P5-CONTRACT-ZH.md#5-按目录单文件上限与强制分块契约mandatory-per-directory-forced-chunking) 与 [新增存储后端指南](ADDING_A_STORAGE_BACKEND.md#需求范围与共享实现)）。该机制仅适用于 CloudSync 处理器家族，不接入原生分块的 Restic 家族。
 - 公共策略和 SDK 接口兼容要求：保留旧字段/Serde/状态，扩展用明确新增版本或选择，不突改旧对象和默认 session 持久化语义。示例只提到一个驱动的共同功能，先检查所有驱动，抽象通用处理，特有协议差异保留在适配层。
 
 ## 2. 受管同步的入场、观测、写入和确认
