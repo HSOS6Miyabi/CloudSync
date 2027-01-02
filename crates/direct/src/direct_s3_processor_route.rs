@@ -199,6 +199,83 @@ mod tests {
     }
 
     #[test]
+    fn directory_limits_force_observed_wire_split_before_pack_in_qualified_planner() {
+        use cloudsync_base::storage_capability::{
+            DirectoryUploadLimit, UnlimitedDirectoryUploadLimit, UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+        };
+        use std::cell::RefCell;
+        const DRIVER_MAX: u64 = 32 * 1024;
+        struct ObservedDirectories(RefCell<Vec<String>>);
+        impl DirectoryUploadLimit for ObservedDirectories {
+            fn max_single_file_upload_bytes(&self, rel_dir: &str) -> u64 {
+                self.0.borrow_mut().push(rel_dir.to_owned());
+                match rel_dir {
+                    "heterogeneous/limited" => DRIVER_MAX,
+                    "heterogeneous/unlimited" => UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+                    _ => panic!("unexpected query instead of exact target parent"),
+                }
+            }
+        }
+        let binding = Binding::new("s3", "fixture", "owner").unwrap();
+        let mut defaults = Effective::default();
+        defaults.pack = true;
+        let policy = Policy::new(binding.clone(), defaults, vec![
+            Rule { kind: Kind::Directory, path: "heterogeneous/limited".into(),
+                patch: Patch { compress: Some(Compression::Gzip), ..Patch::default() } },
+        ]).unwrap();
+        let split = LargeFileSplitPolicyV2::off(binding.clone()); // user split disabled
+        let selection = Selection::All;
+        let c = RouteContext { admission: Admission::ExplicitOptIn,
+            backend: BackendEvidence::QualifiedS3Conditional, binding: &binding, selection: &selection,
+            policy: &policy, split: &split, expected_policy_revision: 0, expected_split_revision: 0,
+            key_ready: false, pack_target_bytes: 8 * 1024 * 1024,
+            limits: Limits { max_object_bytes: 64 * 1024 * 1024, max_part_bytes: 8 * 1024 * 1024,
+                max_parts: 64, max_name_bytes: 240 } };
+        let limited_id = "1".repeat(64);
+        let unlimited_id = "2".repeat(64);
+        let gzip = |n| Some(WireObservation { logical_bytes: 64 * 1024, wire_bytes: n,
+            format: Format::Gzip, encrypted: false, key_version: None, exact_small_wire: None });
+        let raw = Some(WireObservation { logical_bytes: DRIVER_MAX, wire_bytes: DRIVER_MAX,
+            format: Format::Raw, encrypted: false, key_version: None, exact_small_wire: None });
+        let files = [
+            FileInput { path: "heterogeneous/limited/at", directory_id: &limited_id,
+                excluded_by_existing_rules: false, observation: gzip(DRIVER_MAX) },
+            // Larger logical size alone is not a split decision: the exact
+            // compressed wire sizes of these peers are well below the limit.
+            FileInput { path: "heterogeneous/limited/a", directory_id: &limited_id,
+                excluded_by_existing_rules: false, observation: gzip(8 * 1024) },
+            FileInput { path: "heterogeneous/limited/b", directory_id: &limited_id,
+                excluded_by_existing_rules: false, observation: gzip(7 * 1024) },
+            FileInput { path: "heterogeneous/unlimited/a", directory_id: &unlimited_id,
+                excluded_by_existing_rules: false, observation: raw },
+            FileInput { path: "heterogeneous/unlimited/b", directory_id: &unlimited_id,
+                excluded_by_existing_rules: false, observation: raw },
+        ];
+        let limits = ObservedDirectories(RefCell::new(Vec::new()));
+        let out = plan_with_directory_limit(&c, &files, &limits);
+        assert_eq!(out[0], Route::SplitCandidate(SplitDecisionV2::ProposedSplit {
+            format: SplitFormatV2::RcloneSimpleJson, wire_bytes: DRIVER_MAX,
+            part_bytes: 28 * 1024, data_parts: 2,
+        }));
+        assert_eq!(out[1], Route::PackCandidate { peers: vec![1, 2] });
+        assert_eq!(out[2], out[1]); // oversized peer did not enter the pack
+        assert_eq!(out[3], Route::PackCandidate { peers: vec![3, 4] });
+        assert_eq!(out[4], out[3]);
+        assert_eq!(*limits.0.borrow(), vec![
+            "heterogeneous/limited".to_owned(), "heterogeneous/limited".to_owned(),
+            "heterogeneous/limited".to_owned(), "heterogeneous/unlimited".to_owned(),
+            "heterogeneous/unlimited".to_owned(),
+        ]);
+        // With the current production default, the public planner remains
+        // byte-for-byte equivalent at the level of its pure route decisions.
+        let previous = plan(&c, &files);
+        assert_eq!(plan_with_directory_limit(&c, &files, &UnlimitedDirectoryUploadLimit), previous);
+        assert_eq!(previous[0], Route::PackCandidate { peers: vec![0, 1, 2] });
+        assert_eq!(previous[3], out[3]);
+        assert_eq!(previous[4], out[4]);
+    }
+
+    #[test]
     fn pure_route_negative_matrix_preserves_no_authority_or_raw_fallback() {
         let binding = Binding::new("s3", "fixture", "owner").unwrap();
         let other_binding = Binding::new("s3", "fixture", "other").unwrap();
