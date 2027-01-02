@@ -44,7 +44,7 @@ fn run_actual_owned_recycle_purge(empty:bool)->Result<()>{
  let current=CurrentFileVersion{
   logical_id:logical.logical_id,relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
  let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
-  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-existing-baseline",&current))?};
+  expected_remote_version:current.object_version.clone(),baseline_proof:logical.member.committed_membership_proof};
  // Separate synthetic local source namespace, not the remote Store's path.
  let local=d.path().join("local");fs::create_dir(&local)?;
  let local_absence=||->Result<[u8;32]>{
