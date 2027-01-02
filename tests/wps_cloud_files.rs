@@ -1864,6 +1864,12 @@ mod windows_cloud {
         WpsSync::open_test_registered(temp,family,&temp.path().join("workspace"), &temp.path().join("state"), &config(mock, cloud)).unwrap()
     }
 
+    /// The first 32 bytes of a new file show whether it is encrypted or
+    /// compressed. Every other request fetches content.
+    fn content_requests(mock: &MockWps) -> Vec<BlobRequest> {
+        mock.blob_requests().into_iter().filter(|r| r.range.as_deref() != Some("bytes=0-31")).collect()
+    }
+
     /// The command line with its own workspace registry. Every start names a
     /// registered profile; only the first one may create the registration.
     fn cli(app: &Path, profile: &str, first: bool) -> std::process::Command {
@@ -1962,7 +1968,7 @@ mod windows_cloud {
         assert!(!cloudsync::cloud::is_placeholder(&pof_path), ".pof converted files stay ordinary");
         assert_eq!(fs::read(&pof_path).unwrap(), pof);
         assert_eq!(mock.blob_body_downloads(), 1, "creating placeholders must not download regular files");
-        assert!(mock.blob_requests().iter().all(|r| r.file_id == pof_id));
+        assert!(content_requests(&mock).iter().all(|r| r.file_id == pof_id));
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
 
         // Crash recovery: a clean placeholder whose baseline row was lost is
@@ -2162,23 +2168,20 @@ mod windows_cloud {
         let content = data(21, 5_500);
         mock.add_file(0, "offline.txt", &content);
         let temp = tempfile::tempdir().unwrap();
-    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, state) = new_root(&temp, "wps-fod-detach");
         let _cleanup = Cleanup { root: root.clone() };
         let cfg = config(&mock, true);
         let config_path = temp.path().join("wps-config.json");
         fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &cfg).unwrap();
-        sync.sync(true).unwrap();
+        // The agent stops while online-only placeholders remain.
+        let app = temp.path().join("app");
+        first_pass(&app, "offline-detach", &root, &state, &config_path);
         let offline_path = root.join("Team").join("offline.txt");
         assert!(cloudsync::cloud::is_placeholder(&offline_path));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&offline_path).unwrap(), Some(0));
-        // Simulate the agent stopping while online-only placeholders remain.
-        drop(sync);
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        let output = cli(&app, "offline-detach", false)
             .arg("wps-detach").arg("--root").arg(&root).arg("--state").arg(&state).arg("--storage").arg(&config_path)
-            .env_remove("CLOUDSYNC_WPS_COOKIE")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2191,9 +2194,8 @@ mod windows_cloud {
         assert!(mock.blob_requests().iter().any(|r| r.range.is_some() && r.cookie.is_none()));
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
         // A second detach with no registration is an idempotent success.
-        let again = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        let again = cli(&app, "offline-detach", false)
             .arg("wps-detach").arg("--root").arg(&root).arg("--state").arg(&state).arg("--storage").arg(&config_path)
-            .env_remove("CLOUDSYNC_WPS_COOKIE")
             .output()
             .unwrap();
         assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
@@ -2413,7 +2415,7 @@ mod windows_cloud {
             let held = fs::OpenOptions::new().read(true).write(true).open(lock).unwrap();
             fs2::FileExt::try_lock_exclusive(&held).unwrap();
             let err = fixture_family.detach_registered_fixture(&temp,&root,&state,&offline).expect_err("detached a busy workspace");
-            assert!(format!("{err:#}").contains("workspace or index is active"), "{err:#}");
+            assert!(format!("{err:#}").contains("workspace or index already in use"), "{err:#}");
             assert!(cloudsync::cloud::owned_root(&root).unwrap());
             assert!(cloudsync::cloud::is_placeholder(&file));
             assert_eq!(mock.blob_requests().len(), downloads);
@@ -2434,40 +2436,19 @@ mod windows_cloud {
         let content = data(22, 5_700);
         mock.add_file(0, "preflight.txt", &content);
         let temp = tempfile::tempdir().unwrap();
-    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let (root, state) = new_root(&temp, "wps-fod-desktop-detach-preflight");
         let _cleanup = Cleanup { root: root.clone() };
         let cfg = config(&mock, true);
         let config_path = temp.path().join("wps-config.json");
         fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &cfg).unwrap();
-        sync.sync(true).unwrap();
-        let file = root.join("Team").join("preflight.txt");
-        assert!(cloudsync::cloud::is_placeholder(&file));
-        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
-        drop(sync);
-
         // The subprocesses use a private desktop registry, so this lifecycle
         // test cannot inspect or modify the developer's real profile records.
         let local_app_data = temp.path().join("isolated-localappdata");
         let registry = local_app_data.join("CloudSync").join("Workspaces");
-        fs::create_dir_all(&registry).unwrap();
-        fs::write(registry.join("registry.lock"), []).unwrap();
-        let register = |profile: &str, registered_root: &Path, registered_state: &Path, mode: &str, cloud: bool| {
-            fs::write(
-                registry.join(format!("{profile}.json")),
-                serde_json::to_vec(&json!({
-                    "profile": profile,
-                    "root": registered_root.canonicalize().unwrap(),
-                    "state": registered_state.canonicalize().unwrap(),
-                    "mode": mode,
-                    "cloud": cloud,
-                    "root_id": cloudsync::cloud::file_id(registered_root).unwrap(),
-                    "state_id": cloudsync::cloud::file_id(registered_state).unwrap(),
-                })).unwrap(),
-            ).unwrap();
-        };
-        register("wps-preflight", &root, &state, "wps", true);
+        first_pass(&local_app_data, "wps-preflight", &root, &state, &config_path);
+        let file = root.join("Team").join("preflight.txt");
+        assert!(cloudsync::cloud::is_placeholder(&file));
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
         let invoke = |args: &[&std::ffi::OsStr]| {
             std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
                 .args(args)
@@ -2489,7 +2470,7 @@ mod windows_cloud {
             std::ffi::OsStr::new("--storage"), config_path.as_os_str(),
         ]);
         assert!(!rejected_index.status.success(), "mismatched registered index was accepted");
-        assert!(String::from_utf8_lossy(&rejected_index.stderr).contains("target differs from registered workspace"));
+        assert!(String::from_utf8_lossy(&rejected_index.stderr).contains("registered family physical owner mismatch"), "{}", String::from_utf8_lossy(&rejected_index.stderr));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0), "index preflight must happen before hydration");
 
         // A profile without its own record cannot claim an already bound tree.
@@ -2501,18 +2482,20 @@ mod windows_cloud {
         ]);
         assert!(!rejected_profile.status.success(), "overlapping wrong profile was accepted");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0), "profile preflight must happen before hydration");
-        assert!(String::from_utf8_lossy(&rejected_profile.stderr).contains("overlaps another desktop workspace"));
+        assert!(String::from_utf8_lossy(&rejected_profile.stderr).contains("registered family unavailable"), "{}", String::from_utf8_lossy(&rejected_profile.stderr));
 
         // The native detach command must reject a WPS profile before touching
         // its online-only placeholder.
         let native_detach = invoke(&[
             std::ffi::OsStr::new("detach"), desktop, profile,
             std::ffi::OsStr::new("--root"), root.as_os_str(),
+            std::ffi::OsStr::new("--state"), state.as_os_str(),
+            std::ffi::OsStr::new("--server"), std::ffi::OsStr::new("http://127.0.0.1:9"),
         ]);
         assert!(!native_detach.status.success(), "native detach accepted a WPS profile");
-        assert!(String::from_utf8_lossy(&native_detach.stderr).contains("target differs from registered workspace"));
+        assert!(String::from_utf8_lossy(&native_detach.stderr).contains("registered runtime kind differs"), "{}", String::from_utf8_lossy(&native_detach.stderr));
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
-        assert!(mock.blob_requests().is_empty());
+        assert!(content_requests(&mock).is_empty());
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0), "mode preflight must happen before hydration");
 
         // A short download must leave the original claim intact across processes.
@@ -2534,7 +2517,7 @@ mod windows_cloud {
         assert!(!damaged.status.success());
         assert!(String::from_utf8_lossy(&damaged.stderr).contains("WPS restore history schema differs"));
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
-        assert!(mock.blob_requests().is_empty());
+        assert!(content_requests(&mock).is_empty());
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
         assert_eq!(fs::read(&registration).unwrap(), before);
         index.execute_batch("DROP TABLE wps_local_restore_verified_v1").unwrap();
@@ -2546,7 +2529,7 @@ mod windows_cloud {
         assert!(!wrong_account.status.success(), "changed WPS account was accepted");
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
-        assert!(mock.blob_requests().is_empty(), "account preflight must not request blobs");
+        assert!(content_requests(&mock).is_empty(), "account preflight must not request blobs");
         assert_eq!(fs::read(&registration).unwrap(), before);
         mock.set_login_userid(1662033382i64);
 
@@ -2559,7 +2542,7 @@ mod windows_cloud {
         assert!(!wrong_scope.status.success(), "changed WPS scope was accepted");
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
-        assert!(mock.blob_requests().is_empty(), "scope preflight must not request blobs");
+        assert!(content_requests(&mock).is_empty(), "scope preflight must not request blobs");
         assert_eq!(fs::read(&registration).unwrap(), before);
         fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
 
@@ -2573,7 +2556,7 @@ mod windows_cloud {
         assert!(!wrong_revision.status.success(), "changed remote revision was accepted");
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&file).unwrap(), Some(0));
-        assert!(mock.blob_requests().is_empty(), "revision preflight must not request blobs");
+        assert!(content_requests(&mock).is_empty(), "revision preflight must not request blobs");
         assert_eq!(fs::read(&registration).unwrap(), before);
         lock(&mock.state).nodes.insert(original_node.id, original_node.clone());
         lock(&mock.state).bump_revision_on_blob=Some(original_node.id);
@@ -2633,14 +2616,12 @@ mod windows_cloud {
         cloudsync::cloud::expose_placeholders().unwrap();
         let isolated = temp.path().join("isolated-app");
         fs::create_dir(&isolated).unwrap();
-        let launch = || std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
-            .env("LOCALAPPDATA", &isolated)
-            .env_remove("CLOUDSYNC_WPS_COOKIE")
+        let launch = |first: bool| cli(&isolated, "detach-request", first)
             .arg("wps").arg("--root").arg(&root).arg("--state").arg(&state).arg("--storage").arg(&config_path).arg("--interval").arg("10")
             .stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut child = launch();
+        let mut child = launch(true);
         let online = root.join("Team").join("online.txt");
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
@@ -2676,13 +2657,12 @@ mod windows_cloud {
         assert!(String::from_utf8_lossy(&refused.stdout).contains("SYNC OK"));
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(), Some(0));
-        // A new file's first 32 bytes show whether it is encrypted or compressed.
-        let requests = mock.blob_requests();
-        assert!(requests.iter().all(|r| r.range.as_deref() == Some("bytes=0-31")), "content was requested: {requests:?}");
+        let requests = content_requests(&mock);
+        assert!(requests.is_empty(), "content was requested: {requests:?}");
         drop(writer);
         assert_eq!(fs::read(&marker).unwrap(), b"1");
         fs::remove_file(&marker).unwrap();
-        let mut child = launch();
+        let mut child = launch(false);
         fs::write(&marker, b"1").unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while child.try_wait().unwrap().is_none() {
@@ -3314,6 +3294,8 @@ mod windows_cloud {
         // Add the remote fixture before opening the provider so the first
         // attach creates a normal in-sync Cloud Files placeholder.
         let restart_bytes=mock.content(stable_id);
+        // Detaching recorded ordinary files; on-demand needs the explicit change back.
+        fixture_family.request_cloud_mode_transition(true)?;
         let mut sync=open_upload(&temp,&fixture_family,&mock,true);
         sync.sync(true)?;
         anyhow::ensure!(placeholder_clean(&restart,"Team/restart.jpg"),"restart fixture did not start in sync");
@@ -4250,6 +4232,13 @@ mod windows_cloud {
             }
             false
         });
+        if action=="KeepBoth" {
+            // The copy is a new local file: the next pass uploads it, and only
+            // then is nothing left to do in the folder.
+            assert_eq!(mock.commits().len(),0);
+            watcher.sync(true)?;
+            assert_eq!(mock.commits().len(),1);
+        }
         let after=cloud::shell_read_sync_flags(&file);
         let progress=cloud::shell_read_transfer_progress(&file);
         let props=cloud::shell_read_item_properties(&file);
@@ -4274,7 +4263,7 @@ mod windows_cloud {
         assert_eq!(applied?,expected);
         assert_eq!(fs::read(file)?,expected);
         assert_eq!(mock.content(id),expected);
-        assert_eq!(mock.commits().len(),usize::from(action=="KeepLocal"));
+        assert_eq!(mock.commits().len(),usize::from(action!="KeepRemote"));
         assert_eq!(sibling.len(),usize::from(action=="KeepBoth"));
         if let Some(copy)=sibling.first(){assert_eq!(fs::read(copy)?,data(33,128_007));}
         if action=="KeepRemote" {
@@ -4378,7 +4367,8 @@ mod windows_cloud {
     let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
         let hidden = retain_directory.then(|| {
             let folder = mock.add_folder(0, "Protected");
-            mock.add_file(folder, ".keep", b"never delete this cloud child")
+            // Ordinary dot files are synchronized; names starting with .cloudsync stay hidden.
+            mock.add_file(folder, ".cloudsync-keep", b"never delete this cloud child")
         });
         eprintln!("Owned internal-index fixture (retained on failure): {}", temp.path().display());
         let root = temp.path().join("workspace");
@@ -4519,7 +4509,7 @@ mod windows_cloud {
         assert_eq!(peer_commits.len(), originals.len());
         if let Some(child) = hidden {
             let pending = pending_with_directory.unwrap().expect_err("receipt still inconsistent");
-            assert!(format!("{pending:#}").contains("metadata not exact (version)"), "{pending:#}");
+            assert!(format!("{pending:#}").contains("original WPS exact metadata differs"), "{pending:#}");
             let held = verified.expect_err("strict one-shot still reports the retained directory");
             assert!(format!("{held:#}").contains("recursive remote directory deletion"), "{held:#}");
             assert!(retained);
@@ -4641,6 +4631,8 @@ mod windows_cloud {
         // watcher startup, absence alone must produce a reviewed repair offer;
         // it must not replay a remote DELETE or drop the retained baseline.
         fs::remove_file(&offline)?;
+        // Detaching recorded ordinary files; on-demand needs the explicit change back.
+        fixture_family.request_cloud_mode_transition(true)?;
         let mut reopened = open_upload(&temp,&fixture_family, &mock, true);
         let reviewed = Arc::new(Mutex::new(BTreeSet::new()));
         let callback_reviewed = Arc::clone(&reviewed);
@@ -4695,7 +4687,7 @@ mod windows_cloud {
         let mut sync=WpsSync::open_owned_internal_drive_fixture(&temp,&fixture_family,&mock.fixture_listener).unwrap();
         sync.sync(false).unwrap();
         drop(sync);
-        cloudsync::wps::sync::detach(&root,&state,&cfg).unwrap();
+        fixture_family.detach_registered_fixture(&temp,&root,&state,&cfg).unwrap();
         assert_eq!(fs::read(local).unwrap(),bytes);
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
     }
@@ -4720,7 +4712,11 @@ mod windows_cloud {
         sync.sync(true).unwrap();
         assert_eq!(fs::metadata(&work).unwrap().file_attributes()&2,2);
         assert_eq!(fs::metadata(&state).unwrap().file_attributes()&2,2);
-        assert!(!cloudsync::cloud::is_placeholder(&state));
+        // Explorer shows the metadata as excluded. That needs placeholders, but
+        // local-only ones: never uploaded, never released from the disk.
+        let local_only=|p:&Path|cloudsync::cloud::excluded_placeholder(p).unwrap()
+            &&cloudsync::cloud::placeholder_is_excluded(p).unwrap()==Some(true);
+        for p in [&work,&state,&state.join("wps-sync.db")]{assert!(local_only(p),"{}",p.display());}
         assert!(!root.join("Team").join(".cloudsync-work").exists());
         assert!(baseline_paths(&state).iter().all(|p|!p.contains(".cloudsync-work")));
         let sentinel=state.join("local-only-test.bin");
@@ -4734,10 +4730,11 @@ mod windows_cloud {
         assert_eq!(mock.node_name(preserved),Some(".cloudsync-work".into()));
         assert_eq!(mock.content(preserved_file),preserved_contents);
         assert_eq!(fs::read(&sentinel).unwrap(),local);
-        assert!(!cloudsync::cloud::is_placeholder(&sentinel));
+        assert!(!cloudsync::cloud::is_placeholder(&sentinel)||local_only(&sentinel));
         assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&state).ok().flatten(),None);
         sync.detach().unwrap();
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
+        for p in [&work,&state,&sentinel]{assert!(!cloudsync::cloud::is_placeholder(p),"{}",p.display());}
         assert_eq!(fs::read(&sentinel).unwrap(),local);
         assert!(mock.errors().is_empty(),"{:?}",mock.errors());
     }
@@ -4870,10 +4867,8 @@ mod windows_cloud {
             }
         }
 
-        let spawn_agent = |policy: &str| {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_cloudsync"))
-                .env("LOCALAPPDATA", &isolated)
-                .env_remove("CLOUDSYNC_WPS_COOKIE")
+        let spawn_agent = |policy: &str, first: bool| {
+            let mut child = cli(&isolated, "pause-read", first)
                 .args(["wps", "--root"])
                 .arg(&root)
                 .arg("--state")
@@ -4992,7 +4987,7 @@ mod windows_cloud {
         let while_paused = team.join("while-paused.bin");
 
         // Phase 1: --pause-hydration reject
-        let (mut child, rx, reader) = spawn_agent("reject");
+        let (mut child, rx, reader) = spawn_agent("reject", true);
         wait_stdout(&rx, "SYNC OK", Duration::from_secs(30));
         for p in [&resident, &cold_reject, &cold_allow] {
             assert!(cloudsync::cloud::is_placeholder(p));
@@ -5031,7 +5026,7 @@ mod windows_cloud {
         reader.join().unwrap();
 
         // Phase 2: --pause-hydration allow allows on-demand third-party reads while sync is paused.
-        let (mut child, rx, reader) = spawn_agent("allow");
+        let (mut child, rx, reader) = spawn_agent("allow", false);
         wait_stdout(&rx, "SYNC OK", Duration::from_secs(30));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&cold_allow).unwrap(), Some(0));
         fs::write(&pause_marker, b"0\n").unwrap();

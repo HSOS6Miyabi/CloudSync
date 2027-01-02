@@ -123,6 +123,11 @@ impl Policy{
   let mut draft=self.clone();draft.default=default;draft.rules=rules;draft.revision=0;
   draft.levels=WriteLevels::default();draft.level_only_since=None;draft.checked()
  }
+ /// The same rules as another owner stores them. A stored policy starts at
+ /// revision 1, a Pack/Split route that was never edited at 0.
+ #[doc(hidden)] pub fn for_owner(&self,binding:Binding)->Self{
+  let mut own=self.clone();own.binding=binding;own.revision=own.revision.max(1);own
+ }
  /// Preserve typed policy fields while assigning the owner's next revision.
  /// The Direct level-only compatibility marker is recomputed by its caller.
  #[doc(hidden)] pub fn materialize_owner_revision(&self,revision:u64)->Result<Self>{

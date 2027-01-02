@@ -85,7 +85,7 @@ fn full_root_identity(path:&std::path::Path)->Result<String>{
  #[cfg(windows)]{crate::model::workspace_root_full_identity(path)}
  #[cfg(not(windows))]{full_directory_identity(path)}
 }
-fn full_directory_identity(path:&std::path::Path)->Result<String>{
+pub(crate) fn full_directory_identity(path:&std::path::Path)->Result<String>{
  #[cfg(windows)]{return crate::model::ordinary_directory_full_identity(path)}
  #[cfg(unix)]{
   use std::os::unix::fs::{OpenOptionsExt,MetadataExt};

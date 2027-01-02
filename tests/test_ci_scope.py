@@ -17,7 +17,8 @@ def choose(files, diff, full):
     """select() with the core legs reduced to their systems, and without library."""
     result = select(files, lambda name: diff, full)
     result["core"] = list(dict.fromkeys(leg["os"] for leg in result["core"]))
-    assert result.pop("library_os") == list(dict.fromkeys(leg["os"] for leg in result.pop("library")))
+    library = result.pop("library") + result.pop("library_arm64")
+    assert {leg["os"] for leg in library} == {system for system in result["core"] if system.startswith("windows")}
     return result
 
 
@@ -56,10 +57,11 @@ class Scope(unittest.TestCase):
         parts = {system: [leg["part"] for leg in scope["core"] if leg["os"] == system] for system in ALL}
         self.assertEqual(parts, {"ubuntu-latest": ["lib", "integration", "wps"], "windows-latest": ["integration", "wps"],
                                  "windows-11-arm": ["integration", "wps"], "macos-latest": ["lib", "integration"]})
-        library = {system: [leg["part"] for leg in scope["library"] if leg["os"] == system] for system in scope["library_os"]}
-        self.assertEqual(library, {"windows-latest": ["lib", "managed", "sync", "extra", "large-file"],
-                                   "windows-11-arm": ["lib", "managed", "sync", "extra"]})
-        self.assertEqual(select(["docs/a.md"], lambda name: "", False)["library"], [])
+        legs = [(leg["os"], leg["part"]) for leg in scope["library"] + scope["library_arm64"]]
+        self.assertEqual(legs, [("windows-latest", part) for part in ("lib", "managed", "sync", "extra", "large-file", "large-file-rclone")]
+                         + [("windows-11-arm", part) for part in ("lib", "managed", "sync", "extra")])
+        scope = select(["docs/a.md"], lambda name: "", False)
+        self.assertEqual(scope["library"] + scope["library_arm64"], [])
 
     def test_components(self):
         for name in ("mount-helper/vfs.go", "src/vfs_mount/owned_write.rs", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
@@ -71,10 +73,11 @@ class Scope(unittest.TestCase):
         self.assertTrue(pick("crates/base/src/large_file_chunk.rs")["large_file"])
         self.assertTrue(pick("crates/base/src/native_replacement.rs")["large_file"])
         self.assertFalse(pick("src/links.rs")["large_file"])
-        leg = {"os": "windows-latest", "part": "large-file"}
-        self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
-        self.assertIn(leg, select(None, lambda name: "", True)["library"])
-        self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["library"])
+        for part in ("large-file", "large-file-rclone"):
+            leg = {"os": "windows-latest", "part": part}
+            self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
+            self.assertIn(leg, select(None, lambda name: "", True)["library"])
+            self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["library"])
 
     def test_code_keeps_its_jobs_when_it_moves_to_another_crate(self):
         self.assertTrue(pick("crates/pack/src/large_file_chunk_local.rs")["large_file"])
@@ -145,6 +148,16 @@ class TestedCommit(unittest.TestCase):
 
     def test_library_tests_that_never_ran_leave_the_commit_untested(self):
         self.assertFalse(self.tested(("success", "success"), library="skipped"))
+
+    def test_arm64_counts_only_when_it_was_chosen(self):
+        def tested(*arm64):
+            jobs = [{"name": "library (x)", "conclusion": "failure", "steps": []}]
+            return ci_scope.was_tested({"conclusion": "failure"}, jobs + [
+                {"name": name, "conclusion": conclusion, "steps": []} for name, conclusion in arm64])
+        self.assertTrue(tested(("library-build-arm64", "skipped"), ("library-arm64", "skipped")))
+        self.assertFalse(tested(("library-build-arm64 (x)", "failure"), ("library-arm64 (x, lib)", "failure")))
+        self.assertFalse(tested(("library-arm64 (x, lib)", "cancelled")))
+        self.assertFalse(tested(("library-arm64", "skipped")))
 
     def test_a_policy_failure_before_any_platform_is_no_result(self):
         self.assertFalse(self.tested())

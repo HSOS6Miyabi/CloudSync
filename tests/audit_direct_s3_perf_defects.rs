@@ -868,7 +868,8 @@ fn audit_fix6_unresolved_active_journal_fails_closed_offline_and_without_master_
     fs::remove_file(&pack_intent)?;
     let disabled = disable_workspace_route(&state, None, None)?;
     assert!(disabled);
-    assert!(!DirectS3RouteConfig::config_path(&state).exists());
+    // Identity and key parameters stay for enabling it again.
+    assert!(!DirectS3RouteConfig::load_if_present(&state)?.expect("route kept").enabled);
     Ok(())
 }
 

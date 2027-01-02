@@ -1185,6 +1185,7 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
     if error
         .downcast_ref::<crate::storage_config::SftpHostIdentityError>()
         .is_some()
+        || crate::content_key_check::is_mismatch(error)
     {
         return ErrorKind::HoldUserAction;
     }

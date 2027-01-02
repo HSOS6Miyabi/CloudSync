@@ -17,9 +17,10 @@ pub struct Drive {
     pub(super) scope: Scope,
     pub(super) account: String,
     pub(super) transforms: Option<std::sync::Arc<cloudsync_base::storage_transforms::WorkspaceTransforms>>,
+    pub(super) key_gate: cloudsync_base::content_key_check::KeyGate,
 }
 
-fn file_size(item: &Item) -> Result<u64> {
+pub(super) fn file_size(item: &Item) -> Result<u64> {
     ensure!(
         !item.folder() && !item.unsupported(),
         "expected a Google Drive binary file"
@@ -29,6 +30,64 @@ fn file_size(item: &Item) -> Result<u64> {
         .as_deref()
         .context("missing Google Drive file size")?
         .parse()?)
+}
+
+/// Reads one exact version of a file, whatever its name is now. Only a copy of the
+/// whole file has an identity.
+pub(super) fn read_item(client: &Client, item: &Item, offset: u64, len: u64, out: &mut impl Write, with_identity: bool) -> Result<Option<Identity>> {
+    let size = file_size(item)?;
+    ensure!(
+        offset <= size && len <= size - offset && (!with_identity || (offset == 0 && len == size)),
+        "invalid Google Drive range or changed size"
+    );
+    let current = client.get(&item.id)?;
+    ensure!(current.same(item), "Google Drive file changed before read");
+    let partial = len != size;
+    if partial {
+        ensure!(len != 0, "empty Google Drive range");
+    }
+    let route = format!("/drive/v3/files/{}", item.id);
+    let etag = current.etag.as_deref();
+    let range_header = partial.then(|| format!("bytes={offset}-{}", offset + len - 1));
+    let response = client.send_with_retry(RetryPolicy::Read, || {
+        let mut request = client
+            .request(Method::GET, &route)?
+            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+            .header(header::ACCEPT_ENCODING, "identity");
+        if let Some(tag) = etag {
+            request = request.header(header::IF_MATCH, tag);
+        }
+        if let Some(range) = &range_header {
+            request = request.header(header::RANGE, range);
+        }
+        Ok(request)
+    })?;
+    ensure!(
+        response.content_length().is_none_or(|n| n == len)
+            && raw_identity_encoding(response.headers()),
+        "unexpected Google Drive media length or encoding"
+    );
+    if partial {
+        let expected = format!("bytes {offset}-{}/{size}", offset + len - 1);
+        ensure!(
+            response.status() == StatusCode::PARTIAL_CONTENT
+                && raw_content_range_matches(response.headers(),Some(expected.as_str())),
+            "Google Drive returned an incorrect media range"
+        );
+    } else {
+        ensure!(
+            response.status() == StatusCode::OK && raw_content_range_matches(response.headers(),None),
+            "unexpected Google Drive full media response"
+        );
+    }
+    if with_identity {
+        // A copy requests the entire object and consumes its BLAKE3.
+        return Ok(Some(Identity { size: len, digest: transfer_selected(response, out, len, item)? }));
+    }
+    // A byte read never consumes a workspace identity. Full reads still verify
+    // the selected native checksum; partial reads cannot do so.
+    transfer_without_identity(response, out, len, (!partial).then_some(item))?;
+    Ok(None)
 }
 
 impl Drive {
@@ -44,6 +103,7 @@ impl Drive {
             scope: Scope { root_id: "r".into(), drive_id: None },
             account: "a".into(),
             transforms: None,
+            key_gate: Default::default(),
         }
     }
     pub fn open(config: &cloudsync_base::storage_config::Config) -> Result<Self> {
@@ -64,7 +124,14 @@ impl Drive {
             scope,
             account,
             transforms,
+            key_gate: Default::default(),
         })
+    }
+
+    /// Keep the configured encryption key even when stored files need another
+    /// one. The next pass lists those files and records the key.
+    pub fn accept_encryption_key(&mut self) {
+        self.key_gate = cloudsync_base::content_key_check::KeyGate::Accept;
     }
 
     /// Actual authenticated Drive scope, required before new workspace binding.
@@ -209,64 +276,7 @@ impl Drive {
         let item = self
             .walk(path, false)?
             .context("Google Drive file missing")?;
-        let size = file_size(&item)?;
-        ensure!(
-            offset <= size && len <= size - offset && (!with_identity || (offset == 0 && len == size)),
-            "invalid Google Drive range or changed size"
-        );
-        let current = self.client.get(&item.id)?;
-        ensure!(current.same(&item), "Google Drive file changed before read");
-        let partial = len != size;
-        if partial {
-            ensure!(len != 0, "empty Google Drive range");
-        }
-        let route = format!("/drive/v3/files/{}", item.id);
-        let etag = current.etag.as_deref();
-        let range_header = partial.then(|| format!("bytes={offset}-{}", offset + len - 1));
-        let response = self.client.send_with_retry(RetryPolicy::Read, || {
-            let mut request = self
-                .client
-                .request(Method::GET, &route)?
-                .query(&[("alt", "media"), ("supportsAllDrives", "true")])
-                .header(header::ACCEPT_ENCODING, "identity");
-            if let Some(tag) = etag {
-                request = request.header(header::IF_MATCH, tag);
-            }
-            if let Some(range) = &range_header {
-                request = request.header(header::RANGE, range);
-            }
-            Ok(request)
-        })?;
-        ensure!(
-            response.content_length().is_none_or(|n| n == len)
-                && raw_identity_encoding(response.headers()),
-            "unexpected Google Drive media length or encoding"
-        );
-        if partial {
-            let expected = format!("bytes {offset}-{}/{size}", offset + len - 1);
-            ensure!(
-                response.status() == StatusCode::PARTIAL_CONTENT
-                    && raw_content_range_matches(response.headers(),Some(expected.as_str())),
-                "Google Drive returned an incorrect media range"
-            );
-        } else {
-            ensure!(
-                response.status() == StatusCode::OK && raw_content_range_matches(response.headers(),None),
-                "unexpected Google Drive full media response"
-            );
-        }
-        let identity = if with_identity {
-            // A copy requests the entire object and consumes its BLAKE3.
-            Some(Identity {
-                size: len,
-                digest: transfer_selected(response, out, len, &item)?,
-            })
-        } else {
-            // A byte read never consumes a workspace identity. Full reads still
-            // verify the selected native checksum; partial reads cannot do so.
-            transfer_without_identity(response, out, len, (!partial).then_some(&item))?;
-            None
-        };
+        let identity = read_item(&self.client, &item, offset, len, out, with_identity)?;
         self.verify_path(path, &item)?;
         Ok(identity)
     }

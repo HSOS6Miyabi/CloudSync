@@ -26,6 +26,7 @@ use sync::sync_once;
 mod changes;
 mod http;
 mod index;
+mod key_check;
 mod listing;
 mod media;
 #[cfg(windows)]
@@ -391,6 +392,20 @@ pub fn storage_usage(config: &Config) -> Result<QuotaUsage> {
     client.storage_usage(is_shared_drive)
 }
 
+/// One pass. Nothing is transferred before the encryption key was checked.
+fn checked_pass(
+    client:&Client,w:&Workspace,scope:&Scope,account:&str,
+    transforms:Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
+    delete_local:bool,delete_remote:bool,review:&mut cloudsync_base::sync_decision::Review,registered:bool,
+    key_gate:&mut cloudsync_base::content_key_check::KeyGate,
+)->Result<()>{
+    if !key_gate.checked(){
+        let index=index::Index::open_for_sync(w,scope,account,registered)?;
+        key_gate.check(w,"Google Drive",&key_check::Stored{client,index:&index},transforms)?;
+    }
+    sync::sync_with_review_and_transforms_mode(client,w,scope,account,transforms,delete_local,delete_remote,review,registered)
+}
+
 impl Drive {
     /// Persists the Drive `startPageToken` cursor and cached remote tree in
     /// the local index so steady-state passes apply `changes.list` deltas
@@ -455,6 +470,7 @@ impl Drive {
             scope,
             account,
             mut transforms,
+            mut key_gate,
         } = self;
         if transforms.is_none() {
             if let Some(storage_path) = storage {
@@ -525,20 +541,16 @@ impl Drive {
                     let cfg = &prepared.config;
                     match cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
                         Ok(next) => {
-                            let ok = (|| -> bool {
-                                let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) else { return true; };
-                                let Ok(base) = idx.load() else { return true; };
-                                let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
-                                if !has_enc { return true; }
-                                cloudsync_base::storage_transforms::WorkspaceTransforms::permits_existing_encrypted_reload(transforms.as_deref(),next.as_ref()).unwrap_or(false)
-                            })();
-                            if ok { transforms = next.map(std::sync::Arc::new); badges.clear(); badges_dirty = true; reloader.confirm_reload(prepared); eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
-                            else { eprintln!("Google Drive transform reload skipped: cannot change encryption key while encrypted files exist."); }
+                            let admitted = index::Index::open_for_sync(&w, &scope, &account,registered).and_then(|index| cloudsync_base::content_key_check::admit(&w, "Google Drive", &key_check::Stored { client: &client, index: &index }, next.as_ref(), false));
+                            match admitted {
+                                Ok(()) => { transforms = next.map(std::sync::Arc::new); badges.clear(); badges_dirty = true; reloader.confirm_reload(prepared); eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
+                                Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
+                            }
                         }
                         Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
                     }
                 }
-                let mut result = sync::sync_with_review_and_transforms_mode(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered);
+                let mut result = checked_pass(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered,&mut key_gate);
                 let mut auto_retries = 0u32;
                 while let Err(ref e) = result {
                     if once || auto_retries >= 3 || cloudsync_base::upload_source::is_deferred(e.as_ref()) {
@@ -570,14 +582,8 @@ impl Drive {
                                     if let Ok(Some(prepared)) = reloader.prepare_reload() {
                                         let cfg = &prepared.config;
                                         if let Ok(next) = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
-                                            let ok = (|| -> bool {
-                                                let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) else { return true; };
-                                                let Ok(base) = idx.load() else { return true; };
-                                                let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
-                                                if !has_enc { return true; }
-                                                cloudsync_base::storage_transforms::WorkspaceTransforms::permits_existing_encrypted_reload(transforms.as_deref(),next.as_ref()).unwrap_or(false)
-                                            })();
-                                            if ok {
+                                            let admitted = index::Index::open_for_sync(&w, &scope, &account,registered).and_then(|index| cloudsync_base::content_key_check::admit(&w, "Google Drive", &key_check::Stored { client: &client, index: &index }, next.as_ref(), false));
+                                            if admitted.is_ok() {
                                                 transforms = next.map(std::sync::Arc::new);
                                                 badges.clear();
                                                 badges_dirty = true;
@@ -606,7 +612,7 @@ impl Drive {
                     if let Some(obs) = &observer {
                         let _ = obs.take(false);
                     }
-                    result = sync::sync_with_review_and_transforms_mode(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered);
+                    result = checked_pass(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered,&mut key_gate);
                 }
                 match result {
                     Ok(()) => {
@@ -658,7 +664,7 @@ impl Drive {
                         auto_repair.record_ok();
                         cloudsync_base::upload_source::emit_sync_deferred();
                     }
-                    Err(e) if once => return Err(e),
+                    Err(e) if once || cloudsync_base::content_key_check::is_mismatch(&e) => return Err(e),
                     Err(e) => {
                         last_error = true;
                         backoff.record_err();
