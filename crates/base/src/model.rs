@@ -145,6 +145,39 @@ mod scan_clock_fast_path_tests{
         writer.join().unwrap();assert!(!clock.is_unproven("held"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn actual_proven_scan_moves_owned_cached_entry_without_payload_read()->anyhow::Result<()>{
+        use super::{Workspace,TIME_STEP};
+        let t=tempfile::tempdir()?;let root=t.path().join("root");std::fs::create_dir(&root)?;
+        let w=Workspace::open(&root,&t.path().join("state"))?;
+        let name="cached.bin";let bytes=b"actual owned cached file fixture";std::fs::write(root.join(name),bytes)?;
+        let cached=w.inspect(name,None,true)?;
+        assert_eq!(cached.hash,blake3::hash(bytes).to_hex().to_string());assert!(!cached.file_key.is_empty());
+        // Real initial native file evidence, with the fixture-only disk clock
+        // sufficiently beyond its modification time to admit a proven hit.
+        let proven_at=cached.modified.checked_add(TIME_STEP*2).unwrap();
+        w.set_disk_time(proven_at);w.set_unproven(BTreeSet::new());w.begin_scan(Some(proven_at));
+        assert_eq!(w.take_files_read(),1);
+        let hash_address=cached.hash.as_ptr() as usize;let key_address=cached.file_key.as_ptr() as usize;
+        let mut old=Some(cached);let mut visited=None;
+        w.scan_each(false,|path|Ok(if path==name{old.take()}else{None}),|path,entry,manifest|{
+            if path==name{
+                assert!(manifest.is_none(),"proven cached hit must not read/hash content");
+                assert_eq!(entry.hash.as_ptr() as usize,hash_address,"already-owned digest allocation was cloned");
+                assert_eq!(entry.file_key.as_ptr() as usize,key_address,"already-owned native key allocation was cloned");
+                visited=Some(entry);
+            }Ok(())
+        })?;
+        assert!(old.is_none());let hit=visited.expect("actual cached leaf visited");assert_eq!(w.take_files_read(),0);
+        // Borrowed API still returns an independent owned answer and leaves
+        // the caller's Entry intact, preserving existing API semantics.
+        let borrowed=w.inspect(name,Some(&hit),false)?;
+        assert_eq!(borrowed.hash,hit.hash);assert_eq!(borrowed.file_key,hit.file_key);
+        assert_ne!(borrowed.hash.as_ptr(),hit.hash.as_ptr());assert_ne!(borrowed.file_key.as_ptr(),hit.file_key.as_ptr());
+        assert_eq!(w.take_files_read(),0);assert_eq!(std::fs::read(root.join(name))?,bytes);Ok(())
+    }
+
     #[test]
     fn concurrent_setters_leave_flag_equal_to_the_serialized_actual_set(){
         let clock=Arc::new(ScanClock::default());
