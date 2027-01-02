@@ -17,13 +17,14 @@ DOCS = re.compile(r"docs/|[^/]+\.md$|(?!(?:sdk|crates)/vendor/).*/[^/]+\.md$|LIC
 DESKTOP = re.compile(
     r"(windows|native|tests/fixtures)/|tests/[^/]+\.(cpp|h)$|tests/windows-"
     r"|\.github/actions/configure-desktop/")
-# Build flags, assembly and the code that differs by CPU in every build.
+# Build flags, assembly and the code that differs by CPU in every build. Of the
+# vendored sources only those in sdk/ differ by system.
 ARM64 = re.compile(
-    r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|(sdk|crates)/vendor/"
+    r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|sdk/vendor/"
     r"|native/blake3/|native/[^/]+\.c$|.*\.(S|asm)$")
 LARGE_FILE = re.compile(r".*/(large_file_|native_replacement|direct_processor_|p5_|rclone\.|restic\.)[^/]*rs$")
 # transfer-io holds the file backend that macOS implements on its own.
-MACOS = re.compile(r"(.*/)?(build|[^/]*macos[^/]*)\.rs$|(.*/)?transfer-io/src/|\.cargo/|(sdk|crates)/vendor/")
+MACOS = re.compile(r"(.*/)?(build|[^/]*macos[^/]*)\.rs$|(.*/)?transfer-io/src/|\.cargo/|sdk/vendor/")
 # Programs in other languages that no Rust or desktop job builds, and the service
 # that the mount helper talks to.
 COMPONENTS = re.compile(r"(mount-helper|src/vfs_mount|sdk/java|sdk/captcha-yolo)/")

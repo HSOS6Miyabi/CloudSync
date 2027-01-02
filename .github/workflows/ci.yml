@@ -266,8 +266,9 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'large-file' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file
+      # Needs the library too, and this part finishes before lib.
       - name: Verify 512 MiB transfers and backups of the library
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && needs.tracked-sources.outputs.large_file == 'true' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'managed' && needs.tracked-sources.outputs.large_file == 'true' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file-library
       - name: Publish and remove many preview packs

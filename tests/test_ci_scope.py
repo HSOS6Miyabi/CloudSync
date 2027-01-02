@@ -38,6 +38,7 @@ class Scope(unittest.TestCase):
     def test_documentation_that_is_compiled_counts_as_code(self):
         self.assertTrue(pick("sdk/vendor/md-5/README.md")["code"])
         self.assertTrue(pick("crates/vendor/rustic_core/README.md")["code"])
+        self.assertEqual(pick("crates/vendor/rustic_core/src/id.rs")["core"], BOTH)
 
     def test_one_code_file_among_documents_starts_the_platforms(self):
         self.assertEqual(pick("docs/a.md", "src/links.rs")["core"], BOTH)
