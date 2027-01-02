@@ -3,7 +3,7 @@
  use anyhow::{ensure,Context,Result};
  use std::{fs::{self,File},io::{Read,Seek,Write},path::Path};
  use cloudsync_base::{allow_roots::Binding,logical_object::{Layout,Manifest,ManifestCodec,ObjectRef,PlainNaming,Record,StreamMode},model::valid_path};
- use wps365_sdk::transform::{self,CompressMode,CompressModeV2,DecodeStageLimits,ExpectedLogical,RcloneCrypt,PreparedRclonePairReplay,RclonePairReplayDialect,Transform,TransformConfig,VerifiedDecoded};
+ use wps365_sdk::transform::{self,CompressMode,CompressModeV2,DecodeStageLimits,ExpectedLogical,RcloneCrypt,PreparedRclonePairReplay,RclonePairReplayDialect,Transform,TransformConfig};
  const MAX_METADATA:usize=256*1024;
  const MAX_MANIFEST:usize=48*1024+1024;
  const MAX_SEALED_META:u64=MAX_METADATA as u64+1024;
@@ -57,11 +57,10 @@
  fn validate_ref(r:&ObjectRef,cap:u64)->Result<()>{leaf(&r.wire_name)?;ensure!(r.size<=cap&&r.id.len()==64&&r.id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()),"invalid immutable object reference");Ok(())}
  fn digest_path(path:&Path,cap:u64)->Result<(u64,blake3::Hash)>{let m=fs::symlink_metadata(path)?;ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid private staged file");#[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"staged object reparse point");}let mut w=DigestWrite::new(std::io::sink(),cap);std::io::copy(&mut File::open(path)?,&mut w)?;w.checked()}
  fn verify_file_ref(r:&ObjectRef,path:&Path,cap:u64)->Result<()>{validate_ref(r,cap)?;let(size,hash)=digest_path(path,cap)?;ensure!(size==r.size&&hash.to_hex().as_str()==r.id,"immutable staged object hash/size mismatch");Ok(())}
- fn object_ref(name:String,path:&Path,cap:u64)->Result<ObjectRef>{leaf(&name)?;let(size,hash)=digest_path(path,cap)?;Ok(ObjectRef{wire_name:name,id:hash.to_hex().to_string(),size})}
- fn stage_crypt<R:Read>(mut source:R,key:Option<&RcloneCrypt>,encrypted:bool,cap:u64,dir:&Path)->Result<tempfile::NamedTempFile>{
+ fn stage_crypt<R:Read>(mut source:R,key:Option<&RcloneCrypt>,encrypted:bool,cap:u64,dir:&Path)->Result<(tempfile::NamedTempFile,u64,blake3::Hash)>{
   let mut stage=private_tmp(dir)?;let mut w=DigestWrite::new(stage.as_file_mut(),cap);
   if encrypted{key.context("missing content key")?.encrypt(source,&mut w)?;}else{std::io::copy(&mut source,&mut w)?;}
-  w.checked()?;w.flush()?;drop(w);stage.as_file().sync_all()?;Ok(stage)
+  let(size,hash)=w.checked()?;w.flush()?;drop(w);stage.as_file().sync_all()?;Ok((stage,size,hash))
  }
  /// Old explicit generic Read+Seek callers may already own one generated
  /// wire stage; range readers retain that exact owner instead of making
@@ -318,8 +317,9 @@
   validate_ref(&data,limits.max_stored)?;
   let (layout,sidecar,sidecar_ref)=if requested==StreamMode::Raw{(Layout::CompatibleSingle,None,None)}else{
    ensure!(pair.metadata.len()<=limits.max_metadata,"sidecar exceeds metadata limit");
-   let stage=stage_crypt(&pair.metadata[..],key,encrypted,MAX_SEALED_META,dir)?;
-   let reference=object_ref(wire(&pair.metadata_name,naming),stage.path(),MAX_SEALED_META)?;
+   let(stage,size,hash)=stage_crypt(&pair.metadata[..],key,encrypted,MAX_SEALED_META,dir)?;
+   let meta_name=wire(&pair.metadata_name,naming);leaf(&meta_name)?;
+   let reference=ObjectRef{wire_name:meta_name,id:hash.to_hex().to_string(),size};
    (Layout::CompatiblePair{actual_mode:pair.metadata_struct.mode},Some(stage),Some(reference))
   };
   let record=Record{version:1,binding,logical_path:logical_path.to_owned(),logical_name:name.to_owned(),policy_revision,logical_size:expected.len,logical_digest:blake3::Hash::from_bytes(expected.blake3).to_hex().to_string(),layout,naming,content_crypt:encrypted,key_version,data,sidecar:sidecar_ref};
@@ -332,19 +332,13 @@
   let count=store.read_immutable(r,&mut w)?;let(size,hash)=w.checked()?;ensure!(count==size&&size==r.size&&hash.to_hex().as_str()==r.id,"stored data stream integrity failure");
   w.flush()?;drop(w);stage.as_file().sync_all()?;Ok(stage)
  }
- fn unseal_stage(stage:tempfile::NamedTempFile,key:Option<&RcloneCrypt>,encrypted:bool,cap:u64,dir:&Path)->Result<tempfile::NamedTempFile>{
-  if !encrypted{ensure!(stage.as_file().metadata()?.len()<=cap,"object exceeds logical resource bounds");return Ok(stage)}
-  let mut result=private_tmp(dir)?;let mut w=DigestWrite::new(result.as_file_mut(),cap);
-  key.context("missing content key")?.decrypt(File::open(stage.path())?,&mut w)?;w.checked()?;w.flush()?;drop(w);result.as_file().sync_all()?;Ok(result)
- }
- enum PrivateDecoded{File(tempfile::NamedTempFile),Pair(VerifiedDecoded)}
- pub struct VerifiedObject{stage:PrivateDecoded,expected:ExpectedLogical}
+ pub struct VerifiedObject{stage:tempfile::NamedTempFile,expected:ExpectedLogical}
  impl VerifiedObject{
-  pub fn path(&self)->&Path{match &self.stage{PrivateDecoded::File(f)=>f.path(),PrivateDecoded::Pair(p)=>p.path()}}
+  pub fn path(&self)->&Path{self.stage.path()}
   pub fn len(&self)->u64{self.expected.len}pub fn is_empty(&self)->bool{self.expected.len==0}pub fn digest(&self)->[u8;32]{self.expected.blake3}
-   #[doc(hidden)] pub fn into_temp_path(self)->tempfile::TempPath{match self.stage{PrivateDecoded::File(f)=>f.into_temp_path(),PrivateDecoded::Pair(p)=>p.into_temp_path()}}
+   #[doc(hidden)] pub fn into_temp_path(self)->tempfile::TempPath{self.stage.into_temp_path()}
  }
- fn verify_plain(stage:tempfile::NamedTempFile,expected:ExpectedLogical)->Result<VerifiedObject>{let(n,h)=digest_path(stage.path(),expected.len)?;ensure!(n==expected.len&&h.as_bytes()==&expected.blake3,"logical size or authenticated strong digest mismatch");Ok(VerifiedObject{stage:PrivateDecoded::File(stage),expected})}
+ fn verify_plain(stage:tempfile::NamedTempFile,expected:ExpectedLogical)->Result<VerifiedObject>{let(n,h)=digest_path(stage.path(),expected.len)?;ensure!(n==expected.len&&h.as_bytes()==&expected.blake3,"logical size or authenticated strong digest mismatch");Ok(VerifiedObject{stage,expected})}
  fn record_expected(r:&Record,limits:Limits)->Result<ExpectedLogical>{
   ensure!(r.version==1&&r.logical_size<=limits.max_logical&&valid_path(&r.logical_path)&&r.logical_path.rsplit('/').next()==Some(r.logical_name.as_str()),"unsupported or invalid logical record");
   leaf(&r.logical_name)?;ensure!(r.content_crypt||r.naming!=PlainNaming::RcloneBinSuffix,"inconsistent naming");
@@ -369,6 +363,7 @@
    Ok(expected)
  }
  pub(crate) fn decode_record(store:&impl StreamingObjectStore,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,dir:&Path)->Result<VerifiedObject>{
+   let limits=limits.checked()?;
    let expected=decode_record_preflight(store,r,key,limits)?;
    let mut direct=private_tmp(dir)?;
   if store.decode_record_direct_to(r,key,limits,direct.as_file_mut())?{
@@ -376,23 +371,45 @@
    return verify_plain(direct,expected);
   }
   drop(direct);
-  let stored=fetch(store,&r.data,limits.max_stored,dir)?;let data=unseal_stage(stored,key,r.content_crypt,limits.max_stored,dir)?;
+  // Generic fallback: fetch wire once, then stream-verify + unseal/decompress
+  // directly into the single final VerifiedObject without intermediate
+  // unseal_stage or sidecar temp files or discarded digests.
+  let stored=fetch(store,&r.data,limits.max_stored,dir)?;
   match r.layout{
-   Layout::CompatibleSingle|Layout::LegacySingle{mode:StreamMode::Raw}=>verify_plain(data,expected),
-   Layout::LegacySingle{mode}=>{
-    let mut stage=private_tmp(dir)?;let mut out=DigestWrite::new(stage.as_file_mut(),expected.len);
-    if mode==StreamMode::Zstd{let mut decoder=zstd::stream::read::Decoder::new(File::open(data.path())?)?;decoder.window_log_max(23)?;std::io::copy(&mut decoder,&mut out)?;}
-    else{let t=Transform::new(TransformConfig{encrypt:false,compress:CompressMode::Gzip,crypt_password:String::new(),crypt_password2:None,gzip_level:6})?;t.decode_reader(File::open(data.path())?,&mut out)?;}
-    let(n,h)=out.checked()?;ensure!(n==expected.len&&h.as_bytes()==&expected.blake3,"legacy logical size or digest mismatch");out.flush()?;drop(out);stage.as_file().sync_all()?;Ok(VerifiedObject{stage:PrivateDecoded::File(stage),expected})
+   Layout::CompatibleSingle if !r.content_crypt=>{
+    ensure!(r.data.size==expected.len&&r.data.id==r.logical_digest,"untransformed wire identity differs from logical identity");
+    Ok(VerifiedObject{stage:stored,expected})
    }
-   Layout::CompatiblePair{actual_mode}=>{
+   Layout::CompatibleSingle=>{
+    let mut out=private_tmp(dir)?;
+    verify_single_wire_reader_to(File::open(stored.path())?,r,key,limits,out.as_file_mut())?;
+    drop(stored);
+    out.as_file().sync_all()?;
+    Ok(VerifiedObject{stage:out,expected})
+   }
+   Layout::LegacySingle{mode:StreamMode::Raw} if !r.content_crypt=>{
+    ensure!(r.data.size==expected.len&&r.data.id==r.logical_digest,"legacy untransformed wire identity differs from logical identity");
+    Ok(VerifiedObject{stage:stored,expected})
+   }
+   Layout::LegacySingle{..}=>{
+    let mut out=private_tmp(dir)?;
+    verify_legacy_wire_reader_to(File::open(stored.path())?,r,key,limits,out.as_file_mut())?;
+    drop(stored);
+    out.as_file().sync_all()?;
+    Ok(VerifiedObject{stage:out,expected})
+   }
+   Layout::CompatiblePair{..}=>{
     let reference=r.sidecar.as_ref().context("missing explicit sidecar")?;
-    let stored=fetch(store,reference,MAX_SEALED_META,dir)?;let meta=unseal_stage(stored,key,r.content_crypt,limits.max_metadata as u64,dir)?;
-    let mut bytes=Vec::new();File::open(meta.path())?.take(limits.max_metadata as u64+1).read_to_end(&mut bytes)?;ensure!(bytes.len()<=limits.max_metadata,"sidecar exceeds limit");
-    let parsed:transform::RcloneObjectMetadata=serde_json::from_slice(&bytes)?;ensure!(parsed.mode==actual_mode&&u64::try_from(parsed.size).ok()==Some(r.logical_size),"sidecar disagrees with authenticated record");
-    let name=transform::rclone_compress_data_name(&r.logical_name,r.logical_size,actual_mode)?;
-    let result=transform::decode_native_blake3_pair_to_private_stage(&name,File::open(data.path())?,&bytes,expected,limits.sdk(),dir)?;
-    Ok(VerifiedObject{stage:PrivateDecoded::Pair(result),expected})
+    validate_ref(reference,MAX_SEALED_META)?;
+    let mut side_wire=DigestWrite::new(Vec::new(),reference.size);
+    let side_count=store.read_immutable(reference,&mut side_wire)?;
+    let(side_len,side_hash)=side_wire.checked()?;
+    ensure!(side_count==side_len&&side_len==reference.size&&side_hash.to_hex().as_str()==reference.id,"stored sidecar stream integrity failure");
+    let mut out=private_tmp(dir)?;
+    verify_pair_wire_readers_to(File::open(stored.path())?,std::io::Cursor::new(&side_wire.out),r,key,limits,out.as_file_mut())?;
+    drop(stored);
+    out.as_file().sync_all()?;
+    Ok(VerifiedObject{stage:out,expected})
    }
   }
  }
@@ -463,5 +480,202 @@ fn old_reader(mode:StreamMode,body:&[u8],key:Option<&RcloneCrypt>,cap:u64)->Resu
   }
  }
  println!("LEGACY_ORACLE_PASS positive={} negative={} disk_temporary=0",positive,negative);Ok(())
+}
+
+struct FallbackFixtureStore {
+ root: std::path::PathBuf,
+ binding: Binding,
+ direct_enabled: bool,
+ reads: std::sync::atomic::AtomicUsize,
+}
+impl FallbackFixtureStore {
+ fn object_path(&self, id: &str) -> std::path::PathBuf { self.root.join(id) }
+}
+impl StreamingObjectStore for FallbackFixtureStore {
+ fn permits(&self, binding: &Binding, _logical_path: &str) -> bool { binding == &self.binding }
+ fn conditional_publication(&self) -> bool { true }
+ fn create_immutable_file(&self, r: &ObjectRef, source: &Path) -> Result<()> {
+  fs::copy(source, self.object_path(&r.id))?;
+  Ok(())
+ }
+ fn decode_record_direct_to(&self, r: &Record, key: Option<&RcloneCrypt>, limits: Limits, out: &mut dyn Write) -> Result<bool> {
+  if !self.direct_enabled { return Ok(false); }
+  self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  let f = File::open(self.object_path(&r.data.id))?;
+  match r.layout {
+   Layout::CompatibleSingle => verify_single_wire_reader_to(f, r, key, limits, out)?,
+   Layout::LegacySingle { .. } => verify_legacy_wire_reader_to(f, r, key, limits, out)?,
+   Layout::CompatiblePair { .. } => {
+    let s = File::open(self.object_path(&r.sidecar.as_ref().context("sidecar")?.id))?;
+    verify_pair_wire_readers_to(f, s, r, key, limits, out)?;
+   }
+  }
+  Ok(true)
+ }
+ fn read_immutable(&self, r: &ObjectRef, out: &mut dyn Write) -> Result<u64> {
+  self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  let mut f = File::open(self.object_path(&r.id))?;
+  Ok(std::io::copy(&mut f, out)?)
+ }
+ fn read_generation(&self, _generation: u64, _limit: usize) -> Result<Vec<u8>> { Ok(Vec::new()) }
+ fn publish_generation(&self, _expected: u64, _sealed: &[u8]) -> Result<()> { Ok(()) }
+}
+
+fn dir_file_count_and_bytes(dir: &Path) -> Result<(usize, u64)> {
+ let mut count = 0usize;
+ let mut bytes = 0u64;
+ for entry in fs::read_dir(dir)? {
+  let meta = entry?.metadata()?;
+  if meta.is_file() { count += 1; bytes += meta.len(); }
+ }
+ Ok((count, bytes))
+}
+
+#[test]
+fn decode_record_fallback_eliminates_intermediate_unseal_and_sidecar_spools() -> Result<()> {
+ let tmp = tempfile::tempdir()?;
+ let repo = tmp.path().join("repo");
+ let prep_dir = tmp.path().join("prep");
+ let stage_dir = tmp.path().join("stage");
+ fs::create_dir_all(&repo)?;
+ fs::create_dir_all(&prep_dir)?;
+ fs::create_dir_all(&stage_dir)?;
+ let binding = Binding::new("test", "out24-decode", "root").map_err(|_| anyhow::anyhow!("binding"))?;
+ let key = RcloneCrypt::new("out24-synthetic-key", Some("out24-salt"))?;
+ let plain = b"CloudSync OUT-24 streaming decode no intermediate unseal spool\n".repeat(4096);
+ let plain_len = plain.len() as u64;
+ let plain_hash = *blake3::hash(&plain).as_bytes();
+ let expected = ExpectedLogical { len: plain_len, blake3: plain_hash };
+ let limits = Limits { max_logical: plain_len + 1024, max_stored: plain_len + 1024 * 1024, max_metadata: 256 * 1024 };
+
+ let store = FallbackFixtureStore { root: repo.clone(), binding: binding.clone(), direct_enabled: false, reads: std::sync::atomic::AtomicUsize::new(0) };
+
+ for (mode, crypt) in [
+  (StreamMode::Raw, false),
+  (StreamMode::Raw, true),
+  (StreamMode::Zstd, false),
+  (StreamMode::Zstd, true),
+  (StreamMode::Gzip, true),
+ ] {
+  let naming = if crypt { PlainNaming::RcloneBinSuffix } else { PlainNaming::RcloneNoSuffix };
+  let prepared = prepare_stream(
+   binding.clone(), "docs/sample.bin", Cursor::new(&plain), expected,
+   mode, naming, crypt, crypt.then_some(&key), crypt.then_some(1), 1, limits, &prep_dir,
+  )?;
+  // Persist prepared immutable objects into the fixture store
+  let mut data_bytes = Vec::new();
+  prepared.data.open_reader()?.read_to_end(&mut data_bytes)?;
+  fs::write(store.object_path(&prepared.record.data.id), &data_bytes)?;
+  if let (Some(side_ref), Some(side_back)) = (&prepared.record.sidecar, &prepared.sidecar) {
+   let mut side_bytes = Vec::new();
+   side_back.open_reader()?.read_to_end(&mut side_bytes)?;
+   fs::write(store.object_path(&side_ref.id), &side_bytes)?;
+  }
+  let verified = decode_record(&store, &prepared.record, crypt.then_some(&key), limits, &stage_dir)?;
+  // Only the single final VerifiedObject temp file remains in stage_dir (0 intermediate/sidecar files!)
+  let (live_files, live_bytes) = dir_file_count_and_bytes(&stage_dir)?;
+  assert_eq!(live_files, 1, "mode={mode:?} crypt={crypt}: expected exactly 1 live output file in stage_dir");
+  assert_eq!(live_bytes, plain_len);
+  assert_eq!(fs::read(verified.path())?, plain);
+  drop(verified);
+  assert_eq!(dir_file_count_and_bytes(&stage_dir)?, (0, 0));
+ }
+ Ok(())
+}
+
+#[test]
+#[ignore = "512 MiB OUT-24 production-scale census test; run explicitly with --ignored"]
+fn streaming_object_decode_512m_census_zero_intermediate_copies_and_exact_digests() -> Result<()> {
+ const SIZE_512M: u64 = 512 * 1024 * 1024;
+ let tmp = tempfile::tempdir()?;
+ let repo = tmp.path().join("repo");
+ let stage_dir = tmp.path().join("stage");
+ fs::create_dir_all(&repo)?;
+ fs::create_dir_all(&stage_dir)?;
+
+ // Deterministic 512 MiB payload written once directly to raw immutable object + encrypted immutable object.
+ let raw_path = repo.join("raw-pending");
+ let enc_path = repo.join("enc-pending");
+ let key = RcloneCrypt::new("out24-512m-synthetic-key", Some("out24-512m-salt"))?;
+ let mut raw_hasher = blake3::Hasher::new();
+ {
+  let mut raw_f = File::create(&raw_path)?;
+  let mut chunk = vec![0u8; 4 * 1024 * 1024];
+  let mut written = 0u64;
+  while written < SIZE_512M {
+   let block_idx = (written / (4 * 1024 * 1024)) as u32;
+   for (i, w) in chunk.chunks_exact_mut(4).enumerate() {
+    w.copy_from_slice(&(block_idx.wrapping_mul(0x9E37_79B9) ^ (i as u32)).to_le_bytes());
+   }
+   raw_f.write_all(&chunk)?;
+   raw_hasher.update(&chunk);
+   written += chunk.len() as u64;
+  }
+  raw_f.sync_all()?;
+ }
+ let logical_hash = raw_hasher.finalize();
+ let logical_hex = logical_hash.to_hex().to_string();
+ let raw_id_path = repo.join(&logical_hex);
+ fs::rename(&raw_path, &raw_id_path)?;
+
+ // Encrypt directly from raw_id_path -> enc_path in one pass
+ let (enc_size, enc_hex) = {
+  let mut enc_f = File::create(&enc_path)?;
+  let mut w = DigestWrite::new(&mut enc_f, SIZE_512M + 1024 * 1024);
+  key.encrypt(File::open(&raw_id_path)?, &mut w)?;
+  let (sz, h) = w.checked()?;
+  w.flush()?;
+  enc_f.sync_all()?;
+  (sz, h.to_hex().to_string())
+ };
+ fs::rename(&enc_path, repo.join(&enc_hex))?;
+
+ let binding = Binding::new("test", "out24-512m", "root").map_err(|_| anyhow::anyhow!("binding"))?;
+ let limits = Limits { max_logical: SIZE_512M, max_stored: SIZE_512M + 1024 * 1024, max_metadata: 256 * 1024 };
+
+ // Case 1: Unencrypted CompatibleSingle fallback -> 1 file total in stage_dir (0 extra copy, 1 read_immutable)
+ let raw_rec = Record {
+  version: 1, binding: binding.clone(), logical_path: "big512.bin".into(), logical_name: "big512.bin".into(),
+  policy_revision: 1, logical_size: SIZE_512M, logical_digest: logical_hex.clone(),
+  layout: Layout::CompatibleSingle, naming: PlainNaming::RcloneNoSuffix, content_crypt: false, key_version: None,
+  data: ObjectRef { wire_name: "big512.bin".into(), id: logical_hex.clone(), size: SIZE_512M }, sidecar: None,
+ };
+ let fallback_store = FallbackFixtureStore { root: repo.clone(), binding: binding.clone(), direct_enabled: false, reads: std::sync::atomic::AtomicUsize::new(0) };
+ let v_raw = decode_record(&fallback_store, &raw_rec, None, limits, &stage_dir)?;
+ assert_eq!(dir_file_count_and_bytes(&stage_dir)?, (1, SIZE_512M));
+ assert_eq!(fallback_store.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+ assert_eq!(v_raw.len(), SIZE_512M);
+ assert_eq!(v_raw.digest(), *logical_hash.as_bytes());
+ println!("OUT24_512M_RAW_FALLBACK live_files=1 live_bytes={} reads=1 blake3={}", SIZE_512M, logical_hex);
+ drop(v_raw);
+ assert_eq!(dir_file_count_and_bytes(&stage_dir)?, (0, 0));
+
+ // Case 2: Encrypted CompatibleSingle fallback -> 0 intermediate unseal_stage files, 1 final live file = 512 MiB
+ let enc_rec = Record {
+  version: 1, binding: binding.clone(), logical_path: "big512.bin".into(), logical_name: "big512.bin".into(),
+  policy_revision: 1, logical_size: SIZE_512M, logical_digest: logical_hex.clone(),
+  layout: Layout::CompatibleSingle, naming: PlainNaming::RcloneBinSuffix, content_crypt: true, key_version: Some(1),
+  data: ObjectRef { wire_name: "big512.bin.bin".into(), id: enc_hex.clone(), size: enc_size }, sidecar: None,
+ };
+ let v_enc = decode_record(&fallback_store, &enc_rec, Some(&key), limits, &stage_dir)?;
+ assert_eq!(dir_file_count_and_bytes(&stage_dir)?, (1, SIZE_512M));
+ assert_eq!(fallback_store.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+ assert_eq!(v_enc.len(), SIZE_512M);
+ assert_eq!(v_enc.digest(), *logical_hash.as_bytes());
+ println!("OUT24_512M_CRYPT_FALLBACK live_files=1 live_bytes={} wire_bytes={} reads=1 blake3={}", SIZE_512M, enc_size, logical_hex);
+ drop(v_enc);
+ assert_eq!(dir_file_count_and_bytes(&stage_dir)?, (0, 0));
+
+ // Case 3: Encrypted CompatibleSingle direct path -> 0 fetched wire file, 1 final live file = 512 MiB
+ let direct_store = FallbackFixtureStore { root: repo, binding, direct_enabled: true, reads: std::sync::atomic::AtomicUsize::new(0) };
+ let v_dir = decode_record(&direct_store, &enc_rec, Some(&key), limits, &stage_dir)?;
+ assert_eq!(dir_file_count_and_bytes(&stage_dir)?, (1, SIZE_512M));
+ assert_eq!(direct_store.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+ assert_eq!(v_dir.len(), SIZE_512M);
+ assert_eq!(v_dir.digest(), *logical_hash.as_bytes());
+ println!("OUT24_512M_CRYPT_DIRECT live_files=1 live_bytes={} wire_bytes={} reads=1 blake3={}", SIZE_512M, enc_size, logical_hex);
+ drop(v_dir);
+ assert_eq!(dir_file_count_and_bytes(&stage_dir)?, (0, 0));
+ Ok(())
 }
 }
