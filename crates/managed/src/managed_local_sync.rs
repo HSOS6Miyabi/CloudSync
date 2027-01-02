@@ -221,6 +221,8 @@
   static FIXTURE_UPLOAD_IDENTITY_ERROR:std::cell::RefCell<Option<String>>=std::cell::RefCell::new(None);
   static FIXTURE_POST_RENAME_UNKNOWN:std::cell::RefCell<Option<(String,ReplacementRenamePhase)>>=std::cell::RefCell::new(None);
   static FIXTURE_HELD_ACK_RACE:std::cell::RefCell<Option<HeldAckRaceFixture>>=std::cell::RefCell::new(None);
+  static FIXTURE_FULL_CANDIDATE_FAULT:std::cell::RefCell<Option<(String,bool)>>=std::cell::RefCell::new(None);
+  static FIXTURE_FULL_CANDIDATE_RECEIPT:std::cell::RefCell<Option<serde_json::Value>>=std::cell::RefCell::new(None);
  }
  #[cfg(test)]
  #[derive(Clone,Copy,PartialEq,Eq)]
@@ -629,11 +631,39 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    drop(original);
    // Keep only the original attribute/share-all witness across the read, not
    // the destructive handle/fence. Its native/USN check costs no second hash.
-   if let Err(first)=write_next(&mut next).and_then(|()|{next.sync_all()?;Ok(())}){
-    // Test-only metadata of the actual still-held incomplete output before
+   if let Err(first)=write_next(&mut next).and_then(|()|{
+    #[cfg(test)] if let Some(drift)=FIXTURE_FULL_CANDIDATE_FAULT.with(|slot|{
+     let mut armed=slot.borrow_mut();if armed.as_ref().is_some_and(|(p,_)|p==path){armed.take().map(|(_,drift)|drift)}else{None}
+    }){
+     // Synthetic sync_all error ONLY after the normal authenticated repository
+     // callback succeeds. Test-only independent full-stage/native/ACL check;
+     // no extra read, allocation or fault branch exists in production.
+     let(a,h)=Self::history_plan(&r,db)?;
+     Self::history_check(&mut next,a.stage_id.as_deref().context("fixture stage id")?,h.stage_full_id.as_deref().context("fixture stage native id")?,&a.fingerprint,&r.after)?;
+     let before=serde_json::to_string(&r)?;
+     let mut receipt=serde_json::json!({"path":path,"stage":stage,"stage_id":a.stage_id,"stage_full_id":h.stage_full_id,
+       "bytes":next.metadata()?.len(),"verified_digest":r.after.digest,"acl":a.fingerprint,"pending_before":before,"synthetic_cas_drift":drift});
+     if drift{
+      // Deliberate test-owned competing row update, not an OS race or a real
+      // other process. Retain the modified CAS body through the real abort.
+      let mut changed=r.clone();changed.remote_id=random_id()?;
+      ensure!(changed.remote_id!=r.remote_id,"fixture CAS body did not change");
+      db.update_pending(&r,&changed)?;receipt["pending_after"]=serde_json::json!(serde_json::to_string(&changed)?);
+     }
+     FIXTURE_FULL_CANDIDATE_RECEIPT.with(|slot|{assert!(slot.borrow().is_none());slot.replace(Some(receipt));});
+     return Err(std::io::Error::new(std::io::ErrorKind::Other,"fixture synthetic sync_all failure after complete authenticated decode").into())
+    }
+    next.sync_all()?;Ok(())
+   }){
+    // Test-only metadata of the actual still-held failed output before
     // disposal. This is not a successful wire count, digest, or production IO.
     #[cfg(test)] note_count(|c|{c.failed_candidate_write_attempts+=1;if let Ok(m)=next.metadata(){c.failed_candidate_stage_observations+=1;c.failed_candidate_stage_bytes+=m.len();}});
-    return match self.abort_live_unpublished_write(db,&r,&stable,next){
+    let cleanup=self.abort_live_unpublished_write(db,&r,&stable,next);
+    #[cfg(test)] FIXTURE_FULL_CANDIDATE_RECEIPT.with(|slot|{if let Some(receipt)=slot.borrow_mut().as_mut().filter(|v|v["path"]==path){
+     receipt["cleanup_confirmed"]=serde_json::json!(cleanup.is_ok());
+     if let Err(error)=&cleanup{receipt["cleanup_error"]=serde_json::json!(format!("{error:#}"));}
+    }});
+    return match cleanup{
      Ok(())=>Err(first),
      Err(cleanup)=>Err(first.context(format!("unpublished owned candidate cleanup unconfirmed; pending retained: {cleanup:#}"))),
     }
@@ -1329,6 +1359,18 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    Ok(serde_json::json!({"before":before,"expected_id":expected_id,"candidate_id":candidate_id}))
   }
   pub fn fixture_recover_pending_only(&self)->Result<()>{let mut db=IndexDb::open(self)?;let pendings=db.pendings()?;ensure!(pendings.len()==1,"fixture needs one pending");ensure!(self.recover_pending(&mut db,&pendings[0])?,"fixture recovery failed");Ok(())}
+  #[cfg(test)]
+  pub(super) fn fixture_sync_full_candidate_fault(&self,path:&str,drift:bool)->Result<serde_json::Value>{
+   ensure!(FIXTURE_FULL_CANDIDATE_FAULT.with(|slot|slot.borrow().is_none())&&FIXTURE_FULL_CANDIDATE_RECEIPT.with(|slot|slot.borrow().is_none()),"fixture already armed");
+   FIXTURE_FULL_CANDIDATE_FAULT.with(|slot|{slot.replace(Some((path.to_owned(),drift)));});
+   let result=self.sync_once();
+   let consumed=FIXTURE_FULL_CANDIDATE_FAULT.with(|slot|slot.borrow_mut().take().is_none());
+   let receipt=FIXTURE_FULL_CANDIDATE_RECEIPT.with(|slot|slot.borrow_mut().take());
+   let report=result?;ensure!(consumed,"fixture never reached full authenticated replacement decode");
+   let receipt=receipt.context("fixture complete-stage witness absent")?;
+   ensure!(receipt["cleanup_confirmed"].is_boolean(),"fixture abort outcome not observed");
+   Ok(serde_json::json!({"report":report,"fault":receipt}))
+  }
   #[cfg(test)]
   pub(super) fn fixture_failed_unpublished_cleanup_changed_original(&self,path:&str)->Result<serde_json::Value>{
    let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;let c=self.sync_catalog()?;let remote=c.file_by_path(path).context("fixture remote")?;let new=remote_identity(&remote);let dest=workspace_target(&self.authority,path,false)?;

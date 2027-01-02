@@ -41,6 +41,13 @@ fn fixture_open(state:&Path)->anyhow::Result<ManagedSession>{ManagedSession::ope
  "attach-b"=>run(&b,Action::Attach{workspace:r.join("workspace-b"),repository:r.join("repo")}).unwrap(),
  "sync-a"=>run(&a,Action::SyncOnce).unwrap(),
  "single-read-cleanup-unknown-b"=>fixture_open(&b).unwrap().fixture_failed_unpublished_cleanup_changed_original("cold.bin").unwrap(),
+ "single-read-full-sync-fault-b"|"single-read-full-cas-drift-b"=>{
+  use crate::local_managed_repository::{fixture_reset_preview_access_counts,fixture_preview_access_counts,reset_preview_access_telemetry,preview_access_telemetry};
+  let session=fixture_open(&b).unwrap();fixture_reset_preview_access_counts();reset_preview_access_telemetry();
+  let(value,stage_counts)=super::managed_sync::with_sync_counts(||session.fixture_sync_full_candidate_fault("cold.bin",mode=="single-read-full-cas-drift-b")).unwrap();
+  let counts=fixture_preview_access_counts();let telemetry=preview_access_telemetry();
+  serde_json::json!({"report":value["report"],"fault":value["fault"],"original_attempts":counts.0,"successful_wire_bytes":telemetry.original_bytes_read,"stage_counts":stage_counts})
+ },
  "selected-explicit-missing-anchor-a"=>fixture_open(&a).unwrap().fixture_selected_explicit_missing_anchor_hold().unwrap(),
  "selected-ack-rollback-a"=>fixture_open(&a).unwrap().fixture_selected_ack_rollback().unwrap(),
  "active-user-confirm-roundtrip-a"=>fixture_open(&a).unwrap().fixture_active_user_confirmation_roundtrip().unwrap(),
@@ -788,6 +795,53 @@ fn managed_failed_replacement_retries_then_recovers_without_false_conflict(){
  }
  fs::write(&object,good).unwrap();let repaired=worker(&r,"single-read-normal-b");assert_eq!(repaired["original_attempts"],1);assert_eq!(repaired["report"]["local_updates"],1);assert_eq!(repaired["report"]["unreadable"],serde_json::json!({}));assert_eq!(fs::read(&b).unwrap(),new);let history=b.parent().unwrap().join(".cloudsync-managed-state/history");let archive=fs::read_dir(history).unwrap().map(|e|e.unwrap().path()).find(|p|managed_local_security::identity(p,false).is_ok_and(|x|x==id)).expect("exact old native history object");assert_eq!(managed_local_security::identity(&archive,false).unwrap(),id);assert_eq!(fs::read(&archive).unwrap(),old);
  println!("MANAGED_UNPUBLISHED_RETRY_REAL ordinary/preview/ordinary unreadable; repaired exact old generation archived id={id}");
+}
+#[test]
+fn managed_complete_replacement_sync_fault_and_pending_cas_drift_retain_exact_authority(){
+ // Two independent real managed Local owner/repository fixtures; errors are
+ // deliberately injected, NOT natural OS fsync or another process's CAS.
+ for (mode,drift) in [("single-read-full-sync-fault-b",false),("single-read-full-cas-drift-b",true)]{
+  let r=fixture_root(true);worker(&r,"init-a");
+  let a=r.join("workspace-a/cold.bin");let b=r.join("workspace-b/cold.bin");let wb=b.parent().unwrap();
+  let old=bytes("owned old generation for complete candidate fault",262144);let mut new=vec![0u8;262145];
+  let mut random=blake3::Hasher::new();random.update(b"owned complete candidate for post-decode synthetic sync fault");random.finalize_xof().fill(&mut new);
+  write_owned(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+  worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);
+  let old_id=managed_local_security::identity(&b,false).unwrap();
+  let acl=managed_local_security::acl_fingerprint(&b).unwrap();
+  let baseline=reserved_fixture_baseline(wb);assert_eq!(baseline["pending"],serde_json::json!([]));assert_eq!(baseline["outbox"],serde_json::json!([]));
+  write_owned(&a,&new).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+  let repo=own_inventory(&r.join("repo"));let history=wb.join(".cloudsync-managed-state/history");assert_eq!(fs::read_dir(&history).unwrap().count(),0);
+  let value=worker(&r,mode);let report=&value["report"];let fault=&value["fault"];let count=&value["stage_counts"];
+  assert_eq!(value["original_attempts"],1,"local post-decode failure never reopens repository for classification");
+  let wire=value["successful_wire_bytes"].as_u64().unwrap();assert!(wire>=new.len()as u64&&wire<(new.len()+1024*1024)as u64,"real completed authenticated wire size {wire}");
+  assert_eq!(report["unreadable"],serde_json::json!({}));assert_eq!(report["conflicts"],serde_json::json!([]));assert_eq!(report["deferred"],serde_json::json!(["cold.bin"]));assert_eq!(report["local_updates"],0);
+  assert_eq!(count["failed_candidate_write_attempts"],1);assert_eq!(count["failed_candidate_stage_observations"],1);assert_eq!(count["failed_candidate_stage_bytes"],new.len());
+  assert_eq!(fault["bytes"],new.len());assert_eq!(fault["verified_digest"],blake3::hash(&new).to_hex().as_str());assert_eq!(fault["acl"],acl);
+  let stage=PathBuf::from(fault["stage"].as_str().unwrap());let stage_id=fault["stage_id"].as_str().unwrap();assert_ne!(stage_id,old_id);
+  assert_eq!(managed_local_security::identity(&b,false).unwrap(),old_id);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);assert_eq!(fs::read(&b).unwrap(),old);
+  assert_eq!(own_inventory(&r.join("repo")),repo);assert_eq!(fs::read_dir(&history).unwrap().count(),0);
+  assert!(!fs::read_dir(wb).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-quarantine-")));
+  let now=reserved_fixture_baseline(wb);
+  for field in ["files","directories","outbox"]{assert_eq!(now[field],baseline[field]);}
+  if drift{
+   assert_eq!(fault["cleanup_confirmed"],false);assert!(fault["cleanup_error"].as_str().unwrap().contains("unpublished pending row changed"));
+   let changed=fault["pending_after"].as_str().unwrap();assert_ne!(changed,fault["pending_before"].as_str().unwrap());
+   assert_eq!(now["pending"],serde_json::json!([["cold.bin",changed]]),"CAS mismatch must retain exact competing body");
+   assert_eq!(managed_local_security::identity(&stage,false).unwrap(),stage_id);assert_eq!(managed_local_security::acl_fingerprint(&stage).unwrap(),acl);assert_eq!(fs::read(&stage).unwrap(),new);
+   // No restart or synthetic cleanup here: the modified body is foreign
+   // evidence to this live operation and its recovery must be separately qualified.
+  }else{
+   assert_eq!(fault["cleanup_confirmed"],true);assert_eq!(now,baseline);
+   assert_eq!(fs::symlink_metadata(&stage).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+   assert!(!fs::read_dir(wb).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-managed-stage-")));
+   let repaired=worker(&r,"single-read-normal-b");assert_eq!(repaired["original_attempts"],1);assert_eq!(repaired["report"]["local_updates"],1);assert_eq!(repaired["report"]["unreadable"],serde_json::json!({}));assert_eq!(fs::read(&b).unwrap(),new);
+   let archive=fs::read_dir(&history).unwrap().map(|e|e.unwrap().path()).find(|p|managed_local_security::identity(p,false).is_ok_and(|x|x==old_id)).expect("exact old native history archive");
+   assert_eq!(managed_local_security::identity(&archive,false).unwrap(),old_id);assert_eq!(fs::read(&archive).unwrap(),old);
+   let after=reserved_fixture_baseline(wb);assert_eq!(after["pending"],serde_json::json!([]));assert_eq!(after["outbox"],serde_json::json!([]));
+  }
+  println!("MANAGED_COMPLETE_CANDIDATE_SYNTHETIC_FAULT mode={mode} logical={} wire={wire} stage_id={stage_id} cleanup_confirmed={}",new.len(),fault["cleanup_confirmed"]);
+ }
 }
 #[test]
 fn managed_failed_write_does_not_abort_changed_original_or_unknown_restart_stage(){
