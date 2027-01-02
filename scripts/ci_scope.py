@@ -59,19 +59,19 @@ def select(files, hunks, full, moved=()):
         systems.append("macos-latest")
     large_file = touched(LARGE_FILE)
     # Each part of core compiles other targets. The parts of library run one build.
-    windows = [system for system in systems if system.startswith("windows")]
     core = [{"os": system, "part": part} for system in systems
             for part in ("lib", "integration", "wps")
-            if not (part == "lib" and system in windows or part == "wps" and system == "macos-latest")]
-    library = [{"os": system, "part": part} for system in windows for part in ("lib", "managed", "sync", "extra")]
-    if large_file and windows:
-        library += [{"os": "windows-latest", "part": part} for part in ("large-file", "large-file-rclone")]
+            if not (part == "lib" and system.startswith("windows") or part == "wps" and system == "macos-latest")]
+
+    def library(system, *more):
+        return [{"os": system, "part": part} for part in ("lib", "managed", "sync", "extra", *more) if system in systems]
+
     return {
         "full": full,
         "code": code,
         "core": core,
-        "library_os": windows,
-        "library": library,
+        "library": library("windows-latest", *(("large-file", "large-file-rclone") if large_file else ())),
+        "library_arm64": library("windows-11-arm"),
         # CMake names its inputs, so a move counts. It also reads the version.
         "desktop": not full and (everything or any(DESKTOP.match(name) for name in files)
                                  or "Cargo.toml" in files and bool(VERSION.search(hunks("Cargo.toml")))),
@@ -108,10 +108,14 @@ def was_tested(run, jobs):
     """
     if run["conclusion"] != "failure":
         return run["conclusion"] == "success"
-    tests = [job for job in jobs if job["name"].startswith(("core", "library"))]
+    # Only a skipped job has no system in its name. The change did not choose ARM64 then.
+    unused = ("library-build-arm64", "library-arm64")
+    if unused[0] not in [job["name"] for job in jobs]:
+        unused = ()
+    tests = [job for job in jobs if job["name"].startswith(("core", "library")) and job["name"] not in unused]
     return bool(tests) and all(
         job["conclusion"] in ("success", "failure")
-        and (job["name"].startswith("library (")
+        and (job["name"].startswith(("library (", "library-arm64 ("))
              or any(step["name"] == COMPILE and step["conclusion"] == "success" for step in job["steps"]))
         for job in tests)
 
