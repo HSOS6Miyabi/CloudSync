@@ -1,6 +1,8 @@
 //! Keep Graph's bearer token and preauthenticated content URLs in separate requests.
 use super::auth::Auth;
 use anyhow::{anyhow, ensure, Context, Result};
+use cloudsync_transfer_io::connection_security::{ConnectionSecurity, RedirectDecision};
+use cloudsync_transfer_io::http_security::{is_redirect_status, reqwest12_builder, send_read12_observed};
 use cloudsync_transfer_io::http::Response;
 use reqwest::{
     Client, RequestBuilder,
@@ -25,6 +27,7 @@ const DRAIN_LIMIT: u64 = 64 * 1024;
 
 pub(super) struct Http {
     client: Client,
+    connection_security: ConnectionSecurity,
     auth: Auth,
     can_refresh: bool,
     base: Url,
@@ -92,15 +95,29 @@ fn is_public_https_host(url: &Url) -> bool {
     })
 }
 
+fn transport(policy: ConnectionSecurity) -> reqwest::ClientBuilder {
+    reqwest12_builder(policy)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Some(TCP_KEEPALIVE))
+}
+
 impl Http {
     pub(super) fn new(options: &HashMap<String, String>) -> Result<Self> {
+        let connection_security = ConnectionSecurity::from_lookup(|key| options.get(key).map(String::as_str))?;
+        cloudsync_base::storage_config::initialize_tls();
         let base = absolute(GRAPH)?;
         #[cfg(test)]
         let base = if let Some(endpoint) = options.get("test_endpoint") {
             let url = absolute(endpoint)?;
             ensure!(
-                url.scheme() == "http"
+                matches!(url.scheme(), "http" | "https")
                     && url.host_str() == Some("127.0.0.1")
+                    && url.port().is_some()
                     && url.path() == "/v1.0"
                     && url.query().is_none(),
                 "expected loopback Graph fixture"
@@ -109,22 +126,14 @@ impl Http {
         } else {
             base
         };
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate()
-            .connect_timeout(Duration::from_secs(15))
-            .tcp_keepalive(Some(TCP_KEEPALIVE));
+        let client = transport(connection_security);
         #[cfg(not(test))]
         let client = client.https_only(true);
         #[cfg(test)]
         let client = client.no_proxy();
         Ok(Self {
             client: client.build().context("initialize OneDrive HTTP client")?,
+            connection_security,
             auth: Auth::new(options)?,
             can_refresh: options.contains_key("refresh_token")
                 || options.contains_key("device_login"),
@@ -159,6 +168,23 @@ impl Http {
         path: &str,
         configure: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response> {
+        self.graph_request(method, path, true, configure)
+    }
+
+    /// Graph /content returns a restricted signed-URL handoff. Do not let the
+    /// common generic read redirect consume that response: download.rs must
+    /// validate the signed location, add Range only on the independent signed
+    /// request, and verify the original version after EOF.
+    pub(super) fn content_request(
+        &self, path: &str, configure: impl Fn(RequestBuilder) -> RequestBuilder,
+    ) -> Result<Response> {
+        self.graph_request(Method::GET, path, false, configure)
+    }
+
+    fn graph_request(
+        &self, method: Method, path: &str, ordinary_redirects: bool,
+        configure: impl Fn(RequestBuilder) -> RequestBuilder,
+    ) -> Result<Response> {
         let url = if path.starts_with('/') {
             ensure!(!path.starts_with("//"), "invalid Microsoft Graph path");
             self.graph_url(&format!("{}{path}", self.base))?
@@ -166,7 +192,9 @@ impl Http {
             // Graph pagination and delta links are opaque. Preserve the entire query.
             self.graph_url(path)?
         };
-        self.send(method, url, true, Some(REQUEST_TIMEOUT), configure)
+        ensure!(!(ordinary_redirects && method == Method::GET && url.path().ends_with("/content")),
+            "use the signed OneDrive download handoff for /content");
+        self.send(method, url, true, ordinary_redirects, Some(REQUEST_TIMEOUT), configure)
     }
 
     fn external_url(&self, signed_url: &str) -> Result<Url> {
@@ -175,6 +203,13 @@ impl Http {
         if url.origin() == self.base.origin() {
             return Ok(url);
         }
+        #[cfg(test)]
+        if self.base.scheme() == "https" && self.base.host_str() == Some("127.0.0.1")
+            && url.scheme() == "https" && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+            && url.port().is_some()
+        {
+            return Ok(url); // independently owned TLS ports, test seam only
+        }
         ensure!(
             url.scheme() == "https"
                 && url.port().is_none_or(|p| p == 443)
@@ -182,6 +217,18 @@ impl Http {
             "OneDrive content requires a public HTTPS host"
         );
         Ok(url)
+    }
+
+    /// The Graph /content response is an actual redirect, not a JSON/session
+    /// continuation. Require the shared follow/cross permission, but never attach
+    /// Graph credentials to the independently authorized signed download URL.
+    pub(super) fn validate_content_handoff(&self, source: &Url, signed_url: &str) -> Result<()> {
+        let target = self.external_url(signed_url)?;
+        ensure!(
+            self.connection_security.redirect_decision(source, &target) != RedirectDecision::Stop,
+            "OneDrive download redirect blocked by connection security settings"
+        );
+        Ok(())
     }
 
     pub(super) fn validate_external(&self, signed_url: &str) -> Result<()> {
@@ -197,7 +244,7 @@ impl Http {
         configure: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response> {
         let url = self.external_url(signed_url)?;
-        self.send(method, url, false, Some(REQUEST_TIMEOUT), configure)
+        self.send(method, url, false, false, Some(REQUEST_TIMEOUT), configure)
     }
 
     /// Streaming downloads rely on the client's idle read timeout rather than
@@ -209,7 +256,7 @@ impl Http {
         configure: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response> {
         let url = self.external_url(signed_url)?;
-        self.send(method, url, false, None, configure)
+        self.send(method, url, false, false, None, configure)
     }
 
     fn send(
@@ -217,6 +264,7 @@ impl Http {
         method: Method,
         url: Url,
         graph: bool,
+        ordinary_redirects: bool,
         timeout: Option<Duration>,
         configure: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response> {
@@ -244,14 +292,26 @@ impl Http {
                 );
             } else {
                 request.headers_mut().remove(AUTHORIZATION);
+                request.headers_mut().remove(reqwest::header::COOKIE);
+                request.headers_mut().remove("cookie2");
             }
             let idempotent = method == Method::GET || method == Method::HEAD;
-            let response = match cloudsync_transfer_io::http::execute(&self.client,request) {
+            let mut redirect_observed = false;
+            let sent = if ordinary_redirects && idempotent {
+                cloudsync_transfer_io::wait(send_read12_observed(
+                    &self.client, request, self.connection_security, &[], &mut redirect_observed,
+                )).map(Response::from)
+            } else {
+                // OAuth, signed sessions, signed downloads, and non-idempotent
+                // operations are independently scoped and must not be redirected.
+                cloudsync_transfer_io::http::execute(&self.client, request)
+            };
+            let response = match sent {
                 Ok(resp) => resp,
                 Err(err) => {
                     let transient =
                         err.is_timeout() || err.is_connect() || err.is_request() || err.is_body();
-                    if idempotent && transient && retries < 3 {
+                    if idempotent && !redirect_observed && transient && retries < 3 {
                         #[cfg(test)]
                         let (base_delay, cap_delay) =
                             (Duration::from_millis(5), Duration::from_millis(50));
@@ -271,6 +331,14 @@ impl Http {
                     return Err(err.without_url()).context("OneDrive HTTP request failed");
                 }
             };
+            if redirect_observed {
+                // Do not interpret redirected failures (especially anonymous 404)
+                // as native item absence, or restart with the Graph bearer. A
+                // declined 3xx remains an explicit non-successful response.
+                ensure!(response.status().is_success() || is_redirect_status(response.status().as_u16()),
+                    "OneDrive redirected read failed ({})", response.status());
+                return Ok(response);
+            }
             match response.status() {
                 StatusCode::UNAUTHORIZED if can_refresh => {
                     can_refresh = false;
@@ -347,6 +415,62 @@ mod tests {
         net::TcpListener,
         time::UNIX_EPOCH,
     };
+
+    fn owned_tls_client(fixture: &crate::connection_security_tests::OwnedFixture, policy: ConnectionSecurity, trusted: bool) -> Http {
+        use crate::connection_security_tests::DUMMY_TOKEN;
+        let mut options = HashMap::from([
+            ("access_token".into(), DUMMY_TOKEN.into()),
+            ("test_endpoint".into(), format!("{}/v1.0", fixture.origin)),
+        ]);
+        let mut common = std::collections::BTreeMap::new();
+        policy.write_options(&mut common);
+        options.extend(common);
+        let mut http = Http::new(&options).unwrap();
+        assert_eq!(http.connection_security, policy);
+        if trusted {
+            http.client = transport(policy).no_proxy().https_only(true)
+                .add_root_certificate(fixture.certificate()).build().unwrap();
+        }
+        http
+    }
+
+    #[test]
+    #[ignore = "requires owned two-origin TLS fixture and independent receipt validation"]
+    fn owned_tls_connection_security_matrix_onedrive() {
+        use crate::connection_security_tests::{OwnedFixture, DUMMY_COOKIE};
+        let fixture = OwnedFixture::from_environment();
+        fixture.generic_matrix(|policy, trusted, write, route| {
+            let http = owned_tls_client(&fixture, policy, trusted);
+            let method = if write { Method::PUT } else { Method::GET };
+            let result = http.request(method, route, |r| {
+                let req = r.header(reqwest::header::COOKIE, DUMMY_COOKIE);
+                if write { req.body("owned") } else { req }
+            });
+            if route == "/redirect-404" { assert!(result.is_err()); return false; }
+            result.is_ok_and(|r| r.status().is_success())
+        });
+        for bits in 0..8 {
+            let follow = bits & 1 != 0;
+            let cross = bits & 2 != 0;
+            let forward = bits & 4 != 0;
+            let policy = ConnectionSecurity { follow_redirects: follow, allow_cross_domain_redirects: cross,
+                allow_credential_forwarding: forward, ..ConnectionSecurity::default() };
+            let http = owned_tls_client(&fixture, policy, true);
+            let mut expected = vec![("a", "/content", true, false)];
+            if follow && cross { expected.push(("b", "/target", false, false)); }
+            fixture.checked_case(&format!("signed content {bits}"), follow && cross, &expected, || {
+                let response = http.content_request("/content", |r| r).unwrap();
+                assert_eq!(response.status(), StatusCode::FOUND);
+                let signed = response.headers()[reqwest::header::LOCATION].to_str().unwrap();
+                if http.validate_content_handoff(response.url(), signed).is_err() { return false; }
+                // Even an explicitly forwarding ordinary policy never adds the
+                // Graph token/cookie to this service-authorized separate URL.
+                http.external_stream(Method::GET, signed, |r| r.bearer_auth(crate::connection_security_tests::DUMMY_TOKEN)
+                    .header(reqwest::header::COOKIE, DUMMY_COOKIE))
+                    .is_ok_and(|r| r.status() == StatusCode::OK)
+            });
+        }
+    }
 
     #[test]
     fn continuation_must_stay_on_graph() {
@@ -462,12 +586,13 @@ mod tests {
     }
 
     #[test]
-    fn throttling_retries_and_redirect_is_explicit() {
+    fn throttling_retries_and_disabled_redirect_is_explicit() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let http = Http::new(&HashMap::from([
             ("access_token".into(), "fixture".into()),
             ("test_endpoint".into(), format!("{origin}/v1.0")),
+            ("follow_redirects".into(), "false".into()),
         ]))
         .unwrap();
         let server = std::thread::spawn(move || {

@@ -4,6 +4,8 @@
 use super::writes::{RESUMABLE_CHUNK_SIZE, RESUMABLE_THRESHOLD};
 use cloudsync_base::storage_config::Config;
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use cloudsync_transfer_io::connection_security::{ConnectionSecurity, CONNECTION_SECURITY_OPTION_KEYS};
+use cloudsync_transfer_io::http_security::{reqwest12_builder, send_read12_observed};
 use cloudsync_transfer_io::http::{Response,RequestIo};
 use tokio::sync::Mutex;
 use reqwest::{
@@ -62,6 +64,7 @@ enum Credentials {
 
 pub(super) struct Client {
     http: Http,
+    connection_security: ConnectionSecurity,
     credentials: Credentials,
     base: String,
     backoff_base: Duration,
@@ -70,14 +73,12 @@ pub(super) struct Client {
     resumable_chunk_size: usize,
 }
 
-fn transport() -> reqwest::ClientBuilder {
+fn transport(policy: ConnectionSecurity) -> reqwest::ClientBuilder {
     cloudsync_base::storage_config::initialize_tls();
-    Http::builder()
+    reqwest12_builder(policy)
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
 }
 
 fn credentials(config: &Config) -> Result<Credentials> {
@@ -89,7 +90,7 @@ fn credentials(config: &Config) -> Result<Credentials> {
         config
             .options
             .keys()
-            .all(|k| matches!(k.as_str(), "root_id" | "drive_id" | "extension_map") || k.starts_with("transform_"))
+            .all(|k| matches!(k.as_str(), "root_id" | "drive_id" | "extension_map") || k.starts_with("transform_") || CONNECTION_SECURITY_OPTION_KEYS.contains(&k.as_str()))
             && config
                 .options
                 .get("root_id")
@@ -138,14 +139,17 @@ fn credentials(config: &Config) -> Result<Credentials> {
     })))
 }
 
+fn request_error(err: reqwest::Error) -> anyhow::Error {
+    // Request URLs and response content can contain authentication material.
+    if err.is_timeout() {
+        anyhow!("Google Drive request timed out")
+    } else {
+        anyhow!("Google Drive request failed")
+    }
+}
+
 fn send_raw_request(req: RequestBuilder) -> Result<Response> {
-    req.send_io().map_err(|err| {
-        if err.is_timeout() {
-            anyhow!("Google Drive request timed out")
-        } else {
-            anyhow!("Google Drive request failed")
-        }
-    })
+    req.send_io().map_err(request_error)
 }
 
 fn backoff_for(base: Duration, attempt: usize, retry_after: Option<Duration>) -> Duration {
@@ -255,12 +259,14 @@ impl Client {
         }}
     }
     pub(super) fn new(config: &Config) -> Result<Self> {
+        let connection_security = config.connection_security()?;
         let credentials = credentials(config)?;
         Ok(Self {
-            http: transport()
+            http: transport(connection_security)
                 .https_only(true)
                 .build()
                 .map_err(|_| anyhow!("cannot initialize Google Drive HTTPS client"))?,
+            connection_security,
             credentials,
             base: DRIVE.into(),
             backoff_base: Duration::from_secs(1),
@@ -277,7 +283,8 @@ impl Client {
             .strip_prefix("http://127.0.0.1:")
             .is_some_and(|p| p.parse::<u16>().is_ok()));
         Self {
-            http: transport().no_proxy().build().unwrap(),
+            http: transport(ConnectionSecurity::default()).no_proxy().build().unwrap(),
+            connection_security: ConnectionSecurity::default(),
             credentials: Credentials::Access(Zeroizing::new("test-token".into())),
             base: base.into(),
             backoff_base: Duration::from_millis(5),
@@ -300,7 +307,8 @@ impl Client {
             )
         });
         Self {
-            http: transport().no_proxy().build().unwrap(),
+            http: transport(ConnectionSecurity::default()).no_proxy().build().unwrap(),
+            connection_security: ConnectionSecurity::default(),
             credentials: Credentials::Offline(Mutex::new(Refresh {
                 endpoint: format!("{base}/token"),
                 client_id: Zeroizing::new("test-client-id".into()),
@@ -416,10 +424,21 @@ impl Client {
         let mut attempt = 0usize;
         loop {
             let req = build()?;
-            let response = match self.send_raw(req) {
+            let mut redirect_observed = false;
+            let sent = if policy == RetryPolicy::Read {
+                let request = req.build().map_err(request_error)?;
+                cloudsync_transfer_io::wait(send_read12_observed(
+                    &self.http, request, self.connection_security, &[], &mut redirect_observed,
+                )).map(Response::from).map_err(request_error)
+            } else {
+                // Resumable 308 / write responses and OAuth POST are protocol
+                // operations, not replayable generic redirects.
+                self.send_raw(req)
+            };
+            let response = match sent {
                 Ok(resp) => resp,
                 Err(err) => {
-                    if policy == RetryPolicy::Read && attempt < self.max_retries {
+                    if policy == RetryPolicy::Read && !redirect_observed && attempt < self.max_retries {
                         cloudsync_transfer_io::sleep(self.backoff_delay(attempt, None));
                         attempt += 1;
                         continue;
@@ -430,6 +449,11 @@ impl Client {
             let status = response.status();
             if status.is_success() {
                 return Ok(Some(response));
+            }
+            // A redirected failure is not authoritative missing-object evidence,
+            // nor may it refresh and rebuild the initial credentialed request.
+            if redirect_observed {
+                bail!("Google Drive redirected read failed: HTTP {}", status.as_u16());
             }
             if allow_not_found && status == StatusCode::NOT_FOUND {
                 return Ok(None);
@@ -609,6 +633,41 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "requires owned two-origin TLS fixture and independent receipt validation"]
+    fn owned_tls_connection_security_matrix_google_drive() {
+        use crate::connection_security_tests::{OwnedFixture, DUMMY_COOKIE, DUMMY_TOKEN};
+        let fixture = OwnedFixture::from_environment();
+        fixture.generic_matrix(|security, trusted, write, route| {
+            // Use the actual production builder and retry path; only test-owned
+            // endpoint/CA/token injection differs from deployment.
+            let mut builder = transport(security).no_proxy().https_only(true);
+            if trusted { builder = builder.add_root_certificate(fixture.certificate()); }
+            let client = Client {
+                http: builder.build().unwrap(),
+                connection_security: security,
+                credentials: Credentials::Access(Zeroizing::new(DUMMY_TOKEN.into())),
+                base: fixture.origin.clone(),
+                backoff_base: Duration::from_millis(5),
+                max_retries: 3,
+                resumable_threshold: RESUMABLE_THRESHOLD,
+                resumable_chunk_size: RESUMABLE_CHUNK_SIZE,
+            };
+            let policy = if write { RetryPolicy::Write } else { RetryPolicy::Read };
+            let method = if write { Method::PUT } else { Method::GET };
+            let path = format!("/drive/v3{route}");
+            if route == "/redirect-404" {
+                assert!(client.send_optional_read(|| Ok(client.request(method.clone(), &path)?
+                    .header(reqwest::header::COOKIE, DUMMY_COOKIE))).is_err());
+                return false;
+            }
+            client.send_with_retry(policy, || {
+                let req = client.request(method.clone(), &path)?.header(reqwest::header::COOKIE, DUMMY_COOKIE);
+                Ok(if write { req.body("owned") } else { req })
+            }).is_ok()
+        });
+    }
+
+    #[test]
     fn rejects_unsafe_configuration_before_connecting() {
         let mut config = Config {
             processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
@@ -628,6 +687,10 @@ mod tests {
             .to_string()
             .contains("root_id"));
         config.options.remove("endpoint");
+        let policy = ConnectionSecurity { allow_cross_domain_redirects: true, ..ConnectionSecurity::default() };
+        policy.write_options(&mut config.options);
+        assert_eq!(config.connection_security().unwrap(), policy);
+        assert!(credentials(&config).err().unwrap().to_string().contains("environment variable"));
         config
             .credentials
             .insert("refresh_token".into(), "REFRESH".into());

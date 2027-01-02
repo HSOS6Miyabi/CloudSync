@@ -66,7 +66,7 @@ impl Drive {
         let partial = len != item.size;
         let end = offset + len - 1;
         let path = format!("{}/content", self.item_url(&item.id));
-        let response = self.http.request(Method::GET, &path, |r| {
+        let response = self.http.content_request(&path, |r| {
             r.header(header::ACCEPT_ENCODING, "identity")
         })?;
         let response = if matches!(
@@ -78,6 +78,7 @@ impl Drive {
                     .context("OneDrive omitted the download URL")?
                     .to_owned(),
             );
+            self.http.validate_content_handoff(response.url(), url.as_str())?;
             // Release the Graph connection back to the pool before streaming content.
             drop(response);
             // Graph authorizes a single version. Only the independent storage

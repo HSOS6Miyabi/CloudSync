@@ -20,6 +20,7 @@ pub(crate) mod wire_tests;
 pub use sync::Sync;
 
 use cloudsync_base::storage_config::Config;
+use cloudsync_transfer_io::connection_security::CONNECTION_SECURITY_OPTION_KEYS;
 use anyhow::{bail, ensure, Context, Result};
 use hashes::FileHashes;
 use reqwest::Method;
@@ -354,12 +355,14 @@ impl Drop for Options {
 
 fn options(config: &Config) -> Result<Options> {
     ensure!(config.backend == "onedrive", "expected onedrive backend");
+    config.connection_security()?;
     for key in config.options.keys() {
         ensure!(
             matches!(
                 key.as_str(),
                 "drive_id" | "account_type" | "root" | "tenant" | "client_id" | "extension_map"
             ) || key.starts_with("transform_")
+                || CONNECTION_SECURITY_OPTION_KEYS.contains(&key.as_str())
                 || cfg!(test)
                     && matches!(
                         key.as_str(),
