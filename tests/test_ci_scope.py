@@ -57,7 +57,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(parts, {"ubuntu-latest": ["lib", "integration", "wps"], "windows-latest": ["integration", "wps"],
                                  "windows-11-arm": ["integration", "wps"], "macos-latest": ["lib", "integration"]})
         library = {system: [leg["part"] for leg in scope["library"] if leg["os"] == system] for system in scope["library_os"]}
-        self.assertEqual(library, {"windows-latest": ["lib", "managed", "sync", "extra", "large-file"],
+        self.assertEqual(library, {"windows-latest": ["lib", "managed", "sync", "extra", "large-file", "large-file-rclone"],
                                    "windows-11-arm": ["lib", "managed", "sync", "extra"]})
         self.assertEqual(select(["docs/a.md"], lambda name: "", False)["library"], [])
 
@@ -71,10 +71,11 @@ class Scope(unittest.TestCase):
         self.assertTrue(pick("crates/base/src/large_file_chunk.rs")["large_file"])
         self.assertTrue(pick("crates/base/src/native_replacement.rs")["large_file"])
         self.assertFalse(pick("src/links.rs")["large_file"])
-        leg = {"os": "windows-latest", "part": "large-file"}
-        self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
-        self.assertIn(leg, select(None, lambda name: "", True)["library"])
-        self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["library"])
+        for part in ("large-file", "large-file-rclone"):
+            leg = {"os": "windows-latest", "part": part}
+            self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
+            self.assertIn(leg, select(None, lambda name: "", True)["library"])
+            self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["library"])
 
     def test_code_keeps_its_jobs_when_it_moves_to_another_crate(self):
         self.assertTrue(pick("crates/pack/src/large_file_chunk_local.rs")["large_file"])
