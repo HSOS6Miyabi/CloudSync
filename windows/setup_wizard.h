@@ -400,10 +400,32 @@ struct Values{
     Mode driver_mode=Mode::Server;
     std::optional<processor_family_ui::Family> processor_family=processor_family_ui::Family::CloudSync;
     bool cloudsync_encrypt=false,restic_initialize=false,cloudsync_existing=false;
+    bool policy_sync_enabled=false;
+    std::wstring policy_sync_meta_path;
     std::wstring server_url,token;
     std::wstring storage_config,restic_password,restic_label,restic_confirm,cloudsync_password,cloudsync_confirm;
     std::wstring local_folder,state_folder;
 };
+inline std::wstring normalize_remote_policy_path(std::wstring_view raw){
+    auto path=trim_copy(std::wstring(raw));
+    for(auto& c:path)if(c==L'\\')c=L'/';
+    return path;
+}
+inline std::wstring policy_sync_meta_path_problem(std::wstring_view raw){
+    auto norm=normalize_remote_policy_path(raw);
+    if(norm.empty())return L"Enter a relative remote path for the workspace policy meta file (for example personal/_cloudsync-workspace_.txt).";
+    if(norm.front()==L'/'||norm.back()==L'/')return L"The remote policy meta path must be relative, without a leading or trailing slash.";
+    if(norm.find(L':')!=std::wstring::npos)return L"The remote policy meta path must not contain drive letters or colons.";
+    size_t start=0;
+    while(start<=norm.size()){
+        auto slash=norm.find(L'/',start);
+        auto seg=norm.substr(start,slash==std::wstring::npos?std::wstring::npos:slash-start);
+        if(seg.empty()||seg==L"."||seg==L"..")return L"The remote policy meta path contains an invalid segment.";
+        if(slash==std::wstring::npos)break;
+        start=slash+1;
+    }
+    return {};
+}
 inline std::wstring configure_problem(Values const& values){
     switch(values.mode){
         case Mode::Server:{
@@ -490,12 +512,16 @@ inline std::wstring validation_problem(Step step,Values const& values){
             }else if(values.cloudsync_encrypt&&!values.cloudsync_existing&&!processor_family_ui::password_matches(values.cloudsync_password,values.cloudsync_confirm,true))return L"Enter and confirm the CloudSync encryption password.";
             return {};
         case Step::Folder:return folder_problem(values);
-        case Step::Safety:return {};
+        case Step::Safety:
+            if(values.processor_family==processor_family_ui::Family::CloudSync&&values.policy_sync_enabled)
+                return policy_sync_meta_path_problem(values.policy_sync_meta_path);
+            return {};
         case Step::Review:{
             auto family=validation_problem(Step::Family,values);if(!family.empty())return family;
             auto configured=configure_problem(values);if(!configured.empty())return configured;
             auto encryption=validation_problem(Step::Encryption,values);if(!encryption.empty())return encryption;
-            return folder_problem(values);
+            auto folder=folder_problem(values);if(!folder.empty())return folder;
+            return validation_problem(Step::Safety,values);
         }
         default:return {};
     }
@@ -641,6 +667,8 @@ struct Initial{
     ::connection_security_ui::Settings server_security;
     bool remember_token=false,cloud_on=false,direct_delete=false,direct_initialize=false;
     bool native_cloud=false,wps_conflict_keep_both=true,wps_delete=false,wps_cloud_on=false;
+    bool policy_sync_enabled=false;
+    std::wstring policy_sync_meta_path;
     bool preselect_explicit_fresh_wps=false;
     std::wstring profile_id;
 };
@@ -650,6 +678,8 @@ struct Final{
     int runtime_mode_index=0;
     processor_family_ui::Family processor_family=processor_family_ui::Family::CloudSync;
     bool cloudsync_encrypt=false,cloudsync_existing=false,restic_initialize=false;
+    bool policy_sync_enabled=false;
+    std::wstring policy_sync_meta_path;
     std::wstring cloudsync_password;
     std::optional<int> restic_compression_level;
     // New-repository format intent, absent when unlocking an existing repo.
@@ -894,6 +924,7 @@ public:
         if(automatic_state_)state_folder_=recommended_index_directory();
         remember_token_=initial.remember_token||(initial.token.empty()&&initial.restic_password.empty());
         conflict_keep_both_=true;delete_propagation_=false;on_demand_=false;mount_after_=false;mount_requested_=false;
+        policy_sync_enabled_=initial.policy_sync_enabled;policy_sync_meta_path_=initial.policy_sync_meta_path;
         direct_choice_=DirectStartChoice::Unchosen;direct_choice_config_.clear();direct_choice_root_.clear();direct_choice_state_.clear();
         testing_=false;connecting_=false;stopping_connection_=false;connected_=false;test_passed_=false;first_sync_identity_hold_=false;
         cancel_active_test_handle();
@@ -1297,6 +1328,7 @@ private:
         for(auto& button:modeButtons_)button=nullptr;for(auto& card:modeCards_)card=nullptr;for(auto& icon:modeIcons_)icon=nullptr;
         oneDriveBtn_=nullptr;googleDriveBtn_=nullptr;oneDriveCard_=nullptr;googleDriveCard_=nullptr;oneDriveIcon_=nullptr;googleDriveIcon_=nullptr;
         conflictKeepBtn_=nullptr;conflictLatestBtn_=nullptr;deleteToggle_=nullptr;onDemandToggle_=nullptr;mountToggle_=nullptr;rememberToggle_=nullptr;
+        policySyncToggle_=nullptr;policySyncPathBox_=nullptr;
         directExistingBtn_=nullptr;directInitializeBtn_=nullptr;
         serverUrlBox_=nullptr;tokenBox_=nullptr;rootBox_=nullptr;stateBox_=nullptr;storagePathBox_=nullptr;resticPasswordBox_=nullptr;resticLabelBox_=nullptr;
         serverSecurityCard_.reset();
@@ -1420,6 +1452,7 @@ private:
     Values values() const{
         Values v;v.mode_chosen=mode_chosen_;v.mode=mode_;v.driver_mode=driver_mode_;v.processor_family=family_;
         v.cloudsync_encrypt=cloudsync_encrypt_;v.cloudsync_existing=cloudsync_existing_;v.restic_initialize=restic_initialize_;
+        v.policy_sync_enabled=policy_sync_enabled_;v.policy_sync_meta_path=policy_sync_meta_path_;
         v.restic_confirm=restic_confirm_;v.cloudsync_password=cloudsync_password_;v.cloudsync_confirm=cloudsync_confirm_;
         v.server_url=server_url_;v.token=token_;
         v.storage_config=storage_config_;v.restic_password=restic_password_;v.restic_label=restic_label_;
@@ -1543,7 +1576,10 @@ private:
         if(mode_==Mode::Direct&&deleteToggle_&&direct_deletion_ui::can_request(cached_direct_backend()))delete_propagation_=deleteToggle_.IsOn();
         if((mode_==Mode::Server||mode_==Mode::Wps)&&onDemandToggle_)on_demand_=onDemandToggle_.IsOn()&&on_demand_available();
         if(mode_==Mode::Restic)on_demand_=true;
-        if(mountToggle_)mount_after_=mountToggle_.IsOn();invalidate_direct_choice_if_binding_changed();
+        if(mountToggle_)mount_after_=mountToggle_.IsOn();
+        if(policySyncToggle_)policy_sync_enabled_=policySyncToggle_.IsOn();
+        if(policySyncPathBox_)policy_sync_meta_path_=trim_copy(std::wstring(policySyncPathBox_.Text()));
+        invalidate_direct_choice_if_binding_changed();
     }
     // Scope edits clear the previous explicit initialization decision.
     void on_edit(){
@@ -3000,6 +3036,41 @@ private:
         mountCard.Children().Append(subdued(L"Uses WinFsp to show the synced storage as a network drive (for example R:) in File Explorer. You can also mount later from Help & settings.",13));
         body_.Children().Append(make_section_card(mountCard));
 
+        if(family_==processor_family_ui::Family::CloudSync){
+            auto policyCard=StackPanel();policyCard.Spacing(8);
+            policyCard.Children().Append(text(ui::chinese()?L"工作区配置同步（可选）":L"Workspace config sync (optional)",15,true));
+            policySyncToggle_=make_toggle(ui::chinese()?L"同步工作区级配置到云端元文件":L"Sync workspace-level settings to a remote meta file",policy_sync_enabled_);
+            Automation::AutomationProperties::SetAutomationId(policySyncToggle_,hstring(L"WizardPolicySync"));
+            policyCard.Children().Append(policySyncToggle_);
+            policySyncPathBox_=TextBox();
+            policySyncPathBox_.PlaceholderText(hstring(ui::chinese()?L"例如：个人空间/_cloudsync-workspace_.txt":L"Example: personal/_cloudsync-workspace_.txt"));
+            policySyncPathBox_.Text(hstring(policy_sync_meta_path_));
+            policySyncPathBox_.IsEnabled(policy_sync_enabled_);
+            policySyncPathBox_.Visibility(policy_sync_enabled_?Visibility::Visible:Visibility::Collapsed);
+            Automation::AutomationProperties::SetAutomationId(policySyncPathBox_,hstring(L"WizardPolicySyncPath"));
+            policySyncPathBox_.TextChanged([weak=weak_from_this(),rendered](auto&&,auto&&){
+                auto self=weak.lock();
+                if(!self||!self->active_||self->render_generation_!=rendered||!self->policySyncPathBox_)return;
+                self->policy_sync_meta_path_=trim_copy(std::wstring(self->policySyncPathBox_.Text()));
+                self->on_edit();
+            });
+            policySyncToggle_.Toggled([weak=weak_from_this(),rendered](auto&&,auto&&){
+                auto self=weak.lock();
+                if(!self||!self->active_||self->render_generation_!=rendered||!self->policySyncToggle_)return;
+                self->policy_sync_enabled_=self->policySyncToggle_.IsOn();
+                if(self->policySyncPathBox_){
+                    self->policySyncPathBox_.IsEnabled(self->policy_sync_enabled_);
+                    self->policySyncPathBox_.Visibility(self->policy_sync_enabled_?Visibility::Visible:Visibility::Collapsed);
+                }
+                self->on_edit();
+            });
+            policyCard.Children().Append(policySyncPathBox_);
+            policyCard.Children().Append(subdued(ui::chinese()?
+                L"单文件加密、压缩、分块和默认 .clsy 会自动感知；目录递归规则按需存入 _cloudsync-policy_.txt。开启此项可指定任意可写远端路径同步全局配置（避开只读/虚拟同步根），密钥、密码与凭据绝不会上传。":
+                L"Per-file encryption, compression, chunking, and default .clsy are auto-detected; directory rules use _cloudsync-policy_.txt on demand. Enable this to specify any writable remote path for global settings (avoiding read-only/virtual roots). Secrets and credentials are never uploaded.",13));
+            body_.Children().Append(make_section_card(policyCard));
+        }
+
         update_safety_notes();
         append_error(body_);append_status(body_);
     }
@@ -3103,6 +3174,11 @@ private:
         else reviewDeletionValue_=add_review_row(rows,L"Deletions",ui::tr(deletion_effect(mode_,effectiveDelete)),false,deletionAccent);
         add_review_row(rows,L"Files On-Demand",ui::tr(on_demand_effect(mode_,on_demand_available(),mode_==Mode::Restic?true:on_demand_)));
         add_review_row(rows,L"After connecting",ui::tr(mount_after_?L"Mount as a network drive after connecting":L"Do not mount automatically"));
+        if(family_==processor_family_ui::Family::CloudSync){
+            auto policyLabel=ui::chinese()?L"工作区配置同步":L"Workspace config sync";
+            auto policyValue=policy_sync_enabled_?normalize_remote_policy_path(policy_sync_meta_path_):std::wstring(ui::chinese()?L"关闭":L"Off");
+            add_review_row(rows,policyLabel,policyValue,false);
+        }
         body_.Children().Append(make_section_card(rows,{16,12,16,12}));
         reviewBlock_=text(hstring(review_text_),12);reviewBlock_.Visibility(Visibility::Collapsed);body_.Children().Append(reviewBlock_);
         if(risky&&!unavailableDirect&&!deletionUnknown&&!preserveMixed){
@@ -3360,6 +3436,8 @@ private:
         final.remember_token=remember_token_;final.conflict_keep_both=conflict_keep_both_;final.delete_propagation=delete_propagation_;
         final.direct_initialize=mode_==Mode::Direct&&direct_start_choice()==DirectStartChoice::InitializeEmpty;
         final.on_demand=mode_==Mode::Restic?true:on_demand_;final.mount_after=mount_after_;
+        final.policy_sync_enabled=family_==processor_family_ui::Family::CloudSync&&policy_sync_enabled_;
+        final.policy_sync_meta_path=final.policy_sync_enabled?normalize_remote_policy_path(policy_sync_meta_path_):std::wstring{};
         error_.clear();status_=ui::tr(L"Connecting and completing the first synchronization…");status_kind_=0;test_message_.clear();test_status_kind_=0;
         if(mode_==Mode::Wps){std::wstring applyError;if(wps_storage_options_error(applyError)==L"apply-failed"){status_.clear();error_=ui::tr(L"The selected storage options could not be applied: ")+capped_text(applyError,400);render();return;}}
         connecting_=true;stopping_connection_=false;first_sync_identity_hold_=false;render();if(root_)root_.UpdateLayout();trace("wizard: connecting rendered");
@@ -3515,6 +3593,8 @@ private:
     CloudDriveAppChoice cloud_app_choice_=CloudDriveAppChoice::CustomApp;
     std::vector<Border> themedCards_;
     ToggleSwitch deleteToggle_{nullptr},onDemandToggle_{nullptr},mountToggle_{nullptr},rememberToggle_{nullptr};
+    ToggleSwitch policySyncToggle_{nullptr};
+    TextBox policySyncPathBox_{nullptr};
     TextBox serverUrlBox_{nullptr},rootBox_{nullptr},stateBox_{nullptr},storagePathBox_{nullptr},resticLabelBox_{nullptr};
     PasswordBox tokenBox_{nullptr},resticPasswordBox_{nullptr};
     std::unique_ptr<connection_security_card_ui::Card> serverSecurityCard_;
@@ -3537,6 +3617,8 @@ private:
     bool active_=false,browsing_=false,mode_chosen_=false,testing_=false,connecting_=false,stopping_connection_=false,connected_=false,test_passed_=false,first_sync_identity_hold_=false;
     bool automatic_state_=true,updating_state_=false,compact_viewport_=false,review_deletion_risky_=false;
     bool remember_token_=true,conflict_keep_both_=true,delete_propagation_=false,on_demand_=false,mount_after_=false,mount_requested_=false;
+    bool policy_sync_enabled_=false;
+    std::wstring policy_sync_meta_path_;
     int status_kind_=0,test_status_kind_=0;
     bool fresh_wps_focus_diagnosed_=false;
     size_t render_generation_=0,test_generation_=0;

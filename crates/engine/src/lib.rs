@@ -43,6 +43,7 @@ pub mod storage;
 #[doc(hidden)] pub mod usage_report;
 #[doc(hidden)] pub mod workspace_policy_binding;
 #[doc(hidden)] pub mod workspace_policy_state;
+pub mod hybrid_policy_index;
 pub mod workspaces;
 #[doc(hidden)] pub mod wps_contract;
 #[doc(hidden)] pub mod wps_index_path;

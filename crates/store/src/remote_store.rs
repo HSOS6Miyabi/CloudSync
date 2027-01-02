@@ -112,11 +112,11 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
     let mapping=sftp_path_mapping::LexicalMapping::from_options(&config.backend,&config.options,&config.credentials)?;
     initialize_tls();
     let mut options:HashMap<String,String>=config.options.iter()
-        .filter(|(k,_)|!k.starts_with("transform_")&&!cloudsync_transfer_io::connection_security::CONNECTION_SECURITY_OPTION_KEYS.contains(&k.as_str()))
+        .filter(|(k,_)|!k.starts_with("transform_")&&!k.starts_with("policy_sync_")&&!cloudsync_transfer_io::connection_security::CONNECTION_SECURITY_OPTION_KEYS.contains(&k.as_str()))
         .map(|(k,v)|(k.clone(),v.clone()))
         .collect();
     for (k,v) in &config.credentials{
-        if k.starts_with("transform_"){continue;}
+        if k.starts_with("transform_")||k.starts_with("policy_sync_"){continue;}
         options.insert(k.clone(),std::env::var(v).with_context(||format!("missing credential environment variable {v}"))?);
     }
     let multipart=if config.backend=="s3"{

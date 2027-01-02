@@ -176,7 +176,27 @@ fn deserialize_native_compression<'de,D:serde::Deserializer<'de>>(d:D)->std::res
 // No installed SFTP provider issues a trusted server-enforced confinement
 // witness for ordinary Direct sync. Protocol metadata alone is insufficient.
 pub const DIRECT_SFTP_CONFINEMENT_HOLD:&str="SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: remote endpoint cannot prove safe path confinement for Direct sync; no data transfer or state change";
+pub const POLICY_SYNC_ENABLED_OPTION:&str="policy_sync_enabled";
+pub const POLICY_SYNC_META_PATH_OPTION:&str="policy_sync_meta_path";
 impl Config{
+    /// Optional workspace-level remote policy meta file configuration (CloudSync only).
+    /// Returns `Ok(Some(normalized_relative_path))` when enabled and valid, `Ok(None)` when off.
+    pub fn workspace_policy_sync_config(&self)->Result<Option<String>>{
+        ensure!(!self.credentials.contains_key(POLICY_SYNC_ENABLED_OPTION)
+            &&!self.credentials.contains_key(POLICY_SYNC_META_PATH_OPTION),
+            "policy sync choices belong to non-secret storage options");
+        let enabled=self.options.get(POLICY_SYNC_ENABLED_OPTION)
+            .is_some_and(|v|{
+                let s=v.trim();
+                s.eq_ignore_ascii_case("true")||s=="1"
+            });
+        if !enabled{return Ok(None)}
+        ensure!(self.processor_family!=crate::processor_family::ProcessorFamily::Restic,
+            "Restic family cannot enable CloudSync workspace policy sync");
+        let raw_path=self.options.get(POLICY_SYNC_META_PATH_OPTION)
+            .context("workspace policy sync requires policy_sync_meta_path")?;
+        Ok(Some(crate::hybrid_policy_sync::validate_remote_meta_path(raw_path)?))
+    }
     /// Unified connection security policy, independent of driver or processor.
     pub fn connection_security(&self)->Result<ConnectionSecurity>{
         ensure!(!CONNECTION_SECURITY_OPTION_KEYS.iter().any(|key|self.credentials.contains_key(*key)),
@@ -201,6 +221,7 @@ impl Config{
             ensure!(self.restic_repository_format.is_none(),"CloudSync family cannot contain Restic repository format");
             ensure!(self.restic_native_compression.is_none(),"CloudSync family cannot contain Restic native compression");
         }
+        self.workspace_policy_sync_config()?;
         Ok(())
     }
     pub fn require_processor_family(&self,expected:crate::processor_family::ProcessorFamily)->Result<()>{
@@ -369,8 +390,8 @@ impl Config{
         identity.restic_native_compression=None;
         identity.restic_repository_format=None;
         identity.cloudsync_checksum_compatibility_seed=None;
-        identity.options.retain(|k,_|!k.starts_with("transform_"));
-        identity.credentials.retain(|k,_|!k.starts_with("transform_"));
+        identity.options.retain(|k,_|!k.starts_with("transform_")&&!k.starts_with("policy_sync_"));
+        identity.credentials.retain(|k,_|!k.starts_with("transform_")&&!k.starts_with("policy_sync_"));
         for key in ["multipart_part_mib","multipart_concurrency"]{
             if identity.backend=="s3"{identity.options.remove(key);}
         }
@@ -426,3 +447,54 @@ impl std::fmt::Display for SftpHostIdentityError{
     }
 }
 impl std::error::Error for SftpHostIdentityError{}
+
+#[cfg(test)]
+mod policy_sync_config_tests {
+    use super::*;
+
+    fn sample_cfg(family: &str) -> Config {
+        let mut val = serde_json::json!({
+            "backend": "local",
+            "processor_family": family,
+            "options": {},
+            "credentials": {}
+        });
+        if family == "restic" {
+            val["restic_repository_format"] = serde_json::json!("restic_sha256");
+        }
+        serde_json::from_value(val).unwrap()
+    }
+
+    #[test]
+    fn validates_optional_workspace_policy_sync_options() {
+        let mut cfg = sample_cfg("cloudsync");
+        assert_eq!(cfg.workspace_policy_sync_config().unwrap(), None);
+
+        cfg.options.insert(POLICY_SYNC_ENABLED_OPTION.into(), "true".into());
+        assert!(cfg.workspace_policy_sync_config().is_err());
+
+        cfg.options.insert(POLICY_SYNC_META_PATH_OPTION.into(), "personal\\_cloudsync-workspace_.txt".into());
+        assert_eq!(
+            cfg.workspace_policy_sync_config().unwrap(),
+            Some("personal/_cloudsync-workspace_.txt".into())
+        );
+
+        let before = cfg.fingerprint().unwrap();
+        cfg.options.insert(POLICY_SYNC_META_PATH_OPTION.into(), "other/_cloudsync-workspace_.txt".into());
+        assert_eq!(cfg.fingerprint().unwrap(), before);
+
+        cfg.options.insert(POLICY_SYNC_META_PATH_OPTION.into(), "../escape.txt".into());
+        assert!(cfg.validate_processor_family().is_err());
+
+        // Never allowed in credentials map
+        let mut cred_cfg = sample_cfg("cloudsync");
+        cred_cfg.credentials.insert(POLICY_SYNC_ENABLED_OPTION.into(), "ENV".into());
+        assert!(cred_cfg.workspace_policy_sync_config().is_err());
+
+        // Rejected for Restic family
+        let mut restic = sample_cfg("restic");
+        restic.options.insert(POLICY_SYNC_ENABLED_OPTION.into(), "true".into());
+        restic.options.insert(POLICY_SYNC_META_PATH_OPTION.into(), "_cloudsync-workspace_.txt".into());
+        assert!(restic.validate_processor_family().is_err());
+    }
+}

@@ -10796,6 +10796,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         value.root=std::wstring(root.Text());value.state=std::wstring(state.Text());
         value.remember_token=remember.IsOn();value.cloud_on=cloud.IsOn();value.direct_delete=deleteRemote.IsOn();value.direct_initialize=initializeDirect.IsOn();
         value.native_cloud=nativeCloudPreference;
+        value.policy_sync_enabled=load_setting(L"PolicySyncEnabled")==L"1";
+        value.policy_sync_meta_path=load_setting(L"PolicySyncMetaPath");
         try{
             auto json=read_storage_json(fs::path(value.storage_config));
             if(std::wstring(json.GetNamedString(L"backend"))==L"wps"){
@@ -11060,6 +11062,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     json.Insert(L"restic_repository_format",StorageValue::CreateStringValue(L"restic_sha256"));
                     compatibilitySeed=true;save=true;
                 }
+                if(final.processor_family==processor_family_ui::Family::CloudSync){
+                    auto options=storage_map(json,L"options");
+                    bool changed=false;
+                    std::wstring nextEnabled=final.policy_sync_enabled?L"true":L"false";
+                    if(final.policy_sync_enabled){
+                        options[L"policy_sync_enabled"]=nextEnabled;
+                        options[L"policy_sync_meta_path"]=final.policy_sync_meta_path;
+                        changed=true;
+                    }else if(options.erase(L"policy_sync_enabled")>0||options.erase(L"policy_sync_meta_path")>0){
+                        changed=true;
+                    }
+                    if(changed){json.Insert(L"options",storage_object(options));save=true;}
+                }
                 if(final.processor_family==processor_family_ui::Family::CloudSync&&!final.cloudsync_existing){
                     if(final.cloudsync_encrypt){
                         if(final.cloudsync_password.empty())throw std::runtime_error("Content encryption password is required");
@@ -11086,6 +11101,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
             }else if(final.cloudsync_encrypt)throw std::runtime_error("This server connection does not expose content encryption configuration");
             processorFamily=final.processor_family;
+            save_setting(L"PolicySyncEnabled",final.policy_sync_enabled?L"1":L"0");
+            save_setting(L"PolicySyncMetaPath",final.policy_sync_enabled?final.policy_sync_meta_path:L"");
             std::wstring trackedDirectId;
             if(final.runtime_mode_index==1){
                 if(direct_setup_has_matching_completion_proof())

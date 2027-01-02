@@ -36,6 +36,7 @@ pub mod allow_roots;
 pub mod processor_policy;
 pub mod processor_family;
 pub mod extension_rules;
+pub mod hybrid_policy_sync;
 pub mod links;
 #[doc(hidden)] pub mod storage_transforms;
 #[doc(hidden)] pub mod content_key_check;
