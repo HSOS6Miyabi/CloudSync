@@ -145,6 +145,21 @@ impl WorkspaceTransforms {
         Ok(eff.active())
     }
 
+    /// Metadata-only stable write recipe for retained acknowledged sources.
+    /// Never serializes a password or transforms payload data. A selected
+    /// encryption key uses the existing canonical key fingerprint, and the
+    /// actual per-path encoder contributes its resolved compression level.
+    #[doc(hidden)]
+    pub fn held_source_recipe_stamp(&self,relative_path:&str)->Result<String>{
+        let codec=self.codec_tag_for_path(relative_path)?;
+        let encoder=self.policy.transform_for_path(relative_path)?;
+        let level=if codec.contains("zstd")||codec.contains("gzip"){
+            encoder.context("active compression encoder absent")?.config().gzip_level
+        }else{0};
+        let key=if codec.contains("crypt"){Some(self.crypt_key_fingerprint().context("active encryption key fingerprint absent")?)}else{None};
+        Ok(blake3::hash(&serde_json::to_vec(&("cloudsync-held-source-recipe-v1",codec,level,key))?).to_hex().to_string())
+    }
+
     /// Encode `src` into a temporary file inside `work` according to the current
     /// policy for `relative_path`. Skips compression for blacklisted extensions,
     /// high-entropy content, and incompressible streams (<5% savings) while

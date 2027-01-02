@@ -55,6 +55,12 @@ impl RawJournal{
    tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN retained_mount_source INTEGER NOT NULL DEFAULT 0 CHECK(retained_mount_source IN(0,1));
      CREATE INDEX local_ingress_mount_pending_target ON local_ingress_intent(scope,target_guard) WHERE retained_mount_source=1 AND phase NOT IN(4,5);")?;Ok(())
   })?;
+  // Immutable per-operation logical mapping and effective recipe witness.
+  // A crash before this binding never permits guessing policy on resume.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_mount_policy",1,|tx|{
+   tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_logical TEXT;
+     ALTER TABLE local_ingress_intent ADD COLUMN mount_recipe TEXT;")?;Ok(())
+  })?;
   let journal=Arc::new(Self{conn:Mutex::new(conn),scope:scope.into(),root,root_id});
   journal.recover()?;Ok(journal)
  }
@@ -179,6 +185,30 @@ impl RawJournal{
   self.cas("UPDATE local_ingress_intent SET successor=NULL WHERE op=?1 AND scope=?2 AND native=?3 AND len=?4 AND b3=?5 AND phase=2 AND retained_mount_source=1 AND successor=?6 AND EXISTS(SELECT 1 FROM local_ingress_intent s WHERE s.op=?6 AND s.scope=local_ingress_intent.scope AND s.root_id=local_ingress_intent.root_id AND s.parent_id=local_ingress_intent.parent_id AND s.target=local_ingress_intent.target AND s.phase=5)",params![op,self.scope,native,len,b3,abandoned])
  }
 
+
+ /// Bind actual caller-resolved logical name and effective nonsecret recipe
+ /// digest immediately after the positive native create, before any write
+ /// can be acknowledged to the mounted application.
+ pub(crate) fn bind_mounted_recipe(&self,target:&str,op:&str,logical:&str,recipe:&str)->Result<()>{
+  ensure!(!logical.is_empty()&&crate::model::valid_hash(recipe),"mounted recipe/logical binding invalid");
+  self.cas("UPDATE local_ingress_intent SET mount_logical=?4,mount_recipe=?5 WHERE op=?1 AND scope=?2 AND target=?3 AND retained_mount_source=1 AND phase=1 AND native IS NOT NULL AND mount_logical IS NULL AND mount_recipe IS NULL AND successor IS NULL",params![op,self.scope,target,logical,recipe])
+ }
+ pub(crate) fn require_mounted_recipe(&self,target:&str,op:&str,logical:&str,recipe:&str)->Result<()>{
+  ensure!(!logical.is_empty()&&crate::model::valid_hash(recipe),"mounted recipe/logical binding invalid");
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let matched:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE op=?1 AND scope=?2 AND target=?3 AND retained_mount_source=1 AND mount_logical=?4 AND mount_recipe=?5)",params![op,self.scope,target,logical,recipe],|r|r.get(0))?;
+  ensure!(matched,"mounted logical mapping or effective recipe changed; exact retained source held");Ok(())
+ }
+ /// Bounded existing recovery index, no enumeration of user directories or
+ /// arbitrary staging filenames. Unknown recipe rows remain visible as HOLD.
+ pub(crate) fn mounted_pending_names(&self,limit:usize)->Result<Vec<(String,String,Option<String>)>>{
+  ensure!((1..=256).contains(&limit),"mounted pending limit invalid");
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let mut q=c.prepare("SELECT op,target,mount_logical FROM local_ingress_intent WHERE scope=?1 AND retained_mount_source=1 AND phase NOT IN(4,5) LIMIT ?2")?;
+  let mut rows=q.query(params![self.scope,(limit+1)as u64])?;let mut out=Vec::new();
+  while let Some(r)=rows.next()?{ensure!(out.len()<limit,"too many retained mounted sources; explicit recovery required");out.push((r.get(0)?,r.get(1)?,r.get(2)?));}
+  Ok(out)
+ }
 
  /// An exact logical target can have at most one retained unpublished
  /// mounted source. This indexed lookup conveys an opaque operation ID,
@@ -338,6 +368,14 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
   assert!(j.arm_cleanup_known_unpublished(&op,&native,false).is_err());drop(f);drop(j);
   let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,CREATED);assert_eq!(std::fs::read(root.join("mounted-stage"))?,b"headtail");
   assert_eq!(j.pending_mounted_op("target")?,Some(op.clone()));assert_eq!(j.mounted_source_status("target",&op)?,MountedSourceStatus::Writable);
+  let recipe=blake3::hash(b"fixture actual path codec").to_hex().to_string();
+  assert!(j.require_mounted_recipe("target",&op,"logical",&recipe).is_err());
+  j.bind_mounted_recipe("target",&op,"logical",&recipe)?;
+  assert!(j.bind_mounted_recipe("target",&op,"logical",&recipe).is_err());
+  j.require_mounted_recipe("target",&op,"logical",&recipe)?;
+  assert!(j.require_mounted_recipe("target",&op,"other",&recipe).is_err());
+  assert!(j.require_mounted_recipe("target",&op,"logical",&blake3::hash(b"different").to_hex().to_string()).is_err());
+  assert_eq!(j.mounted_pending_names(10)?,vec![(op.clone(),"target".into(),Some("logical".into()))]);
   assert!(j.pending_mounted_op("TARGET").is_err());assert!(j.mounted_source_status("foreign",&op).is_err());
   assert!(j.reserve(&root,"target","foreign",&parent).is_err());
   let h=blake3::hash(b"headtail").to_hex().to_string();j.seal(&op,&native,8,&h)?;
