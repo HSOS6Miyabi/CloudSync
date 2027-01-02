@@ -989,6 +989,36 @@ pub(crate) fn call_policy(observation:&OwnerControlObservation,command:PolicyEdi
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn readonly_owner_commands_never_request_writer_cache_refresh(){
+  let origin=cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed;
+  let token="a".repeat(64);
+  let purpose=QualificationPurpose::HistoryMoveAndArchive{max_versions:5};
+  let change=ManagementPolicyChange::ConfigureInactiveHistoryRetention{max_versions:Some(7)};
+  let variants=[
+   (PolicyEditWire::History{request:HistoryEditWire::Observe},false),
+   (PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id:None,cursor:None,limit:32}},false),
+   (PolicyEditWire::History{request:HistoryEditWire::PreviewVersion{logical_id:token.clone(),version_token:token.clone()}},false),
+   (PolicyEditWire::History{request:HistoryEditWire::PreviewPurge},false),
+   (PolicyEditWire::History{request:HistoryEditWire::Purge{preview_token:token.clone(),confirm_irreversible:true}},true),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::Observe},false),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::List{origin,cursor:None,limit:32}},false),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::ListMembers{origin,group_token:token.clone(),cursor:None,limit:32}},false),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::PreviewGroup{origin,group_token:token.clone()}},false),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::PreviewRestore{origin,group_token:token.clone(),alternate_relative:None}},false),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{origin,group_token:token.clone()}},false),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::PreviewEmpty{origin}},false),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::Restore{origin,group_token:token.clone(),alternate_relative:None,preview_token:token.clone(),restore_preflight:token.clone()}},true),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::PermanentDelete{origin,group_token:token.clone(),preview_token:token.clone(),confirm_irreversible:true}},true),
+   (PolicyEditWire::Recycle{request:RecycleEditWire::Empty{origin,preview_token:token.clone(),confirm_irreversible:true}},true),
+   (PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose}},false),
+   (PolicyEditWire::Qualification{request:QualificationEditWire::Confirm{purpose,preview_token:token.clone(),confirm_synthetic_probe:true}},true),
+   (PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Preview{change,probe_proof:None}},false),
+   (PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Confirm{change,probe_proof:None,preview_token:token,confirm_policy_change:true,confirm_native_warning:false}},true),
+   (PolicyEditWire::InitializeOwnerPolicy,true),
+  ];
+  for (wire,mutation) in variants{assert_eq!(wire.may_change_durable_management_state(),mutation)}
+ }
  /// Shared policy/token semantics only: these synthetic receipts are not
  /// Google Drive qualification. The real provider loopback negative separately
  /// proves actual advertised-only native capability cannot dispatch.
