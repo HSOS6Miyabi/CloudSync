@@ -302,7 +302,25 @@ try {
     # App-local Visual C++ runtime; no machine-wide CRT installation required.
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     $component = if ($Architecture -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
-    $vs = & $vswhere -latest -products '*' -requires $component -property installationPath
+    $vs = $null
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $vs = & $vswhere -latest -products '*' -requires $component -property installationPath
+        if ($LASTEXITCODE -ne 0) { $vs = $null }
+    }
+    if (-not $vs) {
+        # Fallback for hosts where vswhere.exe crashes or omits newer VS (e.g. VS 18 Enterprise).
+        foreach ($vsRoot in @((Join-Path $env:ProgramFiles 'Microsoft Visual Studio'), (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio'))) {
+            if (-not (Test-Path -LiteralPath $vsRoot -PathType Container)) { continue }
+            $vs = Get-ChildItem -LiteralPath $vsRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^\d+$' } |
+                Sort-Object { [int]$_.Name } -Descending |
+                ForEach-Object {
+                    Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue |
+                        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'VC/Redist/MSVC') -PathType Container }
+                } | Select-Object -First 1 -ExpandProperty FullName
+            if ($vs) { break }
+        }
+    }
     if (-not $vs) { throw 'Visual Studio C++ toolchain not found' }
     $crt = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory |
         Where-Object { $_.Name -match '^\d+\.\d+\.\d+' } |
