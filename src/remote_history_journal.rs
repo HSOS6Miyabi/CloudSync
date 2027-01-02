@@ -12,6 +12,7 @@ pub(crate) use group::{ArmedHistoryGroupMember,ArmedHistoryReactivationMember,Ar
 #[path="remote_trash_authority.rs"] mod trash;
 #[path="remote_history_flow.rs"] pub(crate) mod flow;
 #[path="remote_history_new_publication.rs"] pub(crate) mod new_publication;
+#[path="remote_history_restore_projection.rs"] pub(crate) mod restore_projection;
 #[path="remote_recycle_flow.rs"] pub(crate) mod recycle_flow;
 #[path="remote_management_namespace.rs"] pub(crate) mod namespace;
 pub(crate) use trash::{TrashRootProof,FreshTrashRootReservation,TrashDirectoryReservation,OwnedTrashAuthority,OwnedTrashRoute,RecentHistoryAuthority};
@@ -102,6 +103,7 @@ pub(crate) fn require_history_policy_transition_settled(conn:&Connection,scope:[
  ensure!(scope!=[0;32]&&owner!=[0;32],"history transition scope missing");
  require_probe_ledger_settled(conn,scope,owner)?;
  new_publication::require_new_publication_settled(conn,scope,owner)?;
+ restore_projection::require_settled(conn,scope,owner)?;
  let scope=hex(scope);let owner=hex(owner);
  let module=|name:&str|->Result<Option<i64>>{Ok(conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[name],|r|r.get(0)).optional()?)};
  let table=|name:&str|->Result<bool>{Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[name],|r|r.get(0))?)};
@@ -288,6 +290,7 @@ impl HistoryJournal{
     CREATE UNIQUE INDEX remote_history_directory_id ON remote_history_directory(scope,directory_id) WHERE phase=2;")?;Ok(())})?;
   crate::remote_history_logical_identity::ensure_schema(&mut conn)?;
   group::ensure_group_schema(&mut conn)?;
+  restore_projection::ensure_schema(&mut conn)?;
   trash::ensure_trash_schema(&mut conn)?;
   flow::ensure_workflow_schema(&mut conn)?;
   cloudsync_workspace_state::ensure_schema(&mut conn,"remote_history_logical_index",1,|tx|{tx.execute_batch("CREATE INDEX remote_history_logical_order ON remote_history_archive(scope,logical_guard,unix_ms);")?;Ok(())})?;
