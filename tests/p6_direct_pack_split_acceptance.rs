@@ -388,6 +388,559 @@ fn p6_direct_webdav_local_and_ftp_matrix_and_zero_raw_fallback() -> Result<()> {
     Ok(())
 }
 
+/// Minimal owned in-process RFC 959 / RFC 3659 loopback FTP server for P6
+/// non-S3 matrix qualification (no external daemon, no real credentials).
+struct LiveLoopbackFtpGuard {
+    storage_dir: PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    commands_seen: Arc<std::sync::atomic::AtomicUsize>,
+    port: u16,
+}
+
+impl LiveLoopbackFtpGuard {
+    fn start(work: &Path) -> Result<(Self, Config)> {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let storage_dir = work.join("ftp-server-root");
+        fs::create_dir_all(&storage_dir)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let commands_seen = Arc::new(AtomicUsize::new(0));
+
+        let user_expected = "p6-synthetic-ftp-user".to_owned();
+        let pass_expected = "p6-synthetic-ftp-pass".to_owned();
+        std::env::set_var("CS_P6_FTP_USER", &user_expected);
+        std::env::set_var("CS_P6_FTP_PASS", &pass_expected);
+
+        let root_bg = storage_dir.clone();
+        let stop_bg = stop.clone();
+        let cmds_bg = commands_seen.clone();
+        std::thread::spawn(move || {
+            fn resolve_ftp_path(root: &Path, cwd: &str, arg: &str) -> Option<PathBuf> {
+                let raw = if arg.starts_with('/') {
+                    arg.to_owned()
+                } else if cwd == "/" || cwd.is_empty() {
+                    format!("/{arg}")
+                } else {
+                    format!("{}/{}", cwd.trim_end_matches('/'), arg)
+                };
+                let mut parts: Vec<&str> = Vec::new();
+                for seg in raw.split('/') {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        s => parts.push(s),
+                    }
+                }
+                let mut out = root.to_path_buf();
+                for seg in parts {
+                    out.push(seg);
+                }
+                Some(out)
+            }
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let root_conn = root_bg.clone();
+                        let cmds_conn = cmds_bg.clone();
+                        let u_exp = user_expected.clone();
+                        let p_exp = pass_expected.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let mut writer = match stream.try_clone() {
+                                Ok(w) => w,
+                                Err(_) => return,
+                            };
+                            let mut reader = BufReader::new(stream);
+                            let _ = writer.write_all(b"220 CloudSync P6 Loopback FTP Ready\r\n");
+                            let _ = writer.flush();
+
+                            let mut cwd = "/".to_owned();
+                            let mut authed_user = String::new();
+                            let mut logged_in = false;
+                            let mut pasv_listener: Option<TcpListener> = None;
+                            let mut rest_offset: u64 = 0;
+                            let mut rnfr_path: Option<PathBuf> = None;
+
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                let n = match reader.read_line(&mut line) {
+                                    Ok(n) => n,
+                                    Err(_) => break,
+                                };
+                                if n == 0 {
+                                    break;
+                                }
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                cmds_conn.fetch_add(1, Ordering::Relaxed);
+                                let (cmd_raw, arg) = match trimmed.split_once(' ') {
+                                    Some((c, a)) => (c, a.trim()),
+                                    None => (trimmed, ""),
+                                };
+                                let cmd = cmd_raw.to_ascii_uppercase();
+                                let reply = |w: &mut std::net::TcpStream, msg: &str| {
+                                    let _ = w.write_all(msg.as_bytes());
+                                    let _ = w.write_all(b"\r\n");
+                                    let _ = w.flush();
+                                };
+
+                                match cmd.as_str() {
+                                    "USER" => {
+                                        authed_user = arg.to_owned();
+                                        reply(&mut writer, "331 Password required");
+                                    }
+                                    "PASS" => {
+                                        if authed_user == u_exp && arg == p_exp {
+                                            logged_in = true;
+                                            reply(&mut writer, "230 Logged in");
+                                        } else {
+                                            reply(&mut writer, "530 Login incorrect");
+                                        }
+                                    }
+                                    "QUIT" => {
+                                        reply(&mut writer, "221 Goodbye");
+                                        break;
+                                    }
+                                    _ if !logged_in => {
+                                        reply(&mut writer, "530 Not logged in");
+                                    }
+                                    "SYST" => reply(&mut writer, "215 UNIX Type: L8"),
+                                    "FEAT" => {
+                                        reply(&mut writer, "211-Features:\r\n SIZE\r\n REST STREAM\r\n MLST type*;size*;modify*;\r\n MLSD\r\n PASV\r\n EPSV\r\n211 End");
+                                    }
+                                    "NOOP" => reply(&mut writer, "200 OK"),
+                                    "TYPE" => reply(&mut writer, "200 Type set"),
+                                    "PWD" | "XPWD" => {
+                                        reply(&mut writer, &format!("257 \"{cwd}\" is current directory"));
+                                    }
+                                    "CWD" => {
+                                        if let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) {
+                                            if p.is_dir() {
+                                                let rel = p.strip_prefix(&root_conn).ok().map(|r| {
+                                                    let s = r.to_string_lossy().replace('\\', "/");
+                                                    if s.is_empty() { "/".to_owned() } else { format!("/{s}") }
+                                                });
+                                                if let Some(r) = rel {
+                                                    cwd = r;
+                                                }
+                                                reply(&mut writer, "250 Directory changed");
+                                            } else {
+                                                reply(&mut writer, "550 No such directory");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "550 Invalid path");
+                                        }
+                                    }
+                                    "PASV" => {
+                                        if let Ok(dl) = TcpListener::bind("127.0.0.1:0") {
+                                            let p = dl.local_addr().unwrap().port();
+                                            pasv_listener = Some(dl);
+                                            reply(
+                                                &mut writer,
+                                                &format!(
+                                                    "227 Entering Passive Mode (127,0,0,1,{},{})",
+                                                    p >> 8,
+                                                    p & 0xff
+                                                ),
+                                            );
+                                        } else {
+                                            reply(&mut writer, "425 Cannot open passive socket");
+                                        }
+                                    }
+                                    "EPSV" => {
+                                        if let Ok(dl) = TcpListener::bind("127.0.0.1:0") {
+                                            let p = dl.local_addr().unwrap().port();
+                                            pasv_listener = Some(dl);
+                                            reply(
+                                                &mut writer,
+                                                &format!("229 Entering Extended Passive Mode (|||{p}|)"),
+                                            );
+                                        } else {
+                                            reply(&mut writer, "425 Cannot open passive socket");
+                                        }
+                                    }
+                                    "SIZE" => {
+                                        if let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) {
+                                            if let Ok(m) = fs::metadata(&p) {
+                                                if m.is_file() {
+                                                    reply(&mut writer, &format!("213 {}", m.len()));
+                                                } else {
+                                                    reply(&mut writer, "550 Not a plain file");
+                                                }
+                                            } else {
+                                                reply(&mut writer, "550 No such file");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "550 Invalid path");
+                                        }
+                                    }
+                                    "REST" => {
+                                        rest_offset = arg.parse().unwrap_or(0);
+                                        reply(&mut writer, &format!("350 Restarting at {rest_offset}"));
+                                    }
+                                    "MKD" | "XMKD" => {
+                                        if let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) {
+                                            if p.exists() {
+                                                reply(&mut writer, "550 File exists");
+                                            } else if fs::create_dir(&p).is_ok() {
+                                                reply(&mut writer, &format!("257 \"{arg}\" created"));
+                                            } else {
+                                                reply(&mut writer, "550 Failed to create directory");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "550 Invalid path");
+                                        }
+                                    }
+                                    "RMD" | "XRMD" => {
+                                        if let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) {
+                                            if fs::remove_dir(&p).is_ok() {
+                                                reply(&mut writer, "250 Directory removed");
+                                            } else {
+                                                reply(&mut writer, "550 Remove directory failed");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "550 Invalid path");
+                                        }
+                                    }
+                                    "DELE" => {
+                                        if let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) {
+                                            if fs::remove_file(&p).is_ok() {
+                                                reply(&mut writer, "250 File deleted");
+                                            } else {
+                                                reply(&mut writer, "550 Delete failed");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "550 Invalid path");
+                                        }
+                                    }
+                                    "RNFR" => {
+                                        if let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) {
+                                            if p.exists() {
+                                                rnfr_path = Some(p);
+                                                reply(&mut writer, "350 Ready for RNTO");
+                                            } else {
+                                                reply(&mut writer, "550 No such file");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "550 Invalid path");
+                                        }
+                                    }
+                                    "RNTO" => {
+                                        if let (Some(from), Some(to)) =
+                                            (rnfr_path.take(), resolve_ftp_path(&root_conn, &cwd, arg))
+                                        {
+                                            if to.exists() {
+                                                reply(&mut writer, "550 File exists");
+                                            } else if fs::rename(&from, &to).is_ok() {
+                                                reply(&mut writer, "250 Rename successful");
+                                            } else {
+                                                reply(&mut writer, "550 Rename failed");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "503 Bad sequence of commands");
+                                        }
+                                    }
+                                    "MLSD" | "LIST" => {
+                                        let target = if arg.is_empty() {
+                                            resolve_ftp_path(&root_conn, &cwd, ".")
+                                        } else {
+                                            resolve_ftp_path(&root_conn, &cwd, arg)
+                                        };
+                                        let Some(dir_path) = target else {
+                                            reply(&mut writer, "550 Invalid path");
+                                            continue;
+                                        };
+                                        if !dir_path.is_dir() {
+                                            reply(&mut writer, "550 Not a directory");
+                                            continue;
+                                        }
+                                        let Some(dl) = pasv_listener.take() else {
+                                            reply(&mut writer, "425 Use PASV first");
+                                            continue;
+                                        };
+                                        reply(&mut writer, "150 Opening data connection");
+                                        if let Ok((mut ds, _)) = dl.accept() {
+                                            if let Ok(rd) = fs::read_dir(&dir_path) {
+                                                for entry in rd.flatten() {
+                                                    let name = entry.file_name().to_string_lossy().into_owned();
+                                                    if let Ok(m) = entry.metadata() {
+                                                        let line = if cmd == "MLSD" {
+                                                            if m.is_dir() {
+                                                                format!("type=dir;modify=20270102000000; {name}\r\n")
+                                                            } else {
+                                                                format!("type=file;size={};modify=20270102000000; {name}\r\n", m.len())
+                                                            }
+                                                        } else if m.is_dir() {
+                                                            format!("drwxr-xr-x 1 user group 0 Jan 02 00:00 {name}\r\n")
+                                                        } else {
+                                                            format!("-rw-r--r-- 1 user group {} Jan 02 00:00 {name}\r\n", m.len())
+                                                        };
+                                                        let _ = ds.write_all(line.as_bytes());
+                                                    }
+                                                }
+                                            }
+                                            let _ = ds.flush();
+                                        }
+                                        reply(&mut writer, "226 Transfer complete");
+                                    }
+                                    "STOR" => {
+                                        let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) else {
+                                            reply(&mut writer, "550 Invalid path");
+                                            continue;
+                                        };
+                                        let Some(dl) = pasv_listener.take() else {
+                                            reply(&mut writer, "425 Use PASV first");
+                                            continue;
+                                        };
+                                        reply(&mut writer, "150 Opening data connection");
+                                        if let Ok((mut ds, _)) = dl.accept() {
+                                            if let Ok(mut f) = fs::File::create(&p) {
+                                                let _ = std::io::copy(&mut ds, &mut f);
+                                                let _ = f.sync_all();
+                                                reply(&mut writer, "226 Transfer complete");
+                                            } else {
+                                                reply(&mut writer, "550 Cannot create file");
+                                            }
+                                        } else {
+                                            reply(&mut writer, "425 Data connection failed");
+                                        }
+                                    }
+                                    "RETR" => {
+                                        let Some(p) = resolve_ftp_path(&root_conn, &cwd, arg) else {
+                                            reply(&mut writer, "550 Invalid path");
+                                            continue;
+                                        };
+                                        let off = rest_offset;
+                                        rest_offset = 0;
+                                        let Ok(mut f) = fs::File::open(&p) else {
+                                            reply(&mut writer, "550 No such file");
+                                            continue;
+                                        };
+                                        if off > 0 && f.seek(SeekFrom::Start(off)).is_err() {
+                                            reply(&mut writer, "550 Seek failed");
+                                            continue;
+                                        }
+                                        let Some(dl) = pasv_listener.take() else {
+                                            reply(&mut writer, "425 Use PASV first");
+                                            continue;
+                                        };
+                                        reply(&mut writer, "150 Opening data connection");
+                                        if let Ok((mut ds, _)) = dl.accept() {
+                                            let _ = std::io::copy(&mut f, &mut ds);
+                                            let _ = ds.flush();
+                                        }
+                                        reply(&mut writer, "226 Transfer complete");
+                                    }
+                                    _ => reply(&mut writer, "502 Command not implemented"),
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = Config {
+            processor_family: cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            restic_repository_format: None,
+            cloudsync_checksum_compatibility_seed: None,
+            backend: "ftp".into(),
+            options: BTreeMap::from([
+                ("endpoint".into(), format!("ftp://127.0.0.1:{port}")),
+                ("root".into(), "/".into()),
+            ]),
+            credentials: BTreeMap::from([
+                ("user".into(), "CS_P6_FTP_USER".into()),
+                ("password".into(), "CS_P6_FTP_PASS".into()),
+            ]),
+        };
+        Ok((
+            Self {
+                storage_dir,
+                stop,
+                commands_seen,
+                port,
+            },
+            cfg,
+        ))
+    }
+}
+
+impl Drop for LiveLoopbackFtpGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn p6_direct_non_s3_owned_loopback_matrix_local_webdav_ftp() -> Result<()> {
+    std::env::set_var("CLOUDSYNC_USN_ACCESS", "off");
+    let tmp = tempfile::Builder::new()
+        .prefix("cs-p6-non-s3-matrix-")
+        .tempdir()?;
+    let binding = Binding::new("direct", "p6-non-s3-owned-fixture", "owned")
+        .map_err(|_| anyhow::anyhow!("binding"))?;
+    let repo_id = h64("p6-non-s3-matrix-repo");
+
+    // 1. Local NTFS baseline: SupportedLocalAtomicBaseline, Pack/Split remote sessions refused,
+    //    zero Raw fallback, ordinary Direct Local sync preserved.
+    let local_peer = tmp.path().join("local-peer");
+    fs::create_dir_all(&local_peer)?;
+    let local_cfg = Config {
+        processor_family: cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression: None,
+        restic_repository_format: None,
+        cloudsync_checksum_compatibility_seed: None,
+        backend: "local".into(),
+        options: BTreeMap::from([("root".into(), local_peer.to_string_lossy().into_owned())]),
+        credentials: BTreeMap::new(),
+    };
+    let local_store = local_cfg.open()?;
+    let local_row = qualify_direct_pack_split_store(&local_store, "local-windows-ntfs");
+    assert_eq!(local_row.backend_scheme, "local");
+    assert!(!local_row.remote_pack_enabled && !local_row.remote_split_enabled);
+    assert!(local_row.ordinary_sync_preserved && !local_row.implicit_raw_fallback);
+    assert!(matches!(
+        local_row.support,
+        DirectPackSplitSupport::SupportedLocalAtomicBaseline { .. }
+    ));
+    assert!(DirectS3DataPackSession::open_qualified(
+        local_store.clone(),
+        binding.clone(),
+        &repo_id,
+        &h64("owner-local"),
+        &h64("epoch-local"),
+        &tmp.path().join("local-pack-state"),
+    )
+    .is_err());
+    assert!(DirectS3SplitV4Session::open_qualified(
+        local_store,
+        binding.clone(),
+        &repo_id,
+        &tmp.path().join("local-split-state"),
+    )
+    .is_err());
+    assert!(!local_peer.join("files").exists(), "Local refusal must write zero Raw files");
+    {
+        let src = tmp.path().join("local-ordinary-src");
+        let st = tmp.path().join("local-ordinary-state");
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("ordinary_local.txt"), b"ordinary-local-ntfs-preserved")?;
+        let mut direct = Direct::open(&src, &st, &local_cfg, true, false, true)?;
+        direct.sync(true)?;
+        assert_eq!(
+            fs::read(local_peer.join("files/ordinary_local.txt"))?,
+            b"ordinary-local-ntfs-preserved"
+        );
+    }
+
+    // 2. Owned Loopback WebDAV: ExplicitlyUnsupported, Pack/Split refused, zero Raw fallback,
+    //    ordinary Direct WebDAV sync preserved.
+    let (dav_guard, dav_cfg) = LiveWebdavGuard::start(tmp.path(), "p6-non-s3-dav")?;
+    let dav_store = dav_cfg.open()?;
+    let dav_row = qualify_direct_pack_split_store(&dav_store, "webdav-standard-http");
+    assert_eq!(dav_row.backend_scheme, "webdav");
+    assert!(!dav_row.remote_pack_enabled && !dav_row.remote_split_enabled);
+    assert!(dav_row.ordinary_sync_preserved && !dav_row.implicit_raw_fallback);
+    assert!(matches!(
+        dav_row.support,
+        DirectPackSplitSupport::ExplicitlyUnsupported { .. }
+    ));
+    assert!(DirectS3DataPackSession::open_qualified(
+        dav_store.clone(),
+        binding.clone(),
+        &repo_id,
+        &h64("owner-dav"),
+        &h64("epoch-dav"),
+        &tmp.path().join("dav-pack-state"),
+    )
+    .is_err());
+    assert!(DirectS3SplitV4Session::open_qualified(
+        dav_store,
+        binding.clone(),
+        &repo_id,
+        &tmp.path().join("dav-split-state"),
+    )
+    .is_err());
+    assert!(!dav_guard.server_root.join("files").exists(), "WebDAV refusal must write zero Raw files");
+    {
+        let src = tmp.path().join("dav-ordinary-src");
+        let st = tmp.path().join("dav-ordinary-state");
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("ordinary_dav.txt"), b"ordinary-webdav-loopback-preserved")?;
+        let mut direct = Direct::open(&src, &st, &dav_cfg, true, false, true)?;
+        direct.sync(true)?;
+        assert_eq!(
+            fs::read(dav_guard.server_root.join("files/ordinary_dav.txt"))?,
+            b"ordinary-webdav-loopback-preserved"
+        );
+    }
+
+    // 3. Owned In-Process Loopback FTP: real Store::Ftp opened against loopback RFC 959 server,
+    //    UntestedExplicitlyDisabled, Pack/Split refused, zero Raw fallback, ordinary Direct FTP sync preserved.
+    let (ftp_guard, ftp_cfg) = LiveLoopbackFtpGuard::start(tmp.path())?;
+    let ftp_store = ftp_cfg.open()?;
+    let ftp_row = qualify_direct_pack_split_store(&ftp_store, "ftp-owned-loopback");
+    assert_eq!(ftp_row.backend_scheme, "ftp_ftps");
+    assert!(!ftp_row.remote_pack_enabled && !ftp_row.remote_split_enabled);
+    assert!(ftp_row.ordinary_sync_preserved && !ftp_row.implicit_raw_fallback);
+    assert!(matches!(
+        ftp_row.support,
+        DirectPackSplitSupport::UntestedExplicitlyDisabled { .. }
+    ));
+    assert!(DirectS3DataPackSession::open_qualified(
+        ftp_store.clone(),
+        binding.clone(),
+        &repo_id,
+        &h64("owner-ftp"),
+        &h64("epoch-ftp"),
+        &tmp.path().join("ftp-pack-state"),
+    )
+    .is_err());
+    assert!(DirectS3SplitV4Session::open_qualified(
+        ftp_store,
+        binding,
+        &repo_id,
+        &tmp.path().join("ftp-split-state"),
+    )
+    .is_err());
+    assert!(!ftp_guard.storage_dir.join("files").exists(), "FTP refusal must write zero Raw files");
+    {
+        let src = tmp.path().join("ftp-ordinary-src");
+        let st = tmp.path().join("ftp-ordinary-state");
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("ordinary_ftp.txt"), b"ordinary-ftp-loopback-preserved")?;
+        let mut direct = Direct::open(&src, &st, &ftp_cfg, true, false, true)?;
+        direct.sync(true)?;
+        assert_eq!(
+            fs::read(ftp_guard.storage_dir.join("files/ordinary_ftp.txt"))?,
+            b"ordinary-ftp-loopback-preserved"
+        );
+    }
+    let ftp_cmds = ftp_guard.commands_seen.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(ftp_cmds >= 10, "expected real FTP wire commands on loopback port {}, got {ftp_cmds}", ftp_guard.port);
+    println!(
+        "P6_NON_S3_OWNED_MATRIX_PASS local=PASS webdav=PASS ftp=PASS(port={},cmds={}) sftp=HOLD(no_in_process_ssh_server_crate)",
+        ftp_guard.port, ftp_cmds
+    );
+    Ok(())
+}
+
 #[test]
 fn p6_direct_openssh_sftp_explicitly_disabled_preserves_ordinary_sync() -> Result<()> {
     std::env::set_var("CLOUDSYNC_USN_ACCESS", "off");
