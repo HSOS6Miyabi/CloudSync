@@ -704,6 +704,26 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
         assert_eq!((after.3-before.3,after.4-before.4,after.5-before.5),(0,0,0),"no pack body, writes or deletion");
         assert_eq!(work.census_records,refs_count);assert_eq!(work.census_groups,total_groups);
         assert!(work.candidate_rows<=limit as usize+1);
+        // Optimized second-stage projection only; complete global census and
+        // authenticated HTTP/local fences are still asserted above.
+        match label{
+            "logical-filter"|"logical-filter-next"=>{
+                assert_eq!(work.count_visits,100);
+                assert!(work.projection_visits<=100);
+            },
+            "logical-detail"=>{
+                assert_eq!(work.count_visits,100);
+                assert_eq!(work.projection_visits,1);
+            },
+            "trash-last-member-first"|"trash-last-member-next"=>{
+                assert_eq!(work.count_visits,0);
+                assert!(work.projection_visits<=2);
+                assert_eq!(work.group_token_checks,total_groups,"single last group-token lookup");
+            },
+            _=>{},
+        }
+        assert!(!page.content_preview_qualified&&!page.restore_qualified&&!page.permanent_delete_qualified);
+
         assert_eq!((page.selected_history_versions,page.selected_trash_groups,page.selected_trash_members),(total_history,total_groups,2*total_groups));
         println!("REFERENCE_PAGE_METADATA label={label} elapsed_ms={} head_stats=2 head_gets=2 manifest_gets=1 pack_gets=0 work={work:?} rows={}",t.elapsed().as_millis(),page.rows.len());
         Ok(page)
@@ -728,6 +748,9 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
     let page=observe(&q,None,32,"logical-filter")?;
     assert_eq!(page.rows.len(),32);
     assert!(page.rows.iter().enumerate().all(|(i,r)|matches!(r,R::HistoryVersion{logical_id,revision,..} if logical_id==&id&&*revision==i as u64+1)));
+    let Some(R::HistoryVersion{logical_id,version_token,..})=page.rows.last()else{bail!("exact logical history row missing")};
+    let selected=observe(&Q::HistoryMember{logical_id:logical_id.clone(),version_token:version_token.clone()},None,1,"logical-detail")?;
+    assert_eq!(selected.rows,vec![page.rows.last().unwrap().clone()]);
     let cursor=page.next_cursor.as_deref().context("filter next cursor")?;
     let next=observe(&q,Some(cursor),32,"logical-filter-next")?;
     assert!(matches!(next.rows.first(),Some(R::HistoryVersion{revision:33,..})));

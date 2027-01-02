@@ -239,3 +239,16 @@ impl<'a> ScopedReferenceView<'a>{
    content_preview_qualified:false,restore_qualified:false,permanent_delete_qualified:false})
  }
 }
+
+#[cfg(test)]
+mod projection_token_compatibility_tests{
+ use super::*;
+ #[test]
+ fn streaming_token_preserves_previous_json_commitment()->Result<()>{
+  let scope="09".repeat(32);
+  let query=ReferencePageQuery::HistoryVersions{logical_id:Some("ab".repeat(32))};
+  let input=("CS/Pack/readonly-page/v1",&scope,(&query,4096u64));
+  assert_eq!(token(input)?,blake3::hash(&serde_json::to_vec(&input)?).to_hex().to_string());
+  Ok(())
+ }
+}
