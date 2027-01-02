@@ -8,6 +8,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr},seedPolicy{nullptr},saveRetention{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr},referenceInventory{nullptr};
     reference_inventory_ui::Summary referenceSummary;
     std::shared_ptr<reference_page_ui::View> referencePage;
+    std::shared_ptr<ordinary_history_page_ui::View> ordinaryPage;
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
     bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
@@ -35,6 +36,9 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         Automation::AutomationProperties::SetAutomationId(self->capabilities,L"HistoryCapabilityStatus");self->root.Children().Append(self->capabilities);
         self->inventoryStatus=raw_text(hstring(tr_text(L"No verified history inventory; this does not mean there are zero archives.",L"尚无已核验历史清单；这不表示归档为零。")),12);
         self->inventoryStatus.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(self->inventoryStatus,L"HistoryInventoryStatus");self->root.Children().Append(self->inventoryStatus);
+        self->ordinaryPage=ordinary_history_page_ui::View::create(ui::chinese());
+        self->root.Children().Append(self->ordinaryPage->root);
+
         self->referenceInventory=raw_text(L"",12);self->referenceInventory.TextWrapping(TextWrapping::Wrap);
         apply_secondary_foreground(self->referenceInventory);
         Automation::AutomationProperties::SetAutomationId(self->referenceInventory,L"HistoryPackedReferenceInventory");
@@ -82,7 +86,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     }
     void load(State const& current,Capability const& observed,bool qualified){
         committed=current;facts=observed;ownerQualified=qualified;loading=true;
-        if(!observed.observed){load_recent({},L"unqualified");load_reference_inventory({});}
+        if(!observed.observed){load_recent({},L"unqualified");load_reference_inventory({});if(ordinaryPage)ordinaryPage->bind({});}
         enable.IsOn(current.enabled);strategy.SelectedIndex(current.strategy?0:-1);
         maximum.Text(current.maxVersions?hstring(std::to_wstring(*current.maxVersions)):hstring{});
         loading=false;refresh();
@@ -97,6 +101,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         qualify.IsEnabled(!busy&&qualificationAvailable&&bool(requestQualification));
         qualificationMaximum.IsEnabled(qualify.IsEnabled());
         if(referencePage)referencePage->set_outer_busy(busy);
+        if(ordinaryPage)ordinaryPage->set_outer_busy(busy);
         std::wstring message;
         if(!facts.observed)message=tr_text(L"Provider history capability has not been observed. No change can be applied.",L"尚未核验供应商历史能力，无法应用修改。");
         else if(facts.restic)message=tr_text(L"Restic uses its native snapshots; CloudSync history does not apply.",L"Restic 使用原生快照，不叠加 CloudSync 历史。");

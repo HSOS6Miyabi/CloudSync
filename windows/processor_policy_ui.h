@@ -3,6 +3,7 @@
 #include "processor_history_ui.h"
 #include "reference_inventory_ui.h"
 #include "reference_page_controls.h"
+#include "ordinary_history_page_controls.h"
 #include "owner_qualification_ui.h"
 #include "owner_management_policy_ui.h"
 // Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
