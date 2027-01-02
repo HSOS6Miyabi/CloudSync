@@ -1997,7 +1997,9 @@ mod windows_cloud {
             assert_ne!(id, other);
             mock.fixture_update(id, &data(62, 1_200));
             lock(&mock.state).forget_older = forget;
-            for _ in 0..2 { sync.sync(true).unwrap(); }
+            for pass in 0..2 {
+                sync.sync(true).unwrap_or_else(|error| panic!("forget={forget} refresh_pass={pass}: {error:#}"));
+            }
             assert!(placeholder_clean(&mine, "Team/mine.txt"), "forget={forget}");
             assert_eq!(fs::read(&mine).unwrap(), data(62, 1_200), "forget={forget}");
             let rows = serde_json::to_value(cloudsync::wps::sync::replaced_versions(&state).unwrap()).unwrap();

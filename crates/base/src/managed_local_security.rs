@@ -1865,6 +1865,54 @@
       expected_parent_acl:Option<&str>,cloud_root:&Path)->Result<()>{
     rename_into_verified_directory_inner(f,parent,leaf,expected_file_id,expected_file_acl,expected_parent_id,expected_parent_acl,Some(cloud_root))
   }
+  // The rename has already returned success. Diagnostic detail must not
+  // change the original fail-closed result, comparison order, or read count.
+  // Read each held-file property lazily once; never print the observed values.
+  #[inline]
+  fn verify_relative_publication_postcondition(
+      read_file_id:impl FnOnce()->Result<String>,read_file_acl:impl FnOnce()->Result<String>,
+      post_parent_id:&str,expected_file_id:&str,expected_file_acl:&str,expected_parent_id:&str)->Result<()>{
+    ensure!(read_file_id()?==expected_file_id,"relative publication postcondition changed: held file identity");
+    ensure!(read_file_acl()?==expected_file_acl,"relative publication postcondition changed: held file ACL");
+    ensure!(post_parent_id==expected_parent_id,"relative publication postcondition changed: destination parent identity");
+    Ok(())
+  }
+  #[cfg(test)]
+  #[test]
+  fn relative_publication_postcondition_fixed_diagnostics_keep_original_lazy_order()->Result<()>{
+    use std::cell::Cell;
+    use crate::sync_autorepair::{classify_error,ErrorKind};
+    let reads=Cell::new(0);
+    let check=|id:&str,acl:&str,parent:&str|{
+      reads.set(0);
+      verify_relative_publication_postcondition(
+        ||{reads.set(reads.get()+1);Ok(id.to_owned())},
+        ||{reads.set(reads.get()+1);Ok(acl.to_owned())},
+        parent,"expected-file","expected-acl","expected-parent")
+    };
+    for (id,acl,parent,reason,count) in [
+      ("foreign-file","foreign-acl","foreign-parent","held file identity",1),
+      ("expected-file","foreign-acl","foreign-parent","held file ACL",2),
+      ("expected-file","expected-acl","foreign-parent","destination parent identity",2),
+    ]{
+      let error=check(id,acl,parent).expect_err("changed postcondition must remain a HOLD");
+      assert_eq!(error.to_string(),format!("relative publication postcondition changed: {reason}"));
+      assert_eq!(classify_error(&error),ErrorKind::HoldUserAction);
+      assert_eq!(reads.get(),count);
+    }
+    check("expected-file","expected-acl","expected-parent")?;
+    assert_eq!(reads.get(),2);
+    let error=verify_relative_publication_postcondition(
+        ||Err(anyhow::anyhow!("synthetic held metadata read error")),
+        ||panic!("ACL must not be read after a failed held identity read"),
+        "expected-parent","expected-file","expected-acl","expected-parent").unwrap_err();
+    assert_eq!(error.to_string(),"synthetic held metadata read error");
+    let error=verify_relative_publication_postcondition(
+        ||Ok("expected-file".into()),||Err(anyhow::anyhow!("synthetic ACL read error")),
+        "foreign-parent","expected-file","expected-acl","expected-parent").unwrap_err();
+    assert_eq!(error.to_string(),"synthetic ACL read error");
+    Ok(())
+  }
   fn rename_into_verified_directory_inner(f:&File,parent:&File,leaf:&std::ffi::OsStr,
       expected_file_id:&str,expected_file_acl:&str,expected_parent_id:&str,
       expected_parent_acl:Option<&str>,cloud_root:Option<&Path>)->Result<()>{
@@ -1923,9 +1971,8 @@
       Some(root)=>crate::model::directory_handle_identity_in_cloud_root(parent,root)?,
       None=>crate::model::ordinary_handle_identity(parent,true)?,
     };
-    ensure!(locked_id(f)?==expected_file_id&&acl_fingerprint_handle(f)?==expected_file_acl&&
-      post_parent_id==expected_parent_id,
-      "relative publication postcondition changed");
+    verify_relative_publication_postcondition(||locked_id(f),||acl_fingerprint_handle(f),
+      &post_parent_id,expected_file_id,expected_file_acl,expected_parent_id)?;
     if let Some(acl)=expected_parent_acl{
       let actual=match cloud_root{
         Some(root)=>wps_replace_directory_acl_in_cloud_root(parent,root)?,
