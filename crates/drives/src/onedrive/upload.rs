@@ -949,12 +949,16 @@ mod tests {
         };
         let total = CHUNK + 1;
         let step = Arc::new(Mutex::new(0usize));
+        // Server-side native receipt covers exactly the accepted request bodies.
+        let observed = Arc::new(Mutex::new(super::super::hashes::QuickXorHash::new()));
         let router = Router::new()
             .fallback({
                 let step = step.clone();
+                let observed = observed.clone();
                 move |method: Method, uri: Uri, headers: HeaderMap, data: Bytes| {
                     let signed = format!("{origin}/resume-session");
                     let step = step.clone();
+                    let observed = observed.clone();
                     async move {
                         let mut s = step.lock().unwrap();
                         *s += 1;
@@ -971,6 +975,10 @@ mod tests {
                                     headers[header::CONTENT_RANGE],
                                     format!("bytes 0-{}/{total}", CHUNK - 1)
                                 );
+                                assert!(!headers.contains_key(header::AUTHORIZATION));
+                                assert_eq!(data.len(), CHUNK as usize);
+                                assert!(data.iter().all(|byte| *byte == 0));
+                                observed.lock().unwrap().update(&data);
                                 (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})))
                             }
                             // Client queries session status via GET {uploadUrl}; server confirms offset CHUNK.
@@ -992,7 +1000,13 @@ mod tests {
                                     format!("bytes {CHUNK}-{CHUNK}/{total}")
                                 );
                                 assert_eq!(data.as_ref(), b"Z");
-                                (StatusCode::CREATED, Json(fixture_item("\"resumed-v1\"")))
+                                assert!(!headers.contains_key(header::AUTHORIZATION));
+                                let mut held = observed.lock().unwrap();
+                                held.update(&data);
+                                let digest = std::mem::take(&mut *held).finalize_base64();
+                                let mut item = fixture_item("\"resumed-v1\"");
+                                item["file"]["hashes"] = json!({"quickXorHash": digest});
+                                (StatusCode::CREATED, Json(item))
                             }
                             n => panic!("unexpected upload resume step {n}: {method} {uri}"),
                         }
