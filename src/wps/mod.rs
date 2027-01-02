@@ -25,6 +25,7 @@ mod path_policy_provenance;
 #[allow(dead_code)]
 mod append_only_heads;
 pub mod controlled_path_policy;
+pub mod remote_data_pack;
 pub mod remote_preview_pack;
 pub mod recycle;
 pub mod sync;

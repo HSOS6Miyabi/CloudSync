@@ -541,8 +541,42 @@ fn build_snapshot_json(
     }
 
     let is_managed = execution_scope == "managed_local_sync_and_put";
-    let is_wps = execution_scope == "wps_storage_transforms" || execution_scope == "storage_transforms";
+    let is_wps_backend = execution_scope == "wps_storage_transforms";
+    let is_wps = is_wps_backend || execution_scope == "storage_transforms";
     let is_direct_s3 = execution_scope == "direct_s3_pack_split_route";
+    let wps_pack_caps = crate::wps::remote_data_pack::ordinary_data_pack_capabilities();
+    let ordinary_data_pack_json = if is_wps_backend {
+        serde_json::json!({
+            "experimental": wps_pack_caps.experimental,
+            "domain": "data",
+            "read_qualified": wps_pack_caps.read_qualified,
+            "hydrate_qualified": wps_pack_caps.hydrate_qualified,
+            "strict_206_range_read": wps_pack_caps.strict_206_range_read,
+            "max_member_range_bytes": wps_pack_caps.max_member_range_bytes,
+            "writer_qualified": wps_pack_caps.writer_qualified,
+            "atomic_provider_cas": wps_pack_caps.atomic_provider_cas,
+            "gc_qualified": wps_pack_caps.physical_gc_qualified,
+            "writer_hold_reason": crate::wps::remote_data_pack::WPS_ORDINARY_DATA_PACK_WRITER_HOLD,
+        })
+    } else if is_direct_s3 || is_managed {
+        serde_json::json!({
+            "experimental": true,
+            "domain": "data",
+            "read_qualified": true,
+            "hydrate_qualified": true,
+            "writer_qualified": true,
+            "gc_qualified": false,
+        })
+    } else {
+        serde_json::json!({
+            "experimental": true,
+            "domain": "data",
+            "read_qualified": false,
+            "hydrate_qualified": false,
+            "writer_qualified": false,
+            "gc_qualified": false,
+        })
+    };
     let split_configured = !matches!(split.default_setting(), SplitSettingV2::Off)
         || split.rules().iter().any(|r| !matches!(r.setting, SplitSettingV2::Off));
     let resolve_key_ready = if is_managed { key_ready } else { true };
@@ -616,7 +650,11 @@ fn build_snapshot_json(
         "execution_scope": execution_scope,
         // Explorer mask: compression, content encryption, split, pack, self-preview.
         // Configuration-only backends must not offer an active switch.
+        // For WPS ordinary data packing, read/hydrate is qualified via shared PackStore
+        // while writer/GC stays explicitly HOLD (no atomic CAS), so pack write bit stays 0.
         "processor_mask": if is_direct_s3 {31} else if is_wps {3} else if is_managed {27} else {0},
+        "pack_experimental": true,
+        "ordinary_data_pack": ordinary_data_pack_json,
         "format_bound": false,
         "format_editable": is_managed || is_direct_s3 || is_wps,
         "compression_level_editable": is_managed || is_direct_s3 || is_wps,
@@ -1827,6 +1865,14 @@ fn workspace_capabilities(mut snapshot: serde_json::Value, _state: &Path, tracki
         snapshot["format_editable"] = (!tracking).into();
         snapshot["compression_level_editable"] = (!tracking).into();
         snapshot["format_limit_reason"] = (if tracking { "wps-original-recovery" } else { "" }).into();
+        if snapshot["execution_scope"].as_str() == Some("wps_storage_transforms") && tracking {
+            if let Some(pack_obj) = snapshot.get_mut("ordinary_data_pack").and_then(|v| v.as_object_mut()) {
+                pack_obj.insert("read_qualified".into(), false.into());
+                pack_obj.insert("hydrate_qualified".into(), false.into());
+                pack_obj.insert("writer_qualified".into(), false.into());
+                pack_obj.insert("gc_qualified".into(), false.into());
+            }
+        }
     }
     Ok(snapshot)
 }
@@ -1858,6 +1904,15 @@ fn validate_desktop_edit(
         }
         StorageBinding::TransformConfig { backend, credentials, options, key_ready, .. } => {
             ensure!(backend != "wps" || !wps_original_tracking(options), "WPS original recovery requires untransformed content");
+            let pack_rules_changed = current.rules().iter().filter(|r| r.patch.pack.is_some())
+                .map(|r| (r.path.as_str(), r.kind, r.patch.pack))
+                .collect::<Vec<_>>()
+                != next.rules().iter().filter(|r| r.patch.pack.is_some())
+                .map(|r| (r.path.as_str(), r.kind, r.patch.pack))
+                .collect::<Vec<_>>();
+            if backend == "wps" && (old.pack != new.pack || pack_rules_changed) {
+                crate::wps::remote_data_pack::require_ordinary_writer_qualified()?;
+            }
             ensure!(old.pack == new.pack && old.self_preview == new.self_preview &&
                 unsupported_wps_rules(current) == unsupported_wps_rules(next) &&
                 split.default_setting() == next_split.default_setting() && split.rules() == next_split.rules(),
@@ -4202,6 +4257,87 @@ mod tests {
                 part_bytes: 1024 * MIB,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wps_ordinary_data_pack_capabilities_gate_read_vs_writer_gc_hold() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("wps-pack-ws");
+        let state = root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+        fs::create_dir_all(root.join("Team"))?;
+        fs::create_dir_all(&state)?;
+        let storage = temp.path().join("wps.json");
+        let original = br#"{"backend":"wps","processor_family":"cloudsync","options":{}}"#;
+        fs::write(&storage, original)?;
+        let db = rusqlite::Connection::open(state.join("wps-sync.db"))?;
+        db.execute_batch(
+            r#"CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO wps_meta VALUES ('display_roots_v1','["Team"]');"#,
+        )?;
+        drop(db);
+
+        let snap = workspace_explorer_policy_get_with_storage(&root, &state, Some(&storage), Some("Team"))?;
+        assert_eq!(snap["execution_scope"], "wps_storage_transforms");
+        assert_eq!(snap["processor_mask"], 3);
+        assert_eq!(snap["pack_experimental"], true);
+        assert_eq!(snap["ordinary_data_pack"]["experimental"], true);
+        assert_eq!(snap["ordinary_data_pack"]["domain"], "data");
+        assert_eq!(snap["ordinary_data_pack"]["read_qualified"], true);
+        assert_eq!(snap["ordinary_data_pack"]["hydrate_qualified"], true);
+        assert_eq!(snap["ordinary_data_pack"]["strict_206_range_read"], true);
+        assert_eq!(
+            snap["ordinary_data_pack"]["max_member_range_bytes"],
+            crate::wps::remote_data_pack::DEFAULT_MAX_MEMBER_RANGE_BYTES
+        );
+        assert_eq!(snap["ordinary_data_pack"]["writer_qualified"], false);
+        assert_eq!(snap["ordinary_data_pack"]["atomic_provider_cas"], false);
+        assert_eq!(snap["ordinary_data_pack"]["gc_qualified"], false);
+        assert_eq!(snap["split_execution_active"], false);
+        assert_eq!(snap["split_execution_scope"], "configuration_only");
+
+        // Desktop edit attempting to enable WPS Data Pack writer MUST fail with explicit HOLD.
+        let pack_default = ProcessorDefaultEditInput {
+            compression_level: None,
+            expected_revision: 0,
+            expected_split_revision: 0,
+            compression: PCompression::Off,
+            content_crypt: false,
+            self_preview: false,
+            split: SplitSettingV2::Off,
+        };
+        let err = desktop_set_default(
+            &root,
+            &state,
+            Some(&storage),
+            pack_default,
+            TriBoolChoice::On,
+            Some("Team"),
+            Some(DesktopEdit { wps_key_ready: None }),
+        )
+        .expect_err("WPS Data Pack writer must HOLD");
+        assert!(
+            err.to_string().contains("HOLD"),
+            "expected explicit HOLD error, got: {err}"
+        );
+        assert_eq!(fs::read(&storage)?.as_slice(), original);
+
+        // Original recovery tracking disables ordinary data pack read/hydrate too.
+        let tracking_storage = temp.path().join("wps-tracking.json");
+        fs::write(
+            &tracking_storage,
+            br#"{"backend":"wps","processor_family":"cloudsync","options":{"track_original_recovery":"true"}}"#,
+        )?;
+        let tracking_snap = workspace_explorer_policy_get_with_storage(
+            &root,
+            &state,
+            Some(&tracking_storage),
+            Some("Team"),
+        )?;
+        assert_eq!(tracking_snap["ordinary_data_pack"]["read_qualified"], false);
+        assert_eq!(tracking_snap["ordinary_data_pack"]["hydrate_qualified"], false);
+        assert_eq!(tracking_snap["ordinary_data_pack"]["writer_qualified"], false);
+        assert_eq!(tracking_snap["ordinary_data_pack"]["gc_qualified"], false);
         Ok(())
     }
 }

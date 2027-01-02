@@ -189,6 +189,96 @@ fn fetch_verified_ranges(
     })
 }
 
+/// Authenticated ordinary WPS Data Pack read request (`Domain::Data` only).
+/// Never falls back to `remote_preview_pack` or full-pack downloads.
+#[allow(dead_code)]
+pub(crate) struct OrdinaryDataPackReadRequest<'a, C: crate::immutable_pack::RecordCodec> {
+    pub(crate) store: &'a crate::wps::remote_data_pack::WpsOrdinaryDataPackStore,
+    pub(crate) codec: &'a C,
+    pub(crate) entry: &'a crate::immutable_pack::Entry,
+    pub(crate) pack: &'a crate::immutable_pack::PackInfo,
+    pub(crate) sealed_manifest_digest: &'a str,
+}
+
+/// Hydrate one exact ordinary WPS Data Pack member through the shared
+/// `WpsOrdinaryDataPackStore` + `immutable_pack::read_bound_data_record` path,
+/// writing directly to a single owned temp file with zero full-pack downloads
+/// and zero whole-source secondary copies.
+#[allow(dead_code)]
+pub(crate) fn hydrate_ordinary_data_pack_member<C: crate::immutable_pack::RecordCodec>(
+    request: &OrdinaryDataPackReadRequest<'_, C>,
+    work: &Path,
+    fence: impl Fn() -> Result<()>,
+) -> Result<(wps365_sdk::B3Download, &'static str)> {
+    ensure!(
+        request.entry.identity.domain == crate::immutable_pack::Domain::Data
+            && request.pack.domain == crate::immutable_pack::Domain::Data,
+        "WPS ordinary data pack hydration strictly rejects Domain::Preview"
+    );
+    let hydrated = request.store.hydrate_bound_data_member_to_file(
+        request.codec,
+        request.entry,
+        request.pack,
+        request.sealed_manifest_digest,
+        work,
+        fence,
+    )?;
+    Ok((
+        wps365_sdk::B3Download {
+            file: hydrated.file,
+            size: hydrated.size,
+            stored_size: hydrated.stored_size,
+            stored_sha1: String::new(),
+            hash: hydrated.blake3_hash,
+        },
+        hydrated.codec_tag,
+    ))
+}
+
+/// Dispatch ordinary WPS download/hydration either through an authenticated
+/// `Domain::Data` pack member read or the ordinary single-object transfer path.
+/// Never falls back from a failed Data Pack read to Preview pack or full-pack fetch.
+#[allow(dead_code)]
+pub(crate) fn fetch_with_codec_or_data_pack<C: crate::immutable_pack::RecordCodec>(
+    client: &WpsClient,
+    node: &RemoteNode,
+    path: &str,
+    recorded_codec: Option<&str>,
+    work: &Path,
+    progress: Option<&TransferProgress>,
+    data_pack: Option<&OrdinaryDataPackReadRequest<'_, C>>,
+    fence: impl Fn() -> Result<()>,
+) -> Result<(wps365_sdk::B3Download, &'static str)> {
+    if let Some(request) = data_pack {
+        return hydrate_ordinary_data_pack_member(request, work, fence);
+    }
+    fetch_with_codec(client, node, path, recorded_codec, work, progress)
+}
+
+/// Explicit writer qualification gate for ordinary WPS Data Packing.
+/// Because ordinary WPS currently lacks proven atomic conditional move/CAS,
+/// requesting a Data Pack publish fails closed with an explicit HOLD.
+pub(crate) fn check_ordinary_data_pack_publish_allowed(pack_requested: bool) -> Result<()> {
+    if pack_requested {
+        crate::wps::remote_data_pack::require_ordinary_writer_qualified()?;
+    }
+    Ok(())
+}
+
+/// Check a resolved shared processor policy before ordinary WPS upload:
+/// if packing is requested for `relative_path`, hold cleanly rather than
+/// pretending CAS exists or silently falling back to Preview pack.
+#[allow(dead_code)]
+pub(crate) fn check_ordinary_data_pack_write_policy(
+    policy: &crate::processor_policy::Policy,
+    relative_path: &str,
+) -> Result<()> {
+    let eff = policy
+        .resolve(policy.binding(), relative_path, true, true)
+        .map_err(|e| anyhow!("resolve ordinary WPS processor policy for {relative_path}: {e}"))?;
+    check_ordinary_data_pack_publish_allowed(eff.pack)
+}
+
 pub(super) fn fetch(
     client: &WpsClient,
     node: &RemoteNode,
@@ -274,6 +364,20 @@ impl WpsSync {
             le.kind == "file",
             "upload source is not a regular file: {path}"
         );
+        // Ordinary WPS Data Pack writer stays explicitly HOLD until provider
+        // atomic conditional move/CAS is proven; never silently drop packing or
+        // route Domain::Data through Preview pack.
+        let pack_requested = self
+            .family_config
+            .options
+            .get("transform_pack")
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "on" | "yes"
+                )
+            });
+        check_ordinary_data_pack_publish_allowed(pack_requested)?;
         // The specialized saved-seed test writer has not yet adopted the
         // shared no-copy source/receipt protocol. Refuse new uploads rather
         // than falling back to its former full snapshots/physical archives.
@@ -912,5 +1016,42 @@ impl WpsSync {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ordinary_data_pack_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn wps_transfers_ordinary_data_pack_writer_gate_holds_and_policy_check_enforces() -> Result<()> {
+        assert!(check_ordinary_data_pack_publish_allowed(false).is_ok());
+        let hold = check_ordinary_data_pack_publish_allowed(true)
+            .expect_err("ordinary WPS data pack writer must HOLD");
+        assert!(hold.to_string().contains("HOLD"));
+
+        let binding = crate::allow_roots::Binding::new("wps-ordinary", "t-state", "t-root")
+            .map_err(|_| anyhow!("binding"))?;
+        let policy_off = crate::processor_policy::Policy::new(
+            binding.clone(),
+            crate::processor_policy::Effective::default(),
+            vec![],
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+        assert!(check_ordinary_data_pack_write_policy(&policy_off, "Docs/file.txt").is_ok());
+
+        let policy_pack = crate::processor_policy::Policy::new(
+            binding,
+            crate::processor_policy::Effective {
+                pack: true,
+                ..crate::processor_policy::Effective::default()
+            },
+            vec![],
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+        let err = check_ordinary_data_pack_write_policy(&policy_pack, "Docs/file.txt")
+            .expect_err("pack=true policy must HOLD on ordinary WPS");
+        assert!(err.to_string().contains("HOLD"));
+        Ok(())
     }
 }
