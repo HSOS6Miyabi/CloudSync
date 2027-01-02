@@ -31,6 +31,20 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 require(panel->seedPolicy&&!panel->seedPolicy.IsEnabled());
                 auto inventory=std::wstring(panel->inventoryStatus.Text());
                 require(inventory.find(ui::chinese()?L"不表示归档为零":L"does not mean there are zero")!=std::wstring::npos);
+                require(state->splitChecksumEnabled&&!state->splitChecksumEnabled.IsChecked().Value()&&!state->splitChecksumEnabled.IsEnabled());
+                require(state->splitChecksumRclone.Items().Size()==2&&!state->splitChecksumRefresh.IsEnabled()&&!state->splitChecksumSave.IsEnabled());
+                namespace C=split_checksum_owner_ui;
+                C::Binding cscope{L"root",L"state",L"storage",{1,2,3},true};
+                auto q=C::request(cscope);require(q.GetNamedString(L"action")==L"checksum-compatibility-observe"&&!q.HasKey(L"split_checksum_compatibility"));
+                auto visible=C::J::Parse(LR"({"expected_control_generation":1,"expected_revision":2,"expected_split_revision":3,"split_checksum_compatibility":"off","split_checksum_compatibility_editable":true,"split_checksum_preference_only":true})");
+                auto owner=C::decode(visible,cscope);require(owner.confirmed&&owner.editable&&owner.preferenceOnly&&owner.value==L"off");
+                auto next=C::request(cscope,C::draft(true,1));require(next.GetNamedString(L"action")==L"checksum-compatibility-set"&&next.GetNamedString(L"split_checksum_compatibility")==L"rclone_sha1_open_list_sha256");
+                require(!C::applied(visible,owner,L"rclone_sha1_open_list_sha256").confirmed);
+                visible.Insert(L"expected_control_generation",C::V::CreateNumberValue(2));visible.Insert(L"expected_split_revision",C::V::CreateNumberValue(4));
+                visible.Insert(L"split_checksum_compatibility",C::V::CreateStringValue(L"rclone_sha1_open_list_sha256"));
+                require(C::applied(visible,owner,L"rclone_sha1_open_list_sha256").confirmed&&!C::decode(visible,cscope).confirmed);
+                visible.Insert(L"split_checksum_preference_only",C::V::CreateBooleanValue(false));
+                require(!C::applied(visible,owner,L"rclone_sha1_open_list_sha256").confirmed);
                 auto packTitle=state->defaultPack.Header().try_as<TextBlock>();require(bool(packTitle));
                 require(std::wstring(packTitle.Text()).find(ui::chinese()?L"实验性特性":L"Experimental")!=std::wstring::npos);
                 auto scopeNotice=[&](){

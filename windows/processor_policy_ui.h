@@ -6,6 +6,7 @@
 #include "ordinary_history_page_controls.h"
 #include "owner_qualification_ui.h"
 #include "owner_management_policy_ui.h"
+#include "split_checksum_owner_ui.h"
 // Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
 // shared by:
 //   1. Top-level Settings tab ("Preprocessors" / "前处理器") via build_embedded_page(...)
@@ -1454,6 +1455,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     ToggleSwitch defaultPack{nullptr};
     ToggleSwitch defaultPreview{nullptr};
     ComboBox defaultSplit{nullptr};
+    CheckBox splitChecksumEnabled{nullptr};ComboBox splitChecksumRclone{nullptr};
+    Button splitChecksumRefresh{nullptr},splitChecksumSave{nullptr};TextBlock splitChecksumStatus{nullptr};
+    split_checksum_owner_ui::Observation splitChecksumObserved;
     Grid defaultSplitSizingRow{nullptr};
     ComboBox defaultSplitPartMib{nullptr};
     TextBox defaultSplitThresholdMib{nullptr};
@@ -1532,6 +1536,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         defaultPack = nullptr;
         defaultPreview = nullptr;
         defaultSplit = nullptr;
+        splitChecksumEnabled=nullptr;splitChecksumRclone=nullptr;splitChecksumRefresh=nullptr;splitChecksumSave=nullptr;splitChecksumStatus=nullptr;splitChecksumObserved={};
         defaultSplitSizingRow = nullptr;
         defaultSplitPartMib = nullptr;
         defaultSplitThresholdMib = nullptr;
@@ -1748,6 +1753,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (defaultPack) defaultPack.IsEnabled(supportsExtra);
         if (defaultPreview) defaultPreview.IsEnabled(supportsExtra);
         if (defaultSplit) defaultSplit.IsEnabled(supportsExtra);
+        update_checksum_owner_controls();
         if (defaultSplitPartMib) defaultSplitPartMib.IsEnabled(supportsExtra);
         if (defaultSplitThresholdMib) defaultSplitThresholdMib.IsEnabled(supportsExtra);
         if (ruleKind) ruleKind.IsEnabled(!value && configured);
@@ -1761,6 +1767,79 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (ruleList) ruleList.IsEnabled(!value && configured);
     }
 
+    owner_qualification_ui::Binding checksum_owner_binding()const{
+        if(surface!=Surface::OrdinaryWorkspace||!qualifiedSnapshot||!lastSnapshot.success||!lastSnapshot.controlGenerationObserved||!isConnected)return {};
+        return {workspace.wstring(),stateDir.wstring(),storageConfig,{lastSnapshot.controlGeneration,lastSnapshot.policyRevision,lastSnapshot.splitRevision},true};
+    }
+    void update_checksum_owner_controls(){
+        if(!splitChecksumEnabled||!splitChecksumRclone||!splitChecksumRefresh||!splitChecksumSave)return;
+        auto scope=checksum_owner_binding();
+        bool eligible=!busy&&owner_qualification_ui::valid_scope(scope);
+        bool editable=eligible&&splitChecksumObserved.confirmed&&splitChecksumObserved.editable&&splitChecksumObserved.binding==scope;
+        splitChecksumEnabled.IsEnabled(editable);
+        bool checked=splitChecksumEnabled.IsChecked()&&splitChecksumEnabled.IsChecked().Value();
+        splitChecksumRclone.IsEnabled(editable&&checked);
+        splitChecksumRefresh.IsEnabled(eligible);
+        auto wanted=split_checksum_owner_ui::draft(checked,splitChecksumRclone.SelectedIndex());
+        splitChecksumSave.IsEnabled(editable&&wanted&&wanted!=splitChecksumObserved.value);
+    }
+    void show_checksum_owner_observation(split_checksum_owner_ui::Observation const& actual){
+        splitChecksumObserved=actual;
+        if(!splitChecksumEnabled||!splitChecksumStatus)return;
+        splitChecksumEnabled.IsChecked(bool(actual.value&&*actual.value!=L"off"));
+        splitChecksumRclone.SelectedIndex(actual.value&&*actual.value==L"rclone_sha1_open_list_sha256"?1:0);
+        auto note=!actual.confirmed?tr_text(L"Checksum preference not verified; editing held.",L"尚未核验兼容校验偏好，暂不可编辑。"):
+            !actual.value?tr_text(L"No committed split preference observed; editing held.",L"未读取到已提交分块偏好，暂不可编辑。"):
+            actual.preferenceOnly?tr_text(L"Saved future format preference; does not enable split processing.",L"已保存未来格式偏好，不代表已启用分块。"):
+            tr_text(L"Owner-qualified format preference; no claim that split is enabled.",L"Owner 已核验格式偏好，不代表分块已启用。");
+        if(actual.confirmed&&!actual.editable)note+=tr_text(L" Editing held by the owner.",L" Owner 未允许编辑。");
+        splitChecksumStatus.Text(hstring(note));update_checksum_owner_controls();
+    }
+    winrt::fire_and_forget checksum_owner_command(bool save){
+        using namespace split_checksum_owner_ui;
+        auto self=shared_from_this();winrt::apartment_context uiThread;
+        if(closed||busy)co_return;
+        auto scope=checksum_owner_binding();if(!valid_scope(scope))co_return;
+        auto old=splitChecksumObserved;std::optional<std::wstring> wanted;
+        if(save){
+            if(!old.confirmed||!old.editable||old.binding!=scope||!splitChecksumSave.IsEnabled())co_return;
+            wanted=draft(splitChecksumEnabled.IsChecked()&&splitChecksumEnabled.IsChecked().Value(),splitChecksumRclone.SelectedIndex());
+            if(!wanted||wanted==old.value)co_return;
+        }
+        auto epoch=requestEpoch;set_busy(true);mutating=save;
+        if(save&&historyPanel&&historyPanel->ordinaryPage)historyPanel->ordinaryPage->bind({});
+        Observation receipt;bool dispatched=false;
+        co_await winrt::resume_background();
+        try{
+            auto payload=request(scope,wanted);std::string response;std::wstring error;dispatched=true;
+            if(desktop_ipc::processor_policy_json(to_string(payload.Stringify()),response,error,60000)&&!response.empty()){
+                auto reply=J::Parse(to_hstring(response));
+                receipt=save?applied(reply,old,*wanted):decode(reply,scope);
+            }
+        }catch(...){}
+        co_await uiThread;
+        if(closed)co_return;
+        if(requestEpoch!=epoch){set_busy(false);co_return;}
+        if(checksum_owner_binding()!=scope){show_checksum_owner_observation({});set_busy(false);co_return;}
+        if(save){
+            // No second hash/CLI/fallback or silent retry. The policy-wide
+            // ordinary editor's prior revision is now stale even if unknown.
+            qualifiedSnapshot=false;
+            historyQualificationBinding={};historySeedBinding={};historyRetentionBinding={};historyQualificationReceipt.reset();
+            if(historyPanel){historyPanel->qualificationAvailable=false;historyPanel->seedAvailable=false;historyPanel->retentionAvailable=false;historyPanel->refresh();}
+            if(receipt.confirmed){
+                show_checksum_owner_observation(receipt);
+                set_status(tr_text(L"Checksum preference saved and read back. Refresh policy before further edits.",L"兼容校验偏好已保存并实际回读。继续编辑前请刷新策略。"),InfoBarSeverity::Success);
+            }else{
+                show_checksum_owner_observation({});
+                set_status(dispatched?tr_text(L"Checksum preference result unknown or held. Refresh policy; do not retry blindly.",L"兼容偏好结果未知或暂缓。请刷新策略，不要盲目重试。"):tr_text(L"Checksum request held.",L"兼容偏好请求暂缓。"),InfoBarSeverity::Warning);
+            }
+        }else{
+            show_checksum_owner_observation(receipt);
+            if(!receipt.confirmed)set_status(tr_text(L"Checksum preference not verified; refresh policy.",L"兼容偏好未核验，请刷新策略。"),InfoBarSeverity::Warning);
+        }
+        set_busy(false);
+    }
     void update_default_split_detail_from_inputs() {
         if (!defaultSplitDetail) return;
         uint64_t thresh = 0, part = 0;
@@ -2236,6 +2315,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
                 historyPanel->ordinaryPage->bind({});
         }
         lastSnapshot = snap;
+        if(splitChecksumObserved.confirmed&&splitChecksumObserved.binding!=checksum_owner_binding())show_checksum_owner_observation({});
         policyRevision = snap.policyRevision;
         splitRevision = snap.splitRevision;
         lastDefaultPack = snap.defaults.pack;
@@ -2865,6 +2945,24 @@ inline void populate_editor_cards(
             kDefaultSplitThresholdBytes, kDefaultSplitPartBytes)), 11.5);
         apply_secondary_foreground(state->defaultSplitDetail);
         splitTile.Children().Append(state->defaultSplitDetail);
+        state->splitChecksumEnabled=CheckBox();state->splitChecksumEnabled.Content(box_value(hstring(tr_text(L"Compatible external-tool checksums (optional)",L"兼容外部工具校验和（可选）"))));
+        state->splitChecksumEnabled.IsChecked(false);Automation::AutomationProperties::SetAutomationId(state->splitChecksumEnabled,L"SplitChecksumCompatibility");splitTile.Children().Append(state->splitChecksumEnabled);
+        state->splitChecksumRclone=ComboBox();state->splitChecksumRclone.Header(box_value(hstring(tr_text(L"rclone checksum algorithm",L"rclone 校验算法"))));
+        for(auto value:{L"MD5",L"SHA1"})state->splitChecksumRclone.Items().Append(box_value(hstring(value)));
+        state->splitChecksumRclone.SelectedIndex(0);Automation::AutomationProperties::SetAutomationId(state->splitChecksumRclone,L"SplitChecksumRcloneAlgorithm");splitTile.Children().Append(state->splitChecksumRclone);
+        auto checksumNote=raw_text(hstring(tr_text(L"Off by default (BLAKE3). Adds one selected rclone checksum or OpenList SHA-256 only for the actual supported split format. Independent of protocol-required and encryption integrity checks.",L"默认关闭（BLAKE3）。仅在实际支持的分块格式上附加一种 rclone 校验和或 OpenList SHA-256，与协议强制校验、加密完整性独立。")),11.5);
+        checksumNote.TextWrapping(TextWrapping::Wrap);apply_secondary_foreground(checksumNote);splitTile.Children().Append(checksumNote);
+        state->splitChecksumStatus=raw_text(L"",11.5);state->splitChecksumStatus.TextWrapping(TextWrapping::Wrap);apply_secondary_foreground(state->splitChecksumStatus);splitTile.Children().Append(state->splitChecksumStatus);
+        state->splitChecksumRefresh=button(hstring(tr_text(L"Refresh checksum preference",L"刷新兼容校验偏好")));
+        state->splitChecksumSave=button(hstring(tr_text(L"Save checksum preference",L"保存兼容校验偏好")));
+        Automation::AutomationProperties::SetAutomationId(state->splitChecksumRefresh,L"SplitChecksumObserveOwner");Automation::AutomationProperties::SetAutomationId(state->splitChecksumSave,L"SplitChecksumSavePreference");
+        splitTile.Children().Append(state->splitChecksumRefresh);splitTile.Children().Append(state->splitChecksumSave);
+        state->splitChecksumEnabled.Checked([weak=weakState](auto&&,auto&&){if(auto live=weak.lock();live&&!live->closed)live->update_checksum_owner_controls();});
+        state->splitChecksumEnabled.Unchecked([weak=weakState](auto&&,auto&&){if(auto live=weak.lock();live&&!live->closed)live->update_checksum_owner_controls();});
+        state->splitChecksumRclone.SelectionChanged([weak=weakState](auto&&,auto&&){if(auto live=weak.lock();live&&!live->closed)live->update_checksum_owner_controls();});
+        state->splitChecksumRefresh.Click([weak=weakState](auto&&,auto&&){if(auto live=weak.lock();live&&!live->closed)live->checksum_owner_command(false);});
+        state->splitChecksumSave.Click([weak=weakState](auto&&,auto&&){if(auto live=weak.lock();live&&!live->closed)live->checksum_owner_command(true);});
+        state->show_checksum_owner_observation({});
         state->update_split_sizing_visibility();
 
         // Tile 3: Content Encryption
@@ -3522,6 +3620,7 @@ struct EmbeddedPageHost {
             if (state->defaultPack) state->defaultPack.IsOn(false);
             if (state->defaultPreview) state->defaultPreview.IsOn(false);
             if (state->defaultSplit) state->defaultSplit.SelectedIndex(0);
+            state->show_checksum_owner_observation({});
             set_editable_combo_mib(state->defaultSplitPartMib, kDefaultSplitPartBytes / kMiB);
             if (state->defaultSplitThresholdMib) state->defaultSplitThresholdMib.Text(std::to_wstring(kDefaultSplitThresholdBytes / kMiB));
             if (state->ruleKind) state->ruleKind.SelectedIndex(0);
