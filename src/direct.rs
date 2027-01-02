@@ -1927,13 +1927,31 @@ impl Direct{
     #[cfg(windows)]
     fn observe_packed_reference_owner(&self,command:&crate::owner_control_ipc::PolicyEditCommand)->Result<crate::owner_control_ipc::PolicyResult>{
         use crate::owner_control_ipc::{PolicyEditWire,HistoryEditWire,RecycleEditWire,PolicyResult};
-        ensure!(matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}|PolicyEditWire::Recycle{request:RecycleEditWire::Observe}),
-            "packed reference owner currently observation only");
+        use crate::immutable_pack::reference_readonly::ReferencePageQuery;
+        use cloudsync_base::remote_recycle::RecycledGroupOrigin;
+        let query=match &command.edit{
+            PolicyEditWire::History{request:HistoryEditWire::Observe}|PolicyEditWire::Recycle{request:RecycleEditWire::Observe}=>None,
+            PolicyEditWire::Recycle{request:RecycleEditWire::List{origin:RecycledGroupOrigin::Managed,cursor,limit}}=>
+                Some((ReferencePageQuery::TrashGroups,cursor.as_deref(),*limit)),
+            PolicyEditWire::Recycle{request:RecycleEditWire::PreviewGroup{origin:RecycledGroupOrigin::Managed,group_token}}=>
+                Some((ReferencePageQuery::TrashMembers{group_token:group_token.clone()},None,32)),
+            PolicyEditWire::Recycle{request:RecycleEditWire::ListMembers{origin:RecycledGroupOrigin::Managed,group_token,cursor,limit}}=>
+                Some((ReferencePageQuery::TrashMembers{group_token:group_token.clone()},cursor.as_deref(),*limit)),
+            _=>anyhow::bail!("packed reference owner currently exact readonly observation only"),
+        };
         command.validate_wire()?;
+        let mut base_command=command.clone();
+        if query.is_some(){base_command.edit=PolicyEditWire::Recycle{request:RecycleEditWire::Observe};}
         ensure!(self.mode==DirectMode::OneWay&&self.store.is_s3(),"actual packed reference observer route unavailable");
         let attachment=self.s3_processor_route.as_ref().context("actual attached Pack route absent")?;
         let actual=self.observe_actual_direct_owner()?;
         let config=&attachment.config;
+        if query.is_some(){
+            ensure!(command.expected_revision==config.expected_policy_revision&&command.expected_split_revision==config.expected_split_revision,
+                "actual reference page owner policy generations differ from attached route");
+        }
+        let page_scope=blake3::hash(&serde_json::to_vec(&("CS/Pack/actual-owner-readonly-page/v1",actual.config_scope(),
+            command.expected_control_generation,command.expected_revision,command.expected_split_revision))?).to_hex().to_string();
         let read_route=||->Result<_>{
             let stored=crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(&self.w.state)?.context("actual persisted Pack route absent")?;
             ensure!(&stored==config&&stored.enabled&&stored.binding==self.selection_binding&&stored.destination_digest==blake3::hash(actual.destination().as_bytes()).to_hex().as_str(),
@@ -1946,11 +1964,18 @@ impl Direct{
         // Keep established wire generation/correlation. Ordinary capability
         // and management fields remain distinct from packed readonly evidence.
         let observe_base=|a:&DirectRemoteManagementOwner<'_>|crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(
-            a.workspace(),a.verified(),a.storage(),a.config(),a.config_scope(),command,a.store().recycle_advertisement(),a.store().history_transport_advertisement());
+            a.workspace(),a.verified(),a.storage(),a.config(),a.config_scope(),&base_command,a.store().recycle_advertisement(),a.store().history_transport_advertisement());
         let mut result=observe_base(&actual)?;
+        let mut page=None;
         let inventory=match read_route(){
             Ok(selection)=>{
-                let observed=attachment.adapter.observe_reference_inventory(config,&selection);
+                let observed=if let Some((q,cursor,limit))=&query{
+                    page=attachment.adapter.observe_reference_page(config,&selection,&page_scope,q,*cursor,*limit).ok().flatten();
+                    Ok(page.as_ref().map(|p|crate::direct_s3_processor_route::ReferenceInventoryObservation{
+                        head_generation:p.head_generation,head_pointer_digest:p.head_pointer_digest.clone(),
+                        selected_history_versions:p.selected_history_versions,selected_trash_groups:p.selected_trash_groups,
+                        selected_trash_members:p.selected_trash_members,complete_for_selected_scope:p.complete_for_selected_scope}))
+                }else{attachment.adapter.observe_reference_inventory(config,&selection)};
                 let after=self.observe_actual_direct_owner()?;
                 ensure!(after.config_scope()==actual.config_scope()&&read_route()?==selection,"actual reference registered owner or selection changed");
                 // Reobserve exact existing IPC policy generations; never
@@ -1967,6 +1992,10 @@ impl Direct{
         snapshot["reference_inventory_state"]=serde_json::json!(if inventory.is_some(){"verified_readonly"}else{"hold"});
         snapshot["reference_inventory"]=serde_json::to_value(inventory)?;
         snapshot["reference_inventory_origin"]=serde_json::json!("cloudsync_owned_pack_reference");
+        if query.is_some(){
+            snapshot["reference_page_state"]=serde_json::json!(if page.is_some(){"verified_readonly"}else{"hold"});
+            snapshot["reference_page"]=serde_json::to_value(page)?;
+        }
         snapshot["reference_management_mutation_supported"]=serde_json::json!(false);
         snapshot["initial_policy_seed_supported"]=serde_json::json!(false);
         snapshot["management_policy_inactive_retention_supported"]=serde_json::json!(false);

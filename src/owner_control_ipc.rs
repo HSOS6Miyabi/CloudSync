@@ -280,6 +280,7 @@ impl RecyclePolicyInput{
 pub(crate) enum RecycleEditWire{
  Observe,
  List{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,cursor:Option<String>,limit:u16},
+ ListMembers{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String,cursor:Option<String>,limit:u16},
  PreviewGroup{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String},
  PreviewRestore{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String,alternate_relative:Option<String>},
  Restore{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String,alternate_relative:Option<String>,preview_token:String,restore_preflight:String},
@@ -300,6 +301,7 @@ impl RecycleEditWire{
   match self{
    Self::Observe|Self::PreviewEmpty{..}=>Ok(()),
    Self::List{cursor,limit,..}=>{ensure!((1..=128).contains(limit),"recycle page limit out of bounds");if let Some(c)=cursor{recycle_cursor_parts(c)?;}Ok(())},
+   Self::ListMembers{group_token,cursor,limit,..}=>{token(group_token)?;ensure!((1..=128).contains(limit),"recycle member page limit out of bounds");if let Some(c)=cursor{recycle_cursor_parts(c)?;}Ok(())},
    Self::PreviewGroup{group_token,..}|Self::PreviewPermanentDelete{group_token,..}=>token(group_token),
    Self::PreviewRestore{group_token,alternate_relative,..}=>{token(group_token)?;alternate(alternate_relative.as_deref())},
    Self::Restore{group_token,alternate_relative,preview_token,restore_preflight,..}=>{token(group_token)?;token(preview_token)?;token(restore_preflight)?;alternate(alternate_relative.as_deref())},
