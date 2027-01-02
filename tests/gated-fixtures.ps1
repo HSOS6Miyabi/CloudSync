@@ -231,10 +231,13 @@ function Invoke-FilteredTests([hashtable]$Entry) {
 }
 
 # --skip takes any part of a name, so a name must not cover a second test.
+# A suite listed in Except may be gated to another platform (for example
+# wps-large is Windows-only); verify those names are absent on this platform
+# rather than failing with "lists no test" or silently skipping them.
 function Invoke-OtherTests([hashtable]$Entry) {
     # Validate against the full table before using only this platform's entries.
-    # A valid Windows-only exclusion is empty on Linux, but a typo must still fail.
-    foreach ($suiteName in $Entry.Except) {
+    # A valid Windows-only exclusion is empty on Linux, but a typo or empty suite must still fail.
+    foreach ($suiteName in @($Entry.Except)) {
         $excluded = @($table | Where-Object { $_.Name -ceq $suiteName })
         if (!$excluded) { return "unknown excluded fixture suite $suiteName" }
         foreach ($suiteEntry in $excluded) {
@@ -243,7 +246,10 @@ function Invoke-OtherTests([hashtable]$Entry) {
             }
         }
     }
-    $names = @($active | Where-Object { $_.Name -cin $Entry.Except } | ForEach-Object { $_.Tests })
+    $known = @($table | Where-Object { $_.Name -cin $Entry.Except })
+    $names = @($active | Where-Object { $_.Name -cin $Entry.Except } | ForEach-Object { $_.Tests } | Where-Object { $_ })
+    $inactiveNames = @($known | Where-Object { $_.Platform -cnotin $platforms } | ForEach-Object { $_.Tests } | Where-Object { $_ })
+    if (!$names -and !$inactiveNames) { return "the suite $($Entry.Except) lists no test" }
     $output = @(Invoke-CargoTest ($options + $Entry.Select + '--' + '--list') 2>&1 | ForEach-Object { $_.ToString() })
     if ($LASTEXITCODE -ne 0) { $output | Out-Host; return 'the tests cannot be listed' }
     $all = @($output | ForEach-Object { if ($_ -cmatch '^(\S+): test$') { $Matches[1] } })
@@ -251,7 +257,12 @@ function Invoke-OtherTests([hashtable]$Entry) {
         $covered = @($all | Where-Object { $_.Contains($name) })
         if ($covered.Count -ne 1 -or $covered[0] -cne $name) { return "$name matches $($covered.Count) tests: $($covered -join ', ')" }
     }
-    $output = @(Invoke-CargoTest ($options + '--no-fail-fast' + $Entry.Select + '--' + '--color' + 'never' + @($names | ForEach-Object { '--skip'; $_ })) 2>&1 | ForEach-Object { $_.ToString() })
+    foreach ($name in $inactiveNames) {
+        $covered = @($all | Where-Object { $_.Contains($name) })
+        if ($covered.Count -ne 0) { return "inactive suite $($Entry.Except) test $name is present on this platform: $($covered -join ', ')" }
+    }
+    $skipsForRun = @($names | ForEach-Object { '--skip'; $_ })
+    $output = @(Invoke-CargoTest ($options + '--no-fail-fast' + $Entry.Select + '--' + '--color' + 'never' + $skipsForRun) 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     if ($code -ne 0) { return "cargo exited with $code" }
