@@ -104,9 +104,43 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 require(seedRequests==1&&!panel->committed.enabled&&!panel->committed.maxVersions);
                 panel->seedAvailable=false;panel->requestSeed={};panel->refresh();require(!panel->seedPolicy.IsEnabled());
                 state->closed=true;++state->requestEpoch;++cases;
+                stage=6;predicate=0;
+                // Same actual Observe JSON extension as product receiver.
+                // Synthetic presentation only; do not call any real owner.
+                namespace RI=reference_inventory_ui;
+                auto verified=RI::J::Parse(LR"({"reference_inventory_state":"verified_readonly","reference_inventory_origin":"cloudsync_owned_pack_reference","reference_management_mutation_supported":false,"reference_inventory":{"head_generation":4,"head_pointer_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","selected_history_versions":17,"selected_trash_groups":2,"selected_trash_members":5,"complete_for_selected_scope":true}})");
+                auto observedRef=RI::decode(verified);
+                require(observedRef.state==RI::State::VerifiedReadonly&&observedRef.historyVersions==17&&observedRef.generation==4);
+                auto ordinaryLabel=panel->inventoryStatus.Text();
+                panel->load_reference_inventory(observedRef);
+                require(panel->referenceInventory.Visibility()==Visibility::Visible&&std::wstring(panel->referenceInventory.Text()).find(L"17")!=std::wstring::npos);
+                require(panel->inventoryStatus.Text()==ordinaryLabel&&!panel->enable.IsEnabled()&&!panel->manage.IsEnabled()&&!panel->saveRetention.IsEnabled());
+                auto hold=RI::J::Parse(LR"({"reference_inventory_state":"hold","reference_inventory_origin":"cloudsync_owned_pack_reference","reference_management_mutation_supported":false,"reference_inventory":null})");
+                panel->load_reference_inventory(RI::decode(hold));
+                require(panel->referenceInventory.Visibility()==Visibility::Visible&&std::wstring(panel->referenceInventory.Text()).find(L"17")==std::wstring::npos);
+                require(std::wstring(panel->referenceInventory.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
+                auto body=verified.GetNamedObject(L"reference_inventory");
+                body.Insert(L"selected_history_versions",owner_qualification_ui::V::CreateNumberValue(0));
+                auto zero=RI::decode(verified);require(zero.state==RI::State::VerifiedReadonly&&zero.historyVersions==0);
+                panel->load_reference_inventory(zero);
+                require(std::wstring(panel->referenceInventory.Text()).find(L"0")!=std::wstring::npos&&!panel->manage.IsEnabled());
+                body.Insert(L"selected_trash_groups",owner_qualification_ui::V::CreateNumberValue(6));
+                require(RI::decode(verified).state==RI::State::Hold);
+                body.Insert(L"selected_trash_groups",owner_qualification_ui::V::CreateNumberValue(2));
+                body.Insert(L"complete_for_selected_scope",owner_qualification_ui::V::CreateBooleanValue(false));
+                require(RI::decode(verified).state==RI::State::Hold);
+                body.Insert(L"complete_for_selected_scope",owner_qualification_ui::V::CreateBooleanValue(true));
+                verified.Insert(L"reference_management_mutation_supported",owner_qualification_ui::V::CreateBooleanValue(true));
+                require(RI::decode(verified).state==RI::State::Hold);
+                verified.Insert(L"reference_management_mutation_supported",owner_qualification_ui::V::CreateBooleanValue(false));
+                verified.Insert(L"reference_inventory_origin",owner_qualification_ui::V::CreateStringValue(L"provider_native"));
+                require(RI::decode(verified).state==RI::State::Hold);
+                require(RI::decode(RI::J::Parse(LR"({})")).state==RI::State::NotReported);
+                panel->load({}, {},false);require(panel->referenceInventory.Visibility()==Visibility::Collapsed);
+                ++cases;
             }
         }
-        stage=6;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==20&&dpi>0);passed=true;
+        stage=7;predicate=0;dpi=GetDpiForWindow(hwnd(settings));require(cases==24&&dpi>0);passed=true;
     }catch(...){trace("history settings fixture: fixed assertion failure");}
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
     if(n&&n<32768){

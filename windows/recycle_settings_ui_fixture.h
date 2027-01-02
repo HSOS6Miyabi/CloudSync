@@ -118,9 +118,32 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 // recycle; check both origin selectors are separately visible
                 // but cannot dispatch to a fabricated inventory.
                 stage=6;predicate=0;require(v.originPicker.Items().Size()==2&&!v.originPicker.IsEnabled()&&sent==0);++cases;
+                stage=7;predicate=0;
+                namespace RI=reference_inventory_ui;
+                auto verified=RI::J::Parse(LR"({"reference_inventory_state":"verified_readonly","reference_inventory_origin":"cloudsync_owned_pack_reference","reference_management_mutation_supported":false,"reference_inventory":{"head_generation":7,"head_pointer_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","selected_history_versions":3,"selected_trash_groups":19,"selected_trash_members":27,"complete_for_selected_scope":true}})");
+                auto observedRef=RI::decode(verified);require(observedRef.state==RI::State::VerifiedReadonly&&observedRef.trashGroups==19&&observedRef.trashMembers==27);
+                Snapshot readonly;readonly.observed=readonly.ownerQualified=true;readonly.completeInventory=false;readonly.policyEditable=false;
+                recycle_page_load(readonly,observedRef);
+                auto ordinaryLabel=v.inventory.Text();
+                auto referenceLabel=std::wstring(v.referenceInventory.Text());
+                require(v.referenceInventory.Visibility()==Visibility::Visible&&referenceLabel.find(L"19")!=std::wstring::npos&&referenceLabel.find(L"27")!=std::wstring::npos);
+                require(!v.preview.IsEnabled()&&!v.restore.IsEnabled()&&!v.erase.IsEnabled()&&!v.purge.IsEnabled()&&!v.originPicker.IsEnabled());
+                auto hold=RI::J::Parse(LR"({"reference_inventory_state":"hold","reference_inventory_origin":"cloudsync_owned_pack_reference","reference_management_mutation_supported":false,"reference_inventory":null})");
+                recycle_page_load(readonly,RI::decode(hold));
+                require(v.inventory.Text()==ordinaryLabel&&std::wstring(v.referenceInventory.Text()).find(ui::chinese()?L"数量未知":L"count unknown")!=std::wstring::npos);
+                require(std::wstring(v.referenceInventory.Text()).find(L"19")==std::wstring::npos&&!v.purge.IsEnabled());
+                auto body=verified.GetNamedObject(L"reference_inventory");
+                body.Insert(L"selected_trash_groups",owner_qualification_ui::V::CreateNumberValue(0));
+                body.Insert(L"selected_trash_members",owner_qualification_ui::V::CreateNumberValue(0));
+                auto zero=RI::decode(verified);require(zero.state==RI::State::VerifiedReadonly&&zero.trashGroups==0&&zero.trashMembers==0);
+                recycle_page_load(readonly,zero);require(std::wstring(v.referenceInventory.Text()).find(L"0")!=std::wstring::npos&&!v.restore.IsEnabled());
+                body.Insert(L"selected_trash_members",owner_qualification_ui::V::CreateNumberValue(1));
+                require(RI::decode(verified).state==RI::State::Hold);
+                recycle_page_load({});require(v.referenceInventory.Visibility()==Visibility::Collapsed&&sent==0);
+                ++cases;
             }
         }
-        dpi=GetDpiForWindow(hwnd(settings));require(cases==24&&dpi>0);passed=true;
+        dpi=GetDpiForWindow(hwnd(settings));require(cases==28&&dpi>0);passed=true;
     }catch(...){trace("recycle settings fixture: fixed assertion failure");}
     recyclePage.savePolicy={};recyclePage.observe={};
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_RESULT",path,32768);
