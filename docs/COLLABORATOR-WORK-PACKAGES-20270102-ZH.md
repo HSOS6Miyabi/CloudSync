@@ -673,5 +673,17 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 |---|---|---|---|---|
 | OUT-21 | P0 | Serve 远端 S3 转换单程上传与公共 multipart 持久权威 | OPEN | 慢任务 A；Local fresh crypt-only 6c681aaa 实测不代表远端；Native 条件发布与未知完成待实现/资格。 |
 | OUT-22 | P0 | Serve 非 S3 远端及公共 split/pack 路径去除额外全文件暂存 | OPEN | 慢任务 B；按真实 provider capability 采用公共 pipeline 与 receipt；不重复在途 Local 与 Zstd 第一片。 |
-| OUT-23 | P1 | Linux mini monitor 挂载生命周期、按需水合停机保护和真实隔离原型 | OPEN | 慢任务 D；9c1b2c3a 文档设计，尚无实际 Linux 运行证据。 |
+| OUT-23 | P1 | Linux mini monitor 挂载生命周期、按需水合停机保护和真实隔离原型 | PARTIAL | `9ae8739d`（Windows x64 合成状态机与协议原型 `linux_mount_monitor` 10/10 + `platform::tests` 2/2 + `rustfmt` 通过；零 Windows 热路径开销；真实 Linux 内核 `fanotify` UAPI / mount namespace 实测待对应主机 `HOLD`） |
 | OUT-24 | P0 | 跨驱动尚未闭合的全文件复制及重复摘要真实审计与共享修正 | OPEN | 慢任务 H 第二部分；不重复已实测修复或在途 P0 源码，逐条生产路径+实际512证据。 |
+
+### OUT-23 完成记录（2027-01-02，PARTIAL）
+- ID / status / date / 开发者：`OUT-23` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Seat D Neon，主线合入 `6f149520`）
+- main 提交 SHA：`9ae8739d4a80347c20a0a6dfdbe002adb1bd559b`（`9ae8739d`）— `feat(base): add Linux mini monitor mount lifecycle & fail-closed placeholder prototype (OUT-23) [skip ci]`
+- 新增/修改文件：`crates/base/src/lib.rs`、`crates/base/src/linux_mount_monitor.rs`、`crates/base/src/linux_mount_monitor_linux.rs`（`platform.rs` 未改动，零 Windows 热路径开销、无 `dyn` vtable 分派、零新增依赖）。
+- 实际工作环境 / 平台：Windows x64（无 Linux 主机或交叉编译工具链，仅合成状态机/协议验证）。
+- 合并后复验命令与自然退出码：
+  - `cargo test -p cloudsync-base --lib linux_mount_monitor --target-dir D:\Users\azusa\Documents\CloudSync\target\slow-d-out23 -j 64` → exit `0`（10 passed; 0 failed; 0 ignored）
+  - `cargo test -p cloudsync-base --lib platform::tests --target-dir D:\Users\azusa\Documents\CloudSync\target\slow-d-out23 -j 64` → exit `0`（2 passed; 0 failed; 0 ignored）
+  - `rustfmt --check crates/base/src/linux_mount_monitor.rs crates/base/src/linux_mount_monitor_linux.rs` → exit `0`
+- 关键实现与安全证据：持久 `WorkspaceRegistration` 与 `ActiveMountBinding` 分离；三类独立事件组（挂载拓扑 / 普通 FID 变更 / 按需水合权限），拒绝非法标志组合；运行时 UAPI 探测区分 `FAN_PRE_ACCESS`（v6.14）与 `FAN_REPORT_MNT`/`FAN_MARK_MNTNS`（v6.15）并支持 `/proc/self/mounts` + `/proc/self/mountinfo`（含八进制转义、bind/overlay）回退，不按 `uname` 猜测；卸载仅暂停不传播删除；重挂核对 `mntns`/`fsid`/`fs_type`/`root_ino`/`root_subpath`，错身份拒绝；队列溢出/断连/停机/超时对未水合占位 fail-closed（不阻断已水合普通文件）；零持久挂载点目录 FD（`EBUSY` 对照覆盖）。
+- 尚未覆盖 / HOLD：真实 Linux 内核 `fanotify_init`/`fanotify_mark` UAPI 探测、mount namespace attach/detach、真实 `umount` 与持 FD `EBUSY` 对照及 FS FID/pre-content 实测需在授权隔离 Linux 主机执行。
