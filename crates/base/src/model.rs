@@ -1186,9 +1186,48 @@ mod chunk_tests{
         let zero=vec![0;WINDOW+17];assert_eq!(manifest(&zero[..]).unwrap(),reference(&zero));
     }
 }
-pub fn read_chunk(f:&mut File,c:&Chunk)->Result<Vec<u8>>{
+/// Owned immutable bytes checked against the source chunk's BLAKE3.
+/// A different offset may reuse them, but neither a changed hash nor
+/// extent can acquire this proof. This is not a durable disk receipt.
+pub struct VerifiedChunk {
+    data:Vec<u8>,
+    hash:String,
+}
+impl VerifiedChunk {
+    pub fn as_bytes_for(&self,c:&Chunk)->Result<&[u8]>{
+        ensure!(self.data.len()==c.len as usize&&self.hash==c.hash,"verified chunk descriptor differs");
+        Ok(&self.data)
+    }
+    pub fn into_bytes(self)->Vec<u8>{self.data}
+}
+pub fn read_verified_chunk(f:&mut File,c:&Chunk)->Result<VerifiedChunk>{
     let mut b=vec![0;c.len as usize];cloudsync_transfer_io::file::Reader::new(f,c.offset)?.read_exact(&mut b)?;
-    ensure!(digest(&b)==c.hash,"chunk changed");Ok(b)
+    let hash=digest(&b);ensure!(hash==c.hash,"chunk changed");Ok(VerifiedChunk{data:b,hash})
+}
+pub fn read_chunk(f:&mut File,c:&Chunk)->Result<Vec<u8>>{
+    Ok(read_verified_chunk(f,c)?.into_bytes())
+}
+pub fn write_verified_chunk(f:&mut File,c:&Chunk,b:&VerifiedChunk)->Result<()>{
+    let data=b.as_bytes_for(c)?;
+    cloudsync_transfer_io::file::Writer::new(f,c.offset)?.write_all(data)?;Ok(())
+}
+#[cfg(test)]
+#[test]
+fn verified_chunk_reuse_exact_digest_extent_and_offset_without_second_hash()->Result<()>{
+    let t=tempfile::tempdir()?;let from=t.path().join("from");let to=t.path().join("to");
+    fs::write(&from,b"xxabczz")?;
+    let source=Chunk{offset:2,len:3,hash:digest(b"abc")};
+    let bytes=read_verified_chunk(&mut File::open(&from)?,&source)?;
+    fs::write(&from,b"xxabdzz")?; // the owned immutable bytes do not borrow the file
+    assert!(read_verified_chunk(&mut File::open(&from)?,&source).is_err());
+    let mut target=File::create(&to)?;
+    let dest=Chunk{offset:4,..source.clone()};
+    write_verified_chunk(&mut target,&dest,&bytes)?;
+    let wrong=Chunk{hash:digest(b"abd"),..dest.clone()};
+    assert!(write_verified_chunk(&mut target,&wrong,&bytes).is_err());
+    let wrong=Chunk{len:2,..dest};
+    assert!(write_verified_chunk(&mut target,&wrong,&bytes).is_err());
+    drop(target);assert_eq!(fs::read(&to)?,b"\0\0\0\0abc");Ok(())
 }
 pub fn write_chunk(f:&mut File,c:&Chunk,b:&[u8])->Result<()>{
     ensure!(b.len()==c.len as usize && digest(b)==c.hash,"invalid chunk");

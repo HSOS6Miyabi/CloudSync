@@ -68,11 +68,15 @@ pub fn candidates(db:&Connection,c:&Chunk)->Result<Vec<(String,Chunk)>>{
     Ok(out)
 }
 pub fn reuse(w:&Workspace,c:&Chunk,sources:Vec<(String,Chunk)>)->Option<Vec<u8>>{
+    reuse_verified(w,c,sources).map(VerifiedChunk::into_bytes)
+}
+pub fn reuse_verified(w:&Workspace,c:&Chunk,sources:Vec<(String,Chunk)>)->Option<VerifiedChunk>{
     for (p,source) in sources{
         let Ok(path)=w.path(&p)else{continue};
         // Do not turn a cache lookup into a Cloud Filter network download.
         if crate::cloud::is_placeholder(&path)&&!crate::cloud::is_resident_placeholder(&path){continue;}
-        if let Ok(mut f)=File::open(path){if let Ok(b)=read_chunk(&mut f,&source){if b.len()==c.len as usize{return Some(b);}}}
+        if source.hash!=c.hash||source.len!=c.len{continue}
+        if let Ok(mut f)=File::open(path){if let Ok(b)=read_verified_chunk(&mut f,&source){return Some(b);}}
     }
     None
 }

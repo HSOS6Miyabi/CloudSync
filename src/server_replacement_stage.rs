@@ -201,6 +201,12 @@ impl BoundStage{
             &&data.len()==c.len as usize&&model::digest(data)==c.hash,"invalid replacement chunk");
         self.file.writer_at(c.offset).write_all(data)?;self.verify(w)
     }
+    pub(super) fn write_verified_chunk(&self,w:&Workspace,c:&Chunk,data:&model::VerifiedChunk)->Result<()>{
+        self.verify(w)?;
+        ensure!(c.len as usize<=model::MAX_CHUNK&&c.offset.checked_add(c.len as u64).is_some_and(|end|end<=self.descriptor.bytes),
+            "invalid replacement chunk");
+        self.file.writer_at(c.offset).write_all(data.as_bytes_for(c)?)?;self.verify(w)
+    }
     pub(super) fn sync(&self,w:&Workspace)->Result<()>{
         self.verify(w)?;self.file.sync_all()?;self.verify(w)
     }

@@ -1685,10 +1685,10 @@ impl Server{
         for (i,c) in u.manifest.chunks.iter().enumerate(){
             if stage.chunk(c).is_ok(){continue}
             if let (Some(source),Some(src))=(&mut basis,reused.get(&c.hash)){
-                if let Ok(data)=read_chunk(source,src){stage.write_chunk(&self.w,c,&data)?;continue}
+                if let Ok(data)=read_verified_chunk(source,src){stage.write_verified_chunk(&self.w,c,&data)?;continue}
             }
             let sources=crate::catalog::candidates(&self.db.lock().unwrap().db,c)?;
-            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){stage.write_chunk(&self.w,c,&data)?;continue}
+            if let Some(data)=crate::catalog::reuse_verified(&self.w,c,sources){stage.write_verified_chunk(&self.w,c,&data)?;continue}
             missing.push(i);
         }
         stage.sync(&self.w)?;
@@ -1759,10 +1759,10 @@ impl Server{
         for (i,c) in u.manifest.chunks.iter().enumerate(){
             if read_chunk(f,c).is_ok(){continue;}
             if let (Some(b),Some(src))=(&mut basis,reused.get(&c.hash)){
-                if let Ok(data)=read_chunk(b,src){write_chunk(f,c,&data)?;continue;}
+                if let Ok(data)=read_verified_chunk(b,src){write_verified_chunk(f,c,&data)?;continue;}
             }
             let sources=crate::catalog::candidates(&self.db.lock().unwrap().db,c)?;
-            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(f,c,&data)?;continue;}
+            if let Some(data)=crate::catalog::reuse_verified(&self.w,c,sources){write_verified_chunk(f,c,&data)?;continue;}
             missing.push(i);
         }
         f.set_len(u.manifest.size)?;f.sync_all()?;stage.verify(&self.w)?;sync_dir(&self.w.work)?;

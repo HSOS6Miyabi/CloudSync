@@ -325,14 +325,14 @@ impl Client {
                 return Ok(());
             }
             if let (Some(f), Some(src)) = (&mut local, reuse.get(&c.hash)) {
-                if let Ok(b) = read_chunk(f, src) {
-                    write_chunk(&mut out, c, &b)?;
+                if let Ok(b) = read_verified_chunk(f, src) {
+                    write_verified_chunk(&mut out, c, &b)?;
                     return Ok(());
                 }
             }
             let sources = crate::catalog::candidates(&self.db.db, c)?;
-            if let Some(data) = crate::catalog::reuse(&self.w, c, sources) {
-                write_chunk(&mut out, c, &data)?;
+            if let Some(data) = crate::catalog::reuse_verified(&self.w, c, sources) {
+                write_verified_chunk(&mut out, c, &data)?;
                 return Ok(());
             }
             missing.push(i);
