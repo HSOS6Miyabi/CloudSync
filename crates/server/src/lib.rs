@@ -7,5 +7,6 @@ pub mod document_indexer;
 #[doc(hidden)] pub mod indexer_pipe;
 #[doc(hidden)] pub mod indexer_shared_memory;
 pub mod server;
+#[cfg(all(test, windows))] mod server_restore_no_copy_tests;
 #[path="storage_server_tests.rs"] pub mod storage;
 #[path="wps_media.rs"] pub mod wps;

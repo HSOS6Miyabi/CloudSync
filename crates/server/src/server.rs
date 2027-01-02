@@ -1614,7 +1614,7 @@ impl Server{
             Err(_)=>original,
         }
     }
-    fn prepare_upload(&self,u:Upload)->Result<Missing>{
+    pub(crate) fn prepare_upload(&self,u:Upload)->Result<Missing>{
         self.prepare_upload_with_basis_hook(u,||Ok(()))
     }
     #[cfg(windows)]
@@ -1740,7 +1740,7 @@ impl Server{
         self.remember_upload(Arc::new(u),meta.digest,meta.data_version);
         Ok(Missing{missing,committed:None})
     }
-    fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
+    pub(crate) fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
         self.w.require_exclusive_owner()?;
         let _upload=self.upload_lock(id)?.read().unwrap();
         let (u,meta)=self.load_upload(id)?;
@@ -1779,7 +1779,7 @@ impl Server{
         stage.verify(&self.w)?;owner.verify(&stage.file)?;
         self.upload_state()?.touch(id,&meta.digest)
     }
-    fn restore_target(&self,q:&RestoreQuery)->Result<String>{
+    pub(crate) fn restore_target(&self,q:&RestoreQuery)->Result<String>{
         self.w.verify()?;
         let db=self.db.lock().unwrap();
         q.validate(&db.epoch()?)?;
@@ -1787,7 +1787,7 @@ impl Server{
         if let Some(name)=&q.path{return Ok(name.clone());}
         Ok(crate::storage::version(&db,&q.id)?.path)
     }
-    fn restore_version(&self,q:RestoreQuery,name:String)->Result<Entry>{
+    pub(crate) fn restore_version(&self,q:RestoreQuery,name:String)->Result<Entry>{
         self.w.require_exclusive_owner()?;
         self.w.verify()?;
         let mut db=self.db.lock().unwrap();
@@ -1796,6 +1796,10 @@ impl Server{
         q.validate(&db.epoch()?)?;
         if let Some((target,e))=db.restore_receipt(&q)?{
             ensure!(target==name,"restore acknowledgement target changed during lock check");
+            #[cfg(windows)]
+            if server_replacement_stage::operation_phase(&self.w,&q.operation,&target)?.is_some(){
+                db.settle_server_replacement_projection_by_id(&self.w,&q.operation,&target)?;
+            }
             return Ok(e);
         }
         let version=crate::storage::version(&db,&q.id)?;
@@ -1805,6 +1809,49 @@ impl Server{
         let old=self.validate_mutation(&m,&db)?;
         ensure!(old.kind!="dir","restore target is a directory");
         crate::storage::check_live(&db,&self.storage,old.size,version.entry.size)?;
+        #[cfg(windows)]
+        if old.kind=="file"&&!old.same(&version.entry){
+            let reservation=self.staging_gate.lock().unwrap();
+            crate::storage::check_stage(&self.w,&self.storage,0,version.entry.size)?;
+            let mut source=crate::storage::download_file(&self.w,&version)?;
+            let stage=server_replacement_stage::BoundRestoreStage::create(&self.w,&q,&version,&old)?;
+            if let Err(err)=stage.write_from_source(&self.w,&mut source,&version.entry){
+                let _=stage.abandon(&self.w);
+                return Err(err);
+            }
+            drop(reservation);
+            let intent=stage.seal(&self.w,&version.entry)?;
+            let p=Pending{
+                apply:Apply{
+                    path:name.clone(),
+                    old,
+                    new:version.entry,
+                    stage:format!("native-restore-v2-{}",q.operation),
+                    backup:intent.history_leaf_for_projection().into(),
+                },
+                mutation:Some(m),
+            };
+            db.prepare_server_restore_replacement(&p,&q,&intent)?;
+            server_replacement_stage::settle(&self.w,&q.operation,&name,&intent)?;
+            let e=db.finish_server_restore_replacement(&p,&self.w,&q)?;
+            db.settle_server_replacement_projection_by_id(&self.w,&q.operation,&name)?;
+            self.notice.send_replace(db.seq()?);
+            return Ok(e.wire());
+        }
+        #[cfg(not(windows))]
+        if old.kind=="file"&&!old.same(&version.entry)&&std::env::var_os("CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2").is_some(){
+            #[cfg(any(target_os="linux",target_os="macos"))]
+            {
+                use cloudsync_base::model::unix_native_retirement::{
+                    qualify_unix_in_place_retirement,UnixOverwriteHoldError,UnixOverwriteQualification,UnixTargetIsolation,
+                };
+                if let UnixOverwriteQualification::Hold(reason)=qualify_unix_in_place_retirement(
+                    &self.w,&name,&old,UnixTargetIsolation::OrdinarySharedUid)?{
+                    return Err(UnixOverwriteHoldError(reason).into());
+                }
+            }
+            anyhow::bail!("Server single-stage restore on this platform not yet qualified; preserve previous version and original archive");
+        }
         let reservation=self.staging_gate.lock().unwrap();
         crate::storage::check_stage(&self.w,&self.storage,0,version.entry.size)?;
         let stage=format!("restore-{}",new_id());let target=self.w.work.join(&stage);
@@ -1816,7 +1863,7 @@ impl Server{
         let e=db.finish_restore(&p,self.w.inspect(&name,None,true)?,&self.w,&q)?;
         let _=fs::remove_file(target);self.notice.send_replace(db.seq()?);Ok(e.wire())
     }
-    fn commit_mutation(&self,m:Mutation)->Result<Entry>{
+    pub(crate) fn commit_mutation(&self,m:Mutation)->Result<Entry>{
         self.w.require_exclusive_owner()?;
         let _upload=self.upload_lock(&m.id)?.write().unwrap();
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
@@ -3370,12 +3417,44 @@ fn ordinary_server_fresh_private_history_preserves_owned_old_and_collision()->Re
 fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>{
     use cloudsync_base::managed_local_security as security;
     use std::io::Read;
-    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let usn_off=std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off");
     let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
     let root=t.path().join("files");let state=t.path().join("state");fs::create_dir(&root)?;
     let prior=b"owned restore source bytes";let current=b"owned pre-restore visible bytes";
-    security::fixture_create_owned_server_import(&t,prior)?;
     let live=root.join("item.bin");let neighbor=root.join("neighbor.bin");fs::write(&neighbor,b"owned neighbor")?;
+    if usn_off{
+        // When USN access is unavailable, fresh overwrite restore MUST HOLD
+        // without mutation and never fall back to full-copy apply_fresh_server_restore.
+        fs::write(&live,current)?;
+        let server=Server::open(&root,&state,"owned-fresh-restore-usn-hold-fixture".into())?;
+        let history_id=new_id();
+        let original_path=server.w.work.join(format!("retired-{history_id}"));
+        {
+            let f=security::create_private_final_stage_io(&original_path)?;
+            std::io::Write::write_all(&mut f.writer_at(0),prior)?;
+            f.sync_all()?;
+        }
+        let prior_entry=manifest(&prior[..])?.entry();
+        let (head,seq,epoch)={
+            let db=server.db.lock().unwrap();
+            crate::storage::record_version(&db.db,&history_id,"item.bin",&prior_entry)?;
+            (db.entry("item.bin")?,db.seq()?,db.epoch()?)
+        };
+        let original_id=security::identity(&original_path,false)?;
+        let current_id=security::identity(&live,false)?;
+        let q=RestoreQuery{id:history_id.clone(),operation:digest(b"owned fresh restore usn hold op"),epoch,basis:head.revision,path:Some("item.bin".into())};
+        let target=server.restore_target(&q)?;
+        assert!(server.restore_version(q.clone(),target).is_err(),"restore overwrite must HOLD when USN is unavailable");
+        ensure!(fs::read(&live)?==current&&security::identity(&live,false)?==current_id,"USN HOLD mutated live file");
+        ensure!(fs::read(&original_path)?==prior&&security::identity(&original_path,false)?==original_id,"USN HOLD mutated source archive");
+        {
+            let db=server.db.lock().unwrap();
+            ensure!(db.seq()?==seq&&db.pending()?.is_none()&&db.restore_receipt(&q)?.is_none(),"USN HOLD mutated index state");
+        }
+        ensure!(crate::storage::staging(&server.w)?==0,"USN HOLD leaked staging bytes");
+        drop(server);t.disable_cleanup(false);return Ok(());
+    }
+    security::fixture_create_owned_server_import(&t,prior)?;
     let server=Server::open(&root,&state,"owned-fresh-restore-history-fixture".into())?;
     let (initial,epoch)={let db=server.db.lock().unwrap();(db.entry("item.bin")?,db.epoch()?)};
     let data=manifest(&current[..])?;
@@ -3390,15 +3469,21 @@ fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>
         (db.entry("item.bin")?,db.seq()?,versions.into_iter().next().context("missing original archive")?)
     };
     let original_path=server.w.work.join(format!("retired-{}",original.id));
-    let original_id=security::identity(&original_path,false)?;
+    let original_id=security::full_file_identity_handle(&File::open(&original_path)?)?;
     let original_acl=security::acl_fingerprint(&original_path)?;
-    let current_id=security::identity(&live,false)?;
+    let current_id=security::full_file_identity_handle(&File::open(&live)?)?;
+    let current_acl=security::acl_fingerprint(&live)?;
     ensure!(fs::read(&live)?==current&&fs::read(&original_path)?==prior,"restore fixture bytes differ");
     let q=RestoreQuery{id:original.id.clone(),operation:digest(b"owned fresh restore operation"),epoch,basis:head.revision,path:Some("item.bin".into())};
     let target=server.restore_target(&q)?;
     let restored=server.restore_version(q.clone(),target.clone())?;
-    let restored_id=security::identity(&live,false)?;
-    ensure!(restored.hash==digest(prior)&&fs::read(&live)?==prior&&restored_id!=original_id&&restored_id!=current_id,"fresh restored content or identity differs");
+    let stage_id=server_replacement_stage::bound_stage_physical(&server.w,&q.operation,&target)?
+        .context("missing native restore replacement bound stage identity")?;
+    let restored_id=security::full_file_identity_handle(&File::open(&live)?)?;
+    ensure!(restored.hash==digest(prior)&&fs::read(&live)?==prior
+        &&restored_id==stage_id&&restored_id!=original_id&&restored_id!=current_id
+        &&security::acl_fingerprint(&live)?==current_acl,
+        "fresh restored content, stage identity, or ACL differs");
     let archive={
         let db=server.db.lock().unwrap();let versions=crate::storage::list(&db,Some("item.bin"),None,16)?;
         ensure!(db.seq()?==seq+1&&db.pending()?.is_none()&&db.restore_receipt(&q)?==Some((target.clone(),restored.clone()))&&versions.len()==2,"fresh restore receipt differs");
@@ -3406,13 +3491,22 @@ fn ordinary_server_fresh_restore_private_history_owner_and_receipt()->Result<()>
         server.w.work.join(format!("retired-{}",previous.id))
     };
     let mut archived=security::private_archive_locked(&archive)?;
-    let archive_id=security::locked_id(&archived)?;
+    let archive_id=security::full_file_identity_handle(&archived)?;
     let archive_acl=security::acl_fingerprint_handle(&archived)?;
     let mut bytes=Vec::new();archived.read_to_end(&mut bytes)?;
-    ensure!(security::fixture_server_owner_matches_user(&archived)==Some(true)&&archive_id!=current_id&&archive_id!=original_id&&archive_id!=restored_id&&bytes.as_slice()==current,"new restore history owner, identity, or bytes differ");
+    ensure!(security::fixture_server_owner_matches_user(&archived)==Some(true)
+        &&archive_id==current_id&&archive_id!=original_id&&archive_id!=restored_id&&bytes.as_slice()==current,
+        "new restore history owner, in-place identity, or bytes differ");
     drop(archived);
+    ensure!(crate::storage::staging(&server.w)?==0,"restore leaked staging bytes");
     let replay=server.restore_version(q.clone(),server.restore_target(&q)?)?;
-    ensure!(replay==restored&&security::identity(&live,false)?==restored_id&&security::identity(&archive,false)?==archive_id&&security::acl_fingerprint(&archive)?==archive_acl&&security::identity(&original_path,false)?==original_id&&security::acl_fingerprint(&original_path)?==original_acl&&fs::read(&original_path)?==prior&&fs::read(&neighbor)?==b"owned neighbor","restore replay changed owned history or neighboring content");
+    ensure!(replay==restored&&security::full_file_identity_handle(&File::open(&live)?)?==restored_id
+        &&security::full_file_identity_handle(&File::open(&archive)?)?==archive_id
+        &&security::acl_fingerprint(&archive)?==archive_acl
+        &&security::full_file_identity_handle(&File::open(&original_path)?)?==original_id
+        &&security::acl_fingerprint(&original_path)?==original_acl
+        &&fs::read(&original_path)?==prior&&fs::read(&neighbor)?==b"owned neighbor",
+        "restore replay changed owned history or neighboring content");
     {
         let db=server.db.lock().unwrap();
         ensure!(db.seq()?==seq+1&&db.pending()?.is_none()&&crate::storage::list(&db,Some("item.bin"),None,16)?.len()==2,"restore replay changed journal/history");
