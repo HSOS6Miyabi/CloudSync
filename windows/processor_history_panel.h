@@ -10,6 +10,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     std::shared_ptr<reference_page_ui::View> referencePage;
     std::shared_ptr<ordinary_history_page_ui::View> ordinaryPage;
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
+    bool editorBusy=false;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
     bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
     static std::shared_ptr<HistoryProcessorPanel> create(){
@@ -101,7 +102,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         qualify.IsEnabled(!busy&&qualificationAvailable&&bool(requestQualification));
         qualificationMaximum.IsEnabled(qualify.IsEnabled());
         if(referencePage)referencePage->set_outer_busy(busy);
-        if(ordinaryPage)ordinaryPage->set_outer_busy(busy);
+        if(ordinaryPage)ordinaryPage->set_outer_busy(busy||editorBusy);
         std::wstring message;
         if(!facts.observed)message=tr_text(L"Provider history capability has not been observed. No change can be applied.",L"尚未核验供应商历史能力，无法应用修改。");
         else if(facts.restic)message=tr_text(L"Restic uses its native snapshots; CloudSync history does not apply.",L"Restic 使用原生快照，不叠加 CloudSync 历史。");
