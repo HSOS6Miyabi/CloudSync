@@ -63,7 +63,7 @@
 ## OUT-04：公共物理 Pack GC
 
 ### 当前真实边界
-`crates/formats/src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`crates/formats/src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
+`crates/formats/src/immutable_pack.rs:658` 的 QualifiedPackGc 仍为不可构造类型；`crates/direct/src/direct_s3_route_runtime.rs:1676` apply 固定 `require_pack_gc_authority(None)`；`crates/formats/src/pack_reference_lifecycle.rs::plan_whole_pack_gc` 为 planner，**不是实际删除**。已存在 shared catalog、group 恢复与 metadata-only planner 实测，但未证明普通 provider 永久物理 GC。
 
 ### 交付与验收
 - 选择 Local 或确有条件操作的 S3 首个资格后端。现有 immutable_pack.rs 中 Local PackStore 是测试模块而非生产；可参考 Windows 真实 ordinary primitive `remote_history_transport/local.rs::purge_version` 与 `common_native_permanent_leaf_stale_refuses_unrelated_survives`，S3 才间接需实际 versioning/exact-version permanent delete 或可证的无版本条件，通用层维护 authenticated exact head/version/CAS、live/history/trash/retained/unknown 完整闭包、精确 owned permanent delete authorization、durable intent 和正向 absence 回读；未证明 provider 原语的能力 HOLD。不能以 S3 delete marker、普通 remove、account delete 或元数据不见冒充永久删除。
@@ -174,7 +174,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `cargo test --locked --target-dir target/seat2-win -p cloudsync-base --lib -- independent_history_tests` → exit `0`（`5 passed; 0 failed`）
   - `cargo check --locked --target-dir target/seat2-win --lib` → exit `0`
   - `cargo check --target x86_64-unknown-linux-gnu ...` → exit `1`（`libsqlite3-sys v0.30.1` 报错 `failed to find tool "x86_64-linux-gnu-gcc"` — 主机工具链阻塞，非 Rust 代码错误）
-  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
+  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`crates/direct/src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `crates/engine/src/remote_recycle_flow.rs` 编译恢复后补跑。
 
 ### OUT-01B 完成记录
@@ -191,7 +191,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `cargo test --locked --target-dir target/seat2-win -p cloudsync-base --lib -- independent_history_tests` → exit `0`（`5 passed; 0 failed`）
   - `cargo check --locked --target-dir target/seat2-win --lib` → exit `0`
   - `cargo check --target x86_64-unknown-linux-gnu ...` → exit `1`（`failed to find tool "x86_64-linux-gnu-gcc"` in `libsqlite3-sys v0.30.1` — 主机工具链阻塞，非 Rust 代码错误）
-  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
+  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `crates/engine/src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`crates/direct/src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `crates/engine/src/remote_recycle_flow.rs` 编译恢复后补跑。
 
 ### OUT-03 完成记录
@@ -232,7 +232,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - 涉及文件（精确 3 个文件）：
   - `crates/formats/src/immutable_pack.rs`：sealed `QualifiedPackGc` 结构体（要求 5 项类型化见证）。
   - `crates/formats/src/pack_reference_lifecycle.rs`：`state.db` 中的 SQLite `PackGcJournal`、`execute_qualified_whole_pack_gc`、生产级 `local_physical_gc` NTFS/Unix 适配器、4 项真实 NTFS fixture 测试。
-  - `src/direct_s3_route_runtime.rs`：保持 `require_pack_gc_authority(None)?` HELD，并记录 5 项缺失的 S3 原语。
+  - `crates/direct/src/direct_s3_route_runtime.rs`：保持 `require_pack_gc_authority(None)?` HELD，并记录 5 项缺失的 S3 原语。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat4-out04`）：
   - `cargo check --locked --lib --features webdav-http3 --target-dir target/seat4-out04` → exit `0`
   - `immutable_pack::reference_lifecycle --nocapture` → exit `0`（`9 passed; 0 failed`，含全部 4 项真实 NTFS fixture 测试 + 5 项既有 reference lifecycle 测试）
@@ -601,10 +601,10 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；mock/synthetic/local Windows NTFS fixtures（**非**真实 S3 生产账户）
 - 涉及文件（精确 10 个文件；应用 `08-owner/07..22` Fresh16，跳过已在 `086ceebc` 入主的 F6 `01..06`；保留 `encryption_key_admitted`、`OUT-04` `PACK_GC_HOLD`、`OUT-10` 及 `OUT-12` `finish_server_replacement`）：
   - `crates/base/src/processor_policy.rs`
-  - `src/direct.rs`
-  - `src/direct_s3_maintenance_tests.rs`
-  - `src/direct_s3_route_cli.rs`
-  - `src/direct_s3_route_runtime.rs`
+  - `crates/direct/src/direct.rs`
+  - `crates/direct/src/direct_s3_maintenance_tests.rs`
+  - `crates/direct/src/direct_s3_route_cli.rs`
+  - `crates/direct/src/direct_s3_route_runtime.rs`
   - `crates/engine/src/direct_selection.rs`
   - `crates/engine/src/external_config_edit.rs`
   - `crates/engine/src/external_config_edit_native.rs`

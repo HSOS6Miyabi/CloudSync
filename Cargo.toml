@@ -5,10 +5,10 @@ edition = "2021"
 license-file = "LICENSE"
 
 [workspace]
-members = ["crates/base", "crates/drives", "crates/formats", "crates/store", "crates/engine", "crates/wps", "sdk/rust", "sdk/transfer-io", "sdk/protocol-digest", "sdk/workspace-state"]
+members = ["crates/base", "crates/drives", "crates/formats", "crates/store", "crates/engine", "crates/wps", "crates/direct", "sdk/rust", "sdk/transfer-io", "sdk/protocol-digest", "sdk/workspace-state"]
 exclude = ["sdk/vendor/md-5", "crates/vendor/rustic_core"]
 # The engine crates. A plain cargo build or test at the root covers all of them.
-default-members = [".", "crates/base", "crates/drives", "crates/formats", "crates/store", "crates/engine", "crates/wps"]
+default-members = [".", "crates/base", "crates/drives", "crates/formats", "crates/store", "crates/engine", "crates/wps", "crates/direct"]
 resolver = "2"
 
 # One version and feature set per dependency that several engine crates use, so
@@ -23,6 +23,7 @@ cloudsync-formats = { path = "crates/formats" }
 cloudsync-store = { path = "crates/store" }
 cloudsync-engine = { path = "crates/engine" }
 cloudsync-wps = { path = "crates/wps" }
+cloudsync-direct = { path = "crates/direct" }
 cloudsync-transfer-io = { path = "sdk/transfer-io" }
 cloudsync-workspace-state = { path = "sdk/workspace-state" }
 hex = "0.4"
@@ -135,6 +136,7 @@ cloudsync-formats.workspace = true
 cloudsync-store.workspace = true
 cloudsync-engine.workspace = true
 cloudsync-wps.workspace = true
+cloudsync-direct.workspace = true
 cloudsync-transfer-io.workspace = true
 cloudsync-workspace-state.workspace = true
 s3s = "0.17"
@@ -158,6 +160,7 @@ cloudsync-formats = { workspace = true, features = ["test-fixtures"] }
 cloudsync-store = { workspace = true, features = ["test-fixtures"] }
 cloudsync-engine = { workspace = true, features = ["test-fixtures"] }
 cloudsync-wps = { workspace = true, features = ["test-fixtures"] }
+cloudsync-direct = { workspace = true, features = ["test-fixtures"] }
 # Synchronous HTTP belongs only to test peers, never the worker graph.
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 tower = { version = "0.5", features = ["util"] }

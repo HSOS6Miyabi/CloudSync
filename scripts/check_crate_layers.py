@@ -24,7 +24,8 @@ LAYERS = {
     "cloudsync-store": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats"},
     "cloudsync-engine": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store"},
     "cloudsync-wps": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
-    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine", "cloudsync-wps"},
+    "cloudsync-direct": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
+    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine", "cloudsync-wps", "cloudsync-direct"},
 }
 SEAL = "VerifiedWorkspaceFamilySealed"
 SEAL_TRAIT = "crates/base/src/processor_family.rs"

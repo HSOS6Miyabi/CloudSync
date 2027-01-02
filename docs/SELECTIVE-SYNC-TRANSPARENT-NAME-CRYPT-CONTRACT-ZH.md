@@ -30,7 +30,7 @@
 
 - **Rust SDK（`sdk/rust`，`wps365-sdk`）**：
   - 模块 `wps365_sdk::transform::name_crypt`（顶层重导出 `RcloneNameCipher`、`NameEncryptionMode`、`NameEncoding`），`#![forbid(unsafe_code)]`，零新增第三方依赖；详见 `sdk/rust/README.md`。
-- **Direct 远端选择性同步 IPC（`src/direct_remote_selection.rs`）**：
+- **Direct 远端选择性同步 IPC（`crates/direct/src/direct_remote_selection.rs`）**：
   - `DirectRemoteSelectionSession::set_name_decryption` 与管道操作 `{"op":"set_name_cipher","binding":...,"password":...,"salt":...,"mode":...}`。
 - **Windows 原生实现与 UI（`windows/`）**：
   - `windows/transparent_name_crypt.h`（Win32 CNG `bcrypt.h` header-only 实现）；

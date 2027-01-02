@@ -639,6 +639,7 @@ dependencies = [
  "bytes",
  "clap",
  "cloudsync-base",
+ "cloudsync-direct",
  "cloudsync-drives",
  "cloudsync-engine",
  "cloudsync-formats",
@@ -736,6 +737,45 @@ dependencies = [
  "wps365-sdk",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "cloudsync-direct"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "blake3",
+ "clap",
+ "cloudsync-base",
+ "cloudsync-drives",
+ "cloudsync-engine",
+ "cloudsync-formats",
+ "cloudsync-store",
+ "cloudsync-transfer-io",
+ "cloudsync-workspace-state",
+ "fs2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
+ "opendal",
+ "opendal-http-transport-reqwest",
+ "percent-encoding",
+ "reqwest 0.12.28",
+ "reqwest 0.13.5",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "ssh2",
+ "tempfile",
+ "time",
+ "tokio",
+ "uuid",
+ "walkdir",
+ "windows-sys 0.59.0",
+ "wps365-sdk",
+ "zeroize",
 ]
 
 [[package]]

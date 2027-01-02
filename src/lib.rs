@@ -41,7 +41,7 @@ pub use cloudsync_base::allow_roots;
 pub use cloudsync_engine::selection_tree;
 #[cfg(windows)] pub use cloudsync_engine::direct_selection;
 #[cfg(windows)] pub(crate) use cloudsync_engine::direct_initial_layout;
-pub mod direct_remote_selection;
+pub use cloudsync_direct::direct_remote_selection;
 pub use cloudsync_base::processor_policy;
 pub use cloudsync_base::processor_family;
 #[path="processor_family_gate_tests.rs"] pub mod processor_family_gate;
@@ -114,13 +114,13 @@ mod key_backup;
 
 pub use cloudsync_engine::range_tree;
 
-#[path="remote_store_direct.rs"] pub mod remote_store;
+pub use cloudsync_direct::remote_store;
 pub(crate) use cloudsync_base::storage_config;
 pub use cloudsync_base::db_recovery;
 pub(crate) use cloudsync_store::ssh_io;
 pub use cloudsync_drives::onedrive;
 pub use cloudsync_drives::google_drive;
-pub mod direct;
+pub use cloudsync_direct::direct;
 #[path="wps_media.rs"] pub mod wps;
 
 pub mod restic;
@@ -155,23 +155,19 @@ pub(crate) use cloudsync_base::trust_binding;
 
 // Reverse sync has no default dispatcher. Native moves remain fixture-only.
 pub(crate) use cloudsync_store::direct_reverse_plan;
-#[allow(dead_code)]
-mod direct_reverse_pull;
-#[allow(dead_code)]
-mod direct_gap_publish;
-#[cfg(all(test, windows))]
-mod direct_gap_native;
+pub(crate) use cloudsync_direct::direct_reverse_pull;
+pub(crate) use cloudsync_direct::direct_gap_publish;
 
 // Test-only advisory mailbox, not a live writer or producer.
 #[cfg(test)]
 mod native_progress_mailbox_model;
 
-pub mod direct_s3_processor_route;
-pub mod direct_s3_route_cli;
+pub use cloudsync_direct::direct_s3_processor_route;
+pub use cloudsync_direct::direct_s3_route_cli;
 pub mod direct_s3_host_catalog_contract;
 pub mod direct_s3_host_catalog_sqlite;
-pub mod direct_s3_namespace_cas;
-pub mod direct_s3_reconciliation;
+pub use cloudsync_direct::direct_s3_namespace_cas;
+pub use cloudsync_direct::direct_s3_reconciliation;
 
 #[cfg(test)]
 mod explorer_joint_v3_retirement_model;
@@ -179,11 +175,8 @@ mod explorer_joint_v3_retirement_model;
 #[cfg(all(test, windows))]
 mod explorer_joint_v3_projection_update_model;
 
-#[cfg(windows)]
-pub mod direct_s3_catalog_enrollment;
+#[cfg(windows)] pub use cloudsync_direct::direct_s3_catalog_enrollment;
 
-#[cfg(all(test, windows))]
-mod direct_s3_qualification_model;
 
 pub use cloudsync_base::workspace_paths;
 pub use cloudsync_base::sync_autorepair;

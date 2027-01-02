@@ -231,7 +231,7 @@ Rust 测试数从 979 到 1046 的增长里，除了新增用例，还包括基�
 - C，Unix 上提交了从未存在过的内容（`0c346ac`）：非 Windows 上源文件标识只有「路径 + 长度」。暂存期间的原地保存会让 pack 记录里出现新旧内容混合的字节。修复：`O_NOFOLLOW | O_NONBLOCK` 打开，从句柄取 dev / ino / 长度 / mtime / ctime 作为标识，复制结束后对句柄和路径各复查一次。
 - D，目录超过自己的重开上限（`35b6466`）：每条记录都内嵌了整张 pack ETag 表，不到 1000 个文件就能让 JSON 目录超过 16 MiB 的读取上限。修复：每条记录只保存自己所在 pack 的 ETag；发布前预留目录增长量，从容量检查到提交全程持有目录锁；写入时拒绝超限。旧格式记录仍然可读。
 - E 第一部分，提交后再读清单（`8bd389b`）：head 提交、日志清除之后，适配器还要 GET 一次清单才能写目录。这次 GET 失败，路由就永久落后一个版本。修复：把已经校验过的清单条目直接在内存中交给适配器。
-- 测试：新文件 `src/direct_s3_route_tests.rs`（430 行，Axum loopback S3），8 个用例，见附录 A。
+- 测试：新文件 `crates/direct/src/direct_s3_route_tests.rs`（430 行，Axum loopback S3），8 个用例，见附录 A。
 - **这里有一个设计上限需要你知道**：修复 A 把「写出不可读的 head」变成了「拒绝继续写」，但没有提高容量。按现有格式，一个 Pack 仓库大约只能容纳几百代 pack 发布，之后新的 pack 组全部被挂起。提高容量需要改格式（分片或压缩 head / baseline），这是你的决定。
 - 未修：E 第二部分——「日志清除」与「目录写入」之间崩溃，路由仍会卡在 `Data pack logical_revision mismatch`。修它需要在 `PackBaselineRecord` 里加入写入者证明，否则 `settle_confirmed_baseline_readonly` 可能把别的写入者的 head 记成自己的。方案分析在第 7 节。
 - **未编译**：A 和 D 各改了一处 Windows 专有调用，见第 5 节。
@@ -249,9 +249,9 @@ Rust 测试数从 979 到 1046 的增长里，除了新增用例，还包括基�
 | f09 | `src/client.rs` | 下载收尾处原来是 `#[cfg(windows)] {out.sync_all()?;drop(out);}`，现在两个平台共用同一条语句。Windows 上语义不变，打开暂存文件仍走原来的 `open_native_download_stage` |
 | f01 | `crates/store/src/remote_store.rs` | `delete_direct_bidirectional_file` 返回类型从 `Result<()>` 改为 `Result<bool>`；Windows 分支本身没改，但要确认其返回值仍然类型正确 |
 | f06 | `crates/store/src/remote_store.rs` | `direct_local_publish_new`、`direct_local_publish_replacement`、`direct_local_peer_delete`、原生 `sftp_owned_replace` 代码块：各多一个 `dispatch` 参数，并在首次变更前调用 `dispatch.begin()` |
-| f06 | `src/direct_bidirectional.rs` | 上述函数的 4 个 Windows 调用点 |
-| f14 | `src/direct_s3_pack_split.rs` | `publish_directory_batch_inner` 的 v2 调用点多传一个 `&mut BTreeMap::new()` |
-| f14 | `src/direct_s3_route_runtime.rs` | `publish_split_file` 的 Windows 分支改用 `reserve_catalog_update` / `update.commit` |
+| f06 | `crates/direct/src/direct_bidirectional.rs` | 上述函数的 4 个 Windows 调用点 |
+| f14 | `crates/direct/src/direct_s3_pack_split.rs` | `publish_directory_batch_inner` 的 v2 调用点多传一个 `&mut BTreeMap::new()` |
+| f14 | `crates/direct/src/direct_s3_route_runtime.rs` | `publish_split_file` 的 Windows 分支改用 `reserve_catalog_update` / `update.commit` |
 
 f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变。f14 把两处 `#[cfg(not(windows))]` 收窄成 `#[cfg(unix)]`，并为既非 Unix 也非 Windows 的平台加了显式报错。f12 的 `helper.rs` 和 f15 没有改 Windows 专有分支。依赖文件（`Cargo.toml`、`Cargo.lock`、`go.mod`）没有变化。
 
@@ -271,8 +271,8 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | OneDrive：新文件可能被上传到一个已经移出所选子树的文件夹（竞态） | `crates/drives/src/onedrive/sync.rs:364-399`；`crates/drives/src/onedrive/upload.rs:62-133` | 仅静态 |
 | HIGH | Google Drive：被限流（429）后重试替换请求时不再校验修订版本 | `crates/drives/src/google_drive/writes.rs:545-590`；`crates/drives/src/google_drive/http.rs:393-452` | 仅静态，代理自评置信度中等 |
 | HIGH | Rust SDK：上传成功但响应里没有文件标识时，按「同名 + 同大小」在父目录里认领条目，可能认领到别人刚写入的另一个版本 | `sdk/rust/src/client.rs:361-387,5315-5319,5455-5472`；`sdk/rust/src/sync.rs` | 已核对。需要定义「结果未知」的待定状态，属于协议设计 |
-| HIGH | S3 路由：正在运行的 Direct 代理不读取已保存的处理器策略变更 | `src/direct_s3_route_runtime.rs:1959-1987` | 仅静态 |
-| HIGH | S3 路由：对已有数据的路由重新执行 enable，会替换路由标识并报告空目录 | `src/direct_s3_route_cli.rs:608-689` | 仅静态 |
+| HIGH | S3 路由：正在运行的 Direct 代理不读取已保存的处理器策略变更 | `crates/direct/src/direct_s3_route_runtime.rs:1959-1987` | 仅静态 |
+| HIGH | S3 路由：对已有数据的路由重新执行 enable，会替换路由标识并报告空目录 | `crates/direct/src/direct_s3_route_cli.rs:608-689` | 仅静态 |
 | HIGH（MEDIUM） | 普通 WebDAV / S3 HTTP 客户端跟随重定向，且没有超时 | `crates/store/src/webdav_transport.rs`（`make_client`） | 已核对。reqwest 在主机或端口变化时会去掉 `Authorization`，利用需要端点本身恶意或被攻破，所以我降为加固项。建议只允许同源重定向并加上超时；注意 S3 的区域重定向兼容性 |
 | HIGH（存疑） | Windows 目录联结绕过 `Workspace::checked_path` | `crates/base/src/model.rs:368-390`；`crates/engine/src/davfs.rs:33-51` | 我判断很可能是误报：Rust 标准库的 `is_symlink()` 对 name-surrogate 重解析点（包括联结）返回 true。需要在 Windows 上写一个测试确认 |
 | HIGH | 挂载的 `localBackend` 跟随符号链接和联结，可以读写挂载根之外的文件 | `mount-helper/local_backend.go:57-316` | 已核对。`Store::Local` 拒绝符号链接，挂载的本地后端没有。加固项 |
@@ -292,7 +292,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | 成功替换后保留的 `retired-<id>` 旧文件没有上限（服务端和客户端各一处） | `crates/base/src/model.rs:849-1025`；`crates/engine/src/storage.rs` | 已核对，保留策略见 7.2 |
 | 重复冲突时，报告里引用的冲突副本可能已经不存在 | `src/client.rs:829-851,1121-1169` | 仅静态 |
 | SFTP 列表用 `Path::file_name()` 取名字，含 `\`（Windows 上）或 `/` 的 POSIX 文件名被截断，不同对象被混为一个 | `crates/store/src/remote_store.rs`（`list`、`list_with_stat`、`list_typed`） | 已核对 |
-| `direct-select` 在连接和发送凭据之前不检查工作区固定的 TLS CA（`direct_ca_trust`） | `src/direct_remote_selection.rs:149-195` | 已核对 |
+| `direct-select` 在连接和发送凭据之前不检查工作区固定的 TLS CA（`direct_ca_trust`） | `crates/direct/src/direct_remote_selection.rs:149-195` | 已核对 |
 | `Ftp::stat_native` 每次 stat 都重新解析父目录的整个 `LIST`：前导空格的文件名、无法解析的兄弟条目会让同步失败；超过 6 个月的 mtime 会误判 | `crates/store/src/remote_store.rs:3136-3157` | 仅静态 |
 | 直连存储桥 `/vfs/rename` 没有检查「移入自身或子目录」，会造成 64 层递归复制（Go 侧已在 f05 拒绝，Rust 桥侧没改） | `src/vfs_mount/bridge.rs:560-665` | 已核对 |
 | `wps_bridge` 把整个读取范围缓存在内存里，没有上限，并且在全部网络 I/O 期间持有全局锁 | `src/vfs_mount/wps_bridge.rs:781-900` | 仅静态 |
@@ -300,8 +300,8 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | Google Drive：续传偏移倒退时，一次上传可以无限期进行 | `crates/drives/src/google_drive/writes.rs:162-506` | 仅静态 |
 | OneDrive：成功发布的检查点可以超过自己的重开上限 | `crates/drives/src/onedrive/state.rs` | 仅静态 |
 | OneDrive：部分合法的多字节文件名无法生成冲突副本名 | `crates/drives/src/onedrive/sync.rs:381-559`；`crates/drives/src/onedrive/local.rs` | 仅静态 |
-| S3 路由：先暂存整棵待处理的树，之后才应用批量或 Pack 限制 | `src/direct_s3_route_runtime.rs` | 仅静态 |
-| S3 路由：状态 JSON 内嵌记录，可能撞上自己的大小上限（f14 之后是报错，而不是写出不可读的文件） | `src/direct_s3_route_runtime.rs` | 已核对 |
+| S3 路由：先暂存整棵待处理的树，之后才应用批量或 Pack 限制 | `crates/direct/src/direct_s3_route_runtime.rs` | 仅静态 |
+| S3 路由：状态 JSON 内嵌记录，可能撞上自己的大小上限（f14 之后是报错，而不是写出不可读的文件） | `crates/direct/src/direct_s3_route_runtime.rs` | 已核对 |
 | WPS 宿主：上传前的版本冲突让文件一直停留在待对账状态 | `crates/wps/src/wps/sync.rs:3880-3940,4708-4778` | 仅静态 |
 | WPS 宿主：每个已确认的上传版本都保留一份完整副本，没有上限 | `crates/wps/src/wps/sync.rs:3864-3986` | 仅静态 |
 | WPS 宿主：强制同步可能一直漏掉「大小相同且 mtime 被保留」的修改 | `crates/wps/src/wps/sync.rs` | 仅静态 |
@@ -325,7 +325,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | 桌面程序：创建第二个云盘工作区会覆盖第一个工作区的默认 JSON（`configs/onedrive.json`、`google-drive.json`） | `windows/setup_wizard.h` |
 | MEDIUM | 仅大小写的目录重命名让 Windows 上的 Restic 刷新在重启后仍然卡住 | `src/restic_changes.rs:11-45`；`src/restic_workspace.rs` |
 | MEDIUM | 标准的 4096 分片 V4 清单装不进 512 KiB 的预算，但导出会先发布标记再检查 | `crates/formats/src/large_file_streaming_chunk.rs` |
-| MEDIUM | Split 分片大小允许配置到 256 MiB，而 S3 发布端的上限是 64 MiB | `src/direct_s3_route_runtime.rs:245-303,1342-1377` |
+| MEDIUM | Split 分片大小允许配置到 256 MiB，而 S3 发布端的上限是 64 MiB | `crates/direct/src/direct_s3_route_runtime.rs:245-303,1342-1377` |
 | MEDIUM | managed：恢复时对合法的 packed 文件套用 4 MiB + 64 K 的元数据大小上限；V4 在第一次 runner 认领之前停止后没有可用的重启路径；V4 后台启动在 worker 已经失败后仍然报告 running；有手动同步在进行时就确认了暂停；每次成功的 Split V3 冷读都在持久状态里多留一份完整副本；并发的策略编辑会丢失其中一个 | `src/managed_packed_catalog_desktop.rs`；`src/managed_streaming_catalog_v4_*.rs`；`src/managed_split_catalog_v3_cold.rs`；`src/managed_processor_policy_control.rs` |
 | MEDIUM | Explorer / IPC：每次转发「文件版本历史」都留下一个 IPC 服务进程；盘符被复用后，Explorer 可能断开另一个网络驱动器；机器级自动更新在持有安装程序所需的锁时启动安装程序；推迟的自动更新每次下载都留下一个安装包 | `windows/shell_command.cpp`；`windows/main.cpp`；`src/update.rs` |
 | MEDIUM | 桌面程序：长时间的 WPS 保留本地下载让恢复窗口一直显示忙；停用提交之后被中断会隐藏工作区并阻止名字复用；WPS 移除成功后残留的注册字段让「清除设置」失效；首次运行的 WPS 设置在拒绝一个外部配置之前先改写了它；Marker2 在状态轮询仍是 pending 时报告暂停或停止已确认 | `windows/main.cpp`；`windows/setup_wizard.h`；`windows/managed_packed_desktop_app.h` |

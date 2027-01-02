@@ -4,14 +4,14 @@
 
 ## 1. 公共修复摘要（已纳入 `wave29/f0`）
 
-1. **WebDAV `direct_webdav_move` 原子见证闭环（`src/direct_bidirectional.rs`）**：
+1. **WebDAV `direct_webdav_move` 原子见证闭环（`crates/direct/src/direct_bidirectional.rs`）**：
    - `push_local_to_remote` 在调用 `direct_webdav_publish` 前从 `main.direct_files` 读取真实 `actual_old_entry` 并写入 `main.client_pending`，新建走 `Overwrite: F`（`expected_remote.is_none()`）、更新/冲突收敛走 `Overwrite: T`（`expected_remote.is_some()`）；
    - 在 `commit_file_baseline` 同一 `Immediate` SQLite 事务内依次执行 `attempt.verify_before_commit(&tx)` -> 更新 `direct_files` / `direct_bidirectional_baseline_v1` / `direct_dirty` -> 清理 `direct_delete_identity` / `client_pending` -> `attempt.retire(&tx)`；
    - `sync_bidirectional_pass` 入口强制执行 `direct_webdav_move::gate` 与 `direct_s3_publication::gate`。
-2. **四协议（Local / S3 / WebDAV / SFTP）统一双端归档（`src/direct_bidirectional.rs`）**：
+2. **四协议（Local / S3 / WebDAV / SFTP）统一双端归档（`crates/direct/src/direct_bidirectional.rs`）**：
    - 本地更新/删除归档至 `<root>/.cloudsync-work/bidirectional-archive/{previous,deleted,retained}-<op_id>`；
    - 远端覆盖（`PUSH_UPDATE` 及 `--conflict-copy` 主路径收敛）与远端删除（`DELETE_REMOTE`）在 Local、S3、WebDAV、SFTP 四种后端统一写前归档至 `.cloudsync-direct/bidirectional-archive/{previous,deleted}-<op_id>`，并执行全量字节读回校验（SFTP 优先走 OpenSSH `copy-data` 服务端复制，不支持或 0B 文件自动回退安全暂存）。
-3. **>300 目录中文搜索单页预算、读中并发换件保护与 `PULL_CREATE` 崩溃恢复闭环（`src/direct_remote_selection.rs`、`src/direct_bidirectional.rs`）**：
+3. **>300 目录中文搜索单页预算、读中并发换件保护与 `PULL_CREATE` 崩溃恢复闭环（`crates/direct/src/direct_remote_selection.rs`、`crates/direct/src/direct_bidirectional.rs`）**：
    - `SEARCH_DIR_BUDGET` 提升至 `512`，300–500 目录树的单页默认中文搜索可直接命中深层目录，同时保持有界扫描与单次消费 `continuation` 游标重放拒绝；
    - `pull_remote_to_local` 针对远端读取期间换件（`opendal::ErrorKind::ConditionNotMatch` HTTP 412 或长度/ETag/内容摘要漂移）立即清理临时暂存、记 `CONFLICT_HELD` 并输出 `SYNC CONFLICT {"kind": "concurrent_remote_drift", "resolution": "preserved_both"}`，双端原件零覆盖且不中断同轮其余文件；
    - `PULL_CREATE` / `RENAME_TO_LOCAL` 在已完成校验暂存文件（`bidir-stage-<op_id>`）后崩溃时重启直接 `SETTLED` 原子发布，暂存残缺/损坏时自动 `ROLLED_BACK` 隔离至 `retained-<op_id>` 并重拉收敛。
