@@ -38,8 +38,8 @@
 
 | 任务 | 套件 |
 |---|---|
-| `core` `lib` | `usn-off`；Linux 另有 `restic-library`；Windows 另有 `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library`，改动大文件代码时加 `large-file-library` |
-| `core` `managed`（Windows） | `managed-preview`，只在完整档：4 个用例各需 1 到 5 分钟 |
+| `core` `lib` | `usn-off`；Linux 另有 `restic-library`；Windows 另有 `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library` |
+| `core` `managed`（Windows） | 改动大文件代码时加 `large-file-library`；完整档另有 `managed-preview`（4 个用例各需 1 到 5 分钟） |
 | `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`） |
 | `core` `wps` | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold`；Windows 另有 `wps-cloud-files`（其中 4 个用例需要客户端系统，只在 ARM64 上运行），x64 加 `wps-large` |
 | `core` `wps-extra`（Windows x64） | `wps-recycle`；WPS SDK 的单独用例；改动 `mount-helper` 或 `src/vfs_mount` 时加 `mount-helper`（Go 与 Rust 联合用例） |
