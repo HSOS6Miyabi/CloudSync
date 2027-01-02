@@ -78,6 +78,9 @@ harness = true
 version = "0.2.1"
 features = ["std"]
 
+[dependencies.blake3]
+version = "1.8"
+
 [dependencies.backon]
 version = "1.6.0"
 

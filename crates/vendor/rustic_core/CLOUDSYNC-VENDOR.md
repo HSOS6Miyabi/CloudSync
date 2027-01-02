@@ -11,3 +11,4 @@ This directory is a path-patched dependency, excluded from the Cargo workspace.
 Do not edit the registry cache. Preserve both licenses and note CS modifications.
 Standard Restic repository behavior remains unchanged initially; CloudSync's
 private repository-format work must explicitly distinguish repository hash mode.
+CS change: typed repository address digest primitive; standard helpers unchanged. No private format activated in this step.

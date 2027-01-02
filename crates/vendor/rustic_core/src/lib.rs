@@ -108,6 +108,8 @@ This crate exposes a few features for controlling dependency usage.
 // formatting args are used for error messages
 #![allow(clippy::literal_string_with_formatting_args)]
 
+pub use crypto::hasher::{RepositoryHashAlgorithm,RepositoryHasher};
+
 pub(crate) mod archiver;
 pub(crate) mod backend;
 pub(crate) mod blob;

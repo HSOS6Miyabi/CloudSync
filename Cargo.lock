@@ -3884,6 +3884,7 @@ dependencies = [
  "aes256ctr_poly1305aes",
  "backon",
  "binrw",
+ "blake3",
  "bytes",
  "bytesize",
  "cached",
