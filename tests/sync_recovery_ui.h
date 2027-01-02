@@ -1238,8 +1238,32 @@ winrt::fire_and_forget smoke_sync_recovery() {
             extensionEditor.Text(L"exe=clsy\nclsy=bin");refresh_extension_settings();
             check(std::wstring(extensionPreview.Text()).find(L"追加的后缀不能同时")!=std::wstring::npos,
                 "extension suffix collision was not explained");
+            extensionDefaultSuffix.Text(L"dat");extensionRewriteAll.IsOn(false);
+            extensionEditor.Text(L"exe");refresh_extension_settings();
+            check(extension_argument(mode())==L"exe=dat",
+                "custom default extension suffix did not apply to bare extension rules");
+            extensionRewriteAll.IsOn(true);extensionEditor.Text(L"");refresh_extension_settings();
+            check(extension_argument(mode())==L"*=dat"&&
+                std::wstring(extensionPreview.Text()).find(L"所有文件")!=std::wstring::npos&&
+                std::wstring(extensionPreview.Text()).find(L".dat")!=std::wstring::npos,
+                "unconditional rewrite-all toggle did not emit *=dat with empty editor");
+            extensionEditor.Text(L"bat=bak");refresh_extension_settings();
+            check(extension_argument(mode())==L"*=dat,bat=bak",
+                "unconditional rewrite-all toggle did not preserve explicit overrides");
+            extensionEditor.Text(L"dat=bin");refresh_extension_settings();
+            bool ambiguousRewriteAllRejected=false;
+            try{(void)extension_argument(mode());}catch(hresult_error const& e){ambiguousRewriteAllRejected=e.code()==E_INVALIDARG;}
+            check(ambiguousRewriteAllRejected&&std::wstring(extensionPreview.Text()).find(L"追加的后缀不能同时")!=std::wstring::npos,
+                "ambiguous explicit rule colliding with rewrite-all default suffix was not rejected");
+            extensionDefaultSuffix.Text(L"*bad");extensionEditor.Text(L"");refresh_extension_settings();
+            bool invalidDefaultRejected=false;
+            try{(void)extension_argument(mode());}catch(hresult_error const& e){invalidDefaultRejected=e.code()==E_INVALIDARG;}
+            check(invalidDefaultRejected&&std::wstring(extensionPreview.Text()).find(L"默认追加后缀")!=std::wstring::npos,
+                "invalid default extension suffix was not rejected");
+            extensionDefaultSuffix.Text(L"");extensionRewriteAll.IsOn(false);extensionEditor.Text(L"exe");
             extensionEnabled.IsOn(false);refresh_extension_settings();
-            check(extension_argument(mode()).empty()&&extensionEditor.Visibility()==Visibility::Collapsed&&
+            check(extension_argument(mode()).empty()&&extensionDefaultSuffix.Visibility()==Visibility::Collapsed&&
+                extensionRewriteAll.Visibility()==Visibility::Collapsed&&extensionEditor.Visibility()==Visibility::Collapsed&&
                 extensionPreview.Visibility()==Visibility::Collapsed,
                 "disabled extension mapping remained in the upload command");
             storageMode.SelectedIndex(0);extensionEnabled.IsOn(true);refresh_extension_settings();extensionRoot.UpdateLayout();
