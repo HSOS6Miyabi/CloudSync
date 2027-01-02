@@ -707,6 +707,13 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
         // Optimized second-stage projection only; complete global census and
         // authenticated HTTP/local fences are still asserted above.
         match label{
+            "history-first"|"history-next"|"history-late"=>{
+                assert_eq!(work.count_visits,0);
+                // Complete census locates exact authenticated cursor raw
+                // offset; no second replay from beginning. At most this
+                // page's rows plus all non-history refs can be scanned.
+                assert!(work.projection_visits<=limit as usize+1+2*total_groups);
+            },
             "logical-filter"|"logical-filter-next"=>{
                 assert_eq!(work.count_visits,100);
                 assert!(work.projection_visits<=100);
