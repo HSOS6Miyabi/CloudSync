@@ -5,7 +5,7 @@ on:
     inputs:
       what:
         type: choice
-        options: [wps, client, storage, serve]
+        options: [wps, client, storage, serve, exchange]
       short:
         description: only the files on demand named here and the desktop
         default: ''
@@ -206,3 +206,54 @@ jobs:
           $env:CLOUDSYNC_MOUNT_HELPER = "$env:RUNNER_TEMP/cloudsync-mount-helper.exe"
           & "$env:RUNNER_TEMP/v/Scripts/python.exe" proof_serve.py target/debug/cloudsync.exe mount
           exit $LASTEXITCODE
+  # Replacing a file by an atomic exchange, on real volumes with and without it.
+  exchange:
+    if: inputs.what == 'exchange'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - run: |
+          python3 -c "import base64,json,lzma,os; open(os.environ['RUNNER_TEMP']+'/change.patch','wb').write(lzma.decompress(base64.b64decode(json.load(open(os.environ['GITHUB_EVENT_PATH'],encoding='utf-8'))['inputs']['patch'])))"
+          git apply --stat --apply "$RUNNER_TEMP/change.patch"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+      - id: compile
+        run: cargo test --locked -p cloudsync-base -p cloudsync-server -p cloudsync-engine --lib --no-run
+      - name: Volumes
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: |
+          cd "$RUNNER_TEMP"; mkdir small plain
+          if [ "$RUNNER_OS" = macOS ]; then
+            hdiutil create -size 40m -fs APFS -volname small small.dmg; hdiutil attach small.dmg -mountpoint small
+            hdiutil create -size 40m -fs ExFAT -volname plain plain.dmg; hdiutil attach plain.dmg -mountpoint plain
+          else
+            sudo mount -t tmpfs -o size=24m,uid=$(id -u),mode=700 tmpfs small
+            sudo apt-get update -q; sudo apt-get install -y -q exfatprogs "linux-modules-extra-$(uname -r)" || sudo apt-get install -y -q exfatprogs
+            truncate -s 40M plain.img; mkfs.exfat plain.img; sudo mount -t exfat -o loop,uid=$(id -u),gid=$(id -g) plain.img plain
+          fi
+          mount | grep "$RUNNER_TEMP"; df -k small plain
+          echo "CLOUDSYNC_EXCHANGE_SMALL_VOLUME=$RUNNER_TEMP/small" >> "$GITHUB_ENV"
+          echo "CLOUDSYNC_EXCHANGE_PLAIN_VOLUME=$RUNNER_TEMP/plain" >> "$GITHUB_ENV"
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync-base --lib -- file_exchange
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync-server --lib -- exchange_tests
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync-engine --lib -- stopped_under_an_older_version
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync-base --lib -- --ignored --nocapture a_full_volume
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked -p cloudsync-base --lib -- --ignored --nocapture a_real_volume_without_exchange
+      # The tests that the refusal of replacements had broken.
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo test --locked --no-fail-fast -p cloudsync --test sync --test recovery --test task_e_comprehensive_acceptance
