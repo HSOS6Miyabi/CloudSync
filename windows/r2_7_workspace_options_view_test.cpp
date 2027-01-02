@@ -1,4 +1,5 @@
 #include "r2_7_workspace_options_view.h"
+#include "direct_s3_route_status_ui.h"
 #include <cassert>
 #include <cstdio>
 
@@ -39,6 +40,21 @@ int main() {
     static_assert(classify_direct_s3_route(legacyWithHold) == DirectS3RouteState::Unknown);
     static_assert(direct_s3_route_requires_attention(DirectS3RouteState::Unknown));
 
-    std::puts("PASS: R2-7 workspace options view contract (10 cases)");
+    using direct_s3_route_status_ui::Scope;
+    using direct_s3_route_status_ui::status_command;
+    auto q=[](std::wstring const& v){return L"\""+v+L"\"";};
+    Scope scope{L"sample",LR"(C:\Sync root)",LR"(D:\State folder)",LR"(D:\Storage\config.json)",L"1",L"cloudsync",L"epoch"};
+    auto cmd=status_command(scope,q);
+    assert(cmd&&*cmd==LR"(--desktop-profile "sample" --processor-family cloudsync direct-s3-route --root "C:\Sync root" --state "D:\State folder" --storage "D:\Storage\config.json" status --offline)");
+    auto mismatched=scope;mismatched.epoch.clear();assert(!status_command(mismatched,q)&&mismatched!=scope);
+    mismatched=scope;mismatched.root=L"relative";assert(!status_command(mismatched,q));
+    mismatched=scope;mismatched.state.clear();assert(!status_command(mismatched,q));
+    mismatched=scope;mismatched.storage=L"not a path";assert(!status_command(mismatched,q));
+    mismatched=scope;mismatched.storage=L"C:\\x\" enable";assert(!status_command(mismatched,q));
+    mismatched=scope;mismatched.profile=L"other --enroll-processor-family";assert(!status_command(mismatched,q));
+    mismatched=scope;mismatched.family=L"restic";assert(!status_command(mismatched,q));
+    mismatched=scope;mismatched.mode=L"0";assert(!status_command(mismatched,q));
+    mismatched=scope;mismatched.storage=LR"(D:\other.json)";assert(mismatched!=scope);
+    std::puts("PASS: R2-7 workspace options view and scoped offline status command");
     return 0;
 }

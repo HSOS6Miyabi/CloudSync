@@ -68,6 +68,7 @@
 #include "conflict_pending_decision_route.h"
 #include "dual_capacity_route.h"
 #include "r2_7_workspace_options_view.h"
+#include "direct_s3_route_status_ui.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
 #include "agent_exit_diagnostic.h"
@@ -4467,30 +4468,55 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     winrt::fire_and_forget inspect_saved_direct_s3_route(){
         if(directS3RouteBusy||quitting||!directS3RouteStatus||!directS3RouteCheck||!settings)co_return;
         auto lifetime=get_strong();winrt::apartment_context ui;
-        auto savedState=load_setting(L"State"),id=profileId;
+        auto capture=[]{
+            std::wstring epoch;{std::lock_guard lock(workspaceGenerationMutex);epoch=runtimeWorkspaceGeneration;}
+            return direct_s3_route_status_ui::Scope{profileId,load_setting(L"Root"),load_setting(L"State"),
+                load_setting(L"StorageConfig"),load_setting(L"Mode"),load_setting(L"ProcessorFamily"),std::move(epoch)};
+        };
+        auto scope=capture();
         auto shown=directS3RouteStatus;auto check=directS3RouteCheck;auto window=settings;auto content=window.Content();
-        if(savedState.empty()){shown.Text(hstring(ui::chinese()?L"尚未保存索引目录，无法检查 Direct S3 路由状态。":L"No index folder has been saved; Direct S3 route status cannot be checked."));co_return;}
+        auto arguments=direct_s3_route_status_ui::status_command(scope,quote);
+        if(!arguments||!existing_workspace_entry(scope.profile,scope.epoch)){
+            shown.Text(hstring(ui::chinese()?L"缺少已确认的工作区或同步目录、索引目录、配置文件路径，无法检查路由状态。":L"Cannot confirm the saved workspace, sync folder, index folder or configuration path; route status unavailable."));
+            co_return;
+        }
         directS3RouteBusy=true;check.IsEnabled(false);
-        shown.Text(hstring(ui::chinese()?L"正在只读检查 Direct S3 Pack/Split 路由状态…":L"Checking Direct S3 Pack/Split route status (read-only)…"));
+        shown.Text(hstring(ui::chinese()?L"正在只读检查 Direct S3 Pack/Split 本地状态（不连接远端）…":L"Checking local Direct S3 Pack/Split status (read-only, offline)…"));
         struct RouteProbeResult{bool ok=false;r2_7_workspace_options::DirectS3RouteState state=r2_7_workspace_options::DirectS3RouteState::Unknown;uint64_t committed=0;std::wstring hold;};
         co_await winrt::resume_background();
         RouteProbeResult probe{};
         try{
             auto exe=executable_dir()/L"cloudsync.exe";
-            if(fs::is_regular_file(exe)&&fs::path(savedState).is_absolute()&&savedState.find_first_of(L"\"\r\n")==std::wstring::npos){
-                auto raw=run_agent(L"direct-s3-route --state "+quote(savedState)+L" status");
+            if(fs::is_regular_file(exe)&&fs::is_regular_file(fs::path(scope.storage))){
+                auto raw=run_agent(*arguments);
                 auto line=joint_v3_extract_single_json_line(raw);
                 if(!line.empty()){
                     auto obj=Windows::Data::Json::JsonObject::Parse(to_hstring(line));
                     r2_7_workspace_options::DirectS3RouteFacts facts{};
-                    if(obj.HasKey(L"schema"))facts.schema=static_cast<uint32_t>(obj.GetNamedNumber(L"schema"));
-                    if(obj.HasKey(L"enrolled"))facts.enrolled=obj.GetNamedBoolean(L"enrolled");
-                    std::wstring adm=joint_v3_opt_string(obj,L"admission");
+                    auto count=[&](wchar_t const* key){
+                        auto value=obj.GetNamedNumber(key);
+                        if(!(value>=0&&value<=9007199254740991.0)||static_cast<uint64_t>(value)!=value)
+                            throw std::runtime_error("Invalid route status counter");
+                        return static_cast<uint64_t>(value);
+                    };
+                    auto schema=count(L"schema");
+                    if(schema!=1)throw std::runtime_error("Unknown route status schema");
+                    facts.schema=static_cast<uint32_t>(schema);
+                    facts.enrolled=obj.GetNamedBoolean(L"enrolled");
+                    std::wstring adm=obj.GetNamedString(L"admission").c_str();
                     facts.admission=adm;
-                    probe.hold=joint_v3_opt_string(obj,L"unresolved_hold");
+                    auto hold=obj.GetNamedValue(L"unresolved_hold");
+                    if(hold.ValueType()==Windows::Data::Json::JsonValueType::String)
+                        probe.hold=hold.GetString().c_str();
+                    else if(hold.ValueType()!=Windows::Data::Json::JsonValueType::Null)
+                        throw std::runtime_error("Invalid route hold");
+                    // Offline status is evidence of persisted enrollment only,
+                    // never live write readiness even if an older peer omits a hold.
+                    if(facts.enrolled&&probe.hold.empty())
+                        probe.hold=ui::chinese()?L"仅本地快照；远端所有者与能力未检查。":L"Local snapshot only; remote owner and capabilities were not checked.";
                     facts.has_unresolved_hold=!probe.hold.empty();
-                    if(obj.HasKey(L"committed_count"))facts.committed_count=static_cast<uint64_t>(obj.GetNamedNumber(L"committed_count"));
-                    if(obj.HasKey(L"raw_fallback_count"))facts.raw_fallback_count=static_cast<uint64_t>(obj.GetNamedNumber(L"raw_fallback_count"));
+                    facts.committed_count=count(L"committed_count");
+                    facts.raw_fallback_count=count(L"raw_fallback_count");
                     probe.committed=facts.committed_count;
                     probe.state=r2_7_workspace_options::classify_direct_s3_route(facts);
                     probe.ok=true;
@@ -4501,8 +4527,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         directS3RouteBusy=false;
         if(quitting)co_return;
         if(directS3RouteCheck)directS3RouteCheck.IsEnabled(true);
-        if(!settings||settings!=window||settings.Content()!=content||directS3RouteStatus!=shown||profileId!=id)co_return;
-        shown.Text(hstring(r2_7_workspace_options::direct_s3_route_message(probe.ok?probe.state:r2_7_workspace_options::DirectS3RouteState::Unknown,probe.committed,probe.hold,ui::chinese())));
+        if(!settings||settings!=window||settings.Content()!=content||directS3RouteStatus!=shown)co_return;
+        if(capture()!=scope||!existing_workspace_entry(scope.profile,scope.epoch)){
+            shown.Text(hstring(ui::chinese()?L"工作区已变化，请重新检查；未显示旧状态。":L"Workspace changed; check again. The previous result was not displayed."));
+            co_return;
+        }
+        auto message=r2_7_workspace_options::direct_s3_route_message(probe.ok?probe.state:r2_7_workspace_options::DirectS3RouteState::Unknown,probe.committed,probe.hold,ui::chinese());
+        message+=ui::chinese()?L"\n仅本地状态；未检查远端所有者或资格。":L"\nLocal status only; remote owner and capabilities were not checked.";
+        shown.Text(hstring(message));
     }
     winrt::fire_and_forget inspect_saved_joint_v3_status(){
         if(jointV3Busy||quitting||!jointV3PhaseText||!jointV3RefreshBtn||!settings)co_return;
