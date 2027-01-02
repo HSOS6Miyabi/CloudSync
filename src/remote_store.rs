@@ -81,6 +81,7 @@ impl OpenDirectStore for Config{
 }
 fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Result<Store>{
     config.validate_processor_family()?;
+    let security=config.connection_security()?;
     if direct{config.require_ordinary_direct_admission()?;}
     if config.backend=="onedrive"{
         ensure!(!direct,"use the native onedrive command for OneDrive synchronization");
@@ -97,7 +98,7 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
     let mapping=sftp_path_mapping::LexicalMapping::from_options(&config.backend,&config.options,&config.credentials)?;
     initialize_tls();
     let mut options:HashMap<String,String>=config.options.iter()
-        .filter(|(k,_)|!k.starts_with("transform_"))
+        .filter(|(k,_)|!k.starts_with("transform_")&&!cloudsync_transfer_io::connection_security::CONNECTION_SECURITY_OPTION_KEYS.contains(&k.as_str()))
         .map(|(k,v)|(k.clone(),v.clone()))
         .collect();
     for (k,v) in &config.credentials{
@@ -137,7 +138,7 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
         let url=reqwest::Url::parse(options.get("endpoint").context("WebDAV endpoint required")?)?;
         ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid WebDAV endpoint");
                     let ca_file=options.remove("tls_ca_file");
-        Some(webdav_transport::ProtocolPlan::new_with_ca(webdav_transport::Prefs::take(&mut options)?,url.as_str(),ca_file.as_deref())?)
+        Some(webdav_transport::ProtocolPlan::new_with_security(webdav_transport::Prefs::take(&mut options)?,url.as_str(),ca_file.as_deref(),security)?)
     }else{None};
     let webdav_trust=webdav_plan.as_ref().and_then(|p|p.https_trust_binding());
     let webdav_empty=webdav_plan.clone().map(|p|webdav_empty::EmptyCollection::new_with_plan(&options,p)).transpose()?.flatten().map(Arc::new);
@@ -147,7 +148,7 @@ fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Re
 
         _=>bail!("unsupported storage backend"),
     };
-    let op=webdav_transport::attach(op,webdav_plan)?
+    let op=webdav_transport::attach(op,webdav_plan,security)?
         .layer(
             opendal::layers::TimeoutLayer::default()
                 .with_timeout(Duration::from_secs(60))
@@ -196,10 +197,8 @@ pub(crate) fn s3_used_bytes_bounded(config:&Config,max_objects:u64,total_timeout
     let Store::Remote{op,runtime,..}=store else{bail!("quota-config-invalid")};
     let req_timeout=total_timeout.saturating_add(Duration::from_secs(1)).min(Duration::from_secs(10));
     let conn_timeout=total_timeout.min(Duration::from_secs(3)).max(Duration::from_millis(200));
-    let http=reqwest013::Client::builder()
+    let http=webdav_transport::reqwest13_builder(cfg.connection_security()?)
         .no_proxy()
-        .redirect(reqwest013::redirect::Policy::none())
-        .retry(reqwest013::retry::never())
         .connect_timeout(conn_timeout)
         .timeout(req_timeout)
         .build()

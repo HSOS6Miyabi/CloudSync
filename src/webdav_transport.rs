@@ -46,6 +46,7 @@ impl Mode{
     }
 }
 use crate::trust_binding::TrustSnapshot;
+use cloudsync_transfer_io::{connection_security::ConnectionSecurity,http_security::{is_redirect_status,redirect_hop}};
 #[cfg(test)]
 const MAX_CA_BYTES:usize=1024*1024;
 fn transport_certificates(trust:&TrustSnapshot)->Result<Vec<reqwest013::Certificate>>{
@@ -55,11 +56,19 @@ fn transport_certificates(trust:&TrustSnapshot)->Result<Vec<reqwest013::Certific
 fn parse_ca(bytes:&[u8])->Result<Vec<reqwest013::Certificate>>{transport_certificates(&TrustSnapshot::from_bytes(bytes)?)}
 #[cfg(test)]
 fn load_ca(path:Option<&str>)->Result<Vec<reqwest013::Certificate>>{transport_certificates(&TrustSnapshot::load(path)?)}
-fn make_client(mode:Mode,isolated:bool,no_retry:bool,extra_ca:&[reqwest013::Certificate])->Result<reqwest013::Client>{
-        let mut builder=reqwest013::Client::builder();
+/// Reqwest 0.13 counterpart of transfer-io's reqwest12_builder. Do not add
+/// credentials or cookie storage to the client itself; they belong to hops.
+pub(crate) fn reqwest13_builder(security:ConnectionSecurity)->reqwest013::ClientBuilder{
+    reqwest013::Client::builder()
+        .redirect(reqwest013::redirect::Policy::none())
+        .referer(false)
+        .retry(reqwest013::retry::never())
+        .tls_danger_accept_invalid_certs(security.ignore_tls_certificate_errors)
+}
+fn make_client(mode:Mode,isolated:bool,extra_ca:&[reqwest013::Certificate],security:ConnectionSecurity)->Result<reqwest013::Client>{
+    let mut builder=reqwest13_builder(security);
     if !extra_ca.is_empty(){builder=builder.tls_certs_merge(extra_ca.iter().cloned());}
-    if isolated{builder=builder.no_proxy().redirect(reqwest013::redirect::Policy::none());}
-    if no_retry{builder=builder.retry(reqwest013::retry::never()).redirect(reqwest013::redirect::Policy::none());}
+    if isolated{builder=builder.no_proxy();}
     builder=match mode{
         Mode::H1=>builder.http1_only(),
         Mode::PreferH2=>builder,
@@ -77,24 +86,27 @@ fn shared_client(mode:Mode)->Result<reqwest013::Client>{
     let cache=match mode{
         Mode::H1=>&H1,Mode::PreferH2=>&H2,Mode::StrictH2=>&STRICT_H2,
         #[cfg(feature="webdav-http3")]
-        Mode::H3=>return make_client(mode,false,true,&[]),
+        Mode::H3=>return make_client(mode,false,&[],ConnectionSecurity::default()),
     };
-    cache.get_or_init(||make_client(mode,false,false,&[]).map_err(|e|e.to_string())).as_ref().cloned().map_err(|_|anyhow::anyhow!("initialize HTTP storage transport"))
+    cache.get_or_init(||make_client(mode,false,&[],ConnectionSecurity::default()).map_err(|e|e.to_string())).as_ref().cloned().map_err(|_|anyhow::anyhow!("initialize HTTP storage transport"))
 }
 #[derive(Clone)]
 pub(super) struct ProtocolPlan{
-    prefs:Prefs,endpoint:reqwest013::Url,extra_ca:Arc<Vec<reqwest013::Certificate>>,trust_marker:String,explicit_ca:bool,choice:Arc<OnceCell<Mode>>,last:Arc<AtomicU8>,
+    prefs:Prefs,security:ConnectionSecurity,endpoint:reqwest013::Url,extra_ca:Arc<Vec<reqwest013::Certificate>>,trust_marker:String,explicit_ca:bool,choice:Arc<OnceCell<Mode>>,last:Arc<AtomicU8>,
     ordinary:Arc<OnceCell<reqwest013::Client>>,isolated:Arc<OnceCell<reqwest013::Client>>,preview:Arc<OnceCell<reqwest013::Client>>,staged_put:Arc<OnceCell<reqwest013::Client>>,
 }
 impl ProtocolPlan{
         pub(super) fn new(prefs:Prefs,endpoint:&str)->Result<Self>{Self::new_with_ca(prefs,endpoint,None)}
     pub(super) fn new_with_ca(prefs:Prefs,endpoint:&str,ca_file:Option<&str>)->Result<Self>{
+        Self::new_with_security(prefs,endpoint,ca_file,ConnectionSecurity::default())
+    }
+    pub(super) fn new_with_security(prefs:Prefs,endpoint:&str,ca_file:Option<&str>,security:ConnectionSecurity)->Result<Self>{
         let endpoint=reqwest013::Url::parse(endpoint).context("invalid WebDAV endpoint")?;
         ensure!(matches!(endpoint.scheme(),"https"|"http")&&endpoint.host_str().is_some()&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none(),"invalid WebDAV endpoint");
         ensure!(!prefs.http3||endpoint.scheme()=="https","WebDAV HTTP/3 requires HTTPS");
         ensure!(!ca_file.is_some_and(|s|!s.trim().is_empty())||endpoint.scheme()=="https","WebDAV CA certificate requires HTTPS");
         let trust=TrustSnapshot::load(ca_file)?;
-        Ok(Self{prefs,endpoint,extra_ca:Arc::new(transport_certificates(&trust)?),trust_marker:trust.identity(),explicit_ca:trust.has_explicit_roots(),choice:Arc::new(OnceCell::new()),last:Arc::new(AtomicU8::new(0)),ordinary:Arc::new(OnceCell::new()),isolated:Arc::new(OnceCell::new()),preview:Arc::new(OnceCell::new()),staged_put:Arc::new(OnceCell::new())})
+        Ok(Self{prefs,security,endpoint,extra_ca:Arc::new(transport_certificates(&trust)?),trust_marker:trust.identity_for_connection_security(security),explicit_ca:trust.has_explicit_roots()||security.ignore_tls_certificate_errors,choice:Arc::new(OnceCell::new()),last:Arc::new(AtomicU8::new(0)),ordinary:Arc::new(OnceCell::new()),isolated:Arc::new(OnceCell::new()),preview:Arc::new(OnceCell::new()),staged_put:Arc::new(OnceCell::new())})
     }
     pub(super) fn trust_binding(&self)->(&str,bool){(&self.trust_marker,self.explicit_ca)}
     pub(super) fn https_trust_binding(&self)->Option<(String,bool)>{
@@ -113,7 +125,7 @@ impl ProtocolPlan{
             // Probe only the configured endpoint, once per current operator. No auth,
             // no redirects, no body or real file accesses; response status is not authorization.
             let mode=self.choice.get_or_try_init(||async{
-                let probe=make_client(Mode::H3,true,true,&self.extra_ca)?;
+                let probe=make_client(Mode::H3,true,&self.extra_ca,self.security)?;
                 let result=probe.request(reqwest013::Method::OPTIONS,self.endpoint.clone())
                     .version(http::Version::HTTP_3).timeout(Duration::from_secs(3)).send().await;
                 if result.is_ok_and(|r|r.version()==http::Version::HTTP_3){return Ok::<_,anyhow::Error>(Mode::H3)}
@@ -125,15 +137,15 @@ impl ProtocolPlan{
         }
     }
     async fn ordinary_client(&self,mode:Mode)->Result<reqwest013::Client>{
-        if !self.prefs.http3&&self.extra_ca.is_empty(){return shared_client(mode)}
-        Ok(self.ordinary.get_or_try_init(||async{make_client(mode,false,self.prefs.http3,&self.extra_ca)}).await?.clone())
+        if !self.prefs.http3&&self.extra_ca.is_empty()&&self.security==ConnectionSecurity::default(){return shared_client(mode)}
+        Ok(self.ordinary.get_or_try_init(||async{make_client(mode,false,&self.extra_ca,self.security)}).await?.clone())
     }
     pub(super) async fn isolated_request(&self,method:reqwest013::Method,url:reqwest013::Url)->Result<reqwest013::RequestBuilder>{
         self.check_origin(&url)?;
         let mode=self.mode().await?;
         // The isolated empty-collection transport also carries a custom mutation.
         // Never replay it automatically, including H1/H2.
-        let client=self.isolated.get_or_try_init(||async{make_client(mode,true,true,&self.extra_ca)}).await?;
+        let client=self.isolated.get_or_try_init(||async{make_client(mode,true,&self.extra_ca,self.security)}).await?;
         Ok(mode.request_version(client.request(method,url)))
     }
     // Large ordinary PUTs must never use the potentially retryable transport
@@ -147,7 +159,7 @@ impl ProtocolPlan{
         let mode=self.mode().await?;
         // Match ordinary H1/H2 proxy behavior while explicitly disabling
         // redirects and retries. H3 itself always disables the proxy.
-        let client=self.staged_put.get_or_try_init(||async{make_client(mode,false,true,&self.extra_ca)}).await?;
+        let client=self.staged_put.get_or_try_init(||async{make_client(mode,false,&self.extra_ca,self.security)}).await?;
         Ok(mode.request_version(client.request(method,url)))
     }
     pub(super) fn staged_put_response_version_ok(&self,v:http::Version)->bool{
@@ -171,7 +183,7 @@ impl ProtocolPlan{
         ensure!(method==reqwest013::Method::GET&&scheme&&url.query().is_none()&&url.fragment().is_none(),"unqualified WebDAV preview request");
         let mode=self.preview_mode()?;
         let client=self.preview.get_or_try_init(||async{
-            let mut builder=reqwest013::Client::builder().no_proxy().redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never())
+            let mut builder=reqwest13_builder(self.security).no_proxy()
                 .no_gzip().no_brotli().no_deflate().no_zstd().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30));
             if !self.extra_ca.is_empty(){builder=builder.tls_certs_merge(self.extra_ca.iter().cloned());}
             builder=match mode{
@@ -198,6 +210,94 @@ impl ProtocolPlan{
         }
     }
 }
+/// The actual OpenDAL dependency can carry a cached HttpRedirect extension.
+/// Do not reuse it: each hop must be independently evaluated and authorized,
+/// and a later ordinary operation must never regain old redirect credentials.
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum StorageHttpKind{S3,Webdav}
+#[derive(Clone)]
+struct StorageHttpTransport{client:reqwest013::Client,security:ConnectionSecurity,kind:StorageHttpKind}
+impl HttpTransport for StorageHttpTransport{
+    async fn fetch(&self,req:http::Request<Buffer>)->opendal::Result<http::Response<HttpBody>>{
+        fetch_policy(&self.client,req,self.security,self.kind,&[]).await
+    }
+}
+fn qualified_url(request:&http::Request<Buffer>)->opendal::Result<reqwest013::Url>{
+    let url=reqwest013::Url::parse(&request.uri().to_string()).map_err(|_|safe_error("invalid storage HTTP request URL"))?;
+    if !matches!(url.scheme(),"http"|"https")||!url.has_host()||!url.username().is_empty()||url.password().is_some()||url.fragment().is_some(){
+        return Err(safe_error("unqualified storage HTTP request URL"))
+    }
+    Ok(url)
+}
+fn signed_s3_request(url:&reqwest013::Url,headers:&http::HeaderMap)->bool{
+    // SigV4 and legacy S3 signatures bind host/path/query/method; neither
+    // copying an old signature nor signing an arbitrary Location is allowed.
+    headers.contains_key(http::header::AUTHORIZATION)
+        ||headers.keys().any(|name|matches!(name.as_str(),"x-amz-security-token"|"x-amz-credential"|"x-amz-signature"|"x-amz-server-side-encryption-customer-key"|"x-amz-copy-source"))
+        ||url.query_pairs().any(|(name,_)|name.eq_ignore_ascii_case("x-amz-signature")||name.eq_ignore_ascii_case("x-amz-credential")||name.eq_ignore_ascii_case("x-amz-security-token")||name.eq_ignore_ascii_case("awsaccesskeyid")||name.eq_ignore_ascii_case("signature"))
+}
+fn replayable_read(kind:StorageHttpKind,request:&http::Request<Buffer>)->bool{
+    let method=request.method().as_str();
+    if matches!(method,"GET"|"HEAD"|"OPTIONS"){return request.body().is_empty()}
+    // OpenDAL's only read body is its fixed, noncredential DAV listing
+    // document. Do not replay arbitrary body-bearing extension requests.
+    const PROPFIND:&[u8]=br#"<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#;
+    kind==StorageHttpKind::Webdav&&method=="PROPFIND"&&request.body().len()==PROPFIND.len()&&request.body().to_bytes().as_ref()==PROPFIND
+}
+async fn fetch_policy(
+    client:&reqwest013::Client,mut req:http::Request<Buffer>,security:ConnectionSecurity,kind:StorageHttpKind,
+    credential_headers:&[http::HeaderName],
+)->opendal::Result<http::Response<HttpBody>>{
+    // The underlying reqwest transport honors HttpRedirect before checking
+    // policy. Remove it before the very first dispatch, not only later hops.
+    req.extensions_mut().remove::<opendal::HttpRedirect>();
+    let first=qualified_url(&req)?;
+    let signed=kind==StorageHttpKind::S3&&signed_s3_request(&first,req.headers());
+    let replayable=replayable_read(kind,&req)&&!signed;
+    let uncertain_write=!read_only(req.method());
+    let original_uri=req.uri().clone();
+    let mut completed_hops=0;
+    let transport=ReqwestTransport::new(client.clone());
+    loop{
+        let current=qualified_url(&req)?;
+        let method=req.method().clone();
+        let version=req.version();
+        let current_headers=replayable.then(||req.headers().clone());
+        // Buffer clone shares underlying bytes; replayable bodies are only
+        // empty or fixed tiny PROPFIND XML. Never clone a mutation payload.
+        let read_body=replayable.then(||req.body().clone());
+        let reply=match transport.fetch(req).await{
+            Ok(reply)=>reply,
+            Err(_) if uncertain_write=>return Err(safe_error("storage write outcome requires verification; no automatic replay")),
+            Err(_) if completed_hops>0=>return Err(safe_error("storage redirect target request failed; do not reattach credentials")),
+            Err(e)=>return Err(e),
+        };
+        let status=reply.status();
+        if uncertain_write&&(status.is_server_error()||status.is_redirection()||matches!(status,http::StatusCode::REQUEST_TIMEOUT|http::StatusCode::TOO_MANY_REQUESTS)){
+            return Err(safe_error("storage write outcome requires verification; no automatic replay"))
+        }
+        if !is_redirect_status(status.as_u16()){
+            let mut reply=reply;
+            // Never cache a credential-dependent redirect as a later target.
+            reply.extensions_mut().remove::<opendal::HttpRedirect>();
+            reply.extensions_mut().insert(original_uri);
+            return Ok(reply)
+        }
+        if !security.follow_redirects{return Ok(reply)}
+        if signed{return Err(safe_error("S3 signed request redirect requires a separately qualified signature route"))}
+        if !replayable||status==http::StatusCode::SEE_OTHER&&!matches!(method.as_str(),"GET"|"HEAD"){
+            return Ok(reply)
+        }
+        let Some(hop)=redirect_hop(security,&current,current_headers.as_ref().expect("read has headers"),reply.headers(),credential_headers,completed_hops)else{return Ok(reply)};
+        let target=hop.url.as_str().parse::<http::Uri>().map_err(|_|safe_error("unqualified storage HTTP redirect target"))?;
+        let mut next=http::Request::builder().method(method).uri(target).version(version)
+            .body(read_body.expect("read has bounded body")).map_err(|_|safe_error("invalid storage HTTP redirect request"))?;
+        *next.headers_mut()=hop.headers;
+        drop(reply);
+        req=next;
+        completed_hops+=1;
+    }
+}
 #[derive(Clone)]
 struct ObservedTransport{plan:ProtocolPlan}
 fn protocol(v:http::Version)->(u8,&'static str){
@@ -220,14 +320,12 @@ pub(super) async fn list_existing(op:&Operator,path:&str)->opendal::Result<Vec<o
 impl HttpTransport for ObservedTransport{
     async fn fetch(&self,mut req:http::Request<Buffer>)->opendal::Result<http::Response<HttpBody>>{
         let mode=self.plan.mode().await.map_err(|_|safe_error("WebDAV configured protocol could not be established"))?;
-        if self.plan.prefs.http3{
-            let url=reqwest013::Url::parse(&req.uri().to_string()).map_err(|_|safe_error("invalid WebDAV request origin"))?;
-            self.plan.check_origin(&url).map_err(|_|safe_error("WebDAV transport origin mismatch"))?;
-        }
+        let url=qualified_url(&req)?;
+        self.plan.check_origin(&url).map_err(|_|safe_error("WebDAV transport origin mismatch"))?;
         let uncertain_write=self.plan.prefs.http3&&!read_only(req.method());
         let client=self.plan.ordinary_client(mode).await.map_err(|_|safe_error("initialize WebDAV HTTP transport"))?;
         mode.apply_version(&mut req);
-        let response=ReqwestTransport::new(client).fetch(req).await;
+        let response=fetch_policy(&client,req,self.plan.security,StorageHttpKind::Webdav,&[]).await;
         let reply=match response{Ok(r)=>r,Err(e) if uncertain_write=>return Err(e.set_permanent()),Err(e)=>return Err(e)};
         self.plan.observe(reply.version());
         if !mode.allows_response_version(reply.version()){
@@ -242,9 +340,12 @@ impl HttpTransport for ObservedTransport{
         Ok(reply)
     }
 }
-pub(super) fn attach(op:Operator,plan:Option<ProtocolPlan>)->Result<Operator>{
+pub(super) fn attach(op:Operator,plan:Option<ProtocolPlan>,security:ConnectionSecurity)->Result<Operator>{
     let transport=if let Some(plan)=plan{HttpTransporter::new(ObservedTransport{plan})}
-    else{HttpTransporter::new(ReqwestTransport::new(shared_client(Mode::H1)?))};
+    else{
+        let client=if security==ConnectionSecurity::default(){shared_client(Mode::H1)?}else{make_client(Mode::H1,false,&[],security)?};
+        HttpTransporter::new(StorageHttpTransport{client,security,kind:StorageHttpKind::S3})
+    };
     Ok(op.with_context(OperationContext::new().with_http_transport(transport)))
 }
 #[cfg(test)]mod tests{
@@ -301,4 +402,116 @@ use super::*;
     assert_eq!(h3_plan.observed_protocol(http::Version::HTTP_11),("http/1.1",true));
 }
 #[test]fn same_origin_and_write_classification(){let p=ProtocolPlan::new(Prefs::default(),"https://fixture.invalid/dav").unwrap();for invalid in ["http://fixture.invalid/dav","https://fixture.invalid:444/dav","https://other.invalid/dav"]{assert!(p.check_origin(&reqwest013::Url::parse(invalid).unwrap()).is_err())}assert!(p.check_origin(&reqwest013::Url::parse("https://fixture.invalid/dav/sub").unwrap()).is_ok());assert!(read_only(&http::Method::OPTIONS));assert!(!read_only(&http::Method::PUT));assert!(!read_only(&http::Method::from_bytes(b"CLOUDSYNC-REMOVE-EMPTY-COLLECTION").unwrap()));}
+
+#[test]
+fn security_trust_marker_separates_relaxed_from_strict(){
+    let strict=ConnectionSecurity::default();
+    let relaxed=ConnectionSecurity{ignore_tls_certificate_errors:true,..strict};
+    let trusted=TrustSnapshot::system_only();
+    assert_eq!(trusted.identity(),trusted.identity_for_connection_security(strict));
+    assert_ne!(trusted.identity(),trusted.identity_for_connection_security(relaxed));
+    let a=ProtocolPlan::new_with_security(Prefs::default(),"https://fixture.invalid/dav",None,strict).unwrap();
+    let b=ProtocolPlan::new_with_security(Prefs::default(),"https://fixture.invalid/dav",None,relaxed).unwrap();
+    assert_ne!(a.trust_binding(),b.trust_binding());
+    assert!(!a.trust_binding().1&&b.trust_binding().1);
+}
+
+#[test]
+fn ordinary_read_classification_never_replays_signed_or_mutation_payloads(){
+    let req=http::Request::builder().method("GET").uri("https://fixture.invalid/source").body(Buffer::new()).unwrap();
+    assert!(replayable_read(StorageHttpKind::S3,&req));
+    let signed_url=reqwest013::Url::parse("https://fixture.invalid/source?X-Amz-Signature=owned").unwrap();
+    assert!(signed_s3_request(&signed_url,req.headers()));
+    let mut headers=http::HeaderMap::new();
+    headers.insert(http::header::AUTHORIZATION,"AWS4-HMAC-SHA256 Credential=owned".parse().unwrap());
+    assert!(signed_s3_request(&qualified_url(&req).unwrap(),&headers));
+    let mutation=http::Request::builder().method("PUT").uri("https://fixture.invalid/source").body(Buffer::from(bytes::Bytes::from_static(b"owned"))).unwrap();
+    assert!(!replayable_read(StorageHttpKind::Webdav,&mutation));
+    let nonportable=http::Request::builder().method("PROPFIND").uri("https://fixture.invalid/source").body(Buffer::from(bytes::Bytes::from_static(b"unknown XML"))).unwrap();
+    assert!(!replayable_read(StorageHttpKind::Webdav,&nonportable));
+}
+
+/// Owned fixture manifest from the synthetic TLS loopback server only. The
+/// optional runner supplies the manifest and expected outcome for each case;
+/// ordinary CI does not access network or user credentials.
+fn owned_fixture()->(serde_json::Value,ConnectionSecurity,String,bool,String){
+    let manifest:serde_json::Value=serde_json::from_slice(&std::fs::read(std::env::var("CS_OWNED_CONNECTION_MANIFEST").unwrap()).unwrap()).unwrap();
+    for label in ["a","b","plain"]{
+        let u=reqwest013::Url::parse(manifest["origins"][label].as_str().unwrap()).unwrap();
+        assert!(matches!(u.host_str(),Some("127.0.0.1"|"localhost"))&&u.port().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none());
+        assert_eq!(u.scheme(),if label=="plain"{"http"}else{"https"});
+    }
+    let mut options=std::collections::BTreeMap::new();
+    for name in cloudsync_transfer_io::connection_security::CONNECTION_SECURITY_OPTION_KEYS{
+        if let Ok(value)=std::env::var(name){options.insert(name.to_string(),value);}
+    }
+    let policy=ConnectionSecurity::from_options(&options).unwrap();
+    let route=std::env::var("CS_OWNED_CONNECTION_ROUTE").unwrap();
+    assert!(matches!(route.as_str(),"same"|"cross"|"chain"|"loop"|"downgrade"|"userinfo"|"unknown-write"|"target"));
+    let trust=std::env::var("CS_OWNED_CONNECTION_CA").as_deref()==Ok("trust");
+    let expected=std::env::var("CS_OWNED_CONNECTION_EXPECT").unwrap();
+    (manifest,policy,route,trust,expected)
+}
+fn owned_request(uri:&str,route:&str,with_cookie:bool,signed:bool)->http::Request<Buffer>{
+    let mut r=http::Request::builder().method(if route=="unknown-write"{"PUT"}else{"GET"}).uri(uri);
+    if signed{r=r.header("authorization","AWS4-HMAC-SHA256 Credential=owned-dummy");}
+    else{r=r.header("authorization","Bearer OWNED-CONNECTION-TEST-DUMMY");}
+    if with_cookie{r=r.header("cookie","owned_test=synthetic").header("x-owned-test-credential","fixture-only-marker");}
+    let payload=if route=="unknown-write"{Buffer::from(bytes::Bytes::from_static(b"owned synthetic write"))}else{Buffer::new()};
+    r.body(payload).unwrap()
+}
+fn assert_owned_status(reply:opendal::Result<http::Response<HttpBody>>,expected:&str){
+    if expected=="ERROR"{assert!(reply.is_err(),"expected isolated rejection")}
+    else{assert_eq!(reply.unwrap().status().as_u16(),expected.parse::<u16>().unwrap());}
+}
+#[tokio::test]
+#[ignore="requires per-case owned loopback fixture and manifest, no external network"]
+async fn owned_reqwest13_policy_adapter(){
+    crate::storage_config::initialize_tls();
+    let(manifest,policy,route,trust,expected)=owned_fixture();
+    let mut builder=reqwest13_builder(policy).no_proxy().http1_only();
+    if trust{
+        let snapshot=TrustSnapshot::load(manifest["ca"].as_str()).unwrap();
+        builder=builder.tls_certs_merge(transport_certificates(&snapshot).unwrap());
+    }
+    let client=builder.build().unwrap();
+    let uri=format!("{}/{}",manifest["origins"]["a"].as_str().unwrap(),route);
+    let credential=http::HeaderName::from_static("x-owned-test-credential");
+    assert_owned_status(fetch_policy(&client,owned_request(&uri,&route,true,false),policy,StorageHttpKind::Webdav,&[credential]).await,&expected);
+}
+
+#[test]
+#[ignore="requires per-case owned loopback fixture and manifest, no external network"]
+fn owned_configured_opendal_connection(){
+    use super::super::{OpenStore,Store};
+    let(manifest,policy,route,trust,expected)=owned_fixture();
+    let endpoint=manifest["origins"]["a"].as_str().unwrap();
+    let backend=std::env::var("CS_OWNED_CONNECTION_BACKEND").unwrap();
+    assert!(matches!(backend.as_str(),"s3"|"webdav"));
+    let mut config:super::super::Config=serde_json::from_value(serde_json::json!({
+        "backend":backend,"processor_family":"cloudsync","options":{"endpoint":endpoint,"root":"/"}
+    })).unwrap();
+    policy.write_options(&mut config.options);
+    if config.backend=="s3"{
+        assert!(!trust,"S3 has no WebDAV-specific CA-file option");
+        for (k,v) in [("bucket","owned-fixture"),("region","us-east-1"),("allow_anonymous","true"),("disable_config_load","true"),("disable_ec2_metadata","true"),("enable_virtual_host_style","false")]{config.options.insert(k.into(),v.into());}
+    }else{
+        config.options.insert("http2_enabled".into(),"false".into());
+        config.options.insert("token".into(),"OWNED-CONNECTION-TEST-DUMMY".into());
+        if trust{config.options.insert("tls_ca_file".into(),manifest["ca"].as_str().unwrap().into());}
+    }
+    let Store::Remote{op,runtime,..}=config.open().unwrap() else{panic!("remote store expected")};
+    let uri=format!("{endpoint}/{route}");
+    if std::env::var("CS_OWNED_CONNECTION_MODE").as_deref()==Ok("provider-read"){
+        assert_eq!(config.backend,"webdav");
+        let body=cloudsync_transfer_io::wait_on(&runtime,op.read(&route));
+        if expected=="ERROR"{assert!(body.is_err())}else{assert_eq!(expected,"200");assert_eq!(body.unwrap().to_bytes().as_ref(),b"owned fixture target");}
+    }else{
+        let signed=std::env::var("CS_OWNED_CONNECTION_MODE").as_deref()==Ok("signed-s3");
+        let mut req=owned_request(&uri,&route,false,signed);
+        if config.backend=="s3"&&!signed{req.headers_mut().remove(http::header::AUTHORIZATION);}
+        let reply=cloudsync_transfer_io::wait_on(&runtime,op.context().http_transport().fetch(req));
+        assert_owned_status(reply,&expected);
+    }
+}
 }

@@ -51,6 +51,13 @@ impl TrustSnapshot{
   Ok(Self{der:certs,digest:h.finalize().to_hex().to_string()})
  }
  pub fn identity(&self)->String{format!("cs-trust-v1:{}",self.digest)}
+ /// Relaxed verification is a distinct immutable trust binding, even if the
+ /// same explicit CA file is present. Preserve all existing strict markers.
+ pub fn identity_for_connection_security(&self,security:cloudsync_transfer_io::connection_security::ConnectionSecurity)->String{
+    if !security.ignore_tls_certificate_errors{return self.identity()}
+    let mut h=blake3::Hasher::new();h.update(b"CloudSync trust set v1\0explicit certificate verification bypass\0");h.update(self.digest.as_bytes());
+    format!("cs-trust-v1:{}",h.finalize().to_hex())
+ }
  pub fn certificates(&self)->&[Vec<u8>]{&self.der}
 }
 #[derive(PartialEq,Eq,Debug)]
