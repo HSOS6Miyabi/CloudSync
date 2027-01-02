@@ -6,7 +6,7 @@ const MAGIC:&[u8;8]=b"CSNATV2\0";
 const HEADER:u64=8+64+8+64;
 // Native C++ archives are small; oversized artifacts are ordinary misses.
 const MAX_ARCHIVE:u64=1024*1024*1024;
-fn invalid()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"invalid native archive receipt")}
+fn invalid(msg:&'static str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,msg)}
 fn hex(v:&str)->bool{v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn nonreparse(meta:&fs::Metadata)->bool{
     if meta.file_type().is_symlink(){return false}
@@ -17,20 +17,20 @@ fn nonreparse(meta:&fs::Metadata)->bool{
     true
 }
 fn ordinary(path:&Path)->io::Result<File>{
-    let meta=fs::symlink_metadata(path)?;if !meta.is_file()||!nonreparse(&meta){return Err(invalid())}
-    let f=File::open(path)?;let meta=f.metadata()?;if !meta.is_file()||!nonreparse(&meta){return Err(invalid())}Ok(f)
+    let meta=fs::symlink_metadata(path)?;if !meta.is_file()||!nonreparse(&meta){return Err(invalid("non-regular or reparse native archive cache file"))}
+    let f=File::open(path)?;let meta=f.metadata()?;if !meta.is_file()||!nonreparse(&meta){return Err(invalid("non-regular or reparse native archive cache file"))}Ok(f)
 }
 fn directory(path:&Path)->io::Result<()>{
-    if !path.is_absolute()||path.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err(invalid())}
+    if !path.is_absolute()||path.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err(invalid("invalid native archive cache directory path"))}
     for ancestor in path.ancestors().filter(|p|p.is_absolute()){
         let meta=fs::symlink_metadata(ancestor)?;
-        if !meta.is_dir()||!nonreparse(&meta){return Err(invalid())}
+        if !meta.is_dir()||!nonreparse(&meta){return Err(invalid("non-directory or reparse native archive cache ancestor"))}
     }Ok(())
 }
 fn optional_regular(path:&Path)->io::Result<()>{
     match fs::symlink_metadata(path){
         Ok(meta) if meta.is_file()&&nonreparse(&meta)=>Ok(()),
-        Ok(_)=>Err(invalid()),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)
+        Ok(_)=>Err(invalid("non-regular or reparse native archive destination")),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e)
     }
 }
 fn cache_directory(path:&Path)->io::Result<()>{
@@ -43,26 +43,42 @@ fn cache_directory(path:&Path)->io::Result<()>{
         },Err(e)=>Err(e)
     }
 }
+fn read_exact_or_invalid(f:&mut File,buf:&mut [u8],msg:&'static str)->io::Result<()>{
+    match f.read_exact(buf){
+        Ok(())=>Ok(()),
+        Err(e) if e.kind()==io::ErrorKind::UnexpectedEof=>Err(invalid(msg)),
+        Err(e)=>Err(e),
+    }
+}
 fn receipt(f:&mut File,key:&str)->io::Result<(u64,String)>{
-    if !hex(key){return Err(invalid())}
+    if !hex(key){return Err(invalid("invalid native archive cache key"))}
     let mut magic=[0;8];let mut bound=[0;64];let mut len=[0;8];let mut digest=[0;64];
-    f.read_exact(&mut magic)?;f.read_exact(&mut bound)?;f.read_exact(&mut len)?;f.read_exact(&mut digest)?;
-    let len=u64::from_le_bytes(len);let digest=String::from_utf8(digest.to_vec()).map_err(|_|invalid())?;
-    if &magic!=MAGIC||bound.as_slice()!=key.as_bytes()||!hex(&digest)||len==0||len>MAX_ARCHIVE
-        ||HEADER.checked_add(len)!=Some(f.metadata()?.len()){return Err(invalid())}
+    read_exact_or_invalid(f,&mut magic,"truncated native archive receipt header")?;
+    read_exact_or_invalid(f,&mut bound,"truncated native archive receipt header")?;
+    read_exact_or_invalid(f,&mut len,"truncated native archive receipt header")?;
+    read_exact_or_invalid(f,&mut digest,"truncated native archive receipt header")?;
+    let len=u64::from_le_bytes(len);let digest=String::from_utf8(digest.to_vec()).map_err(|_|invalid("invalid native archive receipt digest encoding"))?;
+    if &magic!=MAGIC{return Err(invalid("invalid native archive receipt magic"))}
+    if bound.as_slice()!=key.as_bytes(){return Err(invalid("native archive receipt key mismatch"))}
+    if !hex(&digest){return Err(invalid("invalid native archive receipt digest"))}
+    if len==0||len>MAX_ARCHIVE||HEADER.checked_add(len)!=Some(f.metadata()?.len()){
+        return Err(invalid("invalid or truncated native archive receipt extent"));
+    }
     Ok((len,digest))
 }
 fn copy_checked(input:&mut File,output:&mut impl Write,len:u64,digest:&str)->io::Result<()>{
     let mut hash=blake3::Hasher::new();let mut left=len;let mut buf=[0u8;64*1024];
     while left>0{
-        let n=left.min(buf.len()as u64)as usize;input.read_exact(&mut buf[..n])?;
+        let n=left.min(buf.len()as u64)as usize;
+        read_exact_or_invalid(input,&mut buf[..n],"truncated native archive payload")?;
         output.write_all(&buf[..n])?;hash.update(&buf[..n]);left-=n as u64;
     }
     let mut extra=[0u8;1];
-    if input.read(&mut extra)?!=0||hash.finalize().to_hex().as_str()!=digest{return Err(invalid())}
+    if input.read(&mut extra)?!=0{return Err(invalid("trailing bytes after native archive payload"))}
+    if hash.finalize().to_hex().as_str()!=digest{return Err(invalid("native archive BLAKE3 digest mismatch"))}
     Ok(())
 }
-fn parent(path:&Path)->io::Result<&Path>{path.parent().ok_or_else(invalid)}
+fn parent(path:&Path)->io::Result<&Path>{path.parent().ok_or_else(||invalid("missing native archive cache parent path"))}
 /// Only verified producer content reaches the private OUT_DIR filename.
 pub(super) fn restore(entry:&Path,destination:&Path,key:&str)->io::Result<String>{
     directory(parent(entry)?)?;directory(parent(destination)?)?;optional_regular(destination)?;
@@ -81,14 +97,14 @@ fn verify_existing(entry:&Path,key:&str)->io::Result<()>{
 /// overwrite. A partial or foreign incumbent remains undisturbed; no retry
 /// replaces it. Filesystems without hard links simply miss the shared cache.
 pub(super) fn publish(entry:&Path,archive:&Path,key:&str,digest:&str)->io::Result<()>{
-    if !hex(key)||!hex(digest){return Err(invalid())}
+    if !hex(key)||!hex(digest){return Err(invalid("invalid native archive cache key or digest"))}
     let dir=parent(entry)?;cache_directory(dir)?;
     match fs::symlink_metadata(entry){
         Ok(_)=>return verify_existing(entry,key),
         Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
         Err(e)=>return Err(e),
     }
-    let mut input=ordinary(archive)?;let len=input.metadata()?.len();if len==0||len>MAX_ARCHIVE{return Err(invalid())}
+    let mut input=ordinary(archive)?;let len=input.metadata()?.len();if len==0||len>MAX_ARCHIVE{return Err(invalid("invalid native archive size"))}
     let mut tmp=tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(MAGIC)?;tmp.write_all(key.as_bytes())?;tmp.write_all(&len.to_le_bytes())?;tmp.write_all(digest.as_bytes())?;
     copy_checked(&mut input,tmp.as_file_mut(),len,digest)?;tmp.as_file().sync_all()?;

@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::ffi::OsStr;
 mod native_archive_cache;
 
 fn framed(h:&mut blake3::Hasher,bytes:&[u8]){
@@ -15,11 +16,168 @@ fn archive_path(out_dir:&Path,lib_name:&str)->Option<PathBuf>{
 fn native_stamp(out_dir:&Path,lib_name:&str)->PathBuf{
     out_dir.join(format!("{lib_name}.native-source-v1"))
 }
+fn cargo_profile_dir(out_dir: &Path) -> Option<PathBuf> {
+    out_dir
+        .ancestors()
+        .find(|p| p.file_name() == Some(OsStr::new("build")))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+fn component_eq(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        match (a, b) {
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::CurDir, Component::CurDir) => true,
+            (Component::ParentDir, Component::ParentDir) => true,
+            (Component::Normal(x), Component::Normal(y)) => {
+                x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy())
+            }
+            (Component::Prefix(x), Component::Prefix(y)) => x
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy()),
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+fn path_within(candidate: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    let r: Vec<_> = root.components().filter(|c| !matches!(c, Component::CurDir)).collect();
+    let c: Vec<_> = candidate.components().filter(|c| !matches!(c, Component::CurDir)).collect();
+    if r.is_empty() || c.len() < r.len() || c.iter().any(|x| matches!(x, Component::ParentDir)) {
+        return false;
+    }
+    r.iter().zip(c.iter()).all(|(a, b)| component_eq(*a, *b))
+}
+fn framed_path_env(h: &mut blake3::Hasher, value: &OsStr, profile_dir: Option<&Path>) {
+    let Some(profile_dir) = profile_dir else {
+        framed_os(h, value);
+        return;
+    };
+    framed(h, b"path-entries");
+    for entry in std::env::split_paths(value) {
+        // Cargo prepends `<target-dir>/<profile>` and appends build-dep `out`
+        // dirs to PATH for runtime DLL lookup of build scripts. Those per-
+        // target-dir entries never supply MSVC/SDK compiler binaries or codegen
+        // inputs, and hashing them defeats cross-target-dir cache reuse.
+        if path_within(&entry, profile_dir) {
+            continue;
+        }
+        framed_os(h, entry.as_os_str());
+    }
+}
+fn is_toolchain_env_key(name: &OsStr) -> bool {
+    let key = name.to_string_lossy();
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "PATHEXT"
+            | "INCLUDE"
+            | "EXTERNAL_INCLUDE"
+            | "LIB"
+            | "LIBPATH"
+            | "CL"
+            | "_CL_"
+            | "LINK"
+            | "_LINK_"
+            | "ARFLAGS"
+            | "CFLAGS"
+            | "CXXFLAGS"
+            | "CPPFLAGS"
+            | "LDFLAGS"
+            | "CC"
+            | "CXX"
+            | "AR"
+            | "RC"
+            | "MT"
+            | "ML"
+            | "ML64"
+            | "CPATH"
+            | "C_INCLUDE_PATH"
+            | "CPLUS_INCLUDE_PATH"
+            | "OBJC_INCLUDE_PATH"
+            | "LIBRARY_PATH"
+            | "SOURCE_DATE_EPOCH"
+            | "ZERO_AR_DATE"
+            | "VCINSTALLDIR"
+            | "VCTOOLSINSTALLDIR"
+            | "VCTOOLSVERSION"
+            | "VCTOOLSREDISTDIR"
+            | "VISUALSTUDIOVERSION"
+            | "VSINSTALLDIR"
+            | "WINDOWSSDKDIR"
+            | "WINDOWSSDKVERSION"
+            | "WINDOWSSDKBINPATH"
+            | "WINDOWSSDKVERBINPATH"
+            | "WINDOWSLIBPATH"
+            | "UNIVERSALCRTSDKDIR"
+            | "UCRTVERSION"
+            | "EXTENSIONSDKDIR"
+            | "NETFXSDKDIR"
+            | "FRAMEWORKDIR"
+            | "FRAMEWORKVERSION"
+            | "PLATFORM"
+            | "PREFERREDTOOLARCHITECTURE"
+            | "TARGET"
+            | "HOST"
+            | "OPT_LEVEL"
+            | "DEBUG"
+            | "PROFILE"
+            | "CARGO_CFG_TARGET_ARCH"
+            | "CARGO_CFG_TARGET_OS"
+            | "CARGO_CFG_TARGET_ENV"
+            | "CARGO_CFG_TARGET_FEATURE"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "CRATE_CC_NO_DEFAULTS"
+            | "SDKROOT"
+            | "MACOSX_DEPLOYMENT_TARGET"
+            | "IPHONEOS_DEPLOYMENT_TARGET"
+            | "SYSROOT"
+    ) || [
+        "CFLAGS_",
+        "CXXFLAGS_",
+        "CPPFLAGS_",
+        "ARFLAGS_",
+        "CC_",
+        "CXX_",
+        "AR_",
+        "HOST_CC",
+        "HOST_CXX",
+        "HOST_AR",
+        "HOST_CFLAGS",
+        "HOST_CXXFLAGS",
+        "HOST_CPPFLAGS",
+        "HOST_ARFLAGS",
+        "TARGET_CC",
+        "TARGET_CXX",
+        "TARGET_AR",
+        "TARGET_CFLAGS",
+        "TARGET_CXXFLAGS",
+        "TARGET_CPPFLAGS",
+        "TARGET_ARFLAGS",
+        "VSCMD_",
+        "VCTOOLS",
+        "WINDOWSSDK",
+        "MSVC_",
+        "CLANG_",
+        "GCC_",
+        "CARGO_FEATURE_",
+    ]
+    .iter()
+    .any(|prefix| upper.starts_with(prefix))
+}
 /// Cargo can share build-dir with another checkout; timestamps alone are
 /// not proof that an archive was produced from this source. Bind the exact
 /// declared inputs and effective compiler/archiver command environments.
 /// Do not include unrelated process environment, and never log its values.
-fn native_input_key(build:&cc::Build,lib_name:&str,inputs:&[&str])->Option<String>{
+fn native_input_key(build:&cc::Build,out_dir:&Path,lib_name:&str,inputs:&[&str])->Option<String>{
     let mut h=blake3::Hasher::new();
     framed(&mut h,b"CloudSync.native-source.v1");
     framed(&mut h,lib_name.as_bytes());
@@ -43,17 +201,38 @@ fn native_input_key(build:&cc::Build,lib_name:&str,inputs:&[&str])->Option<Strin
     let compiler=build.try_get_compiler().ok()?;
     let compiler_cmd=compiler.to_command();
     let archive_cmd=build.try_get_archiver().ok()?;
+    let profile_dir = cargo_profile_dir(out_dir);
     for command in [&compiler_cmd,&archive_cmd]{
+        let strip_profile = profile_dir
+            .as_deref()
+            .filter(|dir| !path_within(Path::new(command.get_program()), dir));
         framed_os(&mut h,command.get_program());
         for arg in command.get_args(){framed_os(&mut h,arg);}
         framed(&mut h,b"command-env");
+        // cc >= 1.2 applies a full EnvSnapshot of the process environment onto
+        // every Command (including OUT_DIR, CARGO_MAKEFLAGS, CARGO_TARGET_DIR,
+        // and unrelated session variables). Hash only toolchain/SDK/codegen
+        // environment entries in deterministic canonical order.
+        let mut relevant: BTreeMap<String, Option<OsString>> = BTreeMap::new();
         for (name,value) in command.get_envs(){
-            // Cargo's jobserver HANDLE/token string is different for each
-            // invocation; it schedules workers but cannot alter codegen.
-            // Hashing it would defeat every legitimate same-content hit.
-            if name==OsStr::new("CARGO_MAKEFLAGS"){continue;}
-            framed_os(&mut h,name);
-            match value{Some(v)=>{framed(&mut h,b"some");framed_os(&mut h,v);},None=>framed(&mut h,b"none")}
+            if !is_toolchain_env_key(name) { continue; }
+            let canon = if cfg!(windows) {
+                name.to_string_lossy().to_ascii_uppercase()
+            } else {
+                name.to_string_lossy().into_owned()
+            };
+            relevant.insert(canon, value.map(OsStr::to_os_string));
+        }
+        for (name,value) in relevant{
+            framed(&mut h,name.as_bytes());
+            match value{
+                Some(v) if name.eq_ignore_ascii_case("PATH") => {
+                    framed(&mut h,b"some");
+                    framed_path_env(&mut h,&v,strip_profile);
+                }
+                Some(v)=>{framed(&mut h,b"some");framed_os(&mut h,&v);}
+                None=>framed(&mut h,b"none"),
+            }
         }
         // A tool may be replaced in-place between SDK/compiler updates.
         // Include the real path metadata when available, in addition to
@@ -135,8 +314,16 @@ fn base_build() -> cc::Build {
     build
 }
 
+fn archive_output_path(build: &cc::Build, out_dir: &Path, lib_name: &str) -> PathBuf {
+    if build.try_get_compiler().map(|c| c.is_like_msvc()).unwrap_or(true) {
+        out_dir.join(format!("{lib_name}.lib"))
+    } else {
+        out_dir.join(format!("lib{lib_name}.a"))
+    }
+}
+
 fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str]) {
-    let mut all_inputs = Vec::with_capacity(sources.len() + deps.len() + 1);
+    let mut all_inputs = Vec::with_capacity(sources.len() + deps.len() + 2);
     all_inputs.extend_from_slice(sources);
     all_inputs.extend_from_slice(deps);
     all_inputs.push("build.rs");
@@ -148,16 +335,23 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
     for src in sources {
         build.file(src);
     }
-    let key=native_input_key(&build,lib_name,&all_inputs);
+    let key=native_input_key(&build,out_dir,lib_name,&all_inputs);
     let shared=key.as_deref().and_then(|key|shared_archive(lib_name,key));
     let mut ready=key.as_deref().is_some_and(|key|archive_up_to_date(out_dir,lib_name,key));
     if !ready {
         if let (Some(key),Some(shared))=(key.as_deref(),shared.as_deref()){
-            if let Ok(digest)=native_archive_cache::restore(shared,&out_dir.join(format!("{lib_name}.lib")),key){
-                // Preserve the producer's verified receipt, never self-stamp
-                // the contents of an unqualified shared file.
-                ready=std::fs::write(native_stamp(out_dir,lib_name),format!("{key} {digest}\n")).is_ok()
-                    &&archive_up_to_date(out_dir,lib_name,key);
+            let dest=archive_output_path(&build,out_dir,lib_name);
+            match native_archive_cache::restore(shared,&dest,key){
+                Ok(digest)=>{
+                    // Preserve the producer's verified receipt, never self-stamp
+                    // the contents of an unqualified shared file.
+                    ready=std::fs::write(native_stamp(out_dir,lib_name),format!("{key} {digest}\n")).is_ok()
+                        &&archive_up_to_date(out_dir,lib_name,key);
+                }
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{}
+                Err(e)=>{
+                    println!("cargo:warning=native archive cache refused {lib_name} ({e}); rebuilding locally");
+                }
             }
         }
     }
@@ -171,13 +365,15 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
         // A concurrent source edit between the prehash and compiling is a
         // different native build, not a valid cache result. Independently
         // fence the inputs after compilation before publishing its receipt.
-        assert_eq!(native_input_key(&build,lib_name,&all_inputs).as_deref(),Some(key),
+        assert_eq!(native_input_key(&build,out_dir,lib_name,&all_inputs).as_deref(),Some(key),
             "native inputs changed during compilation of {lib_name}; rerun the build");
         if let Some(digest)=write_native_stamp(out_dir,lib_name,key){
             if let (Some(shared),Some(archive))=(shared,archive_path(out_dir,lib_name)){
                 // A finished one-file artifact+receipt is published without
                 // replacing an incumbent. An unavailable cache is just a miss.
-                let _=native_archive_cache::publish(&shared,&archive,key,&digest);
+                if let Err(e)=native_archive_cache::publish(&shared,&archive,key,&digest){
+                    println!("cargo:warning=native archive cache publish refused for {lib_name} ({e}); incumbent preserved");
+                }
             }
         }
     }
