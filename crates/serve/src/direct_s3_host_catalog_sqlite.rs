@@ -2717,11 +2717,11 @@ mod tests {
         fn new() -> Result<Self> {
             let temp = tempfile::tempdir()?;
             let private = temp.path().join("dedicated");
-            crate::managed_local_security::create_private(&private)?;
+            cloudsync_base::managed_local_security::create_private(&private)?;
             let path = private.join("catalog.sqlite");
-            let file = crate::managed_local_security::open_move_locked(&path, true)?;
+            let file = cloudsync_base::managed_local_security::open_move_locked(&path, true)?;
             drop(file);
-            crate::managed_local_security::private_file(&path)?;
+            cloudsync_base::managed_local_security::private_file(&path)?;
             Ok(Self { _temp: temp, path })
         }
         fn writer(&self) -> Result<Connection> {

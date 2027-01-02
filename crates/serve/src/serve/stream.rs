@@ -1,7 +1,7 @@
 //! Bounded handoff between HTTP body readers and storage writers. EOF alone
 //! never authorizes publication: the producer must explicitly commit.
 use super::{backend::*, native::Native, DownloadMode};
-use crate::remote_store::{local_path, Stat, Store};
+use cloudsync_store::remote_store::{local_path, Stat, Store};
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use protocol_digest::{Digest, Md5};
@@ -23,7 +23,7 @@ pub struct Transfers {
     pub buffers: Arc<Semaphore>,
     pub parts: super::parts::Journal,
     #[cfg(windows)]
-    pub raw_ingress: Option<Arc<crate::local_ingress_journal::RawJournal>>,
+    pub raw_ingress: Option<Arc<cloudsync_engine::local_ingress_journal::RawJournal>>,
     pub preprocess: Arc<super::preprocess::Preprocessor>,
 }
 // The request can stay open for hours. Check its original conditions again
@@ -164,7 +164,7 @@ impl Pipe {
 // polling it, or drop it during commit. Keep the writer until the remote
 // release finishes and run provider I/O only inside a dispatch visitor.
 struct PublicationLease {
-    remote: Option<crate::remote_store::StorageLock>,
+    remote: Option<cloudsync_store::remote_store::StorageLock>,
     writer: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -172,7 +172,7 @@ impl PublicationLease {
     fn release(&mut self) -> Option<tokio::task::JoinHandle<Result<()>>> {
         let lock = self.remote.take()?;
         let writer = self.writer.take();
-        Some(crate::transfer::dispatch::spawn(move || {
+        Some(cloudsync_base::transfer::dispatch::spawn(move || {
             let _writer = writer;
             lock.release()
         }))
@@ -185,7 +185,7 @@ impl Drop for PublicationLease {
             let lock = self.remote.take();
             let writer = self.writer.take();
             // StorageLock::drop reports a failed release on this path.
-            crate::transfer::dispatch::spawn(move || {
+            cloudsync_base::transfer::dispatch::spawn(move || {
                 let _writer = writer;
                 drop(lock);
             });
@@ -382,7 +382,7 @@ async fn write(
                 let journal=db.3.raw_ingress.clone().context("qualified durable Local create unavailable")?;
                 let mut stage=db.call(move|s|{
                     let Store::Local(root)=s else{anyhow::bail!("local ingress provider changed")};
-                    crate::local_ingress::LocalIngress::begin(root,&begin_path,journal)
+                    cloudsync_engine::local_ingress::LocalIngress::begin(root,&begin_path,journal)
                 }).await?;
                 let mut buf=vec![0u8;BLOCK];
                 loop{let n=rx.read(&mut buf).await?;if n==0{break}stage.append(&buf[..n],len).await?;}
@@ -424,7 +424,7 @@ async fn write(
                     } else {
                         path.persist(&target)?
                     }
-                    crate::model::sync_dir(target.parent().unwrap())?;
+                    cloudsync_base::model::sync_dir(target.parent().unwrap())?;
                     s.stat(&p)?.context("published file missing")
                 })
                 .await;
@@ -523,8 +523,8 @@ async fn write(
                     _ => {
                         let dst = tmp.clone();
                         let s = other.clone();
-                        let input = crate::transfer::dispatch::Input(rx);
-                        crate::transfer::dispatch::spawn(move || s.serve_write_stream(&dst, input))
+                        let input = cloudsync_base::transfer::dispatch::Input(rx);
+                        cloudsync_base::transfer::dispatch::spawn(move || s.serve_write_stream(&dst, input))
                             .await??;
                     }
                 }
@@ -572,12 +572,12 @@ async fn write_fresh_local_crypt(db:Backend,p:String,target:String,rx:DuplexStre
     let stage=db.call(move|s|{
         let Store::Local(root)=s else{anyhow::bail!("crypt ingress provider changed")};
         if let Some((parent,_))=physical.rsplit_once('/'){s.mkdir(parent)?;}
-        crate::local_ingress::LocalIngress::begin(root,&physical,journal)
+        cloudsync_engine::local_ingress::LocalIngress::begin(root,&physical,journal)
     }).await?;
     let pp=db.3.preprocess.clone();
-    let (stage,received,wire_len)=crate::transfer::dispatch::spawn(move||{
+    let (stage,received,wire_len)=cloudsync_base::transfer::dispatch::spawn(move||{
         let mut stage=stage;
-        let mut source=CryptIngressInput{reader:crate::transfer::dispatch::Input(rx),expected:len,received:0};
+        let mut source=CryptIngressInput{reader:cloudsync_base::transfer::dispatch::Input(rx),expected:len,received:0};
         let wire_len=stage.append_encoded(|out|pp.encode_fresh_crypt_ingress(&mut source,out))?;
         ensure!(len.is_none_or(|v|v==source.received),"incomplete upload");
         let blocks=source.received.div_ceil(wps365_sdk::transform::CRYPT_BLOCK_DATA_SIZE as u64);
@@ -654,19 +654,19 @@ mod tests {
             options.insert("transform_encrypt".into(), "true".into());
             options.insert("transform_crypt_password".into(), "owned-serve-crypt-fixture".into());
         }
-        let config = crate::remote_store::Config {
-            processor_family: crate::processor_family::ProcessorFamily::CloudSync,
+        let config = cloudsync_store::remote_store::Config {
+            processor_family: cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression: None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options,
             credentials: BTreeMap::new(),
         };
-        let store = crate::remote_store::OpenStore::open(&config).unwrap();
+        let store = cloudsync_store::remote_store::OpenStore::open(&config).unwrap();
         let preprocess = super::super::preprocess::Preprocessor::load(&config, &Default::default(), &store, "").unwrap();
         #[cfg(windows)]
         let raw_ingress = {
             let Store::Local(root) = &store else { unreachable!() };
-            Some(crate::local_ingress_journal::RawJournal::open(state, root, "", &crate::model::digest(b"fault-test")).unwrap())
+            Some(cloudsync_engine::local_ingress_journal::RawJournal::open(state, root, "", &cloudsync_base::model::digest(b"fault-test")).unwrap())
         };
         Backend(Arc::new(store), String::new(), false, Arc::new(Transfers {
             native: None,
@@ -784,7 +784,7 @@ mod tests {
             struct DigestSink(blake3::Hasher,u64);
             impl Write for DigestSink{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.update(b);self.1+=b.len() as u64;Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
             let file=std::fs::File::open(&physical_path)?;
-            let size=file.metadata()?.len();let native=crate::remote_store::direct_local_file_id(&file)?;
+            let size=file.metadata()?.len();let native=cloudsync_store::remote_store::direct_local_file_id(&file)?;
             let crypt=wps365_sdk::transform::RcloneCrypt::new("owned-serve-crypt-fixture",None)?;
             let mut sink=DigestSink(blake3::Hasher::new(),0);
             let plain=crypt.decrypt(cloudsync_transfer_io::file::input(&file)?,&mut sink)?;

@@ -1,6 +1,6 @@
 //! Native S3 multipart control. Keep OpenDAL's endpoint, key encoding and
 //! configured root. Never forward client Authorization to the upstream.
-use crate::remote_store::{Config, Store};
+use cloudsync_store::remote_store::{Config, Store};
 use anyhow::{ensure, Context, Result};
 use axum::http::{HeaderMap, Method, Request};
 use reqsign_aws_v4::{Credential, RequestSigner, StaticCredentialProvider};
@@ -76,7 +76,7 @@ fn requires_opendal_options(o:&std::collections::BTreeMap<String,String>)->bool{
         // including its strict default. Native S3 multipart control requests
         // are signed/mutating, so they always use the single-send client:
         // never follow a redirect, copy a signature or re-sign a Location.
-        let client = crate::remote_store::storage_http_builder(cfg.connection_security()?)
+        let client = cloudsync_store::remote_store::storage_http_builder(cfg.connection_security()?)
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(300))
             .build()?;
@@ -310,7 +310,7 @@ async fn xml<T: serde::de::DeserializeOwned>(mut r: Response) -> Result<T> {
 #[cfg(test)]
 #[test]
 fn native_signed_multipart_never_follows_even_explicit_redirect_permissions()->Result<()>{
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use std::{io::{Read,Write},net::TcpListener,thread,time::Instant};
     let source=TcpListener::bind(("127.0.0.1",0))?;
     source.set_nonblocking(true)?;

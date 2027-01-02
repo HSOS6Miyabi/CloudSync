@@ -265,7 +265,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 
 | 级别 | 问题 | 位置 | 状态与建议 |
 |---|---|---|---|
-| HIGH | **SFTP 无法覆盖已存在的文件。** `Store::publish` 的 SFTP 分支用带 OVERWRITE 标志的 `rename`，但 libssh2 只在 SFTP v5 以上才发送标志，OpenSSH 是 v3，标准 rename 遇到已存在的目标会失败。受影响的调用：`cloudsync/refs/<epoch>.json` 的第二次写入、VFS 桥保存已有文件 | `crates/store/src/remote_store.rs`（`Store::publish`、`put_bytes`）；`crates/restic/src/restic_workspace.rs:188,230`；`src/vfs_mount/bridge.rs:453,532` | 协议层复现：对本机 OpenSSH `sftp-server`，传统 rename 覆盖已有文件返回 Failure，`posix-rename` 成功。没有通过 CloudSync 端到端复现。失败是 fail-closed 的，不丢数据，但 Linux / macOS 上 SFTP 直连模式下「更新已有文件」可能永远不成功。`ssh2 0.9.7` 没有暴露 posix-rename，修复方式见 7.2 |
+| HIGH | **SFTP 无法覆盖已存在的文件。** `Store::publish` 的 SFTP 分支用带 OVERWRITE 标志的 `rename`，但 libssh2 只在 SFTP v5 以上才发送标志，OpenSSH 是 v3，标准 rename 遇到已存在的目标会失败。受影响的调用：`cloudsync/refs/<epoch>.json` 的第二次写入、VFS 桥保存已有文件 | `crates/store/src/remote_store.rs`（`Store::publish`、`put_bytes`）；`crates/restic/src/restic_workspace.rs:188,230`；`crates/serve/src/vfs_mount/bridge.rs:453,532` | 协议层复现：对本机 OpenSSH `sftp-server`，传统 rename 覆盖已有文件返回 Failure，`posix-rename` 成功。没有通过 CloudSync 端到端复现。失败是 fail-closed 的，不丢数据，但 Linux / macOS 上 SFTP 直连模式下「更新已有文件」可能永远不成功。`ssh2 0.9.7` 没有暴露 posix-rename，修复方式见 7.2 |
 | HIGH | **交互式安装会清空整个 `%ProgramData%\CloudSync`。** 所有权探测失败时，`WriteCleanPriorInstallHelperScript` 删除整个目录，包括不属于本次安装的数据 | `windows/installer/CloudSyncMachine.iss`（提交 `7bf43f9` 引入） | 已核对。无法在这里运行 Inno Setup。建议探测失败时中止而不是清理，或只删除本安装登记过的文件 |
 | HIGH | Restic 恢复流程在仓库回滚、树和数据包已经消失之后，仍然重新发布快照元数据 | `crates/restic/src/restic_publication.rs:11-75`；`crates/restic/src/restic.rs:766-824` | 仅静态 |
 | HIGH | OneDrive：新文件可能被上传到一个已经移出所选子树的文件夹（竞态） | `crates/drives/src/onedrive/sync.rs:364-399`；`crates/drives/src/onedrive/upload.rs:62-133` | 仅静态 |
@@ -276,7 +276,7 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH（MEDIUM） | 普通 WebDAV / S3 HTTP 客户端跟随重定向，且没有超时 | `crates/store/src/webdav_transport.rs`（`make_client`） | 已核对。reqwest 在主机或端口变化时会去掉 `Authorization`，利用需要端点本身恶意或被攻破，所以我降为加固项。建议只允许同源重定向并加上超时；注意 S3 的区域重定向兼容性 |
 | HIGH（存疑） | Windows 目录联结绕过 `Workspace::checked_path` | `crates/base/src/model.rs:368-390`；`crates/engine/src/davfs.rs:33-51` | 我判断很可能是误报：Rust 标准库的 `is_symlink()` 对 name-surrogate 重解析点（包括联结）返回 true。需要在 Windows 上写一个测试确认 |
 | HIGH | 挂载的 `localBackend` 跟随符号链接和联结，可以读写挂载根之外的文件 | `mount-helper/local_backend.go:57-316` | 已核对。`Store::Local` 拒绝符号链接，挂载的本地后端没有。加固项 |
-| HIGH | 前台 `Ctrl+C` 卸载时，Rust 桥先于 Go helper 退出，脏的写回会话来不及刷出 | `src/vfs_mount/mod.rs`；`mount-helper/main.go:296-312` | 仅静态，需要在 Windows 上验证 |
+| HIGH | 前台 `Ctrl+C` 卸载时，Rust 桥先于 Go helper 退出，脏的写回会话来不及刷出 | `crates/serve/src/vfs_mount/mod.rs`；`mount-helper/main.go:296-312` | 仅静态，需要在 Windows 上验证 |
 | HIGH | 大小写不敏感的后端（`wps_bridge`、Windows `localBackend`）绕过 VFS 路径规范化，写会话被拆开，缓存块最长 24 小时不失效 | `mount-helper/vfs.go` | 仅静态 |
 | HIGH | 有一行过期的历史记录时，WebDAV 删除之前的归档被跳过，删除后没有可用的历史副本 | `crates/server/src/server.rs:1762-1779`；`crates/engine/src/storage.rs:369-395,721-759` | 仅静态。需要引入回滚状态 |
 | HIGH | WebDAV `Content-Range` PUT：稀疏文件放大、在异步线程里做阻塞哈希、暂存配额永久被占 | `crates/server/src/server_dav_put_stage.rs:277-403` | 仅静态。需要已认证的客户端，属于可用性问题 |
@@ -294,8 +294,8 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | SFTP 列表用 `Path::file_name()` 取名字，含 `\`（Windows 上）或 `/` 的 POSIX 文件名被截断，不同对象被混为一个 | `crates/store/src/remote_store.rs`（`list`、`list_with_stat`、`list_typed`） | 已核对 |
 | `direct-select` 在连接和发送凭据之前不检查工作区固定的 TLS CA（`direct_ca_trust`） | `crates/direct/src/direct_remote_selection.rs:149-195` | 已核对 |
 | `Ftp::stat_native` 每次 stat 都重新解析父目录的整个 `LIST`：前导空格的文件名、无法解析的兄弟条目会让同步失败；超过 6 个月的 mtime 会误判 | `crates/store/src/remote_store.rs:3136-3157` | 仅静态 |
-| 直连存储桥 `/vfs/rename` 没有检查「移入自身或子目录」，会造成 64 层递归复制（Go 侧已在 f05 拒绝，Rust 桥侧没改） | `src/vfs_mount/bridge.rs:560-665` | 已核对 |
-| `wps_bridge` 把整个读取范围缓存在内存里，没有上限，并且在全部网络 I/O 期间持有全局锁 | `src/vfs_mount/wps_bridge.rs:781-900` | 仅静态 |
+| 直连存储桥 `/vfs/rename` 没有检查「移入自身或子目录」，会造成 64 层递归复制（Go 侧已在 f05 拒绝，Rust 桥侧没改） | `crates/serve/src/vfs_mount/bridge.rs:560-665` | 已核对 |
+| `wps_bridge` 把整个读取范围缓存在内存里，没有上限，并且在全部网络 I/O 期间持有全局锁 | `crates/serve/src/vfs_mount/wps_bridge.rs:781-900` | 仅静态 |
 | Google Drive：不支持硬链接的卷上，原文件被移走后每一轮都失败 | `crates/drives/src/google_drive/sync.rs`；`crates/base/src/model.rs:972-1025` | 仅静态 |
 | Google Drive：续传偏移倒退时，一次上传可以无限期进行 | `crates/drives/src/google_drive/writes.rs:162-506` | 仅静态 |
 | OneDrive：成功发布的检查点可以超过自己的重开上限 | `crates/drives/src/onedrive/state.rs` | 仅静态 |

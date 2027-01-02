@@ -1,7 +1,7 @@
 //! A standalone HTTP gateway over the same storage drivers as Desktop,
 //! with optional preprocessing, streaming ZIP, revocable shares, inline
 //! preview/editing, search, thumbnails, and quota/info reporting.
-use crate::remote_store::OpenStore;
+use cloudsync_store::remote_store::OpenStore;
 mod backend;
 mod browser;
 mod dav;
@@ -31,7 +31,7 @@ enum DownloadMode {
     Redirect,
 }
 
-use crate::remote_store::{Config, Store};
+use cloudsync_store::remote_store::{Config, Store};
 use anyhow::{ensure, Result};
 use axum::{
     body::Body,
@@ -193,7 +193,7 @@ pub fn run(a: Args) -> Result<()> {
     let _lease = a
         .profile
         .as_deref()
-        .map(|id| crate::workspaces::Registry::user()?.admit_desktop_auxiliary(id))
+        .map(|id| cloudsync_engine::workspaces::Registry::user()?.admit_desktop_auxiliary(id))
         .transpose()?;
 
     let source_kind: String;
@@ -208,7 +208,7 @@ pub fn run(a: Args) -> Result<()> {
         quota_root = Some(canon.clone());
         source_kind = "root".into();
         Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options: [(
@@ -225,7 +225,7 @@ pub fn run(a: Args) -> Result<()> {
         quota_storage = Some(p.clone());
         source_kind = "storage".into();
         let mut c = Config::read_or_recover(&p, None)?;
-        let _ = crate::sync_autorepair::auto_repair_storage_config(&p, None, &mut c);
+        let _ = cloudsync_base::sync_autorepair::auto_repair_storage_config(&p, None, &mut c);
         c
     } else {
         #[cfg(windows)]
@@ -243,7 +243,7 @@ pub fn run(a: Args) -> Result<()> {
         }
     };
     let backend_name = cfg.backend.clone();
-    let store = crate::sync_autorepair::open_with_repair_retry(
+    let store = cloudsync_base::sync_autorepair::open_with_repair_retry(
         &backend_name,
         profile_state.as_deref(),
         3,
@@ -252,10 +252,10 @@ pub fn run(a: Args) -> Result<()> {
         |kind, _err, _attempt| {
             matches!(
                 kind,
-                crate::sync_autorepair::ErrorKind::NetworkOrTransport
-                    | crate::sync_autorepair::ErrorKind::RateLimitOrService
-                    | crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
-                    | crate::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                cloudsync_base::sync_autorepair::ErrorKind::NetworkOrTransport
+                    | cloudsync_base::sync_autorepair::ErrorKind::RateLimitOrService
+                    | cloudsync_base::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                    | cloudsync_base::sync_autorepair::ErrorKind::TransientLocalLockOrRace
             )
         },
     )?;
@@ -271,7 +271,7 @@ pub fn run(a: Args) -> Result<()> {
         a.upload_mode != UploadMode::Direct || native.is_some(),
         "--upload-mode direct requires a native S3 backend with signing credentials"
     );
-    let namespace = crate::model::digest(&serde_json::to_vec(&(
+    let namespace = cloudsync_base::model::digest(&serde_json::to_vec(&(
         cfg.destination_fingerprint()?,
         &prefix,
         &a.bucket,
@@ -338,7 +338,7 @@ pub fn run(a: Args) -> Result<()> {
 
     #[cfg(windows)]
     let raw_ingress=match &store{
-        Store::Local(root)=>match crate::local_ingress_journal::RawJournal::open(&state,root,&prefix,&namespace){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}},
+        Store::Local(root)=>match cloudsync_engine::local_ingress_journal::RawJournal::open(&state,root,&prefix,&namespace){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}},
         _=>None,
     };
     let slots = a.transfers.min(a.memory_mib / 8);
@@ -451,7 +451,7 @@ pub fn run(a: Args) -> Result<()> {
         if let Some(sync_router) = sync_drive_router {
             router = sync_router.merge(router);
         }
-        let result = axum::serve(crate::listener::low_latency(tcp), router)
+        let result = axum::serve(cloudsync_engine::listener::low_latency(tcp), router)
             .with_graceful_shutdown(shutdown_signal())
             .await;
         if let Some(ws) = sync_drive {

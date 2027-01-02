@@ -8,21 +8,21 @@
 //!   rclone_compress_original_size, RcloneObjectMetadata, TransformV2, CompressModeV2}`
 //! - Content & filename encryption:
 //!   `wps365_sdk::transform::{RcloneCrypt, RcloneNameCipher, NameEncryptionMode, NameEncoding}`
-//! - Split chunks: `crate::large_file_chunk::RcloneMetadata`,
-//!   `crate::large_file_streaming_chunk::{LargeChunkManifestCodecV4, LargeScaleLimits}`
+//! - Split chunks: `cloudsync_base::large_file_chunk::RcloneMetadata`,
+//!   `cloudsync_formats::large_file_streaming_chunk::{LargeChunkManifestCodecV4, LargeScaleLimits}`
 //! - Read-only pack/split catalog inspection: `crate::direct_s3_host_catalog_sqlite`
 //!
 //! Fast path: when `!self.active()`, every operation delegates directly to raw
 //! `backend` / `Store` operations with zero overhead.
 
 use super::backend::{children as raw_children, stat as raw_stat, transfer as raw_transfer};
-use crate::workspace_policy_state::load_verified_explorer_processor_policy;
+use cloudsync_engine::workspace_policy_state::load_verified_explorer_processor_policy;
 use crate::direct_s3_host_catalog_contract::Catalog;
 use crate::direct_s3_host_catalog_sqlite;
-use crate::direct_s3_processor_route::{DirectS3RouteConfig, DIRECT_S3_ROUTE_CONFIG_FILE};
-use crate::large_file_chunk::{RcloneMetadata, WireHashers, WireHashes};
-use crate::processor_policy::{self, Compression as PolicyCompression, NameMode as PolicyNameMode};
-use crate::remote_store::{Config, Stat, Store};
+use cloudsync_engine::direct_s3_route_config::{DirectS3RouteConfig, DIRECT_S3_ROUTE_CONFIG_FILE};
+use cloudsync_base::large_file_chunk::{RcloneMetadata, WireHashers, WireHashes};
+use cloudsync_base::processor_policy::{self, Compression as PolicyCompression, NameMode as PolicyNameMode};
+use cloudsync_store::remote_store::{Config, Stat, Store};
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use serde_json::json;
@@ -44,7 +44,7 @@ use wps365_sdk::transform::{
 use zeroize::Zeroizing;
 
 #[cfg(windows)]
-use crate::large_file_streaming_chunk::{
+use cloudsync_formats::large_file_streaming_chunk::{
     LargeChunkManifestCodecV4, LargeChunkManifestV4, LargeScaleLimits,
 };
 
@@ -180,7 +180,7 @@ struct Inner {
     compress_level: u32,
     name_mode: NameEncryptionMode,
     name_encoding: NameEncoding,
-    ext_rules: crate::extension_rules::SuffixRules,
+    ext_rules: cloudsync_base::extension_rules::SuffixRules,
     split_mode: SplitMode,
     split_threshold_bytes: u64,
     split_part_bytes: u64,
@@ -277,7 +277,7 @@ impl Preprocessor {
             compress_level: 6,
             name_mode: NameEncryptionMode::Off,
             name_encoding: NameEncoding::Base32,
-            ext_rules: crate::extension_rules::SuffixRules::default(),
+            ext_rules: cloudsync_base::extension_rules::SuffixRules::default(),
             split_mode: SplitMode::Off,
             split_threshold_bytes: DEFAULT_SPLIT_THRESHOLD_BYTES,
             split_part_bytes: DEFAULT_SPLIT_PART_BYTES,
@@ -413,8 +413,8 @@ impl Preprocessor {
         // Load external policy JSON (explicit opts.policy_path or discovered in state_dir).
         #[cfg(windows)]
         let mut v4_params: Option<(
-            crate::repository_key_codec::PublicParameters,
-            crate::allow_roots::Binding,
+            cloudsync_formats::repository_key_codec::PublicParameters,
+            cloudsync_base::allow_roots::Binding,
             String,
         )> = None;
         #[cfg(windows)]
@@ -494,17 +494,17 @@ impl Preprocessor {
                 // Check split policy default/limits.
                 let def_split = rc.split.default_setting();
                 match def_split {
-                    crate::large_file_chunk_policy::SplitSettingV2::Off => {}
-                    crate::large_file_chunk_policy::SplitSettingV2::Configured {
+                    cloudsync_formats::large_file_chunk_policy::SplitSettingV2::Off => {}
+                    cloudsync_formats::large_file_chunk_policy::SplitSettingV2::Configured {
                         format,
                         threshold_bytes,
                         part_bytes,
                     } => {
                         split_mode = match format {
-                            crate::large_file_chunk_policy::SplitFormatV2::RcloneSimpleJson => {
+                            cloudsync_formats::large_file_chunk_policy::SplitFormatV2::RcloneSimpleJson => {
                                 SplitMode::Rclone
                             }
-                            crate::large_file_chunk_policy::SplitFormatV2::OpenListFolder => {
+                            cloudsync_formats::large_file_chunk_policy::SplitFormatV2::OpenListFolder => {
                                 SplitMode::OpenList
                             }
                         };
@@ -591,8 +591,8 @@ impl Preprocessor {
         };
 
         let ext_rules = match opt("extension_rules").as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => crate::extension_rules::SuffixRules::parse(raw)?,
-            None => crate::extension_rules::worker().clone(),
+            Some(raw) => cloudsync_base::extension_rules::SuffixRules::parse(raw)?,
+            None => cloudsync_base::extension_rules::worker().clone(),
         };
         #[cfg(windows)]
         let v4_active = v4_manifest_codec.is_some();
@@ -682,7 +682,7 @@ impl Preprocessor {
     pub fn is_transformed_path(&self, logical_path: &str) -> bool {
         // DAV/S3 direct file reads and redirects bypass logical resolution.
         // A projected name may have no corresponding physical file at all.
-        if crate::links::strm_logical_name(logical_path).is_some() {
+        if cloudsync_base::links::strm_logical_name(logical_path).is_some() {
             return true;
         }
         if !self.0.active {
@@ -723,13 +723,13 @@ impl Preprocessor {
     /// physical target and the final physical spelling is exactly unchanged.
     pub(super) fn raw_upload_route(&self,store:&Store,full_path:&str)->Result<bool>{
         if !self.active(){return Ok(true)}
-        if crate::links::strm_logical_name(full_path).is_some()||
+        if cloudsync_base::links::strm_logical_name(full_path).is_some()||
             self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
             self.0.pack_enabled||self.0.catalog_db_present{return Ok(false)}
         let rel=self.rel_path(full_path);
         if rel.is_empty()||self.effective_for_rel(rel).active(){return Ok(false)}
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
-        let mapped=self.0.ext_rules.stored(&leaf,crate::processor_policy::NameMode::Plain)?;
+        let mapped=self.0.ext_rules.stored(&leaf,cloudsync_base::processor_policy::NameMode::Plain)?;
         if join_child(&parent,&mapped)!=full_path{return Ok(false)}
         match self.resolve_physical_entry(store,full_path)?{
             None=>Ok(true),
@@ -751,7 +751,7 @@ impl Preprocessor {
     #[cfg(windows)]
     pub(super) fn local_fresh_crypt_ingress_target(&self,store:&Store,full_path:&str)->Result<Option<String>>{
         if !matches!(store,Store::Local(_))||!self.active()||
-            crate::links::strm_logical_name(full_path).is_some()||
+            cloudsync_base::links::strm_logical_name(full_path).is_some()||
             self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
             self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
         let rel=self.rel_path(full_path);
@@ -991,18 +991,18 @@ impl Preprocessor {
     /// URLs auto-stripped & percent-decoded). Confines strictly inside `self.0.prefix`.
     fn resolve_strm_full(&self, store: &Store, full_path: &str) -> String {
         let rel = self.rel_path(full_path);
-        if !crate::links::is_strm_name(rel) {
+        if !cloudsync_base::links::is_strm_name(rel) {
             return full_path.to_owned();
         }
         let prefix = self.0.prefix.trim_end_matches('/');
-        let resolved = crate::links::resolve_strm_chain(rel, |cur| {
+        let resolved = cloudsync_base::links::resolve_strm_chain(rel, |cur| {
             let full = if prefix.is_empty() {
                 cur.to_owned()
             } else {
                 format!("{prefix}/{cur}")
             };
             let st = raw_stat(store, &full).ok()??;
-            if !st.file || st.size == 0 || st.size > crate::links::MAX_STRM_BYTES {
+            if !st.file || st.size == 0 || st.size > cloudsync_base::links::MAX_STRM_BYTES {
                 return None;
             }
             let bytes = match super::backend::link_text(store, &full).ok()? {
@@ -1029,7 +1029,7 @@ impl Preprocessor {
         if !self.0.active {
             let mut entries = raw_children(store, full_dir)?;
             for (child_full, st) in &mut entries {
-                if st.file && crate::links::is_strm_name(child_full) {
+                if st.file && cloudsync_base::links::is_strm_name(child_full) {
                     let target = self.resolve_strm_full(store, child_full);
                     if target != *child_full {
                         if let Ok(Some(tst)) = raw_stat(store, &target) {
@@ -1040,12 +1040,12 @@ impl Preprocessor {
                 if st.file {
                     let orig_full = child_full.clone();
                     if let Some((parent, leaf)) = child_full.rsplit_once('/') {
-                        if let Ok(mapped) = self.0.ext_rules.logical(leaf, crate::processor_policy::NameMode::Plain, None) {
+                        if let Ok(mapped) = self.0.ext_rules.logical(leaf, cloudsync_base::processor_policy::NameMode::Plain, None) {
                             if mapped != leaf {
                                 *child_full = format!("{parent}/{mapped}");
                             }
                         }
-                    } else if let Ok(mapped) = self.0.ext_rules.logical(child_full, crate::processor_policy::NameMode::Plain, None) {
+                    } else if let Ok(mapped) = self.0.ext_rules.logical(child_full, cloudsync_base::processor_policy::NameMode::Plain, None) {
                         if mapped != *child_full {
                             *child_full = mapped.to_owned();
                         }
@@ -1355,13 +1355,13 @@ impl Preprocessor {
                 }
             }
             if st.file && self.0.name_mode == NameEncryptionMode::Off {
-                if let Ok(mapped) = self.0.ext_rules.logical(&logical_leaf, crate::processor_policy::NameMode::Plain, None) {
+                if let Ok(mapped) = self.0.ext_rules.logical(&logical_leaf, cloudsync_base::processor_policy::NameMode::Plain, None) {
                     logical_leaf = mapped.to_owned();
                 }
             }
             // `.env` and `_csdot_.env` are the same file to a client. Show the one
             // that is read, which is the one with the name this service stores.
-            let read_first = self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain)
+            let read_first = self.0.ext_rules.stored(&logical_leaf, cloudsync_base::processor_policy::NameMode::Plain)
                 .is_ok_and(|stored| stored == leaf.as_str());
             let logical_rel = if rel_dir.is_empty() {
                 logical_leaf
@@ -1687,7 +1687,7 @@ impl Preprocessor {
         }
         // Extension-mapped / dotfile-compat stored name (e.g. `app.exe` -> `app.exe.clsy`,
         // `.config` -> `_csdot_.config`) before the literal path so pre-rule files remain readable.
-        if let Ok(mapped) = self.0.ext_rules.stored(leaf, crate::processor_policy::NameMode::Plain) {
+        if let Ok(mapped) = self.0.ext_rules.stored(leaf, cloudsync_base::processor_policy::NameMode::Plain) {
             if mapped.as_ref() != leaf {
                 names.push((mapped.into_owned(), true, false));
             }
@@ -1695,12 +1695,12 @@ impl Preprocessor {
         names.push((leaf.to_owned(), false, false));
         if found.is_empty() {
             // Unconditional `.clsy` / `_csdot_` fallback even when local `extension_rules` is empty.
-            let base_leaf = if crate::extension_rules::needs_dotfile_compat(leaf) {
-                format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+            let base_leaf = if cloudsync_base::extension_rules::needs_dotfile_compat(leaf) {
+                format!("{}{leaf}", cloudsync_base::extension_rules::DOTFILE_COMPAT_PREFIX)
             } else {
                 leaf.to_owned()
             };
-            names.push((format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX), true, false));
+            names.push((format!("{base_leaf}.{}", cloudsync_base::extension_rules::DEFAULT_SUFFIX), true, false));
             if base_leaf != leaf {
                 names.push((base_leaf, true, false));
             }
@@ -1736,13 +1736,13 @@ impl Preprocessor {
                     Some((p, l)) => (p, l),
                     None => ("", full_path),
                 };
-                let base_leaf = if crate::extension_rules::needs_dotfile_compat(leaf) {
-                    format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+                let base_leaf = if cloudsync_base::extension_rules::needs_dotfile_compat(leaf) {
+                    format!("{}{leaf}", cloudsync_base::extension_rules::DOTFILE_COMPAT_PREFIX)
                 } else {
                     leaf.to_owned()
                 };
                 for cand in [
-                    format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX),
+                    format!("{base_leaf}.{}", cloudsync_base::extension_rules::DEFAULT_SUFFIX),
                     base_leaf,
                 ] {
                     if cand == leaf {
@@ -1874,11 +1874,11 @@ impl Preprocessor {
         &self,store:&Store,phys_path:&str,st:&Stat,
         eff:wps365_sdk::transform::TransformEffectiveV2,
         pos:u64,len:u64,out:&mut W,
-    )->Result<crate::store_stream_decode::StoreDecodePlan>{
+    )->Result<cloudsync_base::store_stream_decode::StoreDecodePlan>{
         store.check_serve_path(phys_path)?;
         let expected_legacy=eff.active().then_some(eff);
-        let budget=crate::store_stream_decode::stream_decode_budget(st.size);
-        crate::store_stream_decode::plan_decode(
+        let budget=cloudsync_base::store_stream_decode::stream_decode_budget(st.size);
+        cloudsync_base::store_stream_decode::plan_decode(
             st,|p,n|store.read(phys_path,p,n),||raw_stat(store,phys_path),pos,len,out,
             |reader,output|transform::decode_self_describing_reader_bounded(reader,st.size,output,self.0.crypt.as_ref(),expected_legacy,budget))
     }
@@ -1887,7 +1887,7 @@ impl Preprocessor {
         &self,store:&Store,phys_path:&str,st:&Stat,
         eff:wps365_sdk::transform::TransformEffectiveV2,pos:u64,len:u64,
     )->Result<Bytes>{
-        ensure!(len<=crate::store_stream_decode::MAX_PRIVATE_RANGE,"transformed logical range exceeds bounded memory limit");
+        ensure!(len<=cloudsync_base::store_stream_decode::MAX_PRIVATE_RANGE,"transformed logical range exceeds bounded memory limit");
         let end=pos.checked_add(len).context("range overflow")?;
         let mut data=Vec::new();
         let plan=self.plan_single_decode(store,phys_path,st,eff,pos,len,&mut data)?;
@@ -1929,13 +1929,13 @@ impl Preprocessor {
                     Some((p, l)) => (p, l),
                     None => ("", full_path),
                 };
-                let base_leaf = if crate::extension_rules::needs_dotfile_compat(leaf) {
-                    format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+                let base_leaf = if cloudsync_base::extension_rules::needs_dotfile_compat(leaf) {
+                    format!("{}{leaf}", cloudsync_base::extension_rules::DOTFILE_COMPAT_PREFIX)
                 } else {
                     leaf.to_owned()
                 };
                 for cand in [
-                    format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX),
+                    format!("{base_leaf}.{}", cloudsync_base::extension_rules::DEFAULT_SUFFIX),
                     base_leaf,
                 ] {
                     if cand == leaf {
@@ -1989,7 +1989,7 @@ impl Preprocessor {
                 plain_size,
                 ..
             } => {
-                ensure!(len<=crate::store_stream_decode::MAX_PRIVATE_RANGE,"rclone pair range exceeds bounded memory limit");
+                ensure!(len<=cloudsync_base::store_stream_decode::MAX_PRIVATE_RANGE,"rclone pair range exceeds bounded memory limit");
                 let end=pos.checked_add(len).context("range overflow")?;
                 ensure!(end<=plain_size,"range beyond rclone plaintext");
                 store.check_serve_path(&data_path)?;store.check_serve_path(&meta_path)?;
@@ -1998,7 +1998,7 @@ impl Preprocessor {
                 let meta_bytes=store.read(&meta_path,0,meta_stat.size)?;
                 let limits=transform::DecodeStageLimits{max_plain:plain_size,max_stored:data_stat.size,max_metadata:MAX_SIDECAR_BYTES};
                 let mut slice=Vec::new();
-                let plan=crate::store_stream_decode::plan_decode(
+                let plan=cloudsync_base::store_stream_decode::plan_decode(
                     &data_stat,|p,n|store.read(&data_path,p,n),||raw_stat(store,&data_path),pos,len,&mut slice,
                     |reader,output|{
                         let (n,_observed)=transform::decode_rclone_pair_streaming_observed(
@@ -2125,7 +2125,7 @@ impl Preprocessor {
         } else if eff.encrypt {
             format!("{logical_leaf}.bin")
         } else {
-            self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain)?.into_owned()
+            self.0.ext_rules.stored(&logical_leaf, cloudsync_base::processor_policy::NameMode::Plain)?.into_owned()
         };
         let target_full = join_child(&phys_parent, &target_leaf);
 
@@ -2184,7 +2184,7 @@ impl Preprocessor {
 
         if self.0.split_mode == SplitMode::Rclone
             && plain_len <= 1023
-            && crate::large_file_chunk::rclone_small_needs_wrapper(&std::fs::read(src)?)
+            && cloudsync_base::large_file_chunk::rclone_small_needs_wrapper(&std::fs::read(src)?)
         {
             // Stored as it is, this file would be taken for a split marker.
             let published = self.write_split_file(store, &phys_parent, &logical_leaf, src, plain_len)?;
@@ -2392,7 +2392,7 @@ impl Preprocessor {
             return raw_transfer(store, from_full, to_full, moving);
         }
         if moving {
-            crate::storage_capability::preflight_native_move(store.native_move_availability())?;
+            cloudsync_base::storage_capability::preflight_native_move(store.native_move_availability())?;
         }
         let from_rel = self.rel_path(from_full).to_lowercase();
         let to_rel = self.rel_path(to_full).to_lowercase();
@@ -2494,7 +2494,7 @@ impl Preprocessor {
                 _=>false,
             }
         }else{false};
-        crate::storage_capability::preflight_namespace_group(objects.len(),prior_exact_single_or_absent)?;
+        cloudsync_base::storage_capability::preflight_namespace_group(objects.len(),prior_exact_single_or_absent)?;
         if !to_parent.is_empty(){store.mkdir(&to_parent)?;}
         // Preflight allows only one native physical object and no separate
         // predecessor representation to clear. Never delete old layout or
@@ -2610,13 +2610,13 @@ fn names_may_match(a: &str, b: &str) -> bool {
 
 /// Identity of a local object, `None` if nothing is there.
 fn local_identity(root: &Path, object: &str) -> Result<Option<String>> {
-    let path = crate::remote_store::local_path(root, object)?;
+    let path = cloudsync_store::remote_store::local_path(root, object)?;
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let id = crate::model::file_key(&path, &metadata);
+    let id = cloudsync_base::model::file_key(&path, &metadata);
     ensure!(!id.is_empty(), "cannot verify the identity of a stored object; nothing was removed");
     Ok(Some(id))
 }
@@ -2987,14 +2987,14 @@ fn load_readonly_catalog_entries(state_dir: &Path) -> Result<(BTreeMap<String, C
 
 #[cfg(test)]
 mod tests {
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use super::*;
     use crate::direct_s3_host_catalog_contract::HostSnapshot;
     use wps365_sdk::transform::NameEncryptionMode;
 
     fn local_cfg(root: &Path) -> Config {
         Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options: [(
@@ -3372,12 +3372,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn v4_manifest_collapse_decrypt_and_range_read() -> Result<()> {
-        use crate::allow_roots::Binding;
-        use crate::large_file_streaming_chunk::{
+        use cloudsync_base::allow_roots::Binding;
+        use cloudsync_formats::large_file_streaming_chunk::{
             CombinedTransformSpec, LargeSplitMode, PhysicalMemberRecord, PhysicalMemberRole,
             WireGroupDescriptorV4, WireSplitOutcome,
         };
-        use crate::repository_key_codec::PublicParameters;
+        use cloudsync_formats::repository_key_codec::PublicParameters;
 
         let tmp = tempfile::tempdir()?;
         let data_dir = tmp.path().join("data");
@@ -3465,7 +3465,7 @@ mod tests {
             processor_policy::Effective::default(),
             vec![],
         )?;
-        let split_pol = crate::large_file_chunk_policy::LargeFileSplitPolicyV2::off(binding.clone());
+        let split_pol = cloudsync_formats::large_file_chunk_policy::LargeFileSplitPolicyV2::off(binding.clone());
         let route_cfg = DirectS3RouteConfig {
             schema: 1,
             enabled: true,
@@ -3477,8 +3477,8 @@ mod tests {
             expected_selection_revision: 0,
             expected_policy_revision: 0,
             expected_split_revision: 0,
-            pack_target_bytes: crate::immutable_pack::DEFAULT_DATA_TARGET,
-            limits: crate::direct_s3_processor_route::RouteLimitsConfig::standard_large(),
+            pack_target_bytes: cloudsync_formats::immutable_pack::DEFAULT_DATA_TARGET,
+            limits: cloudsync_engine::direct_s3_route_config::RouteLimitsConfig::standard_large(),
             policy,
             split: split_pol,
             key_params: Some(params),
@@ -3533,7 +3533,7 @@ mod tests {
         std::fs::write(root.join("Links/loop2.strm"), b"loop1.strm\n")?;
 
         let cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options: BTreeMap::from([("root".into(), root.to_string_lossy().into_owned())]),
@@ -3585,7 +3585,7 @@ mod tests {
         let root = dir.path().join("share");
         std::fs::create_dir_all(&root)?;
         let cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options: BTreeMap::from([
@@ -3728,7 +3728,7 @@ mod tests {
             });
             runtime.spawn(async move { axum::serve(listener, router).await.unwrap() });
             let store = Config {
-                processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+                processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
                 restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
                 backend: "webdav".into(),
                 options: [("endpoint".to_owned(), endpoint)].into(),
@@ -3836,7 +3836,7 @@ mod tests {
                         Ok(data) => format!("wrong: {:?} bytes", data.map(|d| d.len())),
                         Err(e) => format!("error: {e:#}"),
                     };
-                    if done.as_ref().err().and_then(|e|e.downcast_ref::<crate::storage_capability::NamespaceMutationHold>()).is_some(){
+                    if done.as_ref().err().and_then(|e|e.downcast_ref::<cloudsync_base::storage_capability::NamespaceMutationHold>()).is_some(){
                         let held=operation!="put"&&check("source.dat",&new)=="right"&&check("a.txt",&old)=="right";
                         if !held{wrong.push(format!("{new_layout} over {old_layout}, {operation}: typed hold lost existing bytes"));}
                         continue;
@@ -3863,14 +3863,14 @@ mod tests {
             let pp = f.pp(&[("transform_compress", "zstd")]);
             f.put(&pp, "a.txt", &old).unwrap();
             let result=replace(&f,&pp,operation,"a.txt",&new);
-            if result.as_ref().err().and_then(|e|e.downcast_ref::<crate::storage_capability::NamespaceMutationHold>()).is_some(){
+            if result.as_ref().err().and_then(|e|e.downcast_ref::<cloudsync_base::storage_capability::NamespaceMutationHold>()).is_some(){
                 assert_eq!(f.get(&pp,"a.txt").unwrap().as_ref(),Some(&old));assert_eq!(f.get(&pp,"source.dat").unwrap().as_ref(),Some(&new));
             }else{result.unwrap();assert!(f.get(&pp, "a.txt").ok().flatten().as_ref() == Some(&new), "{operation}");}
             for ignores_case in [true, false] {
                 let f = Fixture::webdav(ignores_case);
                 f.put(&pp, "a.txt", &old).unwrap();
                 let result=replace(&f,&pp,operation,"a.txt",&new);
-                if result.as_ref().err().and_then(|e|e.downcast_ref::<crate::storage_capability::NamespaceMutationHold>()).is_some(){
+                if result.as_ref().err().and_then(|e|e.downcast_ref::<cloudsync_base::storage_capability::NamespaceMutationHold>()).is_some(){
                     assert_eq!(f.get(&pp,"a.txt").unwrap().as_ref(),Some(&old));assert_eq!(f.get(&pp,"source.dat").unwrap().as_ref(),Some(&new));continue;
                 }
                 result.unwrap();

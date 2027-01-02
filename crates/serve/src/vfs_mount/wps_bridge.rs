@@ -41,7 +41,7 @@
 //! directory is empty; a directory that gains new items mid-delete is refused
 //! rather than removed implicitly.
 
-use crate::remote_store::Config;
+use cloudsync_store::remote_store::Config;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -119,7 +119,7 @@ impl SdkOps {
         use std::io::Read;
         // This is the finalized original virtual write stage, not a file
         // copied in anticipation of uploading. No second payload stage.
-        let stable=Arc::new(crate::upload_source::StableUploadSource::open(source)?);
+        let stable=Arc::new(cloudsync_base::upload_source::StableUploadSource::open(source)?);
         let file=stable.open_reader()?;
         let mut reader=cloudsync_transfer_io::file::Reader::new(&file,0)?;
         let mut b=vec![0u8;1024*1024];
@@ -172,17 +172,17 @@ impl WpsMountOps for SdkOps {
         let bytes = match self.client.read_range_observed_for_path(group_id, file_id, rel_path, offset, len, expected_size, |_| {}) {
             Ok(b) => b,
             Err(err) => {
-                if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
-                    crate::storage_transforms::report_decrypt_error(None, rel_path, kind, true);
+                if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
+                    cloudsync_base::storage_transforms::report_decrypt_error(None, rel_path, kind, true);
                 }
                 return Err(err);
             }
         };
-        if !transformed && offset == 0 && crate::storage_transforms::is_rclone_crypt_magic(&bytes) {
-            crate::storage_transforms::report_decrypt_error(
+        if !transformed && offset == 0 && cloudsync_base::storage_transforms::is_rclone_crypt_magic(&bytes) {
+            cloudsync_base::storage_transforms::report_decrypt_error(
                 None,
                 rel_path,
-                crate::storage_transforms::DecryptFailureKind::MissingKey,
+                cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
                 true,
             );
             anyhow::bail!("encrypted WPS file {rel_path} requires decryption key");
@@ -228,8 +228,8 @@ impl WpsMountOps for SdkOps {
         let decoded = match self.client.observe_logical_b3_for_path(group_id, file.id, rel_path) {
             Ok(d) => d,
             Err(err) => {
-                if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
-                    crate::storage_transforms::report_decrypt_error(None, rel_path, kind, false);
+                if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
+                    cloudsync_base::storage_transforms::report_decrypt_error(None, rel_path, kind, false);
                 }
                 return Err(err).with_context(|| format!("decode WPS file {} for its logical size", file.fname));
             }
@@ -284,7 +284,7 @@ fn classify_wps_error(err: &anyhow::Error) -> StatusCode {
     // treats 404/409 as refresh-and-retry, so classify this typed outcome
     // before parsing any nested provider status/text.
     if err.is::<MountUploadOutcomeUnknown>(){return StatusCode::INTERNAL_SERVER_ERROR;}
-    if err.is::<crate::upload_source::UploadSourceError>(){return StatusCode::LOCKED;}
+    if err.is::<cloudsync_base::upload_source::UploadSourceError>(){return StatusCode::LOCKED;}
     let text = format!("{err:#}");
     let lower = text.to_ascii_lowercase();
     let api = find_api_error(err);
@@ -320,7 +320,7 @@ fn real_mount_upload_unknown_result_never_maps_to_mutation_retry(){
     let error=anyhow!("provider returned 404 not found").context(MountUploadOutcomeUnknown);
     assert_eq!(classify_wps_error(&error),StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!status_is_retryable_mutation(classify_wps_error(&error)));
-    let busy=anyhow::Error::new(crate::upload_source::UploadSourceError::Busy);
+    let busy=anyhow::Error::new(cloudsync_base::upload_source::UploadSourceError::Busy);
     assert_eq!(classify_wps_error(&busy),StatusCode::LOCKED);
     assert!(!status_is_retryable_mutation(classify_wps_error(&busy)));
 }
@@ -393,7 +393,7 @@ struct DirCache {
 struct BridgeState {
     root: Root,
     dirs: HashMap<(i64, i64), DirCache>,
-    ext_rules: crate::extension_rules::SuffixRules,
+    ext_rules: cloudsync_base::extension_rules::SuffixRules,
 }
 
 #[derive(Clone, Debug)]
@@ -420,12 +420,12 @@ struct WpsBridgeCore {
     state: tokio::sync::Mutex<BridgeState>,
     token: String,
     read_only: bool,
-    ext_rules: crate::extension_rules::SuffixRules,
+    ext_rules: cloudsync_base::extension_rules::SuffixRules,
 }
 
 impl BridgeState {
     fn new(root: Root) -> Self {
-        Self { root, dirs: HashMap::new(), ext_rules: crate::extension_rules::SuffixRules::default() }
+        Self { root, dirs: HashMap::new(), ext_rules: cloudsync_base::extension_rules::SuffixRules::default() }
     }
 }
 
@@ -511,8 +511,8 @@ impl WpsBridgeCore {
         }
 
         let ext_rules = match config.options.get("extension_rules").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            Some(raw) => crate::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for WPS mount bridge")?,
-            None => crate::extension_rules::worker().clone(),
+            Some(raw) => cloudsync_base::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for WPS mount bridge")?,
+            None => cloudsync_base::extension_rules::worker().clone(),
         };
         state.ext_rules = ext_rules.clone();
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
@@ -602,11 +602,11 @@ fn find_child(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, p
     Ok(cache.children.get(idx).cloned())
 }
 
-fn find_child_ext(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64, name: &str, ext_rules: &crate::extension_rules::SuffixRules, fresh: bool) -> Result<Option<WpsFile>, ApiError> {
+fn find_child_ext(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64, name: &str, ext_rules: &cloudsync_base::extension_rules::SuffixRules, fresh: bool) -> Result<Option<WpsFile>, ApiError> {
     if let Some(hit) = find_child(ops, state, group, parent_id, name, fresh)? {
         return Ok(Some(hit));
     }
-    let mapped = ext_rules.stored(name, crate::processor_policy::NameMode::Plain).ok();
+    let mapped = ext_rules.stored(name, cloudsync_base::processor_policy::NameMode::Plain).ok();
     if let Some(ref m) = mapped {
         if m.as_ref() != name {
             if let Some(hit) = find_child(ops, state, group, parent_id, m.as_ref(), fresh)? {
@@ -615,17 +615,17 @@ fn find_child_ext(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i6
         }
     }
     let base = mapped.as_deref().unwrap_or(name);
-    let clsy_candidate = format!("{base}.{}", crate::extension_rules::DEFAULT_SUFFIX);
+    let clsy_candidate = format!("{base}.{}", cloudsync_base::extension_rules::DEFAULT_SUFFIX);
     if !base.eq_ignore_ascii_case(&clsy_candidate) {
         if let Some(hit) = find_child(ops, state, group, parent_id, &clsy_candidate, fresh)? {
             return Ok(Some(hit));
         }
     }
-    if crate::extension_rules::needs_dotfile_compat(name) {
+    if cloudsync_base::extension_rules::needs_dotfile_compat(name) {
         let dot_clsy = format!(
             "{}{name}.{}",
-            crate::extension_rules::DOTFILE_COMPAT_PREFIX,
-            crate::extension_rules::DEFAULT_SUFFIX
+            cloudsync_base::extension_rules::DOTFILE_COMPAT_PREFIX,
+            cloudsync_base::extension_rules::DEFAULT_SUFFIX
         );
         if let Some(hit) = find_child(ops, state, group, parent_id, &dot_clsy, fresh)? {
             return Ok(Some(hit));
@@ -805,12 +805,12 @@ fn logical_size(ops: &Arc<dyn WpsMountOps>, group: i64, file: &WpsFile) -> Resul
     ops.logical_size(group, file).map_err(ApiError::from_wps)
 }
 
-fn node_json(ops: &Arc<dyn WpsMountOps>, loc: &Located, ext_rules: &crate::extension_rules::SuffixRules) -> Result<Value, ApiError> {
+fn node_json(ops: &Arc<dyn WpsMountOps>, loc: &Located, ext_rules: &cloudsync_base::extension_rules::SuffixRules) -> Result<Value, ApiError> {
     let is_dir = loc.file.is_folder();
     let name = if loc.file.fname.is_empty() {
         String::new()
     } else if !is_dir {
-        ext_rules.logical(&loc.file.fname, crate::processor_policy::NameMode::Plain, None)
+        ext_rules.logical(&loc.file.fname, cloudsync_base::processor_policy::NameMode::Plain, None)
             .map(|c| c.to_owned())
             .unwrap_or_else(|_| loc.file.fname.clone())
     } else {
@@ -830,7 +830,7 @@ fn virtual_entry_json(e: &VirtualEntry) -> Value {
     )
 }
 
-fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64, ext_rules: &crate::extension_rules::SuffixRules) -> Result<Vec<Value>, ApiError> {
+fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64, ext_rules: &cloudsync_base::extension_rules::SuffixRules) -> Result<Vec<Value>, ApiError> {
     ensure_dir_loaded(ops, state, group, parent_id, false)?;
     let children = state.dirs.get(&(group, parent_id)).map(|c| c.children.clone()).unwrap_or_default();
     let mut out = Vec::with_capacity(children.len());
@@ -839,7 +839,7 @@ fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: 
         let is_dir = file.is_folder();
         let size = logical_size(ops, actual, file)?;
         let display_name = if !is_dir {
-            ext_rules.logical(&file.fname, crate::processor_policy::NameMode::Plain, None)
+            ext_rules.logical(&file.fname, cloudsync_base::processor_policy::NameMode::Plain, None)
                 .map(|c| c.to_owned())
                 .unwrap_or_else(|_| file.fname.clone())
         } else {
@@ -853,10 +853,10 @@ fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: 
 impl WpsBridgeCore {
     /// Resolve an in-mount `.strm` file target (including OpenList `http(s)://<host>/d/...`).
     fn resolve_strm_rel(&self, state: &mut BridgeState, rel: &str) -> Result<String, ApiError> {
-        if !crate::links::is_strm_name(rel) {
+        if !cloudsync_base::links::is_strm_name(rel) {
             return Ok(rel.to_owned());
         }
-        let resolved = crate::links::resolve_strm_chain(rel, |cur| {
+        let resolved = cloudsync_base::links::resolve_strm_chain(rel, |cur| {
             let located = match resolve(&self.ops, state, cur, false).ok()?? {
                 Resolved::Node(loc) => loc,
                 _ => return None,
@@ -865,7 +865,7 @@ impl WpsBridgeCore {
                 return None;
             }
             let size = located.file.fsize.max(0) as u64;
-            if size == 0 || size > crate::links::MAX_STRM_BYTES {
+            if size == 0 || size > cloudsync_base::links::MAX_STRM_BYTES {
                 return None;
             }
             let bytes = self.ops.read_range_for_path(located.group, located.file.id, cur, 0, size as usize, Some(size)).ok()?;
@@ -1046,7 +1046,7 @@ impl WpsBridgeCore {
             }
             let upload_name = match &existing {
                 Some(file) => file.fname.clone(),
-                None => self.ext_rules.stored(&name, crate::processor_policy::NameMode::Plain)
+                None => self.ext_rules.stored(&name, cloudsync_base::processor_policy::NameMode::Plain)
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|_| name.clone()),
             };
@@ -1434,7 +1434,7 @@ where
     T: Send + 'static,
     F: FnOnce(&WpsBridgeCore) -> Result<T, ApiError> + Send + 'static,
 {
-    match crate::transfer::dispatch::spawn(move || f(&core)).await {
+    match cloudsync_base::transfer::dispatch::spawn(move || f(&core)).await {
         Ok(result) => result,
         Err(err) => Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("WPS bridge task failed: {err}"))),
     }
@@ -1553,13 +1553,13 @@ fn build_router(core: Arc<WpsBridgeCore>) -> Router {
 pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, read_only: bool) -> Result<WpsBridgeHandle> {
     let mut config = Config::read_or_recover(config_path, state_dir).with_context(|| format!("read WPS storage configuration {} for remote mount", config_path.display()))?;
     ensure!(config.backend == "wps", "direct WPS tree mounting requires a storage configuration with backend 'wps'");
-    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
-    let _ = crate::sync_autorepair::auto_repair_storage_config(config_path, state_dir, &mut config);
+    config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
+    let _ = cloudsync_base::sync_autorepair::auto_repair_storage_config(config_path, state_dir, &mut config);
     let mut client_config = config.clone();
     for key in ["transform_crypt_password", "transform_crypt_password2"] {
         if let Some(env_name) = config.credentials.get(key).map(|s| s.trim()).filter(|s| s.starts_with("CLOUDSYNC_UI_STORAGE_")) {
             if std::env::var_os(env_name).is_none() {
-                if let Some(secret) = crate::storage_transforms::resolve_storage_secret(
+                if let Some(secret) = cloudsync_base::storage_transforms::resolve_storage_secret(
                     Some(config_path),
                     &config.backend,
                     &config.credentials,
@@ -1572,7 +1572,7 @@ pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, re
             }
         }
     }
-    let client = crate::sync_autorepair::open_with_repair_retry(
+    let client = cloudsync_base::sync_autorepair::open_with_repair_retry(
         "wps-mount",
         state_dir,
         2,
@@ -1581,15 +1581,15 @@ pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, re
         |kind, _err, _attempt| {
             matches!(
                 kind,
-                crate::sync_autorepair::ErrorKind::NetworkOrTransport
-                    | crate::sync_autorepair::ErrorKind::RateLimitOrService
-                    | crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
-                    | crate::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                cloudsync_base::sync_autorepair::ErrorKind::NetworkOrTransport
+                    | cloudsync_base::sync_autorepair::ErrorKind::RateLimitOrService
+                    | cloudsync_base::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                    | cloudsync_base::sync_autorepair::ErrorKind::TransientLocalLockOrRace
             )
         },
     ).context("initialize WPS session for remote mount (configured cookie, saved state, or NWAFU auto-login)")?;
     if let Some(state)=state_dir{
-        if let Some(proof)=crate::workspace_policy_state::owned_state_scope_supplier(state)?{client.set_state_journal_local_excluded_proof(proof)?;}
+        if let Some(proof)=cloudsync_engine::workspace_policy_state::owned_state_scope_supplier(state)?{client.set_state_journal_local_excluded_proof(proof)?;}
     }
     let ops: Arc<dyn WpsMountOps> = Arc::new(SdkOps::new(client));
     let core = Arc::new(WpsBridgeCore::new(ops, &config, remote_path, read_only).context("resolve WPS mount root")?);

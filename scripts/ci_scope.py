@@ -27,7 +27,7 @@ LARGE_FILE = re.compile(r".*/(large_file_|native_replacement|direct_processor_|p
 MACOS = re.compile(r"(.*/)?(build|[^/]*macos[^/]*)\.rs$|(.*/)?transfer-io/src/|\.cargo/|sdk/vendor/")
 # Programs in other languages that no Rust or desktop job builds, and the service
 # that the mount helper talks to.
-COMPONENTS = re.compile(r"(mount-helper|src/vfs_mount|sdk/java|sdk/captcha-yolo)/")
+COMPONENTS = re.compile(r"(mount-helper|crates/serve/src/vfs_mount|sdk/java|sdk/captcha-yolo)/")
 ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 VERSION = re.compile(r"^[-+]version *= ", re.M)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")

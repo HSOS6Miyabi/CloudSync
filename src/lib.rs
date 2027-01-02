@@ -8,7 +8,7 @@ pub(crate) use cloudsync_engine::workspace_policy_binding;
 pub(crate) use cloudsync_engine::wps_index_path;
 pub use cloudsync_server::server;
 pub use cloudsync_server::client;
-pub mod native_connection_security_cli;
+pub use cloudsync_serve::native_connection_security_cli;
 pub use cloudsync_engine::pause_hydration;
 #[path="cloud_policy_tests.rs"] pub mod cloud;
 pub(crate) use cloudsync_base::cloud_native;
@@ -130,7 +130,7 @@ pub use cloudsync_engine::backup_changes;
 pub use cloudsync_server::document_indexer;
 pub use cloudsync_formats::desktop_preview;
 pub use cloudsync_managed::preview_pack;
-pub mod vfs_mount;
+pub use cloudsync_serve::vfs_mount;
 #[cfg(windows)]
 pub(crate) use cloudsync_base::windows_pipe;
 pub(crate) use cloudsync_server::indexer_pipe;
@@ -159,8 +159,8 @@ mod native_progress_mailbox_model;
 
 pub use cloudsync_direct::direct_s3_processor_route;
 pub use cloudsync_direct::direct_s3_route_cli;
-pub mod direct_s3_host_catalog_contract;
-pub mod direct_s3_host_catalog_sqlite;
+pub use cloudsync_serve::direct_s3_host_catalog_contract;
+pub use cloudsync_serve::direct_s3_host_catalog_sqlite;
 pub use cloudsync_direct::direct_s3_namespace_cas;
 pub use cloudsync_direct::direct_s3_reconciliation;
 
@@ -178,4 +178,4 @@ pub use cloudsync_base::sync_autorepair;
 pub use cloudsync_base::sync_protocol;
 pub(crate) use cloudsync_base::sync_decision;
 pub use cloudsync_base::sync_runtime;
-pub mod serve;
+pub use cloudsync_serve::serve;

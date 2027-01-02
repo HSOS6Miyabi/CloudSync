@@ -6,7 +6,7 @@
 
 - 当前锁定 OpenDAL / opendal-service-s3 0.59.5、reqsign-aws-v4 3.5.0（见 Cargo.lock）。
 - `windows/storage_settings.h` 的 S3 配置支持普通访问密钥、可选 session token、assume-role ARN；`crates/store/src/remote_store.rs::open_store` 将普通 options 与已配置 credential reference 解析为 OpenDAL S3 Operator。它不携带经过可信签发且已验证的隔离前缀凭据收据。不要为了资格再解析或读取秘密；只读诊断仅观察配置**键名是否存在**，不读取其值，不从主机名猜 AWS 能力。
-- 锁定的 `opendal-service-s3-0.59.5/src/config.rs` 具有 role_arn、session token、role session name、external ID、duration、tags；`backend.rs` 的 AssumeRoleCredentialProvider 传这些普通角色设置，但没有传入精确随机探针前缀的 inline session Policy/PolicyArns 或返回经验证的 effective-scope receipt。底层 reqsign 3.5.0 的 AssumeRoleGrant 确有 policy API；它没有接到 CloudSync 此产品入口，不能据此宣称产品已支持。Native 快速路径 `src/serve/native.rs::Native::open` 对 advanced role 等选项直接退回现有路径，静态 credential/session token 本身也不证明权限范围。
+- 锁定的 `opendal-service-s3-0.59.5/src/config.rs` 具有 role_arn、session token、role session name、external ID、duration、tags；`backend.rs` 的 AssumeRoleCredentialProvider 传这些普通角色设置，但没有传入精确随机探针前缀的 inline session Policy/PolicyArns 或返回经验证的 effective-scope receipt。底层 reqsign 3.5.0 的 AssumeRoleGrant 确有 policy API；它没有接到 CloudSync 此产品入口，不能据此宣称产品已支持。Native 快速路径 `crates/serve/src/serve/native.rs::Native::open` 对 advanced role 等选项直接退回现有路径，静态 credential/session token 本身也不证明权限范围。
 - `crates/direct/src/direct_s3_active_grant.rs::literal_fixture_config` 仅准许明确的 127.0.0.1、合成访问密钥、固定受控 fixture；禁止把该 grant 移用于真实账户。旧 `open_prequalified` 也不能凭任意 repository ID 取得真实隔离所有者授权。P6 已有强 ETag、条件创建/更新/拒绝、206 readback 证明只证协议行为，不证凭据有效权限。
 - 当前实际 owner 只读 readiness / namespace consent 可保留明确 literal namespace、当前 owner/head、操作、期限、一次性确认及 marker plan；缺真实隔离凭据即 HOLD，**不 arm 生产 SQLite phase1，不写 marker，不开放任何 restore/purge 能力**。
 

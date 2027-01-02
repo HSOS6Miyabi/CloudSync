@@ -156,8 +156,8 @@
 - **安全不变量**：
   - 经过透明前处理转换的路径**必须禁用**原始上游 S3/WebDAV 预签名重定向，确保客户端拿到明文解码结果。
   - 加密策略或密文存在但无密钥时**必须 fail-closed**，严禁把密文或凭据泄露到日志/`summary_json()`。
-  - 浏览器上传的 `.html`/`.htm`/`.xhtml`/`.svg`/`.svgz`/`.js`/`.mjs`/`.cjs` **强制** `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`；`src/serve/index.html` 严禁 `innerHTML`/`outerHTML`/`document.write`/`insertAdjacentHTML`。
-  - 公开分享链接（`src/serve/share.rs`）持久化至 `--state/shares.json`，token 与密码均加盐哈希并通过 `subtle::ConstantTimeEq` 恒定时间比对；流式 ZIP（`src/serve/zip_stream.rs`）采用有界分块与 UTF-8 标志位，严禁整包缓冲进内存。
+  - 浏览器上传的 `.html`/`.htm`/`.xhtml`/`.svg`/`.svgz`/`.js`/`.mjs`/`.cjs` **强制** `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff`；`crates/serve/src/serve/index.html` 严禁 `innerHTML`/`outerHTML`/`document.write`/`insertAdjacentHTML`。
+  - 公开分享链接（`crates/serve/src/serve/share.rs`）持久化至 `--state/shares.json`，token 与密码均加盐哈希并通过 `subtle::ConstantTimeEq` 恒定时间比对；流式 ZIP（`crates/serve/src/serve/zip_stream.rs`）采用有界分块与 UTF-8 标志位，严禁整包缓冲进内存。
 - **大文件分块（V2 Split）自定义分片大小**：
   - 全链路（Rust CLI `--split-part-mib`/`--split-threshold-mib`、`OP_PROCESSOR_POLICY` 二进制 IPC、WinUI 3 `前处理器` 页、`cloudsync serve`）统一校验：**分片大小必须是 `4 MiB` 的正整数倍（`4 MiB ..= 4 GiB`），且触发阈值 `>=` 分片大小**。UI 不得写死 `1 GiB / 256 MiB` 提示，须实时显示当前配置值。
 

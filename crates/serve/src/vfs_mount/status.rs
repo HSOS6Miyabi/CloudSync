@@ -89,7 +89,7 @@ pub fn normalize_mountpoint(raw: &str) -> Result<(String, bool)> {
     anyhow::ensure!(!s.is_empty(), "mount point is empty; pass a free drive letter such as R: or a directory path");
     // Preserve the UNC marker when removing verbatim spelling, so an
     // unsupported network mount point cannot become an unrelated cwd path.
-    let stripped = crate::workspace_paths::strip_verbatim_prefix(Path::new(s));
+    let stripped = cloudsync_base::workspace_paths::strip_verbatim_prefix(Path::new(s));
     let s = stripped.to_str().context("mount point is not representable")?;
     let b = s.as_bytes();
     if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {

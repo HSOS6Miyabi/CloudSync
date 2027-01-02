@@ -589,7 +589,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           failed=
-          for test in src/serve/blake3.test tests/serve tests/serve_stream tests/serve_ui tests/serve_sync_drive; do
+          for test in crates/serve/src/serve/blake3.test tests/serve tests/serve_stream tests/serve_ui tests/serve_sync_drive; do
             echo "== $test"
             timeout 120 node "$test.cjs" target/release/cloudsync || failed="$failed $test"
           done

@@ -15,7 +15,7 @@ pub const HELPER_VERSION: &str = "1.0.0";
 /// 1. `CLOUDSYNC_MOUNT_HELPER` (explicit path)
 /// 2. beside `cloudsync.exe` (installed layout, where both are shipped together)
 /// 3. `<exe-dir>/mount-helper/`, then `<exe-dir>/../mount-helper/` (development/dist layout)
-/// 4. Debug builds only: `CARGO_MANIFEST_DIR/mount-helper/`, then its `bin/` subdirectory
+/// 4. Debug builds only: `mount-helper/` of the checkout, then its `bin/` subdirectory
 /// 5. `PATH`
 pub fn find_helper() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("CLOUDSYNC_MOUNT_HELPER") {
@@ -61,7 +61,7 @@ fn helper_candidates(exe: Option<&Path>, paths: Option<&std::ffi::OsStr>) -> Vec
     }
     #[cfg(debug_assertions)]
     {
-        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("mount-helper");
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mount-helper");
         candidates.push(checkout.join(HELPER_NAME));
         candidates.push(checkout.join("bin").join(HELPER_NAME));
     }
@@ -84,7 +84,7 @@ fn helper_candidates_only_search_checkout_in_debug_builds() {
     ];
     #[cfg(debug_assertions)]
     {
-        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("mount-helper");
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mount-helper");
         expected.push(checkout.join(HELPER_NAME));
         expected.push(checkout.join("bin").join(HELPER_NAME));
     }

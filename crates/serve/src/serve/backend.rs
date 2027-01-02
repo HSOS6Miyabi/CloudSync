@@ -1,4 +1,4 @@
-use crate::remote_store::{Stat, Store};
+use cloudsync_store::remote_store::{Stat, Store};
 use anyhow::{ensure, Context, Result};
 use std::{
     io::Write,
@@ -22,7 +22,7 @@ pub(super) fn temporary(p: &str) -> bool {
         .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 pub(super) fn valid(p: &str) -> bool {
-    crate::model::valid_path(p)
+    cloudsync_base::model::valid_path(p)
         && p.split('/').count() <= 128
         && p.split('/').enumerate().all(|(i, s)| {
             (!s.to_ascii_lowercase().starts_with(".cloudsync")
@@ -49,13 +49,13 @@ pub(super) fn time(st: &Stat) -> SystemTime {
 // the normal store checks, then inspect the leaf without dereferencing it.
 pub(super) fn link_text(s: &Store, p: &str) -> Result<Option<Vec<u8>>> {
     let Store::Local(root) = s else { return Ok(None) };
-    let Some(stem) = crate::links::strm_logical_name(p) else { return Ok(None) };
-    let literal = crate::remote_store::local_path(root, p)?;
+    let Some(stem) = cloudsync_base::links::strm_logical_name(p) else { return Ok(None) };
+    let literal = cloudsync_store::remote_store::local_path(root, p)?;
     if literal.try_exists()? { return Ok(None); }
     let link = root.join(stem);
     match std::fs::symlink_metadata(&link) {
         Ok(m) if m.file_type().is_symlink() => {
-            let (name, bytes) = crate::links::project_link_text(&link, stem, root)?;
+            let (name, bytes) = cloudsync_base::links::project_link_text(&link, stem, root)?;
             Ok((name == p).then_some(bytes))
         }
         Ok(_) => Ok(None),
@@ -83,7 +83,7 @@ pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
     if let Store::Local(root) = s {
         // Validate the parent once. DirEntry::metadata never follows the leaf
         // and uses the directory enumeration data on Windows.
-        let dir = crate::remote_store::local_path(root, p)?;
+        let dir = cloudsync_store::remote_store::local_path(root, p)?;
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {
@@ -103,7 +103,7 @@ pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
                 Err(e) => return Err(e.into()),
             };
             if metadata.file_type().is_symlink() {
-                let (name, bytes) = crate::links::project_link_text(&entry.path(), &child, root)?;
+                let (name, bytes) = cloudsync_base::links::project_link_text(&entry.path(), &child, root)?;
                 if valid(&name) && !temporary(&name) && std::fs::symlink_metadata(root.join(&name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
                     out.push((name, Stat { file: true, size: bytes.len() as u64, modified: None }));
                 }
@@ -115,7 +115,7 @@ pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
                 use std::os::windows::fs::MetadataExt;
                 if metadata.file_attributes() & 0x400 != 0 {
                     let child_fs = entry.path();
-                    if crate::links::is_approved_junction(&child_fs, root) {
+                    if cloudsync_base::links::is_approved_junction(&child_fs, root) {
                         if let Ok(tm) = std::fs::metadata(&child_fs) {
                             if tm.is_dir() {
                                 let modified = tm.modified().ok()
@@ -164,7 +164,7 @@ impl Backend {
         f: impl FnOnce(&Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let s = self.0.clone();
-        crate::transfer::dispatch::spawn(move || f(&s)).await?
+        cloudsync_base::transfer::dispatch::spawn(move || f(&s)).await?
     }
     pub async fn write<T: Send + 'static>(
         &self,
@@ -175,7 +175,7 @@ impl Backend {
         // Wait asynchronously for other publications. Keep the guard in the
         // owned job even if its HTTP client disconnects mid-operation.
         let writer = self.3.writer.clone().lock_owned().await;
-        crate::transfer::dispatch::spawn(move || {
+        cloudsync_base::transfer::dispatch::spawn(move || {
             let _writer = writer;
             let s = store.as_ref();
             let lease = direct
@@ -200,13 +200,13 @@ impl Backend {
         self.call(move |s| {
             let Store::Local(root) = s else { return Ok(None) };
             if !pp.stored_as_is(s, &p)? { return Ok(None); }
-            Ok(Some(std::fs::File::open(crate::remote_store::local_path(root, &p)?)?))
+            Ok(Some(std::fs::File::open(cloudsync_store::remote_store::local_path(root, &p)?)?))
         }).await
     }
     pub async fn read(&self, p: String, pos: u64, len: u64, verifier: super::preprocess::SplitVerifier) -> Result<bytes::Bytes> {
         let pp = self.3.preprocess.clone();
         self.call(move |s| {
-            if pp.active() || crate::links::strm_logical_name(&p).is_some() {
+            if pp.active() || cloudsync_base::links::strm_logical_name(&p).is_some() {
                 let b = pp.read_stream_range(s, &p, pos, len, &verifier)?;
                 ensure!(b.len() as u64 == len, "short read");
                 return Ok(b);
@@ -242,8 +242,8 @@ pub(super) fn transfer_logical(
 /// Copy the file that was observed as `src`. A local move never gets here: it
 /// is one rename.
 fn copy_local(root: &std::path::Path, a: &str, b: &str, src: &Stat) -> Result<()> {
-    let source = crate::remote_store::local_path(root, a)?;
-    let target = crate::remote_store::local_path(root, b)?;
+    let source = cloudsync_store::remote_store::local_path(root, a)?;
+    let target = cloudsync_store::remote_store::local_path(root, b)?;
     let parent = target.parent().context("missing parent")?;
     // Copy once directly to an unpublished sibling. Going through a second
     // temporary file would require twice the disk space and two full writes.
@@ -258,7 +258,7 @@ fn copy_local(root: &std::path::Path, a: &str, b: &str, src: &Stat) -> Result<()
     ensure!(bytes == src.size && now.as_ref() == Some(src), "source changed");
     // Not `?` alone: that error owns the temporary file and keeps it on disk.
     tmp.persist(&target).map_err(|e| e.error)?;
-    crate::model::sync_dir(parent)
+    cloudsync_base::model::sync_dir(parent)
 }
 
 // Only use native operations advertised by the underlying storage driver.
@@ -271,7 +271,7 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
         "invalid destination"
     );
     if moving{
-        crate::storage_capability::preflight_native_move(s.native_move_availability())?;
+        cloudsync_base::storage_capability::preflight_native_move(s.native_move_availability())?;
     }
     let src = stat(s, a)?.context("missing source")?;
     if let Some(dest) = stat(s, b)? {
@@ -324,7 +324,7 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use crate::remote_store::OpenStore;
+    use cloudsync_store::remote_store::OpenStore;
     use super::*;
     use super::super::preprocess::Preprocessor;
     use std::{collections::BTreeMap, fs, path::Path};
@@ -467,8 +467,8 @@ mod tests {
         for (name, options, new, old) in cases {
             for operation in ["put", "copy", "move"] {
                 let dir = tempfile::tempdir().unwrap();
-                let mut config = crate::remote_store::Config {
-                    processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+                let mut config = cloudsync_store::remote_store::Config {
+                    processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
                     restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
                     backend: "local".into(),
                     options: BTreeMap::from([("root".into(), dir.path().to_str().unwrap().into())]),
@@ -510,8 +510,8 @@ mod tests {
     fn overwriting_repairs_a_file_whose_parts_no_longer_fit() {
         // Older versions left this behind when a small file replaced a split one.
         let (dir, store) = store(&[("a.txt", "whole file"), ("a.txt.rclone_chunk.001", "old part"), ("a.txt.rclone_chunk.002", "x")]);
-        let config = crate::remote_store::Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        let config = cloudsync_store::remote_store::Config {
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options: BTreeMap::from([
@@ -531,8 +531,8 @@ mod tests {
     #[test]
     fn half_finished_logical_move_restores_the_source() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::remote_store::Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        let mut config = cloudsync_store::remote_store::Config {
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options: BTreeMap::from([("root".into(), dir.path().to_str().unwrap().into())]),
@@ -553,7 +553,7 @@ mod tests {
 }
 
 #[cfg(test)]mod capability_hold_real_tests{
- use super::*;use crate::remote_store::OpenStore;
+ use super::*;use cloudsync_store::remote_store::OpenStore;
  #[test]fn unsupported_s3_native_move_never_addresses_existing_objects()->Result<()>{
   // Credentials name environment variables, never values.
   std::env::set_var("CLOUDSYNC_TEST_S3_CREDENTIAL","fixture");
@@ -569,22 +569,22 @@ mod tests {
    }});
    let _=axum::serve(listener,app).await;
   });
-  let config=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:std::collections::BTreeMap::from([
+  let config=cloudsync_store::remote_store::Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:std::collections::BTreeMap::from([
    ("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),
    ("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
   let store=config.open()?;seen.store(0,Ordering::SeqCst);
   let err=transfer(&store,"source","old",true).unwrap_err();
-  assert!(matches!(err.downcast_ref::<crate::storage_capability::NamespaceMutationHold>(),Some(crate::storage_capability::NamespaceMutationHold::NativeMoveUnavailable)));
+  assert!(matches!(err.downcast_ref::<cloudsync_base::storage_capability::NamespaceMutationHold>(),Some(cloudsync_base::storage_capability::NamespaceMutationHold::NativeMoveUnavailable)));
   assert_eq!(seen.load(Ordering::SeqCst),0);let all=bytes.lock().unwrap();assert_eq!(all["source"],b"source exact");assert_eq!(all["old"],b"old exact");server.abort();Ok(())
  }
  #[test]fn grouped_logical_move_refuses_before_old_destination_removal()->Result<()>{
-  let dir=tempfile::tempdir()?;let cfg=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),dir.path().to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into())]),credentials:Default::default()};
+  let dir=tempfile::tempdir()?;let cfg=cloudsync_store::remote_store::Config{processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),dir.path().to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into())]),credentials:Default::default()};
   let store=cfg.open()?;let pp=super::super::preprocess::Preprocessor::load(&cfg,&Default::default(),&store,"")?;
   let file=tempfile::NamedTempFile::new()?;let old=b"old predecessor distinct ".repeat(5000);let new=b"new source distinct ".repeat(6000);
   std::fs::write(file.path(),&old)?;pp.write_logical_file(&store,"old.txt",file.path())?;
   std::fs::write(file.path(),&new)?;pp.write_logical_file(&store,"source.txt",file.path())?;
   let err=transfer_logical(&store,&pp,"source.txt","old.txt",true).unwrap_err();
-  assert!(matches!(err.downcast_ref::<crate::storage_capability::NamespaceMutationHold>(),Some(crate::storage_capability::NamespaceMutationHold::GroupedTransactionUnqualified)));
+  assert!(matches!(err.downcast_ref::<cloudsync_base::storage_capability::NamespaceMutationHold>(),Some(cloudsync_base::storage_capability::NamespaceMutationHold::GroupedTransactionUnqualified)));
   assert_eq!(pp.read_logical_range(&store,"old.txt",0,old.len()as u64)?.as_ref(),old.as_slice());
   assert_eq!(pp.read_logical_range(&store,"source.txt",0,new.len()as u64)?.as_ref(),new.as_slice());Ok(())
  }

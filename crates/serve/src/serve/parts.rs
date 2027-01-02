@@ -64,7 +64,7 @@ pub struct Part {
     file: Option<String>,
 }
 fn now() -> u64 {
-    crate::storage::now()
+    cloudsync_engine::storage::now()
 }
 // Inspect the specific journal entries without following a symlink/reparse
 // leaf. Missing is distinct from an unqualified metadata error.
@@ -134,7 +134,7 @@ impl Journal {
             !empty_or_missing || !has_history,
             "multipart journal recovery requires preserving pending uploads"
         );
-        let recovered = crate::db_recovery::open_or_recover_sqlite(
+        let recovered = cloudsync_base::db_recovery::open_or_recover_sqlite(
             &db_path,
             &root,
             "serve-uploads",
@@ -142,7 +142,7 @@ impl Journal {
             // Lost multipart metadata does not prove the staged bytes or
             // remote sessions are orphaned. The ordinary startup reconciliation
             // is safe only when the original journal has been retained.
-            || crate::db_recovery::RebuildSafety::HoldFailClosed(
+            || cloudsync_base::db_recovery::RebuildSafety::HoldFailClosed(
                 "multipart journal recovery requires preserving pending uploads",
             ),
         )?;
@@ -541,7 +541,7 @@ impl Backend {
         u: &Session,
         selected: &[(i32, String)],
         rule: Publication,
-    ) -> Result<(String, crate::remote_store::Stat)> {
+    ) -> Result<(String, cloudsync_store::remote_store::Stat)> {
         let j = &self.3.parts;
         let parts = j.parts(&u.id)?;
         let p = self.path(&u.key)?;

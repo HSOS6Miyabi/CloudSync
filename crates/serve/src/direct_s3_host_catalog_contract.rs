@@ -156,7 +156,7 @@ fn digest<T: Serialize>(x: &T) -> Result<String> {
 
 pub fn canonical_path(path: &str) -> Result<String> {
     hold_ensure(
-        !path.is_empty() && path.len() <= 4096 && crate::model::valid_path(path),
+        !path.is_empty() && path.len() <= 4096 && cloudsync_base::model::valid_path(path),
         CatalogHold::reject(
             HoldKind::PathOrIdentityConflict,
             "invalid selected logical path",
@@ -164,7 +164,7 @@ pub fn canonical_path(path: &str) -> Result<String> {
     )?;
     let canonical = path.to_lowercase();
     hold_ensure(
-        crate::model::valid_path(&canonical)
+        cloudsync_base::model::valid_path(&canonical)
             && !canonical
                 .split('/')
                 .any(|c| c == ".cloudsync-direct" || c.starts_with(".cloudsync-upload-")),

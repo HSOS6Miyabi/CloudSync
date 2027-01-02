@@ -1,6 +1,6 @@
 use super::backend::*;
 use super::stream::{Pipe, Publication};
-use crate::remote_store::Stat;
+use cloudsync_store::remote_store::Stat;
 use bytes::{Buf, Bytes};
 use dav_server::{davpath::DavPath, fs::*};
 use std::{io::SeekFrom, time::SystemTime};
@@ -175,7 +175,7 @@ impl DavFileSystem for Backend {
         })
     }
 }
-struct File {
+#[doc(hidden)] pub struct File {
     entry: Entry,
     local: Option<cloudsync_transfer_io::file::Reader>,
     db: Backend,

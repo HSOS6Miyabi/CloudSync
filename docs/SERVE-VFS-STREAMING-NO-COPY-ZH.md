@@ -4,7 +4,7 @@
 
 ## 生产可达性与阻断
 
-Serve CLI 实际启动 src/serve/mod.rs:324,345-347 加载 Preprocessor、将 Store 与 preprocess 放 Backend；HTTP 上传/下载由 src/serve/stream.rs 调其方法。VFS 的非 WPS Direct/Storage bridge 由 src/vfs_mount/mod.rs:813-815 启动 bridge::start，与 WPS 单独的 wps_bridge::start（840）严格区分。本审计不声称 WPS、CS Server 独立通道或测试原型的状态。
+Serve CLI 实际启动 crates/serve/src/serve/mod.rs:324,345-347 加载 Preprocessor、将 Store 与 preprocess 放 Backend；HTTP 上传/下载由 crates/serve/src/serve/stream.rs 调其方法。VFS 的非 WPS Direct/Storage bridge 由 crates/serve/src/vfs_mount/mod.rs:813-815 启动 bridge::start，与 WPS 单独的 wps_bridge::start（840）严格区分。本审计不声称 WPS、CS Server 独立通道或测试原型的状态。
 
 | 真实入口与源码锚点 | 现状 | P0 影响 |
 |---|---|---|

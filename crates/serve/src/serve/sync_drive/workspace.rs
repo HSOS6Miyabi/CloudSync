@@ -4,7 +4,7 @@
 //! Strictly avoids Windows-only APIs (registry, DPAPI, WinUI, CFAPI) on Linux.
 //! All OS-specific metadata lookups are cleanly gated with `#[cfg(...)]`.
 
-use crate::transfer::Limits;
+use cloudsync_base::transfer::Limits;
 use anyhow::{bail, ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -92,7 +92,7 @@ pub struct CurvePreviewPoint {
     pub threads: usize,
 }
 
-/// Compute concurrency curve preview points directly via `crate::transfer::limits`.
+/// Compute concurrency curve preview points directly via `cloudsync_base::transfer::limits`.
 pub fn curve_preview(limits: Limits) -> Vec<CurvePreviewPoint> {
     CURVE_PREVIEW_MIB
         .into_iter()
@@ -255,7 +255,7 @@ pub fn validate_rel_path(raw: &str) -> Result<String> {
     ensure!(parts.len() <= 128, "path depth exceeds limit");
     let normalized = parts.join("/");
     ensure!(
-        crate::model::valid_path(&normalized),
+        cloudsync_base::model::valid_path(&normalized),
         "invalid workspace relative path"
     );
     Ok(normalized)

@@ -414,8 +414,8 @@ fn disabled_processor_value(value:&str)->bool{
 /// Raw configured Local passthrough must have no active or unknown configured
 /// processors. Known harmless compression tuning alone does not turn on a
 /// processor, but rules, credentials and unknown aliases never imply raw.
-fn local_config_requires_processor(config:&crate::remote_store::Config)->bool{
-    use crate::processor_family::ProcessorFamily;
+fn local_config_requires_processor(config:&cloudsync_store::remote_store::Config)->bool{
+    use cloudsync_base::processor_family::ProcessorFamily;
     if config.processor_family!=ProcessorFamily::CloudSync{return true}
     if config.credentials.keys().any(|key|key.starts_with("transform_")){return true}
     config.options.iter().any(|(key,value)|match key.as_str(){
@@ -428,8 +428,8 @@ fn local_config_requires_processor(config:&crate::remote_store::Config)->bool{
 }
 /// The actual fresh owned actor implements only ordinary adaptive codec and
 /// encryption. Pack/split/name or unknown preprocessing are not raw fallback.
-fn require_owned_ordinary_policy(config:&crate::remote_store::Config)->Result<()>{
-    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+fn require_owned_ordinary_policy(config:&cloudsync_store::remote_store::Config)->Result<()>{
+    config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
     ensure!(config.backend=="local","owned mount native scope is currently Windows Local only");
     for (key,value) in &config.options{
         if !key.starts_with("transform_"){continue}
@@ -449,19 +449,19 @@ fn owned_mount_source(args:&MountArgs)->Result<(ResolvedRemote,String)>{
     ensure!(!args.read_only&&args.root.is_none()&&args.config.is_none()&&args.state.is_none(),"owned mount requires explicit --storage and --owned-processor-state, not workspace/cache overrides");
     let storage=args.storage.as_ref().context("owned mount requires explicit --storage <config>")?;
     let state=args.owned_processor_state.as_ref().context("owned processor state missing")?;
-    let mountpoint=mountpoint_string(args)?;let config=crate::remote_store::Config::read(storage)?;
+    let mountpoint=mountpoint_string(args)?;let config=cloudsync_store::remote_store::Config::read(storage)?;
     require_owned_ordinary_policy(&config)?;
     let sub=validate_rel(args.remote_path.as_deref().unwrap_or(""))?;
     let prefix=if sub.is_empty(){"files".to_owned()}else{format!("files/{sub}")};
     #[cfg(windows)]
-    crate::processor_family_gate::StandaloneLocalProcessorOwner::preflight_vfs(&config,&prefix,state,args.enroll_owned_processor)?;
+    cloudsync_engine::processor_family_gate::StandaloneLocalProcessorOwner::preflight_vfs(&config,&prefix,state,args.enroll_owned_processor)?;
     let _=state;
     let remote=if sub.is_empty(){format!("storage:{}",storage.display())}else{format!("storage:{}:{sub}",storage.display())};
     Ok((ResolvedRemote{remote,backend:"direct".into(),caps:options::Caps::remote("local","CloudSync owned Local fresh create",false),source:MountSource::Bridge{config_path:storage.clone(),remote_path:sub,driver:"local".into()}},mountpoint))
 }
 
 fn resolved_from_storage(config_path: &Path, sub: &str, root: Option<&Path>, read_only: bool) -> Result<ResolvedRemote> {
-    let config = crate::remote_store::Config::read(config_path)
+    let config = cloudsync_store::remote_store::Config::read(config_path)
         .with_context(|| format!("read storage configuration {}", config_path.display()))?;
     // Embedded subpaths (`storage:<cfg>:<sub>`, registry `path`) are validated
     // here as well as CLI flags, so ".." can never escape the mount root.

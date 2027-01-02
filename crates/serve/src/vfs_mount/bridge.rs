@@ -8,8 +8,8 @@
 //! and provider waits yield to other operations. A single-session provider
 //! must also yield while awaiting its turn.
 
-use crate::remote_store::OpenStore;
-use crate::remote_store::{Config, Stat, Store};
+use cloudsync_store::remote_store::OpenStore;
+use cloudsync_store::remote_store::{Config, Stat, Store};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -70,11 +70,11 @@ struct BridgeCore {
     prefix: String,
     token: String,
     read_only: bool,
-    transforms: Option<Arc<crate::storage_transforms::WorkspaceTransforms>>,
-    ext_rules: crate::extension_rules::SuffixRules,
+    transforms: Option<Arc<cloudsync_base::storage_transforms::WorkspaceTransforms>>,
+    ext_rules: cloudsync_base::extension_rules::SuffixRules,
     decoded_sizes: std::sync::Mutex<HashMap<(String, u64, Option<String>), u64>>,
     #[cfg(windows)]
-    raw_ingress: Option<Arc<crate::local_ingress_journal::RawJournal>>,
+    raw_ingress: Option<Arc<cloudsync_engine::local_ingress_journal::RawJournal>>,
     #[cfg(windows)]
     owned_writes:Option<Arc<owned_write::OwnedWrites>>,
 }
@@ -147,8 +147,8 @@ impl BridgeCore {
     fn active_stage_full(&self,full:&str)->Result<bool,ApiError>{
         if !full.rsplit('/').next().is_some_and(|n|n.to_ascii_lowercase().starts_with(".cloudsync-local-ingress-")){return Ok(false)}
         let BridgeStore::Concurrent(Store::Local(root))=&self.store else{return Ok(false)};
-        let path=crate::remote_store::local_path(root,full).map_err(ApiError::internal)?;
-        if crate::local_ingress::is_active(&path).map_err(ApiError::internal)?{return Ok(true)}
+        let path=cloudsync_store::remote_store::local_path(root,full).map_err(ApiError::internal)?;
+        if cloudsync_engine::local_ingress::is_active(&path).map_err(ApiError::internal)?{return Ok(true)}
         match self.raw_ingress.as_ref(){Some(j)=>j.owns_exact_pending(full).map_err(ApiError::internal),None=>Ok(false)}
     }
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T, ApiError>) -> Result<T, ApiError> {
@@ -169,13 +169,13 @@ impl BridgeCore {
     /// Transparently resolve an in-root `.strm` symlink (max 8 hops, cycle-safe)
     /// for `stat`, `readdir`, and `read` without allowing escapes outside `prefix`.
     fn resolve_strm(&self, rel: &str) -> Result<String, ApiError> {
-        if !crate::links::is_strm_name(rel) {
+        if !cloudsync_base::links::is_strm_name(rel) {
             return Ok(rel.to_owned());
         }
-        let resolved = crate::links::resolve_strm_chain(rel, |cur| {
+        let resolved = cloudsync_base::links::resolve_strm_chain(rel, |cur| {
             let full=self.full(cur).ok()?;
             let st = self.with_store(|s| s.stat_dir_or_file(&full).map_err(ApiError::internal)).ok()??;
-            if !st.file || st.size == 0 || st.size > crate::links::MAX_STRM_BYTES {
+            if !st.file || st.size == 0 || st.size > cloudsync_base::links::MAX_STRM_BYTES {
                 return None;
             }
             let bytes = self.with_store(|s| s.read(&full, 0, st.size).map_err(ApiError::internal)).ok()?;
@@ -188,12 +188,12 @@ impl BridgeCore {
             return Ok(rel.to_owned());
         }
         let (parent, leaf) = parent_and_name(rel);
-        let mapped = self.ext_rules.stored(&leaf, crate::processor_policy::NameMode::Plain).map_err(ApiError::internal)?;
+        let mapped = self.ext_rules.stored(&leaf, cloudsync_base::processor_policy::NameMode::Plain).map_err(ApiError::internal)?;
         Ok(if parent.is_empty() { mapped.into_owned() } else { format!("{parent}/{}", mapped) })
     }
     fn map_logical_leaf(&self, leaf: &str) -> String {
         self.ext_rules
-            .logical(leaf, crate::processor_policy::NameMode::Plain, None)
+            .logical(leaf, cloudsync_base::processor_policy::NameMode::Plain, None)
             .map(|c| c.to_owned())
             .unwrap_or_else(|_| leaf.to_owned())
     }
@@ -211,13 +211,13 @@ impl BridgeCore {
         }
         // Unconditional `.clsy` / `_csdot_` fallback even when local `extension_rules` is empty.
         let (parent, leaf) = parent_and_name(logical_rel);
-        let base_leaf = if crate::extension_rules::needs_dotfile_compat(&leaf) {
-            format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+        let base_leaf = if cloudsync_base::extension_rules::needs_dotfile_compat(&leaf) {
+            format!("{}{leaf}", cloudsync_base::extension_rules::DOTFILE_COMPAT_PREFIX)
         } else {
             leaf.clone()
         };
         let mut candidates = Vec::with_capacity(2);
-        candidates.push(format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX));
+        candidates.push(format!("{base_leaf}.{}", cloudsync_base::extension_rules::DEFAULT_SUFFIX));
         if base_leaf != leaf {
             candidates.push(base_leaf);
         }
@@ -235,7 +235,7 @@ impl BridgeCore {
     }
     /// Validate one transformed wire stream without raw/decoded temporary files.
     /// The returned proof enables a bounded, exact second decoder pass.
-    fn decode_plan(&self, rel: &str, full: &str, stat: &Stat) -> Result<Option<crate::store_stream_decode::StoreDecodePlan>, ApiError> {
+    fn decode_plan(&self, rel: &str, full: &str, stat: &Stat) -> Result<Option<cloudsync_base::store_stream_decode::StoreDecodePlan>, ApiError> {
         if !stat.file || stat.size == 0 {
             return Ok(None);
         }
@@ -249,10 +249,10 @@ impl BridgeCore {
         if matches!(header_kind, wps365_sdk::transform::SelfDescribingKind::RcloneCrypt)
             && self.transforms.as_ref().is_none_or(|tx| !tx.policy().has_crypt_key())
         {
-            crate::storage_transforms::report_decrypt_error(
+            cloudsync_base::storage_transforms::report_decrypt_error(
                 None,
                 rel,
-                crate::storage_transforms::DecryptFailureKind::MissingKey,
+                cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
                 true,
             );
             return Err(ApiError::internal(anyhow::anyhow!(
@@ -268,9 +268,9 @@ impl BridgeCore {
         if !need_check {
             return Ok(None);
         }
-        let result=crate::store_stream_decode::plan_decode(
+        let result=cloudsync_base::store_stream_decode::plan_decode(
             stat,|p,n|self.wire_read(full,p,n),||self.wire_stat(full),0,0,&mut std::io::sink(),
-            |reader,out|crate::storage_transforms::decode_any_reader_bounded(
+            |reader,out|cloudsync_base::storage_transforms::decode_any_reader_bounded(
                 self.transforms.as_deref(),rel,None,reader,stat.size,out));
         self.decode_result(rel,result).map(Some)
     }
@@ -284,19 +284,19 @@ impl BridgeCore {
     }
     fn decode_result<T>(&self,rel:&str,result:Result<T>)->Result<T,ApiError>{
         result.map_err(|err|{
-            if let Some(kind)=crate::storage_transforms::classify_decrypt_failure(&err){
-                crate::storage_transforms::report_decrypt_error(None,rel,kind,true);
+            if let Some(kind)=cloudsync_base::storage_transforms::classify_decrypt_failure(&err){
+                cloudsync_base::storage_transforms::report_decrypt_error(None,rel,kind,true);
             }
             ApiError::internal(err)
         })
     }
     fn replay_decode<W:std::io::Write>(
-        &self,rel:&str,full:&str,plan:&crate::store_stream_decode::StoreDecodePlan,
+        &self,rel:&str,full:&str,plan:&cloudsync_base::store_stream_decode::StoreDecodePlan,
         offset:u64,len:u64,out:&mut W,
     )->Result<(),ApiError>{
         let result=plan.replay(
             |p,n|self.wire_read(full,p,n),||self.wire_stat(full),offset,len,out,
-            |reader,output|crate::storage_transforms::decode_any_reader_bounded(
+            |reader,output|cloudsync_base::storage_transforms::decode_any_reader_bounded(
                 self.transforms.as_deref(),rel,None,reader,plan.wire_len(),output));
         self.decode_result(rel,result)
     }
@@ -353,7 +353,7 @@ where
     T: Send + 'static,
     F: FnOnce(&BridgeCore) -> Result<T, ApiError> + Send + 'static,
 {
-    match crate::transfer::dispatch::spawn(move || f(&core)).await {
+    match cloudsync_base::transfer::dispatch::spawn(move || f(&core)).await {
         Ok(result) => result,
         Err(e) => Err(ApiError::internal(anyhow!("storage task failed: {e}"))),
     }
@@ -487,7 +487,7 @@ async fn list_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
             let display_name = if stat.file { core.map_logical_leaf(&raw_name) } else { raw_name.clone() };
             let child_raw_rel = if rel.is_empty() { raw_name } else { format!("{rel}/{raw_name}") };
             let child_rel = if rel.is_empty() { display_name } else { format!("{rel}/{display_name}") };
-            let mut effective_stat = if stat.file && crate::links::is_strm_name(&child_raw_rel) {
+            let mut effective_stat = if stat.file && cloudsync_base::links::is_strm_name(&child_raw_rel) {
                 let target_rel = core.resolve_strm(&child_raw_rel).unwrap_or_else(|_| child_raw_rel.clone());
                 if target_rel != child_raw_rel {
                     core.resolve_stored_full_for_read(&target_rel).ok().and_then(|(_, tf)| {
@@ -601,7 +601,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
         }
         let (tx,rx)=tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(2);
         let stream_core=core.clone();
-        crate::transfer::dispatch::spawn(move||{
+        cloudsync_base::transfer::dispatch::spawn(move||{
             let mut out=std::io::BufWriter::with_capacity(1024*1024,ChannelWriter{tx:tx.clone(),pending:None});
             let result=stream_core.replay_decode(&effective,&full,&plan,offset,len,&mut out);
             let completion=match result{
@@ -644,7 +644,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
     // instead of buffering the entire requested range in RAM.
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(2);
     let stream_core = core.clone();
-    crate::transfer::dispatch::spawn(move || {
+    cloudsync_base::transfer::dispatch::spawn(move || {
         let mut done: u64 = 0;
         while done < len {
             let part_len = (len - done).min(COPY_CHUNK);
@@ -725,7 +725,7 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
                 let Store::Local(root)=store else{return Ok(None)};
                 for p in [&existing,&full]{if store.stat_dir_or_file(p).map_err(ApiError::internal)?.is_some(){return Err(ApiError::new(StatusCode::CONFLICT,"local create target already exists"));}}
                 if let Some((parent,_))=full.rsplit_once('/'){store.mkdir(parent).map_err(ApiError::internal)?;}
-                let journal=core.raw_ingress.clone().ok_or_else(||ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified durable Local create unavailable"))?;let stage=crate::local_ingress::LocalIngress::begin(root,&full,journal).map_err(ApiError::internal)?;Ok(Some((full,stage)))
+                let journal=core.raw_ingress.clone().ok_or_else(||ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"qualified durable Local create unavailable"))?;let stage=cloudsync_engine::local_ingress::LocalIngress::begin(root,&full,journal).map_err(ApiError::internal)?;Ok(Some((full,stage)))
             })
         }}).await?;
         if let Some((full,mut stage))=stage{
@@ -905,8 +905,8 @@ async fn rename_handler(State(core): State<AppState>, headers: HeaderMap, Json(r
             .ok_or_else(||ApiError::new(StatusCode::NOT_FOUND,"rename source not found"))?;
         #[cfg(windows)]
         if !source.file{if let BridgeStore::Concurrent(Store::Local(root))=&core.store{
-            let path=crate::remote_store::local_path(root,&old_full).map_err(ApiError::internal)?;
-            if crate::local_ingress::has_active_descendant(&path).map_err(ApiError::internal)?{return Err(ApiError::new(StatusCode::CONFLICT,"directory contains active local ingress stage"));}
+            let path=cloudsync_store::remote_store::local_path(root,&old_full).map_err(ApiError::internal)?;
+            if cloudsync_engine::local_ingress::has_active_descendant(&path).map_err(ApiError::internal)?{return Err(ApiError::new(StatusCode::CONFLICT,"directory contains active local ingress stage"));}
         }}
         let new_full=if source.file{core.full(&core.map_stored_rel(&new_rel)?)?}else{core.full(&new_rel)?};
         if new_full==old_full{return Err(ApiError::new(StatusCode::CONFLICT,"logical rename maps to the same physical path"));}
@@ -965,8 +965,8 @@ pub fn start(config_path: &Path, remote_path: &str, driver: &str, read_only: boo
 }
 pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &str, read_only: bool, state:&Path) -> Result<BridgeHandle> {
     let mut config = Config::read_or_recover(config_path, None).context("read storage configuration for bridge")?;
-    let _ = crate::sync_autorepair::auto_repair_storage_config(config_path, None, &mut config);
-    let store = crate::sync_autorepair::open_with_repair_retry(
+    let _ = cloudsync_base::sync_autorepair::auto_repair_storage_config(config_path, None, &mut config);
+    let store = cloudsync_base::sync_autorepair::open_with_repair_retry(
         &config.backend,
         None,
         2,
@@ -975,9 +975,9 @@ pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &
         |kind, _err, _attempt| {
             matches!(
                 kind,
-                crate::sync_autorepair::ErrorKind::NetworkOrTransport
-                    | crate::sync_autorepair::ErrorKind::RateLimitOrService
-                    | crate::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                cloudsync_base::sync_autorepair::ErrorKind::NetworkOrTransport
+                    | cloudsync_base::sync_autorepair::ErrorKind::RateLimitOrService
+                    | cloudsync_base::sync_autorepair::ErrorKind::TransientLocalLockOrRace
             )
         },
     ).context("open storage backend for bridge")?;
@@ -996,7 +996,7 @@ pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &
     start_core(config_path,config,store,prefix,read_only,state,None,None)
 }
 #[cfg(windows)]
-type OwnedProcessor=Arc<crate::processor_family_gate::StandaloneLocalProcessorOwner>;
+type OwnedProcessor=Arc<cloudsync_engine::processor_family_gate::StandaloneLocalProcessorOwner>;
 #[cfg(not(windows))]
 struct OwnedProcessor;
 #[cfg(windows)]
@@ -1010,14 +1010,14 @@ pub(crate) fn start_owned_local(config_path:&Path,remote_path:&str,read_only:boo
     // new ownership metadata. No config recovery or automatic repair.
     let policy=load_bridge_policy(config_path,&config)?;
     let owner=Arc::new(if enroll{
-        crate::processor_family_gate::StandaloneLocalProcessorOwner::enroll_vfs(&config,&prefix,state)?
-    }else{crate::processor_family_gate::StandaloneLocalProcessorOwner::open_vfs(&config,&prefix,state)?});
+        cloudsync_engine::processor_family_gate::StandaloneLocalProcessorOwner::enroll_vfs(&config,&prefix,state)?
+    }else{cloudsync_engine::processor_family_gate::StandaloneLocalProcessorOwner::open_vfs(&config,&prefix,state)?});
     let store=Store::Local(owner.root().to_owned());let state=owner.state().to_owned();
     start_core(config_path,config,store,prefix,false,&state,Some(owner),Some(policy))
 }
-type BridgePolicy=(Option<Arc<crate::storage_transforms::WorkspaceTransforms>>,crate::extension_rules::SuffixRules);
+type BridgePolicy=(Option<Arc<cloudsync_base::storage_transforms::WorkspaceTransforms>>,cloudsync_base::extension_rules::SuffixRules);
 fn load_bridge_policy(config_path:&Path,config:&Config)->Result<BridgePolicy>{
-    let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+    let transforms = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(
         Some(config_path),
         &config.backend,
         &config.options,
@@ -1026,8 +1026,8 @@ fn load_bridge_policy(config_path:&Path,config:&Config)->Result<BridgePolicy>{
         .context("load transparent preprocessor policy for mount bridge")?
         .map(Arc::new);
     let ext_rules = match config.options.get("extension_rules").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        Some(raw) => crate::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for mount bridge")?,
-        None => crate::extension_rules::worker().clone(),
+        Some(raw) => cloudsync_base::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for mount bridge")?,
+        None => cloudsync_base::extension_rules::worker().clone(),
     };
     Ok((transforms,ext_rules))
 }
@@ -1040,8 +1040,8 @@ fn start_core(config_path:&Path,config:Config,store:Store,prefix:String,read_onl
     #[cfg(windows)]
     let raw_ingress=if let Some(owner)=owned_writes.as_ref(){Some(owner.journal())}else{match &store{
         Store::Local(root) if !read_only=>{
-            let scope=crate::model::digest(&serde_json::to_vec(&(config.destination_fingerprint()?,&prefix,"vfs"))?);
-            match crate::local_ingress_journal::RawJournal::open(state,root,&prefix,&scope){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}}
+            let scope=cloudsync_base::model::digest(&serde_json::to_vec(&(config.destination_fingerprint()?,&prefix,"vfs"))?);
+            match cloudsync_engine::local_ingress_journal::RawJournal::open(state,root,&prefix,&scope){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}}
         },_=>None,
     }};
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
@@ -1085,7 +1085,7 @@ fn start_core(config_path:&Path,config:Config,store:Store,prefix:String,read_onl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_store::Store;
+    use cloudsync_store::remote_store::Store;
 
     #[test]
     fn mtime_parsing_covers_nanos_and_rfc3339() {
@@ -1109,9 +1109,9 @@ mod tests {
         let mut f=std::fs::File::create(&src).unwrap();let mut bytes=vec![0;1024*1024];let mut seed=0x51ab_37d9u32;
         for _ in 0..64 {for b in &mut bytes{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;*b=seed as u8;}f.write_all(&bytes).unwrap();}
         f.sync_all().unwrap();drop(f);
-        let before=crate::model::file_key(&src,&std::fs::metadata(&src).unwrap());
+        let before=cloudsync_base::model::file_key(&src,&std::fs::metadata(&src).unwrap());
         std::fs::write(&target,b"old target").unwrap();rename_store(&store,"big.bin","target.bin").unwrap();
-        assert_eq!(crate::model::file_key(&target,&std::fs::metadata(&target).unwrap()),before);
+        assert_eq!(cloudsync_base::model::file_key(&target,&std::fs::metadata(&target).unwrap()),before);
         assert_eq!(std::fs::metadata(&target).unwrap().len(),64*1024*1024);assert!(!src.exists());
         assert!(rename_store(&store,"missing.bin","target.bin").is_err());
         assert_eq!(std::fs::metadata(&target).unwrap().len(),64*1024*1024);
@@ -1145,10 +1145,10 @@ mod tests {
             opts.insert("transform_encrypt".into(),"true".into());
             opts.insert("transform_crypt_password".into(),"owned-http-fixture-passphrase-12345".into());
         }
-        let transforms=crate::storage_transforms::WorkspaceTransforms::from_config(&opts,&Default::default())?.map(Arc::new);
-        let journal=crate::local_ingress_journal::RawJournal::open(state,root,"",&blake3::hash(b"real-owned-vfs-transform-fixture").to_hex().to_string())?;
+        let transforms=cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&opts,&Default::default())?.map(Arc::new);
+        let journal=cloudsync_engine::local_ingress_journal::RawJournal::open(state,root,"",&blake3::hash(b"real-owned-vfs-transform-fixture").to_hex().to_string())?;
         Ok(Arc::new(BridgeCore{store:BridgeStore::new(Store::Local(root.to_owned())),prefix:String::new(),
-            token:"own-test".into(),read_only:false,transforms,ext_rules:crate::extension_rules::SuffixRules::parse("")?,
+            token:"own-test".into(),read_only:false,transforms,ext_rules:cloudsync_base::extension_rules::SuffixRules::parse("")?,
             decoded_sizes:std::sync::Mutex::new(HashMap::new()),raw_ingress:Some(journal),owned_writes:None}))
     }
     #[cfg(windows)]
@@ -1179,10 +1179,10 @@ mod tests {
         let go=std::env::var_os("CLOUDSYNC_OWNED_VFS_GO_TEST_EXE").context("pin the exact Go test executable")?;
         let go=std::path::PathBuf::from(go).canonicalize()?;
         let dir=tempfile::tempdir()?;let base=dir.path().canonicalize()?;let root=base.join("storage");
-        crate::managed_local_security::create_private(&root)?;
-        crate::managed_local_security::create_private(&root.join("files"))?;
+        cloudsync_base::managed_local_security::create_private(&root)?;
+        cloudsync_base::managed_local_security::create_private(&root.join("files"))?;
         let state=base.join("owned-state");let config_path=base.join("config.json");
-        let config=Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
+        let config=Config{backend:"local".into(),processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into()),("transform_encrypt".into(),"true".into()),("transform_crypt_password".into(),"owned-loopback-fixture-password".into())]),credentials:Default::default()};
         std::fs::write(&config_path,serde_json::to_vec(&config)?)?;
         let bridge=start_owned_local(&config_path,"",false,&state,true)?;
@@ -1207,16 +1207,16 @@ mod tests {
             FROM local_ingress_intent a JOIN local_ingress_intent b ON a.successor=b.op
             WHERE a.retained_mount_source=1 AND a.mount_logical='payload.bin' AND b.target=a.target",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?)))?;
         let(version,recipe):(i64,String)=db.query_row("SELECT mount_recipe_version,mount_recipe FROM local_ingress_intent WHERE retained_mount_source=1 AND mount_logical='payload.bin'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        let actual_tx=crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?.context("owned fixture recipe policy")?;
-        assert_eq!(version,2);assert_eq!(recipe,crate::storage_transforms::WorkspaceTransforms::mounted_source_recipe_v2(Some(&actual_tx),"payload.bin",&rows.0)?);
+        let actual_tx=cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?.context("owned fixture recipe policy")?;
+        assert_eq!(version,2);assert_eq!(recipe,cloudsync_base::storage_transforms::WorkspaceTransforms::mounted_source_recipe_v2(Some(&actual_tx),"payload.bin",&rows.0)?);
         assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,2);
         assert_eq!((rows.3,rows.4.as_str(),rows.5,rows.10),(n,expected.as_str(),5,4));
         assert_ne!(rows.2,rows.7);assert!(!root.join(&rows.1).exists()&&!root.join(&rows.6).exists());
         assert_eq!(std::fs::read_dir(root.join("files"))?.count(),1);
-        let file=std::fs::File::open(crate::remote_store::local_path(&root,&rows.0)?)?;
-        assert_eq!(crate::remote_store::direct_local_file_id(&file)?,rows.7);
+        let file=std::fs::File::open(cloudsync_store::remote_store::local_path(&root,&rows.0)?)?;
+        assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&file)?,rows.7);
         assert_eq!(file.metadata()?.len(),rows.8);assert!(rows.8<n);
-        assert_eq!(crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),rows.8)?.digest,rows.9);
+        assert_eq!(cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),rows.8)?.digest,rows.9);
         struct Digest(blake3::Hasher);
         impl std::io::Write for Digest{
             fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.update(b);Ok(b.len())}
@@ -1224,7 +1224,7 @@ mod tests {
         }
         let (transforms,_)=load_bridge_policy(&config_path,&config)?;
         let mut decoded=Digest(blake3::Hasher::new());
-        let (len,codec)=crate::storage_transforms::decode_any_reader_with_logical_limit(transforms.as_deref(),"payload.bin",None,
+        let (len,codec)=cloudsync_base::storage_transforms::decode_any_reader_with_logical_limit(transforms.as_deref(),"payload.bin",None,
             cloudsync_transfer_io::file::input(&file)?,rows.8,&mut decoded,Some(n))?;
         assert_eq!(codec,"zstd+crypt");assert_eq!(len,n);assert_eq!(decoded.0.finalize().to_hex().as_str(),expected);
         Ok(())
@@ -1255,8 +1255,8 @@ mod tests {
         assert!(!root.join(&rows.0).exists()&&!root.join(&rows.5).exists());
         assert_eq!(std::fs::read_dir(&root)?.count(),1);
         let file=std::fs::File::open(root.join("payload.bin"))?;
-        assert_eq!(crate::remote_store::direct_local_file_id(&file)?,rows.6);
-        let stored=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),rows.7)?;
+        assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&file)?,rows.6);
+        let stored=cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),rows.7)?;
         assert_eq!(stored.digest,rows.8);assert_eq!(file.metadata()?.len(),rows.7);
         assert!(rows.7<n);assert_ne!(rows.8,expected);
         struct Digest(std::io::Sink,blake3::Hasher);
@@ -1265,7 +1265,7 @@ mod tests {
             fn flush(&mut self)->std::io::Result<()>{Ok(())}
         }
         let mut output=Digest(std::io::sink(),blake3::Hasher::new());
-        let (decoded,codec)=crate::storage_transforms::decode_any_reader_with_logical_limit(
+        let (decoded,codec)=cloudsync_base::storage_transforms::decode_any_reader_with_logical_limit(
             core.transforms.as_deref(),"payload.bin",None,cloudsync_transfer_io::file::input(&file)?,rows.7,&mut output,Some(n))?;
         assert_eq!(codec,"zstd+crypt");assert_eq!(decoded,n);assert_eq!(output.1.finalize().to_hex().as_str(),expected);
         // Transformed overwrite is still unqualified; a foreign target must
@@ -1299,8 +1299,8 @@ mod tests {
         assert_eq!((len,b3.as_str(),phase,successor),(n,expected.as_str(),4,None));
         assert!(!root.join(stage).exists());assert_eq!(std::fs::read_dir(&root)?.count(),1);
         let file=std::fs::File::open(root.join("raw.bin"))?;
-        assert_eq!(crate::remote_store::direct_local_file_id(&file)?,native);
-        assert_eq!(crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),n)?.digest,expected);
+        assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&file)?,native);
+        assert_eq!(cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),n)?.digest,expected);
         Ok(())
     }
 
@@ -1313,10 +1313,10 @@ mod tests {
             ("transform_crypt_password".into(), "bridge-test-passphrase-1234".into()),
             ("extension_rules".into(), "exe".into()),
         ]);
-        let tx = crate::storage_transforms::WorkspaceTransforms::from_config(&opts, &Default::default())
+        let tx = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&opts, &Default::default())
             .unwrap()
             .map(Arc::new);
-        let ext_rules = crate::extension_rules::SuffixRules::parse("exe").unwrap();
+        let ext_rules = cloudsync_base::extension_rules::SuffixRules::parse("exe").unwrap();
         let core = BridgeCore {
             store: BridgeStore::new(store),
             prefix: String::new(),

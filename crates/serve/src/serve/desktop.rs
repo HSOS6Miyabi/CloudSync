@@ -3,7 +3,7 @@
 //! WPS `3`, Google Drive `5`, OneDrive `6`) and discovers associated state dir,
 //! processor policy files, and optional DPAPI crypt credentials.
 use super::*;
-use crate::direct_s3_processor_route::{DirectS3RouteConfig, DIRECT_S3_ROUTE_CONFIG_FILE};
+use cloudsync_engine::direct_s3_route_config::{DirectS3RouteConfig, DIRECT_S3_ROUTE_CONFIG_FILE};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*, System::Registry::*};
@@ -135,7 +135,7 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
             .map(|r| r.join(".cloudsync-work").join("index"))
     });
     let mut cfg = Config::read_or_recover(Path::new(&storage_path), state_dir.as_deref())?;
-    let _ = crate::sync_autorepair::auto_repair_storage_config(
+    let _ = cloudsync_base::sync_autorepair::auto_repair_storage_config(
         Path::new(&storage_path),
         state_dir.as_deref(),
         &mut cfg,
@@ -148,7 +148,7 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
 
     if let Some(ref sd) = state_dir {
         let route_policy = sd.join(DIRECT_S3_ROUTE_CONFIG_FILE);
-        if crate::workspace_policy_state::load_verified_explorer_processor_policy(sd)?.is_none()
+        if cloudsync_engine::workspace_policy_state::load_verified_explorer_processor_policy(sd)?.is_none()
             && DirectS3RouteConfig::load_enabled(sd)?.is_some() {
             preprocess.policy_path = Some(route_policy);
         }
@@ -167,7 +167,7 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
             "transform_crypt_password" | "transform_crypt_salt" | "transform_crypt_password2"
         ) || name.starts_with("CLOUDSYNC_UI_STORAGE_C5A1D0A1");
         let plain = if is_transform_key {
-            match crate::storage_transforms::resolve_storage_secret(
+            match cloudsync_base::storage_transforms::resolve_storage_secret(
                 Some(Path::new(&storage_path)),
                 &cfg.backend,
                 &cfg.credentials,

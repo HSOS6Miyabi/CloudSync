@@ -318,7 +318,7 @@ impl ShareStore {
             if let Some(sf) = parsed {
                 sf
             } else {
-                crate::db_recovery::quarantine_file(state_dir, &file, false)
+                cloudsync_base::db_recovery::quarantine_file(state_dir, &file, false)
                     .context("back up the unreadable share list; original kept")?;
                 let restored = std::fs::File::open(&bak).ok().and_then(|f| {
                     use std::io::Read;
@@ -328,10 +328,10 @@ impl ShareStore {
                 });
                 if let Some(sf) = restored {
                     std::fs::copy(&bak, &file).context("restore the share list")?;
-                    crate::sync_protocol::emit_auto_repair("serve-shares", "restored-backup", true, "shares.json");
+                    cloudsync_base::sync_protocol::emit_auto_repair("serve-shares", "restored-backup", true, "shares.json");
                     sf
                 } else {
-                    crate::sync_protocol::emit_auto_repair("serve-shares", "quarantined-corrupt-reset", true, "shares.json");
+                    cloudsync_base::sync_protocol::emit_auto_repair("serve-shares", "quarantined-corrupt-reset", true, "shares.json");
                     ShareFile::default()
                 }
             }

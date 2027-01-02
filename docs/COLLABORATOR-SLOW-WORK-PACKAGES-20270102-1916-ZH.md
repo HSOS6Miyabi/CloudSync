@@ -23,7 +23,7 @@
 
 ## A. OUT-21 — Serve/S3 单程转换上传与公共 multipart 权威（P0）
 
-**真实问题**：`src/serve/stream.rs` 的 non-raw 上传会把完整网络逻辑体写到 NamedTempFile；`src/serve/preprocess.rs` 的 compress+crypt 路径又可能完整写 comp_spool、完整写 encrypted tmp，随后 Store.publish 产生额外目的暂存。Local crypt-only、adaptive、strict opt-in 是 Dot 正在验收的独立片，不代表此远端路径已解决。对完整重读源不能再复制用户源，对一次性网络流不能在不改变压缩策略的情况下保证全局 5% 回退又没有全量 replay；严格 P0 选择明确的单趟有界策略/能力不足 HOLD，不能用假成功或隐蔽 spool 解决。
+**真实问题**：`crates/serve/src/serve/stream.rs` 的 non-raw 上传会把完整网络逻辑体写到 NamedTempFile；`crates/serve/src/serve/preprocess.rs` 的 compress+crypt 路径又可能完整写 comp_spool、完整写 encrypted tmp，随后 Store.publish 产生额外目的暂存。Local crypt-only、adaptive、strict opt-in 是 Dot 正在验收的独立片，不代表此远端路径已解决。对完整重读源不能再复制用户源，对一次性网络流不能在不改变压缩策略的情况下保证全局 5% 回退又没有全量 replay；严格 P0 选择明确的单趟有界策略/能力不足 HOLD，不能用假成功或隐蔽 spool 解决。
 
 **具体交付：**
 1. 公共中间层在 state.db 设计 metadata-only MPU authority/recovery（独立模块使用 module schema version）：Reserve exact workspace/owner/recipe/target、绑定实际 upload ID、每段长度和 ETag + 单流 BLAKE3、完整 wire size/digest seal、Arm、独立实际 conditional commit/读回、正回执/无副作用/UNKNOWN、terminal/GC。未知 complete 不能盲 abort/retry 或用旧 pending 猜测，更不能自动删除外部对象。经证明确认未发送或实际 412 才可精确清理此 upload ID。

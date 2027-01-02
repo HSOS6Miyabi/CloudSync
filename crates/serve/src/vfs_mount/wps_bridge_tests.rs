@@ -364,7 +364,7 @@ fn test_config(scope: &str, folders: &str) -> Config {
     if !folders.is_empty() {
         options.insert("folders".into(), folders.into());
     }
-    Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() }
+    Config { processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() }
 }
 
 fn make_core(fake: &Arc<FakeWps>, scope: &str, folders: &str, remote_path: &str, read_only: bool) -> Result<WpsBridgeCore> {

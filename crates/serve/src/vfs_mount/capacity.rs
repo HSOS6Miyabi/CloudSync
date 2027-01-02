@@ -16,7 +16,7 @@
 //!   total from free+used). Workspace size is reported separately when --root
 //!   is supplied.
 
-use crate::remote_store::{Config, S3UsageOutcome};
+use cloudsync_store::remote_store::{Config, S3UsageOutcome};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -97,10 +97,10 @@ pub fn report_with_state(root: Option<&Path>, storage: Option<&Path>, state: Opt
 
 
 pub fn report_server(server_url: &str, token: Option<&str>, root: Option<&Path>) -> UsageReport {
-    report_server_with_security(server_url,token,root,crate::storage_config::ConnectionSecurity::default())
+    report_server_with_security(server_url,token,root,cloudsync_base::storage_config::ConnectionSecurity::default())
 }
 
-pub fn report_server_with_security(server_url: &str, token: Option<&str>, root: Option<&Path>, security:crate::storage_config::ConnectionSecurity) -> UsageReport {
+pub fn report_server_with_security(server_url: &str, token: Option<&str>, root: Option<&Path>, security:cloudsync_base::storage_config::ConnectionSecurity) -> UsageReport {
     use std::io::Read;
     let mut r = UsageReport::base("cloudsync-server");
     r.workspace_bytes = root.and_then(dir_size);
@@ -129,7 +129,7 @@ pub fn report_server_with_security(server_url: &str, token: Option<&str>, root: 
         r.detail = r.error.clone().unwrap_or_default();
         return r;
     };
-    crate::remote_store::initialize_tls();
+    cloudsync_store::remote_store::initialize_tls();
     use cloudsync_transfer_io::http_security::{reqwest12_builder,send_read12};
     let mut builder = reqwest12_builder(security)
         .connect_timeout(Duration::from_secs(5))
@@ -277,8 +277,8 @@ fn parse_restic_s3_uri(raw: &str) -> Result<Config> {
         credentials.insert("secret_access_key".into(), "AWS_SECRET_ACCESS_KEY".into());
     }
     Ok(Config {
-        processor_family:crate::processor_family::ProcessorFamily::Restic,
-        restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,
+        processor_family:cloudsync_base::processor_family::ProcessorFamily::Restic,
+        restic_native_compression:None,restic_repository_format:Some(cloudsync_base::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,
         backend: "s3".into(),
         options,
         credentials,
@@ -335,7 +335,7 @@ pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) ->
         let mut options = BTreeMap::new();
         options.insert("endpoint".into(), endpoint);
         let config = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "webdav".into(),
             options,
@@ -459,7 +459,7 @@ fn report_storage_config_with_path(config: &Config, config_path: Option<&Path>, 
             }
             r
         }
-        "s3" => match crate::remote_store::s3_used_bytes(config) {
+        "s3" => match cloudsync_store::remote_store::s3_used_bytes(config) {
             Ok(S3UsageOutcome::Complete { used_bytes }) => {
                 r.state = "ok".into();
                 r.source = "workspace-usage".into();
@@ -498,7 +498,7 @@ fn report_storage_config_with_path(config: &Config, config_path: Option<&Path>, 
             }
         },
         "wps" => report_wps(config, config_path, state, r),
-        "onedrive" => match crate::onedrive::storage_usage(config) {
+        "onedrive" => match cloudsync_drives::onedrive::storage_usage(config) {
             Ok(q) => apply_cloud_quota(
                 r,
                 q.total_bytes,
@@ -515,7 +515,7 @@ fn report_storage_config_with_path(config: &Config, config_path: Option<&Path>, 
                 r
             }
         },
-        "google-drive" => match crate::google_drive::storage_usage(config) {
+        "google-drive" => match cloudsync_drives::google_drive::storage_usage(config) {
             Ok(q) => apply_cloud_quota(
                 r,
                 q.total_bytes,
@@ -534,7 +534,7 @@ fn report_storage_config_with_path(config: &Config, config_path: Option<&Path>, 
         },
         "sftp" | "webdav" => {
             let sftp=backend=="sftp";
-            let response=if sftp {crate::remote_store::sftp_capacity(config)} else {crate::remote_store::webdav_capacity(config)};
+            let response=if sftp {cloudsync_store::remote_store::sftp_capacity(config)} else {cloudsync_store::remote_store::webdav_capacity(config)};
             match response {
                 Ok(Some((total,available))) if sftp && available<=total && total>0=>{
                     r.state="ok".into();r.source="sftp-volume".into();
@@ -550,7 +550,7 @@ fn report_storage_config_with_path(config: &Config, config_path: Option<&Path>, 
                 Ok(Some(_))=>{r.state="unknown".into();r.detail="quota-invalid".into();}
                 Err(e)=>{
                     r.state="unknown".into();
-                    r.detail=if e.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){"quota-identity".into()}
+                    r.detail=if e.downcast_ref::<cloudsync_store::remote_store::SftpHostIdentityError>().is_some(){"quota-identity".into()}
                     else {match e.to_string().as_str(){
                         code @ ("quota-config-invalid"|"quota-timeout"|"quota-invalid"|"quota-access-denied")=>code.to_string(),
                         _=>"quota-connection-failed".into()
@@ -702,7 +702,7 @@ fn wps_quota_client(
     config_path: Option<&Path>,
     state_dir: Option<&Path>,
 ) -> std::result::Result<wps365_sdk::WpsClient, &'static str> {
-    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync).map_err(|_|"quota-config-invalid")?;
+    config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync).map_err(|_|"quota-config-invalid")?;
     // Account metadata never opens file contents. Keep this client private to
     // quota queries so a missing content key cannot block login or bypass
     // the transform policy on a real transfer.
@@ -714,7 +714,7 @@ fn wps_quota_client(
         &account,
         state_dir,
         |key, env_name| {
-            let value = crate::storage_transforms::resolve_storage_secret(
+            let value = cloudsync_base::storage_transforms::resolve_storage_secret(
                 config_path,
                 &config.backend,
                 &config.credentials,
@@ -1006,7 +1006,7 @@ mod tests {
 
     #[test]
     fn server_capacity_uses_current_hop_security_for_actual_read(){
-        use crate::storage_config::ConnectionSecurity;
+        use cloudsync_base::storage_config::ConnectionSecurity;
         use axum::{body::Body,extract::Request,http::{header,Response,StatusCode},Router};
         use std::sync::{Arc,Mutex};
         let seen=Arc::new(Mutex::new(Vec::new()));
@@ -1105,7 +1105,7 @@ mod tests {
         });
 
         let mut cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "s3".into(),
             options: BTreeMap::from([
@@ -1117,14 +1117,14 @@ mod tests {
             credentials: BTreeMap::new(),
         };
 
-        let trunc = crate::remote_store::s3_used_bytes_bounded(&cfg, 2, Duration::from_secs(5)).unwrap();
+        let trunc = cloudsync_store::remote_store::s3_used_bytes_bounded(&cfg, 2, Duration::from_secs(5)).unwrap();
         assert_eq!(trunc, S3UsageOutcome::Truncated);
 
-        let complete = crate::remote_store::s3_used_bytes_bounded(&cfg, 10, Duration::from_secs(5)).unwrap();
+        let complete = cloudsync_store::remote_store::s3_used_bytes_bounded(&cfg, 10, Duration::from_secs(5)).unwrap();
         assert_eq!(complete, S3UsageOutcome::Complete { used_bytes: 600 });
 
         cfg.options.insert("root".into(), "slow".into());
-        let timed_out = crate::remote_store::s3_used_bytes_bounded(&cfg, 10, Duration::from_millis(250)).unwrap();
+        let timed_out = cloudsync_store::remote_store::s3_used_bytes_bounded(&cfg, 10, Duration::from_millis(250)).unwrap();
         assert_eq!(timed_out, S3UsageOutcome::Timeout);
 
         handle.abort();
@@ -1242,7 +1242,7 @@ mod tests {
     #[test]
     fn report_storage_config_handles_onedrive_and_google_drive_errors_without_leaking_secrets() {
         let od_cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
@@ -1265,7 +1265,7 @@ mod tests {
         ));
 
         let gd_cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "google-drive".into(),
             options: BTreeMap::new(),

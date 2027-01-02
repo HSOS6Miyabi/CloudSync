@@ -68,7 +68,7 @@ class Scope(unittest.TestCase):
         self.assertEqual(scope["library"] + scope["library_arm64"], [])
 
     def test_components(self):
-        for name in ("mount-helper/vfs.go", "src/vfs_mount/owned_write.rs", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
+        for name in ("mount-helper/vfs.go", "crates/serve/src/vfs_mount/owned_write.rs", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
             self.assertTrue(pick(name)["components"], name)
         self.assertFalse(pick("sdk/rust/src/client.rs")["components"])
 

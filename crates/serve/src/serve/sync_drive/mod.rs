@@ -976,7 +976,7 @@ impl SyncDriveHandle {
     }
 
     /// Optimistic partial update of workspace settings with curve preview
-    /// computed directly via `crate::transfer::limits::Limits::threads_for`.
+    /// computed directly via `cloudsync_base::transfer::limits::Limits::threads_for`.
     pub fn patch_settings(
         &self,
         patch: SettingsPatchRequest,

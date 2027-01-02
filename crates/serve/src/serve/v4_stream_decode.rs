@@ -1,8 +1,8 @@
 //! Serve V4 adapter around the bounded verified group reader.
 // A sealed manifest supplies true expected member/group/logical BLAKE3.
-use crate::large_file_streaming_chunk::{LargeChunkManifestV4,LargeChunkManifestCodecV4,LargeScaleLimits,WireGroupDescriptorV4,PhysicalMemberRole,WireSplitOutcome};
-use crate::remote_store::{Store,Stat};
-use crate::store_stream_decode::verified_group::{MemberPin,VerifiedGroupReader,verified_logical_range};
+use cloudsync_formats::large_file_streaming_chunk::{LargeChunkManifestV4,LargeChunkManifestCodecV4,LargeScaleLimits,WireGroupDescriptorV4,PhysicalMemberRole,WireSplitOutcome};
+use cloudsync_store::remote_store::{Store,Stat};
+use cloudsync_base::store_stream_decode::verified_group::{MemberPin,VerifiedGroupReader,verified_logical_range};
 use anyhow::{ensure,Context,Result};
 use std::{collections::HashSet,io::{self,Read}};
 use wps365_sdk::transform::{self,CompressModeV2,RcloneCrypt,RcloneObjectMetadata,DecodeStageLimits,ExpectedLogical,RCLONE_COMPRESS_MODE_UNCOMPRESSED,RCLONE_COMPRESS_MODE_GZIP,RCLONE_COMPRESS_MODE_ZSTD};

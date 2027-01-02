@@ -158,7 +158,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
         if ($path -eq 'src/key_backup.rs') {
             $code = $keyKernel.Replace($code,$blank,1)
         }
-        if ($path -eq 'src/serve/share.rs' -and
+        if ($path -eq 'crates/serve/src/serve/share.rs' -and
             $code -cmatch '\bstatic PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new\(1\);') {
             $code = $shareKernel.Replace($code,$blank,1)
         }

@@ -1,6 +1,6 @@
 use super::backend::*;
 use super::stream::{DestinationChanged, Pipe, Publication};
-use crate::remote_store::Stat;
+use cloudsync_store::remote_store::Stat;
 use futures_util::StreamExt;
 use s3s::{
     dto::*, S3Error as Error, S3ErrorCode::*, S3Request as Req, S3Response as Res, S3Result as R,

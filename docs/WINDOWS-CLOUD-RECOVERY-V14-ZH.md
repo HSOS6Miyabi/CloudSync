@@ -158,7 +158,7 @@ Windows 同一活动 TransferKey 的并行 FETCH_DATA 请求共享随请求生�
 
 ## 2026-12-31 epoch-r6 分组构建与真实运行回执
 
-Rust 优化测试配置分组编译（对应 native/cloud.cpp SHA-256 831C265C5C20AB41F9998D82237801B862D6B853E967584E7D00097C47A8FD06）返回 0，耗时 472 秒（7m52s），WPS、Native、Restic 三组指定真实运行用例均通过并确认专用 TEMP 残留 0。构建前后核对 15 个输入，其中外部并行修改造成 src/vfs_mount/wps_bridge.rs 一处漂移，其他相关 native/WPS 输入一致。以下结论限定该组指定测试及精确构建产物，不代表所有测试或全部仓库树在构建期间均未变动。
+Rust 优化测试配置分组编译（对应 native/cloud.cpp SHA-256 831C265C5C20AB41F9998D82237801B862D6B853E967584E7D00097C47A8FD06）返回 0，耗时 472 秒（7m52s），WPS、Native、Restic 三组指定真实运行用例均通过并确认专用 TEMP 残留 0。构建前后核对 15 个输入，其中外部并行修改造成 crates/serve/src/vfs_mount/wps_bridge.rs 一处漂移，其他相关 native/WPS 输入一致。以下结论限定该组指定测试及精确构建产物，不代表所有测试或全部仓库树在构建期间均未变动。
 
 | 实机测试 | 具体通过范围 | 回执 SHA-256 |
 | --- | --- | --- |
@@ -307,8 +307,8 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 1. **OneDrive**（`crates/drives/src/onedrive/sync.rs`、`src/main.rs`）：新增公开方法 `load_transforms_from_storage` 并修复 `main.rs` 调用 `pub(crate)` 导致的编译错误与静默吞错。
 2. **Google Drive**（`crates/drives/src/google_drive/mod.rs`、`crates/drives/src/google_drive/sync.rs`）：`run_with_storage` 启动时即按 `storage` 上下文加载 DPAPI 密钥与策略；`due_reconcile_jobs` 改为每轮 `Pass` 快照一次并在结束时统一结算，避免逐文件重复读盘。
 3. **Direct（WebDAV/S3/FTP/FTPS/SFTP）**（`crates/direct/src/direct.rs`、`crates/direct/src/direct_bidirectional.rs`、`src/main.rs`）：新增 `load_transforms_from_storage` 与 `publish_preprocessor_badges`（覆盖 OneWay 与 Bidirectional），并在 `main.rs` 接入。
-4. **Serve**（`src/serve/desktop.rs`）：复用 `storage_transforms::resolve_storage_secret` 解密桌面端保存的带熵/作用域标签 `CLOUDSYNC_UI_STORAGE_C5A1D0A1*` 加密密钥。
-5. **Mount**（`src/vfs_mount/bridge.rs`、`src/vfs_mount/wps_bridge.rs`）：`bridge.rs` 改用 `from_config_with_context`；`wps_bridge.rs` 在构造临时 `Config` 副本时通过 `resolve_storage_secret` 解析 DPAPI 密钥，不污染磁盘与进程环境。
+4. **Serve**（`crates/serve/src/serve/desktop.rs`）：复用 `storage_transforms::resolve_storage_secret` 解密桌面端保存的带熵/作用域标签 `CLOUDSYNC_UI_STORAGE_C5A1D0A1*` 加密密钥。
+5. **Mount**（`crates/serve/src/vfs_mount/bridge.rs`、`crates/serve/src/vfs_mount/wps_bridge.rs`）：`bridge.rs` 改用 `from_config_with_context`；`wps_bridge.rs` 在构造临时 `Config` 副本时通过 `resolve_storage_secret` 解析 DPAPI 密钥，不污染磁盘与进程环境。
 6. **桌面端密钥与策略 UI**（`windows/processor_key_control.h`、`windows/processor_policy_ui.h`）：允许非 WPS 后端在 `status == Missing && recovery` 时恢复 `.cskey` 备份；将 `wps-crypt-password-required` 提示语去后端硬编码，并在 `!req.storageConfig.empty()` 时为全部受支持后端查询密钥状态。
 
 ### 验证结果与待实测边界
@@ -337,10 +337,10 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 ### 根因（用户反馈的 `options-invalid` / `代理退出，代码 1` 循环）
 
 - 直接原因是早期残留的硬性拦截门禁：启用目录/文件前处理规则后，配置中写入了非空 `transform_rules`，重启时 `crates/wps/src/wps/sync.rs` 的 `Options::from_config`（及 `sdk/rust/src/sync.rs` 的 `Syncer::open`）无条件拒绝非空 `transform_rules`，在 `Stage::Options` 直接报 `options-invalid` 退出。
-- 同类普查还在 **OneDrive**（`crates/drives/src/onedrive/mod.rs`）、**Google Drive**（`crates/drives/src/google_drive/http.rs`）、**WPS 云端媒体服务**（`crates/server/src/wps/media.rs`）、**WPS 挂载桥**（`src/vfs_mount/wps_bridge.rs`）和 **WPS 按需文件连接** 发现 5 处同类问题并一并修复：
+- 同类普查还在 **OneDrive**（`crates/drives/src/onedrive/mod.rs`）、**Google Drive**（`crates/drives/src/google_drive/http.rs`）、**WPS 云端媒体服务**（`crates/server/src/wps/media.rs`）、**WPS 挂载桥**（`crates/serve/src/vfs_mount/wps_bridge.rs`）和 **WPS 按需文件连接** 发现 5 处同类问题并一并修复：
   1. `crates/wps/src/wps/sync.rs`：移除 `Options::from_config` 的非空 `transform_rules` 硬拦截（保留 JSON 语法校验）；新增 `open_reported_with_pause_hydration_and_storage` 通过 `WpsClient::from_config_with_secret_resolver` 冷启动读取 Windows DPAPI 密钥；当 `options.cloud_files=true` 且启用前处理器时**不再注销同步根**，改为按文件 `path_is_transformed(path)` 决定占位符/普通文件，保留云端状态与 Explorer `#241–#245` 角标；`finish_upload` 仅在 `stored_codec == "plain"` 时标记占位符，已转换文件自动退回普通本地文件；统一 `crypt_key_fingerprint_v1` 键名；`open_detach_client` 支持带转换工作区安全断开。
   2. `sdk/rust/src/{client,ops,sync}.rs`：新增 `from_config_with_secret_resolver` 与 `from_config_checked_with_secret_resolver`；`upload_connection_test_observed` 与 `ops.rs` 下载回读改为传入相对路径；移除 `Syncer::open` 旧 `transform_policy().is_none()` 硬拦截。
-  3. `crates/server/src/wps/media.rs` & `src/vfs_mount/wps_bridge.rs`：冷启动接入 DPAPI 密钥解析；挂载桥补充路径感知 `read_range_for_path` / `upload_file_for_path`（调用 `upload_file_for_path_with_stats`）/ `logical_size_for_path`。
+  3. `crates/server/src/wps/media.rs` & `crates/serve/src/vfs_mount/wps_bridge.rs`：冷启动接入 DPAPI 密钥解析；挂载桥补充路径感知 `read_range_for_path` / `upload_file_for_path`（调用 `upload_file_for_path_with_stats`）/ `logical_size_for_path`。
   4. `src/onedrive/{mod,auth,http,sync}.rs`：允许 `transform_*` / `extension_map` 选项与 `transform_*` 凭据键；新增 `invalidate_cached_token` 与 `open_with_storage`。
   5. `src/google_drive/{http,store}.rs`：允许 `transform_*` / `extension_map` 选项并在凭据校验中过滤 `transform_*`；新增 `Drive::open_with_storage`。
 
@@ -455,7 +455,7 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 | Explorer 图标深度自愈与诊断入口 | 1) `native/cloud.cpp` 新增 `cs_query_provider_status` 并在 `cs_provider_explorer_health` 修正 `S_FALSE`（未拥有同步根）被误判为 `healthy` 的缺陷（改为 `provider_disconnected`），同时检测并清理 `CF_PROVIDER_STATUS_ERROR / DISCONNECTED / TERMINATED`；2) `native/shell.cpp` 新增 `fqid_matches_sync_root` / `query_shell_item_icon_projection`、`force_reregister`、`cs_shell_force_repair_sync_root`，实际修复时补发 `SHCNE_ASSOCCHANGED`，并扩展 `cs_shell_query_sync_root` 返回 `cf_provider_status`、`icon_resource_valid`、`shell_fqid`、`shell_provider_state` 与首个样本子项状态；3) `crates/wps/src/wps/sync.rs` 在按需文件启动失败降级时发出 `shell-icons-health-v1`（`provider_disconnected`）；4) `src/desktop_ipc.rs` 新增二进制 IPC 白名单 RPC `explorer-icon-diagnose` / `explorer-icon-repair`；5) `windows/main.cpp` 在「设置 → 同步与备份 → 按需文件」常驻「检查并修复状态图标」按钮及带「复制诊断详情」的 WinUI 3 `ContentDialog`。 |
 | 预处理范围如实说明 | 「压缩」与「内容加密」在全适用存储驱动均可随时修改。`大文件分块 (V2)`、`小文件打包`、`加密缩略图自托管` 属于多对象/目录索引变换，运行时同步目前仅在 **Direct S3 托管路由** 和 **受管理本地仓库** 完整接入；`windows/processor_policy_ui.h` 保持诚实禁用并补充两处内联说明与控件 Tooltip，避免出现静默不生效的开关。 |
 | 自动化验证（隔离/模拟/本机 CFAPI） | `wps_mock` **6/6 通过**（`owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_emit_progress` 4.70s、`owned_loopback_legacy_precommit_block_journal_verify_retries_from_original_pending` 7.29s、`owned_loopback_mixed_missing_and_block_verify_does_not_restore_missing_item` 6.93s、`owned_loopback_plain_upload_no_fsha_and_flexible_verify_with_transforms` 2.12s、`wps_dynamic_preprocessor_toggle_preserves_existing_files` 1.21s、`owned_loopback_reopen_with_transform_rules_and_options_valid` 0.74s）；真实 CFAPI `cloud::windows::pin_reconcile_tests::explorer_icon_registration_auto_repairs_when_shell_sync_root_vanishes` **1/1 通过**（3.75s）；`desktop_ipc::tests` **6/6 通过**（0.86s）；`google_drive::tests::stale_uncreated_reservation_and_local_retained_keep_or_exclude` **1/1 通过**（1.35s，修复测试内同一 `Mutex` 双重加锁）；`onedrive::wire_tests`（3 项关键用例）、`google_drive::tests::review_missing_item_restore_remove_and_protected_blocks`、`sync_decision::tests`（2/2）、`storage_transforms::tests`（6/6）、`direct_s3_publication::tests`（2/2）、`direct_webdav_move::tests`（7/7）、`onedrive_e2e_acceptance`（15/15）、`corruption_and_recovery`（6/6）、C++ 单元测试（`conflict_pending_decision_test`、`notification_payload`、`sync_recovery_guidance`）、静态检查（`no-classic-messageboxes.ps1`、`no-classic-notifications.ps1`、`windows-machine-installer-smoke.ps1 -SelfTest` 91/91）均通过。 |
-| 已知既有待处理项（未在本轮改动） | 1) `tests/transfer-io-policy.ps1` 命中既有并行模块 `src/serve/share.rs:195`（`rayon::spawn`）；2) `non_wps_drivers_decision_acceptance` 为 **4/9 通过、5/9 失败**，5 项均报 `crates/direct/src/direct_index_preflight.rs:274` 的 `Direct WAL committed recovery could not be verified; original retained.`（待专项排查）。 |
+| 已知既有待处理项（未在本轮改动） | 1) `tests/transfer-io-policy.ps1` 命中既有并行模块 `crates/serve/src/serve/share.rs:195`（`rayon::spawn`）；2) `non_wps_drivers_decision_acceptance` 为 **4/9 通过、5/9 失败**，5 项均报 `crates/direct/src/direct_index_preflight.rs:274` 的 `Direct WAL committed recovery could not be verified; original retained.`（待专项排查）。 |
 | 未验证范围 | 尚未在用户实际机器上安装 `v14-fix12b`、点击「检查并修复状态图标」或核验用户机上 Explorer 状态列实际显示；OneDrive / Google Drive / Direct 远端真实账号联调仍为待办。 |
 
 ## 2027-01-01 `v14-fix13b` 完整回执（预处理/跳过/排除常驻占位符 `CloudSync.Resident.v1` + 同步根 Pending 自核查自愈）
@@ -520,7 +520,7 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 - **Rust 真实 CFAPI 与 IPC 测试**：
   - `cargo cached-test --target-dir target/v14-fix13-build --lib cloud::windows::pin_reconcile_tests -- --nocapture`：**7/7 通过**（11.04s，`PIN_TEST_RC=0`），含 `shell_hydration_batch_free_download_always_keep_and_resident_guard`、`resident_synced_placeholder_lifecycle_badges_dehydration_and_revert`（验证 `CloudSync.Resident.v2:` 保持 `PIN_UNSPECIFIED`、`v1 -> v2` 自动迁移及显式固定保留）、`resident_exclusion_outside_scope_and_pending_audit_auto_heal`。
   - `cargo cached-test --target-dir target/v14-fix13-build --lib desktop_ipc::tests -- --nocapture`：**6/6 通过**（0.48s，`IPC_TEST_RC=0`）。
-- **既有无关失败（未在本轮改动）**：`tests/transfer-io-policy.ps1`（既有 `src/serve/share.rs:195`）、`wps_cloud_files` 2/22（既有 32B `probe_object_header`）、`wps_mock` 9/139（既有头格式/预期差异）。
+- **既有无关失败（未在本轮改动）**：`tests/transfer-io-policy.ps1`（既有 `crates/serve/src/serve/share.rs:195`）、`wps_cloud_files` 2/22（既有 32B `probe_object_header`）、`wps_mock` 9/139（既有头格式/预期差异）。
 - **未验证范围**：未在本机安装 `v14-fix14`，未触碰 `F:` 或用户同步目录；签名后稀疏 MSIX 顶层现代菜单实机视觉验收与 OneDrive / Google Drive / Direct 远端真实账号联调仍为待办。
 
 

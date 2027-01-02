@@ -3,7 +3,7 @@
 //! processor owner can construct the production actor. All body bytes go
 //! directly into the shared native random-write inode.
 use super::*;
-use crate::{local_ingress::RandomLocalIngress,local_ingress_journal::{MountedSourceStatus,MountedRecipeVersion,RawJournal},
+use cloudsync_engine::{local_ingress::RandomLocalIngress,local_ingress_journal::{MountedSourceStatus,MountedRecipeVersion,RawJournal},
  processor_family_gate::StandaloneLocalProcessorOwner};
 use std::sync::Mutex as SyncMutex;
 
@@ -46,7 +46,7 @@ impl OwnedWrites{
  }
  fn target(&self,core:&BridgeCore,logical:String,stored:String,version:MountedRecipeVersion)->Result<Target,ApiError>{
   let recipe=match version{
-   MountedRecipeVersion::KeyedV2=>crate::storage_transforms::WorkspaceTransforms::mounted_source_recipe_v2(core.transforms.as_deref(),&logical,&stored).map_err(ApiError::internal)?,
+   MountedRecipeVersion::KeyedV2=>cloudsync_base::storage_transforms::WorkspaceTransforms::mounted_source_recipe_v2(core.transforms.as_deref(),&logical,&stored).map_err(ApiError::internal)?,
    MountedRecipeVersion::LegacyV1=>{
     let transform=match core.transforms.as_ref(){Some(tx)=>tx.held_source_recipe_stamp_legacy_v1(&logical).map_err(ApiError::internal)?,None=>"plain-no-policy-v1".into()};
     blake3::hash(&serde_json::to_vec(&("owned-vfs-session-v1",&logical,&stored,transform)).map_err(|e|ApiError::internal(e.into()))?).to_hex().to_string()
@@ -108,7 +108,7 @@ impl OwnedWrites{
   self.journal.bind_mounted_recipe_versioned(&target.stored,&id,&target.logical,&target.recipe,target.version).map_err(ApiError::internal)?;
   self.insert(id.clone(),target,source)?;Ok(SessionReply::open(id,0))
  }
- fn publish(&self,core:&BridgeCore,target:&Target,source:crate::local_ingress::LocalIngress)->Result<(),ApiError>{
+ fn publish(&self,core:&BridgeCore,target:&Target,source:cloudsync_engine::local_ingress::LocalIngress)->Result<(),ApiError>{
   self.ensure_absent(core,target)?;
   if let Some(tx)=core.transforms.as_ref(){
    if tx.active_for_path(&target.logical).map_err(ApiError::internal)?{

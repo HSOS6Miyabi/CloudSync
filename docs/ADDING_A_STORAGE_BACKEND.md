@@ -24,7 +24,7 @@
 CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失”** 原则。在写代码前，先决定新后端属于哪一类：
 
 1. **通用对象/文件协议（S3 / WebDAV / SFTP / FTP / Local 变体）**
-   - 接入 `src/remote_store/`，复用 `direct`（直连同步）与 `restic`（加密备份仓库）管线；仅需在 `Config`、连接测试 `storage-test` 与容量查询 `src/vfs_mount/capacity.rs` 中补充协议分支。
+   - 接入 `src/remote_store/`，复用 `direct`（直连同步）与 `restic`（加密备份仓库）管线；仅需在 `Config`、连接测试 `storage-test` 与容量查询 `crates/serve/src/vfs_mount/capacity.rs` 中补充协议分支。
 2. **独立云盘 / 专有 API 后端（类比 `crates/drives/src/onedrive/`、`crates/drives/src/google_drive/`、`src/wps/`）**
    - 在 `src/<backend>/` 建立独立模块，保留其原生特性（如 delta cursor、对象 ID 追踪、远端回收站语义、原生秒传/分片上传、OAuth/Cookie 刷新等），同时**组合复用** `crates/base/src/sync_runtime.rs`、`crates/base/src/sync_protocol.rs`、`crates/base/src/workspace_paths.rs`、`crates/base/src/exclusions.rs` 等共享原语。
 
@@ -49,8 +49,8 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
    - `credentials` 仅保存**环境变量名**，运行时从进程环境变量读取真实秘钥，并在内存中用 `zeroize::Zeroizing<String>` 包装；日志与错误信息中严禁打印 Token、Cookie、刷新令牌或密码。
 3. **连通性检查（`storage-test`）**
    - 接入 `cloudsync storage-test --storage <config.json>`（只读列举验证）及 `--write`（临时唯一对象写 → 读回校验 → 删除清理），确保不初始化同步索引、不污染用户目录。
-4. **诚实容量上报（`src/vfs_mount/capacity.rs`）**
-   - 在 `src/vfs_mount/capacity.rs` 中返回真实的 `UsageReport`（`total_bytes` / `used_bytes` / `free_bytes` / `percent_used` / `workspace_bytes`）。
+4. **诚实容量上报（`crates/serve/src/vfs_mount/capacity.rs`）**
+   - 在 `crates/serve/src/vfs_mount/capacity.rs` 中返回真实的 `UsageReport`（`total_bytes` / `used_bytes` / `free_bytes` / `percent_used` / `workspace_bytes`）。
    - 若远端 API 无法提供总配额或剩余配额，对应字段**必须返回 `None`**，严禁用 `free + used` 合成虚假总量。
 
 ---
@@ -134,7 +134,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 - **Explorer 右键菜单 (`windows/shell_command.cpp`)**：若新后端支持版本历史或选择性同步，确认 `GetState` 根据 `HKCU\Software\CloudSync\Desktop` 中的 `Mode` 正确显示/隐藏对应子菜单，保持 ~0.2 ms 纯本地读取，绝不引入跨进程 IPC。
 - **云端缩略图 (`native/shell_thumbnail.cpp`)**：仅当后端支持无水化云端缩略图接口时接入 `\\.\pipe\cloudsync-media-<hex>` 路由，且严格遵守同用户 DACL + PID 校验 + DPAPI `CloudMediaToken` + 占位符禁止本地回退水化规则。
 - **WinFsp 虚拟盘 (`src/vfs_mount/`)**：若支持 `cloudsync mount`，在自动调优表中配置合理的目录/属性缓存 TTL 与分块读默认参数，并确保 `mount-status --json` 与 `OP_MOUNT_STATUS` 语义一致。
-- **`cloudsync serve` 共享与透明前处理器 (`src/serve/`)**：确认 `src/serve/desktop.rs` 能按 `--profile` 读取新后端的 `StorageConfig`、DPAPI 凭据与策略；支持大文件分块时验证自定义 `4 MiB` 整数倍分片大小（`4 MiB ..= 4 GiB`，`threshold >= part`）在 CLI、`OP_PROCESSOR_POLICY` 与桌面 `前处理器` 页一致生效。
+- **`cloudsync serve` 共享与透明前处理器 (`src/serve/`)**：确认 `crates/serve/src/serve/desktop.rs` 能按 `--profile` 读取新后端的 `StorageConfig`、DPAPI 凭据与策略；支持大文件分块时验证自定义 `4 MiB` 整数倍分片大小（`4 MiB ..= 4 GiB`，`threshold >= part`）在 CLI、`OP_PROCESSOR_POLICY` 与桌面 `前处理器` 页一致生效。
 
 ---
 

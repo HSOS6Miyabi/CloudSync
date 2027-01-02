@@ -424,8 +424,8 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `sdk/rust/src/transform.rs`
   - `sdk/rust/src/transform_policy.rs`
   - `crates/engine/src/local_ingress_journal.rs`
-  - `src/vfs_mount/owned_write.rs`
-  - `src/vfs_mount/bridge.rs`
+  - `crates/serve/src/vfs_mount/owned_write.rs`
+  - `crates/serve/src/vfs_mount/bridge.rs`
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat11-out13` & `target/verify-lib-sweep`）：
   - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key` → exit `0`（`1 passed; 0 failed`）
   - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- storage_transforms` → exit `0`（`23 passed; 0 failed; 1 ignored`）

@@ -1,11 +1,11 @@
 //! Typed decision batches (missing & conflict) and idempotent command inbox.
 //!
-//! Directly reuses `crate::sync_decision::{Choice, Item}` so conflict
+//! Directly reuses `cloudsync_base::sync_decision::{Choice, Item}` so conflict
 //! timestamp tie-breaking matches the desktop/CLI engine verbatim: equal
 //! whole-second timestamps or unknown timestamps ALWAYS resolve `keep_latest`
 //! to `keep_both`.
 
-use crate::sync_decision::{Choice, Item as SyncDecisionItem};
+use cloudsync_base::sync_decision::{Choice, Item as SyncDecisionItem};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,7 +64,7 @@ fn choice_label(choice: Choice) -> &'static str {
     }
 }
 
-/// Compute `keep_latest` outcome directly via `crate::sync_decision::Item::decide`.
+/// Compute `keep_latest` outcome directly via `cloudsync_base::sync_decision::Item::decide`.
 pub fn preview_latest_conflict(
     identity: &str,
     local_mtime: u64,
@@ -473,7 +473,7 @@ pub fn apply_missing_resolution(
 }
 
 /// Apply a conflict-resolution decision to a frozen batch.
-/// Uses `crate::sync_decision::Item::decide` so `keep_latest` resolves ties
+/// Uses `cloudsync_base::sync_decision::Item::decide` so `keep_latest` resolves ties
 /// and unknown timestamps to `keep_both`.
 pub fn apply_conflict_resolution(
     batch: &mut DecisionBatch,
