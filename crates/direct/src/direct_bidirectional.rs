@@ -30,6 +30,62 @@ use std::path::{Path, PathBuf};
 
 const MAX_BIDIR_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB bounded stream
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteArchiveBackend {
+    LocalWindows,
+    LocalUnix,
+    Sftp { server_side_copy_available: bool },
+    S3,
+    Other,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteArchiveQualification {
+    /// Windows Local peer replacement handles archival via same-volume
+    /// handle-bound `rename_locked` of the observed old inode (zero copy).
+    WindowsPeerLease,
+    /// SFTP verified server-side copy-data primitive (zero local work-dir spool).
+    SftpServerSideCopy,
+    /// S3 server-side conditional archive stream.
+    S3ArchiveStream,
+    /// Explicit HOLD: cannot prove safe no-copy archival; preserve predecessor,
+    /// competitor, and unknown state without copying or faking atomic CAS.
+    Hold { kind: &'static str, reason: &'static str },
+}
+
+fn qualify_remote_archive(backend: RemoteArchiveBackend) -> RemoteArchiveQualification {
+    match backend {
+        RemoteArchiveBackend::LocalWindows => RemoteArchiveQualification::WindowsPeerLease,
+        RemoteArchiveBackend::LocalUnix => RemoteArchiveQualification::Hold {
+            kind: "unix_local_archive_atomic_cas_unqualified",
+            reason: "HOLD: Unix Local remote history archival cannot prove atomic target identity CAS without full-file copy; predecessor preserved",
+        },
+        RemoteArchiveBackend::Sftp { server_side_copy_available: true } => {
+            RemoteArchiveQualification::SftpServerSideCopy
+        }
+        RemoteArchiveBackend::Sftp { server_side_copy_available: false } => {
+            RemoteArchiveQualification::Hold {
+                kind: "sftp_server_side_archive_unavailable",
+                reason: "HOLD: SFTP server-side copy unavailable for remote history archival; refusing full-file local download/re-upload fallback and preserving predecessor",
+            }
+        }
+        RemoteArchiveBackend::S3 => RemoteArchiveQualification::S3ArchiveStream,
+        RemoteArchiveBackend::Other => RemoteArchiveQualification::Hold {
+            kind: "remote_archive_backend_unsupported",
+            reason: "HOLD: Direct bidirectional remote archiving is unsupported on this backend; predecessor preserved",
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteArchiveOutcome {
+    Archived { used_sftp_copy: bool },
+    AlreadyArchived,
+    Hold { kind: &'static str, reason: &'static str },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BidirectionalOptions {
     pub delete_local: bool,
@@ -1720,12 +1776,13 @@ impl Direct {
         remote_key: &str,
         live_remote: &DirectRemoteObservation,
         archive_leaf: &str,
-    ) -> Result<bool> {
+        dispatch: &DirectDispatch,
+    ) -> Result<RemoteArchiveOutcome> {
         let archive_dir = ".cloudsync-direct/bidirectional-archive";
         let archive_key = format!("{archive_dir}/{archive_leaf}");
         if let Some(existing)=self.store.observe_direct_verified(&archive_key,MAX_BIDIR_FILE_BYTES)?{
             ensure!(existing.identity==live_remote.identity,"remote archive path already holds different content; both preserved");
-            return Ok(false);
+            return Ok(RemoteArchiveOutcome::AlreadyArchived);
         }
 
         let mut used_sftp_copy = false;
@@ -1737,27 +1794,19 @@ impl Direct {
             #[cfg(windows)]
             Store::Local(_) => anyhow::bail!("local archive requires the observed Windows peer lease"),
             #[cfg(not(windows))]
-            Store::Local(remote_root) => {
-                let existing_remote = remote_root.join(remote_key);
-                let dir_path = remote_root.join(archive_dir);
-                self.store.mkdir(archive_dir)?;
-                // Never expose a partial archive, or overwrite an archive created
-                // after the preflight. Read the same verified object as the other
-                // direct backends, retaining its ordinary Unix permission bits.
-                let staged = tempfile::NamedTempFile::new_in(&dir_path)?;
-                self.store.read_direct_verified(remote_key, live_remote,
-                    &mut cloudsync_transfer_io::file::Writer::new(staged.as_file(), 0)?)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let meta = fs::symlink_metadata(&existing_remote)?;
-                    ensure!(meta.is_file() && meta.len() == live_remote.identity.size,
-                        "local archive source changed");
-                    staged.as_file().set_permissions(fs::Permissions::from_mode(meta.permissions().mode() & 0o777))?;
-                }
-                staged.as_file().sync_all()?;
-                staged.persist_noclobber(dir_path.join(archive_leaf)).map_err(|e| e.error)?;
-                cloudsync_base::model::sync_dir(&dir_path)?;
+            Store::Local(_) => {
+                // P0 no-copy + no fake Unix atomic CAS red line:
+                // Never copy the full predecessor through a NamedTempFile +
+                // persist_noclobber, and never pretend stat+rename, advisory
+                // locks, same-UID, or CoW prove atomic target identity CAS on
+                // Unix. Explicitly HOLD before any mutation so the predecessor,
+                // any competitor, and unknown state remain intact.
+                let RemoteArchiveQualification::Hold { kind, reason } =
+                    qualify_remote_archive(RemoteArchiveBackend::LocalUnix)
+                else {
+                    unreachable!("Unix Local archival must hold without atomic target CAS proof");
+                };
+                return Ok(RemoteArchiveOutcome::Hold { kind, reason });
             }
             Store::Sftp(_) => {
                 self.ensure_remote_ancestors(&archive_key, false)?;
@@ -1765,20 +1814,22 @@ impl Direct {
                     remote_key,
                     &archive_key,
                     &live_remote.identity,
-                    &DirectDispatch::default(),
+                    dispatch,
                 )? {
                     used_sftp_copy = true;
                 } else {
-                    let tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-                    self.store
-                        .read_direct_verified(remote_key, live_remote, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?)?;
-                    tmp.as_file().sync_all()?;
-                    self.store.sftp_owned_stage(
-                        &archive_key,
-                        &self.w.work,
-                        tmp.path(),
-                        &live_remote.identity,
-                    )?;
+                    // P0 no-copy red line: never silently download the full
+                    // predecessor into local `.cloudsync-work` and re-upload it
+                    // when server-side copy is absent. Require a qualified
+                    // server-side primitive or explicitly HOLD before mutation.
+                    let RemoteArchiveQualification::Hold { kind, reason } =
+                        qualify_remote_archive(RemoteArchiveBackend::Sftp {
+                            server_side_copy_available: false,
+                        })
+                    else {
+                        unreachable!("SFTP without server-side copy must hold");
+                    };
+                    return Ok(RemoteArchiveOutcome::Hold { kind, reason });
                 }
             }
             Store::Remote { .. } => {
@@ -1801,7 +1852,7 @@ impl Direct {
             archived.identity == live_remote.identity,
             "remote bidirectional archive digest mismatch after write: {archive_key}"
         );
-        Ok(used_sftp_copy)
+        Ok(RemoteArchiveOutcome::Archived { used_sftp_copy })
     }
 
     // A failure before dispatch is not an unknown target outcome. Retire only
@@ -1948,12 +1999,28 @@ impl Direct {
         if !used_sftp_copy {
             if let Some(live_obs) = live_remote.as_ref() {
                 let archive_observation=if self.store.is_s3(){observed_remote.context("missing original S3 scan observation").map_err(failed)?}else{live_obs};
-                if self.archive_remote_before_mutation(
+                match self.archive_remote_before_mutation(
                     &remote_key,
                     archive_observation,
                     &format!("previous-{op_id}"),
+                    &dispatch,
                 ).map_err(failed)? {
-                    used_sftp_copy = true;
+                    RemoteArchiveOutcome::Archived { used_sftp_copy: copied } => {
+                        if copied {
+                            used_sftp_copy = true;
+                        }
+                    }
+                    RemoteArchiveOutcome::AlreadyArchived => {}
+                    RemoteArchiveOutcome::Hold { kind, reason } => {
+                        conflict()?;
+                        println!("SYNC CONFLICT {}", serde_json::json!({
+                            "path": path,
+                            "kind": kind,
+                            "reason": reason,
+                            "resolution": "preserved_both"
+                        }));
+                        return Ok((false, false));
+                    }
                 }
             }
             progress = Some(cloudsync_base::transfer::FileProgress::start(
@@ -2125,11 +2192,24 @@ impl Direct {
             return Ok(false);
         }
         if !matches!(self.store, Store::Local(_) | Store::Sftp(_)) {
-            let _ = self.archive_remote_before_mutation(
+            match self.archive_remote_before_mutation(
                 &remote_key,
                 if self.store.is_s3(){observed}else{current_obs},
                 &format!("deleted-{op_id}"),
-            ).map_err(failed)?;
+                &dispatch,
+            ).map_err(failed)? {
+                RemoteArchiveOutcome::Archived { .. } | RemoteArchiveOutcome::AlreadyArchived => {}
+                RemoteArchiveOutcome::Hold { kind, reason } => {
+                    conflict()?;
+                    println!("SYNC CONFLICT {}", serde_json::json!({
+                        "path": path,
+                        "kind": kind,
+                        "reason": reason,
+                        "resolution": "preserved_both"
+                    }));
+                    return Ok(false);
+                }
+            }
         }
         if !self.store.delete_direct_bidirectional_file(&remote_key, expected, &op_id, original_tag, &dispatch).map_err(failed)? {
             conflict()?;
@@ -4506,4 +4586,380 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn remote_archive_qualification_holds_unqualified_unix_local_and_sftp_without_copy() {
+        assert_eq!(
+            qualify_remote_archive(RemoteArchiveBackend::LocalWindows),
+            RemoteArchiveQualification::WindowsPeerLease
+        );
+        assert!(matches!(
+            qualify_remote_archive(RemoteArchiveBackend::LocalUnix),
+            RemoteArchiveQualification::Hold {
+                kind: "unix_local_archive_atomic_cas_unqualified",
+                ..
+            }
+        ));
+        assert_eq!(
+            qualify_remote_archive(RemoteArchiveBackend::Sftp {
+                server_side_copy_available: true,
+            }),
+            RemoteArchiveQualification::SftpServerSideCopy
+        );
+        assert!(matches!(
+            qualify_remote_archive(RemoteArchiveBackend::Sftp {
+                server_side_copy_available: false,
+            }),
+            RemoteArchiveQualification::Hold {
+                kind: "sftp_server_side_archive_unavailable",
+                ..
+            }
+        ));
+        assert_eq!(
+            qualify_remote_archive(RemoteArchiveBackend::S3),
+            RemoteArchiveQualification::S3ArchiveStream
+        );
+        assert!(matches!(
+            qualify_remote_archive(RemoteArchiveBackend::Other),
+            RemoteArchiveQualification::Hold {
+                kind: "remote_archive_backend_unsupported",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn remote_archive_hold_and_unknown_dispatch_preserve_predecessor_and_journal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for p in [&root, &state, &peer] {
+            fs::create_dir_all(p)?;
+        }
+        let cfg = local_cfg(&peer);
+        fs::write(root.join("guard.txt"), b"predecessor-v1")?;
+        let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+        d.sync(true)?;
+
+        let obs = d
+            .store
+            .observe_direct_verified("files/guard.txt", MAX_BIDIR_FILE_BYTES)?
+            .context("expected remote predecessor")?;
+        let work_before: BTreeSet<_> = fs::read_dir(&d.w.work)?
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+
+        // 1. Direct archive_remote_before_mutation on Windows Local must refuse
+        //    bypassing the observed Windows peer lease; on Unix Local it must HOLD
+        //    without creating any copy or temp file.
+        let dispatch_hold = DirectDispatch::default();
+        let res = d.archive_remote_before_mutation(
+            "files/guard.txt",
+            &obs,
+            "previous-0123456789abcdef0123456789abcdef",
+            &dispatch_hold,
+        );
+        #[cfg(windows)]
+        {
+            let err = res.expect_err("Windows Local must require observed peer lease");
+            assert!(
+                err.to_string().contains("Windows peer lease"),
+                "unexpected error: {err:#}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(matches!(
+                res?,
+                RemoteArchiveOutcome::Hold {
+                    kind: "unix_local_archive_atomic_cas_unqualified",
+                    ..
+                }
+            ));
+        }
+        assert!(!dispatch_hold.started(), "HOLD/refusal must not mark dispatch started");
+        assert_eq!(fs::read(peer.join("files/guard.txt"))?, b"predecessor-v1");
+        assert!(
+            !peer
+                .join(".cloudsync-direct/bidirectional-archive/previous-0123456789abcdef0123456789abcdef")
+                .exists(),
+            "HOLD/refusal must not create archive copy"
+        );
+        let work_after: BTreeSet<_> = fs::read_dir(&d.w.work)?
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        assert_eq!(work_before, work_after, "work dir must have zero spooled temp files");
+
+        // 2. Verify unknown-state preservation when dispatch has already started
+        //    (e.g. SFTP server-side copy-data or publish error after dispatch.begin()).
+        let target_id = Identity {
+            size: 12,
+            digest: cloudsync_base::model::digest(b"successor-v2"),
+        };
+        let op_unknown = d.record_journal_begin(
+            "guard.txt",
+            "PUSH_UPDATE",
+            Some(&obs.identity),
+            Some(&target_id),
+            None,
+        )?;
+        let dispatch_unknown = DirectDispatch::default();
+        dispatch_unknown.begin();
+        let err = d.remote_mutation_error(
+            &op_unknown,
+            &dispatch_unknown,
+            anyhow::anyhow!("simulated unknown SFTP server-side copy outcome"),
+        );
+        assert!(err.to_string().contains("simulated unknown"));
+        let st_unknown: String = d.db.db.query_row(
+            "SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id=?1",
+            [&op_unknown],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            st_unknown, "PENDING",
+            "dispatched unknown outcome must remain PENDING, never ROLLED_BACK"
+        );
+
+        // 3. Verify pre-dispatch error cleanly rolls back PENDING -> ROLLED_BACK.
+        let op_predispatch = d.record_journal_begin(
+            "guard2.txt",
+            "PUSH_UPDATE",
+            Some(&obs.identity),
+            Some(&target_id),
+            None,
+        )?;
+        let dispatch_clean = DirectDispatch::default();
+        let _ = d.remote_mutation_error(
+            &op_predispatch,
+            &dispatch_clean,
+            anyhow::anyhow!("pre-dispatch refusal"),
+        );
+        let st_clean: String = d.db.db.query_row(
+            "SELECT state FROM direct_bidirectional_journal_v1 WHERE op_id=?1",
+            [&op_predispatch],
+            |r| r.get(0),
+        )?;
+        assert_eq!(st_clean, "ROLLED_BACK");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_local_peer_replacement_archive_64mib_no_copy_same_inode() -> Result<()> {
+        direct_local_peer_replacement_archive_at_size(64)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit production-scale 512 MiB acceptance; excluded from routine unit tests"]
+    fn direct_local_peer_replacement_archive_512mib_no_copy_same_inode() -> Result<()> {
+        direct_local_peer_replacement_archive_at_size(512)
+    }
+
+    #[cfg(windows)]
+    fn direct_local_peer_replacement_archive_at_size(mib: u64) -> Result<()> {
+        use std::io::Write;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("root");
+        let state = tmp.path().join("state");
+        let peer = tmp.path().join("peer");
+        for p in [&root, &state, &peer] {
+            fs::create_dir_all(p)?;
+        }
+        const M: usize = 1024 * 1024;
+        let len = mib * M as u64;
+        let source = root.join("large_archive.bin");
+
+        let write_mixed = |path: &Path, seed: u64, stripe: u8| -> Result<String> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut block = vec![0u8; M];
+            let mut prng = seed;
+            for _ in 0..mib {
+                for (i, byte) in block.iter_mut().enumerate() {
+                    if i / 4096 % 2 == 0 {
+                        *byte = stripe;
+                    } else {
+                        prng ^= prng << 13;
+                        prng ^= prng >> 7;
+                        prng ^= prng << 17;
+                        *byte = prng as u8;
+                    }
+                }
+                f.write_all(&block)?;
+                hasher.update(&block);
+            }
+            f.sync_all()?;
+            Ok(hasher.finalize().to_hex().to_string())
+        };
+
+        // 1. Seed v1 predecessor and sync to Local peer.
+        let v1_digest = write_mixed(&source, 0x51a7_2027_0102_0001u64, b'A')?;
+        let cfg = local_cfg(&peer);
+        let mut d = open_bidir(&root, &state, &cfg, true, BidirectionalOptions::default())?;
+        d.sync(true)?;
+
+        let obs_v1 = d
+            .store
+            .observe_direct_verified("files/large_archive.bin", MAX_BIDIR_FILE_BYTES)?
+            .context("v1 peer file missing after initial sync")?;
+        assert_eq!(obs_v1.identity.size, len);
+        assert_eq!(obs_v1.identity.digest, v1_digest);
+        let v1_native_id = obs_v1
+            .local_file_id
+            .clone()
+            .context("v1 peer native file ID missing")?;
+
+        // 2. Replace local source with distinct v2 payload and monitor all dirs
+        //    during replacement sync to prove zero extra full-file copy.
+        let v2_digest = write_mixed(&source, 0x99f3_2027_0102_0002u64, b'Z')?;
+        assert_ne!(v1_digest, v2_digest);
+
+        let work_baseline: BTreeSet<_> = fs::read_dir(&d.w.work)?
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak_work_large_files = Arc::new(AtomicU64::new(0));
+        let peak_work_large_bytes = Arc::new(AtomicU64::new(0));
+        let peak_archive_large_files = Arc::new(AtomicU64::new(0));
+        let peak_peer_large_files = Arc::new(AtomicU64::new(0));
+
+        let work_dir = d.w.work.clone();
+        let archive_dir = peer.join(".cloudsync-direct/bidirectional-archive");
+        let peer_files_dir = peer.join("files");
+        let stop_r = stop.clone();
+        let pwf = peak_work_large_files.clone();
+        let pwb = peak_work_large_bytes.clone();
+        let paf = peak_archive_large_files.clone();
+        let ppf = peak_peer_large_files.clone();
+
+        let monitor = std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Acquire) {
+                if let Ok(entries) = fs::read_dir(&work_dir) {
+                    let mut count = 0u64;
+                    let mut bytes = 0u64;
+                    for e in entries.flatten() {
+                        if work_baseline.contains(&e.file_name()) {
+                            continue;
+                        }
+                        if let Ok(m) = e.metadata() {
+                            if m.is_file() && m.len() > M as u64 {
+                                count += 1;
+                                bytes = bytes.saturating_add(m.len());
+                            }
+                        }
+                    }
+                    pwf.fetch_max(count, Ordering::Relaxed);
+                    pwb.fetch_max(bytes, Ordering::Relaxed);
+                }
+                if let Ok(entries) = fs::read_dir(&archive_dir) {
+                    let mut count = 0u64;
+                    for e in entries.flatten() {
+                        if let Ok(m) = e.metadata() {
+                            if m.is_file() && m.len() > M as u64 {
+                                count += 1;
+                            }
+                        }
+                    }
+                    paf.fetch_max(count, Ordering::Relaxed);
+                }
+                if let Ok(entries) = fs::read_dir(&peer_files_dir) {
+                    let mut count = 0u64;
+                    for e in entries.flatten() {
+                        if let Ok(m) = e.metadata() {
+                            if m.is_file() && m.len() > M as u64 {
+                                count += 1;
+                            }
+                        }
+                    }
+                    ppf.fetch_max(count, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+
+        let sync_res = d.sync(true);
+        stop.store(true, Ordering::Release);
+        monitor
+            .join()
+            .map_err(|_| anyhow::anyhow!("census monitor thread panicked"))?;
+        sync_res?;
+
+        // 3. Verify v2 published at peer/files/large_archive.bin with a new inode.
+        let obs_v2 = d
+            .store
+            .observe_direct_verified("files/large_archive.bin", MAX_BIDIR_FILE_BYTES)?
+            .context("v2 peer file missing after replacement sync")?;
+        assert_eq!(obs_v2.identity.size, len);
+        assert_eq!(obs_v2.identity.digest, v2_digest);
+        let v2_native_id = obs_v2
+            .local_file_id
+            .clone()
+            .context("v2 peer native file ID missing")?;
+        assert_ne!(
+            v2_native_id, v1_native_id,
+            "published successor must be a distinct native object"
+        );
+
+        // 4. Verify archived predecessor is the EXACT SAME native inode (zero copy).
+        let mut archived_entries: Vec<PathBuf> = fs::read_dir(peer.join(".cloudsync-direct/bidirectional-archive"))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("previous-"))
+            })
+            .collect();
+        assert_eq!(
+            archived_entries.len(),
+            1,
+            "expected exactly one retired predecessor archive"
+        );
+        let archived_path = archived_entries.pop().unwrap();
+        let archived_file = File::open(&archived_path)?;
+        let archived_native_id = crate::remote_store::direct_local_file_id(&archived_file)?;
+        assert_eq!(
+            archived_native_id, v1_native_id,
+            "archived predecessor must retain the exact original Windows native file ID (same-inode move, zero copy)"
+        );
+        let archived_readback = cloudsync_base::ordinary_file::copy_checked(
+            &mut cloudsync_transfer_io::file::input(&archived_file)?,
+            &mut std::io::sink(),
+            len,
+        )?;
+        assert_eq!(archived_readback.size, len);
+        assert_eq!(archived_readback.digest, v1_digest);
+
+        let wf = peak_work_large_files.load(Ordering::Relaxed);
+        let wb = peak_work_large_bytes.load(Ordering::Relaxed);
+        let af = peak_archive_large_files.load(Ordering::Relaxed);
+        let pf = peak_peer_large_files.load(Ordering::Relaxed);
+        assert_eq!(
+            wf, 0,
+            "work dir must not spool any full-file copy during peer replacement: files={wf} bytes={wb}"
+        );
+        assert!(
+            af <= 1,
+            "archive dir must never hold more than 1 large file (no NamedTempFile copy): af={af}"
+        );
+        assert!(
+            pf <= 2,
+            "peer/files must hold at most old target + single candidate: pf={pf}"
+        );
+        println!(
+            "DIRECT-ARCHIVE-{mib}MIB v1_id={v1_native_id} archive_id={archived_native_id} v2_id={v2_native_id} same_inode=true v1_bytes={len} v2_bytes={len} peak_work_large_files={wf} peak_work_large_bytes={wb} peak_archive_files={af} peak_peer_files={pf}"
+        );
+        Ok(())
+    }
 }
