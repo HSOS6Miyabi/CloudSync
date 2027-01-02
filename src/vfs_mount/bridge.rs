@@ -1090,6 +1090,107 @@ mod tests {
         let _=std::fs::remove_dir_all(&dir);
     }
 
+
+    #[cfg(windows)]
+    fn owned_transform_http_fixture(root:&Path,state:&Path,crypt:bool)->Result<AppState>{
+        let mut opts=std::collections::BTreeMap::from([("transform_compress".into(),"zstd".into())]);
+        if crypt {
+            opts.insert("transform_encrypt".into(),"true".into());
+            opts.insert("transform_crypt_password".into(),"owned-http-fixture-passphrase-12345".into());
+        }
+        let transforms=crate::storage_transforms::WorkspaceTransforms::from_config(&opts,&Default::default())?.map(Arc::new);
+        let journal=crate::local_ingress_journal::RawJournal::open(state,root,"",&blake3::hash(b"real-owned-vfs-transform-fixture").to_hex().to_string())?;
+        Ok(Arc::new(BridgeCore{store:BridgeStore::new(Store::Local(root.to_owned())),prefix:String::new(),
+            token:"own-test".into(),read_only:false,transforms,ext_rules:crate::extension_rules::SuffixRules::parse("")?,
+            decoded_sizes:std::sync::Mutex::new(HashMap::new()),raw_ingress:Some(journal)}))
+    }
+    #[cfg(windows)]
+    async fn fixture_http_put(core:&AppState,name:&str,size:u64,overwrite:bool,body:Body)->Result<Json<Value>,ApiError>{
+        let mut headers=HeaderMap::new();headers.insert("X-CloudSync-VFS-Token","own-test".parse().unwrap());
+        write_handler(State(core.clone()),headers,Query(HashMap::from([
+            ("path".into(),name.into()),("size".into(),size.to_string()),("overwrite".into(),overwrite.to_string())
+        ])),body).await
+    }
+    #[cfg(windows)]
+    fn http_fixture_block(i:u64)->Vec<u8>{
+        let mut block=vec![0u8;1024*1024];
+        for (j,b) in block.iter_mut().enumerate(){*b=(j%251) as u8;}
+        block[..8].copy_from_slice(&i.to_le_bytes());block
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn real_vfs_transformed_create_512m_two_owned_inodes_no_wire_spill()->Result<()>{
+        let owned=tempfile::tempdir()?;let state=tempfile::tempdir()?;let root=owned.path().canonicalize()?;
+        let core=owned_transform_http_fixture(&root,state.path(),true)?;
+        let n=512*1024*1024u64;
+        // Generate bounded chunks directly as the real HTTP handler body. No
+        // third fixture source file or complete memory payload.
+        let stream=futures_util::stream::iter((0..512u64).map(|i|Ok::<_,std::io::Error>(axum::body::Bytes::from(http_fixture_block(i)))));
+        fixture_http_put(&core,"payload.bin",n,false,Body::from_stream(stream)).await.map_err(|e|anyhow!("{}",e.message))?;
+        let mut expected=blake3::Hasher::new();for i in 0..512u64{expected.update(&http_fixture_block(i));}
+        let expected=expected.finalize().to_hex().to_string();
+        let db=cloudsync_workspace_state::open(state.path())?;
+        // Both actual stage receipts are retained in the existing DB. The
+        // logical inlet was removed only after the wire successor committed.
+        let rows:(String,String,u64,String,i64,String,String,u64,String,i64)=db.query_row(
+          "SELECT a.stage,a.native,a.len,a.b3,a.phase,b.stage,b.native,b.len,b.b3,b.phase
+            FROM local_ingress_intent a JOIN local_ingress_intent b ON a.successor=b.op
+            WHERE a.target='payload.bin' AND b.target=a.target",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)))?;
+        assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,2);
+        assert_eq!((rows.2,rows.3.as_str(),rows.4),(n,expected.as_str(),5));
+        assert_eq!(rows.9,4);assert_ne!(rows.1,rows.6);
+        assert!(!root.join(&rows.0).exists()&&!root.join(&rows.5).exists());
+        assert_eq!(std::fs::read_dir(&root)?.count(),1);
+        let file=std::fs::File::open(root.join("payload.bin"))?;
+        assert_eq!(crate::remote_store::direct_local_file_id(&file)?,rows.6);
+        let stored=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),rows.7)?;
+        assert_eq!(stored.digest,rows.8);assert_eq!(file.metadata()?.len(),rows.7);
+        assert!(rows.7<n);assert_ne!(rows.8,expected);
+        struct Digest(std::io::Sink,blake3::Hasher);
+        impl std::io::Write for Digest{
+            fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.1.update(b);self.0.write(b)}
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        let mut output=Digest(std::io::sink(),blake3::Hasher::new());
+        let (decoded,_)=crate::storage_transforms::decode_any_reader_with_logical_limit(
+            core.transforms.as_deref(),"payload.bin",None,cloudsync_transfer_io::file::input(&file)?,rows.7,&mut output,Some(n))?;
+        assert_eq!(decoded,n);assert_eq!(output.1.finalize().to_hex().as_str(),expected);
+        // Transformed overwrite is still unqualified; a foreign target must
+        // stay unchanged without even polling the body stream.
+        std::fs::write(root.join("foreign.bin"),b"foreign")?;
+        for overwrite in [false,true] {
+            let unpolled=futures_util::stream::poll_fn(|_|->std::task::Poll<Option<std::result::Result<axum::body::Bytes,std::io::Error>>>{panic!("rejected body polled")});
+            let error=fixture_http_put(&core,"foreign.bin",9,overwrite,Body::from_stream(unpolled)).await.err().context("occupied transform accepted")?;
+            assert_eq!(error.status,if overwrite{StatusCode::SERVICE_UNAVAILABLE}else{StatusCode::CONFLICT});
+            assert_eq!(std::fs::read(root.join("foreign.bin"))?,b"foreign");
+        }
+        assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,2);
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn real_vfs_adaptive_decline_promotes_original_native_ingress()->Result<()>{
+        let owned=tempfile::tempdir()?;let state=tempfile::tempdir()?;let root=owned.path().canonicalize()?;
+        let core=owned_transform_http_fixture(&root,state.path(),false)?;
+        // The extension allows compression, but the actual entropy sample
+        // must decline it. Deterministic incompressible owned fixture.
+        let mut bytes=vec![0;1024*1024];let mut seed=0x51ab_37d9u32;
+        for b in &mut bytes{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;*b=seed as u8;}
+        assert!(core.transforms.as_ref().unwrap().active_for_path("raw.bin")?);
+        let expected=blake3::hash(&bytes).to_hex().to_string();let n=bytes.len() as u64;
+        fixture_http_put(&core,"raw.bin",n,false,Body::from(bytes)).await.map_err(|e|anyhow!("{}",e.message))?;
+        let db=cloudsync_workspace_state::open(state.path())?;
+        let (stage,native,len,b3,phase,successor):(String,String,u64,String,i64,Option<String>)=db.query_row(
+          "SELECT stage,native,len,b3,phase,successor FROM local_ingress_intent",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+        assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,1);
+        assert_eq!((len,b3.as_str(),phase,successor),(n,expected.as_str(),4,None));
+        assert!(!root.join(stage).exists());assert_eq!(std::fs::read_dir(&root)?.count(),1);
+        let file=std::fs::File::open(root.join("raw.bin"))?;
+        assert_eq!(crate::remote_store::direct_local_file_id(&file)?,native);
+        assert_eq!(crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),n)?.digest,expected);
+        Ok(())
+    }
+
     #[test]
     fn bridge_roundtrip_with_zstd_crypt_ext_rules_and_strm() {
         let (store, dir) = local_store();
