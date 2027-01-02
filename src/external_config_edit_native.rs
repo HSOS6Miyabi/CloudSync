@@ -208,6 +208,29 @@ fn create_initial_metadata(path:&Path,bytes:&[u8])->Result<FileSeal>{
     ensure!(actual.native_id==native&&actual.acl==security&&raw.as_slice()==bytes,"initial metadata stage changed");Ok(actual)
 }
 
+fn initial_route_owner_digest(w:&model::Workspace,route:&crate::direct_s3_processor_route::DirectS3RouteConfig,
+    authenticated_scope:&str,original_digest:&str)->Result<String>{
+    Ok(b3(&serde_json::to_vec(&("CS/P6/initial-route-publication/v1",model::ordinary_directory_full_identity(&w.root)?,
+        model::ordinary_directory_full_identity(&w.state)?,authenticated_scope,original_digest,route.binding.clone(),route.repo_id.as_str(),route.owner_incarnation.as_str(),route.remote_epoch.as_str()))?))
+}
+/// Reconnect only after actual remote OWNER authentication. This checks
+/// immutable receipt scope and actual expected path; current complete policy is
+/// independently verified by the caller. A legitimate subsequent catalog or
+/// checksum projection may change file bytes/ID, but not its native parent.
+pub(crate) fn verify_initial_route_receipt(w:&model::Workspace,authenticated_scope:&str,
+    route:&crate::direct_s3_processor_route::DirectS3RouteConfig,p:&journal::InitialRoutePrepared)->Result<(String,String)>{
+    use crate::direct_s3_processor_route::{DirectS3RouteConfig,DIRECT_S3_ROUTE_STATE_DIR};
+    let target=DirectS3RouteConfig::config_path(&w.state);let catalog=w.state.join(DIRECT_S3_ROUTE_STATE_DIR).join("committed-catalog.json");
+    let r=&p.expected;
+    w.require_exclusive_owner()?;w.verify()?;
+    let lease=parent(&w.state)?;
+    ensure!(r.owner_digest==initial_route_owner_digest(w,route,authenticated_scope,&r.policy.original_digest)?
+        &&r.path_digest==b3(target.as_os_str().as_encoded_bytes())&&r.catalog_path_digest==b3(catalog.as_os_str().as_encoded_bytes())
+        &&physical(&lease,true)?==r.parent_native&&parent_acl(&lease)?==r.parent_acl,
+        "positive initial route receipt belongs to different owner/path; HOLD");
+    Ok((p.catalog_parent_native.clone(),p.catalog_parent_acl.clone()))
+}
+
 /// Exact no-clobber native initial route creation. Only the actual confirmed
 /// Direct writer owner can call this: `current` repeatedly authenticates its
 /// native original index, remote OWNER, and empty remote layout without
@@ -247,9 +270,7 @@ pub(crate) fn publish_owned_initial_route(w:&model::Workspace,verified:&Verified
     let lease=parent(&w.state)?;let parent_native=physical(&lease,true)?;let parent_acl_digest=parent_acl(&lease)?;
     let route_raw=zeroize::Zeroizing::new(serde_json::to_vec_pretty(route)?);
     let catalog_raw=P6SessionCatalogAdapter::initial_catalog_bytes(route)?;
-    let r=journal::InitialRouteReservation{operation:model::new_id(),owner_digest:b3(&serde_json::to_vec(&("CS/P6/initial-route-publication/v1",
-        model::ordinary_directory_full_identity(&w.root)?,model::ordinary_directory_full_identity(&w.state)?,authenticated_scope,original_digest,
-        route.binding.clone(),route.repo_id.as_str(),route.owner_incarnation.as_str(),route.remote_epoch.as_str()))?),
+    let r=journal::InitialRouteReservation{operation:model::new_id(),owner_digest:initial_route_owner_digest(w,route,authenticated_scope,original_digest)?,
         path_digest:b3(target.as_os_str().as_encoded_bytes()),catalog_path_digest:b3(catalog_path.as_os_str().as_encoded_bytes()),
         parent_native,parent_acl:parent_acl_digest,new_len:route_raw.len()as u64,new_b3:b3(&route_raw),
         catalog_len:catalog_raw.len()as u64,catalog_b3:b3(&catalog_raw),policy:transition};

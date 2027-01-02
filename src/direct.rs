@@ -345,7 +345,7 @@ impl std::fmt::Display for DirectFamilyRouteHold{
 impl std::error::Error for DirectFamilyRouteHold{}
 #[cfg(windows)]
 type DirectOwnerReadBrowse=crate::owner_control_ipc::OwnerReadBrowse<crate::remote_history_transport::local::DetachedLocalHistoryRead>;
-pub struct Direct{#[cfg(windows)] browse_invalidation:Option<crate::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<crate::direct_initial_layout::PendingPristine>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{#[cfg(windows)] browse_invalidation:Option<crate::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<crate::direct_initial_layout::PendingPristine>,#[cfg(windows)] promoted_catalog:Option<(String,String)>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 /// Opaque borrowed actual Direct owner observation, constructed only after
 /// the registered runtime/config and existing remote owner marker are
 /// verified in the current request. Config scope is not an owned history
@@ -443,6 +443,7 @@ impl Direct{
         ensure!(!preflight.is_fresh(),"Direct route disable requires an existing exact index");
         let (w,verified)=route.open(config)?;verified.cloudsync()?;
         preflight.verify_locked_registered(&w,config,&verified)?;
+        #[cfg(windows)] crate::direct_initial_layout::require_no_promoted_route(&w)?;
         // Do not instantiate the active route adapter to disable its own
         // configuration. Preserve existing authority, avoid a nested catalog
         // lock, and use only the independently read status/pending proof.
@@ -592,9 +593,11 @@ impl Direct{
         // A mismatched original index cannot regain pristine eligibility even if
         // an old file is subsequently restored. Non-ordinary recovery is also
         // never eligible to retain an original one-way layout.
-        #[cfg(windows)] let mut initial_layout=if family.is_some()&&!fresh_index{
-            crate::direct_initial_layout::inspect(&w,||observe_original())?
-        }else{None};
+        #[cfg(windows)] let (mut initial_layout,promoted_receipt)=if family.is_some()&&!fresh_index{
+            crate::direct_initial_layout::observe_registered(&w,||observe_original())?
+        }else{(None,None)};
+        #[cfg(windows)] ensure!(promoted_receipt.is_none()||mode==DirectMode::OneWay,"promoted Direct route cannot enter ordinary recovery mode");
+        #[cfg(windows)] let mut promoted_catalog=None;
         #[cfg(windows)] if let Some(mark)=initial_layout.as_ref(){
             if mode!=DirectMode::OneWay||mark.require_eligible().is_err(){
                 crate::direct_initial_layout::consume_before_ordinary(&w,mark)?;
@@ -608,7 +611,7 @@ impl Direct{
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-            let d=Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -644,10 +647,24 @@ impl Direct{
         let writer_release_us=gap_lap(&mut at);
         if at.is_some(){gap_line(format_args!("phase=open workspace_preflight_us={workspace_preflight_us} store_overlap_us={store_overlap_us} db_config_binding_us={db_config_binding_us} writer_lock_us={writer_lock_us} owner_us={owner_us} binding_commit_us={binding_commit_us} writer_release_us={writer_release_us}"));}
         // Settled before the route is attached: a refusal leaves nothing behind.
+        #[allow(unused_mut)] let mut receipted_attachment=None;
         if let Some(route)=crate::direct_s3_processor_route::DirectS3RouteConfig::load_enabled(&w.state)?{
             #[cfg(windows)] ensure!(initial_layout.is_none(),"unsettled pristine Direct route promotion; retain existing authority");
             ensure!(mode==DirectMode::OneWay,"Direct S3 Pack/Split route requires ordinary Direct OneWay workspace mode");
-            if family.is_some(){
+            #[cfg(windows)] if let Some(receipt)=promoted_receipt.as_ref(){
+                use crate::direct_s3_processor_route::{P6SessionCatalogAdapter,DirectS3RouteAttachment,resolve_master_key};
+                let scope=crate::direct_initial_layout::authenticated_owner_scope(&db.epoch()?,&destination,&owner)?;
+                ensure!(route.binding==selection_binding&&route.destination_digest==blake3::hash(destination.as_bytes()).to_hex().as_str(),"promoted route belongs to another destination");
+                let catalog=crate::external_config_edit_native::verify_initial_route_receipt(&w,&scope,&route,receipt)?;
+                // Phase 2 positively settled policy in the same authority. It
+                // cannot repair/reseed an absent bundle or a missing catalog.
+                crate::workspace_policy_state::require_route_policy(&w,&Self::s3_policy_owner(&w)?,&route)?;
+                let key=resolve_master_key(&route,None);
+                let adapter=std::sync::Arc::new(P6SessionCatalogAdapter::open_receipted_route(store.clone(),route.clone(),&w.state,key.clone(),false,&catalog.0,&catalog.1)?);
+                promoted_catalog=Some(catalog);
+                receipted_attachment=Some(DirectS3RouteAttachment{config:route.clone(),master_key:key,adapter,cached_qualification:None,last_report:None});
+            }
+            if family.is_some()&&receipted_attachment.is_none(){
                 crate::workspace_policy_state::settle_route_policy(&w,&Self::s3_policy_owner(&w)?,&route,||{
                     use crate::direct_s3_processor_route::{DirectS3DurableCatalogAdapter,P6SessionCatalogAdapter};
                     ensure!(route.binding==selection_binding&&route.destination_digest==blake3::hash(config.destination_fingerprint()?.as_bytes()).to_hex().as_str(),
@@ -656,12 +673,13 @@ impl Direct{
                 })?;
             }
         }
-        let s3_processor_route=crate::direct_s3_processor_route::DirectS3RouteAttachment::load_default_if_enabled(&store,&w.state,None)?;
+        #[cfg(windows)] ensure!(promoted_receipt.is_none()||receipted_attachment.is_some(),"promoted Direct route metadata missing or disabled; no Raw fallback");
+        let s3_processor_route=match receipted_attachment{Some(a)=>Some(a),None=>crate::direct_s3_processor_route::DirectS3RouteAttachment::load_default_if_enabled(&store,&w.state,None)?};
         let transforms=if s3_processor_route.is_none(){
             crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
         let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-        Ok(Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     #[cfg(windows)]
@@ -904,6 +922,7 @@ impl Direct{
     pub fn enable_s3_processor_route(&mut self,mut request:crate::direct_s3_processor_route::DirectS3RouteEnableRequest)->Result<crate::direct_s3_processor_route::DirectS3RouteConfig>{
         use crate::direct_s3_processor_route::{DirectS3DurableCatalogAdapter,DirectS3RouteAttachment,DirectS3RouteRuntimeStatus,P6SessionCatalogAdapter,Admission,resolve_master_key};
         ensure!(self.mode==DirectMode::OneWay,"Direct S3 Pack/Split opt-in requires ordinary Direct workspace mode");
+        #[cfg(windows)] ensure!(self.promoted_catalog.is_none(),"promoted route changes require its actual live owner policy CAS");
         let prior=crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(&self.w.state)?;
         // Existing route continuation and explicitly fresh bootstrap keep their
         // established contract. Later activation of an ordinary registered owner
@@ -972,13 +991,18 @@ impl Direct{
         self.s3_processor_route=Some(attachment);
         Ok(())
     }
+    fn route_adapter(&self,config:crate::direct_s3_processor_route::DirectS3RouteConfig,key:Option<String>,prequalified:bool)->Result<crate::direct_s3_processor_route::P6SessionCatalogAdapter>{
+        use crate::direct_s3_processor_route::P6SessionCatalogAdapter;
+        #[cfg(windows)] if let Some((root,acl))=self.promoted_catalog.as_ref(){
+            return P6SessionCatalogAdapter::open_receipted_route(self.store.clone(),config,&self.w.state,key,prequalified,root,acl)
+        }
+        P6SessionCatalogAdapter::new_with_qualified(self.store.clone(),config,&self.w.state,key,prequalified)
+    }
     pub fn set_s3_processor_route_master_key(&mut self,master_key:Option<String>)->Result<()>{
-        if let Some(att)=self.s3_processor_route.as_mut(){
-            att.set_master_key(master_key);
-            let adapter=std::sync::Arc::new(crate::direct_s3_processor_route::P6SessionCatalogAdapter::new(
-                self.store.clone(),att.config.clone(),&self.w.state,att.master_key.clone()
-            )?);
-            att.adapter=adapter;
+        if let Some(att)=self.s3_processor_route.as_ref(){
+            let key=crate::direct_s3_processor_route::resolve_master_key(&att.config,master_key);
+            let adapter=std::sync::Arc::new(self.route_adapter(att.config.clone(),key.clone(),false)?);
+            if let Some(att)=self.s3_processor_route.as_mut(){att.master_key=key;att.adapter=adapter;}
         }
         Ok(())
     }
@@ -999,8 +1023,7 @@ impl Direct{
     pub fn prune_s3_packs(&self,keep:Duration,apply:bool,master_key_override:Option<String>)->Result<crate::remote_store::direct_s3_pack_split::PackPruneReport>{
         if apply{crate::immutable_pack::require_pack_gc_authority(None)?;}
         let att=self.s3_processor_route.as_ref().context("Direct S3 Pack/Split route is not enabled on this workspace")?;
-        let adapter=crate::direct_s3_processor_route::P6SessionCatalogAdapter::new(
-            self.store.clone(),att.config.clone(),&self.w.state,master_key_override.or_else(||att.master_key.clone()))?;
+        let adapter=self.route_adapter(att.config.clone(),master_key_override.or_else(||att.master_key.clone()),false)?;
         let local=std::time::SystemTime::now();
         if !apply{return adapter.prune_packs(keep,local,false,&||Ok(()))}
         let writer=self.store.lock(".cloudsync-direct/write.lock")?;
@@ -1022,9 +1045,7 @@ impl Direct{
         let record=att.adapter.lookup_committed(&canonical)?.with_context(||format!("no committed Direct S3 Pack/Split record for '{relative_path}'"))?;
         if let Some(override_key)=master_key_override{
             let prequalified=att.cached_qualification.as_ref().is_some_and(|q|q.support.remote_pack_split_enabled());
-            let adapter=crate::direct_s3_processor_route::P6SessionCatalogAdapter::new_with_qualified(
-                self.store.clone(),att.config.clone(),&self.w.state,Some(override_key.to_owned()),prequalified
-            )?;
+            let adapter=self.route_adapter(att.config.clone(),Some(override_key.to_owned()),prequalified)?;
             return crate::direct_s3_processor_route::DirectS3DurableCatalogAdapter::cold_read_committed(&adapter,&record,output_path);
         }
         att.adapter.cold_read_committed(&record,output_path)
