@@ -81,6 +81,7 @@ type VFS struct {
 	namespaceMu sync.RWMutex
 	writeMu     sync.Mutex
 	writes      map[string]*writeSession
+	ownedBridge *bridgeBackend // explicit scope-qualified fresh-write protocol, otherwise nil
 	// recovery records upload failures whose staged data is intentionally
 	// retained on disk for retry/recovery; guarded by writeMu.
 	recovery map[string]recoveryEntry
@@ -110,8 +111,17 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 		writes:    make(map[string]*writeSession),
 		recovery:  make(map[string]recoveryEntry),
 	}
+	if b, ok := backend.(*bridgeBackend); ok && b.ownedPart > 0 {
+		v.ownedBridge = b
+	}
 	if !v.readOnly() {
-		if err := v.loadRecovery(); err != nil {
+		var err error
+		if v.ownedBridge != nil {
+			err = v.loadOwnedRecovery()
+		} else {
+			err = v.loadRecovery()
+		}
+		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("mount: load recovery manifest: %w", err)
 		}
@@ -155,6 +165,26 @@ func (v *VFS) Close() error {
 		hadRecovery := len(v.recovery) != 0
 		for rel, s := range v.writes {
 			s.mu.Lock()
+			if s.owned != nil {
+				if s.dirty && !s.ownedNeedsWriter {
+					if err := s.syncLocked(); err != nil {
+						s.lastErr = err
+					}
+				}
+				if !s.dirty {
+					delete(v.writes, rel)
+				} else {
+					s.retained = true
+					if s.lastErr == nil {
+						s.lastErr = errors.New("owned mount recovery awaits explicit writer")
+					}
+					if first == nil {
+						first = fmt.Errorf("mounted write %s retained in owner state (session %s): %w", rel, s.owned.id, s.lastErr)
+					}
+				}
+				s.mu.Unlock()
+				continue
+			}
 			// A previous close attempt may have retained the staged file and
 			// closed its handle. Reopen it so syncLocked can retry the upload.
 			if s.f == nil && s.dirty {
@@ -354,6 +384,9 @@ func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
 func (s *writeSession) stat() (os.FileInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.owned != nil {
+		return s.owned.stat(), nil
+	}
 	if s.f != nil {
 		return s.f.Stat()
 	}
@@ -562,16 +595,19 @@ func (v *VFS) Stat(name string) (os.FileInfo, error) {
 }
 
 type writeSession struct {
-	v         *VFS
-	rel       string
-	f         *os.File
-	path      string
-	refs      int
-	dirty     bool
-	retained  bool
-	discarded bool
-	lastErr   error
-	mu        sync.Mutex
+	v                *VFS
+	rel              string
+	f                *os.File
+	owned            *ownedWriteHandle
+	ownedNeedsWriter bool // remounted pending source is never auto-published by merely listing/reading
+	ownedWantsCommit bool // an actual writer closed while other handles remain
+	path             string
+	refs             int
+	dirty            bool
+	retained         bool
+	discarded        bool
+	lastErr          error
+	mu               sync.Mutex
 }
 
 // recoveryEntry is one retained staging file recorded in recovery.json for a
@@ -623,6 +659,36 @@ func (v *VFS) statRecoveryFile(staging string) (os.FileInfo, error) {
 		return nil, os.ErrInvalid
 	}
 	return os.Lstat(staging)
+}
+
+// Rebuild only from the same actual server-owned SQLite receipt index. No
+// helper spool or recovery JSON is created/modified by this route.
+func (v *VFS) loadOwnedRecovery() error {
+	pending, err := v.ownedBridge.ownedPending(v.ctx)
+	if err != nil {
+		return err
+	}
+	for _, entry := range pending.Entries {
+		rel, err := cleanRel(entry.Path)
+		if err != nil || rel != entry.Path || rel == "." || v.writes[rel] != nil {
+			return errors.New("invalid retained owned mount path")
+		}
+		if entry.State == "committed" {
+			continue
+		}
+		if entry.State == "hold" {
+			return fmt.Errorf("mounted session %s at %s is held; no automatic replay", entry.Session, rel)
+		}
+		h, err := v.ownedBridge.ownedBegin(v.ctx, rel, entry.Session)
+		if err != nil {
+			return err
+		}
+		if h.state == "committed" {
+			continue
+		}
+		v.writes[rel] = &writeSession{v: v, rel: rel, owned: h, dirty: true, retained: true, ownedNeedsWriter: true}
+	}
+	return nil
 }
 
 func (v *VFS) loadRecovery() error {
@@ -705,6 +771,20 @@ func (v *VFS) writeRecoveryLocked() {
 }
 
 func (s *writeSession) syncLocked() error {
+	if s.owned != nil {
+		if !s.dirty || s.discarded {
+			return nil
+		}
+		if s.ownedNeedsWriter {
+			return errors.New("retained mounted source awaits explicit writer")
+		}
+		if err := s.owned.commit(); err != nil {
+			return mapBackendError(err)
+		}
+		s.dirty = false
+		s.v.afterMutationWrite(s.rel, s.owned.size)
+		return nil
+	}
 	if s.f == nil {
 		return os.ErrClosed
 	}
@@ -751,11 +831,31 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 	}
 }
 
-func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession, error) {
+func (v *VFS) acquireWrite(rel string, e Entry, materialize bool, existing bool) (*writeSession, error) {
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	if s, err := v.retainWriteSessionLocked(rel); s != nil || err != nil {
+		if s != nil && s.owned != nil {
+			s.mu.Lock()
+			s.ownedNeedsWriter = false
+			s.mu.Unlock()
+		}
 		return s, err
+	}
+	if v.ownedBridge != nil {
+		if existing {
+			return nil, fmt.Errorf("%w: owned mounted replacement not qualified", os.ErrPermission)
+		}
+		h, err := v.ownedBridge.ownedBegin(v.ctx, rel, "")
+		if err != nil {
+			return nil, mapBackendError(err)
+		}
+		if h.state == "committed" {
+			return nil, fmt.Errorf("%w: mounted create already committed", os.ErrExist)
+		}
+		s := &writeSession{v: v, rel: rel, owned: h, refs: 1, dirty: true}
+		v.writes[rel] = s
+		return s, nil
 	}
 	writeDir := v.writesDir()
 	if err := os.MkdirAll(writeDir, 0o700); err != nil {
@@ -1029,19 +1129,24 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	}
 	if writeIntent {
 		truncate := flag&os.O_TRUNC != 0
-		s, aerr := v.acquireWrite(actual, e, exists && !truncate)
+		s, aerr := v.acquireWrite(actual, e, exists && !truncate, exists)
 		if aerr != nil {
 			return nil, aerr
 		}
 		if truncate {
 			s.mu.Lock()
 			var err error
-			if s.f == nil {
+			if s.owned != nil {
+				err = s.owned.truncate(0)
+			} else if s.f == nil {
 				err = os.ErrClosed
 			} else {
 				err = s.f.Truncate(0)
 			}
 			if err != nil {
+				if s.owned != nil {
+					s.ownedNeedsWriter = true
+				}
 				s.mu.Unlock()
 				v.releaseWrite(s, false)
 				return nil, err
@@ -1082,6 +1187,13 @@ func (v *VFS) retainWriteSessionLocked(rel string) (*writeSession, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.owned != nil {
+		if s.owned.failed {
+			return nil, errors.New("mounted write request uncertain; retained in owner state, no automatic publish")
+		}
+		s.refs++
+		return s, nil
+	}
 	if s.f == nil {
 		f, err := os.OpenFile(s.path, os.O_RDWR, 0o600)
 		if errors.Is(err, os.ErrNotExist) {
@@ -1110,6 +1222,41 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 		// not rewrite the recovery state of a subsequent mount.
 		s.mu.Unlock()
 		return os.ErrClosed
+	}
+	if s.owned != nil {
+		var upErr error
+		if upload {
+			s.ownedWantsCommit = true
+		}
+		s.refs--
+		if s.refs <= 0 {
+			if s.dirty && !s.ownedNeedsWriter && s.ownedWantsCommit {
+				upErr = s.syncLocked()
+			} else if s.dirty && !s.ownedWantsCommit {
+				s.ownedNeedsWriter = true
+			}
+
+			if !s.dirty {
+				if v.writes[s.rel] == s {
+					delete(v.writes, s.rel)
+				}
+			} else {
+				s.retained = true
+				if upErr != nil {
+					s.lastErr = upErr
+				}
+				if s.lastErr == nil {
+					s.lastErr = errors.New("owned mounted source awaits explicit writer")
+				}
+				upErr = fmt.Errorf("mounted source %s retained in owner state (session %s): %w", s.rel, s.owned.id, s.lastErr)
+			}
+		} else if upload && s.dirty && s.owned.state == "open" {
+			// Another open handle may still write the same source. Flush it,
+			// but only the last close or explicit Sync publishes fresh.
+			upErr = s.owned.syncSource()
+		}
+		s.mu.Unlock()
+		return upErr
 	}
 	var upErr error
 	if upload {
@@ -1211,6 +1358,9 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 	if f.session != nil {
 		f.session.mu.Lock()
 		defer f.session.mu.Unlock()
+		if f.session.owned != nil {
+			return f.session.owned.readAt(p, off)
+		}
 		if f.session.f == nil {
 			return 0, os.ErrClosed
 		}
@@ -1244,7 +1394,9 @@ func (f *vfsFile) Write(p []byte) (int, error) {
 	off := f.off
 	if f.appendMode {
 		f.session.mu.Lock()
-		if st, err := f.session.f.Stat(); err == nil {
+		if f.session.owned != nil {
+			off = f.session.owned.size
+		} else if st, err := f.session.f.Stat(); err == nil {
 			off = st.Size()
 		}
 		f.session.mu.Unlock()
@@ -1262,6 +1414,13 @@ func (f *vfsFile) writeAtSession(p []byte, off int64) (int, error) {
 	}
 	f.session.mu.Lock()
 	defer f.session.mu.Unlock()
+	if f.session.owned != nil {
+		n, err := f.session.owned.writeAt(p, off)
+		if n > 0 || f.session.owned.failed {
+			f.session.dirty = true
+		}
+		return n, err
+	}
 	if f.session.f == nil {
 		return 0, os.ErrClosed
 	}
@@ -1365,10 +1524,16 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 	if f.session != nil {
 		f.session.mu.Lock()
 		defer f.session.mu.Unlock()
-		if f.session.f == nil {
-			return nil, os.ErrClosed
+		var st os.FileInfo
+		var err error
+		if f.session.owned != nil {
+			st = f.session.owned.stat()
+		} else {
+			if f.session.f == nil {
+				return nil, os.ErrClosed
+			}
+			st, err = f.session.f.Stat()
 		}
-		st, err := f.session.f.Stat()
 		if err != nil {
 			return nil, err
 		}
@@ -1414,6 +1579,13 @@ func (f *vfsFile) Truncate(size int64) error {
 	}
 	f.session.mu.Lock()
 	defer f.session.mu.Unlock()
+	if f.session.owned != nil {
+		err := f.session.owned.truncate(size)
+		if err == nil || f.session.owned.failed {
+			f.session.dirty = true
+		}
+		return err
+	}
 	if f.session.f == nil {
 		return os.ErrClosed
 	}
@@ -1447,6 +1619,9 @@ func (f *vfsFile) Close() error {
 
 // Mkdir implements gofs.FileSystem.
 func (v *VFS) Mkdir(name string, perm os.FileMode) error {
+	if v.ownedBridge != nil {
+		return fmt.Errorf("%w: owned mounted namespace is fresh-create-only", os.ErrPermission)
+	}
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
@@ -1481,6 +1656,9 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 
 // Remove implements gofs.FileSystem.
 func (v *VFS) Remove(name string) error {
+	if v.ownedBridge != nil {
+		return fmt.Errorf("%w: owned mounted namespace is fresh-create-only", os.ErrPermission)
+	}
 	v.namespaceMu.Lock()
 	defer v.namespaceMu.Unlock()
 	if v.closed.Load() {
@@ -1516,6 +1694,9 @@ func (v *VFS) Remove(name string) error {
 
 // Rename implements gofs.FileSystem.
 func (v *VFS) Rename(source, target string) error {
+	if v.ownedBridge != nil {
+		return fmt.Errorf("%w: owned mounted namespace is fresh-create-only", os.ErrPermission)
+	}
 	v.namespaceMu.Lock()
 	defer v.namespaceMu.Unlock()
 	if v.closed.Load() {
