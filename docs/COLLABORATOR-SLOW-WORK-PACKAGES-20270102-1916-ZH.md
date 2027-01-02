@@ -181,3 +181,26 @@ Seat A 已实测 5/5 multipart authority、Serve 12/12、512 MiB 与官方 rclon
 4. 先在 Windows owned NTFS/isolated root 实现可信共享迁移，验证可真实获得 native generation USN；不可用的卷保持明确 HOLD，不能替换成伪测试值。Unix/macOS 需要各自原生 no-clobber/identity/CAS、真实文件系统和运行资格，能力不足不落回全量 copy；不更改普通 Windows 热路径或外部协议。
 
 **独立真实验收 DoD（不以64MiB假代512）：** 真实历史源H与被覆盖当前O各512 MiB高熵或显著不同已知B3，恢复N为相应唯一成品；实际记录每个阶段 native file ID/volume/ACL/length/B3/路径与完整 payload census、历史投影、quota及源/目标权限。单次成功、旧 pending恢复、断电/进程重启/阶段失败、返回丢失已知正收据、条件冲突/foreign同字节不同对象/unknown HOLD、quota不足回退、GC引用保留均需独立证据。真实正收据必须重复恢复请求时零第二次发布；未知不盲重发、不清理外方。真实历史源不变、归档O原ID同一、最终N与唯一stage同ID、必要独立最终读回/旧 ACL 和健康兄弟保全。另保至少两个相同的非恢复普通替换基线回归，不反复重跑已验子项。只在授权自有本地 fixture/回环、有资格真实测试主机执行，不碰真实用户存储或未知历史。同行可按实际成功阶段独立标注 PARTIAL/子范围DONE，缺真实USN/Unix/故障恢复的继续HOLD，并在原账本对应行写精确实际commit、selector、自然结果/耗时、完整census/回执hash。
+
+
+## 新增独立 MANAGED-PREVIEW-OWNER 工作包：Managed HTTP preview 的单 owner 合法生命周期
+
+**状态：产品合法 owner 生命周期设计/实现及真实 HTTP 验收 HOLD。** 对应已有 Managed/Preview 与 owner 资格（权威账本 OUT-09/17 等相关子范围，不新设25项分母；不重做已验 WPS/普通预览 metadata 功能）。预计 ASTRA/Neon 60–120分钟＋验收，建议独立同行直接在主线开发、按实际范围验收标记，不必待 Dot 二次验证；分阶段可编译小步正常 `[skip ci]` 推送，保当前正在运行 CI。先设计并明确作用域，再选择真实授权实现，而不是针对测试绕过互斥。
+
+### 两次真实红点与当前技术边界
+
+- 广 CI 53310379318 head a13421df Windows x64 integration job165096082188 的 `readonly_receiver_png_cold_warm_http_206_lifecycle_and_revocation_without_worker`（tests/cross_device_preview_acceptance.rs）实际 Error: registered CloudSync family route required；旧 fixture 使用生产依赖中无条件拒绝的 legacy Managed `run/open/open_with_preview_host`，尚未到 HTTP 206。
+- 独立 Low 在 pin74e47c7d 仅迁移这一 selector，真实隔离 registry + registered Managed preflight、A/B 两独立 root/state/profile 同repo、Init/Attach明确fresh、existing 不重登记。候选仅该test文件，post4fab2c76、patch SHA5704A5DC1D1D746ADBF0280E71AAB20160A4B32E8207B335445559E203AC6132（未提交）；实际 `cargo test --locked --offline -j128 --test cross_device_preview_acceptance --no-run` natural0，24m15s/1456.129s wall（build log SHA30FD97D09458E8713D13F87102DFACCA788603213F352DE2BB325FB953EA7F11），PE9C33F7173D542B885E213146475B0494E6DD94714591BF02B8C32304014CCD71 /45,230,592B。exact 自有临时目录/本地回环测试实际101（25.37s，wall25.45s，TEMP0），日志 SHA D8EB26EC220AFCAC75D96AE4F2ACE9D3F845E5221772D4B14DAC6FF13819DE16：通过此前 registered-family gate 后得到 INDEX STARTUP/SCAN，真实 `workspace or index already in use: workspace-b/.cloudsync-work/instance.lock` Windows os33。候选未修改生产，**不算修后通过或 HTTP206 已验**。
+- 静态当前链：`ManagedSession::open_registered` 对该 workspace 持合法唯一 owner/lease；`Server::open` 同root也需要独占或合格授权的生命周期。旧 `into_resident_thumbnail_http_host`（crates/managed/src/managed_preview_sync.rs）要求 server.workspace.root 与 session.profile.workspace 精确一致，之后 observe/stamp/header/HTTP host。当前未发现用于 Managed 这一组合的正式共享 HTTP owner 生命周期入口；已登记 WPS media companion 的共享观察权限不适用于 Managed，不能借用其他 family、伪造另一个root、手造 registry/state.db、放宽锁或隐藏重复owner来使测试变绿。
+
+### 交付与安全约束
+
+1. 在正式 Managed owner/processor-family 体系内定义并实现合法单 owner 的带授权 HTTP 预览生命周期。中间层持有一份明确的 workspace state/index/repository identity 权威，通过正式经验证的 owner/context 供合格 read-only 预览观察；HTTP router/preview 生命周期必须从该权威取得对应范围、generation、read policy和 revocation，不能创建第二个独立并存 writer/owner。保现有 outward route/协议鉴权、身份绑定、读取授权和禁止无grant mutation。平台执行层及存储驱动保持轻量。
+2. 审查 `ManagedFamilyPreflight`、`ManagedFamilyLease`、`RegisteredWorkspaceRoute`、`ManagedSession`、`ThumbnailServer` 和现有 authenticated HTTP host/receipt。给出明确创建、复用、退出/revoke、HTTP router任务关闭与所有lease引用消失、重新打开/恢复以及未知状态 HOLD 的状态机，不能提前释放 owner、削弱instance.lock或引入长期排他 payload锁。外部和不同账户、同路径异身份、不同family及 stale/revoked generation 一律不授予读写能力。别将 native/CF/WPS 特例泛化。
+3. 按现有用例真实启动合法 owned registry/本地repo/同repo独立A/B root，与实际 token-authenticated loopback HTTP入口联动。保原 hash/metadata/no-grant/旧代或外方拒绝、root identity、range/digest、冷/warm/rename/move/update/revocation、独立回读、B不水合及原有assert，不把实际 Server HTTP 替换成无授权的伪服务。若需要独立结构测试，新测试不能替代原真实 server/HTTP fixture 及其端到端断言。真实设备/第三方账户须另有授权，现未执行。
+
+### 实际验收 DoD
+
+- 独立 Windows owned TEMP + 隔离 registry，先 scoped `cargo test --locked --offline -j128 --test cross_device_preview_acceptance --no-run`；真实完整 `readonly_receiver_png_cold_warm_http_206_lifecycle_and_revocation_without_worker -- --exact --nocapture --test-threads=1` natural0/1 passed。证明实际生产合法登记/owner identity 和只有一个授权 owner（不绕instance.lock），实际 HTTP 206 唯一范围、size/BLAKE3、正确 PNG bytes/dimensions、pack range 与 no original hydration/read，warm reuse、rename/revoke、no grant/foreign/disabled gate 的既有负例与 IO=0 断言保持。若该条件不全，保持HOLD。
+- 附加合法生命周期故障/重启：并行请求/取消、已撤销旧gate或过期scope拒绝、失效/持久未知证据保留、关闭HTTP工作后相同owner合法重新打开、没有 stale grant/second owner；原内容/metadata/ACL/历史和回执不误改。记录真实源commit、固定PE、准确selector自然结果、计时、安全授权/owner生命周期和原失败log；不以纯策略测试、孤立metadata或 Windows编译替代实际 HTTP/跨设备资格。
+- 当前81a98edd metadata/no-grant owned fixture 1/1是独立已有通过范围，勿重复；不同的 receiver 实际101仍保留。仅在真实通过对应子范围后更新正式账本及CI补包，未覆盖外部/实际多设备/真实CF仍HOLD。
