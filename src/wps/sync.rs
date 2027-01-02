@@ -1567,6 +1567,9 @@ pub struct WpsSync {
     w: Workspace,
     processor_family:crate::processor_family_gate::VerifiedProcessorFamily,
     family_config:Config,
+    // Only a real registered normal startup may host the ordinary policy
+    // mailbox. Seed, explicit restore and standalone fixtures never do.
+    #[cfg(windows)] owner_policy_storage:Option<PathBuf>,
     file_parallelism: usize,
     extension_rules: crate::extension_rules::SuffixRules,
     reloader: crate::storage_transforms::TransformReloader,
@@ -1786,11 +1789,41 @@ pub(crate) fn permits_processor_rule(state:&Path, relative:&str)->Result<bool>{
 }
 
 fn scope_binding(info: &wps365_sdk::client::LoginInfo, options: &Options, roots: &[Root]) -> Result<String> {
+    scope_binding_ids(info.userid,info.companyid,&options.scope,roots)
+}
+fn scope_binding_ids(userid:i64,companyid:i64,scope:&str,roots:&[Root])->Result<String>{
     let selections: Vec<(i64,i64)> = roots.iter().map(|r| (r.group_id,r.folder_id)).collect();
     Ok(model::digest(&serde_json::to_vec(&serde_json::json!({
-        "userid": info.userid, "companyid": info.companyid, "scope": options.scope,
+        "userid": userid, "companyid": companyid, "scope": scope,
         "roots": selections,
     }))?))
+}
+#[cfg(windows)]
+fn qualify_checksum_scope(userid:i64,companyid:i64,scope:&str,roots:&[Root],persisted:&str)->Result<String>{
+    ensure!(userid>0&&companyid>=0&&matches!(scope,"folders"|"drive")&&!roots.is_empty(),"WPS positive selected scope unavailable");
+    let mut seen=BTreeSet::new();
+    ensure!(roots.iter().all(|r|r.group_id>0&&r.folder_id>=0&&seen.insert((r.group_id,r.folder_id))),
+        "WPS selected native roots invalid or ambiguous");
+    let actual=scope_binding_ids(userid,companyid,scope,roots)?;
+    ensure!(model::valid_hash(persisted)&&actual==persisted,"WPS authenticated selected scope changed");
+    Ok(actual)
+}
+#[cfg(all(test,windows))]
+#[test]
+fn checksum_preference_scope_refuses_foreign_account_or_stale_roots()->Result<()>{
+    let roots=[Root{display:"selected".into(),group_id:7,folder_id:11}];
+    let prior=scope_binding_ids(5,9,"folders",&roots)?;
+    assert_eq!(qualify_checksum_scope(5,9,"folders",&roots,&prior)?,prior);
+    assert!(qualify_checksum_scope(6,9,"folders",&roots,&prior).is_err());
+    assert!(qualify_checksum_scope(5,8,"folders",&roots,&prior).is_err());
+    assert!(qualify_checksum_scope(5,9,"drive",&roots,&prior).is_err());
+    let changed=[Root{display:"selected".into(),group_id:7,folder_id:12}];
+    assert!(qualify_checksum_scope(5,9,"folders",&changed,&prior).is_err());
+    let duplicate=[Root{display:"a".into(),group_id:7,folder_id:11},Root{display:"b".into(),group_id:7,folder_id:11}];
+    let raw=scope_binding_ids(5,9,"folders",&duplicate)?;
+    assert!(qualify_checksum_scope(5,9,"folders",&duplicate,&raw).is_err());
+    assert!(qualify_checksum_scope(5,9,"folders",&roots,"").is_err());
+    Ok(())
 }
 
 #[derive(Serialize,Deserialize)]
@@ -3278,6 +3311,11 @@ impl WpsSync {
         config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         let route=route.context("WPS workspace requires explicit registered processor-family authority")?;
         let options = Options::from_config(config)?;
+        #[cfg(windows)]
+        let owner_policy_storage=if !seed_only_ephemeral&&!original_restore_only&&fixture_client.is_none()&&
+            matches!(&route,WpsFamilyAdmission::Registered(_)|WpsFamilyAdmission::Transition(_)){
+            storage_path.map(Path::to_path_buf)
+        }else{None};
         match &route{
             WpsFamilyAdmission::Registered(route)=>route.require_requested(root,state,"wps",options.cloud_files,crate::processor_family::ProcessorFamily::CloudSync)?,
             WpsFamilyAdmission::Transition(route)=>{
@@ -3623,6 +3661,7 @@ impl WpsSync {
         let reloader = crate::storage_transforms::TransformReloader::new(w.state.clone(), None);
         let discovered_codecs = crate::storage_transforms::DiscoveredCodecs::load(&w.state);
         let mut out=Self { w, processor_family, family_config:config.clone(), db, client, options, explicit_local_recycle_requested, track_original_recovery, restore_returned_original,
+            #[cfg(windows)] owner_policy_storage,
             extension_rules: crate::extension_rules::worker().clone(),
             reloader,
             badges: crate::storage_transforms::ExplorerBadgeCache::default(),
@@ -8255,9 +8294,51 @@ impl WpsSync {
         }
     }
 
+    #[cfg(windows)]
+    fn start_checksum_policy_owner(&self)->Option<crate::owner_control_ipc::OwnerControlQueue>{
+        let storage=self.owner_policy_storage.as_deref()?;
+        if self.seed_only_scope.is_some()||self.reloader.storage_path()!=Some(storage)||self.options.cloud_files!=self.provider.is_some(){return None}
+        let host=self.processor_family.owner_control_host(&self.w,&self.family_config,"wps",self.options.cloud_files).ok()?;
+        // The WPS idle loop already services its control boundary every 250ms.
+        // No new wake/scan, timer, or per-file provider request for this mailbox.
+        crate::owner_control_ipc::OwnerControlQueue::start_policy(host).ok()
+    }
+    #[cfg(windows)]
+    fn service_checksum_policy_owner(&self,queue:&mut Option<crate::owner_control_ipc::OwnerControlQueue>){
+        use crate::owner_control_ipc::{PolicyEditWire,PolicyResult};
+        let Some(queue)=queue.as_mut()else{return};
+        queue.service_policy(|command|{
+            if !matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..})
+                ||command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
+            let actual=(||->Result<_>{
+                let storage=self.owner_policy_storage.as_deref().context("WPS normal registered policy owner absent")?;
+                ensure!(self.seed_only_scope.is_none()&&self.reloader.storage_path()==Some(storage)&&
+                    self.options.cloud_files==self.provider.is_some(),"WPS live policy owner mode changed");
+                self.w.require_exclusive_owner()?;
+                // Common exact read-only config/owner seal precedes any account GET.
+                crate::external_config_edit_native::observe_qualification_config_seal(storage,&self.w,&self.processor_family,&self.family_config)?;
+                let saved:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+                let (userid,companyid)=self.client.observe_bound_sync_account_ids()?;
+                let scope=qualify_checksum_scope(userid,companyid,&self.options.scope,&self.roots,&saved)?;
+                Ok((storage,scope))
+            })();
+            let Ok((storage,scope))=actual else{return PolicyResult::HeldBeforeAttempt};
+            // No WPS-specific write or split enable. All policy validation,
+            // revision CAS, readback and pending-evidence guards stay common.
+            let result=crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(
+                &self.w,&self.processor_family,storage,&self.family_config,&scope,&command);
+            if self.client.check_bound_sync_session().is_err(){
+                return if matches!(&command.edit,PolicyEditWire::SetChecksumCompatibility{..}){PolicyResult::UnknownAfterAttempt}else{PolicyResult::HeldBeforeAttempt};
+            }
+            result
+        });
+    }
+
     pub fn run(&mut self, interval: Duration) -> Result<()> {
         ensure!(self.seed_only_scope.is_none(),"saved-seed test cannot start a continuous watcher");
         ensure!(!interval.is_zero(), "invalid interval");
+        #[cfg(windows)]
+        let mut checksum_owner=self.start_checksum_policy_owner();
         let (local_tx, mut local_rx) = crate::observer::wake_channel();
         let observer = match crate::observer::Observer::start(&self.w.root, move || {
             let _ = local_tx.try_send(());
@@ -8306,6 +8387,8 @@ impl WpsSync {
                     }
                 }
             }
+            #[cfg(windows)]
+            self.service_checksum_policy_owner(&mut checksum_owner);
             let mut synced = false;
             if !paused {
                 #[cfg(windows)]
@@ -8476,6 +8559,8 @@ impl WpsSync {
                 && (paused || (!controls.sync_path().exists() && !repair.requested() && !crate::storage_transforms::policy_reload_pending(&self.w.state)))
                 && !controls.detach_path().exists()
             {
+                #[cfg(windows)]
+                self.service_checksum_policy_owner(&mut checksum_owner);
                 // Explorer "Always keep on this device" / "Free up space" only
                 // changes pin state. Keep the O(1) pause/hydration control
                 // refresh at 1s, but throttle full-tree pin reconciliation to
