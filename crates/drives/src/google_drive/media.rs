@@ -81,30 +81,54 @@ pub(super) fn transfer(src: impl Read, mut dst: impl Write, size: u64) -> Result
     Ok(sums.finish(size))
 }
 
-/// A partial stored range cannot be compared to a whole-object Drive checksum.
-/// The caller still checks the exact selected generation before/after transfer.
-pub(super) fn transfer_partial(src:impl Read,mut dst:impl Write,size:u64)->Result<String>{
+/// Read into the caller's sink without producing an unused workspace digest.
+/// A partial range has no whole-object Drive checksum; the caller must still
+/// check its exact extent and selected object generation before/after the read.
+/// A full object must verify its strongest published native checksum.
+pub(super) fn transfer_without_identity(
+    src: impl Read,
+    mut dst: impl Write,
+    size: u64,
+    selected_full: Option<&Item>,
+) -> Result<()> {
+    if let Some(item) = selected_full {
+        transfer_selected_chunks(src, size, item, |bytes| {
+            dst.write_all(bytes)?;
+            Ok(())
+        })
+    } else {
+        transfer_chunks(src, size, |bytes| {
+            dst.write_all(bytes)?;
+            Ok(())
+        })
+    }
+}
+
+/// Full range of an already selected exact object; a single strongest
+/// published native checksum and the required BLAKE3 in one body pass.
+pub(super) fn transfer_selected(src:impl Read,mut dst:impl Write,size:u64,item:&Item)->Result<String>{
     let mut hash=blake3::Hasher::new();
-    transfer_chunks(src,size,|bytes|{
+    transfer_selected_chunks(src,size,item,|bytes|{
         dst.write_all(bytes)?;
         hash.update(bytes);
         Ok(())
     })?;
     Ok(hash.finalize().to_hex().to_string())
 }
-/// Full range of an already selected exact object; a single strongest
-/// published native checksum and the required BLAKE3 in one body pass.
-pub(super) fn transfer_selected(src:impl Read,mut dst:impl Write,size:u64,item:&Item)->Result<String>{
-    let mut hash=blake3::Hasher::new();
-    let mut native=super::writes::NativeSent::for_item(item)?;
-    transfer_chunks(src,size,|bytes|{
-        dst.write_all(bytes)?;
-        hash.update(bytes);
+
+fn transfer_selected_chunks(
+    src: impl Read,
+    size: u64,
+    item: &Item,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut native = super::writes::NativeSent::for_item(item)?;
+    transfer_chunks(src, size, |bytes| {
+        consume(bytes)?;
         native.update(bytes);
         Ok(())
     })?;
-    native.verify(item)?;
-    Ok(hash.finalize().to_hex().to_string())
+    native.verify(item)
 }
 fn transfer_chunks(src:impl Read,size:u64,consume:impl FnMut(&[u8])->Result<()>)->Result<()>{
     use cloudsync_base::transfer::{exact_body_chunks,ExactBodyMessages};
@@ -474,13 +498,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_range_has_only_required_blake3_and_exact_extent(){
-        let bytes=b"actual partial range";
-        let mut output=Vec::new();
-        assert_eq!(transfer_partial(&bytes[..],&mut output,bytes.len() as u64).unwrap(),blake3::hash(bytes).to_hex().to_string());
-        assert_eq!(output,bytes);
-        assert!(transfer_partial(&bytes[..],io::sink(),bytes.len() as u64-1).is_err());
-        assert!(transfer_partial(&bytes[..],io::sink(),bytes.len() as u64+1).is_err());
+    fn read_without_identity_partial_has_exact_extent_and_preserves_write_errors() {
+        let bytes = b"abc";
+        let mut output = Vec::new();
+        transfer_without_identity(&bytes[..], &mut output, 3, None).unwrap();
+        assert_eq!(output, bytes);
+        assert!(transfer_without_identity(&bytes[..], io::sink(), 2, None).is_err());
+        assert!(transfer_without_identity(&bytes[..], io::sink(), 4, None).is_err());
+        assert!(transfer_without_identity(io::empty(), io::sink(), 0, None).is_ok());
+        assert!(transfer_without_identity(&bytes[..], io::sink(), 0, None).is_err());
+        let mut no_space: &mut [u8] = &mut [];
+        assert!(transfer_without_identity(&bytes[..], &mut no_space, 3, None).is_err());
+    }
+
+    #[test]
+    fn read_without_identity_full_still_requires_strongest_native_checksum() {
+        let mut item: Item = serde_json::from_value(serde_json::json!({
+            "id":"file","name":"file","mimeType":"application/octet-stream","version":"1",
+            "trashed":false,"size":"3",
+            "sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "md5Checksum":"00000000000000000000000000000000"
+        })).unwrap();
+        let mut output = Vec::new();
+        transfer_without_identity(&b"abc"[..], &mut output, 3, Some(&item)).unwrap();
+        assert_eq!(output, b"abc");
+        assert!(transfer_without_identity(&b"abc"[..], io::sink(), 2, Some(&item)).is_err());
+        assert!(transfer_without_identity(&b"abc"[..], io::sink(), 4, Some(&item)).is_err());
+
+        item.sha256_checksum = Some("0".repeat(64));
+        item.md5_checksum = Some("900150983cd24fb0d6963f7d28e17f72".into());
+        assert!(
+            transfer_without_identity(&b"abc"[..], io::sink(), 3, Some(&item)).is_err(),
+            "a valid MD5 cannot rescue a selected wrong SHA256"
+        );
+        item.sha256_checksum = None;
+        assert!(transfer_without_identity(&b"abc"[..], io::sink(), 3, Some(&item)).is_ok());
+        item.md5_checksum = None;
+        let mut destination = Vec::new();
+        assert!(transfer_without_identity(&b"abc"[..], &mut destination, 3, Some(&item)).is_err());
+        assert!(destination.is_empty(), "missing native checksum rejected before writing");
     }
     #[test]
     fn selected_full_native_checksum_is_strict_and_never_falls_back(){

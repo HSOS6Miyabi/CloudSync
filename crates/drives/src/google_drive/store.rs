@@ -4,7 +4,7 @@
 use super::{
     format_system_time_rfc3339,
     http::{Client, RetryPolicy},
-    media::{transfer_selected,transfer_partial},
+    media::{transfer_selected, transfer_without_identity},
     Item, Scope,
 };
 use cloudsync_base::{model::valid_path, ordinary_file::Identity, storage_config::Stat,transfer::{raw_content_range_matches,raw_identity_encoding}};
@@ -203,15 +203,15 @@ impl Drive {
         path: &str,
         offset: u64,
         len: u64,
-        full: bool,
+        with_identity: bool,
         out: &mut impl Write,
-    ) -> Result<Identity> {
+    ) -> Result<Option<Identity>> {
         let item = self
             .walk(path, false)?
             .context("Google Drive file missing")?;
         let size = file_size(&item)?;
         ensure!(
-            offset <= size && len <= size - offset && (!full || (offset == 0 && len == size)),
+            offset <= size && len <= size - offset && (!with_identity || (offset == 0 && len == size)),
             "invalid Google Drive range or changed size"
         );
         let current = self.client.get(&item.id)?;
@@ -255,16 +255,20 @@ impl Drive {
                 "unexpected Google Drive full media response"
             );
         }
-        let digest = if partial {
-            transfer_partial(response,out,len)?
+        let identity = if with_identity {
+            // A copy requests the entire object and consumes its BLAKE3.
+            Some(Identity {
+                size: len,
+                digest: transfer_selected(response, out, len, &item)?,
+            })
         } else {
-            transfer_selected(response,out,len,&item)?
+            // A byte read never consumes a workspace identity. Full reads still
+            // verify the selected native checksum; partial reads cannot do so.
+            transfer_without_identity(response, out, len, (!partial).then_some(&item))?;
+            None
         };
         self.verify_path(path, &item)?;
-        Ok(Identity {
-            size: len,
-            digest,
-        })
+        Ok(identity)
     }
 
     #[doc(hidden)] pub fn store_read(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -274,7 +278,7 @@ impl Drive {
         );
         let mut bytes = Vec::new();
         if len != 0 {
-            self.download(path, offset, len, false, &mut bytes)?;
+            let _ = self.download(path, offset, len, false, &mut bytes)?;
         }
         Ok(bytes)
     }
@@ -285,7 +289,8 @@ impl Drive {
         size: u64,
         out: &mut impl Write,
     ) -> Result<Identity> {
-        self.download(path, 0, size, true, out)
+        self.download(path, 0, size, true, out)?
+            .context("missing Google Drive copy identity")
     }
 
     #[doc(hidden)] pub fn store_publish(&self, path: &str, source: &Path) -> Result<()> {

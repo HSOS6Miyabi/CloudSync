@@ -1519,6 +1519,76 @@ fn parent_moved_outside_the_scope_cannot_receive_a_new_child() -> Result<()> {
 }
 
 #[test]
+fn shared_store_reads_keep_native_validation_and_copy_identity() -> Result<()> {
+    let f = Fixture::new();
+    f.drive().insert("file1", ROOT, "blob", Some(b"abc"));
+    f.drive().insert("empty1", ROOT, "empty", Some(b""));
+    let drive = super::Drive {
+        client: f.client,
+        account: ACCOUNT.into(),
+        scope: Scope {
+            root_id: ROOT.into(),
+            drive_id: None,
+        },
+        transforms: None,
+    };
+    assert_eq!(drive.store_read("blob", 1, 2)?, b"bc");
+    assert_eq!(drive.store_read("blob", 0, 3)?, b"abc");
+    assert!(drive.store_read("missing", u64::MAX, 0)?.is_empty());
+    assert!(drive.store_read("blob", 1, 3).is_err());
+    assert!(drive.store_read("blob", 0, 128 * 1024 * 1024 + 1).is_err());
+    {
+        let mut service = f.server.lock().unwrap();
+        // The optional stronger digest must win over a wrong weaker digest.
+        service.files.get_mut("file1").unwrap()["md5Checksum"] = json!("0".repeat(32));
+    }
+    assert_eq!(drive.store_read("blob", 0, 3)?, b"abc");
+    {
+        let mut service = f.server.lock().unwrap();
+        let item = service.files.get_mut("file1").unwrap();
+        item["sha256Checksum"] = json!("0".repeat(64));
+        item["md5Checksum"] = json!("900150983cd24fb0d6963f7d28e17f72");
+    }
+    assert!(drive.store_read("blob", 0, 3).is_err(), "full read must verify native checksum");
+    assert_eq!(drive.store_read("blob", 1, 2)?, b"bc");
+    {
+        let mut service = f.server.lock().unwrap();
+        service.files.get_mut("file1").unwrap().as_object_mut().unwrap().remove("sha256Checksum");
+    }
+    assert_eq!(drive.store_read("blob", 0, 3)?, b"abc");
+    let mut copied = Vec::new();
+    let identity = drive.store_copy("blob", 3, &mut copied)?;
+    assert_eq!(copied, b"abc");
+    assert_eq!(identity.size, 3);
+    assert_eq!(identity.digest, cloudsync_base::model::digest(b"abc"));
+    assert!(drive.store_copy("blob", 2, &mut Vec::new()).is_err());
+    {
+        let mut service = f.server.lock().unwrap();
+        service.files.get_mut("file1").unwrap().as_object_mut().unwrap().remove("md5Checksum");
+    }
+    // A partial range does not verify a whole-object checksum, but the
+    // existing metadata admission gate still requires one to be published.
+    for (offset, len) in [(0, 3), (1, 2)] {
+        let err = drive.store_read("blob", offset, len).unwrap_err();
+        assert!(format!("{err:#}").contains("missing Google Drive file size or checksum"));
+    }
+    // Restore valid metadata before the next root listing, which also
+    // validates sibling metadata before selecting an object.
+    {
+        let mut service = f.server.lock().unwrap();
+        service.files.get_mut("file1").unwrap()["md5Checksum"] =
+            json!("900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    let mut empty = Vec::new();
+    let empty_identity = drive.store_copy("empty", 0, &mut empty)?;
+    assert!(empty.is_empty());
+    assert_eq!(empty_identity.size, 0);
+    assert_eq!(empty_identity.digest, cloudsync_base::model::digest(b""));
+    Ok(())
+}
+
+#[test]
 fn shared_store_roundtrip_and_boundaries() -> Result<()> {
     let f = Fixture::new();
     let drive = super::Drive {
