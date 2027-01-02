@@ -270,11 +270,11 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'large-file' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file
-      # Needs the library too, and this part finishes before lib.
+      # Runs in the shortest part that has the library. ARM64 has no wps-extra.
       - name: Verify 512 MiB transfers and backups of the library
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'managed' && needs.tracked-sources.outputs.large_file == 'true' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == (matrix.os == 'windows-latest' && 'wps-extra' || 'managed') && needs.tracked-sources.outputs.large_file == 'true' }}
         shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite large-file-library
+        run: ./tests/gated-fixtures.ps1 -Suite large-file-library -Features '${{ matrix.part == 'wps-extra' && 'owned-wps-recycle-fixture' || '' }}'
       - name: Publish and remove many preview packs
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'managed' && needs.tracked-sources.outputs.full == 'true' }}
         shell: pwsh

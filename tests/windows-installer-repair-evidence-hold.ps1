@@ -311,6 +311,15 @@ Assert-True (Test-Path -LiteralPath $ps51 -PathType Leaf) 'Windows PowerShell 5.
 
 $sandboxRoot = Join-Path ([IO.Path]::GetTempPath()) ('cs-repair-hold-test-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $sandboxRoot -Force
+# A temporary folder may lack the auto-inherited flag. Windows then rewrites the ACL
+# of every file below when a scenario restores the ACL of a folder. Own rules set it.
+$sandboxAcl = [Security.AccessControl.DirectorySecurity]::new()
+$sandboxAcl.SetAccessRuleProtection($true, $false)
+foreach ($sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+    $sandboxAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]::new($sid), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+}
+Set-Acl -LiteralPath $sandboxRoot -AclObject $sandboxAcl
 $extractedScriptPath = Join-Path $sandboxRoot 'cs-reset-prior-extracted.ps1'
 [IO.File]::WriteAllText($extractedScriptPath, $helperCode, [Text.UTF8Encoding]::new($false))
 

@@ -18,6 +18,8 @@ param(
     # job never compiles the same crates into two directories.
     [Parameter(ParameterSetName = 'Suite')][switch]$Shipping,
     [Parameter(ParameterSetName = 'Suite')][string]$Target,
+    # Those the job built the library with, so that a suite does not build it again.
+    [Parameter(ParameterSetName = 'Suite')][string]$Features,
     [switch]$List
 )
 $ErrorActionPreference = 'Stop'
@@ -47,6 +49,7 @@ $active = @($table | Where-Object { $_.Platform -cin $platforms })
 # --workspace finds a test in whichever member its module or file lives.
 $options = @('test', '--locked', '--workspace')
 if ($Target) { $options += @('--target', $Target) }
+if ($Features) { $options += @('--features', $Features) }
 if ($Core) {
     $skips = @($active | Where-Object { $_.Skip -ne $false -and $_.Tests } | ForEach-Object { $_.Tests })
     if ($List) { return $skips }
@@ -55,7 +58,8 @@ if ($Core) {
     # One failing binary must not hide the results of the others.
     # Both parts build the library. This share of the slow tests makes them take equally long.
     $managed = 'local_managed_repository::', 'managed_local_profile::managed_preview_sync::',
-        'managed_local_profile::managed_sync_tests::managed_sync_'
+        'managed_local_profile::managed_sync_tests::managed_sync_',
+        'managed_local_profile::managed_sync_tests::managed_selected_'
     if ($Core -ceq 'lib' -and $IsWindows) { $filters += $managed | ForEach-Object { '--skip'; $_ } }
     if ($Core -ceq 'managed') { $filters += $managed }
     $targets = @(switch ($Core) {
