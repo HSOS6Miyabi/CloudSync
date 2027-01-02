@@ -22,6 +22,16 @@ pub(crate) use cloudsync_base::owned_workspace_state::{StateProof,owned_state_sc
 use cloudsync_base::owned_workspace_state::scope;
 fn present(path:&Path)->Result<bool>{match fs::symlink_metadata(path){
     Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
+/// Existing complete bundle observation for same-state policy switch CAS;
+/// actual external config/owner seal is independently re-observed by owner.
+pub(crate) fn require_recycle_switch_policy_stamp(conn:&Connection,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp)->Result<ExplorerProcessorPolicyConfig>{
+ let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
+ ensure!(version==Some(2),"existing recycle policy authority absent");
+ let(p,split)=read_bundle(conn)?;let p=p.context("existing recycle policy absent")?;
+ ensure!(p.control_generation==stamp.control_generation&&p.policy.revision()==stamp.policy_revision&&p.policy_digest==stamp.policy_digest
+  &&split.as_ref().map_or(0,|s|s.revision())==stamp.split_revision,"exact recycle switch current policy stamp differs");
+ Ok(p)
+}
 fn parse_policy(raw:&[u8])->Result<ExplorerProcessorPolicyConfig>{
     ensure!(raw.len() as u64<=MAX_BYTES,"policy row exceeds bound");
     let cfg=serde_json::from_slice(raw).context("parse internal processor policy")?;validate(&cfg)?;Ok(cfg)

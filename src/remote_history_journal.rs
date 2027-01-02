@@ -15,6 +15,7 @@ pub(crate) use group::{ArmedHistoryGroupMember,ArmedHistoryReactivationMember,Ar
 #[path="remote_history_restore_projection.rs"] pub(crate) mod restore_projection;
 #[path="remote_history_local_native.rs"] pub(crate) mod local_native;
 #[path="remote_recycle_flow.rs"] pub(crate) mod recycle_flow;
+#[path="remote_recycle_route_transition_journal.rs"] pub(crate) mod recycle_switch;
 #[path="remote_management_namespace.rs"] pub(crate) mod namespace;
 pub(crate) use trash::{TrashRootProof,FreshTrashRootReservation,TrashDirectoryReservation,OwnedTrashAuthority,OwnedTrashRoute,RecentHistoryAuthority};
 const MAX_META:usize=128*1024;

@@ -371,9 +371,11 @@ pub(crate) enum ManagementPolicyChange{
  ConfigureInactiveHistoryRetention{max_versions:Option<u32>},
  ConfigureInactiveRecycleRetention{retention:cloudsync_base::remote_recycle::RecycleRetention},
  Recycle{enabled:bool,strategy:cloudsync_base::remote_recycle::RecycleStrategy,retention:cloudsync_base::remote_recycle::RecycleRetention},
+ SwitchRecycleRoute{target:cloudsync_base::remote_recycle_transition::RecycleRouteTarget},
 }
 impl ManagementPolicyChange{
  fn validate(self)->Result<()>{match self{
+  Self::SwitchRecycleRoute{..}=>{},
   Self::History{enabled,max_versions}=>ensure!(max_versions!=Some(0)&&(!enabled||max_versions.is_some()),"positive history retention limit required"),
   Self::ConfigureInactiveHistoryRetention{max_versions}=>ensure!(max_versions!=Some(0),"positive history retention limit required"),
   Self::Recycle{retention,..}|Self::ConfigureInactiveRecycleRetention{retention}=>retention.validate()?,
