@@ -162,7 +162,7 @@ impl StartupIssue{
     pub fn report<T>(result:Result<T>,fallback:Self,desktop:bool)->Result<T>{
         if desktop{
             if let Err(error)=&result{
-                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else if error.downcast_ref::<direct_webdav_move::Hold>().is_some(){Self::WebdavMoveUnresolved}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=if error.downcast_ref::<direct_s3_publication::Hold>().is_some(){("index","S3_PUBLICATION_UNRESOLVED")}else{issue.event()};
+                let issue=if error.downcast_ref::<crate::remote_store::SftpHostIdentityError>().is_some(){Self::SftpHostIdentityRejected}else if cloudsync_base::content_key_check::is_mismatch(error){Self::EncryptionKeyMismatch}else if error.downcast_ref::<direct_webdav_move::Hold>().is_some(){Self::WebdavMoveUnresolved}else{error.downcast_ref::<Self>().copied().unwrap_or(fallback)};let (stage,code)=if error.downcast_ref::<direct_s3_publication::Hold>().is_some(){("index","S3_PUBLICATION_UNRESOLVED")}else{issue.event()};
                 eprintln!("DIRECT-STARTUP 1 {stage} {code}");
             }
         }
@@ -343,7 +343,7 @@ impl std::fmt::Display for DirectFamilyRouteHold{
     }
 }
 impl std::error::Error for DirectFamilyRouteHold{}
-pub struct Direct{key_gate:direct_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 /// Opaque borrowed actual Direct owner observation, constructed only after
 /// the registered runtime/config and existing remote owner marker are
 /// verified in the current request. Config scope is not an owned history
@@ -646,9 +646,9 @@ impl Direct{
             &config.options,
             &config.credentials,
         )?;
-        if self.key_gate==direct_key_check::KeyGate::Checked{self.key_gate=Default::default();}
+        self.key_gate.reset();
         if let Err(error)=self.check_encryption_key(){
-            if direct_key_check::is_mismatch(&error){return Err(error);}
+            if cloudsync_base::content_key_check::is_mismatch(&error){return Err(error);}
             // The first pass checks again and, like every pass, is retried.
             eprintln!("Direct encryption key not checked yet; nothing is transferred before that: {error:#}");
         }
@@ -755,7 +755,7 @@ impl Direct{
             &cfg.options,
             &cfg.credentials,
         )?;
-        self.admit_encryption_key(next.as_ref(), false)?;
+        self.admit_encryption_key(next.as_ref())?;
         self.transforms = next;
         self.badges.clear();
         self.badges_dirty = true;
@@ -2327,7 +2327,7 @@ impl Direct{
                     }else{self.sync_with_journal_boundary(force,verify_boundary)};
                     result=self.classify_publication_result(result);
                     if let Err(e)=&result{
-                        if direct_key_check::is_mismatch(e){return result}
+                        if cloudsync_base::content_key_check::is_mismatch(e){return result}
                         if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
                             sync_protocol::emit_sync_status_error("permanent-error",Some("WEBDAV_MOVE_UNRESOLVED"),&format!("{e:#}"));
                             webdav_move_hold=true;hold_triggered=true;break;

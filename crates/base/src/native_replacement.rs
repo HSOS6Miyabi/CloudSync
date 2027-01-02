@@ -865,6 +865,21 @@ impl NativeReplacementIntent{
         Ok(entry)
     }
     fn intent_b3(&self)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(self)?).to_hex().to_string())}
+    /// Gives up a sealed replacement that has not moved anything, for example
+    /// because the user changed the file after the process had stopped. Only
+    /// the own candidate is deleted, never the file of the user.
+    pub fn withdraw_unmoved(&self,journal:&mut ReplacementJournal,owner:&dyn Fn()->Result<()>)->Result<()>{
+        let record=journal.load::<Self,NativeReplacementReceipt>(&self.op,&self.target)?;
+        ensure!(&record.intent==self&&matches!(record.phase,Phase::Prepared|Phase::OldMoveArmed),"replacement has already moved a file");
+        let p=self.paths(owner)?;
+        ensure!(!present(&p.quarantine)?&&!present(&p.archive)?,"replacement has already moved the old file");
+        let file=security::open_move_io(&p.stage,false)?;
+        self.new.verify_handle(&file,&self.new.acl)?;security::locked_path_matches(&file,&p.stage)?;
+        security::delete_locked(&file)?;drop(file);
+        ensure!(!present(&p.stage)?,"replacement candidate is still present");
+        journal.withdraw_unmoved(&self.op,self,&serde_json::json!({
+            "kind":"native-sealed-unmoved-withdrawal-v1","physical":self.new.full_id,"path":utf8(&p.stage)?,"absent":true}))
+    }
     /// Bounded replacement state machine. No content copies, no deletes, no
     /// rollback onto a potentially user-created replacement. Each destructive
     /// edge is armed durably before dispatch; exact occupancy/identity

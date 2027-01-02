@@ -3625,6 +3625,83 @@ fn a_changed_cloud_file_arrives_from_a_custom_address() {
     assert_no_remote_write(&h);
 }
 
+/// The program ends at every step of replacing a changed file. The next start
+/// finishes it. Without that, the file refused every later change.
+#[cfg(all(windows, debug_assertions, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn an_interrupted_replacement_is_finished_by_the_next_start() {
+    for phase in -1..=8 {
+        let h = Harness::new();
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        h.server.fixture_update(201, b"second version, longer");
+        cloudsync::wps::sync::stop_replacement_after(phase);
+        let error = format!("{:#}", sync.sync(false).expect_err("the replacement must stop"));
+        assert!(error.contains("stopped by the test"), "phase {phase}: {error}");
+        drop(sync);
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        assert_eq!(h.read_local("Root/hello.txt"), b"second version, longer", "phase {phase}");
+        // The file takes part in the synchronization again, in both directions.
+        h.server.fixture_update(201, b"third version");
+        sync_ok(&h, &mut sync);
+        assert_eq!(h.read_local("Root/hello.txt"), b"third version", "phase {phase}");
+        assert_eq!(local_files(&h.root).len(), 2, "phase {phase}: {:?}", local_files(&h.root).keys());
+        assert_no_remote_write(&h);
+    }
+}
+
+/// A program that holds the new file is not an edit: the entry waits for it.
+#[cfg(all(windows, debug_assertions, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn an_interrupted_replacement_waits_for_a_file_in_use() {
+    let h = Harness::new();
+    let mut sync = h.open_upload();
+    sync_ok(&h, &mut sync);
+    h.server.fixture_update(201, b"second version, longer");
+    cloudsync::wps::sync::stop_replacement_after(7);
+    sync.sync(false).expect_err("the replacement must stop");
+    drop(sync);
+    let open = || rusqlite::Connection::open_with_flags(h.state.join("state.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+        .query_row("SELECT count(*) FROM native_replacement_intent WHERE phase BETWEEN -2 AND 7", [], |r| r.get::<_, i64>(0)).unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(h.root.join("Root/hello.txt")).unwrap();
+    let mut sync = h.open_upload();
+    let _ = sync.sync(false);
+    assert_eq!(open(), 1, "the entry was settled without reading the file");
+    drop(held);
+    sync_ok(&h, &mut sync);
+    assert_eq!(open(), 0);
+    assert_eq!(h.read_local("Root/hello.txt"), b"second version, longer");
+    assert_no_remote_write(&h);
+}
+
+/// The user edits the file between the stop and the next start: before the old
+/// file was moved, and after the new version was in place. The edit survives.
+#[cfg(all(windows, debug_assertions, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn an_edit_after_an_interrupted_replacement_survives() {
+    for phase in [-1, 0, 1, 7, 8] {
+        let h = Harness::new();
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        h.server.fixture_update(201, b"second version, longer");
+        cloudsync::wps::sync::stop_replacement_after(phase);
+        sync.sync(false).expect_err("the replacement must stop");
+        drop(sync);
+        h.write_local("Root/hello.txt", b"edited after the stop");
+        let mut sync = h.open_upload();
+        for _ in 0..2 { sync_ok(&h, &mut sync); }
+        let files = local_files(&h.root);
+        assert!(files.values().any(|bytes| bytes == b"edited after the stop"), "phase {phase}: {:?}", files.keys());
+        if phase >= 7 {
+            assert_eq!(h.server.node(201).unwrap().content, b"edited after the stop", "phase {phase}");
+        } else {
+            assert_eq!(files["Root/hello.txt"], b"second version, longer", "phase {phase}");
+        }
+    }
+}
+
 /// A compression rule for one folder must not stop changes in any folder.
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]

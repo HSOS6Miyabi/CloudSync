@@ -746,7 +746,7 @@ fn native_recycle_advertisement_cannot_authorize_workspace_empty_trash()->Result
         let item=client.get(trash_id)?;
         assert!(root.folder()&&!root.trashed&&root.parents==vec![ROOT.to_owned()]);
         assert!(item.trashed&&item.parents==vec![root_id.to_owned()]);
-        let adapter=super::store::Drive{client,scope:Scope{root_id:root_id.into(),drive_id:None},account:account.clone(),transforms:None};
+        let adapter=super::store::Drive{client,scope:Scope{root_id:root_id.into(),drive_id:None},account:account.clone(),transforms:None,key_gate:Default::default()};
         let ad=adapter.recycle_advertisement();
         assert_eq!(ad.native_presence,r::NativeRecyclePresence::Present);
         assert_ne!(ad.operations.permanent_delete,r::RecycleOpEvidence::Qualified);
@@ -799,6 +799,52 @@ fn pass_with(f: &Fixture, transforms: Option<&cloudsync_base::storage_transforms
     let scope = Scope { root_id: ROOT.to_owned(), drive_id: None };
     super::sync::sync_with_review_and_transforms(&f.client, &w, &scope, ACCOUNT, transforms, true, true,
         &mut cloudsync_base::sync_decision::Review::default())
+}
+
+/// A changed key stops the workspace before anything is transferred.
+#[test]
+fn a_changed_encryption_key_is_refused_before_any_transfer() -> Result<()> {
+    use cloudsync_base::content_key_check::is_mismatch;
+    let f = Fixture::new();
+    let state = f.temp.path().join("state");
+    let open = |password: Option<&str>| -> Result<super::Drive> {
+        Ok(super::Drive {
+            client: Client::for_test(&f.base),
+            scope: Scope { root_id: ROOT.to_owned(), drive_id: None },
+            account: ACCOUNT.to_owned(),
+            transforms: password.map(processor).transpose()?.map(|(transforms, _)| std::sync::Arc::new(transforms)),
+            key_gate: Default::default(),
+        })
+    };
+    fs::write(f.root.join("edited.txt"), b"first version ".repeat(2000))?;
+    fs::write(f.root.join("kept.txt"), b"kept ".repeat(2000))?;
+    open(Some("synthetic-drive-password"))?.run(&f.root, &state, true, 1, false, false)?;
+    assert!(f.drive().content.values().filter(|bytes| bytes.starts_with(wps365_sdk::transform::CRYPT_MAGIC)).count() == 2);
+    fs::write(f.root.join("edited.txt"), b"second version, longer ".repeat(2000))?;
+    fs::write(f.root.join("new.txt"), b"new ".repeat(2000))?;
+    for recorded in [true, false] {
+        if !recorded {
+            // The state after an upgrade: encrypted files, but no record.
+            let db = rusqlite::Connection::open(state.join("state.db"))?;
+            db.execute_batch("DROP TABLE content_key; DELETE FROM schema_versions WHERE module='content_key'")?;
+        }
+        let before = f.drive().content.clone();
+        for password in [Some("another-password"), None] {
+            // Continuous synchronization ends as well, instead of retrying.
+            let error = open(password)?.run(&f.root, &state, false, 1, false, false).expect_err("another key");
+            assert!(is_mismatch(&error), "{password:?}, recorded {recorded}: {error:#}");
+            assert!(f.drive().content == before, "{password:?}, recorded {recorded}: the service changed");
+        }
+    }
+    open(Some("synthetic-drive-password"))?.run(&f.root, &state, true, 1, false, false)?;
+    let (_, codec) = processor("synthetic-drive-password")?;
+    let mut stored = f.drive().content.values().map(|bytes| codec.decode_bytes(bytes)).collect::<Result<Vec<_>>>()?;
+    stored.sort();
+    assert_eq!(stored, [b"kept ".repeat(2000), b"new ".repeat(2000), b"second version, longer ".repeat(2000)]);
+    let mut accepted = open(Some("another-password"))?;
+    accepted.accept_encryption_key();
+    accepted.run(&f.root, &state, true, 1, false, false)?;
+    Ok(())
 }
 
 /// The limit leaves room for the decoded file and nothing else: not for the
@@ -1543,6 +1589,7 @@ fn shared_store_reads_keep_native_validation_and_copy_identity() -> Result<()> {
             drive_id: None,
         },
         transforms: None,
+        key_gate: Default::default(),
     };
     assert_eq!(drive.store_read("blob", 1, 2)?, b"bc");
     assert_eq!(drive.store_read("blob", 0, 3)?, b"abc");
@@ -1611,6 +1658,7 @@ fn shared_store_roundtrip_and_boundaries() -> Result<()> {
             drive_id: None,
         },
         transforms: None,
+        key_gate: Default::default(),
     };
     drive.store_mkdir("nest")?;
     let src1 = f.temp.path().join("src1.bin");
@@ -3118,7 +3166,7 @@ fn stale_uncreated_reservation_and_local_retained_keep_or_exclude() -> Result<()
 fn management_metadata_observation_rejects_duplicate_name_and_stale_version()->Result<()> {
     let f=Fixture::new();
     {let mut d=f.drive();d.insert("nest",ROOT,"nest",None);d.insert("inside","nest","item",Some(b"body"));}
-    let drive=super::Drive{client:Client::for_test(&f.base),account:ACCOUNT.into(),scope:Scope{root_id:ROOT.into(),drive_id:None},transforms:None};
+    let drive=super::Drive{client:Client::for_test(&f.base),account:ACCOUNT.into(),scope:Scope{root_id:ROOT.into(),drive_id:None},transforms:None,key_gate:Default::default()};
     let observed=drive.store_observe_existing_object("nest/item")?;
     assert_eq!(observed.root_id,ROOT);assert_eq!(observed.parent_id,"nest");assert_eq!(observed.object_id,"inside");assert_eq!(observed.stored_bytes,4);
     {let d=f.drive();assert_eq!(observed.version,d.files["inside"]["version"].as_str().unwrap());}

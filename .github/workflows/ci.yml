@@ -417,14 +417,14 @@ jobs:
           name: library-tests-${{ matrix.os }}
       - id: programs
         run: node scripts/test-programs.mjs unpack library-tests.tar.zst
-      - if: matrix.part == 'extra' || matrix.part == 'large-file'
+      - if: matrix.part == 'extra' || startsWith(matrix.part, 'large-file')
         uses: ./.github/actions/install-rclone
       - name: Qualify Cloud Filter absence on hosted core retirement volumes
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
       - name: Core tests except separately gated owned fixtures
-        if: ${{ !cancelled() && steps.programs.outcome == 'success' && contains(fromJSON('["lib","managed","sync"]'), matrix.part) }}
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && contains(fromJSON('["lib","managed","sync","extra"]'), matrix.part) }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
       # Uses real Registry::register instead of malformed Native CLI startup.
@@ -433,7 +433,7 @@ jobs:
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
       - name: Verify owned fixtures with explicit USN-off
-        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite usn-off
       - name: Verify exact owned WPS private child, history and recovery
@@ -455,11 +455,15 @@ jobs:
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
       # These stream more than 1 GiB and compare the result with rclone, which takes
-      # minutes. The push tier has this part only when the large-file code changed.
+      # minutes. The push tier has these two parts only when the large-file code changed.
       - name: Verify large-file streaming against rclone
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'large-file' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file
+      - name: Exchange large files with rclone in both directions
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'large-file-rclone' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file-rclone
       - name: Verify 512 MiB transfers and backups of the library
         if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.large_file == 'true' }}
         shell: pwsh
