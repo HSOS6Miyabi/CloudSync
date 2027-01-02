@@ -366,12 +366,10 @@ impl Sync {
             &cfg.options,
             &cfg.credentials,
         )?;
-        let old_fp = self.transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
-        let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
         let has_encrypted = self.state.baseline.values().any(|b| {
             !b.folder && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
         });
-        if has_encrypted && old_fp.is_some() && new_fp != old_fp {
+        if has_encrypted && !cloudsync_base::storage_transforms::WorkspaceTransforms::permits_existing_encrypted_reload(self.transforms.as_ref(),next.as_ref())? {
             anyhow::bail!("cannot change encryption key while encrypted files exist in this OneDrive workspace");
         }
         self.transforms = next;

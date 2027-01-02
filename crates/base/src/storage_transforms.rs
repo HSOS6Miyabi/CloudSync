@@ -148,6 +148,17 @@ impl WorkspaceTransforms {
         Ok(Some(crypt.decode_reader(wire, std::io::sink()).is_ok()))
     }
 
+    /// Application-only reload comparison. This compares actual derived keys,
+    /// not fast password digests or a new persisted fingerprint schema. No key
+    /// digest is needed for unencrypted baselines. The prior missing-key
+    /// recovery case retains its existing behavior.
+    pub fn permits_existing_encrypted_reload(prior:Option<&Self>,next:Option<&Self>)->Result<bool>{
+        let previous=prior.map(|t| t.policy.crypt_key_identity_v2()).transpose()?.flatten();
+        let Some(previous)=previous else{return Ok(true)};
+        let proposed=next.map(|t| t.policy.crypt_key_identity_v2()).transpose()?.flatten();
+        Ok(proposed==Some(previous))
+    }
+
     pub fn codec_tag_for_path(&self, relative_path: &str) -> Result<&'static str> {
         let mut eff = self.policy.resolve(relative_path)?;
         if wps365_sdk::transform::is_high_entropy_extension(relative_path) {
@@ -1338,6 +1349,26 @@ impl PreprocessorReconcileQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_app_keyed_reload_identity_uses_derived_key_not_codec_or_legacy_fingerprint()->Result<()>{
+        let make=|pass:&str,compress:&str|->Result<Option<WorkspaceTransforms>>{
+            let mut options=BTreeMap::from([("transform_compress".into(),compress.into())]);
+            if !pass.is_empty(){options.insert("transform_crypt_password".into(),pass.into());}
+            WorkspaceTransforms::from_config(&options,&BTreeMap::new())
+        };
+        let original=make("owned test passphrase","off")?.context("key-only policy")?;
+        let same=make("owned test passphrase","zstd")?.context("same key")?;
+        let wrong=make("another owned key","off")?.context("changed key")?;
+        let absent=make("","off")?;assert!(absent.is_none());
+        let id=original.policy.crypt_key_identity_v2()?.context("actual internal derived identity")?;
+        assert_ne!(original.crypt_key_fingerprint().as_deref(),Some(id.to_hex().as_str()));
+        assert!(WorkspaceTransforms::permits_existing_encrypted_reload(Some(&original),Some(&same))?);
+        assert!(!WorkspaceTransforms::permits_existing_encrypted_reload(Some(&original),Some(&wrong))?);
+        assert!(!WorkspaceTransforms::permits_existing_encrypted_reload(Some(&original),None)?);
+        assert!(WorkspaceTransforms::permits_existing_encrypted_reload(None,Some(&original))?);
+        Ok(())
+    }
 
     #[test]
     fn dynamic_mixed_codecs_roundtrip_safely() -> Result<()> {
