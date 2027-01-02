@@ -136,9 +136,10 @@ impl RawJournal{
   ensure!(stage_path==path&&!present(&target)?,"mounted source target occupied or stage mapping changed");
   let(root_full,parent_full)=self.held_directory_ids(&path,&parents)?;
   ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full&&crate::model::ordinary_handle_identity(parents.last().context("mounted source held parent missing")?,true)?==parent_id,"mounted source held root or parent changed");
+  ensure!(security::private_dir_identity(target.parent().context("mounted source parent missing")?)?==parent_id,"mounted source parent private authority changed");
   let stage=security::reopen_owned_random_stage_io(&path,|file|{
    ensure!(same_native(file,&native)?&&security::acl_fingerprint_handle(file)?==ownership.acl,"mounted source identity or ACL changed");
-   security::locked_path_matches(file,&path)
+   security::private_file_locked(file)?;security::locked_path_matches(file,&path)
   })?;drop(parents);
   // No DB mutex is held across native operations. The exclusive same inode
   // now denies another native opener, then the exact accumulated row must

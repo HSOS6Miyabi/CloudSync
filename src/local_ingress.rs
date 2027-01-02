@@ -28,7 +28,7 @@ pub(crate) fn is_active(path:&Path)->Result<bool>{
 pub(crate) fn has_active_descendant(dir:&Path)->Result<bool>{let active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());if active.is_empty(){return Ok(false)};let dir=std::fs::canonicalize(dir)?;Ok(active.keys().any(|(parent,_)|parent.starts_with(&dir)))}
 struct ActiveRegistration(StageKey);
 impl Drop for ActiveRegistration{fn drop(&mut self){ACTIVE.lock().unwrap_or_else(|e|e.into_inner()).remove(&self.0);}}
-pub(crate) struct LocalIngress{stage:Option<Exclusive>,journal:Arc<RawJournal>,op:String,path:PathBuf,target:PathBuf,parent_id:String,native_id:String,registration:ActiveRegistration,seen:u64,hash:blake3::Hasher,sealed:bool,dispatched:bool}
+pub(crate) struct LocalIngress{stage:Option<Exclusive>,journal:Arc<RawJournal>,op:String,path:PathBuf,target:PathBuf,parent_id:String,native_id:String,registration:ActiveRegistration,seen:u64,hash:blake3::Hasher,sealed:bool,dispatched:bool,retained_mount_source:bool}
 impl LocalIngress{
  pub(crate) fn begin(root:&Path,relative:&str,journal:Arc<RawJournal>)->Result<Self>{
   Self::begin_inner(root,relative,journal,None,false)
@@ -37,6 +37,11 @@ impl LocalIngress{
   let(target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent absent")?;
   ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");
   let parent_id=crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent absent")?,true)?;
+  if retained_mount_source{
+   // Only the exact existing private destination parent is qualified. Never
+   // rewrite its ACL to make an otherwise shared destination eligible.
+   ensure!(security::private_dir_identity(target.parent().context("mount source parent")?)?==parent_id,"mounted source parent is not the held private directory");
+  }
   let name=format!(".cloudsync-local-ingress-{}",crate::model::new_id());
   let stage_rel=relative.rsplit_once('/').map_or_else(||name.clone(),|(parent,_)|format!("{parent}/{name}"));
   let path=target.parent().context("local ingress parent")?.join(&name);
@@ -49,12 +54,15 @@ impl LocalIngress{
   }else if retained_mount_source{journal.reserve_retained_mount_source(root,relative,&stage_rel,&parent_id)?}else{journal.reserve(root,relative,&stage_rel,&parent_id)?};
   let (now_target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress parent changed")?;
   ensure!(now_target==target&&crate::model::ordinary_handle_identity(parents.last().context("local ingress held parent")?,true)?==parent_id,"local ingress create parent changed");
+  if retained_mount_source{
+   ensure!(security::private_dir_identity(target.parent().context("mount source parent")?)?==parent_id,"mounted source parent private authority changed");
+  }
   // Only the exact stage name registry mutex and actual parent leases while
   // creating the private inode; release both before waiting on any body I/O.
   let registration_key=key(&path)?;
   let mut active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());
   ensure!(!active.contains_key(&registration_key),"ingress stage name collision");
-  let stage=match security::open_move_io(&path,true){Ok(s)=>s,Err(e)=>{drop(active);drop(parents);let _=journal.cancel_uncreated(&op,&stage_rel);return Err(e)}};
+  let stage=match if retained_mount_source{security::create_private_final_stage_io(&path)}else{security::open_move_io(&path,true)}{Ok(s)=>s,Err(e)=>{drop(active);drop(parents);let _=journal.cancel_uncreated(&op,&stage_rel);return Err(e)}};
   let receipt=match journal.capture_created(&stage_rel,&path,&stage,&parents){Ok(r)=>r,Err(e)=>{let _=security::delete_locked(&stage);return Err(e)}};
   let native_id=receipt.native().to_owned();
   active.insert(registration_key.clone(),native_id.clone());drop(active);drop(parents);
@@ -64,7 +72,7 @@ impl LocalIngress{
    // the actual held stage; uncertain metadata keeps its existing row.
    let _=security::delete_locked(&stage);drop(stage);drop(registration);return Err(e)
   }
-  Ok(Self{stage:Some(stage),journal,op,path,target,parent_id,native_id,registration,seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false})
+  Ok(Self{stage:Some(stage),journal,op,path,target,parent_id,native_id,registration,seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false,retained_mount_source})
  }
  fn stage(&self)->Result<&Exclusive>{self.stage.as_ref().context("local ingress stage unavailable")}
  pub(crate) async fn append(&mut self,mut b:&[u8],expected:Option<u64>)->Result<()>{
@@ -74,6 +82,7 @@ impl LocalIngress{
  fn verify_sealed_source(&self)->Result<()>{
   ensure!(self.sealed&&!self.dispatched&&self.stage()?.metadata()?.len()==self.seen
    &&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"sealed ingress source identity changed");
+  if self.retained_mount_source{security::private_file_locked(self.stage()?)?;}
   security::locked_path_matches(self.stage()?,&self.path)
  }
  /// Consume the bounded encoded producer into this exact fresh native
@@ -137,6 +146,10 @@ impl LocalIngress{
  }
  pub(crate) fn publish_new(mut self,root:&Path,relative:&str)->Result<crate::remote_store::Stat>{
   ensure!(self.sealed&&self.stage()?.metadata()?.len()==self.seen&&crate::remote_store::direct_local_file_id(self.stage()?)?==self.native_id,"local ingress not sealed or native identity changed");
+  if self.retained_mount_source{
+   security::private_file_locked(self.stage()?)?;
+   ensure!(security::private_dir_identity(self.target.parent().context("mounted publication parent")?)?==self.parent_id,"mounted publication private parent changed");
+  }
   let digest=self.hash.finalize().to_hex().to_string();
   self.journal.arm(&self.op,&self.native_id,self.seen,&digest)?;
   self.dispatched=true;
@@ -145,6 +158,9 @@ impl LocalIngress{
   let qualified=(||->Result<_>{let(target,parents)=crate::remote_store::direct_local_path_lease(root,relative)?.context("local ingress commit parent absent")?;
    ensure!(target==self.target&&crate::model::ordinary_handle_identity(parents.last().context("local ingress commit parent")?,true)?==self.parent_id,"local ingress destination parent changed");
    security::locked_path_matches(self.stage()?,&self.path)?;
+   if self.retained_mount_source{
+    ensure!(security::private_dir_identity(target.parent().context("mounted publication parent")?)?==self.parent_id,"mounted publication private parent changed");
+   }
    ensure!(target.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local ingress target occupied or unknown");Ok((target,parents))})();
   let(target,parents)=match qualified{Ok(v)=>v,Err(e)=>{if self.journal.arm_cleanup_known_unpublished(&self.op,&self.native_id,true).is_ok(){self.dispatched=false;}return Err(e)}};
   if let Err(e)=security::rename_locked(self.stage()?,&target){
@@ -179,7 +195,7 @@ impl RandomLocalIngress{
   let registration=ActiveRegistration(registration_key);
   Ok(Self{inner:LocalIngress{stage:Some(saved.stage),journal,op:op.to_owned(),path:saved.path,
    target:saved.target,parent_id:saved.parent_id,native_id:saved.native,registration,
-   seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false}})
+   seen:0,hash:blake3::Hasher::new(),sealed:false,dispatched:false,retained_mount_source:true}})
  }
  /// The opaque ID names the durable scope-bound existing intent, not a path.
  pub(crate) fn session_id(&self)->&str{&self.inner.op}
@@ -239,8 +255,29 @@ impl Drop for LocalIngress{fn drop(&mut self){
 #[cfg(test)] mod tests{
  use super::*;
  #[test]
+ fn retained_mounted_source_rejects_shared_parent_preserves_private_held_acl()->Result<()>{
+  let dir=tempfile::tempdir()?;let parent=dir.path().canonicalize()?;let shared=parent.join("shared");security::fixture_inherited_workspace(&shared)?;
+  let state=tempfile::tempdir()?;let scope=blake3::hash(b"fixture-private-mount-source").to_hex().to_string();
+  let journal=RawJournal::open(state.path(),&shared,"",&scope)?;
+  assert!(RandomLocalIngress::begin(&shared,"file.bin",journal.clone()).is_err());
+  assert_eq!(std::fs::read_dir(&shared)?.count(),0);
+  let private=parent.join("private");security::create_private(&private)?;
+  let state2=tempfile::tempdir()?;let journal=RawJournal::open(state2.path(),&private,"",&scope)?;
+  let before=security::private_dir_identity(&private)?;
+  let mut stage=RandomLocalIngress::begin(&private,"file.bin",journal.clone())?;
+  security::private_file_locked(stage.inner.stage()?)?;stage.write_at(0,b"protected payload")?;stage.sync()?;
+  let native=stage.inner.native_id.clone();let path=stage.inner.path.clone();let op=stage.session_id().to_owned();drop(stage);drop(journal);
+  security::private_file(&path)?;assert_eq!(security::private_dir_identity(&private)?,before);
+  let journal=RawJournal::open(state2.path(),&private,"",&scope)?;
+  let resumed=RandomLocalIngress::resume(&private,"file.bin",journal,&op)?;resumed.seal(17)?.publish_new(&private,"file.bin")?;
+  assert_eq!(crate::remote_store::direct_local_file_id(&std::fs::File::open(private.join("file.bin"))?)?,native);
+  security::private_file(&private.join("file.bin"))?;assert_eq!(security::private_dir_identity(&private)?,before);
+  Ok(())
+ }
+
+ #[test]
  fn real_retained_mounted_resume_exact_owner_stage_and_reject_wrong_target()->Result<()>{
-  let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;let state=tempfile::tempdir()?;
+  let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?.join("owned");security::create_private(&root)?;let state=tempfile::tempdir()?;
   let scope=blake3::hash(b"fixture-mounted-exact-resume").to_hex().to_string();
   let journal=RawJournal::open(state.path(),&root,"",&scope)?;
   let mut stage=RandomLocalIngress::begin(&root,"final.bin",journal.clone())?;
@@ -265,7 +302,7 @@ impl Drop for LocalIngress{fn drop(&mut self){
 
  #[test]
  fn real_retained_mounted_random_writes_truncate_promotes_one_512m_inode()->Result<()>{
-  let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?;let state=tempfile::tempdir()?;
+  let dir=tempfile::tempdir()?;let root=dir.path().canonicalize()?.join("owned");security::create_private(&root)?;let state=tempfile::tempdir()?;
   let journal=RawJournal::open(state.path(),&root,"",&blake3::hash(b"fixture-owned-mounted-random").to_hex().to_string())?;
   let mut stage=RandomLocalIngress::begin(&root,"final.bin",journal.clone())?;
   let native=stage.inner.native_id.clone();let path=stage.inner.path.clone();let session=stage.session_id().to_owned();
