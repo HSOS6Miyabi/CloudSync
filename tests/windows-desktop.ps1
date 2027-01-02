@@ -3,14 +3,7 @@ param([string]$Executable = 'windows/build/Release/CloudSyncDesktop.exe',[switch
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path $Executable).Path
 if (-not (Test-Path $exe)) { throw "Missing native desktop executable" }
-$runtime = Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Where-Object { $_.Architecture.ToString() -ieq $Architecture }
-if (-not $runtime) {
-    if ($RequireInstalledRuntime) { throw 'Windows App Runtime missing after setup' }
-    $installer = Join-Path $env:RUNNER_TEMP "windowsappruntimeinstall-$Architecture.exe"
-    Invoke-WebRequest -Uri "https://aka.ms/windowsappsdk/1.8/1.8.260921001/windowsappruntimeinstall-$Architecture.exe" -OutFile $installer
-    $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -Wait -PassThru
-    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "Windows App Runtime installer exit code $($p.ExitCode)" }
-}
+& (Join-Path $PSScriptRoot 'windows-app-runtime.ps1') -Architecture $Architecture -RequireInstalled:$RequireInstalledRuntime
 # Each smoke invocation owns previously absent diagnostic leaves. Never delete
 # or read a fixed RUNNER_TEMP result/trace from a different invocation.
 $tempRoot = Get-Item -LiteralPath $env:RUNNER_TEMP -Force

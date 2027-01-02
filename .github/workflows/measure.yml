@@ -51,6 +51,7 @@ jobs:
       - shell: pwsh
         run: |
           New-Item windows/build/wps-desktop -ItemType Directory | Out-Null
+          ./tests/windows-app-runtime.ps1 -Architecture arm64
           Copy-Item windows/build/Release/* windows/build/wps-desktop -Exclude CloudSyncDesktop.exe -Recurse
           Copy-Item target/debug/cloudsync.exe, windows/build/developer-wps/Release/CloudSyncDesktop.exe windows/build/wps-desktop
           $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/wps-desktop/CloudSyncDesktop.exe).Path
