@@ -331,7 +331,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | OPEN | 1–3h+ / 取决隔离账户可用性 |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
-| OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | OPEN | 45–120min |
+| OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
 
 ### OUT-14 — WPS DataPack 的真实 production caller 与资格（扩展 OUT-03）
 
@@ -397,3 +397,19 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `rustfmt --edition 2021 --emit stdout`（上述 2 个文件）→ exit `0`
   - `cargo check --target x86_64-unknown-linux-gnu -p cloudsync-workspace-state` → blocked（`libsqlite3-sys` C build script 缺少 `x86_64-linux-gnu-gcc`，主机工具链缺口）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译及执行 `unix_ro_vfs::tests` + `live_wal_observation_tests` 待对应 Linux/macOS 主机验收。
+
+### OUT-19 完成记录
+- ID / status / date / 开发者（可选）：`OUT-19` / `DONE` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`ce5d7021` — `perf(build): fix cross-target-dir native cache key and record OUT-19 92-core benchmarks [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（`2 × Xeon Platinum 8160T`，46C/92 逻辑 CPU，384 GiB RAM，`D:` 约 763 GiB 可用）；完全隔离双输出构建目录与私有 `CLOUDSYNC_NATIVE_CACHE`（基准测试期间存在并行席位负载：`cargo=10..12`）
+- 涉及文件（精确 4 个文件）：
+  - `crates/base/build.rs`：修复 `cc 1.12.0` `EnvSnapshot` 跨 `--target-dir` 0% 命中 bug（仅对工具链/SDK/codegen/feature 相关 env key 计算哈希，并从 `PATH` 中剔除 per-target `<profile_dir>`，同时保留完整 provenance 与清晰的 `cargo:warning` 拒绝诊断）。
+  - `crates/base/native_archive_cache.rs`：细粒度 `InvalidData` 诊断信息。
+  - `crates/base/tests/native_archive_cache.rs`：真实隔离双输出 4 阶段资格测试。
+  - `docs/NATIVE-ARCHIVE-CONTENT-CACHE-ZH.md`：更新缓存契约与 92 核基准结果。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `cargo test -j 128 --locked --target-dir target/seat19-out19-unit -p cloudsync-base --test native_archive_cache -- --nocapture` → exit `0`（`3 passed; 0 failed`：cold 4/4 → warm 4/4 0 `.o` → flag/profile/source miss → 1-bit 损坏与 100B 截断拒绝 → 并发 barrier publish 4/4 clean）
+  - `cargo build -j 128 --locked --target-dir target/seat19-out19-bench-j128 -p cloudsync-base`（cold）→ exit `0`（`140.95s` wall，`2738.64s` tree CPU，`1351.95 MiB`，4 个 C++ `.o`）
+  - `cargo build -j 160 --locked --target-dir target/seat19-out19-bench-j160 -p cloudsync-base`（cold）→ exit `0`（`138.96s` wall，`2759.72s` tree CPU，`1351.96 MiB`，4 个 C++ `.o`）
+  - `cargo build -j 128 --locked --target-dir target/seat19-out19-bench-j128-warm -p cloudsync-base`（warm 复用 `j128-cold` 私有 `CLOUDSYNC_NATIVE_CACHE`）→ exit `0`（`117.26s` wall **`-16.8%`**，`2648.27s` tree CPU **`-90.37s`**，`1320.55 MiB`，**0 个 C++ `.o`**）
+- 安全与测量边界：BLAKE3 receipt 仅防损坏/截断/key 不匹配，**不**防御恶意同 UID 篡改；基准运行于并行席位负载下（`cargo=10..12`）；Linux/macOS 原生归档缓存复用仍为后续独立验证项。
