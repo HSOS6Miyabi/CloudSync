@@ -50,6 +50,17 @@ fn read_bundle(conn:&Connection)->Result<(Option<ExplorerProcessorPolicyConfig>,
     let p=p.as_deref().map(parse_policy).transpose()?;let s=s.as_deref().map(parse_split).transpose()?;
     check_pair(p.as_ref(),s.as_ref())?;Ok((p,s))
 }
+/// A retained archive root is only usable when the current complete owner
+/// policy is explicitly history OFF with the exact durable resulting stamp.
+/// This is a noncreating read check, not permission to modify state.
+pub(crate) fn require_retained_history_policy(conn:&Connection,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp)->Result<()>{
+ let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
+ ensure!(version==Some(2),"retained history existing policy schema absent");
+ let(p,split)=read_bundle(conn)?;let p=p.context("retained history current owner policy absent")?;
+ ensure!(!p.policy.history_enabled()&&p.control_generation==stamp.control_generation&&p.policy.revision()==stamp.policy_revision
+  &&split.as_ref().map_or(0,|s|s.revision())==stamp.split_revision&&p.policy_digest==stamp.policy_digest,"retained history current OFF policy stamp differs");
+ Ok(())
+}
 #[derive(Debug,Clone)]
 struct Legacy{ name:String,physical:String,digest:String,raw:Vec<u8> }
 fn known_legacy_name(name:&str)->bool{matches!(name,OLD_POLICY|OLD_SPLIT)}

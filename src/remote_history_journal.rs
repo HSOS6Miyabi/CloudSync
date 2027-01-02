@@ -672,9 +672,35 @@ impl ActiveManagementPolicyStamp{
    &&self.actual_config_owner_seal!=[0;32]&&self.readiness!=[0;32],"active management policy stamp absent");Ok(())
  }
 }
+/// Persisted original owned-root proof is never detached/deleted when
+/// history capture is switched off. Old active records omit this default
+/// field, preserving their exact previously canonical serialization.
+#[derive(Clone,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="mode",rename_all="snake_case",deny_unknown_fields)]
+enum BoundRootDisposition{
+ #[default] Active,
+ RetainedHistory{disabled_from:ActiveManagementPolicyStamp,disabled_at:ActiveManagementPolicyStamp,confirmation:[u8;32]},
+}
+impl BoundRootDisposition{
+ fn is_active(&self)->bool{matches!(self,Self::Active)}
+ fn validate(&self,root:&EnrolledManagementRoot,current:&ActiveManagementPolicyStamp)->Result<()>{
+  if let Self::RetainedHistory{disabled_from,disabled_at,confirmation}=self{
+   disabled_from.validate()?;disabled_at.validate()?;
+   ensure!(matches!(root,EnrolledManagementRoot::History(_))&&*confirmation!=[0;32]&&disabled_from.control_generation.checked_add(1)==Some(disabled_at.control_generation)
+    &&disabled_from.policy_revision==disabled_at.policy_revision&&disabled_from.split_revision==disabled_at.split_revision
+    &&disabled_from.readiness==disabled_at.readiness&&disabled_from.policy_digest!=disabled_at.policy_digest&&disabled_from.actual_config_owner_seal!=disabled_at.actual_config_owner_seal
+    &&current.control_generation>=disabled_at.control_generation&&(current.control_generation!=disabled_at.control_generation||current==disabled_at),
+    "retained history root disable provenance invalid");
+  }
+  Ok(())
+ }
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ActiveRootBinding{scope:[u8;32],owner:[u8;32],root_enrollment_proof:[u8;32],probe:[u8;32],native_warning_confirmed:bool,stamp:ActiveManagementPolicyStamp}
+struct ActiveRootBinding{scope:[u8;32],owner:[u8;32],root_enrollment_proof:[u8;32],probe:[u8;32],native_warning_confirmed:bool,stamp:ActiveManagementPolicyStamp,
+ #[serde(default,skip_serializing_if="BoundRootDisposition::is_active")]
+ disposition:BoundRootDisposition,
+}
 impl RootEnrollmentOutcome{
  pub(crate) fn scope(&self)->[u8;32]{self.scope}
  pub(crate) fn owner(&self)->[u8;32]{self.owner}
@@ -699,7 +725,7 @@ impl RootEnrollmentOutcome{
  }
  fn bind_policy_raw(&self,tx:&rusqlite::Transaction<'_>,stamp:ActiveManagementPolicyStamp,native_warning_confirmed:bool)->Result<()>{
   stamp.validate()?;self.require_current(tx)?;
-  let binding=ActiveRootBinding{scope:self.scope,owner:self.owner,root_enrollment_proof:self.proof,probe:self.probe,native_warning_confirmed,stamp};
+  let binding=ActiveRootBinding{scope:self.scope,owner:self.owner,root_enrollment_proof:self.proof,probe:self.probe,native_warning_confirmed,stamp,disposition:BoundRootDisposition::Active};
   let(raw,b3)=canonical(&binding)?;
   ensure!(tx.execute("UPDATE remote_owned_capability_probe_activation SET active=?4,active_b3=?5 WHERE scope=?1 AND owner=?2 AND probe=?3 AND phase=2 AND active IS NULL",params![hex(self.scope),hex(self.owner),hex(self.probe),raw,b3])?==1,"root activation policy binding already used");Ok(())
  }
@@ -716,7 +742,7 @@ fn require_root_readback_in_state(conn:&Connection,scope:[u8;32],owner:[u8;32],r
 /// Exact active bindings for a single owner. There may be one history and
 /// one owned-trash root, never duplicates, and all must carry one current
 /// policy stamp. A root enrollment without a successful CAS is not active.
-fn active_root_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<(ActiveRootBinding,EnrolledManagementRoot)>>{
+fn bound_root_records(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<(ActiveRootBinding,EnrolledManagementRoot)>>{
  stamp.validate()?;require_probe_ledger_settled(conn,scope,owner)?;require_root_activation_settled(conn,scope,owner)?;
  let mut stmt=conn.prepare("SELECT active,active_b3,plan,plan_b3,receipt,receipt_b3 FROM remote_owned_capability_probe_activation WHERE scope=?1 AND owner=?2 AND phase=2 AND active IS NOT NULL")?;
  let mut rows=stmt.query(params![hex(scope),hex(owner)])?;let mut result=Vec::new();let mut kinds=std::collections::BTreeSet::new();
@@ -729,10 +755,42 @@ fn active_root_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&Acti
   let proof=*blake3::hash(&serde_json::to_vec(&("CS/owned-root-enrollment/v1",scope,owner,&plan,&root))?).as_bytes();
   ensure!(proof==active.root_enrollment_proof,"active root enrollment proof differs");
   require_root_readback_in_state(conn,scope,owner,&root)?;
+  active.disposition.validate(&root,&active.stamp)?;
   result.push((active,root));
  }
- ensure!(!result.is_empty(),"no actual policy-bound owned management activation");
  Ok(result)
+}
+fn active_root_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<(ActiveRootBinding,EnrolledManagementRoot)>>{
+ let active:Vec<_>=bound_root_records(conn,scope,owner,stamp)?.into_iter().filter(|(b,_)|b.disposition.is_active()).collect();
+ ensure!(!active.is_empty(),"no actual active owned management root (retained history is not active)");Ok(active)
+}
+/// State-bound retained proof only. The Local adapter must independently
+/// verify actual native marker/root and reconstruct its original measured
+/// permanent-delete capability. Never hand out the active move token.
+pub(crate) struct RetainedHistoryBinding{
+ scope:[u8;32],owner:[u8;32],root:ScopeProof,probe:[u8;32],stamp:ActiveManagementPolicyStamp,native_warning_confirmed:bool,
+}
+impl RetainedHistoryBinding{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn root(&self)->&ScopeProof{&self.root}
+ pub(crate) fn probe(&self)->[u8;32]{self.probe}
+ pub(crate) fn stamp(&self)->&ActiveManagementPolicyStamp{&self.stamp}
+ pub(crate) fn native_warning_confirmed(&self)->bool{self.native_warning_confirmed}
+}
+pub(crate) fn require_retained_history_binding(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Option<RetainedHistoryBinding>>{
+ crate::workspace_policy_state::require_retained_history_policy(conn,stamp)?;
+ let mut found=None;
+ for(binding,root)in bound_root_records(conn,scope,owner,stamp)?{
+  if !binding.disposition.is_active(){
+   let EnrolledManagementRoot::History(root)=root else{anyhow::bail!("non-history root marked retained")};
+   ensure!(found.is_none(),"multiple retained history roots");
+   found=Some(RetainedHistoryBinding{scope,owner,root,probe:binding.probe,stamp:binding.stamp,native_warning_confirmed:binding.native_warning_confirmed});
+  }else{
+   ensure!(!matches!(root,EnrolledManagementRoot::History(_)),"history OFF with still-active history binding; HOLD");
+  }
+ }
+ Ok(found)
 }
 pub(crate) fn require_active_management_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<([u8;32],EnrolledManagementRoot,bool)>>{
  Ok(active_root_bindings(conn,scope,owner,stamp)?.into_iter().map(|(b,r)|(b.probe,r,b.native_warning_confirmed)).collect())
@@ -753,8 +811,8 @@ impl RootEnrollmentOutcome{
   new.validate()?;self.require_current(tx)?;
   ensure!(old.control_generation.checked_add(1)==Some(new.control_generation)&&old.policy_revision==new.policy_revision&&old.split_revision==new.split_revision
    &&prior.scope()==self.scope&&prior.owner()==self.owner&&prior.stamp()==old,"additional management resulting policy or prior owner mismatch");
-  let mut roots=active_root_bindings(tx,self.scope,self.owner,old)?;
-  ensure!(roots.len()==1,"additional management activation expects one prior root");
+  let mut roots=bound_root_records(tx,self.scope,self.owner,old)?;
+  ensure!(roots.len()==1&&roots[0].0.disposition.is_active(),"additional management activation requires one active prior root; retained root needs a separate full-set transition");
   let(mut binding,root)=roots.pop().unwrap();
   ensure!(&root==prior.root()&&binding.probe==prior.probe_proof()&&match (&root,&self.root){
    (EnrolledManagementRoot::History(h),EnrolledManagementRoot::Trash(t))|(EnrolledManagementRoot::Trash(t),EnrolledManagementRoot::History(h))=>h.root_id==t.root_id&&h.history_folder_id!=t.trash_folder_id,
@@ -781,8 +839,8 @@ pub(crate) fn restamp_active_management_policy_in_tx(tx:&rusqlite::Transaction<'
  let scope=routes[0].scope();let owner=routes[0].owner();
  ensure!(routes.iter().all(|r|r.scope()==scope&&r.owner()==owner&&r.stamp()==old),"active route token owner/old stamp differs");
  crate::remote_delete_delay::require_remote_management_policy_transition_settled(tx,scope,owner,false)?;
- let bindings=active_root_bindings(tx,scope,owner,old)?;
- ensure!(bindings.len()==routes.len(),"incomplete actual active root set");
+ let bindings=bound_root_records(tx,scope,owner,old)?;
+ ensure!(bindings.len()==routes.len()&&bindings.iter().all(|(b,_)|b.disposition.is_active()),"incomplete actual active root set or retained history requires separate full-set restamp");
  for(mut binding,root)in bindings{
   let mut matches=routes.iter().filter(|r|r.probe_proof()==binding.probe&&r.root()==&root&&r.native_warning_confirmed()==binding.native_warning_confirmed);
   ensure!(matches.next().is_some()&&matches.next().is_none(),"same-root active route token differs or duplicate");
@@ -793,6 +851,42 @@ pub(crate) fn restamp_active_management_policy_in_tx(tx:&rusqlite::Transaction<'
  }
  let after=active_root_bindings(tx,scope,owner,new)?;
  ensure!(after.len()==routes.len()&&after.iter().all(|(b,root)|routes.iter().any(|r|r.probe_proof()==b.probe&&r.root()==root&&r.native_warning_confirmed()==b.native_warning_confirmed)),"same-root resulting readback differs");
+ Ok(())
+}
+
+/// Only the real owner policy CAS calls this AFTER writing its exact new
+/// history-OFF row in the SAME SQLite transaction. No remote I/O, deletion,
+/// root adoption, capability mint, or disabling vendor-native versions.
+#[cfg(windows)]
+pub(crate) fn retain_history_root_in_tx(tx:&rusqlite::Transaction<'_>,
+ routes:&[crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute],
+ old:&ActiveManagementPolicyStamp,new:&ActiveManagementPolicyStamp,confirmation:[u8;32])->Result<()>{
+ old.validate()?;new.validate()?;
+ ensure!((1..=2).contains(&routes.len())&&confirmation!=[0;32]&&old.control_generation.checked_add(1)==Some(new.control_generation)
+  &&old.policy_revision==new.policy_revision&&old.split_revision==new.split_revision&&old.readiness==new.readiness
+  &&old.policy_digest!=new.policy_digest&&old.actual_config_owner_seal!=new.actual_config_owner_seal,"retained history resulting policy stamp differs");
+ let scope=routes[0].scope();let owner=routes[0].owner();
+ ensure!(routes.iter().all(|r|r.scope()==scope&&r.owner()==owner&&r.stamp()==old),"retained history actual old root tokens differ");
+ crate::remote_delete_delay::require_remote_management_policy_transition_settled(tx,scope,owner,false)?;
+ crate::workspace_policy_state::require_retained_history_policy(tx,new)?;
+ let bindings=bound_root_records(tx,scope,owner,old)?;
+ ensure!(bindings.len()==routes.len()&&bindings.iter().all(|(b,_)|b.disposition.is_active()),"retained history requires complete original active set");
+ let mut retained=0;
+ for(mut binding,root)in bindings{
+  let mut matched=routes.iter().filter(|r|r.probe_proof()==binding.probe&&r.root()==&root&&r.native_warning_confirmed()==binding.native_warning_confirmed);
+  ensure!(matched.next().is_some()&&matched.next().is_none(),"retained history actual original route missing or duplicate");
+  let(raw,b3)=canonical(&binding)?;
+  if matches!(root,EnrolledManagementRoot::History(_)){
+   retained+=1;binding.disposition=BoundRootDisposition::RetainedHistory{disabled_from:old.clone(),disabled_at:new.clone(),confirmation};
+  }
+  binding.stamp=new.clone();
+  let(after,after_b3)=canonical(&binding)?;
+  ensure!(tx.execute("UPDATE remote_owned_capability_probe_activation SET active=?6,active_b3=?7 WHERE scope=?1 AND owner=?2 AND probe=?3 AND phase=2 AND active=?4 AND active_b3=?5",params![hex(scope),hex(owner),hex(binding.probe),raw,b3,after,after_b3])?==1,"retained history same-root CAS refused");
+ }
+ ensure!(retained==1,"retained history requires one actual old history root");
+ let after=bound_root_records(tx,scope,owner,new)?;
+ ensure!(after.len()==routes.len()&&after.iter().filter(|(b,_)|!b.disposition.is_active()).count()==1
+  &&after.iter().all(|(b,r)|routes.iter().any(|t|t.probe_proof()==b.probe&&t.root()==r&&t.native_warning_confirmed()==b.native_warning_confirmed)),"retained history actual resulting full root set differs");
  Ok(())
 }
 /// Inactive ordinary owner: a qualification-only synthetic probe is not a
