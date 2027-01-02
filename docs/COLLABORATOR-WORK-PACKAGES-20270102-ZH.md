@@ -278,7 +278,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | OPEN | 依赖 OUT-08；已有候选，D191 界面另有实际验收 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | OPEN | SDK202 已真实3/3入主；Host 链待编译 |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | OPEN | 新建 CLI16/16/真实向导20/20已过；旧注册升级另验 |
-| OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | OPEN | OUT01 已部分合入；四候选当前源码顺序检查0 |
+| OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
 | OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | PARTIAL | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`src` 单元测试与 512 MiB 实测受 `OUT-10` 阻塞待补跑） |
 
 ### OUT-08：公共 Direct S3 active owner、注册目录/catalog
@@ -433,3 +433,21 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `D:\Users\azusa\tools\go\bin\go.exe test -c -o target\seat11-out13\owned-vfs-go.test.exe .` → exit `0`
   - `cargo check -j 128 --locked --target-dir target/seat11-out13 --lib --tests` → exit `101`（全部 6 个所属文件 0 错误；临时受同级席位 `OUT-10` 在 `src/managed_streaming_catalog_v4_ordinary.rs` 中的错误阻塞）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` / 已排队 — `local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` 与 `vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool --ignored`（使用已编译的 `target/seat11-out13/owned-vfs-go.test.exe`）待 `OUT-10` 完成 `src/managed_streaming_catalog_v4_ordinary.rs` 后执行。
+
+### OUT-12 完成记录
+- ID / status / date / 开发者（可选）：`OUT-12` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`27609856` — `feat(server): reuse held replacement receipt and harden Unix post-rename recovery (OUT-12) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（无 WSL/Linux/macOS）
+- 涉及文件（精确 5 个文件，`227 → 228r2 → 229 → 245`，保留 `0f81c0d1` Unix `ServerCreateV2` 扩宽；修复 2 处候选编译错误：`src/index.rs:1057` `E0599` 与 `src/server_replacement_stage.rs:404` `E0382`）：
+  - `crates/base/src/native_replacement.rs`
+  - `src/index.rs`
+  - `src/server.rs`
+  - `src/server_replacement_stage.rs`
+  - `src/server_single_stage_unix.rs`
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat10-out12`）：
+  - `cargo test --locked --target-dir target/seat10-out12 -p cloudsync-base --lib -- native_replacement` → exit `0`（`7 passed; 0 failed`）
+  - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib` → exit `0`（full `cloudsync` lib 0 错误）
+  - `rustfmt --edition 2021 --emit stdout src/server_single_stage_unix.rs > $null` → exit `0`
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
+  - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib --tests` → exit `101`（全部 5 个所属文件 0 错误；仅受 1 处同级席位测试行 `src/wps/remote_preview_pack.rs:1647` 阻塞）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — root `server_replacement` 单元测试执行已排队，待 `src/wps/remote_preview_pack.rs:1647` 清除后补跑；`245` Unix post-rename 恢复实机运行及 modes `3..=5` 仍为 `HOLD`，待真实 Linux/macOS 主机验收。
