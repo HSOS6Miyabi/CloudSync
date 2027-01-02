@@ -31,3 +31,12 @@
 ## 真实 Cloud Files 运行资格（未执行）
 
 `client::conflict_repin::owned_actual::owned_native_pinned_conflict_pause_and_cold_repin_actual` 已出现在 server 冻结 PE 测试列表，标记 ignored。未设置实际 CF 资格开关，未在 WVM 注册/删除系统 sync root、未操作真实账号、也未借用现存用户工作区。必须在符合工作包 G 的独立可销毁 Windows SID/root 环境，获取执行授权，完成实际 pin/revert/re-pin、暂停、冷重启、单 inode/完整 census、retirement 与未知状态 HOLD 后再升级资格。禁止把合成 tag/普通 NTFS 或编译成功作为实际 CF 通过证据。
+
+## 普通 Native Client 外部硬链接恢复回归（追加）
+
+这不是 pinned CF 实机验收。仅在临时本地 Server/Client 工作区及 `127.0.0.1:0` 合成服务中单独执行 `a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link`。`Client::open` 使用 cloud=false；本测试只影响自身进程产生对象的默认 owner，不操作系统注册或已有真实工作区。
+
+- 旧主线 `27f916a04fa27cc7e479f0579599a489160e9205` 的独立 integration 编译自然退出 101（4 项 E0624 私有方法跨 crate 调用），**0/5 测试执行**，不计成功。后续 crate 迁移修复该编译阻塞。
+- 当前 `646a4aac37283889f7d2cf3c2c0821a18bf2681b` 运行时源码与 `f082c470` 相同；实际 `cargo test --locked --offline -j128 -p cloudsync --test recovery --features webdav-http3 --no-run` 自然退出 0，32.17 秒。冻结 recovery PE SHA-256 `30567c51540bd9d720ff0885e76129a39b24f1416ed55604f9425fcd464f1b33`。
+- `--exact a_client_never_deletes_or_replaces_a_file_with_a_foreign_hard_link --nocapture --test-threads=1` **5 个独立进程串行运行**，每次 1/1 实际通过、自然退出 0、独立临时目录终态 0 项。验证外部 hard link 及其编辑不被覆盖/删除、相邻文件仍上传、删除等待完整视图、解除外部 link 后保留冲突编辑版本；不是 5 个不同 selector。
+- 五份自然运行日志 SHA-256：`533f4425491de3e294bcf2e28cdd74c3126f9fc298d48a98de976362a89a1e27`、`2ec2b736d8ef14b1b72325b28b79febd6fa3b01777439dff8136c9e874812bd2`、`62248c168f5a073b1d65fb20d7a7a0bd56c950410f19b7317293d4e6b3f4f066`、`ccf04ec0a6450b30430b6119f5d9659963cdcf828c2ebb5fbdecfb8bf084d235`、`c81713f00d04e8950098c3723c37b6c5b1dfb8ec7fca7ea9a4b0277fcd5df671`。真实 CF 资格仍 HOLD（工作包 G）。
