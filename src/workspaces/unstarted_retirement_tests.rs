@@ -17,10 +17,7 @@ fn fixture(mode: &str, internal_index: bool, cloud: bool) -> Result<Fixture> {
     } else {
         temp.path().join("index")
     };
-    let registry = Registry {
-        directory: temp.path().join("registry"),
-        user_scope: None,
-    };
+    let registry = legacy_registry(temp.path().join("registry"));
     registry.register("fixture", &root, &state, mode, cloud)?;
     Ok(Fixture {
         _temp: temp,
