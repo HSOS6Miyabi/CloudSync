@@ -580,6 +580,10 @@ impl RegisteredWorkspaceRoute{
   Self::preflight_spec(crate::workspaces::Registry::user()?,profile,root,state,"native",cloud,ProcessorFamily::CloudSync,&ProcessorRouteSpec::native_client(endpoint)?,enroll)
  }
  #[cfg(any(test,feature="test-fixtures"))]
+ #[doc(hidden)] pub fn preflight_native_client_in(registry:crate::workspaces::Registry,profile:&str,root:&std::path::Path,state:&std::path::Path,endpoint:&str,cloud:bool,enroll:bool)->Result<Self>{
+  Self::preflight_spec(registry,profile,root,state,"native",cloud,ProcessorFamily::CloudSync,&ProcessorRouteSpec::native_client(endpoint)?,enroll)
+ }
+ #[cfg(any(test,feature="test-fixtures"))]
  #[doc(hidden)] pub fn preflight_native_server_in(registry:crate::workspaces::Registry,profile:&str,root:&std::path::Path,state:&std::path::Path,enroll:bool)->Result<Self>{
   Self::preflight_spec(registry,profile,root,state,"native-server",false,ProcessorFamily::CloudSync,&ProcessorRouteSpec::native_server()?,enroll)
  }
