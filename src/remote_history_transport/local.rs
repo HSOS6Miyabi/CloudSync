@@ -1856,6 +1856,36 @@ fn local_encoded_restore_materializes_single_stage_and_recovers_index_gap()->Res
  fs::remove_file(workspace.root.join(".restored"))?;
  let local_plan=prepare_local_restore_plan(&workspace,&prior,op,".restored")?;
  let preflight=local_and_remote_restore_preflight(adapter.restore_preflight(&journal,&record,&target)?,Some(&local_plan))?;
+ // Real current native group, live-WAL SDK readonly view. Compare the
+ // same old mutable-owner proof but never acquire a Store writer lock or
+ // create a local candidate. The existing restore below remains unchanged.
+ let state_names=||->Result<std::collections::BTreeSet<std::ffi::OsString>>{
+  Ok(fs::read_dir(&state)?.map(|e|e.map(|v|v.file_name())).collect::<std::io::Result<_>>()?)
+ };
+ let before_names=state_names()?;
+ let work_names=||->Result<std::collections::BTreeSet<std::ffi::OsString>>{
+  Ok(fs::read_dir(&workspace.work)?.map(|e|e.map(|v|v.file_name())).collect::<std::io::Result<_>>()?)
+ };
+ let before_work=work_names()?;
+ assert!(absent(&root.join(".cloudsync-direct/write.lock"))?);
+ let(_,borrowed)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+  let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+  let owned=view.require_owned_trash_root(&proof)?;
+  let reader=LocalOwnedRecycleAdapter::open_readonly(&store,&view,&owned,None)?;
+  let inventory=reader.census_readonly(&view)?;
+  let selected=inventory.select_group(op)?;
+  assert_eq!(selected,&record);
+  assert!(reader.restore_preparation_readonly(&view,selected,&original_target).is_err());
+  let prior=view.restore_prior_member(selected)?;
+  let local_plan=prepare_local_restore_plan(&workspace,&prior,op,".restored")?;
+  let remote=reader.restore_preparation_readonly(&view,selected,&target)?.preview;
+  Ok((inventory.purge_preview(&RecyclePurgeSelection::All)?,local_and_remote_restore_preflight(remote,Some(&local_plan))?))
+ })?;
+ assert_eq!(borrowed.0.digest,inventory.purge_preview(&RecyclePurgeSelection::All)?.digest);
+ assert_eq!(borrowed.1,preflight);
+ assert_eq!(state_names()?,before_names);assert_eq!(work_names()?,before_work);
+ assert!(absent(&root.join(".cloudsync-direct/write.lock"))?);
+ assert!(absent(&root.join(&alternate))?&&absent(&workspace.root.join(".restored"))?);
  let inventory_digest=inventory.purge_preview(&RecyclePurgeSelection::All)?.digest;
  let observed=observe_recycle_inventory(&journal,&adapter)?;
  let restored=restore_group_from_observed_with_local_projection(&mut journal,observed,&qualification,op,&inventory_digest,preflight,
