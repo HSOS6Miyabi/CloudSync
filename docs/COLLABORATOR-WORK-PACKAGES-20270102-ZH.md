@@ -19,7 +19,7 @@
 | OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `src/remote_recycle_flow.rs` 阻塞） |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | PARTIAL | `e7d20479`（sealed `QualifiedPackGc` + SQLite `PackGcJournal` + 生产级 `local_physical_gc` NTFS/Unix 适配器 + 4 项真实 owned NTFS fixture 测试通过；S3 精确 `VersionId` 永久删除 GC 显式 `HOLD` (`PACK_GC_HOLD`)；Unix 运行时未在 Windows 主机实测） |
 | OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | PARTIAL | `fe2a8587`（Google Drive 受限原生回收站原语 + 共享组合防护 + 4s 防抖 / 3600s SQLite 近期删除轮转 + loopback HTTP 与临时 `state.db` fixture 通过；真实供应商账号资格仍为 HOLD） |
-| OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | OPEN | — |
+| OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | PARTIAL | `411f11b5`（有界 as-of 浏览快照缓存 + UI 取消/代次防写入保护 + 真实 NTFS 6,000 项基准通过：首屏中位 `40,843.052 ms`，后续 187 页合计中位 `337.257 ms` / `1.80 ms/page`；WinUI 实机截图与生产异步 observe 端点待 `windows/main.cpp` 稳定及 `OUT-16` 后续跟进） |
 | OUT-07 | P1 | 跨存储驱动下载与前处理哈希/重复复制收尾，完整组合实测 | PARTIAL | `4fde7d27`（OneDrive 预发布双读移除 + LegacyBoth `#[cfg(test)]` 门控 + 512 MiB 冷文件流式证据；3 项既有 onedrive 测试失败与真实账号验证待后续） |
 
 建议多人并行：01A/01B 是同一主题的两个子包；02、03、04、05、06、07 可独立推进。04 的实际物理 GC 依赖已经具备精确对象版本与引用闭包的驱动，非必依赖 WPS 03；05 仅采用实际供应商原语。任意任务若现有 provider 固有限制无法支持完整变更，应提交真实可用子项和明确能力限制，不伪造功能；未满足验收项标记 PARTIAL/HOLD、注明原因及可进一步工作，不能一律 DONE。
@@ -240,6 +240,33 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `direct_s3_processor_route::runtime::tests::maintenance::prune --nocapture` → exit `0`（`5 passed; 0 failed`）
 - 关键数据安全、性能、可用性证据（可公开且去敏；不要提交真实凭据、用户路径或数据）：`QualifiedPackGc` 通过类型系统强制 5 项见证齐备后才允许执行整包物理回收；`PackGcJournal` 在 `state.db` 中持久化 GC intent 与状态；`local_physical_gc::LocalPhysicalPackGcAdapter` 在真实 owned NTFS fixture 上通过验证。
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — S3 精确 `VersionId` 永久删除 GC 保持 `HOLD`（缺失 V2 closure、用户范围见证、持久化删除前 intent、非 delete-marker 资格证明、删除后缺失回读）；Unix `local_physical_gc` 运行时执行未在 Windows 主机实测。
+
+### OUT-06 完成记录
+- ID / status / date / 开发者（可选）：`OUT-06` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`411f11b56facde1c93b2558f48c42e5529cf62d8`（`411f11b5`）— `feat(history): add bounded as-of browse snapshot cache, UI cancel guards, and 6000-item bench (OUT-06) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Intel Xeon Platinum 8160T 92 logical CPUs / 2 groups × 46T，384 GiB RAM，Windows Server 2025 Datacenter 10.0.26100）；真实 owned NTFS 6,000 文件 fixture 基准测试 + MSVC C++20 头文件检查
+- 涉及文件（精确 7 个文件）：
+  - `crates/base/src/snapshot_policy.rs`
+  - `src/owner_control_ipc.rs`
+  - `src/remote_history_transport/local_history_page_scale_fixture.rs`
+  - `windows/ordinary_history_page_ui.h`
+  - `windows/ordinary_history_page_controls.h`
+  - `windows/processor_history_panel.h`
+  - `windows/recycle_settings_page.h`
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `cargo test --locked -p cloudsync-base --target-dir target/seat6-out06 -- snapshot_policy` → exit `0`（`7 passed; 0 failed`）
+  - `cargo check --locked --lib --features webdav-http3 --target-dir target/seat6-out06` → exit `0`
+  - `owner_control_ipc::tests --nocapture` → exit `0`（`6 passed; 0 failed`，`0.21s`）
+  - `actual_local_history_6000_bounded_snapshot_benchmark --ignored --nocapture --test-threads=1` → exit `0`（`1 passed; 0 failed`，`720.73s`）
+  - MSVC C++20 `/std:c++20 /EHsc /utf-8 /W4 /WX /Zs` 独立语法与警告检查（全部 4 个头文件）→ exit `0`（0 warnings, 0 errors）；完整 `windows/main.cpp` 上下文检查：全部修改头文件 0 errors, 0 warnings
+  - `tests/no-classic-messageboxes.ps1` 与 `tests/no-classic-notifications.ps1` → exit `0`
+- 关键数据安全、性能、可用性证据（可公开且去敏；不要提交真实凭据、用户路径或数据）：
+  - 6,000 个真实 NTFS 文件 seed：`31,664 ms`
+  - 首屏页：`median = 40,843.052 ms`，`p95 = 42,211.693 ms`，`12,000` NTFS leaves（`database_censuses=2, transport_censuses=1, native_passes=2`）
+  - 后续 187 页合计：`median = 337.257 ms`（`1.80 ms/page`），`p95 = 341.049 ms`，`0` NTFS leaves（`database_censuses=0, transport_censuses=0, native_passes=0`）
+  - 显式刷新：`median = 39,731.873 ms`，`p95 = 54,372.205 ms`，`12,000` NTFS leaves
+  - 缓存占用：`6000` rows，估算 `393,216 B`；低内存上限 `500 rows` / `64 KiB` 平滑降级（`truncated=true`）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 WinUI `CloudSyncDesktop.exe` 截图验收待 `windows/main.cpp` 稳定后执行；生产异步 observe job 端点以及 `BD199` 实际保留容量（retained-extent）与 epoch-fence 精化已在 **`OUT-16`** 中跟踪。
 
 ## 3. Neon（Antigravity Gemini）追加交付任务（2027-01-02 13:52）
 
