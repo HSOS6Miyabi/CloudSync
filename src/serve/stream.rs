@@ -329,6 +329,18 @@ async fn write(
         if raw{if let Some((parent,_))=raw_target.rsplit_once('/'){store.mkdir(parent)?;}}
         Ok(raw)
     }).await?;
+    #[cfg(windows)]
+    if !raw_route && new {
+        // The fresh local crypt-only recipe requires no logical replay. Feed
+        // the one-shot body to the common rclone codec and into the exact
+        // durable final inode; hold no publication mutex during body I/O.
+        let pp=db.3.preprocess.clone();
+        let logical=p.clone();
+        let target=db.call(move|s|pp.local_fresh_crypt_ingress_target(s,&logical)).await?;
+        if let Some(target)=target{
+            return write_fresh_local_crypt(db,p,target,rx,commit,len,rule).await;
+        }
+    }
     if !raw_route {
         let (std_file, tmp_path) = tempfile::NamedTempFile::new()?.into_parts();
         let mut file = cloudsync_transfer_io::file::StageWriter::new(std_file)?;
@@ -537,6 +549,61 @@ async fn write(
     }
 }
 
+/// A counted one-shot input. The HTTP Pipe already checks its own checksum
+/// contract; do not calculate a second logical digest here. The shared native
+/// stage measures the wire digest and performs its independent disk readback.
+#[cfg(windows)]
+struct CryptIngressInput<R>{reader:R,expected:Option<u64>,received:u64}
+#[cfg(windows)]
+impl<R:std::io::Read> std::io::Read for CryptIngressInput<R>{
+    fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{
+        let n=self.reader.read(b)?;
+        self.received=self.received.checked_add(n as u64).ok_or_else(||std::io::Error::other("upload extent overflow"))?;
+        if self.expected.is_some_and(|v|self.received>v){return Err(std::io::Error::other("excess upload data"))}
+        Ok(n)
+    }
+}
+
+#[cfg(windows)]
+async fn write_fresh_local_crypt(db:Backend,p:String,target:String,rx:DuplexStream,commit:oneshot::Receiver<()>,len:Option<u64>,rule:Publication)->Result<Stat>{
+    ensure!(rule.new_only(),"only a fresh crypt create may use this route");
+    let journal=db.3.raw_ingress.clone().context("qualified durable Local crypt ingress unavailable")?;
+    let physical=target.clone();
+    let stage=db.call(move|s|{
+        let Store::Local(root)=s else{anyhow::bail!("crypt ingress provider changed")};
+        if let Some((parent,_))=physical.rsplit_once('/'){s.mkdir(parent)?;}
+        crate::local_ingress::LocalIngress::begin(root,&physical,journal)
+    }).await?;
+    let pp=db.3.preprocess.clone();
+    let (stage,received,wire_len)=crate::transfer::dispatch::spawn(move||{
+        let mut stage=stage;
+        let mut source=CryptIngressInput{reader:crate::transfer::dispatch::Input(rx),expected:len,received:0};
+        let wire_len=stage.append_encoded(|out|pp.encode_fresh_crypt_ingress(&mut source,out))?;
+        ensure!(len.is_none_or(|v|v==source.received),"incomplete upload");
+        let blocks=source.received.div_ceil(wps365_sdk::transform::CRYPT_BLOCK_DATA_SIZE as u64);
+        let expected=blocks.checked_mul(wps365_sdk::transform::CRYPT_BLOCK_OVERHEAD as u64)
+            .and_then(|overhead|overhead.checked_add(source.received))
+            .and_then(|size|size.checked_add(wps365_sdk::transform::CRYPT_HEADER_SIZE as u64)).context("encrypted extent overflow")?;
+        ensure!(wire_len==expected,"encrypted ingress extent differs");
+        Ok::<_,anyhow::Error>((stage,source.received,wire_len))
+    }).await??;
+    // EOF and even a complete encoded stage alone never authorize publication.
+    commit.await?;
+    let stage=db.call(move |_|stage.seal(Some(wire_len))).await?;
+    let pp=db.3.preprocess.clone();
+    db.write(move|s|{
+        rule.check_with_preprocess(s,&p,&pp)?;
+        ensure!(pp.local_fresh_crypt_ingress_target(s,&p)?.as_deref()==Some(target.as_str()),DestinationChanged);
+        let Store::Local(root)=s else{anyhow::bail!("crypt ingress provider changed")};
+        let stored=stage.publish_new(root,&target)?;
+        ensure!(stored.size==wire_len,"published encrypted extent differs");
+        pp.verify_fresh_crypt_mapping(s,&p,&target,wire_len)?;
+        let logical=pp.stat_logical(s,&p)?.context("published crypt file missing")?;
+        ensure!(logical.file&&logical.size==received,"published crypt logical extent differs");
+        Ok(logical)
+    }).await
+}
+
 // Transfer ownership back after the exact final byte, without collecting a part.
 fn limited_body(rx: DuplexStream, n: u64) -> (reqwest013::Body, oneshot::Receiver<DuplexStream>) {
     let (tx, return_rx) = oneshot::channel();
@@ -578,8 +645,15 @@ mod tests {
     }
 
     fn service(root: &Path, state: &Path, compress: bool) -> Backend {
+        service_with_recipe(root,state,compress,false)
+    }
+    fn service_with_recipe(root: &Path, state: &Path, compress: bool, encrypt: bool) -> Backend {
         let mut options = BTreeMap::from([("root".into(), root.to_str().unwrap().into())]);
         if compress { options.insert("transform_compress".into(), "zstd".into()); }
+        if encrypt {
+            options.insert("transform_encrypt".into(), "true".into());
+            options.insert("transform_crypt_password".into(), "owned-serve-crypt-fixture".into());
+        }
         let config = crate::remote_store::Config {
             processor_family: crate::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression: None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
@@ -609,6 +683,122 @@ mod tests {
         }))
     }
 
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    async fn fresh_local_crypt_ingress_rejects_uncommitted_and_colliding_bodies()->Result<()>{
+        let root=tempfile::tempdir()?;let state=tempfile::tempdir()?;
+        let root=root.path().canonicalize()?;let state=state.path().canonicalize()?;
+        let db=service_with_recipe(&root,&state,false,true);
+        let name="new.txt".to_owned();let physical=root.join("new.txt.bin");
+        let mut pipe=Pipe::start(db.clone(),name.clone(),Some(10),Publication::Create);
+        pipe.push(b"short").await?;
+        assert!(pipe.finish(None).await.is_err());assert!(!physical.exists());
+        let mut pipe=Pipe::start(db.clone(),name.clone(),Some(5),Publication::Create).with_s3_checksum(true);
+        pipe.push(b"wrong").await?;
+        assert!(pipe.finish(Some("not the MD5")).await.is_err());assert!(!physical.exists());
+        let mut pipe=Pipe::start(db.clone(),name.clone(),None,Publication::Create);
+        pipe.push(b"arrived before commit").await?;
+        assert!(!physical.exists());
+        let(stat,_)=pipe.finish(None).await?;
+        assert_eq!(stat.size,21);assert!(physical.is_file());
+        let wire=std::fs::read(&physical)?;
+        let crypt=wps365_sdk::transform::RcloneCrypt::new("owned-serve-crypt-fixture",None)?;
+        let mut logical=Vec::new();crypt.decrypt(wire.as_slice(),&mut logical)?;
+        assert_eq!(logical,b"arrived before commit");
+        assert!(std::fs::read_dir(&root)?.all(|e|e.unwrap().file_name()=="new.txt.bin"));
+        // A second writer racing this create is never renamed over, even if
+        // it has a valid encrypted representation. Use another request name.
+        let name="second.txt".to_owned();let second=root.join("second.txt.bin");
+        let mut pipe=Pipe::start(db.clone(),name,Some((BLOCK*4) as u64),Publication::Create);
+        let data=vec![b'a';BLOCK];for _ in 0..4{pipe.push(&data).await?;}
+        let mut foreign=Vec::new();crypt.encrypt(b"foreign".as_slice(),&mut foreign)?;
+        std::fs::write(&second,&foreign)?;
+        assert!(pipe.finish(None).await.is_err());assert_eq!(std::fs::read(&second)?,foreign);
+        assert_eq!(std::fs::read_dir(&root)?.count(),2);
+        // Orphan metadata (no readable logical pair) must not be combined
+        // with the new `.bin` generation. No existing object is removed.
+        let orphan=root.join("orphan.txt.json");std::fs::write(&orphan,b"unrelated metadata")?;
+        let mut pipe=Pipe::start(db.clone(),"orphan.txt".into(),Some(5),Publication::Create);
+        let _=pipe.push(b"hello").await;
+        assert!(pipe.finish(None).await.is_err());assert_eq!(std::fs::read(&orphan)?,b"unrelated metadata");
+        assert!(!root.join("orphan.txt.bin").exists());
+        let parts=wps365_sdk::transform::compress_rclone_parts("orphan-data.txt",&vec![b'X';16<<10],6)?;
+        let data_path=root.join(&parts.data_name);std::fs::write(&data_path,&parts.data)?;
+        let mut pipe=Pipe::start(db.clone(),"orphan-data.txt".into(),Some(5),Publication::Create);
+        let _=pipe.push(b"hello").await;
+        assert!(pipe.finish(None).await.is_err());assert_eq!(std::fs::read(&data_path)?,parts.data);
+        assert!(!root.join("orphan-data.txt.bin").exists());
+        Ok(())
+    }
+
+    /// The actual Pipe worker, one-shot pseudorandom body, exact same native
+    /// receiving inode published and independently decrypted. Run with empty
+    /// private TEMP/TMP and one test thread; census includes OS temp files as
+    /// well as the destination directory, without allocating a whole body.
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    #[ignore="explicit owned 512 MiB physical stage profile"]
+    async fn fresh_local_crypt_ingress_512_mib_single_final_inode()->Result<()>{
+        use std::io::Write;
+        let base=tempfile::tempdir()?;let base=base.path().canonicalize()?;
+        let root=base.join("root");let state=base.join("state");
+        std::fs::create_dir(&root)?;std::fs::create_dir(&state)?;
+        let db=service_with_recipe(&root,&state,false,true);
+        let temp=std::env::temp_dir();
+        let old_temp=std::fs::read_dir(&temp)?.filter_map(|e|e.ok().map(|e|e.file_name())).collect::<std::collections::BTreeSet<_>>();
+        let n=512u64<<20;let logical="fresh.binless".to_owned();let physical=root.join("fresh.binless.bin");
+        let mut pipe=Pipe::start(db.clone(),logical.clone(),Some(n),Publication::Create).with_s3_checksum(false);
+        let mut seed=blake3::Hasher::new();seed.update(b"owned crypt one-shot 512 MiB");let mut stream=seed.finalize_xof();
+        let mut buffer=vec![0u8;BLOCK];let mut want=blake3::Hasher::new();let mut peak=0u64;let mut samples=0usize;
+        let mut admitted_native=None;
+        for i in 0..n/BLOCK as u64{
+            stream.fill(&mut buffer);want.update(&buffer);pipe.push(&buffer).await?;
+            if i==n/(2*BLOCK as u64){
+                let connection=cloudsync_workspace_state::open_existing(&state)?;
+                let admitted:String=connection.query_row("SELECT native FROM local_ingress_intent WHERE target=?1 AND phase=1",["fresh.binless.bin"],|row|row.get(0))?;
+                admitted_native=Some(admitted);
+            }
+            if i%16==0 || i+1==n/BLOCK as u64{
+                assert!(!physical.exists(),"logical final became visible before commit");
+                let mut stage=0u64;let mut files=0;
+                for entry in std::fs::read_dir(&root)?{
+                    let entry=entry?;let metadata=entry.metadata()?;
+                    assert!(entry.file_name().to_string_lossy().starts_with(".cloudsync-local-ingress-"));
+                    if metadata.is_file(){files+=1;stage+=metadata.len();}
+                }
+                assert!(files<=1,"multiple private final inodes");peak=peak.max(stage);
+                for entry in std::fs::read_dir(&temp)?{
+                    let entry=entry?;
+                    if !old_temp.contains(&entry.file_name())&&entry.file_type()?.is_file(){
+                        assert!(entry.metadata()?.len()<=1<<20,"unexpected full-size OS temp ingress or wire spool");
+                    }
+                }
+                samples+=1;
+            }
+        }
+        let want=want.finalize().to_hex().to_string();
+        let(stat,digest)=pipe.finish(None).await?;assert_eq!(stat.size,n);assert_eq!(digest.as_deref(),Some(want.as_str()));
+        assert!(peak>n/2&&samples>=100);assert_eq!(std::fs::read_dir(&root)?.count(),1);
+        let physical_path=physical.clone();let want_copy=want.clone();
+        let (wire,native)=db.call(move |_|{
+            struct DigestSink(blake3::Hasher,u64);
+            impl Write for DigestSink{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.update(b);self.1+=b.len() as u64;Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
+            let file=std::fs::File::open(&physical_path)?;
+            let size=file.metadata()?.len();let native=crate::remote_store::direct_local_file_id(&file)?;
+            let crypt=wps365_sdk::transform::RcloneCrypt::new("owned-serve-crypt-fixture",None)?;
+            let mut sink=DigestSink(blake3::Hasher::new(),0);
+            let plain=crypt.decrypt(cloudsync_transfer_io::file::input(&file)?,&mut sink)?;
+            assert_eq!(plain,n);assert_eq!(sink.1,n);assert_eq!(sink.0.finalize().to_hex().as_str(),want_copy);
+            assert_eq!(size,wps365_sdk::transform::RcloneCrypt::encrypted_size(n));
+            Ok((size,native))
+        }).await?;
+        let connection=cloudsync_workspace_state::open_existing(&state)?;
+        let (recorded,extent,phase):(String,u64,i64)=connection.query_row("SELECT native,len,phase FROM local_ingress_intent WHERE target=?1",["fresh.binless.bin"],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        assert_eq!(admitted_native.as_deref(),Some(native.as_str()));
+        assert_eq!((recorded,extent,phase),(native,wire,4));
+        eprintln!("crypt ingress logical={n} wire={wire} samples={samples} peak_stage_logical_bytes={peak} final_native_receipt=true");
+        Ok(())
+    }
     /// An upload to a service with a local folder: the error is reported, the old
     /// file stays, no unfinished file is listed, and the next attempt works.
     #[tokio::test(flavor = "multi_thread")]

@@ -745,6 +745,71 @@ impl Preprocessor {
         }
     }
 
+    /// Only an unambiguous fresh local single-object crypt recipe can consume
+    /// a one-shot HTTP body without replay. Adaptive compression, split and
+    /// catalog writes have distinct contracts; never quietly change them.
+    #[cfg(windows)]
+    pub(super) fn local_fresh_crypt_ingress_target(&self,store:&Store,full_path:&str)->Result<Option<String>>{
+        if !matches!(store,Store::Local(_))||!self.active()||
+            crate::links::strm_logical_name(full_path).is_some()||
+            self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
+            self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
+        let rel=self.rel_path(full_path);
+        let eff=self.effective_for_rel(rel);
+        if rel.is_empty()||!eff.encrypt||eff.compress!=CompressModeV2::Off{return Ok(None)}
+        self.require_crypt()?;
+        // No previous physical aliases (including unreadable/incomplete
+        // representations) may be silently replaced on a fresh create.
+        ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
+            "fresh crypt ingress destination occupied; existing objects preserved");
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,None)?;
+        Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
+    }
+
+    /// An orphan rclone metadata or compression object may not currently
+    /// resolve as a logical file. Publishing `.bin` next to it could make
+    /// that foreign representation resolve as our new file. Preserve it and
+    /// refuse the fresh admission, even if the orphan is incomplete.
+    #[cfg(windows)]
+    fn reject_fresh_crypt_pair_aliases(&self,store:&Store,parent:&str,leaf:&str,allowed:Option<&str>)->Result<()>{
+        let meta=join_child(parent,&format!("{leaf}.json"));
+        ensure!(raw_stat(store,&meta)?.is_none(),"fresh crypt ingress conflicts with existing pair metadata");
+        let children=match raw_children(store,parent){
+            Ok(v)=>v,
+            Err(e) if raw_stat(store,parent)?.is_some()=>return Err(e),
+            Err(_)=>Vec::new(),
+        };
+        for (path,_) in children{
+            if allowed.is_some_and(|target|path==target){continue}
+            let name=path.rsplit('/').next().unwrap_or(&path);
+            if let Some((base,_))=parse_rclone_compress_data_name(name){
+                let typed=join_child(parent,&format!("{leaf}{}",&name[base.len()..]));
+                ensure!(base!=leaf&&!(names_may_match(&base,leaf)&&same_object(store,&path,&typed)?),
+                    "fresh crypt ingress conflicts with existing pair data");
+            }
+        }
+        Ok(())
+    }
+
+    /// Confirm the actual logical mapping after the native receipt. External
+    /// namespace changes after the final check cannot be excluded by Serve's
+    /// own publication mutex. An ambiguous result is an error, not authority
+    /// to undo/overwrite a positively published native generation.
+    #[cfg(windows)]
+    pub(super) fn verify_fresh_crypt_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64)->Result<()> {
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,Some(target))?;
+        let resolved=self.resolve_physical_entry(store,full_path)?;
+        ensure!(matches!(resolved,Some(PhysicalMatch::Single{phys_path,stat,is_rclone_crypt_bin:true}) if phys_path==target&&stat.file&&stat.size==wire_len),
+            "published crypt object no longer resolves as the exact single physical target; preserve generation");
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub(super) fn encode_fresh_crypt_ingress<R:Read,W:Write>(&self,input:R,output:W)->Result<u64>{
+        self.require_crypt()?.encrypt(input,output)
+    }
+
     /// Never emits passwords, salts, keys, or derived key material.
     pub fn summary_json(&self) -> serde_json::Value {
         let name_mode_str = match self.0.name_mode {

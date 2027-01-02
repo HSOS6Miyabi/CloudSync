@@ -97,6 +97,27 @@ impl LocalIngress{
  /// Consume the bounded encoded producer into this exact fresh native
  /// final candidate. Synchronous on the existing storage worker, not on
  /// the HTTP network thread. No intermediate wire file or retry spool.
+ /// A one-shot encoder feeds its final representation directly into the
+ /// owned destination inode. The wire digest is measured as each write is
+ /// accepted; seal() still independently verifies the actual native stage.
+ pub(crate) fn append_encoded(&mut self,encode:impl FnOnce(&mut dyn std::io::Write)->Result<u64>)->Result<u64>{
+  use std::io::Write;
+  ensure!(!self.sealed&&self.seen==0&&!self.dispatched&&!self.retained_mount_source&&!self.replacement_source,"fresh encoded ingress stage unavailable");
+  struct Sink<'a>{writer:cloudsync_transfer_io::file::Writer,hash:&'a mut blake3::Hasher,seen:&'a mut u64}
+  impl Write for Sink<'_>{
+   fn write(&mut self,b:&[u8])->std::io::Result<usize>{
+    // Bound the measured count before accepting any bytes.
+    self.seen.checked_add(b.len() as u64).ok_or_else(||std::io::Error::other("encoded ingress extent overflow"))?;
+    let n=self.writer.write(b)?;
+    self.hash.update(&b[..n]);*self.seen+=n as u64;Ok(n)
+   }
+   fn flush(&mut self)->std::io::Result<()>{self.writer.flush()}
+  }
+  let writer=self.stage()?.writer();
+  let mut sink=Sink{writer,hash:&mut self.hash,seen:&mut self.seen};
+  let written=encode(&mut sink)?;sink.flush()?;drop(sink);
+  ensure!(written==self.seen,"encoder reported a different wire extent");Ok(written)
+ }
  fn append_reader(&mut self,reader:&mut dyn std::io::Read,len:u64)->Result<()>{
   use std::io::Write;
   ensure!(!self.sealed&&self.seen==0,"ingress final wire candidate not fresh");
