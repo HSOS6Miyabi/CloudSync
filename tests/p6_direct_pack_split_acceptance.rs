@@ -1263,8 +1263,8 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
     let split_master = "p6-synthetic-split-v4-master-secret";
     let v4_manifest_codec =
         LargeChunkManifestCodecV4::new(split_master, &split_params, &split_binding, &split_repo_id)?;
-    let split_crypt = RcloneCrypt::new(split_master, Some("p6-split-v4-content-domain"))?;
-    let content_key = ContentKeyMaterial::new(1, &split_crypt, split_master, Some("p6-split-v4-content-domain"));
+    let split_crypt = RcloneCrypt::new_with_internal_digest_key(split_master, Some("p6-split-v4-content-domain"))?;
+    let content_key = ContentKeyMaterial::new(1,&split_crypt)?;
     let transform = CombinedTransformSpec::combined(CompressModeV2::Zstd, 1, true, Some(1));
     let split_mode = LargeSplitMode::Explicit(LargeSplitConfig {
         threshold_bytes: 4 * 1024 * 1024,

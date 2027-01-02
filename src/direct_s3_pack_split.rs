@@ -4203,7 +4203,7 @@ impl DirectS3SplitV4Session {
         let recipe=armed.crypt_split_recipe().context("v2 explicit crypt Split durable recipe required")?;
         let key=CryptSplitContentKeyV2::derive(master,armed.content_key_parameters(),armed.content_binding(),recipe)?;
         let key_version=recipe.key_version();let session=Self::open_v2(armed.created_witness())?;
-        let mut mutation=P6Mutation::v2(armed);let material=key.material();
+        let mut mutation=P6Mutation::v2(armed);let material=key.material()?;
         let result=session.publish_large_file_split_v4_inner(source_path,logical_name,CombinedTransformSpec::crypt_only(key_version),Some(&material),split_mode,
             LargeScaleLimits::standard_large(),manifest_codec,SplitFaultBoundary::None,&mut mutation,None)?;
         let SplitPublishOutcome::Committed(receipt)=result else{bail!("v2 crypt Split not committed; HOLD")};
@@ -4639,6 +4639,99 @@ impl DirectS3SplitV4Session {
         }))
     }
 
+    // A historical envelope is a physical address/ETag projection, not a
+    // substitute for the sealed manifest. Qualify every field and exact
+    // deterministic proposal member key before any payload or marker read.
+    fn verify_cold_member_projection(&self,env:&RemoteSplitGenerationEnvelope,m:&LargeChunkManifestV4)->Result<()> {
+        ensure!(env.wire_bytes==m.data_group.wire_bytes&&env.outcome==m.data_group.outcome,
+            "Split V4 envelope wire layout differs from sealed manifest");
+        let expected=m.data_group.members.iter().chain(m.sidecar_group.iter().flat_map(|g|g.members.iter()));
+        let count=m.data_group.members.len()+m.sidecar_group.as_ref().map_or(0,|g|g.members.len());
+        ensure!(env.members.len()==count,"Split V4 envelope member count differs from sealed manifest");
+        let mut names=BTreeSet::new();let mut keys=BTreeSet::new();
+        for (idx,(sealed,actual)) in expected.zip(&env.members).enumerate(){
+            ensure!(sealed.role==actual.role&&sealed.index==actual.index&&sealed.offset_in_wire==actual.offset_in_wire
+                &&sealed.relative_path==actual.relative_path&&sealed.bytes==actual.bytes&&sealed.blake3==actual.blake3
+                &&names.insert(actual.relative_path.to_lowercase())&&keys.insert(actual.s3_key.as_str())
+                &&actual.s3_key==self.member_key(&m.proposal_id,idx,&sealed.blake3)&&s3_preview_strong_etag(&actual.etag),
+                "Split V4 envelope member differs from sealed manifest or scoped proposal");
+        }
+        Ok(())
+    }
+
+    // BLAKE3 is authoritative for native logical recovery. Only a declared
+    // compatibility marker earns a *verified marker receipt*: actually read
+    // the exact small object and qualify its selected legacy metadata field.
+    // We never hash the full payload again with a legacy algorithm here.
+    fn verify_cold_compatibility_markers(&self,op:&Operator,runtime:&tokio::runtime::Runtime,
+        env:&RemoteSplitGenerationEnvelope,m:&LargeChunkManifestV4)->Result<BTreeSet<String>> {
+        use crate::large_file_streaming_chunk::{ExternalChunkFormat,OpenListChecksumMarker,RcloneHashMode};
+        use crate::large_file_chunk::{RcloneMetadata,RCLONE_META_READ_MAX};
+        let hex_width=|s:&str,n:usize|s.len()==n&&s.bytes().all(|b|b.is_ascii_hexdigit());
+        let mut verified=BTreeSet::new();
+        for (group,role) in std::iter::once((&m.data_group,PhysicalMemberRole::CommitMarker))
+            .chain(m.sidecar_group.iter().map(|g|(g,PhysicalMemberRole::SidecarCommitMarker))){
+            let markers:Vec<_>=env.members.iter().filter(|p|p.role==role).collect();
+            if group.outcome==WireSplitOutcome::PassThrough{
+                ensure!(markers.is_empty()&&group.wire_md5.is_empty()&&group.wire_sha1.is_empty(),
+                    "Split V4 pass-through carries unexpected compatibility evidence");
+                continue;
+            }
+            let LargeSplitMode::Explicit(cfg)=&m.split_mode else{bail!("Split V4 marker without explicit split format")};
+            let max=match &cfg.format{
+                ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::None,..}=>{
+                    ensure!(group.wire_md5.is_empty()&&group.wire_sha1.is_empty(),"native Off Rclone carries legacy checksum evidence; HOLD");
+                    // Native structural marker is declared but not needed by
+                    // logical recovery. No extra IO and no verified receipt.
+                    continue;
+                }
+                ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::Md5,..}=>{
+                    ensure!(hex_width(&group.wire_md5,32)&&group.wire_sha1.is_empty(),"Split V4 selected Rclone MD5 differs; HOLD");
+                    RCLONE_META_READ_MAX as u64
+                }
+                ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::Sha1,..}=>{
+                    ensure!(hex_width(&group.wire_sha1,40)&&group.wire_md5.is_empty(),"Split V4 selected Rclone SHA1 differs; HOLD");
+                    RCLONE_META_READ_MAX as u64
+                }
+                ExternalChunkFormat::OpenListFolder{store_hashes:false,checksum_marker:None,..}=>{
+                    ensure!(markers.is_empty()&&group.wire_md5.is_empty()&&group.wire_sha1.is_empty(),"native Off OpenList carries legacy marker evidence; HOLD");
+                    continue;
+                }
+                ExternalChunkFormat::OpenListFolder{store_hashes:true,checksum_marker:Some(OpenListChecksumMarker::Sha256),..}=>{
+                    ensure!(group.wire_md5.is_empty()&&group.wire_sha1.is_empty(),"Split V4 selected OpenList SHA256 differs; HOLD");1
+                }
+                _=>bail!("historical ambiguous Split V4 compatibility markers require explicit migration; HOLD"),
+            };
+            let [marker]=markers.as_slice() else{bail!("Split V4 exact selected compatibility marker missing or ambiguous")};
+            ensure!(marker.bytes>0&&marker.bytes<=max,"Split V4 compatibility marker exceeds exact bound");
+            self.verify_active()?;
+            let bytes=s3_conditional_get_full_once(op,runtime,&marker.s3_key,&marker.etag,max,Some(marker.bytes),Some(&marker.blake3))
+                .map_err(|e|anyhow::anyhow!("Split V4 actual compatibility marker read failed: {e}"))?;
+            match &cfg.format{
+                ExternalChunkFormat::RcloneChunker{hash_mode,txn,..}=>{
+                    let meta=RcloneMetadata::parse(&bytes)?;
+                    let parts=group.members.iter().filter(|p|p.index.is_some()).count();
+                    ensure!(marker.relative_path==group.wire_name&&meta.size==group.wire_bytes&&meta.nchunks as usize==parts
+                        &&meta.txn==*txn&&meta.ver==if txn.is_some(){2}else{1}
+                        &&meta.blake3.as_deref().is_none_or(|b|b.eq_ignore_ascii_case(&group.wire_blake3))
+                        &&match hash_mode{
+                            RcloneHashMode::Md5=>meta.sha1.is_none()&&meta.md5.as_deref().is_some_and(|h|h.eq_ignore_ascii_case(&group.wire_md5)),
+                            RcloneHashMode::Sha1=>meta.md5.is_none()&&meta.sha1.as_deref().is_some_and(|h|h.eq_ignore_ascii_case(&group.wire_sha1)),
+                            RcloneHashMode::None=>false,
+                        },"Split V4 actual Rclone compatibility marker differs from sealed selection");
+                }
+                ExternalChunkFormat::OpenListFolder{prefix,suffix,..}=>{
+                    let start=format!("{prefix}{}/hash_sha256_",group.wire_name);
+                    ensure!(bytes==[0u8]&&marker.relative_path.strip_prefix(&start).and_then(|p|p.strip_suffix(suffix))
+                        .is_some_and(|h|hex_width(h,64)),"Split V4 actual OpenList marker differs from sealed SHA256 selection");
+                }
+            }
+            self.verify_active()?;
+            ensure!(verified.insert(marker.s3_key.clone()),"Split V4 duplicate verified compatibility marker");
+        }
+        Ok(verified)
+    }
+
     pub fn cold_read_split_v4_to_path(
         &self,
         target_seal: Option<&HistoricalSeal>,
@@ -4689,6 +4782,11 @@ impl DirectS3SplitV4Session {
             "Split V4 envelope disagrees with authenticated V4 manifest"
         );
 
+        self.verify_cold_member_projection(&env,&opened_m)?;
+        // Actual selected marker proofs precede output creation and payload
+        // reads. Native Off does not perform any additional marker request.
+        let verified_markers=self.verify_cold_compatibility_markers(op,runtime,&env,&opened_m)?;
+
         let mut data_parts: Vec<RemoteSplitMemberObject> = env
             .members
             .iter()
@@ -4719,9 +4817,14 @@ impl DirectS3SplitV4Session {
             sidecar_wire_buf.extend_from_slice(&b);
         }
 
+        // Payload members are verified by the exact conditional streams
+        // before decode returns. A structural native Off marker remains
+        // declaration-only: do not report it as an actually verified member.
         let verified_member_records: Vec<PhysicalMemberRecord> = env
             .members
             .iter()
+            .filter(|m|!matches!(m.role,PhysicalMemberRole::CommitMarker|PhysicalMemberRole::SidecarCommitMarker)
+                ||verified_markers.contains(&m.s3_key))
             .map(|m| PhysicalMemberRecord {
                 role: m.role,
                 index: m.index,

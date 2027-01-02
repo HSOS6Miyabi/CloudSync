@@ -439,24 +439,42 @@ impl CombinedTransformSpec {
 
 /// Cryptographic material for content encryption (kept separate from serializable specs).
 pub struct ContentKeyMaterial<'a> {
-    pub key_version: u32,
-    pub crypt: &'a RcloneCrypt,
-    pub key_tag: String,
+    key_version:u32,
+    crypt:&'a RcloneCrypt,
+    key_tag:String,
 }
 
 impl<'a> ContentKeyMaterial<'a> {
-    pub fn new(key_version: u32, crypt: &'a RcloneCrypt, password: &str, salt: Option<&str>) -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(b"CloudSync/p5-key-tag-v4\0");
-        h.update(&key_version.to_le_bytes());
-        h.update(blake3::hash(password.as_bytes()).as_bytes());
-        h.update(blake3::hash(salt.unwrap_or("").as_bytes()).as_bytes());
-        Self {
-            key_version,
-            crypt,
-            key_tag: h.finalize().to_hex().to_string(),
-        }
+    pub fn new(key_version:u32,crypt:&'a RcloneCrypt)->Result<Self>{
+        ensure!(key_version>0,"content key version required");
+        let id=crypt.internal_key_identity(transform::CryptIdentityDomain::VersionedContentKeyTag,&key_version.to_le_bytes()).context("internal keyed content identity unavailable")?;
+        Ok(Self{key_version,crypt,key_tag:format!("keyed_b3_v1:{}",id.to_hex())})
     }
+    pub(crate) fn is_native_tag(tag:&str)->bool{
+        tag.strip_prefix("keyed_b3_v1:").is_some_and(|id|crate::model::valid_hash(id)&&id.bytes().any(|b|b!=b'0'))
+    }
+    pub(crate) fn key_tag(&self)->&str{&self.key_tag}
+}
+
+#[cfg(test)]
+#[test]
+fn content_key_tag_requires_derived_native_key_and_versioned_domain()->Result<()>{
+    let legacy=RcloneCrypt::new("fixture password",Some("fixture salt"))?;
+    assert!(ContentKeyMaterial::new(1,&legacy).is_err());
+    let crypt=RcloneCrypt::new_with_internal_digest_key("fixture password",Some("fixture salt"))?;
+    let same=RcloneCrypt::new_with_internal_digest_key("fixture password",Some("fixture salt"))?;
+    let wrong=RcloneCrypt::new_with_internal_digest_key("wrong password",Some("fixture salt"))?;
+    let a=ContentKeyMaterial::new(1,&crypt)?;
+    assert!(ContentKeyMaterial::is_native_tag(a.key_tag()));
+    assert_eq!(a.key_tag(),ContentKeyMaterial::new(1,&same)?.key_tag());
+    assert_ne!(a.key_tag(),ContentKeyMaterial::new(2,&crypt)?.key_tag());
+    assert_ne!(a.key_tag(),ContentKeyMaterial::new(1,&wrong)?.key_tag());
+    assert!(!ContentKeyMaterial::is_native_tag(&"a".repeat(64)));
+    assert!(!ContentKeyMaterial::is_native_tag(&format!("keyed_b3_v1:{}","0".repeat(64))));
+    assert!(ContentKeyMaterial::new(0,&crypt).is_err());
+    let spec=CombinedTransformSpec::crypt_only(1);
+    assert_ne!(spec.fingerprint(Some(a.key_tag())),spec.fingerprint(Some(&"a".repeat(64))));
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -711,6 +729,8 @@ struct RecoverableIntentJournal {
     source_blake3: String,
     transform: CombinedTransformSpec,
     transform_fingerprint: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    key_identity_scheme:Option<String>,
     actual_compress_mode: Option<u8>,
     split_mode: LargeSplitMode,
     #[serde(default)]
@@ -2056,6 +2076,7 @@ fn export_large_streaming_impl(
         source_blake3: source_b3.clone(),
         transform,
         transform_fingerprint: transform.fingerprint(content_key.map(|k| k.key_tag.as_str())),
+        key_identity_scheme:transform.encrypt.then(||"keyed_b3_v1".into()),
         actual_compress_mode,
         split_mode: split_mode.clone(),
         data_nonce,
@@ -2352,6 +2373,8 @@ pub fn resume_large_streaming_recoverable(
     let intent_bytes = fs::read(op_dir.join("intent.json"))?;
     let intent: RecoverableIntentJournal = serde_json::from_slice(&intent_bytes)?;
 
+    ensure!(if intent.transform.encrypt{intent.key_identity_scheme.as_deref()==Some("keyed_b3_v1")}else{intent.key_identity_scheme.is_none()},
+        "legacy encrypted intent requires explicit migration; retained");
     let expected_fp = intent
         .transform
         .fingerprint(content_key.map(|k| k.key_tag.as_str()));
@@ -2798,6 +2821,15 @@ fn discover_wire_plan_in_root(
     }
 }
 
+fn verify_native_group_member_projection(group:&WireGroupDescriptorV4,parts:&[PhysicalMemberRecord],markers:&[PhysicalMemberRecord])->Result<()>{
+    let actual=parts.iter().chain(markers);
+    ensure!(group.members.len()==parts.len()+markers.len()&&group.members.iter().zip(actual).all(|(expected,seen)|
+        expected.relative_path==seen.relative_path&&expected.role==seen.role&&expected.index==seen.index&&expected.offset_in_wire==seen.offset_in_wire
+        &&expected.bytes==seen.bytes&&expected.blake3==seen.blake3),
+        "actual V4 part or marker differs from authenticated manifest");
+    Ok(())
+}
+
 struct SequentialWireGroupReader<'a> {
     physical_root: &'a Path,
     plan: chunk::Plan,
@@ -2812,17 +2844,40 @@ struct SequentialWireGroupReader<'a> {
     whole_read: u64,
     whole_b3: Option<blake3::Hasher>,
     verified_blake3: Option<blake3::Hash>,
-    whole_wire: chunk::WireHashers,
+    whole_wire: Option<(chunk::WireHashers,WireHashes)>,
     verified_eof: bool,
     failed: bool,
 }
 
 impl<'a> SequentialWireGroupReader<'a> {
-    fn new(physical_root: &'a Path, discovered: DiscoveredWirePlan, is_sidecar: bool, manifest_bound: bool) -> Self {
+    fn new(physical_root: &'a Path, discovered: DiscoveredWirePlan, is_sidecar: bool, manifest_bound: bool,mode:&LargeSplitMode,trusted_foreign_identity:bool) -> Result<Self> {
         let cap = discovered.plan.parts().len();
         let needs_blake3 = manifest_bound || discovered.plan.declared_blake3().is_some();
-        let whole_wire = chunk::WireHashers::declared(discovered.plan.hashes());
-        Self {
+        // Authenticate native BLAKE3 independently. Legacy external
+        // checksum only if the exact durable format selected one (never
+        // metadata presence alone or the historical all-three layout).
+        let whole_wire={
+            let h=discovered.plan.hashes();
+            let(md5,sha1,sha256)=(h.md5.is_some(),h.sha1.is_some(),h.sha256.is_some());
+            let actual=if !(md5||sha1||sha256){None}else{
+                if manifest_bound{h.require_single_legacy()?;}
+                match mode{
+                    LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::Md5,..},..}) if md5&&!sha1&&!sha256=>Some(h.clone()),
+                    LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::Sha1,..},..}) if !md5&&sha1&&!sha256=>Some(h.clone()),
+                    LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::OpenListFolder{store_hashes:true,checksum_marker:Some(OpenListChecksumMarker::Sha256),..},..})
+                        if sha256&&(!md5&&!sha1||!manifest_bound&&trusted_foreign_identity)=>{
+                            // A foreign OpenList producer may supply all three
+                            // marker names. The selected SHA256 is the only
+                            // legacy body digest; the others remain metadata,
+                            // never claimed verified or modified.
+                            Some(WireHashes{sha256:h.sha256.clone(),..Default::default()})
+                        }
+                    _=>bail!("external marker digest requires explicit selected compatibility and actual trusted identity"),
+                }
+            };
+            actual.map(|expected|(chunk::WireHashers::declared(&expected),expected))
+        };
+        Ok(Self {
             physical_root,
             plan: discovered.plan,
             part_file_ids: discovered.part_file_ids,
@@ -2839,7 +2894,7 @@ impl<'a> SequentialWireGroupReader<'a> {
             whole_wire,
             verified_eof: false,
             failed: false,
-        }
+        })
     }
 
     fn part_role(&self) -> PhysicalMemberRole {
@@ -2939,13 +2994,10 @@ impl<'a> SequentialWireGroupReader<'a> {
                 ),
             ));
         }
-        let actual = std::mem::take(&mut self.whole_wire).finish();
-        if !self.plan.hashes().matches(&actual) {
-            self.failed = true;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "reassembled wire failed declared MD5/SHA1/SHA256 verification",
-            ));
+        if let Some((wire,expected))=self.whole_wire.take(){
+            if !expected.matches(&wire.finish()){
+                self.failed=true;return Err(io::Error::new(io::ErrorKind::InvalidData,"explicit external wire checksum verification failed"));
+            }
         }
         // Finalize once. Marker verification and the authenticated manifest consume
         // the same receipt, including when a single part is the whole wire group.
@@ -2999,7 +3051,7 @@ impl Read for SequentialWireGroupReader<'_> {
             if let Some(b3) = &mut self.whole_b3 {
                 b3.update(slice);
             }
-            self.whole_wire.update(slice);
+            if let Some((wire,_))=self.whole_wire.as_mut(){wire.update(slice);}
             if *rem == 0 {
                 self.finalize_current_part()?;
             }
@@ -3178,7 +3230,7 @@ fn import_large_streaming_impl(
     let opened_manifest = if let Some((raw, codec)) = sealed_manifest_v4 {
         let m = codec.open(raw, limits)?;
         ensure!(
-            m.logical_name == logical_name && m.transform == transform,
+            m.logical_name == logical_name && m.transform == transform && m.split_mode==*split_mode,
             "V4 sealed manifest logical_name/transform mismatch"
         );
         if let Some(wb) = expected_logical_bytes {
@@ -3195,6 +3247,15 @@ fn import_large_streaming_impl(
         None
     };
 
+    let trusted_foreign_identity=opened_manifest.is_none()&&expected_logical_bytes.is_some()&&expected_logical_blake3.is_some_and(crate::model::valid_hash);
+    // A foreign rclone compress object may only use its compulsory legacy
+    // MD5 field after explicit external compatibility admission. A native
+    // owned sealed record always follows the BLAKE3-only decoder.
+    let explicit_foreign_compat=opened_manifest.is_none()&&match split_mode{
+        LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::Md5|RcloneHashMode::Sha1,..},..})=>true,
+        LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::OpenListFolder{store_hashes:true,checksum_marker:Some(OpenListChecksumMarker::Sha256),..},..})=>true,
+        _=>false,
+    };
     // Step 1: If compression is enabled, read & authenticate `<logical_name>.json[.bin]` sidecar first.
     let mut sidecar_members = Vec::new();
     let (actual_compress_mode, sidecar_bytes, data_wire_name, plain_data_name, pinned_logical_size) =
@@ -3231,7 +3292,7 @@ fn import_large_streaming_impl(
                 "sidecar wire exceeds max_sidecar_bytes"
             );
             let side_markers = side_disc.marker_records.clone();
-            let mut side_reader = SequentialWireGroupReader::new(&root, side_disc, true, opened_manifest.is_some());
+            let mut side_reader = SequentialWireGroupReader::new(&root, side_disc, true, opened_manifest.is_some(),split_mode,trusted_foreign_identity)?;
             let mut plain_sidecar = Vec::new();
             if transform.encrypt {
                 let ck = content_key.unwrap();
@@ -3257,12 +3318,14 @@ fn import_large_streaming_impl(
                 let side = m.sidecar_group.as_ref().context("missing V4 sidecar descriptor")?;
                 let digest = side_reader.verified_blake3.context("missing sidecar BLAKE3")?;
                 ensure!(digest.to_hex().as_str() == side.wire_blake3, "V4 sidecar wire digest mismatch");
+                verify_native_group_member_projection(side,&side_reader.part_records,&side_markers)?;
             }
             sidecar_members.extend(side_reader.part_records);
             sidecar_members.extend(side_markers);
 
             let parsed: RcloneObjectMetadata =
                 serde_json::from_slice(&plain_sidecar).context("parse rclone compress sidecar")?;
+            if !explicit_foreign_compat{parsed.require_native_blake3(None)?;}
             let side_logical_len =
                 u64::try_from(parsed.size).context("negative sidecar logical size")?;
             ensure!(
@@ -3356,7 +3419,7 @@ fn import_large_streaming_impl(
     let data_parts_count = data_disc.plan.parts().len();
     let marker_count = data_disc.marker_records.len();
     let data_markers = data_disc.marker_records.clone();
-    let mut data_reader = SequentialWireGroupReader::new(&root, data_disc, false, opened_manifest.is_some());
+    let mut data_reader = SequentialWireGroupReader::new(&root, data_disc, false, opened_manifest.is_some(),split_mode,trusted_foreign_identity)?;
 
     // Stage into temporary unclaimed filename in `out_parent`, rename/keep only after 100% verification!
     let tmp_out = if let Some((parent,_))=&output_paths {
@@ -3366,8 +3429,9 @@ fn import_large_streaming_impl(
         let mut out_file=tmp_out.as_ref().map(|p|security::open_move_locked(p,true)).transpose()?;
         let mut null=io::sink();
         let out: &mut dyn Write=match out_file.as_mut(){Some(file)=>file,None=>&mut null};
-        let legacy_md5 = sidecar_bytes.as_ref()
-            .and_then(|(_, meta)| meta.md5.as_deref()).filter(|s| !s.is_empty());
+        let legacy_md5 = if explicit_foreign_compat{
+            sidecar_bytes.as_ref().and_then(|(_,meta)|meta.md5.as_deref()).filter(|s|!s.is_empty())
+        }else{None};
         let pinned = expected_logical_blake3
             .or_else(|| opened_manifest.as_ref().map(|m| m.logical_blake3.as_str()))
             .or_else(|| sidecar_bytes.as_ref().and_then(|(_, meta)| meta.blake3.as_deref()));
@@ -3395,34 +3459,27 @@ fn import_large_streaming_impl(
                     len: final_expected_logical,
                     blake3: want_b3,
                 };
+                let requires_external_md5=explicit_foreign_compat&&sidecar_bytes.as_ref().is_some_and(|(_,meta)|meta.blake3.is_none()&&meta.md5.is_some());
                 if transform.encrypt {
                     let ck = content_key.unwrap();
                     let dec = ck.crypt.decrypt_stream(&mut data_reader)?;
-                    decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
-                        &plain_data_name,
-                        dec,
-                        decrypted_data_bytes,
-                        side_meta_bytes,
-                        exp,
-                        sdk_limits,
-                        &mut sink,
-                    )?);
-                } else {
-                    decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
-                        &plain_data_name,
-                        &mut data_reader,
-                        decrypted_data_bytes,
-                        side_meta_bytes,
-                        exp,
-                        sdk_limits,
-                        &mut sink,
-                    )?);
+                    decoded=Some(if requires_external_md5{
+                        transform::decode_rclone_pair_streaming_with_receipt(&plain_data_name,dec,decrypted_data_bytes,side_meta_bytes,exp,sdk_limits,&mut sink)?
+                    }else{
+                        transform::decode_native_blake3_pair_streaming(&plain_data_name,dec,decrypted_data_bytes,side_meta_bytes,exp,sdk_limits,&mut sink)?
+                    });
+                }else{
+                    decoded=Some(if requires_external_md5{
+                        transform::decode_rclone_pair_streaming_with_receipt(&plain_data_name,&mut data_reader,decrypted_data_bytes,side_meta_bytes,exp,sdk_limits,&mut sink)?
+                    }else{
+                        transform::decode_native_blake3_pair_streaming(&plain_data_name,&mut data_reader,decrypted_data_bytes,side_meta_bytes,exp,sdk_limits,&mut sink)?
+                    });
                 }
             } else {
                 // Foreign compressed stream without pre-known BLAKE3: decode via the same
                 // strict Gzip/Zstd/Raw verifier and verify sidecar MD5 + exact size.
                 let meta = &sidecar_bytes.as_ref().context("missing sidecar")?.1;
-                ensure!(meta.md5.is_some() && (legacy_md5.is_some()
+                ensure!(explicit_foreign_compat && meta.md5.is_some() && (legacy_md5.is_some()
                     || meta.mode != RCLONE_COMPRESS_MODE_ZSTD), "missing legacy digest");
                 let mut dec_box: Box<dyn Read> = if transform.encrypt {
                     Box::new(content_key.unwrap().crypt.decrypt_stream(&mut data_reader)?)
@@ -3485,6 +3542,7 @@ fn import_large_streaming_impl(
                     && wire_b3 == m.data_group.wire_blake3,
                 "decoded digests differ from authenticated V4 manifest"
             );
+            verify_native_group_member_projection(&m.data_group,&data_reader.part_records,&data_markers)?;
         }
         if let Some(out_file)=out_file {out_file.sync_all()?;}
         Ok((log_b3, wire_b3))
@@ -3757,7 +3815,7 @@ pub fn decode_verified_v4_stream_to_path(
             if m.transform.encrypt {
                 let ck = content_key.unwrap();
                 let dec = ck.crypt.decrypt_stream(&mut wire_reader)?;
-                decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
+                decoded = Some(transform::decode_native_blake3_pair_streaming(
                     &plain_data_name,
                     dec,
                     decrypted_data_bytes,
@@ -3767,7 +3825,7 @@ pub fn decode_verified_v4_stream_to_path(
                     &mut sink,
                 )?);
             } else {
-                decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
+                decoded = Some(transform::decode_native_blake3_pair_streaming(
                     &plain_data_name,
                     &mut wire_reader,
                     decrypted_data_bytes,
@@ -4100,8 +4158,8 @@ mod tests {
         let mut remain=size;let mut h=blake3::Hasher::new();
         while remain>0{let n=remain.min(block.len() as u64) as usize;file.write_all(&block[..n])?;h.update(&block[..n]);remain-=n as u64;}
         file.sync_all()?;drop(file);let expected=h.finalize().to_hex().to_string();
-        let key=RcloneCrypt::new("synthetic fixture key",Some("fixture salt"))?;
-        let material=ContentKeyMaterial::new(1,&key,"synthetic fixture key",Some("fixture salt"));
+        let key=RcloneCrypt::new_with_internal_digest_key("synthetic fixture key",Some("fixture salt"))?;
+        let material=ContentKeyMaterial::new(1,&key)?;
         let spec=CombinedTransformSpec::crypt_only(1);
         let part_bytes=if size>128*1024*1024{16*1024*1024}else{8*1024*1024};
         let split=LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::rclone_default(Some("atomic".into())),
@@ -4113,8 +4171,27 @@ mod tests {
         let outcome=export_large_streaming_recoverable(&source,"synthetic.bin",&dest,&journal,spec.clone(),
             Some(&material),&split,limits,Some((&binding,&repo,&codec)),FaultInjection::InterruptAfterDataParts(3))?;
         let ExportOutcome::InterruptedPending{journal_op_dir:op,total_data_parts,..}=outcome else{anyhow::bail!("expected interrupted fixture")};
-        let intent:RecoverableIntentJournal=serde_json::from_slice(&fs::read(op.join("intent.json"))?)?;
+        let intent_path=op.join("intent.json");let literal=fs::read(&intent_path)?;
+        let intent:RecoverableIntentJournal=serde_json::from_slice(&literal)?;
+        assert_eq!(intent.key_identity_scheme.as_deref(),Some("keyed_b3_v1"));
         assert!(intent.data_nonce.is_some());
+        // Real interrupted operation: the old unversioned or unknown recipe
+        // never authorizes replay, even with the correct real content key.
+        // Keep the fixture's original literal bytes and inode untouched by
+        // the rejected resume; only the synthetic fixture edits its journal.
+        let promoted=dest.join(&intent.data_role.parts[0].relative_path);
+        let original_id=security::identity(&promoted,false)?;let original_len=fs::metadata(&promoted)?.len();
+        for unknown in [None,Some("future_unknown_v9")]{
+            let mut altered:serde_json::Value=serde_json::from_slice(&literal)?;
+            if let Some(unknown)=unknown{altered["key_identity_scheme"]=serde_json::json!(unknown);}
+            else{altered.as_object_mut().context("fixture intent object")?.remove("key_identity_scheme");}
+            let rejected=serde_json::to_vec(&altered)?;fs::write(&intent_path,&rejected)?;
+            let err=resume_large_streaming_recoverable(&source,&dest,&op,Some(&material),limits,Some((&binding,&repo,&codec))).err().context("legacy/unknown encrypted intent unexpectedly resumed")?;
+            assert!(format!("{err:#}").contains("legacy encrypted intent requires explicit migration"));
+            assert_eq!(fs::read(&intent_path)?,rejected);assert!(!op.join("commit.json").exists());
+            assert_eq!(security::identity(&promoted,false)?,original_id);assert_eq!(fs::metadata(&promoted)?.len(),original_len);
+        }
+        fs::write(&intent_path,&literal)?;
         for part in intent.data_role.parts.iter().take(3){
             assert!(!op.join("staged").join(&part.stage_filename).exists(),"promoted duplicate stage remains");
             assert_eq!(security::identity(&dest.join(&part.relative_path),false)?,*part.stage_file_id.as_ref().unwrap());
@@ -4176,6 +4253,40 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn actual_foreign_openlist_multi_markers_select_sha256_only_with_trusted_b3()->Result<()>{
+        let t=tempfile::tempdir()?;let parent=t.path().canonicalize()?;
+        let root=parent.join("wire");let out=parent.join("out");fs::create_dir(&root)?;fs::create_dir(&out)?;
+        let plain=vec![0x51u8;12345];let expected=blake3::hash(&plain).to_hex().to_string();
+        let limits=LargeScaleLimits::custom_bounded(4*1024*1024,5*1024*1024,4096,1024*1024,64,1024*1024)?;
+        // Independent values of the actual producer fixture bytes (Python
+        // hashlib), not a runtime recalculation of unselected old digests.
+        let hashes=WireHashes{md5:Some("b527f68150ff7ae0d97971a9137812da".into()),
+            sha1:Some("cf6ebce8d0fc9484629291d8910825825a3f2901".into()),
+            sha256:Some("e45f2a24df36601e30f2bfbf6df67d39de334c672f8a26e89fa0f156bb9a3475".into())};
+        let plan=chunk::plan_openlist("foreign.bin",plain.len()as u64,4096,&chunk::OpenListFormat{prefix:"[openlist_chunk]".into(),suffix:".part".into(),large_only:true},hashes,limits.chunk_limits())?;
+        for part in plan.parts(){let p=root.join(&part.path);fs::create_dir_all(p.parent().unwrap())?;fs::write(p,&plain[part.offset as usize..(part.offset+part.size)as usize])?;}
+        for marker in plan.markers(){fs::write(root.join(&marker.path),&marker.bytes)?;}
+        let mode=LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::openlist_default(".part",true),threshold_bytes:4096,part_bytes:4096});
+        let discovered=discover_wire_plan_in_root(&root,"foreign.bin",&mode,Some(plain.len()as u64),false,limits)?;
+        let reader=SequentialWireGroupReader::new(&root,discovered,false,false,&mode,true)?;
+        let(_,selected)=reader.whole_wire.as_ref().context("selected external checksum absent")?;
+        assert!(selected.md5.is_none()&&selected.sha1.is_none()&&selected.sha256.is_some());
+        drop(reader);
+        let discovered=discover_wire_plan_in_root(&root,"foreign.bin",&mode,Some(plain.len()as u64),false,limits)?;
+        assert!(SequentialWireGroupReader::new(&root,discovered,false,true,&mode,true).is_err(),"native authenticated multi-marker contract must HOLD");
+        assert!(import_large_streaming_logical(&root,"foreign.bin",&out.join("no-trusted-b3"),CombinedTransformSpec::raw(),None,&mode,Some(plain.len()as u64),None,None,limits).is_err());
+        assert!(!out.join("no-trusted-b3").exists());
+        let receipt=import_large_streaming_logical(&root,"foreign.bin",&out.join("positive"),CombinedTransformSpec::raw(),None,&mode,Some(plain.len()as u64),Some(&expected),None,limits)?;
+        assert_eq!(receipt.logical_blake3,expected);assert_eq!(receipt.marker_count,3);assert_eq!(fs::read(&receipt.output_path)?,plain);
+        for marker in plan.markers(){assert_eq!(fs::read(root.join(&marker.path))?,marker.bytes);}
+        let sha=plan.markers().iter().find(|m|m.path.contains("hash_sha256_")).context("fixture SHA256 marker absent")?;
+        let original=root.join(&sha.path);let changed=root.join(sha.path.replace("e45f2a24df36601e30f2bfbf6df67d39de334c672f8a26e89fa0f156bb9a3475",&"0".repeat(64)));
+        fs::rename(&original,&changed)?;
+        assert!(import_large_streaming_logical(&root,"foreign.bin",&out.join("wrong-selected"),CombinedTransformSpec::raw(),None,&mode,Some(plain.len()as u64),Some(&expected),None,limits).is_err());
+        assert!(!out.join("wrong-selected").exists());assert!(changed.is_file());Ok(())
     }
 
     #[test]
@@ -4319,8 +4430,8 @@ mod tests {
 
         let pw = "p5-openlist-missing-tail-pw";
         let salt = "p5-openlist-missing-tail-salt";
-        let crypt = RcloneCrypt::new(pw, Some(salt)).unwrap();
-        let km = ContentKeyMaterial::new(1, &crypt, pw, Some(salt));
+        let crypt = RcloneCrypt::new_with_internal_digest_key(pw, Some(salt)).unwrap();
+        let km = ContentKeyMaterial::new(1,&crypt).unwrap();
         let spec = CombinedTransformSpec::crypt_only(1);
         let split_ol = LargeSplitMode::Explicit(LargeSplitConfig {
             format: ExternalChunkFormat::openlist_default(".jpg", true),
@@ -4494,7 +4605,7 @@ mod tests {
             Some(&km),
             &split_ol,
             Some(trusted_logical_from_ciphertext),
-            None,
+            Some(&expected_b3),
             None,
             limits,
         )
@@ -4505,10 +4616,13 @@ mod tests {
         assert_eq!(ok_via_len.logical_blake3, expected_b3);
         fs::remove_file(&ok_via_len.output_path).unwrap();
 
-        let ok_via_v4 = import_large_streaming_logical(
+        // A foreign marker-free representation can be read with its own
+        // independent trusted length (above). It is NOT the original signed
+        // native member inventory that explicitly included a marker.
+        let stripped_signed = import_large_streaming_logical(
             &dst_dir,
             "native-openlist-sample.dat",
-            &out_dir.join("ok-via-v4.dat"),
+            &out_dir.join("stripped-signed-v4.dat"),
             spec,
             Some(&km),
             &split_ol,
@@ -4516,11 +4630,31 @@ mod tests {
             None,
             Some((sealed_v4, &codec)),
             limits,
-        )
-        .unwrap();
-        assert_eq!(ok_via_v4.data_parts_count, 5);
-        assert_eq!(ok_via_v4.marker_count, 0);
-        assert_eq!(ok_via_v4.data_wire_bytes, expected_ciphertext_bytes);
+        ).unwrap_err();
+        assert!(stripped_signed.to_string().contains("actual V4 part or marker differs from authenticated manifest"));
+        assert_out_clean("stripped-signed-v4.dat");
+
+        // Separately export a genuine default-native marker-free object with
+        // its own authentic exact V4 manifest. Do not re-sign the mutated
+        // original object or claim its old markerful manifest describes it.
+        let native_dst=dir.path().join("native-owned");let native_journal=dir.path().join("native-journal");
+        fs::create_dir(&native_dst).unwrap();fs::create_dir(&native_journal).unwrap();
+        let native_dst=native_dst.canonicalize().unwrap();let native_journal=native_journal.canonicalize().unwrap();
+        let split_native=LargeSplitMode::Explicit(LargeSplitConfig{
+            format:ExternalChunkFormat::openlist_default(".jpg",false),
+            threshold_bytes:part_bytes,part_bytes});
+        let native=match export_large_streaming_recoverable(
+            &src_path,"native-openlist-sample.dat",&native_dst,&native_journal,
+            spec,Some(&km),&split_native,limits,Some((&binding,&repo_id,&codec)),FaultInjection::None
+        ).unwrap(){ExportOutcome::Committed(r)=>r,other=>panic!("expected native marker-free committed V4, got {other:?}")};
+        assert_eq!(native.data_group.members.iter().filter(|m|m.role==PhysicalMemberRole::CommitMarker).count(),0);
+        let native_sealed=native.sealed_manifest_v4.as_deref().expect("native marker-free sealed V4");
+        let ok_via_v4=import_large_streaming_logical(
+            &native_dst,"native-openlist-sample.dat",&out_dir.join("ok-via-v4.dat"),
+            spec,Some(&km),&split_native,None,None,Some((native_sealed,&codec)),limits
+        ).unwrap();
+        assert_eq!(ok_via_v4.data_parts_count,5);assert_eq!(ok_via_v4.marker_count,0);
+        assert_eq!(ok_via_v4.data_wire_bytes,expected_ciphertext_bytes);assert_eq!(ok_via_v4.logical_blake3,expected_b3);
         fs::remove_file(&ok_via_v4.output_path).unwrap();
 
         // 3. Missing tail part (`4.jpg` removed): remaining `0.jpg..3.jpg` form a valid 65_584 B

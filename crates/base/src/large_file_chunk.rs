@@ -112,6 +112,13 @@ impl WireHashes {
         );
         Ok(())
     }
+    /// Native consumers may verify a selected external digest, but never
+    /// implicitly compute the historical all-digest layout.
+    #[doc(hidden)] pub fn require_single_legacy(&self)->Result<()>{
+        ensure!(u8::from(self.md5.is_some())+u8::from(self.sha1.is_some())+u8::from(self.sha256.is_some())<=1,
+            "ambiguous legacy multi-checksum layout requires explicit migration");
+        Ok(())
+    }
     fn any(&self) -> bool {
         self.md5.is_some() || self.sha1.is_some() || self.sha256.is_some()
     }

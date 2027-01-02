@@ -58,7 +58,7 @@ impl ChainScope{
             split.threshold_bytes==split.part_bytes,"V4 chain fixed portable route");
         self.transform.clone().validate()?;
         ensure!(self.transform.compression_level==6&&self.transform.key_version==self.transform.encrypt.then_some(1)&&
-            self.transform.encrypt==self.content_key_tag.as_deref().is_some_and(hash_shape)&&
+            self.transform.encrypt==self.content_key_tag.as_deref().is_some_and(ContentKeyMaterial::is_native_tag)&&
             (self.transform.encrypt||self.content_key_tag.is_none()),"V4 chain key tag association");
         Ok(())
     }
@@ -1283,6 +1283,20 @@ mod tests{
             repository_id:id(3),marker_id:id(4),writer_id:id(5),logical_dir_id:id(6),catalog_dir_id:id(7),
             proposal_dir_id:id(8),journal_root_id:id(9),profile_digest:digest(10),route:route.clone(),
             transform:CombinedTransformSpec::default(),content_key_tag:None}
+    }
+    #[test]
+    fn streaming_v4_chain_requires_versioned_derived_encrypted_content_identity()->Result<()>{
+        let(template,route,binding,repo)=crate::managed_streaming_catalog_v4_model::fixture_first_wire_v4();
+        let template=template.first_row_scope()?;let mut scope=synthetic_scope(&template,&route,&binding,&repo);
+        let crypt=wps365_sdk::transform::RcloneCrypt::new_with_internal_digest_key("owned chain fixture key",Some("fixture salt"))?;
+        let content=ContentKeyMaterial::new(1,&crypt)?;
+        scope.transform=CombinedTransformSpec::crypt_only(1);
+        scope.content_key_tag=Some(content.key_tag().to_owned());scope.check()?;
+        scope.content_key_tag=Some(digest(123));assert!(scope.check().is_err());
+        scope.content_key_tag=Some(format!("keyed_b3_v9:{}",digest(123)));assert!(scope.check().is_err());
+        scope.content_key_tag=Some(format!("keyed_b3_v1:{}","0".repeat(64)));assert!(scope.check().is_err());
+        scope.content_key_tag=None;assert!(scope.check().is_err());
+        Ok(())
     }
     #[test]
     fn streaming_v4_chain_rejects_gaps_stale_alias_and_retained_budget()->Result<()>{

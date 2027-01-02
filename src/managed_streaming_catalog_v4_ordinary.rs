@@ -96,7 +96,7 @@ fn open_owner_with_busy_retry(state:&Path,secret:&str)->Result<(Owner,CatalogKey
 pub(crate) fn cli_ordinary_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,
     encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(selected)&&matches!(part,4194304|8388608),"V4 ordinary init requires explicit execute, valid leaf and 4/8 MiB part");
-    let secret=master()?;let content=ContentSecret::load(encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let secret=master()?;let content=ContentSecret::load(encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     ordinary_init_owned(state,workspace,repository,selected,compression,encrypt,part,execute,&secret,material.as_ref())
 }
 
@@ -117,7 +117,7 @@ pub(super) fn ordinary_init_owned(state:&Path,workspace:&Path,repository:&Path,s
 }
 pub(crate) fn cli_ordinary_init_registered(preflight:ManagedFamilyPreflight,selected:&str,compression:&str,
     encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
-    let secret=master()?;let content=ContentSecret::load(encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let secret=master()?;let content=ContentSecret::load(encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let (_,family)=init_registered_owner(preflight,selected,compression,encrypt,part,execute,&secret,material.as_ref())?;
     let state=family.workspace().state.join("managed-layout");
     let(owner,key,_)=open_owner_with_family(&state,&secret,Some(family))?;
@@ -143,7 +143,7 @@ pub(super) fn ordinary_enable_owned(state:&Path,secret:&str)->Result<serde_json:
     let(owner,key,codec)=open_owner(state,secret)?;
     let(p,blob)=owner.profile.as_ref().context("V4 ordinary enable authenticated profile")?;
     let content=if p.transform.encrypt{ContentSecret::load(true)?}else{None};
-    let material=content.as_ref().map(ContentSecret::material);
+    let material=content.as_ref().map(ContentSecret::material).transpose()?;
     material_matches(p,material.as_ref())?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
     let head=store.inspect_committed_state(&key,&p.route,REVISION,&p.selected,&p.logical_id,&p.workspace_id,
@@ -165,7 +165,7 @@ pub(crate) fn cli_ordinary_enable_registered(family:ManagedFamilyLease,execute:b
     let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,blob)=owner.profile.as_ref().context("V4 ordinary enable authenticated profile")?;
     let content=if p.transform.encrypt{ContentSecret::load(true)?}else{None};
-    let material=content.as_ref().map(ContentSecret::material);
+    let material=content.as_ref().map(ContentSecret::material).transpose()?;
     material_matches(p,material.as_ref())?;
     let store=FirstStore::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&owner,&p.route,REVISION)?;
     let head=store.inspect_committed_state(&key,&p.route,REVISION,&p.selected,&p.logical_id,&p.workspace_id,
@@ -247,7 +247,7 @@ fn ordinary_run_loop_bound(initial:Owner,key:CatalogKey,codec:LargeChunkManifest
     let(p,_)=initial.profile.as_ref().context("V4 ordinary authenticated owner")?;
     let selected=p.selected.clone();
     ensure!(path_allowed(&selected),"V4 ordinary selected path invalid");
-    let material=content.map(ContentSecret::material);material_matches(p,material.as_ref())?;
+    let material=content.map(ContentSecret::material).transpose()?;material_matches(p,material.as_ref())?;
     let runner_lease=RunnerLease::try_acquire(&initial)?
         .context("V4 ordinary runner already active; concurrent runner refused")?;
     let control_path=control::fixed_path(&initial)?;
@@ -284,7 +284,7 @@ fn ordinary_run_loop_bound(initial:Owner,key:CatalogKey,codec:LargeChunkManifest
             Err(_)=>break ("profile_changed_or_unqualified_hold",true),
         };
         if ProfilePin::current(&owner).ok().as_ref()!=Some(&pin){break ("profile_changed_hold",true);}
-        let mat=content.map(ContentSecret::material);
+        let mat=content.map(ContentSecret::material).transpose()?;
         if owner.profile.as_ref().is_none_or(|(pr,_)|material_matches(pr,mat.as_ref()).is_err()){
             break ("profile_changed_or_unqualified_hold",true);
         }
@@ -457,7 +457,7 @@ pub(crate) fn cli_ordinary_start_background(state:&Path,interval_seconds:u64,max
     let(p,_)=owner.profile.as_ref().context("V4 ordinary background start authenticated profile")?;
     let encrypt=p.transform.encrypt;
     let content=ContentSecret::load(encrypt)?;
-    material_matches(p,content.as_ref().map(ContentSecret::material).as_ref())?;
+    material_matches(p,content.as_ref().map(ContentSecret::material).transpose()?.as_ref())?;
     ensure!(!probe_runner_alive(&owner)?,"V4 ordinary background worker already active");
     let control_path=control::fixed_path(&owner)?;
     let ctl=Control::open(&owner,&key,&control_path)?;
@@ -513,7 +513,7 @@ pub(crate) fn cli_ordinary_start_registered(family:ManagedFamilyLease,profile:&s
     let secret=master()?;let(owner,key,_)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary background start authenticated profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    material_matches(p,content.as_ref().map(ContentSecret::material).as_ref())?;
+    material_matches(p,content.as_ref().map(ContentSecret::material).transpose()?.as_ref())?;
     ensure!(!probe_runner_alive(&owner)?,"V4 ordinary background worker already active");
     let control_path=control::fixed_path(&owner)?;let ctl=Control::open(&owner,&key,&control_path)?;
     let token=fresh_id()?;let observer=control::DetachedClaimObservation::from_ready(&ctl,token.clone())?;
@@ -612,7 +612,7 @@ pub(super) fn ordinary_status_owned(state:&Path,secret:&str)->Result<serde_json:
     let(owner,key,codec)=open_owner_with_busy_retry(state,secret)?;
     let(p,blob)=owner.profile.as_ref().context("V4 ordinary status authenticated profile")?;
     let content=if p.transform.encrypt{ContentSecret::load(true)?}else{None};
-    let material=content.as_ref().map(ContentSecret::material);
+    let material=content.as_ref().map(ContentSecret::material).transpose()?;
     material_matches(p,material.as_ref())?;
     let alive=probe_runner_alive(&owner)?;
     let control_path=control::fixed_path(&owner)?;
@@ -663,7 +663,7 @@ pub(crate) fn cli_ordinary_status_registered(family:ManagedFamilyLease)->Result<
     let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,blob)=owner.profile.as_ref().context("V4 ordinary status authenticated profile")?;
     let content=if p.transform.encrypt{ContentSecret::load(true)?}else{None};
-    let material=content.as_ref().map(ContentSecret::material);
+    let material=content.as_ref().map(ContentSecret::material).transpose()?;
     material_matches(p,material.as_ref())?;
     let alive=probe_runner_alive(&owner)?;
     let control_path=control::fixed_path(&owner)?;
@@ -712,7 +712,7 @@ pub(crate) fn cli_ordinary_reconcile_review(state:&Path)->Result<serde_json::Val
     let(owner,key,codec)=open_owner_with_busy_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary reconcile review profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_reconcile_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref())
+    ordinary_reconcile_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref())
 }
 pub(crate) fn cli_ordinary_reconcile_review_registered(family:ManagedFamilyLease)->Result<serde_json::Value>{
     let state=family.existing_layout()?;let family=Arc::new(family);
@@ -720,7 +720,7 @@ pub(crate) fn cli_ordinary_reconcile_review_registered(family:ManagedFamilyLease
     let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary reconcile review profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_reconcile_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref())
+    ordinary_reconcile_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref())
 }
 
 pub(super) fn ordinary_reconcile_review_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,
@@ -765,7 +765,7 @@ pub(crate) fn cli_ordinary_reconcile(state:&Path,expected_epoch:u64,expected_seq
     let(owner,key,codec)=open_owner_with_busy_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary reconcile profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_reconcile_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref(),
+    ordinary_reconcile_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref(),
         expected_epoch,expected_sequence,expected_generation)
 }
 pub(crate) fn cli_ordinary_reconcile_registered(family:ManagedFamilyLease,expected_epoch:u64,expected_sequence:u64,
@@ -777,7 +777,7 @@ pub(crate) fn cli_ordinary_reconcile_registered(family:ManagedFamilyLease,expect
     let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary reconcile profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_reconcile_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref(),
+    ordinary_reconcile_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref(),
         expected_epoch,expected_sequence,expected_generation)
 }
 
@@ -839,7 +839,7 @@ pub(crate) fn cli_ordinary_rearm_review(state:&Path)->Result<serde_json::Value>{
     let(owner,key,codec)=open_owner_with_busy_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary rearm review profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_rearm_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref())
+    ordinary_rearm_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref())
 }
 pub(crate) fn cli_ordinary_rearm_review_registered(family:ManagedFamilyLease)->Result<serde_json::Value>{
     let state=family.existing_layout()?;let family=Arc::new(family);
@@ -847,7 +847,7 @@ pub(crate) fn cli_ordinary_rearm_review_registered(family:ManagedFamilyLease)->R
     let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary rearm review profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_rearm_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref())
+    ordinary_rearm_review_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref())
 }
 
 pub(super) fn ordinary_rearm_review_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,
@@ -873,7 +873,7 @@ pub(crate) fn cli_ordinary_rearm(state:&Path,expected_generation:u64,terminal:&s
     let(owner,key,codec)=open_owner_with_busy_retry(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary rearm profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_rearm_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref(),
+    ordinary_rearm_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref(),
         expected_generation,terminal,catalog,baseline,source_digest)
 }
 pub(crate) fn cli_ordinary_rearm_registered(family:ManagedFamilyLease,expected_generation:u64,terminal:&str,catalog:&str,
@@ -885,7 +885,7 @@ pub(crate) fn cli_ordinary_rearm_registered(family:ManagedFamilyLease,expected_g
     let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 ordinary rearm profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;
-    ordinary_rearm_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).as_ref(),
+    ordinary_rearm_owned(&owner,&key,&codec,content.as_ref().map(ContentSecret::material).transpose()?.as_ref(),
         expected_generation,terminal,catalog,baseline,source_digest)
 }
 
@@ -1060,9 +1060,9 @@ mod tests{
         let content=ContentSecret{
             password:Zeroizing::new(pw_str.into()),
             salt:Some(Zeroizing::new(salt_str.into())),
-            crypt:RcloneCrypt::new(pw_str,Some(salt_str))?,
+            crypt:RcloneCrypt::new_with_internal_digest_key(pw_str,Some(salt_str))?,
         };
-        let mat=content.material();
+        let mat=content.material()?;
 
         // Route A: 4 MiB portable part + Zstd + RcloneCrypt across gen1 -> gen5,
         // proving >= 2 non-empty primary Data chunks, sidecar non-split, P2 layout proof,

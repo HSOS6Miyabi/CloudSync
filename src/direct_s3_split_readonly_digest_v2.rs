@@ -178,10 +178,10 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     }else{
         if let Some(metadata)=sidecar_bytes.as_ref(){
             let expected=wps365_sdk::transform::ExpectedLogical{len:source.size(),blake3:*blake3::Hash::from_hex(source.hash())?.as_bytes()};
-            let n=wps365_sdk::transform::decode_rclone_pair_streaming(&wire_name,&mut wire,wire_bytes,metadata,expected,
+            let (n,b3)=wps365_sdk::transform::decode_native_blake3_pair_streaming(&wire_name,&mut wire,wire_bytes,metadata,expected,
                 wps365_sdk::transform::DecodeStageLimits{max_plain:MAX_RAW_V2_SOURCE,max_stored:MAX_RAW_V2_SOURCE+32*1024*1024,
                     max_metadata:limits.max_sidecar_bytes},&mut io::sink())?;
-            ensure!(n==source.size(),"v2 Zstd cold decoded logical extent");
+            ensure!(n==source.size()&&b3==expected.blake3,"v2 Zstd cold decoded logical extent/digest");
         }else{ensure!(io::copy(&mut wire,&mut io::sink())?==source.size(),"v2 raw cold logical extent");}
         ColdV2SourceDigests{bytes:m.logical_bytes,blake3:m.logical_blake3.clone()}
     };

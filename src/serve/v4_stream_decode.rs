@@ -117,9 +117,9 @@ pub(super) fn decode_v4_range(
         if let Some(side)=&sidecar_bytes{
             if let Some(key)=crypt{
                 let dec=key.decrypt_stream(&mut reader)?;
-                transform::decode_rclone_pair_streaming_with_receipt(&plain_name,dec,stored_len,side,expected,sdk_limits,out)?;
+                transform::decode_native_blake3_pair_streaming(&plain_name,dec,stored_len,side,expected,sdk_limits,out)?;
             }else{
-                transform::decode_rclone_pair_streaming_with_receipt(&plain_name,&mut reader,stored_len,side,expected,sdk_limits,out)?;
+                transform::decode_native_blake3_pair_streaming(&plain_name,&mut reader,stored_len,side,expected,sdk_limits,out)?;
             }
         }else if legacy_single{
             let codec=transform::TransformEffectiveV2{encrypt:manifest.transform.encrypt,compress:manifest.transform.compress};

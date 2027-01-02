@@ -200,8 +200,8 @@
   let decoded=if r.content_crypt{
     let inner_len=RcloneCrypt::plaintext_size(r.data.size)?;
     let dec=key.context("missing content key")?.decrypt_stream(&mut wire_reader)?;
-    transform::decode_rclone_pair_streaming_with_receipt(&name,dec,inner_len,&side_bytes.out,expected,limits.sdk(),&mut *out)?
-  }else{transform::decode_rclone_pair_streaming_with_receipt(&name,&mut wire_reader,r.data.size,&side_bytes.out,expected,limits.sdk(),&mut *out)?};
+    transform::decode_native_blake3_pair_streaming(&name,dec,inner_len,&side_bytes.out,expected,limits.sdk(),&mut *out)?
+  }else{transform::decode_native_blake3_pair_streaming(&name,&mut wire_reader,r.data.size,&side_bytes.out,expected,limits.sdk(),&mut *out)?};
   ensure!(decoded==(expected.len,expected.blake3)&&wire_reader.total==wire_expected.len&&wire_reader.hash.finalize().as_bytes()==&wire_expected.blake3,"actual pair readback differs");
   Ok(())
  }
@@ -391,7 +391,7 @@
     let mut bytes=Vec::new();File::open(meta.path())?.take(limits.max_metadata as u64+1).read_to_end(&mut bytes)?;ensure!(bytes.len()<=limits.max_metadata,"sidecar exceeds limit");
     let parsed:transform::RcloneObjectMetadata=serde_json::from_slice(&bytes)?;ensure!(parsed.mode==actual_mode&&u64::try_from(parsed.size).ok()==Some(r.logical_size),"sidecar disagrees with authenticated record");
     let name=transform::rclone_compress_data_name(&r.logical_name,r.logical_size,actual_mode)?;
-    let result=transform::decode_rclone_pair_to_private_stage(&name,File::open(data.path())?,&bytes,expected,limits.sdk(),dir)?;
+    let result=transform::decode_native_blake3_pair_to_private_stage(&name,File::open(data.path())?,&bytes,expected,limits.sdk(),dir)?;
     Ok(VerifiedObject{stage:PrivateDecoded::Pair(result),expected})
    }
   }

@@ -328,3 +328,29 @@ pub fn inspect_physical_v2(root:&Path,state:&Path,storage:&Path,journal_state:&P
     held.verify()?;grant.verify_local()?;
     println!("PROCESSOR INSPECT {}",serde_json::to_string(&receipt)?);Ok(())
 }
+
+#[cfg(test)]
+mod fixed_native_v2_admission_tests{
+    use super::*;
+    #[test]
+    fn explicit_fixed_v2_input_cannot_select_compat_before_source_or_provider_write()->Result<()>{
+        let temp=tempfile::tempdir()?;let outer=temp.path().canonicalize()?;
+        let root=outer.join("root");let state=outer.join("state");let journal=outer.join("journal");let catalog=outer.join("catalog");
+        let physical=outer.join("physical");let plan_dir=outer.join("plan");
+        for dir in [&root,&state,&journal,&catalog,&physical,&plan_dir]{security::create_private(dir)?;}
+        let source=root.join("source.bin");fs::write(&source,b"owned source sentinel")?;
+        let plan=plan_dir.join("input.json");
+        let raw=serde_json::json!({"schema":1,"selection":{"mode":"only","value":["source.bin"]},
+            "default":Effective::default(),"rules":[],"split_rules":[],"checksum_compatibility":"rclone_md5_open_list_sha256"});
+        {let mut file=security::open_move_locked(&plan,true)?;std::io::Write::write_all(&mut file,&serde_json::to_vec(&raw)?)?;file.sync_all()?;}
+        // No usable storage config or master is needed: the real explicit
+        // entry must reject the unsupported input while parsing the plan,
+        // before even admitting the source or qualifying a provider.
+        let error=run_v2(&root,&state,&outer.join("never-created-storage.json"),&journal,&catalog,&physical,&"a".repeat(64),&plan).unwrap_err();
+        let detail=format!("{error:#}");assert!(detail.contains("unknown field")&&detail.contains("checksum_compatibility"),"wrong rejection: {detail}");
+        assert_eq!(fs::read(&source)?,b"owned source sentinel");
+        assert_eq!(fs::read_dir(&root)?.count(),1);
+        for dir in [&state,&journal,&catalog,&physical]{assert_eq!(fs::read_dir(dir)?.count(),0);}
+        Ok(())
+    }
+}

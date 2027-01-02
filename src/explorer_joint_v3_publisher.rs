@@ -3315,12 +3315,12 @@ impl JointV3RootOwner {
             ensure!(!c(), "Joint V3 V4 publication cancelled before start");
         }
         let built_crypt = match content_secret {
-            Some((pw, salt)) => Some((RcloneCrypt::new(pw, salt)?, pw, salt)),
+            Some((pw, salt)) => Some(RcloneCrypt::new_with_internal_digest_key(pw,salt)?),
             None => None,
         };
         let material = built_crypt
             .as_ref()
-            .map(|(crypt, pw, salt)| ContentKeyMaterial::new(1, crypt, pw, *salt));
+            .map(|crypt|ContentKeyMaterial::new(1,crypt)).transpose()?;
         with_current_streaming_v4_layout_at_generation(
             v4_state, selected_path, expected_generation, master, material.as_ref(),
             |proof, recheck| {
@@ -3952,12 +3952,12 @@ impl JointV3RootOwner {
             ensure!(!c(), "Joint V3 V4 publication cancelled before start");
         }
         let built_crypt = match content_secret {
-            Some((pw, salt)) => Some((RcloneCrypt::new(pw, salt)?, pw, salt)),
+            Some((pw, salt)) => Some(RcloneCrypt::new_with_internal_digest_key(pw,salt)?),
             None => None,
         };
         let material = built_crypt
             .as_ref()
-            .map(|(crypt, pw, salt)| ContentKeyMaterial::new(1, crypt, pw, *salt));
+            .map(|crypt|ContentKeyMaterial::new(1,crypt)).transpose()?;
         let dummy = JointV3ConfiguredPolicy::included_plain();
         with_current_streaming_v4_layout_at_generation(
             v4_state,

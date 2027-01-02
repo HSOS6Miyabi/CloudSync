@@ -204,6 +204,7 @@ impl<'w> CatalogV2<'w>{
     /// E has already CREATE_NEW'd the private DB, retained the actual FID and
     /// appended its physical witness. This initializes only that zero-byte DB.
     pub(crate) fn initialize(created:&'w CatalogCreatedWitness,file:File,policy:Policy,split:LargeFileSplitPolicyV2,selection:Selection,key_parameters:PublicParameters)->Result<Self>{
+        crate::direct::direct_processor_dispatch::require_fixed_native_v2_checksum_off(&split)?;
         created.verify_current()?;ensure!(file.metadata()?.len()==0,"v2 refuses existing DB content");
         let db_id=security::locked_id(&file)?;ensure!(db_id==created.db_fid()&&physical_id(&db_id),"v2 DB created witness mismatch");
         let selection=selection.checked().map_err(|e|anyhow::anyhow!("v2 selection: {e:?}"))?;

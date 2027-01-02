@@ -8,7 +8,6 @@ use crate::large_file_streaming_chunk::ContentKeyMaterial;
 use crate::repository_key_codec::{PublicParameters,pack_binding};
 use serde::{Deserialize,Serialize};
 use wps365_sdk::transform::RcloneCrypt;
-use zeroize::Zeroizing;
 
 const RECIPE_SCHEME:&str="rclone_content_crypt_v1";
 const CONTENT_PURPOSE:&str="CloudSync/direct-physical-v2/content-crypt/v1";
@@ -51,16 +50,16 @@ pub(crate) fn supported_crypt_split_config(setting:SplitSettingV2,source_bytes:u
 /// original master is never persisted or emitted. External oracle may derive
 /// this same public salt from trusted parameters and actual binding_id, and
 /// use rclone filename_encryption=off on materialized wire data only.
-pub(crate) struct CryptSplitContentKeyV2{password:Zeroizing<String>,salt:String,crypt:RcloneCrypt}
+pub(crate) struct CryptSplitContentKeyV2{crypt:RcloneCrypt}
 impl CryptSplitContentKeyV2{
     pub(crate) fn derive(master:&str,params:&PublicParameters,binding:&Binding,recipe:&SplitWireRecipeV2)->Result<Self>{
         ensure!(!master.is_empty()&&master.len()<=1024&&params.scheme==1&&params.key_version==recipe.key_version&&params.key_version==1
             &&params.salt!=[0;32]&&recipe.scheme==RECIPE_SCHEME,"v2 crypt content key scope refused");
         let salt=format!("{CONTENT_PURPOSE}/salt/{}/binding/{}/key/{}",blake3::Hash::from_bytes(params.salt).to_hex(),pack_binding(binding)?,params.key_version);
-        let password=Zeroizing::new(master.to_owned());let crypt=RcloneCrypt::new(&password,Some(&salt))?;
-        Ok(Self{password,salt,crypt})
+        let crypt=RcloneCrypt::new_with_internal_digest_key(master,Some(&salt))?;
+        Ok(Self{crypt})
     }
-    pub(crate) fn material(&self)->ContentKeyMaterial<'_>{ContentKeyMaterial::new(1,&self.crypt,&self.password,Some(&self.salt))}
+    pub(crate) fn material(&self)->Result<ContentKeyMaterial<'_>>{ContentKeyMaterial::new(1,&self.crypt)}
     pub(crate) fn crypt(&self)->&RcloneCrypt{&self.crypt}
 }
 

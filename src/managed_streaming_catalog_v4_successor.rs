@@ -308,7 +308,7 @@ impl<A:Authority> FirstStore<'_,A>{
             selected.storage_id==old.storage_id&&selected.source_bytes==old.logical_bytes&&selected.source_digest==old.logical_digest&&
             selected.workspace_id==workspace_id&&selected.journal_id==security::identity(journal_root,true)?&&
             selected.repository_id==self.root_id&&selected.writer_id==self.lock_id&& &selected.route==route&&
-            selected.content_key_tag==content_key.map(|k|k.key_tag.clone())&&m1.digest==old.sealed_manifest_digest,
+            selected.content_key_tag==content_key.map(|k|k.key_tag().to_owned())&&m1.digest==old.sealed_manifest_digest,
             "V4 successor cold predecessor pending");
         let baseline:SelectedBaselineV4=key.open(BASELINE_DOMAIN,&old.proposal_id,&bw1)?;
         ensure!(baseline==(SelectedBaselineV4{version:4,row:old.clone(),pending_digest:p1.digest.clone(),pending_file_id:p1.id.clone(),

@@ -262,7 +262,7 @@ fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Re
         let policy = Policy::new(binding.clone(), v1_eff, vec![])?;
         assert_eq!(policy.resolve(&binding, "docs/legacy.txt", true, true)?, v1_eff);
 
-        let crypt = RcloneCrypt::new("p5-shared-pw", Some("p5-shared-salt"))?;
+        let crypt = RcloneCrypt::new_with_internal_digest_key("p5-shared-pw", Some("p5-shared-salt"))?;
         let small_plain = b"legacy-v1-small-object-compatibility-payload ".repeat(256);
         let prep_v1 = prepare_small(
             binding.clone(),
@@ -370,7 +370,7 @@ fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Re
             part_bytes: 16 * MIB,
         });
         let spec_gz_crypt = CombinedTransformSpec::combined(CompressModeV2::Gzip, 6, true, Some(1));
-        let km = ContentKeyMaterial::new(1, &crypt, "p5-shared-pw", Some("p5-shared-salt"));
+        let km = ContentKeyMaterial::new(1,&crypt)?;
 
         let hi_export = match export_large_streaming_recoverable(
             &hi_comp_src,
@@ -691,8 +691,8 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
 
         let pw = "p5-combo-rclone-key-20261228";
         let salt = "p5-combo-rclone-salt-20261228";
-        let crypt = RcloneCrypt::new(pw, Some(salt))?;
-        let km = ContentKeyMaterial::new(1, &crypt, pw, Some(salt));
+        let crypt = RcloneCrypt::new_with_internal_digest_key(pw, Some(salt))?;
+        let km = ContentKeyMaterial::new(1,&crypt)?;
         let pw_obs = rclone_obscure(&rclone, &rt, pw)?;
         let salt_obs = rclone_obscure(&rclone, &rt, salt)?;
 
@@ -721,6 +721,16 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
             threshold_bytes: 16 * MIB,
             part_bytes: 16 * MIB,
         });
+        // Native writes keep default Off. The independently configured
+        // official Rclone input below explicitly selects its actual MD5
+        // chunker protocol; never infer compatibility from marker presence.
+        let split_16m_foreign=match split_16m.clone(){
+            LargeSplitMode::Explicit(mut split)=>{
+                match &mut split.format{ExternalChunkFormat::RcloneChunker{hash_mode,..}=>*hash_mode=RcloneHashMode::Md5,_=>panic!("fixture Rclone route required")}
+                LargeSplitMode::Explicit(split)
+            }
+            _=>panic!("fixture explicit foreign layout required"),
+        };
         let spec_gzip_crypt = CombinedTransformSpec::combined(CompressModeV2::Gzip, 6, true, Some(1));
         let (binding, repo_id, codec) = sample_manifest_codec();
 
@@ -833,7 +843,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
             &out_b.join("rclone-produced-large.tar"),
             spec_gzip_crypt,
             Some(&km),
-            &split_16m,
+            &split_16m_foreign,
             None, // Foreign import: logical size & wire name discovered purely from authenticated rclone sidecar!
             None,
             None,
@@ -899,7 +909,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
             &out_z.join("zstd-from-rclone.dat"),
             spec_zstd_crypt,
             Some(&km),
-            &split_16m,
+            &split_16m_foreign,
             None,
             None,
             None,
@@ -987,8 +997,8 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
 
         let pw = "p5-resumable-key-2026";
         let salt = "p5-resumable-salt-2026";
-        let crypt = RcloneCrypt::new(pw, Some(salt))?;
-        let km = ContentKeyMaterial::new(1, &crypt, pw, Some(salt));
+        let crypt = RcloneCrypt::new_with_internal_digest_key(pw, Some(salt))?;
+        let km = ContentKeyMaterial::new(1,&crypt)?;
         let spec = CombinedTransformSpec::crypt_only(1);
         let split_16m = LargeSplitMode::Explicit(LargeSplitConfig {
             format: ExternalChunkFormat::rclone_default(Some("p5rs40".into())),
@@ -1100,8 +1110,8 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
         let _ = fs::remove_file(out.join("resumed-ok.dat"));
 
         // 2. Wrong password, wrong salt, and wrong manifest key must all fail closed!
-        let wrong_pw_crypt = RcloneCrypt::new("wrong-password", Some(salt))?;
-        let wrong_pw_km = ContentKeyMaterial::new(1, &wrong_pw_crypt, "wrong-password", Some(salt));
+        let wrong_pw_crypt = RcloneCrypt::new_with_internal_digest_key("wrong-password", Some(salt))?;
+        let wrong_pw_km = ContentKeyMaterial::new(1,&wrong_pw_crypt)?;
         assert!(import_large_streaming_logical(
             &dst,
             "resumable-1gib.dat",
@@ -1117,8 +1127,8 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
         .is_err());
         assert!(!out.join("wrong-pw.dat").exists());
 
-        let wrong_salt_crypt = RcloneCrypt::new(pw, Some("wrong-salt"))?;
-        let wrong_salt_km = ContentKeyMaterial::new(1, &wrong_salt_crypt, pw, Some("wrong-salt"));
+        let wrong_salt_crypt = RcloneCrypt::new_with_internal_digest_key(pw, Some("wrong-salt"))?;
+        let wrong_salt_km = ContentKeyMaterial::new(1,&wrong_salt_crypt)?;
         assert!(import_large_streaming_logical(
             &dst,
             "resumable-1gib.dat",
@@ -1366,8 +1376,8 @@ fn p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge() -> Resu
 
         let pw = "p5-openlist-crypt-pw-2026";
         let salt = "p5-openlist-crypt-salt-2026";
-        let crypt = RcloneCrypt::new(pw, Some(salt))?;
-        let km = ContentKeyMaterial::new(1, &crypt, pw, Some(salt));
+        let crypt = RcloneCrypt::new_with_internal_digest_key(pw, Some(salt))?;
+        let km = ContentKeyMaterial::new(1,&crypt)?;
         let spec = CombinedTransformSpec::combined(CompressModeV2::Gzip, 6, true, Some(1));
         let split_ol = LargeSplitMode::Explicit(LargeSplitConfig {
             format: ExternalChunkFormat::openlist_default(".jpg", true),
@@ -1468,8 +1478,8 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
     let limits = LargeScaleLimits::standard_large();
     let pw = std::env::var("CS_P5_CRYPT_PASSWORD")?;
     let salt = std::env::var("CS_P5_CRYPT_SALT")?;
-    let crypt = RcloneCrypt::new(&pw, Some(&salt))?;
-    let km = ContentKeyMaterial::new(1, &crypt, &pw, Some(&salt));
+    let crypt = RcloneCrypt::new_with_internal_digest_key(&pw, Some(&salt))?;
+    let km = ContentKeyMaterial::new(1,&crypt)?;
     let split_ol = LargeSplitMode::Explicit(LargeSplitConfig {
         format: ExternalChunkFormat::openlist_default(".jpg", true),
         threshold_bytes: 16 * MIB,
@@ -1561,6 +1571,10 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
             let out_dir = PathBuf::from(std::env::var("CS_P5_CS_IMPORT_OUT")?).canonicalize()?;
             let want_crypt_sha = std::env::var("CS_P5_WANT_GO_CRYPT_SHA256")?;
             let want_raw_sha = std::env::var("CS_P5_WANT_GO_RAW_SHA256")?;
+            // Producer-side independently measured complete BLAKE3, not a
+            // digest learned from the import or from an external marker.
+            let want_raw_b3=std::env::var("CS_P5_WANT_GO_RAW_BLAKE3").context("actual Go raw producer BLAKE3 receipt required")?;
+            let want_crypt_b3=std::env::var("CS_P5_WANT_GO_CRYPT_BLAKE3").context("actual Go crypt producer BLAKE3 receipt required")?;
 
             // 1. Zero-spill streaming import of OpenList `Chunk.Put` Raw >1GiB (1GiB + 17B, 68 members)
             let imp_raw = import_large_streaming_logical(
@@ -1571,11 +1585,15 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
                 None,
                 &split_ol,
                 Some(GIB + 17),
-                None,
+                Some(&want_raw_b3),
                 None,
                 limits,
             )?;
             assert_eq!(external_sha256(&imp_raw.output_path)?, want_raw_sha);
+            assert_eq!(imp_raw.logical_blake3,want_raw_b3);
+            // Retain the actual external producer's three marker files; the
+            // selected SHA256 alone is checked by the import. Do not claim
+            // that MD5 or SHA1 marker values were verified.
             assert_eq!(imp_raw.physical_members_total, 68);
             let _ = fs::remove_file(&imp_raw.output_path);
 
@@ -1590,19 +1608,20 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
                 Some(&km),
                 &split_ol,
                 Some(GIB + 8205),
-                None,
+                Some(&want_crypt_b3),
                 None,
                 limits,
             )?;
             assert_eq!(external_sha256(&imp_crypt.output_path)?, want_crypt_sha);
+            assert_eq!(imp_crypt.logical_blake3,want_crypt_b3);
             assert_eq!(imp_crypt.data_parts_count, 65);
             assert_eq!(imp_crypt.marker_count, 0);
             assert_eq!(imp_crypt.physical_members_total, 65);
             let _ = fs::remove_file(&imp_crypt.output_path);
 
             // Wrong key rejection on OpenList-produced encrypted chunks
-            let bad_crypt = RcloneCrypt::new("wrong-openlist-pw", Some(&salt))?;
-            let bad_km = ContentKeyMaterial::new(1, &bad_crypt, "wrong-openlist-pw", Some(&salt));
+            let bad_crypt = RcloneCrypt::new_with_internal_digest_key("wrong-openlist-pw", Some(&salt))?;
+            let bad_km = ContentKeyMaterial::new(1,&bad_crypt)?;
             assert!(import_large_streaming_logical(
                 &go_crypt_dir,
                 "openlist-crypt-to-cs.dat",

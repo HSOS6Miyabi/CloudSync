@@ -738,7 +738,7 @@ pub(in super::super) fn cli_control_request_registered(family:ManagedFamilyLease
 pub(in super::super) fn cli_control_rearm_review(state:&Path,path:&Path)->Result<serde_json::Value>{
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_first(&codec,material.as_ref())?;
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_first_review_only","review":proof,
         "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
@@ -747,7 +747,7 @@ pub(in super::super) fn cli_control_rearm_review_registered(family:ManagedFamily
     let state=family.existing_layout()?;let family=Arc::new(family);
     let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_first(&codec,material.as_ref())?;
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_first_review_only","review":proof,
         "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
@@ -756,7 +756,7 @@ pub(in super::super) fn cli_control_rearm_first(state:&Path,path:&Path,terminal:
     ensure!(execute&&opaque(terminal)&&opaque(catalog)&&opaque(baseline),"V4 first rearm requires explicit reviewed digests and execute");
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;
     let outcome=control.rearm_first(&codec,material.as_ref(),terminal,catalog,baseline)?;
     Ok(match outcome{
@@ -772,7 +772,7 @@ pub(in super::super) fn cli_control_rearm_first_registered(family:ManagedFamilyL
     ensure!(execute&&opaque(terminal)&&opaque(catalog)&&opaque(baseline),"V4 first rearm requires explicit reviewed digests and execute");
     let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;
     let outcome=control.rearm_first(&codec,material.as_ref(),terminal,catalog,baseline)?;
     Ok(match outcome{
@@ -787,7 +787,7 @@ pub(in super::super) fn cli_control_rearm_later_review(state:&Path,path:&Path,ge
     ensure!(matches!(generation,2|3),"V4 later rearm review requires explicit generation2 or3");
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_later(&codec,material.as_ref(),generation)?;
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_later_review_only","review":proof,
         "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
@@ -797,7 +797,7 @@ pub(in super::super) fn cli_control_rearm_later_review_registered(family:Managed
     ensure!(matches!(generation,2|3),"V4 later rearm review requires explicit generation2 or3");
     let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_later(&codec,material.as_ref(),generation)?;
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_later_review_only","review":proof,
         "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
@@ -807,7 +807,7 @@ pub(in super::super) fn cli_control_rearm_later(state:&Path,path:&Path,generatio
         "V4 later rearm requires explicit generation and reviewed digests and execute");
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;
     let outcome=control.rearm_later(&codec,material.as_ref(),generation,terminal,catalog,baseline)?;
     Ok(match outcome{
@@ -824,7 +824,7 @@ pub(in super::super) fn cli_control_rearm_later_registered(family:ManagedFamilyL
         "V4 later rearm requires explicit generation and reviewed digests and execute");
     let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
-    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material).transpose()?;
     let control=Control::open(&owner,&key,path)?;
     let outcome=control.rearm_later(&codec,material.as_ref(),generation,terminal,catalog,baseline)?;
     Ok(match outcome{
@@ -879,7 +879,7 @@ fn watch_controlled_loop(initial:Owner,key:CatalogKey,codec:LargeChunkManifestCo
         (DEFAULT_GENERATION..=MAX_GENERATION).contains(&limit),"V4 controlled watcher bounded scope");
     let(p,_)=initial.profile.as_ref().context("V4 controlled watcher authenticated owner")?;
     ensure!(p.selected==selected,"V4 controlled watcher exact selection");
-    let material=content.map(ContentSecret::material);material_matches(p,material.as_ref())?;
+    let material=content.map(ContentSecret::material).transpose()?;material_matches(p,material.as_ref())?;
     let pin=ProfilePin::current(&initial)?;let public=initial.public.clone();let public_digest=initial.public_blob.digest.clone();
     let control=Control::open(&initial,&key,path)?;
     let(claimed,token)=control.claim()?;
@@ -900,7 +900,7 @@ fn watch_controlled_loop(initial:Owner,key:CatalogKey,codec:LargeChunkManifestCo
             Err(_)=>break ("profile_changed_or_unqualified_hold",true),
         };
         if ProfilePin::current(&owner).ok().as_ref()!=Some(&pin){break ("profile_changed_hold",true)}
-        let material=content.map(ContentSecret::material);
+        let material=content.map(ContentSecret::material).transpose()?;
         if owner.profile.as_ref().is_none_or(|(p,_)|material_matches(p,material.as_ref()).is_err()){break ("profile_changed_or_unqualified_hold",true)}
         let control=match Control::open(&owner,&key,path){Ok(value)=>value,Err(_)=>break ("control_history_unknown_hold",true)};
         let current=match control.head(){Ok(value)=>value.state,Err(_)=>break ("control_history_unknown_hold",true)};

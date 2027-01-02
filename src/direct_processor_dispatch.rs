@@ -20,7 +20,7 @@ use crate::{
         SplitPublishOutcome},
 };
 use super::direct_processor_catalog::{Armed, Layout};
-use crate::large_file_chunk_policy::{SplitFormatV2, SplitSettingV2};
+use crate::large_file_chunk_policy::{ExternalHashCompatibility,LargeFileSplitPolicyV2,SplitFormatV2, SplitSettingV2};
 use anyhow::{ensure, Context, Result};
 use std::{collections::BTreeSet, fs::{self, File, OpenOptions}, io::{Read, Seek, SeekFrom},
     os::windows::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}};
@@ -33,6 +33,15 @@ const PACK_TARGET: usize = 8 * 1024 * 1024;
 // Small aggregate keeps even full raw records plus footer/seals below the
 // accepted target. No partial rollover receipt may clear a whole host batch.
 const PACK_PLAIN_MAX: u64 = 4 * 1024 * 1024;
+
+// The explicitly fixed physical-v2 format below accepts only native rclone
+// geometry. Never silently discard a future/foreign ON checksum policy when
+// reducing its authenticated policy to a SplitSettingV2.
+pub(crate) fn require_fixed_native_v2_checksum_off(split:&LargeFileSplitPolicyV2)->Result<()> {
+    ensure!(split.checksum_compatibility()==ExternalHashCompatibility::Off,
+        "fixed Direct physical-v2 native checksum policy requires Off; retain unsupported compatibility as HOLD");
+    Ok(())
+}
 
 // One predicate for selected ordinary raw route before qualification, before
 // durable arm, and at transport. General V2 settings remain broader.
@@ -393,7 +402,7 @@ fn publish_split_v2_scoped<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldP
         &&receipt.wire_bytes==recipe_wire&&receipt.sidecar_present==zstd.is_some()&&matches!(receipt.outcome,WireSplitOutcome::Split{data_parts} if data_parts==primary_parts&&data_parts>=2&&data_parts as usize==receipt.data_parts_count),
         "v2 Split exact primary receipt mismatch; HOLD");
     gate.verify_for_dispatch()?;retained.verify_session_census(false)?;source.verify()?;
-    let content=key.as_ref().map(|k|k.material());
+    let content=key.as_ref().map(|k|k.material()).transpose()?;
     let(cold,_)=session.cold_read_split_v4_to_path(None,content.as_ref(),manifest,&cold_output,limits)?;
     ensure!(cold.output_path==cold_output&&cold.logical_name==name&&cold.logical_bytes==source.size&&cold.logical_blake3==source.hash
         &&cold.data_parts_count==receipt.data_parts_count
@@ -417,3 +426,18 @@ pub(crate) use crypt_split_v2::{SplitWireRecipeV2,CryptSplitContentKeyV2,support
 #[path="direct_processor_zstd_split_v2.rs"]
 mod zstd_split_v2;
 pub(crate) use zstd_split_v2::{HeldZstdSplitStageV2,ZstdSplitWireRecipeV2};
+
+#[cfg(test)]
+#[test]
+fn fixed_native_physical_v2_checksum_guard_refuses_both_non_native_modes()->Result<()>{
+    let binding=crate::allow_roots::Binding::new("direct","fixture","fixture-root").map_err(|e|anyhow::anyhow!("fixture binding: {e:?}"))?;
+    let setting=SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes:4*1024*1024,part_bytes:4*1024*1024};
+    let off=LargeFileSplitPolicyV2::new(binding,1,setting,vec![])?;
+    require_fixed_native_v2_checksum_off(&off)?;
+    for compatibility in [ExternalHashCompatibility::RcloneMd5OpenListSha256,ExternalHashCompatibility::RcloneSha1OpenListSha256]{
+        let selected=off.clone().with_checksum_compatibility_draft(compatibility);
+        assert!(require_fixed_native_v2_checksum_off(&selected).unwrap_err().to_string().contains("requires Off"));
+        assert_eq!(selected.checksum_compatibility(),compatibility,"rejected policy must not be silently rewritten");
+    }
+    Ok(())
+}

@@ -302,7 +302,7 @@ fn watch_owned_bound(state:&Path,selected:&str,secret:&str,content:Option<&Conte
             let pin=ProfilePin::current(&owner)?;
             if pinned.as_ref().is_some_and(|old|old!=&pin){return Ok(event(poll,PollStatus::ProfileChangedHold,None))}
             if pinned.is_none(){pinned=Some(pin);}
-            let material=content.map(ContentSecret::material);material_matches(p,material.as_ref())?;
+            let material=content.map(ContentSecret::material).transpose()?;material_matches(p,material.as_ref())?;
             poll_owned(&owner,&key,&codec,selected,material.as_ref(),poll,limit,None)
         })();
         let observed=match observed{

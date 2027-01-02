@@ -12,6 +12,7 @@ pub(crate) struct Oracle {
     pack_puts: usize,
     pack_ranges: usize,
     pack_get_keys: Vec<String>,
+    split_get_keys: Vec<String>,
     pack_get_ranges:Vec<(String,Option<String>)>,
     manifest_gets: usize,
     reference_page_head_stats:usize,
@@ -68,6 +69,7 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
         if parts.method==Method::GET{s.reference_page_head_gets+=1;}
     }
     if parts.method==Method::GET&&key.contains("/data-pack/")&&key.contains("/packs/"){s.reference_page_pack_gets+=1;s.pack_get_keys.push(key.to_owned());s.pack_get_ranges.push((key.to_owned(),header("range").map(str::to_owned)));}
+    if parts.method==Method::GET&&key.contains("/data-split/"){s.split_get_keys.push(key.to_owned());}
 
     if let Some(prefix) = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("prefix=")) {
         let prefix = format!("/fixture/{}", prefix.replace("%2F", "/"));
@@ -999,6 +1001,67 @@ fn direct_s3_prepared_remote_split_no_spool_and_source_fence() -> Result<()> {
     }
     Ok(())
 }
+#[cfg(windows)]
+#[test]
+fn direct_s3_cold_v4_receipts_verify_actual_selected_markers_and_hold_missing_or_foreign()->Result<()>{
+    use crate::large_file_streaming_chunk::{self,CombinedTransformSpec,ExternalChunkFormat,LargeChunkManifestCodecV4,LargeScaleLimits,LargeSplitConfig,LargeSplitMode,PhysicalMemberRole};
+    use crate::large_file_chunk_policy::{ExternalHashCompatibility as C,SplitFormatV2 as F};
+    use crate::remote_store::direct_s3_pack_split::{RemoteSplitGenerationEnvelope,SplitFaultBoundary,SplitPublishOutcome};
+    use crate::remote_store::s3_data_pack_scope::HistoricalSeal;
+    use crate::upload_source::{ContentDigest,StableUploadSource};
+    for (format,compat) in [(F::RcloneSimpleJson,C::Off),(F::RcloneSimpleJson,C::RcloneMd5OpenListSha256),(F::RcloneSimpleJson,C::RcloneSha1OpenListSha256),(F::OpenListFolder,C::RcloneMd5OpenListSha256)]{
+        let dir=tempfile::tempdir()?;let(adapter,oracle)=fixture(&dir.path().join("state"))?;
+        let root=dir.path().join("root");fs::create_dir_all(&root)?;let source=root.join("source.bin");
+        let plain=(0..128*1024+13).map(|i|(i%251) as u8).collect::<Vec<_>>();fs::write(&source,&plain)?;
+        let expected=blake3::hash(&plain);let held=Arc::new(StableUploadSource::open(&source)?);let open=held.clone();let guard=held.clone();
+        let(master,params)=adapter.require_key_material()?;
+        let codec=LargeChunkManifestCodecV4::new(master,params,&adapter.config.binding,&adapter.config.repo_id)?;
+        let limits=LargeScaleLimits::custom_bounded(4*1024*1024,4*1024*1024,1024,1024*1024,128,0)?;
+        let mode=LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::for_cloudsync(format,compat),threshold_bytes:64*1024,part_bytes:64*1024});
+        let prepared=large_file_streaming_chunk::prepare_remote_split_v4("source.bin",transform::ExpectedLogical{len:plain.len() as u64,blake3:*expected.as_bytes()},CombinedTransformSpec::raw(),None,&mode,limits,&adapter.config.binding,&adapter.config.repo_id,&codec,move||Ok(open.open_reader()?),move||Ok(guard.verify_unchanged()?))?;
+        let session=adapter.open_split_session()?;
+        let SplitPublishOutcome::Committed(receipt)=session.publish_remote_split_v4(&prepared,limits,&codec,SplitFaultBoundary::None,&||Ok(held.verify_no_body_content(ContentDigest{bytes:plain.len() as u64,blake3:*expected.as_bytes()})?))? else{bail!("owned fixture split did not commit")};
+        let seal=receipt.envelope_seal;
+        let env_suffix=format!("/generations/{:020}/{}",seal.generation,seal.digest);
+        let(env_key,env)= {let state=oracle.lock().unwrap();let(key,(bytes,_))=state.objects.iter().find(|(k,_)|k.ends_with(&env_suffix)).context("actual owned envelope absent")?;
+            (key.clone(),serde_json::from_slice::<RemoteSplitGenerationEnvelope>(bytes)?)};
+        let marker=env.members.iter().find(|m|m.role==PhysicalMemberRole::CommitMarker).context("declared fixture marker absent")?.clone();
+        let marker_key=format!("/fixture/route/{}",marker.s3_key);
+        let (saved,mutations,before)={let state=oracle.lock().unwrap();(state.objects[&marker_key].clone(),state.mutation_request_counts(),state.split_get_keys.len())};
+        if compat==C::Off{
+            oracle.lock().unwrap().objects.remove(&marker_key);
+        }
+        let good=dir.path().join("read.bin");
+        let(out,_)=session.cold_read_split_v4_to_path(Some(&seal),None,&codec,&good,limits)?;
+        assert_eq!(fs::read(good)?,plain);
+        {let state=oracle.lock().unwrap();let calls=state.split_get_keys[before..].iter().filter(|k|*k==&marker_key).count();
+            assert_eq!(calls,usize::from(compat!=C::Off));assert_eq!(state.mutation_request_counts(),mutations);}
+        assert_eq!(out.marker_count,usize::from(compat!=C::Off));
+        assert_eq!(out.physical_members.iter().filter(|m|m.role==PhysicalMemberRole::CommitMarker).count(),usize::from(compat!=C::Off));
+        if compat==C::Off{continue}
+        assert!(out.physical_members.iter().any(|m|m.role==PhysicalMemberRole::CommitMarker&&m.blake3==marker.blake3&&m.relative_path==marker.relative_path));
+        let reject=|tag:&str,target:&HistoricalSeal|->Result<()>{let output=dir.path().join(tag);assert!(session.cold_read_split_v4_to_path(Some(target),None,&codec,&output,limits).is_err(),"bad marker unexpectedly admitted: {tag}");assert!(!output.exists());Ok(())};
+        oracle.lock().unwrap().objects.remove(&marker_key);reject("missing.bin",&seal)?;
+        oracle.lock().unwrap().objects.insert(marker_key.clone(),(saved.0.clone(),"\"different-etag\"".into()));reject("drift-etag.bin",&seal)?;
+        let mut damaged=saved.0.clone();damaged[0]^=1;
+        oracle.lock().unwrap().objects.insert(marker_key.clone(),(damaged,saved.1.clone()));reject("drift-body.bin",&seal)?;
+        oracle.lock().unwrap().objects.insert(marker_key.clone(),saved.clone());
+        // A separately sealed synthetic envelope names a foreign physical
+        // marker with exactly the original bytes/ETag. The authentic V4
+        // manifest still names the original deterministic proposal member.
+        let mut foreign=env.clone();let item=foreign.members.iter_mut().find(|m|m.role==PhysicalMemberRole::CommitMarker).unwrap();
+        item.s3_key=format!("{}/proposals/foreign/members/000000-{}",session.namespace(),item.blake3);
+        let foreign_marker=format!("/fixture/route/{}",item.s3_key);
+        let bytes=serde_json::to_vec(&foreign)?;let digest=blake3::hash(&bytes).to_hex().to_string();
+        let foreign_seal=HistoricalSeal{generation:seal.generation,digest:digest.clone(),bytes:bytes.len() as u64,etag:"\"foreign-envelope\"".into()};
+        let foreign_env=format!("{}{}",env_key.strip_suffix(&seal.digest).context("owned envelope suffix")?,digest);
+        let before={let mut state=oracle.lock().unwrap();state.objects.insert(foreign_marker.clone(),saved);state.objects.insert(foreign_env,(bytes,foreign_seal.etag.clone()));state.split_get_keys.len()};
+        reject("foreign.bin",&foreign_seal)?;
+        let state=oracle.lock().unwrap();assert!(!state.split_get_keys[before..].contains(&foreign_marker),"foreign marker must be rejected before its GET");assert_eq!(state.mutation_request_counts(),mutations);
+    }
+    Ok(())
+}
+
 #[path = "direct_s3_maintenance_tests.rs"]
 mod maintenance;
 

@@ -194,6 +194,7 @@ fn prepare_group<'a>(
     check(&input)?;
     input.verify_available()?;
     let mut total = 0u64;
+    plan.hashes().require_single_legacy()?;
     let mut whole = WholeHash::new(plan.hashes());
     let mut buf = [0u8; BUFFER];
     let single_part = group.parts.len() == 1;

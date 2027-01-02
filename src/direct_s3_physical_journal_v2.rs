@@ -181,6 +181,9 @@ impl ActiveS3GrantV2{
         Ok(())
     }
     pub(crate) fn create_catalog_v2(self:&Arc<Self>,policy:Policy,split:LargeFileSplitPolicyV2,selection:Selection,key_parameters:PublicParameters)->Result<(CatalogCreatedWitness,File)>{
+        // Reject unsupported checksum selection before owner re-observation,
+        // durable CatalogCreated, creating a DB or any payload dispatch.
+        crate::direct::direct_processor_dispatch::require_fixed_native_v2_checksum_off(&split)?;
         // Validate the exact canonical prospective row before any DB creation
         // or new remote owner read. The already completed qualification and
         // its held files remain retained if admission is too large.

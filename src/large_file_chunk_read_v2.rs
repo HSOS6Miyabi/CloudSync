@@ -257,6 +257,7 @@ pub(crate) fn verify_wire_to_sink(
         .context("requested split wire role absent")?;
     let root = RootLease::open(private_stage_root)?;
     let plan = group.plan(limits)?;
+    plan.hashes().require_single_legacy()?;
     let out = io::sink();
     // Verify actual metadata/hash markers before forwarding original wire.
     for (marker, want) in group.markers.iter().zip(plan.markers()) {
@@ -362,7 +363,7 @@ pub(crate) fn read_verified_direct_wire_v2<'a>(
     current()?;permit(store,expected)?;
     let manifest=codec.open(sealed,expected,limits)?;
     let group=manifest.groups.iter().find(|g|g.role==role).context("split wire role absent")?;
-    let root=RootLease::open(private_root)?;let plan=group.plan(limits)?;
+    let root=RootLease::open(private_root)?;let plan=group.plan(limits)?;plan.hashes().require_single_legacy()?;
     // Same exact marker and DigestBounded part/whole proof as staged adapter.
     for (marker,want) in group.markers.iter().zip(plan.markers()){
         current()?;root.verify()?;permit(store,expected)?;
@@ -411,6 +412,7 @@ pub(crate) fn read_verified_wire<'a>(
         .find(|g| g.role == role)
         .context("requested split wire role absent")?;
     let plan = group.plan(limits)?;
+    plan.hashes().require_single_legacy()?;
     // Qualify the actual private root and available extent before any read;
     // keep the full ancestry throughout all marker/part observations.
     let root = RootLease::open(private_stage_root)?;

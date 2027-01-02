@@ -296,7 +296,7 @@ impl<'a, A: Authority> FirstStore<'a, A> {
             logical_path:logical_path.to_owned(),logical_id:logical_id.to_owned(),proposal_id:proposal.id().to_owned(),
             storage_id:storage_id.clone(),source_id:source_id.clone(),source_bytes,source_digest:source_digest.clone(),
             workspace_id:security::identity(workspace,true)?,journal_id:security::identity(journal_root,true)?,
-            repository_id:self.root_id.clone(),writer_id:self.lock_id.clone(),route:route.clone(),transform:transform.clone(),content_key_tag:content_key.map(|k|k.key_tag.clone())};
+            repository_id:self.root_id.clone(),writer_id:self.lock_id.clone(),route:route.clone(),transform:transform.clone(),content_key_tag:content_key.map(|k|k.key_tag().to_owned())};
         let scope_check=||->Result<()>{source_guard.verify_unchanged()?;
             self.guard()?;current()?;workspace_lease.verify()?;journal_lease.verify()?;scratch_lease.verify()?;
             security::private_file_locked(&source_file)?;security::locked_path_matches(&source_file,&source)?;
@@ -398,7 +398,7 @@ impl<'a, A: Authority> FirstStore<'a, A> {
             selection.logical_path==row.path&&selection.logical_id==row.logical_id&&selection.proposal_id==row.proposal_id&&
             selection.storage_id==row.storage_id&&selection.source_bytes==row.logical_bytes&&selection.source_digest==row.logical_digest&&
             selection.workspace_id==expected_workspace_id&&selection.journal_id==security::identity(journal_root,true)?&&selection.repository_id==self.root_id&&selection.writer_id==self.lock_id&&
-            &selection.route==route&&selection.content_key_tag==content_key.map(|k|k.key_tag.clone()),"V4 cold pending association");
+            &selection.route==route&&selection.content_key_tag==content_key.map(|k|k.key_tag().to_owned()),"V4 cold pending association");
         let (manifest,sealed)=Blob::open(journal_root.join("manifest.v4"),&journal_lease,META_CAP)?;
         ensure!(manifest.digest==row.sealed_manifest_digest,"V4 cold manifest digest");
         let (baseline,baseline_wire)=Blob::open(journal_root.join("baseline.v4"),&journal_lease,META_CAP)?;
@@ -644,8 +644,8 @@ mod tests {
         let grant=Grant{root:root.clone(),binding:binding.clone(),repo:repo.clone()};
         let params=PublicParameters::generate(1)?;let key=CatalogKey::new("synthetic-v4-actual-key",&params,&binding,&repo)?;
         let codec=LargeChunkManifestCodecV4::new("synthetic-v4-actual-key",&params,&binding,&repo)?;
-        let crypt=RcloneCrypt::new("synthetic-v4-pw",Some("synthetic-v4-salt"))?;
-        let content=ContentKeyMaterial::new(1,&crypt,"synthetic-v4-pw",Some("synthetic-v4-salt"));
+        let crypt=RcloneCrypt::new_with_internal_digest_key("synthetic-v4-pw",Some("synthetic-v4-salt"))?;
+        let content=ContentKeyMaterial::new(1,&crypt)?;
         let transform=CombinedTransformSpec::combined(CompressModeV2::Gzip,6,true,Some(1));
         let store=FirstStore::initialize(&root,binding.clone(),&repo,&grant,&route,1)?;
         let current=||Ok(());

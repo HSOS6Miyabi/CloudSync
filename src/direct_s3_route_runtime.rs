@@ -223,7 +223,7 @@ fn derive_split_content_crypt(
         "CloudSync/internal-kdf/v1/salt/{salt_hex}/repository/{binding_digest}/local-repository/{repo_id}/key/{}/purpose/content/large-streaming-split-v4",
         params.key_version
     );
-    let crypt = RcloneCrypt::new(master, Some(&domain))?;
+    let crypt = RcloneCrypt::new_with_internal_digest_key(master, Some(&domain))?;
     Ok((crypt, domain))
 }
 
@@ -2219,9 +2219,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             } else {
                 None
             };
-            let content_key = split_key_holder.as_ref().map(|(crypt, domain)| {
-                ContentKeyMaterial::new(params.key_version, crypt, master, Some(domain.as_str()))
-            });
+            let content_key=split_key_holder.as_ref().map(|(crypt,_)|ContentKeyMaterial::new(params.key_version,crypt)).transpose()?;
             let transform = CombinedTransformSpec::combined(
                 format_to_v2(file.format),
                 transform::WriteLevels::encoder(self.config.policy.compression_level(&file.relative_path,false), format_to_v2(file.format)),
@@ -2432,14 +2430,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     } else {
                         None
                     };
-                    let content_key = split_key_holder.as_ref().map(|(crypt, domain)| {
-                        ContentKeyMaterial::new(
-                            params.key_version,
-                            crypt,
-                            master,
-                            Some(domain.as_str()),
-                        )
-                    });
+                    let content_key=split_key_holder.as_ref().map(|(crypt,_)|ContentKeyMaterial::new(params.key_version,crypt)).transpose()?;
                     let limits = self.config.limits.to_large_scale_limits()?;
                     let session = self.open_split_session()?;
                     let (import_receipt, range_receipts) = session.cold_read_split_v4_to_path(
