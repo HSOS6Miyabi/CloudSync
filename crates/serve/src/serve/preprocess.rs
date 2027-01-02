@@ -786,6 +786,28 @@ impl Preprocessor {
         self.local_fresh_crypt_target(store,full_path,true)
     }
 
+    /// Compression-only objects larger than the legacy pair limit already
+    /// use a single self-describing or plain object in the existing format.
+    /// Small rclone data/metadata pairs require a separate multi-object
+    /// transaction. Never silently replace the pair layout with CSCOMP.
+    #[cfg(windows)]
+    pub(super) fn local_fresh_large_compression_ingress_target(&self,store:&Store,full_path:&str,plain_len:Option<u64>)->Result<Option<String>>{
+        if !plain_len.is_some_and(|n|n>MAX_PAIR_PLAIN_BYTES as u64)||
+            !matches!(store,Store::Local(_))||!self.active()||
+            cloudsync_base::links::strm_logical_name(full_path).is_some()||
+            self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
+            self.0.pack_enabled||self.0.catalog_db_present{return Ok(None)}
+        let rel=self.rel_path(full_path);let eff=self.effective_for_rel(rel);
+        if rel.is_empty()||eff.encrypt||eff.compress==CompressModeV2::Off{return Ok(None)}
+        ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
+            "fresh compression ingress destination occupied; existing objects preserved");
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        let mapped=self.0.ext_rules.stored(&leaf,cloudsync_base::processor_policy::NameMode::Plain)?;
+        if join_child(&parent,&mapped)!=full_path{return Ok(None)}
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
+        Ok(Some(full_path.to_owned()))
+    }
+
     #[cfg(windows)]
     fn local_fresh_crypt_target(&self,store:&Store,full_path:&str,compressed:bool)->Result<Option<String>>{
         if !matches!(store,Store::Local(_))||!self.active()||
@@ -801,7 +823,7 @@ impl Preprocessor {
         ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
             "fresh crypt ingress destination occupied; existing objects preserved");
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
-        self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,None)?;
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
         Ok(Some(join_child(&parent,&format!("{leaf}.bin"))))
     }
 
@@ -810,9 +832,9 @@ impl Preprocessor {
     /// that foreign representation resolve as our new file. Preserve it and
     /// refuse the fresh admission, even if the orphan is incomplete.
     #[cfg(windows)]
-    fn reject_fresh_crypt_pair_aliases(&self,store:&Store,parent:&str,leaf:&str,allowed:Option<&str>)->Result<()>{
+    fn reject_fresh_pair_aliases(&self,store:&Store,parent:&str,leaf:&str,allowed:Option<&str>)->Result<()>{
         let meta=join_child(parent,&format!("{leaf}.json"));
-        ensure!(raw_stat(store,&meta)?.is_none(),"fresh crypt ingress conflicts with existing pair metadata");
+        ensure!(raw_stat(store,&meta)?.is_none(),"fresh encoded ingress conflicts with existing pair metadata");
         let children=match raw_children(store,parent){
             Ok(v)=>v,
             Err(e) if raw_stat(store,parent)?.is_some()=>return Err(e),
@@ -824,7 +846,7 @@ impl Preprocessor {
             if let Some((base,_))=parse_rclone_compress_data_name(name){
                 let typed=join_child(parent,&format!("{leaf}{}",&name[base.len()..]));
                 ensure!(base!=leaf&&!(names_may_match(&base,leaf)&&same_object(store,&path,&typed)?),
-                    "fresh crypt ingress conflicts with existing pair data");
+                    "fresh encoded ingress conflicts with existing pair data");
             }
         }
         Ok(())
@@ -835,13 +857,14 @@ impl Preprocessor {
     /// own publication mutex. An ambiguous result is an error, not authority
     /// to undo/overwrite a positively published native generation.
     #[cfg(windows)]
-    pub(super) fn verify_fresh_crypt_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64)->Result<()> {
+    pub(super) fn verify_fresh_encoded_mapping(&self,store:&Store,full_path:&str,target:&str,wire_len:u64,encrypted:bool)->Result<Stat> {
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
-        self.reject_fresh_crypt_pair_aliases(store,&parent,&leaf,Some(target))?;
+        self.reject_fresh_pair_aliases(store,&parent,&leaf,Some(target))?;
         let resolved=self.resolve_physical_entry(store,full_path)?;
-        ensure!(matches!(resolved,Some(PhysicalMatch::Single{phys_path,stat,is_rclone_crypt_bin:true}) if phys_path==target&&stat.file&&stat.size==wire_len),
-            "published crypt object no longer resolves as the exact single physical target; preserve generation");
-        Ok(())
+        match resolved{
+            Some(PhysicalMatch::Single{phys_path,stat,is_rclone_crypt_bin}) if phys_path==target&&stat.file&&stat.size==wire_len&&is_rclone_crypt_bin==encrypted=>Ok(stat),
+            _=>bail!("published encoded object no longer resolves as the exact single physical target; preserve generation"),
+        }
     }
     #[cfg(windows)]
     pub(super) fn encode_fresh_crypt_ingress<R:Read,W:Write>(&self,mut input:R,output:W)->Result<u64>{
@@ -861,7 +884,7 @@ impl Preprocessor {
     }
 
     #[cfg(windows)]
-    pub(super) fn encode_one_shot_compressed_crypt<R:Read,W:Write>(&self,full_path:&str,input:R,plain_len:u64,output:W,strategy:OneShotCompression)->Result<(u64,bool)>{
+    pub(super) fn encode_one_shot_compressed<R:Read,W:Write>(&self,full_path:&str,input:R,plain_len:u64,output:W,strategy:OneShotCompression,encrypted:bool)->Result<(u64,bool)>{
         use wps365_sdk::transform::OneShotCompressionStrategy;
         let strategy=match strategy{
             OneShotCompression::BoundedPrefix=>OneShotCompressionStrategy::BoundedPrefix,
@@ -870,7 +893,7 @@ impl Preprocessor {
         };
         let rel=self.rel_path(full_path);let leaf=rel.rsplit('/').next().unwrap_or(rel);
         let encoder=self.0.policy.as_ref().context("one-shot compression policy unavailable")?.transform_for_path(rel)?.context("one-shot compression encoder unavailable")?;
-        ensure!(encoder.config().encrypt&&encoder.config().compress!=CompressModeV2::Off,"one-shot compression recipe differs");
+        ensure!(encoder.config().encrypt==encrypted&&encoder.config().compress!=CompressModeV2::Off,"one-shot compression recipe differs");
         encoder.encode_reader_one_shot(Some(leaf),input,plain_len,output,strategy)
     }
     /// Never emits passwords, salts, keys, or derived key material.

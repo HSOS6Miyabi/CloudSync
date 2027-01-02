@@ -339,16 +339,20 @@ async fn write(
         let recipe=db.call(move|s|{
             admitted.check_with_preprocess(s,&logical,&pp)?;
             if let Some(target)=pp.local_fresh_crypt_ingress_target(s,&logical)?{
-                return Ok(Some((target,None)));
+                return Ok(Some((target,true,None)));
             }
-            Ok(pp.local_fresh_compressed_crypt_ingress_target(s,&logical)?.map(|target|(target,Some(pp.one_shot_compression()))))
+            let strategy=Some(pp.one_shot_compression());
+            if let Some(target)=pp.local_fresh_compressed_crypt_ingress_target(s,&logical)?{
+                return Ok(Some((target,true,strategy)));
+            }
+            Ok(pp.local_fresh_large_compression_ingress_target(s,&logical,len)?.map(|target|(target,false,strategy)))
         }).await?;
-        if let Some((target,strategy))=recipe{
+        if let Some((target,encrypted,strategy))=recipe{
             if let Some(mode)=strategy{
                 ensure!(mode.supports_one_shot(),"exact-adaptive compression requires independently replayable input; one-shot upload held");
                 ensure!(len.is_some(),"strict one-shot compression requires exact Content-Length");
             }
-            return write_fresh_local_crypt(db,p,target,rx,commit,len,rule,strategy).await;
+            return write_fresh_local_encoded(db,p,target,rx,commit,len,rule,encrypted,strategy).await;
         }
     }
     // No complete logical body temporary file or transform-to-temp fallback.
@@ -551,13 +555,14 @@ impl<R:std::io::Read> std::io::Read for CryptIngressInput<R>{
 }
 
 #[cfg(windows)]
-async fn write_fresh_local_crypt(db:Backend,p:String,target:String,rx:DuplexStream,commit:oneshot::Receiver<()>,len:Option<u64>,rule:Publication,strategy:Option<super::preprocess::OneShotCompression>)->Result<Stat>{
+async fn write_fresh_local_encoded(db:Backend,p:String,target:String,rx:DuplexStream,commit:oneshot::Receiver<()>,len:Option<u64>,rule:Publication,encrypted:bool,strategy:Option<super::preprocess::OneShotCompression>)->Result<Stat>{
     // This private path is admitted only for an actually absent logical target; final publication is native no-clobber.
+    ensure!(encrypted||strategy.is_some(),"encoded ingress requires a transform");
     ensure!(strategy.is_none_or(|mode|mode.supports_one_shot()&&len.is_some()),"strict one-shot compression requires exact Content-Length");
-    let journal=db.3.raw_ingress.clone().context("qualified durable Local crypt ingress unavailable")?;
+    let journal=db.3.raw_ingress.clone().context("qualified durable Local encoded ingress unavailable")?;
     let physical=target.clone();
     let stage=db.call(move|s|{
-        let Store::Local(root)=s else{anyhow::bail!("crypt ingress provider changed")};
+        let Store::Local(root)=s else{anyhow::bail!("encoded ingress provider changed")};
         if let Some((parent,_))=physical.rsplit_once('/'){s.mkdir(parent)?;}
         cloudsync_engine::local_ingress::LocalIngress::begin(root,&physical,journal)
     }).await?;
@@ -568,17 +573,19 @@ async fn write_fresh_local_crypt(db:Backend,p:String,target:String,rx:DuplexStre
         let mut compressed=false;
         let wire_len=stage.append_encoded(|out|{
             if let Some(mode)=strategy{
-                let (wire,used)=pp.encode_one_shot_compressed_crypt(&logical,&mut source,len.context("strict one-shot compression requires exact Content-Length")?,out,mode)?;
+                let (wire,used)=pp.encode_one_shot_compressed(&logical,&mut source,len.context("strict one-shot compression requires exact Content-Length")?,out,mode,encrypted)?;
                 compressed=used;Ok(wire)
             }else{pp.encode_fresh_crypt_ingress(&mut source,out)}
         })?;
         ensure!(len.is_none_or(|v|v==source.received),"incomplete upload");
         if !compressed{
-            let blocks=source.received.div_ceil(wps365_sdk::transform::CRYPT_BLOCK_DATA_SIZE as u64);
-            let expected=blocks.checked_mul(wps365_sdk::transform::CRYPT_BLOCK_OVERHEAD as u64)
-                .and_then(|overhead|overhead.checked_add(source.received))
-                .and_then(|size|size.checked_add(wps365_sdk::transform::CRYPT_HEADER_SIZE as u64)).context("encrypted extent overflow")?;
-            ensure!(wire_len==expected,"encrypted ingress extent differs");
+            let expected=if encrypted{
+                let blocks=source.received.div_ceil(wps365_sdk::transform::CRYPT_BLOCK_DATA_SIZE as u64);
+                blocks.checked_mul(wps365_sdk::transform::CRYPT_BLOCK_OVERHEAD as u64)
+                    .and_then(|overhead|overhead.checked_add(source.received))
+                    .and_then(|size|size.checked_add(wps365_sdk::transform::CRYPT_HEADER_SIZE as u64)).context("encrypted extent overflow")?
+            }else{source.received};
+            ensure!(wire_len==expected,"uncompressed ingress extent differs");
         }
         Ok::<_,anyhow::Error>((stage,source.received,wire_len))
     }).await??;
@@ -588,15 +595,19 @@ async fn write_fresh_local_crypt(db:Backend,p:String,target:String,rx:DuplexStre
     let pp=db.3.preprocess.clone();
     db.write(move|s|{
         rule.check_with_preprocess(s,&p,&pp)?;
-        let current=if strategy.is_some(){pp.local_fresh_compressed_crypt_ingress_target(s,&p)?}else{pp.local_fresh_crypt_ingress_target(s,&p)?};
+        let current=if !encrypted{pp.local_fresh_large_compression_ingress_target(s,&p,Some(received))?}
+            else if strategy.is_some(){pp.local_fresh_compressed_crypt_ingress_target(s,&p)?}
+            else{pp.local_fresh_crypt_ingress_target(s,&p)?};
         ensure!(current.as_deref()==Some(target.as_str()),DestinationChanged);
-        let Store::Local(root)=s else{anyhow::bail!("crypt ingress provider changed")};
+        let Store::Local(root)=s else{anyhow::bail!("encoded ingress provider changed")};
         let stored=stage.publish_new(root,&target)?;
-        ensure!(stored.size==wire_len,"published encrypted extent differs");
-        pp.verify_fresh_crypt_mapping(s,&p,&target,wire_len)?;
-        let logical=pp.stat_logical(s,&p)?.context("published crypt file missing")?;
-        ensure!(logical.file&&logical.size==received,"published crypt logical extent differs");
-        Ok(logical)
+        ensure!(stored.size==wire_len,"published encoded extent differs");
+        let verified=pp.verify_fresh_encoded_mapping(s,&p,&target,wire_len,encrypted)?;
+        // Exact consumed plaintext length, the codec's immutable framing, the
+        // independent sealed wire readback, actual native receipt and mapping
+        // bind this result. Do not decode/re-hash the whole object again under
+        // the common publication mutex merely to recover the known extent.
+        Ok(Stat{size:received,..verified})
     }).await
 }
 
@@ -744,28 +755,30 @@ mod tests {
     #[tokio::test(flavor="multi_thread")]
     #[ignore="explicit owned 512 MiB physical stage profile"]
     async fn fresh_local_crypt_ingress_512_mib_single_final_inode()->Result<()>{
-        assert_fresh_single_wire_512(false).await
+        assert_fresh_single_wire_512(false,true,false).await
     }
     #[cfg(windows)]
-    async fn assert_fresh_single_wire_512(compress:bool)->Result<()>{
+    async fn assert_fresh_single_wire_512(compress:bool,encrypted:bool,compressible_prefix:bool)->Result<()>{
         use std::io::Write;
         let base=tempfile::tempdir()?;let base=base.path().canonicalize()?;
         let root=base.join("root");let state=base.join("state");
         std::fs::create_dir(&root)?;std::fs::create_dir(&state)?;
-        let db=service_with_recipe(&root,&state,compress,true);
+        let db=service_with_recipe(&root,&state,compress,encrypted);
         let temp=std::env::temp_dir();
         let old_temp=std::fs::read_dir(&temp)?.filter_map(|e|e.ok().map(|e|e.file_name())).collect::<std::collections::BTreeSet<_>>();
-        let n=512u64<<20;let logical="fresh.binless".to_owned();let physical=root.join("fresh.binless.bin");
+        let n=512u64<<20;let logical="fresh.binless".to_owned();
+        let physical_name=if encrypted{"fresh.binless.bin"}else{"fresh.binless"};
+        let physical=root.join(physical_name);
         let mut pipe=Pipe::start(db.clone(),logical.clone(),Some(n),if compress{Publication::Replace}else{Publication::Create}).with_s3_checksum(false);
         let mut seed=blake3::Hasher::new();seed.update(b"owned crypt one-shot 512 MiB");let mut stream=seed.finalize_xof();
         let mut buffer=vec![0u8;BLOCK];let mut want=blake3::Hasher::new();let mut peak=0u64;let mut samples=0usize;
         let mut admitted_native=None;
         for i in 0..n/BLOCK as u64{
-            if compress&&i%4!=3{buffer.fill(b'X')}else{stream.fill(&mut buffer)}
+            if compress&&i%4!=3&&(i!=0||compressible_prefix){buffer.fill(b'X')}else{stream.fill(&mut buffer)}
             want.update(&buffer);pipe.push(&buffer).await?;
             if i==n/(2*BLOCK as u64){
                 let connection=cloudsync_workspace_state::open_existing(&state)?;
-                let admitted:String=connection.query_row("SELECT native FROM local_ingress_intent WHERE target=?1 AND phase=1",["fresh.binless.bin"],|row|row.get(0))?;
+                let admitted:String=connection.query_row("SELECT native FROM local_ingress_intent WHERE target=?1 AND phase=1",[physical_name],|row|row.get(0))?;
                 admitted_native=Some(admitted);
             }
             if i%16==0 || i+1==n/BLOCK as u64{
@@ -790,30 +803,30 @@ mod tests {
         let(stat,digest)=pipe.finish(None).await?;assert_eq!(stat.size,n);assert_eq!(digest.as_deref(),Some(want.as_str()));
         assert!(peak>1<<20&&samples>=100);assert_eq!(std::fs::read_dir(&root)?.count(),1);
         let physical_path=physical.clone();let want_copy=want.clone();
-        let expect_compressed=compress;
+        let expect_compressed=compress&&compressible_prefix;
         let (wire,native)=db.call(move |_|{
             struct DigestSink(blake3::Hasher,u64);
             impl Write for DigestSink{fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.update(b);self.1+=b.len() as u64;Ok(b.len())}fn flush(&mut self)->std::io::Result<()>{Ok(())}}
             let file=std::fs::File::open(&physical_path)?;
             let size=file.metadata()?.len();let native=cloudsync_store::remote_store::direct_local_file_id(&file)?;
             let mut sink=DigestSink(blake3::Hasher::new(),0);
-            let plain=if expect_compressed{
-                assert!(size>100<<20&&size<n/2,"expected compressed mixed-content wire");
-                adaptive_crypt_fixture_decoder()?.decode_reader(cloudsync_transfer_io::file::input(&file)?,&mut sink)?
-            }else{
-                let crypt=wps365_sdk::transform::RcloneCrypt::new("owned-serve-crypt-fixture",None)?;
-                assert_eq!(size,wps365_sdk::transform::RcloneCrypt::encrypted_size(n));
-                crypt.decrypt(cloudsync_transfer_io::file::input(&file)?,&mut sink)?
-            };
+            use wps365_sdk::transform::{self,BoundedDecodeBudget,CompressModeV2,TransformEffectiveV2};
+            let key=encrypted.then(||transform::RcloneCrypt::new("owned-serve-crypt-fixture",None)).transpose()?;
+            let legacy=Some(TransformEffectiveV2{encrypt:encrypted,compress:if compress{CompressModeV2::Zstd}else{CompressModeV2::Off}});
+            if expect_compressed{assert!(size>100<<20&&size<n/2,"expected compressed mixed-content wire")}
+            else{assert_eq!(size,if encrypted{transform::RcloneCrypt::encrypted_size(n)}else{n});}
+            let budget=BoundedDecodeBudget{max_cipher_bytes:size,max_decoded_bytes:n,max_intermediate_bytes:size,max_peak_bytes:size+n,max_zstd_window_log:27};
+            let (plain,tag)=transform::decode_self_describing_reader_bounded(cloudsync_transfer_io::file::input(&file)?,size,&mut sink,key.as_ref(),legacy,budget)?;
+            assert_eq!(tag,match(expect_compressed,encrypted){(true,true)=>"zstd+crypt",(true,false)=>"zstd",(false,true)=>"crypt",(false,false)=>"plain"});
             assert_eq!(plain,n);assert_eq!(sink.1,n);assert_eq!(sink.0.finalize().to_hex().as_str(),want_copy);
             Ok((size,native))
         }).await?;
         let connection=cloudsync_workspace_state::open_existing(&state)?;
-        let (recorded,extent,phase):(String,u64,i64)=connection.query_row("SELECT native,len,phase FROM local_ingress_intent WHERE target=?1",["fresh.binless.bin"],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        let (recorded,extent,phase):(String,u64,i64)=connection.query_row("SELECT native,len,phase FROM local_ingress_intent WHERE target=?1",[physical_name],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
         assert_eq!(admitted_native.as_deref(),Some(native.as_str()));
         assert!(peak>wire/2,"substantial final stage was not observed");
         assert_eq!((recorded,extent,phase),(native,wire,4));
-        eprintln!("crypt ingress logical={n} wire={wire} samples={samples} peak_stage_logical_bytes={peak} final_native_receipt=true");
+        eprintln!("encoded ingress logical={n} wire={wire} encrypted={encrypted} compressed={expect_compressed} samples={samples} peak_stage_logical_bytes={peak} final_native_receipt=true");
         Ok(())
     }
     #[cfg(windows)]
@@ -857,13 +870,47 @@ mod tests {
     #[tokio::test(flavor="multi_thread")]
     #[ignore="explicit owned 512 MiB strict one-shot compression profile"]
     async fn strict_one_shot_prefix_512_mib_single_final_inode()->Result<()>{
-        assert_fresh_single_wire_512(true).await
+        assert_fresh_single_wire_512(true,true,true).await
     }
     #[cfg(windows)]
-    fn adaptive_crypt_fixture_decoder()->Result<wps365_sdk::transform::TransformV2>{
-        use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
-        TransformV2::new(TransformConfigV2{compress:CompressModeV2::Zstd,encrypt:true,
-            crypt_password:"owned-serve-crypt-fixture".into(),crypt_password2:None,gzip_level:3})
+    #[tokio::test(flavor="multi_thread")]
+    async fn large_compression_only_threshold_and_legacy_pair_hold()->Result<()>{
+        let root=tempfile::tempdir()?;let state=tempfile::tempdir()?;
+        let root=root.path().canonicalize()?;let state=state.path().canonicalize()?;
+        let db=service_with_recipe(&root,&state,true,false);
+        let pp=db.3.preprocess.clone();
+        db.call(move|s|{
+            let cutoff=256u64<<20;
+            assert!(pp.local_fresh_large_compression_ingress_target(s,"file.txt",None)?.is_none());
+            assert!(pp.local_fresh_large_compression_ingress_target(s,"file.txt",Some(cutoff-1))?.is_none());
+            assert!(pp.local_fresh_large_compression_ingress_target(s,"file.txt",Some(cutoff))?.is_none());
+            assert_eq!(pp.local_fresh_large_compression_ingress_target(s,"file.txt",Some(cutoff+1))?.as_deref(),Some("file.txt"));
+            Ok(())
+        }).await?;
+        let mut pipe=Pipe::start(db.clone(),"pair.txt".into(),Some(4096),Publication::Create);
+        let _=pipe.push(&[b'X';4096]).await;
+        assert!(pipe.finish(None).await.is_err(),"small compression pair must not be silently recoded");
+        let mut boundary=Pipe::start(db.clone(),"boundary.txt".into(),Some(256u64<<20),Publication::Create);
+        let _=boundary.push(b"not a completed body").await;
+        assert!(boundary.finish(None).await.is_err());
+        let conn=cloudsync_workspace_state::open_existing(&state)?;
+        let rows:u64=conn.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get(0))?;
+        assert_eq!(rows,0,"legacy pair route allocated ingress");
+        assert_eq!(std::fs::read_dir(&root)?.count(),0);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    #[ignore="explicit owned 512 MiB compression-only single-stage profile"]
+    async fn fresh_local_large_compression_only_512_mib_single_final_inode()->Result<()>{
+        assert_fresh_single_wire_512(true,false,true).await
+    }
+    #[cfg(windows)]
+    #[tokio::test(flavor="multi_thread")]
+    #[ignore="explicit owned 512 MiB large compression-only raw fallback profile"]
+    async fn fresh_local_large_compression_only_raw_fallback_512_mib_single_final_inode()->Result<()>{
+        assert_fresh_single_wire_512(true,false,false).await
     }
 
     #[cfg(windows)]

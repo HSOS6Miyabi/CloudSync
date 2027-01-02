@@ -56,8 +56,12 @@ Serve Backend::write / remote_commit 的 Tokio writer lock 与 Direct .cloudsync
 
 一次性已知长度输入默认 `bounded-prefix`（`serve --one-shot-compression bounded-prefix` 或公共配置 `transform_one_shot_compression: bounded-prefix`），最多缓冲 64 KiB 首部，按原扩展名/熵规则选择压缩或不压缩；选定后不再按整流节约率回退，因此首部可能不代表后段。`always` 显式固定压缩；两者采用公共 SDK known-length CSCOMP + rclone crypt，wire framing 与既有 decoder 兼容，不默开/关加密。显式 `exact-adaptive` 配置仍能解析，但需要独立已存在的可重读输入：一次性压缩请求直接 HOLD，禁止通过建全量临时源绕过；未配置压缩的 raw/crypt-only 路由不需要做压缩选择，不受影响。
 
-目前严格单 stage 接入范围：Windows Local 的 fresh 单对象 crypt-only / compression+crypt。普通 PUT 即使允许覆盖，也仅在实际目标不存在、原请求条件满足且实际物理目标/逻辑别名无冲突时走同一 native no-clobber；commit 再核验，竞争者不会被覆盖。压缩 HTTP 无准确 Content-Length 时 HOLD，不伪造或后改加密头、也不静默降级；crypt-only 无需明文长度头，保持已有能力。现存 transformed 目标替换、compression-only（现有 rclone 数据/元数据 pair）、transformed multipart 的 begin/part/complete、pack/split/别名及其余未具备实际单 stage 发布能力的路由 HOLD，保留现存文件/会话，不回落完整逻辑 body NamedTempFile。未受转换影响的 raw 路径不变。
+目前严格单 stage 接入范围：Windows Local 的 fresh 单对象 crypt-only / compression+crypt，以及逻辑长度 >256 MiB 且物理名保持原样的 compression-only 单对象。普通 PUT 即使允许覆盖，也仅在实际目标不存在、原请求条件满足且实际物理目标/逻辑别名无冲突时走同一 native no-clobber；commit 再核验，竞争者不会被覆盖。压缩 HTTP 无准确 Content-Length 时 HOLD，不伪造或后改加密头、也不静默降级；crypt-only 无需明文长度头，保持已有能力。现存 transformed 目标替换、≤256 MiB compression-only（现有 rclone 数据/元数据 pair）、transformed multipart 的 begin/part/complete、pack/split/别名及其余未具备实际单 stage 发布能力的路由 HOLD，保留现存文件/会话，不回落完整逻辑 body NamedTempFile。未受转换影响的 raw 路径不变。
 
 资格验收需实际 SDK 编码/解码，与真实原文件 exact-adaptive（包括小于 5% 的真实 fallback）分别验证，Local 512 MiB implicit-default body 中途/终态 native ID、最终逻辑 BLAKE3、唯一有效 receipt 和实际 temp/root census 全部通过；不能据此宣称全后端、替换、compression-only、split/pack、VFS/CF、Unix 等全部闭合。
 
 若首部本身命中CSCOMP保留标识、RCLONE标识或当前legacy压缩codec标识，原始回退在透明解码时会产生歧义，因此已启用压缩的 bounded-prefix 使用已配置CSCOMP包裹原始内容（即使一般扩展名/熵规则跳过）；不重复读body，不改wire format。crypt-only 不静默启用压缩；其明文CSCOMP保留magic目前明确HOLD，避免发布后误解码，后续需共同codec元数据解除歧义。
+
+### compression-only 大文件现有单对象格式
+
+原 Serve 在未加密且选择压缩、逻辑大小 ≤256 MiB 时使用 rclone 数据+json pair；此片不借用 CSCOMP 改写小文件布局，仍需公共多对象原子发布及恢复资格。>256 MiB 原本是同名 CSCOMP 单对象或原始回退，已知 Content-Length、无别名/文件名转换/packing/split、fresh Windows Local 目标时复用上述唯一 encoded native inode。无压缩选择时独立验证 exact raw 长度；压缩时用已知逻辑长度明示 CSCOMP 头，原始保留标识按严格策略处理。commit 前完整 body、编码、wire seal/readback 已经证明逻辑长度与 final wire，commit 仍要求原条件、同一目标及实际 native receipt，随后精确 Single 映射/extent/加密标志；不在全局写入互斥范围再次完整解压和哈希只为了取已知长度。512 MiB 压缩命中与不命中必须分别以实际 body、旧decoder的 verified auto 路由、独立BLAKE3、阶段内与最终同FileID、实际临时文件census确认；阈值边缘及旧small pair明确HOLD并无journal stage。
