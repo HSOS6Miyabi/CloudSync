@@ -25,6 +25,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include "connection_security_settings.h"
 
 namespace dual_capacity {
 
@@ -320,7 +321,16 @@ struct DualCapacityScope {
     std::wstring storage_config;
     std::wstring restic_repo;
     std::wstring remote_backend;
+    ::connection_security_ui::Settings server_security{};
 };
+
+// The optional Native capacity IPC suffix follows the common settings order.
+[[nodiscard]] inline std::uint8_t native_security_mask(::connection_security_ui::Settings const& settings) noexcept{
+    std::uint8_t mask=0;
+    for(std::size_t i=0;i<settings.flags.size();++i)
+        if(settings.flags[i])mask=static_cast<std::uint8_t>(mask|(1u<<i));
+    return mask;
+}
 
 [[nodiscard]] inline bool has_saved_remote_config(DualCapacityScope const& scope) noexcept {
     const bool has_server = valid_http_server_url(scope.server_url);
@@ -448,6 +458,8 @@ struct SlotDisplayModel {
         plan.executable = true;
         plan.pass_cloudsync_token_env = true;
         plan.arguments = L"storage-usage --server " + quote_cli_arg(scope.server_url) + L" --json";
+        if(scope.server_security!=::connection_security_ui::Settings{})
+            plan.arguments+=::connection_security_ui::native_cli_arguments(scope.server_security);
         if (plan.expected_backend.empty()) plan.expected_backend = L"server";
         break;
     case RemoteQueryKind::StorageConfig:

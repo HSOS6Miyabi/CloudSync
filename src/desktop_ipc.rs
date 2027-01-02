@@ -29,7 +29,7 @@
 //!   * `3 storage_usage`: local root path -> binary capacity report (no `--storage`).
 //!   * `4 quit`: empty -> empty, then the server exits cleanly.
 //!   * `5 storage_usage_v2`: binary request (`root`, `storage`, `state`, plus optional
-//!     extended `kind`, `server_url`, `restic_repo`, transient zeroized `secret`) ->
+//!     extended `kind`, `server_url`, `restic_repo`, transient zeroized `secret`), optional Native server security bitmask) ->
 //!     UTF-8 JSON `UsageReport`.
 //!   * `6 processor_policy`: UTF-8 JSON ordinary workspace `processor-policy` request
 //!     (`get`, `set-default`, `set-rule`, `remove-rule`) -> UTF-8 JSON policy snapshot.
@@ -46,6 +46,7 @@
 //! any per-request transient secret is wrapped in `Zeroizing` and wiped on drop.
 
 use crate::remote_store::OpenStore;
+use crate::storage_config::ConnectionSecurity;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -661,8 +662,24 @@ pub fn encode_storage_usage_v2_extended_request(
     Ok(e.buf)
 }
 
+/// Encode an explicit Native Server capacity security policy after the legacy
+/// extended payload. Other capacity routes have no such optional extension.
+pub fn encode_storage_usage_v2_native_security_request(
+    root:&str,server_url:&str,secret:&str,security:ConnectionSecurity
+)->Result<Vec<u8>>{
+    let mut bytes=encode_storage_usage_v2_extended_request(STORAGE_USAGE_KIND_SERVER_API,root,"","",server_url,"",secret)?;
+    let mask=(security.ignore_tls_certificate_errors as u8)
+        |((security.follow_redirects as u8)<<1)
+        |((security.allow_cross_domain_redirects as u8)<<2)
+        |((security.allow_credential_forwarding as u8)<<3);
+    bytes.push(mask);
+    ensure!(bytes.len()<=MAX_REQUEST_PAYLOAD,"IPC request payload is too large");
+    Ok(bytes)
+}
+
 struct StorageUsageV2Request {
     kind: u8,
+    security: ConnectionSecurity,
     root: String,
     storage: String,
     state: String,
@@ -682,6 +699,7 @@ fn decode_storage_usage_v2_request(payload: &[u8]) -> Result<StorageUsageV2Reque
     if d.remaining() == 0 {
         return Ok(StorageUsageV2Request {
             kind: STORAGE_USAGE_KIND_AUTO,
+            security: ConnectionSecurity::default(),
             root,
             storage,
             state,
@@ -695,12 +713,24 @@ fn decode_storage_usage_v2_request(payload: &[u8]) -> Result<StorageUsageV2Reque
     let server_url = d.str()?;
     let restic_repo = d.str()?;
     let secret = Zeroizing::new(d.str()?);
+    let security=if d.remaining()==0{
+        ConnectionSecurity::default()
+    }else{
+        ensure!(d.remaining()==1&&
+            (kind==STORAGE_USAGE_KIND_SERVER_API||(kind==STORAGE_USAGE_KIND_AUTO&&!server_url.trim().is_empty())),
+            "invalid storage-usage Native connection security extension");
+        let mask=d.u8()?;
+        ensure!(mask<=0x0f,"invalid storage-usage Native connection security mask");
+        ConnectionSecurity{ignore_tls_certificate_errors:mask&1!=0,follow_redirects:mask&2!=0,
+            allow_cross_domain_redirects:mask&4!=0,allow_credential_forwarding:mask&8!=0}
+    };
     d.finish()?;
     validate_opt_str_field(&server_url, MAX_PATH_BYTES, "server URL")?;
     validate_opt_str_field(&restic_repo, MAX_PATH_BYTES, "restic repository")?;
     validate_opt_str_field(&secret, MAX_STRING_BYTES, "transient secret")?;
     Ok(StorageUsageV2Request {
         kind,
+        security,
         root,
         storage,
         state,
@@ -710,6 +740,27 @@ fn decode_storage_usage_v2_request(payload: &[u8]) -> Result<StorageUsageV2Reque
     })
 }
 
+#[cfg(test)]
+#[test]
+fn storage_usage_v2_native_connection_security_ext_is_exact(){
+    let legacy=encode_storage_usage_v2_extended_request(STORAGE_USAGE_KIND_SERVER_API,"","","","https://fixture.invalid","","dummy-secret").unwrap();
+    assert_eq!(decode_storage_usage_v2_request(&legacy).unwrap().security,ConnectionSecurity::default());
+    for mask in 0..16{
+        let expected=ConnectionSecurity{ignore_tls_certificate_errors:mask&1!=0,follow_redirects:mask&2!=0,
+            allow_cross_domain_redirects:mask&4!=0,allow_credential_forwarding:mask&8!=0};
+        let wire=encode_storage_usage_v2_native_security_request("","https://fixture.invalid","dummy-secret",expected).unwrap();
+        assert_eq!(&wire[..wire.len()-1],legacy.as_slice());
+        assert_eq!(wire.last(),Some(&mask));
+        let decoded=decode_storage_usage_v2_request(&wire).unwrap();
+        assert_eq!(decoded.security,expected);assert_eq!(decoded.secret.as_str(),"dummy-secret");
+    }
+    let mut bad=legacy.clone();bad.push(0x10);
+    assert!(decode_storage_usage_v2_request(&bad).is_err());
+    let mut extra=legacy;extra.extend_from_slice(&[0x02,0]);
+    assert!(decode_storage_usage_v2_request(&extra).is_err());
+    let mut other=encode_storage_usage_v2_extended_request(STORAGE_USAGE_KIND_STORAGE_CONFIG,"","dummy.json","","","","").unwrap();
+    other.push(0x02);assert!(decode_storage_usage_v2_request(&other).is_err());
+}
 fn dispatch_storage_usage_v2(payload: &[u8]) -> Response {
     let req = match decode_storage_usage_v2_request(payload) {
         Ok(r) => r,
@@ -739,7 +790,7 @@ fn dispatch_storage_usage_v2(payload: &[u8]) -> Response {
             let Some(url) = server_url else {
                 return error(STATUS_BAD_REQUEST, "storage-usage v2 server_url is empty");
             };
-            capacity::report_server(url, secret, root)
+            capacity::report_server_with_security(url, secret, root, req.security)
         }
         STORAGE_USAGE_KIND_RESTIC_REPO => {
             if restic_repo.is_none() && storage.is_none() {
@@ -749,7 +800,7 @@ fn dispatch_storage_usage_v2(payload: &[u8]) -> Response {
         }
         STORAGE_USAGE_KIND_AUTO => {
             if let Some(url) = server_url {
-                capacity::report_server(url, secret, root)
+                capacity::report_server_with_security(url, secret, root, req.security)
             } else if let Some(repo) = restic_repo {
                 capacity::report_restic(repo, storage, root)
             } else if root.is_none() && storage.is_none() {

@@ -170,6 +170,10 @@ pub fn report_server_volume(root: &Path, workspace_bytes: Option<u64>) -> UsageR
 }
 
 pub fn report_server(server_url: &str, token: Option<&str>, root: Option<&Path>) -> UsageReport {
+    report_server_with_security(server_url,token,root,crate::storage_config::ConnectionSecurity::default())
+}
+
+pub fn report_server_with_security(server_url: &str, token: Option<&str>, root: Option<&Path>, security:crate::storage_config::ConnectionSecurity) -> UsageReport {
     use std::io::Read;
     let mut r = UsageReport::base("cloudsync-server");
     r.workspace_bytes = root.and_then(dir_size);
@@ -199,9 +203,8 @@ pub fn report_server(server_url: &str, token: Option<&str>, root: Option<&Path>)
         return r;
     };
     crate::remote_store::initialize_tls();
-    use cloudsync_transfer_io::http::RequestIo;
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    use cloudsync_transfer_io::http_security::{reqwest12_builder,send_read12};
+    let mut builder = reqwest12_builder(security)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10));
     if matches!(parsed_url.host_str(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]")) {
@@ -216,13 +219,18 @@ pub fn report_server(server_url: &str, token: Option<&str>, root: Option<&Path>)
         }
     };
     let endpoint = format!("{}/v1/storage/usage", trimmed.trim_end_matches('/'));
-    let response = match http
-        .get(&endpoint)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json")
-        .send_io()
-    {
-        Ok(resp) => resp,
+    let request=match http.get(&endpoint).bearer_auth(token).header("Accept","application/json").build(){
+        Ok(request)=>request,
+        Err(_)=>{
+            r.state="unknown".into();
+            r.detail="quota-config-invalid".into();
+            return r;
+        }
+    };
+    // Bodyless read only; each hop uses the shared current-request authority.
+    // Quota errors retain the existing nullable/status reporting contract.
+    let response = match cloudsync_transfer_io::wait(send_read12(&http,request,security,&[])) {
+        Ok(resp) => cloudsync_transfer_io::http::Response::from(resp),
         Err(e) => {
             r.state = "unknown".into();
             r.detail = if e.is_timeout() {
@@ -1067,6 +1075,51 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(r#"{"total":1000,"usage":250}"#).unwrap();
         assert_eq!(json_u64(&v, &["quota", "total"]), Some(1000));
         assert_eq!(json_u64(&v, &["usage"]), Some(250));
+    }
+
+    #[test]
+    fn server_capacity_uses_current_hop_security_for_actual_read(){
+        use crate::storage_config::ConnectionSecurity;
+        use axum::{body::Body,extract::Request,http::{header,Response,StatusCode},Router};
+        use std::sync::{Arc,Mutex};
+        let seen=Arc::new(Mutex::new(Vec::new()));
+        let observed=seen.clone();
+        let rt=tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+        let (addr,task)=rt.block_on(async{
+            let app=Router::new().fallback(move |req:Request|{
+                let observed=observed.clone();
+                async move{
+                    let auth=req.headers().get(header::AUTHORIZATION).is_some_and(|v|v=="Bearer dummy-native-capacity");
+                    observed.lock().unwrap().push((req.uri().path().to_string(),auth));
+                    if req.uri().path()=="/v1/storage/usage"{
+                        Response::builder().status(StatusCode::FOUND).header(header::LOCATION,"/quota-final").body(Body::empty()).unwrap()
+                    }else{
+                        let mut report=UsageReport::base("cloudsync-server");
+                        report.state="ok".into();report.source="remote-volume".into();report.total_bytes=Some(100);report.used_bytes=Some(25);report.free_bytes=Some(75);
+                        Response::new(Body::from(serde_json::to_vec(&report).unwrap()))
+                    }
+                }
+            });
+            let listener=tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+            let addr=listener.local_addr().unwrap();
+            let task=tokio::spawn(async move{let _=axum::serve(listener,app).await;});
+            (addr,task)
+        });
+        let url=format!("http://{addr}");
+        let default=ConnectionSecurity::default();
+        for forward in [false,true]{
+            seen.lock().unwrap().clear();
+            let policy=ConnectionSecurity{allow_credential_forwarding:forward,..default};
+            let report=report_server_with_security(&url,Some("dummy-native-capacity"),None,policy);
+            assert_eq!(report.state,"ok");assert_eq!(report.total_bytes,Some(100));
+            assert_eq!(*seen.lock().unwrap(),vec![("/v1/storage/usage".to_string(),true),("/quota-final".to_string(),forward)]);
+        }
+        seen.lock().unwrap().clear();
+        let disabled=ConnectionSecurity{follow_redirects:false,..default};
+        let report=report_server_with_security(&url,Some("dummy-native-capacity"),None,disabled);
+        assert_eq!(report.state,"unknown");assert_eq!(report.total_bytes,None);
+        assert_eq!(*seen.lock().unwrap(),vec![("/v1/storage/usage".to_string(),true)]);
+        task.abort();
     }
 
     #[test]

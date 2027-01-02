@@ -4,6 +4,7 @@ mod boundary_tests;
 pub mod index;
 pub mod server;
 pub mod client;
+pub mod native_connection_security_cli;
 pub mod pause_hydration;
 pub mod cloud;
 pub(crate) use cloudsync_base::cloud_native;

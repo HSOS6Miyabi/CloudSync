@@ -6,23 +6,7 @@ use anyhow::{ensure,Context,Result};
 use clap::{Parser,Subcommand};
 use cloudsync_transfer_io::connection_security::ConnectionSecurity;
 
-#[derive(clap::Args,Clone,Copy,Debug)]
-struct NativeConnectionSecurityArgs{
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().ignore_tls_certificate_errors)]
-    ignore_tls_certificate_errors:bool,
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().follow_redirects)]
-    follow_redirects:bool,
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().allow_cross_domain_redirects)]
-    allow_cross_domain_redirects:bool,
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().allow_credential_forwarding)]
-    allow_credential_forwarding:bool,
-}
-impl From<NativeConnectionSecurityArgs> for ConnectionSecurity{
-    fn from(args:NativeConnectionSecurityArgs)->Self{
-        Self{ignore_tls_certificate_errors:args.ignore_tls_certificate_errors,follow_redirects:args.follow_redirects,
-            allow_cross_domain_redirects:args.allow_cross_domain_redirects,allow_credential_forwarding:args.allow_credential_forwarding}
-    }
-}
+use cloudsync::native_connection_security_cli::NativeConnectionSecurityArgs;
 #[cfg(test)]
 #[test]
 fn native_client_and_detach_connection_security_cli_choices(){
@@ -40,6 +24,10 @@ fn native_client_and_detach_connection_security_cli_choices(){
         "--ignore-tls-certificate-errors=true","--follow-redirects=false","--allow-cross-domain-redirects=true","--allow-credential-forwarding=true"]).unwrap();
     let Command::Detach{connection_security,..}=args.command else{panic!("detach expected")};
     assert_eq!(ConnectionSecurity::from(connection_security),explicit);
+    let args=Args::try_parse_from(["cloudsync","storage-usage","--server","https://fixture.invalid",
+        "--ignore-tls-certificate-errors=true","--follow-redirects=false","--allow-cross-domain-redirects=true","--allow-credential-forwarding=true"]).unwrap();
+    let Command::StorageUsage(usage)=args.command else{panic!("storage usage expected")};
+    assert_eq!(ConnectionSecurity::from(usage.connection_security),explicit);
  });
 }
 use cloudsync::{client::Client,server::Server,listener::{ListenOptions,parse_mode},processor_family::ProcessorFamily};
