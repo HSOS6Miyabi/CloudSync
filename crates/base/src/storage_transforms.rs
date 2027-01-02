@@ -181,6 +181,12 @@ impl WorkspaceTransforms {
     /// actual per-path encoder contributes its resolved compression level.
     #[doc(hidden)]
     pub fn held_source_recipe_stamp(&self,relative_path:&str)->Result<String>{
+        self.held_source_recipe_stamp_legacy_v1(relative_path)
+    }
+    /// Explicit compatibility reader for an existing known v1 durable mount
+    /// recipe. Never use for new mounted writes.
+    #[doc(hidden)]
+    pub fn held_source_recipe_stamp_legacy_v1(&self,relative_path:&str)->Result<String>{
         let codec=self.codec_tag_for_path(relative_path)?;
         let encoder=self.policy.transform_for_path(relative_path)?;
         let level=if codec.contains("zstd")||codec.contains("gzip"){
@@ -188,6 +194,28 @@ impl WorkspaceTransforms {
         }else{0};
         let key=if codec.contains("crypt"){Some(self.crypt_key_fingerprint().context("active encryption key fingerprint absent")?)}else{None};
         Ok(blake3::hash(&serde_json::to_vec(&("cloudsync-held-source-recipe-v1",codec,level,key))?).to_hex().to_string())
+    }
+
+    /// One metadata digest for a new owned mounted-source recipe. Crypt uses
+    /// a separate already-derived keyed domain, not a password fingerprint
+    /// nested inside an unkeyed digest. No payload hash, extra KDF or staging.
+    #[doc(hidden)]
+    pub fn mounted_source_recipe_v2(policy:Option<&Self>,logical:&str,stored:&str)->Result<String>{
+        let (codec,level)=match policy{
+            Some(t)=>{
+                let codec=t.codec_tag_for_path(logical)?;
+                let level=if codec.contains("zstd")||codec.contains("gzip"){
+                    t.policy.transform_for_path(logical)?.context("active compression encoder absent")?.config().gzip_level
+                }else{0};
+                (codec,level)
+            },
+            None=>("plain",0),
+        };
+        let canonical=serde_json::to_vec(&("owned-vfs-session-v2",logical,stored,codec,level,policy.is_some()))?;
+        let identity=if codec.contains("crypt"){
+            policy.context("mounted crypt recipe policy absent")?.policy.held_mounted_source_recipe_identity(&canonical)?
+        }else{blake3::hash(&canonical)};
+        Ok(identity.to_hex().to_string())
     }
 
     /// Encode `src` into a temporary file inside `work` according to the current
@@ -1367,6 +1395,26 @@ mod tests {
         assert!(!WorkspaceTransforms::permits_existing_encrypted_reload(Some(&original),Some(&wrong))?);
         assert!(!WorkspaceTransforms::permits_existing_encrypted_reload(Some(&original),None)?);
         assert!(WorkspaceTransforms::permits_existing_encrypted_reload(None,Some(&original))?);
+        Ok(())
+    }
+
+    #[test]
+    fn mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key()->Result<()>{
+        let make=|pass:&str,compress:&str|->Result<WorkspaceTransforms>{
+            let opts=BTreeMap::from([("transform_encrypt".into(),"true".into()),("transform_crypt_password".into(),pass.into()),("transform_compress".into(),compress.into())]);
+            WorkspaceTransforms::from_config(&opts,&BTreeMap::new())?.context("actual owned recipe")
+        };
+        let a=make("owned fixture key","zstd")?;let other=make("other fixture key","zstd")?;let no_compress=make("owned fixture key","off")?;
+        let recipe=|p:&WorkspaceTransforms,logical:&str,stored:&str|WorkspaceTransforms::mounted_source_recipe_v2(Some(p),logical,stored);
+        let id=recipe(&a,"file.txt","files/file.txt")?;
+        assert_eq!(id,recipe(&a,"file.txt","files/file.txt")?);
+        assert_ne!(id,recipe(&a,"file.txt","files/alias.txt")?);
+        assert_ne!(id,recipe(&a,"alias.txt","files/file.txt")?);
+        assert_ne!(id,recipe(&other,"file.txt","files/file.txt")?);
+        assert_ne!(id,recipe(&no_compress,"file.txt","files/file.txt")?);
+        assert_ne!(id,a.held_source_recipe_stamp_legacy_v1("file.txt")?);
+        let raw=serde_json::to_vec(&("owned-vfs-session-v2","file.txt","files/file.txt","plain",0u32,false))?;
+        assert_eq!(WorkspaceTransforms::mounted_source_recipe_v2(None,"file.txt","files/file.txt")?,blake3::hash(&raw).to_hex().to_string());
         Ok(())
     }
 

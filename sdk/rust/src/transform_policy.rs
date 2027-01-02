@@ -525,6 +525,15 @@ impl TransformPolicyV2 {
         Ok(Some(crypt.internal_key_identity(CryptIdentityDomain::TransformPolicyIdentity,&raw)
             .context("internal keyed identity constructor required")?))
     }
+    /// Explicit internal mounted-source metadata identity. The caller
+    /// canonicalizes exact logical/stored locators and effective codec.
+    /// Never derive a key here and never fall back to a legacy digest.
+    #[doc(hidden)]
+    pub fn held_mounted_source_recipe_identity(&self,canonical:&[u8])->Result<blake3::Hash>{
+        self.shared_crypt.as_ref().context("held source encryption key unavailable")?
+            .internal_key_identity(CryptIdentityDomain::HeldMountedSourceRecipe,canonical)
+            .context("internal keyed identity constructor required")
+    }
     pub fn has_crypt_key(&self) -> bool {
         !self.base.crypt_password.is_empty()
     }

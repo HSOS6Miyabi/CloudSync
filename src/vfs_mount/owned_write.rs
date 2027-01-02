@@ -3,16 +3,16 @@
 //! processor owner can construct the production actor. All body bytes go
 //! directly into the shared native random-write inode.
 use super::*;
-use crate::{local_ingress::RandomLocalIngress,local_ingress_journal::{MountedSourceStatus,RawJournal},
+use crate::{local_ingress::RandomLocalIngress,local_ingress_journal::{MountedSourceStatus,MountedRecipeVersion,RawJournal},
  processor_family_gate::StandaloneLocalProcessorOwner};
 use std::sync::Mutex as SyncMutex;
 
 const MAX_PART:usize=4*1024*1024;
 const MAX_SESSIONS:usize=256;
 #[derive(Clone)]
-struct Target{logical:String,stored:String,recipe:String}
+struct Target{logical:String,stored:String,recipe:String,version:MountedRecipeVersion}
 impl Target{
- fn matches(&self,other:&Self)->bool{self.logical==other.logical&&self.stored==other.stored&&self.recipe==other.recipe}
+ fn matches(&self,other:&Self)->bool{self.logical==other.logical&&self.stored==other.stored&&self.recipe==other.recipe&&self.version==other.version}
 }
 struct Slot{target:Target,source:SyncMutex<Option<RandomLocalIngress>>}
 pub(super) struct OwnedWrites{
@@ -38,13 +38,32 @@ impl OwnedWrites{
   let mut slots=self.slots.lock().unwrap_or_else(|e|e.into_inner());
   if slots.get(id).is_some_and(|current|Arc::ptr_eq(current,slot)){slots.remove(id);}
  }
- fn target(&self,core:&BridgeCore,raw:&str)->Result<Target,ApiError>{
+ fn mapping(&self,core:&BridgeCore,raw:&str)->Result<(String,String),ApiError>{
   let logical=validate_rel(raw)?;
   if logical.is_empty(){return Err(ApiError::new(StatusCode::BAD_REQUEST,"mounted file path required"))}
   let stored=core.full(&core.map_stored_rel(&logical)?)?;
-  let transform=match core.transforms.as_ref(){Some(tx)=>tx.held_source_recipe_stamp(&logical).map_err(ApiError::internal)?,None=>"plain-no-policy-v1".into()};
-  let recipe=blake3::hash(&serde_json::to_vec(&("owned-vfs-session-v1",&logical,&stored,transform)).map_err(|e|ApiError::internal(e.into()))?).to_hex().to_string();
-  Ok(Target{logical,stored,recipe})
+  Ok((logical,stored))
+ }
+ fn target(&self,core:&BridgeCore,logical:String,stored:String,version:MountedRecipeVersion)->Result<Target,ApiError>{
+  let recipe=match version{
+   MountedRecipeVersion::KeyedV2=>crate::storage_transforms::WorkspaceTransforms::mounted_source_recipe_v2(core.transforms.as_deref(),&logical,&stored).map_err(ApiError::internal)?,
+   MountedRecipeVersion::LegacyV1=>{
+    let transform=match core.transforms.as_ref(){Some(tx)=>tx.held_source_recipe_stamp_legacy_v1(&logical).map_err(ApiError::internal)?,None=>"plain-no-policy-v1".into()};
+    blake3::hash(&serde_json::to_vec(&("owned-vfs-session-v1",&logical,&stored,transform)).map_err(|e|ApiError::internal(e.into()))?).to_hex().to_string()
+   }
+  };
+  Ok(Target{logical,stored,recipe,version})
+ }
+ fn existing_target(&self,core:&BridgeCore,logical:String,stored:String,id:&str)->Result<Target,ApiError>{
+  // Only exact existing owned receipt can choose v1. No trial legacy
+  // fallback, no digest/schema conversion, no caller supplied version.
+  let (version,expected)=self.journal.mounted_recipe_binding(&stored,id,&logical).map_err(ApiError::internal)?;
+  let target=self.target(core,logical,stored,version)?;
+  if target.recipe!=expected{return Err(hold("mounted existing recipe changed; exact retained source held"))}
+  Ok(target)
+ }
+ fn resolve_existing_target(&self,core:&BridgeCore,raw:&str,id:&str)->Result<Target,ApiError>{
+  let(logical,stored)=self.mapping(core,raw)?;self.existing_target(core,logical,stored,id)
  }
  fn ensure_absent(&self,core:&BridgeCore,target:&Target)->Result<(),ApiError>{
   let mapped=core.full(&core.map_stored_rel(&target.logical)?)?;
@@ -58,11 +77,7 @@ impl OwnedWrites{
    }Ok(())
   })
  }
- fn require_recipe(&self,target:&Target,id:&str)->Result<(),ApiError>{
-  self.journal.require_mounted_recipe(&target.stored,id,&target.logical,&target.recipe).map_err(ApiError::internal)
- }
  fn existing(&self,core:&BridgeCore,target:Target,id:String)->Result<SessionReply,ApiError>{
-  self.require_recipe(&target,&id)?;
   if let Ok(slot)=self.get(&id){
    if !slot.target.matches(&target){return Err(hold("mounted session target changed"))}
    let source=slot.source.lock().unwrap_or_else(|e|e.into_inner());
@@ -81,13 +96,16 @@ impl OwnedWrites{
   }
  }
  fn begin(&self,core:&BridgeCore,raw:&str)->Result<SessionReply,ApiError>{
-  let target=self.target(core,raw)?;
-  if let Some(op)=self.journal.pending_mounted_op(&target.stored).map_err(ApiError::internal)?{return self.existing(core,target,op)}
+  let(logical,stored)=self.mapping(core,raw)?;
+  if let Some(op)=self.journal.pending_mounted_op(&stored).map_err(ApiError::internal)?{
+   let target=self.existing_target(core,logical,stored,&op)?;return self.existing(core,target,op)
+  }
+  let target=self.target(core,logical,stored,MountedRecipeVersion::KeyedV2)?;
   self.ensure_absent(core,&target)?;
   let source=RandomLocalIngress::begin(self.owner.root(),&target.stored,self.journal.clone()).map_err(ApiError::internal)?;
   let id=source.session_id().to_owned();
   // No application write is acknowledged before this exact durable mapping.
-  self.journal.bind_mounted_recipe(&target.stored,&id,&target.logical,&target.recipe).map_err(ApiError::internal)?;
+  self.journal.bind_mounted_recipe_versioned(&target.stored,&id,&target.logical,&target.recipe,target.version).map_err(ApiError::internal)?;
   self.insert(id.clone(),target,source)?;Ok(SessionReply::open(id,0))
  }
  fn publish(&self,core:&BridgeCore,target:&Target,source:crate::local_ingress::LocalIngress)->Result<(),ApiError>{
@@ -104,7 +122,7 @@ impl OwnedWrites{
   source.publish_new(self.owner.root(),&target.stored).map_err(ApiError::internal)?;Ok(())
  }
  fn commit(&self,core:&BridgeCore,req:CommitReq)->Result<SessionReply,ApiError>{
-  let target=self.target(core,&req.path)?;self.require_recipe(&target,&req.session)?;
+  let target=self.resolve_existing_target(core,&req.path,&req.session)?;
   if let Ok(slot)=self.get(&req.session){
    if !slot.target.matches(&target){return Err(hold("mounted commit target changed"))}
    let mut source=slot.source.lock().unwrap_or_else(|e|e.into_inner());
@@ -159,7 +177,7 @@ async fn begin(State(core):State<AppState>,headers:HeaderMap,Json(req):Json<Path
 async fn resume(State(core):State<AppState>,headers:HeaderMap,Json(req):Json<ResumeReq>)->Result<Json<SessionReply>,ApiError>{
  owned(&headers,&core)?;
  run_store(core,move|core|{
-  let owner=core.owned_writes.as_ref().unwrap();let target=owner.target(core,&req.path)?;
+  let owner=core.owned_writes.as_ref().unwrap();let target=owner.resolve_existing_target(core,&req.path,&req.session)?;
   owner.existing(core,target,req.session).map(Json)
  }).await
 }
@@ -171,9 +189,8 @@ async fn pending(State(core):State<AppState>,headers:HeaderMap)->Result<Json<Val
   let mut out=Vec::new();
   for(id,stored,logical)in rows{
    let Some(logical)=logical else{return Err(hold("retained mounted source lacks exact logical recipe"))};
-   let target=owner.target(core,&logical)?;
+   let target=owner.resolve_existing_target(core,&logical,&id)?;
    if target.stored!=stored{return Err(hold("retained mounted mapping changed"))}
-   owner.require_recipe(&target,&id)?;
    let status=owner.journal.mounted_source_status(&stored,&id).map_err(ApiError::internal)?;
    out.push(json!({"session":id,"path":logical,"state":match status{MountedSourceStatus::Writable=>"open",MountedSourceStatus::SealedRetry{..}=>"sealed",MountedSourceStatus::Committed{..}=>"committed",MountedSourceStatus::Hold=>"hold"}}));
   }

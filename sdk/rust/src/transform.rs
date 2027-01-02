@@ -471,6 +471,7 @@ pub enum CryptIdentityDomain {
     ContentKeyIdentity,
     TransformPolicyIdentity,
     VersionedContentKeyTag,
+    HeldMountedSourceRecipe,
 }
 impl CryptIdentityDomain {
     fn label(self)->&'static [u8]{
@@ -478,6 +479,7 @@ impl CryptIdentityDomain {
             Self::ContentKeyIdentity=>b"CS/internal/crypt/content-key-identity/v2",
             Self::TransformPolicyIdentity=>b"CS/internal/crypt/transform-policy-identity/v2",
             Self::VersionedContentKeyTag=>b"CS/internal/crypt/versioned-content-key-tag/v5",
+            Self::HeldMountedSourceRecipe=>b"CS/internal/crypt/held-mounted-source-recipe/v2",
         }
     }
 }

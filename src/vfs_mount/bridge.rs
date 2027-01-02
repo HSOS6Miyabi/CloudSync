@@ -1206,6 +1206,9 @@ mod tests {
           "SELECT a.target,a.stage,a.native,a.len,a.b3,a.phase,b.stage,b.native,b.len,b.b3,b.phase
             FROM local_ingress_intent a JOIN local_ingress_intent b ON a.successor=b.op
             WHERE a.retained_mount_source=1 AND a.mount_logical='payload.bin' AND b.target=a.target",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?)))?;
+        let(version,recipe):(i64,String)=db.query_row("SELECT mount_recipe_version,mount_recipe FROM local_ingress_intent WHERE retained_mount_source=1 AND mount_logical='payload.bin'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let actual_tx=crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?.context("owned fixture recipe policy")?;
+        assert_eq!(version,2);assert_eq!(recipe,crate::storage_transforms::WorkspaceTransforms::mounted_source_recipe_v2(Some(&actual_tx),"payload.bin",&rows.0)?);
         assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,2);
         assert_eq!((rows.3,rows.4.as_str(),rows.5,rows.10),(n,expected.as_str(),5,4));
         assert_ne!(rows.2,rows.7);assert!(!root.join(&rows.1).exists()&&!root.join(&rows.6).exists());

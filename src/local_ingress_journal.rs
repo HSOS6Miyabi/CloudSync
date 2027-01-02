@@ -26,6 +26,15 @@ pub(crate) enum MountedSourceStatus{
  Committed{logical_len:u64},
  Hold,
 }
+/// Only actual persisted v1/v2 recipes can select their digest algorithm.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum MountedRecipeVersion{LegacyV1=1,KeyedV2=2}
+impl MountedRecipeVersion{
+ fn from_stored(v:Option<i64>)->Result<Self>{match v{
+  None|Some(1)=>Ok(Self::LegacyV1),Some(2)=>Ok(Self::KeyedV2),
+  _=>anyhow::bail!("unknown retained mounted recipe version; preserve"),
+ }}
+}
 /// Exact prior positively published mounted generation. Keeps stored and
 /// logical hashes distinct; replacement of a whole new O_TRUNC body never
 /// needs to decode or copy the old logical payload.
@@ -92,6 +101,11 @@ impl RawJournal{
   cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_mount_policy",1,|tx|{
    tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_logical TEXT;
      ALTER TABLE local_ingress_intent ADD COLUMN mount_recipe TEXT;")?;Ok(())
+  })?;
+  // Version is nullable ONLY for pre-existing positively bound v1 rows.
+  // Never rewrite their authenticated recipe digest or upgrade by guessing.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_mount_recipe_identity",1,|tx|{
+   tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_recipe_version INTEGER CHECK(mount_recipe_version IN(1,2));")?;Ok(())
   })?;
   // A retained logical source for existing-target O_TRUNC is distinct from
   // create-only ingress. It binds the existing shared native replacement
@@ -424,15 +438,36 @@ impl RawJournal{
  /// Bind actual caller-resolved logical name and effective nonsecret recipe
  /// digest immediately after the positive native create, before any write
  /// can be acknowledged to the mounted application.
+ /// Legacy fixture/explicit v1 compatibility binding. New mounted RPC
+ /// uses bind_mounted_recipe_versioned with KeyedV2 only.
  pub(crate) fn bind_mounted_recipe(&self,target:&str,op:&str,logical:&str,recipe:&str)->Result<()>{
+  self.bind_mounted_recipe_versioned(target,op,logical,recipe,MountedRecipeVersion::LegacyV1)
+ }
+ pub(crate) fn bind_mounted_recipe_versioned(&self,target:&str,op:&str,logical:&str,recipe:&str,version:MountedRecipeVersion)->Result<()>{
   ensure!(!logical.is_empty()&&crate::model::valid_hash(recipe),"mounted recipe/logical binding invalid");
-  self.cas("UPDATE local_ingress_intent SET mount_logical=?4,mount_recipe=?5 WHERE op=?1 AND scope=?2 AND target=?3 AND retained_mount_source=1 AND phase=1 AND native IS NOT NULL AND mount_logical IS NULL AND mount_recipe IS NULL AND successor IS NULL",params![op,self.scope,target,logical,recipe])
+  self.cas("UPDATE local_ingress_intent SET mount_logical=?4,mount_recipe=?5,mount_recipe_version=?6 WHERE op=?1 AND scope=?2 AND target=?3 AND retained_mount_source=1 AND phase=1 AND native IS NOT NULL AND mount_logical IS NULL AND mount_recipe IS NULL AND mount_recipe_version IS NULL AND successor IS NULL
+   AND EXISTS(SELECT 1 FROM local_ingress_owned_receipt o WHERE o.op=local_ingress_intent.op AND o.scope=local_ingress_intent.scope AND o.native=local_ingress_intent.native)",params![op,self.scope,target,logical,recipe,version as i64])
+ }
+ /// Existing exact durable created owner receipt and recipe; absence is HOLD.
+ /// NULL version is legacy only with positive v1 fields and ownership, not a
+ /// wildcard. The subsequent native resume/commit proofs are unchanged.
+ pub(crate) fn mounted_recipe_binding(&self,target:&str,op:&str,logical:&str)->Result<(MountedRecipeVersion,String)>{
+  ensure!(!logical.is_empty(),"mounted logical binding invalid");
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let row:Option<(Option<i64>,String)>=c.query_row("SELECT i.mount_recipe_version,i.mount_recipe FROM local_ingress_intent i
+   JOIN local_ingress_owned_receipt o ON o.op=i.op AND o.scope=i.scope AND o.native=i.native
+   WHERE i.op=?1 AND i.scope=?2 AND i.root_id=?3 AND i.target=?4 AND i.retained_mount_source=1 AND i.mount_logical=?5 AND i.mount_recipe IS NOT NULL
+   AND length(o.root_full)>0 AND length(o.parent_full)>0 AND length(o.acl)>0",params![op,self.scope,self.root_id,target,logical],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+  let (version,recipe)=row.context("mounted exact recipe or created owner receipt absent; retain")?;
+  ensure!(crate::model::valid_hash(&recipe),"malformed retained mounted recipe; retain");
+  Ok((MountedRecipeVersion::from_stored(version)?,recipe))
  }
  pub(crate) fn require_mounted_recipe(&self,target:&str,op:&str,logical:&str,recipe:&str)->Result<()>{
-  ensure!(!logical.is_empty()&&crate::model::valid_hash(recipe),"mounted recipe/logical binding invalid");
-  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
-  let matched:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE op=?1 AND scope=?2 AND target=?3 AND retained_mount_source=1 AND mount_logical=?4 AND mount_recipe=?5)",params![op,self.scope,target,logical,recipe],|r|r.get(0))?;
-  ensure!(matched,"mounted logical mapping or effective recipe changed; exact retained source held");Ok(())
+  self.require_mounted_recipe_versioned(target,op,logical,recipe,MountedRecipeVersion::LegacyV1)
+ }
+ pub(crate) fn require_mounted_recipe_versioned(&self,target:&str,op:&str,logical:&str,recipe:&str,version:MountedRecipeVersion)->Result<()>{
+  let (actual_version,actual_recipe)=self.mounted_recipe_binding(target,op,logical)?;
+  ensure!(actual_version==version&&actual_recipe==recipe,"mounted logical mapping or effective recipe changed; exact retained source held");Ok(())
  }
  /// Bounded existing recovery index, no enumeration of user directories or
  /// arbitrary staging filenames. Unknown recipe rows remain visible as HOLD.
@@ -511,7 +546,7 @@ impl RawJournal{
   ensure!(crate::model::valid_hash(b3),"ingress expected content digest invalid");
   struct TerminalRow{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool,mount_pristine:bool}
   let rows={let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
-   let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,(mount_current=0 AND mount_logical IS NULL AND mount_recipe IS NULL AND mount_replacement_op IS NULL AND mount_replacement_b3 IS NULL AND mount_prior_native IS NULL AND mount_prior_op IS NULL AND mount_final_native IS NULL AND mount_final_len IS NULL AND mount_final_b3 IS NULL AND mount_final_codec IS NULL AND mount_result_receipt IS NULL AND mount_projection IS NULL AND mount_prepared_codec IS NULL AND mount_prepared_native IS NULL AND mount_prepared_len IS NULL AND mount_prepared_b3 IS NULL AND mount_prepared_stage IS NULL AND mount_prepared_guard IS NULL AND mount_quarantine_stage IS NULL AND mount_quarantine_guard IS NULL) FROM local_ingress_intent WHERE scope=?1 LIMIT 2")?;
+   let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,(mount_current=0 AND mount_logical IS NULL AND mount_recipe IS NULL AND mount_recipe_version IS NULL AND mount_replacement_op IS NULL AND mount_replacement_b3 IS NULL AND mount_prior_native IS NULL AND mount_prior_op IS NULL AND mount_final_native IS NULL AND mount_final_len IS NULL AND mount_final_b3 IS NULL AND mount_final_codec IS NULL AND mount_result_receipt IS NULL AND mount_projection IS NULL AND mount_prepared_codec IS NULL AND mount_prepared_native IS NULL AND mount_prepared_len IS NULL AND mount_prepared_b3 IS NULL AND mount_prepared_stage IS NULL AND mount_prepared_guard IS NULL AND mount_quarantine_stage IS NULL AND mount_quarantine_guard IS NULL) FROM local_ingress_intent WHERE scope=?1 LIMIT 2")?;
    let rows=q.query_map([&self.scope],|r|Ok(TerminalRow{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?,mount_pristine:r.get(11)?}))?;
    rows.collect::<rusqlite::Result<Vec<_>>>()?};
   let path=crate::remote_store::local_path(&self.root,target)?;
@@ -654,6 +689,27 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
   }Ok(())
  }
 
+ #[test]fn retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1()->Result<()>{
+  for version in [MountedRecipeVersion::LegacyV1,MountedRecipeVersion::KeyedV2]{
+   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
+   let op=j.reserve_retained_mount_source(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;
+   let(path,parents)=crate::remote_store::direct_local_path_lease(&j.root,"stage")?.context("fixture parent")?;
+   let receipt=j.capture_created("stage",&path,&f,&parents)?;drop(parents);j.created(&op,&receipt)?;
+   assert!(j.mounted_recipe_binding("target",&op,"logical").is_err());
+   let recipe=blake3::hash(b"fixture exact recipe").to_hex().to_string();j.bind_mounted_recipe_versioned("target",&op,"logical",&recipe,version)?;
+   if version==MountedRecipeVersion::LegacyV1{j.conn.lock().unwrap().execute("UPDATE local_ingress_intent SET mount_recipe_version=NULL WHERE op=?1",[&op])?;}
+   f.writer().write_all(b"acknowledged body")?;f.sync_all()?;drop(f);drop(j);
+   let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(j.mounted_recipe_binding("target",&op,"logical")?,(version,recipe.clone()));
+   assert!(j.require_mounted_recipe_versioned("target",&op,"logical",&recipe,if version==MountedRecipeVersion::LegacyV1{MountedRecipeVersion::KeyedV2}else{MountedRecipeVersion::LegacyV1}).is_err());
+   assert!(j.mounted_recipe_binding("foreign",&op,"logical").is_err());
+   assert!(j.mounted_recipe_binding("target",&op,"other").is_err());
+   let persisted:Option<i64>=j.conn.lock().unwrap().query_row("SELECT mount_recipe_version FROM local_ingress_intent WHERE op=?1",[&op],|r|r.get(0))?;
+   assert_eq!(persisted,if version==MountedRecipeVersion::LegacyV1{None}else{Some(2)});
+   j.conn.lock().unwrap().execute("DELETE FROM local_ingress_owned_receipt WHERE op=?1",[&op])?;
+   assert!(j.mounted_recipe_binding("target",&op,"logical").is_err());
+   assert_eq!(std::fs::read(root.join("stage"))?,b"acknowledged body");assert!(!root.join("target").exists());
+  }Ok(())
+ }
  #[test]fn retained_mounted_source_survives_restart_and_abandoned_successor()->Result<()>{
   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
   let op=j.reserve_retained_mount_source(&root,"target","mounted-stage",&parent)?;
