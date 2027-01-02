@@ -671,6 +671,11 @@ struct Final{
     bool cloudsync_encrypt=false,cloudsync_existing=false,restic_initialize=false;
     std::wstring cloudsync_password;
     std::optional<int> restic_compression_level;
+    // New-repository format intent, absent when unlocking an existing repo.
+    std::optional<bool> restic_compatible;
+    bool fresh_compatibility_config=false;
+    // New CloudSync workspace only; no implicit change on reconnect.
+    std::optional<std::wstring> split_checksum_compatibility;
     std::wstring server_url,token,storage_config,restic_password,restic_label,root,state;
     bool remember_token=true,conflict_keep_both=true,delete_propagation=false,on_demand=false,mount_after=false,direct_initialize=false;
 };
@@ -695,6 +700,10 @@ struct Host{
     // Safe defaults are used automatically when omitted so existing callers compile unchanged.
     std::function<void(int,std::wstring const&,std::wstring const&,std::wstring const&,std::function<void(std::wstring const&)>)> open_cloud_drive_config;
     std::function<std::wstring(int,std::wstring const&)> recommended_index;
+    // Defaults deliberately HOLD. Real host must qualify the exact selected
+    // storage/config and requested format before exposing a writable choice.
+    std::function<bool(std::wstring const&)> split_checksum_seed_ready;
+    std::function<bool(std::wstring const&,bool)> restic_format_writer_ready;
 };
 
 class WizardUi:public std::enable_shared_from_this<WizardUi>{
@@ -765,6 +774,10 @@ public:
     bool first_sync_protective_held() const{return first_sync_identity_hold_;}
     Mode mode() const{return driver_mode_;}
     std::optional<processor_family_ui::Family> family()const{return family_;}
+    bool fresh_storage_config(std::wstring const& path)const{
+        return active_&&!initial_.configured&&!initial_.connected&&!path.empty()&&
+            path==storage_config_&&path==fresh_storage_path_;
+    }
     int runtime_mode_index() const{return family_?processor_family_ui::runtime_mode(*family_,settings_mode_index(driver_mode_)):-1;}
     Step step() const{return step_;}
     bool mode_chosen() const{return mode_chosen_;}
@@ -887,7 +900,7 @@ public:
         if(driver_mode_==Mode::Restic)family_.reset(); // old persisted tag is not a family
         mode_=family_==processor_family_ui::Family::Restic?Mode::Restic:driver_mode_;
         mode_chosen_=initial.configured||initial.resume_wps||(initial.preselect_explicit_fresh_wps&&driver_mode_==Mode::Wps&&!initial.configured&&!initial.connected&&!initial.resume_wps&&initial.storage_config.empty());
-        cloudsync_encrypt_=false;cloudsync_existing_=false;restic_initialize_=false;restic_compression_level_.reset();restic_confirm_.clear();cloudsync_password_.clear();cloudsync_confirm_.clear();fresh_storage_path_.clear();
+        split_checksum_compatible_=false;split_checksum_rclone_=0;restic_compatible_=false;cloudsync_encrypt_=false;cloudsync_existing_=false;restic_initialize_=false;restic_compression_level_.reset();restic_confirm_.clear();cloudsync_password_.clear();cloudsync_confirm_.clear();fresh_storage_path_.clear();
         server_url_=initial.server_url;token_=initial.token;storage_config_=initial.storage_config;
         config_intent_=default_config_intent(storage_config_);
         cloud_app_choice_=default_cloud_drive_app_choice(mode_);
@@ -1332,7 +1345,7 @@ private:
         conflictKeepBtn_=nullptr;conflictLatestBtn_=nullptr;deleteToggle_=nullptr;onDemandToggle_=nullptr;mountToggle_=nullptr;rememberToggle_=nullptr;
         directExistingBtn_=nullptr;directInitializeBtn_=nullptr;
         serverUrlBox_=nullptr;tokenBox_=nullptr;rootBox_=nullptr;stateBox_=nullptr;storagePathBox_=nullptr;resticPasswordBox_=nullptr;resticLabelBox_=nullptr;
-        familyCloudBtn_=nullptr;familyResticBtn_=nullptr;cryptEnable_=nullptr;resticInitializeToggle_=nullptr;resticCompression_=nullptr;resticConfirmBox_=nullptr;cloudsyncPasswordBox_=nullptr;cloudsyncConfirmBox_=nullptr;
+        wizardSplitChecksum_=nullptr;wizardSplitHash_=nullptr;wizardResticCompatible_=nullptr;familyCloudBtn_=nullptr;familyResticBtn_=nullptr;cryptEnable_=nullptr;resticInitializeToggle_=nullptr;resticCompression_=nullptr;resticConfirmBox_=nullptr;cloudsyncPasswordBox_=nullptr;cloudsyncConfirmBox_=nullptr;
         conflictNote_=nullptr;deleteNote_=nullptr;onDemandNote_=nullptr;
         folderWarning_=nullptr;wpsPathPendingHint_=nullptr;reviewWarning_=nullptr;reviewDeletionValue_=nullptr;review_deletion_risky_=false;
         resultSuccessIcon_=nullptr;resultWarning_=nullptr;resultNotice_=nullptr;resultMountNote_=nullptr;
@@ -1504,6 +1517,17 @@ private:
         auto config=config_file_problem();if(!config.empty())return config;
         if(static_cast<int>(step)>=static_cast<int>(Step::Encryption)){
             auto encryption=validation_problem(Step::Encryption,values());if(!encryption.empty())return encryption;
+            if(family_==processor_family_ui::Family::Restic){
+                if(restic_initialize_){
+                    if(!fresh_storage_config(storage_config_)||!host_.restic_format_writer_ready||!host_.restic_format_writer_ready(storage_config_,restic_compatible_))
+                        return ui::chinese()?L"所选仓库格式暂不可创建；必须明确选择实际可用格式。":L"The selected repository format is unavailable; explicitly choose a qualified format.";
+                }else{
+                    try{auto format=storage_format_field(read_storage_json(fs::path(storage_config_)),L"restic_repository_format");
+                        if(!format||(*format!=L"restic_sha256"&&*format!=L"native_blake3"))
+                            return L"Existing repository format must first be verified; no guessing or conversion.";
+                    }catch(...){return L"Cannot verify the existing repository format.";}
+                }
+            }
         }
         if(static_cast<int>(step)>=static_cast<int>(Step::Folder)){
             auto folder=validation_problem(Step::Folder,values());if(!folder.empty())return folder;
@@ -1548,6 +1572,9 @@ private:
         if(cloudsyncConfirmBox_)cloudsync_confirm_=std::wstring(cloudsyncConfirmBox_.Password());
         if(cryptEnable_&&!cloudsync_existing_)cloudsync_encrypt_=cryptEnable_.IsOn();
         if(resticInitializeToggle_)restic_initialize_=resticInitializeToggle_.IsOn();
+        if(wizardSplitChecksum_)split_checksum_compatible_=wizardSplitChecksum_.IsChecked()&&wizardSplitChecksum_.IsChecked().Value();
+        if(wizardSplitHash_)split_checksum_rclone_=wizardSplitHash_.SelectedIndex();
+        if(wizardResticCompatible_)restic_compatible_=wizardResticCompatible_.IsChecked()&&wizardResticCompatible_.IsChecked().Value();
         if(resticCompression_){int i=resticCompression_.SelectedIndex();restic_compression_level_=i<=0?std::optional<int>{}:i==1?std::optional<int>{0}:i<=8?std::optional<int>{i-9}:std::optional<int>{i-8};}
         if(resticLabelBox_)restic_label_=trim_copy(std::wstring(resticLabelBox_.Text()));
         if(rootBox_)local_folder_=folder_path_input::unwrap_explorer_copy(trim_copy(std::wstring(rootBox_.Text())));
@@ -2033,13 +2060,20 @@ private:
             resticInitializeToggle_.Toggled([weak=weak_from_this(),generation=render_generation_](auto const& sender,auto&&){if(auto self=weak.lock();self&&self->active_&&self->render_generation_==generation&&self->resticInitializeToggle_&&sender==self->resticInitializeToggle_&&self->resticInitializeToggle_.IsOn()!=self->restic_initialize_){self->capture_controls();self->render();}});
             resticPasswordBox_=password_box(L"WizardResticPassword",ui::chinese()?L"仓库密码":L"Repository password",restic_password_);
             if(restic_initialize_){
+                wizardResticCompatible_=CheckBox();wizardResticCompatible_.Content(box_value(hstring(ui::chinese()?L"兼容标准 Restic 仓库工具":L"Compatible with standard Restic repository tools")));
+                wizardResticCompatible_.IsChecked(restic_compatible_);
+                wizardResticCompatible_.IsEnabled(editable&&!initial_.configured&&host_.restic_format_writer_ready&&host_.restic_format_writer_ready(storage_config_,true));
+                Automation::AutomationProperties::SetAutomationId(wizardResticCompatible_,L"WizardResticCompatibility");panel.Children().Append(wizardResticCompatible_);
+                panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"默认关闭：CloudSync 专用 BLAKE3 仓库，不兼容标准 Restic 工具。开启：标准 SHA-256 格式。两种格式均须加密，创建后不得转换。":L"Off by default: private CloudSync BLAKE3 repository, not usable by standard Restic tools. On: standard SHA-256 format. Encryption is mandatory for both; the format is immutable after creation.")));
+                if(!host_.restic_format_writer_ready||!host_.restic_format_writer_ready(storage_config_,false))
+                    panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"当前专用 BLAKE3 仓库创建尚未开放；可明确选中兼容标准格式后再创建（若可用）。":L"Private BLAKE3 repository creation is currently unavailable; explicitly choose standard compatibility to create one if available.")));
                 resticConfirmBox_=password_box(L"WizardResticPasswordConfirm",ui::chinese()?L"确认仓库密码":L"Confirm repository password",restic_confirm_);
                 resticCompression_=ComboBox();resticCompression_.Header(box_value(hstring(ui::chinese()?L"原生压缩":L"Native compression")));
                 resticCompression_.Items().Append(box_value(hstring(ui::chinese()?L"默认 Zstd":L"Default Zstd")));resticCompression_.Items().Append(box_value(hstring(ui::chinese()?L"不压缩":L"Off")));
                 for(int level=-7;level<=22;++level)if(level)resticCompression_.Items().Append(box_value(hstring(L"Zstd " + std::to_wstring(level))));
                 int selected=!restic_compression_level_?0:*restic_compression_level_==0?1:*restic_compression_level_<0?*restic_compression_level_+9:*restic_compression_level_+8;
                 resticCompression_.SelectedIndex(selected);Automation::AutomationProperties::SetAutomationId(resticCompression_,L"WizardResticCompression");panel.Children().Append(resticCompression_);
-            }else panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"已有仓库将使用原生仓库密码解锁并保留既有压缩配置。":L"Unlock the existing repository with its native password; its compression configuration is preserved.")));
+            }else panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"已有仓库将使用仓库密码解锁，按实际格式识别并保留既有格式与压缩配置；不进行转换。":L"Unlock the existing repository with its password. Detect and preserve its actual format and compression; no conversion.")));
             rememberToggle_=make_toggle(L"Remember credentials on this device",remember_token_);rememberToggle_.IsEnabled(editable);panel.Children().Append(rememberToggle_);
         }else{
             panel.Children().Append(raw_text(hstring(ui::chinese()?L"CloudSync 内容加密（可选）":L"CloudSync content encryption (optional)"),16,true));
@@ -2047,6 +2081,16 @@ private:
             if(driver_mode_==Mode::Server)panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"此服务器连接尚未开放内容加密配置。":L"This server connection does not expose content encryption configuration.")));panel.Children().Append(cryptEnable_);
             Automation::AutomationProperties::SetAutomationId(cryptEnable_,L"WizardContentEncryption");
             cryptEnable_.Toggled([weak=weak_from_this(),generation=render_generation_](auto const& sender,auto&&){if(auto self=weak.lock();self&&self->active_&&self->render_generation_==generation&&self->cryptEnable_&&sender==self->cryptEnable_&&self->cryptEnable_.IsOn()!=self->cloudsync_encrypt_){self->capture_controls();self->render();}});
+            wizardSplitChecksum_=CheckBox();wizardSplitChecksum_.Content(box_value(hstring(ui::chinese()?L"兼容 rclone / OpenList 分块校验和":L"Compatible rclone / OpenList split checksums")));
+            wizardSplitChecksum_.IsChecked(!cloudsync_existing_&&split_checksum_compatible_);
+            const bool compatibleReady=editable&&!initial_.configured&&!cloudsync_existing_&&host_.split_checksum_seed_ready&&host_.split_checksum_seed_ready(storage_config_);
+            wizardSplitChecksum_.IsEnabled(compatibleReady);Automation::AutomationProperties::SetAutomationId(wizardSplitChecksum_,L"WizardSplitChecksumCompatibility");panel.Children().Append(wizardSplitChecksum_);
+            wizardSplitHash_=ComboBox();wizardSplitHash_.Header(box_value(hstring(ui::chinese()?L"rclone 校验算法":L"rclone checksum algorithm")));wizardSplitHash_.Items().Append(box_value(hstring(L"MD5")));wizardSplitHash_.Items().Append(box_value(hstring(L"SHA1")));wizardSplitHash_.SelectedIndex(split_checksum_rclone_);
+            wizardSplitHash_.IsEnabled(compatibleReady&&split_checksum_compatible_);Automation::AutomationProperties::SetAutomationId(wizardSplitHash_,L"WizardSplitChecksumRcloneAlgorithm");panel.Children().Append(wizardSplitHash_);
+            wizardSplitChecksum_.Checked([weak=weak_from_this(),generation=render_generation_](auto&&,auto&&){if(auto self=weak.lock();self&&self->render_generation_==generation&&self->wizardSplitHash_)self->wizardSplitHash_.IsEnabled(self->wizardSplitChecksum_.IsEnabled());});
+            wizardSplitChecksum_.Unchecked([weak=weak_from_this(),generation=render_generation_](auto&&,auto&&){if(auto self=weak.lock();self&&self->render_generation_==generation&&self->wizardSplitHash_)self->wizardSplitHash_.IsEnabled(false);});
+            panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"默认关闭，仅用 BLAKE3。此处保存未来格式偏好，只有实际支持且启用分块后才生效；不会启用分块。相应格式附加一个 rclone MD5/SHA1 或 OpenList SHA-256，协议强制校验和加密完整性独立。":L"Off by default, BLAKE3 only. This saves a future format preference; it does not enable split processing. It applies only when split is supported and enabled, adding one rclone MD5/SHA1 or OpenList SHA-256 as appropriate. Required protocol checksums and encryption integrity are independent.")));
+            if(!compatibleReady)panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"当前不是已确认的全新配置，或暂不能保存创建偏好；不修改原设置。":L"Fresh configuration not confirmed or creation preference unavailable; existing settings will not be changed.")));
             if(cloudsync_existing_){panel.Children().Append(raw_subdued(hstring(ui::chinese()?L"已有配置的加密设置和密钥引用保持不变。":L"The existing configuration's encryption setting and key references are preserved.")));}
             else if(cloudsync_encrypt_){cloudsyncPasswordBox_=password_box(L"WizardContentPassword",ui::chinese()?L"内容加密密码":L"Content encryption password",cloudsync_password_);cloudsyncConfirmBox_=password_box(L"WizardContentPasswordConfirm",ui::chinese()?L"确认内容加密密码":L"Confirm content encryption password",cloudsync_confirm_);}
         }
@@ -3040,6 +3084,12 @@ private:
         add_review_row(rows,L"Storage driver",ui::tr(mode_title(driver_mode_)));
         add_review_row(rows,L"Preprocessor family",family_==processor_family_ui::Family::Restic?L"Restic":L"CloudSync");
         add_review_row(rows,L"Encryption",family_==processor_family_ui::Family::Restic?L"Restic (required)":cloudsync_existing_?L"Existing configuration":cloudsync_encrypt_?L"Enabled (hidden password)":L"Off");
+        if(family_==processor_family_ui::Family::Restic)
+            add_review_row(rows,ui::chinese()?L"仓库格式":L"Repository format",restic_initialize_?
+                (restic_compatible_?L"Restic SHA-256":L"CloudSync BLAKE3"):(ui::chinese()?L"读取已有真实格式（不转换）":L"Detect existing format (no conversion)"));
+        else add_review_row(rows,ui::chinese()?L"分块兼容校验":L"External split checksums",cloudsync_existing_?
+            (ui::chinese()?L"保留现有设置":L"Preserve existing setting"):split_checksum_compatible_?
+            (split_checksum_rclone_==1?L"rclone SHA1 / OpenList SHA-256":L"rclone MD5 / OpenList SHA-256"):L"Off");
         if(mode_==Mode::Server){
             add_review_row(rows,L"Server URL",normalize_server_url(server_url_),false);
             add_review_row(rows,L"Access token",ui::tr(secret_effect(!token_.empty(),remember_token_)),false);
@@ -3118,6 +3168,12 @@ private:
         add_review_row(rows,L"Storage driver",ui::tr(mode_title(driver_mode_)));
         add_review_row(rows,L"Preprocessor family",family_==processor_family_ui::Family::Restic?L"Restic":L"CloudSync");
         add_review_row(rows,L"Encryption",family_==processor_family_ui::Family::Restic?L"Restic (required)":cloudsync_existing_?L"Existing configuration":cloudsync_encrypt_?L"Enabled (hidden password)":L"Off");
+        if(family_==processor_family_ui::Family::Restic)
+            add_review_row(rows,ui::chinese()?L"仓库格式":L"Repository format",restic_initialize_?
+                (restic_compatible_?L"Restic SHA-256":L"CloudSync BLAKE3"):(ui::chinese()?L"读取已有真实格式（不转换）":L"Detect existing format (no conversion)"));
+        else add_review_row(rows,ui::chinese()?L"分块兼容校验":L"External split checksums",cloudsync_existing_?
+            (ui::chinese()?L"保留现有设置":L"Preserve existing setting"):split_checksum_compatible_?
+            (split_checksum_rclone_==1?L"rclone SHA1 / OpenList SHA-256":L"rclone MD5 / OpenList SHA-256"):L"Off");
         if(mode_==Mode::Server)add_review_row(rows,L"Server URL",normalize_server_url(server_url_),false);
         else add_review_row(rows,L"Destination",describe_storage());
         add_review_row(rows,L"Local folder",local_folder_,false);
@@ -3299,6 +3355,28 @@ private:
         Final final;final.mode=driver_mode_;final.mode_index=settings_mode_index(driver_mode_);final.runtime_mode_index=runtime_mode_index();
         final.processor_family=*family_;final.cloudsync_encrypt=cloudsync_encrypt_;final.cloudsync_existing=cloudsync_existing_;final.cloudsync_password=cloudsync_password_;
         final.restic_initialize=restic_initialize_;final.restic_compression_level=restic_compression_level_;
+        final.fresh_compatibility_config=fresh_storage_config(storage_config_);
+        if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize){
+            if(!final.fresh_compatibility_config||!host_.restic_format_writer_ready||!host_.restic_format_writer_ready(storage_config_,restic_compatible_)){
+                error_=ui::chinese()?L"所选仓库格式尚未核验写入能力，不能初始化。":L"The selected repository format is not qualified for creation.";render();return;
+            }
+            final.restic_compatible=restic_compatible_;
+        }else if(final.processor_family==processor_family_ui::Family::Restic){
+            try{
+                auto format=storage_format_field(read_storage_json(fs::path(storage_config_)),L"restic_repository_format");
+                if(!format||(*format!=L"restic_sha256"&&*format!=L"native_blake3")){
+                    error_=ui::chinese()?L"已有仓库必须先确认实际格式；不会自动猜测或转换。":L"Existing repository format must first be verified; no guessing or conversion.";render();return;
+                }
+            }catch(...){error_=ui::chinese()?L"无法核验已有仓库格式。":L"Cannot verify the existing repository format.";render();return;}
+        }
+        if(final.processor_family==processor_family_ui::Family::CloudSync&&final.fresh_compatibility_config&&!cloudsync_existing_){
+            if(split_checksum_compatible_){
+                if(!host_.split_checksum_seed_ready||!host_.split_checksum_seed_ready(storage_config_)||split_checksum_rclone_<0||split_checksum_rclone_>1){
+                    error_=ui::chinese()?L"兼容校验写入能力尚未核验。":L"External checksum writer capability is not qualified.";render();return;
+                }
+                final.split_checksum_compatibility=split_checksum_rclone_==0?L"rclone_md5_open_list_sha256":L"rclone_sha1_open_list_sha256";
+            }else final.split_checksum_compatibility=L"off";
+        }
         final.server_url=normalize_server_url(server_url_);final.token=token_;final.storage_config=storage_config_;
         final.restic_password=restic_password_;final.restic_label=restic_label_;final.root=trim_copy(local_folder_);final.state=trim_copy(state_folder_);
         final.remember_token=remember_token_;final.conflict_keep_both=conflict_keep_both_;final.delete_propagation=delete_propagation_;
@@ -3471,6 +3549,8 @@ private:
     RadioButton familyCloudBtn_{nullptr},familyResticBtn_{nullptr};ToggleSwitch cryptEnable_{nullptr},resticInitializeToggle_{nullptr};ComboBox resticCompression_{nullptr};
     PasswordBox resticConfirmBox_{nullptr},cloudsyncPasswordBox_{nullptr},cloudsyncConfirmBox_{nullptr};
     bool cloudsync_encrypt_=false,cloudsync_existing_=false,restic_initialize_=false;
+    bool split_checksum_compatible_=false,restic_compatible_=false;int split_checksum_rclone_=0;
+    CheckBox wizardSplitChecksum_{nullptr},wizardResticCompatible_{nullptr};ComboBox wizardSplitHash_{nullptr};
     std::optional<int> restic_compression_level_;
     std::wstring cloudsync_password_,cloudsync_confirm_,restic_confirm_,fresh_storage_path_;
     bool active_=false,browsing_=false,mode_chosen_=false,testing_=false,connecting_=false,stopping_connection_=false,connected_=false,test_passed_=false,first_sync_identity_hold_=false;

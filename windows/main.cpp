@@ -10734,7 +10734,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto json=read_storage_json(fs::path(final.storage_config));
                 if(required_storage_family(json)!=final.processor_family)throw std::runtime_error("Storage and workspace preprocessor families differ");
                 StorageMap secrets;
-                bool save=false;
+                bool save=false,compatibilitySeed=false;
+                if(final.restic_compatible||final.split_checksum_compatibility){
+                    if(!final.fresh_compatibility_config||!enrollProcessorFamily||!wizard_fresh_compatibility_config(final.storage_config,final.processor_family))
+                        throw std::runtime_error("Compatibility seed requires the freshly created workspace configuration");
+                    if(final.restic_compatible&&!*final.restic_compatible)
+                        throw std::runtime_error("CloudSync private Restic BLAKE3 repository creation is not qualified; no SHA256 fallback");
+                    auto field=final.restic_compatible?L"restic_repository_format":L"cloudsync_checksum_compatibility_seed";
+                    std::wstring value=final.restic_compatible?(*final.restic_compatible?L"restic_sha256":L"native_blake3"):*final.split_checksum_compatibility;
+                    if(final.restic_compatible&&final.split_checksum_compatibility)throw std::runtime_error("Conflicting processor compatibility choices");
+                    auto existing=storage_format_field(json,field);
+                    if(existing&&*existing!=value)throw std::runtime_error("The repository format or creation seed already differs");
+                    json.Insert(field,StorageValue::CreateStringValue(hstring(value)));
+                    compatibilitySeed=true;save=true;
+                }
+                if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize&&!final.restic_compatible)
+                    throw std::runtime_error("Explicit repository format is required for initialization");
                 if(final.processor_family==processor_family_ui::Family::CloudSync&&!final.cloudsync_existing){
                     if(final.cloudsync_encrypt){
                         if(final.cloudsync_password.empty())throw std::runtime_error("Content encryption password is required");
@@ -10744,12 +10759,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         json.Insert(L"options",storage_object(options));json.Insert(L"credentials",storage_object(refs));
                         // Same owner/path/role-bound DPAPI contract as the existing key editor.
                         save_secret(final.cloudsync_password,ref.c_str(),processor_keys::purpose(final.storage_config,refs,processor_keys::primary).c_str());
-                        try{save_storage_configuration(json,secrets,final.storage_config);}catch(...){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,ref.c_str());throw;}
+                        try{save_storage_configuration(json,secrets,final.storage_config,false,compatibilitySeed);save=false;}catch(...){RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,ref.c_str());throw;}
                     }
                 }else if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize){
                     if(final.restic_compression_level){json.Insert(L"restic_native_compression",StorageValue::CreateNumberValue(*final.restic_compression_level));save=true;}
                 }
-                if(save)save_storage_configuration(json,secrets,final.storage_config);
+                if(save)save_storage_configuration(json,secrets,final.storage_config,false,compatibilitySeed);
+                if(compatibilitySeed){
+                    auto readback=read_storage_json(fs::path(final.storage_config));
+                    auto field=final.restic_compatible?L"restic_repository_format":L"cloudsync_checksum_compatibility_seed";
+                    if(storage_format_field(readback,field)!=storage_format_field(json,field))throw std::runtime_error("Compatibility seed readback differs");
+                }
                 if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize){
                     // Explicitly selected by the user, not an automatic fallback after unlock failure.
                     run_agent(L"--processor-family restic restic --storage "+quote(final.storage_config)+L" init",final.restic_password,final.storage_config);
@@ -10926,6 +10946,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             });
         }catch(...){/* Cancel already completed; do not change the result if focus could not be restored. */}
     }
+    bool wizard_fresh_compatibility_config(std::wstring const& path,processor_family_ui::Family family){
+        try{
+            if(!setupWizard||!setupWizard->fresh_storage_config(path)||wizardOriginal.configured||wizardOriginal.connected||
+                child||!load_setting(L"Mode").empty()||!registered_root().empty())return false;
+            auto file=fs::path(path);
+            if(!file.is_absolute()||file.extension()!=L".json"||!fs::equivalent(file.parent_path(),managed_storage_directory()))return false;
+            auto attr=GetFileAttributesW(file.c_str());
+            if(attr==INVALID_FILE_ATTRIBUTES||(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return false;
+            auto config=read_storage_json(file);
+            return required_storage_family(config)==family&&storage_compatibility_fields_valid(config);
+        }catch(...){return false;}
+    }
     setup_ui::Host wizard_host(){
         setup_ui::Host host;
         host.theme=[this]{return settings_theme();};
@@ -10935,6 +10967,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         host.open_wps=[this]{wizard_open_wps();};
         host.remember_wps_selection=[this](std::wstring const& config,std::wstring const& local,std::wstring const& index){return remember_pending_wps_setup(config,local,index);};
         host.edit_storage=[this]{wizard_edit_storage();};
+        // Windows new registered owner transaction seeds the future preference
+        // together with family/policy revisions. This is not split activation.
+        host.split_checksum_seed_ready=[this](std::wstring const& path){
+            return wizard_fresh_compatibility_config(path,processor_family_ui::Family::CloudSync);
+        };
+        // Current companion require_restic_family admits standard SHA256 only.
+        // Native remains fail-closed until its actual repository engine is
+        // qualified; never silently switch to the standard constructor.
+        host.restic_format_writer_ready=[this](std::wstring const& path,bool standard){
+            return standard&&wizard_fresh_compatibility_config(path,processor_family_ui::Family::Restic);
+        };
         host.connect=[this](setup_ui::Final const& final,std::wstring& error){return wizard_connect(final,error);};
         host.stop_connecting=[this]{stop_agent(false);};
         host.can_resume_first_sync=[this]{return paused&&pause_action_enabled();};

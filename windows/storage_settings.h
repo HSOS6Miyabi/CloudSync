@@ -595,12 +595,34 @@ bool storage_ca_change_requires_reverification(std::wstring const& current,Stora
         return trust(previous)!=trust(next);
     }catch(...){return true;} // no verified prior configuration, never redirect its trust silently
 }
+// New-format settings are immutable after their one-time fresh wizard seed.
+// Unknown values and cross-family fields never enter a persisted document.
+inline std::optional<std::wstring> storage_format_field(StorageJson const& json,wchar_t const* key){
+    if(!json.HasKey(key))return {};
+    return std::wstring(json.GetNamedString(key));
+}
+inline bool storage_compatibility_fields_valid(StorageJson const& json){
+    auto family=required_storage_family(json);
+    auto restic=storage_format_field(json,L"restic_repository_format");
+    auto cloud=storage_format_field(json,L"cloudsync_checksum_compatibility_seed");
+    if(restic&&(*restic!=L"native_blake3"&&*restic!=L"restic_sha256"))return false;
+    if(cloud&&(*cloud!=L"off"&&*cloud!=L"rclone_md5_open_list_sha256"&&*cloud!=L"rclone_sha1_open_list_sha256"))return false;
+    return family==processor_family_ui::Family::Restic?!cloud:!restic;
+}
+inline bool storage_compatibility_update_valid(StorageJson const& prior,StorageJson const& next,bool freshSeed=false){
+    if(!storage_compatibility_fields_valid(prior)||!storage_compatibility_fields_valid(next))return false;
+    for(auto key:{L"restic_repository_format",L"cloudsync_checksum_compatibility_seed"}){
+        auto old=storage_format_field(prior,key),now=storage_format_field(next,key);
+        if(old!=now&&!(freshSeed&&!old&&now))return false;
+    }
+    return true;
+}
 bool storage_configuration_can_update(std::wstring const& current,StorageJson const& next){
     try{
         auto path=fs::path(current);
         if(!fs::equivalent(path.parent_path(),managed_storage_directory())||path.extension()!=L".json")return false;
         auto previous=read_storage_json(path);
-        if(required_storage_family(previous)!=required_storage_family(next))return false;
+        if(required_storage_family(previous)!=required_storage_family(next)||!storage_compatibility_update_valid(previous,next))return false;
         auto type=std::wstring(previous.GetNamedString(L"backend"));
         if(type!=std::wstring(next.GetNamedString(L"backend")))return false;
         auto a=storage_map(previous,L"options"),b=storage_map(next,L"options");
@@ -616,14 +638,16 @@ bool storage_configuration_can_update(std::wstring const& current,StorageJson co
         return true;
     }catch(...){return false;}
 }
-std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets,std::wstring const& current={},bool retain_previous_references=false){
+std::wstring save_storage_configuration(StorageJson const& json,StorageMap& secrets,std::wstring const& current={},bool retain_previous_references=false,bool freshCompatibilitySeed=false){
     auto family=required_storage_family(json);
+    if(!storage_compatibility_fields_valid(json))throw std::runtime_error("Invalid or cross-family compatibility format");
     std::vector<std::wstring> previousManaged;
     // Verify exact existing family before even creating temp or touching DPAPI.
     // Missing prior family, malformed JSON, and changed family preserve bytes.
     if(!current.empty()){
         auto previous=read_storage_json(fs::path(current));
         if(required_storage_family(previous)!=family)throw std::runtime_error("The preprocessor family is fixed when storage is created. Existing configuration was retained.");
+        if(!storage_compatibility_update_valid(previous,json,freshCompatibilitySeed))throw std::runtime_error("The repository format and creation compatibility seed cannot be changed. Existing configuration was retained.");
         for(auto const& [key,name]:storage_map(previous,L"credentials"))if(managed_storage_secret(name))previousManaged.push_back(name);
     }
     auto directory=managed_storage_directory();
