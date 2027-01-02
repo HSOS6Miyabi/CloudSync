@@ -2802,6 +2802,12 @@ fn wps_legacy_receipt_actual_local_exclusion_import_and_stale_writer_hold()->Res
         // A skipped or merely ordinary file is not a pass.
         exclude_internal_work_dir(&root);
         ensure!(is_local_excluded_path(&old_file)&&std::fs::symlink_metadata(&old_file)?.file_attributes()&0x400!=0,"legacy fixture did not acquire real local-excluded Cloud tag");
+        let combined=crate::cloud_native::file_id_and_cloud(&old_file);
+        ensure!(!combined.0.is_empty()&&combined.0==crate::cloud_native::file_id(&old_file)?
+          &&combined.1&&combined.1==crate::cloud_native::is_placeholder(&old_file),
+          "one attribute handle did not preserve actual CF-excluded identity/tag");
+        assert_eq!(std::fs::read(&old_file)?,raw);
+
         let proof=crate::workspace_policy_state::owned_state_scope_supplier(&state)?.context("fixture actual scoped owner unavailable")?;
         let scope=cloudsync_workspace_state::LocalExcludedScope::new(&state,proof.as_ref())?;
         assert!(cloudsync_workspace_state::read_wps_legacy_artifact(&state,None,&leaf,16*1024*1024).is_err());

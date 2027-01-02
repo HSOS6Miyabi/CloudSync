@@ -592,6 +592,18 @@ pub fn file_id(p:&Path)->Result<String>{
 mod ordinary_long_file_id_tests{
     use super::*;
     #[test]
+    fn one_attribute_handle_identity_and_cloud_match_existing_observations(){
+        let fixture=tempfile::tempdir().unwrap();let root=fixture.path().canonicalize().unwrap();
+        let path=root.join("ordinary.txt");std::fs::write(&path,b"owned ordinary fixture").unwrap();
+        let old=file_id(&path).unwrap();assert!(!is_placeholder(&path));
+        assert_eq!(file_id_and_cloud(&path),(old.clone(),false));
+        assert_eq!(file_id_and_cloud(&root),(file_id(&root).unwrap(),is_placeholder(&root)));
+        let renamed=root.join("renamed.txt");std::fs::rename(&path,&renamed).unwrap();
+        assert_eq!(file_id_and_cloud(&renamed),(old,false));
+        assert_eq!(file_id_and_cloud(&path),(String::new(),false));
+        assert_eq!(std::fs::read(&renamed).unwrap(),b"owned ordinary fixture");
+    }
+    #[test]
     fn ordinary_long_path_identity_matches_verbatim_without_cf(){
         let fixture=tempfile::tempdir().unwrap();let mut path=fixture.path().to_owned();
         while path.as_os_str().encode_wide().count()<275{
@@ -603,6 +615,8 @@ mod ordinary_long_file_id_tests{
         let canonical=path.canonicalize().unwrap();let native_verbatim=file_id(&canonical).unwrap();
         assert_eq!(file_id(&path).unwrap(),native_verbatim);
         assert_eq!(ordinary_long_file_id(&path).unwrap(),native_verbatim);
+        assert_eq!(file_id_and_cloud(&path),(native_verbatim.clone(),is_placeholder(&path)));
+        assert_eq!(file_id_and_cloud(&canonical),(native_verbatim,is_placeholder(&canonical)));
         assert_eq!(std::fs::read(&path).unwrap(),b"ordinary long file identity fixture");
     }
     #[test]
