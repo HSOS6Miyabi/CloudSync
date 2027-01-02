@@ -18,6 +18,15 @@
 - Serve/S3 默认使用 BLAKE3 或已核验的等价逻辑版本作为 opaque ETag，不为了生成 ETag 额外计算 MD5 或重读字节。实际 Content-MD5 请求、SigV4 所需 SHA-256、上游真实协议仍按规定核验。旧 multipart 仅依明确历史 schema/持久算法继续恢复；不得按 ETag 长度自动试算，未知保留。默认 native 压缩/分块读要求真实 BLAKE3；显式授权的历史外部格式读端才使用对应旧算法，先判定权限再读取 payload。相关实现与回归须按真实产物记录，不能由本策略文档宣称通过。
 - Windows Installer 的 Inno 编译器与 Pascal 现无已验证的内置 BLAKE3，引导校验器自身仍由可信安装包内编译期 SHA-256 固定并在执行前核验。不能让尚未获信的校验器自证、用弱 CRC 替换或只比较 Publisher 名称。只有未来可信编译器内置 BLAKE3 等经等价验收后才移除该限例。Authenticode 签名/时间戳/证书指纹仍遵循系统信任协议；旧安装所有权/退役用确切历史 schema，不参与新安装默认路径。
 
+## CloudSync 兼容偏好所有权与回执（维护契约）
+
+- 统一值域是 `ExternalHashCompatibility`：`off`、`rclone_md5_open_list_sha256`、`rclone_sha1_open_list_sha256`。新建 CloudSync 配置的 `cloudsync_checksum_compatibility_seed` 是一次性创建输入，不是动态配置源。新建已真实注册的 Windows owner 在同一个 state.db family enrollment 事务中写入完整 policy + split generation 1；不可变 family 绑定保留创建 seed 证据，旧字段缺失不会在重启时推断为新创建，更不会覆盖已经保存的 split。实际运行唯一可写 authority 是同一 state.db 的 `LargeFileSplitPolicyV2.checksum_compatibility`。临时未入主线或未验收的 consumer 不得宣称可编辑。
+- Direct S3 Route JSON 保留自己的实际 selection/catalog Binding、repo ID、owner incarnation、remote epoch 和 revision。它只是 owner 的完整 policy/split 投影：分别验证实际物理 owner 和 catalog Binding，比较全部政策字段（不仅兼容开关），绝不把一个 Binding 当另一个。已有对象由其耐久对象格式和实际回执解释；默认 Off 不是迁移命令。
+- 未来写入偏好改变不等于内容或 split geometry 改变。`checksum_only_since` 的持久范围只可由确切 checksum-only CAS 推导，独立规则/格式/阈值修改清除。仅在实际不变 committed 对象的既有源 BLAKE3/身份复核时兼容原 revision；新写入、待决提交和其他授权仍使用当前确切 revision。不得为更改兼容开关重写老三标记/重传旧文件。
+- 编辑已活动的 Direct S3 投影须复用既有 owner 写入边界及 external_config_edit 回执：实际 P6 catalog 原字节/物理 ID 和无待决证明，并保留原 route/config 的实际 native ID/ACL、旧新完整 bundle digest/代际和选择值。先保留持久 pending 并写唯一 metadata stage，再 no-clobber 按同父目录确认实际新旧文件，最后同一个 SQLite receipt 事务 CAS state.db 并清 pending。已有旧文件仅保留其原 inode 作证据，不复制用户 payload。任何未知、冲突、旧 provider 证据或读回失败均 HOLD，不能重新生成/覆盖证据。稀有明确编辑只短时间使用既有远端 writer 和内部 metadata lease；普通未启用分块同步路径不能新增每文件锁或哈希。
+- 已获真实 native BLAKE3 内容/成员/清单证据时，不凭 MD/SHA 字段猜权限；旧外部格式确切选中一种算法才核对该声明，实际错误声明仍必须拒绝。历史多种兼容标记没有明确选中来源时 HOLD，不初始化多种摘要，也不删除既有数据。真正外部兼容读与自有 native 默认读分开。Crypt 自用 V4 key identity 为派生密钥上的版本化 keyed BLAKE3（用途分离），不能持久化快速口令哈希；旧加密未知回执保留待明确迁移。标准 Rclone crypt 的 scrypt、密文和 AEAD 不变。
+- 本节说明目标实现边界，非全部路径已验收证明。验收必须分别记录真实新建 owner、SQLite CAS 与 native metadata 跨文件故障、现有 P6 真实 loopback 不重传、未知 pending 负例，以及对旧对象/外部格式的明确读取证据。无实际生产支持或资格时 UI 保持 HOLD。
+
 ## 代码路径与选择
 
 | 路径 | 实际用途与处理 |
