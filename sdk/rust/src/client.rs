@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 #[path="state_journal.rs"]
 mod state_journal;
 #[path="client_transformed_range.rs"] mod transformed_range;
-pub use transformed_range::LogicalObjectObservation;
+pub use transformed_range::{LogicalB3ObjectObservation,LogicalObjectObservation};
 #[path="client_stored_revision.rs"] mod stored_revision;
 pub use stored_revision::VerifiedStoredStreamObservation;
 
