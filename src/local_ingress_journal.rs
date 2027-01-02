@@ -87,6 +87,15 @@ impl RawJournal{
    tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_logical TEXT;
      ALTER TABLE local_ingress_intent ADD COLUMN mount_recipe TEXT;")?;Ok(())
   })?;
+  // A retained logical source for existing-target O_TRUNC is distinct from
+  // create-only ingress. It binds the existing shared native replacement
+  // reservation before any source bytes are written or acknowledged.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_mount_replacement",1,|tx|{
+   tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_replacement_op TEXT;
+      ALTER TABLE local_ingress_intent ADD COLUMN mount_replacement_b3 TEXT;
+      ALTER TABLE local_ingress_intent ADD COLUMN mount_prior_native TEXT;
+      CREATE UNIQUE INDEX local_ingress_mount_replacement ON local_ingress_intent(scope,mount_replacement_op) WHERE mount_replacement_op IS NOT NULL;")?;Ok(())
+  })?;
   let journal=Arc::new(Self{conn:Mutex::new(conn),scope:scope.into(),root,root_id});
   journal.recover()?;Ok(journal)
  }
@@ -110,6 +119,28 @@ impl RawJournal{
   ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE scope=?1 AND target_guard=?2 AND retained_mount_source=1 AND phase NOT IN(4,5))",params![self.scope,guard],|r|r.get::<_,bool>(0))?,"retained mounted source requires explicit owned recovery");
   tx.execute("INSERT INTO local_ingress_intent(op,scope,root_id,parent_id,target,target_guard,stage,stage_guard,native,len,b3,phase,retained_mount_source) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,0,?9)",params![op,self.scope,self.root_id,parent_id,target,guard,stage,stage.to_lowercase(),retained_mount_source])?;tx.commit()?;Ok(op)
  }
+ /// Separate existing-target logical source reservation. The old stored
+ /// generation is retained; no bytes are copied/decoded by an O_TRUNC open.
+ /// The actual native replacement reservation already exists in this exact
+ /// state.db. A crash in the gap is HOLD and cannot be treated as fresh.
+ pub(crate) fn reserve_retained_replacement_source(&self,root:&Path,stage:&str,parent_id:&str,admission:&crate::native_replacement::NativeReplacementSourceAdmission)->Result<String>{
+  self.verify_root(root)?;ensure!(admission.scope()==self.scope,"mounted replacement scope differs");
+  let target=admission.target();let target_path=crate::remote_store::local_path(&self.root,target)?;let stage_path=crate::remote_store::local_path(&self.root,stage)?;
+  ensure!(target_path!=stage_path&&target_path.parent()==stage_path.parent()&&!present(&stage_path)?&&present(&target_path)?,"mounted replacement namespace differs");
+  let old=open_attributes(&target_path)?;
+  ensure!(same_native(&old,admission.old_native())?,"mounted replacement old native generation changed");
+  drop(old);
+  let op=crate::model::new_id();let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let reserved:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_replacement_intent WHERE scope=?1 AND target=?2 COLLATE BINARY AND op=?3 AND phase=-2 AND reserved_b3=?4 AND b3=?4 AND bound IS NULL AND receipt IS NULL)",
+    params![self.scope,target,admission.op(),admission.reservation_b3()],|r|r.get(0))?;
+  ensure!(reserved,"mounted old target replacement reservation not positively reserved");
+  let guard=target.to_lowercase();
+  ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE scope=?1 AND target_guard=?2 AND phase NOT IN(4,5))",params![self.scope,guard],|r|r.get::<_,bool>(0))?,"mounted source target already pending");
+  tx.execute("INSERT INTO local_ingress_intent(op,scope,root_id,parent_id,target,target_guard,stage,stage_guard,native,len,b3,phase,retained_mount_source,mount_replacement_op,mount_replacement_b3,mount_prior_native)
+    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,0,1,?9,?10,?11)",
+    params![op,self.scope,self.root_id,parent_id,target,guard,stage,stage.to_lowercase(),admission.op(),admission.reservation_b3(),admission.old_native()])?;
+  tx.commit()?;Ok(op)
+ }
  /// Exact sealed logical source transfers its existing target reservation
  /// to the actual final wire inode in the same metadata transaction. Never
  /// exposes a window for another ingress to claim the final target, and
@@ -122,7 +153,7 @@ impl RawJournal{
   ensure!(target_path!=stage_path&&target_path.parent()==stage_path.parent()&&!present(&stage_path)?&&!present(&target_path)?,"transformed ingress exact target or stage occupied");
   ensure!(crate::model::valid_hash(source_b3),"transformed ingress sealed digest invalid");
   let op=crate::model::new_id();let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-  let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent i JOIN local_ingress_owned_receipt o ON o.op=i.op AND o.scope=i.scope AND o.native=i.native WHERE i.op=?1 AND i.scope=?2 AND i.root_id=?3 AND i.parent_id=?4 AND i.target=?5 AND i.native=?6 AND i.len=?7 AND i.b3=?8 AND i.phase=2 AND i.successor IS NULL)",
+  let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent i JOIN local_ingress_owned_receipt o ON o.op=i.op AND o.scope=i.scope AND o.native=i.native WHERE i.op=?1 AND i.scope=?2 AND i.root_id=?3 AND i.parent_id=?4 AND i.target=?5 AND i.native=?6 AND i.len=?7 AND i.b3=?8 AND i.phase=2 AND i.successor IS NULL AND i.mount_replacement_op IS NULL)",
    params![source_op,self.scope,self.root_id,parent_id,target,source_native,source_len,source_b3],|r|r.get(0))?;
   ensure!(owned,"transformed ingress exact sealed source reservation differs");
   ensure!(tx.execute("UPDATE local_ingress_intent SET successor=?3 WHERE op=?1 AND scope=?2 AND phase=2 AND successor IS NULL",params![source_op,self.scope,op])?==1,"transformed ingress one-use successor reservation refused");
@@ -173,7 +204,7 @@ impl RawJournal{
   self.verify_root(root)?;
   let load=||->Result<(String,String,String,Option<u64>,Option<String>,Option<String>)>{
    let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
-   c.query_row("SELECT stage,parent_id,native,len,b3,successor FROM local_ingress_intent i WHERE op=?1 AND scope=?2 AND root_id=?3 AND target=?4 AND retained_mount_source=1 AND native IS NOT NULL
+   c.query_row("SELECT stage,parent_id,native,len,b3,successor FROM local_ingress_intent i WHERE op=?1 AND scope=?2 AND root_id=?3 AND target=?4 AND retained_mount_source=1 AND native IS NOT NULL AND mount_replacement_op IS NULL
    AND ((NOT ?5 AND phase=1 AND successor IS NULL AND len IS NULL AND b3 IS NULL) OR (?5 AND phase=2 AND len IS NOT NULL AND b3 IS NOT NULL AND (successor IS NULL OR EXISTS(SELECT 1 FROM local_ingress_intent s WHERE s.op=i.successor AND s.scope=i.scope AND s.root_id=i.root_id AND s.parent_id=i.parent_id AND s.target=i.target AND s.phase=5))))",
     params![op,self.scope,self.root_id,target_relative,sealed],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?.context("mounted source not exactly resumable; retain unknown/published outcome")
   };
@@ -223,7 +254,7 @@ impl RawJournal{
     CASE WHEN i.successor IS NULL THEN i.b3 ELSE s.b3 END,
     CASE WHEN i.successor IS NULL THEN i.native ELSE s.native END
     FROM local_ingress_intent i LEFT JOIN local_ingress_intent s ON s.op=i.successor AND s.scope=i.scope AND s.root_id=i.root_id AND s.parent_id=i.parent_id AND s.target=i.target AND s.retained_mount_source=0
-    WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.mount_logical=?4 AND i.retained_mount_source=1
+    WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.mount_logical=?4 AND i.retained_mount_source=1 AND i.mount_replacement_op IS NULL
       AND ((i.phase=4 AND i.successor IS NULL) OR (i.phase IN(2,5,6) AND i.successor IS NOT NULL AND s.phase=4 AND s.native!=i.native)) LIMIT 2")?;
   let mut rows=q.query(params![self.scope,self.root_id,target,logical])?;
   let row=rows.next()?.context("no exact committed mounted prior basis")?;
@@ -277,7 +308,7 @@ impl RawJournal{
   type StatusRow=(i64,Option<u64>,Option<String>,Option<String>,Option<String>,Option<i64>,Option<u64>,Option<String>,Option<String>);
   let row:StatusRow=c.query_row("SELECT i.phase,i.len,i.b3,i.native,i.successor,s.phase,s.len,s.b3,s.native
    FROM local_ingress_intent i LEFT JOIN local_ingress_intent s ON s.op=i.successor AND s.scope=i.scope AND s.root_id=i.root_id AND s.parent_id=i.parent_id AND s.target=i.target
-   WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.op=?4 AND i.retained_mount_source=1",
+   WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.op=?4 AND i.retained_mount_source=1 AND i.mount_replacement_op IS NULL",
    params![self.scope,self.root_id,target,op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))
    .optional()?.context("mounted operation absent from selected scope and exact target")?;
   let (phase,len,b3,native,successor,successor_phase,wire_len,wire_b3,wire_native)=row;
@@ -296,7 +327,7 @@ impl RawJournal{
   Ok(MountedSourceStatus::Hold)
  }
  pub(crate) fn seal(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET len=?4,b3=?5,phase=2 WHERE op=?1 AND scope=?2 AND phase=1 AND native=?3",params![op,self.scope,native,len,b3])}
- pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5 AND successor IS NULL",params![op,self.scope,native,len,b3])}
+ pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5 AND successor IS NULL AND mount_replacement_op IS NULL",params![op,self.scope,native,len,b3])}
  pub(crate) fn commit(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=4 WHERE op=?1 AND scope=?2 AND phase=3 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
  /// Local caller positively knows the held native stage has never published
  /// (or a typed syscall rejection). Recovery never assumes that from phase 3.

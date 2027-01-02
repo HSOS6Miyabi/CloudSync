@@ -247,6 +247,19 @@ impl NativeBoundCandidate{
         self.physical==id&&self.private_acl==acl
     }
 }
+/// Exact reserved existing-target operation, for an independently owned
+/// acknowledged logical write source. Construction does not confer generic
+/// replace permission: the app must match this reservation in the same
+/// durable state authority before native source creation.
+#[derive(Clone,Debug)]
+pub struct NativeReplacementSourceAdmission{scope:String,op:String,target:String,reserved_b3:String,old_native:String}
+impl NativeReplacementSourceAdmission{
+    pub fn scope(&self)->&str{&self.scope}
+    pub fn op(&self)->&str{&self.op}
+    pub fn target(&self)->&str{&self.target}
+    pub fn reservation_b3(&self)->&str{&self.reserved_b3}
+    pub fn old_native(&self)->&str{&self.old_native}
+}
 impl<R:Serialize> NativeReplacementReservation<R>{
     pub fn capture(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
         old:&model::Entry,remote:R,owner:&dyn Fn()->Result<()>)->Result<Self>{
@@ -297,6 +310,12 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         let paths=reservation.qualified_paths(owner)?;
         ensure!(!present(&paths.stage)?&&!present(&paths.quarantine)?&&!present(&paths.archive)?,"reserved replacement name already occupied");
         Ok(reservation)
+    }
+    pub fn standalone_source_admission(&self,proof:&NativeStandaloneControlProof,expected_old_native:&str)->Result<NativeReplacementSourceAdmission>{
+        self.require_standalone_control(proof)?;
+        ensure!(self.old.full_id==expected_old_native,"standalone source old native proof differs");
+        Ok(NativeReplacementSourceAdmission{scope:self.scope.clone(),op:self.op.clone(),target:self.target.clone(),
+            reserved_b3:self.digest()?,old_native:self.old.full_id.clone()})
     }
     pub fn reserve_name(&self,journal:&mut ReplacementJournal)->Result<()>{journal.reserve_name(&self.op,&self.target,self)}
     pub fn op(&self)->&str{&self.op}
