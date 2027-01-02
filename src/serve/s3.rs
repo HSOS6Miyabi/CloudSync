@@ -352,7 +352,7 @@ impl S3 for BucketStore {
             .transpose()?;
         let rule = self.publication(&p, i.if_match, i.if_none_match).await?;
         let mut pipe = (!dir).then(|| {
-            Pipe::start(self.db.clone(), p.clone(), expected, rule.clone()).with_md5()
+            Pipe::start(self.db.clone(), p.clone(), expected, rule.clone()).with_s3_checksum(i.content_md5.is_some())
         });
         if let Some(mut stream) = i.body {
             while let Some(chunk) = stream.next().await {
@@ -369,7 +369,7 @@ impl S3 for BucketStore {
                 .finish(i.content_md5.as_deref())
                 .await
                 .map_err(publication_error)?;
-            let tag = ETag::Strong(hash);
+            let tag = ETag::Strong(hash.ok_or_else(|| Error::new(InternalError))?);
             self.tags.remember(p, rev, tag.clone());
             Some(tag)
         } else {

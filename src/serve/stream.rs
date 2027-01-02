@@ -77,13 +77,40 @@ impl Publication {
     }
 }
 
+enum PipeHash {
+    None,
+    Blake3(blake3::Hasher),
+    Md5(Md5),
+}
+impl PipeHash {
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::None => {},
+            Self::Blake3(h) => { h.update(bytes); },
+            Self::Md5(h) => h.update(bytes),
+        }
+    }
+    // A requested Content-MD5 must actually be computed on the incoming
+    // stream. Ordinary non-S3 callers neither request nor compute a digest.
+    fn finish(self, expected_md5: Option<&str>) -> (bool, Option<String>) {
+        match self {
+            Self::None => (expected_md5.is_none(), None),
+            Self::Blake3(h) => (expected_md5.is_none(), Some(h.finalize().to_hex().to_string())),
+            Self::Md5(h) => {
+                let digest=h.finalize();
+                (expected_md5.is_none_or(|m| m==base64::engine::general_purpose::STANDARD.encode(digest)),
+                 Some(::hex::encode(digest)))
+            }
+        }
+    }
+}
 pub struct Pipe {
     tx: DuplexStream,
     done: oneshot::Sender<()>,
     worker: tokio::task::JoinHandle<Result<Stat>>,
     len: u64,
     expected: Option<u64>,
-    hash: Option<Md5>,
+    hash: PipeHash,
 }
 impl Pipe {
     pub fn start(db: Backend, path: String, expected: Option<u64>, rule: Publication) -> Self {
@@ -96,11 +123,11 @@ impl Pipe {
             worker,
             len: 0,
             expected,
-            hash: None,
+            hash: PipeHash::None,
         }
     }
-    pub fn with_md5(mut self) -> Self {
-        self.hash = Some(Md5::new());
+    pub fn with_s3_checksum(mut self, content_md5: bool) -> Self {
+        self.hash = if content_md5 { PipeHash::Md5(Md5::new()) } else { PipeHash::Blake3(blake3::Hasher::new()) };
         self
     }
     pub async fn push(&mut self, b: &[u8]) -> Result<()> {
@@ -112,16 +139,13 @@ impl Pipe {
             self.expected.is_none_or(|v| self.len <= v),
             "excess upload data"
         );
-        if let Some(hash) = &mut self.hash {
-            hash.update(b);
-        }
+        self.hash.update(b);
         self.tx.write_all(b).await?;
         Ok(())
     }
-    pub async fn finish(self, md5: Option<&str>) -> Result<(Stat, String)> {
-        let digest = self.hash.unwrap_or_default().finalize();
-        let valid = self.expected.is_none_or(|v| v == self.len)
-            && md5.is_none_or(|m| m == base64::engine::general_purpose::STANDARD.encode(digest));
+    pub async fn finish(self, md5: Option<&str>) -> Result<(Stat, Option<String>)> {
+        let (integrity, digest) = self.hash.finish(md5);
+        let valid = self.expected.is_none_or(|v| v == self.len) && integrity;
         drop(self.tx);
         if valid {
             let _ = self.done.send(());
@@ -132,7 +156,7 @@ impl Pipe {
         ensure!(valid, "upload integrity check failed");
         let stat = result?;
         ensure!(stat.size == self.len, "published length differs");
-        Ok((stat, ::hex::encode(digest)))
+        Ok((stat, digest))
     }
 }
 
@@ -539,6 +563,19 @@ mod tests {
     use super::*;
     use cloudsync_transfer_io::fault::{arm, Fault};
     use std::{collections::BTreeMap, path::Path};
+
+    #[test]
+    fn s3_checksum_default_blake3_and_explicit_md5_only() {
+        assert_eq!(PipeHash::None.finish(None),(true,None));
+        assert_eq!(PipeHash::None.finish(Some("anything")),(false,None));
+        let mut b3=PipeHash::Blake3(blake3::Hasher::new());
+        b3.update(b"abc");
+        assert_eq!(b3.finish(None),(true,Some(blake3::hash(b"abc").to_hex().to_string())));
+        let mut md=PipeHash::Md5(Md5::new());md.update(b"abc");
+        assert_eq!(md.finish(Some("kAFQmDzST7DWlj99KOF/cg==")),(true,Some("900150983cd24fb0d6963f7d28e17f72".into())));
+        let mut wrong=PipeHash::Md5(Md5::new());wrong.update(b"abc");
+        assert!(!wrong.finish(Some("1B2M2Y8AsgTpgAmY7PhCfg==")).0);
+    }
 
     fn service(root: &Path, state: &Path, compress: bool) -> Backend {
         let mut options = BTreeMap::from([("root".into(), root.to_str().unwrap().into())]);
