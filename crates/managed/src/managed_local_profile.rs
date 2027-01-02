@@ -1274,11 +1274,34 @@ mod managed_preview_publisher_tests{
   let workspace=security::new_path(&base.join("workspace"))?;security::create_private(&workspace)?;
   let repo_path=security::new_path(&base.join("repo"))?;let state=security::new_path(&base.join("state"))?;
   validate_locations(&workspace,&repo_path,&state)?;
+  use cloudsync_base::processor_family::ProcessorFamily;
+  use cloudsync_engine::{processor_family_gate::RegisteredWorkspaceRoute,workspaces::Registry};
+  let registry=Registry::owned_fixture(&t)?;
+  let cfg:cloudsync_store::remote_store::Config=serde_json::from_value(serde_json::json!({
+   "backend":"local","processor_family":"cloudsync","options":{"root":repo_path},"credentials":{}
+  }))?;
+  let route=|fresh:bool|->Result<ManagedFamilyPreflight>{
+   let registered=RegisteredWorkspaceRoute::preflight_in(registry.clone(),"preview-metadata-fixture",
+    &workspace,&state,"managed-local",false,ProcessorFamily::CloudSync,&cfg,fresh)?;
+   ManagedFamilyPreflight::new(registered,cfg.clone(),&workspace,&state,fresh.then_some(repo_path.as_path()),
+     "managed-local",fresh,fresh,fresh)
+  };
   let id=random_id()?;let pubp=PublicProfile{schema:1,mode:"managed_local_v1".into(),binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))?,repo_id:id,parameters:PublicParameters::generate(1)?,compression:Compression::Raw,content_crypt:true};
-  let master="synthetic preview catalog metadata fixture only";let k=keys(&pubp,master)?;let a=profile_authority(workspace.clone(),repo_path.clone(),&pubp,None,true)?;
+  let master="synthetic preview catalog metadata fixture only";
+  let plan=route(true)?;plan.require_ordinary_creation(true)?;
+  let lease=Arc::new(plan.open()?);lease.require_creation(true)?;
+  assert!(lease.workspace().state.join("state.db").is_file());
+  let k=keys(&pubp,master)?;
+  let a=profile_authority_impl(Some(lease.clone()),workspace.clone(),repo_path.clone(),&pubp,
+   Some((lease.workspace().state.clone(),security::identity(&lease.workspace().state,true)?)),true)?;
   let repo=LocalManagedRepository::initialize(&repo_path,pubp.binding.clone(),&pubp.repo_id,&a)?;let genesis=repo.initialize_catalog(&k.catalog)?;write_new(&public_path(&repo_path),&pubp)?;
-  let profile=new_profile_state(&state,workspace.clone(),repo_path.clone(),pubp.clone())?;drop(repo);drop(k);
-  let session=ManagedSession::open_owned_master(&state,Zeroizing::new(master.into()))?;
+  let profile=new_registered_profile_state(&lease,pubp.clone())?;
+  drop(repo);drop(k);drop(a);drop(lease);
+  // The state-only entry is still rejected. Reopen only the exact existing
+  // registered fixture owner, with no concurrent live workspace owner and
+  // no real user registry or process-global credential/environment changes.
+  assert!(ManagedSession::open_owned_master(&state,Zeroizing::new(master.into())).is_err());
+  let session=ManagedSession::open_registered_master(Arc::new(route(false)?.open_existing()?),Zeroizing::new(master.into()))?;
   let parent=session.execute(Action::MakeDirectory{path:"Projects".into(),expected:genesis.generation()})?;
   let dir=session.execute(Action::MakeDirectory{path:"Projects/Docs".into(),expected:number(&parent,"generation")?})?;
   security::create_private(&workspace.join("Projects"))?;security::create_private(&workspace.join("Projects/Docs"))?;
