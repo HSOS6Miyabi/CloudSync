@@ -504,7 +504,7 @@ impl Registry{
     /// its own LOCALAPPDATA. Create exactly fresh CloudSync/Workspaces under a
     /// real owned TempDir, never accept an arbitrary appdata path. The
     /// process-local projection permission is not inherited by the child.
-    #[cfg(any(test,debug_assertions,feature="owned-workspace-family-fixture"))]
+    #[cfg(any(test,debug_assertions,feature="test-fixtures",feature="owned-workspace-family-fixture"))]
     pub fn owned_fixture_appdata(temp:&tempfile::TempDir)->Result<Self>{
         let anchor=temp.path().canonicalize()?;
         let parent=anchor.join("CloudSync");

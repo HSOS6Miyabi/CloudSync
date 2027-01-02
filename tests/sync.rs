@@ -649,21 +649,48 @@ fn cloud_filter_detach_preserves_files(){
     put(&s.w.root,"online.txt",b"online only");put(&s.w.root,"local.txt",b"will be edited");s.refresh(true).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
-    let mut c=Client::open(&root,&t.path().join("detach-index"),url.clone(),TOKEN.into(),true).unwrap();
+    let state=t.path().join("detach-index");
+    // Both the actual registered owner and the CLI subprocess must use the
+    // same fresh registry, never the host's desktop workspace/AppData.
+    let mut home=tempfile::Builder::new().prefix("detach-owner-").tempdir_in(t.path()).unwrap();
+    home.disable_cleanup(true); // retain owner proof along with uncertain CF fixture
+    let appdata=home.path().canonicalize().unwrap();
+    let profile="native-detach-fixture";
+    let registry=cloudsync::workspaces::Registry::owned_fixture_appdata(&home).unwrap();
+    let route=cloudsync::processor_family_gate::RegisteredWorkspaceRoute::preflight_native_client_in(
+        registry,profile,&root,&state,&url,true,true).unwrap();
+    let mut c=Client::open_registered(route,url.clone(),TOKEN.into(),true,cloudsync::pause_hydration::Policy::Allow).unwrap();
     c.sync_once(true).unwrap();
     assert!(cloudsync::cloud::owned_root(&root).unwrap());
     assert!(cloudsync::cloud::is_placeholder(&root.join("online.txt")));
     assert_eq!(get(&root,"local.txt"),b"will be edited");
     put(&root,"local.txt",b"unsynchronized local edit");
     drop(c);
-    let offline=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
-        .arg("detach").arg("--root").arg(&root).env_remove("CLOUDSYNC_TOKEN").output().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let detach_command=||{
+        let mut cmd=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        cmd.arg("detach").arg("--root").arg(&root).arg("--state").arg(&state)
+            .arg("--server").arg(&url).arg("--desktop-profile").arg(profile).arg("--processor-family").arg("cloudsync")
+            .env_clear().current_dir(&appdata)
+            .env("HOME",&appdata).env("USERPROFILE",&appdata).env("LOCALAPPDATA",&appdata).env("APPDATA",&appdata)
+            .env("XDG_CONFIG_HOME",&appdata).env("XDG_CACHE_HOME",&appdata).env("XDG_DATA_HOME",&appdata)
+            .env("TMP",&appdata).env("TEMP",&appdata).env("TMPDIR",&appdata)
+            .env("NO_PROXY","127.0.0.1").env("CLOUDSYNC_USN_ACCESS","off");
+        let system=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+        assert!(system.is_absolute()&&system.is_dir());
+        let bin=system.join("System32");assert!(bin.is_dir());
+        cmd.env("SystemRoot",&system).env("WINDIR",&system).env("PATH",std::env::join_paths([bin,system]).unwrap());
+        cmd
+    };
+    let offline=detach_command().output().unwrap();
     assert!(!offline.status.success(),"a fresh process must refuse an offline placeholder");
+    // A parser or family-admission refusal is not a passing offline fixture.
+    let offline_error=String::from_utf8_lossy(&offline.stderr);
+    let expected=format!("cannot revert locally: {}",root.join("online.txt").display());
+    assert!(offline_error.contains(&expected),"expected online-only local-revert refusal: {offline_error}");
     assert!(cloudsync::cloud::owned_root(&root).unwrap());
     assert!(cloudsync::cloud::is_placeholder(&root.join("online.txt")));
-    let online=std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
-        .arg("detach").arg("--root").arg(&root).arg("--server").arg(url)
-        .env("CLOUDSYNC_TOKEN",TOKEN).output().unwrap();
+    let online=detach_command().env("CLOUDSYNC_TOKEN",TOKEN).output().unwrap();
     assert!(online.status.success(),"{}",String::from_utf8_lossy(&online.stderr));
     assert!(!cloudsync::cloud::owned_root(&root).unwrap());
     assert!(!cloudsync::cloud::is_placeholder(&root.join("online.txt")));
@@ -671,6 +698,7 @@ fn cloud_filter_detach_preserves_files(){
     assert_eq!(get(&root,"local.txt"),b"unsynchronized local edit");
     cloudsync::cloud::detach(&root,None,None).unwrap();
     assert_native_fixture_detached(&root);
+    drop(home); // retained registry is removed only by verified outer cleanup
     cleanup_verified_fixture(t,s,stop);
 }
 
