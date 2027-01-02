@@ -24,8 +24,8 @@ jobs:
       large_file: 'true'
       components: 'true'
       code: 'true'
-      library_os: '["windows-latest"]'
-      library: '[{"os":"windows-latest","part":"lib"},{"os":"windows-latest","part":"extra"}]'
+      library_os: '["windows-latest","windows-11-arm"]'
+      library: '[{"os":"windows-latest","part":"lib"}]'
     steps:
       - run: 'true'
   library-build:
@@ -199,3 +199,32 @@ jobs:
         run: |
           ./tests/hosted-core-temp.ps1
           ./tests/gated-fixtures.ps1 -Suite managed-preview
+  # Temporary: the tests whose mock server had a nonblocking connection, 20 times.
+  repeat:
+    needs: library-build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: library-tests-${{ matrix.os }}
+      - run: node scripts/test-programs.mjs unpack library-tests.tar.zst
+      - shell: pwsh
+        run: |
+          $tests = @('wps::remote_data_pack::tests::', 'management_wps_actual_loopback_is_get_only', 's3_management_observation_head_only_exact_selected',
+            'ordinary_history_refresh_owned_listener_preserves_exact_revision', 'bound_policy_account_read_uses_only_current_cookie_get')
+          $bad = 0
+          foreach ($round in 1..20) {
+            $output = node scripts/test-programs.mjs run --features owned-wps-loopback-fixture --lib --no-fail-fast -- @tests 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            $passed = 0
+            $output -cmatch '^test result: ok\. \d+ passed' | ForEach-Object { $passed += [int]($_ -replace '^test result: ok\. (\d+) .*', '$1') }
+            "round ${round}: exit $code, passed $passed"
+            if ($code -or $passed -ne 9) { $bad++; $output }
+          }
+          if ($bad) { throw "$bad of 20 rounds failed" }
