@@ -11,6 +11,12 @@ inputs:
   warm:
     description: "'true' only in warm-cache.yml: do nothing when the exact entry exists."
     default: 'false'
+outputs:
+  native-key:
+    description: >-
+      Set when the finished C++ archives of this build are not stored yet. The
+      caller saves target/native-cache under it after its first build.
+    value: ${{ steps.native-restore.outputs.cache-hit != 'true' && steps.native.outputs.key || '' }}
 runs:
   using: composite
   steps:
@@ -76,3 +82,19 @@ runs:
           ~/.cargo/registry/cache
           target
         key: ${{ steps.key.outputs.key }}
+    # Every crate waits for the C++ files of cloudsync-base, which take 40 seconds.
+    # crates/base/build.rs checks all its inputs again before it uses an archive.
+    - id: native
+      if: inputs.warm != 'true' && runner.os == 'Windows'
+      shell: bash
+      run: |
+        sources=$({ git ls-files -s -- native windows/modern_dialog.h crates/base/build.rs; echo "$ImageVersion"; } | git hash-object --stdin | cut -c1-12)
+        key='${{ steps.key.outputs.prefix }}'
+        echo "key=native-${key#deps-}$sources" >> "$GITHUB_OUTPUT"
+        echo "CLOUDSYNC_NATIVE_CACHE=$(cygpath -w "$GITHUB_WORKSPACE/target/native-cache")" >> "$GITHUB_ENV"
+    - id: native-restore
+      if: inputs.warm != 'true' && runner.os == 'Windows'
+      uses: actions/cache/restore@v4
+      with:
+        path: target/native-cache
+        key: ${{ steps.native.outputs.key }}

@@ -93,6 +93,11 @@ fn write_native_stamp(out_dir:&Path,lib_name:&str,key:&str){
     // causes a safe rebuild next time, never reuse by mtime.
     let _=std::fs::write(native_stamp(out_dir,lib_name),format!("{key} {digest}\n"));
 }
+/// CI keeps finished archives between machines in this directory. The name holds
+/// the key of every input, so a file of other sources or tools is never found.
+fn shared_archive(lib_name:&str,key:&str)->Option<PathBuf>{
+    std::env::var_os("CLOUDSYNC_NATIVE_CACHE").map(|dir|PathBuf::from(dir).join(format!("{lib_name}-{key}.lib")))
+}
 fn base_build() -> cc::Build {
     let mut build = cc::Build::new();
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
@@ -142,6 +147,12 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
         build.file(src);
     }
     let key=native_input_key(&build,lib_name,&all_inputs);
+    let shared=key.as_deref().and_then(|key|shared_archive(lib_name,key));
+    if let (Some(key),Some(shared))=(key.as_deref(),shared.as_deref()){
+        if shared.is_file()&&std::fs::copy(shared,out_dir.join(format!("{lib_name}.lib"))).is_ok(){
+            write_native_stamp(out_dir,lib_name,key);
+        }
+    }
     if key.as_deref().is_some_and(|key|archive_up_to_date(out_dir,lib_name,key)) {
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static={lib_name}");
@@ -155,6 +166,10 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
         assert_eq!(native_input_key(&build,lib_name,&all_inputs).as_deref(),Some(key),
             "native inputs changed during compilation of {lib_name}; rerun the build");
         write_native_stamp(out_dir,lib_name,key);
+        if let (Some(shared),Some(archive))=(shared,archive_path(out_dir,lib_name)){
+            let _=shared.parent().map(std::fs::create_dir_all);
+            let _=std::fs::copy(archive,shared);
+        }
     }
 }
 

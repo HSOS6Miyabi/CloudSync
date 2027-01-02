@@ -368,7 +368,7 @@
             )
         }
         @{
-            Name = 'shell-lifetime'
+            Name = 'shell-lifetime-library'
             Platform = 'windows-client'
             Select = @('--lib')
             Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_EXPLORER_TEST = '1'; CLOUDSYNC_INDEX_FOLDER_TEST = '1' }
@@ -504,6 +504,19 @@
             Platform = 'windows'
             Select = @('--features', 'owned-wps-recycle-fixture', '--lib')
             Filter = 'recycle'
+        }
+        # Only the SDK has these two modules, and only with this feature.
+        @{
+            Name = 'wps-sdk'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--lib')
+            Filter = 'sync::baseline_tests::'
+        }
+        @{
+            Name = 'wps-sdk'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--lib')
+            Filter = 'sync::safety_tests::'
         }
     )
 }

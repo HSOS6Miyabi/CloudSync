@@ -57,6 +57,8 @@ jobs:
       full: ${{ steps.scope.outputs.full }}
       code: ${{ steps.scope.outputs.code }}
       core: ${{ steps.scope.outputs.core }}
+      library_os: ${{ steps.scope.outputs.library_os }}
+      library: ${{ steps.scope.outputs.library }}
       desktop: ${{ steps.scope.outputs.desktop }}
       large_file: ${{ steps.scope.outputs.large_file }}
       components: ${{ steps.scope.outputs.components }}
@@ -156,9 +158,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-deps
+        id: deps
         with:
           key: check
       - run: cargo check --locked --workspace --all-targets
+      - if: github.ref == 'refs/heads/main' && steps.deps.outputs.native-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: target/native-cache
+          key: ${{ steps.deps.outputs.native-key }}
       # macOS and ARM64 have no core job on most pushes.
       - name: Test the file backend of this platform
         if: ${{ !cancelled() }}
@@ -168,9 +176,9 @@ jobs:
     if: needs.tracked-sources.outputs.code == 'true'
     # The parts compile different targets of the same crate, so splitting them
     # repeats no work: the unit tests, the other tests, and the WPS fixture builds.
-    # Windows runs the slow tests of managed repositories (managed) on their own, and the
-    # comparison with rclone beyond 1 GiB (large-file) when that code changed. wps-extra
-    # has every test that needs the whole library or a small crate with another feature.
+    # Windows has its unit tests in library, which several jobs share. The about 90
+    # programs of integration need 700 MB and only one job, so they stay where they
+    # are built. macOS has one WPS test and runs it in integration.
     # Every leg finishes, because the next push is compared with what was tested.
     strategy:
       fail-fast: false
@@ -192,7 +200,7 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-      - if: matrix.part == 'integration' || matrix.part == 'large-file'
+      - if: matrix.part == 'integration'
         uses: ./.github/actions/install-rclone
       # Later steps only run what this step built. When it fails they are skipped,
       # so the compiler error is the one failure to read.
@@ -202,20 +210,9 @@ jobs:
         run: |
           switch ('${{ matrix.part }}') {
             lib { cargo test --locked --workspace --lib --no-run }
-            managed {
-              # These tests start target/debug/cloudsync.exe. Cargo builds it for any
-              # integration test, in parallel with the library; this one is empty here.
-              cargo test --locked --workspace --lib --test unix_socket --no-run
-            }
             integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
             wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --no-run }
-            'wps-extra' { cargo test --locked --workspace --features owned-wps-recycle-fixture --lib --no-run }
-            'large-file' { cargo test --locked --workspace --test p5_large_file_streaming_acceptance --no-run }
           }
-      - name: Qualify Cloud Filter absence on hosted core retirement volumes
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
       - name: Wait for the OpenSSH server
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && env.OPENSSH_INSTALL }}
         shell: pwsh
@@ -225,14 +222,9 @@ jobs:
       # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
       # here run one by one below, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' && matrix.part != 'wps-extra' && matrix.part != 'large-file' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
-      # Uses real Registry::register instead of malformed Native CLI startup.
-      - name: Verify legitimate pre-open registrations retain and retire actual local data
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
       - name: Run the scale tests at a small size
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Linux' }}
         run: cargo test --locked --workspace --test scale --test client_scale -- --ignored --nocapture
@@ -252,35 +244,6 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install -y restic
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./tests/gated-fixtures.ps1 -Suite restic-library
-      - name: Verify exact owned WPS private child, history and recovery
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite wps-private
-      - name: Verify exact owned preview plaintext and WPS upload archive
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite preview-archive
-      - name: Collect owned current-user creation diagnostic (not business acceptance)
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: ./tests/hosted-owner-diagnostic.ps1
-      # These stream more than 1 GiB and compare the result with rclone, which takes
-      # minutes. The push tier has this part only when the large-file code changed.
-      - name: Verify large-file streaming against rclone
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'large-file' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite large-file
-      # Runs in the shortest part that has the library. ARM64 has no wps-extra.
-      - name: Verify 512 MiB transfers and backups of the library
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == (matrix.os == 'windows-latest' && 'wps-extra' || 'managed') && needs.tracked-sources.outputs.large_file == 'true' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite large-file-library -Features '${{ matrix.part == 'wps-extra' && 'owned-wps-recycle-fixture' || '' }}'
-      - name: Publish and remove many preview packs
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'managed' && needs.tracked-sources.outputs.full == 'true' }}
-        shell: pwsh
-        run: |
-          ./tests/hosted-core-temp.ps1
-          ./tests/gated-fixtures.ps1 -Suite managed-preview
       - name: Verify exact owned storage quota restore fixture
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}
         shell: pwsh
@@ -294,7 +257,7 @@ jobs:
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite storage-history
       - name: Verify exact owned WPS namespace rename and move
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && (matrix.part == 'wps' || matrix.part == 'integration' && runner.os == 'macOS') }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-namespace
       # Linux and Windows: the tests for unconfirmed uploads and deletions exist only on Windows.
@@ -306,36 +269,6 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.arch == 'X64' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-hold
-      - name: Verify standalone WPS SDK state and one-attempt deletion
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
-        run: |
-          cargo test --locked -p wps365-sdk --lib --features owned-wps-loopback-fixture sync:: -- --test-threads=1
-      - name: Test the Windows file backend with the ARM64 coroutines
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
-        run: |
-          cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers
-      - name: Verify local recycle journal guards without invoking the Windows Shell
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite wps-recycle
-      # The Rust side starts the service and runs the Go side against it, so neither
-      # cargo test nor go test covers this protocol alone.
-      - uses: actions/setup-go@v5
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' && needs.tracked-sources.outputs.components == 'true' }}
-        with:
-          go-version-file: mount-helper/go.mod
-          cache: false
-      - name: Write through the mount helper into the Rust service
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' && needs.tracked-sources.outputs.components == 'true' }}
-        shell: pwsh
-        env:
-          CGO_ENABLED: '0'
-        run: |
-          $env:CLOUDSYNC_OWNED_VFS_GO_TEST_EXE = "$env:RUNNER_TEMP/mount-helper.test.exe"
-          go test -C mount-helper -c -o $env:CLOUDSYNC_OWNED_VFS_GO_TEST_EXE .
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./tests/hosted-core-temp.ps1
-          ./tests/gated-fixtures.ps1 -Suite mount-helper
       # Four of these need the client system, which only the ARM64 image has.
       - name: Verify WPS files on demand
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' }}
@@ -357,28 +290,10 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite shell-lifetime
-      # The test itself is ignored: the driver starts the S3 server, runs it and checks the requests.
-      - name: Split and pack large files on a standard S3 server
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        shell: pwsh
-        run: |
-          python -m venv "$env:RUNNER_TEMP/p6-s3"
-          $python = "$env:RUNNER_TEMP/p6-s3/Scripts/python.exe"
-          & $python -m pip install --quiet 'moto[server]==5.2.2' boto3
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $program = cargo test --locked --workspace --bins --examples '--test=*' --no-run --message-format=json | ForEach-Object { ConvertFrom-Json $_ } |
-            Where-Object { $_.reason -ceq 'compiler-artifact' -and $_.target.name -ceq 'p6_direct_pack_split_acceptance' } | ForEach-Object executable
-          if (!$program) { throw 'The pack and split test program was not built' }
-          & $python tests/p6_direct_pack_split_live_driver.py $program "$env:RUNNER_TEMP/p6-s3.json"
-          exit $LASTEXITCODE
       - name: Read and write the stored formats with rclone
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite rclone
-      - name: Verify Restic Hydration on native Windows Cloud Files
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && needs.tracked-sources.outputs.full == 'true' }}
-        shell: pwsh
-        run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
       - name: Verify WPS detach ownership, offline retries and request handling
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
         shell: pwsh
@@ -390,12 +305,6 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && needs.tracked-sources.outputs.full == 'true' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
-      - name: Verify NTFS journal replay of the library with volume access
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite usn-journal-library
-        env:
-          CLOUDSYNC_REQUIRE_USN_TEST: '1'
       - name: Verify NTFS journal replay with volume access
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
         shell: pwsh
@@ -409,6 +318,10 @@ jobs:
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
           CLOUDSYNC_USN_ACCESS: limited
+      - name: Test the Windows file backend with the ARM64 coroutines
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        run: |
+          cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers
       - name: Verify native Windows 11 Explorer menu and availability status
         id: explorer
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'ARM64' && needs.tracked-sources.outputs.full == 'true' }}
@@ -416,8 +329,6 @@ jobs:
         env:
           OBSERVE_STATUS: ${{ inputs.observe_explorer_status }}
         run: |
-          cargo build --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe -VerifyNativeStatusRefresh:($env:OBSERVE_STATUS -eq 'true')
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.explorer.outcome != 'skipped' }}
@@ -425,6 +336,166 @@ jobs:
           name: cloudsync-explorer-windows11-arm64
           path: dist/explorer-review/
           if-no-files-found: warn
+  # Builds the library tests of Windows once for all parts of library, together with
+  # the product and the two other programs that only run there. On x64 both fixture
+  # features are on: they add constructors and faults that nothing else uses. Linux,
+  # macOS and ARM64 test the library without them.
+  library-build:
+    needs: tracked-sources
+    if: needs.tracked-sources.outputs.library_os != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.tracked-sources.outputs.library_os) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        id: deps
+        with:
+          key: dev
+      # Cargo builds target/debug/cloudsync.exe, which some tests start, for any
+      # integration test.
+      - name: Compile the test targets of this part
+        shell: pwsh
+        run: |
+          $features = '${{ matrix.os }}' -ceq 'windows-latest' ? @('--features', 'owned-wps-recycle-fixture,owned-wps-loopback-fixture') : @()
+          node scripts/test-programs.mjs build @features --lib --test p5_large_file_streaming_acceptance --test p6_direct_pack_split_acceptance
+      - if: github.ref == 'refs/heads/main' && steps.deps.outputs.native-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: target/native-cache
+          key: ${{ steps.deps.outputs.native-key }}
+      - run: node scripts/test-programs.mjs pack library-tests.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: library-tests-${{ matrix.os }}
+          path: library-tests.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  # Runs what library-build made. Nothing is compiled here.
+  library:
+    needs: [tracked-sources, library-build]
+    # A failed build of one system must not hide the results of the other.
+    if: ${{ !cancelled() && needs.library-build.result != 'skipped' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.tracked-sources.outputs.library) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CLOUDSYNC_TEST_PROGRAMS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: library-tests-${{ matrix.os }}
+      - id: programs
+        run: node scripts/test-programs.mjs unpack library-tests.tar.zst
+      - if: matrix.part == 'extra' || matrix.part == 'large-file'
+        uses: ./.github/actions/install-rclone
+      - name: Qualify Cloud Filter absence on hosted core retirement volumes
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
+      - name: Core tests except separately gated owned fixtures
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && contains(fromJSON('["lib","managed","sync"]'), matrix.part) }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
+      # Uses real Registry::register instead of malformed Native CLI startup.
+      - name: Verify legitimate pre-open registrations retain and retire actual local data
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
+      - name: Verify owned fixtures with explicit USN-off
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite usn-off
+      - name: Verify exact owned WPS private child, history and recovery
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-private
+      - name: Verify exact owned preview plaintext and WPS upload archive
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite preview-archive
+      - name: Collect owned current-user creation diagnostic (not business acceptance)
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' }}
+        shell: pwsh
+        run: ./tests/hosted-owner-diagnostic.ps1
+      - name: Verify NTFS journal replay of the library with volume access
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'lib' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite usn-journal-library
+        env:
+          CLOUDSYNC_REQUIRE_USN_TEST: '1'
+      # These stream more than 1 GiB and compare the result with rclone, which takes
+      # minutes. The push tier has this part only when the large-file code changed.
+      - name: Verify large-file streaming against rclone
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'large-file' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file
+      - name: Verify 512 MiB transfers and backups of the library
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.large_file == 'true' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file-library
+      # The test itself is ignored: the driver starts the S3 server, runs it and checks the requests.
+      - name: Split and pack large files on a standard S3 server
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP/p6-s3"
+          $python = "$env:RUNNER_TEMP/p6-s3/Scripts/python.exe"
+          & $python -m pip install --quiet 'moto[server]==5.2.2' boto3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $program = node scripts/test-programs.mjs path p6_direct_pack_split_acceptance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python tests/p6_direct_pack_split_live_driver.py $program "$env:RUNNER_TEMP/p6-s3.json"
+          exit $LASTEXITCODE
+      - name: Verify standalone WPS SDK state and one-attempt deletion
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-sdk
+      - name: Verify local recycle journal guards without invoking the Windows Shell
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-recycle
+      # The Rust side starts the service and runs the Go side against it, so neither
+      # cargo test nor go test covers this protocol alone.
+      - uses: actions/setup-go@v5
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' && needs.tracked-sources.outputs.components == 'true' }}
+        with:
+          go-version-file: mount-helper/go.mod
+          cache: false
+      - name: Write through the mount helper into the Rust service
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'X64' && needs.tracked-sources.outputs.components == 'true' }}
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          $env:CLOUDSYNC_OWNED_VFS_GO_TEST_EXE = "$env:RUNNER_TEMP/mount-helper.test.exe"
+          go test -C mount-helper -c -o $env:CLOUDSYNC_OWNED_VFS_GO_TEST_EXE .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/hosted-core-temp.ps1
+          ./tests/gated-fixtures.ps1 -Suite mount-helper
+      - name: Keep the icon of the registered index folder
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && runner.arch == 'ARM64' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite shell-lifetime-library
+      - name: Verify Restic Hydration on native Windows Cloud Files
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.full == 'true' }}
+        shell: pwsh
+        run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
+      - name: Publish and remove many preview packs
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' && matrix.part == 'extra' && needs.tracked-sources.outputs.full == 'true' }}
+        shell: pwsh
+        run: |
+          ./tests/hosted-core-temp.ps1
+          ./tests/gated-fixtures.ps1 -Suite managed-preview
   linux-release:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.code == 'true'
@@ -994,7 +1065,7 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, linux-interop, macos-release, desktop, desktop-behavior, components]
+    needs: [tracked-sources, source-policy, scripts, compile-check, core, library, linux-release, linux-interop, macos-release, desktop, desktop-behavior, components]
     if: needs.tracked-sources.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

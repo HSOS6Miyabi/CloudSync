@@ -32,7 +32,7 @@ ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 VERSION = re.compile(r"^[-+]version *= ", re.M)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")
 SOURCES = (".rs", ".c", ".h", ".cpp")
-# The step of the core jobs in ci.yml that builds their tests.
+# The step of the core and library-build jobs in ci.yml that builds their tests.
 COMPILE = "Compile the test targets of this part"
 
 
@@ -58,18 +58,20 @@ def select(files, hunks, full, moved=()):
     if touched(MACOS, MACOS_CODE):
         systems.append("macos-latest")
     large_file = touched(LARGE_FILE)
-    # The parts compile different targets. managed is a slice of lib.
+    # Each part of core compiles other targets. The parts of library run one build.
+    windows = [system for system in systems if system.startswith("windows")]
     core = [{"os": system, "part": part} for system in systems
-            for part in ("lib", "managed", "integration", "wps")
-            if part != "managed" or system.startswith("windows")]
-    if code:
-        core.append({"os": "windows-latest", "part": "wps-extra"})
-    if large_file:
-        core.append({"os": "windows-latest", "part": "large-file"})
+            for part in ("lib", "integration", "wps")
+            if not (part == "lib" and system in windows or part == "wps" and system == "macos-latest")]
+    library = [{"os": system, "part": part} for system in windows for part in ("lib", "managed", "sync", "extra")]
+    if large_file and windows:
+        library.append({"os": "windows-latest", "part": "large-file"})
     return {
         "full": full,
         "code": code,
         "core": core,
+        "library_os": windows,
+        "library": library,
         # CMake names its inputs, so a move counts. It also reads the version.
         "desktop": not full and (everything or any(DESKTOP.match(name) for name in files)
                                  or "Cargo.toml" in files and bool(VERSION.search(hunks("Cargo.toml")))),
@@ -106,11 +108,12 @@ def was_tested(run, jobs):
     """
     if run["conclusion"] != "failure":
         return run["conclusion"] == "success"
-    core = [job for job in jobs if job["name"].startswith("core")]
-    return bool(core) and all(
+    tests = [job for job in jobs if job["name"].startswith(("core", "library"))]
+    return bool(tests) and all(
         job["conclusion"] in ("success", "failure")
-        and any(step["name"] == COMPILE and step["conclusion"] == "success" for step in job["steps"])
-        for job in core)
+        and (job["name"].startswith("library (")
+             or any(step["name"] == COMPILE and step["conclusion"] == "success" for step in job["steps"]))
+        for job in tests)
 
 
 def tested_base(repo, branch):

@@ -24,7 +24,8 @@ if ($Case -eq 'Hydration') {
 }
 Write-Host "Restic Windows Cloud Files $env:RUNNER_ARCH $test"
 $log = Join-Path $env:TEMP 'restic-result.txt'
-cargo test --locked --workspace @selector -- $test --ignored --exact --nocapture --test-threads=1 --color never |
+. "$PSScriptRoot/cargo-test.ps1"
+Invoke-CargoTest (@('test','--locked','--workspace') + $selector + @('--',$test,'--ignored','--exact','--nocapture','--test-threads=1','--color','never')) |
     Tee-Object -FilePath $log
 if ($LASTEXITCODE -ne 0) {
     $code=$LASTEXITCODE

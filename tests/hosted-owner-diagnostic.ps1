@@ -9,7 +9,8 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
 $test = 'managed_local_security::platform::hosted_owner_diagnostic::hosted_created_fixture_owner_boolean_diagnostic'
 if ($env:RUNNER_ARCH -cnotin 'X64','ARM64') { throw 'Unexpected diagnostic runner architecture' }
 $PSNativeCommandUseErrorActionPreference = $false
-$out = @(cargo test --locked --workspace --lib $test -- --ignored --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+. "$PSScriptRoot/cargo-test.ps1"
+$out = @(Invoke-CargoTest @('test','--locked','--workspace','--lib',$test,'--','--ignored','--exact','--nocapture','--test-threads=1') 2>&1 | ForEach-Object { $_.ToString() })
 $code = $LASTEXITCODE
 # Only fixed diagnostic booleans and count; never echo arbitrary
 # cargo/native error payload, user SIDs, ownership or ACL content.

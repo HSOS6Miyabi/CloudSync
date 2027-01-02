@@ -3,27 +3,25 @@
 # them, so the skip list and the exact runs cannot drift apart.
 #   -Core   lib (the unit tests), integration (every other target) or all, minus
 #           the tests that have their own exact run. On Windows lib leaves out
-#           local_managed_repository, whose slow tests keep every other one
-#           waiting: managed runs that module
+#           the slow modules, which managed and sync run
 #   -Suite  the listed tests only, one process each or one for a Batch entry.
 #           Required coverage: a renamed, ignored or filtered-out test fails here
 #           instead of passing with zero tests run
 #   -List   prints the names that -Core skips, or that -Suite runs, and stops
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','managed','integration')][string]$Core,
+    [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','managed','sync','integration')][string]$Core,
     [Parameter(Mandatory, ParameterSetName = 'Suite')][string]$Suite,
     # The optimized profile and features of the shipping agent, in the directory
     # of its explicit target. Everything else uses the host build, so that one
     # job never compiles the same crates into two directories.
     [Parameter(ParameterSetName = 'Suite')][switch]$Shipping,
     [Parameter(ParameterSetName = 'Suite')][string]$Target,
-    # Those the job built the library with, so that a suite does not build it again.
-    [Parameter(ParameterSetName = 'Suite')][string]$Features,
     [switch]$List
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+. "$PSScriptRoot/cargo-test.ps1"
 $hosted = $env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
 $platforms = @('any')
 if ($IsWindows) {
@@ -49,36 +47,38 @@ $active = @($table | Where-Object { $_.Platform -cin $platforms })
 # --workspace finds a test in whichever member its module or file lives.
 $options = @('test', '--locked', '--workspace')
 if ($Target) { $options += @('--target', $Target) }
-if ($Features) { $options += @('--features', $Features) }
 if ($Core) {
     $skips = @($active | Where-Object { $_.Skip -ne $false -and $_.Tests } | ForEach-Object { $_.Tests })
     if ($List) { return $skips }
     if ($IsWindows) { & "$PSScriptRoot/hosted-core-temp.ps1" }
     $filters = @($skips | ForEach-Object { '--skip'; $_ })
     # One failing binary must not hide the results of the others.
-    # Both parts build the library. This share of the slow tests makes them take equally long.
-    $managed = 'local_managed_repository::', 'managed_local_profile::managed_preview_sync::',
-        'managed_local_profile::managed_sync_tests::managed_sync_',
-        'managed_local_profile::managed_sync_tests::managed_selected_'
-    if ($Core -ceq 'lib' -and $IsWindows) { $filters += $managed | ForEach-Object { '--skip'; $_ } }
-    if ($Core -ceq 'managed') { $filters += $managed }
+    $slow = @{
+        managed = @('local_managed_repository::', 'managed_local_profile::managed_preview_sync::')
+        sync = @('managed_local_profile::managed_sync_tests::')
+    }
+    if ($Core -ceq 'lib' -and $IsWindows) { $filters += $slow.Values | ForEach-Object { $_ } | ForEach-Object { '--skip'; $_ } }
+    if ($slow.ContainsKey($Core)) { $filters += $slow[$Core] }
     $targets = @(switch ($Core) {
         'all' { '--all-targets' }
-        'lib' { '--lib' }
-        'managed' { '--lib' }
+        { $_ -cin 'lib', 'managed', 'sync' } { '--lib' }
         # --benches would select the library again. --test=* is one word because
         # PowerShell on Unix expands a separate * to file names.
         'integration' { '--bins', '--examples', '--test=*' }
     })
-    $target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
-    $runner = "CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUNNER"
-    [Environment]::SetEnvironmentVariable($runner, "node $(Join-Path $PSScriptRoot '../scripts/with-test-times.mjs')")
+    $runner = Join-Path $PSScriptRoot '../scripts/with-test-times.mjs'
+    if ($env:CLOUDSYNC_TEST_PROGRAMS) { $env:CLOUDSYNC_TEST_RUNNER = $runner }
+    else {
+        $target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+        [Environment]::SetEnvironmentVariable("CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUNNER", "node $runner")
+    }
     $times = [Collections.Generic.List[object]]::new()
-    $binary = ''; $test = ''
-    & cargo @options @targets --no-fail-fast -- @filters -Zunstable-options --report-time 2>&1 | ForEach-Object {
+    $binary = ''; $test = ''; $started = 0
+    Invoke-CargoTest ($options + $targets + '--no-fail-fast' + '--' + $filters + '-Zunstable-options' + '--report-time') 2>&1 | ForEach-Object {
         # Cargo colours its own lines on hosted runners.
         $line = $_.ToString() -replace '\e\[[0-9;]*m'
         if ($line -cmatch '^\s*Running (?:unittests )?(\S+) \(') { $binary = $Matches[1] }
+        if ($line -cmatch '^running (\d+) tests?$') { $started += [int]$Matches[1] }
         # Output of the test itself can separate its name from its result.
         if ($line -cmatch '^test (\S+)') { $test = $Matches[1] }
         if ($line -cmatch '(?:ok|FAILED)\S* <(\d+\.\d+)s>$') {
@@ -94,6 +94,7 @@ if ($Core) {
         @("### 20 slowest tests: $Core", '', '| Seconds | Binary | Test |', '|---:|---|---|') +
             @($slowest | ForEach-Object { '| {0:n1} | {1} | `{2}` |' -f $_.Seconds, $_.Binary, $_.Test }) >> $env:GITHUB_STEP_SUMMARY
     }
+    if (!$started) { throw "No test ran for $Core" }
     exit $code
 }
 
@@ -129,7 +130,7 @@ function Invoke-ExactTest([hashtable]$Entry, [string]$Test) {
     $libtest = @('--exact', '--test-threads=1', '--color', 'never')
     if ($Entry.Ignored) { $libtest += '--ignored' }
     if ($Entry.NoCapture) { $libtest += '--nocapture' }
-    $output = @(& cargo @options @($Entry.Select) $Test -- @libtest 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(Invoke-CargoTest ($options + $Entry.Select + $Test + '--' + $libtest) 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     if ($Entry.Expect) {
@@ -163,7 +164,7 @@ function Get-TestCount([string[]]$Output) {
 # cargo succeeds when a filter matches nothing, for example after a rename.
 function Invoke-FilteredTests([hashtable]$Entry) {
     $ignored = @(if ($Entry.Ignored) { '--ignored' })
-    $output = @(& cargo @options --no-fail-fast @($Entry.Select) $Entry.Filter -- @ignored --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(Invoke-CargoTest ($options + '--no-fail-fast' + $Entry.Select + $Entry.Filter + '--' + $ignored + '--nocapture' + '--test-threads=1' + '--color' + 'never') 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $count = Get-TestCount $output
@@ -175,14 +176,14 @@ function Invoke-FilteredTests([hashtable]$Entry) {
 function Invoke-OtherTests([hashtable]$Entry) {
     $names = @($active | Where-Object { $_.Name -cin $Entry.Except } | ForEach-Object { $_.Tests })
     if (!$names) { return "the suite $($Entry.Except) lists no test" }
-    $output = @(& cargo @options @($Entry.Select) -- --list 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(Invoke-CargoTest ($options + $Entry.Select + '--' + '--list') 2>&1 | ForEach-Object { $_.ToString() })
     if ($LASTEXITCODE -ne 0) { $output | Out-Host; return 'the tests cannot be listed' }
     $all = @($output | ForEach-Object { if ($_ -cmatch '^(\S+): test$') { $Matches[1] } })
     foreach ($name in $names) {
         $covered = @($all | Where-Object { $_.Contains($name) })
         if ($covered.Count -ne 1 -or $covered[0] -cne $name) { return "$name matches $($covered.Count) tests: $($covered -join ', ')" }
     }
-    $output = @(& cargo @options --no-fail-fast @($Entry.Select) -- --color never @($names | ForEach-Object { '--skip'; $_ }) 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(Invoke-CargoTest ($options + '--no-fail-fast' + $Entry.Select + '--' + '--color' + 'never' + @($names | ForEach-Object { '--skip'; $_ })) 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     if ($code -ne 0) { return "cargo exited with $code" }
@@ -198,7 +199,7 @@ function Invoke-TestBatch([hashtable]$Entry) {
     $total = $names.Count
     $ignored = @(if ($Entry.Ignored) { '--ignored' })
     # An entry can select several programs. Run them all.
-    $output = @(& cargo @options --no-fail-fast @($Entry.Select) -- @ignored --exact "--test-threads=$($Entry.Threads ?? 1)" --color never @names 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(Invoke-CargoTest ($options + '--no-fail-fast' + $Entry.Select + '--' + $ignored + '--exact' + "--test-threads=$($Entry.Threads ?? 1)" + '--color' + 'never' + $names) 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $started = @($output | ForEach-Object { if ($_ -cmatch '^test (\S+) \.\.\. ') { $Matches[1] } })

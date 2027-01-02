@@ -14,9 +14,10 @@ ALL = BOTH + ["windows-11-arm", "macos-latest"]
 
 
 def choose(files, diff, full):
-    """select() with the core legs reduced to their systems."""
+    """select() with the core legs reduced to their systems, and without library."""
     result = select(files, lambda name: diff, full)
     result["core"] = list(dict.fromkeys(leg["os"] for leg in result["core"]))
+    assert result.pop("library_os") == list(dict.fromkeys(leg["os"] for leg in result.pop("library")))
     return result
 
 
@@ -51,10 +52,14 @@ class Scope(unittest.TestCase):
         self.assertFalse(pick("Cargo.toml", diff='+members = ["crates/base"]')["desktop"])
 
     def test_core_parts_by_system(self):
-        legs = select(["src/links.rs"], lambda name: "", False)["core"]
-        parts = {system: [leg["part"] for leg in legs if leg["os"] == system] for system in BOTH}
-        self.assertEqual(parts["ubuntu-latest"], ["lib", "integration", "wps"])
-        self.assertEqual(parts["windows-latest"], ["lib", "managed", "integration", "wps", "wps-extra"])
+        scope = select(None, lambda name: "", True)
+        parts = {system: [leg["part"] for leg in scope["core"] if leg["os"] == system] for system in ALL}
+        self.assertEqual(parts, {"ubuntu-latest": ["lib", "integration", "wps"], "windows-latest": ["integration", "wps"],
+                                 "windows-11-arm": ["integration", "wps"], "macos-latest": ["lib", "integration"]})
+        library = {system: [leg["part"] for leg in scope["library"] if leg["os"] == system] for system in scope["library_os"]}
+        self.assertEqual(library, {"windows-latest": ["lib", "managed", "sync", "extra", "large-file"],
+                                   "windows-11-arm": ["lib", "managed", "sync", "extra"]})
+        self.assertEqual(select(["docs/a.md"], lambda name: "", False)["library"], [])
 
     def test_components(self):
         for name in ("mount-helper/vfs.go", "src/vfs_mount/owned_write.rs", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
@@ -67,9 +72,9 @@ class Scope(unittest.TestCase):
         self.assertTrue(pick("crates/base/src/native_replacement.rs")["large_file"])
         self.assertFalse(pick("src/links.rs")["large_file"])
         leg = {"os": "windows-latest", "part": "large-file"}
-        self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["core"])
-        self.assertIn(leg, select(None, lambda name: "", True)["core"])
-        self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["core"])
+        self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["library"])
+        self.assertIn(leg, select(None, lambda name: "", True)["library"])
+        self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["library"])
 
     def test_code_keeps_its_jobs_when_it_moves_to_another_crate(self):
         self.assertTrue(pick("crates/pack/src/large_file_chunk_local.rs")["large_file"])
@@ -123,10 +128,12 @@ class Moves(unittest.TestCase):
 
 
 class TestedCommit(unittest.TestCase):
-    def tested(self, *core, run="failure"):
+    def tested(self, *core, run="failure", library="failure"):
         """`core` holds a (job conclusion, compile step conclusion) pair for each core job."""
         jobs = [{"name": "core (x)", "conclusion": job, "steps": [{"name": ci_scope.COMPILE, "conclusion": step}]}
                 for job, step in core]
+        if core:
+            jobs.append({"name": "library (x)", "conclusion": library, "steps": []})
         return ci_scope.was_tested({"conclusion": run}, jobs + [{"name": "scripts", "conclusion": "failure", "steps": []}])
 
     def test_failed_tests_are_a_result(self):
@@ -136,12 +143,15 @@ class TestedCommit(unittest.TestCase):
         for job in (("failure", "failure"), ("cancelled", "success"), ("skipped", None)):
             self.assertFalse(self.tested(("success", "success"), job), job)
 
+    def test_library_tests_that_never_ran_leave_the_commit_untested(self):
+        self.assertFalse(self.tested(("success", "success"), library="skipped"))
+
     def test_a_policy_failure_before_any_platform_is_no_result(self):
         self.assertFalse(self.tested())
 
     def test_the_compile_step_exists_under_this_name(self):
         text = (pathlib.Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(text.count(f"- name: {ci_scope.COMPILE}\n"), 1)
+        self.assertEqual(text.count(f"- name: {ci_scope.COMPILE}\n"), 2)
 
 
 if __name__ == "__main__":
