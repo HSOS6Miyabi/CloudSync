@@ -12,6 +12,7 @@ mod state;
 #[doc(hidden)] pub use state::SQLITE_INDEX_NAME;
 mod store;
 mod sync;
+mod trash_observation;
 mod upload;
 #[cfg(test)]
 pub(crate) mod wire_tests;

@@ -513,6 +513,16 @@ impl Sync {
         self.drive.verify_family_destination(config)?;
         Ok((&self.state.workspace,self.state.authenticated_config_scope(&self.drive)?))
     }
+    /// Read an exact prior native-deleted ID only on the actual admitted
+    /// Personal drive. This is metadata, not a complete recycle view or grant.
+    #[doc(hidden)]
+    pub fn observe_native_deleted_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
+        object_id:&str,object_version:&str,parent_id:&str)->Result<cloudsync_base::remote_recycle::UnqualifiedNativeTrashMember>{
+        self.authenticated_owner_observation(verified,config)?;
+        let observed=self.drive.observe_native_deleted_member(object_id,object_version,parent_id)?;
+        verified.verify_workspace(&self.state.workspace,config)?;
+        Ok(observed)
+    }
     pub fn run(&mut self, once: bool, interval: u64) -> Result<()> {
         self.run_with_owner_callback(once,interval,|_|Ok(()),|_,_|Ok(false))
     }

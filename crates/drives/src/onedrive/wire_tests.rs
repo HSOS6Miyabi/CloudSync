@@ -40,6 +40,7 @@ struct Graph {
     polls: Vec<Option<usize>>,
     downloads: usize,
     delete_requests: usize,
+    deleted_observation_requests: Option<Vec<(Method,String,Option<String>)>>,
     fail_page: bool,
     expire: bool,
     nested_resync: bool,
@@ -173,6 +174,7 @@ impl Graph {
             .decode_utf8()
             .unwrap();
         let path = decoded.as_ref();
+        if let Some(log)=self.deleted_observation_requests.as_mut(){log.push((method.clone(),path.to_owned(),uri.query().map(str::to_owned)));}
         let auth = headers.get("authorization");
         if let Some(id) = path.strip_prefix("/cdn/") {
             assert!(auth.is_none(), "Graph bearer leaked to download URL");
@@ -440,6 +442,45 @@ impl Fixture {
     fn open(&self, initialize: bool) -> Result<OneDriveSync> {
         OneDriveSync::open(&self.root, &self.state, &self.config, initialize)
     }
+}
+
+#[test]
+fn personal_deleted_facet_observation_requires_exact_known_id_parent_and_owner()->Result<()>{
+ use cloudsync_base::remote_recycle::NativeDeletionObservation;
+ let f=Fixture::new("personal")?;
+ {
+  let mut g=f.remote();
+  g.folder("root","workspace_a","A");g.folder("root","workspace_b","B");
+  g.folder("workspace_a","parent_a","folder");
+  for (parent,id,bytes) in [("parent_a","deleted_a",b"one"),("workspace_b","deleted_b",b"two")]{
+   g.put_in(parent,id,"same.txt",bytes);
+   g.files.get_mut(id).unwrap().0["deleted"]=json!({"state":"deleted"});
+  }
+ }
+ let mut cfg=f.config.clone();cfg.options.insert("root".into(),"A".into());
+ let adapter=Drive::open(&cfg)?;
+ f.remote().deleted_observation_requests=Some(Vec::new());
+ let version=|id:&str|f.remote().files[id].0["eTag"].as_str().unwrap().to_owned();
+ let obs=adapter.observe_native_deleted_member("deleted_a",&version("deleted_a"),"parent_a")?;
+ assert_eq!(obs.observation,NativeDeletionObservation::DeletedFacetOnly);
+ assert_eq!(obs.first_explicit_trash_id,None);assert_eq!(obs.stored_bytes,Some(3));
+ assert_eq!(obs.chain.iter().map(|v|v.object_id.as_str()).collect::<Vec<_>>(),["workspace_a","parent_a","deleted_a"]);
+ assert!(obs.chain[2].deleted_or_trashed&&obs.chain[2].explicitly_trashed.is_none());
+ assert!(adapter.observe_native_deleted_member("deleted_b",&version("deleted_b"),"workspace_b").is_err());
+ assert!(adapter.observe_native_deleted_member("deleted_a","stale","parent_a").is_err());
+ assert!(adapter.observe_native_deleted_member("deleted_a",&version("deleted_a"),"workspace_b").is_err());
+ assert!(adapter.observe_native_deleted_member("missing","tag","parent_a").is_err());
+ {let mut g=f.remote();g.files.get_mut("parent_a").unwrap().0["deleted"]=json!({"state":"deleted"});}
+ assert!(adapter.observe_native_deleted_member("deleted_a",&version("deleted_a"),"parent_a").is_err());
+ {let mut g=f.remote();g.files.get_mut("parent_a").unwrap().0.as_object_mut().unwrap().remove("deleted");g.files.get_mut("deleted_a").unwrap().0["parentReference"]["driveId"]=json!("foreign-drive");}
+ assert!(adapter.observe_native_deleted_member("deleted_a",&version("deleted_a"),"parent_a").is_err());
+ {let mut g=f.remote();g.files.get_mut("deleted_a").unwrap().0["parentReference"]["driveId"]=json!("drive");g.account="business";}
+ assert!(adapter.observe_native_deleted_member("deleted_a",&version("deleted_a"),"parent_a").is_err());
+ let graph=f.remote();assert_eq!(graph.files["deleted_a"].1,b"one");assert_eq!(graph.files["deleted_b"].1,b"two");
+ assert_eq!(graph.downloads,0);assert_eq!(graph.delete_requests,0);
+ let log=graph.deleted_observation_requests.as_ref().unwrap();
+ assert!(log.iter().all(|(method,path,query)|*method==Method::GET&&(path=="/v1.0/me/drive"||(path.starts_with(ITEMS)&&query.as_deref()==Some("includeDeletedItems=true")))));
+ Ok(())
 }
 
 #[cfg(windows)]

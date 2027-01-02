@@ -66,13 +66,21 @@ pub struct UnqualifiedNativeTrashMember{
  /// observed trashed member. Names are display metadata, never identity.
  pub chain:Vec<NativeTrashPathSegment>,
  /// First ancestor whose native trash state is direct, not inherited.
- pub first_explicit_trash_id:String,
+ pub first_explicit_trash_id:Option<String>,
+ pub observation:NativeDeletionObservation,
  pub stored_bytes:Option<u64>,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct NativeTrashPathSegment{
  pub object_id:String,pub object_version:String,pub display_name:String,
- pub directory:bool,pub trashed:bool,pub explicitly_trashed:bool,
+ pub directory:bool,pub deleted_or_trashed:bool,pub explicitly_trashed:Option<bool>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum NativeDeletionObservation{
+ /// Provider positively reported trashed state, including inheritance.
+ ProviderTrash,
+ /// Graph deleted facet only: not proof of a currently restorable member.
+ DeletedFacetOnly,
 }
 pub const RECYCLE_ROOT:&str=".cloudsync-trash";
 pub const DEFAULT_RECYCLE_DELETE_DELAY_SECONDS:u32=4;

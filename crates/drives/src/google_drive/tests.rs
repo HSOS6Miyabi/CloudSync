@@ -677,11 +677,11 @@ fn selected_native_trash_member_requires_exact_direct_or_inherited_parent_chain(
  let scope=Scope{root_id:"workspace_a".into(),drive_id:None};
  let version=|id:&str|f.drive().files[id]["version"].as_str().unwrap().to_owned();
  let observed=f.client.observe_native_trash_member(&scope,ACCOUNT,"inherited",&version("inherited"),"deleted_dir")?;
- assert_eq!(observed.first_explicit_trash_id,"deleted_dir");assert_eq!(observed.stored_bytes,Some(6));
+ assert_eq!(observed.first_explicit_trash_id.as_deref(),Some("deleted_dir"));assert_eq!(observed.stored_bytes,Some(6));
  assert_eq!(observed.chain.iter().map(|x|x.object_id.as_str()).collect::<Vec<_>>(),["workspace_a","deleted_dir","inherited"]);
- assert!(!observed.chain[2].explicitly_trashed&&observed.chain[2].trashed);
+ assert_eq!(observed.chain[2].explicitly_trashed,Some(false));assert!(observed.chain[2].deleted_or_trashed);
  let direct=f.client.observe_native_trash_member(&scope,ACCOUNT,"direct",&version("direct"),"workspace_a")?;
- assert_eq!(direct.first_explicit_trash_id,"direct");
+ assert_eq!(direct.first_explicit_trash_id.as_deref(),Some("direct"));
  assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"foreign",&version("foreign"),"workspace_b").is_err());
  assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"direct","999","workspace_a").is_err());
  assert!(f.client.observe_native_trash_member(&scope,ACCOUNT,"direct",&version("direct"),"workspace_b").is_err());

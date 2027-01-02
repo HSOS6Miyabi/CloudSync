@@ -2,7 +2,7 @@
 //! account-wide trash or infer original logical membership from a name.
 use super::{http::{Client,json},listing::{FIELDS,validate_metadata},valid_id,Item,Scope};
 use anyhow::{ensure,Context,Result};
-use cloudsync_base::remote_recycle::{NativeTrashPathSegment,UnqualifiedNativeTrashMember};
+use cloudsync_base::remote_recycle::{NativeTrashPathSegment,UnqualifiedNativeTrashMember,NativeDeletionObservation};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -63,9 +63,9 @@ impl Client{
   let chain=chain.into_iter().rev().map(|saved|{
    let directory=saved.item.folder();
    NativeTrashPathSegment{object_id:saved.item.id,object_version:saved.item.version,display_name:saved.item.name,
-    directory,trashed:saved.item.trashed,explicitly_trashed:saved.explicitly_trashed}
+    directory,deleted_or_trashed:saved.item.trashed,explicitly_trashed:Some(saved.explicitly_trashed)}
   }).collect();
   Ok(UnqualifiedNativeTrashMember{root_id:scope.root_id.clone(),chain,stored_bytes,
-   first_explicit_trash_id:first_explicit.context("native trash direct ancestor unavailable")?})
+   first_explicit_trash_id:Some(first_explicit.context("native trash direct ancestor unavailable")?),observation:NativeDeletionObservation::ProviderTrash})
  }
 }
