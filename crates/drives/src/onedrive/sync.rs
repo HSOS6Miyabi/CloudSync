@@ -1514,9 +1514,12 @@ impl Sync {
                     #[cfg(windows)]
                     let received=if let Some(entry)=l{
                         // No native destructive replacement unless this is
-                        // the exact paired prior leaf and local generation.
+                        // the exact paired prior leaf and local generation
+                        // (or an explicit user KeepRemote conflict resolution
+                        // whose current local entry was just verified above).
+                        let explicit_keep_remote = choice == Some(Choice::Remote);
                         let qualified=previous.zip(old.get(path)).filter(|(base,prior)|
-                            *base==entry&&!prior.folder&&
+                            (*base==entry || explicit_keep_remote)&&!prior.folder&&
                             prior.parent_id==item.parent_id&&prior.name==item.name&&
                             self.state.baseline.get(path).is_some_and(|persisted|super::native_replace::exact_entry(persisted,base)));
                         let Some((prior_baseline,prior))=qualified else{
@@ -1528,7 +1531,7 @@ impl Sync {
                         let mut progress=cloudsync_base::transfer::FileProgress::start(
                             self.local.root_path(),path,false,item.size,Some(entry.local_id.as_str()));
                         let (entry,pending)=match super::native_replace::receive_existing(&self.state,&self.local,&self.drive,
-                            path,prior_baseline,item,prior,self.transforms.as_ref(),recorded_codec,&mut progress){
+                            path,prior_baseline,entry,item,prior,self.transforms.as_ref(),recorded_codec,&mut progress){
                             Ok(value)=>value,
                             Err(error) if super::native_replace::known_unpublished_admission(&error)=>{
                                 // No reservation, candidate, or publication

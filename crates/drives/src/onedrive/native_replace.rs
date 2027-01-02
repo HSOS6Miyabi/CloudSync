@@ -36,15 +36,20 @@ fn remote_basis(drive:&Drive,item:&Item)->Value{
 // Preserve the exact previously paired remote revision and baseline in the
 // same durable reservation. A new remote item alone does not prove what the
 // old cursor meant when a crash leaves publication ahead of projection.
-fn bound_basis(drive:&Drive,item:&Item,prior:&Item,old:&Entry)->Value{
+// When explicit KeepRemote replaces a locally edited file, record the exact
+// displaced on-disk local entry alongside the persisted prior_baseline.
+fn bound_basis(drive:&Drive,item:&Item,prior:&Item,old:&Entry,displaced_local:Option<&Entry>)->Value{
     let mut basis=remote_basis(drive,item);
     basis["prior_item"]=json!(prior);
     basis["prior_baseline"]=json!(old);
+    if let Some(local)=displaced_local{
+        basis["displaced_local"]=json!(local);
+    }
     basis
 }
 fn matches_remote(drive:&Drive,item:&Item,basis:&Value)->bool{
     let mut bare=basis.clone();
-    if let Some(obj)=bare.as_object_mut(){obj.remove("prior_item");obj.remove("prior_baseline");}
+    if let Some(obj)=bare.as_object_mut(){obj.remove("prior_item");obj.remove("prior_baseline");obj.remove("displaced_local");}
     remote_basis(drive,item)==bare
 }
 pub(super) fn exact_entry(a:&Entry,b:&Entry)->bool{
@@ -151,16 +156,17 @@ impl std::error::Error for UnpublishedAdmissionDeferred{
 pub(super) fn known_unpublished_admission(error:&anyhow::Error)->bool{
     error.downcast_ref::<UnpublishedAdmissionDeferred>().is_some()
 }
-pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,old:&Entry,item:&Item,prior:&Item,
+pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,old:&Entry,disk_old:&Entry,item:&Item,prior:&Item,
     transforms:Option<&WorkspaceTransforms>,recorded_codec:Option<&str>,progress:&mut FileProgress)
     ->Result<(Entry,Option<PendingDownload>)>{
     let w=&state.workspace;w.require_exclusive_owner()?;
-    ensure!(disk.root_path()==w.root.as_path()&&!old.folder&&!item.folder,"OneDrive ordinary replacement scope differs");
+    ensure!(disk.root_path()==w.root.as_path()&&!old.folder&&!disk_old.folder&&!item.folder,"OneDrive ordinary replacement scope differs");
     let scope=state.native_replacement_scope(drive)?;
     ensure!(paired_leaf(prior,item),"OneDrive native replacement requires the same paired remote leaf");
-    let basis=bound_basis(drive,item,prior,old);
-    let old_key=legacy_key(&old.local_id)?;
-    let old_model=model::Entry{kind:"file".into(),file_key:old_key.clone(),hash:old.hash.clone(),size:old.size,..Default::default()};
+    let displaced_local=(disk_old!=old).then_some(disk_old);
+    let basis=bound_basis(drive,item,prior,old,displaced_local);
+    let old_key=legacy_key(&disk_old.local_id)?;
+    let old_model=model::Entry{kind:"file".into(),file_key:old_key.clone(),hash:disk_old.hash.clone(),size:disk_old.size,..Default::default()};
     let op=model::digest(&serde_json::to_vec(&(&scope,path,&basis,model::new_id()))?);
     let owner=||w.require_exclusive_owner();
     let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,path,&model::new_id(),&old_model,basis.clone(),&owner)
@@ -201,11 +207,11 @@ pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,o
             return Err(error)
         }
     };
-    if len==old.size&&b3==old.hash{
-        reservation.prove_bound_old_retention(&journal,&bound,old.size,&old.hash,&old_key,&owner)?;
-        disk.verify_file(path,old)?;
+    if len==disk_old.size&&b3==disk_old.hash{
+        reservation.prove_bound_old_retention(&journal,&bound,disk_old.size,&disk_old.hash,&old_key,&owner)?;
+        disk.verify_file(path,disk_old)?;
         drop(file);reservation.discard_bound_unpublished(&mut journal,&id,&acl,&owner)?;
-        let mut entry=old.clone();entry.stored_codec=(codec!="plain").then(||codec.to_owned());
+        let mut entry=disk_old.clone();entry.stored_codec=(codec!="plain").then(||codec.to_owned());
         entry.stored_size=(codec!="plain").then_some(item.size);
         return Ok((entry,None));
     }
@@ -231,7 +237,9 @@ pub(super) fn recover_published(state:&mut State,drive:&Drive,scope:&str,op:&str
     let item:Item=serde_json::from_value(basis["item"].clone())?;
     let prior:Item=serde_json::from_value(basis["prior_item"].clone())?;
     let old:Entry=serde_json::from_value(basis["prior_baseline"].clone())?;
-    ensure!(bound_basis(drive,&item,&prior,&old)==basis&&!item.folder&&!prior.folder&&!old.folder
+    let displaced_local:Option<Entry>=basis.get("displaced_local").cloned().map(serde_json::from_value).transpose()?;
+    ensure!(bound_basis(drive,&item,&prior,&old,displaced_local.as_ref())==basis&&!item.folder&&!prior.folder&&!old.folder
+        &&displaced_local.as_ref().is_none_or(|d|!d.folder&&d!=&old)
         &&paired_leaf(&prior,&item),
         "native recovery paired prior missing or differs");
     let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
@@ -241,8 +249,9 @@ pub(super) fn recover_published(state:&mut State,drive:&Drive,scope:&str,op:&str
     drop(journal);
     let pending=PendingDownload{scope:scope.into(),op:op.into(),target:target.into(),basis,entry};
     let held=pending.hold(state,drive)?;
-    ensure!(padded_key(&held.previous().file_key)?==old.local_id&&held.previous().hash==old.hash
-        &&held.previous().size==old.size,"native recovery old sealed baseline differs");
+    let expected_prev=displaced_local.as_ref().unwrap_or(&old);
+    ensure!(padded_key(&held.previous().file_key)?==expected_prev.local_id&&held.previous().hash==expected_prev.hash
+        &&held.previous().size==expected_prev.size,"native recovery old sealed baseline differs");
     let mut snapshot=state.snapshot.clone().context("native recovery has no prior snapshot")?;
     ensure!(!snapshot.resync_upload&&!snapshot.retained_remote_missing.contains(target),
         "native recovery cannot infer a retained/resync predecessor");
@@ -312,7 +321,9 @@ pub(super) fn recover_before_scan(state:&mut State,drive:&Drive,scope:&str)->Res
             let item:Item=serde_json::from_value(basis["item"].clone())?;
             let prior:Item=serde_json::from_value(basis["prior_item"].clone())?;
             let old:Entry=serde_json::from_value(basis["prior_baseline"].clone())?;
-            ensure!(bound_basis(drive,&item,&prior,&old)==*basis&&!old.folder&&!item.folder,
+            let displaced_local:Option<Entry>=basis.get("displaced_local").cloned().map(serde_json::from_value).transpose()?;
+            ensure!(bound_basis(drive,&item,&prior,&old,displaced_local.as_ref())==*basis&&!old.folder&&!item.folder
+                &&displaced_local.as_ref().is_none_or(|d|!d.folder&&d!=&old),
                 "native replacement pending owner/basis unknown");
             if phase==Phase::Committed as i64{
                 if recover_published(state,drive,scope,&op,&target).is_ok(){continue}
@@ -330,6 +341,7 @@ pub(super) fn recover_before_scan(state:&mut State,drive:&Drive,scope:&str)->Res
                 holds.local_keys.insert(key.to_owned());
             }
             holds.local_keys.insert(old.local_id);
+            if let Some(displaced)=displaced_local{holds.local_keys.insert(displaced.local_id);}
             holds.remote_ids.insert(prior.id);
             holds.remote_ids.insert(item.id);
         }

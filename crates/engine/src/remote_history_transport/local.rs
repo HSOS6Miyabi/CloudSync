@@ -226,12 +226,15 @@ fn move_exact_leaf_verified(root:&Path,source_rel:&str,target_rel:&str,
  expected_bytes:Option<u64>)->Result<(HistoryObjectReceipt,HistoryObjectReceipt,cloudsync_base::ordinary_file::Identity)>{
  move_exact_leaf_verified_impl(root,source_rel,target_rel,source_parent,target_parent,expected_id,expected_version,expected_bytes,None,||Ok(()))
 }
-fn stable_move_metadata(file:&File)->Result<(u64,u64,u32,u64)>{
+fn stable_move_metadata(file:&File)->Result<(u64,u32,u64)>{
  use std::os::windows::fs::MetadataExt;
  let m=file.metadata()?;
- // Last-access, ChangeTime and USN may be changed by our read/rename/close.
- // Creation/write time, attributes and actual extent must be preserved.
- Ok((m.creation_time(),m.last_write_time(),m.file_attributes(),m.file_size()))
+ // Last-access, ChangeTime and USN may be changed by our read/rename/close,
+ // and Windows NTFS File System Tunneling (KB172190) may update CreationTime
+ // when renaming into a path whose prior occupant was deleted within 15s.
+ // Last-write time, attributes and actual extent must be preserved alongside
+ // the held native FileId and verified post-move BLAKE3 payload.
+ Ok((m.last_write_time(),m.file_attributes(),m.file_size()))
 }
 fn move_exact_leaf_verified_impl(root:&Path,source_rel:&str,target_rel:&str,
  source_parent:Option<&str>,target_parent:&str,expected_id:&str,expected_version:&str,
@@ -1562,6 +1565,10 @@ fn local_ordinary_common_delayed_recycle_and_restore_same_inode()->Result<()>{
  assert!(absent(&root.join("restored.bin"))?);
  let preflight=adapter.restore_preflight(&journal,&record,&target)?;
  assert_eq!(adapter.restore_preflight(&journal,&record,&target)?,preflight);
+ // Advance past one Windows filesystem timestamp tick so NTFS tunneling
+ // deterministically assigns a newer CreationTime to the intervening target
+ // before it is removed and replaced by the restored original inode.
+ std::thread::sleep(std::time::Duration::from_millis(25));
  fs::write(root.join("restored.bin"),b"intervening target")?;
  assert!(adapter.restore_preflight(&journal,&record,&target).is_err());
  fs::remove_file(root.join("restored.bin"))?;
