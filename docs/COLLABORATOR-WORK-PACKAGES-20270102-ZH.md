@@ -326,7 +326,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 
 | ID | 优先级 | 指派 | 完整交付范围 | 状态 | 预计工作量 |
 |---|---|---|---|---|---|
-| OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | OPEN | 1–3h |
+| OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | PARTIAL | `b7c4000f`（Windows x64 2 文件合入；full ancestor fence + 真实生产读/水合调用方 + `scrypt-datapack-v2` KDF + 共享 `state.db` 锚点 + 独立回读通过；544 MiB 2-client loopback fixture 7/7 + 2/2 + 1/1；真实 WPS 账号、writer 与 GC 仍 `HOLD`） |
 | OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已本地提交，待与上游 `19fdf60b` 语义合并后推送；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
 | OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | OPEN | 1–3h |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | OPEN | 1–3h+ / 取决隔离账户可用性 |
@@ -480,3 +480,18 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `cargo test -j 128 --locked -p cloudsync-drives --target-dir target/seat15-out15b -- trash` → exit `0`（`10 passed; 0 failed; 0 ignored`）
   - `cargo test -j 128 --locked --lib --features webdav-http3 --target-dir target/seat15-out15b -- drive_owner_policy` → exit `0`（`1 passed; 0 failed; 0 ignored`）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 Google Drive / OneDrive / WPS 供应商账户写操作资格验收仍为 `HOLD`；当前本地提交等待 `19fdf60b` 语义合并完成后一并推送。
+
+### OUT-14 完成记录
+- ID / status / date / 开发者（可选）：`OUT-14` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`b7c4000f` — `feat(wps): wire production DataPack caller, full ancestor fence, scrypt KDF, and durable state.db anchor (OUT-14) [skip ci]`（合并上游 `3fedd55a` 形成 `ea30ca39`，`19fdf60b` 的阻塞 socket 修正保留单份无重复）
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 IPv4 `127.0.0.1` loopback HTTP/protocol fixture（含 544 MiB 2-client 语料测试，**非**真实 WPS 账户）
+- 涉及文件（精确 2 个文件；`src/managed_processor_policy_control.rs` 未改动，保留 Dot 的 `e33d8c5c`）：
+  - `src/wps/remote_data_pack.rs`
+  - `src/wps/sync/transfers.rs`
+  - 主要改动：range 读取及最终交付前后的完整祖先链校验；接入真实生产普通 WPS sync/hydrate 调用方并绑定 catalog/node/path/entry/version/native target；`RcloneCrypt` scrypt KDF + 域分离 keyed BLAKE3（`scrypt-datapack-v2`）；共享 `state.db` 中的持久化 `WpsDataPackAnchorStore`（区分 `InitialRegistration` 与 `RequireExisting`，无 `None` 绕过）；类型化收据复用 + 交付后独立磁盘/inode 回读；writer 与 GC 严格保持 `HOLD`。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat13-out14`，`-j 128 --locked`）：
+  - `cargo check -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14` → exit `0`
+  - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14 -- remote_data_pack --nocapture` → exit `0`（`7 passed; 0 failed`，含 544 MiB 2-client 语料）
+  - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14 -- ordinary_data_pack_transfer_tests --nocapture` → exit `0`（`2 passed; 0 failed`）
+  - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14 -- wps_ordinary_data_pack_capabilities_gate_read_vs_writer_gc_hold --nocapture` → exit `0`（`1 passed; 0 failed`）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 WPS 账户验证、普通 WPS DataPack writer（缺乏已证明的原子 CAS）以及物理 GC 仍保持 `HOLD`。
