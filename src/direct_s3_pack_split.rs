@@ -1846,7 +1846,8 @@ pub(crate) enum ReferenceMetadataRecovery{NoPending,Settled(Head),NeverCommitted
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReferenceReplaceIntent{
     logical_id:String,prior_revision:u64,relative:String,prior_b3:String,prior_projection_b3:String,
-    source_identity_digest:String,new_revision:u64,new_b3:String,new_bytes:u64,capture_history:bool,
+    source_identity_digest:String,selection_revision:u64,policy_revision:u64,split_revision:u64,
+    new_revision:u64,new_b3:String,new_bytes:u64,capture_history:bool,
 }
 impl ReferenceReplaceIntent{
     pub(crate) fn logical_id(&self)->&str{&self.logical_id}
@@ -1855,6 +1856,9 @@ impl ReferenceReplaceIntent{
     pub(crate) fn prior_b3(&self)->&str{&self.prior_b3}
     pub(crate) fn prior_projection_b3(&self)->&str{&self.prior_projection_b3}
     pub(crate) fn source_identity_digest(&self)->&str{&self.source_identity_digest}
+    pub(crate) fn selection_revision(&self)->u64{self.selection_revision}
+    pub(crate) fn policy_revision(&self)->u64{self.policy_revision}
+    pub(crate) fn split_revision(&self)->u64{self.split_revision}
     pub(crate) fn new_revision(&self)->u64{self.new_revision}
     pub(crate) fn new_b3(&self)->&str{&self.new_b3}
     pub(crate) fn new_bytes(&self)->u64{self.new_bytes}
@@ -1864,9 +1868,9 @@ impl ReferenceReplaceIntent{
     }
     fn plan(&self,prior:&immutable_pack::reference_lifecycle::ReferenceManifest,entry:&Entry,pack:&PackInfo)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
         use immutable_pack::reference_lifecycle::{PackedCurrentManagement,ReferenceClass,MemberReference};
-        ensure!(valid_hex64(&self.prior_projection_b3)&&self.prior_projection_b3!="0".repeat(64)&&valid_hex64(&self.source_identity_digest)&&self.source_identity_digest!="0".repeat(64)&&self.prior_revision.checked_add(1)==Some(self.new_revision)&&self.new_b3!=self.prior_b3&&self.new_bytes>0,"reference replacement exact source/projection plan invalid");
+        ensure!(valid_hex64(&self.prior_projection_b3)&&self.prior_projection_b3!="0".repeat(64)&&valid_hex64(&self.source_identity_digest)&&self.source_identity_digest!="0".repeat(64)&&self.prior_revision.checked_add(1)==Some(self.new_revision)&&self.new_b3!=self.prior_b3&&self.new_bytes>0&&self.selection_revision>0&&self.policy_revision>0&&self.split_revision>0,"reference replacement exact source/projection plan invalid");
         let(old,_)=prior.catalog().select(&self.logical_id,self.prior_revision,&prior.manifest().packs)?;
-        ensure!(old.class==ReferenceClass::Live&&old.relative==self.relative&&old.member.identity.plain_digest==self.prior_b3&&entry.identity.logical_id==self.logical_id&&entry.identity.logical_revision==self.new_revision&&entry.identity.plain_digest==self.new_b3&&entry.identity.plain_len==self.new_bytes&&entry.identity.directory_id==old.member.identity.directory_id&&entry.placement==old.member.placement,"reference replacement exact stable member predecessor/result differs");
+        ensure!(old.class==ReferenceClass::Live&&old.relative==self.relative&&old.member.identity.plain_digest==self.prior_b3&&entry.identity.logical_id==self.logical_id&&entry.identity.logical_revision==self.new_revision&&entry.identity.policy_revision==self.policy_revision&&entry.identity.plain_digest==self.new_b3&&entry.identity.plain_len==self.new_bytes&&entry.identity.directory_id==old.member.identity.directory_id&&entry.placement==old.member.placement,"reference replacement exact stable member predecessor/result differs");
         let new_live=MemberReference{relative:self.relative.clone(),member:entry.clone(),class:ReferenceClass::Live};
         prior.plan_current_replace(PackedCurrentManagement::Owned{capture_history:self.capture_history,recycle:false},prior.catalog().generation(),&self.logical_id,self.prior_revision,&new_live,pack)
     }
@@ -2241,7 +2245,16 @@ impl DirectS3DataPackSession {
                         _=>bail!("unknown Pack reference intent schema"),
                     };
                     r_wire.require_manifest_pack_closure(&manifest)?;
-                    for entry in &intent.entries {
+                    if let Some(action)=&intent.reference_replace{
+                        ensure!(intent.reference_schema==Some(2)&&intent.reference_unlist.is_none()&&intent.entries.len()==1&&intent.packs.len()==1,"reference replacement durable receipt shape differs");
+                        let entry=&intent.entries[0];let pack=&intent.packs[0];
+                        ensure!(manifest.entries.get(&format!("data:{}",action.logical_id()))==Some(entry)&&manifest.packs.get(&pack.id)==Some(pack),"reference replacement committed membership differs");
+                        let tag=r_wire.pack_etags.get(&pack.id).context("reference replacement committed Pack ETag absent")?;
+                        s3_conditional_verify_full_once(op,runtime,&scope_with_head.pack_key(&pack.id)?,tag,S3_PREVIEW_PACK_MAX,pack.len,&pack.id)
+                            .map_err(|e|anyhow::anyhow!("reference replacement committed Pack verification failed: {e}"))?;
+                        let cold=self.cold_read_with_verified_manifest_kind(&scope_with_head,r_head,&r_head.manifest,&m_wire,&manifest,&r_wire.pack_etags,action.logical_id(),codec,true)?;
+                        ensure!(cold.logical_blake3==action.new_b3()&&cold.plaintext.len() as u64==action.new_bytes()&&cold.generation==r_head.manifest.generation,"reference replacement committed logical cold read differs");
+                    }else{for entry in &intent.entries {
                         let pack = manifest
                             .packs
                             .get(&entry.pack_id)
@@ -2262,7 +2275,7 @@ impl DirectS3DataPackSession {
                             None,
                         )
                         .map_err(|e| anyhow::anyhow!("reopen 206 range check failed: {e}"))?;
-                    }
+                    }}
                     return Ok(PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending {
                         proposal_id: intent.proposal_id,
                         confirmed_head: r_head.clone(),
@@ -2433,25 +2446,30 @@ impl DirectS3DataPackSession {
         ensure!(intent.reference_schema==Some(2)&&intent.expected_predecessor.is_some()&&intent.packs.is_empty()&&intent.entries.is_empty()&&intent.reference_replace.is_none(),"not an owned reference metadata successor intent");
         let action=intent.reference_unlist.as_ref().context("reference metadata intent missing exact unlist")?;
         let status=self.reopen_inspect_and_confirm(codec)?;
-        if let PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending{confirmed_head,pack_etags,..}=&status{
-            let(head,wire)=self.observe_remote_head_readonly()?.context("confirmed reference head absent during projection")?;
-            ensure!(&head==confirmed_head&&&wire.pack_etags==pack_etags,"confirmed reference head changed before projection");
-            let combined=self.read_reference_manifest_for_head(&head,&wire,codec)?;
-            // Authenticate the retained prior sealed manifest and re-plan the
-            // exact recorded logical unlist. No inference from current path.
-            let predecessor=intent.expected_predecessor.as_ref().context("reference predecessor absent")?;
-            let scope=self.build_scope(Some(predecessor.clone()))?;
-            let(op,runtime)=self.s3_parts()?;
-            let key=scope.historical_key(&predecessor.manifest)?;
-            let prior_wire=s3_conditional_get_full_once(op,runtime,&key,&predecessor.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(predecessor.manifest.bytes),Some(&predecessor.manifest.digest))
-                .map_err(|e|anyhow::anyhow!("read reference metadata predecessor failed: {e}"))?;
-            let prior=s3_data_pack_scope::verify_reference_manifest(&scope,&predecessor.manifest,&prior_wire,codec)?;
+        if let Some((head,wire,prior,combined))=self.reference_terminal_manifests(&intent,&status,codec)?{
             ensure!(action.plan(&prior)?==combined,"actual reference successor differs from exact durable unlist");
             before_clear(action,&combined,&head)?;
             ensure!(self.observe_remote_head_readonly()?.is_some_and(|(h,w)|h==head&&w==wire),"reference head changed before baseline settlement");
             self.settle_confirmed_kind(status,Some(2))?;
             return Ok(ReferenceMetadataRecovery::Settled(head))
         }
+        self.reference_unproven_or_unsent(&intent,status)
+    }
+    fn reference_terminal_manifests(&self,intent:&PackJournalIntent,status:&PackReopenStatus,codec:&impl RecordCodec)->Result<Option<(Head,RemoteDataPackHeadWire,immutable_pack::reference_lifecycle::ReferenceManifest,immutable_pack::reference_lifecycle::ReferenceManifest)>>{
+        let PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending{confirmed_head,pack_etags,..}=status else{return Ok(None)};
+        let(head,wire)=self.observe_remote_head_readonly()?.context("confirmed reference head absent during projection")?;
+        ensure!(&head==confirmed_head&&&wire.pack_etags==pack_etags,"confirmed reference head changed before projection");
+        let combined=self.read_reference_manifest_for_head(&head,&wire,codec)?;
+        let predecessor=intent.expected_predecessor.as_ref().context("reference predecessor absent")?;
+        let scope=self.build_scope(Some(predecessor.clone()))?;
+        let(op,runtime)=self.s3_parts()?;
+        let key=scope.historical_key(&predecessor.manifest)?;
+        let prior_wire=s3_conditional_get_full_once(op,runtime,&key,&predecessor.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(predecessor.manifest.bytes),Some(&predecessor.manifest.digest))
+            .map_err(|e|anyhow::anyhow!("read reference metadata predecessor failed: {e}"))?;
+        let prior=s3_data_pack_scope::verify_reference_manifest(&scope,&predecessor.manifest,&prior_wire,codec)?;
+        Ok(Some((head,wire,prior,combined)))
+    }
+    fn reference_unproven_or_unsent(&self,intent:&PackJournalIntent,status:PackReopenStatus)->Result<ReferenceMetadataRecovery>{
         if !self.active_head_dispatched_path().exists(){
             let actual=self.observe_remote_head_readonly()?;
             if actual.as_ref().is_some_and(|(h,w)|Some(h)==intent.expected_predecessor.as_ref()&&w.reference_schema==Some(2)){
@@ -2460,6 +2478,28 @@ impl DirectS3DataPackSession {
             }
         }
         Ok(ReferenceMetadataRecovery::Hold(status))
+    }
+    /// Exceptional recovery projects the exact previously published new
+    /// version. Reopen already cold-verifies its actual immutable payload;
+    /// no upload replay, no old payload read and no source re-hash required.
+    pub(crate) fn resolve_reference_replacement_interrupted(&self,codec:&impl RecordCodec,before_clear:impl FnOnce(&ReferenceReplaceIntent,&Head,&Entry,&str)->Result<()>)->Result<ReferenceMetadataRecovery>{
+        ensure!(!self.v2_only,"v2 fixture Pack legacy settlement refused");
+        self.verify_active()?;
+        if !self.active_intent_path().exists(){return Ok(ReferenceMetadataRecovery::NoPending)}
+        let(intent,_)=read_json_bounded::<PackJournalIntent>(&self.active_intent_path(),S3_PREVIEW_MANIFEST_MAX)?;
+        ensure!(intent.reference_schema==Some(2)&&intent.expected_predecessor.is_some()&&intent.packs.len()==1&&intent.entries.len()==1&&intent.reference_unlist.is_none(),"not an owned reference singleton replacement intent");
+        let action=intent.reference_replace.as_ref().context("reference replacement durable action absent")?;
+        let status=self.reopen_inspect_and_confirm(codec)?;
+        if let Some((head,wire,prior,combined))=self.reference_terminal_manifests(&intent,&status,codec)?{
+            let entry=&intent.entries[0];let pack=&intent.packs[0];
+            ensure!(action.plan(&prior,entry,pack)?==combined,"actual replacement successor differs from exact durable plan");
+            let tag=wire.pack_etags.get(&pack.id).context("reference replacement Pack ETag absent")?;
+            before_clear(action,&head,entry,tag)?;
+            ensure!(self.observe_remote_head_readonly()?.is_some_and(|(h,w)|h==head&&w==wire),"reference replacement head changed before settlement");
+            self.settle_confirmed_kind(status,Some(2))?;
+            return Ok(ReferenceMetadataRecovery::Settled(head))
+        }
+        self.reference_unproven_or_unsent(&intent,status)
     }
 
     fn settle_confirmed(&self,status:PackReopenStatus)->Result<PackBaselineRecord>{
@@ -2786,7 +2826,7 @@ impl DirectS3DataPackSession {
     pub(crate) fn publish_reference_current_replacement(&self,
         history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
         logical_id:&str,prior_revision:u64,relative:&str,prior_b3:&str,prior_projection_b3:&str,
-        source_identity_digest:&str,new_b3:&str,policy_revision:u64,desired:Format,encrypted:bool,key_version:Option<u32>,
+        source_identity_digest:&str,new_b3:&str,selection_revision:u64,policy_revision:u64,split_revision:u64,desired:Format,encrypted:bool,key_version:Option<u32>,
         level:u32,target:usize,plain:&[u8],codec:&impl RecordCodec,fault:PackFaultBoundary,source_fence:&dyn Fn()->Result<()>,
         settle:&mut dyn FnMut(&ReferenceReplaceIntent,&Head,&Entry,&str)->Result<()>,
     )->Result<PackPublishOutcome>{
@@ -2800,7 +2840,7 @@ impl DirectS3DataPackSession {
         let prior=self.read_reference_manifest_for_head(&head,&wire,codec)?;
         let prepared=prior.prepare_current_replacement(mode,prior.catalog().generation(),logical_id,prior_revision,relative,prior_b3,new_b3,policy_revision,desired,encrypted,key_version,level,target,plain,codec)?;
         let(stage,live,next)=prepared.into_parts();
-        let action=ReferenceReplaceIntent{logical_id:logical_id.into(),prior_revision,relative:relative.into(),prior_b3:prior_b3.into(),prior_projection_b3:prior_projection_b3.into(),source_identity_digest:source_identity_digest.into(),new_revision:live.member.identity.logical_revision,new_b3:new_b3.into(),new_bytes:live.member.identity.plain_len,capture_history:matches!(mode,PackedCurrentManagement::Owned{capture_history:true,..})};
+        let action=ReferenceReplaceIntent{logical_id:logical_id.into(),prior_revision,relative:relative.into(),prior_b3:prior_b3.into(),prior_projection_b3:prior_projection_b3.into(),source_identity_digest:source_identity_digest.into(),selection_revision,policy_revision,split_revision,new_revision:live.member.identity.logical_revision,new_b3:new_b3.into(),new_bytes:live.member.identity.plain_len,capture_history:matches!(mode,PackedCurrentManagement::Owned{capture_history:true,..})};
         ensure!(action.plan(&prior,&live.member,stage.info())?==next,"reference replacement prepared successor differs");
         source_fence()?;
         let mut mutation=P6Mutation::legacy();mutation.reference_schema=Some(2);
