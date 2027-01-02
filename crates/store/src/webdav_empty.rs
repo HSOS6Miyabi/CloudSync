@@ -70,6 +70,14 @@ impl EmptyCollection{
         checked_relative(stage)?;checked_relative(target)?;
         let (sp,leaf)=stage.rsplit_once('/').unwrap_or(("",stage));
         let (tp,_)=target.rsplit_once('/').unwrap_or(("",target));
+        self.prepare_owned_move_inner(stage,target,sp,tp,leaf,overwrite).await
+    }
+    // Same-parent owned-stage MOVE for Serve remote copy, allowing both
+    // root-level and nested paths while preserving the exact owned-stage check.
+    pub(super) async fn prepare_serve_move(&self,stage:&str,target:&str,overwrite:bool)->Result<PreparedDirectMove>{
+        self.prepare_direct_move(stage,target,overwrite).await
+    }
+    async fn prepare_owned_move_inner(&self,stage:&str,target:&str,sp:&str,tp:&str,leaf:&str,overwrite:bool)->Result<PreparedDirectMove>{
         let suffix=leaf.strip_prefix(".cloudsync-upload-").context("invalid Direct stage name")?;
         ensure!(stage!=target&&sp==tp&&suffix.len()==32&&suffix.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"invalid Direct WebDAV MOVE scope");
         let url=|path:&str|->Result<reqwest013::Url>{let mut u=self.base.clone();{let mut parts=u.path_segments_mut().map_err(|_|anyhow::anyhow!("invalid Direct WebDAV base"))?;parts.pop_if_empty();for part in path.split('/'){parts.push(part);}}Ok(u)};

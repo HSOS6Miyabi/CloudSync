@@ -1,7 +1,6 @@
 use cloudsync_store::remote_store::{Stat, Store};
 use anyhow::{ensure, Context, Result};
 use std::{
-    io::Write,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -272,6 +271,8 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
     );
     if moving{
         cloudsync_base::storage_capability::preflight_native_move(s.native_move_availability())?;
+    } else if !matches!(s, Store::Local(_)) {
+        cloudsync_base::storage_capability::preflight_remote_copy(s.remote_copy_route())?;
     }
     let src = stat(s, a)?.context("missing source")?;
     if let Some(dest) = stat(s, b)? {
@@ -300,24 +301,18 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
         let cap = op.info().capability();
 
         if cap.copy {
-            cloudsync_transfer_io::wait_on(&runtime, op.copy(a, b))?;
-            copied = true
+            match cloudsync_transfer_io::wait_on(&runtime, op.copy(a, b)) {
+                Ok(_) => copied = true,
+                // Only fall through to qualified conditional streaming when
+                // the server definitively reports server-side COPY unsupported.
+                // Any ambiguous/transient error is propagated immediately.
+                Err(e) if e.kind() == opendal::ErrorKind::Unsupported => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     if !copied {
-        let tmp = tempfile::NamedTempFile::new()?;
-        let mut output = cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?;
-        let mut pos = 0;
-        while pos < src.size {
-            let n = (src.size - pos).min(4 << 20);
-            let bytes = s.read(a, pos, n)?;
-            ensure!(bytes.len() as u64 == n, "short read");
-            output.write_all(&bytes)?;
-            pos += n;
-        }
-        drop(output);
-        ensure!(s.stat(a)?.as_ref() == Some(&src), "source changed");
-        s.publish(b, tmp.path())?;
+        s.serve_remote_copy_stream(a, b, &src)?;
     }
     Ok(())
 }
@@ -588,4 +583,1135 @@ mod tests {
   assert_eq!(pp.read_logical_range(&store,"old.txt",0,old.len()as u64)?.as_ref(),old.as_slice());
   assert_eq!(pp.read_logical_range(&store,"source.txt",0,new.len()as u64)?.as_ref(),new.as_slice());Ok(())
  }
+}
+
+#[cfg(test)]
+mod remote_copy_no_spool_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        extract::Request,
+        http::{header, Method, Response, StatusCode},
+        Router,
+    };
+    use cloudsync_base::storage_capability::{
+        NamespaceMutationHold, NativeMoveAvailability, RemoteCopyRoute,
+    };
+    use cloudsync_store::remote_store::{Config, OpenStore};
+    use futures_util::StreamExt;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        io::{Read, Seek, SeekFrom, Write as _},
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+
+    fn deterministic_chunk(seed: &[u8; 32], offset: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut reader = blake3::Hasher::new_keyed(seed).finalize_xof();
+        reader.set_position(offset);
+        reader.fill(&mut out);
+        out
+    }
+
+    fn deterministic_blake3(seed: &[u8; 32], total_len: u64) -> String {
+        let mut reader = blake3::Hasher::new_keyed(seed).finalize_xof();
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut rem = total_len;
+        while rem > 0 {
+            let n = rem.min(buf.len() as u64) as usize;
+            reader.fill(&mut buf[..n]);
+            hasher.update(&buf[..n]);
+            rem -= n as u64;
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn md5_hex(bytes: &[u8]) -> String {
+        use protocol_digest::{Digest, Md5};
+        let mut h = Md5::new();
+        h.update(bytes);
+        hex::encode(h.finalize())
+    }
+
+    fn parse_query(q: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for pair in q.split('&').filter(|s| !s.is_empty()) {
+            match pair.split_once('=') {
+                Some((k, v)) => {
+                    out.insert(k.to_owned(), v.to_owned());
+                }
+                None => {
+                    out.insert(pair.to_owned(), String::new());
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+        let rest = raw.strip_prefix("bytes=")?;
+        let (a, b) = rest.split_once('-')?;
+        let start: u64 = a.parse().ok()?;
+        let end_incl = if b.is_empty() {
+            total.checked_sub(1)?
+        } else {
+            b.parse::<u64>().ok()?.min(total.checked_sub(1)?)
+        };
+        if start > end_incl || end_incl >= total {
+            return None;
+        }
+        Some((start, end_incl + 1))
+    }
+
+    struct TempCensus {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<(usize, u64)>>,
+        owned_dir: tempfile::TempDir,
+        prev_tmp: Option<std::ffi::OsString>,
+        prev_temp: Option<std::ffi::OsString>,
+    }
+
+    impl TempCensus {
+        fn start() -> Self {
+            let owned_dir = tempfile::tempdir().unwrap();
+            let root = owned_dir.path().to_owned();
+            let prev_tmp = std::env::var_os("TMP");
+            let prev_temp = std::env::var_os("TEMP");
+            std::env::set_var("TMP", &root);
+            std::env::set_var("TEMP", &root);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let root_bg = root.clone();
+            let handle = std::thread::spawn(move || {
+                let mut max_new_files = 0usize;
+                let mut max_new_bytes = 0u64;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let (files, bytes) = Self::measure(&root_bg);
+                    max_new_files = max_new_files.max(files);
+                    max_new_bytes = max_new_bytes.max(bytes);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let (files, bytes) = Self::measure(&root_bg);
+                (max_new_files.max(files), max_new_bytes.max(bytes))
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+                owned_dir,
+                prev_tmp,
+                prev_temp,
+            }
+        }
+
+        fn measure(dir: &Path) -> (usize, u64) {
+            let mut count = 0usize;
+            let mut bytes = 0u64;
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    if let Ok(m) = entry.metadata() {
+                        if m.is_file() {
+                            count += 1;
+                            bytes += m.len();
+                        }
+                    }
+                }
+            }
+            (count, bytes)
+        }
+
+        fn restore_env(&mut self) {
+            match self.prev_tmp.take() {
+                Some(v) => std::env::set_var("TMP", v),
+                None => std::env::remove_var("TMP"),
+            }
+            match self.prev_temp.take() {
+                Some(v) => std::env::set_var("TEMP", v),
+                None => std::env::remove_var("TEMP"),
+            }
+        }
+
+        fn finish(mut self) -> (usize, u64) {
+            self.stop.store(true, Ordering::Relaxed);
+            let (bg_files, bg_bytes) = self.handle.take().unwrap().join().unwrap();
+            let (end_files, end_bytes) = Self::measure(self.owned_dir.path());
+            self.restore_env();
+            (bg_files.max(end_files), bg_bytes.max(end_bytes))
+        }
+    }
+
+    impl Drop for TempCensus {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.restore_env();
+        }
+    }
+
+    #[derive(Clone)]
+    enum S3Body {
+        Mem(Vec<u8>),
+        Generator { seed: [u8; 32], len: u64 },
+        File { path: PathBuf, len: u64 },
+    }
+
+    impl S3Body {
+        fn len(&self) -> u64 {
+            match self {
+                Self::Mem(v) => v.len() as u64,
+                Self::Generator { len, .. } | Self::File { len, .. } => *len,
+            }
+        }
+        fn slice(&self, start: u64, end: u64) -> Vec<u8> {
+            let len = (end - start) as usize;
+            match self {
+                Self::Mem(v) => v[start as usize..end as usize].to_vec(),
+                Self::Generator { seed, .. } => deterministic_chunk(seed, start, len),
+                Self::File { path, .. } => {
+                    let mut f = fs::File::open(path).unwrap();
+                    f.seek(SeekFrom::Start(start)).unwrap();
+                    let mut buf = vec![0u8; len];
+                    f.read_exact(&mut buf).unwrap();
+                    buf
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct S3Obj {
+        body: S3Body,
+        etag: String,
+    }
+
+    struct S3Multipart {
+        key: String,
+        // part_number -> (etag_quoted, file_path, len)
+        parts: BTreeMap<usize, (String, PathBuf, u64)>,
+    }
+
+    struct LoopbackS3State {
+        dir: PathBuf,
+        objects: BTreeMap<String, S3Obj>,
+        uploads: BTreeMap<String, S3Multipart>,
+        seq: usize,
+        enforce_conditions: bool,
+        fail_complete_key: Option<String>,
+        drift_source_after_gets: Option<(String, usize)>,
+        source_gets_seen: usize,
+        copy_attempts: usize,
+        conditional_range_gets: usize,
+        multipart_parts_uploaded: usize,
+        complete_attempts: usize,
+        complete_with_if_none_match: usize,
+        abort_attempts: usize,
+        readback_gets: usize,
+    }
+
+    fn spawn_loopback_s3(
+        runtime: &tokio::runtime::Runtime,
+        state: Arc<Mutex<LoopbackS3State>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener =
+            cloudsync_transfer_io::wait_on(runtime, tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback({
+            let state = state.clone();
+            move |req: Request| {
+                let state = state.clone();
+                async move {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_owned();
+                    let query = parse_query(req.uri().query().unwrap_or(""));
+                    let key = path
+                        .strip_prefix("/owned-fixture/")
+                        .unwrap_or(path.trim_start_matches('/'))
+                        .to_owned();
+                    let if_match = req
+                        .headers()
+                        .get(header::IF_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let if_none_match = req
+                        .headers()
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let range = req
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let copy_source = req
+                        .headers()
+                        .get("x-amz-copy-source")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+
+                    // Stream request body into a Vec (parts are <= 8 MiB).
+                    let mut body_bytes = Vec::new();
+                    let mut stream = req.into_body().into_data_stream();
+                    while let Some(chunk) = stream.next().await {
+                        if let Ok(b) = chunk {
+                            body_bytes.extend_from_slice(&b);
+                        }
+                    }
+
+                    let mut st = state.lock().unwrap();
+                    let last_mod = "Sat, 02 Jan 2027 12:00:00 GMT";
+
+                    if method == Method::PUT && copy_source.is_some() {
+                        st.copy_attempts += 1;
+                        let xml = r#"<Error><Code>NotImplemented</Code><Message>CopyObject disabled on fixture</Message></Error>"#;
+                        return Response::builder()
+                            .status(StatusCode::NOT_IMPLEMENTED)
+                            .header(header::CONTENT_TYPE, "application/xml")
+                            .body(Body::from(xml))
+                            .unwrap();
+                    }
+
+                    if method == Method::POST && query.contains_key("uploads") {
+                        st.seq += 1;
+                        let id = format!("upload-{}", st.seq);
+                        st.uploads.insert(
+                            id.clone(),
+                            S3Multipart {
+                                key: key.clone(),
+                                parts: BTreeMap::new(),
+                            },
+                        );
+                        let xml = format!(
+                            r#"<InitiateMultipartUploadResult><Bucket>owned-fixture</Bucket><Key>{key}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"#
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/xml")
+                            .body(Body::from(xml))
+                            .unwrap();
+                    }
+
+                    if method == Method::PUT && query.contains_key("uploadId") {
+                        let id = query["uploadId"].clone();
+                        let part_num: usize = query["partNumber"].parse().unwrap();
+                        let etag = format!("\"{}\"", md5_hex(&body_bytes));
+                        let part_file = st.dir.join(format!("{id}-part-{part_num:05}.bin"));
+                        fs::write(&part_file, &body_bytes).unwrap();
+                        let len = body_bytes.len() as u64;
+                        if let Some(u) = st.uploads.get_mut(&id) {
+                            u.parts.insert(part_num, (etag.clone(), part_file, len));
+                            st.multipart_parts_uploaded += 1;
+                        }
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::ETAG, etag)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::POST && query.contains_key("uploadId") {
+                        st.complete_attempts += 1;
+                        if if_none_match.as_deref() == Some("*") {
+                            st.complete_with_if_none_match += 1;
+                        }
+                        let id = query["uploadId"].clone();
+                        if st.fail_complete_key.as_deref() == Some(key.as_str()) {
+                            return Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(Body::from("synthetic complete unknown error"))
+                                .unwrap();
+                        }
+                        if st.enforce_conditions {
+                            if if_none_match.as_deref() == Some("*") && st.objects.contains_key(&key)
+                            {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                            if let Some(want) = if_match.as_deref() {
+                                if st.objects.get(&key).map(|o| o.etag.as_str()) != Some(want) {
+                                    return Response::builder()
+                                        .status(StatusCode::PRECONDITION_FAILED)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                }
+                            }
+                        }
+                        let upload = st.uploads.remove(&id).unwrap();
+                        let out_path = st.dir.join(format!("committed-{}.bin", st.seq));
+                        let mut out_file = fs::File::create(&out_path).unwrap();
+                        let mut total = 0u64;
+                        let mut part_md5s = Vec::new();
+                        for (_, (etag, part_path, len)) in upload.parts {
+                            let mut pf = fs::File::open(&part_path).unwrap();
+                            std::io::copy(&mut pf, &mut out_file).unwrap();
+                            let _ = fs::remove_file(&part_path);
+                            total += len;
+                            let raw_hex = etag.trim_matches('"');
+                            part_md5s.extend_from_slice(&hex::decode(raw_hex).unwrap());
+                        }
+                        out_file.flush().unwrap();
+                        let final_etag = format!(
+                            "\"{}-{}\"",
+                            md5_hex(&part_md5s),
+                            part_md5s.len() / 16
+                        );
+                        st.objects.insert(
+                            upload.key.clone(),
+                            S3Obj {
+                                body: S3Body::File {
+                                    path: out_path,
+                                    len: total,
+                                },
+                                etag: final_etag.clone(),
+                            },
+                        );
+                        let xml = format!(
+                            r#"<CompleteMultipartUploadResult><Location>/{}</Location><Bucket>owned-fixture</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>"#,
+                            upload.key, upload.key, final_etag
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/xml")
+                            .body(Body::from(xml))
+                            .unwrap();
+                    }
+
+                    if method == Method::DELETE && query.contains_key("uploadId") {
+                        st.abort_attempts += 1;
+                        let id = query["uploadId"].clone();
+                        if let Some(u) = st.uploads.remove(&id) {
+                            for (_, (_, p, _)) in u.parts {
+                                let _ = fs::remove_file(p);
+                            }
+                        }
+                        return Response::builder()
+                            .status(StatusCode::NO_CONTENT)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::HEAD {
+                        let Some(obj) = st.objects.get(&key) else {
+                            return Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap();
+                        };
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, obj.body.len())
+                            .header(header::ETAG, obj.etag.as_str())
+                            .header(header::LAST_MODIFIED, last_mod)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::GET {
+                        if let Some((ref drift_key, after_n)) = st.drift_source_after_gets {
+                            if &key == drift_key {
+                                st.source_gets_seen += 1;
+                                if st.source_gets_seen > after_n {
+                                    if let Some(obj) = st.objects.get_mut(&key) {
+                                        obj.etag = "\"drifted-etag\"".into();
+                                    }
+                                }
+                            }
+                        }
+                        let Some(obj) = st.objects.get(&key).cloned() else {
+                            return Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Body::empty())
+                                .unwrap();
+                        };
+                        if let Some(want) = if_match.as_deref() {
+                            if obj.etag != want {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                            if range.is_some() {
+                                st.conditional_range_gets += 1;
+                            }
+                        }
+                        if key.starts_with("dst-") {
+                            st.readback_gets += 1;
+                        }
+                        if let Some(r) = range.as_deref() {
+                            let total = obj.body.len();
+                            let Some((start, end)) = parse_range(r, total) else {
+                                return Response::builder()
+                                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            };
+                            let slice = obj.body.slice(start, end);
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::CONTENT_LENGTH, slice.len())
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{}/{total}", end - 1),
+                                )
+                                .header(header::ETAG, obj.etag.as_str())
+                                .header(header::LAST_MODIFIED, last_mod)
+                                .body(Body::from(slice))
+                                .unwrap();
+                        }
+                        let slice = obj.body.slice(0, obj.body.len());
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(header::ETAG, obj.etag.as_str())
+                            .header(header::LAST_MODIFIED, last_mod)
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+
+                    if method == Method::PUT {
+                        if st.enforce_conditions {
+                            if if_none_match.as_deref() == Some("*") && st.objects.contains_key(&key)
+                            {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                            if let Some(want) = if_match.as_deref() {
+                                if st.objects.get(&key).map(|o| o.etag.as_str()) != Some(want) {
+                                    return Response::builder()
+                                        .status(StatusCode::PRECONDITION_FAILED)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                }
+                            }
+                        }
+                        let etag = format!("\"{}\"", md5_hex(&body_bytes));
+                        st.objects.insert(
+                            key,
+                            S3Obj {
+                                body: S3Body::Mem(body_bytes),
+                                etag: etag.clone(),
+                            },
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::ETAG, etag)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    if method == Method::DELETE {
+                        if st.enforce_conditions {
+                            if let Some(want) = if_match.as_deref() {
+                                if st.objects.get(&key).map(|o| o.etag.as_str()) != Some(want) {
+                                    return Response::builder()
+                                        .status(StatusCode::PRECONDITION_FAILED)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                }
+                            }
+                        }
+                        st.objects.remove(&key);
+                        return Response::builder()
+                            .status(StatusCode::NO_CONTENT)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+
+                    Response::builder()
+                        .status(StatusCode::METHOD_NOT_ALLOWED)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }
+        });
+        let handle = runtime.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (endpoint, handle)
+    }
+
+    fn open_s3_fixture_store(endpoint: &str, part_mib: usize) -> Result<Store> {
+        std::env::set_var("CLOUDSYNC_SEAT_K_S3_AK", "seat-k-synthetic-ak");
+        std::env::set_var("CLOUDSYNC_SEAT_K_S3_SK", "seat-k-synthetic-sk");
+        let cfg = Config {
+            processor_family: cloudsync_base::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            restic_repository_format: None,
+            cloudsync_checksum_compatibility_seed: None,
+            backend: "s3".into(),
+            options: BTreeMap::from([
+                ("endpoint".into(), endpoint.to_owned()),
+                ("bucket".into(), "owned-fixture".into()),
+                ("region".into(), "us-east-1".into()),
+                ("enable_virtual_host_style".into(), "false".into()),
+                ("disable_config_load".into(), "true".into()),
+                ("disable_ec2_metadata".into(), "true".into()),
+                ("multipart_part_mib".into(), part_mib.to_string()),
+                ("multipart_concurrency".into(), "1".into()),
+            ]),
+            credentials: BTreeMap::from([
+                ("access_key_id".into(), "CLOUDSYNC_SEAT_K_S3_AK".into()),
+                ("secret_access_key".into(), "CLOUDSYNC_SEAT_K_S3_SK".into()),
+            ]),
+        };
+        cfg.open()
+    }
+
+    #[test]
+    fn unqualified_backends_hold_without_spool_and_preserve_native_move() -> Result<()> {
+        let census = TempCensus::start();
+
+        // 1. OneDrive & GoogleDrive: unqualified remote COPY, HOLD before any I/O.
+        let od = Store::OneDrive(Arc::new(cloudsync_drives::onedrive::Drive::offline()));
+        assert_eq!(od.remote_copy_route(), RemoteCopyRoute::Unqualified);
+        let err = transfer(&od, "a.bin", "b.bin", false).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<NamespaceMutationHold>(),
+            Some(NamespaceMutationHold::RemoteCopyUnqualified)
+        ));
+
+        let gd = Store::GoogleDrive(Arc::new(cloudsync_drives::google_drive::Drive::offline()));
+        assert_eq!(gd.remote_copy_route(), RemoteCopyRoute::Unqualified);
+        let err = transfer(&gd, "a.bin", "b.bin", false).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<NamespaceMutationHold>(),
+            Some(NamespaceMutationHold::RemoteCopyUnqualified)
+        ));
+
+        // 2. FTP: unqualified remote COPY HOLD, while preserving native MOVE!
+        std::env::set_var("CLOUDSYNC_SEAT_K_FTP_USER", "synthetic");
+        std::env::set_var("CLOUDSYNC_SEAT_K_FTP_PASS", "synthetic");
+        let ftp = Config {
+            processor_family: cloudsync_base::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            restic_repository_format: None,
+            cloudsync_checksum_compatibility_seed: None,
+            backend: "ftp".into(),
+            options: BTreeMap::from([("endpoint".into(), "ftp://127.0.0.1:1".into())]),
+            credentials: BTreeMap::from([
+                ("user".into(), "CLOUDSYNC_SEAT_K_FTP_USER".into()),
+                ("password".into(), "CLOUDSYNC_SEAT_K_FTP_PASS".into()),
+            ]),
+        }
+        .open()?;
+        assert_eq!(ftp.remote_copy_route(), RemoteCopyRoute::Unqualified);
+        assert_eq!(
+            ftp.native_move_availability(),
+            NativeMoveAvailability::Advertised
+        );
+        let err = transfer(&ftp, "a.bin", "b.bin", false).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<NamespaceMutationHold>(),
+            Some(NamespaceMutationHold::RemoteCopyUnqualified)
+        ));
+
+        // 3. Unqualified S3 endpoint (CopyObject 501 + ignores If-None-Match/If-Match): HOLD!
+        let runtime = cloudsync_transfer_io::runtime()?;
+        let server_dir = tempfile::tempdir()?;
+        let state = Arc::new(Mutex::new(LoopbackS3State {
+            dir: server_dir.path().to_owned(),
+            objects: BTreeMap::from([(
+                "src.bin".into(),
+                S3Obj {
+                    body: S3Body::Mem(b"source payload".to_vec()),
+                    etag: "\"src-etag-1\"".into(),
+                },
+            )]),
+            uploads: BTreeMap::new(),
+            seq: 0,
+            enforce_conditions: false,
+            fail_complete_key: None,
+            drift_source_after_gets: None,
+            source_gets_seen: 0,
+            copy_attempts: 0,
+            conditional_range_gets: 0,
+            multipart_parts_uploaded: 0,
+            complete_attempts: 0,
+            complete_with_if_none_match: 0,
+            abort_attempts: 0,
+            readback_gets: 0,
+        }));
+        let (endpoint, server) = spawn_loopback_s3(runtime, state.clone());
+        let s3 = open_s3_fixture_store(&endpoint, 5)?.without_native_copy();
+        assert_eq!(s3.remote_copy_route(), RemoteCopyRoute::ConditionalStream);
+        let err = transfer(&s3, "src.bin", "dst.bin", false).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<NamespaceMutationHold>(),
+                Some(NamespaceMutationHold::RemoteCopyUnqualified)
+            ),
+            "expected RemoteCopyUnqualified, got: {err:#}"
+        );
+        assert!(!state.lock().unwrap().objects.contains_key("dst.bin"));
+        server.abort();
+
+        let (new_tmp_files, new_tmp_bytes) = census.finish();
+        assert_eq!(new_tmp_files, 0, "no temp spool files permitted");
+        assert_eq!(new_tmp_bytes, 0, "no temp spool bytes permitted");
+        Ok(())
+    }
+
+    #[test]
+    fn s3_non_native_copy_512mib_streams_conditionally_with_zero_temp_spool() -> Result<()> {
+        const SIZE_512_MIB: u64 = 512 << 20;
+        let seed = [0x5Au8; 32];
+        let expected_b3 = deterministic_blake3(&seed, SIZE_512_MIB);
+        let runtime = cloudsync_transfer_io::runtime()?;
+        let server_dir = tempfile::tempdir()?;
+        let state = Arc::new(Mutex::new(LoopbackS3State {
+            dir: server_dir.path().to_owned(),
+            objects: BTreeMap::from([(
+                "src-512m.bin".into(),
+                S3Obj {
+                    body: S3Body::Generator {
+                        seed,
+                        len: SIZE_512_MIB,
+                    },
+                    etag: "\"src-512m-strong-etag\"".into(),
+                },
+            )]),
+            uploads: BTreeMap::new(),
+            seq: 0,
+            enforce_conditions: true,
+            fail_complete_key: None,
+            drift_source_after_gets: None,
+            source_gets_seen: 0,
+            copy_attempts: 0,
+            conditional_range_gets: 0,
+            multipart_parts_uploaded: 0,
+            complete_attempts: 0,
+            complete_with_if_none_match: 0,
+            abort_attempts: 0,
+            readback_gets: 0,
+        }));
+        let (endpoint, server) = spawn_loopback_s3(runtime, state.clone());
+        let s3 = open_s3_fixture_store(&endpoint, 8)?.without_native_copy();
+        assert_eq!(s3.remote_copy_route(), RemoteCopyRoute::ConditionalStream);
+        assert!(
+            s3.supports_direct_s3_conditional_publish(None, SIZE_512_MIB),
+            "loopback S3 endpoint must qualify conditional multipart"
+        );
+        // Reset counters after one-time endpoint qualification probe so census
+        // measures the 512 MiB remote copy itself.
+        {
+            let mut st = state.lock().unwrap();
+            st.copy_attempts = 0;
+            st.conditional_range_gets = 0;
+            st.multipart_parts_uploaded = 0;
+            st.complete_attempts = 0;
+            st.complete_with_if_none_match = 0;
+            st.abort_attempts = 0;
+            st.readback_gets = 0;
+        }
+
+        let census = TempCensus::start();
+        let started = Instant::now();
+        transfer(&s3, "src-512m.bin", "dst-512m.bin", false)?;
+        let elapsed = started.elapsed();
+        let (new_tmp_files, new_tmp_bytes) = census.finish();
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.copy_attempts, 0, "native CopyObject unavailable so never dispatched");
+        assert!(
+            st.conditional_range_gets >= 128,
+            "expected >=128 conditional 4 MiB range GETs, got {}",
+            st.conditional_range_gets
+        );
+        assert!(
+            st.multipart_parts_uploaded >= 64,
+            "expected >=64 multipart parts for 512 MiB, got {}",
+            st.multipart_parts_uploaded
+        );
+        assert!(
+            st.complete_with_if_none_match >= 1,
+            "expected conditional CompleteMultipartUpload with If-None-Match: *"
+        );
+        assert_eq!(st.abort_attempts, 0, "no multipart abort on healthy path");
+        assert!(
+            st.readback_gets >= 128,
+            "expected independent strong-version readback range GETs, got {}",
+            st.readback_gets
+        );
+        let dst = st.objects.get("dst-512m.bin").context("missing dst-512m.bin")?;
+        assert_eq!(dst.body.len(), SIZE_512_MIB);
+        let S3Body::File { ref path, .. } = dst.body else {
+            panic!("expected file-backed committed S3 object");
+        };
+        let mut f = fs::File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        std::io::copy(&mut f, &mut hasher)?;
+        let actual_b3 = hasher.finalize().to_hex().to_string();
+        assert_eq!(actual_b3, expected_b3);
+        assert_eq!(new_tmp_files, 0, "client temp spool files must be 0");
+        assert_eq!(new_tmp_bytes, 0, "client temp spool bytes must be 0");
+        eprintln!(
+            "SEAT_K_512MIB_S3_CENSUS elapsed_ms={} bytes={} blake3={} copy_501={} cond_range_gets={} mpu_parts={} readback_gets={} client_tmp_files={} client_tmp_bytes={}",
+            elapsed.as_millis(),
+            SIZE_512_MIB,
+            actual_b3,
+            st.copy_attempts,
+            st.conditional_range_gets,
+            st.multipart_parts_uploaded,
+            st.readback_gets,
+            new_tmp_files,
+            new_tmp_bytes
+        );
+        drop(st);
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn s3_non_native_copy_unknown_complete_preserves_parts_and_source_drift_holds() -> Result<()> {
+        let runtime = cloudsync_transfer_io::runtime()?;
+        let server_dir = tempfile::tempdir()?;
+        let seed = [0x33u8; 32];
+        let six_mib: u64 = 6 << 20;
+
+        // Case 1: Unknown CompleteMultipartUpload error -> NEVER call AbortMultipartUpload.
+        let state = Arc::new(Mutex::new(LoopbackS3State {
+            dir: server_dir.path().to_owned(),
+            objects: BTreeMap::from([(
+                "src-6m.bin".into(),
+                S3Obj {
+                    body: S3Body::Generator { seed, len: six_mib },
+                    etag: "\"src-6m-etag\"".into(),
+                },
+            )]),
+            uploads: BTreeMap::new(),
+            seq: 0,
+            enforce_conditions: true,
+            fail_complete_key: Some("dst-unknown.bin".into()),
+            drift_source_after_gets: None,
+            source_gets_seen: 0,
+            copy_attempts: 0,
+            conditional_range_gets: 0,
+            multipart_parts_uploaded: 0,
+            complete_attempts: 0,
+            complete_with_if_none_match: 0,
+            abort_attempts: 0,
+            readback_gets: 0,
+        }));
+        let (endpoint, server) = spawn_loopback_s3(runtime, state.clone());
+        let s3 = open_s3_fixture_store(&endpoint, 5)?.without_native_copy();
+        assert!(s3.supports_direct_s3_conditional_publish(None, six_mib));
+        {
+            let mut st = state.lock().unwrap();
+            st.abort_attempts = 0;
+            st.complete_attempts = 0;
+            st.uploads.clear();
+        }
+        let err = transfer(&s3, "src-6m.bin", "dst-unknown.bin", false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("recovery multipart parts preserved"),
+            "unexpected error: {err:#}"
+        );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.abort_attempts, 0, "must NEVER abort multipart parts after close dispatch");
+            assert!(!st.uploads.is_empty(), "multipart recovery parts must remain on server");
+            assert!(!st.objects.contains_key("dst-unknown.bin"));
+        }
+
+        // Case 2: Source ETag drifts after first 4 MiB chunk -> 412 aborts before completion.
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_complete_key = None;
+            st.complete_attempts = 0;
+            st.drift_source_after_gets = Some(("src-6m.bin".into(), 1));
+        }
+        let err = transfer(&s3, "src-6m.bin", "dst-drift.bin", false).unwrap_err();
+        assert!(err.to_string().len() > 0);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.complete_attempts, 0, "must never complete after mid-stream source drift");
+            assert!(!st.objects.contains_key("dst-drift.bin"));
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn webdav_non_native_copy_streams_conditionally_and_holds_without_strong_etag() -> Result<()> {
+        #[derive(Clone)]
+        struct DavObj {
+            bytes: Vec<u8>,
+            etag: Option<String>,
+        }
+        struct DavState {
+            objects: BTreeMap<String, DavObj>,
+            copy_attempts: usize,
+            move_attempts: usize,
+            stage_puts: usize,
+            conditional_range_gets: usize,
+        }
+        let runtime = cloudsync_transfer_io::runtime()?;
+        let seed = [0x77u8; 32];
+        let payload = deterministic_chunk(&seed, 0, 3 << 20);
+        let expected_b3 = cloudsync_base::model::digest(&payload);
+        let state = Arc::new(Mutex::new(DavState {
+            objects: BTreeMap::from([
+                (
+                    "src.bin".into(),
+                    DavObj {
+                        bytes: payload.clone(),
+                        etag: Some("\"dav-src-strong\"".into()),
+                    },
+                ),
+                (
+                    "weak.bin".into(),
+                    DavObj {
+                        bytes: b"no strong etag".to_vec(),
+                        etag: None,
+                    },
+                ),
+            ]),
+            copy_attempts: 0,
+            move_attempts: 0,
+            stage_puts: 0,
+            conditional_range_gets: 0,
+        }));
+
+        let listener =
+            cloudsync_transfer_io::wait_on(runtime, tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let addr = listener.local_addr()?;
+        let endpoint = format!("http://{addr}/dav");
+        let app = Router::new().fallback({
+            let state = state.clone();
+            move |req: Request| {
+                let state = state.clone();
+                async move {
+                    let method = req.method().as_str().to_owned();
+                    let raw_path = req.uri().path().to_owned();
+                    let key = raw_path
+                        .strip_prefix("/dav/")
+                        .unwrap_or(raw_path.trim_start_matches('/'))
+                        .trim_end_matches('/')
+                        .to_owned();
+                    let if_match = req
+                        .headers()
+                        .get(header::IF_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let if_none_match = req
+                        .headers()
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let range = req
+                        .headers()
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let destination = req
+                        .headers()
+                        .get("destination")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+
+                    let mut body_bytes = Vec::new();
+                    let mut stream = req.into_body().into_data_stream();
+                    while let Some(chunk) = stream.next().await {
+                        if let Ok(b) = chunk {
+                            body_bytes.extend_from_slice(&b);
+                        }
+                    }
+
+                    let mut st = state.lock().unwrap();
+                    match method.as_str() {
+                        "COPY" => {
+                            st.copy_attempts += 1;
+                            Response::builder()
+                                .status(StatusCode::NOT_IMPLEMENTED)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                        "PROPFIND" => {
+                            let Some(obj) = st.objects.get(&key) else {
+                                return Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            };
+                            let etag_xml = obj
+                                .etag
+                                .as_deref()
+                                .map(|t| format!("<D:getetag>{t}</D:getetag>"))
+                                .unwrap_or_default();
+                            let xml = format!(
+                                r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/{key}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{}</D:getcontentlength>{etag_xml}<D:getlastmodified>Sat, 02 Jan 2027 12:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#,
+                                obj.bytes.len()
+                            );
+                            Response::builder()
+                                .status(StatusCode::MULTI_STATUS)
+                                .header(header::CONTENT_TYPE, "application/xml")
+                                .body(Body::from(xml))
+                                .unwrap()
+                        }
+                        "GET" => {
+                            let Some(obj) = st.objects.get(&key).cloned() else {
+                                return Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            };
+                            if let Some(want) = if_match.as_deref() {
+                                if obj.etag.as_deref() != Some(want) {
+                                    return Response::builder()
+                                        .status(StatusCode::PRECONDITION_FAILED)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                }
+                                if range.is_some() {
+                                    st.conditional_range_gets += 1;
+                                }
+                            }
+                            let mut resp = Response::builder()
+                                .header(header::LAST_MODIFIED, "Sat, 02 Jan 2027 12:00:00 GMT");
+                            if let Some(tag) = obj.etag.as_deref() {
+                                resp = resp.header(header::ETAG, tag);
+                            }
+                            if let Some(r) = range.as_deref() {
+                                let total = obj.bytes.len() as u64;
+                                let Some((start, end)) = parse_range(r, total) else {
+                                    return Response::builder()
+                                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                };
+                                let slice = obj.bytes[start as usize..end as usize].to_vec();
+                                return resp
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(header::CONTENT_LENGTH, slice.len())
+                                    .header(
+                                        header::CONTENT_RANGE,
+                                        format!("bytes {start}-{}/{total}", end - 1),
+                                    )
+                                    .body(Body::from(slice))
+                                    .unwrap();
+                            }
+                            resp.status(StatusCode::OK)
+                                .header(header::CONTENT_LENGTH, obj.bytes.len())
+                                .body(Body::from(obj.bytes.clone()))
+                                .unwrap()
+                        }
+                        "PUT" => {
+                            if if_none_match.as_deref() == Some("*") && st.objects.contains_key(&key)
+                            {
+                                return Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            }
+                            if key.contains(".cloudsync-upload-") {
+                                st.stage_puts += 1;
+                            }
+                            let etag = format!("\"{}\"", md5_hex(&body_bytes));
+                            st.objects.insert(
+                                key,
+                                DavObj {
+                                    bytes: body_bytes,
+                                    etag: Some(etag.clone()),
+                                },
+                            );
+                            Response::builder()
+                                .status(StatusCode::CREATED)
+                                .header(header::ETAG, etag)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                        "MOVE" => {
+                            st.move_attempts += 1;
+                            let dest_raw = destination.unwrap();
+                            let dest_url = reqwest::Url::parse(&dest_raw).unwrap();
+                            let dest_key = dest_url
+                                .path()
+                                .strip_prefix("/dav/")
+                                .unwrap()
+                                .trim_end_matches('/')
+                                .to_owned();
+                            let Some(obj) = st.objects.remove(&key) else {
+                                return Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Body::empty())
+                                    .unwrap();
+                            };
+                            st.objects.insert(dest_key, obj);
+                            Response::builder()
+                                .status(StatusCode::CREATED)
+                                .body(Body::empty())
+                                .unwrap()
+                        }
+                        _ => Response::builder()
+                            .status(StatusCode::METHOD_NOT_ALLOWED)
+                            .body(Body::empty())
+                            .unwrap(),
+                    }
+                }
+            }
+        });
+        let server = runtime.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dav = Config {
+            processor_family: cloudsync_base::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            restic_repository_format: None,
+            cloudsync_checksum_compatibility_seed: None,
+            backend: "webdav".into(),
+            options: BTreeMap::from([("endpoint".into(), endpoint)]),
+            credentials: BTreeMap::new(),
+        }
+        .open()?
+        .without_native_copy();
+        assert_eq!(dav.remote_copy_route(), RemoteCopyRoute::ConditionalStream);
+
+        let census = TempCensus::start();
+        // 1. Qualified WebDAV copy (cap.copy=false -> bounded conditional stream -> stage PUT -> MOVE -> readback).
+        transfer(&dav, "src.bin", "dst.bin", false)?;
+        // 2. Unqualified WebDAV source (no strong ETag) -> HOLD!
+        let err = transfer(&dav, "weak.bin", "weak-dst.bin", false).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<NamespaceMutationHold>(),
+                Some(NamespaceMutationHold::RemoteCopyUnqualified)
+            ),
+            "expected RemoteCopyUnqualified, got: {err:#}"
+        );
+        // 3. Native MOVE remains intact.
+        assert_eq!(
+            dav.native_move_availability(),
+            NativeMoveAvailability::Advertised
+        );
+        transfer(&dav, "dst.bin", "moved.bin", true)?;
+        let (new_tmp_files, new_tmp_bytes) = census.finish();
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.copy_attempts, 0);
+        assert_eq!(st.stage_puts, 1);
+        assert_eq!(st.move_attempts, 2);
+        assert!(st.conditional_range_gets >= 3);
+        assert!(!st.objects.contains_key("weak-dst.bin"));
+        assert!(!st.objects.contains_key("dst.bin"));
+        let moved = st.objects.get("moved.bin").context("missing moved.bin")?;
+        assert_eq!(cloudsync_base::model::digest(&moved.bytes), expected_b3);
+        assert_eq!(new_tmp_files, 0);
+        assert_eq!(new_tmp_bytes, 0);
+        drop(st);
+        server.abort();
+        Ok(())
+    }
 }

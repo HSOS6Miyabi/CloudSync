@@ -101,15 +101,24 @@
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum NativeMoveAvailability{Advertised,Unsupported,Unknown}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum NamespaceMutationHold{NativeMoveUnavailable,GroupedTransactionUnqualified}
+pub enum RemoteCopyRoute{NativeServerSide,ConditionalStream,Unqualified}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum NamespaceMutationHold{NativeMoveUnavailable,GroupedTransactionUnqualified,RemoteCopyUnqualified}
 impl std::fmt::Display for NamespaceMutationHold{
  fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-  f.write_str(match self{Self::NativeMoveUnavailable=>"native move unsupported or unqualified; source and destination preserved",Self::GroupedTransactionUnqualified=>"grouped namespace transaction unqualified; source and destination preserved"})
+  f.write_str(match self{
+   Self::NativeMoveUnavailable=>"native move unsupported or unqualified; source and destination preserved",
+   Self::GroupedTransactionUnqualified=>"grouped namespace transaction unqualified; source and destination preserved",
+   Self::RemoteCopyUnqualified=>"remote copy unsupported or unqualified without full-file spool; source and destination preserved",
+  })
  }
 }
 impl std::error::Error for NamespaceMutationHold{}
 pub fn preflight_native_move(capability:NativeMoveAvailability)->Result<(),NamespaceMutationHold>{
  match capability{NativeMoveAvailability::Advertised=>Ok(()),_=>Err(NamespaceMutationHold::NativeMoveUnavailable)}
+}
+pub fn preflight_remote_copy(route:RemoteCopyRoute)->Result<RemoteCopyRoute,NamespaceMutationHold>{
+ match route{RemoteCopyRoute::Unqualified=>Err(NamespaceMutationHold::RemoteCopyUnqualified),other=>Ok(other)}
 }
 pub fn preflight_namespace_group(objects:usize,prior_exact_single_or_absent:bool)->Result<(),NamespaceMutationHold>{
  if objects==1&&prior_exact_single_or_absent{Ok(())}else{Err(NamespaceMutationHold::GroupedTransactionUnqualified)}

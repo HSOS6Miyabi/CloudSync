@@ -72,7 +72,7 @@ impl EmptyCollection {
         self.stage_put_stream(stage,stream,size).await
     }
 
-    async fn stage_put_stream(&self,stage:&str,stream:impl futures_util::Stream<Item=std::io::Result<bytes::Bytes>> + Send + 'static,
+    pub(in crate::remote_store) async fn stage_put_stream(&self,stage:&str,stream:impl futures_util::Stream<Item=std::io::Result<bytes::Bytes>> + Send + 'static,
         size:u64)->Result<String>{
         checked_relative(stage)?;
         let leaf = stage.rsplit('/').next().context("missing staging name")?;
