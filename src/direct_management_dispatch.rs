@@ -236,6 +236,7 @@ impl ActiveDirectManagementRoutes{
    pass.recover_confirmed_projections(self,writer)?;
    pass.recover_recent_projections(self,writer)?;
    pass.recover_confirmed_new_projections(self,writer)?;
+   pass.recover_local_restore_projections(self,writer)?;
    pass.delay.require_runtime_management_settled()?;
    Ok(Some(pass))
   }
@@ -421,3 +422,6 @@ impl DirectManagementPass{
 }
 #[path="direct_recent_management.rs"]
 mod direct_recent_management;
+
+#[path="direct_management_restore.rs"]
+mod direct_management_restore;

@@ -1319,7 +1319,16 @@ impl Direct{
         publication:Option<crate::remote_store::DirectPublishedLease>,
         webdav_published:Option<crate::remote_store::DirectWebdavPublished>,
         webdav_attempt:Option<direct_webdav_move::Attempt>,
-        s3_attempt:Option<direct_s3_publication::Attempt>,mut gap:Option<&mut ApplyGap>)->Result<()>{
+        s3_attempt:Option<direct_s3_publication::Attempt>,gap:Option<&mut ApplyGap>)->Result<()>{
+        self.commit_publication_with_activity(p,e,old,stamp,wire_meta,publication,webdav_published,webdav_attempt,s3_attempt,gap,"upload")
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn commit_publication_with_activity(&self,p:&str,e:&Entry,old:&Entry,stamp:Stat,
+        wire_meta:Option<(String,crate::ordinary_file::Identity)>,
+        publication:Option<crate::remote_store::DirectPublishedLease>,
+        webdav_published:Option<crate::remote_store::DirectWebdavPublished>,
+        webdav_attempt:Option<direct_webdav_move::Attempt>,
+        s3_attempt:Option<direct_s3_publication::Attempt>,mut gap:Option<&mut ApplyGap>,file_activity:&str)->Result<()>{
         // Keep the actual publication lease, including its ancestor handles,
         // through the exact baseline transaction. No path stat after release.
         // Existing unqualified update publication keeps no deletion token.
@@ -1369,7 +1378,7 @@ impl Direct{
         // Even SQLite commit must run while the verified file is not replaceable.
         drop(publication);
         if e.kind=="file"{
-            sync_protocol::emit_activity(p,"upload",ItemKind::File,e.size,now_unix_secs());
+            sync_protocol::emit_activity(p,file_activity,ItemKind::File,e.size,now_unix_secs());
         }else if e.kind=="dir"{
             sync_protocol::emit_activity(p,"create",ItemKind::Dir,0,now_unix_secs());
         }else if old.exists(){
