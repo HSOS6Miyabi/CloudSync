@@ -2286,6 +2286,271 @@ impl Store{
             _=>Unsupported,
         }
     }
+    /// Remote COPY route classification for Serve. Never silently falls back
+    /// to downloading a full `NamedTempFile` and re-uploading via `publish`.
+    #[doc(hidden)] pub fn remote_copy_route(&self)->cloudsync_base::storage_capability::RemoteCopyRoute{
+        use cloudsync_base::storage_capability::RemoteCopyRoute::*;
+        match self{
+            Self::Local(_)=>NativeServerSide,
+            Self::Remote{op,multipart,webdav_empty,..}=>{
+                let info=op.info();
+                let cap=info.capability();
+                if cap.copy{
+                    NativeServerSide
+                }else if info.scheme()=="s3"&&multipart.is_some()&&cap.read_with_if_match&&cap.write_with_if_not_exists&&cap.write_with_if_match{
+                    ConditionalStream
+                }else if info.scheme()=="webdav"&&webdav_empty.is_some()&&cap.rename&&cap.read_with_if_match{
+                    ConditionalStream
+                }else{
+                    Unqualified
+                }
+            }
+            Self::Sftp(_)|Self::Ftp(_)|Self::OneDrive(_)|Self::GoogleDrive(_)=>Unqualified,
+        }
+    }
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn without_native_copy(self) -> Self {
+        #[derive(Debug)]
+        struct DisableNativeCopyLayer;
+        #[derive(Debug)]
+        struct DisableNativeCopyService(opendal::raw::Servicer);
+        impl opendal::raw::Layer for DisableNativeCopyLayer {
+            fn apply_service(&self, srv: opendal::raw::Servicer) -> opendal::raw::Servicer {
+                Arc::new(DisableNativeCopyService(srv))
+            }
+        }
+        impl opendal::raw::Service for DisableNativeCopyService {
+            type Reader = opendal::raw::oio::Reader;
+            type Writer = opendal::raw::oio::Writer;
+            type Lister = opendal::raw::oio::Lister;
+            type Deleter = opendal::raw::oio::Deleter;
+            type Copier = opendal::raw::oio::Copier;
+            type Composer = opendal::raw::oio::Composer;
+            fn info(&self) -> opendal::raw::ServiceInfo { self.0.info_dyn() }
+            fn capability(&self) -> opendal::Capability {
+                let mut cap = self.0.capability_dyn();
+                cap.copy = false;
+                cap
+            }
+            async fn create_dir(&self, ctx: &opendal::OperationContext, path: &str, args: opendal::raw::OpCreateDir) -> opendal::Result<opendal::raw::RpCreateDir> { self.0.create_dir_dyn(ctx, path, args).await }
+            async fn stat(&self, ctx: &opendal::OperationContext, path: &str, args: opendal::raw::OpStat) -> opendal::Result<opendal::raw::RpStat> { self.0.stat_dyn(ctx, path, args).await }
+            fn read(&self, ctx: &opendal::OperationContext, path: &str, args: opendal::raw::OpRead) -> opendal::Result<Self::Reader> { self.0.read_dyn(ctx, path, args) }
+            fn write(&self, ctx: &opendal::OperationContext, path: &str, args: opendal::raw::OpWrite) -> opendal::Result<Self::Writer> { self.0.write_dyn(ctx, path, args) }
+            fn delete(&self, ctx: &opendal::OperationContext) -> opendal::Result<Self::Deleter> { self.0.delete_dyn(ctx) }
+            fn list(&self, ctx: &opendal::OperationContext, path: &str, args: opendal::raw::OpList) -> opendal::Result<Self::Lister> { self.0.list_dyn(ctx, path, args) }
+            fn copy(&self, ctx: &opendal::OperationContext, from: &str, to: &str, args: opendal::raw::OpCopy) -> opendal::Result<Self::Copier> { self.0.copy_dyn(ctx, from, to, args) }
+            fn compose(&self, ctx: &opendal::OperationContext, to: &str, args: opendal::raw::OpCompose) -> opendal::Result<Self::Composer> { self.0.compose_dyn(ctx, to, args) }
+            async fn rename(&self, ctx: &opendal::OperationContext, from: &str, to: &str, args: opendal::raw::OpRename) -> opendal::Result<opendal::raw::RpRename> { self.0.rename_dyn(ctx, from, to, args).await }
+            async fn restore(&self, ctx: &opendal::OperationContext, path: &str, args: opendal::raw::OpRestore) -> opendal::Result<opendal::raw::RpRestore> { self.0.restore_dyn(ctx, path, args).await }
+            async fn presign(&self, ctx: &opendal::OperationContext, path: &str, args: opendal::raw::OpPresign) -> opendal::Result<opendal::raw::RpPresign> { self.0.presign_dyn(ctx, path, args).await }
+        }
+        match self {
+            Self::Remote { op, runtime, multipart, webdav_empty, webdav_trust, connection_security, s3_condition_qualification } => {
+                Self::Remote {
+                    op: op.layer(DisableNativeCopyLayer),
+                    runtime,
+                    multipart,
+                    webdav_empty,
+                    webdav_trust,
+                    connection_security,
+                    s3_condition_qualification,
+                }
+            }
+            other => other,
+        }
+    }
+    /// Bounded, conditional remote-source streaming copy to single target
+    /// publication + strong-version readback. Zero local temp spool.
+    /// Explicitly returns `NamespaceMutationHold::RemoteCopyUnqualified` when
+    /// the backend or endpoint lacks verified conditional/length/ownership
+    /// semantics. Never aborts multipart parts after completion is dispatched.
+    #[doc(hidden)] pub fn serve_remote_copy_stream(&self,source:&str,dest:&str,observed_src:&Stat)->Result<()>{
+        use cloudsync_base::storage_capability::NamespaceMutationHold;
+        checked_relative(source)?;
+        checked_relative(dest)?;
+        ensure!(source!=dest,"remote copy source and destination are identical");
+        match self{
+            Self::Remote{op,runtime,multipart:Some(multipart),connection_security,..} if op.info().scheme()=="s3"=>{
+                let caps=op.info().capability();
+                if !(caps.read_with_if_match&&caps.write_with_if_not_exists&&caps.write_with_if_match){
+                    return Err(NamespaceMutationHold::RemoteCopyUnqualified.into());
+                }
+                let isolated=s3_direct_isolated_reader(op,*connection_security)?;
+                let size=observed_src.size;
+                let (src_etag,prior)=cloudsync_transfer_io::wait_on(runtime,async{
+                    let src_meta=isolated.stat(source).await?;
+                    ensure!(src_meta.is_file()&&src_meta.content_length()==size,"S3 remote copy source changed");
+                    let Some(src_etag)=src_meta.etag().filter(|t|remote_full_read::strong_etag(t)).map(str::to_owned) else{
+                        return Err(NamespaceMutationHold::RemoteCopyUnqualified.into());
+                    };
+                    let prior=match isolated.stat(dest).await{
+                        Ok(meta)=>{
+                            ensure!(meta.is_file(),"S3 remote copy destination is not a file");
+                            let Some(tag)=meta.etag().filter(|t|remote_full_read::strong_etag(t)).map(str::to_owned) else{
+                                return Err(NamespaceMutationHold::RemoteCopyUnqualified.into());
+                            };
+                            Some(tag)
+                        }
+                        Err(e) if e.kind()==ErrorKind::NotFound=>None,
+                        Err(e)=>return Err(e.into()),
+                    };
+                    Ok::<_,anyhow::Error>((src_etag,prior))
+                })?;
+                if !self.supports_direct_s3_conditional_publish(prior.as_deref(),size){
+                    return Err(NamespaceMutationHold::RemoteCopyUnqualified.into());
+                }
+                let plan=multipart.for_size(size)?;
+                cloudsync_transfer_io::wait_on(runtime,async{
+                    let (streamed_digest,metadata)=if size<=plan.part as u64{
+                        let data=if size==0{
+                            let buf=isolated.read_with(source).if_match(&src_etag).await?;
+                            ensure!(buf.is_empty(),"S3 remote copy source grew");
+                            Vec::new()
+                        }else{
+                            let buf=isolated.read_with(source).if_match(&src_etag).range(0..size).await?;
+                            ensure!(buf.len() as u64==size,"S3 remote copy short conditional read");
+                            buf.to_vec()
+                        };
+                        let digest=cloudsync_base::model::digest(&data);
+                        let after=isolated.stat(source).await?;
+                        ensure!(after.is_file()&&after.content_length()==size&&after.etag()==Some(src_etag.as_str()),"S3 remote copy source changed");
+                        let w=isolated.write_with(dest,data);
+                        let meta=match prior.as_deref(){
+                            Some(tag)=>w.if_match(tag).await?,
+                            None=>w.if_not_exists(true).await?,
+                        };
+                        (digest,meta)
+                    }else{
+                        let w=isolated.writer_with(dest).chunk(plan.part).concurrent(plan.concurrency);
+                        let mut writer=match prior.as_deref(){
+                            Some(tag)=>w.if_match(tag).await?,
+                            None=>w.if_not_exists(true).await?,
+                        };
+                        let mut close_dispatched=false;
+                        let mut source_failed=false;
+                        let mut digest=blake3::Hasher::new();
+                        let result:Result<opendal::Metadata>=async{
+                            let mut offset=0u64;
+                            while offset<size{
+                                let end=offset+(size-offset).min(S3_CONDITIONAL_RANGE_CHUNK);
+                                let buf=match isolated.read_with(source).if_match(&src_etag).range(offset..end).await{
+                                    Ok(buf)=>buf,
+                                    Err(e)=>{source_failed=true;return Err(e.into());}
+                                };
+                                if buf.len() as u64!=end-offset{
+                                    source_failed=true;
+                                    bail!("S3 remote copy short conditional range");
+                                }
+                                for piece in buf.clone(){digest.update(&piece);}
+                                writer.write(buf).await?;
+                                offset=end;
+                            }
+                            let after=match isolated.stat(source).await{
+                                Ok(meta)=>meta,
+                                Err(e)=>{source_failed=true;return Err(e.into());}
+                            };
+                            if !(after.is_file()&&after.content_length()==size&&after.etag()==Some(src_etag.as_str())){
+                                source_failed=true;
+                                bail!("S3 remote copy source changed during stream");
+                            }
+                            // Once completion is dispatched, NEVER abort the
+                            // multipart upload on error: recovery parts and
+                            // unknown receipts must be preserved.
+                            close_dispatched=true;
+                            Ok(writer.close().await?)
+                        }.await;
+                        match result{
+                            Ok(meta)=>(digest.finalize().to_hex().to_string(),meta),
+                            Err(err)=>{
+                                if !close_dispatched&&source_failed{
+                                    let _=writer.abort().await;
+                                }
+                                return Err(if close_dispatched{
+                                    err.context("S3 conditional remote copy completion outcome unknown; recovery multipart parts preserved")
+                                }else{
+                                    err
+                                });
+                            }
+                        }
+                    };
+                    let published_etag=metadata.etag()
+                        .filter(|t|remote_full_read::strong_etag(t))
+                        .context("S3 remote copy response missing strong ETag validator")?
+                        .to_owned();
+                    let readback=s3_copy_conditional_observed_with_security(
+                        op,*connection_security,dest,size,Some(&published_etag),&mut std::io::sink(),
+                    ).await?;
+                    ensure!(
+                        readback.digest==streamed_digest&&readback.strong_etag.as_deref()==Some(published_etag.as_str()),
+                        "S3 remote copy strong-version readback mismatch"
+                    );
+                    Ok(())
+                })
+            }
+            Self::Remote{op,runtime,webdav_empty:Some(session),..} if op.info().scheme()=="webdav"=>{
+                let caps=op.info().capability();
+                if !(caps.rename&&caps.read_with_if_match){
+                    return Err(NamespaceMutationHold::RemoteCopyUnqualified.into());
+                }
+                let size=observed_src.size;
+                let stage=match dest.rsplit_once('/'){
+                    Some((parent,_))=>format!("{parent}/.cloudsync-upload-{}",cloudsync_base::model::new_id()),
+                    None=>format!(".cloudsync-upload-{}",cloudsync_base::model::new_id()),
+                };
+                cloudsync_transfer_io::wait_on(runtime,async{
+                    let src_meta=op.stat(source).await?;
+                    ensure!(src_meta.is_file()&&src_meta.content_length()==size,"WebDAV remote copy source changed");
+                    let Some(src_etag)=src_meta.etag().filter(|t|remote_full_read::strong_etag(t)).map(str::to_owned) else{
+                        return Err(NamespaceMutationHold::RemoteCopyUnqualified.into());
+                    };
+                    let overwrite=match op.stat(dest).await{
+                        Ok(meta)=>{ensure!(meta.is_file(),"WebDAV remote copy destination is not a file");true}
+                        Err(e) if e.kind()==ErrorKind::NotFound=>false,
+                        Err(e)=>return Err(e.into()),
+                    };
+                    match op.stat(&stage).await{
+                        Err(e) if e.kind()==ErrorKind::NotFound=>{},
+                        Ok(_)=>bail!("WebDAV remote copy stage already exists; preserve stage"),
+                        Err(e)=>return Err(e.into()),
+                    }
+                    const WEBDAV_COPY_CHUNK:u64=1<<20;
+                    let op_stream=op.clone();
+                    let src_path=source.to_owned();
+                    let src_tag=src_etag.clone();
+                    let stream=futures_util::stream::try_unfold((op_stream,src_path,src_tag,0u64,size),|(op,path,tag,offset,total)|async move{
+                        if offset>=total{return Ok(None)}
+                        let end=offset+(total-offset).min(WEBDAV_COPY_CHUNK);
+                        let buf=op.read_with(&path).if_match(&tag).range(offset..end).await
+                            .map_err(|e|std::io::Error::other(format!("WebDAV conditional source read failed: {e}")))?;
+                        if buf.len() as u64!=end-offset{
+                            return Err(std::io::Error::other("WebDAV conditional source short range"));
+                        }
+                        Ok::<_,std::io::Error>(Some((buf.to_bytes(),(op,path,tag,end,total))))
+                    });
+                    let streamed_digest=session.stage_put_stream(&stage,stream,size).await?;
+                    let after=op.stat(source).await?;
+                    ensure!(after.is_file()&&after.content_length()==size&&after.etag()==Some(src_etag.as_str()),"WebDAV remote copy source changed during stream");
+                    let staged=remote_full_read::copy_observed(op,&stage,size,&mut std::io::sink()).await?;
+                    ensure!(staged.digest==streamed_digest,"WebDAV remote copy staged readback differs; preserve stage");
+                    let prepared=session.prepare_serve_move(&stage,dest,overwrite).await?;
+                    session.dispatch_direct_move(prepared).await?;
+                    // Never DELETE an unconfirmed stage after MOVE dispatch.
+                    match op.stat(&stage).await{
+                        Err(e) if e.kind()==ErrorKind::NotFound=>{},
+                        _=>bail!("WebDAV remote copy MOVE stage disappearance unconfirmed; preserve stage"),
+                    }
+                    let final_obs=remote_full_read::copy_observed(op,dest,size,&mut std::io::sink()).await?;
+                    ensure!(
+                        final_obs.digest==streamed_digest&&final_obs.strong_etag.is_some(),
+                        "WebDAV remote copy final strong-version readback mismatch"
+                    );
+                    Ok(())
+                })
+            }
+            _=>Err(NamespaceMutationHold::RemoteCopyUnqualified.into()),
+        }
+    }
     #[doc(hidden)] pub fn serve_native_move(&self,from:&str,to:&str)->Result<bool>{
         checked_relative(from)?;
         checked_relative(to)?;
