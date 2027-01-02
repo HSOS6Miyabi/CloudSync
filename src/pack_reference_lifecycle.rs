@@ -168,6 +168,24 @@ impl PackReferenceCatalog{
                     if g==group_id{r.class=if *was_current{ReferenceClass::Live}else{ReferenceClass::History};}
                 }}
             }
+            ReferenceEdit::RestoreCsOwnedGroupTo{id,group_id,choice}=>{
+                use cloudsync_base::remote_history::GroupRestoreChoice;
+                let current=require_group(&next.refs,id,group_id)?;
+                let original=current.relative.clone();
+                let target=match choice{GroupRestoreChoice::Original=>original.clone(),
+                    GroupRestoreChoice::Alternate{relative,explicit_user_choice}=>{
+                        ensure!(*explicit_user_choice&&relative.to_lowercase()!=original.to_lowercase()&&crate::model::valid_path(relative)&&!crate::model::has_reserved_dot_segment(relative),"explicit valid alternate Pack group target required");relative.clone()
+                    }};
+                ensure!(!next.refs.iter().any(|r|r.class==ReferenceClass::Live&&(r.relative.to_lowercase()==target.to_lowercase()||r.member.identity.logical_id==id)),"Pack group restore target or logical ID occupied");
+                for r in &mut next.refs{
+                    if let ReferenceClass::Trash{group_id:g,was_current}=&r.class{
+                        if g==group_id{
+                            if matches!(choice,GroupRestoreChoice::Alternate{..}){r.relative=target.clone();}
+                            r.class=if *was_current{ReferenceClass::Live}else{ReferenceClass::History};
+                        }
+                    }
+                }
+            }
             ReferenceEdit::PurgeCsOwnedGroup{id,group_id}=>{
                 require_group(&next.refs,id,group_id)?;
                 next.refs.retain(|r|!matches!(&r.class,ReferenceClass::Trash{group_id:g,..} if g==group_id));
@@ -308,6 +326,9 @@ impl ReferenceManifest{
         // Never manufacture legacy tombstones for a recoverable recycle group.
         Self::new(manifest,next)
     }
+    pub(crate) fn plan_owned_group_restore(&self,expected_generation:u64,id:&str,group_id:&str,choice:&cloudsync_base::remote_history::GroupRestoreChoice)->Result<Self>{
+        self.plan_generation(expected_generation,ReferenceEdit::RestoreCsOwnedGroupTo{id,group_id,choice},&[])
+    }
     pub(crate) fn plan_current_replace(&self,mode:PackedCurrentManagement,expected_generation:u64,id:&str,revision:u64,new_live:&MemberReference,new_pack:&PackInfo)->Result<Self>{
         let keep_old_history=matches!(mode,PackedCurrentManagement::Owned{capture_history:true,..});
         self.plan_generation(expected_generation,ReferenceEdit::ReplaceLive{id,revision,new_live,keep_old_history},std::slice::from_ref(new_pack))
@@ -380,6 +401,7 @@ pub enum ReferenceEdit<'a>{
     UnlistNativeCurrent{id:&'a str,revision:u64},
     PermanentCurrent{id:&'a str,revision:u64},
     RestoreCsOwnedGroup{id:&'a str,group_id:&'a str},
+    RestoreCsOwnedGroupTo{id:&'a str,group_id:&'a str,choice:&'a cloudsync_base::remote_history::GroupRestoreChoice},
     PurgeCsOwnedGroup{id:&'a str,group_id:&'a str},
     PurgeHistory{id:&'a str,revision:u64},
     ReactivateCsOwned{id:&'a str,group_id:&'a str,new_live:&'a MemberReference},
@@ -545,6 +567,21 @@ mod tests{
     assert_eq!(deleted.manifest().packs,combined.manifest().packs);assert!(deleted.manifest().entries.is_empty());
     let restored=deleted.plan_generation(2,ReferenceEdit::RestoreCsOwnedGroup{id:&id,group_id:&group},&[])?;
     assert_eq!(restored.catalog().references(),combined.catalog().references());assert_eq!(restored.manifest().packs,combined.manifest().packs);
+    use cloudsync_base::remote_history::GroupRestoreChoice;
+    let original=deleted.plan_owned_group_restore(2,&id,&group,&GroupRestoreChoice::Original)?;
+    assert_eq!(original,restored);
+    assert!(deleted.plan_owned_group_restore(2,&id,&group,&GroupRestoreChoice::Alternate{relative:"other/file.bin".into(),explicit_user_choice:false}).is_err());
+    let alternate=deleted.plan_owned_group_restore(2,&id,&group,&GroupRestoreChoice::Alternate{relative:"other/file.bin".into(),explicit_user_choice:true})?;
+    assert_eq!(alternate.manifest().packs,deleted.manifest().packs);
+    assert!(alternate.catalog().references().iter().all(|r|r.relative=="other/file.bin"));
+    assert_eq!(alternate.catalog().references().iter().map(|r|&r.member).collect::<Vec<_>>(),restored.catalog().references().iter().map(|r|&r.member).collect::<Vec<_>>());
+    let mut foreign=member(&new,"foreign",1,0,ReferenceClass::Live);foreign.member.identity.logical_id=ident("foreign stable ID");
+    let occupied=deleted.plan_generation(2,ReferenceEdit::PutNew{new_live:&foreign},std::slice::from_ref(&new))?;
+    assert!(occupied.plan_owned_group_restore(3,&id,&group,&GroupRestoreChoice::Original).is_err());
+    assert!(occupied.plan_owned_group_restore(3,&id,&group,&GroupRestoreChoice::Alternate{relative:"OLD/FILE.BIN".into(),explicit_user_choice:true}).is_err());
+    let restored_elsewhere=occupied.plan_owned_group_restore(3,&id,&group,&GroupRestoreChoice::Alternate{relative:"other/file.bin".into(),explicit_user_choice:true})?;
+    assert_eq!(restored_elsewhere.catalog().select(&foreign.member.identity.logical_id,1,&restored_elsewhere.manifest().packs)?.0,&foreign);
+
     let reactivated=deleted.plan_generation(2,ReferenceEdit::ReactivateCsOwned{id:&id,group_id:&group,new_live:&successor},std::slice::from_ref(&new))?;
     assert_eq!(reactivated.manifest().packs.len(),2);assert_eq!(reactivated.manifest().entries.len(),1);
     let replaced=combined.plan_current_replace(owned,1,&id,2,&successor,&new)?;
