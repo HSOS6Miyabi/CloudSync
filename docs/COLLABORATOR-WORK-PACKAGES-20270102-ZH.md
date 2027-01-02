@@ -16,7 +16,7 @@
 | OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | PARTIAL | `0f81c0d1`（Windows x64 源码集成 + `check`/`rustfmt`/`independent_history_tests`/I/O 策略检查通过；Linux/macOS 交叉编译因缺少 `x86_64-linux-gnu-gcc` 受阻，真实 Unix 运行与 512 MiB 实测待对应主机） |
 | OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | PARTIAL | `0f81c0d1`（`unix_native_retirement` 资格门控 + 持久化 `ReplacementJournal` + 512 MiB fixture；真实 Linux/macOS 实测与 Windows `server_single_stage` 测试待后续） |
 | OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | PARTIAL | `4fb88e7d`（源码 + `ISCC.exe` 隔离编译 + 隔离 NTFS/ACL/native file ID fixture 204/204；真实主机交互安装未执行） |
-| OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | OPEN | — |
+| OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `src/remote_recycle_flow.rs` 阻塞） |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | OPEN | — |
 | OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | OPEN | — |
 | OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | OPEN | — |
@@ -193,3 +193,17 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `cargo check --target x86_64-unknown-linux-gnu ...` → exit `1`（`failed to find tool "x86_64-linux-gnu-gcc"` in `libsqlite3-sys v0.30.1` — 主机工具链阻塞，非 Rust 代码错误）
   - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `src/remote_recycle_flow.rs` 编译恢复后补跑。
+
+### OUT-03 完成记录
+- ID / status / date / 开发者（可选）：`OUT-03` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`3daeec22` — `feat(wps): wire ordinary data packing into shared PackStore with read/hydrate gating (OUT-03) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 loopback HTTP/protocol fixture（含 544 MiB 双客户端语料测试，**非**真实 WPS 账户）
+- 涉及文件（精确 4 个文件）：
+  - `src/wps/remote_data_pack.rs`（新增）：`WpsOrdinaryDataPackStore` 实现共享 `immutable_pack::PackStore`，严格限定 `Domain::Data` 并拒绝 `Domain::Preview`；通过 `append_only_heads` 执行两轮鉴权头普查；通过 `read_bound_data_record` / `read_selected_packed_data` 执行严格 HTTP 206 `<= 4 MiB` Range 读取，零整包下载、零二次整源复制；复用共享 `WorkspaceTransforms` + `DataPackKeySuite`；含 5 项 loopback 测试（含 544 MiB 2-client 语料）。
+  - `src/wps/mod.rs`：声明并导出 `remote_data_pack` 模块。
+  - `src/wps/sync/transfers.rs`：普通 Data pack 读取/水合分派及 writer HOLD 防护。
+  - `src/managed_processor_policy_control.rs`：如实暴露 `ordinary_data_pack` 读/水合与 writer/GC HOLD 能力元数据（`pack_experimental: true`、`processor_mask: 3`、Split 仅全局）。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `cargo cached-build --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03` → exit `0`（4 个所属文件 0 错误）
+  - `cargo cached-test --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03 -- remote_data_pack` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；4 个所属文件 0 错误）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — WPS OpenAPI v5 缺乏已证明的原子 conditional move / CAS，因此 writer 与 GC 保持显式禁用 / HOLD；`--lib` loopback 测试（含 544 MiB 2-client 语料）待 `src/remote_recycle_flow.rs` 编译恢复后补跑；真实隔离 WPS 账户资格验证仍为 HOLD。
