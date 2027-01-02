@@ -1,4 +1,5 @@
 use crate::{index::*,model::*};
+#[cfg(windows)] #[path="server_management_metadata.rs"] mod management_metadata;
 use anyhow::{ensure,Context,Result};
 use axum::{body::{Body,Bytes},extract::{DefaultBodyLimit,Query,State,WebSocketUpgrade},extract::ws::Message,http::{HeaderMap,StatusCode,Request},middleware::{self,Next},response::{IntoResponse,Response,sse::{Sse,Event,KeepAlive}},routing::{get,post,put,any},Json,Router};
 use base64::Engine;
@@ -310,6 +311,9 @@ impl WpsMemoryView{
 #[derive(Clone)]
 pub struct Server{
     pub w:Workspace,
+    // Retain the actual registration admission only; legacy/shared companions
+    // must not become management owner observations. No extra startup I/O.
+    #[cfg(windows)] management_family:Option<Arc<crate::processor_family_gate::VerifiedProcessorFamily>>,
     /// Opened next to an exclusive workspace owner (desktop WPS cloud-media
     /// server). Stop through `cloud-media.stop.request` or process shutdown.
     shared_workspace:bool,
@@ -1102,7 +1106,10 @@ impl Server{
         let startup=std::time::Instant::now();
         let (w,verified)=route.open_native_server()?;
         verified.verify_native_server_workspace(&w)?;
-        Self::open_with_owned_workspace(w,token,storage,false,false,true,startup)
+        let server=Self::open_with_owned_workspace(w,token,storage,false,false,true,startup)?;
+        #[cfg(windows)]
+        let server=Self{management_family:Some(Arc::new(verified)),..server};
+        Ok(server)
     }
     /// Existing WPS media companion: the common gate returns read-only
     /// shared Workspace admission, not an exclusive writer/family token.
@@ -1155,7 +1162,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,shared_workspace,shared_index,shared_sidecars:Arc::new(shared_sidecars),wps_memory,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),upload_state,sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,#[cfg(windows)] management_family:None,shared_workspace,shared_index,shared_sidecars:Arc::new(shared_sidecars),wps_memory,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),upload_state,sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub(crate) fn read_index<T>(&self,read:impl FnOnce(&Index)->Result<T>)->Result<T>{
         let db=self.db.lock().unwrap();
