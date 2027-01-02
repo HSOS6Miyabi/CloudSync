@@ -1966,6 +1966,11 @@ fn local_owned_recent_expiry_rotates_only_lookup_retains_group_and_tombstone()->
  fixture_owned_history_recycle_lifecycle(2)
 }
 #[cfg(test)]
+#[test]
+fn local_owned_recent_unknown_publication_restart_never_rearms_or_reactivates()->Result<()>{
+ fixture_owned_history_recycle_lifecycle(3)
+}
+#[cfg(test)]
 fn fixture_owned_history_recycle_lifecycle(case:u8)->Result<()>{
  use cloudsync_base::remote_history::{HistoryInventory,CurrentFileVersion,HistoryMoveObservation,HistoryGroupObservation,HistoryReactivationObservation,QualifiedHistoryReactivation,GroupRestoreChoice,history_status,HistoryFamily,ProviderHistory};
  use cloudsync_base::storage_capability::NativeMoveAvailability;
@@ -2090,16 +2095,36 @@ fn fixture_owned_history_recycle_lifecycle(case:u8)->Result<()>{
   let src=crate::upload_source::StableUploadSource::open(&reappeared)?;
   let generation=src.generation_fingerprint()?;let b3=*blake3::hash(b"recent content").as_bytes();
   let source=ReplacementSourcePlan{logical_id:logical.logical_id,relative:"original.bin".into(),native_source_identity:generation.clone(),logical_bytes:14,logical_blake3:b3,source_proof:observation_digest(("fixture-recent-actual-source",&generation,b3))?};
-  let result=reactivate_recent_group(&mut journal,&adapter,&transport,&recent,&recent_cap,&source,boundary,3600,boundary,
+  let attempted=reactivate_recent_group(&mut journal,&adapter,&transport,&recent,&recent_cap,&source,boundary,3600,boundary,
    |plan|{src.verify_unchanged()?;ensure!(src.generation_fingerprint()?==plan.native_source_identity,"fixture recent source changed");Ok(())},
    |ticket|{
+    if case==3{anyhow::bail!("fixture publication outcome lost after durable arm")}
     let path=root.join("fixture-recent-final-stage");let mut stage=security::open_move_locked(&path,true)?;
     let mut input=src.open_reader()?;let content=crate::ordinary_file::copy_checked(&mut input,&mut stage,14)?;
     ensure!(content.digest==::hex::encode(b3),"fixture recent bytes differ");stage.sync_all()?;
     security::rename_locked(&stage,&root.join("original.bin"))?;drop(stage);
     let file=open_observe(&root.join("original.bin"))?;let object=receipt(&file,"original.bin")?;
     Ok(VerifiedReplacement{logical_id:logical.logical_id,logical_bytes:14,logical_blake3:b3,stored_relative:"original.bin".into(),exact_publication_proof:observation_digest(("fixture-recent-publish",ticket.plan().group_op.as_str(),&object,b3))?,object})
-   })?.context("fixture actual reactivation missing")?;
+   });
+  if case==3{
+   assert!(attempted.is_err());
+   assert!(absent(&root.join("original.bin"))?);
+   let older=cloudsync_base::remote_history::archive_path("original.bin",100)?;
+   let former=cloudsync_base::remote_history::archive_path("original.bin",boundary)?;
+   assert_eq!(direct_local_file_id(&open_observe(&root.join(&older))?)?,old.object_id);
+   assert_eq!(direct_local_file_id(&open_observe(&root.join(&former))?)?,replaced.current.object.object_id);
+   drop(journal);
+   let mut restarted=HistoryJournal::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+   assert_eq!(restarted.recent_delete_decision(Some(&recent),"original.bin",boundary,3600)?,RecentDeleteDecision::Hold);
+   let attempted_again=reactivate_recent_group(&mut restarted,&adapter,&transport,&recent,&recent_cap,&source,boundary,3600,boundary,
+    |_|Ok(()),|_|panic!("armed unknown publication must never redispatch"));
+   assert!(attempted_again.is_err());
+   assert!(absent(&root.join("original.bin"))?);
+   assert_eq!(direct_local_file_id(&open_observe(&root.join(&older))?)?,old.object_id);
+   assert_eq!(direct_local_file_id(&open_observe(&root.join(&former))?)?,replaced.current.object.object_id);
+   return Ok(());
+  }
+  let result=attempted?.context("fixture actual reactivation missing")?;
   assert_eq!(result.current.logical_id,logical.logical_id);assert!(!result.needs_source_rescan);
   let projected=journal.confirmed_reactivation_projection("original.bin")?.context("fixture reactivation projection absent")?;
   assert_eq!(projected.current().logical_id,logical.logical_id);
