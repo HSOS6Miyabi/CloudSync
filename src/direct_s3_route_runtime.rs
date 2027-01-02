@@ -1321,10 +1321,31 @@ impl P6SessionCatalogAdapter {
         history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
         still_missing:&dyn Fn()->Result<()>,
     )->Result<()>{
+        ensure!(self.remove_reference_current(owner,record,history,recycle,still_missing,false)?.is_none(),"native reference unlist cannot return a CS-owned group");Ok(())
+    }
+    /// Actual existing P6 owner route. Group identity is returned only after
+    /// authenticated remote CAS and exact local catalog projection complete.
+    /// This is not a native provider recycle operation or permission to GC.
+    pub(crate) fn recycle_reference_current_owned(&self,owner:&RouteOwnerSnapshot,record:&CommittedRouteRecord,
+        history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+        still_missing:&dyn Fn()->Result<()>,
+    )->Result<String>{
+        self.remove_reference_current(owner,record,history,recycle,still_missing,true)?.context("confirmed CS-owned Pack group identity absent")
+    }
+    fn remove_reference_current(&self,owner:&RouteOwnerSnapshot,record:&CommittedRouteRecord,
+        history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
+        still_missing:&dyn Fn()->Result<()>,owned_group:bool,
+    )->Result<Option<String>>{
         use cloudsync_base::remote_recycle::{NativeRecyclePresence,RecycleStrategy};
         use crate::immutable_pack::reference_lifecycle::{packed_current_management,PackedCurrentManagement};
         self.verify_owner_snapshot(owner)?;
-        ensure!(recycle.requested_strategy==self.config.policy.recycle_strategy()&&recycle.requested==self.config.policy.recycle_enabled()&&history.requested==self.config.policy.history_enabled()&&history.history_strategy==self.config.policy.history_strategy()&&recycle.selected_strategy==Some(RecycleStrategy::NativeProvider)&&recycle.native_presence==NativeRecyclePresence::Present&&packed_current_management(history,recycle)?==PackedCurrentManagement::NativeUnlist,"actual Pack management route does not match durable policy");
+        ensure!(recycle.requested_strategy==self.config.policy.recycle_strategy()&&recycle.requested==self.config.policy.recycle_enabled()&&history.requested==self.config.policy.history_enabled()&&history.history_strategy==self.config.policy.history_strategy(),"actual Pack management route does not match durable policy");
+        let mode=packed_current_management(history,recycle)?;
+        if owned_group{
+            ensure!(recycle.selected_strategy==Some(RecycleStrategy::MoveToOwnedTrash)&&matches!(mode,PackedCurrentManagement::Owned{recycle:true,..}),"actual CS-owned Pack group recycle not qualified");
+        }else{
+            ensure!(recycle.selected_strategy==Some(RecycleStrategy::NativeProvider)&&recycle.native_presence==NativeRecyclePresence::Present&&mode==PackedCurrentManagement::NativeUnlist,"actual native Pack unlist not qualified");
+        }
         let CommittedLayoutPointer::DataPack{logical_id,logical_revision,..}=&record.layout else{bail!("reference Pack committed member required")};
         ensure!(logical_id==&record.logical_id&&record.canonical_path==record.relative_path.to_lowercase(),"reference Pack exact logical index row differs");
         let row_digest=blake3::hash(&serde_json::to_vec(record)?).to_hex().to_string();
@@ -1334,15 +1355,22 @@ impl P6SessionCatalogAdapter {
         ensure!(reserved.catalog.records.get(&record.canonical_path)==Some(record)&&reserved.catalog.pack_revisions.get(logical_id)==Some(logical_revision),"reference Pack committed index predecessor changed");
         let update=std::cell::RefCell::new(Some(reserved));
         let fence=||->Result<()>{self.verify_owner_snapshot_fields(owner)?;update.borrow().as_ref().context("reference Pack projection already used")?.verify_current()?;still_missing()};
+        let mut confirmed_group=None;
         let mut settle=|action:&crate::remote_store::direct_s3_pack_split::ReferenceUnlistIntent,head:&Head|->Result<()>{
             self.verify_owner_snapshot_fields(owner)?;
+            ensure!(action.owned_group_id().is_some()==owned_group,"reference Pack terminal action differs from selected route");
             update.borrow_mut().take().context("reference Pack projection already consumed")?.commit(|cat|{
                 remove_exact_reference_projection(cat,&record.relative_path,logical_id,*logical_revision,&record.logical_blake3,&row_digest,&action.projection_receipt(head)?,false)
-            })
+            })?;
+            confirmed_group=action.owned_group_id().map(str::to_owned);Ok(())
         };
-        let outcome=session.publish_reference_current_unlist(history,recycle,logical_id,*logical_revision,&record.relative_path,&record.logical_blake3,&row_digest,codec,PackFaultBoundary::None,&fence,&mut settle)?;
+        let outcome=if owned_group{
+            session.publish_reference_current_owned_recycle(history,recycle,logical_id,*logical_revision,&record.relative_path,&record.logical_blake3,&row_digest,codec,PackFaultBoundary::None,&fence,&mut settle)?
+        }else{
+            session.publish_reference_current_unlist(history,recycle,logical_id,*logical_revision,&record.relative_path,&record.logical_blake3,&row_digest,codec,PackFaultBoundary::None,&fence,&mut settle)?
+        };
         ensure!(matches!(outcome,PackPublishOutcome::Committed(_)),"reference metadata Pack successor HOLD");
-        Ok(())
+        Ok(confirmed_group)
     }
 
     /// Only exact terminal reference evidence can resume a catalog projection.
@@ -1351,6 +1379,9 @@ impl P6SessionCatalogAdapter {
     /// The existing catalog CAS removes only the recorded predecessor or
     /// confirms that the same atomic prior projection already finished.
     pub(crate) fn recover_reference_current_unlist(&self,owner:&RouteOwnerSnapshot)->Result<crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery>{
+        self.recover_reference_current_removal(owner)
+    }
+    pub(crate) fn recover_reference_current_removal(&self,owner:&RouteOwnerSnapshot)->Result<crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery>{
         self.verify_owner_snapshot(owner)?;
         let codec=self.pack_codec()?;let session=self.open_pack_session()?;
         session.resolve_reference_interrupted(codec,|action,combined,head|{
