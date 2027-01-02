@@ -5,6 +5,7 @@ use super::{
     parse_rfc3339, valid_id, Item, QuotaUsage, Scope, Tree,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use cloudsync_transfer_io::http::Response;
 use reqwest::{header::ETAG, Method};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -207,6 +208,23 @@ impl Client {
                 .request(Method::GET, &route)?
                 .query(&[("supportsAllDrives", "true"), ("fields", FIELDS)]))
         })?;
+        Self::read_item_metadata(id, response)
+    }
+
+    /// Like `get`, with `None` for a file that no longer exists.
+    pub(super) fn find(&self, id: &str) -> Result<Option<Item>> {
+        ensure!(valid_id(id), "invalid Google Drive file ID");
+        let route = format!("/drive/v3/files/{id}");
+        self.send_optional_read(|| {
+            Ok(self
+                .request(Method::GET, &route)?
+                .query(&[("supportsAllDrives", "true"), ("fields", FIELDS)]))
+        })?
+        .map(|response| Self::read_item_metadata(id, response))
+        .transpose()
+    }
+
+    fn read_item_metadata(id: &str, response: Response) -> Result<Item> {
         let etag = response
             .headers()
             .get(ETAG)
