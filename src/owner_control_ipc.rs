@@ -291,10 +291,7 @@ pub(crate) enum RecycleEditWire{
 /// A bounded stateless page cursor carries an offset plus an exact current
 /// inventory/revision commitment. The offset is never an authorization.
 fn recycle_cursor_parts(s:&str)->Result<(u64,&str)>{
- let (offset,digest)=s.split_once(':').context("invalid recycle page cursor")?;
- let lower=|v:&str,n|v.len()==n&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
- ensure!(lower(offset,16)&&lower(digest,64),"invalid recycle page cursor");
- Ok((u64::from_str_radix(offset,16)?,digest))
+ cloudsync_base::remote_recycle::inventory_cursor_parts(s)
 }
 impl RecycleEditWire{
  fn validate(&self)->Result<()>{

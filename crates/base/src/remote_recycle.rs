@@ -1,8 +1,21 @@
 //! Common recycle capability policy. Native recycle is never emulated by
 //! copying user payloads or exposing a CS-managed directory as provider trash.
 //! UI availability is evidence, not mutation authorization.
-use anyhow::{ensure,Result};
+use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
+
+/// Canonical stateless owner inventory cursor. The digest must be checked
+/// by the actual inventory owner; offset alone never grants selection.
+pub fn inventory_cursor_parts(s:&str)->Result<(u64,&str)>{
+ let (offset,digest)=s.split_once(':').context("invalid inventory page cursor")?;
+ let lower=|v:&str,n|v.len()==n&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+ ensure!(lower(offset,16)&&lower(digest,64),"invalid inventory page cursor");
+ Ok((u64::from_str_radix(offset,16)?,digest))
+}
+pub fn inventory_cursor(offset:u64,digest:&str)->Result<String>{
+ let cursor=format!("{offset:016x}:{digest}");
+ inventory_cursor_parts(&cursor)?;Ok(cursor)
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]

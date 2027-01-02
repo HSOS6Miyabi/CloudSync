@@ -448,6 +448,8 @@ fn validate_record_descriptor(binding:&str,key:&str,e:&Entry,p:&PackInfo)->Resul
 }
 #[path="pack_reference_lifecycle.rs"]
 pub mod reference_lifecycle;
+#[path="pack_reference_readonly.rs"]
+pub mod reference_readonly;
 
 /// Structural validation before using an authenticated manifest. This never grants access.
 pub(crate) fn validate_manifest(m:&Manifest)->Result<()>{

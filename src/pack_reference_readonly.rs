@@ -1,0 +1,184 @@
+//! Bounded metadata-only selection for authenticated immutable Data Pack
+//! generations. No payload, mutation, provider capability or GC authority.
+//! An actual caller must independently prove the complete current Head and
+//! local live projection; a missing or stale inventory is never empty.
+use super::reference_lifecycle::{MemberReference,ReferenceClass,ReferenceManifest};
+use crate::{allow_roots::{Selection,Scope},remote_store::s3_data_pack_scope::Head};
+use anyhow::{ensure,Context,Result};
+use cloudsync_base::remote_recycle::{inventory_cursor,inventory_cursor_parts,RecycledGroupOrigin};
+use serde::{Deserialize,Serialize};
+use std::collections::BTreeMap;
+
+pub const REFERENCE_PAGE_ROWS:u16=128;
+const REFERENCE_PAGE_BYTES:usize=700*1024;
+const ORIGIN:&str="cloudsync_owned_pack_reference";
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="query",rename_all="snake_case",deny_unknown_fields)]
+pub enum ReferencePageQuery{
+ HistoryVersions{logical_id:Option<String>},
+ HistoryMember{logical_id:String,version_token:String},
+ TrashGroups,
+ TrashMembers{group_token:String},
+}
+impl ReferencePageQuery{
+ pub fn validate(&self)->Result<()>{
+  match self{
+   Self::HistoryVersions{logical_id}=>ensure!(logical_id.as_deref().is_none_or(exact_token),"invalid reference logical ID"),
+   Self::HistoryMember{logical_id,version_token}=>ensure!(exact_token(logical_id)&&exact_token(version_token),"invalid reference history selection token"),
+   Self::TrashMembers{group_token}=>ensure!(exact_token(group_token),"invalid reference group token"),
+   _=>{}
+  }Ok(())
+ }
+}
+fn exact_token(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&s.bytes().any(|b|b!=b'0')}
+fn token(value:impl Serialize)->Result<String>{Ok(blake3::hash(&serde_json::to_vec(&value)?).to_hex().to_string())}
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(tag="kind",rename_all="snake_case")]
+pub enum ReferenceMetadataRow{
+ HistoryVersion{logical_id:String,version_token:String,relative:String,revision:u64,logical_bytes:u64},
+ TrashGroup{group_token:String,relative:String,members:usize,stored_bytes:Option<u64>,recycled_unix_ms:Option<u64>},
+ TrashMember{logical_id:String,member_token:String,relative:String,revision:u64,was_current:bool,logical_bytes:u64},
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct ReferenceMetadataPage{
+ pub origin:RecycledGroupOrigin,
+ pub reference_origin:&'static str,
+ pub head_generation:u64,
+ pub head_pointer_digest:String,
+ pub complete_for_selected_scope:bool,
+ pub rows:Vec<ReferenceMetadataRow>,
+ pub next_cursor:Option<String>,
+ pub selected_history_versions:usize,
+ pub selected_trash_groups:usize,
+ pub selected_trash_members:usize,
+ pub content_preview_qualified:bool,
+ pub restore_qualified:bool,
+ pub permanent_delete_qualified:bool,
+}
+#[derive(Default)]
+struct Group<'a>{total:usize,selected:usize,current:Option<&'a MemberReference>}
+pub(crate) struct ScopedReferenceView<'a>{
+ head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,scope:String,
+ history:usize,groups:BTreeMap<&'a str,Group<'a>>,selected_members:usize,selected_groups:usize,
+}
+impl<'a> ScopedReferenceView<'a>{
+ pub(crate) fn new(head:&'a Head,combined:&'a ReferenceManifest,selection:&'a Selection,actual_owner_scope:&str)->Result<Self>{
+  ensure!(exact_token(actual_owner_scope)&&head.valid()&&head.manifest.generation==combined.manifest().generation,"reference metadata unknown owner/head");
+  // Bind every cursor and member token to the same actual selected route.
+  let scope=token(("CS/Pack/readonly-selected-scope/v1",actual_owner_scope,selection,&head.pointer_digest))?;
+  let mut out=Self{head,combined,selection,scope,history:0,groups:BTreeMap::new(),selected_members:0,selected_groups:0};
+  for r in combined.catalog().references(){
+   let included=out.included(r)?;
+   match &r.class{
+    ReferenceClass::History if included=>out.history+=1,
+    ReferenceClass::Trash{group_id,was_current}=>{
+     let g=out.groups.entry(group_id.as_str()).or_default();
+     g.total+=1;if included{g.selected+=1;out.selected_members+=1}
+     if *was_current{ensure!(g.current.replace(r).is_none(),"multiple reference group current members");}
+    },
+    _=>{}
+   }
+  }
+  for g in out.groups.values(){
+   ensure!(g.current.is_some()&&(g.selected==0||g.selected==g.total),"reference selected recycle group incomplete");
+   if g.selected>0{out.selected_groups+=1;}
+  }
+  Ok(out)
+ }
+ fn included(&self,r:&MemberReference)->Result<bool>{Ok(self.selection.classify(&r.relative,false).map_err(|e|anyhow::anyhow!("reference selection: {e:?}"))?==Scope::Include)}
+ pub(crate) fn counts(&self)->(usize,usize,usize){(self.history,self.selected_groups,self.selected_members)}
+ fn correlate(&self,domain:&str,value:impl Serialize)->Result<String>{token((domain,&self.scope,value))}
+ fn group_token(&self,id:&str,current:&MemberReference)->Result<String>{
+  self.correlate("CS/Pack/readonly-group/v1",(id,&current.member.identity.logical_id,current.member.identity.logical_revision))
+ }
+ fn member_token(&self,r:&MemberReference)->Result<String>{
+  self.correlate("CS/Pack/readonly-member/v1",(&r.member.identity.logical_id,r.member.identity.logical_revision,&r.class,&r.member.identity.plain_digest))
+ }
+ fn group_for_token(&self,wanted:&str)->Result<(&str,&Group<'a>)>{
+  for(id,g)in &self.groups{
+   if g.selected>0&&self.group_token(id,g.current.context("reference current missing")?)?==wanted{return Ok((*id,g))}
+  }
+  anyhow::bail!("reference group token absent, stale or outside selection")
+ }
+ fn history_row(&self,r:&MemberReference)->Result<ReferenceMetadataRow>{
+  Ok(ReferenceMetadataRow::HistoryVersion{logical_id:r.member.identity.logical_id.clone(),version_token:self.member_token(r)?,relative:r.relative.clone(),revision:r.member.identity.logical_revision,logical_bytes:r.member.identity.plain_len})
+ }
+ pub(crate) fn page(&self,query:&ReferencePageQuery,cursor:Option<&str>,limit:u16)->Result<ReferenceMetadataPage>{
+  query.validate()?;ensure!((1..=REFERENCE_PAGE_ROWS).contains(&limit),"reference metadata page limit");
+  // Cursor is domain separated by exact query (including group/version token).
+  let (start,total)={
+   let total=match query{
+    ReferencePageQuery::HistoryVersions{logical_id:None}=>self.history,
+    ReferencePageQuery::HistoryVersions{logical_id:Some(id)}=>{
+     let mut seen=false;let mut count=0;
+     for r in self.combined.catalog().references(){if r.member.identity.logical_id==*id&&self.included(r)?{seen=true;if r.class==ReferenceClass::History{count+=1;}}}
+     ensure!(seen,"reference history logical ID absent or outside selected scope");count
+    },
+    ReferencePageQuery::HistoryMember{logical_id,version_token}=>{
+     let mut n=0;
+     for r in self.combined.catalog().references(){
+      if r.member.identity.logical_id==*logical_id&&r.class==ReferenceClass::History&&self.included(r)?&&self.member_token(r)?==*version_token{n+=1;}
+     }
+     ensure!(n==1,"reference history member token absent or stale");1
+    },
+    ReferencePageQuery::TrashGroups=>self.selected_groups,
+    ReferencePageQuery::TrashMembers{group_token}=>self.group_for_token(group_token)?.1.total,
+   };
+   let start=if let Some(cursor)=cursor{
+    let(index,digest)=inventory_cursor_parts(cursor)?;
+    ensure!(self.correlate("CS/Pack/readonly-page/v1",(query,index))?==digest,"reference page owner/head/selection changed");
+    usize::try_from(index)?
+   }else{0};
+   ensure!(start<=total,"reference metadata page offset");(start,total)
+  };
+  let mut rows=Vec::with_capacity((limit as usize).min(total-start));
+  let mut seen=0usize;let mut bytes=0usize;
+  let mut push=|row:ReferenceMetadataRow|->Result<bool>{
+   if rows.len()==limit as usize{return Ok(false)}
+   let size=serde_json::to_vec(&row)?.len().saturating_add(1);
+   ensure!(size<=REFERENCE_PAGE_BYTES,"reference metadata row exceeds response budget");
+   if bytes.saturating_add(size)>REFERENCE_PAGE_BYTES{return Ok(false)}
+   bytes+=size;rows.push(row);Ok(true)
+  };
+  match query{
+   ReferencePageQuery::HistoryVersions{..}|ReferencePageQuery::HistoryMember{..}=>{
+    for r in self.combined.catalog().references(){
+     if r.class!=ReferenceClass::History||!self.included(r)?{continue}
+     match query{
+      ReferencePageQuery::HistoryVersions{logical_id:Some(id)} if r.member.identity.logical_id!=*id=>continue,
+      ReferencePageQuery::HistoryMember{logical_id,version_token} if r.member.identity.logical_id!=*logical_id||self.member_token(r)?!=*version_token=>continue,
+      _=>{}
+     }
+     if seen<start{seen+=1;continue}
+     if !push(self.history_row(r)?)?{break}
+    }
+   },
+   ReferencePageQuery::TrashGroups=>{
+    for(id,g)in &self.groups{
+     if g.selected==0{continue}
+     if seen<start{seen+=1;continue}
+     let current=g.current.context("reference current missing")?;
+     if !push(ReferenceMetadataRow::TrashGroup{group_token:self.group_token(id,current)?,relative:current.relative.clone(),members:g.total,stored_bytes:None,recycled_unix_ms:None})?{break}
+    }
+   },
+   ReferencePageQuery::TrashMembers{group_token}=>{
+    let(id,_)=self.group_for_token(group_token)?;
+    for r in self.combined.catalog().references(){
+     let ReferenceClass::Trash{group_id,was_current}=&r.class else{continue};
+     if group_id!=id{continue}
+     if seen<start{seen+=1;continue}
+     if !push(ReferenceMetadataRow::TrashMember{logical_id:r.member.identity.logical_id.clone(),member_token:self.member_token(r)?,relative:r.relative.clone(),revision:r.member.identity.logical_revision,was_current:*was_current,logical_bytes:r.member.identity.plain_len})?{break}
+    }
+   },
+  }
+  let end=start.checked_add(rows.len()).context("reference metadata page overflow")?;
+  ensure!(end<=total&&(end==total||end>start),"reference selected metadata page incomplete");
+  let next_cursor=if end<total{let i=u64::try_from(end)?;Some(inventory_cursor(i,&self.correlate("CS/Pack/readonly-page/v1",(query,i))?)?)}else{None};
+  Ok(ReferenceMetadataPage{origin:RecycledGroupOrigin::Managed,reference_origin:ORIGIN,head_generation:self.head.manifest.generation,
+   head_pointer_digest:self.head.pointer_digest.clone(),complete_for_selected_scope:true,rows,next_cursor,
+   selected_history_versions:self.history,selected_trash_groups:self.selected_groups,selected_trash_members:self.selected_members,
+   content_preview_qualified:false,restore_qualified:false,permanent_delete_qualified:false})
+ }
+}
