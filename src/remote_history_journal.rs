@@ -761,7 +761,7 @@ fn bound_root_records(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&Active
  Ok(result)
 }
 fn active_root_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<(ActiveRootBinding,EnrolledManagementRoot)>>{
- let active:Vec<_>=bound_root_records(conn,scope,owner,stamp)?.into_iter().filter(|(b,_)|b.disposition.is_active()).collect();
+ let mut active=bound_root_records(conn,scope,owner,stamp)?;active.retain(|(b,_)|b.disposition.is_active());
  ensure!(!active.is_empty(),"no actual active owned management root (retained history is not active)");Ok(active)
 }
 /// State-bound retained proof only. The Local adapter must independently
@@ -887,6 +887,24 @@ pub(crate) fn retain_history_root_in_tx(tx:&rusqlite::Transaction<'_>,
  let after=bound_root_records(tx,scope,owner,new)?;
  ensure!(after.len()==routes.len()&&after.iter().filter(|(b,_)|!b.disposition.is_active()).count()==1
   &&after.iter().all(|(b,r)|routes.iter().any(|t|t.probe_proof()==b.probe&&t.root()==r&&t.native_warning_confirmed()==b.native_warning_confirmed)),"retained history actual resulting full root set differs");
+ Ok(())
+}
+
+/// Deny-only fence for the older state bundle setter. It cannot restamp
+/// retained provenance to a new owner/config policy, so any actual retained
+/// root forces the explicit same-root owner path instead. No healthy sync
+/// read calls this function.
+pub(crate) fn require_no_retained_history_policy_writer(conn:&Connection)->Result<()>{
+ let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[ACTIVATION_MODULE],|r|r.get(0)).optional()?;
+ let ddl:Option<String>=conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",[ACTIVATION_MODULE],|r|r.get(0)).optional()?;
+ if version.is_none(){ensure!(ddl.is_none(),"retained history enrollment orphan");return Ok(())}
+ ensure!(version==Some(1)&&ddl.as_deref()==Some(ACTIVATION_SQL),"retained history enrollment schema unknown");
+ let mut stmt=conn.prepare("SELECT CASE WHEN length(active)<=131072 THEN active END,active_b3,phase FROM remote_owned_capability_probe_activation WHERE active IS NOT NULL")?;
+ let mut rows=stmt.query([])?;
+ while let Some(r)=rows.next()?{
+  let binding:ActiveRootBinding=decode(&r.get::<_,Vec<u8>>(0)?,&r.get::<_,String>(1)?)?;
+  ensure!(r.get::<_,i64>(2)?==2&&binding.disposition.is_active(),"retained history root requires exact same-owner policy restamp; HOLD");
+ }
  Ok(())
 }
 /// Inactive ordinary owner: a qualification-only synthetic probe is not a

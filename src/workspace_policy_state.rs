@@ -457,6 +457,7 @@ pub fn save_pair(dir:&Path,policy:Policy,generation:u64,key_ready:bool,split:Opt
             &&next_split.map_or(0,|s|s.revision())>=old_split.as_ref().map_or(0,|s|s.revision()),
             "stale/regressing processor policy generation");
     }
+    crate::remote_history_journal::require_no_retained_history_policy_writer(&tx)?;
     ensure!(tx.execute("UPDATE processor_policy_bundle SET policy=?1,split=?2 WHERE id=1",
         rusqlite::params![raw,raw_split])?==1,"policy row missing");
     tx.commit()?;Ok(dir.join(cloudsync_workspace_state::DATABASE_FILE))
