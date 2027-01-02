@@ -54,7 +54,8 @@
  pub(super) struct SyncCounts{
   catalog_read_attempts:u64,local_observations:u64,full_digest_attempts:u64,
   local_id_attempts:u64,baseline_queries:u64,baseline_save_attempts:u64,
-  directory_save_attempts:u64,workspace_scan_attempts:u64
+  directory_save_attempts:u64,workspace_scan_attempts:u64,
+  failed_candidate_write_attempts:u64,failed_candidate_stage_observations:u64,failed_candidate_stage_bytes:u64
  }
  #[cfg(test)]
  thread_local!{static SYNC_COUNTS:std::cell::RefCell<Option<SyncCounts>>=const{std::cell::RefCell::new(None)};}
@@ -629,6 +630,9 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    // Keep only the original attribute/share-all witness across the read, not
    // the destructive handle/fence. Its native/USN check costs no second hash.
    if let Err(first)=write_next(&mut next).and_then(|()|{next.sync_all()?;Ok(())}){
+    // Test-only metadata of the actual still-held incomplete output before
+    // disposal. This is not a successful wire count, digest, or production IO.
+    #[cfg(test)] note_count(|c|{c.failed_candidate_write_attempts+=1;if let Ok(m)=next.metadata(){c.failed_candidate_stage_observations+=1;c.failed_candidate_stage_bytes+=m.len();}});
     return match self.abort_live_unpublished_write(db,&r,&stable,next){
      Ok(())=>Err(first),
      Err(cleanup)=>Err(first.context(format!("unpublished owned candidate cleanup unconfirmed; pending retained: {cleanup:#}"))),
