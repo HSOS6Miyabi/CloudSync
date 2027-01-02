@@ -670,6 +670,44 @@ impl FileTreeFamilyScope{
   assert_eq!(v.family(),ProcessorFamily::CloudSync);assert!(v.restic().is_err());v.cloudsync()?.verify_owner(&b)?;
   Ok(())
  }
+ #[cfg(windows)]
+ #[test]fn actual_registered_family_readonly_verification_does_not_enter_writer_or_recover_missing_main()->Result<()>{
+  use std::{fs,collections::BTreeSet};
+  use crate::{remote_store::Config,workspaces::Registry};
+  let t=tempfile::tempdir()?;let parent=t.path().canonicalize()?;
+  let root=parent.join("root");let state=parent.join("state");let remote=parent.join("remote");let foreign=parent.join("foreign");
+  for d in [&root,&remote,&foreign]{fs::create_dir(d)?}
+  let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync",
+   "options":{"root":remote.to_string_lossy()}}))?;
+  let route=RegisteredWorkspaceRoute::preflight_in(Registry::owned_fixture(&t)?,"readonly-family",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,true)?;
+  let(w,verified)=route.open(&cfg)?;
+  let names=||->Result<BTreeSet<std::ffi::OsString>>{
+   fs::read_dir(&w.state)?.map(|e|Ok(e?.file_name())).collect()
+  };
+  let main=w.state.join(cloudsync_workspace_state::DATABASE_FILE);let wal=w.state.join("state.db-wal");let shm=w.state.join("state.db-shm");
+  let before=names()?;let main_before=fs::read(&main)?;
+  verified.verify_workspace_readonly(&w,&cfg)?;
+  let mut wrong=cfg.clone();wrong.options.insert("root".into(),foreign.to_string_lossy().into_owned());
+  assert!(verified.verify_workspace_readonly(&w,&wrong).is_err());
+  assert_eq!(names()?,before);assert_eq!(fs::read(&main)?,main_before);
+  // Actual committed live WAL frames. Existing reader marks may update SHM,
+  // but a pure observation must not create sidecars or change main/WAL data.
+  let mut db=cloudsync_workspace_state::open_existing(&w.state)?;
+  cloudsync_workspace_state::ensure_schema(&mut db,"readonly_family_fixture",1,|tx|{
+   tx.execute_batch("CREATE TABLE readonly_family_fixture(value TEXT NOT NULL); INSERT INTO readonly_family_fixture VALUES('fixture');")?;Ok(())
+  })?;
+  assert!(wal.is_file()&&shm.is_file());
+  let live_names=names()?;let main_before=fs::read(&main)?;let wal_before=fs::read(&wal)?;
+  verified.verify_workspace_readonly(&w,&cfg)?;
+  assert_eq!(names()?,live_names);assert_eq!(fs::read(&main)?,main_before);assert_eq!(fs::read(&wal)?,wal_before);
+  drop(db);
+  // A missing main with the same enrolled witness is HOLD, never a recovery
+  // or new-family enrollment request. All material belongs to this TempDir.
+  let kept=w.state.join("owned-state-fixture-kept.db");fs::rename(&main,&kept)?;
+  let held_names=names()?;
+  assert!(verified.verify_workspace_readonly(&w,&cfg).is_err());
+  assert_eq!(names()?,held_names);assert!(!main.try_exists()?);assert!(kept.is_file());Ok(())
+ }
  #[test]fn actual_legacy_short_id_schema_is_held_not_rewritten()->Result<()>{
   let d=tempfile::tempdir()?;let mut db=cloudsync_workspace_state::open(d.path())?;
   let legacy=serde_json::json!({"owner_id":"legacy-owner","root_native":"legacy-root","state_native":"legacy-state","destination_scope":blake3::hash(b"legacy").to_hex().to_string()});
