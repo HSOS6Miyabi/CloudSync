@@ -332,6 +332,39 @@ fn notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_up
     temp.disable_cleanup(false);
 }
 
+// Diagnose fixture admission before allocating any sync roots, starting the
+// server or registering Cloud Files. This does not replace the actual native
+// registration/resource gate; it only checks the explicitly supplied PE.
+fn require_joint_desktop_fixture_resource(){
+    use std::os::windows::{ffi::OsStrExt,fs::MetadataExt};
+    #[link(name="kernel32")]
+    unsafe extern "system"{
+        fn LoadLibraryExW(path:*const u16,file:isize,flags:u32)->isize;
+        fn FindResourceW(module:isize,name:*const u16,kind:*const u16)->isize;
+        fn FreeLibrary(module:isize)->i32;
+    }
+    struct DataImage(isize);
+    impl Drop for DataImage{fn drop(&mut self){unsafe{FreeLibrary(self.0);}}}
+    let path=PathBuf::from(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").expect("explicit actual Desktop resource required"));
+    assert!(path.is_absolute()&&path.file_name().is_some_and(|name|name.to_string_lossy().eq_ignore_ascii_case("CloudSyncDesktop.exe")),
+        "CLOUDSYNC_DESKTOP_ICON_EXE must be an absolute exact CloudSyncDesktop.exe basename (not a renamed icon copy)");
+    let meta=fs::symlink_metadata(&path).expect("actual Desktop resource");
+    let parent=path.parent().expect("Desktop resource parent");
+    let parent_meta=fs::symlink_metadata(parent).expect("actual Desktop resource parent");
+    assert!(meta.is_file()&&meta.file_attributes()&0x400==0&&parent_meta.is_dir()&&parent_meta.file_attributes()&0x400==0,
+        "Desktop resource and direct parent must be ordinary no-reparse objects");
+    assert_eq!(path.canonicalize().unwrap().parent(),Some(parent.canonicalize().unwrap().as_path()),"Desktop resource resolved parent differs");
+    let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Exactly LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    // the Desktop process and executable initialization are never run.
+    let image=unsafe{LoadLibraryExW(wide.as_ptr(),0,0x40|0x20)};
+    assert_ne!(image,0,"Desktop PE cannot load as data-only image: {}",std::io::Error::last_os_error());
+    let image=DataImage(image);
+    for id in [202usize,231,232,233,241,242,243,244]{
+        assert_ne!(unsafe{FindResourceW(image.0,id as *const u16,14usize as *const u16)},0,"Desktop RT_GROUP_ICON {id} missing");
+    }
+}
+
 #[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties() {
@@ -349,6 +382,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
         Arc, Mutex,
     };
 
+    require_joint_desktop_fixture_resource();
     let mut temp = cloud::sync_root_tempdir("shell-real-cf-sync-").unwrap();
     temp.disable_cleanup(true);
     let server_root = temp.path().join("server");
@@ -454,9 +488,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     )
     .unwrap();
 
-    let has_desktop_icons = std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE")
-        .is_some_and(|p| PathBuf::from(p).is_file());
-
+    let has_desktop_icons = true; // mandatory exact resource preflight above
     let mut client = Client::open(&client_root, &client_state, endpoint.clone(), token.into(), true).unwrap();
     client.set_parallelism(1).unwrap();
 
