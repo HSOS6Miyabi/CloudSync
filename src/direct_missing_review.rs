@@ -324,4 +324,76 @@ mod tests {
         assert!(d.store.stat(".cloudsync-direct/write.lock")?.is_none());
         Ok(())
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn ordinary_owner_readonly_previews_hold_before_local_or_remote_writer()->Result<()>{
+        use crate::owner_control_ipc::{PolicyEditCommand,PolicyEditWire,PolicyResult,HistoryEditWire,RecycleEditWire};
+        use cloudsync_base::remote_recycle::RecycledGroupOrigin;
+        let t=tempfile::tempdir()?;
+        let(root,state,remote)=(t.path().join("root"),t.path().join("state"),t.path().join("remote"));
+        for dir in [&root,&state,&remote]{fs::create_dir(dir)?;}
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,backend:"local".into(),
+            options:std::collections::BTreeMap::from([("root".into(),remote.to_string_lossy().into_owned())]),
+            credentials:Default::default()};
+        let mut d=Direct::open(&root,&state,&config,true,true,false)?;
+        // Only the isolated fixture's own old lock leaf, if initialization
+        // created it. The read-only request must not create it again.
+        let lock=remote.join(".cloudsync-direct/write.lock");
+        match fs::symlink_metadata(&lock){
+            Ok(m)=>{assert!(m.is_file()&&!m.file_type().is_symlink());fs::remove_file(&lock)?;},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        let state_snapshot=||->Result<_>{
+            let mut files=std::collections::BTreeMap::new();
+            for entry in fs::read_dir(&state)?{
+                let entry=entry?;let name=entry.file_name().to_string_lossy().into_owned();
+                let bytes=if name.starts_with("state.db")&&entry.file_type()?.is_file(){Some(fs::read(entry.path())?)}else{None};
+                files.insert(name,bytes);
+            }
+            Ok(files)
+        };
+        let before_state=state_snapshot()?;
+        let token=blake3::hash(b"synthetic valid group/version token").to_hex().to_string();
+        let edits=||vec![
+            PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id:None,cursor:None,limit:1}},
+            PolicyEditWire::History{request:HistoryEditWire::PreviewVersion{logical_id:token.clone(),version_token:token.clone()}},
+            PolicyEditWire::History{request:HistoryEditWire::PreviewPurge},
+            PolicyEditWire::Recycle{request:RecycleEditWire::List{origin:RecycledGroupOrigin::Managed,cursor:None,limit:1}},
+            PolicyEditWire::Recycle{request:RecycleEditWire::PreviewGroup{origin:RecycledGroupOrigin::Managed,group_token:token.clone()}},
+            PolicyEditWire::Recycle{request:RecycleEditWire::PreviewRestore{origin:RecycledGroupOrigin::Managed,group_token:token.clone(),alternate_relative:None}},
+            PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{origin:RecycledGroupOrigin::Managed,group_token:token.clone()}},
+            PolicyEditWire::Recycle{request:RecycleEditWire::PreviewEmpty{origin:RecycledGroupOrigin::Managed}},
+        ];
+        let try_readonly=|d:&Direct|->Result<()>{
+            for edit in edits(){
+                let command=PolicyEditCommand{expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,edit};
+                command.validate_wire()?;
+                let result=match &command.edit{
+                    PolicyEditWire::History{..}=>d.service_direct_history_purge_owner(&command),
+                    PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{..}|RecycleEditWire::PreviewEmpty{..}}=>d.service_direct_purge_owner(&command),
+                    _=>d.service_direct_restore_owner(&command),
+                };
+                assert!(matches!(result,PolicyResult::HeldBeforeAttempt),"unqualified readonly request must hold before writer");
+            }
+            Ok(())
+        };
+        try_readonly(&d)?;
+        assert!(!lock.exists(),"ordinary readonly Local request created destination lock");
+        assert_eq!(state_snapshot()?,before_state,"ordinary readonly Local request wrote/created state");
+        // Replace only the synthetic fixture Store with the actual owned
+        // HTTP oracle. Unsupported S3 route must not claim a lock before HOLD.
+        let(adapter,oracle)=fixture(&t.path().join("owned-s3"))?;
+        d.store=store_of(&adapter);
+        oracle.lock().unwrap().set_lock_behavior(true);
+        let before=oracle.lock().unwrap().mutation_request_counts();
+        try_readonly(&d)?;
+        assert_eq!(oracle.lock().unwrap().mutation_request_counts(),before,"unsupported remote readonly request dispatched PUT/DELETE");
+        assert!(d.store.stat(".cloudsync-direct/write.lock")?.is_none());
+        assert_eq!(state_snapshot()?,before_state,"ordinary readonly remote request wrote state");
+        Ok(())
+    }
+
 }

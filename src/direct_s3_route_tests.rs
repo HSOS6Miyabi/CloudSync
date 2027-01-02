@@ -8,6 +8,7 @@ use axum::{body::{to_bytes, Body}, extract::Request, http::{Method, Response}, R
 pub(crate) struct Oracle {
     objects: BTreeMap<String, (Vec<u8>, String)>,
     puts: usize,
+    readonly_delete_requests:usize,
     pack_puts: usize,
     pack_ranges: usize,
     manifest_gets: usize,
@@ -42,6 +43,9 @@ struct FailedPut {
 }
 
 impl Oracle {
+    /// Owned HTTP fixture actual mutation requests, including failures.
+    pub(crate) fn mutation_request_counts(&self)->(usize,usize){(self.puts,self.readonly_delete_requests)}
+
     /// Reports the current time, and optionally refuses to delete the destination lock.
     pub(crate) fn set_lock_behavior(&mut self, keeps_destination_lock: bool) {
         self.last_modified = Some(opendal::raw::Timestamp::now().format_http_date());
@@ -56,6 +60,7 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     let header = |name: &str| parts.headers.get(name).map(|h| h.to_str().unwrap());
     let mut s = state.lock().unwrap();
     let res = Response::builder();
+    if parts.method==Method::DELETE{s.readonly_delete_requests+=1;}
     if key.contains("/data-pack/")&&key.ends_with("/head"){
         if parts.method==Method::HEAD{s.reference_page_head_stats+=1;}
         if parts.method==Method::GET{s.reference_page_head_gets+=1;}
