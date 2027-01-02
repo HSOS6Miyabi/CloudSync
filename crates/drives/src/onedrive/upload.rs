@@ -207,12 +207,17 @@ impl UploadSource {
 }
 
 fn read_block(file: &UploadSource, offset: u64, size: u64) -> Result<Bytes> {
-    let mut data = vec![0; size.min(CHUNK) as usize];
-    let result = (|| -> Result<()> { if let UploadSource::Projection(bytes) = file {
+    let len = size.min(CHUNK) as usize;
+    if let UploadSource::Projection(bytes) = file {
         let off = usize::try_from(offset)?;
-        let end = off.checked_add(data.len()).context("projection range overflow")?;
-        data.copy_from_slice(bytes.get(off..end).context("projection range exceeds bytes")?);
-    } else if let UploadSource::Streaming(wire, _) = file {
+        let end = off.checked_add(len).context("projection range overflow")?;
+        ensure!(end <= bytes.len(), "projection range exceeds bytes");
+        // Projection bytes are already immutable. Share the exact checked
+        // fragment, including on retries, rather than allocating and copying it.
+        return Ok(bytes.slice(off..end));
+    }
+    let mut data = vec![0; len];
+    let result = (|| -> Result<()> { if let UploadSource::Streaming(wire, _) = file {
         wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.read_at(offset, &mut data)?;
     } else {
         file.reader_at(offset)?.read_exact(&mut data)?;
@@ -514,6 +519,55 @@ mod tests {
     use super::*;
 
     use std::io::Write;
+
+    #[test]
+    fn projection_read_block_shares_checked_fragments_on_retries() -> Result<()> {
+        let chunk = CHUNK as usize;
+        let mut payload = vec![0x6d; chunk + 3];
+        payload[0] = 1;
+        payload[chunk - 1] = 2;
+        payload[chunk..].copy_from_slice(&[0xff, 0x00, 0x8a]);
+        let original = Bytes::from(payload);
+        let source = UploadSource::from_projection(original.clone());
+
+        // A requested extent larger than CHUNK is capped exactly as before.
+        // Retrying a fragment yields the same bytes and shares its storage.
+        let first = read_block(&source, 0, u64::MAX)?;
+        let retry = read_block(&source, 0, original.len() as u64)?;
+        assert_eq!(first.len(), chunk);
+        assert_eq!(first.as_ref(), &original[..chunk]);
+        assert_eq!(retry, first);
+        assert_eq!(first.as_ptr(), original.as_ptr());
+        assert_eq!(retry.as_ptr(), first.as_ptr());
+
+        let middle = read_block(&source, 1, 2)?;
+        assert_eq!(middle.as_ref(), &original[1..3]);
+        assert_eq!(middle.as_ptr(), original[1..].as_ptr());
+
+        let tail = read_block(&source, CHUNK, 3)?;
+        assert_eq!(tail.as_ref(), &[0xff, 0x00, 0x8a]);
+        assert_eq!(tail.as_ptr(), original[chunk..].as_ptr());
+        assert!(read_block(&source, original.len() as u64, 0)?.is_empty());
+        assert!(read_block(&source, 0, 0)?.is_empty());
+        assert!(read_block(&source, CHUNK, 4).is_err());
+        assert!(read_block(&source, original.len() as u64 + 1, 0).is_err());
+        assert!(read_block(&source, u64::MAX, 1).is_err());
+        assert!(read_block(&source, u64::MAX, 0).is_err());
+
+        let empty = UploadSource::from_projection(Bytes::new());
+        assert!(read_block(&empty, 0, 0)?.is_empty());
+        assert!(read_block(&empty, 0, 1).is_err());
+
+        // The actual sent-byte digest remains a separate proof from the
+        // projection source, including the final partial fragment.
+        let mut sent = blake3::Hasher::new();
+        sent.update(&first);
+        sent.update(&tail);
+        source.verify_sent(&sent)?;
+        sent.update(b"foreign");
+        assert!(source.verify_sent(&sent).is_err());
+        Ok(())
+    }
 
     #[test]
     fn held_source_rejects_wrong_transmitted_digest_without_snapshot() -> Result<()> {
