@@ -11,11 +11,11 @@ use cloudsync_base::remote_recycle::{
     NativeDeletionObservation, NativeTrashPathSegment, RecycledGroupOrigin,
     UnqualifiedNativeTrashMember,
 };
-use reqwest::{
-    header::{ETAG, IF_MATCH},
-    Method,
-};
+use reqwest::{header::ETAG, Method};
+#[cfg(test)]
+use reqwest::header::IF_MATCH;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::json;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
@@ -508,6 +508,7 @@ impl Client {
         Ok(members)
     }
 
+    #[cfg(test)]
     fn verify_live_ancestry_reverse(
         &self,
         scope: &Scope,
@@ -573,6 +574,9 @@ impl Client {
     /// exact `drive_id` + `root_id`, exact `object_id` + `object_version`,
     /// direct parent chain + reverse readback, live no-clobber check, single-shot
     /// `op_guard`, and post-restore reverse readback.
+    // Synthetic protocol actor only. Not production-authorized by optional
+    // If-Match or a read-only owner token.
+    #[cfg(test)]
     pub(super) fn restore_native_trash_member(
         &self,
         scope: &Scope,
@@ -672,6 +676,7 @@ impl Client {
     /// `drive_id` + `root_id`, exact `object_id` + `object_version`, verified
     /// direct/inherited ancestor chain + reverse readback, single-shot `op_guard`,
     /// and mandatory HTTP 404 absence readback. NEVER calls `emptyTrash`.
+    #[cfg(test)]
     pub(super) fn permanently_delete_native_trash_member(
         &self,
         scope: &Scope,
@@ -977,6 +982,43 @@ mod scoped_native_recycle_tests {
 
     fn op_hex(n: u8) -> String {
         format!("{n:032x}")
+    }
+
+    #[test]
+    fn exposed_native_mutation_wrappers_hold_before_any_provider_or_owner_io()->Result<()> {
+        // The actual provider mock is listening; neither raw positive input
+        // nor a fresh process-local guard can authorize a production write.
+        struct ForbiddenOwnerRead;
+        impl cloudsync_base::processor_family::sealed::VerifiedWorkspaceFamilySealed for ForbiddenOwnerRead{}
+        impl cloudsync_base::processor_family::VerifiedWorkspaceFamily for ForbiddenOwnerRead{
+            fn require_cloudsync(&self)->Result<()>{panic!("unqualified write entered owner qualification")}
+            fn verify_workspace(&self,_:&cloudsync_base::model::Workspace,_:&cloudsync_base::storage_config::Config)->Result<()>{panic!("unqualified write entered owner qualification")}
+            fn verify_workspace_readonly(&self,_:&cloudsync_base::model::Workspace,_:&cloudsync_base::storage_config::Config)->Result<()>{panic!("unqualified write entered owner qualification")}
+            fn was_fresh_enrollment(&self)->bool{panic!("unqualified write entered owner qualification")}
+        }
+        let f=ScopedFixture::new();
+        {
+            let mut d=f.state.lock().unwrap();
+            d.insert_folder("workspace_a",TEST_ROOT,"Workspace A",None);
+            d.insert_file("old","workspace_a","same.txt",b"old bytes",None);
+            d.mark_trashed("old",true);
+        }
+        let scope=Scope{root_id:"workspace_a".into(),drive_id:None};
+        let dir=tempfile::tempdir()?;let root=dir.path().join("root");std::fs::create_dir(&root)?;
+        let workspace=cloudsync_base::model::Workspace::open(&root,&dir.path().join("state"))?;
+        let config:cloudsync_base::storage_config::Config=serde_json::from_value(json!({"backend":"google-drive","processor_family":"cloudsync","options":{"root_id":"workspace_a"}}))?;
+        let owner=super::super::OwnerObservation{workspace:&workspace,scope:&scope,account:TEST_ACCOUNT,client:&f.client};
+        let mut guard=NativeTrashOpGuard::new();
+        let req=ScopedNativeTrashMutation{op_id:op_hex(91),origin:RecycledGroupOrigin::Native,expected_root_id:scope.root_id.clone(),expected_drive_id:None,
+            object_id:"old".into(),object_version:f.state.lock().unwrap().version("old"),parent_id:"workspace_a".into(),confirm_irreversible:true};
+        let (before_files,before_content,before_requests)={let d=f.state.lock().unwrap();(d.files.clone(),d.content.clone(),d.requests.len())};
+        assert!(owner.restore_native_trash_member(&ForbiddenOwnerRead,&config,&req,&mut guard).is_err());
+        assert!(owner.permanently_delete_native_trash_member(&ForbiddenOwnerRead,&config,&req,&mut guard).is_err());
+        assert!(!guard.contains(&req.op_id));
+        let d=f.state.lock().unwrap();
+        assert_eq!(d.requests.len(),before_requests);assert_eq!(d.writes,0);assert_eq!(d.deletes,0);assert_eq!(d.empty_trash_hits,0);
+        assert_eq!(d.files,before_files);assert_eq!(d.content,before_content);
+        Ok(())
     }
 
     /// Isolated loopback HTTP/protocol fixture for same-account Workspace A vs

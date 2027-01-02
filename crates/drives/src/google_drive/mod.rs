@@ -105,26 +105,23 @@ impl OwnerObservation<'_>{
         verified.verify_workspace_readonly(self.workspace,config)?;
         Ok(items)
     }
-    /// Workspace-scoped single-member native restore gated by exact scope,
-    /// account, object/version/parent, reverse readback, and single-shot op_guard.
+    /// Native restore remains unqualified in production. Read-only owner
+    /// observation, raw request fields and a process-local guard cannot grant
+    /// a durable group mutation, atomic no-clobber or source-version authority.
     #[doc(hidden)]
     pub fn restore_native_trash_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
         request:&ScopedNativeTrashMutation,op_guard:&mut NativeTrashOpGuard)->Result<NativeTrashRestoreReceipt>{
-        self.authenticated_owner_observation(verified,config)?;
-        let receipt=self.client.restore_native_trash_member(self.scope,self.account,request,op_guard)?;
-        verified.verify_workspace_readonly(self.workspace,config)?;
-        Ok(receipt)
+        let _=(verified,config,request,op_guard);
+        anyhow::bail!("Google Drive native recycle restoration unqualified; no provider request or mutation")
     }
-    /// Workspace-scoped single-member permanent deletion gated by irreversible
-    /// confirmation, exact scope/account/object/version/parent, reverse readback,
-    /// single-shot op_guard, and 404 absence readback. Forbids `emptyTrash`.
+    /// Native permanent deletion requires separate actual durable group and
+    /// provider-conditional dispatch authority. Optional ETag, raw confirmation
+    /// and negative readback do not establish it. Never call `emptyTrash`.
     #[doc(hidden)]
     pub fn permanently_delete_native_trash_member(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
         request:&ScopedNativeTrashMutation,op_guard:&mut NativeTrashOpGuard)->Result<NativeTrashPermanentDeleteReceipt>{
-        self.authenticated_owner_observation(verified,config)?;
-        let receipt=self.client.permanently_delete_native_trash_member(self.scope,self.account,request,op_guard)?;
-        verified.verify_workspace_readonly(self.workspace,config)?;
-        Ok(receipt)
+        let _=(verified,config,request,op_guard);
+        anyhow::bail!("Google Drive native recycle permanent deletion unqualified; no provider request or mutation")
     }
     #[doc(hidden)]
     pub fn authenticated_owner_observation(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<(&Workspace,String)>{
