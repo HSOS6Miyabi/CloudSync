@@ -27,14 +27,25 @@
 
 现有 crate 与职责见 [目录速览](MAINTAINER-DETAILED-RULES-ZH.md#目录速览)。目标是改一行 wps、direct、server 或 managed 时只重新编译该部分，并让 CI 并行编译各 crate。
 
-- **自下而上**。`cloudsync` 中 52 个模块共约 19.1 万行互相循环依赖，wps、direct、managed、server 都要用到索引、工作区和存储客户端。因此先拆共同的下层，再拆各个引擎：
-  1. `formats`：数据包、大文件分块、预览与仓库密钥的格式。
-  2. `store`：`remote_store`、`ssh_io`、`sftp_native`。Direct 专用的 S3 分包上传不进入此层。
-  3. `engine`：索引、工作区注册、按需文件、处理器家族准入、历史与回收站日志。
-  4. `wps`：改动最频繁，两周约 190 次提交。
-  5. `direct`，然后 `managed`、`server` 与 `client`、`restic`，最后是 `serve` 与 `vfs_mount`。
-- **前三步本身收益很小**，它们是后面几步的前提。从 `wps` 起，改一行后的单测构建估计由约 38 秒降到 6–8 秒。已有实测：google_drive 拆出后由 44.3 秒降到 4.0 秒（须用 `-p cloudsync-drives`）。
+- **计划中的拆分已全部合入**。`src/` 由约 21.6 万行降到约 1.9 万行，保留 `main.rs`、`desktop_ipc.rs`、`explorer_joint_v3_*`，以及需要同时用到多个 crate 的测试。
+- **自下而上**。原先 52 个模块共约 19.1 万行互相循环依赖，所以先拆共同的下层，再拆各个引擎。合入顺序如下：
+  1. `formats`（`cdf591f1`）：数据包、大文件分块、预览与仓库密钥的格式。
+  2. `store`（`0b25f8c3`）：`remote_store`、`ssh_io`、`sftp_native`。Direct 专用的 S3 分包上传不在此层。
+  3. `engine`（`27f916a0`）：索引、工作区注册、按需文件、处理器家族准入、历史与回收站日志。
+  4. `wps`（`32561f36`）、`direct`（`3c988392`）、`server`（`43ad1508`）、`managed`（`a0169195`）、`restic`（`d18dd98b`）、`serve`（`c068afdf`）。`managed` 的测试要用 `server`，所以排在其后。
 - **每步只移动代码**。行为、格式、默认值与公共接口不变，测试名不变（只有 crate 前缀不同）。跨 crate 才需要的 `pub` 标记 `#[doc(hidden)]`。需要上层的测试留在 `src/`，用 `#[path]` 保持原模块路径。
+- **单独测试一个部分**用 `cargo test -p cloudsync-<crate> --lib`。
+
+拆分前（`52873d8a`）改一行后的耗时，Linux，单位秒，拆分后的同组测量尚未进行：
+
+| 改动位置 | 检查 | 该部分的单测构建 | 主程序 | 全部测试构建 |
+|---|---:|---:|---:|---:|
+| wps | 22.0 | 43.3 | 54.3 | 79.9 |
+| direct | 22.1 | 43.6 | 38.6 | 73.4 |
+| server | 22.6 | 44.3 | 37.8 | 78.9 |
+| managed | 23.3 | 44.0 | 38.3 | 76.4 |
+
+只清除本仓库的 crate 后重新构建：检查 26.9 秒，全部测试 95.7 秒。
 
 ## 2027-01-01 维护性改进的验证边界
 
