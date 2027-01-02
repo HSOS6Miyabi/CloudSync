@@ -7072,7 +7072,9 @@ impl WpsSync {
             Action::DownloadFile { path } => {
                 let expected = local.get(&path);
                 self.apply_download_with_progress(&path, remote, expected,progress().as_ref(),created_feedback_id,reviewed,None)?;
-                if reviewed && self.provider.is_some() {
+                // The download already marked the file, and its baseline then names
+                // the cloud object instead of the bytes. Try again only if that failed.
+                if reviewed && self.provider.is_some() && !cloud::is_placeholder(&self.w.path(&path)?) {
                     let published=self.baseline[&path].local_entry();
                     self.mark_observed_file(&path,&published,&remote[&path],representation_pending)?;
                 }
