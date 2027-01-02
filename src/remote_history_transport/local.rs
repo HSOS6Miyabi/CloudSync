@@ -1563,3 +1563,160 @@ fn local_encoded_restore_alternate_keeps_exact_inode_and_physical_locator()->Res
  Ok(())
 }
 
+
+#[cfg(test)]
+#[test]
+fn local_encoded_restore_materializes_single_stage_and_recovers_index_gap()->Result<()>{
+ use cloudsync_base::remote_history::{HistoryInventory,CurrentFileVersion,HistoryGroupObservation,GroupRestoreChoice,history_status,HistoryFamily,ProviderHistory};
+ use cloudsync_base::storage_capability::NativeMoveAvailability;
+ use cloudsync_base::remote_recycle::RecyclePurgeSelection;
+ use crate::remote_delete_delay::{RemoteDeleteDelay,PendingDeleteIntent,DelayObservation};
+ use crate::remote_history_journal::recycle_flow::{recycle_current_group,restore_group};
+ use cloudsync_base::remote_recycle::{ScopedOwnedRecycleCapabilities,RecycleOperations,RecycleOpEvidence,
+  NativeRecyclePresence,RecycleAdvertisement,RecycleStrategy,RecycleViewOrigin,recycle_status_for_strategy};
+ let d=tempfile::tempdir()?;let root=d.path().join("data");let state=d.path().join("state");
+ fs::create_dir(&root)?;fs::create_dir(&state)?;let root=root.canonicalize()?;
+ let store=Store::Local(root.clone());let scope=[31;32];let owner=[32;32];
+ let local=d.path().join("local");fs::create_dir(&local)?;
+ let workspace=crate::model::Workspace::open(&local,&state)?;
+ let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ let cap=ScopedOwnedRecycleCapabilities{scope,operations:RecycleOperations::all(RecycleOpEvidence::Qualified)};
+ let status=recycle_status_for_strategy(false,scope,RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,
+  operations:RecycleOperations::all(RecycleOpEvidence::Advertised)},None,Some(cap),RecycleStrategy::MoveToOwnedTrash,
+  Some(true),RecycleViewOrigin::ManagedScopedInventory);
+ let (root_id,absence)=observe_fresh_trash_root(&store)?.context("fresh trash root")?;
+ let nonce="abcdef0123456789abcdef0123456789";
+ journal.reserve_trash_root(&root_id,nonce,absence,&cap)?;
+ let t=journal.arm_trash_root_create(&root_id,nonce,absence)?;
+ let(proof,create)=create_fresh_trash_root(&store,&t)?;
+ journal.verify_created_trash_root(t,&proof,absence,create)?;
+ let auth=journal.require_owned_trash_root(&proof)?;
+ let transport=LocalOwnedTrashTransport::open(&store,&journal,&auth)?;
+ let route=journal.bind_owned_trash_route(&proof,&cap,&status)?;
+ let op="1234567890abcdef1234567890abcdef";
+ for relative in [op.to_owned(),format!("{op}/current")]{
+  let(parent,abs)=transport.observe_fresh_directory(&journal,&relative)?.context("fresh group child")?;
+  journal.reserve_trash_directory(&proof,&relative,&parent,abs)?;
+  let t=journal.arm_trash_directory_create(&proof,&relative,&parent)?;
+  let(id,created)=transport.create_owned_directory(&journal,&t)?;
+  journal.verify_created_trash_directory(&proof,t,&id,created)?;
+ }
+ let history_absence=observe_fresh_root(&store)?.context("actual history absent")?;
+ assert_eq!(history_absence,root_id);
+ let group_auth=journal.bind_group_no_owned_history(&root_id,observation_digest(("fixture-history-absence",&root_id))?)?;
+ let qualification=QualifiedHistoryGroup::measured(HistoryGroupObservation{scope,exact_member_id_version:true,no_payload_copy:true,
+  native_recycle_no_clobber:true,native_restore_no_clobber:true,permanent_delete_exact:true,exact_readbacks_and_negative_guards:true})?;
+ fs::create_dir(root.join("files"))?;
+ let original=crate::extension_rules::ordinary_files_namespace_path("original.bin")?;
+ let alternate=crate::extension_rules::ordinary_files_namespace_path(".restored")?;
+ fs::write(root.join(&original),b"synthetic content")?;
+ fs::write(root.join("original.bin"),b"unrelated root original")?;
+ fs::write(root.join(".restored"),b"unrelated root alternate")?;
+ let file=open_observe(&root.join(&original))?;let old=receipt(&file,&original)?;drop(file);
+ let stamp=store.stat(&original)?.context("encoded fixture stat")?;
+ let baseline=OrdinaryStoredBaseline::from_direct_plain_index("original.bin".into(),old.object_id.clone(),17,blake3::hash(b"synthetic content").to_hex().to_string(),stamp)?;
+ let actual=qualify_local_plain_member(&root,&root_id,scope,owner,&baseline)?;
+ let logical=journal.admit_committed_identity(actual.published_member()?,crate::remote_history_logical_identity::NewIdentityAdmission::FirstKnownCommitted{absence_proof:observation_digest(("fixture-no-prior",&root_id,&original))?})?;
+ let bound=BoundOrdinaryCurrent::qualify(&store,&journal,&actual)?;
+ let(seq,versions)=journal.group_archive_metadata_census(&group_auth)?;
+ let history_inventory=HistoryInventory::from_complete_observation(scope,owner,seq,versions,true)?;
+ let current=CurrentFileVersion{
+  logical_id:logical.logical_id,relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
+ let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
+  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-existing-baseline",&current))?};
+ // Separate synthetic local source namespace, not the remote Store's path.
+ let local_absence=||->Result<[u8;32]>{
+  ensure!(absent(&local.join("original.bin"))?,"fixture local path is present");
+  observation_digest(("fixture-owned-local-absence",crate::model::ordinary_directory_full_identity(&local)?,"original.bin"))
+ };
+ let live_predecessor=||->Result<[u8;32]>{
+  let file=open_observe(&root.join(&original))?;let fresh=receipt(&file,&original)?;
+  ensure!(fresh==old,"fixture remote predecessor changed");
+  observation_digest(("fixture-remote-live",&fresh))
+ };
+ let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ assert_eq!(delay.observe_missing(&pending,1000,4,local_absence()?)?,DelayObservation::Waiting{due_ms:5000});
+ assert!(delay.arm_due(&pending,4999,4,local_absence()?,live_predecessor()?).is_err());
+ assert!(root.join(&original).exists());
+ let ticket=delay.arm_due(&pending,5000,4,local_absence()?,live_predecessor()?)?;
+ let adapter=LocalOwnedRecycleAdapter::open(&store,&journal,&auth,None)?.with_current(bound)?;
+ let hstatus=history_status(HistoryFamily::CloudSync,ProviderHistory::Unsupported,NativeMoveAvailability::Unsupported,scope,None,false,None,false);
+ let (plan,group_proof)=recycle_current_group(&mut journal,&adapter,&group_auth,&history_inventory,&hstatus,&status,Some(&route),None,
+  &qualification,ticket,op,current,||Ok(5001),3600)?;
+ assert_ne!(group_proof,[0;32]);
+ assert_eq!(journal.delayed_group_completion_proof(op)?,group_proof);
+ assert_eq!(delay.observe_missing(&pending,5002,4,local_absence()?)?,DelayObservation::AlreadyConfirmed);
+ assert!(delay.due_paths(5003,4,16)?.is_empty());
+ assert!(absent(&root.join(&original))?);
+ let projected=delay.confirmed_group_projection("original.bin")?.context("fixture settled group projection")?;
+ journal.validate_confirmed_delete_projection(&projected)?;
+ delay.settle_projected_group(&projected,observation_digest(("fixture-index-projected",op))?)?;
+ fs::write(root.join(&original),b"foreign new content")?;
+ let adapter=LocalOwnedRecycleAdapter::open(&store,&journal,&auth,None)?;
+ let inventory=adapter.census(&journal)?;
+ let record=inventory.select_group(op)?.clone();
+ assert_eq!(inventory.records().len(),1);
+ let original_target=plan.restore_plan(GroupRestoreChoice::Original)?;
+ assert!(adapter.restore_preflight(&journal,&record,&original_target).is_err());
+ let target=plan.restore_plan(GroupRestoreChoice::Alternate{relative:".restored".into(),explicit_user_choice:true})?;
+ assert!(absent(&root.join(&alternate))?);
+ let preflight=adapter.restore_preflight(&journal,&record,&target)?;
+ assert_eq!(adapter.restore_preflight(&journal,&record,&target)?,preflight);
+ fs::write(root.join(&alternate),b"intervening target")?;
+ assert!(adapter.restore_preflight(&journal,&record,&target).is_err());
+ fs::remove_file(root.join(&alternate))?;
+ use crate::remote_history_journal::restore_projection::local::{prepare_local_restore_plan,hydrate_confirmed_local_restore};
+ use crate::remote_history_journal::recycle_flow::{local_and_remote_restore_preflight,observe_recycle_inventory,restore_group_from_observed_with_local_projection};
+ let prior=journal.restore_prior_member(&record)?;
+ fs::write(workspace.root.join(".restored"),b"foreign local target")?;
+ assert!(prepare_local_restore_plan(&workspace,&prior,op,".restored").is_err());
+ assert_eq!(adapter.census(&journal)?.records().len(),1);
+ fs::remove_file(workspace.root.join(".restored"))?;
+ let local_plan=prepare_local_restore_plan(&workspace,&prior,op,".restored")?;
+ let preflight=local_and_remote_restore_preflight(adapter.restore_preflight(&journal,&record,&target)?,Some(&local_plan))?;
+ let inventory_digest=inventory.purge_preview(&RecyclePurgeSelection::All)?.digest;
+ let observed=observe_recycle_inventory(&journal,&adapter)?;
+ let restored=restore_group_from_observed_with_local_projection(&mut journal,observed,&qualification,op,&inventory_digest,preflight,
+  target.choice.clone(),||Ok(5004),3600,Some(local_plan))?;
+ let ticket=journal.confirmed_local_restore(".restored")?.context("fixture confirmed remote restore")?;
+ assert_eq!(ticket.phase(),1);
+ assert!(absent(&workspace.root.join(".restored"))?);
+ let(ticket,lease)=hydrate_confirmed_local_restore(&workspace,&mut journal,ticket,|mut out|{
+  let mut f=open_observe(&root.join(&alternate))?;
+  crate::ordinary_file::copy_checked(&mut f,&mut out,17)
+ })?;
+ assert_eq!(ticket.phase(),6);
+ let local_id=lease.receipt().native_id.clone();drop(lease);drop(journal);
+ // Simulated crash before existing index projection. Positive phase6
+ // recovery verifies exact local inode; no hydration callback or extra stage.
+ let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ let ticket=journal.confirmed_local_restore(".restored")?.context("fixture phase6 recovery")?;
+ let(ticket,lease)=hydrate_confirmed_local_restore(&workspace,&mut journal,ticket,|_|panic!("positive local phase6 must never repeat hydration"))?;
+ assert_eq!(lease.receipt().native_id,local_id);lease.verify()?;
+ let terminal=journal.settle_local_restore_projection(&ticket,observation_digest(("synthetic-index-projection",&local_id))?)?;
+ assert!(terminal.bind_owner_receipt(&restored,&blake3::hash(b"synthetic owner aggregate").to_hex().to_string()).is_ok());
+ assert!(journal.pending_local_restore_paths(256)?.is_empty());drop(lease);
+ assert_eq!(fs::read(workspace.root.join(".restored"))?,b"synthetic content");
+ assert!(absent(&workspace.work.join(format!("restore-{op}")))?);
+ assert_eq!(restored.action,HistoryGroupAction::Restore);
+ assert_eq!(restored.member_count,plan.members.len());
+ assert_eq!(restored.group_op,op);
+ assert_ne!(restored.proof,[0;32]);
+ let f=open_observe(&root.join(&alternate))?;
+ assert_eq!(direct_local_file_id(&f)?,old.object_id);
+ let actual=receipt(&f,&alternate)?;drop(f);
+ let conn=cloudsync_workspace_state::open(&state)?;
+ let after=crate::remote_history_logical_identity::require_ordinary_version(&conn,scope,owner,logical.logical_id,".restored",&actual.object_id,&actual.object_version,actual.stored_bytes,crate::remote_history_logical_identity::IdentityState::Live)?;
+ assert_eq!(after.sequence,logical.sequence+2);assert_eq!(after.member.logical_b3,logical.member.logical_b3);
+ assert_eq!(fs::read(root.join(&alternate))?,b"synthetic content");
+ assert_eq!(fs::read(root.join(&original))?,b"foreign new content");
+ assert_eq!(fs::read(root.join("original.bin"))?,b"unrelated root original");
+ assert_eq!(fs::read(root.join(".restored"))?,b"unrelated root alternate");
+ assert!(matches!(&after.member.stored,crate::remote_history_logical_identity::StoredMember::Ordinary{stored_relative,..} if stored_relative==&alternate));
+ assert!(absent(&root.join(".cloudsync-history"))?);
+ assert!(adapter.census(&journal)?.records().is_empty());
+ fs::write(root.join(".cloudsync-trash").join(op).join("current").join("foreign.bin"),b"unregistered bytes")?;
+ assert!(adapter.census(&journal).is_err());
+ Ok(())
+}
+
