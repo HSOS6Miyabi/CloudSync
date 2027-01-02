@@ -3037,13 +3037,17 @@ private:
         body_.Children().Append(make_section_card(mountCard));
 
         if(family_==processor_family_ui::Family::CloudSync){
+            auto recommended=recommended_workspace_meta_path();
+            auto placeholder=recommended.empty()?
+                std::wstring(ui::chinese()?L"例如：个人空间/_cloudsync-workspace_.txt":L"Example: personal/_cloudsync-workspace_.txt"):
+                recommended;
             auto policyCard=StackPanel();policyCard.Spacing(8);
             policyCard.Children().Append(text(ui::chinese()?L"工作区配置同步（可选）":L"Workspace config sync (optional)",15,true));
             policySyncToggle_=make_toggle(ui::chinese()?L"同步工作区级配置到云端元文件":L"Sync workspace-level settings to a remote meta file",policy_sync_enabled_);
             Automation::AutomationProperties::SetAutomationId(policySyncToggle_,hstring(L"WizardPolicySync"));
             policyCard.Children().Append(policySyncToggle_);
             policySyncPathBox_=TextBox();
-            policySyncPathBox_.PlaceholderText(hstring(ui::chinese()?L"例如：个人空间/_cloudsync-workspace_.txt":L"Example: personal/_cloudsync-workspace_.txt"));
+            policySyncPathBox_.PlaceholderText(hstring(placeholder));
             policySyncPathBox_.Text(hstring(policy_sync_meta_path_));
             policySyncPathBox_.IsEnabled(policy_sync_enabled_);
             policySyncPathBox_.Visibility(policy_sync_enabled_?Visibility::Visible:Visibility::Collapsed);
@@ -3058,6 +3062,13 @@ private:
                 auto self=weak.lock();
                 if(!self||!self->active_||self->render_generation_!=rendered||!self->policySyncToggle_)return;
                 self->policy_sync_enabled_=self->policySyncToggle_.IsOn();
+                if(self->policy_sync_enabled_&&trim_copy(self->policy_sync_meta_path_).empty()){
+                    auto suggestion=self->recommended_workspace_meta_path();
+                    if(!suggestion.empty()){
+                        self->policy_sync_meta_path_=suggestion;
+                        if(self->policySyncPathBox_)self->policySyncPathBox_.Text(hstring(suggestion));
+                    }
+                }
                 if(self->policySyncPathBox_){
                     self->policySyncPathBox_.IsEnabled(self->policy_sync_enabled_);
                     self->policySyncPathBox_.Visibility(self->policy_sync_enabled_?Visibility::Visible:Visibility::Collapsed);
@@ -3066,13 +3077,46 @@ private:
             });
             policyCard.Children().Append(policySyncPathBox_);
             policyCard.Children().Append(subdued(ui::chinese()?
-                L"单文件加密、压缩、分块和默认 .clsy 会自动感知；目录递归规则按需存入 _cloudsync-policy_.txt。开启此项可指定任意可写远端路径同步全局配置（避开只读/虚拟同步根），密钥、密码与凭据绝不会上传。":
-                L"Per-file encryption, compression, chunking, and default .clsy are auto-detected; directory rules use _cloudsync-policy_.txt on demand. Enable this to specify any writable remote path for global settings (avoiding read-only/virtual roots). Secrets and credentials are never uploaded.",13));
+                L"单文件加密、压缩、分块和默认 .clsy 会自动感知；目录递归规则按需存入 _cloudsync-policy_.txt。开启此项会自动推荐当前同步范围内的可写默认路径，也可手动改为任意可写相对路径（统一 /）。密钥、密码与凭据绝不会上传。":
+                L"Per-file encryption, compression, chunking, and default .clsy are auto-detected; directory rules use _cloudsync-policy_.txt on demand. Enabling this auto-fills a recommended writable path from your selected scope (editable relative path using /). Secrets and credentials are never uploaded.",13));
             body_.Children().Append(make_section_card(policyCard));
         }
 
         update_safety_notes();
         append_error(body_);append_status(body_);
+    }
+    std::wstring recommended_workspace_meta_path() const{
+        if(mode_==Mode::Server||mode_==Mode::Direct||mode_==Mode::OneDrive||mode_==Mode::GoogleDrive){
+            return L"_cloudsync-workspace_.txt";
+        }
+        if(mode_==Mode::Wps&&!storage_config_.empty()){
+            try{
+                auto json=read_storage_json(fs::path(storage_config_));
+                if(json.GetNamedString(L"backend")==L"wps"){
+                    auto options=storage_map(json,L"options");
+                    for(wchar_t const* key:{L"selected_folder_names",L"folder_names"}){
+                        if(!options.contains(key))continue;
+                        std::vector<std::wstring> names;
+                        auto const& raw=options.at(key);
+                        size_t start=0;
+                        while(start<=raw.size()){
+                            auto comma=raw.find(L',',start);
+                            auto item=normalize_remote_policy_path(raw.substr(start,comma==std::wstring::npos?std::wstring::npos:comma-start));
+                            if(!item.empty()&&item.front()!=L'/'&&item.back()!=L'/'&&item.find(L':')==std::wstring::npos){
+                                names.push_back(item);
+                            }
+                            if(comma==std::wstring::npos)break;
+                            start=comma+1;
+                        }
+                        if(!names.empty()){
+                            std::sort(names.begin(),names.end());
+                            return names.front()+L"/_cloudsync-workspace_.txt";
+                        }
+                    }
+                }
+            }catch(...){}
+        }
+        return {};
     }
     void update_safety_notes(){
         if(deleteBothOffBtn_){

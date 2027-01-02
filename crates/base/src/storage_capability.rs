@@ -646,3 +646,209 @@ mod forced_chunk_tests {
         assert_eq!(ok.threshold_bytes, Some(min_valid - 1));
     }
 }
+
+/// One writable top-level directory inside the user's currently selected sync scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritableScopeRoot {
+    /// Relative remote path normalized to `/` separators (empty string `""` for workspace root).
+    pub relative_path: String,
+    /// True for a personal/private space (preferred over shared team folders).
+    pub is_personal: bool,
+}
+
+/// Current selected sync scope supplied to `WorkspaceMetaPathAdvisor`.
+///
+/// The advisor operates strictly inside this authorized writable scope and never
+/// writes outside unselected folders or performs network probing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceSyncScope {
+    pub sync_root_writable: bool,
+    pub writable_roots: Vec<WritableScopeRoot>,
+    /// Optional common parent directory that is *both* authorized and writable.
+    pub authorized_writable_common_parent: Option<String>,
+}
+
+fn join_workspace_meta_path(dir: &str) -> Option<String> {
+    let candidate = if dir.is_empty() {
+        crate::hybrid_policy_sync::WORKSPACE_META_DEFAULT_FILENAME.to_owned()
+    } else {
+        format!("{dir}/{}", crate::hybrid_policy_sync::WORKSPACE_META_DEFAULT_FILENAME)
+    };
+    crate::hybrid_policy_sync::validate_remote_meta_path(&candidate).ok()
+}
+
+/// Computes the deterministic default remote meta file path from `scope`:
+/// 1. If the sync root itself is writable -> `_cloudsync-workspace_.txt`.
+/// 2. If only 1 writable selected directory exists -> `<dir>/_cloudsync-workspace_.txt`.
+/// 3. If multiple writable directories exist and at least one is personal -> first
+///    personal directory in lexicographical order.
+/// 4. Else if `authorized_writable_common_parent` is valid and actually encloses every
+///    writable selected directory -> `<common_parent>/_cloudsync-workspace_.txt`.
+/// 5. Else -> lexicographically first writable selected directory (order-independent
+///    across devices selecting the same folders).
+/// 6. If no writable directory is selected -> `None`.
+pub fn recommend_workspace_meta_path_from_scope(scope: &WorkspaceSyncScope) -> Option<String> {
+    if scope.sync_root_writable {
+        return join_workspace_meta_path("");
+    }
+    let mut normalized: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    for entry in &scope.writable_roots {
+        if let Ok(path) = crate::hybrid_policy_sync::normalize_dir_path(&entry.relative_path) {
+            normalized
+                .entry(path)
+                .and_modify(|personal| *personal |= entry.is_personal)
+                .or_insert(entry.is_personal);
+        }
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.len() == 1 {
+        let only = normalized.keys().next()?;
+        return join_workspace_meta_path(only);
+    }
+    if let Some((personal, _)) = normalized.iter().find(|(_, is_personal)| **is_personal) {
+        return join_workspace_meta_path(personal);
+    }
+    if let Some(raw_lca) = scope.authorized_writable_common_parent.as_deref() {
+        if let Ok(lca) = crate::hybrid_policy_sync::normalize_dir_path(raw_lca) {
+            let covers_all = normalized.keys().all(|p| {
+                lca.is_empty()
+                    || p == &lca
+                    || p.strip_prefix(&lca).is_some_and(|rest| rest.starts_with('/'))
+            });
+            if covers_all {
+                return join_workspace_meta_path(&lca);
+            }
+        }
+    }
+    let first = normalized.keys().next()?;
+    join_workspace_meta_path(first)
+}
+
+/// Thin driver capability interface recommending a default writable relative
+/// path for the optional workspace-level policy meta file based on the current
+/// selected sync scope. Drivers stay thin; path validation and fallback order
+/// live here in `cloudsync-base`.
+pub trait WorkspaceMetaPathAdvisor {
+    fn recommend_workspace_meta_path(&self, scope: &WorkspaceSyncScope) -> Option<String> {
+        recommend_workspace_meta_path_from_scope(scope)
+    }
+}
+
+/// Default advisor suitable for backends whose sync root is directly writable
+/// or whose scope metadata is supplied directly in `WorkspaceSyncScope`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultWorkspaceMetaPathAdvisor;
+
+impl WorkspaceMetaPathAdvisor for DefaultWorkspaceMetaPathAdvisor {}
+
+#[cfg(test)]
+mod workspace_meta_path_advisor_tests {
+    use super::*;
+
+    fn root(path: &str, is_personal: bool) -> WritableScopeRoot {
+        WritableScopeRoot {
+            relative_path: path.to_owned(),
+            is_personal,
+        }
+    }
+
+    #[test]
+    fn recommends_root_when_sync_root_is_writable() {
+        let advisor = DefaultWorkspaceMetaPathAdvisor;
+        let scope = WorkspaceSyncScope {
+            sync_root_writable: true,
+            writable_roots: vec![root("Team", false)],
+            authorized_writable_common_parent: None,
+        };
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&scope).as_deref(),
+            Some("_cloudsync-workspace_.txt")
+        );
+    }
+
+    #[test]
+    fn recommends_single_selected_subfolder_normalized_to_slash() {
+        let advisor = DefaultWorkspaceMetaPathAdvisor;
+        let scope = WorkspaceSyncScope {
+            sync_root_writable: false,
+            writable_roots: vec![root(r"Documents\Sync", false)],
+            authorized_writable_common_parent: None,
+        };
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&scope).as_deref(),
+            Some("Documents/Sync/_cloudsync-workspace_.txt")
+        );
+    }
+
+    #[test]
+    fn prefers_personal_space_over_team_folders_regardless_of_order() {
+        let advisor = DefaultWorkspaceMetaPathAdvisor;
+        let scope = WorkspaceSyncScope {
+            sync_root_writable: false,
+            writable_roots: vec![
+                root("AlphaTeam", false),
+                root("Personal", true),
+                root("MoeTeam", false),
+            ],
+            authorized_writable_common_parent: None,
+        };
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&scope).as_deref(),
+            Some("Personal/_cloudsync-workspace_.txt")
+        );
+    }
+
+    #[test]
+    fn uses_authorized_common_parent_only_when_it_encloses_all_roots() {
+        let advisor = DefaultWorkspaceMetaPathAdvisor;
+        let valid_lca = WorkspaceSyncScope {
+            sync_root_writable: false,
+            writable_roots: vec![root("Dept/TeamA", false), root("Dept/TeamB", false)],
+            authorized_writable_common_parent: Some("Dept".into()),
+        };
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&valid_lca).as_deref(),
+            Some("Dept/_cloudsync-workspace_.txt")
+        );
+
+        let fake_lca = WorkspaceSyncScope {
+            sync_root_writable: false,
+            writable_roots: vec![root("Dept/TeamA", false), root("Other/TeamB", false)],
+            authorized_writable_common_parent: Some("Dept".into()),
+        };
+        // Rejects non-enclosing LCA and falls back to lexicographically first writable root.
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&fake_lca).as_deref(),
+            Some("Dept/TeamA/_cloudsync-workspace_.txt")
+        );
+    }
+
+    #[test]
+    fn deterministic_lex_first_and_none_when_all_read_only() {
+        let advisor = DefaultWorkspaceMetaPathAdvisor;
+        let s1 = WorkspaceSyncScope {
+            sync_root_writable: false,
+            writable_roots: vec![root("Zebra", false), root("MoeTeam", false)],
+            authorized_writable_common_parent: None,
+        };
+        let s2 = WorkspaceSyncScope {
+            sync_root_writable: false,
+            writable_roots: vec![root("MoeTeam", false), root("Zebra", false)],
+            authorized_writable_common_parent: None,
+        };
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&s1),
+            Some("MoeTeam/_cloudsync-workspace_.txt".into())
+        );
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&s1),
+            advisor.recommend_workspace_meta_path(&s2)
+        );
+        assert_eq!(
+            advisor.recommend_workspace_meta_path(&WorkspaceSyncScope::default()),
+            None
+        );
+    }
+}
