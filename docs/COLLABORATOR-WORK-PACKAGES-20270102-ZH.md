@@ -332,7 +332,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`）；两项提交均已包含于主线（2027-01-02 16:44 核实） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
-| OUT-20 | P0 | Neon | Native Client 普通已有文件替换时旧历史单 inode 归档与共享事务 | OPEN | 2027-01-02 17:12 源码审计已确认 Windows/Unix ordinary 与 batch 旧内容完整复制路径；预计超过20分钟，独立同级接手。尚未实施、未作真实磁盘验收。 |
+| OUT-20 | P0 | Neon | Native Client 普通已有文件替换时旧历史单 inode 归档与共享事务 | PARTIAL | 2027-01-02 17:19 已真实复现现有复制：Windows NTFS 512 MiB old+512 MiB new，旧 history/rollback 为两个独立 inode，新 stage/visible 同一 inode，总三个不同 inode 实际逻辑长度 1.5 GiB；修复未完成，不能计为无复制通过。 |
 
 ### OUT-14 — WPS DataPack 的真实 production caller 与资格（扩展 OUT-03）
 
@@ -605,3 +605,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 2. 接入 Native Client 真正 ordinary + batch 的生产调用方；按 Windows-first 维持既有快路径的无额外 dispatch/IO/alloc 开销，抽公共策略和轻量平台静态原语；Linux/macOS 可以分段提交有资格部分，真实平台验收分别标识。不要重做或覆盖同级 OUT-01B/12 Server 修复。
 3. 在独立 owned synthetic Windows x64、以及可用的真实 Linux/macOS 验收至少 512 MiB 旧文件和 512 MiB 新文件，记录物理同卷/native inode、每一步实际 stage/rollback/history/active 路径、大小、BLAKE3 与实测读写/复制证据，旧原 inode 归档、新接收 inode 发布，整个流程不得有任何额外完整 old/new 内容副本。测试普通更新及 batch、同内容、历史开关、外部替换/变更、错 ACL/跨卷、失败注入/重启和未知提交，保原旧文件/待处理证据；保真实独立读回，严禁用打印或纯模型测试冒称真实磁盘验收。用同一共享 state.db/既有 journal，不再建随机旁路DB。
 4. 遵守同级授权：每一可编译小步直接 main `[skip ci]` 正常提交推送；记录具体 commit、实际 test exit、耗时、通过/失败及剩余范围。若暂时只有安全限定平台，标 PARTIAL，未资格的其余路径 HOLD。禁止实际用户文件、真实供应商账户及无授权生产操作。
+**17:19 独立实际旧行为复现（诊断通过不等于修复通过）**：Windows NTFS 自有临时 `Workspace::apply_fresh_client_download`，旧、新各 512 MiB，完整 BLAKE3 校验。原旧 inode 与 rollback 相同，另有独立旧 history inode，两者 hardlink count 均1；new stage/visible 同 inode。三份不同 inode 的实际逻辑 payload 总长 1,610,612,736 B；不声称物理块占用计数或真实供应商/Unix验收。实际 build 141s / test 21.80s / natural exit0 / 1/1，TEMP0。测试仅用于复现旧错误，生产修复后应将断言改成合理的单旧 inode + 单新 inode，不把“旧 copy 必须出现”的诊断断言永久加入测试套件。
+
+- 隔离复现补丁：[OUT20-NATIVE-CLIENT-COPY-WITNESS.zip](OUT20-NATIVE-CLIENT-COPY-WITNESS.zip) 内的 `out20-copy-witness-test-only.diff`（3729 B，SHA256 `2BE480F524C037B66B737DFBE8B34C293FB99040C0B2C1FAD3AB461ED947D2B5`，对基准 `52873d8a` 独立副本 `git apply -p2 --check --whitespace=error` 再 apply）。
+- 同一证据包内 `out20-copy-witness-receipt.json`：确切测试命令、selector、实际退出、合成内容 BLAKE3、原始/回滚/历史/最终 native IDs、binary 与 log digest。不要运行真实用户工作区。
