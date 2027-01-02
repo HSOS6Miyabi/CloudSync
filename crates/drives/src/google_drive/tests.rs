@@ -51,6 +51,7 @@ struct Drive {
     content: BTreeMap<String, Vec<u8>>,
     generated: u32,
     writes: usize,
+    recycle_scope_requests: Option<Vec<(Method,String)>>,
     list_calls: usize,
     change_calls: usize,
     media_calls: usize,
@@ -227,6 +228,7 @@ async fn drive_api(
 ) -> Response {
     let mut d = server.lock().unwrap();
     let path = uri.path();
+    if let Some(log)=d.recycle_scope_requests.as_mut(){log.push((method.clone(),path.to_owned()));}
 
     if path == "/token" {
         assert_eq!(method, Method::POST);
@@ -651,6 +653,60 @@ impl Fixture {
         }
         Ok(())
     }
+}
+
+/// Same account/drive, two distinct selected ordinary workspace roots.
+ /// This actual driver advertises native trash but has no scope-qualified
+ /// native receipt census/permanent-delete qualification; even a policy
+ /// switch back to the old origin must not conjure a clear operation.
+#[test]
+fn native_recycle_advertisement_cannot_authorize_workspace_empty_trash()->Result<()>{
+    use cloudsync_base::remote_recycle as r;
+    let f=Fixture::new();
+    {
+        let mut server=f.drive();
+        server.insert("workspace_a",ROOT,"A",None);
+        server.insert("workspace_b",ROOT,"B",None);
+        server.insert("trashed_a","workspace_a","same.txt",Some(b"A only"));
+        server.insert("trashed_b","workspace_b","same.txt",Some(b"B only"));
+        for id in ["trashed_a","trashed_b"]{server.bump(id)["trashed"]=json!(true);}
+        server.recycle_scope_requests=Some(Vec::new());
+    }
+    let old=f.drive().files.clone();
+    let account=f.client.account_id()?;
+    assert_eq!(account,ACCOUNT);
+    for(root_id,trash_id)in [("workspace_a","trashed_a"),("workspace_b","trashed_b")]{
+        let client=Client::for_test(&f.base);
+        let root=client.get(root_id)?;
+        let item=client.get(trash_id)?;
+        assert!(root.folder()&&!root.trashed&&root.parents==vec![ROOT.to_owned()]);
+        assert!(item.trashed&&item.parents==vec![root_id.to_owned()]);
+        let adapter=super::store::Drive{client,scope:Scope{root_id:root_id.into(),drive_id:None},account:account.clone(),transforms:None};
+        let ad=adapter.recycle_advertisement();
+        assert_eq!(ad.native_presence,r::NativeRecyclePresence::Present);
+        assert_ne!(ad.operations.permanent_delete,r::RecycleOpEvidence::Qualified);
+        assert_ne!(ad.operations.purge,r::RecycleOpEvidence::Qualified);
+        let scope=*blake3::hash(root_id.as_bytes()).as_bytes(); // fixture label only
+        // Attempt old native view, change new-item strategy, then request the
+        // old origin again. The actual driver has no scoped qualification at
+        // any step, so no inventory preview or destructive dispatch exists.
+        for strategy in [r::RecycleStrategy::NativeProvider,r::RecycleStrategy::MoveToOwnedTrash,r::RecycleStrategy::NativeProvider]{
+            let status=r::recycle_status_for_strategy(false,scope,ad,None,None,strategy,Some(true),r::RecycleViewOrigin::NativeScopedInventory);
+            assert_eq!(status.view,r::RecycleViewOrigin::Unavailable);
+            assert!(!status.native_operations.can_purge_scope(true,status.view));
+            assert_ne!(status.native_operations.permanent_delete,r::RecycleOpEvidence::Qualified);
+            assert_ne!(status.native_operations.restore,r::RecycleOpEvidence::Qualified);
+        }
+    }
+    let server=f.drive();
+    assert_eq!(server.files,old);
+    assert_eq!(server.content["trashed_a"],b"A only");
+    assert_eq!(server.content["trashed_b"],b"B only");
+    assert_eq!(server.writes,0);assert_eq!(server.media_calls,0);
+    let log=server.recycle_scope_requests.as_ref().unwrap();
+    assert!(log.iter().all(|(method,path)|*method==Method::GET&&!path.to_ascii_lowercase().contains("emptytrash")));
+    assert_eq!(log.iter().filter(|(_,path)|path.starts_with("/drive/v3/files/")).count(),4);
+    Ok(())
 }
 
 fn noise(len: usize, seed: u8) -> Vec<u8> {
