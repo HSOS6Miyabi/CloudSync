@@ -10,6 +10,8 @@
 
 **并行测试与编译发版**　编译发版与自动化测试并行执行，禁止串行等待测试跑完才开始编译打包、拖慢人工测试交付；若后续测试检出问题，修复后再重新编译发版即可。
 
+**生产 EXE 与安装包仅保留最新版**　每次产出新版生产 EXE 或安装包并核验后，立即清理旧版生产 EXE、旧安装包与旧暂存目录，只保留最新一版交付物、离线运行库、活跃 CMake 目录及第三方依赖预编译缓存；可执行 `pwsh -NoProfile -File scripts/prune-old-builds.ps1`（支持 `-WhatIf`）。
+
 **[Rust 第三方依赖预编译](docs/build-verification.md#rust-第三方依赖预编译)**　日常用 `cargo fast`，更换输出目录用 `cargo fast --target-dir <目录>`。可提前运行 `node scripts/prewarm-deps.mjs`，预热排除 WPS SDK 源码。自定义构建和测试用 `cargo cached-build`、`cargo cached-test`。保留工作区 `target` 缓存，要求隔离的任务仍用原生 Cargo 命令和独立目录。正式发布仍用 `--release`。
 
 **完整维护规则（涉及具体实现前必读）**：[详细维护契约与故障速查](docs/MAINTAINER-DETAILED-RULES-ZH.md)。本索引不重复具体状态、事件、资源编号或命令；详细规则仍是现有契约，不因移至文档而降低约束。

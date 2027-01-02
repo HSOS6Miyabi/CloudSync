@@ -113,6 +113,22 @@ $record = (Get-Content -LiteralPath "$package.blake3" -Raw).TrimEnd([char]13,[ch
 if ($record -cne "$observed  $([IO.Path]::GetFileName($package))") { throw '安装包 BLAKE3 或文件名不匹配' }
 ```
 
+### 生产产物保留策略（仅保留最新版）
+
+生产 `cloudsync.exe` 与安装包 `CloudSync-Setup-*.exe` **永远只保留最新版本**。每次完成新版生产构建或打包核验后，运行：
+
+```powershell
+pwsh -NoProfile -File scripts/prune-old-builds.ps1 -WhatIf
+pwsh -NoProfile -File scripts/prune-old-builds.ps1
+```
+
+该脚本默认跳过近 2 小时（`-MinAgeMinutes 120`）仍在活跃的目录，执行以下清理并严格保留可复用缓存：
+
+- **清理**：旧版 `CloudSync-Setup-*.exe` 及旧 `win-package-dist-*` 目录、旧 `pb-*` / `win-package-build-*` / `v*-out` / `v*-agent` / `v*-symbols` / `v*-cargo` / `v*-test` 暂存目录、`target/{debug,release-fast,release}/build/cloudsync/` 下除最新一份外的历史哈希目录、过期顶层 `cloudsync.exe` 副本，以及超过时限的 `target/{debug,release-fast}/incremental/`。
+- **保留**：最新一份安装包及其 `.blake3`、最新一份 `v*-gui` 与 `*-cmake` 目录、`WindowsAppRuntimeInstall-x64.exe`、以及全部第三方依赖预编译缓存（`target/{debug,release-fast,release}/build/<第三方 crate>/`）。
+
+下方旧批次记录仅作历史回执留档，对应旧安装包与旧构建目录在被新版替代后不再保留于磁盘。
+
 ### 旧批次 SHA-256 回执
 
 本轮 `0.1.4` 使用 `release-fast` 核心和 Release 桌面端。目标目录为 `target/p0-20261231/win-package-dist-shared-v14-fast/`。`0.1.3` 位于同级 `win-package-dist-shared-v13-fast/`，不含后续桌面进程管道、退出顺序和归档源句柄修复。旧 `0.1.2` 保留在同级 `win-package-dist-shared-v12-fast/`，含测试连接和小文件并发的已知问题。`0.1.1` 预览包保留在同级 `win-package-dist-shared-v12-preview/`，不含最近活动系统图标和后续的 I/O 修复。各版本使用原有的 x64 机器级安装方式。核对版本、安装包、同名校验文件和各自的交付摘要。发布步骤不应打开测试客户端、卸载现有安装、强制注销根或清空用户索引。
