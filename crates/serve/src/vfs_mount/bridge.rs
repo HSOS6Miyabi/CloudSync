@@ -145,11 +145,20 @@ impl BridgeCore {
     }
     #[cfg(windows)]
     fn active_stage_full(&self,full:&str)->Result<bool,ApiError>{
-        if !full.rsplit('/').next().is_some_and(|n|n.to_ascii_lowercase().starts_with(".cloudsync-local-ingress-")){return Ok(false)}
         let BridgeStore::Concurrent(Store::Local(root))=&self.store else{return Ok(false)};
-        let path=cloudsync_store::remote_store::local_path(root,full).map_err(ApiError::internal)?;
-        if cloudsync_engine::local_ingress::is_active(&path).map_err(ApiError::internal)?{return Ok(true)}
-        match self.raw_ingress.as_ref(){Some(j)=>j.owns_exact_pending(full).map_err(ApiError::internal),None=>Ok(false)}
+        if full.rsplit('/').next().is_some_and(|n|n.to_ascii_lowercase().starts_with(".cloudsync-local-ingress-")){
+            let path=cloudsync_store::remote_store::local_path(root,full).map_err(ApiError::internal)?;
+            if cloudsync_engine::local_ingress::is_active(&path).map_err(ApiError::internal)?{return Ok(true)}
+            return match self.raw_ingress.as_ref(){Some(j)=>j.owns_exact_pending(full).map_err(ApiError::internal),None=>Ok(false)}
+        }
+        if cloudsync_base::native_replacement::is_target_parent_candidate_name(Path::new(full)){
+            let path=cloudsync_store::remote_store::local_path(root,full).map_err(ApiError::internal)?;
+            if let Some(owned)=self.owned_writes.as_ref(){
+                return owned.owns_active_replacement_candidate(&path).map_err(ApiError::internal)
+            }
+            return match self.raw_ingress.as_ref(){Some(j)=>j.owns_exact_pending(full).map_err(ApiError::internal),None=>Ok(false)}
+        }
+        Ok(false)
     }
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T, ApiError>) -> Result<T, ApiError> {
         self.store.with_store(f)
@@ -1060,7 +1069,7 @@ fn start_core(config_path:&Path,config:Config,store:Store,prefix:String,read_onl
     let _=owned;
     let (transforms,ext_rules)=match policy{Some(policy)=>policy,None=>load_bridge_policy(config_path,&config)?};
     #[cfg(windows)]
-    let owned_writes=owned.map(owned_write::OwnedWrites::open).transpose()?;
+    let owned_writes=owned.map(|o|owned_write::OwnedWrites::open(o,config.clone())).transpose()?;
     #[cfg(windows)]
     let raw_ingress=if let Some(owner)=owned_writes.as_ref(){Some(owner.journal())}else{match &store{
         Store::Local(root) if !read_only=>{
@@ -1442,6 +1451,180 @@ mod tests {
         let (len,codec)=cloudsync_base::storage_transforms::decode_any_reader_with_logical_limit(transforms.as_deref(),"payload.bin",None,
             cloudsync_transfer_io::file::input(&file)?,rows.8,&mut decoded,Some(n))?;
         assert_eq!(codec,"zstd+crypt");assert_eq!(len,n);assert_eq!(decoded.0.finalize().to_hex().as_str(),expected);
+        Ok(())
+    }
+
+    /// Production-scale 512 MiB prior + 512 MiB raw O_TRUNC same-inode
+    /// replacement via same-source Rust bridge + Go mount-helper. Verifies
+    /// Scenarios A, B (concurrent RO/shared opens during slow body & seal),
+    /// C (foreign refusal), and E (non-O_TRUNC/append/O_EXCL + provenance hiding).
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires same-source Go test executable; explicit 512 MiB raw O_TRUNC integration acceptance"]
+    fn real_owned_go_vfs_raw_otrunc_512m_same_inode_and_no_long_lock()->Result<()>{
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+        let go=std::env::var_os("CLOUDSYNC_OWNED_VFS_GO_TEST_EXE").context("pin the exact Go test executable")?;
+        let go=std::path::PathBuf::from(go).canonicalize()?;
+        let mib:u64=std::env::var("CLOUDSYNC_OWNED_VFS_SIZE_MIB").ok().and_then(|s|s.parse().ok()).unwrap_or(512);
+        let n=mib*1024*1024;
+        let dir=tempfile::tempdir()?;let base=dir.path().canonicalize()?;let root=base.join("storage");
+        cloudsync_base::managed_local_security::create_private(&root)?;
+        cloudsync_base::managed_local_security::create_private(&root.join("files"))?;
+        let state=base.join("owned-state");let config_path=base.join("config.json");
+        let config=Config{backend:"local".into(),processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
+            options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned())]),credentials:Default::default()};
+        std::fs::write(&config_path,serde_json::to_vec(&config)?)?;
+        // Scenario C & E fixtures: foreign file with no prior receipt + foreign same-prefix stage file.
+        let foreign_file=root.join("files/foreign.bin");
+        let foreign_prefix=root.join(format!("files/.cloudsync-localapply-stage-{}.tmp","f".repeat(64)));
+        std::fs::write(&foreign_file,b"foreign-untouched")?;
+        std::fs::write(&foreign_prefix,b"foreign-prefix-untouched")?;
+        let bridge=start_owned_local(&config_path,"",false,&state,true)?;
+
+        // Concurrent monitor thread: observes RO/shared opens on visible payload.bin
+        // AND performs stage census (<=1 active candidate payload inode, mid-body native ID/ACL).
+        let stop=Arc::new(AtomicBool::new(false));
+        let ro_opens=Arc::new(AtomicU64::new(0));
+        let ro_failures=Arc::new(AtomicU64::new(0));
+        let max_open_us=Arc::new(AtomicU64::new(0));
+        let max_stage_inodes=Arc::new(AtomicU64::new(0));
+        let peak_stage_bytes=Arc::new(AtomicU64::new(0));
+        let census_samples=Arc::new(AtomicU64::new(0));
+        let observed_candidate=Arc::new(std::sync::Mutex::new(None::<(String,String)>));
+        let (stop_c,ro_c,rof_c,max_us_c,max_st_c,peak_c,samp_c,obs_c,files_c,foreign_leaf)=(
+            stop.clone(),ro_opens.clone(),ro_failures.clone(),max_open_us.clone(),
+            max_stage_inodes.clone(),peak_stage_bytes.clone(),census_samples.clone(),
+            observed_candidate.clone(),root.join("files"),format!(".cloudsync-localapply-stage-{}.tmp","f".repeat(64))
+        );
+        let monitor=std::thread::spawn(move||{
+            let payload_path=files_c.join("payload.bin");
+            let mut buf=[0u8;4096];
+            while !stop_c.load(Ordering::Relaxed){
+                if payload_path.exists(){
+                    let t0=std::time::Instant::now();
+                    match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&payload_path){
+                        Ok(mut f)=>{
+                            let _=f.read(&mut buf);
+                            ro_c.fetch_add(1,Ordering::Relaxed);
+                            max_us_c.fetch_max(t0.elapsed().as_micros() as u64,Ordering::Relaxed);
+                        }
+                        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                        Err(_)=>{rof_c.fetch_add(1,Ordering::Relaxed);}
+                    }
+                }
+                if let Ok(rd)=std::fs::read_dir(&files_c){
+                    let mut stage_count=0u64;let mut stage_bytes=0u64;
+                    for entry in rd.flatten(){
+                        let name=entry.file_name().to_string_lossy().to_string();
+                        if name=="payload.bin"||name=="foreign.bin"||name==foreign_leaf{continue}
+                        if name.starts_with(".cloudsync-localapply-stage-")||name.starts_with(".cloudsync-local-ingress-"){
+                            if let Ok(m)=entry.metadata(){
+                                if m.is_file(){
+                                    stage_count+=1;stage_bytes+=m.len();
+                                    if name.starts_with(".cloudsync-localapply-stage-")&&obs_c.lock().unwrap().is_none(){
+                                        use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_FLAG_OPEN_REPARSE_POINT};
+                                        if let Ok(f)=std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|0x00020000).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(entry.path()){
+                                            if let (Ok(id),Ok(acl))=(cloudsync_store::remote_store::direct_local_file_id(&f),cloudsync_base::managed_local_security::acl_fingerprint_handle(&f)){
+                                                *obs_c.lock().unwrap()=Some((id,acl));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    max_st_c.fetch_max(stage_count,Ordering::Relaxed);
+                    peak_c.fetch_max(stage_bytes,Ordering::Relaxed);
+                    samp_c.fetch_add(1,Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        let t_start=std::time::Instant::now();
+        let child=std::process::Command::new(&go)
+            .args(["-test.run","^TestOwnedMountBridgeRawReplaceReal$","-test.v","-test.timeout","20m"])
+            .env("CLOUDSYNC_OWNED_VFS_FIXTURE","owned-local-raw-replace-v2")
+            .env("CLOUDSYNC_OWNED_VFS_SIZE_MIB",mib.to_string())
+            .env("CLOUDSYNC_OWNED_VFS_ENDPOINT",&bridge.endpoint)
+            .env("CLOUDSYNC_OWNED_VFS_TOKEN",&bridge.token).status()?;
+        stop.store(true,Ordering::Relaxed);
+        monitor.join().unwrap();
+        let elapsed_ms=t_start.elapsed().as_millis();
+        bridge.shutdown();
+        ensure!(child.success(),"actual Go owned VFS raw O_TRUNC replacement failed: {child}");
+
+        // Compute independent expected BLAKE3 for old (prior) and new (replacement).
+        let mut old_hash=blake3::Hasher::new();
+        let mut blk=vec![0u8;1024*1024];
+        for (j,b) in blk.iter_mut().enumerate(){*b=((j*7)%251) as u8;}
+        for i in 0..mib{
+            blk[..8].copy_from_slice(&i.to_le_bytes());
+            if i==0{blk[13..19].copy_from_slice(b"prior!");}
+            old_hash.update(&blk);
+            if i==0{for j in 13..19{blk[j]=((j*7)%251) as u8;}}
+        }
+        let expected_old_b3=old_hash.finalize().to_hex().to_string();
+
+        let mut new_hash=blake3::Hasher::new();
+        for (j,b) in blk.iter_mut().enumerate(){*b=((j*13+5)%251) as u8;}
+        for i in 0..mib{
+            blk[..8].copy_from_slice(&(i^0x5a5a_5a5a_5a5a_5a5au64).to_le_bytes());
+            if i==0{blk[29..36].copy_from_slice(b"newovlp");}
+            new_hash.update(&blk);
+            if i==0{for j in 29..36{blk[j]=((j*13+5)%251) as u8;}}
+        }
+        let expected_new_b3=new_hash.finalize().to_hex().to_string();
+
+        // Verify state.db durable receipts & same-inode projection.
+        let db=cloudsync_workspace_state::open_existing(&state)?;
+        let (prior_native,prior_len,prior_b3):(String,u64,String)=db.query_row(
+            "SELECT native,len,b3 FROM local_ingress_intent WHERE retained_mount_source=1 AND mount_logical='payload.bin' AND mount_raw_same_inode=0",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!((prior_len,prior_b3.as_str()),(n,expected_old_b3.as_str()));
+        let (new_native,new_len,new_b3,final_native,final_codec,raw_flag,current_flag,n_phase):(String,u64,String,String,String,i64,i64,i64)=db.query_row(
+            "SELECT i.native,i.len,i.b3,i.mount_final_native,i.mount_final_codec,i.mount_raw_same_inode,i.mount_current,r.phase
+             FROM local_ingress_intent i JOIN native_replacement_intent r ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target
+             WHERE i.retained_mount_source=1 AND i.mount_logical='payload.bin' AND i.mount_raw_same_inode=1",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?)))?;
+        assert_eq!((new_len,new_b3.as_str(),final_codec.as_str(),raw_flag,current_flag,n_phase),(n,expected_new_b3.as_str(),"plain",1,1,8));
+        assert_eq!(new_native,final_native,"same-inode invariant violated");
+        assert_ne!(new_native,prior_native,"new inode must differ from old inode");
+        if let Some((mid_id,_))=observed_candidate.lock().unwrap().as_ref(){
+            assert_eq!(mid_id,&new_native,"final visible inode differs from mid-body candidate inode!");
+        }
+        // Verify visible new file on disk.
+        let vis=std::fs::File::open(root.join("files/payload.bin"))?;
+        let vis_id=cloudsync_store::remote_store::direct_local_file_id(&vis)?;
+        let vis_acl=cloudsync_base::managed_local_security::acl_fingerprint_handle(&vis)?;
+        assert_eq!(vis_id,new_native);assert_eq!(vis.metadata()?.len(),n);
+        assert_eq!(cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&vis)?,&mut std::io::sink(),n)?.digest,expected_new_b3);
+        drop(vis);
+        // Verify archived old file in .cloudsync-direct/retired-* has exact old inode & content.
+        let retired:Vec<_>=std::fs::read_dir(root.join(".cloudsync-direct"))?.filter_map(|e|e.ok())
+            .filter(|e|e.file_name().to_string_lossy().starts_with("retired-")).collect();
+        assert_eq!(retired.len(),1,"expected exactly one retired old generation");
+        let arch=std::fs::File::open(retired[0].path())?;
+        assert_eq!(cloudsync_store::remote_store::direct_local_file_id(&arch)?,prior_native);
+        assert_eq!(arch.metadata()?.len(),n);
+        assert_eq!(cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&arch)?,&mut std::io::sink(),n)?.digest,expected_old_b3);
+        drop(arch);
+        // Verify foreign files untouched and no lingering stage/quarantine.
+        assert_eq!(std::fs::read(&foreign_file)?,b"foreign-untouched");
+        assert_eq!(std::fs::read(&foreign_prefix)?,b"foreign-prefix-untouched");
+        assert_eq!(std::fs::read_dir(root.join("files"))?.count(),3);
+        // Verify census & no-long-lock RO opens.
+        assert!(max_stage_inodes.load(Ordering::Relaxed)<=1,"more than 1 concurrent payload stage inode detected!");
+        assert_eq!(ro_failures.load(Ordering::Relaxed),0,"concurrent RO/shared opens were blocked!");
+        assert!(ro_opens.load(Ordering::Relaxed)>0,"monitor did not observe RO opens on visible file");
+        eprintln!("owned Go VFS raw O_TRUNC acceptance: bytes={n} elapsed_ms={elapsed_ms} old_id={prior_native} new_id={new_native} acl={vis_acl} old_b3={expected_old_b3} new_b3={expected_new_b3} ro_opens={} ro_failures=0 max_open_us={} census_samples={} max_stage_inodes={} peak_stage_bytes={}",
+            ro_opens.load(Ordering::Relaxed),max_open_us.load(Ordering::Relaxed),
+            census_samples.load(Ordering::Relaxed),max_stage_inodes.load(Ordering::Relaxed),
+            peak_stage_bytes.load(Ordering::Relaxed));
         Ok(())
     }
 

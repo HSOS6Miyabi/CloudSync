@@ -19,6 +19,7 @@ pub struct DirectoryWitness{path:String,id:String,acl:String}
 #[serde(deny_unknown_fields)]
 pub struct FileWitness{
     id:String,full_id:String,legacy_key:String,acl:String,bytes:u64,b3:String,
+    #[serde(default,skip_serializing_if="Option::is_none")] generation:Option<String>,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 pub enum StageLocation{
@@ -226,9 +227,9 @@ impl FileWitness{
                 _=>error,
             }
         })?}else{held.open_reader()?};
-        let result=Self{id:security::locked_id(&f)?,full_id:security::full_file_identity_handle(&f)?,
+        let mut result=Self{id:security::locked_id(&f)?,full_id:security::full_file_identity_handle(&f)?,
             legacy_key:held.legacy_file_key().to_owned(),acl:security::acl_fingerprint_handle(&f)?,
-            bytes,b3:b3.to_owned()};
+            bytes,b3:b3.to_owned(),generation:None};
         result.verify_handle(&f,&result.acl)?;
         // Preserve the previous ordinary shared-file path unchanged. For
         // preflight, drop DELETE access before full B3 and verify ACL/ID
@@ -237,6 +238,8 @@ impl FileWitness{
         held.verify_no_body_content(ContentDigest::new(bytes,blake3::Hash::from_hex(b3)?))?;
         let f=match f{Some(f)=>f,None=>held.open_reader()?};
         result.verify_handle(&f,&result.acl)?;security::locked_path_matches(&f,p)?;
+        result.generation=cloudsync_transfer_io::source::ordinary_generation_handle(&f).ok();
+        held.verify_unchanged()?;
         Ok(result)
     }
     fn verify_handle(&self,f:&File,acl:&str)->Result<()>{
@@ -254,6 +257,22 @@ impl FileWitness{
         held.verify_no_body_content(ContentDigest::new(self.bytes,blake3::Hash::from_hex(&self.b3)?))?;
         self.verify_handle(&f,acl)?;security::locked_path_matches(&f,p)?;
         Ok((held,f))
+    }
+    // Reuse the already-verified share-all B3 when the exact NTFS kernel
+    // generation witness (USN + FileId + extent + timestamps + links=1) is
+    // unchanged; otherwise fall back to full share-all B3 verification.
+    fn acquire_verified_for_create(&self,p:&Path)->Result<(StableSource,File)>{
+        if let Some(expected_gen)=self.generation.as_deref(){
+            let held=StableSource::open(p).map_err(|e|replacement_file_open_error(e.into()))?;
+            let f=held.open_reader().map_err(|e|replacement_file_open_error(e.into()))?;
+            self.verify_handle(&f,&self.acl)?;security::locked_path_matches(&f,p)?;
+            ensure!(held.legacy_file_key()==self.legacy_key&&held.len()==self.bytes,"replacement source guard differs");
+            if cloudsync_transfer_io::source::ordinary_generation_handle(&f).ok().as_deref()==Some(expected_gen){
+                held.verify_unchanged().map_err(|e|replacement_file_open_error(e.into()))?;
+                return Ok((held,f))
+            }
+        }
+        self.acquire(p,&self.acl,false)
     }
     fn with_acl(&self,acl:&str)->Self{let mut out=self.clone();out.acl=acl.to_owned();out}
 }
@@ -382,6 +401,8 @@ pub struct NativeBoundCandidate{
     #[serde(default,skip_serializing_if="Option::is_none")] scan_key:Option<String>,
 }
 impl NativeBoundCandidate{
+    pub fn physical(&self)->&str{&self.physical}
+    pub fn private_acl(&self)->&str{&self.private_acl}
     pub fn scan_key(&self)->Option<&str>{self.scan_key.as_deref()}
     pub fn matches_bound_identity(&self,id:&str,acl:&str)->bool{
         self.physical==id&&self.private_acl==acl
@@ -495,7 +516,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         ensure!(&saved==self&&bound.is_none()&&phase==-2,"replacement name reservation absent or already bound");
         let paths=self.qualified_paths(owner)?;
         ensure!(!present(&paths.stage)?&&!present(&paths.quarantine)?&&!present(&paths.archive)?,"replacement own name occupied");
-        let (held,old)=self.old.acquire(&paths.target,&self.old.acl,false)?;
+        let (held,old)=self.old.acquire_verified_for_create(&paths.target)?;
         let file=security::create_private_final_replacement_stage_io(&old,&paths.target,&paths.stage,&self.old.full_id,&self.old.acl)?;
         held.verify_unchanged()?;
         self.qualified_paths(owner)?;
@@ -631,12 +652,23 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         journal.abandon_bound_unpublished(&self.op,&self.target,self,bound,&proof)
     }
     /// SDK consumed stream and independently verified physical readback.
-    /// Verify actual held full B3 again, then exact old generation in a short
-    /// exclusive final fence. No data writes or reproduction of payload.
+    /// Verify actual held full B3 again, then exact old generation under a
+    /// share-all StableSource + NTFS USN witness + brief write fence (never
+    /// share_mode(0) during whole-file hashing). No payload copy.
     pub fn seal_candidate(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
         candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
-        self.seal_candidate_content(journal,bound,candidate,digest,len,None,None,owner)
+        ensure!(hex(digest,64),"replacement sealed digest unqualified");
+        Ok(self.seal_candidate_content(journal,bound,candidate,Some(digest),len,None,None,owner)?.0)
+    }
+    /// Measure the held random-write candidate ONCE under its exclusive handle
+    /// (verifying exact extent, EOF, native ID/ACL, and owner proof) and seal
+    /// it into the durable replacement intent. Avoids redundant full-file
+    /// hashing for raw/no-op random writes. Never trusts a client digest.
+    pub fn seal_measured_candidate(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+        candidate:&cloudsync_transfer_io::file::Exclusive,len:u64,owner:&dyn Fn()->Result<()>)
+        ->Result<(NativeReplacementIntent,String)> where R:DeserializeOwned+PartialEq{
+        self.seal_candidate_content(journal,bound,candidate,None,len,None,None,owner)
     }
     /// Multi-request upload already carries a canonical chunk manifest.
     /// One held-stage pass proves *both* each chunk and the whole BLAKE3.
@@ -644,7 +676,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         candidate:&cloudsync_transfer_io::file::Exclusive,manifest:&model::Manifest,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
         ensure!(manifest.valid(),"invalid replacement manifest");
-        self.seal_candidate_content(journal,bound,candidate,&manifest.hash,manifest.size,Some(manifest),None,owner)
+        Ok(self.seal_candidate_content(journal,bound,candidate,Some(&manifest.hash),manifest.size,Some(manifest),None,owner)?.0)
     }
     /// Called only by a provider owner after exact stored bytes/version and
     /// logical decode completion have been confirmed. Its actual codec and
@@ -654,48 +686,75 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,
         stored_bytes:u64,codec:&str,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
+        ensure!(hex(digest,64),"replacement sealed digest unqualified");
         let projection=NativeDownloadProjection::from_verified_remote(&self.remote,stored_bytes,codec)?;
         ensure!(codec!="plain"||stored_bytes==len,"plain download stored/logical extent mismatch");
-        self.seal_candidate_content(journal,bound,candidate,digest,len,None,Some(projection),owner)
+        Ok(self.seal_candidate_content(journal,bound,candidate,Some(digest),len,None,Some(projection),owner)?.0)
     }
     fn seal_candidate_content(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
-        candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,manifest:Option<&model::Manifest>,
-        download_projection:Option<NativeDownloadProjection>,owner:&dyn Fn()->Result<()>)->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
+        candidate:&cloudsync_transfer_io::file::Exclusive,digest:Option<&str>,len:u64,manifest:Option<&model::Manifest>,
+        download_projection:Option<NativeDownloadProjection>,owner:&dyn Fn()->Result<()>)->Result<(NativeReplacementIntent,String)> where R:DeserializeOwned+PartialEq{
         let (saved,actual,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
-        ensure!(&saved==self&&actual.as_ref()==Some(bound)&&phase==-1&&hex(digest,64),"replacement binding or sealed digest unqualified");
+        ensure!(&saved==self&&actual.as_ref()==Some(bound)&&phase==-1,"replacement binding unqualified");
+        if let Some(d)=digest{ensure!(hex(d,64),"replacement sealed digest unqualified");}
         let paths=self.qualified_paths(owner)?;
         self.verify_private_candidate(bound,&paths.stage,candidate,owner)?;
         ensure!(candidate.metadata()?.len()==len,"replacement candidate extent differs");
-        if let Some(manifest)=manifest{
-            ensure!(manifest.size==len&&manifest.hash==digest,"replacement manifest proof differs");
+        let verified_digest=if let Some(manifest)=manifest{
+            let expected=digest.context("replacement manifest digest missing")?;
+            ensure!(manifest.size==len&&manifest.hash==expected,"replacement manifest proof differs");
             model::verify_valid_manifest_stream(candidate.reader(),manifest)?;
+            expected.to_owned()
         }else{
             let measured=crate::ordinary_file::copy_checked(&mut candidate.reader(),&mut std::io::sink(),len)?;
-            ensure!(measured.size==len&&measured.digest==digest,"replacement physical candidate bytes differ");
-        }
+            ensure!(measured.size==len,"replacement physical candidate extent differs");
+            if let Some(expected)=digest{ensure!(measured.digest==expected,"replacement physical candidate bytes differ");}
+            measured.digest
+        };
         ensure!(candidate.metadata()?.len()==len,"replacement physical candidate extent changed");
-        // No prolonged lock during remote fetch. Reacquire a short true
-        // original fence now and verify exact old content before ACL copy.
-        let old=security::open_move_io(&paths.target,false)?;
+        // Share-all verification of the old visible file: never hold a
+        // share_mode(0) lock across whole-file hashing. Require an actual
+        // NTFS kernel change witness (USN + FileId + extent + timestamps)
+        // and only acquire a brief write-denying fence (RO/shared readers
+        // still permitted) for the exact ACL copy and metadata seal.
+        let held_old=StableSource::open(&paths.target).map_err(|e|replacement_file_open_error(e.into()))?;
+        let old=security::open_history_move_file(&paths.target).map_err(replacement_file_open_error)?;
         self.old.verify_handle(&old,&self.old.acl)?;
-        let old_bytes=crate::ordinary_file::copy_checked(&mut old.reader(),&mut std::io::sink(),self.old.bytes)?;
-        ensure!(old_bytes.size==self.old.bytes&&old_bytes.digest==self.old.b3,"replacement old bytes changed during fetch");
+        security::locked_path_matches(&old,&paths.target)?;
+        ensure!(held_old.legacy_file_key()==self.old.legacy_key&&held_old.len()==self.old.bytes,"replacement old source guard differs");
+        let old_gen=cloudsync_transfer_io::source::ordinary_generation_handle(&old).map_err(|e|replacement_file_open_error(e.into()))?;
+        if self.old.generation.as_deref()!=Some(old_gen.as_str()){
+            held_old.verify_no_body_content(ContentDigest::new(self.old.bytes,blake3::Hash::from_hex(&self.old.b3)?))
+                .map_err(|e|replacement_file_open_error(e.into()))?;
+            ensure!(cloudsync_transfer_io::source::ordinary_generation_handle(&old).map_err(|e|replacement_file_open_error(e.into()))?==old_gen,
+                "replacement old generation changed during share-all verification");
+            held_old.verify_unchanged().map_err(|e|replacement_file_open_error(e.into()))?;
+        }else{
+            held_old.verify_unchanged().map_err(|e|replacement_file_open_error(e.into()))?;
+        }
+        let fence=held_old.acquire_replacement_write_fence().map_err(|e|replacement_file_open_error(e.into()))?;
+        ensure!(cloudsync_transfer_io::source::ordinary_generation_handle(&old).map_err(|e|replacement_file_open_error(e.into()))?==old_gen,
+            "replacement old generation changed before ACL seal fence");
+        self.old.verify_handle(&old,&self.old.acl)?;
         security::locked_path_matches(&old,&paths.target)?;
         let old_acl=security::history_acl_plan(&old)?;
         self.qualified_paths(owner)?;
         security::finalize_private_replacement_acl(&old,&paths.target,candidate,&paths.stage,
             &self.old.full_id,&self.old.acl,&bound.physical,&bound.private_acl)?;
         let new=FileWitness{id:security::locked_id(candidate)?,full_id:bound.physical.clone(),
-            legacy_key:model::file_key(&paths.stage,&candidate.metadata()?),acl:self.old.acl.clone(),bytes:len,b3:digest.into()};
+            legacy_key:model::file_key(&paths.stage,&candidate.metadata()?),acl:self.old.acl.clone(),bytes:len,b3:verified_digest.clone(),generation:None};
         new.verify_handle(candidate,&self.old.acl)?;
         self.old.verify_handle(&old,&self.old.acl)?;
+        ensure!(cloudsync_transfer_io::source::ordinary_generation_handle(&old).map_err(|e|replacement_file_open_error(e.into()))?==old_gen,
+            "replacement old generation changed during ACL copy");
+        drop(fence);drop(old);drop(held_old);
         let intent=NativeReplacementIntent{version:3,scope:self.scope.clone(),op:self.op.clone(),target:self.target.clone(),
             stage_location:StageLocation::TargetParent,root:self.root.clone(),work:self.work.clone(),parents:self.parents.clone(),control:self.control.clone(),
             stage_leaf:self.stage_leaf.clone(),quarantine_leaf:self.quarantine_leaf.clone(),history_leaf:self.history_leaf.clone(),
             old:self.old.clone(),new,old_acl,download_projection,client_projection:None};
         intent.paths(owner)?;
         journal.seal_candidate(&self.op,&self.target,self,bound,&intent)?;
-        Ok(intent)
+        Ok((intent,verified_digest))
     }
 }
 /// Recognition is not an exclusion instruction, deletion right or
@@ -756,6 +815,60 @@ pub fn recognize_target_parent_candidate(journal:&ReplacementJournal,w:&model::W
         return Ok(UnqualifiedRetain)
     }
     security::locked_path_matches(&file,path)?;source.verify_unchanged()?;
+    reservation.qualified_paths(owner)?;
+    Ok(OwnedActive)
+}
+/// Standalone owner provenance proof for target-parent replacement candidates
+/// and quarantines. Never hides a foreign file by name prefix alone; requires
+/// matching durable ReplacementJournal row, standalone control proof, exact
+/// full native ID, and exact ACL fingerprint.
+pub fn recognize_standalone_target_parent_candidate<R:DeserializeOwned+Serialize>(journal:&ReplacementJournal,root:&Path,path:&Path,
+    proof:&NativeStandaloneControlProof,owner:&dyn Fn()->Result<()>)->Result<NativeCandidateProvenance>{
+    use NativeCandidateProvenance::*;
+    owner()?;
+    let Some(leaf)=path.file_name().and_then(|s|s.to_str()) else{return Ok(NotTransactionName)};
+    let leaf_lower=leaf.to_ascii_lowercase();
+    let(stage,op)=if let Some(op)=leaf_lower.strip_prefix(".cloudsync-localapply-stage-").and_then(|s|s.strip_suffix(".tmp")){
+        (true,op)
+    }else if let Some(op)=leaf_lower.strip_prefix(".cloudsync-localapply-quarantine-").and_then(|s|s.strip_suffix(".tmp")){
+        (false,op)
+    }else{return Ok(NotTransactionName)};
+    if !hex(op,64){return Ok(NotTransactionName)}
+    let Some(target)=journal.lookup_active_target(op)? else{return Ok(UnqualifiedRetain)};
+    let (reservation,bound,phase)=match journal.inspect_candidate::<NativeReplacementReservation<R>,NativeBoundCandidate>(op,&target){
+        Ok(v)=>v,Err(_)=>return Ok(UnqualifiedRetain),
+    };
+    if reservation.require_standalone_control(proof).is_err(){return Ok(UnqualifiedRetain)}
+    let paths=match reservation.qualified_paths(owner){Ok(p)=>p,Err(_)=>return Ok(UnqualifiedRetain)};
+    let root_canon=root.canonicalize()?;
+    let control=root_canon.join(".cloudsync-direct");
+    if reservation.root.path!=utf8(&root_canon)?||reservation.work.path!=utf8(&control)?||
+        path!=if stage{paths.stage.as_path()}else{paths.quarantine.as_path()}{
+        return Ok(UnqualifiedRetain)
+    }
+    let Some(bound)=bound else{return Ok(UnqualifiedRetain)};
+    let (want_id,want_acl)=if stage{
+        if phase==-1{(bound.physical.as_str(),bound.private_acl.as_str())}
+        else if (0..=3).contains(&phase){(bound.physical.as_str(),reservation.old.acl.as_str())}
+        else{return Ok(UnqualifiedRetain)}
+    }else if (1..=5).contains(&phase){
+        (reservation.old.full_id.as_str(),reservation.old.acl.as_str())
+    }else{return Ok(UnqualifiedRetain)};
+    // Use attribute + security-descriptor-only access (FILE_READ_ATTRIBUTES | READ_CONTROL)
+    // so provenance verification succeeds even while our own writer holds the
+    // exclusive data handle on the active candidate, without ever reading data.
+    let file=match OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|0x00020000)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path){
+        Ok(f)=>f,Err(_)=>return Ok(UnqualifiedRetain),
+    };
+    if security::full_file_identity_handle(&file).ok().as_deref()!=Some(want_id)
+        ||security::acl_fingerprint_handle(&file).ok().as_deref()!=Some(want_acl){
+        return Ok(UnqualifiedRetain)
+    }
+    if security::locked_path_matches(&file,path).is_err(){
+        return Ok(UnqualifiedRetain)
+    }
     reservation.qualified_paths(owner)?;
     Ok(OwnedActive)
 }
@@ -990,7 +1103,7 @@ impl NativeReplacementIntent{
                 &&security::acl_fingerprint_handle(&f)?==expected_stage_acl&&held.len()==new.size,
                 "replacement native Client download identity differs");
             let witness=FileWitness{id:security::locked_id(&f)?,full_id:expected_stage_full_id.into(),
-                legacy_key:held.legacy_file_key().to_owned(),acl:expected_stage_acl.into(),bytes:new.size,b3:new.hash.clone()};
+                legacy_key:held.legacy_file_key().to_owned(),acl:expected_stage_acl.into(),bytes:new.size,b3:new.hash.clone(),generation:None};
             witness.verify_handle(&f,&witness.acl)?;security::locked_path_matches(&f,&stage)?;
             held.verify_no_body_content(ContentDigest::new(new.size,blake3::Hash::from_hex(&new.hash)?))?;
             witness.verify_handle(&f,&witness.acl)?;security::locked_path_matches(&f,&stage)?;
@@ -1603,6 +1716,122 @@ mod scan_provenance_tests{
         assert_eq!(recognize_target_parent_candidate(&journal,&w,&expected,&owner)?,NativeCandidateProvenance::UnqualifiedRetain);
         assert_eq!(fs::read(&expected)?,b"unbound candidate must remain");
         assert_eq!(recognize_target_parent_candidate(&journal,&w,&w.root.join("ordinary.txt"),&owner)?,NativeCandidateProvenance::NotTransactionName);
+        Ok(())
+    }
+
+    #[test]
+    fn native_seal_no_long_exclusive_lock_allows_concurrent_ro_shared_opens_and_rejects_writer()->Result<()>{
+        use std::io::{Read,Write};
+        use std::sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}};
+        use std::time::Instant;
+        let t=tempfile::tempdir()?;let root=t.path().join("workspace");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let w=model::Workspace::open(&root,&state)?;
+        let target=w.root.join("big.bin");
+        let mib=32u64;let size=mib*1024*1024;
+        {
+            let mut f=File::create(&target)?;let blk=vec![0x3au8;1024*1024];
+            for _ in 0..mib{f.write_all(&blk)?;}
+            f.sync_all()?;
+        }
+        let old=w.inspect("big.bin",None,true)?;
+        let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);
+        let conn=crate::owned_workspace_state::open_owned_workspace_state(&w,true)?.context("fixture state")?;
+        let mut journal=ReplacementJournal::open(conn,&scope)?;
+        let owner=||w.verify();
+        let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,"big.bin",&history,
+            &old,serde_json::json!({"rev":1}),&owner)?;
+        reservation.reserve_name(&mut journal)?;
+        let (candidate,bound,_stage)=reservation.create_candidate(&mut journal,&owner)?;
+        let blk=vec![0x9cu8;1024*1024];
+        for i in 0..mib{candidate.writer_at(i*1024*1024).write_all(&blk)?;}
+        candidate.sync_all()?;
+        // Hold a concurrent external RO/shared reader thread hammering the old visible file across seal_measured_candidate!
+        let stop=Arc::new(AtomicBool::new(false));
+        let opens=Arc::new(AtomicU64::new(0));
+        let failures=Arc::new(AtomicU64::new(0));
+        let max_open_us=Arc::new(AtomicU64::new(0));
+        let (stop_c,opens_c,fail_c,max_c,target_c)=(stop.clone(),opens.clone(),failures.clone(),max_open_us.clone(),target.clone());
+        let reader_thread=std::thread::spawn(move||{
+            let mut buf=[0u8;4096];
+            while !stop_c.load(Ordering::Relaxed){
+                let t0=Instant::now();
+                match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&target_c){
+                    Ok(mut f)=>{
+                        let _=f.read(&mut buf);
+                        opens_c.fetch_add(1,Ordering::Relaxed);
+                        let us=t0.elapsed().as_micros() as u64;
+                        max_c.fetch_max(us,Ordering::Relaxed);
+                    }
+                    Err(_)=>{fail_c.fetch_add(1,Ordering::Relaxed);}
+                }
+            }
+        });
+        // Wait until reader thread has started opening the file.
+        while opens.load(Ordering::Relaxed)<5{std::thread::yield_now();}
+        // Active writer handle must cause Busy/HOLD during seal (write fence denies concurrent writers).
+        let writer_handle=OpenOptions::new().write(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(&target)?;
+        let busy_err=reservation.seal_measured_candidate(&mut journal,&bound,&candidate,size,&owner).unwrap_err();
+        assert!(cloudsync_transfer_io::source::is_deferred(busy_err.as_ref()),"active writer must defer seal: {busy_err:#}");
+        drop(writer_handle);
+        // Now with only RO/shared reader thread active, seal_measured_candidate MUST succeed without blocking RO opens!
+        let seal_start=Instant::now();
+        let (intent,measured_b3)=reservation.seal_measured_candidate(&mut journal,&bound,&candidate,size,&owner)?;
+        let seal_ms=seal_start.elapsed().as_millis();
+        stop.store(true,Ordering::Relaxed);
+        reader_thread.join().unwrap();
+        assert_eq!(failures.load(Ordering::Relaxed),0,"RO/shared opens were blocked during seal!");
+        assert!(opens.load(Ordering::Relaxed)>=5,"reader thread did not observe concurrent opens");
+        let mut expected=blake3::Hasher::new();
+        for _ in 0..mib{expected.update(&blk);}
+        assert_eq!(measured_b3,expected.finalize().to_hex().as_str());
+        drop(candidate);
+        let _receipt=intent.recover(&mut journal,&owner,&mut |_|Ok(()))?;
+        eprintln!("no_long_lock seal evidence: size={size} seal_ms={seal_ms} concurrent_ro_opens={} ro_failures=0 max_open_us={}",
+            opens.load(Ordering::Relaxed),max_open_us.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_target_parent_candidate_provenance_hides_only_owned_never_foreign()->Result<()>{
+        use std::io::Write;
+        let t=tempfile::tempdir()?;let base=t.path().canonicalize()?;
+        let root=base.join("owned-store");security::create_private(&root)?;
+        let control=root.join(".cloudsync-direct");security::create_private(&control)?;
+        let state=base.join("state");security::create_private(&state)?;
+        let marker_path=control.join("owner.json");
+        let bytes=serde_json::to_vec(&serde_json::json!({"version":2,"role":"standalone-local-processor","binding":"f".repeat(64)}))?;
+        let marker=security::create_private_final_stage_io(&marker_path)?;
+        marker.writer().write_all(&bytes)?;marker.sync_all()?;drop(marker);
+        let held_marker=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&marker_path)?;
+        let marker_b3=blake3::hash(&bytes).to_hex().to_string();
+        let proof=NativeStandaloneControlProof::from_held_marker(&root,&held_marker,&marker_b3)?;
+        let owner=||->Result<()>{
+            security::locked_path_matches(&held_marker,&marker_path)?;
+            ensure!(security::full_file_identity_handle(&held_marker)?==proof.marker_full,"marker changed");Ok(())
+        };
+        let target=root.join("file.bin");fs::write(&target,b"old")?;
+        let original=StableSource::open(&target)?;
+        let old=model::Entry{kind:"file".into(),size:3,hash:blake3::hash(b"old").to_hex().to_string(),file_key:original.legacy_file_key().to_owned(),..Default::default()};
+        drop(original);
+        let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);
+        let mut journal=ReplacementJournal::open(cloudsync_workspace_state::open(&state)?,&scope)?;
+        let reservation=NativeReplacementReservation::capture_standalone(&root,&scope,&op,"file.bin",&history,&old,serde_json::json!({"v":1}),&proof,&owner)?;
+        reservation.reserve_name(&mut journal)?;
+        let (candidate,bound,stage)=reservation.create_candidate(&mut journal,&owner)?;
+        assert_eq!(recognize_standalone_target_parent_candidate::<serde_json::Value>(&journal,&root,&stage,&proof,&owner)?,NativeCandidateProvenance::OwnedActive);
+        // Foreign file with exact same prefix pattern must NEVER be reported OwnedActive.
+        let foreign_stage=root.join(format!(".cloudsync-localapply-stage-{}.tmp","e".repeat(64)));
+        let foreign_quarantine=root.join(format!(".cloudsync-localapply-quarantine-{}.tmp","d".repeat(64)));
+        fs::write(&foreign_stage,b"foreign stage")?;fs::write(&foreign_quarantine,b"foreign quarantine")?;
+        assert_eq!(recognize_standalone_target_parent_candidate::<serde_json::Value>(&journal,&root,&foreign_stage,&proof,&owner)?,NativeCandidateProvenance::UnqualifiedRetain);
+        assert_eq!(recognize_standalone_target_parent_candidate::<serde_json::Value>(&journal,&root,&foreign_quarantine,&proof,&owner)?,NativeCandidateProvenance::UnqualifiedRetain);
+        assert_eq!(fs::read(&foreign_stage)?,b"foreign stage");assert_eq!(fs::read(&foreign_quarantine)?,b"foreign quarantine");
+        // After seal (phase 0), ACL changed to old ACL -> still OwnedActive!
+        candidate.writer().write_all(b"new")?;candidate.sync_all()?;
+        let _intent=reservation.seal_measured_candidate(&mut journal,&bound,&candidate,3,&owner)?;
+        assert_eq!(recognize_standalone_target_parent_candidate::<serde_json::Value>(&journal,&root,&stage,&proof,&owner)?,NativeCandidateProvenance::OwnedActive);
+        drop(candidate);
         Ok(())
     }
 }

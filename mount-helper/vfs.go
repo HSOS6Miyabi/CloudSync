@@ -831,7 +831,7 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 	}
 }
 
-func (v *VFS) acquireWrite(rel string, e Entry, materialize bool, existing bool) (*writeSession, error) {
+func (v *VFS) acquireWrite(rel string, e Entry, materialize bool, existing bool, truncate bool, appendMode bool) (*writeSession, error) {
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	if s, err := v.retainWriteSessionLocked(rel); s != nil || err != nil {
@@ -843,10 +843,14 @@ func (v *VFS) acquireWrite(rel string, e Entry, materialize bool, existing bool)
 		return s, err
 	}
 	if v.ownedBridge != nil {
+		mode := "fresh"
 		if existing {
-			return nil, fmt.Errorf("%w: owned mounted replacement not qualified", os.ErrPermission)
+			if !v.ownedBridge.ownedExistingRawTruncate || !truncate || appendMode || e.IsDir {
+				return nil, fmt.Errorf("%w: owned mounted replacement not qualified", os.ErrPermission)
+			}
+			mode = "truncate_existing_raw"
 		}
-		h, err := v.ownedBridge.ownedBegin(v.ctx, rel, "")
+		h, err := v.ownedBridge.ownedBeginMode(v.ctx, rel, "", mode)
 		if err != nil {
 			return nil, mapBackendError(err)
 		}
@@ -1129,7 +1133,8 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	}
 	if writeIntent {
 		truncate := flag&os.O_TRUNC != 0
-		s, aerr := v.acquireWrite(actual, e, exists && !truncate, exists)
+		appendMode := flag&os.O_APPEND != 0
+		s, aerr := v.acquireWrite(actual, e, exists && !truncate, exists, truncate, appendMode)
 		if aerr != nil {
 			return nil, aerr
 		}

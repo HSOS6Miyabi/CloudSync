@@ -38,6 +38,9 @@ type ownedWriteHandle struct {
 }
 
 func (b *bridgeBackend) ownedBegin(ctx context.Context, rel string, resumeID string) (*ownedWriteHandle, error) {
+	return b.ownedBeginMode(ctx, rel, resumeID, "")
+}
+func (b *bridgeBackend) ownedBeginMode(ctx context.Context, rel string, resumeID string, mode string) (*ownedWriteHandle, error) {
 	if b.ownedPart <= 0 {
 		return nil, os.ErrPermission
 	}
@@ -46,6 +49,8 @@ func (b *bridgeBackend) ownedBegin(ctx context.Context, rel string, resumeID str
 	if resumeID != "" {
 		op = "owned-write/resume"
 		req["session"] = resumeID
+	} else if mode != "" {
+		req["mode"] = mode
 	}
 	var out ownedSessionReply
 	if err := b.post(ctx, op, req, &out); err != nil {

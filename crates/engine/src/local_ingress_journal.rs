@@ -23,8 +23,29 @@ pub(crate) struct ResumedMountSource{
 pub enum MountedSourceStatus{
  Writable,
  SealedRetry{logical_len:u64},
+ ProjectionPending{logical_len:u64},
  Committed{logical_len:u64},
  Hold,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum MountedSessionMode{
+ Fresh,
+ TruncateExistingRaw,
+}
+pub(crate) struct MountedRawReplacementRecord{
+ pub(crate) op:String,
+ pub(crate) target:String,
+ pub(crate) logical:String,
+ pub(crate) recipe:String,
+ pub(crate) replacement_op:String,
+ pub(crate) replacement_b3:String,
+ pub(crate) prior_op:String,
+ pub(crate) prior_native:String,
+ pub(crate) candidate_native:String,
+ pub(crate) candidate_acl:String,
+ pub(crate) phase:i64,
+ pub(crate) len:Option<u64>,
+ pub(crate) b3:Option<String>,
 }
 /// Only actual persisted v1/v2 recipes can select their digest algorithm.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -45,7 +66,11 @@ pub(crate) struct MountedPublishedBasis{
  wire_len:u64,wire_b3:String,wire_native:String,recipe:String,
 }
 impl MountedPublishedBasis{
+ pub(crate) fn op(&self)->&str{&self.op}
+ pub(crate) fn recipe(&self)->&str{&self.recipe}
  pub(crate) fn wire_native(&self)->&str{&self.wire_native}
+ pub(crate) fn wire_len(&self)->u64{self.wire_len}
+ pub(crate) fn wire_b3(&self)->&str{&self.wire_b3}
  pub(crate) fn logical_len(&self)->u64{self.logical_len}
  pub(crate) fn logical_b3(&self)->&str{&self.logical_b3}
  /// Actual current native stored identity, not a pathname or logical digest
@@ -61,7 +86,7 @@ impl MountedPublishedBasis{
   source.verify_unchanged()?;Ok(entry)
  }
 }
-struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool,replacement:Option<String>}
+struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool,replacement:Option<String>,raw_same_inode:bool}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn same_native(f:&File,id:&str)->Result<bool>{Ok(cloudsync_store::remote_store::direct_local_file_id(f)?==id)}
 impl RawJournal{
@@ -142,6 +167,13 @@ impl RawJournal{
     ALTER TABLE local_ingress_intent ADD COLUMN mount_quarantine_guard TEXT;
     CREATE INDEX local_ingress_mount_prepared_stage ON local_ingress_intent(scope,mount_prepared_guard) WHERE mount_prepared_guard IS NOT NULL;
     CREATE INDEX local_ingress_mount_quarantine ON local_ingress_intent(scope,mount_quarantine_guard) WHERE mount_quarantine_guard IS NOT NULL;")?;Ok(())
+  })?;
+  // Direct raw O_TRUNC same-inode replacement writes directly into the
+  // target-parent NativeBoundCandidate. Separate from transformed replacement
+  // (where mount_final_native != native) and never auto-cleaned by RawJournal.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_mount_raw_replace",1,|tx|{
+   tx.execute_batch("ALTER TABLE local_ingress_intent ADD COLUMN mount_raw_same_inode INTEGER NOT NULL DEFAULT 0 CHECK(mount_raw_same_inode IN(0,1));
+    ALTER TABLE local_ingress_intent ADD COLUMN mount_candidate_acl TEXT;")?;Ok(())
   })?;
   let journal=Arc::new(Self{conn:Mutex::new(conn),scope:scope.into(),root,root_id});
   journal.recover()?;Ok(journal)
@@ -362,7 +394,9 @@ impl RawJournal{
   if let Some(op)=current{
    let basis=c.query_row("SELECT i.mount_recipe,i.len,i.b3,i.mount_final_len,i.mount_final_b3,i.mount_final_native
      FROM local_ingress_intent i JOIN native_replacement_intent r ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target
-     WHERE i.op=?1 AND i.scope=?2 AND i.root_id=?3 AND i.target=?4 AND i.mount_logical=?5 AND i.mount_current=1 AND i.phase IN(2,5,6)
+     WHERE i.op=?1 AND i.scope=?2 AND i.root_id=?3 AND i.target=?4 AND i.mount_logical=?5 AND i.mount_current=1
+      AND ((i.mount_raw_same_inode=0 AND i.phase IN(2,5,6))
+        OR (i.mount_raw_same_inode=1 AND i.phase=4 AND i.mount_final_native=i.native AND i.mount_final_codec='plain' AND i.mount_final_len=i.len AND i.mount_final_b3=i.b3))
       AND r.phase=8 AND r.reserved_b3=i.mount_replacement_b3 AND r.receipt_b3=i.mount_result_receipt AND r.projection=i.mount_projection",
      params![op,self.scope,self.root_id,target,logical],|row|Ok(MountedPublishedBasis{op:op.clone(),target:target.to_owned(),logical:logical.to_owned(),recipe:row.get(0)?,
       logical_len:row.get(1)?,logical_b3:row.get(2)?,wire_len:row.get(3)?,wire_b3:row.get(4)?,wire_native:row.get(5)?}))
@@ -400,7 +434,7 @@ impl RawJournal{
    params![self.scope,actual.op(),actual.target(),actual.receipt_b3()],|r|r.get(0))?;
   ensure!(receipt_ok,"mounted replacement native terminal receipt unavailable");
   let source:(String,String,Option<String>,Option<String>)=tx.query_row("SELECT mount_logical,mount_recipe,mount_projection,mount_prior_op FROM local_ingress_intent WHERE scope=?1 AND op=?2 AND native=?3 AND len=?4 AND b3=?5
-   AND root_id=?6 AND target=?7 AND mount_replacement_op=?8 AND mount_prior_native=?9 AND phase IN(2,5,6) AND retained_mount_source=1
+   AND root_id=?6 AND target=?7 AND mount_replacement_op=?8 AND mount_prior_native=?9 AND phase IN(2,5,6) AND retained_mount_source=1 AND mount_raw_same_inode=0
    AND mount_prepared_native=?10 AND mount_prepared_len=?11 AND mount_prepared_b3=?12 AND mount_prepared_codec=?13
    AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=local_ingress_intent.mount_replacement_op AND r.target=local_ingress_intent.target AND r.reserved_b3=local_ingress_intent.mount_replacement_b3)",
    params![self.scope,source_op,native,len,b3,self.root_id,actual.target(),actual.op(),actual.prior_native(),actual.wire_native(),actual.wire_len(),actual.wire_b3(),codec],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("mounted replacement retained logical source differs")?;
@@ -418,6 +452,130 @@ impl RawJournal{
   ensure!(tx.execute("UPDATE local_ingress_intent SET mount_current=1,mount_prior_op=?3,mount_final_native=?4,mount_final_len=?5,mount_final_b3=?6,mount_final_codec=?7,mount_result_receipt=?8,mount_projection=?9
    WHERE scope=?1 AND op=?2 AND phase=2 AND mount_projection IS NULL",params![self.scope,source_op,prior.op,actual.wire_native(),actual.wire_len(),actual.wire_b3(),codec,actual.receipt_b3(),digest])?==1,"mounted new current projection CAS failed");
   tx.commit()?;Ok(digest)
+ }
+ /// Register an opaque session bound directly to a target-parent
+ /// NativeBoundCandidate for raw O_TRUNC replacement. No separate logical
+ /// ingress file is created. Prior basis and CandidateBound native row are
+ /// verified in the same Immediate SQLite transaction.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn register_mounted_raw_replacement(&self,root:&Path,session_op:&str,logical:&str,recipe:&str,
+  prior:&MountedPublishedBasis,admission:&cloudsync_base::native_replacement::NativeReplacementSourceAdmission,
+  stage:&Path,quarantine:&Path,candidate:&File,parents:&[File],parent_id:&str,candidate_native:&str,candidate_acl:&str)->Result<()>{
+  self.verify_root(root)?;
+  ensure!(!logical.is_empty()&&cloudsync_base::model::valid_hash(recipe)&&admission.scope()==self.scope&&admission.target()==prior.target
+   &&admission.old_native()==prior.wire_native&&candidate_native!=prior.wire_native,"mounted raw replacement registration invalid");
+  let stage_rel=self.exact_relative_locator(stage)?;
+  let quarantine_rel=self.exact_relative_locator(quarantine)?;
+  let target_path=cloudsync_store::remote_store::local_path(&self.root,&prior.target)?;
+  ensure!(stage!=quarantine&&stage.parent()==target_path.parent()&&quarantine.parent()==target_path.parent()&&stage!=target_path&&quarantine!=target_path,"mounted raw replacement locators differ");
+  let receipt=self.capture_created(&stage_rel,stage,candidate,parents)?;
+  ensure!(receipt.native==candidate_native&&receipt.acl==candidate_acl,"mounted raw replacement candidate identity/ACL differs");
+  let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let bound_ok:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_replacement_intent WHERE scope=?1 AND target=?2 COLLATE BINARY AND op=?3 AND phase=-1 AND reserved_b3=?4 AND bound IS NOT NULL AND receipt IS NULL)",
+   params![self.scope,prior.target,admission.op(),admission.reservation_b3()],|r|r.get(0))?;
+  ensure!(bound_ok,"mounted raw replacement native candidate not durably bound");
+  ensure!(self.current_mounted_basis(&tx,&prior.target,logical)?==*prior,"mounted raw replacement prior basis changed");
+  let guard=prior.target.to_lowercase();
+  ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE scope=?1 AND target_guard=?2 AND phase NOT IN(4,5))",params![self.scope,guard],|r|r.get::<_,bool>(0))?,"mounted raw replacement target already pending");
+  tx.execute("INSERT INTO local_ingress_intent(op,scope,root_id,parent_id,target,target_guard,stage,stage_guard,native,len,b3,phase,retained_mount_source,mount_logical,mount_recipe,mount_recipe_version,mount_replacement_op,mount_replacement_b3,mount_prior_op,mount_prior_native,mount_prepared_native,mount_prepared_stage,mount_prepared_guard,mount_quarantine_stage,mount_quarantine_guard,mount_raw_same_inode,mount_candidate_acl)
+   VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,NULL,1,1,?10,?11,2,?12,?13,?14,?15,?9,?7,?8,?16,?17,1,?18)",
+   params![session_op,self.scope,self.root_id,parent_id,prior.target,guard,stage_rel,stage_rel.to_lowercase(),candidate_native,logical,recipe,admission.op(),admission.reservation_b3(),prior.op,prior.wire_native,quarantine_rel,quarantine_rel.to_lowercase(),candidate_acl])?;
+  tx.execute("INSERT INTO local_ingress_owned_receipt VALUES(?1,?2,?3,?4,?5,?6)",
+   params![session_op,self.scope,receipt.native,receipt.root_full,receipt.parent_full,receipt.acl])?;
+  tx.commit()?;Ok(())
+ }
+ pub(crate) fn seal_mounted_raw_replacement(&self,session_op:&str,candidate_native:&str,replacement_op:&str,replacement_b3:&str,len:u64,b3:&str)->Result<()>{
+  ensure!(cloudsync_base::model::valid_hash(b3),"mounted raw replacement seal digest invalid");
+  self.cas("UPDATE local_ingress_intent SET phase=2,len=?5,b3=?6,mount_prepared_codec='plain',mount_prepared_len=?5,mount_prepared_b3=?6
+   WHERE scope=?1 AND op=?2 AND native=?3 AND phase=1 AND retained_mount_source=1 AND mount_raw_same_inode=1
+    AND mount_replacement_op=?4 AND mount_replacement_b3=?7 AND mount_prepared_native=?3
+    AND mount_prepared_codec IS NULL AND mount_projection IS NULL
+    AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=?4 AND r.target=local_ingress_intent.target AND r.phase=0 AND r.reserved_b3=?7 AND r.bound IS NOT NULL)",
+   params![self.scope,session_op,candidate_native,replacement_op,len,b3,replacement_b3])
+ }
+ /// Independent, auditable raw same-inode projection. Explicitly requires
+ /// actual.wire_native() == candidate_native, != prior.wire_native, plain
+ /// codec, and identical logical/stored extent and BLAKE3. Idempotent if
+ /// already projected with the exact same digest.
+ pub(crate) fn project_mounted_raw_replacement(&self,session_op:&str,candidate_native:&str,len:u64,b3:&str,
+  prior:&MountedPublishedBasis,actual:&cloudsync_base::native_replacement::NativeStandaloneWireReceipt)->Result<String>{
+  ensure!(actual.scope()==self.scope&&actual.target()==prior.target&&actual.prior_native()==prior.wire_native
+   &&actual.prior_wire_len()==prior.wire_len&&actual.prior_wire_b3()==prior.wire_b3
+   &&actual.wire_native()==candidate_native&&actual.wire_native()!=prior.wire_native
+   &&actual.wire_len()==len&&actual.wire_b3()==b3&&cloudsync_base::model::valid_hash(b3),
+   "mounted raw same-inode replacement receipt differs");
+  let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let receipt_ok:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_replacement_intent WHERE scope=?1 AND op=?2 AND target=?3 AND phase IN(7,8) AND receipt_b3=?4)",
+   params![self.scope,actual.op(),actual.target(),actual.receipt_b3()],|r|r.get(0))?;
+  ensure!(receipt_ok,"mounted raw replacement native terminal receipt unavailable");
+  let source:(String,String,Option<String>,Option<String>)=tx.query_row(
+   "SELECT mount_logical,mount_recipe,mount_projection,mount_prior_op FROM local_ingress_intent
+    WHERE scope=?1 AND op=?2 AND native=?3 AND len=?4 AND b3=?5 AND root_id=?6 AND target=?7
+      AND mount_replacement_op=?8 AND mount_prior_native=?9 AND phase IN(2,4) AND retained_mount_source=1 AND mount_raw_same_inode=1
+      AND mount_prepared_native=?3 AND mount_prepared_len=?4 AND mount_prepared_b3=?5 AND mount_prepared_codec='plain'
+      AND EXISTS(SELECT 1 FROM native_replacement_intent r WHERE r.scope=local_ingress_intent.scope AND r.op=local_ingress_intent.mount_replacement_op AND r.target=local_ingress_intent.target AND r.reserved_b3=local_ingress_intent.mount_replacement_b3)",
+   params![self.scope,session_op,candidate_native,len,b3,self.root_id,actual.target(),actual.op(),actual.prior_native()],
+   |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).context("mounted raw replacement binding differs")?;
+  ensure!(source.0==prior.logical&&source.3.as_deref()==Some(prior.op.as_str())&&cloudsync_base::model::valid_hash(&source.1),"mounted raw replacement logical/prior binding differs");
+  let digest=blake3::hash(&serde_json::to_vec(&("mounted-native-raw-replacement-projection-v1",&self.scope,session_op,&prior.op,&source.0,&source.1,candidate_native,len,b3,actual.op(),actual.receipt_b3(),"plain"))?).to_hex().to_string();
+  if let Some(existing)=source.2{
+   ensure!(existing==digest,"mounted raw replacement projection retry differs");
+   let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM local_ingress_intent WHERE scope=?1 AND op=?2 AND phase=4 AND mount_current=1 AND mount_raw_same_inode=1 AND mount_final_native=?3 AND mount_final_len=?4 AND mount_final_b3=?5 AND mount_final_codec='plain' AND mount_result_receipt=?6)",
+    params![self.scope,session_op,candidate_native,len,b3,actual.receipt_b3()],|r|r.get(0))?;
+   ensure!(matches,"mounted existing raw projection receipt differs");
+   tx.commit()?;return Ok(digest)
+  }
+  ensure!(self.current_mounted_basis(&tx,&prior.target,&prior.logical)?==*prior,"mounted raw replacement prior projection changed");
+  ensure!(tx.execute("UPDATE local_ingress_intent SET mount_current=0 WHERE scope=?1 AND op=?2 AND target=?3 AND retained_mount_source=1",params![self.scope,prior.op,prior.target])?==1,"mounted old current projection absent");
+  ensure!(tx.execute("UPDATE local_ingress_intent SET phase=4,mount_current=1,mount_final_native=?3,mount_final_len=?4,mount_final_b3=?5,mount_final_codec='plain',mount_result_receipt=?6,mount_projection=?7
+   WHERE scope=?1 AND op=?2 AND phase=2 AND mount_raw_same_inode=1 AND mount_projection IS NULL",
+   params![self.scope,session_op,candidate_native,len,b3,actual.receipt_b3(),digest])?==1,"mounted raw replacement projection CAS failed");
+  tx.commit()?;Ok(digest)
+ }
+ pub(crate) fn load_mounted_raw_replacement(&self,target:&str,logical:&str,session_op:&str)->Result<MountedRawReplacementRecord>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  c.query_row("SELECT i.op,i.target,i.mount_logical,i.mount_recipe,i.mount_replacement_op,i.mount_replacement_b3,i.mount_prior_op,i.mount_prior_native,i.native,i.mount_candidate_acl,i.phase,i.len,i.b3
+   FROM local_ingress_intent i JOIN local_ingress_owned_receipt o ON o.op=i.op AND o.scope=i.scope AND o.native=i.native
+   WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.mount_logical=?4 AND i.op=?5 AND i.retained_mount_source=1 AND i.mount_raw_same_inode=1",
+   params![self.scope,self.root_id,target,logical,session_op],
+   |r|Ok(MountedRawReplacementRecord{
+    op:r.get(0)?,target:r.get(1)?,logical:r.get(2)?,recipe:r.get(3)?,
+    replacement_op:r.get(4)?,replacement_b3:r.get(5)?,prior_op:r.get(6)?,prior_native:r.get(7)?,
+    candidate_native:r.get(8)?,candidate_acl:r.get(9)?,phase:r.get(10)?,len:r.get(11)?,b3:r.get(12)?,
+   })).optional()?.context("mounted raw replacement binding absent; retain")
+ }
+ pub fn mounted_session_mode(&self,target:&str,op:&str)->Result<MountedSessionMode>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  let raw_same_inode:bool=c.query_row("SELECT mount_raw_same_inode FROM local_ingress_intent WHERE scope=?1 AND root_id=?2 AND target=?3 AND op=?4 AND retained_mount_source=1",
+   params![self.scope,self.root_id,target,op],|r|r.get(0)).optional()?.context("mounted session absent")?;
+  Ok(if raw_same_inode{MountedSessionMode::TruncateExistingRaw}else{MountedSessionMode::Fresh})
+ }
+ pub fn mounted_raw_replacement_status(&self,target:&str,op:&str)->Result<MountedSourceStatus>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  type RawStatusRow=(i64,Option<u64>,Option<String>,Option<String>,bool,Option<String>,Option<String>,Option<i64>,Option<String>,Option<String>);
+  let row:RawStatusRow=c.query_row(
+   "SELECT i.phase,i.len,i.b3,i.native,i.mount_current,i.mount_result_receipt,i.mount_projection,r.phase,r.receipt_b3,r.projection
+    FROM local_ingress_intent i LEFT JOIN native_replacement_intent r
+      ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target AND r.reserved_b3=i.mount_replacement_b3
+    WHERE i.scope=?1 AND i.root_id=?2 AND i.target=?3 AND i.op=?4 AND i.retained_mount_source=1 AND i.mount_raw_same_inode=1",
+   params![self.scope,self.root_id,target,op],
+   |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)))
+   .optional()?.context("mounted raw replacement absent from selected scope and exact target")?;
+  let (phase,len,b3,native,current,res_receipt,res_proj,n_phase,n_receipt,n_proj)=row;
+  if native.as_ref().is_none_or(|id|id.is_empty()){return Ok(MountedSourceStatus::Hold)}
+  if phase==CREATED&&n_phase==Some(-1)&&len.is_none()&&b3.is_none(){return Ok(MountedSourceStatus::Writable)}
+  let Some(logical_len)=len else{return Ok(MountedSourceStatus::Hold)};
+  if b3.as_ref().is_none_or(|b|!cloudsync_base::model::valid_hash(b)){return Ok(MountedSourceStatus::Hold)}
+  if phase==SEALED&&n_phase==Some(0){return Ok(MountedSourceStatus::SealedRetry{logical_len})}
+  if matches!(phase,SEALED|COMMITTED)&&n_phase==Some(7)&&n_receipt.is_some(){
+   return Ok(MountedSourceStatus::ProjectionPending{logical_len})
+  }
+  if phase==COMMITTED&&n_phase==Some(8)&&current&&n_receipt.is_some()&&n_receipt==res_receipt&&n_proj.is_some()&&n_proj==res_proj{
+   return Ok(MountedSourceStatus::Committed{logical_len})
+  }
+  Ok(MountedSourceStatus::Hold)
  }
  fn replacement_source_projected(&self,op:&str,native:&str)->Result<bool>{
   let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
@@ -474,7 +632,15 @@ impl RawJournal{
  pub fn mounted_pending_names(&self,limit:usize)->Result<Vec<(String,String,Option<String>)>>{
   ensure!((1..=256).contains(&limit),"mounted pending limit invalid");
   let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
-  let mut q=c.prepare("SELECT op,target,mount_logical FROM local_ingress_intent WHERE scope=?1 AND retained_mount_source=1 AND phase NOT IN(4,5) LIMIT ?2")?;
+  let has_replacement:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_replacement_intent')",[],|r|r.get(0))?;
+  let sql=if has_replacement{
+   "SELECT i.op,i.target,i.mount_logical FROM local_ingress_intent i
+    LEFT JOIN native_replacement_intent r ON r.scope=i.scope AND r.op=i.mount_replacement_op AND r.target=i.target
+    WHERE i.scope=?1 AND i.retained_mount_source=1 AND (i.phase NOT IN(4,5) OR (i.mount_raw_same_inode=1 AND i.phase=4 AND r.phase=7)) LIMIT ?2"
+  }else{
+   "SELECT op,target,mount_logical FROM local_ingress_intent WHERE scope=?1 AND retained_mount_source=1 AND phase NOT IN(4,5) LIMIT ?2"
+  };
+  let mut q=c.prepare(sql)?;
   let mut rows=q.query(params![self.scope,(limit+1)as u64])?;let mut out=Vec::new();
   while let Some(r)=rows.next()?{ensure!(out.len()<limit,"too many retained mounted sources; explicit recovery required");out.push((r.get(0)?,r.get(1)?,r.get(2)?));}
   Ok(out)
@@ -531,8 +697,8 @@ impl RawJournal{
    let native=if let Some(native)=native{native}else{
     if !cloudsync_base::native_replacement::is_target_parent_candidate_name(Path::new(relative)){return Ok(false)}
     let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let guard=relative.to_lowercase();
-    let match_stage:Option<(String,String)>=c.query_row("SELECT mount_prepared_stage,mount_prepared_native FROM local_ingress_intent WHERE scope=?1 AND mount_prepared_guard=?2 AND phase IN(2,6) AND mount_prepared_stage IS NOT NULL",params![self.scope,guard],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let matched=if match_stage.is_some(){match_stage}else{c.query_row("SELECT mount_quarantine_stage,mount_prior_native FROM local_ingress_intent WHERE scope=?1 AND mount_quarantine_guard=?2 AND phase IN(2,6) AND mount_quarantine_stage IS NOT NULL",params![self.scope,guard],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
+    let match_stage:Option<(String,String)>=c.query_row("SELECT mount_prepared_stage,mount_prepared_native FROM local_ingress_intent WHERE scope=?1 AND mount_prepared_guard=?2 AND phase IN(1,2,6) AND mount_prepared_stage IS NOT NULL",params![self.scope,guard],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let matched=if match_stage.is_some(){match_stage}else{c.query_row("SELECT mount_quarantine_stage,mount_prior_native FROM local_ingress_intent WHERE scope=?1 AND mount_quarantine_guard=?2 AND phase IN(1,2,6) AND mount_quarantine_stage IS NOT NULL",params![self.scope,guard],|r|Ok((r.get(0)?,r.get(1)?))).optional()?};
     let Some((exact,native))=matched else{return Ok(false)};
     ensure!(exact==relative,"replacement candidate path spelling differs");native
    };let path=cloudsync_store::remote_store::local_path(&self.root,relative)?;if !present(&path)?{return Ok(false)}
@@ -546,7 +712,7 @@ impl RawJournal{
   ensure!(cloudsync_base::model::valid_hash(b3),"ingress expected content digest invalid");
   struct TerminalRow{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>,successor:Option<String>,retained_mount_source:bool,mount_pristine:bool}
   let rows={let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
-   let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,(mount_current=0 AND mount_logical IS NULL AND mount_recipe IS NULL AND mount_recipe_version IS NULL AND mount_replacement_op IS NULL AND mount_replacement_b3 IS NULL AND mount_prior_native IS NULL AND mount_prior_op IS NULL AND mount_final_native IS NULL AND mount_final_len IS NULL AND mount_final_b3 IS NULL AND mount_final_codec IS NULL AND mount_result_receipt IS NULL AND mount_projection IS NULL AND mount_prepared_codec IS NULL AND mount_prepared_native IS NULL AND mount_prepared_len IS NULL AND mount_prepared_b3 IS NULL AND mount_prepared_stage IS NULL AND mount_prepared_guard IS NULL AND mount_quarantine_stage IS NULL AND mount_quarantine_guard IS NULL) FROM local_ingress_intent WHERE scope=?1 LIMIT 2")?;
+   let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,(mount_current=0 AND mount_logical IS NULL AND mount_recipe IS NULL AND mount_recipe_version IS NULL AND mount_replacement_op IS NULL AND mount_replacement_b3 IS NULL AND mount_prior_native IS NULL AND mount_prior_op IS NULL AND mount_final_native IS NULL AND mount_final_len IS NULL AND mount_final_b3 IS NULL AND mount_final_codec IS NULL AND mount_result_receipt IS NULL AND mount_projection IS NULL AND mount_prepared_codec IS NULL AND mount_prepared_native IS NULL AND mount_prepared_len IS NULL AND mount_prepared_b3 IS NULL AND mount_prepared_stage IS NULL AND mount_prepared_guard IS NULL AND mount_quarantine_stage IS NULL AND mount_quarantine_guard IS NULL AND mount_raw_same_inode=0 AND mount_candidate_acl IS NULL) FROM local_ingress_intent WHERE scope=?1 LIMIT 2")?;
    let rows=q.query_map([&self.scope],|r|Ok(TerminalRow{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?,mount_pristine:r.get(11)?}))?;
    rows.collect::<rusqlite::Result<Vec<_>>>()?};
   let path=cloudsync_store::remote_store::local_path(&self.root,target)?;
@@ -572,11 +738,12 @@ impl RawJournal{
   Ok(Some(ConfirmedIngress{native:native.to_owned(),source}))
  }
  fn recover(&self)->Result<()>{
-  let rows=(||->Result<Vec<Row>>{let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,mount_replacement_op FROM local_ingress_intent WHERE scope=?1 AND phase NOT IN(4,5) ORDER BY successor IS NOT NULL,op")?;let it=q.query_map([&self.scope],|r|Ok(Row{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?,replacement:r.get(11)?}))?;Ok(it.collect::<rusqlite::Result<_>>()?)})();
+  let rows=(||->Result<Vec<Row>>{let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let mut q=c.prepare("SELECT op,root_id,parent_id,target,stage,phase,native,len,b3,successor,retained_mount_source,mount_replacement_op,mount_raw_same_inode FROM local_ingress_intent WHERE scope=?1 AND phase NOT IN(4,5) ORDER BY successor IS NOT NULL,op")?;let it=q.query_map([&self.scope],|r|Ok(Row{op:r.get(0)?,root_id:r.get(1)?,parent_id:r.get(2)?,target:r.get(3)?,stage:r.get(4)?,phase:r.get(5)?,native:r.get(6)?,len:r.get(7)?,b3:r.get(8)?,successor:r.get(9)?,retained_mount_source:r.get(10)?,replacement:r.get(11)?,raw_same_inode:r.get(12)?}))?;Ok(it.collect::<rusqlite::Result<_>>()?)})();
   for row in rows?{if let Err(e)=self.recover_one(&row){eprintln!("raw ingress {} retained for verification: {e:#}",row.op);}}Ok(())
  }
  fn recover_one(&self,row:&Row)->Result<()>{
   self.verify_root(&self.root)?;ensure!(row.root_id==self.root_id,"raw ingress old root generation held");
+  if row.raw_same_inode{anyhow::bail!("retained mounted raw replacement awaits explicit owned recovery")}
   let target=cloudsync_store::remote_store::local_path(&self.root,&row.target)?;let stage=cloudsync_store::remote_store::local_path(&self.root,&row.stage)?;ensure!(stage.parent()==target.parent(),"raw ingress saved parent mismatch");
   let parent=target.parent().context("raw ingress parent")?;ensure!(security::identity(parent,true)?==row.parent_id,"raw ingress old parent held");
   // Before CREATE_NEW a live caller may have reserved an intent but not yet
