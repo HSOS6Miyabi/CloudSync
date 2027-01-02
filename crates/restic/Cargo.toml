@@ -50,4 +50,4 @@ windows-sys.workspace = true
 [dev-dependencies]
 cloudsync-base = { workspace = true, features = ["test-fixtures"] }
 cloudsync-store = { workspace = true, features = ["test-fixtures"] }
-cloudsync-engine = { workspace = true, features = ["test-fixtures"] }
+cloudsync-engine = { workspace = true, features = ["test-fixtures", "owned-workspace-family-fixture"] }

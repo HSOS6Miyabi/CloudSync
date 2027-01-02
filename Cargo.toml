@@ -178,7 +178,7 @@ cloudsync-base = { workspace = true, features = ["test-fixtures"] }
 cloudsync-drives = { workspace = true, features = ["test-fixtures"] }
 cloudsync-formats = { workspace = true, features = ["test-fixtures"] }
 cloudsync-store = { workspace = true, features = ["test-fixtures"] }
-cloudsync-engine = { workspace = true, features = ["test-fixtures"] }
+cloudsync-engine = { workspace = true, features = ["test-fixtures", "owned-workspace-family-fixture"] }
 cloudsync-wps = { workspace = true, features = ["test-fixtures"] }
 cloudsync-direct = { workspace = true, features = ["test-fixtures"] }
 cloudsync-server = { workspace = true, features = ["test-fixtures"] }
