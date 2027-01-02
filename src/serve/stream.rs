@@ -534,7 +534,7 @@ fn limited_body(rx: DuplexStream, n: u64) -> (reqwest013::Body, oneshot::Receive
     (reqwest013::Body::wrap_stream(stream), return_rx)
 }
 
-#[cfg(test)]
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
     use cloudsync_transfer_io::fault::{arm, Fault};

@@ -72,12 +72,32 @@ def check(texts, table, manual):
     return errors + [f"{script} is listed as manual but does not exist" for script in sorted(manual - scripts.keys())]
 
 
+def release_build(path, text):
+    """Errors for tests that arm a fault, which only debug builds can do, without saying so."""
+    lines, errors = text.splitlines(), []
+    for number, line in enumerate(lines):
+        if "transfer_io::fault" not in line:
+            continue
+        depth = len(line) - len(line.lstrip())
+        start = next((i for i in range(number, -1, -1) if re.match(r"\s*(pub(\(\w+\))? )?(async )?(fn|mod) \w", lines[i])
+                      and len(lines[i]) - len(lines[i].lstrip()) < depth), 0)
+        first = start
+        while first and lines[first - 1].lstrip().startswith("#["):
+            first -= 1
+        if not any("debug_assertions" in attribute for attribute in lines[first:start]):
+            errors.append(f"{path}:{number + 1} needs #[cfg(debug_assertions)] on its test, or the nightly release tests do not compile")
+    return errors
+
+
 def main():
     names = subprocess.run(["git", "ls-files"], check=True, capture_output=True, text=True).stdout.splitlines()
     texts = {path: pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
              for path in names if CALLER.match(path) and "/vendor/" not in path and pathlib.Path(path).is_file()}
     manual = set(" ".join(MANUAL.values()).split())
     errors = check(texts, pathlib.Path("tests/gated-fixtures.psd1").read_text(encoding="utf-8"), manual)
+    for path in names:
+        if path.endswith(".rs") and not path.startswith("sdk/transfer-io/"):
+            errors += release_build(path, pathlib.Path(path).read_text(encoding="utf-8", errors="replace"))
     for message in errors:
         print(f"::error::{message}")
     print(f"{sum(bool(SCRIPT.match(path)) for path in texts)} scripts checked, {len(manual)} manual, {len(errors)} errors")

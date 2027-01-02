@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-from check_test_jobs import check
+from check_test_jobs import check, release_build
 
 CI = ".github/workflows/ci.yml"
 
@@ -26,6 +26,14 @@ class TestJobs(unittest.TestCase):
         table = "            Name = 'wps'\n"
         self.assertEqual(check({CI: "-Suite wps-large"}, table, set()), ["suite wps has no job"])
         self.assertEqual(check({CI: "-Suite wps\n"}, table, set()), [])
+
+    def test_fault_needs_a_debug_build(self):
+        test = "#[test]\nfn a() {\n    use cloudsync_transfer_io::fault::arm;\n}\n"
+        self.assertEqual(len(release_build("a.rs", test)), 1)
+        self.assertEqual(release_build("a.rs", "#[cfg(debug_assertions)]\n" + test), [])
+        module = "fn product() {{}}\n{}\nmod tests {{\n    use cloudsync_transfer_io::fault::arm;\n}}\n"
+        self.assertEqual(len(release_build("a.rs", module.format("#[cfg(test)]"))), 1)
+        self.assertEqual(release_build("a.rs", module.format("#[cfg(all(test, debug_assertions))]")), [])
 
 
 if __name__ == "__main__":

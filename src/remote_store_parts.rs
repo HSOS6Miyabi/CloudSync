@@ -297,6 +297,7 @@ mod tests{
     }
     /// Every way to store a file in a local folder: the error is reported, the
     /// old file stays, nothing else is left behind, and the next attempt works.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_disk_fault_keeps_the_stored_file_and_a_retry_succeeds()->Result<()>{
         use cloudsync_transfer_io::fault::{arm,Fault};

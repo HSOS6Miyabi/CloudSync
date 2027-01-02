@@ -1068,6 +1068,7 @@ fn bidirectional_local_peer_held_replace_rejects_new_generation_and_retains_arch
 }
 /// Before the old file is moved, every failure leaves the folder as it was. The
 /// same operation can then run again.
+#[cfg(debug_assertions)]
 #[cfg(all(test,windows))]
 #[test]
 fn a_failed_identity_bound_publication_leaves_nothing_behind()->Result<()>{
