@@ -160,6 +160,12 @@ impl BridgeCore {
         }
         Ok(())
     }
+    fn ensure_legacy_mutation(&self)->Result<(),ApiError>{
+        self.ensure_writable()?;
+        #[cfg(windows)]
+        if self.owned_writes.is_some(){return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE,"owned mounted scope requires fresh owned-session protocol; legacy mutation unavailable"))}
+        Ok(())
+    }
     /// Transparently resolve an in-root `.strm` symlink (max 8 hops, cycle-safe)
     /// for `stat`, `readdir`, and `read` without allowing escapes outside `prefix`.
     fn resolve_strm(&self, rel: &str) -> Result<String, ApiError> {
@@ -675,7 +681,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
 
 async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Body) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &core)?;
-    core.ensure_writable()?;
+    core.ensure_legacy_mutation()?;
     let raw = q.get("path").map(String::as_str).unwrap_or("").to_string();
     let overwrite = q.get("overwrite").map(|v| v == "true").unwrap_or(false);
     // Verify existence through the same provider as publication.
@@ -793,7 +799,7 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
 
 async fn mkdir_handler(State(core): State<AppState>, headers: HeaderMap, Json(req): Json<PathReq>) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &core)?;
-    core.ensure_writable()?;
+    core.ensure_legacy_mutation()?;
     run_store(core, move |core| {
         let full = core.full(&req.path)?;
         if full == core.prefix {
@@ -811,7 +817,7 @@ async fn mkdir_handler(State(core): State<AppState>, headers: HeaderMap, Json(re
 
 async fn remove_handler(State(core): State<AppState>, headers: HeaderMap, Json(req): Json<PathReq>) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &core)?;
-    core.ensure_writable()?;
+    core.ensure_legacy_mutation()?;
     run_store(core, move |core| {
         let full = core.full(&req.path)?;
         if full == core.prefix {
@@ -883,7 +889,7 @@ fn rename_store(store:&Store,old_full:&str,new_full:&str)->Result<()>{
 }
 async fn rename_handler(State(core): State<AppState>, headers: HeaderMap, Json(req): Json<RenameReq>) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &core)?;
-    core.ensure_writable()?;
+    core.ensure_legacy_mutation()?;
     let old_rel=validate_rel(&req.old)?;
     let new_rel=validate_rel(&req.new)?;
     if old_rel.is_empty(){return Err(ApiError::new(StatusCode::FORBIDDEN,"cannot rename mounted root"));}
@@ -987,6 +993,30 @@ pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &
             store.mkdir(&prefix).with_context(|| format!("create remote path {prefix}"))?;
         }
     }
+    start_core(config_path,config,store,prefix,read_only,state,None,None)
+}
+#[cfg(windows)]
+type OwnedProcessor=Arc<crate::processor_family_gate::StandaloneLocalProcessorOwner>;
+#[cfg(not(windows))]
+struct OwnedProcessor;
+#[cfg(windows)]
+pub(crate) fn start_owned_local(config_path:&Path,remote_path:&str,read_only:bool,state:&Path,enroll:bool)->Result<BridgeHandle>{
+    ensure!(!read_only,"owned mounted write scope requires explicit writable mount");
+    let config=Config::read(config_path)?;
+    super::require_owned_ordinary_policy(&config)?;
+    let rel=validate_rel(remote_path).map_err(|e|anyhow!(e.message))?;
+    let prefix=if rel.is_empty(){"files".to_string()}else{format!("files/{rel}")};
+    // Validate selected transform settings/actual credentials before creating
+    // new ownership metadata. No config recovery or automatic repair.
+    let policy=load_bridge_policy(config_path,&config)?;
+    let owner=Arc::new(if enroll{
+        crate::processor_family_gate::StandaloneLocalProcessorOwner::enroll_vfs(&config,&prefix,state)?
+    }else{crate::processor_family_gate::StandaloneLocalProcessorOwner::open_vfs(&config,&prefix,state)?});
+    let store=Store::Local(owner.root().to_owned());let state=owner.state().to_owned();
+    start_core(config_path,config,store,prefix,false,&state,Some(owner),Some(policy))
+}
+type BridgePolicy=(Option<Arc<crate::storage_transforms::WorkspaceTransforms>>,crate::extension_rules::SuffixRules);
+fn load_bridge_policy(config_path:&Path,config:&Config)->Result<BridgePolicy>{
     let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
         Some(config_path),
         &config.backend,
@@ -999,13 +1029,21 @@ pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &
         Some(raw) => crate::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for mount bridge")?,
         None => crate::extension_rules::worker().clone(),
     };
+    Ok((transforms,ext_rules))
+}
+fn start_core(config_path:&Path,config:Config,store:Store,prefix:String,read_only:bool,state:&Path,owned:Option<OwnedProcessor>,policy:Option<BridgePolicy>)->Result<BridgeHandle>{
+    #[cfg(not(windows))]
+    let _=owned;
+    let (transforms,ext_rules)=match policy{Some(policy)=>policy,None=>load_bridge_policy(config_path,&config)?};
     #[cfg(windows)]
-    let raw_ingress=match &store{
+    let owned_writes=owned.map(owned_write::OwnedWrites::open).transpose()?;
+    #[cfg(windows)]
+    let raw_ingress=if let Some(owner)=owned_writes.as_ref(){Some(owner.journal())}else{match &store{
         Store::Local(root) if !read_only=>{
             let scope=crate::model::digest(&serde_json::to_vec(&(config.destination_fingerprint()?,&prefix,"vfs"))?);
             match crate::local_ingress_journal::RawJournal::open(state,root,&prefix,&scope){Ok(j)=>Some(j),Err(e)=>{eprintln!("durable Local fresh ingress unavailable: {e:#}");None}}
         },_=>None,
-    };
+    }};
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     let core: AppState = Arc::new(BridgeCore {
         store: BridgeStore::new(store),
@@ -1018,7 +1056,7 @@ pub(crate) fn start_with_state(config_path: &Path, remote_path: &str, _driver: &
         #[cfg(windows)]
         raw_ingress,
         #[cfg(windows)]
-        owned_writes:None,
+        owned_writes,
     });
     let app = Router::new()
         .route("/vfs/stat", post(stat_handler))

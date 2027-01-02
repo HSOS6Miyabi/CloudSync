@@ -160,6 +160,14 @@ pub struct MountArgs {
     /// Workspace state directory (accepted for parity/identity; optional).
     #[arg(long)]
     pub state: Option<PathBuf>,
+    /// Explicit private, standalone CloudSync mounted processor state (Windows
+    /// Local fresh-create-only). Never uses the generic mount cache/status.
+    #[arg(long)]
+    pub owned_processor_state:Option<PathBuf>,
+    /// Enroll a genuinely new standalone owner with its actual remote-root
+    /// marker. Existing/registered state or root owner is never adopted.
+    #[arg(long,requires="owned_processor_state")]
+    pub enroll_owned_processor:bool,
     /// Remotes registry JSON for `<name>:<path>` syntax.
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -397,6 +405,58 @@ fn ensure_within(base: &Path, candidate: &Path) -> Result<()> {
     Ok(())
 }
 
+fn disabled_processor_value(value:&str)->bool{
+    matches!(value.trim().to_ascii_lowercase().as_str(),""|"off"|"false"|"0"|"none")
+}
+/// Raw configured Local passthrough must have no active or unknown configured
+/// processors. Known harmless compression tuning alone does not turn on a
+/// processor, but rules, credentials and unknown aliases never imply raw.
+fn local_config_requires_processor(config:&crate::remote_store::Config)->bool{
+    use crate::processor_family::ProcessorFamily;
+    if config.processor_family!=ProcessorFamily::CloudSync{return true}
+    if config.credentials.keys().any(|key|key.starts_with("transform_")){return true}
+    config.options.iter().any(|(key,value)|match key.as_str(){
+        "transform_compress"|"transform_encrypt"|"transform_pack"|"transform_split"|"transform_split_mode"|"transform_encrypt_names"|"transform_filename_encryption"=>!disabled_processor_value(value),
+        "transform_compress_level"|"transform_write_levels"|"transform_split_chunk_mib"|"transform_split_threshold_mib"|"transform_split_part_bytes"|"transform_split_threshold_bytes"=>false,
+        "transform_rules"=>!matches!(value.trim(),""|"[]"),
+        "extension_rules"=>!value.trim().is_empty(),
+        _=>key.starts_with("transform_"),
+    })
+}
+/// The actual fresh owned actor implements only ordinary adaptive codec and
+/// encryption. Pack/split/name or unknown preprocessing are not raw fallback.
+fn require_owned_ordinary_policy(config:&crate::remote_store::Config)->Result<()>{
+    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+    ensure!(config.backend=="local","owned mount native scope is currently Windows Local only");
+    for (key,value) in &config.options{
+        if !key.starts_with("transform_"){continue}
+        let allowed=match key.as_str(){
+            "transform_compress"|"transform_encrypt"|"transform_compress_level"|"transform_rules"|"transform_write_levels"|"transform_crypt_password"|"transform_crypt_password2"=>true,
+            "transform_pack"|"transform_split"|"transform_split_mode"|"transform_encrypt_names"|"transform_filename_encryption"=>disabled_processor_value(value),
+            "transform_split_chunk_mib"|"transform_split_threshold_mib"|"transform_split_part_bytes"|"transform_split_threshold_bytes"=>true,
+            _=>false,
+        };
+        ensure!(allowed,"owned ordinary mount does not qualify configured processor {key}");
+    }
+    ensure!(config.credentials.keys().all(|key|!key.starts_with("transform_")||matches!(key.as_str(),"transform_crypt_password"|"transform_crypt_password2")),"unknown owned mount processor credential");
+    Ok(())
+}
+fn owned_mount_source(args:&MountArgs)->Result<(ResolvedRemote,String)>{
+    ensure!(cfg!(windows),"owned mounted random-write scope is not qualified on this platform");
+    ensure!(!args.read_only&&args.root.is_none()&&args.config.is_none()&&args.state.is_none(),"owned mount requires explicit --storage and --owned-processor-state, not workspace/cache overrides");
+    let storage=args.storage.as_ref().context("owned mount requires explicit --storage <config>")?;
+    let state=args.owned_processor_state.as_ref().context("owned processor state missing")?;
+    let mountpoint=mountpoint_string(args)?;let config=crate::remote_store::Config::read(storage)?;
+    require_owned_ordinary_policy(&config)?;
+    let sub=validate_rel(args.remote_path.as_deref().unwrap_or(""))?;
+    let prefix=if sub.is_empty(){"files".to_owned()}else{format!("files/{sub}")};
+    #[cfg(windows)]
+    crate::processor_family_gate::StandaloneLocalProcessorOwner::preflight_vfs(&config,&prefix,state,args.enroll_owned_processor)?;
+    let _=state;
+    let remote=if sub.is_empty(){format!("storage:{}",storage.display())}else{format!("storage:{}:{sub}",storage.display())};
+    Ok((ResolvedRemote{remote,backend:"direct".into(),caps:options::Caps::remote("local","CloudSync owned Local fresh create",false),source:MountSource::Bridge{config_path:storage.clone(),remote_path:sub,driver:"local".into()}},mountpoint))
+}
+
 fn resolved_from_storage(config_path: &Path, sub: &str, root: Option<&Path>, read_only: bool) -> Result<ResolvedRemote> {
     let config = crate::remote_store::Config::read(config_path)
         .with_context(|| format!("read storage configuration {}", config_path.display()))?;
@@ -424,8 +484,35 @@ fn resolved_from_storage(config_path: &Path, sub: &str, root: Option<&Path>, rea
             Ok(ResolvedRemote { remote, backend: "wps".into(), caps, source: MountSource::WpsBridge { config_path: config_path.to_path_buf(), remote_path: sub.to_string() } })
         }
         "local" => {
+            ensure!(!local_config_requires_processor(&config),"configured Local processor policy cannot be mounted as raw; use qualified --owned-processor-state for supported fresh ordinary writes");
             let base_raw = config.options.get("root").filter(|v| !v.trim().is_empty()).context("local storage config is missing options.root")?;
             let mut mount_root = PathBuf::from(base_raw);
+            let marker=mount_root.join(".cloudsync-direct").join("owner.json");
+            match fs::symlink_metadata(&marker){
+                Ok(m)=>{
+                    ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=4096,"configured Local owner marker unknown; raw mount held");
+                    use std::io::Read;
+                    let mut open=fs::OpenOptions::new();open.read(true);
+                    #[cfg(windows)]{
+                        use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+                        ensure!(m.file_attributes()&0x400==0,"configured Local owner marker reparse; raw mount held");
+                        open.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+                    }
+                    let file=open.open(&marker)?;
+                    #[cfg(windows)]{
+                        use std::os::windows::fs::MetadataExt;
+                        ensure!(file.metadata()?.file_attributes()&0x400==0,"configured Local owner marker changed");
+                    }
+                    let mut bytes=Vec::new();file.take(4097).read_to_end(&mut bytes)?;
+                    ensure!(bytes.len()<=4096,"configured Local owner marker exceeded bound");
+                    let owner:Value=serde_json::from_slice(&bytes)?;
+                    ensure!(owner.get("version").and_then(Value::as_u64)==Some(1)&&owner.get("workspace").and_then(Value::as_str).is_some(),"configured Local root belongs to a different processor owner; raw mount held");
+                }
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
+                    ensure!(fs::symlink_metadata(mount_root.join(".cloudsync-direct")).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"configured Local ownership incomplete; raw mount held");
+                },
+                Err(e)=>return Err(e.into()),
+            }
             // --root is not normally passed for direct local configs (direct
             // storage always lives in files/); it is only used for capacity.
             mount_root.push("files");
@@ -586,6 +673,7 @@ pub fn run_mount(args: MountArgs) -> Result<()> {
     let state_dir = status::state_dir();
     let daemon_child = std::env::var("CLOUDSYNC_MOUNT_DAEMON_CHILD").ok().as_deref() == Some("1");
     if args.background && !daemon_child && !args.dry_run {
+        if args.owned_processor_state.is_some(){let _=owned_mount_source(&args)?;}
         return run_background(&args, &state_dir);
     }
     match mount_inner(&args, &state_dir, daemon_child) {
@@ -744,7 +832,7 @@ fn shell_mount_hints(point:&str)->Vec<std::os::windows::io::OwnedHandle>{
 fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result<()> {
     let network_mode = parse_bool_flag(args.network_mode.as_deref(), "--network-mode")?;
     let read_only_flag = args.read_only;
-    let (resolved, mountpoint_raw) = resolve_remote(args, read_only_flag)?;
+    let (resolved, mountpoint_raw) = if args.owned_processor_state.is_some(){owned_mount_source(args)?}else{resolve_remote(args, read_only_flag)?};
     let (mountpoint, is_drive) = status::normalize_mountpoint(&mountpoint_raw)?;
     let id = status::mount_id(&mountpoint);
     let default_cache_dir = default_cache_dir(&id);
@@ -811,7 +899,10 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     let mut bridge_handle: Option<bridge::BridgeHandle> = None;
     let (endpoint, bridge_token) = match &resolved.source {
         MountSource::Bridge { config_path, remote_path, driver } => {
-            let handle = bridge::start_with_state(config_path, remote_path, &resolved.caps.driver, effective.read_only, state_dir)
+            let handle = if let Some(state)=args.owned_processor_state.as_ref(){
+                #[cfg(windows)] {bridge::start_owned_local(config_path,remote_path,effective.read_only,state,args.enroll_owned_processor)}
+                #[cfg(not(windows))] {let _=state;Err(anyhow::anyhow!("owned mounted processor not qualified on this platform"))}
+            }else{bridge::start_with_state(config_path, remote_path, &resolved.caps.driver, effective.read_only, state_dir)}
                 .with_context(|| format!("start CloudSync storage bridge for {driver}"))?;
             let endpoint = handle.endpoint.clone();
             let token = handle.token.clone();
@@ -868,6 +959,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         endpoint: &endpoint,
         token: &bridge_token,
         remote_path: "",
+        owned_random_writes:args.owned_processor_state.is_some(),
         backend_name: &resolved.caps.driver,
         backend_label: &resolved.caps.label,
         backend_read_only: resolved.caps.read_only,

@@ -133,6 +133,19 @@ pub(crate) struct StandaloneLocalProcessorOwner{
  state:PathBuf,destination:Destination,verified:VerifiedProcessorFamily,lock:File,_root_marker:File,marker_receipt:RootMarkerReceipt,
 }
 impl StandaloneLocalProcessorOwner{
+ /// Read-only parent/dry-run preflight. Existing owner can be inspected
+ /// only through its actual existing lock and durable marker; no new state,
+ /// output directory, lock or marker is created here.
+ pub(crate) fn preflight_vfs(config:&Config,prefix:&str,state:&Path,enroll:bool)->Result<()>{
+  if !enroll{return Self::open_vfs(config,prefix,state).map(drop)}
+  let dest=Destination::inspect(config,prefix)?;
+  ensure!(fs::symlink_metadata(dest.root.join(CONTROL)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"existing Direct/standalone root owner; no fresh enrollment");
+  ensure!(state.is_absolute(),"explicit standalone state path required");
+  let parent=state.parent().context("standalone fresh state parent absent")?;let held=directory_chain(parent)?;
+  let exact=parent.canonicalize()?.join(state.file_name().context("standalone fresh state leaf absent")?);
+  let _=full(exact.parent().context("standalone state parent absent")?,&held)?;dest.require_disjoint_state(&exact)?;
+  ensure!(fs::symlink_metadata(&exact).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"standalone enrollment requires a genuinely new state directory");Ok(())
+ }
  /// Explicit fresh enrollment. The requested state directory must genuinely
  /// not exist; never adopt a prior cache, registered state or partial attempt.
  pub(crate) fn enroll_vfs(config:&Config,prefix:&str,state:&Path)->Result<Self>{

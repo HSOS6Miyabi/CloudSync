@@ -87,6 +87,7 @@ pub struct HelperConfig<'a> {
     pub endpoint: &'a str,
     pub token: &'a str,
     pub remote_path: &'a str,
+    pub owned_random_writes:bool,
     pub backend_name: &'a str,
     pub backend_label: &'a str,
     pub backend_read_only: bool,
