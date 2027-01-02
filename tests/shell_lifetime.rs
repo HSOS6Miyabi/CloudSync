@@ -88,10 +88,15 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
         fs::write(file, b"volatile-state-payload").unwrap();
     }
 
-    let base_excluded = cloud::shell_read_sync_flags(&excluded).unwrap().unwrap_or(0);
-    let base_perm_err = cloud::shell_read_sync_flags(&perm_err).unwrap().unwrap_or(0);
-    let base_conflict = cloud::shell_read_sync_flags(&conflict).unwrap().unwrap_or(0);
-    let base_progress = cloud::shell_read_sync_flags(&progress).unwrap().unwrap_or(0);
+    // Windows adds and drops the queued bits (needs upload/download, fetching
+    // metadata, incomplete) itself, between any two reads. Compare the others.
+    let sync_flags = |path: &std::path::Path| {
+        cloud::shell_read_sync_flags(path).map(|flags| flags.map(|flags| flags & !(0x01 | 0x02 | 0x20 | 0x200)))
+    };
+    let base_excluded = sync_flags(&excluded).unwrap().unwrap_or(0);
+    let base_perm_err = sync_flags(&perm_err).unwrap().unwrap_or(0);
+    let base_conflict = sync_flags(&conflict).unwrap().unwrap_or(0);
+    let base_progress = sync_flags(&progress).unwrap().unwrap_or(0);
 
     cloud::shell_transfer_progress(&excluded, 1, 2, true).unwrap();
     cloud::shell_sync_status(&excluded, cloud::ShellSyncState::Excluded);
@@ -99,20 +104,20 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
     cloud::shell_sync_status(&conflict, cloud::ShellSyncState::Conflict);
     cloud::shell_transfer_progress(&progress, 524_288, 1_048_576, true).unwrap();
 
-    assert_eq!(cloud::shell_read_sync_flags(&excluded).unwrap(), Some((base_excluded | 0x100) & !0x04));
+    assert_eq!(sync_flags(&excluded).unwrap(), Some((base_excluded | 0x100) & !0x04));
     assert_eq!(cloud::shell_read_transfer_progress(&excluded).unwrap(), None);
     cloud::shell_transfer_progress(&excluded, 2, 3, true).unwrap();
-    assert_eq!(cloud::shell_read_sync_flags(&excluded).unwrap(), Some((base_excluded | 0x100) & !0x04));
+    assert_eq!(sync_flags(&excluded).unwrap(), Some((base_excluded | 0x100) & !0x04));
     assert_eq!(cloud::shell_read_transfer_progress(&excluded).unwrap(), None);
-    assert_eq!(cloud::shell_read_sync_flags(&perm_err).unwrap(), Some(base_perm_err | 0x10));
-    assert_eq!(cloud::shell_read_sync_flags(&conflict).unwrap(), Some(base_conflict | 0x80));
+    assert_eq!(sync_flags(&perm_err).unwrap(), Some(base_perm_err | 0x10));
+    assert_eq!(sync_flags(&conflict).unwrap(), Some(base_conflict | 0x80));
     for (path,state,flag) in [(&conflict,cloud::ShellSyncState::Conflict,0x80),(&perm_err,cloud::ShellSyncState::PermanentError,0x10)] {
         cloud::shell_transfer_progress(path,2,10,true).unwrap();
         cloud::shell_sync_status(path,state);
-        assert_eq!(cloud::shell_read_sync_flags(path).unwrap().unwrap() & (flag|4),flag);
+        assert_eq!(sync_flags(path).unwrap().unwrap() & (flag|4),flag);
         assert_eq!(cloud::shell_read_transfer_progress(path).unwrap(),None);
     }
-    assert_eq!(cloud::shell_read_sync_flags(&progress).unwrap(), Some(base_progress | 0x04));
+    assert_eq!(sync_flags(&progress).unwrap(), Some(base_progress | 0x04));
     assert_eq!(
         cloud::shell_read_transfer_progress(&progress).unwrap(),
         Some((524_288, 1_048_576))
@@ -122,12 +127,9 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
     cloud::shell_sync_status(&progress, cloud::ShellSyncState::Conflict);
     cloud::shell_transfer_progress(&progress, 1_048_576, 1_048_576, false).unwrap();
     assert_eq!(cloud::shell_read_transfer_progress(&progress).unwrap(), None);
-    // Windows adds and drops the queued bits (needs upload/download, fetching
-    // metadata, incomplete) itself; CloudSync ends them with a diagnostic.
-    let queued = 0x01 | 0x02 | 0x20 | 0x200;
     assert_eq!(
-        cloud::shell_read_sync_flags(&progress).unwrap().unwrap() & !queued,
-        (base_progress | 0x80) & !0x04 & !queued
+        sync_flags(&progress).unwrap(),
+        Some((base_progress | 0x80) & !0x04)
     );
 
     drop(provider);
