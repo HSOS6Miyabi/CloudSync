@@ -630,7 +630,7 @@ impl WpsSync {
         requested: bool,
     ) -> Result<BlockCheck> {
         use protocol_digest::Digest;
-        use wps365_sdk::client::BlockPublication;
+        use wps365_sdk::client::{BlockPublication,ImportedBlockRecoveryDigest};
         let rev = &row.revision;
         if row.expected_id != 0 || row.expected_version != 0 || rev.size < 20 * 1024 * 1024
             || !row.attempt()?.is_some_and(|a| a.receipt.is_none())
@@ -643,16 +643,19 @@ impl WpsSync {
             return Ok(BlockCheck::Ordinary);
         }
         self.w.verify()?;
+        // State authority must reveal a relevant imported receipt before
+        // opening a private archive. An explicit Verify is needed for old
+        // SHA256 receipt proof; native B3 recovery never constructs it.
+        let Some(digest)=self.client.imported_block_recovery_digest(&self.w.state,row.group,row.parent,&row.name,
+            rev.size,&rev.hash,&rev.id,requested)? else {return Ok(BlockCheck::Ordinary)};
         let archive_path = self.upload_archive_path(rev)?;
         let archive = crate::managed_local_security::private_archive_io(&archive_path)?;
-        // The archive is a pre-P0 real recovery object. Read exact original
-        // SHA256 in the same bounded proof pass only for legacy scope matching.
-        let mut old_sha=protocol_digest::Sha256::new();
-        let bytes=recovery_input(&archive,archive.reader(),rev.size,Some(&mut old_sha))?;
+        let mut old_sha=(digest==ImportedBlockRecoveryDigest::ExplicitLegacySha256).then(protocol_digest::Sha256::new);
+        let bytes=recovery_input(&archive,archive.reader(),rev.size,old_sha.as_mut())?;
         ensure!(bytes.blake3 == rev.hash && bytes.size == rev.size, "WPS block recovery archive changed");
-        let archived_sha256=::hex::encode(old_sha.finalize());
-        let Some(receipt)=self.client.imported_block_receipt_for_recovery(&self.w.state,row.group,row.parent,&row.name,
-            rev.size,&bytes.sha1,&bytes.blake3,&archived_sha256,&rev.id)? else {
+        let archived_sha256=old_sha.map(|h|::hex::encode(h.finalize()));
+        let Some(receipt)=self.client.imported_block_receipt_selected(&self.w.state,row.group,row.parent,&row.name,
+            rev.size,&bytes.sha1,&bytes.blake3,archived_sha256.as_deref(),&rev.id)? else {
             return Ok(BlockCheck::Ordinary)
         };
         let archive_created_ns:i64=archive.metadata()?.created()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().try_into()?;

@@ -2460,7 +2460,7 @@ pub fn require_clear_block_target_scoped(state:&Path,scope:&cloudsync_workspace_
     state_journal::require_clear_target(state,Some(scope),group,parent,name)
 }
 
-pub use state_journal::ImportedBlockReceipt;
+pub use state_journal::{ImportedBlockReceipt,ImportedBlockRecoveryDigest};
 #[doc(hidden)]
 pub fn imported_block_receipt_for_recovery(state:&Path,group:i64,parent:i64,name:&str,size:u64,sha1:&str,b3:&str,sha256:&str,revision:&str)->Result<Option<ImportedBlockReceipt>>{
     state_journal::legacy_for_recovery(state,None,group,parent,name,size,sha1,b3,sha256,revision)
@@ -6532,6 +6532,14 @@ impl WpsClient {
     #[doc(hidden)]
     pub fn durable_block_evidence_for_rebuild(&self,state:&Path)->Result<bool>{
         let scope=self.block_scope(state)?;state_journal::has_evidence_for_rebuild(state,scope.as_ref())
+    }
+    #[doc(hidden)]
+    pub fn imported_block_recovery_digest(&self,state:&Path,group:i64,parent:i64,name:&str,size:u64,b3:&str,revision:&str,explicit:bool)->Result<Option<ImportedBlockRecoveryDigest>>{
+        let scope=self.block_scope(state)?;state_journal::legacy_recovery_digest(state,scope.as_ref(),group,parent,name,size,b3,revision,explicit)
+    }
+    #[doc(hidden)]
+    pub fn imported_block_receipt_selected(&self,state:&Path,group:i64,parent:i64,name:&str,size:u64,sha1:&str,b3:&str,sha256:Option<&str>,revision:&str)->Result<Option<ImportedBlockReceipt>>{
+        let scope=self.block_scope(state)?;state_journal::legacy_for_recovery_selected(state,scope.as_ref(),group,parent,name,size,sha1,b3,sha256,revision)
     }
     #[doc(hidden)]
     pub fn imported_block_receipt_for_recovery(&self,state:&Path,group:i64,parent:i64,name:&str,size:u64,sha1:&str,b3:&str,sha256:&str,revision:&str)->Result<Option<ImportedBlockReceipt>>{

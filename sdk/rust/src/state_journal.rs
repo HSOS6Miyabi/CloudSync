@@ -419,13 +419,75 @@ pub struct ImportedBlockReceipt{
     pub leaf:String,pub raw_digest:String,pub created_ns:Option<i64>,
     pub publication:BlockPublication,pub already_retired:bool,
 }
+/// Decide which archive digest is actually needed from existing receipt
+/// metadata, before touching the potentially large private archive. The choice
+/// is not a publication/replay grant; the exact receipt is re-qualified below.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ImportedBlockRecoveryDigest {
+    Blake3,
+    ExplicitLegacySha256,
+}
+
+fn recovery_digest_choice(c:&Connection,group:i64,parent:i64,name:&str,size:u64,b3:&str,revision:&str,explicit:bool)->Result<Option<ImportedBlockRecoveryDigest>>{
+    ensure!(!c.query_row("SELECT EXISTS(SELECT 1 FROM wps_block_legacy_receipt WHERE target_id IS NULL AND publication='unknown')",[],|r|r.get::<_,bool>(0))?,"WPS unresolved legacy receipt scope; retained");
+    let mut q=c.prepare("SELECT a.namespace,a.leaf,substr(a.raw_record,1,65536),a.host_retired_rev,a.publication
+        FROM wps_block_legacy_receipt a LEFT JOIN wps_block_target t ON a.target_id=t.id
+        WHERE (t.group_id=?1 AND t.parent_id=?2 AND t.collision_name=?3) OR a.host_retired_rev=?4")?;
+    let rows=q.query_map(params![group,parent,name.to_lowercase(),revision],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<Vec<u8>>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?)))?;
+    let mut native=false;
+    let mut legacy=false;
+    for row in rows {
+        let (namespace,leaf,first,retired,publication)=row?;
+        ensure!(publication!="unknown"&&namespace!="unknown","WPS unresolved legacy receipt; retained");
+        let qualified=parse_legacy_scope(&leaf,first.as_deref().context("WPS imported receipt unavailable")?)?;
+        ensure!(qualified.namespace==namespace,"WPS imported receipt namespace changed");
+        let same=qualified.group==group&&qualified.parent==parent&&qualified.name==name&&qualified.scope["size"]==size;
+        if retired.as_deref()==Some(revision){ensure!(same,"WPS retired receipt identity differs")}
+        if !same{continue}
+        match qualified.namespace{
+            "sha256"=>legacy=true,
+            "b3"=>{
+                let matches=qualified.scope["blake3"]==b3;
+                if retired.as_deref()==Some(revision){ensure!(matches,"WPS retired BLAKE3 receipt differs")}
+                native|=matches;
+            }
+            _=>bail!("WPS imported receipt namespace unknown"),
+        }
+    }
+    if legacy{
+        ensure!(explicit,"WPS SHA256 legacy recovery requires explicit Verify; original evidence retained");
+        Ok(Some(ImportedBlockRecoveryDigest::ExplicitLegacySha256))
+    }else if native{
+        Ok(Some(ImportedBlockRecoveryDigest::Blake3))
+    }else{Ok(None)}
+}
+
+pub(super) fn legacy_recovery_digest(state:&Path,scope:Option<&LocalExcludedScope<'_>>,group:i64,parent:i64,name:&str,size:u64,b3:&str,revision:&str,explicit:bool)->Result<Option<ImportedBlockRecoveryDigest>>{
+    ensure!(group>0&&parent>=0&&!name.is_empty()&&hex_exact(revision,32)&&hex_exact(b3,64),"WPS recovery scope invalid");
+    if !state.try_exists()?{ensure!(scope.is_none(),"WPS owned scoped state directory unavailable");return Ok(None)}
+    let c=if cloudsync_workspace_state::existing_authority_present_scoped(state,scope)?{
+        open_existing(state,scope)?
+    }else if legacy_names(state)?.is_empty(){return Ok(None)}
+    else{open(state,scope)?};
+    recovery_digest_choice(&c,group,parent,name,size,b3,revision,explicit)
+}
+
 pub(super) fn legacy_for_recovery(state:&Path,scope:Option<&LocalExcludedScope<'_>>,group:i64,parent:i64,name:&str,size:u64,sha1:&str,b3:&str,sha256:&str,revision:&str)->Result<Option<ImportedBlockReceipt>>{
-    ensure!(hex_exact(revision,32)&&hex_exact(sha1,40)&&hex_exact(b3,64)&&hex_exact(sha256,64),"WPS recovery scope invalid");
+    legacy_for_recovery_selected(state,scope,group,parent,name,size,sha1,b3,Some(sha256),revision)
+}
+
+pub(super) fn legacy_for_recovery_selected(state:&Path,scope:Option<&LocalExcludedScope<'_>>,group:i64,parent:i64,name:&str,size:u64,sha1:&str,b3:&str,sha256:Option<&str>,revision:&str)->Result<Option<ImportedBlockReceipt>>{
+    ensure!(hex_exact(revision,32)&&hex_exact(sha1,40)&&hex_exact(b3,64)&&sha256.is_none_or(|s|hex_exact(s,64)),"WPS recovery scope invalid");
     let c=open(state,scope)?;
+    // Recheck a native-only selection against actual receipt authority; never
+    // silently ignore a SHA256 candidate introduced after the first observation.
+    if sha256.is_none(){recovery_digest_choice(&c,group,parent,name,size,b3,revision,false)?;}
     let newbase=format!("wps-block-session-b3-{}",blake3::hash(&serde_json::to_vec(&json!([group,parent,name,size,sha1,b3]))?).to_hex());
-    let oldbase=format!("wps-block-session-{}",blake3::hash(&serde_json::to_vec(&json!([group,parent,name,size,sha1,sha256]))?).to_hex());
-    let newname=format!("{newbase}.json");let oldname=format!("{oldbase}.json");
-    let newsaved=format!("{newbase}.unpublished-{revision}.json");let oldsaved=format!("{oldbase}.unpublished-{revision}.json");
+    let oldbase=sha256.map(|digest|->Result<String>{
+        Ok(format!("wps-block-session-{}",blake3::hash(&serde_json::to_vec(&json!([group,parent,name,size,sha1,digest]))?).to_hex()))
+    }).transpose()?;
+    let newname=format!("{newbase}.json");let oldname=oldbase.as_ref().map(|base|format!("{base}.json"));
+    let newsaved=format!("{newbase}.unpublished-{revision}.json");let oldsaved=oldbase.as_ref().map(|base|format!("{base}.unpublished-{revision}.json"));
     let matches:Vec<(String,String,Option<i64>,Vec<u8>,Option<String>)>={
         let mut q=c.prepare("SELECT leaf,source_b3,source_creation_ns,raw_record,host_retired_rev FROM wps_block_legacy_receipt WHERE leaf IN (?1,?2,?3,?4) OR host_retired_rev=?5")?;
         let rows=q.query_map(params![newname,oldname,newsaved,oldsaved,revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
@@ -436,9 +498,9 @@ pub(super) fn legacy_for_recovery(state:&Path,scope:Option<&LocalExcludedScope<'
     ensure!(blake3::hash(&raw).to_hex().as_str()==raw_digest,"WPS imported raw receipt differs");
     let qualified=parse_legacy_scope(&leaf,&raw)?;
     ensure!(qualified.group==group&&qualified.parent==parent&&qualified.name==name&&qualified.scope["size"]==size&&qualified.scope["sha1"]==sha1&&
-        if qualified.namespace=="sha256"{qualified.scope["sha256"]==sha256}else{qualified.scope["blake3"]==b3},"WPS imported archive scope differs");
+        if qualified.namespace=="sha256"{sha256.is_some_and(|digest|qualified.scope["sha256"]==digest)}else{qualified.scope["blake3"]==b3},"WPS imported archive scope differs");
     let publication=inspect_block_journal_scope(&raw,&qualified.scope)?;
-    let already_retired=retired.as_deref()==Some(revision)||leaf==newsaved||leaf==oldsaved;
+    let already_retired=retired.as_deref()==Some(revision)||leaf==newsaved||oldsaved.as_deref()==Some(leaf.as_str());
     Ok(Some(ImportedBlockReceipt{leaf,raw_digest,created_ns,publication,already_retired}))
 }
 pub(super) fn retire_imported_for_host(state:&Path,scope:Option<&LocalExcludedScope<'_>>,receipt:&ImportedBlockReceipt,revision:&str)->Result<()>{
@@ -607,6 +669,26 @@ mod tests{
         let c=open(dir,None)?;assert_eq!(read_anchor(&c,&leaf)?.unwrap(),old);
         let actual:Vec<u8>=c.query_row("SELECT raw_record FROM wps_block_legacy_receipt WHERE leaf=?1",[&leaf],|r|r.get(0))?;
         assert_eq!(actual,raw);Ok(())
+    }
+    #[test]fn legacy_recovery_digest_is_selected_before_archive_pass()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();
+        let revision="a".repeat(32);let b3="b".repeat(64);let sha1="a".repeat(40);
+        assert_eq!(legacy_recovery_digest(dir,None,1,0,"missing.bin",20,&b3,&revision,false)?,None);
+        let (legacy_leaf,legacy_raw)=old_fixture(dir,"legacy.bin")?;
+        let sc=json!({"group_id":1,"parent_id":0,"name":"native.bin","size":20,"sha1":sha1,"blake3":b3});
+        let leaf=format!("wps-block-session-b3-{}.json",blake3::hash(&serde_json::to_vec(&json!([1,0,"native.bin",20,sha1,b3]))?).to_hex());
+        let native_raw=block_journal_record(0,"create-armed",&sc,&Value::Null,&[],None)?;
+        fs::write(dir.join(&leaf),&native_raw)?;
+        assert_eq!(legacy_recovery_digest(dir,None,1,0,"missing.bin",20,&b3,&revision,false)?,None);
+        assert_eq!(legacy_recovery_digest(dir,None,1,0,"native.bin",20,&b3,&revision,false)?,Some(ImportedBlockRecoveryDigest::Blake3));
+        assert!(legacy_for_recovery_selected(dir,None,1,0,"native.bin",20,&sha1,&b3,None,&revision)?.is_some());
+        assert!(legacy_recovery_digest(dir,None,1,0,"legacy.bin",20,&b3,&revision,false).is_err());
+        assert!(legacy_for_recovery_selected(dir,None,1,0,"legacy.bin",20,&sha1,&b3,None,&revision).is_err());
+        assert_eq!(legacy_recovery_digest(dir,None,1,0,"legacy.bin",20,&b3,&revision,true)?,Some(ImportedBlockRecoveryDigest::ExplicitLegacySha256));
+        assert!(legacy_for_recovery_selected(dir,None,1,0,"legacy.bin",20,&sha1,&b3,Some(&"c".repeat(64)),&revision)?.is_some());
+        assert_eq!(fs::read(dir.join(&legacy_leaf))?,legacy_raw);
+        assert_eq!(fs::read(dir.join(&leaf))?,native_raw);
+        Ok(())
     }
     #[test]fn product_legacy_sha256_migration_preserves_raw_and_no_new_json()->Result<()>{
         let tmp=tempfile::tempdir()?;let sha1="a".repeat(40);let sha256="c".repeat(64);
