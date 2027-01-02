@@ -575,11 +575,15 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
         let s = tmp.path().join("sftp-state");
         fs::create_dir_all(&l)?;
         fs::write(l.join("sftp_ok.txt"), b"openssh-ordinary-sync-ok")?;
-        Direct::open(&l, &s, &sftp_cfg, true, false, true)?.sync(true)?;
-        assert_eq!(
-            fs::read(sftp_guard.storage_dir.join("scoped/files/sftp_ok.txt"))?,
-            b"openssh-ordinary-sync-ok"
+        // See DIRECT-SFTP-CONFINEMENT-HOLD: ordinary Direct sync over SFTP is refused.
+        let err = Direct::open(&l, &s, &sftp_cfg, true, false, true)
+            .err()
+            .context("Direct SFTP open must fail closed under confinement hold")?;
+        assert!(
+            format!("{err:#}").contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),
+            "expected SFTP_DIRECT_CONFINEMENT_UNAVAILABLE, got: {err:#}"
         );
+        assert!(!sftp_guard.storage_dir.join("scoped/files").exists());
     }
     matrix_rows.push(sftp_row);
 

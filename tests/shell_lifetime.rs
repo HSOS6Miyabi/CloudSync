@@ -332,7 +332,7 @@ fn notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_up
     temp.disable_cleanup(false);
 }
 
-#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1"]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties() {
     for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {

@@ -354,7 +354,6 @@
                 'explorer_volatile_five_status_and_progress_roundtrip'
                 'sync_root_dual_query_by_id_and_folder_persists_across_disconnect_and_clears_on_unregister'
                 'notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_updates'
-                'real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'
             )
         }
         @{
@@ -389,7 +388,10 @@
             Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_EXPLORER_TEST = '1'; CLOUDSYNC_WAITING_UPLOAD_TEST = '1' }
             Skip = $false
             Ignored = $true
-            Tests = @('explorer_waiting_upload_from_actual_shared_read_conflict')
+            Tests = @(
+                'explorer_waiting_upload_from_actual_shared_read_conflict'
+                'real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'
+            )
         }
         @{
             Name = 'explorer-joint'
