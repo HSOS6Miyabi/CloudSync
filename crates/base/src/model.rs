@@ -705,9 +705,11 @@ impl Workspace {
             let mf=catalog.then(||Manifest::for_link(&entry));
             return Ok((entry,mf));
         }
-        let key=file_key(&p,&m);
-        if m.is_dir(){return Ok((Entry{file_key:key,..Entry::directory()},None));}
-        let cloud=crate::cloud_native::is_placeholder(&p);
+        if m.is_dir(){return Ok((Entry{file_key:file_key(&p,&m),..Entry::directory()},None));}
+        #[cfg(windows)]
+        let(key,cloud)=crate::platform::native_file_identity_and_cloud(&p);
+        #[cfg(not(windows))]
+        let(key,cloud)=(file_key(&p,&m),crate::cloud_native::is_placeholder(&p));
         if cloud{if let Some(mut e)=crate::cloud_native::placeholder_at(&p,name)?{e.file_key=key;return Ok((e,None));}}
         let modified=mtime(&m);
         // A clean on-demand placeholder was returned above. For a resident

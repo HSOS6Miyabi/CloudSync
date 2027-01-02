@@ -1005,6 +1005,14 @@ int32_t cs_file_id(const wchar_t* path,uint64_t* volume,uint64_t* id){
 int32_t cs_is_cloud(const wchar_t* path){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);return h&&placeholder(h)?1:0;
 }
+// The scanner already requests both facts. Observe the same ordinary
+// attribute handle once rather than opening a second independent pathname.
+int32_t cs_file_id_and_cloud(const wchar_t* path,uint64_t* volume,uint64_t* id,int32_t* cloud){
+    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
+    *volume=i.dwVolumeSerialNumber;*id=(uint64_t(i.nFileIndexHigh)<<32)|i.nFileIndexLow;
+    *cloud=placeholder(h)?1:0;return S_OK;
+}
 int32_t cs_query(const wchar_t* path,uint8_t* bytes,uint32_t cap,uint32_t* len,int32_t* state,uint64_t* size,uint64_t* on_disk,int32_t* pinned){
     auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     *len=0;*state=0;*size=0;*on_disk=0;*pinned=0;if(!placeholder(h))return S_FALSE;

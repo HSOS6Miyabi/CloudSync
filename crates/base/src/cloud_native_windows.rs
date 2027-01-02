@@ -15,6 +15,7 @@ extern "C"{
     fn cs_hide_local_directory(p:*const u16)->i32;
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
     fn cs_is_cloud(p:*const u16)->i32;
+    fn cs_file_id_and_cloud(p:*const u16,volume:*mut u64,id:*mut u64,cloud:*mut i32)->i32;
     fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
     fn cs_local_data_available(p:*const u16)->i32;
     fn cs_is_local_excluded_handle(raw_handle:*mut c_void)->i32;
@@ -614,6 +615,19 @@ mod ordinary_long_file_id_tests{
     }
 }
 pub fn is_placeholder(p:&Path)->bool{unsafe{cs_is_cloud(wide(p).as_ptr())==1}}
+/// Shared scanner observation: same native identity and placeholder semantics
+/// as the two original functions, one path conversion and one attribute
+/// handle on success. All old long-path/error behavior remains in the slow
+/// path; no stale metadata attribute is used to infer ordinary/CF state.
+#[doc(hidden)]
+#[inline]
+pub fn file_id_and_cloud(p:&Path)->(String,bool){
+    let w=wide(p);let(mut v,mut i,mut cloud)=(0,0,0);
+    let result=unsafe{cs_file_id_and_cloud(w.as_ptr(),&mut v,&mut i,&mut cloud)};
+    if result>=0{return (format!("{v:x}:{i:x}"),cloud==1)}
+    (file_id(p).unwrap_or_default(),is_placeholder(p))
+}
+
 pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
 pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     if !is_placeholder(p){return Ok(None);}
