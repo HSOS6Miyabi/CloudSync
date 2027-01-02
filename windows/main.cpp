@@ -16101,19 +16101,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(std::wstring(setupWizard->title_block().Text())!=ui::tr(L"Setup wizard")||std::wstring(setupWizard->step_block().Text())!=ui::tr(L"Step 1 of 7")||
                     buttonText(setupWizard->next_button())!=ui::tr(L"Next")||buttonText(setupWizard->skip_button())!=ui::tr(L"Skip for now")||setupWizard->back_button().IsEnabled())
                     throw std::runtime_error("wizard Welcome labels, step indicator or navigation are incorrect");
-                for(int i:{0,1,3}){
+                // Wizard card indices are Mode enum values, not Settings
+                // ComboBox indices. WPS is Mode::Wps (2); Restic (3) belongs
+                // to the separate Family step, not the Welcome driver grid.
+                constexpr int serverCardIndex=static_cast<int>(setup_ui::Mode::Server);
+                constexpr int directCardIndex=static_cast<int>(setup_ui::Mode::Direct);
+                constexpr int wpsCardIndex=static_cast<int>(setup_ui::Mode::Wps);
+                constexpr int resticCardIndex=static_cast<int>(setup_ui::Mode::Restic);
+                if(setupWizard->mode_button(resticCardIndex)||setupWizard->mode_card(resticCardIndex))
+                    throw std::runtime_error("Restic must not be a storage driver card");
+                for(int i:{serverCardIndex,directCardIndex,wpsCardIndex}){
                     auto radio=setupWizard->mode_button(i);auto card=setupWizard->mode_card(i);
-                    if(!radio||!card||radio.ActualWidth()<=0||radio.ActualHeight()<=0||card.ActualWidth()<=0)throw std::runtime_error("wizard mode card is not laid out");
+                    if(!radio||!card||radio.ActualWidth()<=0||radio.ActualHeight()<=0||card.ActualWidth()<=0)
+                        throw std::runtime_error("wizard mode card is not laid out: Mode enum "+std::to_string(i));
                     auto name=std::wstring(AutomationProperties::GetName(radio));
-                    if(name.empty()||(ui::chinese()&&i==0&&name.find(L"CloudSync 服务器")==std::wstring::npos))throw std::runtime_error("wizard mode card has no localized accessible name");
+                    if(name.empty()||(ui::chinese()&&i==serverCardIndex&&name.find(L"CloudSync 服务器")==std::wstring::npos))throw std::runtime_error("wizard mode card has no localized accessible name");
                 }
                 auto origin=[&](int i){return setupWizard->mode_card(i).TransformToVisual(setupWizard->root()).TransformPoint({0,0});};
-                const auto p0=origin(0),p1=origin(1),p3=origin(3);
-                if(setupWizard->mode_button(2)||setupWizard->mode_card(2))throw std::runtime_error("Restic must not be a storage driver card");
-                const auto cardsGrid=setupWizard->mode_card(0).Parent().as<Grid>();
+                const auto p0=origin(serverCardIndex),p1=origin(directCardIndex),pWps=origin(wpsCardIndex);
+                const auto cardsGrid=setupWizard->mode_card(serverCardIndex).Parent().as<Grid>();
                 if(cardsGrid.ActualWidth()<560){
-                    if(std::abs(p1.X-p0.X)>=1||std::abs(p3.X-p0.X)>=1||p1.Y<p0.Y+setupWizard->mode_card(0).ActualHeight()||p3.Y<p1.Y+setupWizard->mode_card(1).ActualHeight())throw std::runtime_error("wizard narrow mode cards overlap");
-                }else if(!(p1.X>=p0.X+setupWizard->mode_card(0).ActualWidth()&&p3.Y>=p0.Y+setupWizard->mode_card(0).ActualHeight()&&std::abs(p0.Y-p1.Y)<1))throw std::runtime_error("wizard wide mode cards overlap");
+                    if(std::abs(p1.X-p0.X)>=1||std::abs(pWps.X-p0.X)>=1||p1.Y<p0.Y+setupWizard->mode_card(serverCardIndex).ActualHeight()||pWps.Y<p1.Y+setupWizard->mode_card(directCardIndex).ActualHeight())throw std::runtime_error("wizard narrow mode cards overlap");
+                }else if(!(p1.X>=p0.X+setupWizard->mode_card(serverCardIndex).ActualWidth()&&pWps.Y>=p0.Y+setupWizard->mode_card(serverCardIndex).ActualHeight()&&std::abs(p0.Y-p1.Y)<1))throw std::runtime_error("wizard wide mode cards overlap");
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(80));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Welcome||setupWizard->error()!=ui::tr(L"Choose how CloudSync should sync your files.")||
                     !setupWizard->error_block()||setupWizard->error_block().Visibility()!=Visibility::Visible)
