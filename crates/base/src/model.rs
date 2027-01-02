@@ -3285,7 +3285,8 @@ pub mod unix_native_retirement {
                 fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
             },
         },
-        path::{Component, Path},
+        path::Path,
+        time::UNIX_EPOCH,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3310,6 +3311,7 @@ pub mod unix_native_retirement {
         ForeignOrMultiLinkedTarget { detail: String },
         NonEmptyDirectory,
         TargetChangedOrWriterActive { detail: String },
+        InodeReuseUnprovable { detail: String },
     }
 
     impl fmt::Display for UnixOverwriteHoldReason {
@@ -3336,6 +3338,9 @@ pub mod unix_native_retirement {
                 ),
                 Self::TargetChangedOrWriterActive { detail } => {
                     write!(f, "Unix in-place retirement HOLD: target changed or active writer ({detail})")
+                }
+                Self::InodeReuseUnprovable { detail } => {
+                    write!(f, "Unix in-place retirement HOLD: inode reuse cannot be disambiguated ({detail})")
                 }
             }
         }
@@ -3373,6 +3378,27 @@ pub mod unix_native_retirement {
         pub mode: u32,
         pub size: u64,
         pub b3: String,
+        pub mtime_sec: i64,
+        pub mtime_nsec: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub btime_sec: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub btime_nsec: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub inode_gen: Option<u64>,
+    }
+
+    impl UnixInodeWitness {
+        pub fn btime(&self) -> Option<(i64, u32)> {
+            self.btime_sec.zip(self.btime_nsec)
+        }
+
+        /// True when the filesystem exposed at least one immutable
+        /// inode-instance discriminator (`inode_gen` or birth time) capable of
+        /// distinguishing an immediately reused inode number with identical bytes.
+        pub fn has_reuse_proof(&self) -> bool {
+            self.inode_gen.is_some() || self.btime().is_some()
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3405,6 +3431,10 @@ pub mod unix_native_retirement {
         pub old_ino: u64,
         pub old_b3: String,
         pub old_size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub quarantine_ctime_sec: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub quarantine_ctime_nsec: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub archived_leaf: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3499,9 +3529,15 @@ pub mod unix_native_retirement {
             w.require_exclusive_owner()?;
             w.verify()?;
             ensure!(valid_path(rel_path), "invalid Unix retirement path");
-            let target_path = w.path(rel_path)?;
-            let parent = target_path.parent().context("Unix retirement parent missing")?;
-            let relative = parent.strip_prefix(&w.root)?;
+            // Walk only parent directories descriptor-relatively with O_NOFOLLOW;
+            // do not call `w.path(rel_path)` here because a symlink at the target
+            // leaf must be classified as `ForeignOrMultiLinkedTarget` rather than
+            // `UnqualifiedParent`.
+            let mut segments = rel_path.split('/');
+            let target_leaf_str = segments
+                .next_back()
+                .context("Unix retirement target leaf missing")?;
+            let target_leaf = valid_leaf(std::ffi::OsStr::new(target_leaf_str))?;
             let root = open_dir(&w.root)?;
             let root_id = check_owned_dir(&root)?;
             let mut current_path = w.root.clone();
@@ -3513,11 +3549,8 @@ pub mod unix_native_retirement {
                 root_id.clone(),
             )];
             let mut target_chain = vec![root];
-            for part in relative.components() {
-                let Component::Normal(part) = part else {
-                    bail!("Unix retirement parent escaped workspace root");
-                };
-                let name = valid_leaf(part)?;
+            for part in segments {
+                let name = valid_leaf(std::ffi::OsStr::new(part))?;
                 let f = open_at(
                     target_chain.last().context("Unix root missing")?,
                     &name,
@@ -3547,8 +3580,6 @@ pub mod unix_native_retirement {
                 })
                 .into());
             }
-            let target_leaf =
-                valid_leaf(target_path.file_name().context("Unix retirement target leaf missing")?)?;
             w.verify()?;
             Ok(Self { work, target_chain, root_id, work_id, chain, target_leaf })
         }
@@ -3581,8 +3612,84 @@ pub mod unix_native_retirement {
         }
     }
 
+    fn file_btime(m: &Metadata) -> Option<(i64, u32)> {
+        let created = m.created().ok()?;
+        match created.duration_since(UNIX_EPOCH) {
+            Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
+            Err(e) => {
+                let d = e.duration();
+                let secs = i64::try_from(d.as_secs()).ok()?;
+                if d.subsec_nanos() == 0 {
+                    Some((-secs, 0))
+                } else {
+                    Some((-secs - 1, 1_000_000_000 - d.subsec_nanos()))
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    ))]
+    fn file_inode_gen(file: &File) -> Option<u64> {
+        // Linux <linux/fs.h>: #define FS_IOC_GETVERSION _IOR('v', 1, long)
+        // Filesystems such as ext4/xfs/btrfs populate `i_generation` (low 32 bits)
+        // and advance it on inode reuse; tmpfs returns ENOTTY/EOPNOTSUPP -> None.
+        const FS_IOC_GETVERSION: u32 = (2u32 << 30)
+            | ((std::mem::size_of::<libc::c_long>() as u32) << 16)
+            | ((b'v' as u32) << 8)
+            | 1;
+        let mut inode_gen: libc::c_long = 0;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GETVERSION as _, &mut inode_gen) };
+        if rc == 0 {
+            Some((inode_gen as u64) & 0xffff_ffff)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn file_inode_gen(file: &File) -> Option<u64> {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let st = unsafe { st.assume_init() };
+        if st.st_gen != 0 {
+            Some(st.st_gen as u64)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        )
+    )))]
+    fn file_inode_gen(_file: &File) -> Option<u64> {
+        None
+    }
+
     fn capture_witness(file: &File, expected_size: u64, expected_b3: &str) -> Result<UnixInodeWitness> {
         let before = file.metadata()?;
+        let before_btime = file_btime(&before);
+        let before_gen = file_inode_gen(file);
         ensure!(
             before.is_file()
                 && before.nlink() == 1
@@ -3598,6 +3705,8 @@ pub mod unix_native_retirement {
             expected_size,
         )?;
         let after = file.metadata()?;
+        let after_btime = file_btime(&after);
+        let after_gen = file_inode_gen(file);
         ensure!(
             read.size == expected_size
                 && read.digest == expected_b3
@@ -3613,6 +3722,8 @@ pub mod unix_native_retirement {
                     before.mtime_nsec(),
                     before.ctime(),
                     before.ctime_nsec(),
+                    before_btime,
+                    before_gen,
                 ) == (
                     after.dev(),
                     after.ino(),
@@ -3625,6 +3736,8 @@ pub mod unix_native_retirement {
                     after.mtime_nsec(),
                     after.ctime(),
                     after.ctime_nsec(),
+                    after_btime,
+                    after_gen,
                 ),
             "Unix inode bytes or generation changed during observation"
         );
@@ -3636,11 +3749,18 @@ pub mod unix_native_retirement {
             mode: before.mode(),
             size: before.len(),
             b3: read.digest,
+            mtime_sec: before.mtime(),
+            mtime_nsec: before.mtime_nsec(),
+            btime_sec: before_btime.map(|(s, _)| s),
+            btime_nsec: before_btime.map(|(_, ns)| ns),
+            inode_gen: before_gen,
         })
     }
 
     fn verify_witness(file: &File, expected: &UnixInodeWitness, allow_private_mode: bool) -> Result<()> {
         let before = file.metadata()?;
+        let before_btime = file_btime(&before);
+        let before_gen = file_inode_gen(file);
         let mode_ok = before.mode() == expected.mode
             || (allow_private_mode
                 && (before.mode() & !0o777) == (expected.mode & !0o777)
@@ -3653,7 +3773,11 @@ pub mod unix_native_retirement {
                 && before.uid() == expected.uid
                 && before.gid() == expected.gid
                 && mode_ok
-                && before.len() == expected.size,
+                && before.len() == expected.size
+                && before.mtime() == expected.mtime_sec
+                && before.mtime_nsec() == expected.mtime_nsec
+                && before_btime == expected.btime()
+                && before_gen == expected.inode_gen,
             "Unix inode metadata differs from durable intent; preserve all files"
         );
         let read = crate::ordinary_file::copy_checked(
@@ -3662,6 +3786,8 @@ pub mod unix_native_retirement {
             expected.size,
         )?;
         let after = file.metadata()?;
+        let after_btime = file_btime(&after);
+        let after_gen = file_inode_gen(file);
         ensure!(
             read.size == expected.size
                 && read.digest == expected.b3
@@ -3673,6 +3799,8 @@ pub mod unix_native_retirement {
                     before.mtime_nsec(),
                     before.ctime(),
                     before.ctime_nsec(),
+                    before_btime,
+                    before_gen,
                 ) == (
                     after.dev(),
                     after.ino(),
@@ -3681,8 +3809,36 @@ pub mod unix_native_retirement {
                     after.mtime_nsec(),
                     after.ctime(),
                     after.ctime_nsec(),
+                    after_btime,
+                    after_gen,
                 ),
             "Unix inode content or generation changed; preserve all files"
+        );
+        Ok(())
+    }
+
+    fn verify_quarantine_disposal_witness(
+        q_file: &File,
+        expected: &UnixInodeWitness,
+        receipt: &UnixRetirementReceipt,
+    ) -> Result<()> {
+        if !expected.has_reuse_proof() {
+            return Err(UnixOverwriteHoldError(
+                UnixOverwriteHoldReason::InodeReuseUnprovable {
+                    detail: format!(
+                        "dev={} ino={} lacks filesystem inode generation and birth time; refusing ambiguous post-commit disposal",
+                        expected.dev, expected.ino
+                    ),
+                },
+            )
+            .into());
+        }
+        verify_witness(q_file, expected, true)?;
+        let q_meta = q_file.metadata()?;
+        ensure!(
+            receipt.quarantine_ctime_sec == Some(q_meta.ctime())
+                && receipt.quarantine_ctime_nsec == Some(q_meta.ctime_nsec()),
+            "quarantine inode ctime differs from committed receipt; retained"
         );
         Ok(())
     }
@@ -3701,6 +3857,8 @@ pub mod unix_native_retirement {
                 && intent.parent_chain.len() <= 256
                 && intent.old.ino != 0
                 && valid_hash(&intent.old.b3)
+                && intent.old.btime_sec.is_some() == intent.old.btime_nsec.is_some()
+                && intent.old.btime_nsec.is_none_or(|n| n < 1_000_000_000)
                 && intent.quarantine_leaf == format!("retire-q-{op}")
                 && intent.new.is_some() == intent.stage_leaf.is_some(),
             "invalid Unix retirement durable intent"
@@ -3709,6 +3867,8 @@ pub mod unix_native_retirement {
             ensure!(
                 new.ino != 0
                     && valid_hash(&new.b3)
+                    && new.btime_sec.is_some() == new.btime_nsec.is_some()
+                    && new.btime_nsec.is_none_or(|n| n < 1_000_000_000)
                     && new.dev == intent.old.dev
                     && new.ino != intent.old.ino,
                 "invalid Unix retirement replacement witness"
@@ -3946,9 +4106,13 @@ pub mod unix_native_retirement {
         }
         let record = journal.load::<UnixRetirementIntent, UnixRetirementReceipt>(op, rel_path)?;
         ensure!(
-            record.phase as i64 >= Phase::Committed as i64 && record.receipt.is_some(),
+            record.phase as i64 >= Phase::Committed as i64,
             "cannot dispose quarantine before durable commit receipt"
         );
+        let receipt = record
+            .receipt
+            .as_ref()
+            .context("cannot dispose quarantine before durable commit receipt")?;
         ensure!(
             record.intent.history_leaf.is_none(),
             "cannot dispose archived history inode"
@@ -3960,7 +4124,7 @@ pub mod unix_native_retirement {
         let Some(q_file) = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)? else {
             return Ok(false);
         };
-        verify_witness(&q_file, &record.intent.old, true)?;
+        verify_quarantine_disposal_witness(&q_file, &record.intent.old, receipt)?;
         ensure!(
             fstat_exact(
                 &parents.work,
@@ -4276,16 +4440,19 @@ pub mod unix_native_retirement {
                 "Unix deletion target occupied before commit"
             );
         }
-        if let Some(hc) = &hist_c {
+        let (quarantine_ctime_sec, quarantine_ctime_nsec) = if let Some(hc) = &hist_c {
             let h = open_at(&parents.work, hc, libc::O_RDONLY)?
                 .context("Unix retirement history missing before commit")?;
             ensure!(h.metadata()?.mode() & 0o077 == 0, "Unix archived history is not private");
             verify_witness(&h, &intent.old, true)?;
+            (None, None)
         } else {
             let q = open_at(&parents.work, &quarantine_c, libc::O_RDONLY)?
                 .context("Unix retirement quarantine missing before commit")?;
             verify_witness(&q, &intent.old, false)?;
-        }
+            let q_meta = q.metadata()?;
+            (Some(q_meta.ctime()), Some(q_meta.ctime_nsec()))
+        };
         parents.verify_against(w, &intent)?;
 
         let receipt = UnixRetirementReceipt {
@@ -4296,6 +4463,8 @@ pub mod unix_native_retirement {
             old_ino: intent.old.ino,
             old_b3: intent.old.b3.clone(),
             old_size: intent.old.size,
+            quarantine_ctime_sec,
+            quarantine_ctime_nsec,
             archived_leaf: intent.history_leaf.clone(),
             new_dev: intent.new.as_ref().map(|n| n.dev),
             new_ino: intent.new.as_ref().map(|n| n.ino),
@@ -4592,7 +4761,7 @@ pub mod unix_native_retirement {
             let old_entry2 = w2.inspect("drop.bin", None, true)?;
             let op2 = digest(b"delete-no-history");
             let mut journal2 = open_journal(&w2, &scope2)?;
-            prepare_unix_in_place_retirement(
+            let intent2 = prepare_unix_in_place_retirement(
                 &w2,
                 &mut journal2,
                 &op2,
@@ -4618,28 +4787,186 @@ pub mod unix_native_retirement {
                 (fs::metadata(&q_path)?.dev(), fs::metadata(&q_path)?.ino()),
                 (old_dev2, old_ino2)
             );
-            let receipt2 = recover_unix_in_place_retirement(
-                &w2,
-                &mut journal2,
-                &op2,
-                "drop.bin",
-                UnixTargetIsolation::DedicatedNamespaceQualified,
-                None,
-            )?;
-            assert!(receipt2.archived_leaf.is_none());
-            assert!(!target2.exists() && !q_path.exists());
-            // A later foreign file with the same quarantine name is never unlinked.
-            let (_, foreign_ino) = write_owned_file(&q_path, b"dispose after commit")?;
+            // Allocate a foreign file with identical bytes WHILE `q_path` still
+            // holds `old_ino2` so the kernel guarantees a distinct inode number.
+            let foreign_tmp = w2.work.join("foreign-distinct-inode");
+            let (_, foreign_ino) = write_owned_file(&foreign_tmp, b"dispose after commit")?;
             assert_ne!(foreign_ino, old_ino2);
-            assert!(dispose_committed_quarantine(
-                &w2,
-                &journal2,
-                &op2,
-                "drop.bin",
+            if intent2.old.has_reuse_proof() {
+                let receipt2 = recover_unix_in_place_retirement(
+                    &w2,
+                    &mut journal2,
+                    &op2,
+                    "drop.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                    None,
+                )?;
+                assert!(receipt2.archived_leaf.is_none());
+                assert!(!target2.exists() && !q_path.exists());
+                // Move the distinct-inode foreign file into the quarantine name;
+                // post-commit disposal must refuse and preserve it intact.
+                fs::rename(&foreign_tmp, &q_path)?;
+                assert!(dispose_committed_quarantine(
+                    &w2,
+                    &journal2,
+                    &op2,
+                    "drop.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                )
+                .is_err());
+                assert_eq!(fs::metadata(&q_path)?.ino(), foreign_ino);
+                assert_eq!(fs::read(&q_path)?, b"dispose after commit");
+            } else {
+                // Filesystem exposes neither inode generation nor birth time
+                // (e.g. tmpfs): disposal must fail closed with HOLD and retain `q_path`.
+                let err = recover_unix_in_place_retirement(
+                    &w2,
+                    &mut journal2,
+                    &op2,
+                    "drop.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                    None,
+                )
+                .expect_err("filesystem without reuse proof must HOLD quarantine disposal");
+                assert!(matches!(
+                    err.downcast_ref::<UnixOverwriteHoldError>(),
+                    Some(UnixOverwriteHoldError(
+                        UnixOverwriteHoldReason::InodeReuseUnprovable { .. }
+                    ))
+                ));
+                assert_eq!(fs::metadata(&q_path)?.ino(), old_ino2);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn unix_in_place_quarantine_disposal_disambiguates_inode_reuse_or_holds() -> Result<()> {
+            // Part 1: Immediate same-name, same-content recreation after post-commit
+            // disposal (where Linux ext4 may immediately reuse `old_ino`) must NEVER
+            // be unlinked by a subsequent `dispose_committed_quarantine` call.
+            let (_t, w, scope) = owned_fixture()?;
+            let target = w.root.join("reuse.bin");
+            let payload = b"same content after immediate inode reuse";
+            let (old_dev, old_ino) = write_owned_file(&target, payload)?;
+            let old_entry = w.inspect("reuse.bin", None, true)?;
+            let op = digest(b"delete-no-history-reuse");
+            let mut journal = open_journal(&w, &scope)?;
+            let intent = prepare_unix_in_place_retirement(
+                &w,
+                &mut journal,
+                &op,
+                "reuse.bin",
+                &old_entry,
+                None,
+                None,
+                None,
                 UnixTargetIsolation::DedicatedNamespaceQualified,
-            )
-            .is_err());
-            assert_eq!(fs::metadata(&q_path)?.ino(), foreign_ino);
+            )?;
+            let q_path = w.work.join(format!("retire-q-{op}"));
+            if intent.old.has_reuse_proof() {
+                let receipt = recover_unix_in_place_retirement(
+                    &w,
+                    &mut journal,
+                    &op,
+                    "reuse.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                    None,
+                )?;
+                assert!(receipt.archived_leaf.is_none());
+                assert!(!target.exists() && !q_path.exists());
+                // Immediately recreate `q_path` with identical bytes; even if the
+                // filesystem reuses `old_ino`, disposal must refuse and keep the file.
+                let (recreated_dev, recreated_ino) = write_owned_file(&q_path, payload)?;
+                assert_eq!(recreated_dev, old_dev);
+                assert!(dispose_committed_quarantine(
+                    &w,
+                    &journal,
+                    &op,
+                    "reuse.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                )
+                .is_err());
+                let after = fs::metadata(&q_path)?;
+                assert_eq!((after.dev(), after.ino()), (recreated_dev, recreated_ino));
+                assert_eq!(fs::read(&q_path)?, payload);
+            } else {
+                let err = recover_unix_in_place_retirement(
+                    &w,
+                    &mut journal,
+                    &op,
+                    "reuse.bin",
+                    UnixTargetIsolation::DedicatedNamespaceQualified,
+                    None,
+                )
+                .expect_err("filesystem without reuse proof must HOLD quarantine disposal");
+                assert!(matches!(
+                    err.downcast_ref::<UnixOverwriteHoldError>(),
+                    Some(UnixOverwriteHoldError(
+                        UnixOverwriteHoldReason::InodeReuseUnprovable { .. }
+                    ))
+                ));
+                assert_eq!(fs::metadata(&q_path)?.ino(), old_ino);
+            }
+
+            // Part 2: Deterministic same-inode-number, same-content verification
+            // against a live file descriptor: generation/btime/ctime mismatch must
+            // refuse, and absence of both generation and birth time must fail-closed HOLD.
+            let (_t2, w2, _scope2) = owned_fixture()?;
+            let probe = w2.work.join("reuse-probe.bin");
+            write_owned_file(&probe, payload)?;
+            let probe_file = File::open(&probe)?;
+            let exact_witness = capture_witness(&probe_file, payload.len() as u64, &digest(payload))?;
+            let probe_meta = probe_file.metadata()?;
+            let base_receipt = UnixRetirementReceipt {
+                intent_b3: digest(b"probe-intent"),
+                op: digest(b"probe-op"),
+                target: "reuse.bin".into(),
+                old_dev: exact_witness.dev,
+                old_ino: exact_witness.ino,
+                old_b3: exact_witness.b3.clone(),
+                old_size: exact_witness.size,
+                quarantine_ctime_sec: Some(probe_meta.ctime()),
+                quarantine_ctime_nsec: Some(probe_meta.ctime_nsec()),
+                archived_leaf: None,
+                new_dev: None,
+                new_ino: None,
+                new_b3: None,
+                new_size: None,
+            };
+
+            // (a) Different inode_gen on exact same (dev, ino, content) -> refuse.
+            let mut gen_mismatch = exact_witness.clone();
+            gen_mismatch.inode_gen = Some(exact_witness.inode_gen.unwrap_or(0) ^ 1);
+            assert!(verify_quarantine_disposal_witness(&probe_file, &gen_mismatch, &base_receipt).is_err());
+
+            // (b) Different btime on exact same (dev, ino, content) -> refuse.
+            let mut btime_mismatch = exact_witness.clone();
+            btime_mismatch.btime_sec = Some(exact_witness.btime_sec.unwrap_or(1_700_000_000));
+            btime_mismatch.btime_nsec = Some((exact_witness.btime_nsec.unwrap_or(0) + 1) % 1_000_000_000);
+            assert!(verify_quarantine_disposal_witness(&probe_file, &btime_mismatch, &base_receipt).is_err());
+
+            // (c) Different quarantine ctime on exact same (dev, ino, content) -> refuse.
+            let mut ctime_mismatch = base_receipt.clone();
+            ctime_mismatch.quarantine_ctime_nsec = Some(probe_meta.ctime_nsec().wrapping_add(1));
+            assert!(verify_quarantine_disposal_witness(&probe_file, &exact_witness, &ctime_mismatch).is_err());
+
+            // (d) Neither inode_gen nor btime available -> fail-closed HOLD (never unlink).
+            let mut no_proof = exact_witness.clone();
+            no_proof.inode_gen = None;
+            no_proof.btime_sec = None;
+            no_proof.btime_nsec = None;
+            assert!(!no_proof.has_reuse_proof());
+            let err = verify_quarantine_disposal_witness(&probe_file, &no_proof, &base_receipt)
+                .expect_err("witness without reuse proof must fail-closed HOLD");
+            assert!(matches!(
+                err.downcast_ref::<UnixOverwriteHoldError>(),
+                Some(UnixOverwriteHoldError(
+                    UnixOverwriteHoldReason::InodeReuseUnprovable { .. }
+                ))
+            ));
+            if exact_witness.has_reuse_proof() {
+                verify_quarantine_disposal_witness(&probe_file, &exact_witness, &base_receipt)?;
+            }
             Ok(())
         }
 
@@ -4701,6 +5028,20 @@ pub mod unix_native_retirement {
                 qualify_unix_in_place_retirement(
                     &w,
                     "gw/file",
+                    &dummy,
+                    UnixTargetIsolation::DedicatedNamespaceQualified
+                )?,
+                UnixOverwriteQualification::Hold(UnixOverwriteHoldReason::UnqualifiedParent { .. })
+            ));
+            // Symlink in parent directory must also be refused as UnqualifiedParent.
+            fs::create_dir(w.root.join("real_dir"))?;
+            fs::set_permissions(w.root.join("real_dir"), Permissions::from_mode(0o755))?;
+            write_owned_file(&w.root.join("real_dir/file"), b"x")?;
+            std::os::unix::fs::symlink(w.root.join("real_dir"), w.root.join("link_dir"))?;
+            assert!(matches!(
+                qualify_unix_in_place_retirement(
+                    &w,
+                    "link_dir/file",
                     &dummy,
                     UnixTargetIsolation::DedicatedNamespaceQualified
                 )?,

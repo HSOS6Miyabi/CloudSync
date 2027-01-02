@@ -120,7 +120,7 @@ run_step \
 
 run_step \
     "OUT-01B/retirement" \
-    "Unix in-place retirement qualification (OrdinarySharedUid HOLD, crash recovery, symlink/hardlink/gw-parent)" \
+    "Unix in-place retirement qualification (OrdinarySharedUid HOLD, crash recovery, inode-reuse disambiguation/HOLD, symlink/hardlink/gw-parent)" \
     cargo test --locked -p cloudsync-base --lib -- \
     model::unix_native_retirement::tests:: \
     --nocapture
