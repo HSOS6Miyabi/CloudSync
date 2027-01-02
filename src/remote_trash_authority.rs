@@ -72,19 +72,10 @@ impl HistoryJournal{
   ensure!(self.conn.execute("UPDATE remote_recycle_root SET phase=2,proof=?5,proof_b3=?6,creation_readback=?7 WHERE scope=?1 AND owner=?2 AND phase=1 AND reserve=?3 AND reserve_b3=?4",params![hex(self.scope),hex(self.owner),raw,b3,pr,pb,hex(exact_creation_readback)])?==1,"trash root verify refused");Ok(())
  }
  pub(crate) fn require_owned_trash_root(&self,proof:&TrashRootProof)->Result<OwnedTrashAuthority>{
-  proof.validate()?;let(raw,b3):(Vec<u8>,String)=self.conn.query_row("SELECT proof,proof_b3 FROM remote_recycle_root WHERE scope=?1 AND owner=?2 AND phase=2",params![hex(self.scope),hex(self.owner)],|r|Ok((r.get(0)?,r.get(1)?)))?;
-  ensure!(&decode::<TrashRootProof>(&raw,&b3)?==proof,"owned trash root changed");
-  Ok(OwnedTrashAuthority{scope:self.scope,owner:self.owner,proof:proof.clone()})
+  self.read_view().require_owned_trash_root(proof)
  }
  fn trash_directory_parent(&self,proof:&TrashRootProof,relative:&str,parent_id:&str)->Result<()>{
-  self.require_owned_trash_root(proof)?;
-  let mut parts=relative.split('/');let group=parts.next().context("trash group absent")?;
-  ensure!(op_id(group)&&parts.next().is_none_or(|p|matches!(p,"current"|"history"))&&wps365_sdk::model::valid_path(relative)&&!wps365_sdk::model::has_reserved_dot_segment(relative)&&relative.split('/').all(|s|s.encode_utf16().count()<=255)&&identity(parent_id),"trash directory identity invalid");
-  if let Some((parent,_))=relative.rsplit_once('/'){
-   let(saved,id):(String,String)=self.conn.query_row("SELECT relative,directory_id FROM remote_recycle_directory WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND phase=2",params![hex(self.scope),hex(self.owner),parent.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?)))?;
-   ensure!(saved==parent&&id==parent_id,"trash parent identity drift");
-  }else{ensure!(parent_id==proof.trash_folder_id,"trash root parent differs");}
-  Ok(())
+  self.read_view().trash_directory_parent(proof,relative,parent_id)
  }
  pub(crate) fn reserve_trash_directory(&mut self,proof:&TrashRootProof,relative:&str,parent_id:&str,actual_absence:[u8;32])->Result<()>{
   self.trash_directory_parent(proof,relative,parent_id)?;ensure!(actual_absence!=[0;32],"trash directory absence unproved");
@@ -105,9 +96,7 @@ impl HistoryJournal{
   ensure!(self.conn.execute("UPDATE remote_recycle_directory SET phase=2,directory_id=?6,proof=?7 WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND relative=?4 AND parent_id=?5 AND phase=1",params![hex(self.scope),hex(self.owner),relative.to_lowercase(),relative,parent_id,directory_id,hex(exact_creation_readback)])?==1,"trash directory verify refused");Ok(())
  }
  pub(crate) fn require_trash_directory(&self,proof:&TrashRootProof,relative:&str,directory_id:&str,parent_id:&str)->Result<()>{
-  self.trash_directory_parent(proof,relative,parent_id)?;
-  let id:Option<String>=self.conn.query_row("SELECT directory_id FROM remote_recycle_directory WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND relative=?4 AND parent_id=?5 AND phase=2",params![hex(self.scope),hex(self.owner),relative.to_lowercase(),relative,parent_id],|r|r.get(0)).optional()?;
-  ensure!(id.as_deref()==Some(directory_id),"trash directory not owned");Ok(())
+  self.read_view().require_trash_directory(proof,relative,directory_id,parent_id)
  }
  pub(crate) fn bind_owned_trash_route(&self,proof:&TrashRootProof,actual:&ScopedOwnedRecycleCapabilities,status:&RecycleStatus)->Result<OwnedTrashRoute>{
   self.require_owned_trash_root(proof)?;
@@ -123,5 +112,28 @@ impl HistoryJournal{
  pub(crate) fn require_recent_history_authority(&self,a:&RecentHistoryAuthority)->Result<()>{
   ensure!(a.scope==self.scope&&a.owner==self.owner&&a.history.root_id==a.trash.root_id,"recent history authority differs");
   self.require_owned_root(&a.history)?;self.require_owned_trash_root(&a.trash)?;Ok(())
+ }
+}
+
+impl HistoryReadView<'_>{
+ pub(crate) fn require_owned_trash_root(&self,proof:&TrashRootProof)->Result<OwnedTrashAuthority>{
+  proof.validate()?;let(raw,b3):(Vec<u8>,String)=self.conn.query_row("SELECT proof,proof_b3 FROM remote_recycle_root WHERE scope=?1 AND owner=?2 AND phase=2",params![hex(self.scope),hex(self.owner)],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  ensure!(&decode::<TrashRootProof>(&raw,&b3)?==proof,"owned trash root changed");
+  Ok(OwnedTrashAuthority{scope:self.scope,owner:self.owner,proof:proof.clone()})
+ }
+ fn trash_directory_parent(&self,proof:&TrashRootProof,relative:&str,parent_id:&str)->Result<()>{
+  self.require_owned_trash_root(proof)?;
+  let mut parts=relative.split('/');let group=parts.next().context("trash group absent")?;
+  ensure!(op_id(group)&&parts.next().is_none_or(|p|matches!(p,"current"|"history"))&&wps365_sdk::model::valid_path(relative)&&!wps365_sdk::model::has_reserved_dot_segment(relative)&&relative.split('/').all(|s|s.encode_utf16().count()<=255)&&identity(parent_id),"trash directory identity invalid");
+  if let Some((parent,_))=relative.rsplit_once('/'){
+   let(saved,id):(String,String)=self.conn.query_row("SELECT relative,directory_id FROM remote_recycle_directory WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND phase=2",params![hex(self.scope),hex(self.owner),parent.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+   ensure!(saved==parent&&id==parent_id,"trash parent identity drift");
+  }else{ensure!(parent_id==proof.trash_folder_id,"trash root parent differs");}
+  Ok(())
+ }
+ pub(crate) fn require_trash_directory(&self,proof:&TrashRootProof,relative:&str,directory_id:&str,parent_id:&str)->Result<()>{
+  self.trash_directory_parent(proof,relative,parent_id)?;
+  let id:Option<String>=self.conn.query_row("SELECT directory_id FROM remote_recycle_directory WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND relative=?4 AND parent_id=?5 AND phase=2",params![hex(self.scope),hex(self.owner),relative.to_lowercase(),relative,parent_id],|r|r.get(0)).optional()?;
+  ensure!(id.as_deref()==Some(directory_id),"trash directory not owned");Ok(())
  }
 }

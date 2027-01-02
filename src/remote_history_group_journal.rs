@@ -122,19 +122,14 @@ impl HistoryJournal{
   Ok(GroupHistoryAuthority{scope:self.scope,owner:self.owner,binding:HistoryGroupBinding::KnownAbsent{root_id:root_id.into(),absence_proof:actual_absence}})
  }
  pub(crate) fn require_group_binding(&self,a:&GroupHistoryAuthority)->Result<()>{
-  ensure!(a.scope==self.scope&&a.owner==self.owner,"group history owner differs");
-  match &a.binding{HistoryGroupBinding::Owned{proof}=>self.require_owned_root(proof),HistoryGroupBinding::KnownAbsent{root_id,absence_proof}=>{ensure!(identity(root_id)&&*absence_proof!=[0;32],"group history absence binding invalid");Ok(())}}
+  self.read_view().require_group_binding(a)
  }
  /// Resume against actual live remote root and the exact durably recorded
  /// group binding, not a guessed history root. For a current-only group
  /// originally observed absent, later history enrolment does not alter that
  /// immutable old group membership.
  pub(crate) fn resume_group_history_authority(&self,op:&str,actual_root_id:&str,actual_history:Option<&ScopeProof>)->Result<GroupHistoryAuthority>{
-  let(raw,b3):(Vec<u8>,String)=self.conn.query_row("SELECT history_binding,history_binding_b3 FROM remote_history_group_origin WHERE scope=?1 AND owner=?2 AND op=?3",params![hex(self.scope),hex(self.owner),op],|r|Ok((r.get(0)?,r.get(1)?)))?;
-  let binding:HistoryGroupBinding=decode(&raw,&b3)?;
-  let a=GroupHistoryAuthority{scope:self.scope,owner:self.owner,binding};
-  ensure!(a.root_id()==actual_root_id&&a.history_proof().is_none_or(|p|actual_history==Some(p)),"group actual remote root changed");
-  self.require_group_binding(&a)?;Ok(a)
+  self.read_view().resume_group_history_authority(op,actual_root_id,actual_history)
  }
  pub(crate) fn group_archive_metadata_census(&self,a:&GroupHistoryAuthority)->Result<(u64,Vec<ArchivedVersion>)>{
   self.require_group_binding(a)?;
@@ -150,11 +145,7 @@ impl HistoryJournal{
 }
 impl HistoryJournal{
  fn group(&self,authority:&GroupHistoryAuthority,op:&str,plan:&HistoryDeleteGroup)->Result<Phase>{
-  self.require_group_binding(authority)?;
-  let pinned=self.resume_group_history_authority(op,authority.root_id(),authority.history_proof())?;ensure!(pinned.binding==authority.binding,"group history binding drift");
-  ensure!(plan.scope==self.scope&&plan.owner==self.owner,"history group owner differs");
-  let(raw,b3,phase):(Vec<u8>,String,i64)=self.conn.query_row("SELECT raw,b3,phase FROM remote_history_recycle_group WHERE scope=?1 AND op=?2 AND owner=?3",params![hex(self.scope),op,hex(self.owner)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-  ensure!(&decode::<HistoryDeleteGroup>(&raw,&b3)?==plan,"history group plan changed");Phase::decode(phase)
+  self.read_view().group(authority,op,plan)
  }
  /// The caller independently verified complete actual provider inventory and
  /// exact current source. Recheck all durable CS rows before reserving the
@@ -202,8 +193,7 @@ impl HistoryJournal{
   tx.commit()?;Ok(())
  }
  fn group_owned_trash(&self,op:&str)->Result<Option<TrashRootProof>>{
-  let(raw,b3):(Option<Vec<u8>>,Option<String>)=self.conn.query_row("SELECT owned_trash,owned_trash_b3 FROM remote_history_group_origin WHERE scope=?1 AND owner=?2 AND op=?3",params![hex(self.scope),hex(self.owner),op],|r|Ok((r.get(0)?,r.get(1)?)))?;
-  match(raw,b3){(Some(raw),Some(b3))=>{let proof:TrashRootProof=decode(&raw,&b3)?;self.require_owned_trash_root(&proof)?;Ok(Some(proof))},(None,None)=>Ok(None),_=>anyhow::bail!("recycle origin corrupt")}
+  self.read_view().group_owned_trash(op)
  }
  fn member_source(&self,op:&str,ordinal:usize,action:HistoryGroupAction,member:&HistoryGroupMember)->Result<(String,String,Option<String>)>{
   if matches!(action,HistoryGroupAction::Recycle|HistoryGroupAction::PermanentDelete){
@@ -619,37 +609,10 @@ impl HistoryJournal{
  /// A changed route does not relabel existing rows. Unknown partial group
  /// means the whole requested origin is not complete; never present empty.
  pub(crate) fn recycle_group_metadata_census(&self,actual_root_id:&str,actual_history:Option<&ScopeProof>,origin:cloudsync_base::remote_recycle::RecycledGroupOrigin)->Result<(u64,Vec<cloudsync_base::remote_recycle::RecycledGroupRecord>)>{
-  use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycledGroupRecord};
-  ensure!(identity(actual_root_id),"actual recycle remote root not known");
-  let scope=hex(self.scope);let owner=hex(self.owner);
   let tx=self.conn.unchecked_transaction()?;
-  let orphan:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_recycle_group g LEFT JOIN remote_history_group_origin o ON o.scope=g.scope AND o.op=g.op AND o.owner=g.owner WHERE g.scope=?1 AND (g.owner<>?2 OR o.op IS NULL))",params![scope,owner],|r|r.get(0))?;
-  ensure!(!orphan,"recycle group origin incomplete");
-  let managed=origin==RecycledGroupOrigin::Managed;
-  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_recycle_group g JOIN remote_history_group_origin o ON o.scope=g.scope AND o.op=g.op AND o.owner=g.owner WHERE g.scope=?1 AND g.owner=?2 AND (o.owned_trash IS NOT NULL)=?3 AND (g.phase IN(0,3,5) OR EXISTS(SELECT 1 FROM remote_history_reactivation a WHERE a.scope=g.scope AND a.op=g.op AND a.phase<2)))",params![scope,owner,managed],|r|r.get(0))?;
-  ensure!(!pending,"recycle origin has incomplete group operation");
-  let seq:u64=tx.query_row("SELECT 1+(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND delete_state=2)+(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND restore_state=2)+(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND purge_state=2)+(SELECT count(*) FROM remote_history_reactivation_member WHERE scope=?1 AND state=2)",params![scope],|r|r.get(0))?;
-  let records={
-   let mut stmt=tx.prepare("SELECT g.op,g.raw,g.b3 FROM remote_history_recycle_group g JOIN remote_history_group_origin o ON o.scope=g.scope AND o.op=g.op AND o.owner=g.owner WHERE g.scope=?1 AND g.owner=?2 AND g.phase=1 AND (o.owned_trash IS NOT NULL)=?3 ORDER BY g.op")?;
-   let rows=stmt.query_map(params![scope,owner,managed],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?)))?;
-   let mut records=Vec::new();
-   for row in rows{let(op,raw,b3)=row?;let plan:HistoryDeleteGroup=decode(&raw,&b3)?;
-    let authority=self.resume_group_history_authority(&op,actual_root_id,actual_history)?;
-    ensure!(self.group(&authority,&op,&plan)?==Phase::Recycled&&plan.kind==GroupDeleteKind::Recycle,"recycled group binding differs");
-    ensure!(self.group_owned_trash(&op)?.is_some()==managed,"recycle origin differs");
-    let mut receipts=Vec::new();for(ordinal,member)in plan.members.iter().enumerate(){
-      let(raw,b3):(Vec<u8>,String)=tx.query_row("SELECT deleted,deleted_b3 FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=?3 AND delete_state=2",params![scope,op,ordinal],|r|Ok((r.get(0)?,r.get(1)?)))?;
-      let receipt:HistoryGroupReceipt=decode(&raw,&b3)?;receipt.validate(HistoryGroupAction::Recycle,member.object_id(),member.object_version(),member)?;receipts.push(receipt);
-    }
-    let(confirmed_unix_ms,completion):(u64,String)=tx.query_row("SELECT confirmed_ms,proof FROM remote_history_group_completion WHERE scope=?1 AND owner=?2 AND op=?3",params![scope,owner,op],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let mut receipt_digests=Vec::new();for receipt in &receipts{receipt_digests.push(canonical(receipt)?.1);}
-    let expected=*blake3::hash(&serde_json::to_vec(&("group-completion-v1",self.scope,self.owner,&op,&plan,Phase::Recycled as i64,confirmed_unix_ms,&receipt_digests))?).as_bytes();
-    ensure!(completion==hex(expected),"recycle group completion receipt drift");
-    records.push(RecycledGroupRecord{group_op:op,origin,confirmed_unix_ms,plan,receipts});
-   }
-   records
-  };
-  tx.commit()?;Ok((seq,records))
+  let view=HistoryReadView{conn:&tx,scope:self.scope,owner:self.owner};
+  let result=view.recycle_group_metadata_census(actual_root_id,actual_history,origin)?;
+  tx.commit()?;Ok(result)
  }
 }
 
@@ -782,5 +745,63 @@ impl HistoryJournal{
   ensure!(prior==ticket.prior&&current==ticket.current,"reactivation projection CAS predecessor changed");
   ensure!(tx.execute("UPDATE remote_history_reactivation_projection SET projected=?6 WHERE scope=?1 AND owner=?2 AND op=?3 AND sequence=?4 AND terminal=?5 AND projected IS NULL",params![hex(self.scope),hex(self.owner),ticket.op,ticket.current.sequence,hex(ticket.publication.exact_publication_proof),hex(index_projection_proof)])?==1,"reactivation projection CAS refused");
   tx.commit()?;Ok(())
+ }
+}
+
+impl HistoryReadView<'_>{
+ pub(crate) fn require_group_binding(&self,a:&GroupHistoryAuthority)->Result<()>{
+  ensure!(a.scope==self.scope&&a.owner==self.owner,"group history owner differs");
+  match &a.binding{HistoryGroupBinding::Owned{proof}=>self.require_owned_root(proof),HistoryGroupBinding::KnownAbsent{root_id,absence_proof}=>{ensure!(identity(root_id)&&*absence_proof!=[0;32],"group history absence binding invalid");Ok(())}}
+ }
+ pub(crate) fn resume_group_history_authority(&self,op:&str,actual_root_id:&str,actual_history:Option<&ScopeProof>)->Result<GroupHistoryAuthority>{
+  let(raw,b3):(Vec<u8>,String)=self.conn.query_row("SELECT history_binding,history_binding_b3 FROM remote_history_group_origin WHERE scope=?1 AND owner=?2 AND op=?3",params![hex(self.scope),hex(self.owner),op],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  let binding:HistoryGroupBinding=decode(&raw,&b3)?;
+  let a=GroupHistoryAuthority{scope:self.scope,owner:self.owner,binding};
+  ensure!(a.root_id()==actual_root_id&&a.history_proof().is_none_or(|p|actual_history==Some(p)),"group actual remote root changed");
+  self.require_group_binding(&a)?;Ok(a)
+ }
+ fn group(&self,authority:&GroupHistoryAuthority,op:&str,plan:&HistoryDeleteGroup)->Result<Phase>{
+  self.require_group_binding(authority)?;
+  let pinned=self.resume_group_history_authority(op,authority.root_id(),authority.history_proof())?;ensure!(pinned.binding==authority.binding,"group history binding drift");
+  ensure!(plan.scope==self.scope&&plan.owner==self.owner,"history group owner differs");
+  let(raw,b3,phase):(Vec<u8>,String,i64)=self.conn.query_row("SELECT raw,b3,phase FROM remote_history_recycle_group WHERE scope=?1 AND op=?2 AND owner=?3",params![hex(self.scope),op,hex(self.owner)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+  ensure!(&decode::<HistoryDeleteGroup>(&raw,&b3)?==plan,"history group plan changed");Phase::decode(phase)
+ }
+ fn group_owned_trash(&self,op:&str)->Result<Option<TrashRootProof>>{
+  let(raw,b3):(Option<Vec<u8>>,Option<String>)=self.conn.query_row("SELECT owned_trash,owned_trash_b3 FROM remote_history_group_origin WHERE scope=?1 AND owner=?2 AND op=?3",params![hex(self.scope),hex(self.owner),op],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  match(raw,b3){(Some(raw),Some(b3))=>{let proof:TrashRootProof=decode(&raw,&b3)?;self.require_owned_trash_root(&proof)?;Ok(Some(proof))},(None,None)=>Ok(None),_=>anyhow::bail!("recycle origin corrupt")}
+ }
+ pub(crate) fn recycle_group_metadata_census(&self,actual_root_id:&str,actual_history:Option<&ScopeProof>,origin:cloudsync_base::remote_recycle::RecycledGroupOrigin)->Result<(u64,Vec<cloudsync_base::remote_recycle::RecycledGroupRecord>)>{
+  use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycledGroupRecord};
+  ensure!(identity(actual_root_id),"actual recycle remote root not known");
+  let scope=hex(self.scope);let owner=hex(self.owner);
+  let tx=self.conn;
+  let orphan:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_recycle_group g LEFT JOIN remote_history_group_origin o ON o.scope=g.scope AND o.op=g.op AND o.owner=g.owner WHERE g.scope=?1 AND (g.owner<>?2 OR o.op IS NULL))",params![scope,owner],|r|r.get(0))?;
+  ensure!(!orphan,"recycle group origin incomplete");
+  let managed=origin==RecycledGroupOrigin::Managed;
+  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_recycle_group g JOIN remote_history_group_origin o ON o.scope=g.scope AND o.op=g.op AND o.owner=g.owner WHERE g.scope=?1 AND g.owner=?2 AND (o.owned_trash IS NOT NULL)=?3 AND (g.phase IN(0,3,5) OR EXISTS(SELECT 1 FROM remote_history_reactivation a WHERE a.scope=g.scope AND a.op=g.op AND a.phase<2)))",params![scope,owner,managed],|r|r.get(0))?;
+  ensure!(!pending,"recycle origin has incomplete group operation");
+  let seq:u64=tx.query_row("SELECT 1+(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND delete_state=2)+(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND restore_state=2)+(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND purge_state=2)+(SELECT count(*) FROM remote_history_reactivation_member WHERE scope=?1 AND state=2)",params![scope],|r|r.get(0))?;
+  let records={
+   let mut stmt=tx.prepare("SELECT g.op,g.raw,g.b3 FROM remote_history_recycle_group g JOIN remote_history_group_origin o ON o.scope=g.scope AND o.op=g.op AND o.owner=g.owner WHERE g.scope=?1 AND g.owner=?2 AND g.phase=1 AND (o.owned_trash IS NOT NULL)=?3 ORDER BY g.op")?;
+   let rows=stmt.query_map(params![scope,owner,managed],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,String>(2)?)))?;
+   let mut records=Vec::new();
+   for row in rows{let(op,raw,b3)=row?;let plan:HistoryDeleteGroup=decode(&raw,&b3)?;
+    let authority=self.resume_group_history_authority(&op,actual_root_id,actual_history)?;
+    ensure!(self.group(&authority,&op,&plan)?==Phase::Recycled&&plan.kind==GroupDeleteKind::Recycle,"recycled group binding differs");
+    ensure!(self.group_owned_trash(&op)?.is_some()==managed,"recycle origin differs");
+    let mut receipts=Vec::new();for(ordinal,member)in plan.members.iter().enumerate(){
+      let(raw,b3):(Vec<u8>,String)=tx.query_row("SELECT deleted,deleted_b3 FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=?3 AND delete_state=2",params![scope,op,ordinal],|r|Ok((r.get(0)?,r.get(1)?)))?;
+      let receipt:HistoryGroupReceipt=decode(&raw,&b3)?;receipt.validate(HistoryGroupAction::Recycle,member.object_id(),member.object_version(),member)?;receipts.push(receipt);
+    }
+    let(confirmed_unix_ms,completion):(u64,String)=tx.query_row("SELECT confirmed_ms,proof FROM remote_history_group_completion WHERE scope=?1 AND owner=?2 AND op=?3",params![scope,owner,op],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let mut receipt_digests=Vec::new();for receipt in &receipts{receipt_digests.push(canonical(receipt)?.1);}
+    let expected=*blake3::hash(&serde_json::to_vec(&("group-completion-v1",self.scope,self.owner,&op,&plan,Phase::Recycled as i64,confirmed_unix_ms,&receipt_digests))?).as_bytes();
+    ensure!(completion==hex(expected),"recycle group completion receipt drift");
+    records.push(RecycledGroupRecord{group_op:op,origin,confirmed_unix_ms,plan,receipts});
+   }
+   records
+  };
+  Ok((seq,records))
  }
 }
