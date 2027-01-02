@@ -279,7 +279,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | OPEN | SDK202 已真实3/3入主；Host 链待编译 |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | OPEN | 新建 CLI16/16/真实向导20/20已过；旧注册升级另验 |
 | OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | OPEN | OUT01 已部分合入；四候选当前源码顺序检查0 |
-| OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | OPEN | base keyed helper已入主；三候选应用检查0 |
+| OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | PARTIAL | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`src` 单元测试与 512 MiB 实测受 `OUT-10` 阻塞待补跑） |
 
 ### OUT-08：公共 Direct S3 active owner、注册目录/catalog
 
@@ -413,3 +413,23 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `cargo build -j 160 --locked --target-dir target/seat19-out19-bench-j160 -p cloudsync-base`（cold）→ exit `0`（`138.96s` wall，`2759.72s` tree CPU，`1351.96 MiB`，4 个 C++ `.o`）
   - `cargo build -j 128 --locked --target-dir target/seat19-out19-bench-j128-warm -p cloudsync-base`（warm 复用 `j128-cold` 私有 `CLOUDSYNC_NATIVE_CACHE`）→ exit `0`（`117.26s` wall **`-16.8%`**，`2648.27s` tree CPU **`-90.37s`**，`1320.55 MiB`，**0 个 C++ `.o`**）
 - 安全与测量边界：BLAKE3 receipt 仅防损坏/截断/key 不匹配，**不**防御恶意同 UID 篡改；基准运行于并行席位负载下（`cargo=10..12`）；Linux/macOS 原生归档缓存复用仍为后续独立验证项。
+
+### OUT-13 完成记录
+- ID / status / date / 开发者（可选）：`OUT-13` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`ec621619` — `feat(vfs): persist versioned keyed BLAKE3 mounted source recipe without rewriting V1 (OUT-13) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；Go `D:\Users\azusa\tools\go\bin\go.exe`（`go1.27.5 windows/amd64`）；WinFsp runtime present
+- 涉及文件（精确 6 个文件，`232 → 233 → 234`，保留 `0ab00656`、`4fde7d27`、`61028442`）：
+  - `crates/base/src/storage_transforms.rs`
+  - `sdk/rust/src/transform.rs`
+  - `sdk/rust/src/transform_policy.rs`
+  - `src/local_ingress_journal.rs`
+  - `src/vfs_mount/owned_write.rs`
+  - `src/vfs_mount/bridge.rs`
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat11-out13`）：
+  - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key` → exit `0`（`1 passed; 0 failed`）
+  - `cargo test --locked --target-dir target/seat11-out13 -p cloudsync-base --lib -- storage_transforms` → exit `0`（`23 passed; 0 failed; 1 ignored`）
+  - `cargo test --locked --target-dir target/seat11-out13 -p wps365-sdk --lib -- transform` → exit `0`（`62 passed; 0 failed`）
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
+  - `D:\Users\azusa\tools\go\bin\go.exe test -c -o target\seat11-out13\owned-vfs-go.test.exe .` → exit `0`
+  - `cargo check -j 128 --locked --target-dir target/seat11-out13 --lib --tests` → exit `101`（全部 6 个所属文件 0 错误；临时受同级席位 `OUT-10` 在 `src/managed_streaming_catalog_v4_ordinary.rs` 中的错误阻塞）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` / 已排队 — `local_ingress_journal::tests::retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` 与 `vfs_mount::bridge::tests::real_owned_go_vfs_random_transform_512m_no_helper_spool --ignored`（使用已编译的 `target/seat11-out13/owned-vfs-go.test.exe`）待 `OUT-10` 完成 `src/managed_streaming_catalog_v4_ordinary.rs` 后执行。
