@@ -709,6 +709,34 @@ impl FileTreeFamilyScope{
   Ok(())
  }
  #[cfg(windows)]
+ #[test]fn actual_fresh_checksum_owner_seed_off_and_explicit_once()->Result<()>{
+  use crate::{remote_store::Config,workspaces::Registry,large_file_chunk_policy::ExternalHashCompatibility as Mode};
+  for (wire,mode) in [("off",Mode::Off),("rclone_md5_open_list_sha256",Mode::RcloneMd5OpenListSha256),("rclone_sha1_open_list_sha256",Mode::RcloneSha1OpenListSha256)]{
+   let t=tempfile::tempdir()?;let parent=t.path().canonicalize()?;
+   let root=parent.join("root");let state=parent.join("state");let remote=parent.join("remote");
+   std::fs::create_dir(&root)?;std::fs::create_dir(&remote)?;
+   let registry=Registry::owned_fixture(&t)?;
+   let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync","options":{"root":remote.to_string_lossy()},"cloudsync_checksum_compatibility_seed":wire}))?;
+   let route=RegisteredWorkspaceRoute::preflight_in(registry.clone(),"checksum-seed",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,true)?;
+   let (w,verified)=route.open(&cfg)?;
+   verified.verify_fresh_authority_only(&w,&cfg)?;
+   let b=crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?;
+   let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&b)?;
+   let policy=policy.context("fresh policy absent")?;let split=split.context("fresh split absent")?;
+   assert_eq!((policy.control_generation,policy.policy.revision(),split.revision(),split.checksum_compatibility()),(1,1,1,mode));
+   let raw=serde_json::to_vec(&split)?;
+   let mut changed=cfg.clone();changed.cloudsync_checksum_compatibility_seed=Some(if mode==Mode::Off{Mode::RcloneMd5OpenListSha256}else{Mode::Off});
+   assert!(verified.verify_workspace_readonly(&w,&changed).is_err());
+   drop(verified);drop(w);
+   assert!(RegisteredWorkspaceRoute::preflight_in(registry.clone(),"checksum-seed",&root,&state,"direct",false,ProcessorFamily::CloudSync,&changed,false).is_err());
+   let route=RegisteredWorkspaceRoute::preflight_in(registry,"checksum-seed",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,false)?;
+   let(w,verified)=route.open(&cfg)?;assert!(!verified.was_fresh_enrollment());
+   let(_,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&b)?;
+   assert_eq!(serde_json::to_vec(&split.context("reopened split absent")?)?,raw);
+  }
+  Ok(())
+ }
+ #[cfg(windows)]
  #[test]fn actual_registered_family_readonly_verification_does_not_enter_writer_or_recover_missing_main()->Result<()>{
   use std::{fs,collections::BTreeSet};
   use crate::{remote_store::Config,workspaces::Registry};
