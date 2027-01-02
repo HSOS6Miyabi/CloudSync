@@ -72,6 +72,16 @@ pub fn with_owned_state_scope<T>(
     callback:impl FnOnce(&Path,Option<&cloudsync_workspace_state::LocalExcludedScope<'_>>)->Result<T>,
 )->Result<T>{
     w.require_exclusive_owner()?;
+    with_observed_state_scope(w,callback)
+}
+/// The same exact scope for a pure, noncreating read, which a shared workspace
+/// reader may do while another process owns the workspace. Never use it to open
+/// a writer; open_owned_workspace_state keeps requiring the owner.
+pub fn with_observed_state_scope<T>(
+    w:&crate::model::Workspace,
+    callback:impl FnOnce(&Path,Option<&cloudsync_workspace_state::LocalExcludedScope<'_>>)->Result<T>,
+)->Result<T>{
+    w.verify()?;
     let proof=owned_state_scope_supplier(&w.state)?;
     let scope=scope(&w.state,proof.as_ref())?;
     let result=callback(&w.state,scope.as_ref())?;

@@ -396,7 +396,7 @@ fn fresh_route_owner_digest(w:&model::Workspace,authenticated_scope:&str,route:&
 /// Noncreating read of whether this workspace carries a settled Fresh16
 /// route/catalog enrollment marker in its authoritative workspace state DB.
 pub fn has_registered_route_enrollment(w:&model::Workspace)->Result<bool>{
-    crate::workspace_policy_state::with_owned_state_scope(w,|dir,scope|{
+    crate::workspace_policy_state::with_observed_state_scope(w,|dir,scope|{
         let(_,enrolled)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
             journal::require_settled(tx)?;
             journal::has_fresh_route_enrollment(tx)
@@ -418,7 +418,7 @@ pub fn require_registered_route_catalog(w:&model::Workspace,route:&crate::direct
     let folder=w.state.join(crate::direct_s3_route_config::DIRECT_S3_ROUTE_STATE_DIR);
     let lease=parent(&folder)?;
     let id=physical(&lease,true)?;let security=parent_acl(&lease)?;
-    crate::workspace_policy_state::with_owned_state_scope(w,|dir,scope|{
+    crate::workspace_policy_state::with_observed_state_scope(w,|dir,scope|{
         let(_,())=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
             journal::require_ready_fresh_catalog(tx,&owner,&id,&security)
         })?;

@@ -20,7 +20,7 @@ fn validate(cfg:&ExplorerProcessorPolicyConfig)->Result<()> {
     let actual=ManagedWriteRecipe::policy_digest(&cfg.policy).map_err(|e|anyhow::anyhow!("compute processor digest: {e}"))?;
     ensure!(cfg.policy_digest==actual,"processor policy digest mismatch");Ok(())
 }
-pub use cloudsync_base::owned_workspace_state::{StateProof,owned_state_scope_supplier,with_owned_state_scope,open_owned_workspace_state};
+pub use cloudsync_base::owned_workspace_state::{StateProof,owned_state_scope_supplier,with_owned_state_scope,with_observed_state_scope,open_owned_workspace_state};
 use cloudsync_base::owned_workspace_state::scope;
 fn present(path:&Path)->Result<bool>{match fs::symlink_metadata(path){
     Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
@@ -312,13 +312,14 @@ pub fn inspect_inactive_retention_evidence(w:&cloudsync_base::model::Workspace)-
         Ok(())
     })
 }
+/// The stored pair of exactly this workspace; a shared reader may look at it too.
 pub fn inspect_owned_pair_readonly(w:&cloudsync_base::model::Workspace,binding:&Binding)->Result<StoredPair>{
     inspect_pair_readonly(w,Some(binding))
 }
 pub(crate) type StoredPair=(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>);
 /// Without a binding the caller decides whose policy it accepts.
 fn inspect_pair_readonly(w:&cloudsync_base::model::Workspace,binding:Option<&Binding>)->Result<StoredPair>{
-    with_owned_state_scope(w,|dir,scope|{
+    with_observed_state_scope(w,|dir,scope|{
         ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor policy retained; explicit owner migration required");
         let (_,pair)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
             crate::external_config_edit::require_settled(tx)?;
