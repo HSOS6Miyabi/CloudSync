@@ -1283,7 +1283,7 @@ fn local_ordinary_common_delayed_recycle_and_restore_same_inode()->Result<()>{
  let current=CurrentFileVersion{
   logical_id:logical.logical_id,relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
  let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
-  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-existing-baseline",&current))?};
+  expected_remote_version:current.object_version.clone(),baseline_proof:logical.member.committed_membership_proof};
  // Separate synthetic local source namespace, not the remote Store's path.
  let local=d.path().join("local");fs::create_dir(&local)?;
  let local_absence=||->Result<[u8;32]>{
@@ -1388,7 +1388,7 @@ fn ordinary_permanent_only_shared_flow_creates_no_trash_or_history_root()->Resul
  let current=CurrentFileVersion{logical_id:logical.logical_id,relative:"owned.bin".into(),object_id:before.object_id.clone(),
   object_version:before.object_version.clone(),stored_bytes:before.stored_bytes};
  let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
-  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-baseline",&current))?};
+  expected_remote_version:current.object_version.clone(),baseline_proof:logical.member.committed_membership_proof};
  let local_absence=||->Result<[u8;32]>{
   ensure!(absent(&local.join("owned.bin"))?,"fixture local file present");
   observation_digest(("fixture-local-absence",crate::model::ordinary_directory_full_identity(&local)?,"owned.bin"))
@@ -1409,6 +1409,36 @@ fn ordinary_permanent_only_shared_flow_creates_no_trash_or_history_root()->Resul
  assert_eq!(after.sequence,logical.sequence+1);
  assert!(absent(&root.join(".cloudsync-trash"))?);assert!(absent(&root.join(".cloudsync-history"))?);
  assert!(delay.due_paths(5002,4,16)?.is_empty());
+ // A stale independently computed proof with otherwise exact ID/version
+ // must fail before the first irreversible member dispatch. First settle
+ // the actual positive prior projection, then use a distinct owned file.
+ let projected=delay.confirmed_group_projection("owned.bin")?.context("fixture permanent projection")?;
+ journal.validate_confirmed_delete_projection(&projected)?;
+ delay.settle_projected_group(&projected,observation_digest(("fixture-index-projected",op))?)?;
+ fs::write(root.join("stale.bin"),b"must remain")?;
+ let(stale_file,stale_identity)=enroll_fixture_plain_member(&mut journal,&root,scope,owner,"stale.bin",b"must remain",&root_id)?;
+ let stale=CurrentFileVersion{logical_id:stale_identity.logical_id,relative:"stale.bin".into(),object_id:stale_file.object_id.clone(),object_version:stale_file.object_version.clone(),stored_bytes:stale_file.stored_bytes};
+ let wrong=observation_digest(("fixture-independent-not-committed-baseline",&stale))?;
+ assert_ne!(wrong,stale_identity.member.committed_membership_proof);
+ let bad=PendingDeleteIntent{logical_id:stale.logical_id,relative:stale.relative.clone(),expected_remote_id:stale.object_id.clone(),expected_remote_version:stale.object_version.clone(),baseline_proof:wrong};
+ ensure!(absent(&local.join("stale.bin"))?,"fixture stale local unexpectedly present");
+ let absence=observation_digest(("fixture-local-absence",crate::model::ordinary_directory_full_identity(&local)?,"stale.bin"))?;
+ assert_eq!(delay.observe_missing(&bad,6000,4,absence)?,DelayObservation::Waiting{due_ms:10000});
+ let f=open_observe(&root.join("stale.bin"))?;let live=receipt(&f,"stale.bin")?;drop(f);assert_eq!(live,stale_file);
+ let ticket=delay.arm_due(&bad,10000,4,absence,observation_digest(("fixture-remote-live",&live))?)?;
+ let(seq,versions)=journal.group_archive_metadata_census(&authority)?;
+ let inventory=HistoryInventory::from_complete_observation(scope,owner,seq,versions,true)?;
+ let bad_op="43434343434343434343434343434343";
+ let err=permanently_delete_current_group(&mut journal,&adapter,&authority,&inventory,&status,&qualification,ticket,bad_op,stale,||Ok(10001),3600)
+  .err().context("fixture stale baseline must fail")?;
+ assert!(err.to_string().contains("delayed group committed baseline proof differs"),"{err:#}");
+ assert_eq!(fs::read(root.join("stale.bin"))?,b"must remain");
+ assert_eq!(fs::read(root.join("foreign.bin"))?,b"foreign bytes");
+ let file=open_observe(&root.join("stale.bin"))?;assert_eq!(receipt(&file,"stale.bin")?,stale_file);drop(file);
+ assert!(journal.delayed_group_completion_proof(bad_op).is_err());
+ let conn=cloudsync_workspace_state::open(&state)?;
+ let still_live=crate::remote_history_logical_identity::require_ordinary_version(&conn,scope,owner,stale_identity.logical_id,"stale.bin",&stale_file.object_id,&stale_file.object_version,stale_file.stored_bytes,crate::remote_history_logical_identity::IdentityState::Live)?;
+ assert_eq!(still_live,stale_identity);
  Ok(())
 }
 
@@ -1532,7 +1562,7 @@ fn local_encoded_restore_alternate_keeps_exact_inode_and_physical_locator()->Res
  let current=CurrentFileVersion{
   logical_id:logical.logical_id,relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
  let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
-  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-existing-baseline",&current))?};
+  expected_remote_version:current.object_version.clone(),baseline_proof:logical.member.committed_membership_proof};
  // Separate synthetic local source namespace, not the remote Store's path.
  let local=d.path().join("local");fs::create_dir(&local)?;
  let local_absence=||->Result<[u8;32]>{
@@ -1661,7 +1691,7 @@ fn local_encoded_restore_materializes_single_stage_and_recovers_index_gap()->Res
  let current=CurrentFileVersion{
   logical_id:logical.logical_id,relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
  let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
-  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-existing-baseline",&current))?};
+  expected_remote_version:current.object_version.clone(),baseline_proof:logical.member.committed_membership_proof};
  // Separate synthetic local source namespace, not the remote Store's path.
  let local_absence=||->Result<[u8;32]>{
   ensure!(absent(&local.join("original.bin"))?,"fixture local path is present");

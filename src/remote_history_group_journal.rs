@@ -180,7 +180,10 @@ impl HistoryJournal{
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   use crate::remote_history_logical_identity as ids;
   flow::require_no_pending_projection(&tx,self.scope,self.owner,&current.relative)?;
-  ids::require_ordinary_version(&tx,self.scope,self.owner,current.logical_id,&current.relative,&current.object_id,&current.object_version,current.stored_bytes,ids::IdentityState::Live)?;
+  let live_identity=ids::require_ordinary_version(&tx,self.scope,self.owner,current.logical_id,&current.relative,&current.object_id,&current.object_version,current.stored_bytes,ids::IdentityState::Live)?;
+  if let Some(delay)=delay{
+   ensure!(delay.intent().baseline_proof==live_identity.member.committed_membership_proof,"delayed group committed baseline proof differs");
+  }
   let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND logical_guard=?2 AND phase<4)",params![scope,hex(plan.logical_id)],|r|r.get(0))?;
   ensure!(!active,"history replacement remains pending for this logical file");
   tx.execute("INSERT INTO remote_history_recycle_group(scope,owner,op,logical_guard,raw,b3,phase) VALUES(?1,?2,?3,?4,?5,?6,0)",params![scope,hex(self.owner),op,hex(plan.logical_id),raw,b3])?;
