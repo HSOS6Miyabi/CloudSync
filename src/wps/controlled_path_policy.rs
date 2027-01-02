@@ -27,7 +27,7 @@ use wps365_sdk::{
 };
 
 use super::path_policy_provenance::{
-    self as provenance, FreshEmptyAdmission, FreshScopeProjection, ParentStamp, PathPolicyReceipt,
+    self as provenance, FreshEmptyAdmission, FreshScopeProjection, LogicalIdentity, ParentStamp, PathPolicyReceipt,
     PolicyIndexBinding, RemoteStamp, StreamIdentity,
 };
 use crate::remote_store::Config as StorageConfig;
@@ -202,7 +202,9 @@ pub struct ControlledReceiptView {
     pub wire_has_rclone_magic: bool,
     pub clear_size: u64,
     pub clear_blake3: String,
-    pub clear_sha1: String,
+    // Historical v1 receipt evidence, never generated for a new logical body.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub clear_sha1: Option<String>,
     pub upload_revision: String,
     pub atomic_provider_cas: bool,
 }
@@ -449,7 +451,7 @@ fn receipt_to_view(
         wire_has_rclone_magic,
         clear_size: receipt.clear().size(),
         clear_blake3: receipt.clear().blake3().to_owned(),
-        clear_sha1: receipt.clear().sha1().to_owned(),
+        clear_sha1: receipt.clear().legacy_sha1().map(str::to_owned),
         upload_revision: upload_revision.to_owned(),
         atomic_provider_cas: false,
     }
@@ -767,7 +769,17 @@ pub fn upload_controlled_file(
     let clear_file = source.open_reader()?;
     let clear_len = source.len();
     ensure!(clear_len <= MAX_CONTROLLED_FILE_BYTES, "controlled source file exceeds P5 bound");
-    let clear_id = StreamIdentity::observe(&mut ProofStream::new(&clear_file)?, clear_len)?;
+    let effective = ctrl.policy.resolve(projected_path)?;
+    // Raw bytes already carry the WPS wire SHA1 requirement. Observe once,
+    // derive logical B3 from the same observation. With a codec, initial
+    // clear source is B3-only; the prepared actual wire supplies its SHA1.
+    let raw_wire=if effective.active(){None}else{
+        Some(StreamIdentity::observe(&mut ProofStream::new(&clear_file)?,clear_len)?)
+    };
+    let clear_id=match &raw_wire{
+        Some(wire)=>wire.logical(),
+        None=>LogicalIdentity::observe(&mut ProofStream::new(&clear_file)?,clear_len)?,
+    };
     source.verify_unchanged()?;
 
     let raw_client = ctrl.open_raw_wire_client(state)?;
@@ -845,7 +857,6 @@ pub fn upload_controlled_file(
 
     // Explicit controlled policy must not substitute adaptive compression.
     // The plan pins all stored bytes, but stores only small digest metadata.
-    let effective = ctrl.policy.resolve(projected_path)?;
     let prepared = if let Some(transform) = ctrl.policy.transform_for_path(projected_path)? {
         let source = source.clone();
         transform.plan_streaming_upload_exact(clear_len, clear_id.blake3(), move || Ok(source.open_reader()?))?
@@ -857,7 +868,7 @@ pub fn upload_controlled_file(
         (StreamIdentity::new_checked(prepared.wire_len(), prepared.wire_blake3().to_hex().to_string(), prepared.wire_sha1().to_owned())?, effective.encrypt)
     } else {
         ensure!(!effective.active(), "active controlled policy emitted no stored stream");
-        (clear_id.clone(), has_rclone_magic(&clear_file)?)
+        (raw_wire.context("raw WPS wire identity unavailable")?, has_rclone_magic(&clear_file)?)
     };
     ensure!(effective.encrypt == wire_magic, "controlled source wire header differs from policy");
     source.verify_unchanged()?;
@@ -866,9 +877,9 @@ pub fn upload_controlled_file(
     // untouched for legacy reconciliation; new operations never create one.
     let revision_id = format!("rev-{}", uuid::Uuid::new_v4().simple());
     let source_proof = serde_json::json!({
-        "schema": 2, "kind": "controlled_live_source", "source": source.path(),
+        "schema": 3, "kind": "controlled_live_source", "source": source.path(),
         "file_key": source.legacy_file_key(), "modified_ns": source.modified_ns(),
-        "clear_size": clear_id.size(), "clear_blake3": clear_id.blake3(), "clear_sha1": clear_id.sha1(),
+        "clear_size": clear_id.size(), "clear_blake3": clear_id.blake3(),
         "wire_size": wire_id.size(), "wire_blake3": wire_id.blake3(), "wire_sha1": wire_id.sha1(),
         "wire_magic": wire_magic,
     });
@@ -915,7 +926,7 @@ pub fn upload_controlled_file(
         let source_open = source.clone();
         raw_client.upload_ordinary_live_source_observed_with_codec(
             ctrl.group, leaf_parent_id, projected_path, leaf_name, &clear_file,
-            clear_id.size(), clear_id.blake3(), clear_id.sha1(), remote_leaf, None, false,
+            clear_id.size(), clear_id.blake3(), wire_id.sha1(), remote_leaf, None, false,
             &verify, std::sync::Arc::new(move || Ok(source_open.open_reader()?)), false)?.0
     };
     // A source/exact positive response is mandatory. Keep the pending
@@ -1014,7 +1025,7 @@ pub fn upload_controlled_file(
 }
 
 /// Independently cold-read, verify wire (`BLAKE3` + `SHA-1`), bounded-decode,
-/// and verify logical clear (`BLAKE3` + `SHA-1`) against `PathPolicyReceipt`.
+/// and verify logical clear (`BLAKE3` only) against `PathPolicyReceipt`.
 /// Never falls back to raw bytes on codec mismatch or remote drift.
 fn controlled_stream_budget()->BoundedDecodeBudget{
     BoundedDecodeBudget{max_cipher_bytes:MAX_CONTROLLED_FILE_BYTES+16*1024*1024,
@@ -1484,18 +1495,31 @@ pub fn inspect_or_reconcile_reopen(
         let positive: serde_json::Value = serde_json::from_str(&positive)?;
         let string=|key:&str| -> Result<&str> { proof.get(key).and_then(|v|v.as_str()).with_context(||format!("missing controlled source proof {key}")) };
         let number=|key:&str| -> Result<u64> { proof.get(key).and_then(|v|v.as_u64()).with_context(||format!("missing controlled source proof {key}")) };
-        ensure!(number("schema")?==2 && string("kind")?=="controlled_live_source" && number("clear_size")?==expected_size && string("clear_blake3")?==expected_hash,"controlled metadata arm differs from pending revision");
-        let clear_id=StreamIdentity::new_checked(expected_size,expected_hash.clone(),string("clear_sha1")?.to_owned())?;
+        let schema=number("schema")?;
+        ensure!(matches!(schema,2|3) && string("kind")?=="controlled_live_source" && number("clear_size")?==expected_size && string("clear_blake3")?==expected_hash,"controlled metadata arm differs from pending revision");
+        let clear_id=LogicalIdentity::new_checked(expected_size,expected_hash.clone())?;
         let wire_id=StreamIdentity::new_checked(number("wire_size")?,string("wire_blake3")?.to_owned(),string("wire_sha1")?.to_owned())?;
+        let effective=ctrl.policy.resolve(&path)?;
+        // Only this explicitly selected reconciliation can qualify the known
+        // historical schema 2 arm. Retain its exact raw JSON; never calculate
+        // the old logical SHA. Its authoritative pending B3 and actual positive
+        // provider wire proof are independently rechecked below.
+        if schema==2{
+            let old=string("clear_sha1")?;
+            ensure!(old.len()==40&&old.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+                &&(effective.active()||old==wire_id.sha1()),"invalid legacy clear SHA1 evidence; retained");
+        }else{
+            ensure!(proof.get("clear_sha1").is_none(),"mixed controlled source proof schema; retained");
+        }
         let wire_magic=proof.get("wire_magic").and_then(|v|v.as_bool()).context("controlled metadata wire header absent")?;
-        ensure!(wire_magic==ctrl.policy.resolve(&path)?.encrypt,"controlled metadata wire policy drift");
+        ensure!(wire_magic==effective.encrypt,"controlled metadata wire policy drift");
         let Ok(source)=cloudsync_transfer_io::source::StableSource::open_caller_path(Path::new(string("source")?)) else {
             return Ok(held_report("hold_metadata_only_live_source_unavailable",false));
         };
         if source.legacy_file_key()!=string("file_key")? || source.modified_ns()!=number("modified_ns")? || source.len()!=expected_size {
             return Ok(held_report("hold_metadata_only_live_source_changed",false));
         }
-        let observed_clear=StreamIdentity::observe(&mut ProofStream::new(&source.open_reader()?)?,expected_size)?;
+        let observed_clear=LogicalIdentity::observe(&mut ProofStream::new(&source.open_reader()?)?,expected_size)?;
         if observed_clear!=clear_id || source.verify_unchanged().is_err() {
             return Ok(held_report("hold_metadata_only_live_source_changed",false));
         }
@@ -1535,7 +1559,7 @@ pub fn inspect_or_reconcile_reopen(
     }
     let archive_path = archive_dir(state).join(format!("{rev_id}.revision"));
     let archive_file = File::open(&archive_path).context("open retained .revision archive")?;
-    let archive_clear = StreamIdentity::observe(&mut ProofStream::new(&archive_file)?, expected_size)?;
+    let archive_clear = LogicalIdentity::observe(&mut ProofStream::new(&archive_file)?, expected_size)?;
     ensure!(
         archive_clear.blake3() == expected_hash && archive_clear.size() == expected_size,
         "retained .revision archive digest mismatch"
@@ -1718,7 +1742,8 @@ mod tests {
         // 1. Raw file under Box/Plain/raw.txt
         let plain_bytes = b"hello controlled wps raw & encrypted provenance";
         let mut clear_cursor = std::io::Cursor::new(plain_bytes.as_slice());
-        let clear_id = StreamIdentity::observe(&mut clear_cursor, plain_bytes.len() as u64)?;
+        let raw_wire_id = StreamIdentity::observe(&mut clear_cursor, plain_bytes.len() as u64)?;
+        let clear_id = raw_wire_id.logical();
         let plain_parents = vec![ParentStamp {
             group_id: 7,
             parent_id: 6,
@@ -1734,7 +1759,7 @@ mod tests {
             version: 1,
             name: "raw.txt".into(),
             stored_size: clear_id.size(),
-            stored_sha1: clear_id.sha1().to_owned(),
+            stored_sha1: raw_wire_id.sha1().to_owned(),
             parents: plain_parents.clone(),
         };
         let raw_receipt = PathPolicyReceipt::candidate(
@@ -1743,7 +1768,7 @@ mod tests {
             &policy,
             "Box/Plain/raw.txt",
             raw_stamp.clone(),
-            clear_id.clone(),
+            raw_wire_id.clone(),
             clear_id.clone(),
         )?;
         conn.execute(
@@ -1781,7 +1806,7 @@ mod tests {
                 "renamed.txt",
                 &plain_parents,
             )?
-            .settle(&scope, &policy, renamed_stamp.clone(), clear_id.clone())?;
+            .settle(&scope, &policy, renamed_stamp.clone(), raw_wire_id.clone())?;
         {
             let mut tx = conn.transaction()?;
             let committed = provenance::commit_same_policy_rename(
@@ -1791,7 +1816,7 @@ mod tests {
                 "Box/Plain/raw.txt",
                 &raw_stamp,
                 renamed_stamp.clone(),
-                clear_id.clone(),
+                raw_wire_id.clone(),
                 "rev-rename-1",
                 &build_baseline_json("rev-rename-1", &preview_renamed)?,
                 "Box/Plain/renamed.txt",

@@ -135,8 +135,8 @@ impl RemoteStamp {
     }
 }
 
-/// Independently observed exact stream bytes. Strong BLAKE3 plus SHA-1
-/// corroboration and length, for both stored wire and logical clear data.
+/// Independently observed exact stored bytes. Only this wire domain has a
+/// WPS listing SHA-1 protocol requirement; logical content is BLAKE3-only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StreamIdentity {
@@ -153,6 +153,11 @@ impl StreamIdentity {
     pub(crate) fn size(&self) -> u64 { self.size }
     pub(crate) fn blake3(&self) -> &str { &self.blake3 }
     pub(crate) fn sha1(&self) -> &str { &self.sha1 }
+    /// Raw source and stored wire are the very same bytes; reuse the BLAKE3
+    /// and extent already observed, not another source hash.
+    pub(crate) fn logical(&self) -> LogicalIdentity {
+        LogicalIdentity { size:self.size,blake3:self.blake3.clone(),legacy_sha1:None }
+    }
     fn validate(&self) -> Result<()> {
         ensure!(lower_hex(&self.blake3, 64) && lower_hex(&self.sha1, 40), "invalid WPS stream digest");
         Ok(())
@@ -169,20 +174,8 @@ impl StreamIdentity {
     /// Positional IOCP readers are freshly created at offset zero and do
     /// not implement Seek. Preserve the same full digest/extent/EOF proof.
     pub(crate) fn observe_from_start<R:Read>(held:&mut R,expected_size:u64)->Result<Self>{
-        let mut b3 = blake3::Hasher::new();
-        let mut s1 = Sha1::new();
-        let mut remaining = expected_size;
-        let mut buffer = [0u8; 64 * 1024];
-        while remaining != 0 {
-            let count = remaining.min(buffer.len() as u64) as usize;
-            held.read_exact(&mut buffer[..count]).context("WPS held stream shorter than expected")?;
-            b3.update(&buffer[..count]);
-            s1.update(&buffer[..count]);
-            remaining -= count as u64;
-        }
-        let mut tail = [0u8; 1];
-        ensure!(held.read(&mut tail)? == 0, "WPS held stream longer than expected");
-        Ok(Self { size: expected_size, blake3: b3.finalize().to_hex().to_string(), sha1: ::hex::encode(s1.finalize()) })
+        let (blake3,sha1)=observe_extent(held,expected_size,true)?;
+        Self::new_checked(expected_size,blake3,sha1.context("WPS wire SHA1 absent")?)
     }
     fn matches_listing(&self, remote: &RemoteStamp) -> Result<()> {
         self.validate()?;
@@ -190,6 +183,65 @@ impl StreamIdentity {
         ensure!(self.size == remote.stored_size && self.sha1 == remote.stored_sha1,
             "WPS stored extent or listing digest differs");
         Ok(())
+    }
+}
+
+// Exact bounded same-stream observation. The SHA engine is instantiated
+// only for stored wire, never for decoded logical content.
+fn observe_extent<R:Read>(input:&mut R,size:u64,stored_wire:bool)->Result<(String,Option<String>)>{
+    let mut b3=blake3::Hasher::new();
+    let mut sha1=stored_wire.then(Sha1::new);
+    let mut remaining=size;
+    let mut buffer=[0u8;64*1024];
+    while remaining!=0{
+        let count=remaining.min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..count]).context("WPS held stream shorter than expected")?;
+        b3.update(&buffer[..count]);
+        if let Some(h)=&mut sha1{h.update(&buffer[..count]);}
+        remaining-=count as u64;
+    }
+    let mut tail=[0u8;1];
+    ensure!(input.read(&mut tail)?==0,"WPS held stream longer than expected");
+    Ok((b3.finalize().to_hex().to_string(),sha1.map(|h|::hex::encode(h.finalize()))))
+}
+
+/// Strong CS-owned logical content identity. The historical v1 clear SHA1
+/// field is accepted only as versioned historical evidence; it is never
+/// calculated or required for a new logical observation. Exact existing v1
+/// records still require the same authenticated binding, wire and BLAKE3
+/// proofs and are not rewritten on lookup.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LogicalIdentity{
+    size:u64,
+    blake3:String,
+    #[serde(default,rename="sha1",skip_serializing_if="Option::is_none")]
+    legacy_sha1:Option<String>,
+}
+impl LogicalIdentity{
+    pub(crate) fn new_checked(size:u64,blake3:String)->Result<Self>{
+        let id=Self{size,blake3,legacy_sha1:None};id.validate()?;Ok(id)
+    }
+    pub(crate) fn size(&self)->u64{self.size}
+    pub(crate) fn blake3(&self)->&str{&self.blake3}
+    pub(crate) fn legacy_sha1(&self)->Option<&str>{self.legacy_sha1.as_deref()}
+    fn validate(&self)->Result<()>{
+        ensure!(lower_hex(&self.blake3,64)&&self.legacy_sha1.as_deref().is_none_or(|h|lower_hex(h,40)),
+            "invalid WPS logical digest evidence");
+        Ok(())
+    }
+    fn same_content(&self,other:&Self)->bool{self.size==other.size&&self.blake3==other.blake3}
+    fn without_legacy(&self)->Self{Self{size:self.size,blake3:self.blake3.clone(),legacy_sha1:None}}
+    pub(crate) fn observe<R:Read+Seek>(held:&mut R,size:u64)->Result<Self>{
+        held.seek(SeekFrom::Start(0))?;
+        let observed=Self::observe_from_start(held,size)?;
+        held.seek(SeekFrom::Start(0))?;
+        Ok(observed)
+    }
+    pub(crate) fn observe_from_start<R:Read>(held:&mut R,size:u64)->Result<Self>{
+        let (blake3,unused)=observe_extent(held,size,false)?;
+        debug_assert!(unused.is_none());
+        Self::new_checked(size,blake3)
     }
 }
 
@@ -203,7 +255,7 @@ pub(crate) struct PathPolicyReceipt {
     effective: TransformEffectiveV2,
     remote: RemoteStamp,
     wire: StreamIdentity,
-    clear: StreamIdentity,
+    clear: LogicalIdentity,
 }
 
 fn effective(policy: &TransformPolicyV2, path: &str) -> Result<TransformEffectiveV2> {
@@ -217,30 +269,33 @@ impl PathPolicyReceipt {
     pub(crate) fn effective(&self) -> &TransformEffectiveV2 { &self.effective }
     pub(crate) fn remote(&self) -> &RemoteStamp { &self.remote }
     pub(crate) fn wire(&self) -> &StreamIdentity { &self.wire }
-    pub(crate) fn clear(&self) -> &StreamIdentity { &self.clear }
+    pub(crate) fn clear(&self) -> &LogicalIdentity { &self.clear }
     /// Build a candidate index receipt from independently observed committed
     /// remote wire and logical source stages. Caller must establish those
     /// observations and commit only with the exact owned baseline transaction.
     pub(crate) fn candidate(
         binding: PolicyIndexBinding, scope: &FreshScopeProjection, policy: &TransformPolicyV2, path: &str,
-        remote: RemoteStamp, wire: StreamIdentity, clear: StreamIdentity,
+        remote: RemoteStamp, wire: StreamIdentity, clear: LogicalIdentity,
     ) -> Result<Self> {
         binding.require_current(scope, policy)?;
         scope.require_path(path, &remote)?;
         wire.matches_listing(&remote)?;
         clear.validate()?;
+        ensure!(clear.legacy_sha1.is_none(),"new WPS logical identity must not contain an old SHA1");
         let effective = effective(policy, path)?;
         if !effective.active() {
-            ensure!(wire == clear, "raw WPS wire and logical digest differ");
+            ensure!(wire.logical().same_content(&clear), "raw WPS wire and logical digest differ");
         }
-        Ok(Self { schema: 1, binding, path: path.into(), effective, remote, wire, clear })
+        Ok(Self { schema: 2, binding, path: path.into(), effective, remote, wire, clear })
     }
     /// Requalify an exact current path/revision against the retained receipt
     /// and current authenticated scope+policy before opening a download.
     pub(crate) fn validate_current(
         &self, scope: &FreshScopeProjection, policy: &TransformPolicyV2, path: &str, remote: &RemoteStamp,
     ) -> Result<()> {
-        ensure!(self.schema == 1 && self.path == path && self.remote == *remote,
+        ensure!(matches!((self.schema,self.clear.legacy_sha1.is_some()),(1,true)|(2,false)),
+            "unknown/mixed WPS logical receipt schema; retained");
+        ensure!(self.path == path && self.remote == *remote,
             "WPS path-policy object or receipt identity changed");
         self.binding.require_current(scope, policy)?;
         scope.require_path(path, remote)?;
@@ -248,7 +303,9 @@ impl PathPolicyReceipt {
         self.wire.matches_listing(remote)?;
         self.clear.validate()?;
         if !self.effective.active() {
-            ensure!(self.wire == self.clear, "raw WPS wire and logical digest differ");
+            ensure!(self.wire.logical().same_content(&self.clear)
+                &&self.clear.legacy_sha1.as_deref().is_none_or(|old|old==self.wire.sha1()),
+                "raw WPS wire and logical digest differ");
         }
         Ok(())
     }
@@ -269,7 +326,7 @@ impl PathPolicyReceipt {
         &self, scope: &FreshScopeProjection, policy: &TransformPolicyV2, path: &str, current: &RemoteStamp, held: &mut R,
     ) -> Result<()> {
         self.validate_current(scope, policy, path, current)?;
-        ensure!(StreamIdentity::observe(held, self.clear.size)? == self.clear,
+        ensure!(LogicalIdentity::observe(held, self.clear.size)?.same_content(&self.clear),
             "WPS decoded logical digest differs from codec provenance");
         Ok(())
     }
@@ -279,7 +336,7 @@ impl PathPolicyReceipt {
         &self,scope:&FreshScopeProjection,policy:&TransformPolicyV2,path:&str,current:&RemoteStamp,held:&mut R,
     )->Result<()> {
         self.validate_current(scope,policy,path,current)?;
-        ensure!(StreamIdentity::observe_from_start(held,self.clear.size)?==self.clear,
+        ensure!(LogicalIdentity::observe_from_start(held,self.clear.size)?.same_content(&self.clear),
             "WPS decoded logical digest differs from codec provenance");Ok(())
     }
     /// Combined bounded decode proof for the same caller-held wire reader and
@@ -326,7 +383,7 @@ impl PathPolicyReceipt {
             "WPS verified stream exceeds caller bound");
         budget.max_decoded_bytes=self.clear.size;
         let mut sink=wps365_sdk::transform::LogicalRangeSink::new(plain,0,self.clear.size)?
-            .with_max_total(self.clear.size).with_sha1();
+            .with_max_total(self.clear.size);
         let count=if let Some(transform)=policy.transform_for_path(path)?{
             transform.decode_reader_bounded(&mut wire,self.wire.size,&mut sink,None,budget)?
         }else{
@@ -334,9 +391,7 @@ impl PathPolicyReceipt {
             let mut extra=[0u8;1];ensure!(wire.read(&mut extra)?==0,"WPS raw wire extent changed");count
         };
         ensure!(count==self.clear.size,"WPS verified logical extent differs");
-        let logical=sink.verify_exact(self.clear.size,blake3::Hash::from_hex(self.clear.blake3.as_bytes())?)?;
-        ensure!(::hex::encode(logical.sha1.context("WPS logical SHA1 absent")?)==self.clear.sha1,
-            "WPS verified logical protocol checksum differs");
+        sink.verify_exact(self.clear.size,blake3::Hash::from_hex(self.clear.blake3.as_bytes())?)?;
         Ok(())
     }
     /// Namespace-only rename model. Requires exact old current proof and an
@@ -388,7 +443,7 @@ impl RenameQualification {
         ensure!(observed_wire == self.old.wire, "WPS rename changed the verified stored content");
         ensure!(effective(policy, &self.target_path)? == self.old.effective, "WPS rename codec changed");
         PathPolicyReceipt::candidate(self.old.binding, scope, policy, &self.target_path,
-            current, observed_wire, self.old.clear)
+            current, observed_wire, self.old.clear.without_legacy())
     }
 }
 
@@ -639,6 +694,7 @@ pub(crate) fn commit_first_receipt(
 ) -> Result<()> {
     receipt.validate_current(scope, policy, path, current)?;
     qualify_baseline(baseline_raw, revision_id, receipt)?;
+    ensure!(receipt.schema==2,"legacy WPS receipt is retained read-only; only a newly qualified logical identity may be committed");
     let record = serde_json::to_string(receipt)?;
     ensure!(record.len() <= MAX_RECORD_BYTES, "WPS receipt exceeds index bound");
     checked_receipt_savepoint(tx, |save| insert_first_receipt(save, path, revision_id, baseline_raw, receipt, &record))
@@ -684,6 +740,7 @@ pub(crate) fn confirm_first_receipt(
 ) -> Result<()> {
     receipt.validate_current(scope, policy, path, current)?;
     qualify_baseline(baseline_raw, revision_id, receipt)?;
+    ensure!(receipt.schema==2,"legacy WPS receipt is retained read-only; only a newly qualified logical identity may be committed");
     let record = serde_json::to_string(receipt)?;
     ensure!(record.len() <= MAX_RECORD_BYTES, "WPS receipt exceeds index bound");
     checked_receipt_savepoint(tx, |save| {
@@ -820,6 +877,7 @@ pub(crate) fn confirm_updated_receipt(
         && current.version > prior.version,
         "WPS updated receipt requires monotonic version on the same remote object");
     qualify_baseline(baseline_raw, revision_id, receipt)?;
+    ensure!(receipt.schema==2,"legacy WPS receipt is retained read-only; only a newly qualified logical identity may be committed");
     let record = serde_json::to_string(receipt)?;
     ensure!(record.len() <= MAX_RECORD_BYTES, "WPS receipt exceeds index bound");
     checked_receipt_savepoint(tx, |save| {
@@ -913,7 +971,7 @@ pub(crate) fn retire_source_after_cross_policy_reencode(
         "WPS cross-policy retirement requires distinct source and re-encoded target objects");
     let old_receipt = read_active_receipt(tx, scope, policy, old_path, old_expected)?;
     let target_receipt = read_active_receipt(tx, scope, policy, target_path, target_current)?;
-    ensure!(old_receipt.clear == target_receipt.clear && old_receipt.effective != target_receipt.effective,
+    ensure!(old_receipt.clear.same_content(&target_receipt.clear) && old_receipt.effective != target_receipt.effective,
         "WPS cross-policy retirement requires identical logical clear identity across distinct effective policies");
     checked_receipt_savepoint(tx, |save| {
         verify_receipt_index_open(save, scope, policy)?;
@@ -945,7 +1003,7 @@ mod tests {
         let wire = policy.transform_for_path(path).unwrap().unwrap().encode_bytes(&clear).unwrap();
         assert_eq!(&wire[..8], b"RCLONE\0\0");
         let observed_wire = StreamIdentity::observe(&mut Cursor::new(&wire), wire.len() as u64).unwrap();
-        let observed_clear = StreamIdentity::observe(&mut Cursor::new(&clear), clear.len() as u64).unwrap();
+        let observed_clear = LogicalIdentity::observe(&mut Cursor::new(&clear), clear.len() as u64).unwrap();
         let remote = RemoteStamp { group_id:7, parent_id:8, file_id:9, version:10, name:"a.bin".into(),
             stored_size:observed_wire.size, stored_sha1:observed_wire.sha1.clone(),
             parents:vec![ParentStamp { group_id:7,parent_id:6,folder_id:8,version:3,kind:"dir".into(),name:"Vault".into() }] };
@@ -955,6 +1013,40 @@ mod tests {
         (policy, scope, receipt, remote, wire, clear)
     }
 
+    #[test]
+    fn logical_receipt_v2_b3_only_wire_sha1_still_strict_and_v1_evidence_qualified()->Result<()>{
+        let (policy,scope,receipt,remote,wire,clear)=fixture();
+        let path=receipt.path();
+        let value=serde_json::to_value(&receipt)?;
+        assert_eq!(value["schema"],2);
+        assert!(value["clear"].get("sha1").is_none());
+        assert_eq!(value["wire"]["sha1"],::hex::encode(Sha1::digest(&wire)));
+        assert_eq!(receipt.clear().blake3(),blake3::hash(&clear).to_hex().as_str());
+        // Old known schema is read-only, with the same exact current
+        // authenticated proof and strong B3. Historical SHA is not rehashed.
+        let mut old=value.clone();old["schema"]=serde_json::json!(1);
+        old["clear"]["sha1"]=serde_json::json!(::hex::encode(Sha1::digest(&clear)));
+        let raw=serde_json::to_string(&old)?;
+        let legacy:PathPolicyReceipt=serde_json::from_str(&raw)?;
+        legacy.verify_wire(&scope,&policy,path,&remote,&mut Cursor::new(&wire))?;
+        legacy.verify_logical(&scope,&policy,path,&remote,&mut Cursor::new(&clear))?;
+        assert_eq!(serde_json::to_value(&legacy)?,old);
+        let mut mixed=old.clone();mixed["schema"]=serde_json::json!(2);
+        let mixed:PathPolicyReceipt=serde_json::from_value(mixed)?;
+        assert!(mixed.validate_current(&scope,&policy,path,&remote).is_err());
+        let mut unknown=value.clone();unknown["schema"]=serde_json::json!(9);
+        let unknown:PathPolicyReceipt=serde_json::from_value(unknown)?;
+        assert!(unknown.validate_current(&scope,&policy,path,&remote).is_err());
+        let mut wrong=value.clone();wrong["clear"]["blake3"]=serde_json::json!("f".repeat(64));
+        let wrong:PathPolicyReceipt=serde_json::from_value(wrong)?;
+        assert!(wrong.verify_logical(&scope,&policy,path,&remote,&mut Cursor::new(&clear)).is_err());
+        let mut wrong=value.clone();wrong["wire"]["sha1"]=serde_json::json!("f".repeat(40));
+        let wrong:PathPolicyReceipt=serde_json::from_value(wrong)?;
+        assert!(wrong.verify_wire(&scope,&policy,path,&remote,&mut Cursor::new(&wire)).is_err());
+        let mut foreign=remote.clone();foreign.file_id+=1;
+        assert!(legacy.validate_current(&scope,&policy,path,&foreign).is_err());
+        Ok(())
+    }
     #[test]
     fn verified_stream_private_output_and_digest_only_reopen_match_exact_receipt()->Result<()>{
         let (policy,scope,receipt,remote,wire,clear)=fixture();
@@ -972,7 +1064,7 @@ mod tests {
     }
     #[test]
     fn path_codec_receipt_atomic_first_attach_rollback_and_no_replay() -> Result<()> {
-        let (policy, scope, receipt, current, _, _) = fixture();
+        let (policy, scope, receipt, current, _, clear_fixture) = fixture();
         let path = "Root/Vault/a.bin";
         let id = "synthetic-confirmed-first-upload";
         let folder = serde_json::json!({"groupid":7,"id":6,"parentid":0,"fver":2,
@@ -1084,6 +1176,36 @@ mod tests {
             commit_first_receipt(&mut tx,&scope,&policy,path,&current,id,&raw,&receipt)?;
             tx.commit()?;
         }
+        assert_eq!(read(&mut db)?,receipt);
+        // A real prior SQLite record keeps its exact bytes, including original
+        // whitespace and historical clear SHA1. No implicit migration/write.
+        let v2_json:String=db.query_row("SELECT receipt_json FROM wps_path_policy_receipt_v1 WHERE path=?1",[path],|r|r.get(0))?;
+        let mut legacy_value:serde_json::Value=serde_json::from_str(&v2_json)?;
+        legacy_value["schema"]=serde_json::json!(1);
+        legacy_value["clear"]["sha1"]=serde_json::json!(::hex::encode(Sha1::digest(&clear_fixture)));
+        let legacy_json=format!(" \n{}\n",serde_json::to_string(&legacy_value)?);
+        db.execute("UPDATE wps_path_policy_receipt_v1 SET receipt_json=?1 WHERE path=?2",params![legacy_json,path])?;
+        let legacy={
+            let tx=db.transaction()?;
+            let seen=read_current_receipt(&tx,&scope,&policy,path,&current)?;
+            tx.commit()?;seen
+        };
+        legacy.verify_logical(&scope,&policy,path,&current,&mut Cursor::new(&clear_fixture))?;
+        let kept:String=db.query_row("SELECT receipt_json FROM wps_path_policy_receipt_v1 WHERE path=?1",[path],|r|r.get(0))?;
+        assert_eq!(kept,legacy_json);
+        // A new-schema record claiming old logical SHA evidence is not a
+        // fallback or an upgrade: hold the exact original unknown bytes.
+        legacy_value["schema"]=serde_json::json!(2);
+        let mixed_json=serde_json::to_string(&legacy_value)?;
+        db.execute("UPDATE wps_path_policy_receipt_v1 SET receipt_json=?1 WHERE path=?2",params![mixed_json,path])?;
+        {
+            let tx=db.transaction()?;
+            assert!(read_current_receipt(&tx,&scope,&policy,path,&current).is_err());
+            tx.commit()?;
+        }
+        let kept:String=db.query_row("SELECT receipt_json FROM wps_path_policy_receipt_v1 WHERE path=?1",[path],|r|r.get(0))?;
+        assert_eq!(kept,mixed_json);
+        db.execute("UPDATE wps_path_policy_receipt_v1 SET receipt_json=?1 WHERE path=?2",params![v2_json,path])?;
         assert_eq!(read(&mut db)?,receipt);
         {
             let mut tx = db.transaction()?;
