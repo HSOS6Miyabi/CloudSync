@@ -2710,7 +2710,7 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const MIB: usize = 1024 * 1024;
     const FIXTURE_COOKIE: &str = "wps_sid=synthetic-owned-data-pack-loopback";
@@ -2781,6 +2781,7 @@ pub(crate) mod tests {
         pub(crate) listener: Arc<TcpListener>,
         pub(crate) state: Arc<Mutex<LoopbackState>>,
         stop: Arc<AtomicBool>,
+        accepted: Arc<AtomicUsize>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -2858,16 +2859,21 @@ pub(crate) mod tests {
                 storage_log: Vec::new(),
             }));
             let stop = Arc::new(AtomicBool::new(false));
+            let accepted = Arc::new(AtomicUsize::new(0));
 
             let srv_listener = listener.clone();
             let srv_state = state.clone();
             let srv_stop = stop.clone();
             let srv_origin = origin.clone();
+            let srv_accepted = accepted.clone();
             let handle = std::thread::spawn(move || {
                 while !srv_stop.load(Ordering::Relaxed) {
                     match srv_listener.accept() {
                         Ok((mut sock, _)) => {
-                            let _ = handle_http_connection(&mut sock, &srv_state, &srv_origin);
+                            srv_accepted.fetch_add(1, Ordering::Release);
+                            if let Err(error) = handle_http_connection(&mut sock, &srv_state, &srv_origin) {
+                                eprintln!("owned WPS Data Pack fixture connection failed: {error:#}");
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(2));
@@ -2881,6 +2887,7 @@ pub(crate) mod tests {
                 listener,
                 state,
                 stop,
+                accepted,
                 handle: Some(handle),
             })
         }
@@ -2944,6 +2951,32 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn owned_wps_data_pack_fixture_accepts_delayed_fragmented_http() -> Result<()> {
+        use std::io::Read;
+        let server = OwnedWpsDataPackFixtureServer::start(9002, 0, 11, 12, 13, 14, 15)?;
+        let mut client = std::net::TcpStream::connect(server.listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        client.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.accepted.load(Ordering::Acquire) == 0 {
+            ensure!(std::time::Instant::now() < deadline, "owned fixture did not accept connection");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // No request bytes were sent before the fixture actually accepted it.
+        std::thread::sleep(Duration::from_millis(40));
+        client.write_all(b"GET /api/v3/islogin HTTP/1.1\r\nHost: 127.0.0.1\r\n")?;
+        std::thread::sleep(Duration::from_millis(40));
+        write!(client, "Cookie: {FIXTURE_COOKIE}\r\nConnection: close\r\n\r\n")?;
+        client.flush()?;
+        let mut response=String::new();client.read_to_string(&mut response)?;
+        let (headers,body)=response.split_once("\r\n\r\n").context("owned fixture response missing body")?;
+        ensure!(headers.starts_with("HTTP/1.1 200 OK\r\n"),"owned fixture rejected fragmented request");
+        let login:serde_json::Value=serde_json::from_str(body)?;
+        assert_eq!(login["result"],"ok");assert_eq!(login["userid"],9002);
+        Ok(())
+    }
+
     fn write_http_response(
         sock: &mut std::net::TcpStream,
         status_line: &str,
@@ -2972,6 +3005,7 @@ pub(crate) mod tests {
         // On Windows the accepted connection inherits the mode of the listener.
         sock.set_nonblocking(false)?;
         sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(15)))?;
         let mut reader = BufReader::new(sock.try_clone()?);
         let mut req_line = String::new();
         if reader.read_line(&mut req_line)? == 0 {
