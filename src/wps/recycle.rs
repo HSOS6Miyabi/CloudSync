@@ -639,15 +639,28 @@ pub fn restore_original_once(
 
     let (byte_readback, folder_children) = if is_file {
         if options.verify_bytes {
-            let dl = client.observe_logical(target.group_id, target.file_id)?;
-            ensure!(dl.group_id==target.group_id&&dl.file_id==target.file_id&&dl.version==meta.version,
-                "WPS restore post-flight content revision changed; intent journal retained");
-            // Verify the exact logical stream without writing a readback file.
-            let got_sha1 = dl.sha1;
-            if i64::try_from(dl.size).ok() != Some(target.size)
+            // Recycle/listing size and SHA1 identify stored provider bytes,
+            // not decrypted logical bytes. A known protocol SHA can use the
+            // existing exact raw visitor without even invoking the codec.
+            let expected=target.sha1.as_deref().filter(|v|!v.is_empty()).or_else(||
+                meta.sha1.as_deref().filter(|v|v.len()==40&&v.bytes().all(|b|b.is_ascii_hexdigit())));
+            let (got_size,got_sha1,got_b3)=if let Some(sha1)=expected{
+                let size=u64::try_from(target.size).context("invalid recycle stored extent")?;
+                let (_,stored)=client.visit_verified_stored_revision(target.group_id,target.file_id,meta.version,size,
+                    sha1,None,|wire|Ok(std::io::copy(wire,&mut std::io::sink())?))?;
+                (stored.size,stored.sha1,stored.blake3)
+            }else{
+                // Missing provider checksum still requires the SDK's strict
+                // independent actual wire revision proof, not metadata only.
+                let dl=client.observe_logical_b3(target.group_id,target.file_id)?;
+                ensure!(dl.group_id==target.group_id&&dl.file_id==target.file_id&&dl.version==meta.version,
+                    "WPS restore post-flight content revision changed; intent journal retained");
+                (dl.stored_size,dl.stored_sha1,dl.stored_hash)
+            };
+            if i64::try_from(got_size).ok() != Some(target.size)
                 || target
                     .sha1
-                    .as_deref()
+                    .as_deref().filter(|v|!v.is_empty())
                     .is_some_and(|exp| !got_sha1.eq_ignore_ascii_case(exp))
             {
                 let _ = append_journal_line(
@@ -656,7 +669,7 @@ pub fn restore_original_once(
                     "hold-postflight-content-mismatch",
                     json!({
                         "expected_size": target.size,
-                        "got_size": dl.size,
+                        "got_size": got_size,
                         "expected_sha1": target.sha1,
                         "got_sha1": got_sha1,
                     }),
@@ -669,9 +682,9 @@ pub fn restore_original_once(
             }
             (
                 Some(VerifiedByteReadback {
-                    size: dl.size,
+                    size: got_size,
                     sha1: got_sha1,
-                    blake3: dl.hash,
+                    blake3: got_b3,
                 }),
                 None,
             )

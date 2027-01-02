@@ -766,16 +766,18 @@ pub fn upload_controlled_file(
     // The stable reader neither excludes other Windows opens nor owns a
     // duplicate payload. Any change or ambiguous source is a HOLD/error.
     let source = std::sync::Arc::new(cloudsync_transfer_io::source::StableSource::open_caller_path(source_file)?);
-    let clear_file = source.open_reader()?;
     let clear_len = source.len();
     ensure!(clear_len <= MAX_CONTROLLED_FILE_BYTES, "controlled source file exceeds P5 bound");
     let effective = ctrl.policy.resolve(projected_path)?;
-    // Raw bytes already carry the WPS wire SHA1 requirement. Observe once,
-    // derive logical B3 from the same observation. With a codec, initial
-    // clear source is B3-only; the prepared actual wire supplies its SHA1.
-    let raw_wire=if effective.active(){None}else{
-        Some(StreamIdentity::observe(&mut ProofStream::new(&clear_file)?,clear_len)?)
+    // Raw wire digest is required before arming this controlled receipt.
+    // Preserve the SDK-owned exact held generation so the subsequent real
+    // raw ticket can reuse that SHA1 after actual B3+extent verification.
+    let raw_observation=if effective.active(){None}else{
+        Some(wps365_sdk::client::ObservedRawWireSha1::observe(source.as_ref())?)
     };
+    let clear_file=match &raw_observation{Some(raw)=>raw.held_file().try_clone()?,None=>source.open_reader()?};
+    let raw_wire=raw_observation.as_ref().map(|raw|StreamIdentity::new_checked(
+        raw.logical().bytes(),raw.logical().blake3().to_hex().to_string(),raw.sha1().to_owned())).transpose()?;
     let clear_id=match &raw_wire{
         Some(wire)=>wire.logical(),
         None=>LogicalIdentity::observe(&mut ProofStream::new(&clear_file)?,clear_len)?,
@@ -924,9 +926,10 @@ pub fn upload_controlled_file(
         raw_client.upload_controlled_prepared_stream(ctrl.group, leaf_parent_id, leaf_name, &clear_file, prepared, remote_leaf, &verify)?
     } else {
         let source_open = source.clone();
-        raw_client.upload_ordinary_live_source_observed_with_codec(
-            ctrl.group, leaf_parent_id, projected_path, leaf_name, &clear_file,
-            clear_id.size(), clear_id.blake3(), wire_id.sha1(), remote_leaf, None, false,
+        let raw=raw_observation.as_ref().context("controlled raw observation unavailable")?;
+        raw_client.upload_ordinary_live_source_b3_with_raw_observation(
+            ctrl.group, leaf_parent_id, projected_path, leaf_name, source.as_ref(),raw,
+            remote_leaf, None, false,
             &verify, std::sync::Arc::new(move || Ok(source_open.open_reader()?)), false)?.0
     };
     // A source/exact positive response is mandatory. Keep the pending
@@ -937,7 +940,7 @@ pub fn upload_controlled_file(
     ensure!(remote_result.id == positive.file_id && remote_result.fver == positive.version,
         "controlled result differs from positive commit identity");
     ensure!(upload_out.stored_size == wire_id.size() &&
-        (upload_out.stored_sha1.is_empty() || upload_out.stored_sha1 == wire_id.sha1()),
+        upload_out.stored_sha1 == wire_id.sha1(),
         "controlled upload outcome stored identity differs");
     conn.execute("INSERT INTO main.wps_meta(key,value) VALUES(?1,?2)",params![
         format!("controlled_live_commit_v2_{revision_id}"),
