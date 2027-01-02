@@ -227,6 +227,17 @@ pub(crate) fn apply_history_purge<T:HistoryTransport>(journal:&mut HistoryJourna
   HistoryPurgeAction::AutomaticRetention{logical_id,max_versions}=>{ensure!(status.enabled&&status.max_versions==Some(max_versions),"automatic retention requires effective current policy");observe_logical_history_excess(journal,transport,logical_id,max_versions)?},
   HistoryPurgeAction::ConfirmedRetention{max_versions,preview,irreversible_confirmed}=>observe_history_inventory(journal,transport)?.confirmed_retention(max_versions,preview,irreversible_confirmed)?,
   HistoryPurgeAction::ConfirmedAll{preview,irreversible_confirmed}=>observe_history_inventory(journal,transport)?.confirmed_purge(preview,irreversible_confirmed)?};
+ execute_history_purge_records(journal,transport,qualification,&records,operation_ids,|_,_,_,_,_|Ok(()))
+}
+/// A compact positive terminal receipt for an actual owned archived version.
+/// No provider locator or raw record is returned over owner IPC.
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryPurgeMemberReceipt{
+ pub op:String,pub record_digest:String,pub exact_absence:[u8;32],pub stored_bytes:Option<u64>,
+}
+fn execute_history_purge_records<T:HistoryTransport>(journal:&mut HistoryJournal,transport:&T,qualification:&QualifiedPermanentDelete,
+ records:&[ArchivedVersion],operation_ids:&[String],mut settled:impl FnMut(&HistoryJournal,&ScopeProof,&str,&ArchivedVersion,[u8;32])->Result<()>)->Result<usize>{
  ensure!(records.len()==operation_ids.len()&&operation_ids.iter().all(|v|op_id(v))&&operation_ids.iter().collect::<std::collections::BTreeSet<_>>().len()==operation_ids.len(),"purge op identities incomplete/duplicate");
  for(record,op)in records.iter().zip(operation_ids){
   let observed=transport.observe_archive(journal,&record.archive_relative)?.context("purge target absent or drifted")?;
@@ -236,6 +247,29 @@ pub(crate) fn apply_history_purge<T:HistoryTransport>(journal:&mut HistoryJourna
   let absent=transport.purge_version(journal,ticket,qualification)?;
   ensure!(absent!=[0;32]&&transport.observe_archive(journal,&record.archive_relative)?.is_none(),"permanent deletion actual absence not verified");
   journal.confirm_permanent_purge(proof,op,record,absent)?;
+  settled(journal,proof,op,record,absent)?;
  }
  Ok(records.len())
+}
+/// Explicit all-owned-history purge, using the same one fresh independently
+/// complete inventory as the confirmed UI preview. Current live objects and
+/// recycle groups never enter this path. Revalidate each exact archive under
+/// the transport before durable arm. Any partial result is an error.
+pub(crate) fn apply_history_purge_from_observed<T:HistoryTransport>(
+ journal:&mut HistoryJournal,transport:&T,qualification:&QualifiedPermanentDelete,
+ inventory:&HistoryInventory,preview:&PurgePreview,irreversible_confirmed:bool,operation_ids:&[String],
+)->Result<Vec<HistoryPurgeMemberReceipt>>{
+ require_transport(journal,transport)?;qualification.require_scope(transport.scope())?;
+ inventory.require_binding(transport.scope(),transport.owner())?;
+ let records=inventory.confirmed_purge(preview,irreversible_confirmed)?;
+ let mut receipts=Vec::new();
+ execute_history_purge_records(journal,transport,qualification,&records,operation_ids,|journal,proof,op,record,absent|{
+  journal.require_owned_root(proof)?;
+  let(raw,b3)=canonical(record)?;let scope=hex(journal.scope);
+  let terminal:bool=journal.conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_purge p JOIN remote_history_archive a ON a.scope=p.scope AND a.archive_guard=p.archive_guard WHERE p.scope=?1 AND p.op=?2 AND p.phase=2 AND p.raw=?3 AND p.b3=?4 AND p.final_proof=?5 AND a.purged=1 AND a.raw=?3 AND a.b3=?4)",
+    params![scope,op,raw,b3,hex(absent)],|r|r.get(0))?;
+  ensure!(terminal&&absent!=[0;32],"owned archive terminal purge receipt changed");
+  receipts.push(HistoryPurgeMemberReceipt{op:op.into(),record_digest:b3,exact_absence:absent,stored_bytes:record.stored_bytes});Ok(())
+ })?;
+ ensure!(receipts.len()==records.len(),"owned history purge not entirely settled");Ok(receipts)
 }
