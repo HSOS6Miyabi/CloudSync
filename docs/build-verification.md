@@ -122,10 +122,23 @@ pwsh -NoProfile -File scripts/prune-old-builds.ps1 -WhatIf
 pwsh -NoProfile -File scripts/prune-old-builds.ps1
 ```
 
-该脚本默认跳过近 2 小时（`-MinAgeMinutes 120`）仍在活跃的目录，执行以下清理并严格保留可复用缓存：
+当前脚本是只读退休证据规划器，默认 **HOLD、零删除**。旧脚本用修改时间判断“最新版”和活跃目录，可能误删已通过验收的旧交付物、同级正在编译的深层目录，以及被空新哈希目录误判为已替代的 Cargo 产物。`-MinAgeMinutes` 仅保留调用兼容，并非退休资格。`-WhatIf` 和普通调用均不改磁盘、不触碰构建缓存。
 
-- **清理**：旧版 `CloudSync-Setup-*.exe` 及旧 `win-package-dist-*` 目录、旧 `pb-*` / `win-package-build-*` / `v*-out` / `v*-agent` / `v*-symbols` / `v*-cargo` / `v*-test` 暂存目录、`target/{debug,release-fast,release}/build/cloudsync/` 下除最新一份外的历史哈希目录、过期顶层 `cloudsync.exe` 副本，以及超过时限的 `target/{debug,release-fast}/incremental/`。
-- **保留**：最新一份安装包及其 `.blake3`、最新一份 `v*-gui` 与 `*-cmake` 目录、`WindowsAppRuntimeInstall-x64.exe`、以及全部第三方依赖预编译缓存（`target/{debug,release-fast,release}/build/<第三方 crate>/`）。
+实际验收/构建 owner 可由受信任的交接渠道独立提供下面两份明确版本的 JSON 与其 BLAKE3 固定值；任意同目录 `.blake3`、`verified:true`、mtime 或锁状态均不是验收或退休权威。规划器不自动生成这些收据，也不将内容匹配视作物理删除许可。
+
+- `cloudsync-production-acceptance-v1`：`schema`、实际 `source_commit`（40 位）、`artifacts`（每项 `role` 为 `installer` 或 `production-exe`、仓库内相对 `path`、`bytes`、`blake3`），及 `checks`（每项真实 `name`、退出码 `exit_code=0`、独立验收记录 `receipt_blake3`）。每种角色至多一个明确的已核验新版。
+- `cloudsync-build-owner-retirement-v1`：`schema`、对应 `acceptance_blake3`、实际终止 owner 提供的 `retired_files`（同样的 `role/path/bytes/blake3`）、仍活跃的 `active_roots`（仓库内相对目录）。不能仅凭缺少活动条目推断所有权终结，且普通构建任务不需额外领取锁。
+
+```powershell
+pwsh -NoProfile -File scripts/prune-old-builds.ps1 -WhatIf `
+  -AcceptanceReceiptPath <receipt> -AcceptanceReceiptBlake3 <trusted-pin> `
+  -OwnerRetirementReceiptPath <receipt> -OwnerRetirementReceiptBlake3 <trusted-pin> `
+  -HashToolPath <trusted-host-release-hash-exe> -HashToolSha256 <trusted-bootstrap-pin>
+```
+
+上面的 verifier 必须来自已核验的本仓库 `scripts/release-hash` 主机工具构建，**不是从待清理产物执行代码**；SHA-256 仅为该工具供应链 bootstrap 的固定信任校验，产物和收据只算 BLAKE3。脚本不会在 WhatIf 中编译工具。所有明确路径须为实际普通文件／目录，祖先和目标均拒绝 reparse；候选仅限既有正式交付物叶文件，不能指向任意目录、缓存或代码。
+
+即使两份真实收据和已有产物均严格匹配，只输出 `[HOLD-EXACT-RETIREMENT-EVIDENCE]`；尚未具备原生 held-identity 删除和完整退休目录权威，不进行路径递归删除、不跨 shell 或 fallback。受保护已验收版本、离线运行库、CMake、第三方及其他未知/活动路径继续保留。后续明确 qualified 物理清理后才恢复自动清理目标。
 
 下方旧批次记录仅作历史回执留档，对应旧安装包与旧构建目录在被新版替代后不再保留于磁盘。
 
