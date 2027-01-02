@@ -17,7 +17,7 @@
 | OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | PARTIAL | `0f81c0d1`（`unix_native_retirement` 资格门控 + 持久化 `ReplacementJournal` + 512 MiB fixture；真实 Linux/macOS 实测与 Windows `server_single_stage` 测试待后续） |
 | OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | PARTIAL | `4fb88e7d`（源码 + `ISCC.exe` 隔离编译 + 隔离 NTFS/ACL/native file ID fixture 204/204；真实主机交互安装未执行） |
 | OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `src/remote_recycle_flow.rs` 阻塞） |
-| OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | OPEN | — |
+| OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | PARTIAL | `e7d20479`（sealed `QualifiedPackGc` + SQLite `PackGcJournal` + 生产级 `local_physical_gc` NTFS/Unix 适配器 + 4 项真实 owned NTFS fixture 测试通过；S3 精确 `VersionId` 永久删除 GC 显式 `HOLD` (`PACK_GC_HOLD`)；Unix 运行时未在 Windows 主机实测） |
 | OUT-05 | P1 | 原生供应商回收站：有证据的浏览/预览/还原/永久删除与组合 | PARTIAL | `fe2a8587`（Google Drive 受限原生回收站原语 + 共享组合防护 + 4s 防抖 / 3600s SQLite 近期删除轮转 + loopback HTTP 与临时 `state.db` fixture 通过；真实供应商账号资格仍为 HOLD） |
 | OUT-06 | P1 | 历史/回收站大目录浏览快照真实上屏与取消/翻页优化 | OPEN | — |
 | OUT-07 | P1 | 跨存储驱动下载与前处理哈希/重复复制收尾，完整组合实测 | PARTIAL | `4fde7d27`（OneDrive 预发布双读移除 + LegacyBoth `#[cfg(test)]` 门控 + 512 MiB 冷文件流式证据；3 项既有 onedrive 测试失败与真实账号验证待后续） |
@@ -224,6 +224,22 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
   - `cargo test --locked --lib --features webdav-http3 --target-dir target/seat5-out05 -- wps::recycle` → exit `0`（`3 passed; 0 failed`）
   - `cargo test --locked --lib --features webdav-http3 --target-dir target/seat5-out05 -- drive_owner_policy` → exit `0`（`1 passed; 0 failed`）
 - 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实隔离 Google Drive / OneDrive / WPS 供应商账号资格验收仍为 `HOLD`（生产环境 `native_recycle_write_qualified: false`）；`windows/recycle_settings_page.h` 接入上述 6 个新增 observe JSON 字段的 UI 接线留作后续工作。
+
+### OUT-04 完成记录
+- ID / status / date / 开发者（可选）：`OUT-04` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`e7d204799ee5a2c1a3cd3e057f60d12721bf5af0`（`e7d20479`）— `feat(pack-gc): implement sealed QualifiedPackGc, durable PackGcJournal, and Local NTFS adapter (OUT-04) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；真实 owned NTFS fixture 测试（`local_physical_gc::LocalPhysicalPackGcAdapter`）；S3 显式 `HOLD`（`PACK_GC_HOLD`）
+- 涉及文件（精确 3 个文件）：
+  - `src/immutable_pack.rs`：sealed `QualifiedPackGc` 结构体（要求 5 项类型化见证）。
+  - `src/pack_reference_lifecycle.rs`：`state.db` 中的 SQLite `PackGcJournal`、`execute_qualified_whole_pack_gc`、生产级 `local_physical_gc` NTFS/Unix 适配器、4 项真实 NTFS fixture 测试。
+  - `src/direct_s3_route_runtime.rs`：保持 `require_pack_gc_authority(None)?` HELD，并记录 5 项缺失的 S3 原语。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat4-out04`）：
+  - `cargo check --locked --lib --features webdav-http3 --target-dir target/seat4-out04` → exit `0`
+  - `immutable_pack::reference_lifecycle --nocapture` → exit `0`（`9 passed; 0 failed`，含全部 4 项真实 NTFS fixture 测试 + 5 项既有 reference lifecycle 测试）
+  - `legacy_pack_reference_request_is_held_before_any_head_or_unlist --nocapture` → exit `0`（`1 passed; 0 failed`）
+  - `direct_s3_processor_route::runtime::tests::maintenance::prune --nocapture` → exit `0`（`5 passed; 0 failed`）
+- 关键数据安全、性能、可用性证据（可公开且去敏；不要提交真实凭据、用户路径或数据）：`QualifiedPackGc` 通过类型系统强制 5 项见证齐备后才允许执行整包物理回收；`PackGcJournal` 在 `state.db` 中持久化 GC intent 与状态；`local_physical_gc::LocalPhysicalPackGcAdapter` 在真实 owned NTFS fixture 上通过验证。
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — S3 精确 `VersionId` 永久删除 GC 保持 `HOLD`（缺失 V2 closure、用户范围见证、持久化删除前 intent、非 delete-marker 资格证明、删除后缺失回读）；Unix `local_physical_gc` 运行时执行未在 Windows 主机实测。
 
 ## 3. Neon（Antigravity Gemini）追加交付任务（2027-01-02 13:52）
 
