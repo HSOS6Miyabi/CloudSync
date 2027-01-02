@@ -205,6 +205,14 @@
    };
    let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe managed sync lock");Ok(f)
   }
+  /// Explicit newly-created owner state only. No existing-lock fallback.
+  #[doc(hidden)]
+  pub fn create_owner_lock_new(p:&Path)->Result<File>{
+   use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+   ensure!(p.is_absolute(),"new owner lock path is not absolute");
+   let file=create_native_fresh_child(p,0,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL)?;
+   let _=locked_id(&file)?;locked_path_matches(&file,p)?;private_file_locked(&file)?;Ok(file)
+  }
   // Observe an already initialized managed index under its exact lock; never
   // create/recreate a missing sync.lock from a read-only selection review.
   pub fn existing_exclusive_lock(p:&Path)->Result<File>{ordinary(p,false)?;let before=identity(p,false)?;let f=fs::OpenOptions::new().read(true).write(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;ensure!(locked_id(&f)?==before,"managed existing sync lock identity changed");locked_path_matches(&f,p)?;Ok(f)}

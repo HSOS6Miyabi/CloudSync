@@ -6,6 +6,11 @@ use crate::processor_family::ProcessorFamily;
 use anyhow::{ensure,Context,Result};
 use rusqlite::{Connection,OptionalExtension,params};
 use serde::{Serialize,Deserialize};
+#[cfg(windows)]
+#[path="standalone_local_processor.rs"]
+mod standalone_local_processor;
+#[cfg(windows)]
+pub(crate) use standalone_local_processor::StandaloneLocalProcessorOwner;
 const MODULE:&str="processor_family";
 // Version 1 stored legacy short registry IDs. It is *not* sufficient for
 // new immutable ownership. Never alter or recreate such a row implicitly.
