@@ -96,6 +96,74 @@ impl ArmedPermanentPurge{
  pub(crate) fn record(&self)->&ArchivedVersion{&self.record}
 }
 pub(crate) struct HistoryJournal{conn:Connection,scope:[u8;32],owner:[u8;32]}
+/// Borrowed read-side view. Actual UI observation constructs this only
+/// inside the existing SDK's authenticated READ_ONLY state snapshot.
+/// No schema bootstrap, nested txn, writer connection, or dispatch API.
+/// Existing active journal users share the same exact query proof helpers.
+pub(crate) struct HistoryReadView<'a>{conn:&'a Connection,scope:[u8;32],owner:[u8;32]}
+impl<'a> HistoryReadView<'a>{
+ pub(crate) fn from_settled_snapshot(tx:&'a rusqlite::Transaction<'_>,scope:[u8;32],owner:[u8;32])->Result<Self>{
+  ensure!(scope!=[0;32]&&owner!=[0;32],"history readonly owner scope absent");
+  let query_only:bool=tx.pragma_query_value(None,"query_only",|r|r.get(0))?;
+  ensure!(query_only&&tx.is_readonly(rusqlite::DatabaseName::Main)?,"history readonly snapshot must be actual READ_ONLY and query_only");
+  require_history_policy_transition_settled(tx,scope,owner)?;
+  let present:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module=?1 AND version=1)",[MODULE],|r|r.get(0))?;
+  ensure!(present,"active history readonly schema absent");
+  Ok(Self{conn:tx,scope,owner})
+ }
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn require_owned_root(&self,proof:&ScopeProof)->Result<()>{
+  proof.validate()?;
+  let(pr,pb): (Vec<u8>,String)=self.conn.query_row("SELECT proof,proof_b3 FROM remote_history_root WHERE scope=?1 AND owner=?2 AND phase=2",params![hex(self.scope),hex(self.owner)],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  ensure!(&decode::<ScopeProof>(&pr,&pb)?==proof,"history owned root proof changed");Ok(())
+ }
+ fn directory_parent(&self,proof:&ScopeProof,relative:&str,parent_id:&str)->Result<()>{
+  self.require_owned_root(proof)?;
+  ensure!(wps365_sdk::model::valid_path(relative)&&!wps365_sdk::model::has_reserved_dot_segment(relative)
+   &&relative.split('/').all(|s|s.encode_utf16().count()<=255)&&identity(parent_id),"invalid history directory identity");
+  if let Some((parent,_))=relative.rsplit_once('/'){
+   let (saved,actual):(String,String)=self.conn.query_row("SELECT relative,directory_id FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND phase=2",params![hex(self.scope),parent.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+   ensure!(saved==parent&&actual==parent_id,"history directory parent proof changed");
+  }else{ensure!(parent_id==proof.history_folder_id,"history root parent differs");}
+  Ok(())
+ }
+ pub(crate) fn require_directory(&self,proof:&ScopeProof,relative:&str,directory_id:&str,parent_id:&str)->Result<()>{
+  self.directory_parent(proof,relative,parent_id)?;
+  let saved:Option<String>=self.conn.query_row("SELECT directory_id FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND parent_id=?4 AND phase=2",params![hex(self.scope),relative.to_lowercase(),relative,parent_id],|r|r.get(0)).optional()?;
+  ensure!(saved.as_deref()==Some(directory_id),"history directory not owned or identity changed");Ok(())
+ }
+ pub(crate) fn archive_metadata_census(&self,proof:&ScopeProof)->Result<(u64,Vec<ArchivedVersion>)>{
+  self.require_owned_root(proof)?;
+  let scope=hex(self.scope);
+  let tx=self.conn;
+  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND phase<4)
+    OR EXISTS(SELECT 1 FROM remote_history_purge WHERE scope=?1 AND phase<2)
+    OR EXISTS(SELECT 1 FROM remote_history_directory WHERE scope=?1 AND phase<2)
+    OR EXISTS(SELECT 1 FROM remote_history_recycle_group WHERE scope=?1 AND phase IN(0,3,5))
+    OR EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND phase<2)",params![scope],|r|r.get(0))?;
+  ensure!(!pending,"history unresolved mutation; complete inventory unavailable");
+  // Rows are never physically removed from these metadata tables, so the
+  // selected count of settled transitions cannot regress within this owner.
+  let sequence:u64=tx.query_row("SELECT 1+(SELECT count(*) FROM remote_history_archive WHERE scope=?1)
+    +(SELECT count(*) FROM remote_history_purge WHERE scope=?1 AND phase=2)
+    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND delete_state=2)
+    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND restore_state=2)
+    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND purge_state=2)
+    +(SELECT count(*) FROM remote_history_reactivation_member WHERE scope=?1 AND state=2)",params![scope],|r|r.get(0))?;
+  let versions={
+   let mut stmt=tx.prepare("SELECT a.raw,a.b3 FROM remote_history_archive a WHERE a.scope=?1 AND a.purged=0 AND NOT EXISTS(SELECT 1 FROM remote_history_group_member m JOIN remote_history_recycle_group g ON m.scope=g.scope AND m.op=g.op WHERE m.scope=a.scope AND m.archive_guard=a.archive_guard AND g.phase=1) ORDER BY a.logical_guard,a.unix_ms")?;
+   let rows=stmt.query_map(params![scope],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?)))?;
+   let mut versions=Vec::new();for row in rows{let(raw,b3)=row?;versions.push(decode::<ArchivedVersion>(&raw,&b3)?);}
+   versions
+  };
+  Ok((sequence,versions))
+ }
+}
+impl HistoryJournal{
+ pub(crate) fn read_view(&self)->HistoryReadView<'_>{HistoryReadView{conn:&self.conn,scope:self.scope,owner:self.owner}}
+}
+
 /// Noncreating admission for a policy on/off/retention edit. Missing
 /// qualified schema with no corresponding tables means there is no journal
 /// for this state, NOT an empty actual remote inventory. Existing pending
@@ -328,21 +396,8 @@ impl HistoryJournal{
   let(raw,b3)=canonical(&(root_id,marker_nonce))?;let(pr,pb)=canonical(proof)?;
   ensure!(self.conn.execute("UPDATE remote_history_root SET phase=2,proof=?5,proof_b3=?6 WHERE scope=?1 AND owner=?2 AND phase=1 AND reserve=?3 AND reserve_b3=?4",params![hex(self.scope),hex(self.owner),raw,b3,pr,pb])?==1,"history root verify refused");Ok(())
  }
- pub(crate) fn require_owned_root(&self,proof:&ScopeProof)->Result<()>{
-  proof.validate()?;
-  let(pr,pb): (Vec<u8>,String)=self.conn.query_row("SELECT proof,proof_b3 FROM remote_history_root WHERE scope=?1 AND owner=?2 AND phase=2",params![hex(self.scope),hex(self.owner)],|r|Ok((r.get(0)?,r.get(1)?)))?;
-  ensure!(&decode::<ScopeProof>(&pr,&pb)?==proof,"history owned root proof changed");Ok(())
- }
- fn directory_parent(&self,proof:&ScopeProof,relative:&str,parent_id:&str)->Result<()>{
-  self.require_owned_root(proof)?;
-  ensure!(wps365_sdk::model::valid_path(relative)&&!wps365_sdk::model::has_reserved_dot_segment(relative)
-   &&relative.split('/').all(|s|s.encode_utf16().count()<=255)&&identity(parent_id),"invalid history directory identity");
-  if let Some((parent,_))=relative.rsplit_once('/'){
-   let (saved,actual):(String,String)=self.conn.query_row("SELECT relative,directory_id FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND phase=2",params![hex(self.scope),parent.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?)))?;
-   ensure!(saved==parent&&actual==parent_id,"history directory parent proof changed");
-  }else{ensure!(parent_id==proof.history_folder_id,"history root parent differs");}
-  Ok(())
- }
+ pub(crate) fn require_owned_root(&self,proof:&ScopeProof)->Result<()>{self.read_view().require_owned_root(proof)}
+ fn directory_parent(&self,proof:&ScopeProof,relative:&str,parent_id:&str)->Result<()>{self.read_view().directory_parent(proof,relative,parent_id)}
  pub(crate) fn reserve_directory(&mut self,proof:&ScopeProof,relative:&str,parent_id:&str)->Result<()>{
   self.directory_parent(proof,relative,parent_id)?;
   // Actual adapter must have proved absent under that specific held parent.
@@ -366,11 +421,7 @@ impl HistoryJournal{
   ensure!(identity(directory_id)&&directory_id!=parent_id&&directory_id!=proof.root_id&&directory_id!=proof.history_folder_id&&directory_id!=proof.marker_id,"history created directory identity invalid");
   ensure!(self.conn.execute("UPDATE remote_history_directory SET phase=2,directory_id=?5 WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND parent_id=?4 AND phase=1",params![hex(self.scope),relative.to_lowercase(),relative,parent_id,directory_id])?==1,"history directory verify CAS refused");Ok(())
  }
- pub(crate) fn require_directory(&self,proof:&ScopeProof,relative:&str,directory_id:&str,parent_id:&str)->Result<()>{
-  self.directory_parent(proof,relative,parent_id)?;
-  let saved:Option<String>=self.conn.query_row("SELECT directory_id FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND parent_id=?4 AND phase=2",params![hex(self.scope),relative.to_lowercase(),relative,parent_id],|r|r.get(0)).optional()?;
-  ensure!(saved.as_deref()==Some(directory_id),"history directory not owned or identity changed");Ok(())
- }
+ pub(crate) fn require_directory(&self,proof:&ScopeProof,relative:&str,directory_id:&str,parent_id:&str)->Result<()>{self.read_view().require_directory(proof,relative,directory_id,parent_id)}
  /// Actual owner already holds and verifies committed native/member proof.
  /// No automatic adoption, no admission from a path-only watcher event.
  pub(crate) fn admit_committed_identity(&mut self,member:crate::remote_history_logical_identity::PublishedMember,admission:crate::remote_history_logical_identity::NewIdentityAdmission)->Result<crate::remote_history_logical_identity::LogicalIdentity>{
@@ -452,30 +503,10 @@ impl HistoryJournal{
  /// common HistoryInventory. Any in-flight mutation or directory create
  /// blocks a complete result; unknown cannot become an empty purge preview.
  pub(crate) fn archive_metadata_census(&self,proof:&ScopeProof)->Result<(u64,Vec<ArchivedVersion>)>{
-  self.require_owned_root(proof)?;
-  let scope=hex(self.scope);
   let tx=self.conn.unchecked_transaction()?;
-  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND phase<4)
-    OR EXISTS(SELECT 1 FROM remote_history_purge WHERE scope=?1 AND phase<2)
-    OR EXISTS(SELECT 1 FROM remote_history_directory WHERE scope=?1 AND phase<2)
-    OR EXISTS(SELECT 1 FROM remote_history_recycle_group WHERE scope=?1 AND phase IN(0,3,5))
-    OR EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND phase<2)",params![scope],|r|r.get(0))?;
-  ensure!(!pending,"history unresolved mutation; complete inventory unavailable");
-  // Rows are never physically removed from these metadata tables, so the
-  // selected count of settled transitions cannot regress within this owner.
-  let sequence:u64=tx.query_row("SELECT 1+(SELECT count(*) FROM remote_history_archive WHERE scope=?1)
-    +(SELECT count(*) FROM remote_history_purge WHERE scope=?1 AND phase=2)
-    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND delete_state=2)
-    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND restore_state=2)
-    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND purge_state=2)
-    +(SELECT count(*) FROM remote_history_reactivation_member WHERE scope=?1 AND state=2)",params![scope],|r|r.get(0))?;
-  let versions={
-   let mut stmt=tx.prepare("SELECT a.raw,a.b3 FROM remote_history_archive a WHERE a.scope=?1 AND a.purged=0 AND NOT EXISTS(SELECT 1 FROM remote_history_group_member m JOIN remote_history_recycle_group g ON m.scope=g.scope AND m.op=g.op WHERE m.scope=a.scope AND m.archive_guard=a.archive_guard AND g.phase=1) ORDER BY a.logical_guard,a.unix_ms")?;
-   let rows=stmt.query_map(params![scope],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?)))?;
-   let mut versions=Vec::new();for row in rows{let(raw,b3)=row?;versions.push(decode::<ArchivedVersion>(&raw,&b3)?);}
-   versions
-  };
-  tx.commit()?;Ok((sequence,versions))
+  let view=HistoryReadView{conn:&tx,scope:self.scope,owner:self.owner};
+  let records=view.archive_metadata_census(proof)?;
+  tx.commit()?;Ok(records)
  }
  /// Complete durable records for one actual logical ID only. Used only by
  /// automatic cap after a confirmed new publication, never clear-all/preview
