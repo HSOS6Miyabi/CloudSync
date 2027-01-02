@@ -70,6 +70,43 @@ const MAX_LOOPBACK_HEADER_BYTES: usize = 16 * 1024;
 const MAX_LOOPBACK_HEADER_LINES: usize = 64;
 const MAX_PREVIEW_CODEC_CACHE_ENTRIES: usize = 16;
 
+/// Explicit qualification boundary for WPS remote preview publication tests.
+/// Local owned loopback fixture verification NEVER substitutes for real
+/// isolated WPS account qualification or provider atomic CAS proof.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const PREVIEW_REAL_ACCOUNT_QUALIFICATION_HOLD: &str =
+    "WPS remote preview real isolated-account qualification HOLD: owned 127.0.0.1 loopback fixture verifies protocol/wire/listing/206/no-copy/no-redundant-digest invariants locally only; real isolated WPS account qualification remains separate and WPS OpenAPI v5 still lacks server-side atomic provider CAS";
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewPublicationQualificationScope {
+    pub(crate) local_loopback_fixture_verified: bool,
+    pub(crate) real_isolated_wps_account_qualified: bool,
+    pub(crate) atomic_provider_cas: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static STAGE_PACK_DIGEST_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SOURCE_CATALOG_DIGEST_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_preview_digest_counters() {
+    STAGE_PACK_DIGEST_PASSES.with(|c| c.set(0));
+    SOURCE_CATALOG_DIGEST_PASSES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn stage_pack_digest_passes() -> usize {
+    STAGE_PACK_DIGEST_PASSES.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn source_catalog_digest_passes() -> usize {
+    SOURCE_CATALOG_DIGEST_PASSES.with(|c| c.get())
+}
+
 static PREVIEW_CODEC_CACHE: std::sync::OnceLock<Mutex<Vec<([u8; 32], WpsPreviewPackCodec)>>> =
     std::sync::OnceLock::new();
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
@@ -499,12 +536,193 @@ fn preview_wire_reference(
         &&hint.file_id>0&&hint.version>0&&hint.group_id.is_none_or(|v|v==group)
         &&hint.parent_id.is_none_or(|v|v==parent)&&hint.name.as_deref().is_none_or(|v|v==name)
         &&hint.size.is_none_or(|v|v==bytes)&&hint.sha1.as_deref().is_none_or(|v|v.is_empty()||v.eq_ignore_ascii_case(&actual.stored_sha1))
+        &&actual.file.as_ref().is_none_or(|f|!f.deleted&&f.id==hint.file_id&&f.fver==hint.version)
         &&!remote.deleted&&!remote.is_folder()&&remote.ftype=="file"&&remote.id==hint.file_id&&remote.fver==hint.version
         &&remote.groupid==group&&remote.parentid==parent&&remote.fname==name
-        &&remote.fsize>=0&&remote.fsize as u64==bytes&&remote.fsha.eq_ignore_ascii_case(&actual.stored_sha1),
+        &&remote.fsize>=0&&remote.fsize as u64==bytes&&remote.fsha.len()==40&&remote.fsha.eq_ignore_ascii_case(&actual.stored_sha1),
         "WPS preview object actual commit/listing differs; HOLD");
     Ok(ObjectRef{group,parent,id:remote.id,version:remote.fver,name:name.into(),bytes,
-        blake3:b3.into(),sha1:actual.stored_sha1.clone()})
+        blake3:b3.into(),sha1:actual.stored_sha1.to_ascii_lowercase()})
+}
+
+fn expected_preview_binding_id(login: &LoginInfo, group_id: i64, preview_root_id: i64) -> String {
+    blake3_hex(
+        format!(
+            "CloudSync/WPS/preview-binding/v1:{}:{}:{}:{}",
+            login.userid, login.companyid, group_id, preview_root_id
+        )
+        .as_bytes(),
+    )
+}
+
+fn verify_login_matches(expected: &LoginInfo, observed: &LoginInfo) -> Result<()> {
+    ensure!(
+        expected.userid == observed.userid
+            && expected.companyid == observed.companyid
+            && expected.is_company_account == observed.is_company_account,
+        "WPS preview authenticated owner changed or foreign account; HOLD"
+    );
+    Ok(())
+}
+
+fn verify_preview_folder_meta(
+    meta: &serde_json::Value,
+    group_id: i64,
+    folder_id: i64,
+    expected_parent: Option<i64>,
+    expected_name: Option<&str>,
+    expected_fver: Option<i64>,
+) -> Result<i64> {
+    let number = |key: &str| meta.get(key).and_then(serde_json::Value::as_i64);
+    let fver = number("fver").context("WPS preview folder missing fver; HOLD")?;
+    ensure!(
+        number("id") == Some(folder_id)
+            && number("groupid") == Some(group_id)
+            && meta.get("ftype").and_then(serde_json::Value::as_str) == Some("folder")
+            && meta.get("deleted").and_then(serde_json::Value::as_bool) == Some(false)
+            && fver >= 0,
+        "WPS preview folder metadata invalid or deleted; HOLD"
+    );
+    if let Some(parent_id) = expected_parent {
+        ensure!(
+            number("parentid") == Some(parent_id),
+            "WPS preview ancestor folder moved or reparented; HOLD"
+        );
+    }
+    if let Some(name) = expected_name {
+        ensure!(
+            meta.get("fname").and_then(serde_json::Value::as_str) == Some(name),
+            "WPS preview folder renamed or aliased; HOLD"
+        );
+    }
+    if let Some(ver) = expected_fver {
+        ensure!(
+            fver == ver,
+            "WPS preview folder version drifted during observation; HOLD"
+        );
+    }
+    Ok(fver)
+}
+
+fn find_unique_listed_file<'a>(
+    rows: &'a [WpsFile],
+    group_id: i64,
+    parent_id: i64,
+    exact_name: &str,
+) -> Result<&'a WpsFile> {
+    let folded = exact_name.to_lowercase();
+    let mut matches = rows
+        .iter()
+        .filter(|f| !f.deleted && f.fname.to_lowercase() == folded);
+    let found = matches
+        .next()
+        .with_context(|| format!("uploaded WPS preview object {exact_name} missing in listing; HOLD"))?;
+    ensure!(
+        matches.next().is_none()
+            && !found.deleted
+            && !found.is_folder()
+            && found.ftype == "file"
+            && found.groupid == group_id
+            && found.parentid == parent_id
+            && found.fname == exact_name
+            && found.id > 0
+            && found.fver > 0
+            && found.fsize > 0
+            && rows.iter().filter(|other| other.id == found.id).count() == 1,
+        "WPS preview object listing duplicate, foreign, or invalid; HOLD"
+    );
+    Ok(found)
+}
+
+fn find_unique_listed_subfolder<'a>(
+    rows: &'a [WpsFile],
+    group_id: i64,
+    parent_id: i64,
+    exact_name: &str,
+    expected_id: Option<i64>,
+) -> Result<&'a WpsFile> {
+    let folded = exact_name.to_lowercase();
+    let mut matches = rows
+        .iter()
+        .filter(|f| !f.deleted && f.fname.to_lowercase() == folded);
+    let found = matches
+        .next()
+        .with_context(|| format!("WPS preview folder {exact_name} missing in ancestor listing; HOLD"))?;
+    ensure!(
+        matches.next().is_none()
+            && !found.deleted
+            && found.is_folder()
+            && found.ftype == "folder"
+            && found.groupid == group_id
+            && found.parentid == parent_id
+            && found.fname == exact_name
+            && found.id > 0
+            && found.fver >= 0
+            && expected_id.is_none_or(|id| found.id == id)
+            && rows.iter().filter(|other| other.id == found.id).count() == 1,
+        "WPS preview ancestor folder moved, duplicated, or aliased; HOLD"
+    );
+    Ok(found)
+}
+
+/// Verify the complete authenticated preview folder chain
+/// `space_folder -> cs-preview-pack-v1 -> {heads, objects}` and owner binding
+/// before accepting any head or object listing.
+fn verify_preview_folder_chain(
+    owner: &FreshCodecReadOnlyOwnerV2,
+    scope: &HeadScope,
+    space_folder_id: i64,
+) -> Result<(LoginInfo, i64, i64, i64)> {
+    ensure!(
+        scope.namespace == Namespace::Preview && space_folder_id > 0,
+        "WPS preview folder chain requires Namespace::Preview and positive space folder"
+    );
+    let (login, space_meta, space_children) =
+        owner.observe_directory_children_v2(scope.group, space_folder_id)?;
+    ensure!(
+        expected_preview_binding_id(&login, scope.group, scope.root) == scope.binding,
+        "WPS preview authenticated owner does not match catalog binding; HOLD"
+    );
+    verify_preview_folder_meta(&space_meta, scope.group, space_folder_id, None, None, None)?;
+    let root_row = find_unique_listed_subfolder(
+        &space_children,
+        scope.group,
+        space_folder_id,
+        PREVIEW_ROOT_DIR_NAME,
+        Some(scope.root),
+    )?;
+    let root_fver = root_row.fver;
+
+    let (l_root, root_meta, root_children) =
+        owner.observe_directory_children_v2(scope.group, scope.root)?;
+    verify_login_matches(&login, &l_root)?;
+    verify_preview_folder_meta(
+        &root_meta,
+        scope.group,
+        scope.root,
+        Some(space_folder_id),
+        Some(PREVIEW_ROOT_DIR_NAME),
+        Some(root_fver),
+    )?;
+    let head_row = find_unique_listed_subfolder(
+        &root_children,
+        scope.group,
+        scope.root,
+        PREVIEW_HEADS_DIR_NAME,
+        Some(scope.head_folder),
+    )?;
+    let obj_row = find_unique_listed_subfolder(
+        &root_children,
+        scope.group,
+        scope.root,
+        PREVIEW_OBJECTS_DIR_NAME,
+        Some(scope.object_folder),
+    )?;
+    ensure!(
+        head_row.id != obj_row.id && head_row.id != scope.root && obj_row.id != scope.root,
+        "WPS preview folder chain aliased; HOLD"
+    );
+    Ok((login, root_fver, head_row.fver, obj_row.fver))
 }
 
 struct LocalInstanceASource {
@@ -636,8 +854,10 @@ impl PackStore for LocalStagingPackStore {
         ensure!(source_root==root&&dest_dir.parent()==Some(root.as_path()),"preview builder stage is outside its private root");
         let dest=dest_dir.join(format!("pack-{}.pack",p.id));
         let f=stage.file();
-        let (n,hash)=digest_payload_b3(f)?;
-        ensure!(n==p.len&&hash==p.id,"generated preview pack identity differs");
+        // PackBuilder already computed p.id while streaming the stage; check
+        // exact extent before the zero-copy move/link and run ONE independent
+        // post-reopen BLAKE3 readback on the destination inode (no duplicate pass).
+        ensure!(f.metadata()?.len()==p.len,"generated preview pack extent differs");
         #[cfg(windows)]{
             use crate::managed_local_security as sec;
             let src_root=crate::large_file_chunk_local::RootLease::open(&root)?;
@@ -657,8 +877,14 @@ impl PackStore for LocalStagingPackStore {
             let held=sec::open_regular_read(&dest)?;
             sec::private_file_locked(&held)?;sec::locked_path_matches(&held,&dest)?;
             if moved{ensure!(sec::locked_id(&held)?==id,"preview pack move changed physical identity");}
+            #[cfg(test)]
+            STAGE_PACK_DIGEST_PASSES.with(|c| c.set(c.get() + 1));
             let (n,hash)=digest_payload_b3(&held)?;
-            ensure!(n==p.len&&hash==p.id,"immutable preview pack collision");
+            if n!=p.len||hash!=p.id {
+                drop(held);
+                if moved { let _ = fs::remove_file(&dest); }
+                bail!("immutable preview pack identity mismatch or collision");
+            }
             src_root.verify()?;dst_root.verify()?;sec::locked_path_matches(&held,&dest)?;
         }
         #[cfg(unix)]{
@@ -677,8 +903,14 @@ impl PackStore for LocalStagingPackStore {
             let actual=held.metadata()?;
             ensure!(md.dev()==actual.dev()&&md.ino()==actual.ino(),"preview stage path replaced");
             if linked{let source=f.metadata()?;ensure!(source.dev()==actual.dev()&&source.ino()==actual.ino(),"preview stage inode differs");}
+            #[cfg(test)]
+            STAGE_PACK_DIGEST_PASSES.with(|c| c.set(c.get() + 1));
             let (n,hash)=digest_payload_b3(&held)?;
-            ensure!(n==p.len&&hash==p.id,"immutable preview pack collision");
+            if n!=p.len||hash!=p.id {
+                drop(held);
+                if linked { let _ = fs::remove_file(&dest); }
+                bail!("immutable preview pack identity mismatch or collision");
+            }
         }
         #[cfg(not(any(windows,unix)))] bail!("preview no-copy stage publication unavailable");
         let mut packs=self.packs.borrow_mut();
@@ -754,6 +986,46 @@ fn prepare_wps_clients(
     Ok((config, group_id, folder_id, owner, writer))
 }
 
+#[derive(Clone)]
+enum StorageApprovalMode {
+    Production {
+        ttl: Duration,
+    },
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    OwnedLoopbackFixture {
+        listener: Arc<std::net::TcpListener>,
+        ttl: Duration,
+    },
+}
+
+impl StorageApprovalMode {
+    fn resolve(
+        &self,
+        owner: &FreshCodecReadOnlyOwnerV2,
+        group_id: i64,
+        file_id: i64,
+    ) -> Result<ApprovedRawStorageV2> {
+        match self {
+            Self::Production { ttl } => owner.resolve_approved_storage_v2(group_id, file_id, *ttl),
+            #[cfg(feature = "owned-wps-loopback-fixture")]
+            Self::OwnedLoopbackFixture { listener, ttl } => {
+                ApprovedRawStorageV2::from_owned_loopback_fixture(listener, *ttl)
+            }
+        }
+    }
+
+    fn with_ttl(&self, ttl: Duration) -> Self {
+        match self {
+            Self::Production { .. } => Self::Production { ttl },
+            #[cfg(feature = "owned-wps-loopback-fixture")]
+            Self::OwnedLoopbackFixture { listener, .. } => Self::OwnedLoopbackFixture {
+                listener: Arc::clone(listener),
+                ttl,
+            },
+        }
+    }
+}
+
 fn ensure_remote_subfolder(
     owner: &FreshCodecReadOnlyOwnerV2,
     writer: &WpsClient,
@@ -761,40 +1033,51 @@ fn ensure_remote_subfolder(
     parent_id: i64,
     name: &str,
 ) -> Result<i64> {
-    let (_, _, children) = owner.observe_directory_children_v2(group_id, parent_id)?;
-    if let Some(existing) = children
+    let (_, parent_meta, children) = owner.observe_directory_children_v2(group_id, parent_id)?;
+    verify_preview_folder_meta(&parent_meta, group_id, parent_id, None, None, None)?;
+    let folded = name.to_lowercase();
+    let existing_matches: Vec<&WpsFile> = children
         .iter()
-        .find(|c| !c.deleted && c.is_folder() && c.fname == name)
-    {
-        return Ok(existing.id);
+        .filter(|c| !c.deleted && c.fname.to_lowercase() == folded)
+        .collect();
+    if !existing_matches.is_empty() {
+        ensure!(
+            existing_matches.len() == 1
+                && existing_matches[0].is_folder()
+                && existing_matches[0].ftype == "folder"
+                && existing_matches[0].fname == name
+                && existing_matches[0].groupid == group_id
+                && existing_matches[0].parentid == parent_id
+                && existing_matches[0].id > 0,
+            "WPS preview subfolder {name} duplicated, foreign, or invalid; HOLD"
+        );
+        return Ok(existing_matches[0].id);
     }
     let _ = writer.create_folder(group_id, parent_id, name)?;
-    let (_, _, refreshed) = owner.observe_directory_children_v2(group_id, parent_id)?;
-    let created = refreshed
-        .into_iter()
-        .find(|c| !c.deleted && c.is_folder() && c.fname == name)
-        .with_context(|| format!("created WPS folder {name} missing on readback"))?;
+    let (_, parent_after, refreshed) = owner.observe_directory_children_v2(group_id, parent_id)?;
+    verify_preview_folder_meta(&parent_after, group_id, parent_id, None, None, None)?;
+    let created = find_unique_listed_subfolder(&refreshed, group_id, parent_id, name, None)?;
     Ok(created.id)
 }
 
 /// Read an entire small metadata/head object (`<= 1 MiB`) via strict HTTP 206
 /// range `0..expected.stored_bytes`. Never used on original user files or on
 /// Instance B's multi-record pack (where only `[offset..offset+len)` is read!).
-fn read_full_small_object_strict_206(
+fn read_full_small_object_strict_206_with_mode(
     owner: &FreshCodecReadOnlyOwnerV2,
+    approval_mode: &StorageApprovalMode,
     login: &LoginInfo,
     group_id: i64,
     parent_id: i64,
     file: &WpsFile,
     expected_blake3_opt: Option<&str>,
-    ttl: Duration,
 ) -> Result<(Vec<u8>, StrictRawRangeReceiptV2, String)> {
     let stored_bytes = u64::try_from(file.fsize).context("WPS object size negative")?;
     ensure!(
         stored_bytes > 0 && stored_bytes <= MAX_PREVIEW_MANIFEST_WIRE as u64,
         "WPS small metadata object extent out of range"
     );
-    let approval = owner.resolve_approved_storage_v2(group_id, file.id, ttl)?;
+    let approval = approval_mode.resolve(owner, group_id, file.id)?;
     if let Some(b3) = expected_blake3_opt {
         let expected = ExpectedRawObjectV2 {
             userid: login.userid,
@@ -818,21 +1101,10 @@ fn read_full_small_object_strict_206(
         return Ok((bytes, receipt, b3.to_owned()));
     }
 
-    // For newly discovered append-only `head-<32hex>.json` files whose BLAKE3 is
-    // inside the envelope/unknown prior to read, verify exact SHA-1 from the
-    // terminal parent listing + strict 206 read via a two-step digest bind:
-    // head-*.json is <= 1 MiB and authenticated by keyed BLAKE3 MAC (`head_mac_key`).
     ensure!(
         stored_bytes <= MAX_HEAD_WIRE_BYTES as u64 && file.fname.starts_with("head-") && file.fname.ends_with(".json"),
         "unindexed strict 206 read permitted only for small append-only head-*.json envelopes"
     );
-    // Use FreshCodecReadOnlyOwnerV2's pinned storage authority? Wait: StrictRawRangeGrantV2
-    // requires expected_blake3 up front! So we encode the head file's blake3 prefix or
-    // compute from authenticated head listing? Even better: include the 64-hex blake3
-    // in a companion or let `head-<op>.json` carry deterministic digest? Wait:
-    // `HeadBody::proposed_name()` in `append_only_heads.rs` line 176 MUST be exact
-    // `head-<32hex>.json` (`reference.name == sealed.body.proposed_name()`)!
-    // How can Instance B know `expected_blake3` of `head-<32hex>.json` before reading it?
     bail!("internal: head envelope read uses authenticated head reader")
 }
 
@@ -840,12 +1112,13 @@ fn read_full_small_object_strict_206(
 /// signed `ks3` storage using strict HTTP `206 Partial Content` (`Range: bytes=0-(N-1)`),
 /// verifying `206` status, `Content-Range`, `Content-Length`, listing `SHA-1`,
 /// and `append_only_heads` keyed BLAKE3 MAC tag!
-fn fetch_head_json_strict_206(
+fn fetch_head_json_strict_206_with_mode(
     owner: &FreshCodecReadOnlyOwnerV2,
+    approval_mode: &StorageApprovalMode,
+    expected_login: &LoginInfo,
     group_id: i64,
     parent_id: i64,
     file: &WpsFile,
-    ttl: Duration,
 ) -> Result<(Vec<u8>, StrictRawRangeReceiptV2)> {
     let len = usize::try_from(file.fsize).context("head size negative")?;
     ensure!(
@@ -853,18 +1126,18 @@ fn fetch_head_json_strict_206(
         "invalid head envelope size or name"
     );
     let login_before = owner.authenticate_readonly_v2()?;
-    let (_, _, parent_before) = owner.observe_directory_children_v2(group_id, parent_id)?;
-    let observed_before = parent_before
-        .iter()
-        .find(|f| !f.deleted && f.id == file.id && f.fname == file.fname)
-        .context("head disappeared before strict 206 fetch")?;
+    verify_login_matches(expected_login, &login_before)?;
+    let (l_parent, _, parent_before) = owner.observe_directory_children_v2(group_id, parent_id)?;
+    verify_login_matches(expected_login, &l_parent)?;
+    let observed_before = find_unique_listed_file(&parent_before, group_id, parent_id, &file.fname)?;
     ensure!(
-        observed_before.fver == file.fver
+        observed_before.id == file.id
+            && observed_before.fver == file.fver
             && observed_before.fsize == file.fsize
             && observed_before.fsha.eq_ignore_ascii_case(&file.fsha),
         "head metadata changed before strict 206 fetch"
     );
-    let approval = owner.resolve_approved_storage_v2(group_id, file.id, ttl)?;
+    let approval = approval_mode.resolve(owner, group_id, file.id)?;
     ensure!(approval.is_live(), "head storage approval expired");
 
     owner.read_strict_head_envelope_v2(
@@ -934,42 +1207,135 @@ fn verify_sealed_head_mac(key: &[u8; 32], scope: &HeadScope, name: &str, bytes: 
     Ok((blake3_hex(bytes), recreated.body))
 }
 
-/// Instance B's zero-full-pack-download two-round head census:
-/// Reads ONLY `head-<32hex>.json` envelopes (`~600 B` each) via strict HTTP 206,
-/// verifies keyed BLAKE3 MAC, two-round stability (`round 1 == round 2`),
-/// parent chain ancestry, and exact `object_folder` terminal listing metadata
-/// (`id, fver, fname, fsize, fsha, deleted == false`), touching ZERO bytes of
-/// `pack-*.pack` or original user files!
 fn observe_heads_metadata_only_two_rounds(
     owner: &FreshCodecReadOnlyOwnerV2,
     scope: &HeadScope,
+    space_folder_id: i64,
     head_mac_key: &[u8; 32],
     ttl: Duration,
 ) -> Result<ColdHeadCensus> {
+    observe_heads_metadata_only_two_rounds_with_mode(
+        owner,
+        &StorageApprovalMode::Production { ttl },
+        scope,
+        space_folder_id,
+        head_mac_key,
+    )
+}
+
+/// Instance B's zero-full-pack-download two-round head census:
+/// Verifies authenticated owner binding and complete ancestor folder chain
+/// (`space_folder -> cs-preview-pack-v1 -> {heads, objects}`), reads ONLY
+/// `head-<32hex>.json` envelopes (`~600 B` each) via strict HTTP 206, verifies
+/// keyed BLAKE3 MAC, two-round stability (`round 1 == round 2`), parent chain
+/// ancestry, exact `object_folder` terminal listing metadata (`id, fver, fname,
+/// fsize, fsha, deleted == false`) with leaf metadata corroboration, and
+/// rejects foreign objects/folders while touching ZERO bytes of `pack-*.pack`
+/// or original user files.
+fn observe_heads_metadata_only_two_rounds_with_mode(
+    owner: &FreshCodecReadOnlyOwnerV2,
+    approval_mode: &StorageApprovalMode,
+    scope: &HeadScope,
+    space_folder_id: i64,
+    head_mac_key: &[u8; 32],
+) -> Result<ColdHeadCensus> {
     let mut all_head_receipts = Vec::new();
-    let mut rounds: Vec<BTreeMap<String, (i64, HeadBody)>> = Vec::with_capacity(2);
+    let mut rounds: Vec<((i64, i64, i64), BTreeMap<String, (i64, HeadBody)>)> =
+        Vec::with_capacity(2);
+    let mut first_login: Option<LoginInfo> = None;
 
     for _round in 0..2 {
-        let (_, _, head_files) = owner.observe_directory_children_v2(scope.group, scope.head_folder)?;
-        let (_, _, obj_files) = owner.observe_directory_children_v2(scope.group, scope.object_folder)?;
-        let obj_by_id: BTreeMap<i64, &WpsFile> = obj_files
-            .iter()
-            .filter(|f| !f.deleted && f.ftype == "file")
-            .map(|f| (f.id, f))
-            .collect();
+        let (login, root_fver, head_fver, obj_fver) =
+            verify_preview_folder_chain(owner, scope, space_folder_id)?;
+        if let Some(expected) = &first_login {
+            verify_login_matches(expected, &login)?;
+        } else {
+            first_login = Some(login.clone());
+        }
+
+        let (l_head, head_meta, head_files) =
+            owner.observe_directory_children_v2(scope.group, scope.head_folder)?;
+        verify_login_matches(&login, &l_head)?;
+        verify_preview_folder_meta(
+            &head_meta,
+            scope.group,
+            scope.head_folder,
+            Some(scope.root),
+            Some(PREVIEW_HEADS_DIR_NAME),
+            Some(head_fver),
+        )?;
+
+        let (l_obj, obj_meta, obj_files) =
+            owner.observe_directory_children_v2(scope.group, scope.object_folder)?;
+        verify_login_matches(&login, &l_obj)?;
+        verify_preview_folder_meta(
+            &obj_meta,
+            scope.group,
+            scope.object_folder,
+            Some(scope.root),
+            Some(PREVIEW_OBJECTS_DIR_NAME),
+            Some(obj_fver),
+        )?;
+
+        let mut obj_by_id: BTreeMap<i64, &WpsFile> = BTreeMap::new();
+        let mut obj_names: BTreeSet<String> = BTreeSet::new();
+        for f in obj_files.iter().filter(|f| !f.deleted) {
+            let valid_preview_object_name = (f.fname.starts_with("pack-")
+                && f.fname.ends_with(".pack"))
+                || (f.fname.starts_with("manifest-") && f.fname.ends_with(".manifest"));
+            ensure!(
+                f.ftype == "file"
+                    && valid_preview_object_name
+                    && f.groupid == scope.group
+                    && f.parentid == scope.object_folder
+                    && f.id > 0
+                    && f.fver > 0
+                    && f.fsize > 0
+                    && obj_names.insert(f.fname.to_lowercase())
+                    && obj_by_id.insert(f.id, f).is_none(),
+                "unknown foreign, duplicate, or invalid entry in dedicated WPS preview object_folder; HOLD"
+            );
+        }
 
         let mut map = BTreeMap::new();
+        let mut seen_head_ids = BTreeSet::new();
+        let mut seen_head_names = BTreeSet::new();
+        let mut seen_ops = BTreeSet::new();
+        let mut verified_payloads: BTreeMap<i64, ObjectRef> = BTreeMap::new();
+        let mut payload_names: BTreeMap<String, i64> = BTreeMap::new();
+        let mut corroborated_leaf_ids = BTreeSet::new();
+
         for hf in head_files.iter().filter(|f| !f.deleted) {
             ensure!(
-                hf.ftype == "file" && hf.fname.starts_with("head-") && hf.fname.ends_with(".json"),
-                "unknown foreign entry in dedicated WPS preview head folder; HOLD"
+                hf.ftype == "file"
+                    && hf.groupid == scope.group
+                    && hf.parentid == scope.head_folder
+                    && hf.id > 0
+                    && hf.fver > 0
+                    && hf.fname.starts_with("head-")
+                    && hf.fname.ends_with(".json")
+                    && seen_head_ids.insert(hf.id)
+                    && seen_head_names.insert(hf.fname.to_lowercase()),
+                "unknown foreign or aliased entry in dedicated WPS preview head folder; HOLD"
             );
-            let (bytes, receipt) = fetch_head_json_strict_206(owner, scope.group, scope.head_folder, hf, ttl)?;
+            let (bytes, receipt) = fetch_head_json_strict_206_with_mode(
+                owner,
+                approval_mode,
+                &login,
+                scope.group,
+                scope.head_folder,
+                hf,
+            )?;
             all_head_receipts.push(receipt);
             let (digest, body) = verify_sealed_head_mac(head_mac_key, scope, &hf.fname, &bytes)?;
+            ensure!(
+                seen_ops.insert(body.operation().to_owned()),
+                "duplicate WPS preview head operation nonce; HOLD"
+            );
             for obj_ref in body.objects() {
                 let live_obj = obj_by_id
                     .get(&obj_ref.id)
+                    .copied()
                     .context("head references absent preview object in object_folder")?;
                 ensure!(
                     live_obj.groupid == scope.group
@@ -977,17 +1343,52 @@ fn observe_heads_metadata_only_two_rounds(
                         && live_obj.fver == obj_ref.version
                         && live_obj.fname == obj_ref.name
                         && u64::try_from(live_obj.fsize).ok() == Some(obj_ref.bytes)
+                        && live_obj.fsha.len() == 40
                         && live_obj.fsha.eq_ignore_ascii_case(&obj_ref.sha1),
                     "preview object live parent listing differs from authenticated head reference"
                 );
+                if corroborated_leaf_ids.insert(live_obj.id) {
+                    let meta = owner.corroborate_existing_file_metadata_v2(live_obj)?;
+                    ensure!(
+                        meta.group_id == scope.group
+                            && meta.file_id == live_obj.id
+                            && meta.version == obj_ref.version,
+                        "preview object leaf version drifted during census; HOLD"
+                    );
+                }
+                if let Some(prior) = verified_payloads.get(&obj_ref.id) {
+                    ensure!(
+                        prior == obj_ref,
+                        "WPS preview immutable payload revision changed across heads; HOLD"
+                    );
+                } else {
+                    verified_payloads.insert(obj_ref.id, obj_ref.clone());
+                }
+                if let Some(prior_id) =
+                    payload_names.insert(obj_ref.name.to_lowercase(), obj_ref.id)
+                {
+                    ensure!(
+                        prior_id == obj_ref.id,
+                        "WPS preview immutable payload name alias; HOLD"
+                    );
+                }
             }
             ensure!(map.insert(digest, (hf.id, body)).is_none(), "duplicate head digest");
         }
-        rounds.push(map);
+        ensure!(
+            seen_head_ids
+                .iter()
+                .all(|id| !verified_payloads.contains_key(id)),
+            "WPS preview head and payload ID alias; HOLD"
+        );
+        rounds.push(((root_fver, head_fver, obj_fver), map));
     }
 
-    ensure!(rounds[0] == rounds[1], "WPS preview head census drifted between round 1 and round 2; HOLD");
-    select_tip(&rounds[0], all_head_receipts)
+    ensure!(
+        rounds[0] == rounds[1],
+        "WPS preview head census drifted between round 1 and round 2; HOLD"
+    );
+    select_tip(&rounds[0].1, all_head_receipts)
 }
 
 /// Resolve one complete, authenticated head census to its single tip.
@@ -1108,46 +1509,70 @@ pub fn publish_preview_pack_to_wps(
     relative_paths: &[String],
     key_env: &str,
 ) -> Result<PreviewPublishReport> {
-    ensure!(
-        !relative_paths.is_empty() && relative_paths.len() <= 32,
-        "preview pack publish requires 1..=32 relative paths"
-    );
     let master_secret = std::env::var(key_env)
         .map_err(|_| anyhow!("preview master secret environment variable unavailable"))?;
     let (_, group_id, space_folder_id, owner, writer_opt) =
         prepare_wps_clients(storage_path, Some(state_dir))?;
     let writer = writer_opt.context("preview publisher writer client unavailable")?;
+    publish_preview_pack_to_wps_inner(
+        &owner,
+        &writer,
+        &StorageApprovalMode::Production {
+            ttl: Duration::from_secs(60),
+        },
+        group_id,
+        space_folder_id,
+        state_dir,
+        workspace_root,
+        catalog_out,
+        relative_paths,
+        &master_secret,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_preview_pack_to_wps_inner(
+    owner: &FreshCodecReadOnlyOwnerV2,
+    writer: &WpsClient,
+    approval_mode: &StorageApprovalMode,
+    group_id: i64,
+    space_folder_id: i64,
+    state_dir: &Path,
+    workspace_root: &Path,
+    catalog_out: &Path,
+    relative_paths: &[String],
+    master_secret: &str,
+) -> Result<PreviewPublishReport> {
+    ensure!(
+        !relative_paths.is_empty() && relative_paths.len() <= 32,
+        "preview pack publish requires 1..=32 relative paths"
+    );
+    ensure!(!writer.transform_active(), "preview wire client must be untransformed");
     let login = owner.authenticate_readonly_v2()?;
 
     let preview_root_id = ensure_remote_subfolder(
-        &owner,
-        &writer,
+        owner,
+        writer,
         group_id,
         space_folder_id,
         PREVIEW_ROOT_DIR_NAME,
     )?;
     let head_folder_id = ensure_remote_subfolder(
-        &owner,
-        &writer,
+        owner,
+        writer,
         group_id,
         preview_root_id,
         PREVIEW_HEADS_DIR_NAME,
     )?;
     let object_folder_id = ensure_remote_subfolder(
-        &owner,
-        &writer,
+        owner,
+        writer,
         group_id,
         preview_root_id,
         PREVIEW_OBJECTS_DIR_NAME,
     )?;
 
-    let binding_id = blake3_hex(
-        format!(
-            "CloudSync/WPS/preview-binding/v1:{}:{}:{}:{}",
-            login.userid, login.companyid, group_id, preview_root_id
-        )
-        .as_bytes(),
-    );
+    let binding_id = expected_preview_binding_id(&login, group_id, preview_root_id);
     let preview_salt = blake3_hex(
         format!(
             "CloudSync/WPS/preview-salt/v1:{}:{}:{}",
@@ -1159,7 +1584,7 @@ pub fn publish_preview_pack_to_wps(
     let policy_revision = 1u64;
     let renderer_version = 1u32;
     let max_edge = 256u32;
-    let codec = WpsPreviewPackCodec::derive(&master_secret, &preview_salt, &binding_id, key_version)?;
+    let codec = WpsPreviewPackCodec::derive(master_secret, &preview_salt, &binding_id, key_version)?;
 
     let head_scope = HeadScope {
         binding: binding_id.clone(),
@@ -1170,11 +1595,12 @@ pub fn publish_preview_pack_to_wps(
         object_folder: object_folder_id,
     };
 
-    let pre_census = observe_heads_metadata_only_two_rounds(
-        &owner,
+    let pre_census = observe_heads_metadata_only_two_rounds_with_mode(
+        owner,
+        approval_mode,
         &head_scope,
+        space_folder_id,
         codec.head_mac_key(),
-        Duration::from_secs(60),
     )?;
     let (expected_gen, parent_head, prior_sealed_manifest) = match pre_census {
         ColdHeadCensus::MultiHeadHold { tips, .. } => {
@@ -1185,20 +1611,27 @@ pub fn publish_preview_pack_to_wps(
         }
         ColdHeadCensus::Empty => (0u64, None, None),
         ColdHeadCensus::SingleTip(tip) => {
-            let (_, _, obj_files) =
+            let (l_obj, _, obj_files) =
                 owner.observe_directory_children_v2(group_id, object_folder_id)?;
-            let m_file = obj_files
-                .iter()
-                .find(|f| !f.deleted && f.id == tip.manifest_ref.id)
-                .context("prior manifest missing in object_folder")?;
-            let (m_bytes, _, _) = read_full_small_object_strict_206(
-                &owner,
+            verify_login_matches(&login, &l_obj)?;
+            let m_file = find_unique_listed_file(
+                &obj_files,
+                group_id,
+                object_folder_id,
+                &tip.manifest_ref.name,
+            )?;
+            ensure!(
+                m_file.id == tip.manifest_ref.id && m_file.fver == tip.manifest_ref.version,
+                "prior manifest identity changed in object_folder; HOLD"
+            );
+            let (m_bytes, _, _) = read_full_small_object_strict_206_with_mode(
+                owner,
+                approval_mode,
                 &login,
                 group_id,
                 object_folder_id,
                 m_file,
                 Some(&tip.manifest_ref.blake3),
-                Duration::from_secs(60),
             )?;
             (tip.generation, Some(tip.head_digest), Some(m_bytes))
         }
@@ -1210,6 +1643,8 @@ pub fn publish_preview_pack_to_wps(
         let local_file = workspace_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let source = File::open(&local_file)
             .with_context(|| format!("read Instance A local file {}", local_file.display()))?;
+        #[cfg(test)]
+        SOURCE_CATALOG_DIGEST_PASSES.with(|c| c.set(c.get() + 1));
         let (source_len, source_b3) = digest_payload_b3(&source)?;
         let meta = source.metadata()?;
         let modified_secs = meta
@@ -1255,6 +1690,7 @@ pub fn publish_preview_pack_to_wps(
     // Prior unprotected staging roots cannot be admitted as a private
     // authority. Leave them intact; newly created protected v2 stage is sole
     // authority for new uploads (no copied payload or in-place ACL rewrite).
+    fs::create_dir_all(state_dir)?;
     let stage_root = state_dir.join("preview-publish-stage-v2");
     ensure_preview_private_stage(&stage_root)?;
     let store = LocalStagingPackStore::new(&binding_id, stage_root.join("store"))?;
@@ -1315,26 +1751,31 @@ pub fn publish_preview_pack_to_wps(
     let manifest_b3 = blake3_hex(&sealed_manifest_bytes);
     let manifest_remote_name = format!("manifest-g{new_gen}-{}.manifest", &manifest_b3[..24]);
 
-    let actual_pack = upload_preview_pack_wire(&writer,group_id,object_folder_id,&pack_remote_name,staged_pack_path,pack_info)?;
+    let actual_pack = upload_preview_pack_wire(writer,group_id,object_folder_id,&pack_remote_name,staged_pack_path,pack_info)?;
     // Manifest is already generated owned ciphertext. Transfer ownership
     // directly to the shared SDK and reuse its actual WPS wire receipt.
     let actual_manifest=writer.upload_owned_raw_bytes_b3_observed(group_id,object_folder_id,&manifest_remote_name,
         sealed_manifest_bytes,wps365_sdk::client::LogicalUploadIdentity::from_hex(manifest_len,&manifest_b3)?)?;
 
-    let (_, _, obj_children) = owner.observe_directory_children_v2(group_id, object_folder_id)?;
-    let remote_pack = obj_children
-        .iter()
-        .find(|f| !f.deleted && f.fname == pack_remote_name)
-        .context("uploaded preview pack missing in object_folder")?;
-    let remote_manifest = obj_children
-        .iter()
-        .find(|f| !f.deleted && f.fname == manifest_remote_name)
-        .context("uploaded preview manifest missing in object_folder")?;
+    let (l_obj, obj_meta, obj_children) = owner.observe_directory_children_v2(group_id, object_folder_id)?;
+    verify_login_matches(&login, &l_obj)?;
+    verify_preview_folder_meta(
+        &obj_meta,
+        group_id,
+        object_folder_id,
+        Some(preview_root_id),
+        Some(PREVIEW_OBJECTS_DIR_NAME),
+        None,
+    )?;
+    let remote_pack = find_unique_listed_file(&obj_children, group_id, object_folder_id, &pack_remote_name)?;
+    let remote_manifest = find_unique_listed_file(&obj_children, group_id, object_folder_id, &manifest_remote_name)?;
 
     let pack_ref=preview_wire_reference(group_id,object_folder_id,&pack_remote_name,pack_info.len,&pack_info.id,&actual_pack,remote_pack)?;
+    owner.corroborate_existing_file_metadata_v2(remote_pack)?;
     writer.verify_and_settle_positive_block_receipt(group_id,object_folder_id,&pack_remote_name,
         pack_ref.bytes,&pack_ref.sha1,pack_ref.id,pack_ref.version)?;
     let manifest_ref=preview_wire_reference(group_id,object_folder_id,&manifest_remote_name,manifest_len,&manifest_b3,&actual_manifest,remote_manifest)?;
+    owner.corroborate_existing_file_metadata_v2(remote_manifest)?;
 
     let mut op_nonce = [0u8; 16];
     getrandom::fill(&mut op_nonce).map_err(|_| anyhow!("OS CSPRNG unavailable"))?;
@@ -1348,35 +1789,59 @@ pub fn publish_preview_pack_to_wps(
     )?;
     let head_name = head_body.proposed_name();
     let sealed_head_bytes = append_only_heads::seal_proposal(codec.head_mac_key(), head_body)?;
+    let head_len = sealed_head_bytes.len() as u64;
     let head_digest = blake3_hex(&sealed_head_bytes);
 
-    writer.upload_bytes(group_id,head_folder_id,&head_name,&sealed_head_bytes)?;
+    let actual_head = writer.upload_owned_raw_bytes_b3_observed(
+        group_id,
+        head_folder_id,
+        &head_name,
+        sealed_head_bytes,
+        wps365_sdk::client::LogicalUploadIdentity::from_hex(head_len, &head_digest)?,
+    )?;
 
-    let (_, _, head_children) = owner.observe_directory_children_v2(group_id, head_folder_id)?;
-    let remote_head = head_children
-        .iter()
-        .find(|f| !f.deleted && f.fname == head_name)
-        .context("uploaded preview head missing in head_folder")?;
+    let (l_head, head_meta, head_children) = owner.observe_directory_children_v2(group_id, head_folder_id)?;
+    verify_login_matches(&login, &l_head)?;
+    verify_preview_folder_meta(
+        &head_meta,
+        group_id,
+        head_folder_id,
+        Some(preview_root_id),
+        Some(PREVIEW_HEADS_DIR_NAME),
+        None,
+    )?;
+    let remote_head = find_unique_listed_file(&head_children, group_id, head_folder_id, &head_name)?;
+    let _head_ref = preview_wire_reference(
+        group_id,
+        head_folder_id,
+        &head_name,
+        head_len,
+        &head_digest,
+        &actual_head,
+        remote_head,
+    )?;
+    owner.corroborate_existing_file_metadata_v2(remote_head)?;
 
     // Read back exactly what this publication wrote. Earlier objects were read
     // back when they were published; the census below still checks that each is
     // listed with its authenticated ID, version, length and SHA-1.
     for (file, blake3) in [(remote_pack, &pack_ref.blake3), (remote_manifest, &manifest_ref.blake3)] {
-        read_full_small_object_strict_206(
-            &owner,
+        read_full_small_object_strict_206_with_mode(
+            owner,
+            approval_mode,
             &login,
             group_id,
             object_folder_id,
             file,
             Some(blake3),
-            Duration::from_secs(60),
         )?;
     }
-    match observe_heads_metadata_only_two_rounds(
-        &owner,
+    match observe_heads_metadata_only_two_rounds_with_mode(
+        owner,
+        approval_mode,
         &head_scope,
+        space_folder_id,
         codec.head_mac_key(),
-        Duration::from_secs(60),
     )? {
         ColdHeadCensus::MultiHeadHold { tips, .. } => {
             return Ok(PreviewPublishReport::HoldMultiHeadConflict {
@@ -1452,21 +1917,42 @@ pub fn inject_competing_preview_head(
     let catalog: InstanceBCatalogFile = serde_json::from_slice(&fs::read(catalog_path)?)?;
     let master_secret = std::env::var(key_env)
         .map_err(|_| anyhow!("preview master secret environment variable unavailable"))?;
-    let codec = WpsPreviewPackCodec::derive(
+    let (_, group_id, _, owner, writer_opt) = prepare_wps_clients(storage_path, Some(state_dir))?;
+    let writer = writer_opt.context("writer client unavailable")?;
+    ensure!(group_id == catalog.group_id, "catalog group mismatch");
+    inject_competing_preview_head_inner(
+        &owner,
+        &writer,
+        &StorageApprovalMode::Production {
+            ttl: Duration::from_secs(60),
+        },
+        &catalog,
         &master_secret,
+    )
+}
+
+fn inject_competing_preview_head_inner(
+    owner: &FreshCodecReadOnlyOwnerV2,
+    writer: &WpsClient,
+    approval_mode: &StorageApprovalMode,
+    catalog: &InstanceBCatalogFile,
+    master_secret: &str,
+) -> Result<serde_json::Value> {
+    let codec = WpsPreviewPackCodec::derive(
+        master_secret,
         &catalog.preview_salt,
         &catalog.binding_id,
         catalog.key_version,
     )?;
-    let (_, group_id, _, owner, writer_opt) = prepare_wps_clients(storage_path, Some(state_dir))?;
-    let writer = writer_opt.context("writer client unavailable")?;
     let scope = catalog.head_scope();
+    let group_id = catalog.group_id;
 
-    let census = observe_heads_metadata_only_two_rounds(
-        &owner,
+    let census = observe_heads_metadata_only_two_rounds_with_mode(
+        owner,
+        approval_mode,
         &scope,
+        catalog.space_folder_id,
         codec.head_mac_key(),
-        Duration::from_secs(60),
     )?;
     let ColdHeadCensus::SingleTip(mut tip) = census else {
         bail!("competing head injection expects an initial SingleTip state");
@@ -1486,14 +1972,22 @@ pub fn inject_competing_preview_head(
     )?;
     let head_name = competing_body.proposed_name();
     let sealed = append_only_heads::seal_proposal(codec.head_mac_key(), competing_body)?;
+    let sealed_len = sealed.len() as u64;
     let competing_digest = blake3_hex(&sealed);
-    writer.upload_bytes(group_id,catalog.head_folder_id,&head_name,&sealed)?;
+    let _ = writer.upload_owned_raw_bytes_b3_observed(
+        group_id,
+        catalog.head_folder_id,
+        &head_name,
+        sealed,
+        wps365_sdk::client::LogicalUploadIdentity::from_hex(sealed_len, &competing_digest)?,
+    )?;
 
-    let after = observe_heads_metadata_only_two_rounds(
-        &owner,
+    let after = observe_heads_metadata_only_two_rounds_with_mode(
+        owner,
+        approval_mode,
         &scope,
+        catalog.space_folder_id,
         codec.head_mac_key(),
-        Duration::from_secs(60),
     )?;
     let tips = match after {
         ColdHeadCensus::MultiHeadHold { tips, .. } => tips,
@@ -1759,6 +2253,35 @@ pub fn read_preview_on_instance_b(
             });
         }
     };
+    read_preview_on_instance_b_with_owner(
+        &owner,
+        &StorageApprovalMode::Production {
+            ttl: Duration::from_secs(60),
+        },
+        group_id,
+        &catalog,
+        &codec,
+        instance_b_root,
+        profile_name,
+        relative_path,
+        output_png,
+        fault,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_preview_on_instance_b_with_owner(
+    owner: &FreshCodecReadOnlyOwnerV2,
+    approval_mode: &StorageApprovalMode,
+    group_id: i64,
+    catalog: &InstanceBCatalogFile,
+    codec: &WpsPreviewPackCodec,
+    instance_b_root: &Path,
+    profile_name: &str,
+    relative_path: &str,
+    output_png: Option<&Path>,
+    fault: PreviewReadFaultCheck,
+) -> Result<InstanceBPreviewReadReport> {
     let login = match owner.authenticate_readonly_v2() {
         Ok(l) => l,
         Err(_) => {
@@ -1774,13 +2297,30 @@ pub fn read_preview_on_instance_b(
             });
         }
     };
+    if group_id != catalog.group_id
+        || expected_preview_binding_id(&login, catalog.group_id, catalog.preview_root_id)
+            != catalog.binding_id
+    {
+        return Ok(InstanceBPreviewReadReport::Hold {
+            path: relative_path.to_owned(),
+            reason: PreviewHoldReason::IdentityOrVersionMismatch,
+            detail: "WPS authenticated owner or group does not match preview catalog binding; HOLD"
+                .into(),
+            concurrent_tips: Vec::new(),
+            resident_worker_present: false,
+            original_bytes_read: 0,
+            fallback_to_original_or_vendor: false,
+            http_206_receipts: Vec::new(),
+        });
+    }
 
     let scope = catalog.head_scope();
-    let census = observe_heads_metadata_only_two_rounds(
-        &owner,
+    let census = observe_heads_metadata_only_two_rounds_with_mode(
+        owner,
+        approval_mode,
         &scope,
+        catalog.space_folder_id,
         codec.head_mac_key(),
-        Duration::from_secs(60),
     )?;
     let tip = match census {
         ColdHeadCensus::Empty => {
@@ -1833,11 +2373,8 @@ pub fn read_preview_on_instance_b(
 
     // Fetch sealed manifest once via strict HTTP 206 range `0..manifest_ref.bytes` to discover
     // the exact encrypted byte span `[entry.offset .. entry.offset + entry.stored_len)`.
-    let manifest_discovery_storage = owner.resolve_approved_storage_v2(
-        group_id,
-        tip.manifest_ref.id,
-        Duration::from_secs(60),
-    )?;
+    let manifest_discovery_storage =
+        approval_mode.resolve(owner, group_id, tip.manifest_ref.id)?;
     let manifest_expected_obj = ExpectedRawObjectV2 {
         userid: login.userid,
         companyid: login.companyid,
@@ -1891,12 +2428,13 @@ pub fn read_preview_on_instance_b(
     } else {
         Duration::from_secs(60)
     };
+    let grant_approval_mode = approval_mode.with_ttl(grant_ttl);
     let manifest_storage = if fault == PreviewReadFaultCheck::ExpiredGrant {
-        owner.resolve_approved_storage_v2(group_id, tip.manifest_ref.id, grant_ttl)?
+        grant_approval_mode.resolve(owner, group_id, tip.manifest_ref.id)?
     } else {
         manifest_discovery_storage
     };
-    let pack_storage = owner.resolve_approved_storage_v2(group_id, pack_ref.id, grant_ttl)?;
+    let pack_storage = grant_approval_mode.resolve(owner, group_id, pack_ref.id)?;
     if fault == PreviewReadFaultCheck::ExpiredGrant {
         cloudsync_transfer_io::sleep(Duration::from_millis(10));
     }
@@ -1960,7 +2498,7 @@ pub fn read_preview_on_instance_b(
     // `SealedManifest` and `ExactPackRange` go through `WpsManagedPreviewReadBridge`
     // + `FreshCodecReadOnlyOwnerV2::read_strict_raw_range_observed_v2`!
     let provider = ObservingLivePreviewProvider {
-        owner: &owner,
+        owner,
         grant: Some(grant),
         manifest_storage: &manifest_storage,
         pack_storage: &pack_storage,
@@ -1968,7 +2506,7 @@ pub fn read_preview_on_instance_b(
         receipts: RefCell::new(Vec::new()),
     };
 
-    match read_explicit_wps_managed_preview(true, &provider, &index, &profile, relative_path, &codec)
+    match read_explicit_wps_managed_preview(true, &provider, &index, &profile, relative_path, codec)
     {
         Ok(preview) => {
             ensure!(preview.source == Source::Cloud, "expected Source::Cloud");
@@ -2130,6 +2668,7 @@ pub fn serve_instance_b_explorer_loopback(
         let census = observe_heads_metadata_only_two_rounds(
             &owner,
             &catalog.head_scope(),
+            catalog.space_folder_id,
             codec.head_mac_key(),
             Duration::from_secs(60),
         )?;
@@ -3391,6 +3930,1730 @@ mod tests {
         let genesis = heads.iter().find(|(_, (_, body))| body.generation() == 1).unwrap().0.clone();
         heads.remove(&genesis);
         assert!(select_tip(&heads, Vec::new()).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "owned-wps-loopback-fixture"))]
+mod loopback_fixture_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::net::TcpListener as StdTcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const FIXTURE_COOKIE: &str = "wps_sid=test; kso_sid=fixture-fixed; exp=60; nexp=60";
+    const TEST_MASTER_SECRET: &str = "synthetic-owned-preview-loopback-master-key";
+
+    #[derive(Clone, Debug)]
+    struct FixtureFolder {
+        id: i64,
+        group_id: i64,
+        parent_id: i64,
+        version: i64,
+        name: String,
+        deleted: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    struct FixtureFile {
+        id: i64,
+        group_id: i64,
+        parent_id: i64,
+        version: i64,
+        name: String,
+        deleted: bool,
+        bytes: Arc<Vec<u8>>,
+        sha1: String,
+        blake3: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct StagedUpload {
+        token: String,
+        group_id: i64,
+        parent_id: i64,
+        name: String,
+        expected_size: u64,
+        expected_sha1: String,
+        bytes: Option<Vec<u8>>,
+        etag: Option<String>,
+        storage_key: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct StorageAccessLog {
+        method: String,
+        target: String,
+        file_id: Option<i64>,
+        range_header: Option<String>,
+        had_cookie: bool,
+        served_status: u16,
+        served_bytes: usize,
+        object_total_bytes: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StorageReadFault {
+        None,
+        Return200FullObject,
+        ShortBody,
+        WrongContentRange,
+        CorruptByte,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum CommitFaultTarget {
+        Pack,
+        Manifest,
+        Head,
+    }
+
+    impl CommitFaultTarget {
+        fn matches(&self, name: &str) -> bool {
+            match self {
+                Self::Pack => name.starts_with("pack-") && name.ends_with(".pack"),
+                Self::Manifest => name.starts_with("manifest-") && name.ends_with(".manifest"),
+                Self::Head => name.starts_with("head-") && name.ends_with(".json"),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum CommitFault {
+        None,
+        /// Server persists the object but returns `{ "result": "ok" }` with no `fileinfo`
+        /// (unknown/ambiguous commit outcome -> caller MUST HOLD without blind replay).
+        AmbiguousMissingFileInfo(CommitFaultTarget),
+        /// Server persists the object then closes the TCP connection before replying
+        /// (lost commit response -> caller MUST HOLD without blind replay).
+        DropSocketAfterCommit(CommitFaultTarget),
+        /// Commit response reports a wrong `fver` relative to the directory listing.
+        MismatchedCommitFver(CommitFaultTarget),
+        /// Commit response reports a wrong `fsha` relative to the uploaded wire bytes.
+        MismatchedCommitFsha(CommitFaultTarget),
+    }
+
+    struct PreviewLoopbackState {
+        userid: i64,
+        companyid: i64,
+        is_company_account: bool,
+        next_id: i64,
+        next_token: u64,
+        folders: BTreeMap<i64, FixtureFolder>,
+        files: BTreeMap<i64, FixtureFile>,
+        staged_uploads: BTreeMap<String, StagedUpload>,
+        put_counts_by_name: BTreeMap<String, usize>,
+        commit_counts_by_name: BTreeMap<String, usize>,
+        commit_fault: CommitFault,
+        storage_read_fault: StorageReadFault,
+        storage_read_fault_only_on_pack: bool,
+        metadata_version_override: BTreeMap<i64, i64>,
+        head_list_calls: usize,
+        inject_head_on_list_call: Option<(usize, FixtureFile)>,
+        storage_log: Vec<StorageAccessLog>,
+    }
+
+    struct OwnedWpsPreviewFixtureServer {
+        listener: Arc<StdTcpListener>,
+        state: Arc<Mutex<PreviewLoopbackState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl OwnedWpsPreviewFixtureServer {
+        fn start(userid: i64, companyid: i64, group_id: i64, space_folder_id: i64) -> Result<Self> {
+            let listener = Arc::new(StdTcpListener::bind("127.0.0.1:0")?);
+            let addr = listener.local_addr()?;
+            let origin = format!("http://{addr}");
+            listener.set_nonblocking(true)?;
+
+            let mut folders = BTreeMap::new();
+            folders.insert(
+                space_folder_id,
+                FixtureFolder {
+                    id: space_folder_id,
+                    group_id,
+                    parent_id: 0,
+                    version: 1,
+                    name: "PreviewSpaceRoot".into(),
+                    deleted: false,
+                },
+            );
+
+            let state = Arc::new(Mutex::new(PreviewLoopbackState {
+                userid,
+                companyid,
+                is_company_account: companyid > 0,
+                next_id: space_folder_id + 100,
+                next_token: 1,
+                folders,
+                files: BTreeMap::new(),
+                staged_uploads: BTreeMap::new(),
+                put_counts_by_name: BTreeMap::new(),
+                commit_counts_by_name: BTreeMap::new(),
+                commit_fault: CommitFault::None,
+                storage_read_fault: StorageReadFault::None,
+                storage_read_fault_only_on_pack: false,
+                metadata_version_override: BTreeMap::new(),
+                head_list_calls: 0,
+                inject_head_on_list_call: None,
+                storage_log: Vec::new(),
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let srv_listener = Arc::clone(&listener);
+            let srv_state = Arc::clone(&state);
+            let srv_stop = Arc::clone(&stop);
+            let srv_origin = origin;
+            let handle = std::thread::spawn(move || {
+                while !srv_stop.load(Ordering::Relaxed) {
+                    match srv_listener.accept() {
+                        Ok((mut sock, _)) => {
+                            let _ = handle_preview_fixture_conn(&mut sock, &srv_state, &srv_origin);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Ok(Self {
+                listener,
+                state,
+                stop,
+                handle: Some(handle),
+            })
+        }
+
+        fn owner_client(&self) -> Result<FreshCodecReadOnlyOwnerV2> {
+            FreshCodecReadOnlyOwnerV2::from_owned_loopback_fixture(&self.listener, FIXTURE_COOKIE)
+        }
+
+        fn writer_client(&self) -> Result<WpsClient> {
+            // Rapid disabled so every object executes the full real 3-step
+            // create_update -> PUT storage -> commit wire path.
+            WpsClient::from_owned_loopback_fixture_with_rapid(&self.listener, false)
+        }
+
+        fn approval_mode(&self) -> StorageApprovalMode {
+            StorageApprovalMode::OwnedLoopbackFixture {
+                listener: Arc::clone(&self.listener),
+                ttl: Duration::from_secs(60),
+            }
+        }
+
+        fn storage_log(&self) -> Vec<StorageAccessLog> {
+            self.state.lock().unwrap().storage_log.clone()
+        }
+
+        fn clear_storage_log(&self) {
+            self.state.lock().unwrap().storage_log.clear();
+        }
+    }
+
+    impl Drop for OwnedWpsPreviewFixtureServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Ok(addr) = self.listener.local_addr() {
+                let _ = std::net::TcpStream::connect(addr);
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn write_fixture_http(
+        sock: &mut std::net::TcpStream,
+        status_line: &str,
+        extra_headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<()> {
+        write!(sock, "HTTP/1.1 {status_line}\r\n")?;
+        for (k, v) in extra_headers {
+            write!(sock, "{k}: {v}\r\n")?;
+        }
+        write!(
+            sock,
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )?;
+        sock.write_all(body)?;
+        sock.flush()?;
+        Ok(())
+    }
+
+    fn read_fixture_http_request(
+        sock: &mut std::net::TcpStream,
+    ) -> Result<Option<(String, String, BTreeMap<String, String>, Vec<u8>)>> {
+        sock.set_nonblocking(false)?;
+        sock.set_read_timeout(Some(Duration::from_secs(10)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+        let mut header_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match sock.read(&mut byte) {
+                Ok(0) => {
+                    if header_buf.is_empty() {
+                        return Ok(None);
+                    }
+                    bail!("unexpected EOF while reading fixture HTTP headers");
+                }
+                Ok(_) => {
+                    header_buf.push(byte[0]);
+                    ensure!(header_buf.len() <= 64 * 1024, "fixture request headers too large");
+                    if header_buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let header_text = std::str::from_utf8(&header_buf)?;
+        let mut lines = header_text.split("\r\n");
+        let req_line = lines.next().context("missing request line")?;
+        let mut parts = req_line.split_ascii_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let target = parts.next().unwrap_or("").to_owned();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        ensure!(content_len <= 32 * 1024 * 1024, "fixture body exceeds bound");
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            sock.read_exact(&mut body)?;
+        }
+        Ok(Some((method, target, headers, body)))
+    }
+
+    fn handle_preview_fixture_conn(
+        sock: &mut std::net::TcpStream,
+        state: &Arc<Mutex<PreviewLoopbackState>>,
+        origin: &str,
+    ) -> Result<()> {
+        let Some((method, target, headers, body)) = read_fixture_http_request(sock)? else {
+            return Ok(());
+        };
+        let had_cookie = headers.contains_key("cookie");
+        let cookie_ok = headers
+            .get("cookie")
+            .is_some_and(|c| c.contains("wps_sid=test"));
+        let range_header = headers.get("range").cloned();
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+
+        // Storage PUT endpoint (never requires or should receive WPS Cookie).
+        if method == "PUT" {
+            if let Some(token) = path.strip_prefix("/upload/") {
+                let mut st = state.lock().unwrap();
+                let Some(staged) = st.staged_uploads.get_mut(token) else {
+                    return write_fixture_http(sock, "404 Not Found", &[], b"unknown token");
+                };
+                let uploaded_name = staged.name.clone();
+                let etag = format!("etag-{}", &blake3_hex(&body)[..24]);
+                let key = staged.storage_key.clone();
+                let len = body.len();
+                staged.bytes = Some(body);
+                staged.etag = Some(etag.clone());
+                *st.put_counts_by_name.entry(uploaded_name).or_insert(0) += 1;
+                st.storage_log.push(StorageAccessLog {
+                    method,
+                    target: target.clone(),
+                    file_id: None,
+                    range_header,
+                    had_cookie,
+                    served_status: 200,
+                    served_bytes: len,
+                    object_total_bytes: len,
+                });
+                let resp = serde_json::json!({
+                    "etag": etag,
+                    "key": key,
+                })
+                .to_string();
+                return write_fixture_http(
+                    sock,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "application/json".into()),
+                        ("ETag", format!("\"{etag}\"")),
+                    ],
+                    resp.as_bytes(),
+                );
+            }
+        }
+
+        // Storage GET range endpoint (strict 206, never receives WPS Cookie).
+        if method == "GET" {
+            if let Some(id_str) = path.strip_prefix("/storage/") {
+                let file_id: i64 = id_str.parse().unwrap_or(0);
+                let mut st = state.lock().unwrap();
+                let Some(file) = st.files.get(&file_id).cloned() else {
+                    return write_fixture_http(sock, "404 Not Found", &[], b"not found");
+                };
+                let apply_fault = !st.storage_read_fault_only_on_pack
+                    || (file.name.starts_with("pack-") && file.name.ends_with(".pack"));
+                let fault = if apply_fault {
+                    st.storage_read_fault
+                } else {
+                    StorageReadFault::None
+                };
+                let total = file.bytes.len();
+                if fault == StorageReadFault::Return200FullObject {
+                    st.storage_log.push(StorageAccessLog {
+                        method,
+                        target: target.clone(),
+                        file_id: Some(file_id),
+                        range_header,
+                        had_cookie,
+                        served_status: 200,
+                        served_bytes: total,
+                        object_total_bytes: total,
+                    });
+                    return write_fixture_http(
+                        sock,
+                        "200 OK",
+                        &[("Content-Type", "application/octet-stream".into())],
+                        &file.bytes,
+                    );
+                }
+                let Some(rng) = range_header.as_deref().and_then(|r| r.strip_prefix("bytes="))
+                else {
+                    return write_fixture_http(sock, "400 Bad Request", &[], b"range required");
+                };
+                let Some((s, e)) = rng.split_once('-') else {
+                    return write_fixture_http(sock, "400 Bad Request", &[], b"bad range");
+                };
+                let start: usize = s.parse().unwrap_or(usize::MAX);
+                let end: usize = e.parse().unwrap_or(usize::MAX);
+                if start > end || end >= total {
+                    return write_fixture_http(
+                        sock,
+                        "416 Range Not Satisfiable",
+                        &[],
+                        b"range not satisfiable",
+                    );
+                }
+                let mut slice = file.bytes[start..=end].to_vec();
+                let content_range = match fault {
+                    StorageReadFault::WrongContentRange => {
+                        format!("bytes {start}-{end}/{}", total + 1)
+                    }
+                    _ => format!("bytes {start}-{end}/{total}"),
+                };
+                if fault == StorageReadFault::ShortBody && slice.len() > 1 {
+                    slice.pop();
+                }
+                if fault == StorageReadFault::CorruptByte && !slice.is_empty() {
+                    let last = slice.len() - 1;
+                    slice[last] ^= 0xFF;
+                }
+                st.storage_log.push(StorageAccessLog {
+                    method,
+                    target: target.clone(),
+                    file_id: Some(file_id),
+                    range_header,
+                    had_cookie,
+                    served_status: 206,
+                    served_bytes: slice.len(),
+                    object_total_bytes: total,
+                });
+                return write_fixture_http(
+                    sock,
+                    "206 Partial Content",
+                    &[
+                        ("Content-Type", "application/octet-stream".into()),
+                        ("Content-Range", content_range),
+                    ],
+                    &slice,
+                );
+            }
+        }
+
+        // Control plane endpoints require the WPS session cookie.
+        if !cookie_ok {
+            return write_fixture_http(
+                sock,
+                "401 Unauthorized",
+                &[("Content-Type", "application/json".into())],
+                b"{\"result\":\"unauthorized\"}",
+            );
+        }
+
+        let mut st = state.lock().unwrap();
+
+        if method == "GET" && path == "/api/v3/islogin" {
+            let resp = serde_json::json!({
+                "result": "ok",
+                "userid": st.userid,
+                "companyid": st.companyid,
+                "is_company_account": st.is_company_account,
+            })
+            .to_string();
+            return write_fixture_http(
+                sock,
+                "200 OK",
+                &[("Content-Type", "application/json".into())],
+                resp.as_bytes(),
+            );
+        }
+
+        if method == "POST" && path == "/api/v5/files/folder" {
+            let req: Value = serde_json::from_slice(&body)?;
+            let group_id = req["groupid"].as_i64().context("folder groupid")?;
+            let parent_id = req["parentid"].as_i64().context("folder parentid")?;
+            let name = req["name"].as_str().context("folder name")?.to_owned();
+            if let Some(existing) = st
+                .folders
+                .values()
+                .find(|f| !f.deleted && f.group_id == group_id && f.parent_id == parent_id && f.name == name)
+                .cloned()
+            {
+                let resp = serde_json::json!({
+                    "result": "ok",
+                    "fileinfo": {
+                        "id": existing.id,
+                        "groupid": existing.group_id,
+                        "parentid": existing.parent_id,
+                        "fver": existing.version,
+                        "fname": existing.name,
+                        "ftype": "folder",
+                        "deleted": existing.deleted,
+                    }
+                })
+                .to_string();
+                return write_fixture_http(
+                    sock,
+                    "200 OK",
+                    &[("Content-Type", "application/json".into())],
+                    resp.as_bytes(),
+                );
+            }
+            let id = st.next_id;
+            st.next_id += 1;
+            let folder = FixtureFolder {
+                id,
+                group_id,
+                parent_id,
+                version: 1,
+                name: name.clone(),
+                deleted: false,
+            };
+            st.folders.insert(id, folder);
+            let resp = serde_json::json!({
+                "result": "ok",
+                "fileinfo": {
+                    "id": id,
+                    "groupid": group_id,
+                    "parentid": parent_id,
+                    "fver": 1,
+                    "fname": name,
+                    "ftype": "folder",
+                    "deleted": false,
+                }
+            })
+            .to_string();
+            return write_fixture_http(
+                sock,
+                "200 OK",
+                &[("Content-Type", "application/json".into())],
+                resp.as_bytes(),
+            );
+        }
+
+        if method == "PUT" && path == "/api/v5/files/upload/create_update" {
+            let req: Value = serde_json::from_slice(&body)?;
+            let parse_i64_field = |k1: &str, k2: &str| -> Option<i64> {
+                req.get(k1)
+                    .or_else(|| req.get(k2))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            };
+            let group_id = parse_i64_field("group_id", "groupid").context("ticket group_id")?;
+            let parent_id = parse_i64_field("parent_id", "parentid").context("ticket parent_id")?;
+            let name = req["name"].as_str().context("ticket name")?.to_owned();
+            let size: u64 = req["size"]
+                .as_u64()
+                .or_else(|| req["size"].as_str().and_then(|s| s.parse().ok()))
+                .context("ticket size")?;
+            let sha1 = req["sha1"].as_str().context("ticket sha1")?.to_ascii_lowercase();
+            let token_num = st.next_token;
+            st.next_token += 1;
+            let token = format!("tok-{token_num}");
+            let storage_key = format!("ks3-key-{token_num}");
+            st.staged_uploads.insert(
+                token.clone(),
+                StagedUpload {
+                    token: token.clone(),
+                    group_id,
+                    parent_id,
+                    name,
+                    expected_size: size,
+                    expected_sha1: sha1,
+                    bytes: None,
+                    etag: None,
+                    storage_key,
+                },
+            );
+            let resp = serde_json::json!({
+                "result": "ok",
+                "store": "ks3",
+                "method": "PUT",
+                "url": format!("{origin}/upload/{token}"),
+                "response": {
+                    "expect_code": [200],
+                    "args_etag": "etag",
+                    "args_key": "key",
+                }
+            })
+            .to_string();
+            return write_fixture_http(
+                sock,
+                "200 OK",
+                &[("Content-Type", "application/json".into())],
+                resp.as_bytes(),
+            );
+        }
+
+        if method == "POST" && path == "/api/v5/files/file" {
+            let req: Value = serde_json::from_slice(&body)?;
+            let group_id = req["groupid"].as_i64().context("commit groupid")?;
+            let parent_id = req["parentid"].as_i64().context("commit parentid")?;
+            let name = req["name"].as_str().context("commit name")?.to_owned();
+            let size = req["size"].as_u64().context("commit size")?;
+            let sha1 = req["sha1"].as_str().context("commit sha1")?.to_ascii_lowercase();
+            let etag = req["etag"].as_str().context("commit etag")?.to_owned();
+            let key = req["key"].as_str().context("commit key")?.to_owned();
+
+            *st.commit_counts_by_name.entry(name.clone()).or_insert(0) += 1;
+
+            let staged_key = st
+                .staged_uploads
+                .iter()
+                .find(|(_, s)| {
+                    s.storage_key == key
+                        && s.etag.as_deref() == Some(etag.as_str())
+                        && s.group_id == group_id
+                        && s.parent_id == parent_id
+                        && s.name == name
+                })
+                .map(|(k, _)| k.clone())
+                .context("commit references unknown staged upload")?;
+            let staged = st.staged_uploads.remove(&staged_key).unwrap();
+            let raw_bytes = staged.bytes.context("commit before PUT bytes")?;
+            ensure!(
+                raw_bytes.len() as u64 == size
+                    && raw_bytes.len() as u64 == staged.expected_size
+                    && sha1_hex(&raw_bytes) == sha1
+                    && staged.expected_sha1 == sha1,
+                "commit bytes/sha1 mismatch"
+            );
+
+            let id = st.next_id;
+            st.next_id += 1;
+            let fver = 1i64;
+            let b3 = blake3_hex(&raw_bytes);
+            st.files.insert(
+                id,
+                FixtureFile {
+                    id,
+                    group_id,
+                    parent_id,
+                    version: fver,
+                    name: name.clone(),
+                    deleted: false,
+                    bytes: Arc::new(raw_bytes),
+                    sha1: sha1.clone(),
+                    blake3: b3,
+                },
+            );
+
+            match &st.commit_fault {
+                CommitFault::AmbiguousMissingFileInfo(target) if target.matches(&name) => {
+                    return write_fixture_http(
+                        sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json".into())],
+                        b"{\"result\":\"ok\"}",
+                    );
+                }
+                CommitFault::DropSocketAfterCommit(target) if target.matches(&name) => {
+                    // Close socket immediately after persisting object (lost commit reply).
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                    return Ok(());
+                }
+                CommitFault::MismatchedCommitFver(target) if target.matches(&name) => {
+                    let resp = serde_json::json!({
+                        "result": "ok",
+                        "fileinfo": {
+                            "id": id,
+                            "groupid": group_id,
+                            "parentid": parent_id,
+                            "fver": fver + 5,
+                            "fname": name,
+                            "ftype": "file",
+                            "fsize": size,
+                            "fsha": sha1,
+                            "mtime": 1_766_900_000i64,
+                            "deleted": false,
+                        }
+                    })
+                    .to_string();
+                    return write_fixture_http(
+                        sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json".into())],
+                        resp.as_bytes(),
+                    );
+                }
+                CommitFault::MismatchedCommitFsha(target) if target.matches(&name) => {
+                    let resp = serde_json::json!({
+                        "result": "ok",
+                        "fileinfo": {
+                            "id": id,
+                            "groupid": group_id,
+                            "parentid": parent_id,
+                            "fver": fver,
+                            "fname": name,
+                            "ftype": "file",
+                            "fsize": size,
+                            "fsha": "f".repeat(40),
+                            "mtime": 1_766_900_000i64,
+                            "deleted": false,
+                        }
+                    })
+                    .to_string();
+                    return write_fixture_http(
+                        sock,
+                        "200 OK",
+                        &[("Content-Type", "application/json".into())],
+                        resp.as_bytes(),
+                    );
+                }
+                _ => {}
+            }
+
+            let resp = serde_json::json!({
+                "result": "ok",
+                "fileinfo": {
+                    "id": id,
+                    "groupid": group_id,
+                    "parentid": parent_id,
+                    "fver": fver,
+                    "fname": name,
+                    "ftype": "file",
+                    "fsize": size,
+                    "fsha": sha1,
+                    "mtime": 1_766_900_000i64,
+                    "deleted": false,
+                }
+            })
+            .to_string();
+            return write_fixture_http(
+                sock,
+                "200 OK",
+                &[("Content-Type", "application/json".into())],
+                resp.as_bytes(),
+            );
+        }
+
+        if method == "GET" {
+            if let Some(rest) = path.strip_prefix("/api/v5/files/") {
+                if let Some(id_str) = rest.strip_suffix("/metadata") {
+                    let id: i64 = id_str.parse().unwrap_or(0);
+                    if let Some(folder) = st.folders.get(&id) {
+                        let resp = serde_json::json!({
+                            "result": "ok",
+                            "fileinfo": {
+                                "id": folder.id,
+                                "groupid": folder.group_id,
+                                "parentid": folder.parent_id,
+                                "fver": folder.version,
+                                "fname": folder.name,
+                                "ftype": "folder",
+                                "deleted": folder.deleted,
+                            }
+                        })
+                        .to_string();
+                        return write_fixture_http(
+                            sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json".into())],
+                            resp.as_bytes(),
+                        );
+                    }
+                    if let Some(file) = st.files.get(&id) {
+                        let fver = st
+                            .metadata_version_override
+                            .get(&id)
+                            .copied()
+                            .unwrap_or(file.version);
+                        let resp = serde_json::json!({
+                            "result": "ok",
+                            "fileinfo": {
+                                "id": file.id,
+                                "groupid": file.group_id,
+                                "parentid": file.parent_id,
+                                "fver": fver,
+                                "fname": file.name,
+                                "ftype": "file",
+                                "deleted": file.deleted,
+                                "fsize": file.bytes.len() as u64,
+                                "fsha": file.sha1,
+                                "mtime": 1_766_900_000i64,
+                            }
+                        })
+                        .to_string();
+                        return write_fixture_http(
+                            sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json".into())],
+                            resp.as_bytes(),
+                        );
+                    }
+                }
+            }
+
+            if let Some(rest) = path.strip_prefix("/api/v5/groups/") {
+                if let Some((group_str, tail)) = rest.split_once('/') {
+                    let group_id: i64 = group_str.parse().unwrap_or(0);
+                    if tail == "files" {
+                        let mut parent_id = 0i64;
+                        let mut offset = 0usize;
+                        let mut count = 200usize;
+                        for kv in query.split('&') {
+                            if let Some((k, v)) = kv.split_once('=') {
+                                match k {
+                                    "parentid" => parent_id = v.parse().unwrap_or(0),
+                                    "offset" => offset = v.parse().unwrap_or(0),
+                                    "count" => count = v.parse().unwrap_or(200),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let is_heads_folder = st
+                            .folders
+                            .get(&parent_id)
+                            .is_some_and(|f| f.name == PREVIEW_HEADS_DIR_NAME);
+                        if is_heads_folder && offset == 0 {
+                            st.head_list_calls += 1;
+                            let call = st.head_list_calls;
+                            if let Some((trigger, injected)) = st.inject_head_on_list_call.clone() {
+                                if call == trigger {
+                                    st.files.insert(injected.id, injected);
+                                }
+                            }
+                        }
+                        let mut items: Vec<Value> = Vec::new();
+                        for f in st.folders.values() {
+                            if f.group_id == group_id && f.parent_id == parent_id {
+                                items.push(serde_json::json!({
+                                    "id": f.id,
+                                    "groupid": f.group_id,
+                                    "parentid": f.parent_id,
+                                    "fver": f.version,
+                                    "fname": f.name,
+                                    "ftype": "folder",
+                                    "fsize": 0,
+                                    "fsha": "",
+                                    "mtime": 1_766_900_000i64,
+                                    "deleted": f.deleted,
+                                }));
+                            }
+                        }
+                        for f in st.files.values() {
+                            if f.group_id == group_id && f.parent_id == parent_id {
+                                items.push(serde_json::json!({
+                                    "id": f.id,
+                                    "groupid": f.group_id,
+                                    "parentid": f.parent_id,
+                                    "fver": f.version,
+                                    "fname": f.name,
+                                    "ftype": "file",
+                                    "fsize": f.bytes.len() as u64,
+                                    "fsha": f.sha1,
+                                    "mtime": 1_766_900_000i64,
+                                    "deleted": f.deleted,
+                                }));
+                            }
+                        }
+                        let end = (offset + count).min(items.len());
+                        let page = if offset < items.len() {
+                            &items[offset..end]
+                        } else {
+                            &[]
+                        };
+                        let next_offset: i64 = if end < items.len() { end as i64 } else { -1 };
+                        let resp = serde_json::json!({
+                            "result": "ok",
+                            "next_offset": next_offset,
+                            "files": page,
+                        })
+                        .to_string();
+                        return write_fixture_http(
+                            sock,
+                            "200 OK",
+                            &[("Content-Type", "application/json".into())],
+                            resp.as_bytes(),
+                        );
+                    }
+                    if let Some(rest_f) = tail.strip_prefix("files/") {
+                        if let Some(id_str) = rest_f.strip_suffix("/download") {
+                            let file_id: i64 = id_str.parse().unwrap_or(0);
+                            if let Some(file) = st.files.get(&file_id) {
+                                let resp = serde_json::json!({
+                                    "result": "ok",
+                                    "url": format!("{origin}/storage/{file_id}"),
+                                    "groupid": file.group_id,
+                                    "id": file.id,
+                                    "parentid": file.parent_id,
+                                    "fver": file.version,
+                                    "fsize": file.bytes.len() as u64,
+                                    "fsha": file.sha1,
+                                    "fname": file.name,
+                                    "ftype": "file",
+                                    "deleted": file.deleted,
+                                })
+                                .to_string();
+                                return write_fixture_http(
+                                    sock,
+                                    "200 OK",
+                                    &[("Content-Type", "application/json".into())],
+                                    resp.as_bytes(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        write_fixture_http(
+            sock,
+            "404 Not Found",
+            &[("Content-Type", "application/json".into())],
+            b"{\"result\":\"not_found\"}",
+        )
+    }
+
+    fn write_synthetic_png(path: &Path, seed: u8) -> Result<Vec<u8>> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let img = image::RgbImage::from_fn(96, 64, |x, y| {
+            let r = ((x as u8).wrapping_mul(3).wrapping_add(seed)) ^ 0x5A;
+            let g = ((y as u8).wrapping_mul(5).wrapping_add(seed.wrapping_mul(7))) ^ 0xA5;
+            let b = (((x + y) as u8).wrapping_mul(11).wrapping_add(seed)) ^ 0x33;
+            image::Rgb([r, g, b])
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png)?;
+        let out = bytes.into_inner();
+        fs::write(path, &out)?;
+        Ok(out)
+    }
+
+    fn collect_dir_entries(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+            if let Ok(rel) = entry.path().strip_prefix(root) {
+                if !rel.as_os_str().is_empty() {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn preview_loopback_publish_and_strict_readback_end_to_end_zero_copy_and_no_redundant_digest(
+    ) -> Result<()> {
+        let group_id = 701;
+        let space_folder_id = 1001;
+        let server = OwnedWpsPreviewFixtureServer::start(9001, 0, group_id, space_folder_id)?;
+        let owner = server.owner_client()?;
+        let writer = server.writer_client()?;
+        let approval = server.approval_mode();
+
+        let tmp = tempfile::tempdir()?;
+        let workspace_a = tmp.path().join("workspace-a");
+        let state_a = tmp.path().join("state-a");
+        let catalog_gen1_path = tmp.path().join("catalog-gen1.json");
+        let catalog_gen2_path = tmp.path().join("catalog-gen2.json");
+        let instance_b_root = tmp.path().join("workspace-b");
+        fs::create_dir_all(&instance_b_root)?;
+
+        write_synthetic_png(&workspace_a.join("gallery/alpha.png"), 11)?;
+        write_synthetic_png(&workspace_a.join("gallery/beta.png"), 29)?;
+        write_synthetic_png(&workspace_a.join("gallery/gamma.png"), 73)?;
+        let workspace_entries_before = collect_dir_entries(&workspace_a);
+
+        // Generation 1: publish 2 images in 1 multi-entry encrypted pack.
+        reset_preview_digest_counters();
+        let gen1_paths = vec!["gallery/alpha.png".into(), "gallery/beta.png".into()];
+        let report1 = publish_preview_pack_to_wps_inner(
+            &owner,
+            &writer,
+            &approval,
+            group_id,
+            space_folder_id,
+            &state_a,
+            &workspace_a,
+            &catalog_gen1_path,
+            &gen1_paths,
+            TEST_MASTER_SECRET,
+        )?;
+
+        // Assert zero whole-source secondary copy and zero redundant content digest pass:
+        // - BuiltinImagePreviewRenderer streams directly from held source (no preview-private-* copy dir).
+        // - LocalStagingPackStore moves the generated pack inode in-place and runs ONE post-reopen
+        //   digest pass (never pre-move + post-move duplicate hashing).
+        // - Catalog prep digests each source file exactly once (BLAKE3 only, never caller SHA-1).
+        assert_eq!(stage_pack_digest_passes(), 1, "expected exactly 1 independent post-reopen pack digest pass");
+        assert_eq!(source_catalog_digest_passes(), gen1_paths.len(), "expected exactly 1 catalog BLAKE3 digest pass per source file");
+        assert_eq!(
+            collect_dir_entries(&workspace_a),
+            workspace_entries_before,
+            "workspace_a must not acquire secondary source copies"
+        );
+        let stage_entries = collect_dir_entries(&state_a.join("preview-publish-stage-v2"));
+        assert!(
+            stage_entries.iter().all(|e| !e.contains("preview-private-")),
+            "builtin preview render must not create whole-source private copy stages: {stage_entries:?}"
+        );
+        assert!(
+            stage_entries.iter().all(|e| !e.ends_with(".pack")),
+            "staged pack must be cleaned up on store drop with no leftover pack copy: {stage_entries:?}"
+        );
+
+        let PreviewPublishReport::Published {
+            domain,
+            namespace,
+            generation,
+            parent_head_digest,
+            head_name,
+            head_file_id,
+            head_digest,
+            pack_file_id,
+            pack_name,
+            pack_stored_bytes,
+            pack_blake3,
+            pack_sha1,
+            manifest_file_id,
+            manifest_name,
+            manifest_stored_bytes,
+            manifest_blake3,
+            manifest_sha1,
+            entries,
+            two_round_head_verified,
+            atomic_provider_cas,
+            ..
+        } = report1
+        else {
+            bail!("expected Generation 1 Published report");
+        };
+
+        assert_eq!(domain, "Preview");
+        assert_eq!(namespace, "preview");
+        assert_eq!(generation, 1);
+        assert!(parent_head_digest.is_none());
+        assert!(two_round_head_verified);
+        assert!(!atomic_provider_cas);
+        assert_eq!(entries.len(), 2);
+
+        // Verify exact wire receipt vs remote object scope, version, and clean
+        // separation of 64-hex logical BLAKE3 from 40-hex WPS wire fsha SHA-1.
+        assert!(lower_hex(&pack_blake3, 64) && lower_hex(&pack_sha1, 40));
+        assert!(lower_hex(&manifest_blake3, 64) && lower_hex(&manifest_sha1, 40));
+        assert_ne!(pack_blake3, pack_sha1);
+        assert_ne!(manifest_blake3, manifest_sha1);
+
+        let catalog1: InstanceBCatalogFile =
+            serde_json::from_slice(&fs::read(&catalog_gen1_path)?)?;
+        {
+            let st = server.state.lock().unwrap();
+            let root_dir = &st.folders[&catalog1.preview_root_id];
+            let heads_dir = &st.folders[&catalog1.head_folder_id];
+            let objs_dir = &st.folders[&catalog1.object_folder_id];
+            assert_eq!((root_dir.parent_id, root_dir.name.as_str()), (space_folder_id, PREVIEW_ROOT_DIR_NAME));
+            assert_eq!((heads_dir.parent_id, heads_dir.name.as_str()), (catalog1.preview_root_id, PREVIEW_HEADS_DIR_NAME));
+            assert_eq!((objs_dir.parent_id, objs_dir.name.as_str()), (catalog1.preview_root_id, PREVIEW_OBJECTS_DIR_NAME));
+
+            let remote_pack = &st.files[&pack_file_id];
+            assert_eq!(remote_pack.parent_id, catalog1.object_folder_id);
+            assert_eq!(remote_pack.group_id, group_id);
+            assert_eq!(remote_pack.name, pack_name);
+            assert_eq!(remote_pack.version, 1);
+            assert_eq!(remote_pack.bytes.len() as u64, pack_stored_bytes);
+            assert_eq!(remote_pack.sha1, pack_sha1);
+            assert_eq!(remote_pack.blake3, pack_blake3);
+
+            let remote_manifest = &st.files[&manifest_file_id];
+            assert_eq!(remote_manifest.parent_id, catalog1.object_folder_id);
+            assert_eq!(remote_manifest.name, manifest_name);
+            assert_eq!(remote_manifest.bytes.len() as u64, manifest_stored_bytes);
+            assert_eq!(remote_manifest.sha1, manifest_sha1);
+            assert_eq!(remote_manifest.blake3, manifest_blake3);
+
+            let remote_head = &st.files[&head_file_id];
+            assert_eq!(remote_head.parent_id, catalog1.head_folder_id);
+            assert_eq!(remote_head.name, head_name);
+            assert_eq!(remote_head.blake3, head_digest);
+        }
+
+        // Storage endpoints must never receive WPS session cookies.
+        let publish_storage_log = server.storage_log();
+        assert!(!publish_storage_log.is_empty());
+        assert!(
+            publish_storage_log.iter().all(|rec| !rec.had_cookie),
+            "WPS session cookie must never be sent to storage endpoints"
+        );
+
+        // Instance B cold strict HTTP 206 partial-range readback of alpha.png & beta.png.
+        server.clear_storage_log();
+        let codec = WpsPreviewPackCodec::derive(
+            TEST_MASTER_SECRET,
+            &catalog1.preview_salt,
+            &catalog1.binding_id,
+            catalog1.key_version,
+        )?;
+        let out_alpha = tmp.path().join("alpha-thumb.png");
+        let read_alpha = read_preview_on_instance_b_with_owner(
+            &owner,
+            &approval,
+            group_id,
+            &catalog1,
+            &codec,
+            &instance_b_root,
+            "instb-loopback",
+            "gallery/alpha.png",
+            Some(&out_alpha),
+            PreviewReadFaultCheck::None,
+        )?;
+        let InstanceBPreviewReadReport::Rendered {
+            source,
+            original_bytes_read,
+            pack_range_len,
+            pack_total_stored_bytes,
+            strict_partial_pack_read,
+            http_206_receipts,
+            ..
+        } = read_alpha
+        else {
+            bail!("expected Rendered report for gallery/alpha.png");
+        };
+        assert_eq!(source, "cloud");
+        assert_eq!(original_bytes_read, 0);
+        assert!(strict_partial_pack_read);
+        assert!(pack_range_len.unwrap() < pack_total_stored_bytes.unwrap());
+        assert!(http_206_receipts.iter().all(|r| r.status == 206));
+        assert!(out_alpha.exists() && fs::metadata(&out_alpha)?.len() > 0);
+        // Confirm Instance B NEVER performed a full-pack download on pack_file_id.
+        let b_storage_log = server.storage_log();
+        assert!(b_storage_log.iter().all(|r| !r.had_cookie && r.served_status == 206));
+        let pack_reads: Vec<&StorageAccessLog> = b_storage_log
+            .iter()
+            .filter(|r| r.file_id == Some(pack_file_id))
+            .collect();
+        assert_eq!(pack_reads.len(), 1);
+        assert!(pack_reads[0].served_bytes < pack_reads[0].object_total_bytes);
+
+        // Generation 2: publish gamma.png chained onto Generation 1 head tip.
+        reset_preview_digest_counters();
+        let gen2_paths = vec!["gallery/gamma.png".into()];
+        let report2 = publish_preview_pack_to_wps_inner(
+            &owner,
+            &writer,
+            &approval,
+            group_id,
+            space_folder_id,
+            &state_a,
+            &workspace_a,
+            &catalog_gen2_path,
+            &gen2_paths,
+            TEST_MASTER_SECRET,
+        )?;
+        assert_eq!(stage_pack_digest_passes(), 1);
+        assert_eq!(source_catalog_digest_passes(), 1);
+        let PreviewPublishReport::Published {
+            generation: gen2,
+            parent_head_digest: gen2_parent,
+            two_round_head_verified: gen2_verified,
+            atomic_provider_cas: gen2_cas,
+            ..
+        } = report2
+        else {
+            bail!("expected Generation 2 Published report");
+        };
+        assert_eq!(gen2, 2);
+        assert_eq!(gen2_parent.as_deref(), Some(head_digest.as_str()));
+        assert!(gen2_verified && !gen2_cas);
+
+        // Instance B reads BOTH Gen 1 (via prior pack resolved from Gen 1 head) and Gen 2.
+        let mut combined_catalog: InstanceBCatalogFile =
+            serde_json::from_slice(&fs::read(&catalog_gen2_path)?)?;
+        combined_catalog.items.extend(catalog1.items.clone());
+        for rel in ["gallery/alpha.png", "gallery/gamma.png"] {
+            let res = read_preview_on_instance_b_with_owner(
+                &owner,
+                &approval,
+                group_id,
+                &combined_catalog,
+                &codec,
+                &instance_b_root,
+                "instb-loopback",
+                rel,
+                None,
+                PreviewReadFaultCheck::None,
+            )?;
+            assert!(
+                matches!(res, InstanceBPreviewReadReport::Rendered { original_bytes_read: 0, .. }),
+                "expected cloud preview render for {rel}: {res:?}"
+            );
+        }
+
+        // Explicitly separate local loopback fixture evidence from real isolated WPS
+        // account qualification (HOLD).
+        let qualification = PreviewPublicationQualificationScope {
+            local_loopback_fixture_verified: true,
+            real_isolated_wps_account_qualified: false,
+            atomic_provider_cas: false,
+        };
+        assert!(qualification.local_loopback_fixture_verified);
+        assert!(!qualification.real_isolated_wps_account_qualified);
+        assert!(!qualification.atomic_provider_cas);
+        assert!(PREVIEW_REAL_ACCOUNT_QUALIFICATION_HOLD.contains("HOLD"));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_loopback_unknown_or_lost_commit_holds_without_blind_replay_or_silent_success(
+    ) -> Result<()> {
+        let cases = [
+            (
+                "pack-ambiguous-commit",
+                CommitFault::AmbiguousMissingFileInfo(CommitFaultTarget::Pack),
+                CommitFaultTarget::Pack,
+            ),
+            (
+                "manifest-lost-socket-after-commit",
+                CommitFault::DropSocketAfterCommit(CommitFaultTarget::Manifest),
+                CommitFaultTarget::Manifest,
+            ),
+            (
+                "head-ambiguous-commit",
+                CommitFault::AmbiguousMissingFileInfo(CommitFaultTarget::Head),
+                CommitFaultTarget::Head,
+            ),
+            (
+                "pack-mismatched-fver-receipt",
+                CommitFault::MismatchedCommitFver(CommitFaultTarget::Pack),
+                CommitFaultTarget::Pack,
+            ),
+            (
+                "manifest-mismatched-fsha-receipt",
+                CommitFault::MismatchedCommitFsha(CommitFaultTarget::Manifest),
+                CommitFaultTarget::Manifest,
+            ),
+        ];
+
+        for (label, fault, target) in cases {
+            let group_id = 702;
+            let space_folder_id = 2001;
+            let server = OwnedWpsPreviewFixtureServer::start(9002, 0, group_id, space_folder_id)?;
+            server.state.lock().unwrap().commit_fault = fault;
+            let owner = server.owner_client()?;
+            let writer = server.writer_client()?;
+            let approval = server.approval_mode();
+
+            let tmp = tempfile::tempdir()?;
+            let workspace_a = tmp.path().join("workspace-a");
+            let state_a = tmp.path().join("state-a");
+            let catalog_out = tmp.path().join("catalog.json");
+            write_synthetic_png(&workspace_a.join("gallery/only.png"), 42)?;
+
+            let result = publish_preview_pack_to_wps_inner(
+                &owner,
+                &writer,
+                &approval,
+                group_id,
+                space_folder_id,
+                &state_a,
+                &workspace_a,
+                &catalog_out,
+                &["gallery/only.png".into()],
+                TEST_MASTER_SECRET,
+            );
+            assert!(
+                result.is_err(),
+                "case {label}: unknown/lost/mismatched commit MUST fail closed (HOLD), got {result:?}"
+            );
+            assert!(
+                !catalog_out.exists(),
+                "case {label}: catalog must not be written when commit verification fails"
+            );
+
+            let st = server.state.lock().unwrap();
+            let matching_puts: Vec<(&String, &usize)> = st
+                .put_counts_by_name
+                .iter()
+                .filter(|(name, _)| target.matches(name))
+                .collect();
+            let matching_commits: Vec<(&String, &usize)> = st
+                .commit_counts_by_name
+                .iter()
+                .filter(|(name, _)| target.matches(name))
+                .collect();
+            assert_eq!(
+                matching_puts.len(),
+                1,
+                "case {label}: expected exactly 1 PUT for faulted object (no blind replay)"
+            );
+            assert_eq!(
+                *matching_puts[0].1, 1,
+                "case {label}: faulted object PUT count must be 1 (no blind replay)"
+            );
+            assert_eq!(
+                matching_commits.len(),
+                1,
+                "case {label}: expected exactly 1 commit attempt for faulted object"
+            );
+            assert_eq!(
+                *matching_commits[0].1, 1,
+                "case {label}: faulted object commit count must be 1 (no blind replay)"
+            );
+            if target != CommitFaultTarget::Head {
+                assert!(
+                    st.commit_counts_by_name
+                        .keys()
+                        .all(|n| !CommitFaultTarget::Head.matches(n)),
+                    "case {label}: head must not be uploaded when pack/manifest commit failed"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_loopback_rejects_foreign_owner_foreign_object_moved_ancestor_dual_tip_and_corrupt_readback(
+    ) -> Result<()> {
+        let group_id = 703;
+        let space_folder_id = 3001;
+        let server = OwnedWpsPreviewFixtureServer::start(9003, 0, group_id, space_folder_id)?;
+        let owner = server.owner_client()?;
+        let writer = server.writer_client()?;
+        let approval = server.approval_mode();
+
+        let tmp = tempfile::tempdir()?;
+        let workspace_a = tmp.path().join("workspace-a");
+        let state_a = tmp.path().join("state-a");
+        let catalog_path = tmp.path().join("catalog.json");
+        let instance_b_root = tmp.path().join("workspace-b");
+        fs::create_dir_all(&instance_b_root)?;
+
+        write_synthetic_png(&workspace_a.join("gallery/one.png"), 5)?;
+        write_synthetic_png(&workspace_a.join("gallery/two.png"), 19)?;
+
+        let report = publish_preview_pack_to_wps_inner(
+            &owner,
+            &writer,
+            &approval,
+            group_id,
+            space_folder_id,
+            &state_a,
+            &workspace_a,
+            &catalog_path,
+            &["gallery/one.png".into(), "gallery/two.png".into()],
+            TEST_MASTER_SECRET,
+        )?;
+        let PreviewPublishReport::Published {
+            pack_file_id,
+            head_file_id,
+            ..
+        } = report
+        else {
+            bail!("initial publish failed");
+        };
+        let catalog: InstanceBCatalogFile = serde_json::from_slice(&fs::read(&catalog_path)?)?;
+        let codec = WpsPreviewPackCodec::derive(
+            TEST_MASTER_SECRET,
+            &catalog.preview_salt,
+            &catalog.binding_id,
+            catalog.key_version,
+        )?;
+        let scope = catalog.head_scope();
+
+        // 1. Foreign owner (userid changes on /api/v3/islogin) -> strictly rejected / HOLD.
+        server.state.lock().unwrap().userid = 9999;
+        assert!(observe_heads_metadata_only_two_rounds_with_mode(
+            &owner,
+            &approval,
+            &scope,
+            space_folder_id,
+            codec.head_mac_key(),
+        )
+        .is_err());
+        let foreign_owner_read = read_preview_on_instance_b_with_owner(
+            &owner,
+            &approval,
+            group_id,
+            &catalog,
+            &codec,
+            &instance_b_root,
+            "instb",
+            "gallery/one.png",
+            None,
+            PreviewReadFaultCheck::None,
+        )?;
+        assert!(matches!(
+            foreign_owner_read,
+            InstanceBPreviewReadReport::Hold {
+                reason: PreviewHoldReason::IdentityOrVersionMismatch,
+                original_bytes_read: 0,
+                fallback_to_original_or_vendor: false,
+                ..
+            }
+        ));
+        server.state.lock().unwrap().userid = 9003;
+
+        // 2. Foreign object in object_folder & foreign file in head_folder -> strictly rejected.
+        let foreign_obj_id = 88_001;
+        server.state.lock().unwrap().files.insert(
+            foreign_obj_id,
+            FixtureFile {
+                id: foreign_obj_id,
+                group_id,
+                parent_id: catalog.object_folder_id,
+                version: 1,
+                name: "foreign-intruder.txt".into(),
+                deleted: false,
+                bytes: Arc::new(b"intruder".to_vec()),
+                sha1: sha1_hex(b"intruder"),
+                blake3: blake3_hex(b"intruder"),
+            },
+        );
+        assert!(observe_heads_metadata_only_two_rounds_with_mode(
+            &owner,
+            &approval,
+            &scope,
+            space_folder_id,
+            codec.head_mac_key(),
+        )
+        .is_err());
+        server.state.lock().unwrap().files.remove(&foreign_obj_id);
+
+        let foreign_head_id = 88_002;
+        server.state.lock().unwrap().files.insert(
+            foreign_head_id,
+            FixtureFile {
+                id: foreign_head_id,
+                group_id,
+                parent_id: catalog.head_folder_id,
+                version: 1,
+                name: "unexpected-note.txt".into(),
+                deleted: false,
+                bytes: Arc::new(b"foreign-head".to_vec()),
+                sha1: sha1_hex(b"foreign-head"),
+                blake3: blake3_hex(b"foreign-head"),
+            },
+        );
+        assert!(observe_heads_metadata_only_two_rounds_with_mode(
+            &owner,
+            &approval,
+            &scope,
+            space_folder_id,
+            codec.head_mac_key(),
+        )
+        .is_err());
+        server.state.lock().unwrap().files.remove(&foreign_head_id);
+
+        // 3. Moved ancestor (preview_root, head_folder, and object_folder each tested).
+        let decoy_parent_id = 88_900;
+        server.state.lock().unwrap().folders.insert(
+            decoy_parent_id,
+            FixtureFolder {
+                id: decoy_parent_id,
+                group_id,
+                parent_id: 0,
+                version: 1,
+                name: "DecoyMovedParent".into(),
+                deleted: false,
+            },
+        );
+        for moved_id in [
+            catalog.preview_root_id,
+            catalog.head_folder_id,
+            catalog.object_folder_id,
+        ] {
+            let orig_parent = server.state.lock().unwrap().folders[&moved_id].parent_id;
+            server
+                .state
+                .lock()
+                .unwrap()
+                .folders
+                .get_mut(&moved_id)
+                .unwrap()
+                .parent_id = decoy_parent_id;
+            assert!(
+                observe_heads_metadata_only_two_rounds_with_mode(
+                    &owner,
+                    &approval,
+                    &scope,
+                    space_folder_id,
+                    codec.head_mac_key(),
+                )
+                .is_err(),
+                "moved ancestor folder {moved_id} MUST be rejected"
+            );
+            server
+                .state
+                .lock()
+                .unwrap()
+                .folders
+                .get_mut(&moved_id)
+                .unwrap()
+                .parent_id = orig_parent;
+        }
+
+        // 4. Leaf fver drift on /metadata and mutated fsha on listing -> strictly rejected.
+        server
+            .state
+            .lock()
+            .unwrap()
+            .metadata_version_override
+            .insert(pack_file_id, 99);
+        assert!(observe_heads_metadata_only_two_rounds_with_mode(
+            &owner,
+            &approval,
+            &scope,
+            space_folder_id,
+            codec.head_mac_key(),
+        )
+        .is_err());
+        server
+            .state
+            .lock()
+            .unwrap()
+            .metadata_version_override
+            .remove(&pack_file_id);
+
+        let orig_pack_sha1 = server.state.lock().unwrap().files[&pack_file_id].sha1.clone();
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get_mut(&pack_file_id)
+            .unwrap()
+            .sha1 = "a".repeat(40);
+        assert!(observe_heads_metadata_only_two_rounds_with_mode(
+            &owner,
+            &approval,
+            &scope,
+            space_folder_id,
+            codec.head_mac_key(),
+        )
+        .is_err());
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .get_mut(&pack_file_id)
+            .unwrap()
+            .sha1 = orig_pack_sha1;
+
+        // 5. Short / corrupt / HTTP 200 / wrong Content-Range readback -> strictly rejected / HOLD.
+        for read_fault in [
+            StorageReadFault::ShortBody,
+            StorageReadFault::CorruptByte,
+            StorageReadFault::Return200FullObject,
+            StorageReadFault::WrongContentRange,
+        ] {
+            // 5a: Corrupt/short head readback during census -> Err (HOLD).
+            {
+                let mut st = server.state.lock().unwrap();
+                st.storage_read_fault = read_fault;
+                st.storage_read_fault_only_on_pack = false;
+            }
+            assert!(
+                observe_heads_metadata_only_two_rounds_with_mode(
+                    &owner,
+                    &approval,
+                    &scope,
+                    space_folder_id,
+                    codec.head_mac_key(),
+                )
+                .is_err(),
+                "storage fault {read_fault:?} on head readback MUST be rejected"
+            );
+
+            // 5b: Corrupt/short pack range readback on Instance B -> Hold (zero original bytes).
+            {
+                let mut st = server.state.lock().unwrap();
+                st.storage_read_fault = read_fault;
+                st.storage_read_fault_only_on_pack = true;
+            }
+            let b_fault_report = read_preview_on_instance_b_with_owner(
+                &owner,
+                &approval,
+                group_id,
+                &catalog,
+                &codec,
+                &instance_b_root,
+                "instb",
+                "gallery/one.png",
+                None,
+                PreviewReadFaultCheck::None,
+            )?;
+            assert!(
+                matches!(
+                    b_fault_report,
+                    InstanceBPreviewReadReport::Hold {
+                        original_bytes_read: 0,
+                        fallback_to_original_or_vendor: false,
+                        ..
+                    }
+                ),
+                "storage fault {read_fault:?} on pack range readback MUST HOLD: {b_fault_report:?}"
+            );
+        }
+        {
+            let mut st = server.state.lock().unwrap();
+            st.storage_read_fault = StorageReadFault::None;
+            st.storage_read_fault_only_on_pack = false;
+        }
+
+        // 6. Round-1-to-round-2 head census drift -> strictly rejected.
+        let orig_head = server.state.lock().unwrap().files[&head_file_id].clone();
+        let (_, orig_body) =
+            verify_sealed_head_mac(codec.head_mac_key(), &scope, &orig_head.name, &orig_head.bytes)?;
+        let drift_body = HeadBody::proposal(
+            scope.clone(),
+            &"bb".repeat(16),
+            1,
+            None,
+            orig_body.objects().to_vec(),
+        )?;
+        let drift_name = drift_body.proposed_name();
+        let drift_bytes = append_only_heads::seal_proposal(codec.head_mac_key(), drift_body)?;
+        let drift_file_id = 88_777;
+        let drift_file = FixtureFile {
+            id: drift_file_id,
+            group_id,
+            parent_id: catalog.head_folder_id,
+            version: 1,
+            name: drift_name,
+            deleted: false,
+            sha1: sha1_hex(&drift_bytes),
+            blake3: blake3_hex(&drift_bytes),
+            bytes: Arc::new(drift_bytes),
+        };
+        {
+            let mut st = server.state.lock().unwrap();
+            st.head_list_calls = 0;
+            // Round 1 lists head_folder on call 1 (census) + call 2 (fetch_head_json precheck);
+            // Round 2 lists head_folder on call 3 -> inject extra head on call 3 so round 1 != round 2!
+            st.inject_head_on_list_call = Some((3, drift_file));
+        }
+        assert!(
+            observe_heads_metadata_only_two_rounds_with_mode(
+                &owner,
+                &approval,
+                &scope,
+                space_folder_id,
+                codec.head_mac_key(),
+            )
+            .is_err(),
+            "census drift between round 1 and round 2 MUST be rejected"
+        );
+        {
+            let mut st = server.state.lock().unwrap();
+            st.inject_head_on_list_call = None;
+            st.files.remove(&drift_file_id);
+        }
+
+        // 7. Duplicate / dual tip -> MultiHeadHold on census, publish, and Instance B (both tips retained).
+        let injected = inject_competing_preview_head_inner(
+            &owner,
+            &writer,
+            &approval,
+            &catalog,
+            TEST_MASTER_SECRET,
+        )?;
+        assert_eq!(injected["atomic_provider_cas"], false);
+        assert_eq!(
+            injected["observed_concurrent_tips"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(2)
+        );
+
+        let dual_census = observe_heads_metadata_only_two_rounds_with_mode(
+            &owner,
+            &approval,
+            &scope,
+            space_folder_id,
+            codec.head_mac_key(),
+        )?;
+        assert!(matches!(dual_census, ColdHeadCensus::MultiHeadHold { tips, .. } if tips.len() == 2));
+
+        let dual_publish = publish_preview_pack_to_wps_inner(
+            &owner,
+            &writer,
+            &approval,
+            group_id,
+            space_folder_id,
+            &state_a,
+            &workspace_a,
+            &tmp.path().join("catalog-blocked.json"),
+            &["gallery/one.png".into()],
+            TEST_MASTER_SECRET,
+        )?;
+        assert!(matches!(
+            dual_publish,
+            PreviewPublishReport::HoldMultiHeadConflict {
+                tips,
+                atomic_provider_cas: false,
+            } if tips.len() == 2
+        ));
+
+        let dual_read = read_preview_on_instance_b_with_owner(
+            &owner,
+            &approval,
+            group_id,
+            &catalog,
+            &codec,
+            &instance_b_root,
+            "instb",
+            "gallery/one.png",
+            None,
+            PreviewReadFaultCheck::None,
+        )?;
+        assert!(matches!(
+            dual_read,
+            InstanceBPreviewReadReport::Hold {
+                reason: PreviewHoldReason::MultiHeadConflict,
+                concurrent_tips,
+                original_bytes_read: 0,
+                fallback_to_original_or_vendor: false,
+                ..
+            } if concurrent_tips.len() == 2
+        ));
+
         Ok(())
     }
 }
