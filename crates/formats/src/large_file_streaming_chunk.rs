@@ -1593,14 +1593,22 @@ fn publish_role_from_journal(
     sealed:Vec<u8>,
     data:StagedRoleJournal,
     sidecar:Option<StagedRoleJournal>,
-    pair:transform::PreparedRclonePairReplay,
+    sidecar_bytes:Vec<u8>,
+    pair:Option<transform::PreparedRclonePairReplay>,
 }
 impl PreparedRemoteSplitV4{
     #[doc(hidden)] pub fn manifest(&self)->&LargeChunkManifestV4{&self.manifest}
     #[doc(hidden)] pub fn sealed(&self)->&[u8]{&self.sealed}
     #[doc(hidden)] pub fn start(&self)->Result<RemoteSplitReplay<'_>>{
-        Ok(RemoteSplitReplay{plan:self,data:self.pair.start()?,
-            sidecar:std::io::Cursor::new(self.pair.metadata()),next:0,data_pos:0,sidecar_pos:0})
+        let data=self.pair.as_ref().context("remote Split replay requires prepared pair or explicit data reader")?.start()?;
+        self.start_with_data_reader(data)
+    }
+    /// Replay bounded member parts directly from an externally held, verified
+    /// data stream (such as a sealed compressed LEAF) without creating any
+    /// intermediate local member part files.
+    #[doc(hidden)] pub fn start_with_data_reader(&self,data:Box<dyn Read+Send>)->Result<RemoteSplitReplay<'_>>{
+        Ok(RemoteSplitReplay{plan:self,data,
+            sidecar:std::io::Cursor::new(&self.sidecar_bytes),next:0,data_pos:0,sidecar_pos:0})
     }
 }
 fn remote_measure_role(name:String,len:u64,digest:blake3::Hash,role:&str,
@@ -1666,7 +1674,57 @@ fn remote_group(role:&StagedRoleJournal,is_sidecar:bool)->WireGroupDescriptorV4{
     let sealed=codec.seal(&manifest,limits)?;
     let reopened=codec.open(&sealed,limits)?;
     ensure!(reopened==manifest,"remote Split sealed manifest readback differs");
-    Ok(PreparedRemoteSplitV4{manifest,sealed,data,sidecar,pair})
+    let sidecar_bytes=pair.metadata().to_vec();
+    Ok(PreparedRemoteSplitV4{manifest,sealed,data,sidecar,sidecar_bytes,pair:Some(pair)})
+}
+
+/// Measure and seal a remote-only V4 Split plan directly from an already-sealed
+/// `StagedZstdPair` LEAF without creating `cs-p6-split-stage-*` or writing any
+/// downstream local member part files (OUT-22).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn prepare_remote_split_v4_from_zstd_stage(
+    source_path:&Path,logical_name:&str,split_mode:&LargeSplitMode,limits:LargeScaleLimits,
+    manifest_seal:(&Binding,&str,&LargeChunkManifestCodecV4),stage:&dyn StagedZstdPair,
+)->Result<PreparedRemoteSplitV4>{
+    let (binding,repo_id,codec)=manifest_seal;
+    limits.validate()?;
+    ensure!(valid_path(logical_name)&&!logical_name.contains('/'),"invalid remote Split logical name");
+    limits.chunk_limits().leaf(logical_name)?;
+    let LargeSplitMode::Explicit(cfg)=split_mode else{bail!("v2 Zstd explicit Split required")};
+    cfg.validate(limits)?;
+    stage.verify()?;
+    let (_source_guard,mut source_file,source_id,source_bytes)=open_held_source_checked(source_path,limits.max_logical_bytes,true)?;
+    let source_b3=hash_file_streaming(&mut source_file,source_bytes)?;
+    v4_resident_metadata(&source_file.metadata()?)?;
+    security::locked_path_matches(&source_file,source_path)?;
+    ensure!(security::locked_id(&source_file)?==source_id&&source_file.metadata()?.len()==source_bytes,
+        "source mutated during v2 Zstd remote Split measurement");
+    stage.verify_source(source_path,&source_id,source_bytes,&source_b3)?;
+    let (primary,sidecar_wire)=(stage.primary(),stage.sidecar());
+    ensure!(primary.bytes>cfg.threshold_bytes&&primary.bytes>cfg.part_bytes,
+        "v2 Zstd staged primary does not exceed Split threshold/part size");
+    let primary_hash=blake3::Hash::from_hex(primary.blake3)?;
+    let sidecar_hash=blake3::Hash::from_hex(sidecar_wire.blake3)?;
+    let data=remote_measure_role(primary.name.to_owned(),primary.bytes,primary_hash,"data",
+        stage.reader()?,split_mode,limits)?;
+    ensure!(matches!(data.outcome,WireSplitOutcome::Split{data_parts} if data_parts==stage.primary_parts()),
+        "v2 Zstd remote Split data part count differs from staged recipe");
+    let sidecar_role=remote_measure_role(sidecar_wire.name.to_owned(),sidecar_wire.bytes,sidecar_hash,"sidecar",
+        stage.metadata(),split_mode,limits)?;
+    ensure!(matches!(sidecar_role.outcome,WireSplitOutcome::PassThrough),
+        "v2 Zstd remote Split sidecar must remain pass-through");
+    stage.verify()?;
+    let proposal_id=PreparedStreamingProposal::reserve()?.0;
+    let transform=CombinedTransformSpec::combined(CompressModeV2::Zstd,6,false,None);
+    let manifest=LargeChunkManifestV4{version:MANIFEST_V4_VERSION,seal_key_version:codec.key_version,
+        binding:binding.clone(),repo_id:repo_id.to_owned(),proposal_id,logical_name:logical_name.to_owned(),
+        logical_bytes:source_bytes,logical_blake3:source_b3,
+        transform,actual_compress_mode:Some(RCLONE_COMPRESS_MODE_ZSTD),split_mode:split_mode.clone(),
+        data_group:remote_group(&data,false),sidecar_group:Some(remote_group(&sidecar_role,true))};
+    let sealed=codec.seal(&manifest,limits)?;
+    let reopened=codec.open(&sealed,limits)?;
+    ensure!(reopened==manifest,"v2 Zstd remote Split sealed manifest readback differs");
+    Ok(PreparedRemoteSplitV4{manifest,sealed,data,sidecar:Some(sidecar_role),sidecar_bytes:stage.metadata().to_vec(),pair:None})
 }
 #[doc(hidden)] pub struct RemoteSplitReplay<'a>{
     plan:&'a PreparedRemoteSplitV4,data:Box<dyn Read+Send>,
@@ -4788,5 +4846,211 @@ mod tests {
             "unexpected error for 1-byte truncated tail: {err_short_tail:#}"
         );
         assert_out_clean("short-tail.dat");
+    }
+
+    struct FixtureStagedZstdPair {
+        source_path: PathBuf,
+        source_id: String,
+        source_bytes: u64,
+        source_b3: String,
+        leaf_path: PathBuf,
+        primary_name: String,
+        primary_bytes: u64,
+        primary_b3: String,
+        primary_parts: u32,
+        sidecar_name: String,
+        sidecar_bytes: u64,
+        sidecar_b3: String,
+        metadata: Vec<u8>,
+    }
+    impl StagedZstdPair for FixtureStagedZstdPair {
+        fn verify(&self) -> Result<()> {
+            ensure!(self.leaf_path.is_file() && fs::metadata(&self.leaf_path)?.len() == self.primary_bytes);
+            Ok(())
+        }
+        fn verify_source(&self, path: &Path, id: &str, bytes: u64, hash: &str) -> Result<()> {
+            ensure!(
+                path == self.source_path
+                    && id == self.source_id
+                    && bytes == self.source_bytes
+                    && hash == self.source_b3
+            );
+            Ok(())
+        }
+        fn reader(&self) -> Result<File> {
+            Ok(File::open(&self.leaf_path)?)
+        }
+        fn metadata(&self) -> &[u8] {
+            &self.metadata
+        }
+        fn primary(&self) -> StagedWire<'_> {
+            StagedWire {
+                name: &self.primary_name,
+                bytes: self.primary_bytes,
+                blake3: &self.primary_b3,
+            }
+        }
+        fn sidecar(&self) -> StagedWire<'_> {
+            StagedWire {
+                name: &self.sidecar_name,
+                bytes: self.sidecar_bytes,
+                blake3: &self.sidecar_b3,
+            }
+        }
+        fn primary_parts(&self) -> u32 {
+            self.primary_parts
+        }
+    }
+
+    fn run_remote_split_v4_from_zstd_stage_fixture(logical_mib: u64, part_mib: u64) -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let base = work.path().canonicalize()?;
+        let src_dir = base.join("src");
+        let leaf_dir = base.join("leaf");
+        fs::create_dir(&src_dir)?;
+        fs::create_dir(&leaf_dir)?;
+        let logical_name = "payload-zstd.bin";
+        let source_path = src_dir.join(logical_name);
+        let logical_bytes = logical_mib * 1024 * 1024;
+        // Hybrid compressible + pseudorandom input so Zstd compresses well yet
+        // stays large enough to produce multiple bounded split parts.
+        let mut out = File::create(&source_path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut xof = blake3::Hasher::new()
+            .update(b"out22-zstd-split-hybrid")
+            .finalize_xof();
+        let mut block = vec![0u8; 1024 * 1024];
+        for i in 0..logical_mib {
+            let half = block.len() / 2;
+            block[..half].fill((i as u8).wrapping_mul(31));
+            xof.fill(&mut block[half..]);
+            out.write_all(&block)?;
+            hasher.update(&block);
+        }
+        out.sync_all()?;
+        drop(out);
+        let source_b3 = hasher.finalize().to_hex().to_string();
+        let source_id = security::identity(&source_path, false)?;
+        let expected = ExpectedLogical {
+            len: logical_bytes,
+            blake3: *blake3::Hash::from_hex(&source_b3)?.as_bytes(),
+        };
+        let bounds = DecodeStageLimits {
+            max_plain: 2 * 1024 * 1024 * 1024,
+            max_stored: 2 * 1024 * 1024 * 1024,
+            max_metadata: 8 * 1024 * 1024,
+        };
+        let mut src_reader = File::open(&source_path)?;
+        let pair = transform::encode_rclone_pair_large_to_private_stage(
+            logical_name,
+            &mut src_reader,
+            expected,
+            CompressModeV2::Zstd,
+            6,
+            bounds,
+            &leaf_dir,
+        )?;
+        assert_eq!(pair.metadata_struct.mode, RCLONE_COMPRESS_MODE_ZSTD);
+        let part_bytes = part_mib * 1024 * 1024;
+        assert!(pair.data_len > part_bytes, "compressed wire must span >= 2 parts");
+        let primary_parts: u32 = (1 + (pair.data_len - 1) / part_bytes).try_into()?;
+        assert!(primary_parts >= 2);
+        let stage = FixtureStagedZstdPair {
+            source_path: source_path.clone(),
+            source_id: source_id.clone(),
+            source_bytes: logical_bytes,
+            source_b3: source_b3.clone(),
+            leaf_path: pair.data_path().to_path_buf(),
+            primary_name: pair.data_name.clone(),
+            primary_bytes: pair.data_len,
+            primary_b3: blake3::Hash::from_bytes(pair.data_blake3).to_hex().to_string(),
+            primary_parts,
+            sidecar_name: pair.metadata_name.clone(),
+            sidecar_bytes: pair.metadata.len() as u64,
+            sidecar_b3: blake3::hash(&pair.metadata).to_hex().to_string(),
+            metadata: pair.metadata.clone(),
+        };
+        let split_mode = LargeSplitMode::Explicit(LargeSplitConfig {
+            format: ExternalChunkFormat::rclone_default(None),
+            threshold_bytes: part_bytes,
+            part_bytes,
+        });
+        let binding = Binding::new("s3", "out22-zstd-remote-split", "private-fixture")
+            .map_err(|_| anyhow::anyhow!("fixture binding"))?;
+        let repo = "b".repeat(64);
+        let params = PublicParameters::generate(1)?;
+        let codec = LargeChunkManifestCodecV4::new("out22-zstd-split-key", &params, &binding, &repo)?;
+        let limits = LargeScaleLimits::standard_large();
+
+        let prepared = prepare_remote_split_v4_from_zstd_stage(
+            &source_path,
+            logical_name,
+            &split_mode,
+            limits,
+            (&binding, &repo, &codec),
+            &stage,
+        )?;
+        let manifest = prepared.manifest();
+        assert_eq!(manifest.logical_bytes, logical_bytes);
+        assert_eq!(manifest.logical_blake3, source_b3);
+        assert_eq!(manifest.actual_compress_mode, Some(RCLONE_COMPRESS_MODE_ZSTD));
+        assert!(manifest.data_group.members.iter().all(|m| m.win32_file_id.is_empty()));
+        assert!(manifest.sidecar_group.as_ref().unwrap().members.iter().all(|m| m.win32_file_id.is_empty()));
+
+        // Replay bounded members directly from the sealed LEAF with ZERO downstream
+        // part files written to disk, and independently verify reassembled wire BLAKE3.
+        let mut replay = prepared.start_with_data_reader(Box::new(stage.reader()?))?;
+        let mut wire_hasher = blake3::Hasher::new();
+        let mut wire_replayed = 0u64;
+        let mut saw_marker = false;
+        let mut saw_sidecar = false;
+        let mut all_members: Vec<&PhysicalMemberRecord> = manifest.data_group.members.iter().collect();
+        if let Some(sc) = &manifest.sidecar_group {
+            all_members.extend(sc.members.iter());
+        }
+        for member in all_members {
+            let body = replay.read_member(member, part_bytes.max(1024 * 1024))?;
+            assert_eq!(body.len() as u64, member.bytes);
+            let bytes = body.to_bytes();
+            match member.role {
+                PhysicalMemberRole::DataChunk => {
+                    wire_hasher.update(&bytes);
+                    wire_replayed += bytes.len() as u64;
+                }
+                PhysicalMemberRole::CommitMarker => {
+                    saw_marker = true;
+                }
+                PhysicalMemberRole::SidecarPlain => {
+                    assert_eq!(bytes.as_ref(), stage.metadata.as_slice());
+                    saw_sidecar = true;
+                }
+                other => bail!("unexpected member role: {other:?}"),
+            }
+        }
+        replay.finish()?;
+        assert!(saw_marker && saw_sidecar);
+        assert_eq!(wire_replayed, stage.primary_bytes);
+        assert_eq!(wire_hasher.finalize().to_hex().as_str(), stage.primary_b3);
+
+        // Stage census: ONLY 1 source file and 1 sealed LEAF exist; 0 downstream part files!
+        assert_eq!(fs::read_dir(&src_dir)?.count(), 1);
+        assert_eq!(fs::read_dir(&leaf_dir)?.count(), 1);
+        assert_eq!(fs::read_dir(&base)?.count(), 2);
+        eprintln!(
+            "zstd remote split no-spool logical={logical_bytes} wire={} parts={primary_parts} b3={source_b3} extra_part_files=0",
+            stage.primary_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_split_v4_from_zstd_stage_streams_bounded_members_without_part_files() -> Result<()> {
+        run_remote_split_v4_from_zstd_stage_fixture(24, 4)
+    }
+
+    #[test]
+    #[ignore = "explicit owned 512 MiB remote Split V4 Zstd no-spool profile"]
+    fn remote_split_v4_from_zstd_stage_512_mib_no_downstream_part_spool() -> Result<()> {
+        run_remote_split_v4_from_zstd_stage_fixture(512, 16)
     }
 }
