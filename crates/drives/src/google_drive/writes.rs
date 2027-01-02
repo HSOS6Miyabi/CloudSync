@@ -101,9 +101,10 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) struct NativeSent {
-    sha256: protocol_digest::Sha256,
-    md5: protocol_digest::Md5,
+pub(super) enum NativeSent {
+    Both{sha256:protocol_digest::Sha256,md5:protocol_digest::Md5},
+    Sha256(protocol_digest::Sha256),
+    Md5(protocol_digest::Md5),
 }
 
 #[derive(Default)]
@@ -114,15 +115,42 @@ pub(super) struct StableReceipt {
     deferred: Option<cloudsync_base::upload_source::UploadSourceError>,
 }
 impl NativeSent {
+    // Existing unknown upload receipt contract. Separate from known downloads.
     #[inline]
-    pub(super) fn new() -> Self { Self { sha256: protocol_digest::Sha256::new(), md5: protocol_digest::Md5::new() } }
+    pub(super) fn new() -> Self { Self::Both{sha256:protocol_digest::Sha256::new(),md5:protocol_digest::Md5::new()} }
+    /// The actual version metadata precedes any body read; select one
+    /// strongest published checksum, never fallback after selection.
     #[inline]
-    pub(super) fn update(&mut self, data: &[u8]) { self.sha256.update(data); self.md5.update(data); }
+    pub(super) fn for_item(item:&Item)->Result<Self>{
+        if item.sha256_checksum.is_some(){Ok(Self::Sha256(protocol_digest::Sha256::new()))}
+        else if item.md5_checksum.is_some(){Ok(Self::Md5(protocol_digest::Md5::new()))}
+        else{anyhow::bail!("Google Drive selected file has no native checksum")}
+    }
     #[inline]
-    pub(super) fn verify(self, item: &Item) -> Result<()> {
-        ensure!(item.sha256_checksum.is_some() || item.md5_checksum.is_some(), "Google Drive upload returned no content checksum");
-        if let Some(expected) = &item.sha256_checksum { ensure!(hex::encode(self.sha256.finalize()).eq_ignore_ascii_case(expected), "Google Drive wire SHA256 mismatch"); }
-        if let Some(expected) = &item.md5_checksum { ensure!(hex::encode(self.md5.finalize()).eq_ignore_ascii_case(expected), "Google Drive wire MD5 mismatch"); }
+    pub(super) fn update(&mut self,data:&[u8]){
+        match self{
+            Self::Both{sha256,md5}=>{sha256.update(data);md5.update(data);}
+            Self::Sha256(h)=>h.update(data),
+            Self::Md5(h)=>h.update(data),
+        }
+    }
+    #[inline]
+    pub(super) fn verify(self,item:&Item)->Result<()>{
+        match self{
+            Self::Both{sha256,md5}=>{
+                ensure!(item.sha256_checksum.is_some()||item.md5_checksum.is_some(),"Google Drive upload returned no content checksum");
+                if let Some(expected)=&item.sha256_checksum{ensure!(hex::encode(sha256.finalize()).eq_ignore_ascii_case(expected),"Google Drive wire SHA256 mismatch");}
+                if let Some(expected)=&item.md5_checksum{ensure!(hex::encode(md5.finalize()).eq_ignore_ascii_case(expected),"Google Drive wire MD5 mismatch");}
+            }
+            Self::Sha256(h)=>{
+                let expected=item.sha256_checksum.as_deref().context("Google Drive selected SHA256 missing")?;
+                ensure!(hex::encode(h.finalize()).eq_ignore_ascii_case(expected),"Google Drive wire SHA256 mismatch");
+            }
+            Self::Md5(h)=>{
+                let expected=item.md5_checksum.as_deref().context("Google Drive selected MD5 missing")?;
+                ensure!(hex::encode(h.finalize()).eq_ignore_ascii_case(expected),"Google Drive wire MD5 mismatch");
+            }
+        }
         Ok(())
     }
 }

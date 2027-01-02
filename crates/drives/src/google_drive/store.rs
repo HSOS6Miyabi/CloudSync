@@ -4,7 +4,7 @@
 use super::{
     format_system_time_rfc3339,
     http::{Client, RetryPolicy},
-    media::{transfer,transfer_partial},
+    media::{transfer_selected,transfer_partial},
     Item, Scope,
 };
 use cloudsync_base::{model::valid_path, ordinary_file::Identity, storage_config::Stat,transfer::{raw_content_range_matches,raw_identity_encoding}};
@@ -258,9 +258,7 @@ impl Drive {
         let digest = if partial {
             transfer_partial(response,out,len)?
         } else {
-            let hashes=transfer(response,out,len)?;
-            ensure!(hashes.matches(&item),"Google Drive media checksum mismatch");
-            hashes.entry.hash
+            transfer_selected(response,out,len,&item)?
         };
         self.verify_path(path, &item)?;
         Ok(Identity {

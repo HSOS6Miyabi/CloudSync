@@ -85,6 +85,20 @@ pub(super) fn transfer_partial(src:impl Read,mut dst:impl Write,size:u64)->Resul
     })?;
     Ok(hash.finalize().to_hex().to_string())
 }
+/// Full range of an already selected exact object; a single strongest
+/// published native checksum and the required BLAKE3 in one body pass.
+pub(super) fn transfer_selected(src:impl Read,mut dst:impl Write,size:u64,item:&Item)->Result<String>{
+    let mut hash=blake3::Hasher::new();
+    let mut native=super::writes::NativeSent::for_item(item)?;
+    transfer_chunks(src,size,|bytes|{
+        dst.write_all(bytes)?;
+        hash.update(bytes);
+        native.update(bytes);
+        Ok(())
+    })?;
+    native.verify(item)?;
+    Ok(hash.finalize().to_hex().to_string())
+}
 fn transfer_chunks(src:impl Read,size:u64,consume:impl FnMut(&[u8])->Result<()>)->Result<()>{
     use cloudsync_base::transfer::{exact_body_chunks,ExactBodyMessages};
     exact_body_chunks::<false,true>(src,size,ExactBodyMessages{
@@ -375,7 +389,7 @@ pub(super) fn download_into<W:Write>(
     // The Drive-native wire checksum adapter is also used by uploads.
     // Logical BLAKE3 is measured exactly once on the decoded output, so an
     // ordinary untransformed file does not incur a second BLAKE3 pass.
-    let mut wire=super::writes::NativeSent::new();
+    let mut wire=super::writes::NativeSent::for_item(item)?;
     let mut consume=|bytes:&[u8]|->Result<()>{
         progress.writer(&mut decoder).write_all(bytes)?;
         wire.update(bytes);Ok(())
@@ -397,7 +411,7 @@ pub(super) fn download_into<W:Write>(
         client.get(&item.id)?.same(item),
         "Google Drive file changed during download"
     );
-    // Only after the real stored size, every supplied provider checksum
+    // Only after the real stored size, the selected strongest checksum
     // and exact remote version match may shared decode report its result.
     let detected=decoder.finish()?;
     let entry=logical.entry();
@@ -472,6 +486,30 @@ mod tests {
         assert_eq!(output,bytes);
         assert!(transfer_partial(&bytes[..],io::sink(),bytes.len() as u64-1).is_err());
         assert!(transfer_partial(&bytes[..],io::sink(),bytes.len() as u64+1).is_err());
+    }
+    #[test]
+    fn selected_full_native_checksum_is_strict_and_never_falls_back(){
+        use super::super::writes::NativeSent;
+        let mut item:Item=serde_json::from_value(serde_json::json!({
+            "id":"file","name":"file","mimeType":"application/octet-stream","version":"1",
+            "trashed":false,"size":"3","sha256Checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "md5Checksum":"900150983cd24fb0d6963f7d28e17f72"
+        })).unwrap();
+        let mut selected=NativeSent::for_item(&item).unwrap();
+        assert!(matches!(&selected,NativeSent::Sha256(_)));
+        selected.update(b"abc");
+        let mut missing=item.clone();missing.sha256_checksum=None;
+        assert!(selected.verify(&missing).is_err());
+        assert_eq!(transfer_selected(&b"abc"[..],io::sink(),3,&item).unwrap(),blake3::hash(b"abc").to_hex().to_string());
+        item.sha256_checksum=Some("0".repeat(64));
+        assert!(transfer_selected(&b"abc"[..],io::sink(),3,&item).is_err(),"valid MD5 must not rescue a wrong SHA256");
+        item.sha256_checksum=None;
+        assert!(matches!(NativeSent::for_item(&item).unwrap(),NativeSent::Md5(_)));
+        assert!(transfer_selected(&b"abc"[..],io::sink(),3,&item).is_ok());
+        item.md5_checksum=None;
+        let mut destination=Vec::new();
+        assert!(transfer_selected(&b"abc"[..],&mut destination,3,&item).is_err());
+        assert!(destination.is_empty());
     }
     #[test]
     fn verifies_exact_length_and_every_supplied_checksum() {
