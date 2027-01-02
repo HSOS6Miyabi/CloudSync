@@ -2012,7 +2012,10 @@ impl Direct{
     #[cfg(windows)]
     fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
+        let mut refresh=false;
         queue.service_policy(|command|{
+            let may_change=command.edit.may_change_durable_management_state();
+            let result=(||{
             if self.s3_processor_route.is_some(){
                 return self.observe_packed_reference_owner(&command).unwrap_or(PolicyResult::HeldBeforeAttempt)
             }
@@ -2098,7 +2101,14 @@ impl Direct{
                 _=>return PolicyResult::HeldBeforeAttempt
             }
             observed
-        })
+            })();
+            // A definite no-attempt result does not invalidate anything.
+            // Unknown after an admitted mutating command still refreshes so
+            // durable uncertainty cannot fall through to an ordinary pass.
+            refresh|=may_change&&!matches!(&result,PolicyResult::HeldBeforeAttempt);
+            result
+        });
+        refresh
     }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");

@@ -253,6 +253,27 @@ pub(crate) enum PolicyEditWire{
  ManagementPolicy{request:ManagementPolicyEditWire},
  InitializeOwnerPolicy,
 }
+impl PolicyEditWire{
+ /// Cache refresh is a writer-admission path, not a side effect of read
+ /// requests. Match every operation explicitly so a new wire variant must
+ /// make its read/mutation contract clear at compile time.
+ pub(crate) fn may_change_durable_management_state(&self)->bool{
+  match self{
+   Self::InitializeOwnerPolicy=>true,
+   Self::History{request}=>match request{
+    HistoryEditWire::Observe|HistoryEditWire::ListVersions{..}|HistoryEditWire::PreviewVersion{..}|HistoryEditWire::PreviewPurge=>false,
+    HistoryEditWire::Purge{..}=>true,
+   },
+   Self::Recycle{request}=>match request{
+    RecycleEditWire::Observe|RecycleEditWire::List{..}|RecycleEditWire::ListMembers{..}|RecycleEditWire::PreviewGroup{..}|
+     RecycleEditWire::PreviewRestore{..}|RecycleEditWire::PreviewPermanentDelete{..}|RecycleEditWire::PreviewEmpty{..}=>false,
+    RecycleEditWire::Restore{..}|RecycleEditWire::PermanentDelete{..}|RecycleEditWire::Empty{..}=>true,
+   },
+   Self::Qualification{request}=>match request{QualificationEditWire::Preview{..}=>false,QualificationEditWire::Confirm{..}=>true},
+   Self::ManagementPolicy{request}=>match request{ManagementPolicyEditWire::Preview{..}=>false,ManagementPolicyEditWire::Confirm{..}=>true},
+  }
+ }
+}
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
 pub(crate) enum HistoryEditWire{Observe,ListVersions{logical_id:Option<String>,cursor:Option<String>,limit:u16},PreviewVersion{logical_id:String,version_token:String},PreviewPurge,Purge{preview_token:String,confirm_irreversible:bool}}
