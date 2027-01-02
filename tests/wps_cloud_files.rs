@@ -149,6 +149,9 @@ struct State {
     observation_gate: Option<Arc<ObservationGate>>,
     commit_bad_fsha: bool,
     reject_direct_headers: bool,
+    refuse_ticket_before_allocation: bool,
+    refused_ticket_requests: u64,
+    object_upload_requests: u64,
     omit_current_sha1: bool,
     inconsistent_metadata_name: Option<String>,
     protocol_errors: Vec<String>,
@@ -197,6 +200,9 @@ impl State {
             observation_gate: None,
             commit_bad_fsha: false,
             reject_direct_headers: false,
+            refuse_ticket_before_allocation: false,
+            refused_ticket_requests: 0,
+            object_upload_requests: 0,
             omit_current_sha1: false,
             inconsistent_metadata_name: None,
             protocol_errors: Vec::new(),
@@ -526,6 +532,11 @@ impl MockWps {
     }
     fn commits(&self) -> Vec<(i64, String, i64)> {
         lock(&self.state).commits.clone()
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn ticket_census(&self)->(u64,usize,u64,usize,usize,u64){
+        let st=lock(&self.state);
+        (st.next_token,st.pending.len(),st.object_upload_requests,st.commits.len(),st.nodes.len(),st.refused_ticket_requests)
     }
     fn set_force_200(&self, value: bool) {
         lock(&self.state).force_200 = value;
@@ -902,6 +913,7 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
         return if st.omit_content_range { response } else { response.with_header("Content-Range", format!("bytes {start}-{end}/{total}")) };
     }
     if let Some(token) = path.strip_prefix("/upload/") {
+        st.object_upload_requests+=1;
         #[cfg(feature = "owned-wps-loopback-fixture")]
         if req.method != "PUT" || req.header("cookie").is_some() {
             st.protocol_errors.push("expected cookie-free object PUT".into());
@@ -1079,6 +1091,13 @@ fn handle_create_update(st: &mut State, req: &HttpRequest) -> Result<HttpRespons
             None
         }
     };
+    // Owned mock only: an ordinary service failure before even reserving
+    // a ticket. No allocation, object PUT, file publication or uncertain
+    // response can be attributed to this request.
+    if st.refuse_ticket_before_allocation {
+        st.refused_ticket_requests+=1;
+        return Ok(HttpResponse::json(503,json!({"result":"temporarily unavailable"})));
+    }
     st.next_token += 1;
     let token = format!("tok{}", st.next_token);
     let etag = format!("etag-{token}");
@@ -1697,6 +1716,54 @@ fn downloads_require_complete_200_and_verified_size_sha1() {
 }
 
 #[test]
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn ordinary_upload_ticket_severity_faults_are_distinct_and_never_send_body_before_recovery(){
+    use std::fs;
+    // Actual ordinary registered owned loopback, no CF or Explorer setup.
+    let mock=MockWps::start();let temp=tempfile::tempdir().unwrap();
+    let family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
+    let root=temp.path().join("workspace");let state=temp.path().join("state");
+    fs::create_dir_all(root.join("Team")).unwrap();
+    let first=root.join("Team/transient-ticket.bin");let second=root.join("Team/invalid-ticket.bin");
+    let first_bytes=data(149,8192);let second_bytes=data(150,8201);
+    let mut sync=open_drive_test(&temp,&family,&mock,"copy");
+    sync.sync(true).unwrap();
+    fs::write(&first,&first_bytes).unwrap();
+    let before=mock.ticket_census();
+    lock(&mock.state).refuse_ticket_before_allocation=true;
+    let transient=sync.sync(true).expect_err("service refusal must not publish");
+    assert!(wps365_sdk::client::is_unpublished_upload_error(&transient));
+    assert!(wps365_sdk::client::upload_ticket_fault_diagnostic(&transient).is_none());
+    let fault=transient.downcast_ref::<wps365_sdk::client::UploadFault>().expect("typed pre-allocation service fault");
+    assert_eq!((fault.stage,fault.reason,fault.http),("upload-ticket","service-unavailable",503));
+    assert_eq!(mock.ticket_census(),(before.0,before.1,before.2,before.3,before.4,before.5+1));
+    assert_eq!(fs::read(&first).unwrap(),first_bytes);
+    assert!(!baseline_paths(&state).iter().any(|p|p=="Team/transient-ticket.bin"));
+    lock(&mock.state).refuse_ticket_before_allocation=false;
+    sync.sync(true).unwrap();
+    let after=mock.ticket_census();
+    assert_eq!(after.0,before.0+1);assert_eq!(after.1,before.1);assert_eq!(after.2,before.2+1);
+    assert_eq!(after.3,before.3+1);assert_eq!(after.4,before.4+1);assert_eq!(after.5,before.5+1);
+    fs::write(&second,&second_bytes).unwrap();
+    lock(&mock.state).reject_direct_headers=true;
+    let invalid=sync.sync(true).expect_err("incompatible ticket contract must not transmit body");
+    assert!(wps365_sdk::client::is_pre_upload_ticket_fault(&invalid));
+    assert!(wps365_sdk::client::upload_ticket_fault_diagnostic(&invalid).is_some());
+    assert_eq!(mock.ticket_census(),(after.0+1,after.1+1,after.2,after.3,after.4,after.5));
+    assert_eq!(fs::read(&second).unwrap(),second_bytes);
+    assert!(!baseline_paths(&state).iter().any(|p|p=="Team/invalid-ticket.bin"));
+    lock(&mock.state).reject_direct_headers=false;
+    sync.sync(true).unwrap();sync.sync(true).unwrap();
+    let final_census=mock.ticket_census();
+    assert_eq!(final_census,(after.0+2,after.1+1,after.2+1,after.3+1,after.4+1,after.5));
+    assert_eq!(fs::read(&first).unwrap(),first_bytes);assert_eq!(fs::read(&second).unwrap(),second_bytes);
+    assert_eq!(mock.content(mock.commits()[before.3].0),first_bytes);assert_eq!(mock.content(mock.commits()[after.3].0),second_bytes);
+    assert!(baseline_paths(&state).iter().any(|p|p=="Team/transient-ticket.bin"));
+    assert!(baseline_paths(&state).iter().any(|p|p=="Team/invalid-ticket.bin"));
+    assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+}
+
+#[test]
 #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
 fn upload_commit_metadata_is_verified_before_baseline() {
     let mock = MockWps::start();
@@ -1997,7 +2064,9 @@ mod windows_cloud {
             assert_ne!(id, other);
             mock.fixture_update(id, &data(62, 1_200));
             lock(&mock.state).forget_older = forget;
-            for _ in 0..2 { sync.sync(true).unwrap(); }
+            for pass in 0..2 {
+                sync.sync(true).unwrap_or_else(|error| panic!("forget={forget} refresh_pass={pass}: {error:#}"));
+            }
             assert!(placeholder_clean(&mine, "Team/mine.txt"), "forget={forget}");
             assert_eq!(fs::read(&mine).unwrap(), data(62, 1_200), "forget={forget}");
             let rows = serde_json::to_value(cloudsync::wps::sync::replaced_versions(&state).unwrap()).unwrap();
@@ -4164,7 +4233,6 @@ mod windows_cloud {
         let file=root.join("Team").join("photo.jpg");
         let team=root.join("Team");
         let bytes=data(103,123456);
-        fs::write(&file,&bytes)?;
         // Collect failures now, report them only after normal detach. Shell
         // badges are a separate contract from the volatile transfer flags.
         let desktop=std::env::current_exe()?.with_file_name("CloudSyncDesktop.exe");
@@ -4199,21 +4267,44 @@ mod windows_cloud {
             // queued/transfer/error/warning bits clear and provider_state=2.
             Ok((flags.map(|v|v&(0x27|0x10|0x80)),progress,shell.provider_state))
         };
+        // An incompatible signed contract is a permanent error, not
+        // service pressure. Use a separate new file, preserve the genuine
+        // pre-PUT rejection assertion, then independently verify recovery.
+        let invalid_file=team.join("invalid-ticket.jpg");
+        let invalid_bytes=data(151,8193);fs::write(&invalid_file,&invalid_bytes)?;
+        let invalid_before=mock.ticket_census();
         lock(&mock.state).reject_direct_headers=true;
+        let invalid_ticket=sync.sync(true);
+        let invalid_census=mock.ticket_census();
+        let invalid_status=status(&invalid_file,"invalid ticket permanent",Some(("同步错误",232)));
+        let team_invalid=cloudsync::cloud::shell_read_item_properties(&team)?;
+        lock(&mock.state).reject_direct_headers=false;
+        pass(&mut sync)?;
+        let invalid_recovered=status(&invalid_file,"invalid ticket recovered",None);
+        let team_invalid_recovered=cloudsync::cloud::shell_read_item_properties(&team)?;
+        let invalid_recovery_census=mock.ticket_census();
+        let invalid_clean=placeholder_clean(&invalid_file,"Team/invalid-ticket.jpg");
+        // Now use a genuine ordinary service refusal before allocation to
+        // independently require yellow temporary-warning feedback.
+        fs::write(&file,&bytes)?;
+        let transient_before=mock.ticket_census();
+        lock(&mock.state).refuse_ticket_before_allocation=true;
         let retry=sync.sync(true);
+        let transient_refused=mock.ticket_census();
         let retry_status=status(&file,"retry",Some(("同步暂时中断",234)));
         let team_retry=cloudsync::cloud::shell_read_item_properties(&team)?;
         checkpoint("retry");
-        lock(&mock.state).reject_direct_headers=false;
+        lock(&mock.state).refuse_ticket_before_allocation=false;
         let before=mock.commits().len();
         // Require private readback while the root is a CFAPI reparse point.
+        let readbacks_before_retry=mock.blob_body_downloads();
         lock(&mock.state).omit_current_sha1=true;
         pass(&mut sync)?;
         lock(&mock.state).omit_current_sha1=false;
         let recovered_status=status(&file,"recovered retry",None);
         let team_recovered=cloudsync::cloud::shell_read_item_properties(&team)?;
         checkpoint("recovered");
-        let retry_readbacks=mock.blob_body_downloads();
+        let retry_readbacks=mock.blob_body_downloads()-readbacks_before_retry;
         // Exercise the same publish + refresh sequence as terminal_feedback.
         cloudsync::cloud::shell_sync_status(&file,cloudsync::cloud::ShellSyncState::Conflict);
         cloudsync::cloud::notify_sync_result(&file);
@@ -4307,10 +4398,27 @@ mod windows_cloud {
         assert_eq!(initial_ids,ids()?);
         assert!(!cloudsync::cloud::owned_root(&root)? && !cloudsync::cloud::explorer_registered(&root)?);
         cloudsync::cloud::ensure_plain_tree(temp.path())?;
-        let retry=retry.expect_err("a rejected ticket must not result in a PUT");
+        let invalid=invalid_ticket.expect_err("incompatible signed ticket must not result in a PUT");
+        assert!(wps365_sdk::client::is_pre_upload_ticket_fault(&invalid),"{invalid:#}");
+        assert!(wps365_sdk::client::upload_ticket_fault_diagnostic(&invalid).is_some());
+        assert_eq!(invalid_census,(invalid_before.0+1,invalid_before.1+1,invalid_before.2,invalid_before.3,invalid_before.4,invalid_before.5));
+        assert_eq!(invalid_recovery_census,(invalid_before.0+2,invalid_before.1+1,invalid_before.2+1,invalid_before.3+1,invalid_before.4+1,invalid_before.5));
+        let invalid_status=invalid_status?;
+        assert_eq!(invalid_status.1,None,"{invalid_status:?}");
+        assert!(matches!(invalid_status.2,Some(4|7)),"{invalid_status:?}");
+        assert_eq!(invalid_status.0.unwrap_or_default()&0x90,0x10,"{invalid_status:?}");
+        assert_eq!(team_invalid.provider_state,Some(7),"a malformed ticket is a blocking error: {team_invalid:?}");
+        assert_eq!(invalid_recovered?,(Some(0),None,Some(2)));
+        assert_eq!(team_invalid_recovered.provider_state,Some(2),"verified recovery must clear the separate ticket error");
+        assert!(invalid_clean);assert_eq!(fs::read(&invalid_file)?,invalid_bytes);
+        let retry=retry.expect_err("pre-allocation service refusal must not result in a PUT");
+        assert!(wps365_sdk::client::is_unpublished_upload_error(&retry),"{retry:#}");
+        assert!(wps365_sdk::client::upload_ticket_fault_diagnostic(&retry).is_none());
+        let fault=retry.downcast_ref::<wps365_sdk::client::UploadFault>().expect("typed pre-allocation service fault");
+        assert_eq!((fault.stage,fault.reason,fault.http),("upload-ticket","service-unavailable",503));
+        assert_eq!(transient_refused,(transient_before.0,transient_before.1,transient_before.2,transient_before.3,transient_before.4,transient_before.5+1));
         let held=held.expect_err("an invalid receipt must stay unconfirmed");
         let restart=restart.expect_err("restart cannot validate a contradictory receipt");
-        assert!(wps365_sdk::client::is_pre_upload_ticket_fault(&retry),"{retry:#}");
         // A new ordinary file may still project PENDING_UPLOAD (4) until
         // conversion. In that case status() requires an exact supplemental
         // badge. Placeholders must show the primary error (7) or warning (8).
@@ -4329,7 +4437,7 @@ mod windows_cloud {
             assert_eq!(serde_json::from_slice::<Value>(&output.stdout)?, json!({"status":"ok"}));
         }
         assert_eq!(conflict_resolved?,(Some(0),None,Some(2)));
-        assert_eq!((before,first_commits,last_commits),(0,1,2));
+        assert_eq!((before,first_commits,last_commits),(1,2,3));
         assert!(format!("{held:#}").contains("reconciliation-required"),"{held:#}");
         assert!(format!("{restart:#}").contains("reconciliation-required"),"{restart:#}");
         // Windows may add low status bits during a live item update; require
@@ -4366,7 +4474,7 @@ mod windows_cloud {
             assert_eq!(issue.2,Some(expected_state),"legacy {index}: {issue:?}");
             assert_eq!(issue.0.unwrap_or_default()&0x10,0x10,"legacy {index}: {issue:?}");
             assert_eq!(recovered?,(Some(0),None,Some(2)));
-            assert_eq!(commits,3+index);
+            assert_eq!(commits,4+index);
             assert_eq!(readbacks,1);
             assert_eq!(local?.as_slice(),if index==0{old_bytes.as_slice()}else{old_edit.as_slice()});
         }

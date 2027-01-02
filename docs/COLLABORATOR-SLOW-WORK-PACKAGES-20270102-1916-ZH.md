@@ -161,3 +161,23 @@ OUT-21 可复用现有独立受控 S3 fault fixture tests/w29_s3_conditional.rs:
 Seat A 已实测 5/5 multipart authority、Serve 12/12、512 MiB 与官方 rclone S3 等已记录范围不重复。当前 `crates/serve/src/serve/stream.rs:1776–1819` mock 的 HTTP503/InvalidXml200 在移除 upload、创建/发布 destination object 之前直接返回；:2136–2159 只验证 Unknown、未 Abort、upload ID 受启动 sweep 保护，且解除 fault 同 target 仍 HOLD。该回执不是服务端已成功提交但客户端未收到响应的真实资格。
 
 **新增实测 DoD（当前尚无独立达到此条件的真实已声明回执，OUT-21 PARTIAL）：** 在严格 owned 隔离 S3 fixture，服务器实际先完成条件 Complete、发布精确目标版本并真实丢失客户端响应（不可用仅在提交之前返回的503或bad XML代替）；记录服务器实际版本/目标身份/owner与源流摘要和请求序列。客户端必须保留 durable Unknown，重启应用，复开同一 state.db 及同一个注册 owner/recipe/target/operation；实际确认零第二次 Complete、零 Abort、零覆盖目标或重建同一事务。只有独立的、与该次 operation/owner绑定的精确提交版本/identity证据（而非仅MD5、长度、ETag或相同B3字节）才能本地结算；同名同字节异对象、foreign/unknown identity、缺失或不一致证据一概HOLD，不自动结算/覆盖/重试或清理。实际证明正向exact版本恢复和独立同字节异对象拒绝负例，同时保既有条件冲突和未知语义。保存服务器真实已经提交的持久证据、重启前后数据库receipt与完整 wire census，实际两分支自然退出及被保全的旧目标/版本。不得用已验的512MiB/rclone写入、别的Direct catalog lost-response或单次mock Unknown替代此新增验收。
+
+
+## 新增独立 RESTORE-P0 工作包：Native Server 历史恢复覆盖当前文件的无副本事务
+
+**当前状态：静态确认存在独立整文件重复复制，尚无该具体旧/新路径的合成512实证。** 这是原 A–H/H 的跨驱动无复制任务发现的新增子范围，关联 OUT-12/20/24（及历史/回收站相关的 OUT-15），不改变权威账本25项分母。建议另一同行直接在最新主线独立实施/分阶段实际验收并更新对应权威账本；不等 Dot 二次验收，也不重造已完成的 ordinary replacement 子包。预计 ASTRA/Neon 60–120分钟＋真实平台合成资格；单一合作者若超过20分钟可按下列 API/恢复/验收阶段拆分，不引入领取锁。每一个可编译的小进展正常 main `[skip ci]`，保护同行修改和运行中的 CI。
+
+**区分必要写入与实际冗余（源审计基线 76e6ea9a，行号随主线迁移）：**
+
+- `crates/server/src/server.rs::restore` 约1810–1817 使用已验证的历史源 handle，经 `copy_restore_stage_file` 生成一个 owned 恢复成品，再通过 Index `prepare_and_apply_restore`/ `finish_restore`，发布阶段 hardlink 到可见目标，stage/可见目标同一 inode。原历史版本必须保留，故从历史源读到唯一最终恢复成品是必要物理写入，不是要求删除历史源，也不是必须全部“无写入”。临时名称不得导致第二个独立完整恢复 inode。
+- 真正冗余是**被本次 Restore 覆盖的当前旧文件**：`crates/base/src/model.rs::apply_fresh_server_restore` → `apply_inner(a,true)`，约1867 `independent_history_copy_inner` 创建与旧文件不同的完整历史 inode，而约1877将原旧 inode 移到 rollback/backup；这形成两份相同旧内容的独立完整文件。旧 pending 恢复路径亦须逐条审计避免再生成同样历史副本。静态确认调用链，不声称当前真实卷已观察到这份复制。历史源的独立验证和唯一目的成品的必要完整写入仍应保留，不能把 sink digest 读取算成磁盘副本。
+- CI 53310379318 Windows storage 4/15 与 gated restore 0/1 的旧真实红均卡在第一次 /v1/commit 的 actual native generation USN unavailable（见[CI补包](CI-RED-FOLLOWUP-WORK-PACKAGES-20270102-ZH.md)），尚未到各自恢复/配额断言。不得以该结果宣称 Restore 业务实际失败或已证明磁盘重复；不要启用/改变真实卷 journal，也不能伪造 generation 来通过门禁。
+
+**实施及接口交付：**
+
+1. 复用共享 Native replacement 的 old-as-archive 和唯一 owned final inode，不能单设每种 backend 的复制策略。安全目标：原历史源 H 身份/字节/B3/权限不变；当前旧 O 直接成为同一 native ID 的新历史归档（rollback 与 history 对该旧 payload 不可同时有不同完整 inode）；恢复成品 N 从 private stage 到可见名保持同一 ID，仅一次必要完整写。至少在 512 MiB H/O/N真实census中证明任何一刻无第四个同旧内容的完整 payload、无第二个恢复 stage、没有额外 source snapshot；源不可被修改或删去。源或目标外部可读/争用需遵循原有 share-all/nonexclusive 策略，无法证明精确 native/conditional 资格则 HOLD。
+2. 横跨 `crates/engine/src/index.rs::prepare_and_apply_restore`/ `finish_restore` 的 typed Restore pending/receipt 与 recovery，审查 server Restore API（真实 version id、目标path、operation id、epoch、basis、history组、quota/owner）、`model.rs` 的 restore/native replacement、以及 server storage 的 history projection/GC。使用同一持久事务与现有共享 receipt，不创建临时无权威副本；同卷原旧 inode 归档并实现可靠回滚的命名/阶段切换，归档、rollback 和 index 投影由 exact identity 与已知阶段决定，旧 pending/unknown 不盲迁移、清理、重发 Restore 或覆盖竞争者。
+3. 保保留数量、空间配额（live/stage/history）及回收站/版本组真实语义。历史记录、原版本来源、实际引用、恢复成品、未知事务须按各自 authority 管理，GC 仅清理确知无引用且有资格的 exact owned 对象/名称，不因为要消除复制删原历史。仅做独立一次目的内容写入/必要独立 final verification；审计完整源/旧对象的重复摘要，若同一可信 held-source/receipt 已有整流 B3 则复用；正确性所需独立最终读回不删，不把用户源全量写作前处理。
+4. 先在 Windows owned NTFS/isolated root 实现可信共享迁移，验证可真实获得 native generation USN；不可用的卷保持明确 HOLD，不能替换成伪测试值。Unix/macOS 需要各自原生 no-clobber/identity/CAS、真实文件系统和运行资格，能力不足不落回全量 copy；不更改普通 Windows 热路径或外部协议。
+
+**独立真实验收 DoD（不以64MiB假代512）：** 真实历史源H与被覆盖当前O各512 MiB高熵或显著不同已知B3，恢复N为相应唯一成品；实际记录每个阶段 native file ID/volume/ACL/length/B3/路径与完整 payload census、历史投影、quota及源/目标权限。单次成功、旧 pending恢复、断电/进程重启/阶段失败、返回丢失已知正收据、条件冲突/foreign同字节不同对象/unknown HOLD、quota不足回退、GC引用保留均需独立证据。真实正收据必须重复恢复请求时零第二次发布；未知不盲重发、不清理外方。真实历史源不变、归档O原ID同一、最终N与唯一stage同ID、必要独立最终读回/旧 ACL 和健康兄弟保全。另保至少两个相同的非恢复普通替换基线回归，不反复重跑已验子项。只在授权自有本地 fixture/回环、有资格真实测试主机执行，不碰真实用户存储或未知历史。同行可按实际成功阶段独立标注 PARTIAL/子范围DONE，缺真实USN/Unix/故障恢复的继续HOLD，并在原账本对应行写精确实际commit、selector、自然结果/耗时、完整census/回执hash。
