@@ -446,8 +446,9 @@ enum BlockCheck { Ordinary, ReadBack, Replan }
 impl WpsSync {
     // A version can first require full readback and only expose its SHA-1
     // on a later listing. Do not mistake this for a simultaneous remote edit.
-    // Only the exact confirmed revision and its original archive may fill the
-    // missing checksum. A changed ID, version, metadata or digest still goes
+    // Only the exact confirmed revision and its original stored receipt (or
+    // explicitly archived historical bytes) may fill the missing checksum.
+    // A changed ID, version, metadata or digest still goes
     // through normal conflict handling.
     #[cfg(windows)]
     pub(super) fn uploaded_checksum_arrived(
@@ -458,7 +459,7 @@ impl WpsSync {
     ) -> Result<bool> {
         if !base.fsha.is_empty()
             || node.fsha.len() != 40
-            || self.client.transform_active()
+            || self.client.resolve_transform_for_path(path)?.active()
             || base.kind != "file"
             || node.kind != "file"
             || base.remote_name != node.remote_name
@@ -500,6 +501,14 @@ impl WpsSync {
         if metadata_only_upload_revision(&self.db,&revision.id)?{
             let raw:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{}",revision.id)],|r|r.get(0))?;
             let receipt:serde_json::Value=serde_json::from_str(&raw)?;
+            if receipt.get("schema").is_some(){
+                let source:transfer_intent::Source=serde_json::from_value(receipt)?;
+                let journal=transfer_intent::Journal::open(&self.w,&self.db,false)?.context("late WPS checksum durable authority absent")?;
+                let actual=journal.load(&revision.id)?;
+                return Self::qualify_late_checksum_wire(&self.db,path,revision,base,node,&source,&actual);
+            }
+            // Exact historical raw provider comparison, no old digest
+            // computation, no automatic migration of the prior record.
             return Ok(receipt["metadata_only"]==true&&receipt["revision"]["id"]==revision.id&&receipt["revision"]["hash"]==revision.hash&&receipt["revision"]["size"]==revision.size&&receipt["sha1"].as_str().is_some_and(|sha|sha.eq_ignore_ascii_case(&node.fsha)));
         }
         let archive = self.upload_archive_path(revision)?;
@@ -510,6 +519,45 @@ impl WpsSync {
             "WPS pending archive or listing differs"
         );
         Ok(node.fsha.eq_ignore_ascii_case(&digest.sha1))
+    }
+
+    // Native v2 has no logical SHA1. A late provider checksum is derived
+    // from the exact durable original stored response, not new file reads.
+    #[cfg(windows)]
+    fn qualify_late_checksum_wire(
+        index: &Connection, path: &str, revision: &UploadRevision,
+        base: &Baseline, node: &RemoteNode, source: &transfer_intent::Source,
+        actual: &cloudsync_workspace_state::transfer_intent::TransferIntent<transfer_intent::Source,serde_json::Value,serde_json::Value>,
+    ) -> Result<bool> {
+        use cloudsync_workspace_state::transfer_intent::TransferPhase;
+        ensure!(source.legacy_sha1()?.is_none() && source.revision==*revision && source.path==path
+            && source.group_id==node.group_id && source.parent_id==node.parent_id && source.remote_name==node.remote_name
+            && node.path==path && node.kind=="file" && !node.is_root,
+            "late WPS checksum source differs; retain");
+        ensure!(actual.source==*source && actual.target==source.path && actual.slot==source.slot()?
+            && actual.object==source.object()? && matches!(actual.phase,TransferPhase::Verified|TransferPhase::Projected),
+            "late WPS checksum lacks exact verified receipt; retain");
+        let verification=actual.verified.as_ref().context("late WPS checksum verification missing")?;
+        let baseline:Baseline=serde_json::from_value(verification.get("baseline")
+            .context("late WPS checksum verified baseline missing")?.clone())?;
+        ensure!(baseline.upload_revision.as_ref()==Some(revision) && baseline.kind=="file"
+            && baseline.hash==revision.hash && baseline.size==revision.size
+            && base.hash==baseline.hash && base.size==baseline.size
+            && baseline.group_id==node.group_id && baseline.parent_id==node.parent_id
+            && baseline.remote_name==node.remote_name && baseline.remote_id==node.id && baseline.fver==node.fver
+            && baseline.remote_size==node.size && baseline.remote_mtime==node.mtime,
+            "late WPS checksum verified baseline differs");
+        let (hint,wire)=Self::shared_positive_projection(source,actual.outcome.as_ref().context("late WPS stored response missing")?)?;
+        let derived:String=index.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_wire_v2_{}",revision.id)],|r|r.get(0))?;
+        ensure!(serde_json::from_str::<serde_json::Value>(&derived)?==wire && hint.file_id==node.id && hint.version==node.fver
+            && matches!(verification["kind"].as_str(),Some("exact-remote-and-local-confirmed"|"historical-exact-original-confirmed"))
+            && verification["file_id"]==node.id && verification["version"]==node.fver && verification["group"]==node.group_id
+            && verification["parent"]==node.parent_id && verification["name"]==node.remote_name
+            && verification["size"]==wire["size"] && verification["stored_sha1"]==wire["sha1"]
+            && baseline.stored_codec.as_deref()==wire["codec"].as_str(),
+            "late WPS checksum derived wire receipt differs");
+        Ok(wire["codec"]=="plain" && wire["size"]==node.size
+            && wire["sha1"].as_str().is_some_and(|sha|sha.eq_ignore_ascii_case(&node.fsha)))
     }
 
     // A server may coalesce an identical update and return the old version.
@@ -1080,9 +1128,9 @@ impl WpsSync {
             if let Ok(archive_path) = self.upload_archive_path(revision) {
                 if archive_path.is_file() {
                     let file = crate::managed_local_security::private_archive_io(&archive_path)?;
-                    let archive = recovery_exclusive(&file, revision.size)?;
+                    let archive = recovery_logical_exclusive(&file,revision.size)?;
                     ensure!(
-                        revision.hash == archive.blake3 && revision.size == archive.size,
+                        (revision.size,revision.hash.clone())==archive,
                         "WPS pending archive differs"
                     );
                 }
@@ -1800,4 +1848,66 @@ impl WpsSync {
         self.baseline.insert(path.to_owned(), base);
         Ok(())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn late_native_wps_checksum_requires_actual_sqlite_verified_wire_receipt() -> Result<()> {
+    use cloudsync_workspace_state::transfer_intent::{TransferIntentJournal,TransportObservation};
+    use serde_json::{json,Value};
+    let revision=UploadRevision{id:"a".repeat(32),hash:"b".repeat(64),size:12};
+    let sha="d".repeat(40);
+    let path="Root/a";
+    let file=WpsFile{id:71,fver:2,groupid:7,parentid:8,fname:"a".into(),fsize:12,ftype:"file".into(),mtime:9,..WpsFile::default()};
+    let source=transfer_intent::Source::new(&revision,path,"physical",7,8,"a",0,0,Some("c".repeat(64)),false,9,None)?;
+    assert!(serde_json::to_value(&source)?.get("sha1").is_none());
+    let entry=Entry{kind:"file".into(),hash:revision.hash.clone(),size:revision.size,modified:9,file_key:"physical".into(),..Entry::default()};
+    let mut baseline=Baseline::from_parts(&entry,&file,8);
+    baseline.upload_revision=Some(revision.clone());
+    baseline.stored_codec=Some("plain".into());
+    let mut node=RemoteNode::from_file(path.into(),&file,8,false);
+    node.fsha=sha.clone();
+    let outcome=json!({"kind":"positive-response","file_id":71,"version":2,"group":7,"parent":8,"name":"a","hint_size":12,"hint_sha1":sha,"size":12,"stored_sha1":sha,"codec":"plain"});
+    let verification=json!({"kind":"exact-remote-and-local-confirmed","file_id":71,"version":2,"group":7,"parent":8,"name":"a","size":12,"stored_sha1":sha,"baseline":baseline});
+    // Use the same actual durable workspace-state schema/authority as the
+    // production transfer journal, with an independent rebuildable index DB.
+    let owned=tempfile::tempdir()?;
+    let state=owned.path().join("state");
+    std::fs::create_dir(&state)?;
+    let index=Connection::open(owned.path().join("index.db"))?;
+    index.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
+    let wire=WpsSync::shared_positive_projection(&source,&outcome)?.1;
+    WpsSync::project_shared_wire(&index,&revision.id,&wire)?;
+    let mut journal=TransferIntentJournal::open(cloudsync_workspace_state::open(&state)?,&"e".repeat(64))?;
+    journal.prepare(&revision.id,path,&source.slot()?,source.object()?.as_deref(),&source)?;
+    journal.arm(&revision.id,&source)?;
+    journal.record_outcome(&revision.id,&source,&outcome,TransportObservation::Positive)?;
+    let qualify=|journal:&TransferIntentJournal,node:&RemoteNode,source:&transfer_intent::Source|->Result<bool>{
+        let row=journal.load::<transfer_intent::Source,Value,Value>(&revision.id)?;
+        WpsSync::qualify_late_checksum_wire(&index,path,&revision,&baseline,node,source,&row)
+    };
+    // Derived projection + an actual Positive outcome cannot substitute for verification.
+    assert!(qualify(&journal,&node,&source).is_err());
+    journal.verified(&revision.id,&source,&outcome,&verification)?;
+    // A fresh existing-only state connection must see the actual durable
+    // Verified receipt, not an in-memory instance or the derived index row.
+    drop(journal);
+    let mut journal=TransferIntentJournal::open(cloudsync_workspace_state::open_existing(&state)?,&"e".repeat(64))?;
+    assert!(qualify(&journal,&node,&source)?);
+    journal.projected(&revision.id,&verification,&model::digest(&serde_json::to_vec(&baseline)?))?;
+    assert!(qualify(&journal,&node,&source)?);
+    let mut foreign=node.clone();
+    foreign.id+=1;
+    assert!(qualify(&journal,&foreign,&source).is_err());
+    foreign=node.clone();foreign.fver+=1;
+    assert!(qualify(&journal,&foreign,&source).is_err());
+    let mut stale=source.clone();stale.file_key="foreign".into();
+    assert!(qualify(&journal,&node,&stale).is_err());
+    // An exposed provider checksum really different from the stored one is not an arrival.
+    foreign=node.clone();foreign.fsha="f".repeat(40);
+    assert!(!qualify(&journal,&foreign,&source)?);
+    let mut forged=wire.clone();forged["sha1"]=json!(foreign.fsha);
+    index.execute("UPDATE wps_meta SET value=?1 WHERE key=?2",params![serde_json::to_string(&forged)?,format!("upload_wire_v2_{}",revision.id)])?;
+    assert!(qualify(&journal,&foreign,&source).is_err());
+    Ok(())
 }

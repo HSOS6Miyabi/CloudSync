@@ -2044,6 +2044,22 @@ fn recovery_bytes(file:&fs::File,limit:u64)->Result<RecoveryBytes>{
 fn recovery_exclusive(file:&ExclusiveStage,limit:u64)->Result<RecoveryBytes>{
  recovery_input(file,file.reader(),limit,None)
 }
+// A previously established protocol receipt does not require rehashing
+// SHA1 on every logical BLAKE3/size recheck of the same actual held stream.
+#[cfg(windows)]
+fn recovery_logical_input(file:&fs::File,source:impl std::io::Read,limit:u64)->Result<(u64,String)>{
+    let mut h=blake3::Hasher::new();
+    let size=recovery_chunks(file,source,limit,|bytes|{h.update(bytes);})?;
+    Ok((size,h.finalize().to_hex().to_string()))
+}
+#[cfg(windows)]
+fn recovery_logical_bytes(file:&fs::File,limit:u64)->Result<(u64,String)>{
+    recovery_logical_input(file,cloudsync_transfer_io::file::Reader::new(file,0)?,limit)
+}
+#[cfg(windows)]
+fn recovery_logical_exclusive(file:&ExclusiveStage,limit:u64)->Result<(u64,String)>{
+    recovery_logical_input(file,file.reader(),limit)
+}
 #[cfg(windows)]
 fn recovery_config_digest(file:&fs::File)->Result<blake3::Hash>{
  let mut hash=blake3::Hasher::new();
@@ -2367,7 +2383,8 @@ impl OrdinaryCommitReadLease{
   seed_only_verify_parent(&self.archive_parent,archive_parent,true)?;
   seed_only_held_path_matches(&self.archive_file,&self.archive_path)?;
   ensure!(local_id==self.local_id&&seed_only_source_identity(&self.archive_file)?.1==self.archive_id&&
-      recovery_bytes(&mut self.local_file,self.expected.size)?==self.expected&&recovery_exclusive(&self.archive_file,self.expected.size)?==self.expected,
+      recovery_logical_bytes(&self.local_file,self.expected.size)?==(self.expected.size,self.expected.blake3.clone())&&
+      recovery_logical_exclusive(&self.archive_file,self.expected.size)?==(self.expected.size,self.expected.blake3.clone()),
       "ordinary commit held original or archive changed; retain pending");Ok(())
  }
 }
@@ -3090,8 +3107,8 @@ impl WpsSync {
         let native_id=seed_only_source_identity(&f)?.1;
         crate::managed_local_security::private_file_locked(&f)?;
         f.writer().write_all(data)?;f.sync_all()?;
-        let readback=recovery_exclusive(&f,size)?;
-        ensure!(readback.blake3==hash&&readback.size==size&&seed_only_source_identity(&f)?.1==native_id,"legacy fixture physical archive differs");
+        let readback=recovery_logical_exclusive(&f,size)?;
+        ensure!(readback==(size,hash.clone())&&seed_only_source_identity(&f)?.1==native_id,"legacy fixture physical archive differs");
         seed_only_held_path_matches(&f,&archive)?;drop(f);
         // A former client had neither this marker nor a shared transfer intent.
         let tx=sync.db.transaction()?;
@@ -5581,7 +5598,7 @@ impl WpsSync {
                             let (file,id)=seed_only_open_original(source_path,local)?;
                             (None,parent,file,id)
                         };
-                    ensure!(recovery_bytes(&mut local_file,revision.size)?==archive&&archive_id!=local_id,
+                    ensure!(recovery_logical_bytes(&local_file,revision.size)?==(archive.size,archive.blake3.clone())&&archive_id!=local_id,
                         "ordinary commit held archive/original mismatch");
                     let mut lease=OrdinaryCommitReadLease{provider_source,local_path:source_path.to_owned(),local_parent,local_file,local_id,archive_path:archive_path.clone(),archive_parent,archive_file,archive_id,expected:archive.clone()};
                     lease.verify()?;
