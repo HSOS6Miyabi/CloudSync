@@ -192,13 +192,31 @@ pub(crate) fn archive_then_replace_held<T:HistoryTransport,L>(
 }
 /// Actual complete archived inventory: metadata-only durable rows are NOT
 /// enough; match every independently complete transport object exactly.
+#[cfg(test)]
+pub(crate) mod history_read_meter{
+ use std::cell::Cell;
+ #[derive(Clone,Copy,Debug,Default)]
+ pub(crate) struct Counts{pub database_censuses:usize,pub transport_censuses:usize,pub native_passes:usize,pub native_leaf_observations:usize}
+ thread_local!{static COUNTS:Cell<Counts>=Cell::new(Counts::default());}
+ pub(crate) fn reset(){COUNTS.with(|c|c.set(Counts::default()))}
+ pub(crate) fn read()->Counts{COUNTS.with(Cell::get)}
+ fn add(f:impl FnOnce(&mut Counts)){COUNTS.with(|c|{let mut v=c.get();f(&mut v);c.set(v)})}
+ pub(super) fn db(){add(|v|v.database_censuses+=1)}
+ pub(super) fn transport(){add(|v|v.transport_censuses+=1)}
+ pub(crate) fn native_pass(){add(|v|v.native_passes+=1)}
+ pub(crate) fn native_leaf(){add(|v|v.native_leaf_observations+=1)}
+}
 pub(crate) fn observe_history_inventory<T:HistoryTransport>(journal:&HistoryJournal,transport:&T)->Result<HistoryInventory>{
  require_transport(journal,transport)?;let proof=transport.root();
+ #[cfg(test)] history_read_meter::db();
  let(seq,records)=journal.archive_metadata_census(proof)?;
+ #[cfg(test)] history_read_meter::transport();
  let actual=transport.list_complete(journal)?;ensure!(actual.len()==records.len(),"owned archive census count differs");
  let mut by_path=std::collections::BTreeMap::new();for item in &actual{item.validate()?;ensure!(by_path.insert(item.relative.as_str(),item).is_none(),"archive duplicate exact path")}
  for record in &records{let item=by_path.remove(record.archive_relative.as_str()).context("recorded archive missing")?;exact(item,&record.archive_relative,&record.object_id,&record.object_version,record.stored_bytes)?;}
- ensure!(by_path.is_empty()&&journal.archive_metadata_census(proof)?==(seq,records.clone()),"archive inventory changed during observation");
+ ensure!(by_path.is_empty(),"archive inventory changed during observation");
+ #[cfg(test)] history_read_meter::db();
+ ensure!(journal.archive_metadata_census(proof)?==(seq,records.clone()),"archive inventory changed during observation");
  HistoryInventory::from_complete_observation(transport.scope(),transport.owner(),seq,records,true)
 }
 pub(crate) enum HistoryPurgeAction<'a>{AutomaticRetention{logical_id:[u8;32],max_versions:u32},ConfirmedRetention{max_versions:u32,preview:&'a PurgePreview,irreversible_confirmed:bool},ConfirmedAll{preview:&'a PurgePreview,irreversible_confirmed:bool}}

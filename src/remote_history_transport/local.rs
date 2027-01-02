@@ -945,6 +945,9 @@ pub(crate) fn inspect_direct_local_ordinary_member(observed:&crate::direct::Dire
 #[path="local_owned_history_purge_fixture.rs"] mod local_owned_history_purge_fixture;
 
 #[cfg(test)]
+#[path="local_history_page_scale_fixture.rs"] mod local_history_page_scale_fixture;
+
+#[cfg(test)]
 #[path="local_owned_purge_fixture.rs"] mod local_owned_purge_fixture;
 /// Single current ordinary member. Construct only from actual held B3 and
 /// persisted exact committed identity; this is not a group policy or grant.
@@ -1152,11 +1155,17 @@ impl HistoryTransport for LocalHistoryTransport{
     ensure!(crate::model::valid_path(&child)&&!crate::model::has_reserved_dot_segment(&child),"unrecognized history entry");
     let child_rel=format!("{HISTORY_ROOT}/{child}");
     if entry.file_type()?.is_dir(){census(this,journal,&child,depth+1,rows,seen)?;}
-    else{rows.push(this.observe_archive(journal,&child_rel)?.context("history census file vanished")?);}
+    else{
+     #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_leaf();
+     rows.push(this.observe_archive(journal,&child_rel)?.context("history census file vanished")?);
+    }
    }
    ensure!(crate::model::ordinary_directory_full_identity(&folder)?==expected,"history census directory replaced");Ok(())
   }
-  let read=||->Result<Vec<HistoryObjectReceipt>>{let mut rows=Vec::new();let mut seen=0;census(self,journal,"",0,&mut rows,&mut seen)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)};
+  let read=||->Result<Vec<HistoryObjectReceipt>>{
+   #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_pass();
+   let mut rows=Vec::new();let mut seen=0;census(self,journal,"",0,&mut rows,&mut seen)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)
+  };
   let first=read()?;let second=read()?;
   ensure!(first==second,"history census changed; no purge preview");let _=self.lease()?;Ok(second)
  }
