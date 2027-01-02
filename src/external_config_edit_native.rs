@@ -228,6 +228,51 @@ mod tests{
         assert!(journal::require_settled(&c).is_err());Ok(())
     }
     #[test]
+    fn actual_checksum_projection_receipt_and_policy_cas_settle_together()->Result<()>{
+        use crate::large_file_chunk_policy::ExternalHashCompatibility;
+        let t=tempfile::tempdir()?;let temp=t.path().canonicalize()?;
+        let root=temp.join("root");let remote=temp.join("remote");
+        for p in [&root,&remote]{fs::create_dir(p)?;}
+        let state=temp.join("state");let registry=Registry::owned_fixture(&t)?;
+        let cfg:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync",
+           "cloudsync_checksum_compatibility_seed":"off","options":{"root":remote.to_string_lossy()}}))?;
+        let route=RegisteredWorkspaceRoute::preflight_in(registry,"checksum-receipt",&root,&state,"direct",false,ProcessorFamily::CloudSync,&cfg,true)?;
+        let(w,verified)=route.open(&cfg)?;
+        let binding=crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?;
+        let(policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&binding)?;
+        let policy=policy.context("fixture policy absent")?;let split=split.context("fixture split absent")?;
+        let(change,next)=crate::workspace_policy_state::prepare_external_checksum_projection(&policy,&split,ExternalHashCompatibility::RcloneSha1OpenListSha256)?;
+        // Actual small metadata file publication, not synthetic provider
+        // payload or a claim of remote route qualification.
+        let target=w.state.join("fixture-route-projection.json");let old_raw=serde_json::to_vec(&split)?;fs::write(&target,&old_raw)?;
+        let (_,old,_)=capture(&target,false)?;let next_raw=serde_json::to_vec(&next)?;
+        let folder=target.parent().context("fixture route parent")?;let lease=parent(folder)?;
+        let mut c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.context("actual state unavailable")?;
+        let r=Reservation{operation:model::new_id(),owner_digest:b3(b"owned fixture checksum projection"),path_digest:b3(target.as_os_str().as_encoded_bytes()),
+            parent_native:physical(&lease,true)?,parent_acl:parent_acl(&lease)?,old,new_len:next_raw.len()as u64,new_b3:b3(&next_raw)};
+        journal::reserve_with_checksum_projection(&mut c,&r,Some(change.clone()))?;
+        assert!(verified.verify_workspace_readonly(&w,&cfg).is_err());
+        assert!(crate::workspace_policy_state::load_pair(&w.state).is_err());
+        let prepared=stage(&target,&lease,&r,&next_raw)?;journal::prepare(&mut c,&prepared)?;
+        let (pending,retired)=names(&target,&r)?;
+        rename_exact(&target,&retired,&r.old,&lease,&r)?;rename_exact(&pending,&target,&prepared.next,&lease,&r)?;
+        let (_,new_seal,new_raw)=capture(&target,false)?;let (_,retired_seal,retired_raw)=capture(&retired,false)?;
+        assert_eq!(*new_raw,next_raw);assert_eq!(*retired_raw,old_raw);
+        assert!(journal::settle(&mut c,&prepared,&retired_seal,&new_seal).is_err());
+        assert!(journal::require_settled(&c).is_err());
+        journal::settle(&mut c,&prepared,&new_seal,&retired_seal)?;
+        journal::require_settled(&c)?;drop(c);verified.verify_workspace_readonly(&w,&cfg)?;
+        let(p,s)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&binding)?;
+        let p=p.context("settled policy absent")?;let s=s.context("settled split absent")?;
+        assert_eq!(p.policy,policy.policy);assert_eq!(p.policy_digest,policy.policy_digest);assert_eq!(p.control_generation,2);assert_eq!(s,next);
+        assert_eq!(s.checksum_compatibility(),ExternalHashCompatibility::RcloneSha1OpenListSha256);
+        let mut c=crate::workspace_policy_state::open_owned_workspace_state(&w,false)?.context("actual state absent")?;
+        let mut second=r;second.operation=model::new_id();
+        assert!(journal::reserve_with_checksum_projection(&mut c,&second,Some(change)).is_err());
+        assert_eq!(fs::read(&target)?,next_raw);assert_eq!(fs::read(&retired)?,old_raw);
+        Ok(())
+    }
+    #[test]
     fn actual_owned_config_repair_retains_exact_old_inode_and_settles_receipt()->Result<()>{
         let t=tempfile::tempdir()?;let temp=t.path().canonicalize()?;
         let root=temp.join("root");let remote=temp.join("remote");let config_dir=temp.join("config");
