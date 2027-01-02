@@ -1123,6 +1123,68 @@ fn direct_s3_cold_v4_receipts_verify_actual_selected_markers_and_hold_missing_or
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn split_files_with_the_three_checksum_marks_of_older_builds_are_read_by_their_blake3()->Result<()>{
+    use cloudsync_formats::large_file_streaming_chunk::{self,CombinedTransformSpec,ExternalChunkFormat,LargeChunkManifestCodecV4,LargeScaleLimits,LargeSplitConfig,LargeSplitMode,PhysicalMemberRole};
+    use cloudsync_formats::large_file_chunk_policy::{ExternalHashCompatibility as C,SplitFormatV2 as F};
+    use crate::remote_store::direct_s3_pack_split::{RemoteSplitGenerationEnvelope,SplitFaultBoundary,SplitPublishOutcome};
+    use crate::remote_store::s3_data_pack_scope::HistoricalSeal;
+    use cloudsync_base::upload_source::{ContentDigest,StableUploadSource};
+    let dir=tempfile::tempdir()?;let(adapter,oracle)=fixture(&dir.path().join("state"))?;
+    let root=dir.path().join("root");fs::create_dir_all(&root)?;let source=root.join("source.bin");
+    let plain=(0..128*1024+13).map(|i|(i%251) as u8).collect::<Vec<_>>();fs::write(&source,&plain)?;
+    let expected=blake3::hash(&plain);let held=Arc::new(StableUploadSource::open(&source)?);let open=held.clone();let guard=held.clone();
+    let(master,params)=adapter.require_key_material()?;
+    let codec=LargeChunkManifestCodecV4::new(master,params,&adapter.config.binding,&adapter.config.repo_id)?;
+    let limits=LargeScaleLimits::custom_bounded(4*1024*1024,4*1024*1024,1024,1024*1024,128,0)?;
+    let mode=LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::for_cloudsync(F::OpenListFolder,C::RcloneMd5OpenListSha256),threshold_bytes:64*1024,part_bytes:64*1024});
+    let prepared=large_file_streaming_chunk::prepare_remote_split_v4("source.bin",transform::ExpectedLogical{len:plain.len() as u64,blake3:*expected.as_bytes()},CombinedTransformSpec::raw(),None,&mode,limits,&adapter.config.binding,&adapter.config.repo_id,&codec,move||Ok(open.open_reader()?),move||Ok(guard.verify_unchanged()?))?;
+    let session=adapter.open_split_session()?;
+    let SplitPublishOutcome::Committed(receipt)=session.publish_remote_split_v4(&prepared,limits,&codec,SplitFaultBoundary::None,&||Ok(held.verify_no_body_content(ContentDigest{bytes:plain.len() as u64,blake3:*expected.as_bytes()})?))? else{bail!("owned fixture split did not commit")};
+    let seal=receipt.envelope_seal;
+    let env_suffix=format!("/generations/{:020}/{}",seal.generation,seal.digest);
+    let(env_key,env)={let state=oracle.lock().unwrap();let(key,(bytes,_))=state.objects.iter().find(|(k,_)|k.ends_with(&env_suffix)).context("actual owned envelope absent")?;
+        (key.clone(),serde_json::from_slice::<RemoteSplitGenerationEnvelope>(bytes)?)};
+    // The same parts, sealed as the older builds did: the layout without a
+    // chosen checksum, MD5 and SHA1 of the stored bytes, and one mark per checksum.
+    let old_form=|marks:&[String]|->Result<HistoricalSeal>{
+        let mut manifest=codec.open(&env.sealed_manifest_v4,limits)?;let mut env=env.clone();
+        let LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::OpenListFolder{checksum_marker,..},..})=&mut manifest.split_mode else{bail!("fixture layout")};
+        *checksum_marker=None;
+        manifest.data_group.wire_md5="1".repeat(32);manifest.data_group.wire_sha1="2".repeat(40);
+        let sealed=manifest.data_group.members.iter().position(|m|m.role==PhysicalMemberRole::CommitMarker).context("fixture mark")?;
+        ensure!(sealed+1==manifest.data_group.members.len()&&env.members.len()==sealed+1,"fixture mark is the last member");
+        let(mark,object)=(manifest.data_group.members.remove(sealed),env.members.remove(sealed));
+        let folder=mark.relative_path.split_once('/').context("fixture folder")?.0.to_owned();
+        for (i,name) in marks.iter().enumerate(){
+            let(mut mark,mut object)=(mark.clone(),object.clone());
+            mark.relative_path=format!("{folder}/{name}");object.relative_path=mark.relative_path.clone();
+            object.s3_key=format!("{}/proposals/{}/members/{:06}-{}",session.namespace(),env.proposal_id,sealed+i,object.blake3);
+            manifest.data_group.members.push(mark);env.members.push(object);
+        }
+        env.sealed_manifest_v4=codec.seal(&manifest,limits)?;
+        let bytes=serde_json::to_vec(&env)?;let digest=blake3::hash(&bytes).to_hex().to_string();
+        let old=HistoricalSeal{generation:seal.generation,digest:digest.clone(),bytes:bytes.len() as u64,etag:"\"older-build\"".into()};
+        let key=format!("{}{digest}",env_key.strip_suffix(&seal.digest).context("owned envelope suffix")?);
+        oracle.lock().unwrap().objects.insert(key,(bytes,old.etag.clone()));Ok(old)
+    };
+    let names=[format!("hash_md5_{}.cschunk","1".repeat(32)),format!("hash_sha1_{}.cschunk","2".repeat(40)),format!("hash_sha256_{}.cschunk","3".repeat(64))];
+    let old=old_form(&names)?;
+    let mutations=oracle.lock().unwrap().mutation_request_counts();
+    let good=dir.path().join("read.bin");
+    session.cold_read_split_v4_to_path(Some(&old),None,&codec,&good,limits)?;
+    assert_eq!(fs::read(good)?,plain);
+    let reject=|tag:&str,target:&HistoricalSeal|{let output=dir.path().join(tag);assert!(session.cold_read_split_v4_to_path(Some(target),None,&codec,&output,limits).is_err(),"{tag}");assert!(!output.exists());};
+    reject("two-marks.bin",&old_form(&names[..2])?);
+    // The checksums in the names prove nothing: a changed part is refused by its BLAKE3.
+    let part=env.members.iter().find(|m|m.role==PhysicalMemberRole::DataChunk).context("fixture part")?;
+    oracle.lock().unwrap().objects.get_mut(&format!("/fixture/route/{}",part.s3_key)).context("stored part")?.0[0]^=1;
+    reject("changed-part.bin",&old);
+    assert_eq!(oracle.lock().unwrap().mutation_request_counts(),mutations);
+    Ok(())
+}
+
 #[path = "direct_s3_maintenance_tests.rs"]
 mod maintenance;
 

@@ -2931,7 +2931,10 @@ impl<'a> SequentialWireGroupReader<'a> {
         let whole_wire={
             let h=discovered.plan.hashes();
             let(md5,sha1,sha256)=(h.md5.is_some(),h.sha1.is_some(),h.sha256.is_some());
-            let actual=if !(md5||sha1||sha256){None}else{
+            // The three marks of older builds: the BLAKE3 of the signed manifest proves every part.
+            let signed_old_marks=manifest_bound&&matches!(mode,LargeSplitMode::Explicit(LargeSplitConfig{
+                format:ExternalChunkFormat::OpenListFolder{store_hashes:true,checksum_marker:None,..},..}));
+            let actual=if !(md5||sha1||sha256)||signed_old_marks{None}else{
                 if manifest_bound{h.require_single_legacy()?;}
                 match mode{
                     LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::RcloneChunker{hash_mode:RcloneHashMode::Md5,..},..}) if md5&&!sha1&&!sha256=>Some(h.clone()),

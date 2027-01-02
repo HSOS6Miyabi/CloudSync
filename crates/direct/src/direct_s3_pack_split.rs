@@ -4694,7 +4694,16 @@ impl DirectS3SplitV4Session {
                 ExternalChunkFormat::OpenListFolder{store_hashes:true,checksum_marker:Some(OpenListChecksumMarker::Sha256),..}=>{
                     ensure!(group.wire_md5.is_empty()&&group.wire_sha1.is_empty(),"Split V4 selected OpenList SHA256 differs; HOLD");1
                 }
-                _=>bail!("historical ambiguous Split V4 compatibility markers require explicit migration; HOLD"),
+                // Builds up to 2 January 2027 named three one-byte objects after the MD5,
+                // SHA1 and SHA256 of the stored bytes. They are members of the signed
+                // manifest, which also holds the BLAKE3 of every part and of the content;
+                // that proves the file. Nothing is computed from or taken from the names.
+                ExternalChunkFormat::OpenListFolder{store_hashes:true,checksum_marker:None,..}=>{
+                    ensure!(markers.len()==3&&markers.iter().all(|m|m.bytes==1)&&hex_width(&group.wire_md5,32)&&hex_width(&group.wire_sha1,40),
+                        "Split V4 checksum marks of an older build are incomplete; HOLD");
+                    continue;
+                }
+                ExternalChunkFormat::OpenListFolder{..}=>bail!("Split V4 checksum marks contradict their layout; HOLD"),
             };
             let [marker]=markers.as_slice() else{bail!("Split V4 exact selected compatibility marker missing or ambiguous")};
             ensure!(marker.bytes>0&&marker.bytes<=max,"Split V4 compatibility marker exceeds exact bound");
