@@ -718,7 +718,7 @@ impl DirectPublishedLease {
     /// Recovery of a positively settled publication only: read back exact
     /// already-committed content under the held destination without replay.
     #[cfg(windows)]
-    pub(crate) fn reobserve_committed_history(root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
+    pub(crate) fn open_committed_history(root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
       committed:&crate::remote_history_transport::HistoryObjectReceipt)->Result<Self>{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OVERLAPPED,FILE_FLAG_OPEN_REPARSE_POINT};
@@ -728,9 +728,24 @@ impl DirectPublishedLease {
         let file=unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(raw)}?;
         let lease=Self{file,_parents:parents,physical:committed.object_id.clone(),_retained_predecessor:None,expected:expected.clone()};
         ensure!(&lease.verify_history_publication_receipt(root,logical,stored,expected)?==committed,"confirmed publication native receipt changed");
-        let actual=crate::ordinary_file::copy_checked(&mut lease.file.reader(),&mut std::io::sink(),expected.size)?;
-        ensure!(&actual==expected&&&lease.verify_history_publication_receipt(root,logical,stored,expected)?==committed,
-          "confirmed publication content changed");
+        Ok(lease)
+    }
+    /// Stream the exact held committed object into its one final destination
+    /// stage or bounded sink. Positive B3 and native version before/after
+    /// body are mandatory; no wire spool or path re-open.
+    #[cfg(windows)]
+    pub(crate) fn stream_committed_history(&self,root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
+      committed:&crate::remote_history_transport::HistoryObjectReceipt,mut out:&mut dyn Write)->Result<crate::ordinary_file::Identity>{
+        ensure!(&self.verify_history_publication_receipt(root,logical,stored,expected)?==committed,"confirmed publication native receipt changed");
+        let actual=crate::ordinary_file::copy_checked(&mut self.file.reader(),&mut out,expected.size)?;
+        ensure!(&actual==expected&&&self.verify_history_publication_receipt(root,logical,stored,expected)?==committed,"confirmed publication content changed");
+        Ok(actual)
+    }
+    #[cfg(windows)]
+    pub(crate) fn reobserve_committed_history(root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
+      committed:&crate::remote_history_transport::HistoryObjectReceipt)->Result<Self>{
+        let lease=Self::open_committed_history(root,logical,stored,expected,committed)?;
+        lease.stream_committed_history(root,logical,stored,expected,committed,&mut std::io::sink())?;
         Ok(lease)
     }
     pub(crate) fn baseline_stamp(&self,expected:&crate::ordinary_file::Identity)->Result<Stat>{
