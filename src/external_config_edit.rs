@@ -41,9 +41,21 @@ pub(crate) struct Prepared{
     pub(crate) expected:Reservation,
     pub(crate) next:FileSeal,
 }
+/// Metadata-only intent for the exact existing split compatibility policy
+/// projection. No serialized storage/route config, key, or user payload.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChecksumProjectionTransition{
+    pub(crate) old_digest:String,pub(crate) new_digest:String,
+    pub(crate) old_generation:u64,pub(crate) old_split_revision:u64,
+    pub(crate) requested:crate::large_file_chunk_policy::ExternalHashCompatibility,
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="phase",rename_all="snake_case",deny_unknown_fields)]
-enum Pending{Reserved{value:Reservation},Prepared{value:Prepared}}
+enum Pending{
+    Reserved{value:Reservation,#[serde(default,skip_serializing_if="Option::is_none")] checksum:Option<ChecksumProjectionTransition>},
+    Prepared{value:Prepared,#[serde(default,skip_serializing_if="Option::is_none")] checksum:Option<ChecksumProjectionTransition>},
+}
 fn lower_hex(s:&str,n:usize)->bool{s.len()==n&&s.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x))}
 fn native(s:&str)->bool{s.split_once(':').is_some_and(|(vol,id)|lower_hex(vol,16)&&lower_hex(id,32)&&vol!="0000000000000000"&&id!="00000000000000000000000000000000")}
 fn seal(s:&FileSeal)->bool{native(&s.native_id)&&s.bytes>0&&s.bytes<=CONFIG_CAP&&lower_hex(&s.b3,64)&&lower_hex(&s.acl,64)}
@@ -61,7 +73,14 @@ fn check_prepared(v:&Prepared)->Result<()>{
         "external configuration stage does not match reserved bytes or security");
     Ok(())
 }
-fn validate(v:&Pending)->Result<()>{match v{Pending::Reserved{value}=>check_reservation(value),Pending::Prepared{value}=>check_prepared(value)}}
+fn validate(v:&Pending)->Result<()>{
+    let checksum=match v{
+        Pending::Reserved{value,checksum}=>{check_reservation(value)?;checksum},
+        Pending::Prepared{value,checksum}=>{check_prepared(value)?;checksum},
+    };
+    if let Some(c)=checksum{ensure!(lower_hex(&c.old_digest,64)&&lower_hex(&c.new_digest,64)&&c.old_digest!=c.new_digest&&c.old_generation>0&&c.old_split_revision>0,"invalid checksum projection transition evidence");}
+    Ok(())
+}
 fn encode(v:&Pending)->Result<(Vec<u8>,String)>{
     validate(v)?;let raw=serde_json::to_vec(v)?;
     ensure!(raw.len() as i64<=CAP,"external config receipt metadata exceeds bound");
@@ -94,7 +113,8 @@ fn read_pending(conn:&Connection)->Result<Pending>{
 }
 /// Reserve before staging. A crash leaves a durable operation and old exact
 /// expected file proof. Unknown stages cannot silently be recreated or deleted.
-pub(crate) fn reserve(conn:&mut Connection,r:&Reservation)->Result<()>{
+pub(crate) fn reserve(conn:&mut Connection,r:&Reservation)->Result<()>{reserve_with_checksum_projection(conn,r,None)}
+pub(crate) fn reserve_with_checksum_projection(conn:&mut Connection,r:&Reservation,checksum:Option<ChecksumProjectionTransition>)->Result<()>{
     check_reservation(r)?;
     require_settled(conn)?;
     cloudsync_workspace_state::ensure_schema(conn,MODULE,VERSION,|tx|{tx.execute_batch(DDL)?;Ok(())})?;
@@ -102,15 +122,18 @@ pub(crate) fn reserve(conn:&mut Connection,r:&Reservation)->Result<()>{
     require_settled(&tx)?;
     ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM external_config_edit_receipt WHERE operation=?1)",[&r.operation],|r|r.get::<_,bool>(0))?,
         "external configuration operation already recorded");
-    let (raw,digest)=encode(&Pending::Reserved{value:r.clone()})?;
+    if let Some(c)=&checksum{crate::workspace_policy_state::verify_external_checksum_projection(&tx,c)?;}
+    let (raw,digest)=encode(&Pending::Reserved{value:r.clone(),checksum})?;
     ensure!(tx.execute("INSERT INTO external_config_edit_pending VALUES(1,?1,?2)",params![raw,digest])?==1,"external config reserve failed");
     tx.commit()?;Ok(())
 }
 /// Exact stage proof must become durable before moving either visible name.
 pub(crate) fn prepare(conn:&mut Connection,p:&Prepared)->Result<()>{
     let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure!(read_pending(&tx)?==(Pending::Reserved{value:p.expected.clone()}),"external configuration reservation changed");
-    let (raw,digest)=encode(&Pending::Prepared{value:p.clone()})?;
+    let Pending::Reserved{value,checksum}=read_pending(&tx)?else{anyhow::bail!("external configuration reservation already prepared")};
+    ensure!(value==p.expected,"external configuration reservation changed");
+    if let Some(c)=&checksum{crate::workspace_policy_state::verify_external_checksum_projection(&tx,c)?;}
+    let (raw,digest)=encode(&Pending::Prepared{value:p.clone(),checksum})?;
     ensure!(tx.execute("UPDATE external_config_edit_pending SET payload=?1,digest=?2 WHERE id=1",params![raw,digest])?==1,"external config stage receipt failed");
     tx.commit()?;Ok(())
 }
@@ -121,9 +144,11 @@ pub(crate) fn settle(conn:&mut Connection,p:&Prepared,actual_new:&FileSeal,actua
     check_prepared(p)?;
     ensure!(&p.next==actual_new&&&p.expected.old==actual_retired,"external configuration publication not independently verified");
     let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let expected=Pending::Prepared{value:p.clone()};
-    ensure!(read_pending(&tx)?==expected,"external configuration pending proof changed");
-    let (raw,digest)=encode(&expected)?;
+    let pending=read_pending(&tx)?;
+    let Pending::Prepared{value,checksum}=&pending else{anyhow::bail!("external configuration is not prepared")};
+    ensure!(value==p,"external configuration pending proof changed");
+    if let Some(c)=checksum{crate::workspace_policy_state::apply_external_checksum_projection(&tx,c)?;}
+    let (raw,digest)=encode(&pending)?;
     ensure!(tx.execute("INSERT INTO external_config_edit_receipt VALUES(?1,?2,?3)",params![&p.expected.operation,raw,digest])?==1,"external config publication receipt failed");
     ensure!(tx.execute("DELETE FROM external_config_edit_pending WHERE id=1",[])?==1,"external config settlement lost pending row");
     tx.commit()?;Ok(())

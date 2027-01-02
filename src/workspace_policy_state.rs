@@ -622,6 +622,57 @@ pub(crate) fn commit_inactive_checksum_preference(w:&crate::model::Workspace,
     require_route_absent()?;check()?;w.verify()?;Ok((next,split))
 }
 
+fn checksum_projection_digest(p:&ExplorerProcessorPolicyConfig,s:&LargeFileSplitPolicyV2)->Result<String>{
+    Ok(blake3::hash(&serde_json::to_vec(&(p,s))?).to_hex().to_string())
+}
+fn checksum_projection_next(old:&ExplorerProcessorPolicyConfig,split:&LargeFileSplitPolicyV2,
+ requested:crate::large_file_chunk_policy::ExternalHashCompatibility)->Result<(ExplorerProcessorPolicyConfig,LargeFileSplitPolicyV2)>{
+    ensure!(!old.policy.history_enabled()&&old.policy.recycle_enabled()!=Some(true),"active management stamps require exact restatement; checksum route edit held");
+    verify_binding(Some(old),Some(split),Some(old.policy.binding()))?;
+    let next=ExplorerProcessorPolicyConfig{policy:old.policy.clone(),policy_digest:old.policy_digest.clone(),key_ready:old.key_ready,
+        control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?};
+    validate(&next)?;
+    Ok((next,split.checksum_change_draft(requested)?))
+}
+/// Build only a checksum-mode projection change. Actual owner adapter
+/// independently supplies the exact existing route/file/native proof.
+#[cfg(windows)]
+pub(crate) fn prepare_external_checksum_projection(old:&ExplorerProcessorPolicyConfig,split:&LargeFileSplitPolicyV2,
+ requested:crate::large_file_chunk_policy::ExternalHashCompatibility)->Result<(crate::external_config_edit::ChecksumProjectionTransition,LargeFileSplitPolicyV2)>{
+    let(next,changed)=checksum_projection_next(old,split,requested)?;
+    let c=crate::external_config_edit::ChecksumProjectionTransition{
+        old_digest:checksum_projection_digest(old,split)?,new_digest:checksum_projection_digest(&next,&changed)?,
+        old_generation:old.control_generation,old_split_revision:split.revision(),requested};
+    Ok((c,changed))
+}
+fn verify_external_checksum_projection_inner(conn:&Connection,c:&crate::external_config_edit::ChecksumProjectionTransition)->Result<(ExplorerProcessorPolicyConfig,LargeFileSplitPolicyV2)>{
+    // Only the already exact pending operation may inspect raw policy rows.
+    // Management roots/old unknown operations are not part of this narrow update.
+    crate::remote_history_journal::require_no_remote_management_evidence_for_policy_seed(conn)?;
+    ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM processor_legacy_import)",[],|r|r.get::<_,bool>(0))?,"legacy policy evidence requires migration");
+    let(old,split)=read_bundle_raw(conn)?;
+    let old=old.context("checksum projection lost old policy")?;let split=split.context("checksum projection lost old split")?;
+    ensure!(old.control_generation==c.old_generation&&split.revision()==c.old_split_revision&&checksum_projection_digest(&old,&split)?==c.old_digest,
+        "exact checksum projection base changed; pending retained");
+    let(next,changed)=checksum_projection_next(&old,&split,c.requested)?;
+    ensure!(checksum_projection_digest(&next,&changed)?==c.new_digest,"exact checksum projection result differs");
+    Ok((next,changed))
+}
+pub(crate) fn verify_external_checksum_projection(conn:&Connection,c:&crate::external_config_edit::ChecksumProjectionTransition)->Result<()>{
+    ensure!(!conn.is_autocommit(),"checksum projection requires actual receipt transaction");
+    verify_external_checksum_projection_inner(conn,c).map(|_|())
+}
+pub(crate) fn apply_external_checksum_projection(conn:&Connection,c:&crate::external_config_edit::ChecksumProjectionTransition)->Result<()>{
+    ensure!(!conn.is_autocommit(),"checksum projection requires actual receipt transaction");
+    let(next,changed)=verify_external_checksum_projection_inner(conn,c)?;
+    let p=serde_json::to_vec(&next)?;let s=serde_json::to_vec(&changed)?;
+    ensure!(p.len()as u64<=MAX_BYTES&&s.len()as u64<=MAX_BYTES,"checksum projection exceeds policy bound");
+    ensure!(conn.execute("UPDATE processor_policy_bundle SET policy=?1,split=?2 WHERE id=1",rusqlite::params![p,s])?==1,"checksum projection policy row absent");
+    let(p,s)=read_bundle_raw(conn)?;
+    ensure!(checksum_projection_digest(&p.context("checksum policy readback absent")?,&s.context("checksum split readback absent")?)?==c.new_digest,"checksum projection readback differs");
+    Ok(())
+}
+
 pub fn load_pair(dir:&Path)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     let Some(conn)=policy_db(dir,None,false,false)?else{return Ok((None,None))};
     read_bundle(&conn)
