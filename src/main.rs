@@ -2533,7 +2533,7 @@ fn run()->Result<()>{
     }
 }
 
-#[cfg(all(test,windows))]
+#[cfg(test)]
 fn on_cli_stack(f:impl FnOnce()+Send+'static){
  // The production Clap parser runs on a fixed 32 MiB stack; the test
  // harness default is smaller in debug builds. Match the real parser context.
@@ -3017,28 +3017,33 @@ fn direct_s3_catalog_enrollment_cli_requires_explicit_execute_or_inspect(){
 
 #[cfg(test)]
 #[test]
-fn restic_family_init_requires_explicit_selection_and_rejects_workspace_enroll()->Result<()>{
-    let args=Args::try_parse_from(["cloudsync","restic","--storage","missing.json","init"])?;
-    let cfg:cloudsync::remote_store::Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic","restic_repository_format":"restic_sha256","options":{"root":"synthetic-repo"}}))?;
+fn restic_family_init_requires_explicit_selection_and_rejects_workspace_enroll(){
+ on_cli_stack(||{
+    let args=Args::try_parse_from(["cloudsync","restic","--storage","missing.json","init"]).unwrap();
+    let cfg:cloudsync::remote_store::Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic","restic_repository_format":"restic_sha256","options":{"root":"synthetic-repo"}})).unwrap();
     assert!(preflight_restic_workspace(&args,&cfg,"synthetic-native-password").is_err());
-    let args=Args::try_parse_from(["cloudsync","--processor-family","restic","--enroll-processor-family","restic","--storage","missing.json","init"])?;
+    let args=Args::try_parse_from(["cloudsync","--processor-family","restic","--enroll-processor-family","restic","--storage","missing.json","init"]).unwrap();
     assert!(preflight_restic_workspace(&args,&cfg,"synthetic-native-password").is_err());
-    Ok(())
+ });
 }
 
 
 #[cfg(all(test,windows))]
 #[test]
 fn managed_cli_requires_explicit_root_and_storage(){
+ on_cli_stack(||{
     assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","list"]).is_err());
     assert!(Args::try_parse_from(["cloudsync","managed-local","--root","r","--state","s","--storage","config.json","list"]).is_ok());
+ });
 }
 
 
 #[cfg(all(test,windows))]
 #[test]
 fn managed_worker_launch_correlation_is_optional_not_family_authority(){
+ on_cli_stack(||{
     let args=Args::try_parse_from(["cloudsync","--desktop-profile","fixture","--processor-family","cloudsync","managed-streaming-v4","--root","r","--state","s","--storage","config.json","ordinary-worker","--interval-seconds","1","--max-polls","8","--generation-limit","4","--launch-token","synthetic-correlation-only","--execute"]).unwrap();
     assert!(matches!(args.command,Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryWorker{launch_token:Some(_),..},..}));
     assert!(!args.enroll_processor_family);
+ });
 }

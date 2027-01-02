@@ -4795,10 +4795,20 @@ impl WpsClient {
     // refresh/re-login, use configured alternate endpoints, or forward the
     // session to a storage address.
     pub fn ordinary_commit_metadata_supported(&self)->bool{
-        !self.seed_only_ephemeral&&!self.transform_active()&&self.ordinary_control_origin().is_ok()
+        self.exact_download_supported()&&!self.transform_active()
     }
+    /// Whether an exact version can be downloaded. Unlike a comparison with
+    /// plain bytes, the download decodes, so transform rules do not matter.
+    pub fn exact_download_supported(&self)->bool{
+        !self.seed_only_ephemeral&&self.ordinary_control_origin().is_ok()
+    }
+    fn require_ordinary_commit_metadata(&self)->Result<()>{
+        ensure!(self.ordinary_commit_metadata_supported(),"WPS ordinary direct readback policy unavailable");Ok(())
+    }
+    // Callers that compare stored bytes with plain ones check the transform
+    // rules themselves: `require_ordinary_commit_metadata`.
     fn commit_readonly_json(&self,path:&str,query:&[(String,String)],timeout:Duration)->Result<Value>{
-        ensure!(self.ordinary_commit_metadata_supported(),"WPS ordinary direct readback policy unavailable");
+        ensure!(self.exact_download_supported(),"WPS ordinary direct readback policy unavailable");
         let client=self.strict_control_client().map_err(|_|anyhow!("WPS readback metadata client unavailable"))?;
         let response=client.get(format!("{}{path}",self.ordinary_control_origin()?)).query(query).timeout(timeout)
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
@@ -4869,27 +4879,36 @@ impl WpsClient {
         Ok((meta,listing_sha))
     }
     pub fn observe_commit_metadata_exact(&self,group_id:i64,file_id:i64)->Result<CommitMetadataObservation>{
+        self.require_ordinary_commit_metadata()?;
+        self.observe_commit_metadata_with_timeout(group_id,file_id,None,Duration::from_secs(90))
+    }
+    /// The stored version that an exact, decoding download is bound to.
+    pub fn observe_download_metadata_exact(&self,group_id:i64,file_id:i64)->Result<CommitMetadataObservation>{
         self.observe_commit_metadata_with_timeout(group_id,file_id,None,Duration::from_secs(90))
     }
     /// Read a positive upload identity inside a known parent with one budget
     /// for the metadata request and all corroborating directory pages.
     pub fn observe_upload_metadata_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<CommitMetadataObservation>{
+        self.require_ordinary_commit_metadata()?;
         self.observe_commit_metadata_with_timeout(group_id,file_id,Some(parent_id),timeout)
     }
     /// Qualify a new positive upload using its exact metadata and the actual
     /// terminal selected parent listing in the same deadline. The returned
     /// optional SHA is solely the listing's evidence, never metadata fill-in.
     pub fn observe_upload_metadata_with_parent_checksum_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<(CommitMetadataObservation,Option<String>)>{
+        self.require_ordinary_commit_metadata()?;
         self.observe_commit_metadata_and_listing(group_id,file_id,Some(parent_id),timeout,true,None)
     }
     /// Same terminal-listing proof, but bind an already positive commit
     /// receipt version before issuing the corroborating listing requests.
     pub fn observe_upload_metadata_at_version_with_parent_checksum_exact(&self,group_id:i64,parent_id:i64,file_id:i64,version:i64,timeout:Duration)->Result<(CommitMetadataObservation,Option<String>)>{
         ensure!(version>0,"WPS positive upload receipt version unavailable");
+        self.require_ordinary_commit_metadata()?;
         self.observe_commit_metadata_and_listing(group_id,file_id,Some(parent_id),timeout,true,Some(version))
     }
     /// Verify WPS SHA-1 and the local BLAKE3 identity during the same bounded read.
     pub fn readback_commit_exact(&self,expected:&CommitMetadataObservation,work:&Path,expected_sha1:&str,expected_blake3:&str,budget:CommitReadbackBudget)->Result<CommitReadback>{
+        self.require_ordinary_commit_metadata()?;
         let size=commit_metadata_readback_size(expected)?;
         let deadline=budget.deadline(size)?;
         ensure!(expected_sha1.len()==40&&expected_sha1.bytes().all(|b|b.is_ascii_hexdigit())&&
@@ -4907,6 +4926,7 @@ impl WpsClient {
     /// Compare current bytes before requesting another upload ticket. This
     /// bounded comparison cannot establish a previous commit response.
     pub fn current_version_matches_bytes(&self,expected:&CommitMetadataObservation,size:u64,blake3:&str,sha1:&str)->Result<bool>{
+        self.require_ordinary_commit_metadata()?;
         ensure!(commit_metadata_readback_size(expected)?==size && blake3.len()==64 && sha1.len()==40 &&
             blake3.bytes().chain(sha1.bytes()).all(|b|b.is_ascii_hexdigit()),"WPS comparison identity unavailable");
         let timeout=Duration::from_secs(90u64.saturating_add(size.div_ceil(256*1024)).min(86400));
@@ -4924,6 +4944,7 @@ impl WpsClient {
     /// ticket query, status, length, deadline, EOF and before/after identity.
     #[doc(hidden)]
     pub fn current_version_matches_b3_without_provider_checksum(&self,expected:&CommitMetadataObservation,identity:LogicalUploadIdentity)->Result<bool>{
+        self.require_ordinary_commit_metadata()?;
         let size=identity.bytes();
         ensure!(commit_metadata_readback_size(expected)?==size&&expected.sha1.as_deref().is_none_or(str::is_empty),
             "WPS checksumless comparison requires exact metadata without provider checksum");
