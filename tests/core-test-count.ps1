@@ -14,7 +14,8 @@ function Add-CoreTestCountLine([hashtable]$State, [string]$Line) {
         return
     }
     if ($Line -cmatch '^Finished counting one test program: exit (\d+)$') {
-        $status = [int]$Matches[1]
+        # A crash on Windows ends with an NTSTATUS value, which is beyond Int32.
+        $status = [long]$Matches[1]
         if (!$State.Active) { $State.Errors.Add('Outer test program end marker without a start'); return }
         $State.Active = $false
         $State.Programs++
