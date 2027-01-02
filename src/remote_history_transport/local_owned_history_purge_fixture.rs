@@ -52,6 +52,22 @@ fn actual_owned_archive_purge_preserves_current_and_requires_confirmation()->Res
  assert!(root.join(&outcome.archived.archive_relative).exists());assert_eq!(fs::read(root.join(relative))?,new_bytes);
  fs::write(root.join("foreign.bin"),b"unrelated fixture")?;
  let inventory=observe_history_inventory(&journal,&transport)?;
+ // Actual live-WAL qualified readonly SDK snapshot on this owned fixture.
+ // No writer lock, state creation, recovery, or provider mutation.
+ let state_names=||->Result<std::collections::BTreeSet<std::ffi::OsString>>{
+  Ok(fs::read_dir(&state)?.map(|entry|entry.map(|e|e.file_name())).collect::<std::io::Result<_>>()?)
+ };
+ let before=state_names()?;
+ assert!(absent(&root.join(".cloudsync-direct/write.lock"))?);
+ let(_,readonly)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+  let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+  let adapter=LocalHistoryTransport::open_readonly(&store,&view,&root_proof,scope,owner)?;
+  crate::remote_history_journal::flow::observe_history_inventory_readonly(&view,&adapter)
+ })?;
+ assert_eq!(readonly.purge_preview()?,inventory.purge_preview()?);assert_eq!(state_names()?,before);
+ assert!(absent(&root.join(".cloudsync-direct/write.lock"))?);
+ assert_eq!(fs::read(root.join(relative))?,new_bytes);
+
  let mut cmd=PolicyEditCommand{expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,edit:PolicyEditWire::History{request:HistoryEditWire::PreviewPurge}};
  let envelope=HistoryPurgeOwnerPreview::from_actual_owner(&cmd,scope,owner,&status,&inventory)?;
  assert_eq!(envelope.deletion_preview.count,1);
@@ -66,5 +82,15 @@ fn actual_owned_archive_purge_preserves_current_and_requires_confirmation()->Res
  let terminal=HistoryPurgeOwnerReceipt::from_settled(&cmd,scope,owner,&confirmed,receipts)?;
  assert_eq!(terminal.versions,1);assert!(absent(&root.join(&outcome.archived.archive_relative))?);
  assert_eq!(fs::read(root.join(relative))?,new_bytes);assert_eq!(fs::read(root.join("foreign.bin"))?,b"unrelated fixture");
- assert_eq!(observe_history_inventory(&journal,&transport)?.purge_preview()?.count,0);Ok(())
+ assert_eq!(observe_history_inventory(&journal,&transport)?.purge_preview()?.count,0);
+ // After actual owned mutation is complete, close the writer and verify
+ // checkpointed immutable readonly inspection stays noncreating too.
+ drop(journal);let before=state_names()?;
+ let(_,empty)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|{
+  let view=crate::remote_history_journal::HistoryReadView::from_settled_snapshot(tx,scope,owner)?;
+  let adapter=LocalHistoryTransport::open_readonly(&store,&view,&root_proof,scope,owner)?;
+  crate::remote_history_journal::flow::observe_history_inventory_readonly(&view,&adapter)
+ })?;
+ assert_eq!(empty.purge_preview()?.count,0);assert_eq!(state_names()?,before);
+ assert!(absent(&root.join(".cloudsync-direct/write.lock"))?);Ok(())
 }
