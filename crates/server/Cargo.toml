@@ -56,4 +56,5 @@ cloudsync-formats = { workspace = true, features = ["test-fixtures"] }
 cloudsync-store = { workspace = true, features = ["test-fixtures"] }
 cloudsync-engine = { workspace = true, features = ["test-fixtures"] }
 cloudsync-wps = { workspace = true, features = ["test-fixtures"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 tower = { version = "0.5", features = ["util"] }

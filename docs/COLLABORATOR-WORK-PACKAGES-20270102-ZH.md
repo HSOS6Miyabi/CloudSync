@@ -13,8 +13,8 @@
 ## 1. 可独立领取并闭合的任务清单
 | ID | 优先级 | 完整交付目标 | 状态 | 完成提交 / 验收证据 |
 |---|---|---|---|---|
-| OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | PARTIAL | `0f81c0d1`（Windows x64 源码集成 + `check`/`rustfmt`/`independent_history_tests`/I/O 策略检查通过；Linux/macOS 交叉编译因缺少 `x86_64-linux-gnu-gcc` 受阻，真实 Unix 运行与 512 MiB 实测待对应主机） |
-| OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | PARTIAL | `0f81c0d1`（`unix_native_retirement` 资格门控 + 持久化 `ReplacementJournal` + 512 MiB fixture；真实 Linux/macOS 实测与 Windows `server_single_stage` 测试待后续） |
+| OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | PARTIAL | `0f81c0d1` + `4a6042e7`（Seat C Unix 加固：`O_NOFOLLOW`/`O_CLOEXEC` + 复用已验证 `held.file.sync_all` + 一键脚本 `scripts/verify-unix-native.sh` 适配 split crates 并通过 `sh -n`；Linux/macOS 真实运行仍 `HOLD`） |
+| OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | PARTIAL | `0f81c0d1` + `4a6042e7`（Seat C 修复 `recover_unix_in_place_retirement` 崩溃恢复阶段漏 `sync_all()` 的缺陷；Windows `independent_history_tests` 5/5、`cloudsync-server` replacement 4/4；Linux/macOS 实测仍 `HOLD`） |
 | OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | PARTIAL | `4fb88e7d`（源码 + `ISCC.exe` 隔离编译 + 隔离 NTFS/ACL/native file ID fixture 204/204；真实主机交互安装未执行） |
 | OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | PARTIAL | `3daeec22`（`WpsOrdinaryDataPackStore` 仅支持 `Domain::Data` 读/水合 + 并发头普查 + 严格 HTTP 206 `<= 4 MiB` Range；WPS 缺乏原子条件移动/CAS，writer/GC 显式 HOLD；`--lib` loopback 测试受 `crates/engine/src/remote_recycle_flow.rs` 阻塞） |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | PARTIAL | `e7d20479`（sealed `QualifiedPackGc` + SQLite `PackGcJournal` + 生产级 `local_physical_gc` NTFS/Unix 适配器 + 4 项真实 owned NTFS fixture 测试通过；S3 精确 `VersionId` 永久删除 GC 显式 `HOLD` (`PACK_GC_HOLD`)；Unix 运行时未在 Windows 主机实测） |
@@ -701,3 +701,18 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `OUT-09`：真实 WinUI 3 + 在线 owner 后端联合 E2E（及独立 CMake C++ 目标 `CloudSyncR27WorkspaceOptionsTest`）。
   - `OUT-11`：`cbefb5db` `actual_gui_registered_legacy_final_callback`（依赖 `CLOUDSYNC_TEST_DISPOSABLE_SID` 与本机未安装的独立签名 `restic.exe` v0.20.0）。
   - `OUT-20`：真实隔离 Cloud Files 同步根下的 pinned CF 原生替换 E2E（预固定、共享读冲突延期、卸载/重固定、崩溃重启、512+512 MiB）。
+
+### Seat C Unix 原生事务加固与一键验证脚本（2027-01-02，PARTIAL）
+- ID / status / date / 开发者：`OUT-01A/B`、`OUT-12`、`OUT-18`、`OUT-20 Unix` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Seat C Neon）
+- 提交 SHA：`4a6042e7c837621fb21169bba47825fa8340ab67`（`4a6042e7`，主线合入 `2ef82d45`）— 另补齐 `origin/main` 拆分遗留的 `crates/server/Cargo.toml` dev-dependency `reqwest` `blocking` feature，并更新 `scripts/verify-unix-native.sh` 为 split crates 选择器（`-p cloudsync-engine`/`cloudsync-server`/`cloudsync-restic`）。
+- 关键加固（全部 `#[cfg(unix)]` / `#[cfg(any(target_os = "linux", target_os = "macos"))]`，零 Windows 开销）：
+  - `crates/base/src/model.rs`：`recover_unix_in_place_retirement` 三处崩溃恢复分支补齐 `sync_all()`；`internal_marker` 与 `instance.lock` 补齐 `O_NOFOLLOW | O_CLOEXEC`。
+  - `sdk/workspace-state/src/lib.rs`：Linux/macOS `publish_new` 改用原子单硬链接 `renameat2(RENAME_NOREPLACE)` / `renamex_np(RENAME_EXCL)`，消除 `persist_noclobber` 崩溃留下 `st_nlink == 2` 的隐患；候选打开补齐 `O_NOFOLLOW | O_CLOEXEC`。
+  - `crates/server/src/server.rs`：`copy_restore_stage_file` / `SharedIndexLease::open` 补齐 `O_NOFOLLOW | O_CLOEXEC`；`commit_mutation` 直接复用 `held.file.sync_all()` 避免无 `O_NOFOLLOW` 重开。
+  - 新增 `scripts/verify-unix-native.sh`（纯 LF，`sh -n` exit `0`）一键覆盖 Linux/macOS 原生验证。
+- 合并后复验（Windows x64，`--target-dir target/slow-c-unix`）：
+  - `cloudsync-workspace-state --lib` → exit `0`（39 passed; 0 failed; 0 ignored，`2.22s`）
+  - `cloudsync-base --lib independent_history_tests` → exit `0`（5 passed; 0 failed; 0 ignored）
+  - `cloudsync-server --lib replacement` → exit `0`（4 passed; 0 failed; 0 ignored，`0.85s`）
+  - 既有失败记录（未改动）：`server::independent_upload_publish_fault_windows_retain_original_and_refuse_replay` 在 `crates/server/src/server.rs:2511:69` 报 `NotFound`（`fs::metadata(&original)`），待单独排查。
+- `HOLD`：真实 Linux / macOS 内核运行与 512 MiB 实测须在对应授权主机执行 `sh scripts/verify-unix-native.sh`。
