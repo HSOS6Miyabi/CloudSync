@@ -51,6 +51,7 @@ type helperConfig struct {
 	Endpoint     string           `json:"endpoint"`
 	Token        string           `json:"token"`
 	RemotePath   string           `json:"remote_path"`
+	OwnedRandomWrites bool        `json:"owned_random_writes"`
 	BackendName  string           `json:"backend_name"`
 	BackendLabel string           `json:"backend_label"`
 	CapReadOnly  bool             `json:"backend_read_only"`

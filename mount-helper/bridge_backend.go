@@ -28,6 +28,7 @@ type bridgeBackend struct {
 	remotePath string
 	client     *http.Client
 	caps       Capabilities
+	ownedPart int // positive only after explicit authenticated owned-session capability handshake
 }
 
 type bridgeEntry struct {
@@ -67,7 +68,7 @@ func NewBridgeBackend(cfg *helperConfig) (*bridgeBackend, error) {
 	if label == "" {
 		label = "CloudSync remote storage"
 	}
-	return &bridgeBackend{
+	b := &bridgeBackend{
 		base:       endpoint,
 		token:      cfg.Token,
 		remotePath: strings.Trim(cfg.RemotePath, "/"),
@@ -88,7 +89,23 @@ func NewBridgeBackend(cfg *helperConfig) (*bridgeBackend, error) {
 			RangeReads:   true,
 			RandomWrites: true,
 		},
-	}, nil
+	}
+	if cfg.OwnedRandomWrites {
+		var capability struct {
+			Version int `json:"version"`
+			FreshOnly bool `json:"fresh_create_only"`
+			MaxPart int `json:"max_part"`
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := b.post(ctx, "owned-write/capability", map[string]any{}, &capability)
+		cancel()
+		if err != nil { return nil, fmt.Errorf("qualified owned write bridge unavailable (no fallback): %w",err) }
+		if capability.Version != 1 || !capability.FreshOnly || capability.MaxPart <= 0 || capability.MaxPart > 4<<20 {
+			return nil, errors.New("invalid owned fresh-write capability")
+		}
+		b.ownedPart=capability.MaxPart
+	}
+	return b,nil
 }
 
 func (b *bridgeBackend) Capabilities() Capabilities { return b.caps }
@@ -232,6 +249,7 @@ func (b *bridgeBackend) OpenRange(ctx context.Context, rel string, offset, lengt
 }
 
 func (b *bridgeBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	if b.ownedPart > 0 { return errors.New("owned fresh-write bridge forbids generic upload fallback") }
 	q := url.Values{}
 	q.Set("path", b.path(rel))
 	q.Set("overwrite", strconv.FormatBool(overwrite))
