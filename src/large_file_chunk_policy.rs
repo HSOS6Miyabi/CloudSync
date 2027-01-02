@@ -193,6 +193,22 @@
    fn limits()->Limits{Limits{max_object_bytes:16*1024,max_part_bytes:4096,max_parts:16,max_name_bytes:255}}
    fn config(format:SplitFormatV2)->SplitSettingV2{SplitSettingV2::Configured{format,threshold_bytes:4096,part_bytes:2048}}
    #[test]
+   fn external_hash_compatibility_only_explicit_wire_values_and_off_legacy_default()->Result<()>{
+      let b=binding();let policy=LargeFileSplitPolicyV2::new(b,7,config(SplitFormatV2::OpenListFolder),vec![])?;
+      let raw=serde_json::to_value(&policy)?;
+      assert!(raw.get("checksum_compatibility").is_none());
+      assert_eq!(serde_json::from_value::<LargeFileSplitPolicyV2>(raw.clone())?.checksum_compatibility(),ExternalHashCompatibility::Off);
+      for(mode,name)in[(ExternalHashCompatibility::RcloneMd5OpenListSha256,"rclone_md5_open_list_sha256"),(ExternalHashCompatibility::RcloneSha1OpenListSha256,"rclone_sha1_open_list_sha256")]{
+       let draft=policy.clone().with_checksum_compatibility_draft(mode);
+       let wire=serde_json::to_value(&draft)?;
+       assert_eq!(wire["checksum_compatibility"],name);
+       assert_eq!(serde_json::from_value::<LargeFileSplitPolicyV2>(wire)?,draft);
+       assert_eq!(draft.default_setting(),policy.default_setting());assert_eq!(draft.rules(),policy.rules());
+      }
+      let mut invalid=raw;invalid["checksum_compatibility"]="all_hashes".into();
+      assert!(serde_json::from_value::<LargeFileSplitPolicyV2>(invalid).is_err());Ok(())
+   }
+   #[test]
    fn additive_split_schema_defaults_off_and_keeps_v1_serde_contract()->Result<()>{
       let b=binding();let v1=Effective{content_crypt:true,name:NameMode::Plain,compress:Compression::Zstd,pack:false,self_preview:false};
       let before=serde_json::to_value(v1)?;

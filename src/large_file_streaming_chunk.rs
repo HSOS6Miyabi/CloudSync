@@ -4209,6 +4209,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_external_checksum_compatibility_emits_only_selected_one_and_holds_legacy_writes()->Result<()>{
+        use crate::large_file_chunk_policy::{SplitFormatV2 as F,ExternalHashCompatibility as C};
+        let limits=LargeScaleLimits::custom_bounded(4*1024*1024,5*1024*1024,4096,1024*1024,64,1024*1024)?;
+        let data=vec![0x51u8;12345];
+        // Independent known digest constants for the exact synthetic bytes.
+        let md5="b527f68150ff7ae0d97971a9137812da";
+        let sha1="cf6ebce8d0fc9484629291d8910825825a3f2901";
+        let sha256="e45f2a24df36601e30f2bfbf6df67d39de334c672f8a26e89fa0f156bb9a3475";
+        for mode in [C::RcloneMd5OpenListSha256,C::RcloneSha1OpenListSha256]{
+            for format in [F::RcloneSimpleJson,F::OpenListFolder]{
+                let temp=tempfile::tempdir()?;
+                let split=LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::for_cloudsync(format,mode),threshold_bytes:4096,part_bytes:4096});
+                let mut slicer=StreamingPartSlicer::new(temp.path(),"data","sample.bin".into(),data.len() as u64,&split,limits)?;
+                for part in data.chunks(997){slicer.write_all(part)?;}
+                let(group,_)=slicer.finish()?;
+                assert_eq!(group.wire_blake3,blake3::hash(&data).to_hex().as_str());assert_eq!(group.parts.len(),4);
+                assert_eq!(group.markers.len(),1);
+                match format{
+                    F::RcloneSimpleJson=>{
+                        let meta=chunk::RcloneMetadata::parse(&group.markers[0].raw_bytes)?;
+                        assert!(meta.blake3.is_none());
+                        match mode{
+                            C::RcloneMd5OpenListSha256=>{assert_eq!(meta.md5.as_deref(),Some(md5));assert!(meta.sha1.is_none());assert_eq!(group.wire_md5,md5);assert!(group.wire_sha1.is_empty());},
+                            C::RcloneSha1OpenListSha256=>{assert_eq!(meta.sha1.as_deref(),Some(sha1));assert!(meta.md5.is_none());assert_eq!(group.wire_sha1,sha1);assert!(group.wire_md5.is_empty());},
+                            C::Off=>unreachable!(),
+                        }
+                    }
+                    F::OpenListFolder=>{
+                        assert!(group.wire_md5.is_empty()&&group.wire_sha1.is_empty());
+                        assert_eq!(group.markers[0].relative_path,format!("[openlist_chunk]sample.bin/hash_sha256_{sha256}.part"));
+                        assert_eq!(group.markers[0].raw_bytes,&[0]);
+                    }
+                }
+            }
+        }
+        // Old serialized explicit all-three plan must remain readable as
+        // evidence, but may not generate a new triple hash stream.
+        let legacy:ExternalChunkFormat=serde_json::from_value(serde_json::json!({"kind":"open_list_folder","prefix":"[openlist_chunk]","suffix":".part","store_hashes":true}))?;
+        let temp=tempfile::tempdir()?;
+        let split=LargeSplitMode::Explicit(LargeSplitConfig{format:legacy,threshold_bytes:4096,part_bytes:4096});
+        assert!(StreamingPartSlicer::new(temp.path(),"data","sample.bin".into(),data.len() as u64,&split,limits).is_err());
+        assert_eq!(fs::read_dir(temp.path())?.count(),0);
+        Ok(())
+    }
+
+    #[test]
     fn split_compression_levels_follow_algorithm_and_identify_resume_state() {
         let spec = |mode, level| CombinedTransformSpec::combined(mode, level, false, None);
         for level in [1, 9, 10, 21, 22] {
