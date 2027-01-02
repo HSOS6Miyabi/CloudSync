@@ -10,7 +10,9 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     std::shared_ptr<reference_page_ui::View> referencePage;
     std::shared_ptr<ordinary_history_page_ui::View> ordinaryPage;
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
-    bool editorBusy=false;
+    bool editorBusy=false,closed=false;
+    uint64_t generation=0;
+    ordinary_history_page_ui::CancelToken activeCancel;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
     bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
     static std::shared_ptr<HistoryProcessorPanel> create(){
@@ -63,7 +65,11 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         auto weak=self->weak_from_this();
         self->saveRetention.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&!live->committed.enabled&&live->retentionAvailable&&live->requestRetention)live->requestRetention();});
         self->seedPolicy.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->seedAvailable&&live->requestSeed)live->requestSeed();});
-        self->observe.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->observationAvailable&&live->requestObserve)live->requestObserve();});
+        self->observe.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&!live->closed&&live->observationAvailable&&live->requestObserve){
+            live->begin_request();
+            if(live->ordinaryPage)live->ordinaryPage->cancel_inflight();
+            live->requestObserve();
+        }});
         self->qualify.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->qualificationAvailable&&live->requestQualification)live->requestQualification();});
         self->enable.Toggled([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->loading&&live->enable.IsOn()&&live->maximum.Text().empty())
             live->maximum.Text(L"10");});
@@ -85,9 +91,35 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         else if(status==L"not_applicable_disabled")recentHint.Text(hstring(tr_text(L"Both CloudSync-owned recycle and history must be enabled; saved window retained.",L"须同时开启 CloudSync 自有回收站与历史；保留已保存窗口。")));
         else recentHint.Text(hstring(tr_text(L"Combination is unqualified; no automatic reactivation.",L"组合尚未核验；不进行自动关联。")));
     }
+    uint64_t begin_request(){
+        activeCancel.cancel();
+        activeCancel=ordinary_history_page_ui::CancelToken{};
+        return ++generation;
+    }
+    bool is_request_current(uint64_t gen,ordinary_history_page_ui::CancelToken const& token) const noexcept{
+        return !closed&&gen!=0&&gen==generation&&!token.is_cancelled();
+    }
+    void cancel_inflight(){
+        activeCancel.cancel();
+        activeCancel=ordinary_history_page_ui::CancelToken{};
+        ++generation;
+        busy=false;
+        if(ordinaryPage)ordinaryPage->cancel_inflight();
+        refresh();
+    }
+    void close(){
+        closed=true;
+        activeCancel.cancel();
+        ++generation;
+        busy=false;
+        if(ordinaryPage)ordinaryPage->close();
+    }
     void load(State const& current,Capability const& observed,bool qualified){
         committed=current;facts=observed;ownerQualified=qualified;loading=true;
-        if(!observed.observed){load_recent({},L"unqualified");load_reference_inventory({});if(ordinaryPage)ordinaryPage->bind({});}
+        if(!observed.observed){
+            activeCancel.cancel();activeCancel=ordinary_history_page_ui::CancelToken{};++generation;
+            load_recent({},L"unqualified");load_reference_inventory({});if(ordinaryPage)ordinaryPage->bind({});
+        }
         enable.IsOn(current.enabled);strategy.SelectedIndex(current.strategy?0:-1);
         maximum.Text(current.maxVersions?hstring(std::to_wstring(*current.maxVersions)):hstring{});
         loading=false;refresh();

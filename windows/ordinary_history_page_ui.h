@@ -1,5 +1,7 @@
 #pragma once
 #include "reference_page_ui.h" // shared bounded integer/digest/display-path primitives only
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <set>
 #include <tuple>
@@ -21,6 +23,19 @@ struct Scope{
     std::wstring subject;
     bool operator==(Scope const&) const=default;
 };
+struct CancelToken{
+    std::shared_ptr<std::atomic<bool>> cancelled=std::make_shared<std::atomic<bool>>(false);
+    void cancel() const noexcept{if(cancelled)cancelled->store(true,std::memory_order_release);}
+    bool is_cancelled() const noexcept{return !cancelled||cancelled->load(std::memory_order_acquire);}
+};
+struct RequestTicket{
+    uint64_t generation=0;
+    Scope scope;
+    CancelToken token;
+    bool active(uint64_t currentGeneration,Scope const& currentScope) const noexcept{
+        return generation!=0&&generation==currentGeneration&&scope==currentScope&&!token.is_cancelled();
+    }
+};
 inline bool ready(Scope const& scope){
     return owner_qualification_ui::valid_scope(scope.binding)&&scope.binding.revision.policy>0&&exact_digest(scope.subject);
 }
@@ -41,6 +56,7 @@ enum class Kind{List,Version};
 struct Query{
     Kind kind=Kind::List;
     std::wstring logicalId,versionToken,cursor,inventoryDigest;
+    bool refresh=false;
     bool operator==(Query const&) const=default;
 };
 struct Row{
@@ -51,7 +67,13 @@ struct Row{
 struct Page{
     std::vector<Row> rows;
     std::wstring nextCursor,inventoryDigest;
+    std::optional<uint64_t> asOfUnixMs,snapshotEpoch,snapshotTtlMs;
+    bool snapshotCached=false,snapshotHit=false,truncated=false;
+    std::wstring degradedReason;
 };
+inline bool valid_degraded_reason(std::wstring_view reason) noexcept{
+    return reason.empty()||reason==L"row_cap_exceeded"||reason==L"memory_cap_exceeded"||reason==L"low_memory_fallback";
+}
 inline bool valid_cursor(std::wstring const& cursor){
     if(cursor.empty())return true;
     auto separator=cursor.find(L':');
@@ -66,6 +88,7 @@ inline bool valid_cursor(std::wstring const& cursor){
 }
 inline bool valid_query(Query const& q){
     if(!valid_cursor(q.cursor)||(!q.inventoryDigest.empty()&&!exact_digest(q.inventoryDigest)))return false;
+    if(q.refresh&&(!q.cursor.empty()||q.kind!=Kind::List||!q.versionToken.empty()))return false;
     if(q.kind==Kind::Version)return q.cursor.empty()&&exact_digest(q.logicalId)&&
         exact_digest(q.versionToken)&&exact_digest(q.inventoryDigest);
     return q.versionToken.empty()&&(q.logicalId.empty()||exact_digest(q.logicalId))&&
@@ -83,6 +106,7 @@ inline J request(Scope const& scope,Query const& q){
         put(L"action",L"history-list-versions");j.Insert(L"history_page_limit",V::CreateNumberValue(32));
         if(!q.logicalId.empty())put(L"history_logical_id",q.logicalId);
         if(!q.cursor.empty())put(L"history_cursor",q.cursor);
+        if(q.refresh)j.Insert(L"history_refresh",V::CreateBooleanValue(true));
     }else{
         put(L"action",L"history-preview-version");put(L"history_logical_id",q.logicalId);put(L"history_version_token",q.versionToken);
     }
@@ -104,12 +128,37 @@ inline std::optional<Row> decode_row(J const& item){
     }
     return row;
 }
+inline bool decode_snapshot_meta(J const& response,Page& out) noexcept{
+    try{
+        auto optU64=[&](wchar_t const* key,std::optional<uint64_t>& dst)->bool{
+            if(!response.HasKey(key)||response.GetNamedValue(key).ValueType()==T::Null)return true;
+            auto v=integer(response,key,maxExact);if(!v)return false;dst=*v;return true;
+        };
+        auto optBool=[&](wchar_t const* key,bool& dst)->bool{
+            if(!response.HasKey(key)||response.GetNamedValue(key).ValueType()==T::Null)return true;
+            if(response.GetNamedValue(key).ValueType()!=T::Boolean)return false;
+            dst=response.GetNamedBoolean(key);return true;
+        };
+        if(!optU64(L"as_of_unix_ms",out.asOfUnixMs)||!optU64(L"snapshot_epoch",out.snapshotEpoch)||
+           !optU64(L"snapshot_ttl_ms",out.snapshotTtlMs)||!optBool(L"snapshot_cached",out.snapshotCached)||
+           !optBool(L"snapshot_hit",out.snapshotHit)||!optBool(L"truncated",out.truncated))return false;
+        if(response.HasKey(L"degraded_reason")){
+            auto val=response.GetNamedValue(L"degraded_reason");
+            if(val.ValueType()==T::String){
+                out.degradedReason=std::wstring(val.GetString());
+                if(!valid_degraded_reason(out.degradedReason))return false;
+            }else if(val.ValueType()!=T::Null)return false;
+        }
+        return true;
+    }catch(...){return false;}
+}
 inline std::optional<Page> decode(J const& response,Scope const& scope,Query const& q) noexcept{
     try{
         if(!ready(scope)||!valid_query(q)||decode_scope(response,scope.binding)!=scope||
            !response.GetNamedBoolean(L"complete_owned_inventory"))return {};
         Page out;out.inventoryDigest=std::wstring(response.GetNamedString(L"inventory_digest"));
-        if(!exact_digest(out.inventoryDigest)||(!q.inventoryDigest.empty()&&q.inventoryDigest!=out.inventoryDigest))return {};
+        if(!exact_digest(out.inventoryDigest)||(!q.inventoryDigest.empty()&&!q.refresh&&q.inventoryDigest!=out.inventoryDigest))return {};
+        if(!decode_snapshot_meta(response,out))return {};
         if(q.kind==Kind::Version){
             if(response.GetNamedBoolean(L"content_preview_available")||response.HasKey(L"rows")||response.HasKey(L"next_cursor"))return {};
             auto row=decode_row(response.GetNamedObject(L"version"));
@@ -138,12 +187,17 @@ inline std::optional<Page> decode(J const& response,Scope const& scope,Query con
         return out;
     }catch(...){return {};}
 }
-inline std::optional<Page> fetch(Scope const& scope,Query const& q) noexcept{
+inline std::optional<Page> fetch(Scope const& scope,Query const& q,CancelToken const& cancel) noexcept{
     try{
+        if(cancel.is_cancelled())return {};
         auto j=request(scope,q);std::string response;std::wstring error;
         if(!desktop_ipc::processor_policy_json(winrt::to_string(j.Stringify()),response,error,60000)||response.empty())return {};
+        if(cancel.is_cancelled())return {};
         return decode(J::Parse(winrt::to_hstring(response)),scope,q);
     }catch(...){return {};}
+}
+inline std::optional<Page> fetch(Scope const& scope,Query const& q) noexcept{
+    return fetch(scope,q,CancelToken{});
 }
 inline std::wstring time_text(uint64_t ms){
     constexpr uint64_t epoch=116444736000000000ULL;
@@ -158,6 +212,31 @@ inline std::wstring time_text(uint64_t ms){
         }
     }
     return std::to_wstring(ms)+L" ms UTC";
+}
+inline std::wstring degraded_notice(std::wstring_view reason,bool zh){
+    if(reason==L"row_cap_exceeded")return zh?L"结果已达有界快照行数上限，已降级为单页只读展示；点击“刷新快照”或按文件筛选。":L"Snapshot row cap reached; degraded to bounded single-page read. Use Refresh snapshot or filter by file.";
+    if(reason==L"memory_cap_exceeded")return zh?L"结果已达有界快照内存上限，未在内存保留整表；点击“刷新快照”或按文件筛选。":L"Snapshot memory cap reached; full listing not retained in memory. Use Refresh snapshot or filter by file.";
+    if(reason==L"low_memory_fallback")return zh?L"低内存模式：已启用有界截断展示。":L"Low-memory mode: bounded truncated view active.";
+    return zh?L"已达有界快照上限，列表已截断。":L"Bounded snapshot limit reached; listing truncated.";
+}
+inline std::wstring snapshot_summary(Page const& page,bool zh){
+    std::wstring out;
+    if(page.asOfUnixMs){
+        out+=(zh?L"快照时间：":L"As-of snapshot: ")+time_text(*page.asOfUnixMs);
+    }
+    if(page.snapshotEpoch){
+        if(!out.empty())out+=L"  ·  ";
+        out+=(zh?L"代次 #":L"Epoch #")+std::to_wstring(*page.snapshotEpoch);
+    }
+    if(page.snapshotCached){
+        if(!out.empty())out+=L"  ·  ";
+        out+=page.snapshotHit?(zh?L"命中绑定快照":L"Bound snapshot page"):(zh?L"已建立只读快照":L"Read-only snapshot created");
+    }
+    if(page.truncated){
+        if(!out.empty())out+=L"\n";
+        out+=degraded_notice(page.degradedReason,zh);
+    }
+    return out;
 }
 inline std::wstring display(Row const& row,bool zh){
     return row.originalRelative+L"  ·  "+time_text(row.unixMs)+L"  ·  "+

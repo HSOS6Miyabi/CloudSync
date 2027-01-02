@@ -3,12 +3,17 @@
 struct RecyclePageControls{
     ToggleSwitch enabled{nullptr};ComboBox strategy{nullptr},originPicker{nullptr};
     TextBox days{nullptr},maxBytes{nullptr},deleteDelay{nullptr},historyWindow{nullptr},alternateName{nullptr};
-    TextBlock status{nullptr},operationEvidence{nullptr},originEvidence{nullptr},inventory{nullptr},referenceInventory{nullptr},restoreHint{nullptr},historyWindowHint{nullptr};
+    TextBlock status{nullptr},operationEvidence{nullptr},originEvidence{nullptr},inventory{nullptr},snapshotStatus{nullptr},referenceInventory{nullptr},restoreHint{nullptr},historyWindowHint{nullptr};
+    ProgressBar loadingBar{nullptr};
     reference_inventory_ui::Summary referenceSummary;
     std::shared_ptr<reference_page_ui::View> referencePage;
     ListView rows{nullptr};Button saveRetention{nullptr},seedPolicy{nullptr},qualify{nullptr},save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
     recycle_settings_ui::Snapshot snapshot;
-    bool busy=false,loading=false,qualificationSupported=false,qualificationUnknown=false;
+    bool busy=false,mutating=false,loading=false,qualificationSupported=false,qualificationUnknown=false;
+    std::shared_ptr<std::atomic<bool>> activeCancel;
+    std::optional<uint64_t> snapshotAsOfUnixMs,snapshotEpoch;
+    bool snapshotTruncated=false;
+    std::wstring snapshotDegradedReason;
     recycle_settings_ui::Binding qualificationBinding,seedBinding,retentionBinding;
     std::optional<owner_qualification_ui::Receipt> qualificationReceipt;
     std::function<void()> saveRetentionPreference;
@@ -41,7 +46,7 @@ void recycle_page_update_access(){
     if(p.saveRetention)p.saveRetention.IsEnabled(preference);
     p.historyWindow.IsEnabled(a.historyWindow&&bool(p.savePolicy));
     p.save.IsEnabled((a.policy||a.toggleOn||a.toggleOff)&&bool(p.savePolicy));
-    p.refresh.IsEnabled(!p.busy&&bool(p.observe));
+    p.refresh.IsEnabled(!p.mutating&&bool(p.observe));
     if(p.seedPolicy)p.seedPolicy.IsEnabled(!p.busy&&owner_management_policy_ui::seed_scope(p.seedBinding));
     if(p.qualify)p.qualify.IsEnabled(!p.busy&&!p.qualificationUnknown&&p.qualificationSupported&&p.qualificationBinding.observed&&
         p.snapshot.observed&&p.snapshot.ownerQualified&&!p.snapshot.canSelectManaged);
@@ -52,7 +57,47 @@ void recycle_page_update_access(){
     p.preview.IsEnabled(a.preview&&bool(p.previewSelected));p.restore.IsEnabled(a.restore&&bool(p.restoreSelected));
     p.alternateName.IsEnabled(a.restore&&bool(p.restoreSelected));
     p.erase.IsEnabled(a.permanentDelete&&bool(p.previewErase));p.purge.IsEnabled(a.purge&&bool(p.previewPurge));
+    if(p.loadingBar){
+        p.loadingBar.IsIndeterminate(p.busy);
+        p.loadingBar.Visibility(p.busy?Visibility::Visible:Visibility::Collapsed);
+    }
     if(p.referencePage)p.referencePage->set_outer_busy(p.busy);
+}
+void recycle_page_cancel_inflight(){
+    if(recyclePage.activeCancel)recyclePage.activeCancel->store(true,std::memory_order_release);
+    recyclePage.activeCancel.reset();
+    ++recyclePageEpoch;
+    if(!recyclePage.mutating)recyclePage.busy=false;
+    recycle_page_update_access();
+}
+void recycle_page_update_snapshot_meta(std::optional<uint64_t> asOfUnixMs,std::optional<uint64_t> epoch,
+    bool truncated,std::wstring const& degradedReason){
+    auto& p=recyclePage;
+    p.snapshotAsOfUnixMs=asOfUnixMs;p.snapshotEpoch=epoch;
+    p.snapshotTruncated=truncated;p.snapshotDegradedReason=degradedReason;
+    if(!p.snapshotStatus)return;
+    std::wstring text;
+    if(asOfUnixMs){
+        text+=(ui::chinese()?L"快照时间：":L"As-of snapshot: ")+ordinary_history_page_ui::time_text(*asOfUnixMs);
+    }
+    if(epoch){
+        if(!text.empty())text+=L"  ·  ";
+        text+=(ui::chinese()?L"代次 #":L"Epoch #")+std::to_wstring(*epoch);
+    }
+    if(truncated){
+        if(!text.empty())text+=L"\n";
+        text+=ordinary_history_page_ui::degraded_notice(degradedReason,ui::chinese());
+    }
+    p.snapshotStatus.Text(hstring(text));
+    p.snapshotStatus.Visibility(text.empty()?Visibility::Collapsed:Visibility::Visible);
+}
+void recycle_page_workspace_changed(){
+    recycle_page_cancel_inflight();
+    recyclePage.retentionBinding={};recyclePage.seedBinding={};recyclePage.qualificationBinding={};
+    recyclePage.qualificationSupported=false;recyclePage.qualificationUnknown=false;
+    recyclePage.qualificationReceipt.reset();
+    recycle_page_update_snapshot_meta({},{},false,{});
+    recycle_page_load({});
 }
 void recycle_page_reference_inventory(reference_inventory_ui::Summary const& summary,reference_page_ui::Binding const& scope={}){
     auto& p=recyclePage;p.referenceSummary=summary;
@@ -218,18 +263,24 @@ winrt::fire_and_forget recycle_page_reference_read(reference_page_ui::Query quer
     auto lifetime=get_strong();auto view=recyclePage.referencePage;winrt::apartment_context uiThread;
     if(!view)co_return;
     const auto epoch=recyclePageEpoch;
-    auto current=[&]{return !quitting&&!rebuilding&&child&&epoch==recyclePageEpoch&&recyclePage.referencePage==view&&
+    auto cancelToken=std::make_shared<std::atomic<bool>>(false);
+    auto current=[&]{return !quitting&&!rebuilding&&child&&!cancelToken->load(std::memory_order_acquire)&&
+        epoch==recyclePageEpoch&&recyclePage.referencePage==view&&
         activeRoot.wstring()==scope.root&&activeState.wstring()==scope.state&&activeProcessorConfig==scope.storage&&
         view->serial==serial&&view->binding==scope&&view->summary==summary;};
-    if(recyclePage.busy||!current()||!reference_page_ui::ready(summary,scope,query.kind)){
+    if(recyclePage.busy||recyclePage.mutating||!current()||!reference_page_ui::ready(summary,scope,query.kind)){
         view->finish(serial,{});co_return;
     }
+    if(recyclePage.activeCancel)recyclePage.activeCancel->store(true,std::memory_order_release);
+    recyclePage.activeCancel=cancelToken;
     recyclePage.busy=true;recycle_page_update_access();
     co_await winrt::resume_background();
+    if(cancelToken->load(std::memory_order_acquire))co_return;
     auto result=reference_page_ui::fetch(scope,summary,query);
+    if(cancelToken->load(std::memory_order_acquire))co_return;
     co_await uiThread;
     if(!current()){
-        if(epoch==recyclePageEpoch&&recyclePage.referencePage==view){
+        if(epoch==recyclePageEpoch&&recyclePage.referencePage==view&&!recyclePage.mutating){
             recyclePage.busy=false;if(view->serial==serial)recycle_page_reference_inventory(reference_inventory_ui::held());recycle_page_update_access();
         }
         co_return;
@@ -242,21 +293,26 @@ winrt::fire_and_forget recycle_page_reference_read(reference_page_ui::Query quer
 
 winrt::fire_and_forget recycle_page_observe(){
     auto lifetime=get_strong();winrt::apartment_context uiThread;
-    if(quitting||rebuilding||!recyclePage.enabled||recyclePage.busy)co_return;
+    if(quitting||rebuilding||!recyclePage.enabled||recyclePage.mutating)co_return;
     if(!child||activeRoot.empty()||activeState.empty()||activeProcessorConfig.empty()){
-        recycle_page_load({});co_return;
+        recycle_page_workspace_changed();co_return;
     }
     using J=Windows::Data::Json::JsonObject;using V=Windows::Data::Json::JsonValue;
     using T=Windows::Data::Json::JsonValueType;
     using namespace recycle_settings_ui;
+    if(recyclePage.activeCancel)recyclePage.activeCancel->store(true,std::memory_order_release);
+    auto cancelToken=std::make_shared<std::atomic<bool>>(false);
+    recyclePage.activeCancel=cancelToken;
     const auto generation=++recyclePageEpoch;
     const auto boundRoot=activeRoot.wstring(),boundState=activeState.wstring(),boundStorage=activeProcessorConfig;
-    recyclePage.busy=true;recycle_page_update_access();
+    recyclePage.busy=true;recycle_page_update_snapshot_meta({},{},false,{});recycle_page_update_access();
     const bool previouslyReported=reference_inventory_ui::reported(recyclePage.referenceSummary);
     auto reference=previouslyReported?reference_inventory_ui::held():reference_inventory_ui::Summary{};
     recycle_page_reference_inventory(reference);
     Snapshot decoded;Binding qualifiedBinding,seedBinding,retentionBinding,referenceBinding;bool qualifiedSupported=false;
+    std::optional<uint64_t> asOfUnixMs,snapshotEpoch;bool snapshotTruncated=false;std::wstring snapshotDegradedReason;
     co_await winrt::resume_background();
+    if(cancelToken->load(std::memory_order_acquire))co_return;
     try{
         auto request=[&](wchar_t const* action){
             J j;j.Insert(L"action",V::CreateStringValue(action));j.Insert(L"root",V::CreateStringValue(hstring(boundRoot)));
@@ -276,9 +332,11 @@ winrt::fire_and_forget recycle_page_observe(){
             return std::wstring(j.GetNamedString(key));
         };
         auto get=[&](J const& j){
+            if(cancelToken->load(std::memory_order_acquire))throw std::runtime_error("owner observation cancelled");
             std::string response;std::wstring error;
             if(!desktop_ipc::processor_policy_json(to_string(j.Stringify()),response,error,60000)||response.empty())
                 throw std::runtime_error("owner observation held");
+            if(cancelToken->load(std::memory_order_acquire))throw std::runtime_error("owner observation cancelled");
             return J::Parse(to_hstring(response));
         };
         const auto prior=get(request(L"get"));
@@ -291,6 +349,11 @@ winrt::fire_and_forget recycle_page_observe(){
         const auto result=get(query);
         if(integer(result,L"expected_control_generation")!=cg||integer(result,L"expected_revision")!=rev||
            integer(result,L"expected_split_revision")!=split)throw std::runtime_error("owner observation revision changed");
+        asOfUnixMs=integer(result,L"as_of_unix_ms");
+        snapshotEpoch=integer(result,L"snapshot_epoch");
+        snapshotTruncated=boolean(result,L"truncated").value_or(false);
+        snapshotDegradedReason=string(result,L"degraded_reason");
+        if(!ordinary_history_page_ui::valid_degraded_reason(snapshotDegradedReason))snapshotDegradedReason.clear();
         auto current=result.GetNamedObject(L"current"),status=result.GetNamedObject(L"status"),ops=status.GetNamedObject(L"operations");
         auto route=string(status,L"route");
         if(route==L"native_required")decoded.route=Route::NativeRequired;else if(route==L"native_disabled")decoded.route=Route::NativeDisabled;
@@ -353,10 +416,11 @@ winrt::fire_and_forget recycle_page_observe(){
         if(owner_management_policy_ui::inactive_retention_supported(result,observed))retentionBinding=observed;
     }catch(...){decoded={};reference=previouslyReported||reference_inventory_ui::reported(reference)?reference_inventory_ui::held():reference_inventory_ui::Summary{};}
     co_await uiThread;
-    if(quitting||rebuilding||generation!=recyclePageEpoch||!recyclePage.enabled)co_return;
+    if(quitting||rebuilding||cancelToken->load(std::memory_order_acquire)||generation!=recyclePageEpoch||!recyclePage.enabled)co_return;
     recyclePage.busy=false;
     if(!child||activeRoot.wstring()!=boundRoot||activeState.wstring()!=boundState||activeProcessorConfig!=boundStorage){
         recyclePage.retentionBinding={};recyclePage.seedBinding={};recyclePage.qualificationBinding={};recyclePage.qualificationSupported=false;recyclePage.qualificationReceipt.reset();
+        recycle_page_update_snapshot_meta({},{},false,{});
         recycle_page_load({});co_return;
     }
     recyclePage.qualificationSupported=qualifiedSupported;recyclePage.qualificationBinding=qualifiedBinding;recyclePage.seedBinding=seedBinding;recyclePage.retentionBinding=retentionBinding;
@@ -364,6 +428,8 @@ winrt::fire_and_forget recycle_page_observe(){
     // A fresh successful owner observation is required after an unknown
     // outcome. It grants neither automatic retry nor policy mutation.
     if(decoded.observed)recyclePage.qualificationUnknown=false;
+    recycle_page_update_snapshot_meta(decoded.observed?asOfUnixMs:std::nullopt,decoded.observed?snapshotEpoch:std::nullopt,
+        decoded.observed&&snapshotTruncated,decoded.observed?snapshotDegradedReason:std::wstring{});
     recycle_page_load(decoded,reference,decoded.observed?referenceBinding:reference_page_ui::Binding{});
     if(recyclePage.qualificationReceipt&&(decoded.effectiveEnabled!=true||decoded.selectedStrategy!=Strategy::MoveToOwnedTrash))
         recyclePage.status.Text(hstring(ui::chinese()?L"合成能力验证通过；CloudSync 自有回收站尚未启用。实际启用仍需独立合资格策略预览。":L"Synthetic capability verified; CloudSync-owned recycle not enabled. Activation still requires a separate qualified policy preview."));
@@ -381,11 +447,11 @@ winrt::fire_and_forget recycle_page_qualify(){
     if(!current()||!valid_scope(scope))co_return;
     Purpose purpose{Kind::Recycle,0,p.snapshot.policy.retentionDays,p.snapshot.policy.retentionMaxBytes};
     if(!valid(purpose))co_return;
-    p.retentionBinding={};p.busy=true;recycle_page_update_access();
+    p.retentionBinding={};p.busy=true;p.mutating=true;recycle_page_update_access();
     int32_t result=Held;auto receipt=std::make_shared<Receipt>();
     try{result=co_await verify(scope,purpose,settings.Content().try_as<FrameworkElement>(),current,receipt);}catch(...){result=owner_qualification_ui::Result::Unknown;}
     if(!current()){
-        if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.qualificationSupported=false;recyclePage.qualificationBinding={};recycle_page_load({});}
+        if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.mutating=false;recyclePage.qualificationSupported=false;recyclePage.qualificationBinding={};recycle_page_load({});}
         co_return;
     }
     if(result==Qualified||result==owner_qualification_ui::Result::Unknown||result==Stale){
@@ -394,7 +460,7 @@ winrt::fire_and_forget recycle_page_qualify(){
         recyclePage.status.Text(hstring(result==Qualified?(ui::chinese()?L"合成能力验证通过；策略未变更。请重新核验工作区状态后再单独开启。":L"Synthetic capability verified. Policy unchanged. Re-observe before separately enabling."):
             (ui::chinese()?L"验证结果未确认。请重新观察；不会自动重试或开启回收站。":L"Verification outcome unconfirmed. Re-observe; no automatic retry or enable.")));
     }else if(result==Held)recyclePage.status.Text(hstring(ui::chinese()?L"能力预览不可用；未执行测试。":L"Capability preview unavailable; no test performed."));
-    recyclePage.busy=false;recycle_page_update_access();
+    recyclePage.busy=false;recyclePage.mutating=false;recycle_page_update_access();
 }
 winrt::fire_and_forget recycle_seed_owner_policy(){
     using namespace owner_management_policy_ui;
@@ -402,11 +468,11 @@ winrt::fire_and_forget recycle_seed_owner_policy(){
     auto current=[this,scope,epoch]{return !quitting&&!rebuilding&&epoch==recyclePageEpoch&&child&&activeRoot.wstring()==scope.root&&
         activeState.wstring()==scope.state&&activeProcessorConfig==scope.storage&&recyclePage.seedBinding==scope;};
     if(recyclePage.busy||!seed_scope(scope)||!current())co_return;
-    recyclePage.busy=true;recycle_page_update_access();
+    recyclePage.busy=true;recyclePage.mutating=true;recycle_page_update_access();
     int32_t result=Result::Held;
     try{result=co_await seed(scope,settings.Content().try_as<FrameworkElement>(),current);}catch(...){result=Result::Unknown;}
-    if(!current()){if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.seedBinding={};recycle_page_load({});}co_return;}
-    recyclePage.busy=false;
+    if(!current()){if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.mutating=false;recyclePage.seedBinding={};recycle_page_load({});}co_return;}
+    recyclePage.busy=false;recyclePage.mutating=false;
     if(result!=Result::Cancelled){recyclePage.seedBinding={};recyclePage.status.Text(hstring(result==Result::Qualified?
         (ui::chinese()?L"初始策略已建立（1/1/0）；功能未开启。请重新观察后验证能力。":L"Initial policy created (1/1/0). No feature enabled. Re-observe before qualification."):
         (ui::chinese()?L"初始化结果未确认；请重新观察，不自动重试。":L"Initialization unconfirmed; re-observe, no automatic retry.")));}
@@ -423,10 +489,10 @@ winrt::fire_and_forget recycle_save_inactive_retention(){
     if(!days.empty()){auto value=recycle_settings_ui::positive_decimal(days,UINT32_MAX);if(!value){p.status.Text(hstring(ui::chinese()?L"保留天数须为正整数或留空。":L"Retention days must be positive or blank."));co_return;}change.retentionDays=static_cast<uint32_t>(*value);}
     if(!bytes.empty()){auto value=recycle_settings_ui::positive_decimal(bytes,maxExact);if(!value){p.status.Text(hstring(ui::chinese()?L"最大字节须为可精确表示的正整数或留空。":L"Maximum bytes must be an exactly representable positive integer or blank."));co_return;}change.retentionBytes=*value;}
     if(change.retentionDays==p.snapshot.policy.retentionDays&&change.retentionBytes==p.snapshot.policy.retentionMaxBytes)co_return;
-    p.busy=true;recycle_page_update_access();int32_t result=Result::Held;
+    p.busy=true;p.mutating=true;recycle_page_update_access();int32_t result=Result::Held;
     try{result=co_await save_inactive_retention(scope,change,settings.Content().try_as<FrameworkElement>(),current);}catch(...){result=Result::Unknown;}
-    if(!current()){if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.retentionBinding={};recycle_page_load({});}co_return;}
-    p.busy=false;
+    if(!current()){if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.mutating=false;recyclePage.retentionBinding={};recycle_page_load({});}co_return;}
+    p.busy=false;p.mutating=false;
     if(result==Result::Qualified){p.snapshot.policy.retentionDays=change.retentionDays;p.snapshot.policy.retentionMaxBytes=change.retentionBytes;p.qualificationReceipt.reset();}
     if(result==Result::Qualified||result==Result::Unknown||result==Result::Stale){p.retentionBinding={};p.qualificationSupported=false;p.qualificationBinding={};p.qualificationReceipt.reset();}
     recycle_page_update_access();
@@ -435,6 +501,7 @@ winrt::fire_and_forget recycle_save_inactive_retention(){
     else if(result==Result::Held)p.status.Text(hstring(ui::chinese()?L"Owner 暂不允许保留偏好预览；策略未修改。":L"Owner held retention preview; policy not modified."));
 }
 StackPanel build_recycle_settings_page(){
+    if(recyclePage.activeCancel)recyclePage.activeCancel->store(true,std::memory_order_release);
     ++recyclePageEpoch;recyclePage=RecyclePageControls{};
     auto label=[](wchar_t const* en,wchar_t const* zh){return hstring(ui::chinese()?zh:en);};
     auto result=page(label(L"Recycle bin",L"回收站"),label(L"Manage deleted files within this workspace.",L"管理当前工作区中已删除的文件。"));
@@ -476,6 +543,15 @@ StackPanel build_recycle_settings_page(){
     result.Children().Append(setting_card(label(L"Recycle policy",L"回收站策略"),label(L"Retention and history are separate from the recycle bin.",L"版本历史和回收站独立管理。"),options));
     auto list=StackPanel();list.Spacing(10);
     recyclePage.inventory=raw_text(L"",12);recyclePage.inventory.TextWrapping(TextWrapping::Wrap);list.Children().Append(recyclePage.inventory);
+    recyclePage.snapshotStatus=raw_text(L"",12);recyclePage.snapshotStatus.TextWrapping(TextWrapping::Wrap);
+    recyclePage.snapshotStatus.Visibility(Visibility::Collapsed);
+    ordinary_history_page_ui::apply_secondary_theme_brush(recyclePage.snapshotStatus);
+    Automation::AutomationProperties::SetAutomationId(recyclePage.snapshotStatus,L"RecycleSnapshotStatus");
+    list.Children().Append(recyclePage.snapshotStatus);
+    recyclePage.loadingBar=ProgressBar();recyclePage.loadingBar.IsIndeterminate(false);
+    recyclePage.loadingBar.Visibility(Visibility::Collapsed);
+    Automation::AutomationProperties::SetAutomationId(recyclePage.loadingBar,L"RecycleLoadingBar");
+    list.Children().Append(recyclePage.loadingBar);
     recyclePage.referenceInventory=raw_text(L"",12);recyclePage.referenceInventory.TextWrapping(TextWrapping::Wrap);
     Automation::AutomationProperties::SetAutomationId(recyclePage.referenceInventory,L"RecyclePackedReferenceInventory");
     list.Children().Append(recyclePage.referenceInventory);
@@ -519,7 +595,7 @@ StackPanel build_recycle_settings_page(){
             self->recyclePage.savePolicy();
         }
     });
-    recyclePage.refresh.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.observe)self->recyclePage.observe();});
+    recyclePage.refresh.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.mutating&&self->recyclePage.observe)self->recyclePage.observe();});
     recyclePage.preview.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.previewSelected&&recycle_settings_ui::access(self->recyclePage.snapshot,self->recyclePage.rows.SelectedIndex()>=0).preview)self->recyclePage.previewSelected();});
     recyclePage.restore.Click([weak](auto&&,auto&&){
         if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.restoreSelected&&

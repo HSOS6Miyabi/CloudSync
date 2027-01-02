@@ -817,6 +817,439 @@ pub(crate) fn observe_owned_history_versions(command:&PolicyEditCommand,scope:[u
  reply.insert("expected_split_revision".into(),command.expected_split_revision.into());
  Ok(result)
 }
+
+/// Explicit browse paging options for bounded as-of snapshots.
+/// `refresh: true` invalidates any cached snapshot for the scope and forces a
+/// fresh bounded scope observation (never reusing a stale cursor).
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct BrowsePageOptions{
+ pub refresh:bool,
+}
+impl BrowsePageOptions{
+ pub(crate) const fn cached()->Self{Self{refresh:false}}
+ pub(crate) const fn refresh()->Self{Self{refresh:true}}
+}
+
+struct HistoryBrowsePayload{
+ snapshot:cloudsync_base::remote_history::HistoryMetadataSnapshot,
+ subject:String,
+ sequence:u64,
+ revisions:(u64,u64,u64),
+}
+
+struct RecycleBrowsePayload{
+ inventory:cloudsync_base::remote_recycle::RecycleGroupInventory,
+ scope:[u8;32],
+ owner:[u8;32],
+ revisions:(u64,u64,u64),
+ origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,
+ view:cloudsync_base::remote_recycle::RecycleViewOrigin,
+ all:cloudsync_base::remote_recycle::RecyclePurgePreview,
+ cursor_digest:String,
+}
+impl RecycleBrowsePayload{
+ fn estimate_bytes(inventory:&cloudsync_base::remote_recycle::RecycleGroupInventory)->usize{
+  use cloudsync_base::remote_history::{HistoryGroupLocation,HistoryGroupMember};
+  let mut total=inventory.records().len().saturating_mul(std::mem::size_of::<cloudsync_base::remote_recycle::RecycledGroupRecord>());
+  for r in inventory.records(){
+   total=total.saturating_add(r.group_op.capacity());
+   total=total.saturating_add(r.plan.members.len().saturating_mul(std::mem::size_of::<HistoryGroupMember>()));
+   for m in &r.plan.members{
+    match m{
+     HistoryGroupMember::Current(v)=>{
+      total=total.saturating_add(v.relative.capacity()+v.object_id.capacity()+v.object_version.capacity());
+     }
+     HistoryGroupMember::Archived(v)=>{
+      total=total.saturating_add(v.original_relative.capacity()+v.archive_relative.capacity()+v.object_id.capacity()+v.object_version.capacity());
+     }
+    }
+   }
+   total=total.saturating_add(r.receipts.len().saturating_mul(std::mem::size_of::<cloudsync_base::remote_history::HistoryGroupReceipt>()));
+   for rec in &r.receipts{
+    total=total.saturating_add(rec.source_id.capacity()+rec.source_version.capacity());
+    match &rec.location{
+     HistoryGroupLocation::Recycled{locator,object_id,object_version}=>{
+      total=total.saturating_add(locator.capacity()+object_id.capacity()+object_version.capacity());
+     }
+     HistoryGroupLocation::Restored{relative,object_id,object_version,..}=>{
+      total=total.saturating_add(relative.capacity()+object_id.capacity()+object_version.capacity());
+     }
+     HistoryGroupLocation::PermanentlyAbsent=>{}
+    }
+   }
+  }
+  total
+ }
+ fn correlate_group(&self,record:&cloudsync_base::remote_recycle::RecycledGroupRecord)->Result<String>{
+  Ok(blake3::hash(&serde_json::to_vec(&(
+   "CS/recycle-owner-group/v1",self.scope,self.owner,self.revisions,self.origin,self.all.digest.as_str(),&record.group_op
+  ))?).to_hex().to_string())
+ }
+ fn page_cursor(&self,index:u64)->Result<String>{
+  let seal=blake3::hash(&serde_json::to_vec(&(
+   "CS/recycle-browse-page/v1",self.scope,self.owner,self.revisions,self.origin,self.cursor_digest.as_str(),index
+  ))?).to_hex().to_string();
+  cloudsync_base::remote_recycle::inventory_cursor(index,&seal)
+ }
+ fn list_page(&self,command:&PolicyEditCommand)->Result<serde_json::Value>{
+  use cloudsync_base::remote_history::HistoryGroupMember;
+  command.validate_wire()?;
+  ensure!(
+   command.target.is_none()
+    &&(command.expected_control_generation,command.expected_revision,command.expected_split_revision)==self.revisions,
+   "recycle browse policy revision changed"
+  );
+  let PolicyEditWire::Recycle{request:RecycleEditWire::List{origin,cursor,limit}}=&command.edit else{
+   anyhow::bail!("recycle list command expected")
+  };
+  ensure!(*origin==self.origin&&(1..=128).contains(limit),"recycle page origin or limit changed");
+  let len=self.inventory.records().len();
+  let start=if let Some(c)=cursor{
+   let (index,digest)=recycle_cursor_parts(c)?;
+   let expected=self.page_cursor(index)?;
+   ensure!(expected.ends_with(digest)&&expected.as_str()==c.as_str(),"recycle browse cursor changed with snapshot");
+   usize::try_from(index)?
+  }else{0};
+  ensure!(start<=len,"recycle page offset invalid");
+  let end=start.saturating_add(*limit as usize).min(len);
+  let mut rows=Vec::with_capacity(end-start);
+  for record in &self.inventory.records()[start..end]{
+   let current=record.plan.members.iter().find_map(|member|match member{HistoryGroupMember::Current(v)=>Some(v),_=>None})
+    .context("recycle group current member missing")?;
+   let (members,stored_bytes)=record.stored_summary()?;
+   rows.push(serde_json::json!({
+    "group_token":self.correlate_group(record)?,"origin":self.origin,
+    "relative":current.relative,"members":members,"stored_bytes":stored_bytes,"recycled_unix_ms":record.confirmed_unix_ms
+   }));
+  }
+  let next=if end<len{Some(self.page_cursor(u64::try_from(end)?)?)}else{None};
+  Ok(serde_json::json!({
+   "origin":self.origin,"view":self.view,"recycle_inventory_qualified":true,
+   "rows":rows,"next_cursor":next,"groups":self.all.groups,"members":self.all.members,"stored_bytes":self.all.stored_bytes,
+   "expected_control_generation":self.revisions.0,"expected_revision":self.revisions.1,"expected_split_revision":self.revisions.2
+  }))
+ }
+}
+
+/// Bounded per-owner as-of browse snapshot manager for history and recycle
+/// paged browsing.
+///
+/// Safety invariants:
+/// - Strictly read-only presentation state: zero file payload hydration, zero
+///   open file handles or SQLite transactions retained between pages, and zero
+///   extra scans/locks/hashes on normal file sync paths.
+/// - First page performs the bounded scope observation and binds the snapshot
+///   to `(owner, workspace, scope, epoch)` + random-nonce `cursor_digest`.
+/// - Subsequent pages serve directly from the bound snapshot without repeating
+///   the full NTFS/scope sweep.
+/// - Explicit `refresh: true`, epoch/revision change, cursor digest mismatch,
+///   or TTL expiry invalidates/rejects stale views rather than silently
+///   skipping or fabricating rows.
+/// - Write/delete/restore/overwrite paths NEVER consume snapshot rows as
+///   authorization; they continue to require fresh live owner verification and
+///   call `invalidate_for_mutation`.
+pub(crate) struct BrowseSnapshotManager{
+ history:cloudsync_base::snapshot_policy::BrowseSnapshotCache<HistoryBrowsePayload>,
+ recycle:cloudsync_base::snapshot_policy::BrowseSnapshotCache<RecycleBrowsePayload>,
+}
+impl Default for BrowseSnapshotManager{
+ fn default()->Self{
+  Self{
+   history:cloudsync_base::snapshot_policy::BrowseSnapshotCache::with_defaults(),
+   recycle:cloudsync_base::snapshot_policy::BrowseSnapshotCache::with_defaults(),
+  }
+ }
+}
+impl BrowseSnapshotManager{
+ pub(crate) fn new(limits:cloudsync_base::snapshot_policy::BrowseSnapshotLimits)->Result<Self>{
+  Ok(Self{
+   history:cloudsync_base::snapshot_policy::BrowseSnapshotCache::new(limits)?,
+   recycle:cloudsync_base::snapshot_policy::BrowseSnapshotCache::new(limits)?,
+  })
+ }
+ pub(crate) fn history_stats(&self)->cloudsync_base::snapshot_policy::BrowseSnapshotStats{self.history.stats()}
+ pub(crate) fn recycle_stats(&self)->cloudsync_base::snapshot_policy::BrowseSnapshotStats{self.recycle.stats()}
+ pub(crate) fn history_len(&self)->usize{self.history.len()}
+ pub(crate) fn recycle_len(&self)->usize{self.recycle.len()}
+ pub(crate) fn history_total_bytes(&self)->usize{self.history.total_bytes()}
+ pub(crate) fn recycle_total_bytes(&self)->usize{self.recycle.total_bytes()}
+ pub(crate) fn purge_expired(&mut self,now:Instant)->usize{
+  self.history.purge_expired(now)+self.recycle.purge_expired(now)
+ }
+ fn recycle_scope_domain(scope:[u8;32],origin:cloudsync_base::remote_recycle::RecycledGroupOrigin)->[u8;32]{
+  let tag=match origin{
+   cloudsync_base::remote_recycle::RecycledGroupOrigin::Native=>1u8,
+   cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed=>2u8,
+  };
+  let mut h=blake3::Hasher::new_derive_key("CS/recycle-browse-scope/v1");
+  h.update(&scope);h.update(&[tag]);
+  *h.finalize().as_bytes()
+ }
+ fn history_subject(key:&cloudsync_base::snapshot_policy::BrowseSnapshotKey,revisions:(u64,u64,u64))->Result<String>{
+  Ok(blake3::hash(&serde_json::to_vec(&(
+   "CS/history-browse-subject/v1",key.owner,key.workspace,key.scope,key.epoch,revisions
+  ))?).to_hex().to_string())
+ }
+ fn estimate_history_bytes(row_count:usize)->usize{
+  // ArchivedVersion struct (~152 B) + 4 owned Strings (typical ~232 B) = ~384 B/row.
+  row_count.saturating_mul(384)
+ }
+ fn attach_snapshot_meta(
+  reply:&mut serde_json::Map<String,serde_json::Value>,
+  as_of_unix_ms:u64,
+  epoch:u64,
+  ttl_ms:u64,
+  cached:bool,
+  hit:bool,
+  truncated:bool,
+  degraded_reason:Option<cloudsync_base::snapshot_policy::BrowseDegradedReason>,
+  row_count:Option<usize>,
+  estimated_bytes:usize,
+ ){
+  reply.insert("as_of_unix_ms".into(),as_of_unix_ms.into());
+  reply.insert("snapshot_epoch".into(),epoch.into());
+  reply.insert("snapshot_ttl_ms".into(),ttl_ms.into());
+  reply.insert("snapshot_cached".into(),cached.into());
+  reply.insert("snapshot_hit".into(),hit.into());
+  reply.insert("truncated".into(),truncated.into());
+  reply.insert("degraded_reason".into(),serde_json::to_value(degraded_reason).unwrap_or(serde_json::Value::Null));
+  if let Some(rows)=row_count{reply.insert("snapshot_rows".into(),(rows as u64).into());}
+  reply.insert("snapshot_estimated_bytes".into(),(estimated_bytes as u64).into());
+ }
+
+ /// Must be called by mutation/delete/restore/purge paths so stale browse
+ /// snapshots for the mutated scope are dropped immediately.
+ pub(crate) fn invalidate_for_mutation(&mut self,owner:[u8;32],workspace:[u8;32],scope:[u8;32])->usize{
+  use cloudsync_base::remote_recycle::RecycledGroupOrigin as O;
+  let mut removed=self.history.invalidate_scope(owner,workspace,scope);
+  removed+=self.recycle.invalidate_scope(owner,workspace,Self::recycle_scope_domain(scope,O::Native));
+  removed+=self.recycle.invalidate_scope(owner,workspace,Self::recycle_scope_domain(scope,O::Managed));
+  removed
+ }
+
+ /// Invalidate all cached browse snapshots belonging to `(owner, workspace)`
+ /// (for example on workspace switch `A -> B` or disconnect).
+ pub(crate) fn invalidate_workspace(&mut self,owner:[u8;32],workspace:[u8;32])->usize{
+  self.history.invalidate_workspace(owner,workspace)+self.recycle.invalidate_workspace(owner,workspace)
+ }
+
+ /// Serve a bounded as-of history versions page.
+ /// - Page 1 (`cursor: None`) performs `observe_inventory()` once if not cached
+ ///   (or when `options.refresh == true`) and caches the immutable metadata
+ ///   snapshot bound to `key` + nonce-protected `cursor_digest`.
+ /// - Subsequent pages (`cursor: Some(_)`) serve directly from the bound
+ ///   snapshot without calling `observe_inventory()`.
+ /// - Oversized inventories exceeding `BrowseSnapshotLimits` degrade explicitly
+ ///   (`truncated: true`, `degraded_reason: Some(...)`) and are never retained.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn observe_history_versions_page(
+  &mut self,
+  command:&PolicyEditCommand,
+  key:cloudsync_base::snapshot_policy::BrowseSnapshotKey,
+  options:BrowsePageOptions,
+  as_of_unix_ms:u64,
+  now:Instant,
+  observe_inventory:impl FnOnce()->Result<cloudsync_base::remote_history::HistoryInventory>,
+ )->Result<serde_json::Value>{
+  use cloudsync_base::{
+   remote_history::HistoryMetadataSnapshot,
+   snapshot_policy::{BrowseDegradedReason,BrowseInsertOutcome},
+  };
+  command.validate_wire()?;
+  key.validate()?;
+  let PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id,cursor,limit}}=&command.edit else{
+   anyhow::bail!("history list versions command expected")
+  };
+  let parse_logical=|v:&str|->Result<[u8;32]>{::hex::decode(v)?.try_into().map_err(|_|anyhow::anyhow!("history logical identity extent"))};
+  let logical=logical_id.as_deref().map(parse_logical).transpose()?;
+  let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+  let subject=Self::history_subject(&key,revisions)?;
+
+  if options.refresh{
+   ensure!(cursor.is_none(),"explicit history refresh cannot reuse previous cursor");
+   self.history.invalidate_scope(key.owner,key.workspace,key.scope);
+  }
+
+  // Fast path: serve from active, non-expired snapshot bound to exact (owner, workspace, scope, epoch).
+  if !options.refresh{
+   if let Some(entry)=self.history.get(&key,None,now){
+    if entry.payload().revisions==revisions&&entry.payload().subject==subject{
+     let page=entry.payload().snapshot.page(&subject,entry.payload().sequence,logical,cursor.as_deref(),*limit,now)?;
+     let mut result=serde_json::to_value(page)?;
+     let reply=result.as_object_mut().context("history metadata response shape")?;
+     reply.insert("expected_control_generation".into(),revisions.0.into());
+     reply.insert("expected_revision".into(),revisions.1.into());
+     reply.insert("expected_split_revision".into(),revisions.2.into());
+     Self::attach_snapshot_meta(
+      reply,entry.as_of_unix_ms(),key.epoch,entry.ttl_ms(),true,true,
+      entry.truncated(),entry.degraded_reason(),Some(entry.row_count()),entry.estimated_bytes(),
+     );
+     return Ok(result);
+    }
+   }
+   // A continuation cursor MUST match an active bound snapshot; never silently
+   // re-sweep or fabricate pages after expiry, eviction, epoch change, or A->B switch.
+   ensure!(cursor.is_none(),"history browse snapshot expired or invalidated; refresh required");
+  }
+
+  // First page (or explicit refresh): perform the single bounded scope read.
+  let inventory=observe_inventory()?;
+  inventory.require_binding(key.scope,key.owner)?;
+  let limits=self.history.limits();
+  let ttl_ms=u64::try_from(limits.ttl.as_millis()).unwrap_or(u64::MAX);
+
+  // Oversized beyond HistoryMetadataSnapshot's hard ceiling -> degrade without retaining.
+  if !HistoryMetadataSnapshot::can_retain(&inventory){
+   self.history.invalidate_scope(key.owner,key.workspace,key.scope);
+   let page=inventory.list_versions(logical,None,*limit)?;
+   let mut result=serde_json::to_value(&page)?;
+   let reply=result.as_object_mut().context("history metadata response shape")?;
+   reply.insert("expected_control_generation".into(),revisions.0.into());
+   reply.insert("expected_revision".into(),revisions.1.into());
+   reply.insert("expected_split_revision".into(),revisions.2.into());
+   Self::attach_snapshot_meta(
+    reply,as_of_unix_ms,key.epoch,ttl_ms,false,false,true,
+    Some(BrowseDegradedReason::MemoryCapExceeded),None,HistoryMetadataSnapshot::MAX_METADATA_BYTES+1,
+   );
+   return Ok(result);
+  }
+
+  // When tighter/low-memory limits are active, measure exact row count & estimate
+  // bytes before deciding whether to retain in RAM.
+  let tighter_limits=limits.max_rows_per_snapshot<HistoryMetadataSnapshot::MAX_RECORDS
+   ||limits.max_bytes_per_snapshot<HistoryMetadataSnapshot::MAX_METADATA_BYTES;
+  let exact_count=if tighter_limits{Some(inventory.purge_preview()?.count)}else{None};
+
+  let snapshot=HistoryMetadataSnapshot::new(inventory,&subject,as_of_unix_ms,now)?;
+  let sequence=snapshot.sequence();
+  let page=snapshot.page(&subject,sequence,logical,None,*limit,now)?;
+
+  let row_count=exact_count.unwrap_or_else(||if page.next_cursor.is_none(){page.rows.len()}else{page.rows.len().max(1)});
+  let estimated_bytes=if let Some(n)=exact_count{
+   Self::estimate_history_bytes(n)
+  }else if page.next_cursor.is_none(){
+   Self::estimate_history_bytes(page.rows.len())
+  }else{
+   // Conservative bounded estimate when exact full count was avoided to prevent a second digest pass.
+   Self::estimate_history_bytes(page.rows.len().max(1024))
+  };
+
+  let payload=HistoryBrowsePayload{snapshot,subject,sequence,revisions};
+  let outcome=self.history.insert(
+   key,page.inventory_digest.clone(),as_of_unix_ms,row_count,estimated_bytes,false,None,payload,now,
+  )?;
+
+  let mut result=serde_json::to_value(&page)?;
+  let reply=result.as_object_mut().context("history metadata response shape")?;
+  reply.insert("expected_control_generation".into(),revisions.0.into());
+  reply.insert("expected_revision".into(),revisions.1.into());
+  reply.insert("expected_split_revision".into(),revisions.2.into());
+  match outcome{
+   BrowseInsertOutcome::Cached(meta)=>{
+    Self::attach_snapshot_meta(
+     reply,meta.as_of_unix_ms,key.epoch,meta.ttl_ms,true,false,
+     meta.truncated,meta.degraded_reason,exact_count.or_else(||page.next_cursor.is_none().then_some(page.rows.len())),meta.estimated_bytes,
+    );
+   }
+   BrowseInsertOutcome::BypassedOverBudget{reason,meta}=>{
+    // Over-budget snapshot was dropped immediately (not cached in RAM).
+    // Clear next_cursor so callers know continuation requires bounded refresh/filter.
+    reply.insert("next_cursor".into(),serde_json::Value::Null);
+    Self::attach_snapshot_meta(
+     reply,meta.as_of_unix_ms,key.epoch,meta.ttl_ms,false,false,true,
+     Some(reason),Some(meta.row_count),meta.estimated_bytes,
+    );
+   }
+  }
+  Ok(result)
+ }
+
+ /// Serve a bounded as-of recycle group list page using the same cache policy.
+ /// Never authorizes restore, permanent delete, or empty operations.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn observe_recycle_list_page(
+  &mut self,
+  command:&PolicyEditCommand,
+  owner:[u8;32],
+  workspace:[u8;32],
+  scope:[u8;32],
+  epoch:u64,
+  view:cloudsync_base::remote_recycle::RecycleViewOrigin,
+  options:BrowsePageOptions,
+  as_of_unix_ms:u64,
+  now:Instant,
+  observe_inventory:impl FnOnce()->Result<cloudsync_base::remote_recycle::RecycleGroupInventory>,
+ )->Result<serde_json::Value>{
+  use cloudsync_base::{
+   remote_recycle::{RecyclePurgeSelection,RecycleViewOrigin},
+   snapshot_policy::{BrowseInsertOutcome,BrowseSnapshotKey},
+  };
+  command.validate_wire()?;
+  let PolicyEditWire::Recycle{request:RecycleEditWire::List{origin,cursor,..}}=&command.edit else{
+   anyhow::bail!("recycle list command expected")
+  };
+  ensure!(view!=RecycleViewOrigin::Unavailable,"recycle browse view unavailable");
+  let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+  let domain_scope=Self::recycle_scope_domain(scope,*origin);
+  let key=BrowseSnapshotKey::new(owner,workspace,domain_scope,epoch)?;
+
+  if options.refresh{
+   ensure!(cursor.is_none(),"explicit recycle refresh cannot reuse previous cursor");
+   self.recycle.invalidate_scope(owner,workspace,domain_scope);
+  }
+
+  if !options.refresh{
+   if let Some(entry)=self.recycle.get(&key,None,now){
+    if entry.payload().revisions==revisions&&entry.payload().origin==*origin&&entry.payload().view==view{
+     let mut result=entry.payload().list_page(command)?;
+     let reply=result.as_object_mut().context("recycle browse response shape")?;
+     Self::attach_snapshot_meta(
+      reply,entry.as_of_unix_ms(),key.epoch,entry.ttl_ms(),true,true,
+      entry.truncated(),entry.degraded_reason(),Some(entry.row_count()),entry.estimated_bytes(),
+     );
+     return Ok(result);
+    }
+   }
+   ensure!(cursor.is_none(),"recycle browse snapshot expired or invalidated; refresh required");
+  }
+
+  let inventory=observe_inventory()?;
+  inventory.require_binding(scope,owner,*origin)?;
+  let all=inventory.purge_preview(&RecyclePurgeSelection::All)?;
+  let mut nonce=[0u8;32];
+  getrandom::fill(&mut nonce).map_err(|_|anyhow::anyhow!("recycle browse snapshot nonce unavailable"))?;
+  ensure!(nonce!=[0;32],"recycle browse snapshot nonce invalid");
+  let cursor_digest=blake3::hash(&serde_json::to_vec(&(
+   "CS/recycle-browse-snapshot/v1",owner,workspace,scope,epoch,revisions,*origin,nonce,&all.digest
+  ))?).to_hex().to_string();
+  let row_count=inventory.records().len();
+  let estimated_bytes=RecycleBrowsePayload::estimate_bytes(&inventory);
+  let payload=RecycleBrowsePayload{
+   inventory,scope,owner,revisions,origin:*origin,view,all,cursor_digest:cursor_digest.clone(),
+  };
+  let mut result=payload.list_page(command)?;
+  let outcome=self.recycle.insert(
+   key,cursor_digest,as_of_unix_ms,row_count,estimated_bytes,false,None,payload,now,
+  )?;
+  let reply=result.as_object_mut().context("recycle browse response shape")?;
+  match outcome{
+   BrowseInsertOutcome::Cached(meta)=>{
+    Self::attach_snapshot_meta(
+     reply,meta.as_of_unix_ms,key.epoch,meta.ttl_ms,true,false,
+     meta.truncated,meta.degraded_reason,Some(meta.row_count),meta.estimated_bytes,
+    );
+   }
+   BrowseInsertOutcome::BypassedOverBudget{reason,meta}=>{
+    reply.insert("next_cursor".into(),serde_json::Value::Null);
+    Self::attach_snapshot_meta(
+     reply,meta.as_of_unix_ms,key.epoch,meta.ttl_ms,false,false,true,
+     Some(reason),Some(meta.row_count),meta.estimated_bytes,
+    );
+   }
+  }
+  Ok(result)
+ }
+}
 /// Read-only ordinary history route correlation, not an operation capability.
  /// Actual owner derives this from its positive native root/receipt and full
  /// current authenticated config/owner/revision stamp. No provider locator or
@@ -1127,5 +1560,143 @@ mod tests{
   let status=Request{action:Action::Status,expected:None,..request};
   assert!(status.encode_reply(Reply::applied(current)).is_err());
   assert_eq!(status.decode_reply(&status.encode_reply(Reply::observed(current)).unwrap()).unwrap(),Reply::observed(current));
+ }
+
+ #[test]
+ fn browse_snapshot_manager_caches_subsequent_pages_and_enforces_refresh_and_isolation()->Result<()>{
+  use cloudsync_base::{
+   remote_history::{ArchivedVersion,HistoryInventory,archive_path},
+   remote_recycle::{RecycleGroupInventory,RecycledGroupOrigin,RecycledGroupRecord,RecycleViewOrigin},
+   snapshot_policy::{BrowseDegradedReason,BrowseSnapshotKey,BrowseSnapshotLimits},
+  };
+  let owner=[11;32];let ws_a=[21;32];let ws_b=[22;32];let scope=[31;32];
+  let make_history=|seq:u64,count:usize|->Result<HistoryInventory>{
+   let mut versions=Vec::with_capacity(count);
+   for i in 0..count{
+    let unix_ms=1_700_000_000_000+i as u64;
+    let name="doc.bin".to_owned();
+    let archive=archive_path(&name,unix_ms)?;
+    versions.push(ArchivedVersion{
+     logical_id:[1;32],original_relative:name,archive_relative:archive,unix_ms,
+     object_id:format!("obj-{seq}-{i}"),object_version:format!("v-{seq}-{i}"),stored_bytes:Some(64),
+    });
+   }
+   HistoryInventory::from_complete_observation(scope,owner,seq,versions,true)
+  };
+  let mut mgr=BrowseSnapshotManager::default();
+  let t0=Instant::now();
+  let key_a=BrowseSnapshotKey::new(owner,ws_a,scope,1)?;
+  let key_b=BrowseSnapshotKey::new(owner,ws_b,scope,1)?;
+  let page_cmd=|cursor:Option<String>|PolicyEditCommand{
+   expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,
+   edit:PolicyEditWire::History{request:HistoryEditWire::ListVersions{logical_id:None,cursor,limit:32}},
+  };
+
+  let mut sweeps=0usize;
+  let p1=mgr.observe_history_versions_page(&page_cmd(None),key_a,BrowsePageOptions::cached(),1_700_000_100_000,t0,||{
+   sweeps+=1;make_history(1,70)
+  })?;
+  assert_eq!(sweeps,1);
+  assert_eq!(p1["rows"].as_array().unwrap().len(),32);
+  assert_eq!(p1["snapshot_cached"],true);
+  assert_eq!(p1["snapshot_hit"],false);
+  assert_eq!(p1["truncated"],false);
+  let c2=p1["next_cursor"].as_str().unwrap().to_owned();
+
+  // Page 2 and Page 3 MUST serve from cached snapshot with ZERO additional sweeps.
+  let p2=mgr.observe_history_versions_page(&page_cmd(Some(c2.clone())),key_a,BrowsePageOptions::cached(),1_700_000_101_000,t0+Duration::from_secs(1),||{
+   sweeps+=1;make_history(1,70)
+  })?;
+  assert_eq!(sweeps,1);
+  assert_eq!(p2["rows"].as_array().unwrap().len(),32);
+  assert_eq!(p2["snapshot_hit"],true);
+  let c3=p2["next_cursor"].as_str().unwrap().to_owned();
+
+  let p3=mgr.observe_history_versions_page(&page_cmd(Some(c3)),key_a,BrowsePageOptions::cached(),1_700_000_102_000,t0+Duration::from_secs(2),||{
+   sweeps+=1;make_history(1,70)
+  })?;
+  assert_eq!(sweeps,1);
+  assert_eq!(p3["rows"].as_array().unwrap().len(),6);
+  assert!(p3["next_cursor"].is_null());
+
+  // Workspace B cannot use Workspace A's snapshot or cursor.
+  assert!(mgr.observe_history_versions_page(&page_cmd(Some(c2.clone())),key_b,BrowsePageOptions::cached(),1_700_000_103_000,t0+Duration::from_secs(3),||{
+   sweeps+=1;make_history(1,70)
+  }).is_err());
+
+  // Explicit refresh invalidates snapshot, performs a new sweep, and rejects old cursor.
+  assert!(mgr.observe_history_versions_page(&page_cmd(Some(c2.clone())),key_a,BrowsePageOptions::refresh(),1_700_000_104_000,t0+Duration::from_secs(4),||{
+   sweeps+=1;make_history(1,70)
+  }).is_err());
+  let refreshed=mgr.observe_history_versions_page(&page_cmd(None),key_a,BrowsePageOptions::refresh(),1_700_000_105_000,t0+Duration::from_secs(5),||{
+   sweeps+=1;make_history(1,70)
+  })?;
+  assert_eq!(sweeps,2);
+  assert_eq!(refreshed["snapshot_hit"],false);
+  // Old cursor from before refresh MUST fail against the freshly minted nonce.
+  assert!(mgr.observe_history_versions_page(&page_cmd(Some(c2)),key_a,BrowsePageOptions::cached(),1_700_000_106_000,t0+Duration::from_secs(6),||{
+   sweeps+=1;make_history(1,70)
+  }).is_err());
+
+  // TTL expiry rejects subsequent cursor without re-sweeping.
+  let c2_new=refreshed["next_cursor"].as_str().unwrap().to_owned();
+  assert!(mgr.observe_history_versions_page(&page_cmd(Some(c2_new)),key_a,BrowsePageOptions::cached(),1_700_000_300_000,t0+Duration::from_secs(200),||{
+   sweeps+=1;make_history(1,70)
+  }).is_err());
+  assert_eq!(sweeps,2);
+
+  // Bounded low-memory degradation: 70 rows > 50 cap -> not cached, truncated=true.
+  let mut tight=BrowseSnapshotManager::new(BrowseSnapshotLimits{
+   max_rows_per_snapshot:50,..BrowseSnapshotLimits::default()
+  })?;
+  let degraded=tight.observe_history_versions_page(&page_cmd(None),key_a,BrowsePageOptions::cached(),1_700_000_400_000,t0,||{
+   make_history(1,70)
+  })?;
+  assert_eq!(degraded["snapshot_cached"],false);
+  assert_eq!(degraded["truncated"],true);
+  assert_eq!(degraded["degraded_reason"],serde_json::to_value(BrowseDegradedReason::RowCapExceeded)?);
+  assert!(degraded["next_cursor"].is_null());
+  assert_eq!(tight.history_len(),0);
+  assert_eq!(tight.history_total_bytes(),0);
+
+  // Recycle paged browse also caches subsequent pages and invalidates on mutation.
+  let origin=RecycledGroupOrigin::Managed;
+  let make_recycle=||->Result<RecycleGroupInventory>{
+   use cloudsync_base::remote_history as h;
+   let mut recs=Vec::new();
+   for n in 1..=5u8{
+    recs.push(RecycledGroupRecord{
+     group_op:format!("{n:032x}"),origin,confirmed_unix_ms:1000+u64::from(n),
+     plan:h::HistoryDeleteGroup{scope,owner,logical_id:[n;32],inventory_sequence:1,kind:h::GroupDeleteKind::Recycle,
+      members:vec![h::HistoryGroupMember::Current(h::CurrentFileVersion{logical_id:[n;32],relative:format!("f{n}.txt"),object_id:format!("s{n}"),object_version:"v1".into(),stored_bytes:Some(10)})]},
+     receipts:vec![h::HistoryGroupReceipt{action:h::HistoryGroupAction::Recycle,source_id:format!("s{n}"),source_version:"v1".into(),
+      location:h::HistoryGroupLocation::Recycled{locator:format!("loc-{n}"),object_id:format!("t{n}"),object_version:"v2".into()},proof:[8;32]}],
+    });
+   }
+   RecycleGroupInventory::from_complete_observation(scope,owner,1,origin,recs,true)
+  };
+  let rec_cmd=|cursor:Option<String>|PolicyEditCommand{
+   expected_control_generation:1,expected_revision:1,expected_split_revision:0,target:None,
+   edit:PolicyEditWire::Recycle{request:RecycleEditWire::List{origin,cursor,limit:2}},
+  };
+  let mut rec_sweeps=0usize;
+  let r1=mgr.observe_recycle_list_page(&rec_cmd(None),owner,ws_a,scope,1,RecycleViewOrigin::ManagedScopedInventory,BrowsePageOptions::cached(),1_700_000_500_000,t0,||{
+   rec_sweeps+=1;make_recycle()
+  })?;
+  assert_eq!(rec_sweeps,1);
+  assert_eq!(r1["rows"].as_array().unwrap().len(),2);
+  let rc2=r1["next_cursor"].as_str().unwrap().to_owned();
+  let r2=mgr.observe_recycle_list_page(&rec_cmd(Some(rc2.clone())),owner,ws_a,scope,1,RecycleViewOrigin::ManagedScopedInventory,BrowsePageOptions::cached(),1_700_000_501_000,t0+Duration::from_secs(1),||{
+   rec_sweeps+=1;make_recycle()
+  })?;
+  assert_eq!(rec_sweeps,1);
+  assert_eq!(r2["snapshot_hit"],true);
+  assert_eq!(r2["rows"].as_array().unwrap().len(),2);
+  // Mutation invalidation drops recycle snapshot immediately.
+  assert!(mgr.invalidate_for_mutation(owner,ws_a,scope)>=1);
+  assert!(mgr.observe_recycle_list_page(&rec_cmd(Some(rc2)),owner,ws_a,scope,1,RecycleViewOrigin::ManagedScopedInventory,BrowsePageOptions::cached(),1_700_000_502_000,t0+Duration::from_secs(2),||{
+   rec_sweeps+=1;make_recycle()
+  }).is_err());
+  Ok(())
  }
 }
