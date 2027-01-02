@@ -7,6 +7,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     StackPanel root{nullptr};ToggleSwitch enable{nullptr};ComboBox strategy{nullptr};
     TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr},seedPolicy{nullptr},saveRetention{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr},referenceInventory{nullptr};
     reference_inventory_ui::Summary referenceSummary;
+    std::shared_ptr<reference_page_ui::View> referencePage;
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
     std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
     bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
@@ -38,6 +39,8 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         apply_secondary_foreground(self->referenceInventory);
         Automation::AutomationProperties::SetAutomationId(self->referenceInventory,L"HistoryPackedReferenceInventory");
         self->root.Children().Append(self->referenceInventory);
+        self->referencePage=reference_page_ui::View::create(ui::chinese(),true,L"History");
+        self->root.Children().Append(self->referencePage->root);
         self->manage=button(hstring(tr_text(L"Preview and delete all CloudSync history",L"预览并删除全部 CloudSync 历史")));
         Automation::AutomationProperties::SetAutomationId(self->manage,L"HistoryPurgePreview");self->root.Children().Append(self->manage);
         self->recentWindow=TextBox();self->recentWindow.Header(box_value(hstring(tr_text(L"Recent same-path history window (seconds)",L"近期同路径历史窗口（秒）"))));
@@ -64,10 +67,11 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
             live->requestPurgePreview();});
         self->load({}, {}, false);return self;
     }
-    void load_reference_inventory(reference_inventory_ui::Summary const& summary){
+    void load_reference_inventory(reference_inventory_ui::Summary const& summary,reference_page_ui::Binding const& scope={}){
         referenceSummary=summary;
         referenceInventory.Text(hstring(reference_inventory_ui::history_text(summary,ui::chinese())));
         referenceInventory.Visibility(reference_inventory_ui::reported(summary)?Visibility::Visible:Visibility::Collapsed);
+        if(referencePage)referencePage->bind(summary,scope);
     }
     void load_recent(std::optional<uint64_t> seconds,std::wstring_view status){
         recentWindow.Text(hstring(std::to_wstring(seconds.value_or(3600))));recentWindow.IsEnabled(false);
@@ -92,6 +96,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         observe.IsEnabled(!busy&&observationAvailable&&bool(requestObserve));
         qualify.IsEnabled(!busy&&qualificationAvailable&&bool(requestQualification));
         qualificationMaximum.IsEnabled(qualify.IsEnabled());
+        if(referencePage)referencePage->set_outer_busy(busy);
         std::wstring message;
         if(!facts.observed)message=tr_text(L"Provider history capability has not been observed. No change can be applied.",L"尚未核验供应商历史能力，无法应用修改。");
         else if(facts.restic)message=tr_text(L"Restic uses its native snapshots; CloudSync history does not apply.",L"Restic 使用原生快照，不叠加 CloudSync 历史。");

@@ -2,6 +2,7 @@
 #include "incompressible_extensions.h"
 #include "processor_history_ui.h"
 #include "reference_inventory_ui.h"
+#include "reference_page_controls.h"
 #include "owner_qualification_ui.h"
 #include "owner_management_policy_ui.h"
 // Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
@@ -2001,6 +2002,33 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             tr_text(L"Expected Explorer badges: ", L"资源管理器预期角标：") + format_expected_explorer_glyphs(e)));
     }
 
+    // Independent readonly reference metadata request. No ordinary
+    // inventory capability, content preview, restore or purge is inferred.
+    winrt::fire_and_forget observe_history_reference_page(reference_page_ui::Query query,
+        reference_page_ui::Binding scope,reference_inventory_ui::Summary summary,uint64_t serial){
+        auto self=shared_from_this();auto panel=historyPanel;winrt::apartment_context uiThread;
+        if(!panel||!panel->referencePage)co_return;
+        auto view=panel->referencePage;const auto epoch=requestEpoch;
+        auto current=[&]{return !closed&&historyPanel==panel&&requestEpoch==epoch&&isConnected&&
+            surface==Surface::OrdinaryWorkspace&&workspace.wstring()==scope.root&&stateDir.wstring()==scope.state&&storageConfig==scope.storage&&
+            view->serial==serial&&view->binding==scope&&view->summary==summary;};
+        if(panel->busy||!current()||!reference_page_ui::ready(summary,scope,query.kind)){
+            view->finish(serial,{});co_return;
+        }
+        panel->busy=true;panel->refresh();
+        co_await winrt::resume_background();
+        auto result=reference_page_ui::fetch(scope,summary,query);
+        co_await uiThread;
+        if(!current()){
+            if(historyPanel==panel){panel->busy=false;if(view->serial==serial)panel->load_reference_inventory(reference_inventory_ui::held());panel->refresh();}
+            co_return;
+        }
+        panel->busy=false;
+        if(result)view->finish(serial,std::move(result));
+        else panel->load_reference_inventory(reference_inventory_ui::held());
+        panel->refresh();
+    }
+
     winrt::fire_and_forget observe_history_owner(){
         auto self=shared_from_this();winrt::apartment_context uiThread;
         auto panel=historyPanel;
@@ -2013,7 +2041,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         panel->load_reference_inventory(reference);
         processor_history_ui::State current;processor_history_ui::Capability facts;
         bool accepted=false,nativeDocumented=false,effective=false,inventory=false,probeSupported=false;
-        owner_qualification_ui::Binding qualifiedBinding,seedBinding,retentionBinding;
+        owner_qualification_ui::Binding qualifiedBinding,seedBinding,retentionBinding,referenceBinding;
         std::optional<uint64_t> seconds;std::wstring recent;
         auto exactInt=[](JsonObj const& j,wchar_t const* key)->std::optional<uint64_t>{
             if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=JsonType::Number)return {};
@@ -2063,6 +2091,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             probeSupported=*cg>0&&owner_qualification_ui::supports(result,owner_qualification_ui::Kind::History);
             if(probeSupported)qualifiedBinding={root,state,storage,{*cg,*rev,*split},true};
             owner_qualification_ui::Binding observed{root,state,storage,{*cg,*rev,*split},true};
+            if(reference_page_ui::ready(reference,observed,reference_page_ui::Kind::HistoryList))referenceBinding=observed;
             if(owner_management_policy_ui::seed_supported(result,observed))seedBinding=observed;
             if(!current.enabled&&owner_management_policy_ui::inactive_retention_supported(result,observed))retentionBinding=observed;
             accepted=true;
@@ -2075,7 +2104,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         // Actual Observe is not an owner mutation/retention authorization.
         // Keep all controls disabled until explicit live preview/apply routes.
         panel->load(accepted?current:processor_history_ui::State{},accepted?facts:processor_history_ui::Capability{},false);
-        panel->load_reference_inventory(reference);
+        panel->load_reference_inventory(reference,accepted?referenceBinding:reference_page_ui::Binding{});
         historyQualificationBinding=qualifiedBinding;historySeedBinding=seedBinding;historyRetentionBinding=retentionBinding;
         panel->seedAvailable=owner_management_policy_ui::seed_scope(seedBinding);
         panel->retentionAvailable=owner_qualification_ui::valid_scope(retentionBinding);
@@ -2839,6 +2868,9 @@ inline void populate_editor_cards(
         state->historyPanel->requestSeed=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->seed_history_owner_policy();};
         state->historyPanel->requestQualification=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->qualify_history_owner();};
         state->historyPanel->requestObserve=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->observe_history_owner();};
+        state->historyPanel->referencePage->requestPage=[weak=weakState](auto q,auto scope,auto summary,uint64_t serial){
+            if(auto live=weak.lock();live&&!live->closed)live->observe_history_reference_page(std::move(q),std::move(scope),std::move(summary),serial);
+        };
         state->historyPanel->refresh();
         defaultsGrid.Children().Append(state->historyPanel->root);
         bind_responsive_two_column(defaultsGrid, {compTile, splitTile, cryptTile, packTile, previewTile,state->historyPanel->root}, 380.0);
