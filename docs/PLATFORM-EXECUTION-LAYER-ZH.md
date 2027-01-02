@@ -27,3 +27,16 @@
 所有平台遵守既有 no-copy/no-block：上传不复制源文件、不持有长期阻止其他应用使用源的锁；需要独立实际占用/身份检查。唯一必要最终 stage、同 native inode/文件身份的可证明原子发布与安全移动是允许的实际执行；不能为了平台差异添加完整中间副本、路径级猜测删除或无条件覆盖。历史和回收站组未知保留 SQLite 证据、不盲重放；缺绝对可靠的 move、永久删除或源/目标事实时 HOLD。远端能力与平台能力均须真实接线和行为证明，旧已通过的产品行为须持续回归。
 
 组合验收见 [共同前处理器组合验收计划](PROCESSOR-INTERACTION-ACCEPTANCE-ZH.md)：独立记录平台实际能力、driver actual capability、shared business matrix 和各自真实执行回执；纯静态编译或 Windows PASS 不等于 macOS/Linux 运行通过。未测试平台明确标未验证。实现、测试、仍未支持能力更新本文和 AGENTS.md 简索引。
+
+## Linux mini monitor：挂载生命周期和事件通道（待实施 / 实机验证）
+
+常驻 mini monitor 可以早于同步 worker 启动、独立于其退出，但注册工作区与当前挂载绑定必须分离。卸载不是文件删除：清除当前挂载的活跃绑定、暂停该工作区，不传播删除，也不删除持久注册；同路径重新挂载须重新核对 mount namespace、mount ID、文件系统身份和工作区根身份，确认后重新绑定并补扫。队列溢出、掉线或无法证明身份时同样补扫或 HOLD。
+
+- 挂载拓扑、普通文件 FID/目录项变更、按需水合权限请求使用互相独立的事件组。fanotify 挂载 namespace 事件能力不能用 uname 版本号推测：man-pages 对 FAN_REPORT_MNT / FAN_MARK_MNTNS 标注自 6.14 支持，但 Linux v6.14 上游实际 UAPI 头已有 FAN_PRE_ACCESS，同时没有这两个挂载标志；v6.15 头才有。发行版可 backport，须运行时测试相应 init/mark 能力，以实际返回和事件格式为准。不支持则采用可 poll 的 /proc/self/mounts 变化触发，重读 /proc/self/mountinfo 核验拓扑。
+- 普通变更组以可用的 FID / directory FID / name 报告和实际文件系统能力为依据；不能用 FAN_MARK_MOUNT 订阅必须由 FID 标识的 CREATE / MOVE / ATTRIB 等事件。FAN_REPORT_MNT 与 CONTENT / PRE_CONTENT 或目标 FID 的组合不兼容。上传方向仍只用非阻塞变更观察与真实源身份 / 摘要证据，不拦其他程序打开普通源文件。
+- 未来按需水合组仅在真实受管理的占位集、已验证内核与文件系统能力上启用，独立有界响应、超时/停机保护；不能以权限事件代替一般写入观察或把 mini monitor 未启动伪装为空文件。在此能力没有证据时不宣称 Linux 占位支持。
+- fanotify mark 本身不是持续打开挂载点目录的文件描述符；传统路径事件、未处理的权限事件和打开的事件 FD 可能保留实际挂载引用，导致普通 umount 返回 EBUSY。避免持久打开挂载点和目录 FD 仅为监听，事件处理尽快释放 FD，停止时有界排空响应和释放引用。FID 通知应避免无必要的持续文件 FD；不将强制卸载或 lazy unmount 当正常修复。
+
+实机验收须在隔离 Linux 主机、合成卷和工作区上分别测试：普通 mount/unmount（monitor 保持运行）、故意持有 FD 的忙碌对照、换卷同路径重挂身份拒绝及重新绑定后的补扫、队列溢出/同步 worker 停机与恢复。真实结果和 OS/文件系统/flags 记录后才标记支持；目前没有该项 Linux 实测证据。
+
+上游核对：[v6.14 fanotify UAPI](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/fanotify.h)、[v6.15 fanotify UAPI](https://github.com/torvalds/linux/blob/v6.15/include/uapi/linux/fanotify.h)、[fanotify_init(2)](https://man7.org/linux/man-pages/man2/fanotify_init.2.html)、[fanotify_mark(2)](https://man7.org/linux/man-pages/man2/fanotify_mark.2.html)、[fanotify(7)](https://man7.org/linux/man-pages/man7/fanotify.7.html)。
