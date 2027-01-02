@@ -1543,8 +1543,13 @@ fn native_event_hint_wakes_an_idle_agent_before_the_polling_interval() {
     let state = temp.path().join("state");
     let config_path = temp.path().join("wps-config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config(&mock, false)).unwrap()).unwrap();
+    let local_app_data = temp.path().join("isolated-localappdata");
+    std::fs::create_dir_all(&local_app_data).unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+        .args(["--processor-family", "cloudsync", "--desktop-profile", "native-event-hint", "--enroll-processor-family"])
         .arg("wps").arg("--root").arg(&root).arg("--state").arg(&state).arg("--storage").arg(&config_path).arg("--interval").arg("60")
+        .env("LOCALAPPDATA", &local_app_data)
+        .env_remove("CLOUDSYNC_WPS_COOKIE")
         .stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1705,7 +1710,7 @@ fn upload_commit_metadata_is_verified_before_baseline() {
     let mut sync = open_drive_test(&temp,&fixture_family, &mock, "copy");
     mock.set_commit_bad_fsha(true);
     let error = sync.sync(true).unwrap_err();
-    assert_eq!(error.root_cause().to_string(), "saved-seed explicit commit hint mismatched; retain unconfirmed revision");
+    assert_eq!(error.root_cause().to_string(), "ordinary WPS actual response identity unknown; preserve durable pending");
     let id = lock(&mock.state).nodes.values().find(|n| n.name == "new.txt").map(|n| n.id).expect("server committed the upload");
     assert_eq!(mock.content(id), content);
     assert_eq!(std::fs::read(root.join("Team").join("new.txt")).unwrap(), content);
@@ -3588,7 +3593,9 @@ mod windows_cloud {
 
         const LEGACY_REVISION:&str="9d6c4a2e8f104b73a5c9012e6d8f4b10";
         let archive_dir=state.join("wps-upload-history-v1");
-        fs::create_dir_all(&archive_dir)?;
+        if !archive_dir.exists() {
+            cloudsync_base::managed_local_security::create_private(&archive_dir)?;
+        }
         let archive=archive_dir.join(format!("{LEGACY_REVISION}.revision"));
         fs::write(&archive,&receipt_bytes)?;
         db.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver)
@@ -3632,7 +3639,8 @@ mod windows_cloud {
                 if kind==cloudsync::sync_protocol::EventKind::SyncError {
                     captured_error.store(true,Ordering::SeqCst);
                 }
-                matches!(kind,cloudsync::sync_protocol::EventKind::SyncError|cloudsync::sync_protocol::EventKind::SyncSummary)
+                kind==cloudsync::sync_protocol::EventKind::SyncError
+                    || (kind==cloudsync::sync_protocol::EventKind::SyncLifecycle && value["event"]=="sync_ok")
             }));
             let activity_rows=activities.lock().unwrap().clone();
             let full_reads=mock.blob_body_downloads()-reads_before;

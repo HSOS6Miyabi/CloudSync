@@ -175,6 +175,17 @@ impl TransferIntentJournal{
     pub fn record_confirmed_unpublished<S:Serialize,P:Serialize>(&mut self,op:&str,source:&S,proof:&P)->Result<()>{
         self.finish_unpublished(op,source,proof,TransferPhase::Armed)
     }
+    /// Only callable after an explicit user review digest + confirmation
+    /// (`wps-pending-clear --confirm-user-decision`). Removes only an exact
+    /// unconfirmed (`phase < 4`) operation for this scope so restart does not
+    /// resurrect a user-cleared pending upload.
+    pub fn clear_user_confirmed(&mut self,op:&str)->Result<bool>{
+        ensure!(hex(op,32)||hex(op,64),"invalid transfer operation");
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute("DELETE FROM transfer_intent WHERE scope=?1 AND op=?2 AND phase<4",params![self.scope,op])?;
+        tx.commit()?;
+        Ok(changed>0)
+    }
     fn finish_unpublished<S:Serialize,P:Serialize>(&mut self,op:&str,source:&S,proof:&P,expected:TransferPhase)->Result<()>{
         let(s,h)=raw(source)?;let(p,ph)=raw(proof)?;
         let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

@@ -245,8 +245,11 @@ impl WpsSync {
             // The preceding qualified ResidentCloud guard checks scope,
             // complete residency and single-link identity. Reuse its actual
             // opened handle, not a new lookup of a possibly replaced name.
+            // Use `held_windows_identity` rather than `seed_only_source_identity`
+            // because a qualified resident Cloud Files placeholder carries
+            // `FILE_ATTRIBUTE_REPARSE_POINT` (0x400), which `locked_id` rejects.
             let f=source.open_reader()?;
-            let(legacy,full)=seed_only_source_identity(&f)?;
+            let(legacy,full)=held_windows_identity(&f)?;
             ensure!(legacy==source.legacy_file_key(),"retained resident identity changed");
             source.verify_unchanged()?;Ok(full)
         }
@@ -300,10 +303,10 @@ impl WpsSync {
             OwnVersion::OnlyLocal{version,copy}=>(*version,false,copy.as_str()),
         };
         self.require_retained_path_clear(path)?;
-        let old_full=if let Some((_,full))=native{full.to_owned()}else{
+        let (old_full, old_modified)=if let Some((_,full))=native{(full.to_owned(),old.modified)}else{
             let source=self.retained_source(&self.w.path(path)?,true)?;
             ensure!(source.legacy_file_key()==old.file_key&&source.len()==old.size,"retained old admission changed");
-            self.retained_native(&source)?
+            (self.retained_native(&source)?,source.modified_ns())
         };
         let prior=exact_baseline_raw(&self.db,path)?.context("retained old prior baseline unavailable")?;
         let before:Baseline=serde_json::from_str(&prior)?;
@@ -312,7 +315,7 @@ impl WpsSync {
             &&!incoming.matches(&before),"retained old upload/remote generation differs");
         let proof=RetainedProof{scope:self.retained_scope()?,root:self.w.root_identity().into(),
             path:path.into(),kept:kept.into(),copy:copy.into(),old_legacy:old.file_key.clone(),old_full,
-            hash:old.hash.clone(),size:old.size,modified:old.modified,version,in_history,
+            hash:old.hash.clone(),size:old.size,modified:old_modified,version,in_history,
             prior_b3:blake3::hash(prior.as_bytes()).to_hex().to_string(),incoming,
             native_op:native.map(|(op,_)|op.to_owned())};
         proof.validate()?;self.check_retained_owner(&proof)?;
@@ -321,7 +324,7 @@ impl WpsSync {
         let now=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let tx=self.db.unchecked_transaction()?;
         tx.execute("INSERT INTO wps_replaced_version(path,replaced_at,size,modified,hash,version,in_history,kept,copy,done)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0)",params![path,now,old.size,old.modified as i64,old.hash,version,in_history,kept,copy])?;
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0)",params![path,now,old.size,old_modified as i64,old.hash,version,in_history,kept,copy])?;
         let id=tx.last_insert_rowid();
         ensure!(tx.execute("INSERT INTO wps_replaced_version_proof(id,raw,b3) VALUES(?1,?2,?3)",params![id,raw,digest])?==1,
             "retained native proof insertion failed");

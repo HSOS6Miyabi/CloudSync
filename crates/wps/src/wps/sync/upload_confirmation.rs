@@ -550,8 +550,16 @@ impl WpsSync {
         let verification=actual.verified.as_ref().context("late WPS checksum verification missing")?;
         let baseline:Baseline=serde_json::from_value(verification.get("baseline")
             .context("late WPS checksum verified baseline missing")?.clone())?;
+        let hash_matches = baseline.hash == revision.hash
+            || baseline.hash == wps365_sdk::client::WpsIdentity::synthetic_hash(
+                baseline.group_id,
+                baseline.remote_id,
+                baseline.fver,
+                baseline.remote_size,
+                &baseline.fsha,
+            );
         ensure!(baseline.upload_revision.as_ref()==Some(revision) && baseline.kind=="file"
-            && baseline.hash==revision.hash && baseline.size==revision.size
+            && hash_matches && baseline.size==revision.size
             && base.hash==baseline.hash && base.size==baseline.size
             && baseline.group_id==node.group_id && baseline.parent_id==node.parent_id
             && baseline.remote_name==node.remote_name && baseline.remote_id==node.id && baseline.fver==node.fver
@@ -886,18 +894,34 @@ impl WpsSync {
         ensure!(legacy_sha1.is_none()||explicit_check,"legacy WPS logical SHA1 evidence requires explicit Verify; retained");
         let mut journal=transfer_intent::Journal::open(&self.w,&self.db,false)?.context("new WPS durable source missing")?;
         let recorded=journal.load(&row.revision.id)?;
-        ensure!(recorded.phase==TransferPhase::Positive&&recorded.source==source&&source.revision==row.revision&&source.path==row.path&&
+        let phase_ok=recorded.phase==TransferPhase::Positive
+            ||(explicit_check&&recorded.phase==TransferPhase::Unknown);
+        ensure!(phase_ok&&recorded.source==source&&source.revision==row.revision&&source.path==row.path&&
             source.group_id==row.group&&source.parent_id==row.parent&&source.remote_name==row.name&&
             source.expected_id==row.expected_id&&source.expected_ver==row.expected_version,"WPS prior upload lacks original positive durable response");
         source.verify_prior_baseline(&self.db)?;
         let outcome=recorded.outcome.context("actual original WPS response missing")?;
-        ensure!(outcome["kind"]=="positive-response","original WPS upload response is not qualified positive");
-        let id=outcome["file_id"].as_i64().context("original id")?;
-        let version=outcome["version"].as_i64().context("original version")?;
-        let stored_size=outcome["size"].as_u64().context("original stored size")?;
-        let stored_sha1=outcome["stored_sha1"].as_str().context("original stored SHA1")?;
-        let codec=outcome["codec"].as_str().context("original codec")?;
         let node=remote.get(&row.path).context("original WPS remote version absent")?;
+        let (id,version,stored_size,stored_sha1,codec)=if recorded.phase==TransferPhase::Positive{
+            ensure!(outcome["kind"]=="positive-response","original WPS upload response is not qualified positive");
+            let id=outcome["file_id"].as_i64().context("original id")?;
+            let version=outcome["version"].as_i64().context("original version")?;
+            let stored_size=outcome["size"].as_u64().context("original stored size")?;
+            let stored_sha1=outcome["stored_sha1"].as_str().context("original stored SHA1")?;
+            let codec=outcome["codec"].as_str().context("original codec")?;
+            (id,version,stored_size,stored_sha1,codec)
+        }else{
+            // Explicit user-triggered Verify/Restore after an ambiguous commit
+            // reply (no file_id/version in the original response). Require exact
+            // stored size/SHA-1/codec from the recorded transport outcome and
+            // independently read back and verify the remote object's bytes.
+            ensure!(explicit_check&&outcome["kind"]=="response-identity-unknown","original WPS upload response is not qualified for explicit verify");
+            let stored_size=outcome["size"].as_u64().context("original stored size")?;
+            let stored_sha1=outcome["stored_sha1"].as_str().context("original stored SHA1")?;
+            let codec=outcome["codec"].as_str().context("original codec")?;
+            ensure!(node.id>0&&node.fver>0,"original WPS remote identity unavailable");
+            (node.id,node.fver,stored_size,stored_sha1,codec)
+        };
         ensure!(node.kind=="file"&&!node.is_root&&node.group_id==row.group&&node.parent_id==row.parent&&node.remote_name==row.name&&
             node.id==id&&node.fver==version&&node.size==stored_size&&(node.fsha.eq_ignore_ascii_case(stored_sha1)||(codec=="plain"&&node.fsha.is_empty()))&&
             (row.expected_id==0||(row.expected_id==id&&version>row.expected_version)),"original WPS selected remote version differs");
@@ -914,6 +938,18 @@ impl WpsSync {
             ensure!(old.sha1.eq_ignore_ascii_case(legacy),"legacy WPS logical SHA1 evidence differs; retained");
             wps365_sdk::client::LogicalB3ObjectObservation{group_id:old.group_id,file_id:old.file_id,version:old.version,
                 size:old.size,hash:old.hash,stored_size:old.stored_size,stored_sha1:old.stored_sha1,stored_hash:old.stored_hash,codec:old.codec}
+        }else if codec=="plain"&&stored_size==row.revision.size{
+            // Plain object with known expected BLAKE3 + stored SHA-1: stream
+            // once into a digest sink via `current_version_matches_bytes` instead
+            // of downloading the full body twice when provider SHA-1 is absent.
+            if let Some(legacy)=legacy_sha1{
+                ensure!(stored_sha1.eq_ignore_ascii_case(legacy),"legacy raw WPS protocol evidence differs; retained");
+            }
+            ensure!(self.client.current_version_matches_bytes(&first,stored_size,&row.revision.hash,stored_sha1)?,
+                "original WPS actual logical/stored bytes differ");
+            wps365_sdk::client::LogicalB3ObjectObservation{group_id:row.group,file_id:id,version,
+                size:row.revision.size,hash:row.revision.hash.clone(),stored_size,stored_sha1:stored_sha1.to_owned(),
+                stored_hash:row.revision.hash.clone(),codec:"plain"}
         }else{
             let actual=self.client.observe_logical_b3_exact_size_for_path(row.group,id,&row.path,row.revision.size)?;
             if let Some(legacy)=legacy_sha1{
@@ -953,19 +989,41 @@ impl WpsSync {
             ensure!(regenerated.file_key==entry.file_key&&model::digest(&bytes)==row.revision.hash,"current generated source changed");
         }
         let mut base=Baseline::from_parts(newly_proven.as_ref().unwrap_or(&original),&node.as_file(),node.parent_id);
-        base.stored_codec=Some(codec.into());base.upload_revision=Some(row.revision.clone());
-        let verification=serde_json::json!({"kind":"historical-exact-original-confirmed","file_id":id,"version":version,"group":row.group,"parent":row.parent,
+        base.stored_codec=Some(codec.into());
+        if recorded.phase==TransferPhase::Positive{
+            base.upload_revision=Some(row.revision.clone());
+        }
+        let verification=serde_json::json!({"kind":if recorded.phase==TransferPhase::Positive{"historical-exact-original-confirmed"}else{"observed-content-verified"},"file_id":id,"version":version,"group":row.group,"parent":row.parent,
             "name":row.name,"size":stored_size,"stored_sha1":stored_sha1,"logical_b3":actual.hash,"stored_b3":actual.stored_hash,"baseline":base});
-        journal.verified(&source,&verification)?;
+        if recorded.phase==TransferPhase::Positive{
+            journal.verified(&source,&verification)?;
+        }else{
+            journal.verified_explicit(&source,&verification)?;
+        }
         if let Some(stable)=hold.as_ref(){
             // Full independent digest before (never during) a write transaction.
             stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(row.revision.size,blake3::Hash::from_hex(&row.revision.hash)?))?;
         }
         let tx=self.db.transaction()?;
         source.verify_prior_baseline(&tx)?;
-        let changed=tx.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND path=?4 AND group_id=?5 AND parent_id=?6 AND remote_name=?7 AND expected_id=?8 AND expected_ver=?9 AND hash=?10 AND size=?11 AND confirmed_id IS NULL AND confirmed_ver IS NULL AND EXISTS(SELECT 1 FROM wps_meta WHERE key=?12 AND value=?13)",
-            params![id,version,row.revision.id,row.path,row.group,row.parent,row.name,row.expected_id,row.expected_version,row.revision.hash,row.revision.size,UploadAttempt::key(&row.revision.id),row.attempt])?;
-        ensure!(changed==1,"historical WPS derived transfer changed");
+        if recorded.phase==TransferPhase::Positive{
+            let changed=tx.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND path=?4 AND group_id=?5 AND parent_id=?6 AND remote_name=?7 AND expected_id=?8 AND expected_ver=?9 AND hash=?10 AND size=?11 AND confirmed_id IS NULL AND confirmed_ver IS NULL AND EXISTS(SELECT 1 FROM wps_meta WHERE key=?12 AND value=?13)",
+                params![id,version,row.revision.id,row.path,row.group,row.parent,row.name,row.expected_id,row.expected_version,row.revision.hash,row.revision.size,UploadAttempt::key(&row.revision.id),row.attempt])?;
+            ensure!(changed==1,"historical WPS derived transfer changed");
+        }else{
+            let binding:String=tx.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0)).unwrap_or_default();
+            let evidence=serde_json::json!({
+                "provenance":"observed_content_verified","original":row,
+                "confirmed_id":null,"confirmed_ver":null,
+                "binding":blake3::hash(binding.as_bytes()).to_hex().to_string(),
+                "observed":base,"sha1":stored_sha1,"blake3":actual.hash,
+            });
+            tx.execute("INSERT OR REPLACE INTO wps_meta(key,value) VALUES(?1,?2)",
+                params![format!("observed_upload_v1_{}",row.revision.id),evidence.to_string()])?;
+            let changed=tx.execute("DELETE FROM wps_upload_revision WHERE id=?1 AND path=?2 AND group_id=?3 AND parent_id=?4 AND remote_name=?5 AND expected_id=?6 AND expected_ver=?7 AND hash=?8 AND size=?9 AND confirmed_id IS NULL AND confirmed_ver IS NULL AND EXISTS(SELECT 1 FROM wps_meta WHERE key=?10 AND value=?11)",
+                params![row.revision.id,row.path,row.group,row.parent,row.name,row.expected_id,row.expected_version,row.revision.hash,row.revision.size,UploadAttempt::key(&row.revision.id),row.attempt])?;
+            ensure!(changed==1,"historical WPS derived transfer changed");
+        }
         UploadAttempt::forget(&tx,&row.revision.id)?;
         tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![row.path,serde_json::to_string(&base)?])?;
         if let Some(stable)=hold.as_ref(){stable.verify_unchanged()?;}
@@ -1465,7 +1523,35 @@ impl WpsSync {
                     if new_authority{
                         if !recycle.retain_baseline(path){if let Some(entry)=entry_opt.as_ref(){
                             match self.reconcile_shared_historical_positive(row,entry,&target,remote,check){
-                                Ok(())=>{Self::activity(path,"wps-upload-verified",cloudsync_base::sync_protocol::ItemKind::File,entry.size);continue;},
+                                Ok(())=>{
+                                    if self.provider.is_some() && same_content && remote.contains_key(path) {
+                                        let mut representation_pending = false;
+                                        if let Some(fresh) = self.mark_observed_file(
+                                            path,
+                                            entry,
+                                            &remote[path],
+                                            &mut representation_pending,
+                                        )? {
+                                            local.insert(path.to_owned(), fresh);
+                                        }
+                                        super::super::explorer_progress::resolve_action_feedback(
+                                            &self.db,
+                                            &target,
+                                            witness.as_ref(),
+                                            Some(&entry.file_key),
+                                        );
+                                        cloudsync_base::platform::refresh_file(&target);
+                                        if representation_pending {
+                                            super::super::explorer_progress::verified_unchanged_upload_feedback(
+                                                &target,
+                                                witness.as_ref(),
+                                                Some(cloudsync_base::platform::FileFeedback::RepresentationPending),
+                                            );
+                                        }
+                                    }
+                                    Self::activity(path,"wps-upload-verified",cloudsync_base::sync_protocol::ItemKind::File,entry.size);
+                                    continue;
+                                },
                                 Err(error)=>{first_failure.get_or_insert(error);}
                             }
                         }}
@@ -1474,7 +1560,35 @@ impl WpsSync {
                     if same_content && !recycle.retain_baseline(path) {
                         if let Some(entry)=entry_opt.as_ref(){
                             match self.reconcile_metadata_only_upload(row,entry,&target,remote){
-                                Ok(())=>{Self::activity(path,"wps-upload-verified",cloudsync_base::sync_protocol::ItemKind::File,entry.size);continue;},
+                                Ok(())=>{
+                                    if self.provider.is_some() && remote.contains_key(path) {
+                                        let mut representation_pending = false;
+                                        if let Some(fresh) = self.mark_observed_file(
+                                            path,
+                                            entry,
+                                            &remote[path],
+                                            &mut representation_pending,
+                                        )? {
+                                            local.insert(path.to_owned(), fresh);
+                                        }
+                                        super::super::explorer_progress::resolve_action_feedback(
+                                            &self.db,
+                                            &target,
+                                            witness.as_ref(),
+                                            Some(&entry.file_key),
+                                        );
+                                        cloudsync_base::platform::refresh_file(&target);
+                                        if representation_pending {
+                                            super::super::explorer_progress::verified_unchanged_upload_feedback(
+                                                &target,
+                                                witness.as_ref(),
+                                                Some(cloudsync_base::platform::FileFeedback::RepresentationPending),
+                                            );
+                                        }
+                                    }
+                                    Self::activity(path,"wps-upload-verified",cloudsync_base::sync_protocol::ItemKind::File,entry.size);
+                                    continue;
+                                },
                                 Err(error)=>{first_failure.get_or_insert(error);}
                             }
                         }

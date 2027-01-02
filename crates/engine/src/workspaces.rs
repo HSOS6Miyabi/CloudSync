@@ -491,6 +491,24 @@ impl Registry{
         }
         Ok(Self{directory,user_scope:None})
     }
+    /// Reopen an existing `family-registry-*` directory created inside an owned
+    /// fixture `TempDir` (for cross-process restart fixtures that reconnect to
+    /// the exact registered workspace without re-enrolling).
+    #[cfg(any(test,debug_assertions,feature="owned-workspace-family-fixture"))]
+    pub fn reopen_owned_fixture(temp:&tempfile::TempDir,existing:&Path)->Result<Self>{
+        let anchor=temp.path().canonicalize()?;
+        let directory=existing.canonicalize()?;
+        let parent=directory.parent().context("fixture registry parent missing")?.to_path_buf();
+        ensure!(anchor.is_dir()&&directory.is_dir()&&directory.starts_with(&anchor),"fixture registry escaped owned parent");
+        ensure!(directory.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("family-registry-")),"unexpected fixture registry name");
+        #[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
+        {
+            let witness=FixtureRegistryIdentity{anchor:anchor.clone(),anchor_id:fixture_directory_identity(&anchor)?,
+                parent:parent.clone(),parent_id:fixture_directory_identity(&parent)?,registry_id:fixture_directory_identity(&directory)?};
+            fixture_registries().lock().map_err(|_|anyhow::anyhow!("fixture registry guard unavailable"))?.insert(directory.clone(),witness);
+        }
+        Ok(Self{directory,user_scope:None})
+    }
     /// Legacy subprocess fixture may read the standard registry location from
     /// its own LOCALAPPDATA. Create exactly fresh CloudSync/Workspaces under a
     /// real owned TempDir, never accept an arbitrary appdata path. The

@@ -111,13 +111,24 @@ fn owned_pending_delete_process_restart_and_offline_batch() {
     let receipt: Value =
         serde_json::from_slice(&fs::read(phase.join("receipt.json")).unwrap()).unwrap();
     assert_eq!(receipt["pid"], json!(pid));
-    // TempDir ownership cannot be transferred through an environment path.
-    // Keep both original directories and SQLite sidecars intact by renaming
-    // within the parent's private directory on the same filesystem.
-    for dir in ["workspace", "state"] {
-        fs::rename(phase.join(dir), owner.path().join(dir)).unwrap();
-    }
-    let h = Harness::with_server_in(MockWps::start(), owner);
+    // Keep the child's registered workspace, state, and fixture registry at
+    // their exact original paths inside `owner` so the restarted parent
+    // genuinely reconnects through the typed registry without re-enrolling.
+    let registry_dir = fs::read_dir(&phase)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("family-registry-"))
+        })
+        .expect("child fixture registry directory");
+    let mut h = Harness::with_server_in(MockWps::start(), owner);
+    h.root = phase.join("workspace");
+    h.state = phase.join("state");
+    h.family = cloudsync::wps::sync::OwnedWpsFixtureFamily::reopen(&h.temp, &registry_dir)
+        .expect("reopen child fixture registry");
     h.server.fixture_delete(201);
     assert_eq!(inventory(&h.server), receipt["remote"]);
     assert_eq!(json!(local_files(&h.root)), receipt["local"]);
@@ -139,7 +150,15 @@ fn owned_pending_delete_process_restart_and_offline_batch() {
         h.server.fixture_add_file(ROOT_ID, &name, &bytes);
         expected.insert(format!("Root/{name}"), bytes);
     }
-    let mut resumed = open_fixed_owned_deletion_fixture(&h);
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let mut resumed = WpsSync::open_owned_loopback_fixture_at(
+        &h.temp,
+        &h.root,
+        &h.state,
+        &h.family,
+        &h.server.fixture_listener,
+    )
+    .expect("reopen owned deletion fixture after crash");
     sync_ok(&h, &mut resumed);
     assert!(pending(&h.state).is_empty());
     let rows = baseline_rows(&h.state);

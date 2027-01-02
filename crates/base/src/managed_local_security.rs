@@ -221,7 +221,20 @@
   // The managed replacement path is current-user-owned and same-volume. The
   // source is locked against writers, deletes and renames until the handle
   // itself is relocated. No security descriptor is modified.
-  pub fn locked_path_matches(f:&File,p:&Path)->Result<()>{use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;let parent=p.parent().context("locked parent")?;ordinary(parent,true)?;let expected=parent.canonicalize()?.join(p.file_name().context("locked leaf")?);let expected=expected.as_os_str().encode_wide().collect::<Vec<_>>();let mut actual=vec![0u16;32768];let n=unsafe{GetFinalPathNameByHandleW(f.as_raw_handle() as _,actual.as_mut_ptr(),actual.len() as u32,0)} as usize;ensure!(n>0&&n<actual.len(),"locked path unavailable");let fold=|c:u16|if (65..=90).contains(&c){c+32}else{c};ensure!(n==expected.len()&&actual[..n].iter().copied().map(fold).eq(expected.into_iter().map(fold)),"locked path identity changed");Ok(())}
+  pub fn locked_path_matches(f:&File,p:&Path)->Result<()>{locked_path_matches_in_cloud_root(f,p,None)}
+  pub(crate) fn locked_path_matches_in_cloud_root(f:&File,p:&Path,cloud_root:Option<&Path>)->Result<()>{
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let parent=p.parent().context("locked parent")?;
+    if let Some(root)=cloud_root{
+      let m=fs::symlink_metadata(parent)?;let attrs=m.file_attributes();
+      ensure!(m.is_dir()&&!m.file_type().is_symlink()&&attrs&(0x1000|0x40000|0x400000)==0,"unsafe local file type");
+      if attrs&0x400!=0{
+        let h=handle(parent)?;
+        ensure!(crate::model::has_cloud_filter_tag(&h)&&crate::cloud_native::owned_root(root).unwrap_or(false),"unsafe local file type");
+      }
+    }else{ordinary(parent,true)?;}
+    let expected=parent.canonicalize()?.join(p.file_name().context("locked leaf")?);let expected=expected.as_os_str().encode_wide().collect::<Vec<_>>();let mut actual=vec![0u16;32768];let n=unsafe{GetFinalPathNameByHandleW(f.as_raw_handle() as _,actual.as_mut_ptr(),actual.len() as u32,0)} as usize;ensure!(n>0&&n<actual.len(),"locked path unavailable");let fold=|c:u16|if (65..=90).contains(&c){c+32}else{c};ensure!(n==expected.len()&&actual[..n].iter().copied().map(fold).eq(expected.into_iter().map(fold)),"locked path identity changed");Ok(())
+  }
 
   // This read-only observation lease is deliberately separate from the
   // move/delete helpers. It excludes placeholders and holds ordinary parent
@@ -1666,12 +1679,13 @@
   }
   /// No intentional sharing denial on a user file. Caller additionally runs
   /// StableUploadSource admission and verifies exact byte/generation proof.
-  pub fn open_history_move_file(p:&Path)->Result<File>{
+  pub fn open_history_move_file(p:&Path)->Result<File>{open_history_move_file_in_cloud_root(p,None)}
+  pub(crate) fn open_history_move_file_in_cloud_root(p:&Path,cloud_root:Option<&Path>)->Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
    ordinary(p,false)?;local_ntfs(p)?;
    let f=fs::OpenOptions::new().access_mode(FILE_GENERIC_READ|DELETE|READ_CONTROL|0x00040000)
     .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
-   locked_id(&f)?;locked_path_matches(&f,p)?;Ok(f)
+   locked_id(&f)?;locked_path_matches_in_cloud_root(&f,p,cloud_root)?;Ok(f)
   }
   pub fn acl_fingerprint(p:&Path)->Result<String>{ordinary(p,false)?;acl_fingerprint_handle(&handle(p)?)}
   // Separate ordinary directory observation for WPS held replacement.
@@ -1687,9 +1701,18 @@
    Ok(f)
   }
   pub fn wps_replace_directory_acl(f:&File)->Result<String>{
+   wps_replace_directory_acl_inner(f,None)
+  }
+  pub(crate) fn wps_replace_directory_acl_in_cloud_root(f:&File,root:&Path)->Result<String>{
+   wps_replace_directory_acl_inner(f,Some(root))
+  }
+  fn wps_replace_directory_acl_inner(f:&File,cloud_root:Option<&Path>)->Result<String>{
    use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
-   ensure!(wps_replace_directory_attrs(f.metadata()?.file_attributes()),"unsafe WPS replacement directory ACL");
+   let attrs=f.metadata()?.file_attributes();
+   let ok=wps_replace_directory_attrs(attrs)
+    ||(attrs&0x10!=0&&cloud_root.is_some_and(|root|crate::model::has_cloud_filter_tag(f)&&crate::cloud_native::owned_root(root).unwrap_or(false)));
+   ensure!(ok,"unsafe WPS replacement directory ACL");
    unsafe{
     let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
     let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
@@ -1735,11 +1758,31 @@
   pub fn rename_into_verified_directory(f:&File,parent:&File,leaf:&std::ffi::OsStr,
       expected_file_id:&str,expected_file_acl:&str,expected_parent_id:&str,
       expected_parent_acl:Option<&str>)->Result<()>{
+    rename_into_verified_directory_inner(f,parent,leaf,expected_file_id,expected_file_acl,expected_parent_id,expected_parent_acl,None)
+  }
+  pub(crate) fn rename_into_verified_directory_in_cloud_root(f:&File,parent:&File,leaf:&std::ffi::OsStr,
+      expected_file_id:&str,expected_file_acl:&str,expected_parent_id:&str,
+      expected_parent_acl:Option<&str>,cloud_root:&Path)->Result<()>{
+    rename_into_verified_directory_inner(f,parent,leaf,expected_file_id,expected_file_acl,expected_parent_id,expected_parent_acl,Some(cloud_root))
+  }
+  fn rename_into_verified_directory_inner(f:&File,parent:&File,leaf:&std::ffi::OsStr,
+      expected_file_id:&str,expected_file_acl:&str,expected_parent_id:&str,
+      expected_parent_acl:Option<&str>,cloud_root:Option<&Path>)->Result<()>{
     use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+    let parent_id=match cloud_root{
+      Some(root)=>crate::model::directory_handle_identity_in_cloud_root(parent,root)?,
+      None=>crate::model::ordinary_handle_identity(parent,true)?,
+    };
     ensure!(locked_id(f)?==expected_file_id&&acl_fingerprint_handle(f)?==expected_file_acl&&
-      crate::model::ordinary_handle_identity(parent,true)?==expected_parent_id,
+      parent_id==expected_parent_id,
       "relative atomic publication generation changed");
-    if let Some(acl)=expected_parent_acl{ensure!(wps_replace_directory_acl(parent)?==acl,"relative destination parent ACL changed");}
+    if let Some(acl)=expected_parent_acl{
+      let actual=match cloud_root{
+        Some(root)=>wps_replace_directory_acl_in_cloud_root(parent,root)?,
+        None=>wps_replace_directory_acl(parent)?,
+      };
+      ensure!(actual==acl,"relative destination parent ACL changed");
+    }
     ensure!(expected_file_id.split(':').next()==expected_parent_id.split(':').next(),"relative publication must remain on one native volume");
     let name=leaf.encode_wide().collect::<Vec<_>>();
     ensure!(!name.is_empty()&&name.len()<=255&&!name.contains(&0)&&!name.contains(&(b'/' as u16))&&
@@ -1776,10 +1819,20 @@
       let status=NtSetInformationFile(f.as_raw_handle(),&mut io,request.cast(),u32::try_from(bytes)?,FILE_RENAME_INFORMATION_CLASS);
       if status!=0{return Err(anyhow::Error::new(std::io::Error::from_raw_os_error(RtlNtStatusToDosError(status) as i32)).context(LockedRenameIssue::SystemCallRejected))}
     }
+    let post_parent_id=match cloud_root{
+      Some(root)=>crate::model::directory_handle_identity_in_cloud_root(parent,root)?,
+      None=>crate::model::ordinary_handle_identity(parent,true)?,
+    };
     ensure!(locked_id(f)?==expected_file_id&&acl_fingerprint_handle(f)?==expected_file_acl&&
-      crate::model::ordinary_handle_identity(parent,true)?==expected_parent_id,
+      post_parent_id==expected_parent_id,
       "relative publication postcondition changed");
-    if let Some(acl)=expected_parent_acl{ensure!(wps_replace_directory_acl(parent)?==acl,"relative destination parent ACL changed after move");}
+    if let Some(acl)=expected_parent_acl{
+      let actual=match cloud_root{
+        Some(root)=>wps_replace_directory_acl_in_cloud_root(parent,root)?,
+        None=>wps_replace_directory_acl(parent)?,
+      };
+      ensure!(actual==acl,"relative destination parent ACL changed after move");
+    }
     Ok(())
   }
   #[cfg(test)]

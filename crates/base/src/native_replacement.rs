@@ -178,15 +178,53 @@ fn ordinary_directory(p:&Path)->Result<File>{
         "replacement directory handle/path generation mismatch");
     Ok(f)
 }
+fn retained_directory(p:&Path,cloud_root:Option<&Path>)->Result<(File,String)>{
+    let Some(root)=cloud_root else{
+        let f=ordinary_directory(p)?;
+        let id=model::ordinary_handle_identity(&f,true)?;
+        return Ok((f,id));
+    };
+    let m=fs::symlink_metadata(p)?;
+    let is_reparse=m.file_attributes()&0x400!=0;
+    ensure!(m.is_dir()&&!m.file_type().is_symlink()&&(!is_reparse||crate::cloud_native::owned_root(root).unwrap_or(false)),
+        "replacement directory is not ordinary");
+    security::local_ntfs(p)?;
+    let f=OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY|0x00020000)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+    if is_reparse{
+        ensure!(model::has_cloud_filter_tag(&f),"replacement directory is not ordinary");
+    }
+    let id=model::directory_handle_identity_in_cloud_root(&f,root)?;
+    Ok((f,id))
+}
 impl DirectoryWitness{
     fn capture(p:&Path)->Result<Self>{
         let f=ordinary_directory(p)?;
         Ok(Self{path:utf8(p)?,id:model::ordinary_handle_identity(&f,true)?,
             acl:security::wps_replace_directory_acl(&f)?})
     }
+    fn capture_retained(p:&Path,cloud_root:Option<&Path>)->Result<Self>{
+        let (f,id)=retained_directory(p,cloud_root)?;
+        let acl=match cloud_root{
+            Some(root)=>security::wps_replace_directory_acl_in_cloud_root(&f,root)?,
+            None=>security::wps_replace_directory_acl(&f)?,
+        };
+        Ok(Self{path:utf8(p)?,id,acl})
+    }
     fn open(&self)->Result<File>{
         let p=Path::new(&self.path);let f=ordinary_directory(p)?;
         ensure!(model::ordinary_handle_identity(&f,true)?==self.id&&security::wps_replace_directory_acl(&f)?==self.acl,
+            "replacement directory identity/ACL changed");
+        Ok(f)
+    }
+    fn open_retained(&self,cloud_root:Option<&Path>)->Result<File>{
+        let p=Path::new(&self.path);let (f,id)=retained_directory(p,cloud_root)?;
+        let acl=match cloud_root{
+            Some(root)=>security::wps_replace_directory_acl_in_cloud_root(&f,root)?,
+            None=>security::wps_replace_directory_acl(&f)?,
+        };
+        ensure!(id==self.id&&acl==self.acl,
             "replacement directory identity/ACL changed");
         Ok(f)
     }
@@ -274,7 +312,7 @@ impl NativeRetainedMove{
         Ok(())
     }
 }
-fn retained_directory_chain(root:&Path,path:&Path)->Result<Vec<DirectoryWitness>>{
+fn retained_directory_chain(root:&Path,path:&Path,cloud_root:Option<&Path>)->Result<Vec<DirectoryWitness>>{
     let parent=path.parent().context("retained parent unavailable")?;
     ensure!(parent.starts_with(root),"retained path outside owned root");
     let mut paths=Vec::new();let mut cur=parent;
@@ -284,7 +322,7 @@ fn retained_directory_chain(root:&Path,path:&Path)->Result<Vec<DirectoryWitness>
         cur=cur.parent().context("retained root ancestor unavailable")?;
         ensure!(paths.len()<64,"retained directory chain too deep");
     }
-    paths.into_iter().rev().map(DirectoryWitness::capture).collect()
+    paths.into_iter().rev().map(|p|DirectoryWitness::capture_retained(p,cloud_root)).collect()
 }
 /// The exact workspace native journal's internal old-version location.
 /// Generic Workspace::path deliberately rejects .cloudsync-work. Never
@@ -316,39 +354,45 @@ pub fn move_verified_retained_ordinary(w:&model::Workspace,from:&str,to:&str,
     };
     let from_path=resolve_source()?;let to_path=w.path(to)?;
     ensure!(from_path!=to_path,"retained source/destination alias");
-    let from_chain=retained_directory_chain(&w.root,&from_path)?;
-    let to_chain=retained_directory_chain(&w.root,&to_path)?;
+    let cloud_root=crate::cloud_native::owned_root(&w.root).unwrap_or(false).then_some(w.root.as_path());
+    let from_chain=retained_directory_chain(&w.root,&from_path,cloud_root)?;
+    let to_chain=retained_directory_chain(&w.root,&to_path,cloud_root)?;
     let verify_paths=||->Result<()>{
         w.verify()?;
         ensure!(resolve_source()?==from_path&&w.path(to)?==to_path,"retained workspace path changed");
-        for dir in from_chain.iter().chain(&to_chain){let _=dir.open()?;}
+        for dir in from_chain.iter().chain(&to_chain){let _=dir.open_retained(cloud_root)?;}
         Ok(())
     };
     let guard=StableSource::open(&from_path)?;
     ensure!(guard.cached_ordinary_native_id().as_deref()==Some(full)&&guard.legacy_file_key()==old.file_key
         &&guard.len()==old.size,"retained old source is not the recorded native object");
-    let file=security::open_history_move_file(&from_path).map_err(replacement_file_open_error)?;
+    let file=security::open_history_move_file_in_cloud_root(&from_path,cloud_root).map_err(replacement_file_open_error)?;
     let acl=security::acl_fingerprint_handle(&file)?;let id=security::locked_id(&file)?;
     ensure!(security::full_file_identity_handle(&file)?==full&&file.metadata()?.len()==old.size,
         "retained move handle is not the recorded old object");
-    security::locked_path_matches(&file,&from_path)?;
+    security::locked_path_matches_in_cloud_root(&file,&from_path,cloud_root)?;
     // Native proof rejects foreign generations before the only body read.
     guard.verify_no_body_content(ContentDigest::new(old.size,blake3::Hash::from_hex(&old.hash)?))?;
     guard.verify_unchanged()?;owner()?;verify_paths()?;
     let dest=to_chain.last().context("retained destination directory witness missing")?;
-    let parent=dest.open()?;
+    let parent=dest.open_retained(cloud_root)?;
     ensure!(!present(&to_path)?,"retained destination already occupied");
     arm()?;guard.verify_unchanged()?;owner()?;verify_paths()?;
     // No network, digest or retry sleeps under the narrowly scoped write
     // fence. Readers remain permitted. The source file handle itself was
     // opened with full R/W/D sharing and the rename never overwrites.
     let fence=guard.acquire_replacement_write_fence()?;
-    security::locked_path_matches(&file,&from_path)?;
+    security::locked_path_matches_in_cloud_root(&file,&from_path,cloud_root)?;
     ensure!(security::full_file_identity_handle(&file)?==full&&file.metadata()?.len()==old.size,
         "retained source changed at final dispatch");
-    security::rename_into_verified_directory(&file,&parent,to_path.file_name().context("retained leaf missing")?,
-        &id,&acl,&dest.id,Some(&dest.acl))?;
-    security::locked_path_matches(&file,&to_path)?;
+    if let Some(root)=cloud_root{
+        security::rename_into_verified_directory_in_cloud_root(&file,&parent,to_path.file_name().context("retained leaf missing")?,
+            &id,&acl,&dest.id,Some(&dest.acl),root)?;
+    }else{
+        security::rename_into_verified_directory(&file,&parent,to_path.file_name().context("retained leaf missing")?,
+            &id,&acl,&dest.id,Some(&dest.acl))?;
+    }
+    security::locked_path_matches_in_cloud_root(&file,&to_path,cloud_root)?;
     let published=StableSource::open(&to_path)?;
     ensure!(published.cached_ordinary_native_id().as_deref()==Some(full)&&published.legacy_file_key()==old.file_key
         &&published.len()==old.size,"retained destination identity differs");
