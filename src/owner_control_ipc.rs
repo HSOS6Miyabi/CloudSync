@@ -18,7 +18,7 @@ const CONTROL_TIMEOUT:Duration=Duration::from_secs(30);
 // Only bounded read-only native browse may run longer than ordinary policy/mutation.
 const BROWSE_CONTROL_TIMEOUT:Duration=Duration::from_secs(120);
 #[path="owner_browse_recycle_status.rs"] mod owner_browse_recycle_status;
-pub(crate) use owner_browse_recycle_status::{OwnerReadBrowse,OwnerBrowseInvalidation,DetachedHistoryBrowsePlan,same_history_browse_context,same_recycle_status_context};
+pub(crate) use owner_browse_recycle_status::{OwnerReadBrowse,OwnerBrowseInvalidation,DetachedHistoryBrowsePlan,DetachedRecycleBrowsePlan,UnavailableRecyclePlan,same_history_browse_context,same_recycle_status_context};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Action{Status,Pause,Wake,Stop,Resume}

@@ -345,7 +345,9 @@ impl std::fmt::Display for DirectFamilyRouteHold{
 }
 impl std::error::Error for DirectFamilyRouteHold{}
 #[cfg(windows)]
-type DirectOwnerReadBrowse=crate::owner_control_ipc::OwnerReadBrowse<crate::remote_history_transport::local::DetachedLocalHistoryRead>;
+type DirectOwnerReadBrowse=crate::owner_control_ipc::OwnerReadBrowse<
+    crate::remote_history_transport::local::DetachedLocalHistoryRead,
+    crate::remote_history_transport::local::DetachedLocalRecycleRead>;
 pub struct Direct{#[cfg(windows)] browse_invalidation:Option<crate::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<crate::direct_initial_layout::PendingPristine>,#[cfg(windows)] promoted_catalog:Option<(String,String)>,#[cfg(windows)] initial_promotion_hold:bool,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,registered_route_activation_hold:AtomicBool,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 /// Opaque borrowed actual Direct owner observation, constructed only after
 /// the registered runtime/config and existing remote owner marker are
@@ -2502,7 +2504,7 @@ impl Direct{
     #[cfg(windows)]
     fn service_owner_read_browse(&self,browse:&mut DirectOwnerReadBrowse){
         use crate::owner_control_ipc::{PolicyEditCommand,PolicyEditWire,RecycleEditWire,PolicyResult,same_recycle_status_context};
-        browse.service(|context,cancel|{
+        browse.service_with_recycle(|context,cancel|{
             ensure!(self.encryption_key_admitted()&&!cancel.is_cancelled(),"actual recycle status held");
             let command=PolicyEditCommand{expected_control_generation:context.revisions.0,expected_revision:context.revisions.1,
                 expected_split_revision:context.revisions.2,target:None,edit:PolicyEditWire::Recycle{request:RecycleEditWire::Observe}};
@@ -2515,7 +2517,9 @@ impl Direct{
             ensure!(same_recycle_status_context(&after,context)&&!cancel.is_cancelled(),"actual recycle status changed during observation");
             Ok(snapshot)
         },|context,cancel|self.capture_history_browse(context,cancel),
-         |context,cancel,completed|self.finish_history_browse(context,cancel,completed));
+         |context,cancel,completed|self.finish_history_browse(context,cancel,completed),
+         |context,origin,cancel|self.capture_recycle_browse(context,origin,cancel),
+         |context,origin,cancel,completed|self.finish_recycle_browse(context,origin,cancel,completed));
     }
     #[cfg(windows)]
     fn service_remote_management_owner(&mut self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot,
@@ -2610,7 +2614,7 @@ impl Direct{
                         if let Some(browse)=browse_status.as_ref(){
                             let context=self.recycle_status_browse_context(&command,browse.workspace())?;
                             let binding=crate::owner_control_ipc::recycle_browse_metadata_binding(context.owner,context.workspace,context.scope,context.revisions,&context.origin_label)?;
-                            return Ok((browse.qualify_recycle(context)?,binding));
+                            return Ok((browse.qualify_recycle_with_groups(context)?,binding));
                         }
                         let verified=self.registered_family.as_ref().context("actual registered owner absent")?;
                         let config=self.admitted_config.as_ref().context("actual admitted config absent")?;
@@ -2618,7 +2622,7 @@ impl Direct{
                         let context=self.recycle_status_browse_context(&command,host.endpoint().bytes())?;
                         let binding=crate::owner_control_ipc::recycle_browse_metadata_binding(context.owner,context.workspace,context.scope,context.revisions,&context.origin_label)?;
                         let browse=DirectOwnerReadBrowse::start(host,wake.clone())?;
-                        let generation=browse.qualify_recycle(context)?;
+                        let generation=browse.qualify_recycle_with_groups(context)?;
                         self.browse_invalidation=Some(browse.invalidation());
                         *browse_status=Some(browse);
                         Ok((generation,binding))

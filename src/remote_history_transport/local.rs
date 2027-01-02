@@ -14,7 +14,7 @@ const MARKER:&str=".cloudsync-history-owner-v1";
 const MAX_MARKER:u64=1024;
 const MAX_HISTORY_ENTRIES:usize=1_000_000;
 #[path="local_browse_read.rs"] mod local_browse_read;
-pub(crate) use local_browse_read::{DetachedLocalHistoryRead,CompletedLocalHistoryRead};
+pub(crate) use local_browse_read::{DetachedLocalHistoryRead,CompletedLocalHistoryRead,DetachedLocalRecycleRead,CompletedLocalRecycleRead};
 #[derive(Clone,Copy)]
 enum LocalOwnedNamespace { History, Trash }
 impl LocalOwnedNamespace {
@@ -55,11 +55,118 @@ fn open_mutation(path:&Path)->Result<File>{
  security::locked_path_matches(&f,path)?;Ok(f)
 }
 fn receipt(file:&File,relative:&str)->Result<HistoryObjectReceipt>{
- let id=direct_local_file_id(file)?;
- let version=cloudsync_transfer_io::source::ordinary_generation_handle(file)?;
- let size=file.metadata()?.len();
+ let(id,version,size)=cloudsync_transfer_io::source::ordinary_identity_and_generation_handle(file)?;
  let out=HistoryObjectReceipt{relative:relative.into(),object_id:id,object_version:version,stored_bytes:Some(size)};
  out.validate()?;Ok(out)
+}
+#[repr(C)] struct NtUnicodeString{length:u16,maximum_length:u16,buffer:*const u16}
+#[repr(C)] struct NtObjectAttributes{length:u32,root:*mut std::ffi::c_void,name:*const NtUnicodeString,attributes:u32,descriptor:*const std::ffi::c_void,qos:*const std::ffi::c_void}
+#[repr(C)] struct NtIoStatusBlock{status_or_pointer:usize,information:usize}
+#[link(name="ntdll")] unsafe extern "system"{
+ fn NtCreateFile(file:*mut *mut std::ffi::c_void,access:u32,attributes:*const NtObjectAttributes,io:*mut NtIoStatusBlock,
+  allocation:*const i64,file_attributes:u32,share:u32,disposition:u32,options:u32,ea:*const std::ffi::c_void,ea_len:u32)->i32;
+ fn RtlNtStatusToDosError(status:i32)->u32;
+}
+/// Open an ordinary leaf directly relative to an already-held, already-verified
+/// parent directory handle (`FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES`, no
+/// `FILE_SHARE_DELETE`). Eliminates per-leaf drive-root ancestor re-traversal
+/// and `canonicalize()` while preserving no-follow, no-recall, and non-blocking
+/// shared read/write/delete semantics.
+fn open_observe_in_parent(parent:&File,leaf_utf16:&[u16])->Result<File>{
+ use std::{os::windows::io::{AsRawHandle,FromRawHandle},ptr::{null,null_mut}};
+ use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+ ensure!(!leaf_utf16.is_empty()&&leaf_utf16.len()<=255&&!leaf_utf16.contains(&0)&&
+  !leaf_utf16.contains(&(b'/' as u16))&&!leaf_utf16.contains(&(b'\\' as u16)),"invalid observed leaf name");
+ let len=u16::try_from(leaf_utf16.len()*2)?;
+ let native=NtUnicodeString{length:len,maximum_length:len,buffer:leaf_utf16.as_ptr()};
+ // OBJ_CASE_INSENSITIVE = 0x40; SYNCHRONIZE = 0x00100000;
+ // FILE_OPEN = 1; FILE_SYNCHRONOUS_IO_NONALERT(0x20) | FILE_NON_DIRECTORY_FILE(0x40) |
+ // FILE_OPEN_REPARSE_POINT(0x00200000) | FILE_OPEN_NO_RECALL(0x00400000).
+ let attrs=NtObjectAttributes{length:size_of::<NtObjectAttributes>()as u32,root:parent.as_raw_handle(),name:&native,attributes:0x40,descriptor:null(),qos:null()};
+ let mut io=NtIoStatusBlock{status_or_pointer:0,information:0};let mut handle=null_mut();
+ let status=unsafe{NtCreateFile(&mut handle,FILE_READ_ATTRIBUTES|0x00100000,&attrs,&mut io,null(),0,
+  FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,1,0x20|0x40|0x00200000|0x00400000,null(),0)};
+ if status!=0{return Err(std::io::Error::from_raw_os_error(unsafe{RtlNtStatusToDosError(status)}as i32).into())}
+ ensure!(!handle.is_null(),"native leaf observe returned no handle");
+ Ok(unsafe{File::from_raw_handle(handle)})
+}
+pub(super) fn canonical_parent_prefix_utf16(folder:&Path)->Result<Vec<u16>>{
+ use std::os::windows::ffi::OsStrExt;
+ security::ordinary(folder,true)?;
+ let mut prefix:Vec<u16>=folder.canonicalize()?.as_os_str().encode_wide().collect();
+ if prefix.last().copied()!=Some(b'\\' as u16){prefix.push(b'\\' as u16);}
+ Ok(prefix)
+}
+fn locked_path_matches_in_parent(f:&File,canonical_parent_prefix:&[u16],leaf_utf16:&[u16],buf:&mut Vec<u16>)->Result<()>{
+ use std::os::windows::io::AsRawHandle;
+ use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+ if buf.len()<32768{buf.resize(32768,0);}
+ let n=unsafe{GetFinalPathNameByHandleW(f.as_raw_handle() as _,buf.as_mut_ptr(),buf.len() as u32,0)} as usize;
+ ensure!(n>0&&n<buf.len(),"locked path unavailable");
+ let expected_len=canonical_parent_prefix.len().checked_add(leaf_utf16.len()).context("locked path length overflow")?;
+ let fold=|c:u16|if (65..=90).contains(&c){c+32}else{c};
+ ensure!(n==expected_len&&buf[..n].iter().copied().map(fold)
+  .eq(canonical_parent_prefix.iter().chain(leaf_utf16.iter()).copied().map(fold)),
+  "locked path identity changed");
+ Ok(())
+}
+pub(super) fn observe_leaf_in_held_parent(parent:&File,canonical_parent_prefix:&[u16],leaf_utf16:&[u16],
+ relative:&str,path_buf:&mut Vec<u16>)->Result<HistoryObjectReceipt>{
+ let file=open_observe_in_parent(parent,leaf_utf16)?;
+ let out=receipt(&file,relative)?;
+ locked_path_matches_in_parent(&file,canonical_parent_prefix,leaf_utf16,path_buf)?;
+ Ok(out)
+}
+/// Native batch directory enumerator directly on a held directory handle via
+/// `GetFileInformationByHandleEx(FileFullDirectoryInfo)` using a 64 KiB
+/// aligned buffer. Yields `(utf8_name, utf16_name, file_attributes)` with zero
+/// per-entry `FindFirstFileW` path re-lookup or extra `stat` syscall.
+pub(super) struct BatchDirIter{
+ buf:Vec<u64>,
+ offset:usize,
+ valid_bytes:usize,
+ first_call:bool,
+ done:bool,
+}
+impl BatchDirIter{
+ pub(super) fn new()->Self{Self{buf:vec![0u64;8192],offset:0,valid_bytes:0,first_call:true,done:false}}
+ pub(super) fn next_entry(&mut self,dir:&File)->Result<Option<(String,Vec<u16>,u32)>>{
+  use std::os::windows::io::AsRawHandle;
+  use windows_sys::Win32::{
+   Foundation::{ERROR_NO_MORE_FILES,GetLastError},
+   Storage::FileSystem::{GetFileInformationByHandleEx,FileFullDirectoryInfo,FileFullDirectoryRestartInfo,FILE_FULL_DIR_INFO},
+  };
+  loop{
+   if self.done{return Ok(None)}
+   if self.offset>=self.valid_bytes{
+    let class=if self.first_call{self.first_call=false;FileFullDirectoryRestartInfo}else{FileFullDirectoryInfo};
+    let byte_len=(self.buf.len()*8) as u32;
+    let ok=unsafe{GetFileInformationByHandleEx(dir.as_raw_handle() as _,class,self.buf.as_mut_ptr().cast(),byte_len)};
+    if ok==0{
+     let err=unsafe{GetLastError()};
+     if err==ERROR_NO_MORE_FILES{self.done=true;return Ok(None)}
+     return Err(std::io::Error::from_raw_os_error(err as i32).into());
+    }
+    self.offset=0;
+    self.valid_bytes=byte_len as usize;
+   }
+   let base=self.buf.as_ptr().cast::<u8>();
+   let entry_ptr=unsafe{base.add(self.offset).cast::<FILE_FULL_DIR_INFO>()};
+   let next_offset=unsafe{(*entry_ptr).NextEntryOffset} as usize;
+   let name_bytes=unsafe{(*entry_ptr).FileNameLength} as usize;
+   let attrs=unsafe{(*entry_ptr).FileAttributes};
+   let name_offset=self.offset+std::mem::offset_of!(FILE_FULL_DIR_INFO,FileName);
+   ensure!(name_bytes%2==0&&name_offset.saturating_add(name_bytes)<=self.valid_bytes,"native batch directory entry bounds invalid");
+   let wide=unsafe{std::slice::from_raw_parts(base.add(name_offset).cast::<u16>(),name_bytes/2)};
+   if next_offset==0{self.offset=self.valid_bytes;}else{
+    ensure!(self.offset.saturating_add(next_offset)<=self.valid_bytes,"native batch directory next offset invalid");
+    self.offset+=next_offset;
+   }
+   if wide==[b'.' as u16]||wide==[b'.' as u16,b'.' as u16]{continue;}
+   let name=String::from_utf16(wide).map_err(|_|anyhow::anyhow!("non-Unicode directory entry"))?;
+   return Ok(Some((name,wide.to_vec(),attrs)));
+  }
+ }
 }
 /// Metadata-only ordinary native object observation for an explicit owner
 /// request. Reuse the existing exact ancestor path leases and shared leaf
@@ -195,21 +302,13 @@ fn delete_exact_leaf(root:&Path,relative:&str,expected_parent:&str,
 /// Create and receive the actual new directory handle atomically. CreateDirectoryW
 /// followed by a new path lookup could adopt a same-name replacement in between.
 fn create_directory(parent:&File,leaf:&std::ffi::OsStr)->Result<File>{
- use std::{ffi::c_void,os::windows::{ffi::OsStrExt,io::{AsRawHandle,FromRawHandle}},ptr::{null,null_mut}};
- #[repr(C)] struct UnicodeString{length:u16,maximum_length:u16,buffer:*mut u16}
- #[repr(C)] struct ObjectAttributes{length:u32,root:*mut c_void,name:*const UnicodeString,attributes:u32,descriptor:*const c_void,qos:*const c_void}
- #[repr(C)] struct IoStatusBlock{status_or_pointer:usize,information:usize}
- #[link(name="ntdll")] unsafe extern "system"{
-  fn NtCreateFile(file:*mut *mut c_void,access:u32,attributes:*const ObjectAttributes,io:*mut IoStatusBlock,
-   allocation:*const i64,file_attributes:u32,share:u32,disposition:u32,options:u32,ea:*const c_void,ea_len:u32)->i32;
-  fn RtlNtStatusToDosError(status:i32)->u32;
- }
+ use std::{os::windows::{ffi::OsStrExt,io::{AsRawHandle,FromRawHandle}},ptr::{null,null_mut}};
  let _=crate::model::ordinary_directory_full_identity_handle(parent)?;
- let mut name=leaf.encode_wide().collect::<Vec<u16>>();
+ let name=leaf.encode_wide().collect::<Vec<u16>>();
  ensure!(!name.is_empty()&&name.len()<=255&&!name.contains(&0)&&!name.contains(&(b'/' as u16))&&!name.contains(&(b'\\' as u16))&&leaf!=std::ffi::OsStr::new(".")&&leaf!=std::ffi::OsStr::new(".."),"invalid history directory leaf");
- let len=u16::try_from(name.len()*2)?;let native=UnicodeString{length:len,maximum_length:len,buffer:name.as_mut_ptr()};
- let attrs=ObjectAttributes{length:size_of::<ObjectAttributes>()as u32,root:parent.as_raw_handle(),name:&native,attributes:0x40,descriptor:null(),qos:null()};
- let mut io=IoStatusBlock{status_or_pointer:0,information:0};let mut handle=null_mut();
+ let len=u16::try_from(name.len()*2)?;let native=NtUnicodeString{length:len,maximum_length:len,buffer:name.as_ptr()};
+ let attrs=NtObjectAttributes{length:size_of::<NtObjectAttributes>()as u32,root:parent.as_raw_handle(),name:&native,attributes:0x40,descriptor:null(),qos:null()};
+ let mut io=NtIoStatusBlock{status_or_pointer:0,information:0};let mut handle=null_mut();
  // FILE_GENERIC_READ, FILE_SHARE_READ|WRITE, FILE_CREATE,
  // FILE_DIRECTORY_FILE|FILE_SYNCHRONOUS_IO_NONALERT|FILE_OPEN_REPARSE_POINT.
  let status=unsafe{NtCreateFile(&mut handle,FILE_GENERIC_READ,&attrs,&mut io,null(),0x10,FILE_SHARE_READ|FILE_SHARE_WRITE,2,1|32|0x00200000,null(),0)};
@@ -497,7 +596,8 @@ impl LocalOwnedTrashTransport {
  }
  fn census_leaves_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>)->Result<Vec<HistoryObjectReceipt>>{
   let _root=self.lease()?;
-  fn walk(t:&LocalOwnedTrashTransport,j:&crate::remote_history_journal::HistoryReadView<'_>,inside:&str,depth:usize,seen:&mut usize,out:&mut Vec<HistoryObjectReceipt>)->Result<()>{
+  fn walk(t:&LocalOwnedTrashTransport,j:&crate::remote_history_journal::HistoryReadView<'_>,inside:&str,depth:usize,seen:&mut usize,out:&mut Vec<HistoryObjectReceipt>,path_buf:&mut Vec<u16>)->Result<()>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY,FILE_ATTRIBUTE_REPARSE_POINT};
    ensure!(depth<=128,"trash census depth exceeds bound");
    let prefix=LocalOwnedNamespace::Trash.directory();
    let relative=if inside.is_empty(){prefix.to_owned()}else{format!("{prefix}/{inside}")};
@@ -505,26 +605,28 @@ impl LocalOwnedTrashTransport {
    let(folder,_parents)=direct_local_path_lease(&t.root,&relative)?.context("trash census ancestor unavailable")?;
    let held=crate::model::ordinary_directory_lease(&folder)?;
    ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected,"trash census directory changed");
-   for entry in fs::read_dir(&folder)?{
-    let entry=entry?;let leaf=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("non-Unicode trash entry"))?;
+   let canonical_prefix=canonical_parent_prefix_utf16(&folder)?;
+   let mut iter=BatchDirIter::new();
+   while let Some((leaf,leaf_utf16,attrs))=iter.next_entry(&held)?{
     if inside.is_empty()&&leaf==LocalOwnedNamespace::Trash.marker(){continue}
+    ensure!(attrs&FILE_ATTRIBUTE_REPARSE_POINT==0,"trash census encountered reparse point");
     *seen=seen.checked_add(1).context("trash count overflow")?;ensure!(*seen<=MAX_HISTORY_ENTRIES,"trash census limit");
     let child=if inside.is_empty(){leaf}else{format!("{inside}/{leaf}")};
     let full=format!("{prefix}/{child}");
-    if entry.file_type()?.is_dir(){walk(t,j,&child,depth+1,seen,out)?;}
+    if attrs&FILE_ATTRIBUTE_DIRECTORY!=0{walk(t,j,&child,depth+1,seen,out,path_buf)?;}
     else{
-     let(parent,_)=child.rsplit_once('/').context("trash leaf lacks owned group directory")?;
-     let expected_parent=t.verify_directory_readonly(j,parent)?;
-     let(path,parents)=direct_local_path_lease(&t.root,&full)?.context("trash leaf parent unavailable")?;
-     ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("trash leaf held parent")?)?==expected_parent,"trash census parent changed");
-     let file=open_observe(&path)?;let record=receipt(&file,&full)?;
-     security::locked_path_matches(&file,&path)?;ensure!(receipt(&file,&full)?==record,"trash leaf changed during census");out.push(record);
+     ensure!(!inside.is_empty(),"trash leaf lacks owned group directory");
+     ensure!(attrs&(0x1000|0x40000|0x400000)==0,"trash census encountered nonlocal placeholder");
+     let record=observe_leaf_in_held_parent(&held,&canonical_prefix,&leaf_utf16,&full,path_buf)?;
+     out.push(record);
     }
    }
-   ensure!(crate::model::ordinary_directory_full_identity(&folder)?==expected,"trash directory replaced during census");
+   ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected
+    &&crate::model::ordinary_directory_full_identity(&folder)?==expected,"trash directory replaced during census");
    Ok(())
   }
-  let read=||->Result<Vec<HistoryObjectReceipt>>{let mut rows=Vec::new();let mut seen=0;walk(self,journal,"",0,&mut seen,&mut rows)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)};
+  let mut path_buf=Vec::with_capacity(32768);
+  let mut read=||->Result<Vec<HistoryObjectReceipt>>{let mut rows=Vec::new();let mut seen=0;walk(self,journal,"",0,&mut seen,&mut rows,&mut path_buf)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)};
   let first=read()?;let second=read()?;ensure!(first==second,"trash census changed");let _=self.lease()?;Ok(second)
  }
 }
@@ -1153,35 +1255,42 @@ impl LocalHistoryTransport{
  }
  pub(crate) fn list_complete_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>)->Result<Vec<HistoryObjectReceipt>>{
   let _owner=self.lease()?;journal.require_owned_root(&self.proof)?;
-  // Two bounded metadata observations. Not a content hash or snapshot, and
-  // not a license to delete a newly arriving entry. Every later mutation
-  // rechecks durable receipt and exact held native generation.
-  fn census(this:&LocalHistoryTransport,journal:&crate::remote_history_journal::HistoryReadView<'_>,inside:&str,depth:usize,rows:&mut Vec<HistoryObjectReceipt>,seen:&mut usize)->Result<()>{
+  // Two bounded metadata observations using native batch directory enumeration
+  // (`FileFullDirectoryInfo`) and parent-handle-relative `NtCreateFile` leaf
+  // observation. Preserves exact held parent/root leases, two-pass native
+  // generation/USN verification, and zero mutation authority.
+  fn census(this:&LocalHistoryTransport,journal:&crate::remote_history_journal::HistoryReadView<'_>,inside:&str,depth:usize,rows:&mut Vec<HistoryObjectReceipt>,seen:&mut usize,path_buf:&mut Vec<u16>)->Result<()>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY,FILE_ATTRIBUTE_REPARSE_POINT};
    ensure!(depth<=128,"history census depth exceeds bound");
    let relative=if inside.is_empty(){HISTORY_ROOT.to_owned()}else{format!("{HISTORY_ROOT}/{inside}")};
    let expected=this.verify_directory_readonly(journal,inside)?;
    let(folder,_parents)=direct_local_path_lease(&this.root,&relative)?.context("history census parent unavailable")?;
    let held=crate::model::ordinary_directory_lease(&folder)?;
    ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected,"history census directory changed");
-   for entry in fs::read_dir(&folder)?{
-    let entry=entry?;let leaf=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("non-Unicode history entry"))?;
+   let canonical_prefix=canonical_parent_prefix_utf16(&folder)?;
+   let mut iter=BatchDirIter::new();
+   while let Some((leaf,leaf_utf16,attrs))=iter.next_entry(&held)?{
     if inside.is_empty()&&leaf==MARKER{continue;}
+    ensure!(attrs&FILE_ATTRIBUTE_REPARSE_POINT==0,"history census encountered reparse point");
     *seen=seen.checked_add(1).context("history census count overflow")?;
     ensure!(*seen<=MAX_HISTORY_ENTRIES,"history census count exceeds bound");
     let child=if inside.is_empty(){leaf}else{format!("{inside}/{leaf}")};
     ensure!(crate::model::valid_path(&child)&&!crate::model::has_reserved_dot_segment(&child),"unrecognized history entry");
     let child_rel=format!("{HISTORY_ROOT}/{child}");
-    if entry.file_type()?.is_dir(){census(this,journal,&child,depth+1,rows,seen)?;}
+    if attrs&FILE_ATTRIBUTE_DIRECTORY!=0{census(this,journal,&child,depth+1,rows,seen,path_buf)?;}
     else{
+     ensure!(attrs&(0x1000|0x40000|0x400000)==0,"history census encountered nonlocal placeholder");
      #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_leaf();
-     rows.push(this.observe_archive_readonly(journal,&child_rel)?.context("history census file vanished")?);
+     rows.push(observe_leaf_in_held_parent(&held,&canonical_prefix,&leaf_utf16,&child_rel,path_buf)?);
     }
    }
-   ensure!(crate::model::ordinary_directory_full_identity(&folder)?==expected,"history census directory replaced");Ok(())
+   ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected
+    &&crate::model::ordinary_directory_full_identity(&folder)?==expected,"history census directory replaced");Ok(())
   }
-  let read=||->Result<Vec<HistoryObjectReceipt>>{
+  let mut path_buf=Vec::with_capacity(32768);
+  let mut read=||->Result<Vec<HistoryObjectReceipt>>{
    #[cfg(test)] crate::remote_history_journal::flow::history_read_meter::native_pass();
-   let mut rows=Vec::new();let mut seen=0;census(self,journal,"",0,&mut rows,&mut seen)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)
+   let mut rows=Vec::new();let mut seen=0;census(self,journal,"",0,&mut rows,&mut seen,&mut path_buf)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)
   };
   let first=read()?;let second=read()?;
   ensure!(first==second,"history census changed; no purge preview");let _=self.lease()?;Ok(second)
