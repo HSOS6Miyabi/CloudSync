@@ -6,6 +6,7 @@ winrt::fire_and_forget smoke_family_wizard_only(){
     auto lifetime=get_strong();winrt::apartment_context uiThread;
     bool passed=false;unsigned cases=0,step=0;UINT dpi=0;
     unsigned predicate=0,failedPredicate=0;
+    bool defaultPresent=false,resticPresent=false,defaultChecked=false,resticEnabled=false,modelCloud=false,layoutReady=false,windowVisible=false;
     auto require=[&](bool value){++predicate;if(!value){failedPredicate=predicate;throw std::runtime_error("family fixture assertion");}};
     std::shared_ptr<setup_ui::WizardUi> wizard;
     try{
@@ -88,11 +89,26 @@ winrt::fire_and_forget smoke_family_wizard_only(){
             ui::set_language(language);
             for(auto width:{940,640}){
                 fit_settings(settings,width,width==940?740:540);
-                step=2;predicate=0;open(false,F::CloudSync,L"");co_await winrt::resume_after(std::chrono::milliseconds(120));co_await uiThread;
-                auto defaultRadio=lookup(L"WizardFamilyCloudSync").try_as<RadioButton>();
-                auto resticRadio=lookup(L"WizardFamilyRestic").try_as<RadioButton>();
-                require(checked(defaultRadio)&&resticRadio&&resticRadio.IsEnabled()&&wizard->family()==F::CloudSync);
-                require(defaultRadio.ActualWidth()>0&&resticRadio.ActualWidth()>0&&wizard->runtime_mode_index()==1);
+                step=2;predicate=0;open(false,F::CloudSync,L"");
+                RadioButton defaultRadio{nullptr},resticRadio{nullptr};
+                // Wait only for actual visual-tree/layout admission. Do not
+                // wait for model selection, IsChecked, or IsEnabled to change.
+                // Those independent business assertions are evaluated once.
+                for(int attempt=0;attempt<100;++attempt){
+                    co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;
+                    dpi=GetDpiForWindow(hwnd(settings));windowVisible=IsWindowVisible(hwnd(settings))&&!IsIconic(hwnd(settings));
+                    defaultRadio=lookup(L"WizardFamilyCloudSync").try_as<RadioButton>();
+                    resticRadio=lookup(L"WizardFamilyRestic").try_as<RadioButton>();
+                    layoutReady=windowVisible&&dpi>0&&defaultRadio&&resticRadio
+                        &&defaultRadio.Visibility()==Visibility::Visible&&resticRadio.Visibility()==Visibility::Visible
+                        &&defaultRadio.ActualWidth()>0&&resticRadio.ActualWidth()>0
+                        &&defaultRadio.ActualHeight()>0&&resticRadio.ActualHeight()>0;
+                    if(layoutReady)break;
+                }
+                defaultPresent=bool(defaultRadio);resticPresent=bool(resticRadio);
+                defaultChecked=checked(defaultRadio);resticEnabled=resticPresent&&resticRadio.IsEnabled();modelCloud=wizard->family()==F::CloudSync;
+                require(defaultChecked&&resticPresent&&resticEnabled&&modelCloud);
+                require(layoutReady&&defaultRadio.ActualWidth()>0&&resticRadio.ActualWidth()>0&&wizard->runtime_mode_index()==1);
                 enterEncryption(cloudPath,true);auto toggle=lookup(L"WizardContentEncryption").try_as<ToggleSwitch>();
                 require(toggle&&toggle.IsEnabled()&&!toggle.IsOn()&&!lookup(L"WizardContentPassword"));
                 auto checksum=lookup(L"WizardSplitChecksumCompatibility").try_as<CheckBox>();
@@ -188,7 +204,11 @@ winrt::fire_and_forget smoke_family_wizard_only(){
     if(n&&n<32768){
         auto file=CreateFileW(resultPath,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(file!=INVALID_HANDLE_VALUE){
-            auto data=std::string(passed?"PASS:":"FAIL:")+" family_ui cases="+std::to_string(cases)+" stage="+std::to_string(step)+" dpi="+std::to_string(dpi)+" predicate="+std::to_string(failedPredicate)+" last="+std::to_string(predicate)+"\n";
+            auto data=std::string(passed?"PASS:":"FAIL:")+" family_ui cases="+std::to_string(cases)+" stage="+std::to_string(step)+" dpi="+std::to_string(dpi)+" predicate="+std::to_string(failedPredicate)+" last="+std::to_string(predicate)
+                +" window_visible="+std::to_string(windowVisible)+" layout_ready="+std::to_string(layoutReady)
+                +" default_present="+std::to_string(defaultPresent)+" restic_present="+std::to_string(resticPresent)
+                +" default_checked="+std::to_string(defaultChecked)+" restic_enabled="+std::to_string(resticEnabled)
+                +" model_cloud="+std::to_string(modelCloud)+"\n";
             DWORD written=0;const bool ok=WriteFile(file,data.data(),static_cast<DWORD>(data.size()),&written,nullptr)&&written==data.size()&&FlushFileBuffers(file);
             CloseHandle(file);passed=passed&&ok;
         }else passed=false;
