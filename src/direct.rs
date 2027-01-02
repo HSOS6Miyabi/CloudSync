@@ -799,7 +799,7 @@ impl Direct{
                             .split
                             .resolve(&route.config.binding, &probe)
                             .unwrap_or(crate::large_file_chunk_policy::SplitSettingV2::Off);
-                        let m = crate::managed_local_profile::processor_policy_control::mask_from_policy_and_split(eff, split);
+                        let m = cloudsync_engine::workspace_policy_binding::mask_from_policy_and_split(eff, split);
                         if kind.as_deref() != Some("dir") && wps365_sdk::transform::is_high_entropy_extension(&rel) {
                             m & !crate::storage_transforms::BADGE_COMPRESS
                         } else {
@@ -2159,7 +2159,7 @@ impl Direct{
             ensure!(self.mode==DirectMode::OneWay&&matches!(&self.store,Store::Local(_)),"actual qualified Local ordinary route required");
             let actual=self.observe_remote_management_owner()?;
             let readiness=inspect_direct_local_probe_readiness(&actual)?;
-            let config=crate::managed_local_profile::processor_policy_control::qualification_current_owner_seal(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),command)?;
+            let config=cloudsync_engine::workspace_policy_binding::qualification_current_owner_seal(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),command)?;
             let mut seal=blake3::Hasher::new_derive_key("CloudSync explicit owned capability preview v1");seal.update(&readiness.binding_proof());seal.update(&config);
             Ok((actual,readiness,*seal.finalize().as_bytes()))
         })();
@@ -2178,7 +2178,7 @@ impl Direct{
             drop(conn);drop(readiness);
             let after=self.observe_remote_management_owner()?;
             let readiness=inspect_direct_local_probe_readiness(&after)?;
-            let config=crate::managed_local_profile::processor_policy_control::qualification_current_owner_seal(after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope(),command)?;
+            let config=cloudsync_engine::workspace_policy_binding::qualification_current_owner_seal(after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope(),command)?;
             let mut seal=blake3::Hasher::new_derive_key("CloudSync explicit owned capability preview v1");seal.update(&readiness.binding_proof());seal.update(&config);
             ensure!(*seal.finalize().as_bytes()==approval.binding(),"owner readiness changed after capability probe");
             settled_probe=Some((subject,measured.proof()));
@@ -2214,7 +2214,7 @@ impl Direct{
                 let ready=crate::remote_history_transport::inspect_direct_local_probe_readiness(&actual)?;
                 ensure!(ready.roots().history().is_none()&&ready.roots().trash().is_none(),"inactive setting requires actual owned-root absence");
                 crate::workspace_policy_state::inspect_inactive_retention_evidence(actual.workspace())?;
-                let snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())?;
+                let snapshot=cloudsync_engine::workspace_policy_binding::observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())?;
                 let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
                 ensure!(snapshot.revisions()==revisions,"actual inactive policy revisions changed");
                 let draft=crate::workspace_policy_state::InitialManagementPolicyDraft::prepare(snapshot.policy().clone(),snapshot.split().cloned(),change,revisions)?;
@@ -2234,7 +2234,7 @@ impl Direct{
                 let after=self.observe_remote_management_owner()?;
                 let after_ready=crate::remote_history_transport::inspect_direct_local_probe_readiness(&after)?;
                 ensure!(after_ready.binding_proof()==ready.binding_proof(),"inactive setting actual root evidence changed during commit");
-                let after_snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope())?;
+                let after_snapshot=cloudsync_engine::workspace_policy_binding::observe_owned_management_policy_snapshot(after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope())?;
                 ensure!(after_snapshot.seal()==next_seal,"inactive setting actual policy/config readback differs");
                 Ok(serde_json::json!({"changes_policy":true,"deletes_payload":false,"processor_enabled":false,"native_provider_retention_changed":false,
                     "history_max_versions":after_snapshot.policy().policy.history_max_versions(),"recycle_retention":after_snapshot.policy().policy.recycle_retention(),
@@ -2296,7 +2296,7 @@ impl Direct{
         };
         // Keep established wire generation/correlation. Ordinary capability
         // and management fields remain distinct from packed readonly evidence.
-        let observe_base=|a:&DirectRemoteManagementOwner<'_>|crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(
+        let observe_base=|a:&DirectRemoteManagementOwner<'_>|cloudsync_engine::workspace_policy_binding::observe_owned_remote_management_unqualified(
             a.workspace(),a.verified(),a.storage(),a.config(),a.config_scope(),&base_command,a.store().recycle_advertisement(),a.store().history_transport_advertisement());
         let mut result=observe_base(&actual)?;
         let mut page=None;
@@ -2344,7 +2344,7 @@ impl Direct{
     #[cfg(windows)]
     fn service_active_checksum_projection(&mut self,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
         use crate::owner_control_ipc::{PolicyEditWire,PolicyResult};
-        use crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot;
+        use cloudsync_engine::workspace_policy_binding::observe_owned_management_policy_snapshot;
         use crate::direct_s3_processor_route::{DirectS3RouteAttachment,P6SessionCatalogAdapter};
         let requested=match &command.edit{
             PolicyEditWire::ObserveChecksumCompatibility=>None,
@@ -2352,7 +2352,7 @@ impl Direct{
             _=>return PolicyResult::HeldBeforeAttempt,
         };
         if command.validate_wire().is_err()||self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}
-        let observe=|this:&Self|->Result<(crate::managed_local_profile::processor_policy_control::OwnedManagementPolicySnapshot,[u8;32])>{
+        let observe=|this:&Self|->Result<(cloudsync_engine::workspace_policy_binding::OwnedManagementPolicySnapshot,[u8;32])>{
             let actual=this.observe_actual_direct_owner()?;
             let route=this.s3_processor_route.as_ref().context("actual active route absent")?;
             let state=observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())?;
@@ -2365,7 +2365,7 @@ impl Direct{
             let readiness=route.adapter.checksum_projection_readiness(&route.config)?;
             Ok((state,readiness))
         };
-        let snapshot=|state:&crate::managed_local_profile::processor_policy_control::OwnedManagementPolicySnapshot,editable:bool|serde_json::json!({
+        let snapshot=|state:&cloudsync_engine::workspace_policy_binding::OwnedManagementPolicySnapshot,editable:bool|serde_json::json!({
             "expected_control_generation":state.revisions().0,"expected_revision":state.revisions().1,"expected_split_revision":state.revisions().2,
             "split_checksum_compatibility":state.split().map(|s|s.checksum_compatibility()),
             "split_checksum_compatibility_editable":editable,"split_checksum_preference_only":false});
@@ -2420,7 +2420,7 @@ impl Direct{
             let Ok(actual)=self.observe_remote_management_owner() else{return PolicyResult::HeldBeforeAttempt};
             // Exact existing persisted root proof or positive native absence.
             // Missing adapter remains unknown; never a qualified inventory.
-            let mut observed=match crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(
+            let mut observed=match cloudsync_engine::workspace_policy_binding::observe_owned_remote_management_unqualified(
                 actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command,actual.store().recycle_advertisement(),actual.store().history_transport_advertisement()){
                 Ok(observed)=>observed,Err(_)=>return PolicyResult::HeldBeforeAttempt
             };
@@ -2429,7 +2429,7 @@ impl Direct{
                     // Qualification readiness includes exact persisted root proof.
                     // Use that one readback for the ordinary root facts as well.
                     let ready=if self.mode==DirectMode::OneWay&&matches!(&self.store,Store::Local(_))
-                        &&crate::managed_local_profile::processor_policy_control::qualification_owner_revision_seal(
+                        &&cloudsync_engine::workspace_policy_binding::qualification_owner_revision_seal(
                             actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),
                             (command.expected_control_generation,command.expected_revision,command.expected_split_revision)).is_ok(){
                         crate::remote_history_transport::inspect_direct_local_probe_readiness(&actual).ok()
@@ -2455,7 +2455,7 @@ impl Direct{
                     snapshot["initial_policy_seed_supported"]=serde_json::json!(initial_seed);
                     let inactive_retention=ready.as_ref().is_some_and(|r|r.roots().history().is_none()&&r.roots().trash().is_none())
                         &&crate::workspace_policy_state::inspect_inactive_retention_evidence(actual.workspace()).is_ok()
-                        &&crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())
+                        &&cloudsync_engine::workspace_policy_binding::observe_owned_management_policy_snapshot(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope())
                             .is_ok_and(|p|!p.policy().policy.history_enabled()&&p.policy().policy.recycle_enabled()!=Some(true));
                     snapshot["management_policy_inactive_retention_supported"]=serde_json::json!(inactive_retention);
                     snapshot["qualification_preview_supported"]=serde_json::json!(supported);
@@ -2509,7 +2509,7 @@ impl Direct{
                 if self.s3_processor_route.is_some(){return self.service_active_checksum_projection(&command)}
                 if self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}
                 let Ok(actual)=self.observe_actual_direct_owner()else{return PolicyResult::HeldBeforeAttempt};
-                return crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command)
+                return cloudsync_engine::workspace_policy_binding::service_owned_checksum_preference(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command)
             }
             if self.s3_processor_route.is_some(){
                 return self.observe_packed_reference_owner(&command).unwrap_or(PolicyResult::HeldBeforeAttempt)
@@ -2535,7 +2535,7 @@ impl Direct{
                         // new policy generation.
                         match crate::remote_history_transport::inspect_direct_management_roots(&actual){
                             Ok(Some(roots)) if roots.history().is_none()&&roots.trash().is_none()=>{
-                                match crate::managed_local_profile::processor_policy_control::initialize_owned_ordinary_policy(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope()){
+                                match cloudsync_engine::workspace_policy_binding::initialize_owned_ordinary_policy(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope()){
                                     Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
                             }
                             _=>PolicyResult::HeldBeforeAttempt,

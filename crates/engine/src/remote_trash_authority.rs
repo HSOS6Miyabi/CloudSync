@@ -46,8 +46,8 @@ pub struct OwnedTrashRoute{scope:[u8;32],owner:[u8;32],proof:TrashRootProof}
 impl OwnedTrashRoute{pub(crate) fn proof(&self)->&TrashRootProof{&self.proof}}
 pub struct RecentHistoryAuthority{scope:[u8;32],owner:[u8;32],trash:TrashRootProof,history:ScopeProof}
 impl RecentHistoryAuthority{
- pub(crate) fn scope(&self)->[u8;32]{self.scope}
- pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ #[doc(hidden)] pub fn scope(&self)->[u8;32]{self.scope}
+ #[doc(hidden)] pub fn owner(&self)->[u8;32]{self.owner}
  #[doc(hidden)] pub fn trash(&self)->&TrashRootProof{&self.trash}
  #[doc(hidden)] pub fn history(&self)->&ScopeProof{&self.history}
 }

@@ -100,15 +100,15 @@ fn service<'a>(queue:&mut Option<OwnerControlQueue>,verified:&VerifiedProcessorF
             ensure!(current.processor_family==config.processor_family&&current.backend==config.backend&&current.restic_native_compression==config.restic_native_compression&&current.restic_repository_format==config.restic_repository_format&&current.cloudsync_checksum_compatibility_seed==config.cloudsync_checksum_compatibility_seed&&current.options==config.options&&current.credentials==config.credentials,"actual configuration changed; owner re-admission required");Ok(())})();
         if same.is_err(){return PolicyResult::HeldBeforeAttempt}
         if matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){
-            return crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(workspace,verified,storage,config,&scope,&command)
+            return cloudsync_engine::workspace_policy_binding::service_owned_checksum_preference(workspace,verified,storage,config,&scope,&command)
         }
         if matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy){
-            return match crate::managed_local_profile::processor_policy_control::initialize_owned_ordinary_policy(workspace,verified,storage,config,&scope){Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
+            return match cloudsync_engine::workspace_policy_binding::initialize_owned_ordinary_policy(workspace,verified,storage,config,&scope){Ok(snapshot)=>PolicyResult::Applied{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
         }
         let recycle_ad=recycle();
         let history_ad=history();
         let obs_kind=kind(&recycle_ad);
-        match crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(workspace,verified,storage,config,&scope,&command,recycle_ad,history_ad){
+        match cloudsync_engine::workspace_policy_binding::observe_owned_remote_management_unqualified(workspace,verified,storage,config,&scope,&command,recycle_ad,history_ad){
             Ok(mut observed)=>{
                 let (hs,rs)=match &observed{
                     PolicyResult::HistoryObserved{snapshot}=>(serde_json::from_value::<HistoryStatus>(snapshot["status"].clone()).ok(),None),

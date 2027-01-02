@@ -865,7 +865,7 @@ impl Client{
         if let Some(v)=old{ensure!(v==endpoint,"state belongs to another server");}else{db.db.execute("INSERT INTO meta VALUES ('endpoint',?1)",[&endpoint])?;}
         let id=db.epoch()?;
         #[cfg(windows)]
-        let want_joint=cloud&&crate::managed_local_profile::processor_policy_control::load_workspace_policy_for_bound_owner(&w.root,&w.state)?.is_some();
+        let want_joint=cloud&&cloudsync_engine::workspace_policy_binding::load_workspace_policy_for_bound_owner(&w.root,&w.state)?.is_some();
         #[cfg(not(windows))]
         let want_joint=false;
         let provider=if cloud{

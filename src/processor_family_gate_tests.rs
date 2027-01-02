@@ -19,7 +19,7 @@ mod tests{
   let (old,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&b)?;
   let old=old.context("initial policy missing")?;assert_eq!(split.context("split missing")?.checksum_compatibility(),Mode::Off);
   let scope=blake3::hash(b"owned synthetic config fixture scope").to_hex().to_string();
-  let call=|generation,split_revision,edit|crate::managed_local_profile::processor_policy_control::service_owned_checksum_preference(&w,&verified,&storage,&cfg,&scope,
+  let call=|generation,split_revision,edit|cloudsync_engine::workspace_policy_binding::service_owned_checksum_preference(&w,&verified,&storage,&cfg,&scope,
       &PolicyEditCommand{expected_control_generation:generation,expected_revision:1,expected_split_revision:split_revision,target:None,edit});
   match call(1,1,PolicyEditWire::ObserveChecksumCompatibility){
    PolicyResult::ChecksumCompatibilityObserved{snapshot}=>{assert_eq!(snapshot["split_checksum_compatibility"],"off");assert_eq!(snapshot["split_checksum_compatibility_editable"],true);},

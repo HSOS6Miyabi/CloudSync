@@ -221,7 +221,7 @@ impl Direct{
    "actual Local ordinary readonly management unavailable");
   self.w.require_exclusive_owner()?;
   let observed=self.observe_remote_management_owner()?;
-  let snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(
+  let snapshot=cloudsync_engine::workspace_policy_binding::observe_owned_management_policy_snapshot(
    observed.workspace(),observed.verified(),observed.storage(),observed.config(),observed.config_scope())?;
   let revisions=snapshot.revisions();
   ensure!(revisions==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"actual readonly owner generation changed");
@@ -260,7 +260,7 @@ impl Direct{
   let(value,held_ready)=result;
   let after=self.observe_remote_management_owner()?;
   ensure!(after.config_scope()==observed.config_scope(),"readonly management owner changed");
-  let after_policy=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(
+  let after_policy=cloudsync_engine::workspace_policy_binding::observe_owned_management_policy_snapshot(
    after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope())?;
   ensure!(after_policy.revisions()==revisions&&after_policy.seal()==stamp.actual_config_owner_seal,"readonly management policy changed");
   let after_ready=crate::remote_history_transport::local::inspect_direct_local_runtime_readiness(&after)?;
@@ -280,7 +280,7 @@ impl Direct{
   /// Inactive healthy passes do not re-read state or run management probes.
   pub(super) fn refresh_management_request(&mut self)->Result<()>{
    if self.registered_family.is_none(){self.management_requested=Some(false);return Ok(())}
-   let snapshot=crate::managed_local_profile::processor_policy_control::load_workspace_policy_for_bound_owner(&self.w.root,&self.w.state)?;
+   let snapshot=cloudsync_engine::workspace_policy_binding::load_workspace_policy_for_bound_owner(&self.w.root,&self.w.state)?;
    let requested=snapshot.as_ref().is_some_and(|p|p.policy.history_enabled()||p.policy.recycle_enabled()==Some(true));
    if requested{self.management_requested=Some(true);return Ok(())}
    // Disabled does not erase already owned history, recycle or an unresolved
@@ -367,7 +367,7 @@ impl Direct{
    writer.verify()?;self.w.require_exclusive_owner()?;
    ensure!(self.mode==DirectMode::OneWay&&self.s3_processor_route.is_none(),"actual management mode not ordinary one-way");
    let observed=self.observe_remote_management_owner()?;
-   let snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(
+   let snapshot=cloudsync_engine::workspace_policy_binding::observe_owned_management_policy_snapshot(
     observed.workspace(),observed.verified(),observed.storage(),observed.config(),observed.config_scope())?;
    let cfg=snapshot.policy();let policy=cfg.policy.clone();
    ensure!(policy.history_enabled()||policy.recycle_enabled()==Some(true),"disabled with existing management evidence needs explicit qualified lifecycle");

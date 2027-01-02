@@ -52,7 +52,7 @@
 ## OUT-03：WPS 普通数据 Packing 接入共享层
 
 ### 已核实的当前缺口
-`src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
+`crates/wps/src/wps/sync/transfers.rs:79–126` 普通上传仍逐文件；`src/managed_processor_policy_control.rs:1861–1864` 目前拒绝 pack/rule/split；`crates/wps/src/wps/remote_preview_pack.rs` 明确只支持 Preview、拒绝 Domain::Data。已有 `crates/formats/src/immutable_pack.rs::PackStore`、`crates/formats/src/pack_reference_lifecycle.rs` 通用 immutable catalog/read、`crates/wps/src/wps/append_only_heads.rs` 并发头；WPS 当前没有可假定的原子 conditional move（`controlled_path_policy.rs`）。不能将 Preview 改名冒充 ordinary Data，不能虚构 CAS。
 
 ### 交付与验收
 - 抽取普通 Data 路径在公共 PackStore 中的目录索引、成员 range 读取/更新/删除、版本发布和生命周期。WPS 驱动仅负责真实 selected folder/account、authenticated head/manifest/object binding、严格 range 206/长度/B3、不可变对象传输原语；Data 成员读取可复用 `immutable_pack.rs::read_bound_data_record`、参考 `managed_packed_catalog_successor.rs::read_selected_packed_data`，不要使用 Preview reader。不下载整 pack 读取一个成员，不制作整源二次副本。
@@ -73,7 +73,7 @@
 ## OUT-05：原生供应商回收站及历史/前处理组合
 
 ### 当前真实边界与入口
-公共 `crates/engine/src/remote_recycle_transport.rs::RecycleTransport`、`remote_recycle_flow.rs`；已有本地组恢复和本地真实 inode 实测。Google Drive `crates/drives/src/google_drive/trash_observation.rs:29` 有 selected native prior-id parent metadata；`src/drive_owner_policy.rs:32/39` 仅能力广告，尚非完整 native transaction。OD deletedFacet、WPS `src/wps/recycle.rs:6` 的实际约束不能拿来授权 restore/purge。参考 [公共回收站](REMOTE-RECYCLE-PROCESSOR-ZH.md)、[历史](REMOTE-HISTORY-PROCESSOR-ZH.md)、[组合验收](PROCESSOR-INTERACTION-ACCEPTANCE-ZH.md)。
+公共 `crates/engine/src/remote_recycle_transport.rs::RecycleTransport`、`remote_recycle_flow.rs`；已有本地组恢复和本地真实 inode 实测。Google Drive `crates/drives/src/google_drive/trash_observation.rs:29` 有 selected native prior-id parent metadata；`src/drive_owner_policy.rs:32/39` 仅能力广告，尚非完整 native transaction。OD deletedFacet、WPS `crates/wps/src/wps/recycle.rs:6` 的实际约束不能拿来授权 restore/purge。参考 [公共回收站](REMOTE-RECYCLE-PROCESSOR-ZH.md)、[历史](REMOTE-HISTORY-PROCESSOR-ZH.md)、[组合验收](PROCESSOR-INTERACTION-ACCEPTANCE-ZH.md)。
 
 ### 完整交付
 - 同一公共面板和路由实现有证据的 native or CS-own 选择、浏览、预览、还原、永久删除/清空（限定 workspace scope）；原生能力不足时仍能选择 CS own，不能冒称 provider 执行了不支持的操作。
@@ -147,7 +147,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
     - `crates/base/src/storage_transforms.rs`：将仅测试使用的 `DriveWireHashes::LegacyBoth`、`UploadWire::with_drive_hashes`、`UploadWire::verify_drive_hashes` 门控在 `#[cfg(test)]` 下；新增 `out07_cloudsync_transform_combo_matrix_and_restic_separation` 与 `out07_cold_512mib_raw_and_transformed_streaming_evidence`。
   - 审计通过（无需本次修改）：
     - `crates/drives/src/google_drive/sync.rs`：保留下载后独立读回；后续可清理候选项记于 `google_drive/index.rs:recover_apply`。
-    - `src/wps/sync.rs`：`rebind_detached_copies` 的 SHA-1 严格门控于缺乏真实内容证明的分离占位符。
+    - `crates/wps/src/wps/sync.rs`：`rebind_detached_copies` 的 SHA-1 严格门控于缺乏真实内容证明的分离占位符。
     - 基线普查确认 `src/`、`crates/base/src/`、`crates/drives/src/` 下 `XXH3` 命中为 0。
   - 512 MiB 冷文件流式证据：native file ID `50a529f8:b0000000cedef`，大小 `536,870,912` 字节，内容 BLAKE3 `70004b53a0422935698e632390ecd4771760bb9acf946a9460d1ae2d1f8f304e`，全程保持并发外部只读句柄及父目录句柄打开；raw 路径 `raw_stage_files=0`，wall `1133.18 ms` / CPU `953.125 ms`；`zstd+crypt` 路径 `tx_wire_len=52,407` B、`tx_wire_blake3=38b3cf80ce87853d3424df7f1904abfade9bfa589ac06a61c1d1a7b893794014`、`tx_stage_files=0`，wall `24202.02 ms` / CPU `23203.125 ms`，解码后 BLAKE3 与长度精确匹配。
   - 分驱动状态矩阵：
@@ -199,9 +199,9 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - main 提交 SHA（多段可列）：`3daeec22` — `feat(wps): wire ordinary data packing into shared PackStore with read/hydrate gating (OUT-03) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 loopback HTTP/protocol fixture（含 544 MiB 双客户端语料测试，**非**真实 WPS 账户）
 - 涉及文件（精确 4 个文件）：
-  - `src/wps/remote_data_pack.rs`（新增）：`WpsOrdinaryDataPackStore` 实现共享 `immutable_pack::PackStore`，严格限定 `Domain::Data` 并拒绝 `Domain::Preview`；通过 `append_only_heads` 执行两轮鉴权头普查；通过 `read_bound_data_record` / `read_selected_packed_data` 执行严格 HTTP 206 `<= 4 MiB` Range 读取，零整包下载、零二次整源复制；复用共享 `WorkspaceTransforms` + `DataPackKeySuite`；含 5 项 loopback 测试（含 544 MiB 2-client 语料）。
-  - `src/wps/mod.rs`：声明并导出 `remote_data_pack` 模块。
-  - `src/wps/sync/transfers.rs`：普通 Data pack 读取/水合分派及 writer HOLD 防护。
+  - `crates/wps/src/wps/remote_data_pack.rs`（新增）：`WpsOrdinaryDataPackStore` 实现共享 `immutable_pack::PackStore`，严格限定 `Domain::Data` 并拒绝 `Domain::Preview`；通过 `append_only_heads` 执行两轮鉴权头普查；通过 `read_bound_data_record` / `read_selected_packed_data` 执行严格 HTTP 206 `<= 4 MiB` Range 读取，零整包下载、零二次整源复制；复用共享 `WorkspaceTransforms` + `DataPackKeySuite`；含 5 项 loopback 测试（含 544 MiB 2-client 语料）。
+  - `crates/wps/src/wps/mod.rs`：声明并导出 `remote_data_pack` 模块。
+  - `crates/wps/src/wps/sync/transfers.rs`：普通 Data pack 读取/水合分派及 writer HOLD 防护。
   - `src/managed_processor_policy_control.rs`：如实暴露 `ordinary_data_pack` 读/水合与 writer/GC HOLD 能力元数据（`pack_experimental: true`、`processor_mask: 3`、Split 仅全局）。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数：
   - `cargo cached-build --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat3-out03` → exit `0`（4 个所属文件 0 错误）
@@ -213,7 +213,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 - main 提交 SHA（多段可列）：`fe2a8587` — `feat(recycle): add scoped Google Drive native trash primitives and shared combo guards (OUT-05) [skip ci]`
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；隔离本机 loopback HTTP mock server + 临时 SQLite `state.db` fixture（**非**真实云供应商账号）
 - 涉及文件（精确 6 个文件）：
-  - `crates/engine/src/remote_recycle_transport.rs` / `crates/engine/src/remote_recycle_flow.rs` / `src/drive_owner_policy.rs` / `src/wps/recycle.rs` / `crates/drives/src/google_drive/trash_observation.rs` / `crates/drives/src/google_drive/mod.rs`
+  - `crates/engine/src/remote_recycle_transport.rs` / `crates/engine/src/remote_recycle_flow.rs` / `src/drive_owner_policy.rs` / `crates/wps/src/wps/recycle.rs` / `crates/drives/src/google_drive/trash_observation.rs` / `crates/drives/src/google_drive/mod.rs`
   - 主要改动：`forbid_account_wide_empty_trash_locator`、`RecycleCombinationPolicy`、`HistoryPruneContract` + `prune_old_history_versions_one_click`、`PackedReferenceClosure`、4s 可调快速防抖（所有路由 Tier 1）+ 3600s SQLite 近期删除查找/轮转（仅限 `CS-own + history ON`）、受限 Google Drive 原生回收站 list/restore/permanent-delete（含 `If-Match` + 反向祖先链回读 + 404 不存在证明 + Workspace A/B 隔离 fixture）、WPS 企业列表 purge 拒绝、OneDrive `DeletedFacetOnly` 审计、`drive_owner_policy` 只读门控及 observe JSON 契约字段（`native_recycle_observation_mode`、`native_recycle_write_qualified`、`account_wide_empty_trash_forbidden`、`selected_scope_native_trash_observe_available`、`deleted_facet_only_not_restorable_proof`、`packed_management_disposition`）。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（全部隔离 `target/seat5-out05`）：
   - `cargo test --locked -p cloudsync-drives --target-dir target/seat5-out05 -- trash` → exit `0`（`7 passed; 0 failed`）
@@ -278,7 +278,7 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
 | OUT-09 | P0 | Neon | 原始未使用目录后续启用、只读状态/GUI 与兼容设置 | PARTIAL | D191 synthetic UI 32/32；`0c4aad3c` / `81f9bf7e` authority 3/3 + C++ 1/1；`e19d8c56` 新注册 ordinary owner 第一阶段 15/15；`b5c03ed6` 公共原子策略/回执 6/6、`d9dc0276` 原生 catalog 7/7、`0d4ce239` 重连 9/9；`a177cc80` 真实 Release synthetic GUI 52 及契约 21；`23858def` genuine owned S3 loopback 产品路径 7/7（Observe/Preview 零写、false confirm 无变化、明确确认 phase 2、token replay HOLD、重新打开 route、catalog 缺失不重建）。不代表真实供应商/实际用户工作区或完整端到端实际 GUI 与后端合并验证。 |
 | OUT-10 | P1 | Neon | V4 keyed BLAKE3 密钥身份、真实兼容 marker/单摘要读取 | PARTIAL | `9180cecb` 既有 512 MiB torn crypt 和官方 `rclone v1.76.1` 互读；`eefb2b7c` `P5_02`/`P5_04` 两项实际通过（257 parts/断点 HOLD/零暂存）；`403937a4` / `8cd9645e` P6 S3-only 实际通过（Moto/rclone loopback 409 wire events、条件写/严格范围/412/6 故障、禁止 raw/preview PUT 0）；`de9da497` / `e201a3a2` `P5_06` 独立 OpenList RAW/Crypt 真实双向 5/5（3 Go + 2 Rust），旧 reader 失败保留并修正，133 物理文件身份和哈希前后完全一致、零 extra stage。四项先前缺失本地范围已验收，完整 P6 非 S3 矩阵及 SFTP/真实供应商仍未执行。 |
 | OUT-11 | P0 | Neon | Restic 旧注册只读格式证明和 repository ID 升级资格 | PARTIAL | `b33d2db6`（Windows x64 7 文件合入；`prove-format` 只读认证 + repository ID 升级核验；`cloudsync` check、`format_proof_tests` 3/3、`processor_family_gate` 9/9、`backup_profile` 1/1、real `cloudsync.exe` CLI E2E 8/8、MSVC `/Zs /W4` 与对话框/通知检查通过；2027-01-02 已补官方 Go Restic 0.20.0 兼容实测与稳定旧仓只读 proof；最新 integrated `52326689` 注册 ID 升级测试 3/3 实测通过；实际旧注册 WinUI 最终回调仍 `HOLD`（见下方追加凭据））；同级 `0652ecb5` 增加已存在 Restic 仓库链接路径处理和 Unix 测试源码（实际 Unix 未验），`cbefb5db` 旧注册 GUI 开发 fixture 编译通过但无安全独立交互账户，运行仍 `HOLD`。 |
-| OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
+| OUT-12 | P0 | Neon | Server 替换事务去冗余读及 Unix post-rename 恢复持久性 | PARTIAL | `27609856`（Windows x64 5 文件合入；`cloudsync-base` `native_replacement` 7/7、full `cloudsync` lib check、`rustfmt`、I/O policy 通过；root `--tests` 受同级 `crates/wps/src/wps/remote_preview_pack.rs:1647` 阻塞；Unix `245` 实机与 modes `3..=5` 待真 Linux/macOS 主机） |
 | OUT-13 | P1 | Neon | Serve/VFS 持久 recipe 版本化 keyed BLAKE3 与真实重启 | DONE | `ec621619`（Windows x64 6 文件合入；base/sdk/I/O/Go test.exe 通过；`target/verify-lib-sweep` 补跑：`retained_mount_recipe_selects_exact_durable_version_without_rewriting_v1` `1/1` (`0.17s`)、`real_owned_go_vfs_random_transform_512m_no_helper_spool` `--ignored --nocapture` (`CLOUDSYNC_OWNED_VFS_GO_TEST_EXE=target/seat11-out13/owned-vfs-go.test.exe`, Go 1.27.5) `1/1` (`TestOwnedMountBridgeReal 22.50s`, total `41.30s`)） |
 
 ### OUT-08：公共 Direct S3 active owner、注册目录/catalog
@@ -451,8 +451,8 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib` → exit `0`（full `cloudsync` lib 0 错误）
   - `rustfmt --edition 2021 --emit stdout crates/engine/src/server_single_stage_unix.rs > $null` → exit `0`
   - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
-  - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib --tests` → exit `101`（全部 5 个所属文件 0 错误；仅受 1 处同级席位测试行 `src/wps/remote_preview_pack.rs:1647` 阻塞）
-- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — root `server_replacement` 单元测试执行已排队，待 `src/wps/remote_preview_pack.rs:1647` 清除后补跑；`245` Unix post-rename 恢复实机运行及 modes `3..=5` 仍为 `HOLD`，待真实 Linux/macOS 主机验收。
+  - `cargo check -j 128 --locked --target-dir target/seat10-out12 --lib --tests` → exit `101`（全部 5 个所属文件 0 错误；仅受 1 处同级席位测试行 `crates/wps/src/wps/remote_preview_pack.rs:1647` 阻塞）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — root `server_replacement` 单元测试执行已排队，待 `crates/wps/src/wps/remote_preview_pack.rs:1647` 清除后补跑；`245` Unix post-rename 恢复实机运行及 modes `3..=5` 仍为 `HOLD`，待真实 Linux/macOS 主机验收。
 
 ### OUT-15A 完成记录
 - ID / status / date / 开发者（可选）：`OUT-15A`（`OUT-15` 子项） / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
@@ -488,8 +488,8 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - main 提交 SHA（多段可列）：`b7c4000f` — `feat(wps): wire production DataPack caller, full ancestor fence, scrypt KDF, and durable state.db anchor (OUT-14) [skip ci]`（合并上游 `3fedd55a` 形成 `ea30ca39`，`19fdf60b` 的阻塞 socket 修正保留单份无重复）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 IPv4 `127.0.0.1` loopback HTTP/protocol fixture（含 544 MiB 2-client 语料测试，**非**真实 WPS 账户）
 - 涉及文件（精确 2 个文件；`src/managed_processor_policy_control.rs` 未改动，保留 Dot 的 `e33d8c5c`）：
-  - `src/wps/remote_data_pack.rs`
-  - `src/wps/sync/transfers.rs`
+  - `crates/wps/src/wps/remote_data_pack.rs`
+  - `crates/wps/src/wps/sync/transfers.rs`
   - 主要改动：range 读取及最终交付前后的完整祖先链校验；接入真实生产普通 WPS sync/hydrate 调用方并绑定 catalog/node/path/entry/version/native target；`RcloneCrypt` scrypt KDF + 域分离 keyed BLAKE3（`scrypt-datapack-v2`）；共享 `state.db` 中的持久化 `WpsDataPackAnchorStore`（区分 `InitialRegistration` 与 `RequireExisting`，无 `None` 绕过）；类型化收据复用 + 交付后独立磁盘/inode 回读；writer 与 GC 严格保持 `HOLD`。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat13-out14`，`-j 128 --locked`）：
   - `cargo check -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat13-out14` → exit `0`
@@ -503,7 +503,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - main 提交 SHA（多段可列）：`70cf0e24` — `feat(wps): add remote preview publication loopback fixture and remove duplicate staging digest (OUT-17B) [skip ci]`（已合并并推送主线，2027-01-02 16:44 核实）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 `127.0.0.1` HTTP/protocol loopback fixture（**非**真实 WPS 账户）
 - 涉及文件（精确 1 个文件）：
-  - `src/wps/remote_preview_pack.rs`（`+2395/-132`）
+  - `crates/wps/src/wps/remote_preview_pack.rs`（`+2395/-132`）
   - 主要改动：精确 owner 绑定与完整文件夹祖先链校验；`upload_owned_raw_bytes_b3_observed` 严格提交核验（分离 64-hex BLAKE3 与 40-hex `fsha` SHA-1）；消除重复 pack staging 摘要遍历；新增 `StorageApprovalMode`；新增 3 项端到端 loopback 测试，覆盖 Gen1→Gen2 冷严格 HTTP 206 回读、未知/丢失提交 HOLD（零重放）、异主/异对象/祖先移动/双 tip/回读损坏拒绝。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat17-out17b`，`-j 128 --locked`）：
   - `cargo check -j 128 --locked -p cloudsync --lib --features webdav-http3 --target-dir target/seat17-out17b` → exit `0`
@@ -515,7 +515,7 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
 - main 提交 SHA（多段可列）：`60263932` — `test(wps): add live-worker OP11 named-pipe fixture and checksumless create_update audit (OUT-17A) [skip ci]`（已合并并推送主线，2027-01-02 16:44 核实）
 - 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；自有 live-worker loopback fixture，经真实 Windows Named Pipe 执行 `OP_OWNER_POLICY_EDIT` / OP11（**非**真实 WPS 账户）
 - 涉及文件（精确 1 个文件，保留 Dot 的 `f2fe131a`）：
-  - `src/wps/sync.rs`（`+1916`）
+  - `crates/wps/src/wps/sync.rs`（`+1916`）
   - 主要改动：新增 `out17a_live_owner_op11_toggle_cas_guards_restart_and_zero_extra_file_http`、`out17a_op11_refuses_nonregistered_standalone_seed_and_restore_workspaces` 及 `out17a_checksumless_create_update_same_content_strict_denied_and_synthetic_capable_audit`（覆盖 `StrictDenied` 与 `SyntheticCapableMockOnly`）。
 - 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat16-out17a`，`-j 128 --locked`）：
   - `cargo test -j 128 --locked -p cloudsync --lib --features owned-wps-loopback-fixture,webdav-http3 --target-dir target/seat16-out17a -- wps::sync::out17a_ wps::sync::checksum_preference_scope_refuses_foreign_account_or_stale_roots --nocapture` → exit `0`（`4 passed; 0 failed; 0 ignored`，`6.17s`）

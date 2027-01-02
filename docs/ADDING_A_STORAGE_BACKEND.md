@@ -70,7 +70,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
    - 必须挂载 `crates/base/src/observer.rs::Observer`（Windows 下基于 `ReadDirectoryChangesW`），因为 CFAPI 不提供通用本地创建/修改回调。
    - 选择性同步排除判断一律使用 `!rules.excludes(rel_path)`，**严禁**在父目录上使用 `intersects`。
 4. **删除安全与冲突保护**
-   - 桌面双向常驻端接入 [`sync_decision`](../crates/base/src/sync_decision.rs)。在每轮观察前调用 `Review::begin(state, observer)`，传入覆盖相同同步根的实时监听器。仅在驱动允许同步删除、监听连续且重新核实原始对象与范围后使用一次性删除事件。离线消失、重命名和同名重建都不得自动删除。等待时轮询 `requested()`，按完整的本地、远端及原基线身份提交 `file` 或 `missing`，通过 `summary` 收口。需要专属审核数据的驱动可组合 `Control<T>`，参考 [WPS](../src/wps/sync/conflict_review.rs)。
+   - 桌面双向常驻端接入 [`sync_decision`](../crates/base/src/sync_decision.rs)。在每轮观察前调用 `Review::begin(state, observer)`，传入覆盖相同同步根的实时监听器。仅在驱动允许同步删除、监听连续且重新核实原始对象与范围后使用一次性删除事件。离线消失、重命名和同名重建都不得自动删除。等待时轮询 `requested()`，按完整的本地、远端及原基线身份提交 `file` 或 `missing`，通过 `summary` 收口。需要专属审核数据的驱动可组合 `Control<T>`，参考 [WPS](../crates/wps/src/wps/sync/conflict_review.rs)。
    - 桌面入口统一复用处理清单和现代交互式通知。通知必须携带可直接完成的动作，禁止经典气泡。删除按钮动态显示可处理的数量，受保护的行只影响自己。
    - 对未确认项保留基线、跳过受保护子树，允许无关项目继续。选择后以本轮新快照核对，并沿用驱动原来的写前校验、日志和回读。缺少条件写或不可核实目录范围时收窄选项。不得将超时、字节相同、旧通知或文本日志当成授权。[协议](desktop-ipc.md#shared-desktop-decisions) · [支持范围及新增用例](SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办)
    - 双向同步遇到基线存在但单侧/双侧缺失的条目时，**必须**调用 `classify_missing_side(had_baseline, has_local, has_remote, is_dir, is_empty_dir, policy)`：

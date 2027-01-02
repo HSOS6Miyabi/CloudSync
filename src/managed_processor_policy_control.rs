@@ -23,6 +23,7 @@ use crate::workspace_policy_binding::{inspect_ordinary_path_handle, is_allowed_o
 use crate::workspace_policy_binding::is_cloud_filter_reparse_tag;
 #[cfg(windows)]
 use crate::workspace_policy_binding::initial_ordinary_policy_draft;
+#[cfg(windows)] #[allow(unused_imports)] use cloudsync_engine::workspace_policy_binding::mask_from_policy_and_split;
 pub const DEFAULT_SPLIT_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_SPLIT_PART_BYTES: u64 = 256 * 1024 * 1024;
 pub const SPLIT_PART_GRANULARITY_BYTES: u64 = 4 * 1024 * 1024;
@@ -351,7 +352,7 @@ fn build_snapshot_json(
     let is_wps_backend = execution_scope == "wps_storage_transforms";
     let is_wps = is_wps_backend || execution_scope == "storage_transforms";
     let is_direct_s3 = execution_scope == "direct_s3_pack_split_route";
-    let wps_pack_caps = crate::wps::remote_data_pack::ordinary_data_pack_capabilities();
+    let wps_pack_caps = cloudsync_engine::wps_contract::ordinary_data_pack_capabilities();
     let ordinary_data_pack_json = if is_wps_backend {
         serde_json::json!({
             "experimental": wps_pack_caps.experimental,
@@ -370,7 +371,7 @@ fn build_snapshot_json(
             "writer_qualified": wps_pack_caps.writer_qualified,
             "atomic_provider_cas": wps_pack_caps.atomic_provider_cas,
             "gc_qualified": wps_pack_caps.physical_gc_qualified,
-            "writer_hold_reason": crate::wps::remote_data_pack::WPS_ORDINARY_DATA_PACK_WRITER_HOLD,
+            "writer_hold_reason": cloudsync_engine::wps_contract::WPS_ORDINARY_DATA_PACK_WRITER_HOLD,
         })
     } else if is_direct_s3 || is_managed {
         serde_json::json!({
@@ -1462,12 +1463,6 @@ fn save_storage_transforms(
     atomic_write_json(storage_path, &doc)
 }
 
-/// Sync startup already holds the actual Workspace owner. Import only its
-/// qualified legacy policy; do not turn a lost/corrupt state into policy off.
-pub(crate) fn load_workspace_policy_for_bound_owner(root:&Path,state:&Path)->Result<Option<crate::workspace_policy_state::ExplorerProcessorPolicyConfig>>{
-    let (state,binding)=qualified_workspace_policy_binding(root,state)?;
-    Ok(crate::workspace_policy_state::load_pair_for_owner(&state,&binding)?.0)
-}
 fn load_workspace_explorer_state_with_storage(
     workspace_root: &Path,
     state_dir: &Path,
@@ -1609,7 +1604,7 @@ fn validate_desktop_edit(
                 .map(|r| (r.path.as_str(), r.kind, r.patch.pack))
                 .collect::<Vec<_>>();
             if backend == "wps" && (old.pack != new.pack || pack_rules_changed) {
-                crate::wps::remote_data_pack::require_ordinary_writer_qualified()?;
+                cloudsync_engine::wps_contract::require_ordinary_writer_qualified()?;
             }
             ensure!(old.pack == new.pack && old.self_preview == new.self_preview &&
                 unsupported_wps_rules(current) == unsupported_wps_rules(next) &&
@@ -1658,159 +1653,9 @@ fn validate_desktop_edit(
 }
 
 
-/// Explicit generation-zero initial ordinary policy metadata. No external
-/// configuration rewrite, no history/recycle activation or group mutation.
-#[cfg(windows)]
-pub(crate) fn initialize_owned_ordinary_policy(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
-    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str)->Result<serde_json::Value>{
-    verified.verify_workspace(w,config)?;config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
-    ensure!(authenticated_scope.len()==64&&crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
-    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"actual initial policy state differs");
-    let (old,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;ensure!(old.is_none()&&split.is_none(),"initial policy already exists; refresh generation");
-    let (policy,key_ready)=initial_ordinary_policy_draft(binding,config)?;
-    crate::external_config_edit_native::publish_owned_initial_policy_metadata(storage,w,verified,config,authenticated_scope,policy,key_ready)?;
-    Ok(serde_json::json!({"expected_control_generation":1,"expected_revision":1,"expected_split_revision":0}))
-}
 
-/// Current owner configuration and policy correlation for an explicit
-/// readiness probe. It deliberately creates neither policy nor journal rows.
-/// Gate must independently prove actual scoped local roots and transport and
-/// bind these bytes to its opaque native readiness before a probe is armed.
-#[cfg(windows)]
-pub(crate) fn qualification_current_owner_seal(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
-    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,command:&crate::owner_control_ipc::PolicyEditCommand)->Result<[u8;32]>{
-    command.validate_wire()?;
-    ensure!(matches!(&command.edit,crate::owner_control_ipc::PolicyEditWire::Qualification{..}),"explicit qualification command required");
-    qualification_owner_revision_seal(w,verified,storage,config,authenticated_scope,(command.expected_control_generation,command.expected_revision,command.expected_split_revision))
-}
-/// Read-only owner readiness correlation, also usable for a queued UI Observe.
-/// A good seal is not a token, qualification or permission to perform a probe.
-#[cfg(windows)]
-pub(crate) struct OwnedManagementPolicySnapshot{
- policy:crate::workspace_policy_state::ExplorerProcessorPolicyConfig,
- split:Option<crate::large_file_chunk_policy::LargeFileSplitPolicyV2>,
- seal:[u8;32],
- authenticated_scope:String,
- config_seal:[u8;32],
-}
-#[cfg(windows)]
-impl OwnedManagementPolicySnapshot{
- pub(crate) fn policy(&self)->&crate::workspace_policy_state::ExplorerProcessorPolicyConfig{&self.policy}
- pub(crate) fn split(&self)->Option<&crate::large_file_chunk_policy::LargeFileSplitPolicyV2>{self.split.as_ref()}
- pub(crate) fn revisions(&self)->(u64,u64,u64){(self.policy.control_generation,self.policy.policy.revision(),self.split.as_ref().map_or(0,|p|p.revision()))}
- pub(crate) fn seal(&self)->[u8;32]{self.seal}
- /// Derive only the exact next metadata-only owner generation from the
- /// already measured native config. The SQL CAS independently checks actual
- /// current old/new rows and physical owner; this seal grants no authority.
- pub(crate) fn resulting_policy_seal(&self,next:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig)->Result<[u8;32]>{
-    ensure!(next.control_generation==self.policy.control_generation.checked_add(1).context("owner generation exhausted")?
-        &&next.policy.binding()==self.policy.policy.binding()&&next.policy.revision()==self.policy.policy.revision()
-        &&next.key_ready==self.policy.key_ready,"resulting metadata-only policy generation differs");
-    let digest=crate::processor_policy::ManagedWriteRecipe::policy_digest(&next.policy).map_err(|e|anyhow::anyhow!("resulting policy digest: {e}"))?;
-    ensure!(digest==next.policy_digest,"resulting full policy digest differs");
-    owner_management_policy_seal(&self.authenticated_scope,next,self.revisions().2,self.config_seal)
- }
-}
-/// One qualified owner snapshot for an explicit control request or the active
-/// management branch. It verifies full current policy digest and actual
-/// native configuration, but cannot mint runtime admission or mutation.
-#[cfg(windows)]
-pub(crate) fn observe_owned_management_policy_snapshot(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
-    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str)->Result<OwnedManagementPolicySnapshot>{
-    verified.verify_workspace_readonly(w,config)?;
-    ensure!(crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
-    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"qualification state differs");
-    let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
-    let policy=policy.context("qualification requires existing positive owner policy")?;
-    let config_seal=crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config)?;
-    let seal=owner_management_policy_seal(authenticated_scope,&policy,split.as_ref().map_or(0,|p|p.revision()),config_seal)?;
-    Ok(OwnedManagementPolicySnapshot{policy,split,seal,authenticated_scope:authenticated_scope.to_owned(),config_seal})
-}
-/// Shared future-preference owner callback. The provider supplies the
-/// authenticated live owner/config scope; no raw desktop path is a writer.
-#[cfg(windows)]
-pub(crate) fn service_owned_checksum_preference(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
- storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
-    use crate::owner_control_ipc::{PolicyEditWire,PolicyResult};
-    let observation=(||->Result<_>{
-        command.validate_wire()?;w.require_exclusive_owner()?;
-        let actual=observe_owned_management_policy_snapshot(w,verified,storage,config,authenticated_scope)?;
-        ensure!(actual.revisions()==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"checksum preference scope or generation changed");
-        let p=actual.policy();
-        let editable=!p.policy.history_enabled()&&p.policy.recycle_enabled()!=Some(true)&&
-            crate::workspace_policy_state::inspect_inactive_checksum_evidence(w,p,actual.split()).is_ok();
-        Ok((actual,editable))
-    })();
-    let Ok((actual,editable))=observation else{return PolicyResult::HeldBeforeAttempt};
-    let snapshot=|policy:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split:Option<&LargeFileSplitPolicyV2>|{
-        serde_json::json!({"expected_control_generation":policy.control_generation,"expected_revision":policy.policy.revision(),
-         "expected_split_revision":split.map_or(0,|s|s.revision()),"split_checksum_compatibility":split.map(|s|s.checksum_compatibility()),
-         "split_checksum_compatibility_editable":editable,"split_checksum_preference_only":true})
-    };
-    match &command.edit{
-        PolicyEditWire::ObserveChecksumCompatibility=>PolicyResult::ChecksumCompatibilityObserved{snapshot:snapshot(actual.policy(),actual.split())},
-        PolicyEditWire::SetChecksumCompatibility{requested} if editable=>{
-            let check=||->Result<()>{ensure!(crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config)?==actual.config_seal,"actual config seal changed");Ok(())};
-            match crate::workspace_policy_state::commit_inactive_checksum_preference(w,actual.policy(),actual.split(),*requested,check){
-                Ok((policy,split))=>PolicyResult::Applied{snapshot:snapshot(&policy,Some(&split))},Err(_)=>PolicyResult::UnknownAfterAttempt
-            }
-        }
-        _=>PolicyResult::HeldBeforeAttempt
-    }
-}
 
-#[cfg(windows)]
-fn owner_management_policy_seal(authenticated_scope:&str,policy:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split_revision:u64,config_seal:[u8;32])->Result<[u8;32]>{
-    let raw=serde_json::to_vec(&(authenticated_scope,&policy.policy_digest,policy.control_generation,policy.policy.revision(),split_revision,config_seal))?;
-    let mut h=blake3::Hasher::new_derive_key("CloudSync qualification current owner seal v1");h.update(&raw);Ok(*h.finalize().as_bytes())
-}
-#[cfg(windows)]
-pub(crate) fn qualification_owner_revision_seal(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
-    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,revisions:(u64,u64,u64))->Result<[u8;32]>{
-    ensure!(revisions.0>0&&revisions.1>0,"qualification requires a current positive owner policy");
-    let snapshot=observe_owned_management_policy_snapshot(w,verified,storage,config,authenticated_scope)?;
-    ensure!(snapshot.revisions()==revisions,"current owner generation changed; preview held");
-    Ok(snapshot.seal())
-}
 
-/// Actual owner only, current provider advertisement is not qualification.
-#[cfg(windows)]
-pub(crate) fn observe_owned_remote_management_unqualified(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
-    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,command:&crate::owner_control_ipc::PolicyEditCommand,
-    native_recycle:cloudsync_base::remote_recycle::RecycleAdvertisement,native_history:cloudsync_base::remote_history::HistoryTransportAdvertisement,
-)->Result<crate::owner_control_ipc::PolicyResult>{
-    use crate::owner_control_ipc::{PolicyEditWire,HistoryEditWire,RecycleEditWire,PolicyResult};
-    use cloudsync_base::{remote_history as h,remote_recycle as r};
-    let history=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe});
-    ensure!(history||matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Observe}),"only current observation connected");
-    command.validate_wire()?;verified.verify_workspace_readonly(w,config)?;
-    let scope=*blake3::Hash::from_hex(authenticated_scope)?.as_bytes();
-    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"actual policy state differs");
-    let same_config=|current:&crate::remote_store::Config| current.processor_family==config.processor_family&&current.backend==config.backend&&current.restic_native_compression==config.restic_native_compression&&current.restic_repository_format==config.restic_repository_format&&current.cloudsync_checksum_compatibility_seed==config.cloudsync_checksum_compatibility_seed&&current.options==config.options&&current.credentials==config.credentials;
-    ensure!(same_config(&crate::remote_store::Config::read(storage)?),"storage configuration changed before observation");
-    let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
-    let generation=policy.as_ref().map_or(0,|p|p.control_generation);let revision=policy.as_ref().map_or(0,|p|p.policy.revision());let split_revision=split.as_ref().map_or(0,|p|p.revision());
-    ensure!((generation,revision,split_revision)==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"current owner revision changed");
-    // Only a genuinely absent qualified generation and valid native config
-    // can offer an explicit seed. No new schema or mutation on Observe.
-    let initial_policy_seed_supported=generation==0&&initial_ordinary_policy_draft(binding.clone(),config).is_ok()
-        &&crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config).is_ok();
-
-    let enabled=policy.as_ref().is_some_and(|p|p.policy.history_enabled());
-    let limit=policy.as_ref().and_then(|p|p.policy.history_max_versions());
-    let strategy=policy.as_ref().map_or_else(h::HistoryStrategy::default,|p|p.policy.history_strategy());
-    let recent_seconds=policy.as_ref().map_or(3600,|p|p.policy.history_recent_delete_seconds());
-    let recycle_enabled=policy.as_ref().and_then(|p|p.policy.recycle_enabled());
-    let recycle_strategy=policy.as_ref().map_or_else(r::RecycleStrategy::default,|p|p.policy.recycle_strategy());
-    let recycle_retention=policy.as_ref().map_or_else(r::RecycleRetention::default,|p|p.policy.recycle_retention());
-    let delay=policy.as_ref().map_or(4,|p|p.policy.recycle_delete_delay_seconds());
-    let hs=h::history_status(h::HistoryFamily::CloudSync,native_history.workspace_native_history,native_history.native_move,scope,None,enabled,limit,false);
-    let rs=r::recycle_status_for_strategy(false,scope,native_recycle,None,None,recycle_strategy,recycle_enabled,r::RecycleViewOrigin::Unavailable);
-    let recent=r::recent_reactivation_status(&hs,&rs);
-    verified.verify_workspace_readonly(w,config)?;ensure!(same_config(&crate::remote_store::Config::read(storage)?),"storage configuration changed during observation");
-    if history{Ok(PolicyResult::HistoryObserved{snapshot:serde_json::json!({"current":{"history_enabled":enabled,"history_max_versions":limit,"history_strategy":strategy,"history_recent_delete_seconds":recent_seconds},"status":hs,"recent_reactivation_status":recent,"native_history_protocol":native_history.native_history_protocol,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"history_inventory_qualified":false,"initial_policy_seed_supported":initial_policy_seed_supported})})}
-    else{Ok(PolicyResult::RecycleObserved{snapshot:serde_json::json!({"current":{"recycle_enabled":recycle_enabled,"recycle_strategy":recycle_strategy,"recycle_retention":recycle_retention,"recycle_delete_delay_seconds":delay},"status":rs,"recent_reactivation_status":recent,"history_recent_delete_seconds":recent_seconds,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"recycle_inventory_qualified":false,"initial_policy_seed_supported":initial_policy_seed_supported})})}
-}
 
 fn save_workspace_explorer_state(
     desktop: Option<DesktopEdit>,
@@ -2074,7 +1919,7 @@ pub(crate) fn desktop_set_rule(
         && crate::allow_roots::LocalPolicyStore::permits_rule(&state_canon, &relative)
             .map_err(|_| anyhow::anyhow!("cannot verify selective sync scope"))?
         && (!matches!(&storage_binding, StorageBinding::TransformConfig { backend, .. } if backend == "wps")
-            || crate::wps::sync::permits_processor_rule(&state_canon, &relative)?),
+            || cloudsync_engine::wps_contract::permits_processor_rule(&state_canon, &relative)?),
         "processor target is excluded or outside the synchronization scope");
     let (next_v1, next_v2) = upsert_rules_with_pack_options(
         &binding,
@@ -2212,25 +2057,6 @@ fn model_join_checked(root: &Path, rel: &str) -> Result<std::path::PathBuf> {
     Ok(root.join(rel.replace('/', "\\")))
 }
 
-pub(crate) fn mask_from_policy_and_split(eff: Effective, split: SplitSettingV2) -> u32 {
-    let mut mask = 0u32;
-    if eff.content_crypt {
-        mask |= crate::storage_transforms::BADGE_CRYPT;
-    }
-    if eff.compress != PCompression::Off {
-        mask |= crate::storage_transforms::BADGE_COMPRESS;
-    }
-    if eff.pack {
-        mask |= crate::storage_transforms::BADGE_PACK;
-    }
-    if eff.self_preview {
-        mask |= crate::storage_transforms::BADGE_PREVIEW;
-    }
-    if !matches!(split, SplitSettingV2::Off) {
-        mask |= crate::storage_transforms::BADGE_SPLIT;
-    }
-    mask
-}
 
 #[cfg(windows)]
 fn refresh_immediate_policy_badges(
@@ -3962,7 +3788,7 @@ mod tests {
         assert_eq!(snap["ordinary_data_pack"]["strict_206_range_read"], true);
         assert_eq!(
             snap["ordinary_data_pack"]["max_member_range_bytes"],
-            crate::wps::remote_data_pack::DEFAULT_MAX_MEMBER_RANGE_BYTES
+            cloudsync_engine::wps_contract::DEFAULT_MAX_MEMBER_RANGE_BYTES
         );
         assert_eq!(snap["ordinary_data_pack"]["writer_qualified"], false);
         assert_eq!(snap["ordinary_data_pack"]["atomic_provider_cas"], false);

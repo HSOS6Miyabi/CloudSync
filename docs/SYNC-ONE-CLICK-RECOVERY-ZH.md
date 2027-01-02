@@ -65,7 +65,7 @@
 - 用户选择远端版本时，普通工作区使用原文件替换日志。在 Windows 按需目录内，先核对已注册根、父目录和原文件身份，完整验证新旧内容。私有目录 `.cloudsync-work/wps-conflict-<id>/` 内的 `original` 和 `source.json` 用于保留原件及路径证据。临时文件只可发布到空出的原名，后来出现的同名文件不得被覆盖。变更后须用下载文件的新身份核实同步基线及 Explorer 状态，不能给旧传输重新绑定到其他文件。
 - 面向用户只说明「恢复后先显示文件，打开时再下载」。底层 CFAPI 标识、页码、信号和诊断码只用于开发排障。严重故障红叉，冲突和暂时中断黄色警告。原生蓝箭头可能和补充标记并存，必须另查传输标志和进度是否清零。
 
-代码入口见[同步计划](../src/wps/sync.rs)、[批量选择与意图绑定](../src/wps/sync/retained.rs)、[删除结算](../src/wps/sync/remote_delete.rs)、[上传核对](../src/wps/sync/upload_confirmation.rs)、[桌面操作映射](../windows/sync_recovery_guidance.h)、[清单和按钮](../windows/sync_recovery_ui.h)、[文件选择](../src/wps/sync/conflict_review.rs)、[冲突比较窗口](../windows/sync_conflict_ui.h)及[事件协议](desktop-ipc.md#shared-desktop-decisions)。
+代码入口见[同步计划](../crates/wps/src/wps/sync.rs)、[批量选择与意图绑定](../crates/wps/src/wps/sync/retained.rs)、[删除结算](../crates/wps/src/wps/sync/remote_delete.rs)、[上传核对](../crates/wps/src/wps/sync/upload_confirmation.rs)、[桌面操作映射](../windows/sync_recovery_guidance.h)、[清单和按钮](../windows/sync_recovery_ui.h)、[文件选择](../crates/wps/src/wps/sync/conflict_review.rs)、[冲突比较窗口](../windows/sync_conflict_ui.h)及[事件协议](desktop-ipc.md#shared-desktop-decisions)。
 
 ## 驱动范围和待办
 
@@ -164,14 +164,14 @@ windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans
   2. **仅保留本地（加入排除）**（掩码 `3`）：原子写入手工排除规则并保留本地内容；
   3. **移至系统回收站**（掩码 `2`）：仅对非受保护目录生效；含符号链接/重解析点/隐藏/系统项的目录在界面标注「已保护」并在批处理时自动跳过（保持 `0` Held）。
 - **共存规则**：当本地保留目录与待核对上传、缺失项同时存在时，`Fix::Verify` 优先作为主恢复按钮，同时保留「处理保留目录…」（`settingsLocalRetainedButton`）与「处理缺失项（N）」（`settingsMissingButton`）按钮并行可见，避免互相遮挡。
-- **WPS 规划与复核修复（`src/wps/sync.rs`）**：`plan()` 在发射 `Action::DeleteLocalDir` 时不再跳过自身子树（允许 Phase 3 先清理未变动的已同步子项，使真正变空的目录在 Phase 4 被安全移除）；`verify_remote_absence_for_local_delete` 向上回溯到父目录仍存在于远端（或为已选根）的最浅缺失祖先；非空或受保护目录仅按单路径记为 `retained_local_directory` 并在 Explorer 标黄警告，其余文件继续同步。
-- **覆盖驱动**：WPS（`src/wps/sync.rs`）、OneDrive（`crates/drives/src/onedrive/sync.rs`）、Google Drive（`crates/drives/src/google_drive/sync.rs`）、Direct 双向（`src/direct_bidirectional.rs`）统一接入；CloudSync Server（`src/client.rs`）现有 `remove_dir` 仅用于目录改文件的单层替换，不存在非空本地目录删除路径。
+- **WPS 规划与复核修复（`crates/wps/src/wps/sync.rs`）**：`plan()` 在发射 `Action::DeleteLocalDir` 时不再跳过自身子树（允许 Phase 3 先清理未变动的已同步子项，使真正变空的目录在 Phase 4 被安全移除）；`verify_remote_absence_for_local_delete` 向上回溯到父目录仍存在于远端（或为已选根）的最浅缺失祖先；非空或受保护目录仅按单路径记为 `retained_local_directory` 并在 Explorer 标黄警告，其余文件继续同步。
+- **覆盖驱动**：WPS（`crates/wps/src/wps/sync.rs`）、OneDrive（`crates/drives/src/onedrive/sync.rs`）、Google Drive（`crates/drives/src/google_drive/sync.rs`）、Direct 双向（`src/direct_bidirectional.rs`）统一接入；CloudSync Server（`src/client.rs`）现有 `remove_dir` 仅用于目录改文件的单层替换，不存在非空本地目录删除路径。
 
 
 
 ## `v14-fix12b` 增量修复（WPS Verify P0、通知点击与卡片布局）
 
-- **WPS `Verify` 两处 P0 修复（`src/wps/sync/upload_confirmation.rs`）**：
+- **WPS `Verify` 两处 P0 修复（`crates/wps/src/wps/sync/upload_confirmation.rs`）**：
   1. `verify_remote_absent_for_pending`：未确认新文件上传的 `expected_id == 0`，旧代码直接调用 `observe_delete_target`（要求 `id > 0`）导致核对 100% 失败；现对 `id == 0` 改为通过最新父目录列表（`observe_reviewed_children` / `list_children`）确认无同名非删除项后再归档。
   2. `recheck_pending_uploads`：将 `check_block_attempt` 前移到 `strict_eligible` 之前，确保远端目标缺失时仍能执行 `BlockCheck::Replan` 清理提交前分块日志；同时保留 `block_valid` 保护，未决的已提交分块上传在严格和灵活两条路径下均保持 fail-closed。
 - **通知激活与卡片布局（已合入 `v14-fix12` / `v14-fix12b`）**：

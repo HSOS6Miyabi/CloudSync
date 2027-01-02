@@ -4,7 +4,7 @@
 工作分支：`p5/wps-path-policy-preview-pack-20261228`  
 验收环境：Windows 11 x64 实机 + 真实企业 WPS 云盘服务（`drive.wps.cn` / `ks3` 对象存储，空间 `group_id = 2522670793`）
 
-本工作包在 100% 保留既有 Rust SDK（`wps365-sdk`）、Java SDK、普通无规则 `WpsSync` 默认协议路径及既有 native/GUI 产物接口不变的前提下，补齐受控 WPS 测试空间下的**实际逐路径前处理与溯源对账**（`src/wps/controlled_path_policy.rs`）以及**受控远端加密预览 Pack 发布与双实例 x64 严格 HTTP 206 Range 按需读取**（`src/wps/remote_preview_pack.rs`）。本轮不重复基线已通过的 24 项联合测试、历史 WPS 6 项实盘回归、P3 回收站/并发回归与 P0 `b1cb282` 本地替换验收；ARM64 与 FTP/FTPS 按交接约定不在本轮验收范围内。
+本工作包在 100% 保留既有 Rust SDK（`wps365-sdk`）、Java SDK、普通无规则 `WpsSync` 默认协议路径及既有 native/GUI 产物接口不变的前提下，补齐受控 WPS 测试空间下的**实际逐路径前处理与溯源对账**（`crates/wps/src/wps/controlled_path_policy.rs`）以及**受控远端加密预览 Pack 发布与双实例 x64 严格 HTTP 206 Range 按需读取**（`crates/wps/src/wps/remote_preview_pack.rs`）。本轮不重复基线已通过的 24 项联合测试、历史 WPS 6 项实盘回归、P3 回收站/并发回归与 P0 `b1cb282` 本地替换验收；ARM64 与 FTP/FTPS 按交接约定不在本轮验收范围内。
 
 ---
 
@@ -15,14 +15,14 @@
    - `FreshCodecReadOnlyOwnerV2` 显式关闭传输层自动解压（`.no_gzip().no_brotli().no_deflate().no_zstd()` + `Accept-Encoding: identity`），消除线上 gzip 传输下 `Content-Length` 与解压后字节长度不一致导致的控制流拒绝。
    - 新增 DNS 固定与连接池复用的 `ApprovedRawStorageV2`、`StrictRawRangeReceiptV2`、`resolve_approved_storage_v2`、`read_strict_raw_range_observed_v2`、`read_strict_head_envelope_v2`，对签名 `ks3`/`kdocs` 下载地址强制发送 `Range: bytes=start-end` 并仅接受 `HTTP 206 Partial Content` + 精确 `Content-Range` + `Content-Length` + `BLAKE3`/`SHA-1` 校验；原有独立函数 `read_strict_raw_range_v2` 保持不变。
 
-2. **`src/wps/path_policy_provenance.rs` 与 `src/wps/controlled_path_policy.rs`（受控逐路径前处理与跨策略移动/重开对账）**
+2. **`crates/wps/src/wps/path_policy_provenance.rs` 与 `crates/wps/src/wps/controlled_path_policy.rs`（受控逐路径前处理与跨策略移动/重开对账）**
    - 仅在显式开启 `wps_controlled_path_policy_v1 = "true"` 且配置非空 `transform_rules` 的新建空白受控目录中启用；无规则或未启用该开关的普通 `WpsSync` 路径零改动。
    - 按 `TransformPolicyV2` 逐路径计算有效策略：`Raw` 或 `Compress -> Encrypt`（`Gzip`/`Zstd` + `RcloneCrypt` `RCLONE\0\0` 64 KiB XSalsa20-Poly1305，与 `rclone` / `OpenList` 字节级兼容）。
    - SQLite 溯源库持久化绑定 `scope_digest`、`policy_fingerprint`、服务端精确 `RemoteStamp(group_id, parent_id, file_id, version, name)`、完整祖先目录链 `Vec<ParentStamp>`，以及逻辑流（`clear`）与远端存储流（`wire`）双套 `BLAKE3 + SHA-1 + size`（`PathPolicyReceipt`），每次提交后执行独立冷读回校验远端存储字节与解码明文双摘要。
    - 路径变更策略强制：同有效策略允许受控命名空间改名/移动并更新溯源收据；跨策略裸 `rename`/`move` 显式拒绝（`CrossPolicyNamespaceMoveRefused`）；显式 `reencode-across-policy` 按目标路径策略重编码上传、冷读回验证通过后再删除旧对象并核验父目录终态缺席。
    - 并发与崩溃恢复：上传前持久化 `pending_uploads` 预写意图（`upload_revision`）；若远端对象已被独立客户端并发改写（`fver`/`fsha`/`fsize` 漂移），读取与写入均返回 `HOLD`（`ConcurrentRemoteConflict`）；若在远端上传完成但本地未确认前断线退出，重开后上传显式 `HOLD`（`UnconfirmedUploadPending`），只读对账（`path-policy-reopen-reconcile`）核验远端对象字节与预期 `wire_blake3`/`wire_sha1` 一致后保持 `HOLD`，仅在显式 `--settle-verified` 下无重传落账。
 
-3. **`src/wps/append_only_heads.rs` 与 `src/wps/remote_preview_pack.rs`（`Domain::Preview` 远端加密预览 Pack 与双实例严格 HTTP 206 Range）**
+3. **`crates/wps/src/wps/append_only_heads.rs` 与 `crates/wps/src/wps/remote_preview_pack.rs`（`Domain::Preview` 远端加密预览 Pack 与双实例严格 HTTP 206 Range）**
    - 严格隔离于 `immutable_pack::Domain::Preview`（条目键 `preview:<logical_id>`）与 `append_only_heads::Namespace::Preview`（远端专用目录 `<space>/cs-preview-pack-v1/{heads,objects}`）；`WpsPreviewPackCodec` 对 `Domain::Data`（由 P6 负责）无条件拒绝。
    - 通过 `preview_pack::TrustedRenderer` 生成 `<= 256px` 缩略图，构建加密 `immutable_pack` + 加密 `Manifest` + 带 keyed BLAKE3 MAC 的唯一命名 `head-<32hex>.json`。
    - 隔离第二实例（实例 B：仅持 `0 B` 离线占位文件与预览元数据目录，无原图文件、无 `CloudSyncResidentWorker.exe`）通过两轮一致头部普查 + 严格 `HTTP 206` 读取加密 `Manifest` 与目标缩略图对应的精确 `[offset, offset + stored_len)` 密文分片（`original_bytes_read = 0`，`stored_len < pack_stored_bytes`），经 `read_explicit_wps_managed_preview` 解密校验并输出缩略图。
@@ -96,8 +96,8 @@
 ## 四、统一合并冲突面说明与尚未解决的边界事项
 
 1. **与其他工作包的合并冲突点（极小增量面）**：
-   - 未修改 `Cargo.toml`、`Cargo.lock`、`native/`、`windows/`、`src/wps/sync.rs`、`src/local_managed_repository.rs`。
-   - `src/wps/mod.rs` 仅新增 2 行模块导出（`pub mod controlled_path_policy;`、`pub mod remote_preview_pack;`）。
+   - 未修改 `Cargo.toml`、`Cargo.lock`、`native/`、`windows/`、`crates/wps/src/wps/sync.rs`、`src/local_managed_repository.rs`。
+   - `crates/wps/src/wps/mod.rs` 仅新增 2 行模块导出（`pub mod controlled_path_policy;`、`pub mod remote_preview_pack;`）。
    - `src/main.rs` 仅在 `Command` 枚举与 `match` 分发处新增隐藏受控子命令 `WpsControlledP5`（共 12 行）；若其他工作包同样在 `src/main.rs` 增补子命令，合并时保留双方枚举分支即可。
    - 预览合包严格限定于 `Domain::Preview` / `Namespace::Preview` / `cs-preview-pack-v1`，与 P6 的 `Domain::Data` 完全正交无交叉。
 

@@ -122,6 +122,7 @@ PASS。64 MiB 对应入口也要执行以确认两档共用逻辑没有回归，
 |---|---|
 | 是否能编译 | `cargo check --locked --all-targets` |
 | 单个 Rust 用例 | `cargo test --locked --lib <完整名称> -- --exact` |
+| 一个 crate 的单元测试（构建最快） | `cargo test --locked -p cloudsync-wps --lib` |
 | 所有 crate 的单元测试 | `pwsh tests/gated-fixtures.ps1 -Core lib`（Linux 或 macOS） |
 | 所有 crate 的全部目标 | `pwsh tests/gated-fixtures.ps1 -Core all`（Linux 或 macOS） |
 | 单独登记的套件 | `pwsh tests/gated-fixtures.ps1 -Suite usn-off`，加 `-List` 只看名单 |

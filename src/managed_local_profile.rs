@@ -1224,7 +1224,7 @@ impl crate::preview_pack::TrustedRenderer for ManagedImageRenderer{
   let mut limits=image::Limits::default();
   limits.max_image_width=Some(8192);limits.max_image_height=Some(8192);limits.max_alloc=Some(64*1024*1024);
   let mut reader=image::ImageReader::with_format(std::io::BufReader::with_capacity(128*1024,
-   crate::wps::controlled_path_policy::ProofStream::new(input)?),format);
+   cloudsync_engine::proof_stream::ProofStream::new(input)?),format);
   reader.limits(limits);
   let image=reader.decode()?;
   let scaled=if image.width().max(image.height())>max_edge{image.thumbnail(max_edge,max_edge)}else{image};

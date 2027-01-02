@@ -8,8 +8,8 @@
 
 ## WPS 现场调查
 
-- `src/wps/sync.rs` 的 `snapshot_local` 从本地源完整读取并写入 `.cloudsync-work` 临时文件，同时计算协议及内容摘要；`stage_upload_revision` 的旧普通上传路径再把整份快照写进 `wps-upload-history-v1` 下的私有归档临时文件，校验后发布为 `<32hex>.revision`，写入 SQLite `wps_upload_revision` 行。
-- 旧 `src/wps/sync/transfers.rs` 的上传调用仍从第一份快照读取。两个相同明文整文件在同一次上传期间同时占用磁盘；原始文件另计。不能以多算一次哈希或增加线程解决这一问题。
+- `crates/wps/src/wps/sync.rs` 的 `snapshot_local` 从本地源完整读取并写入 `.cloudsync-work` 临时文件，同时计算协议及内容摘要；`stage_upload_revision` 的旧普通上传路径再把整份快照写进 `wps-upload-history-v1` 下的私有归档临时文件，校验后发布为 `<32hex>.revision`，写入 SQLite `wps_upload_revision` 行。
+- 旧 `crates/wps/src/wps/sync/transfers.rs` 的上传调用仍从第一份快照读取。两个相同明文整文件在同一次上传期间同时占用磁盘；原始文件另计。不能以多算一次哈希或增加线程解决这一问题。
 - `confirm_upload_revision` 只标记已确认 ID/版本并清除 attempt 元数据；上传成功不是归档文件的回收条件。`preserve_upload_revision` 可能需要上一已确认基线的字节以保留并发覆盖冲突；`adopt_observed_upload_revision` 需要中断后的确切归档证据。未确认、无法核对、基线引用或损坏索引均不得按普通垃圾回收。
 - 代码中没有相应的常规已确认 WPS 归档 TTL/总量回收；只在明确未传输或显式已处理特殊恢复路径删除。归档先发布、DB 后插入或行先删除、文件后删除的中断/拒绝，也可能留下无法自动判定的孤儿。DB 恢复还会因发现归档文件而保守 HOLD。
 - 用户截图显示这些文件及大小，但 WVM 的项目源码目录没有同名工作目录；不能据此声称已读取用户实际归档内容或核对其每条数据库引用。

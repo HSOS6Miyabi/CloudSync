@@ -92,10 +92,7 @@ pub(crate) use cloudsync_base::owned_native_final_stage;
 #[cfg(windows)] pub(crate) use cloudsync_engine::managed_scope_gate;
 #[cfg(all(feature="owned-wps-recycle-fixture",not(all(windows,debug_assertions))))]
 compile_error!("owned WPS recycle fixture requires an explicit Windows debug test build");
-#[cfg(all(windows,debug_assertions,test,feature="owned-wps-recycle-fixture"))]
-mod wps_shell_recycle_leaf_fixture;
-#[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
-mod wps_local_recycle_host_adapter;
+#[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] pub(crate) use cloudsync_wps::wps_local_recycle_host_adapter;
 #[cfg(windows)] pub(crate) use cloudsync_engine::os_recycle_lookup;
 pub(crate) use cloudsync_base::local_apply_contract;
 #[cfg(windows)]
@@ -124,7 +121,7 @@ pub(crate) use cloudsync_store::ssh_io;
 pub use cloudsync_drives::onedrive;
 pub use cloudsync_drives::google_drive;
 pub mod direct;
-pub mod wps;
+#[path="wps_media.rs"] pub mod wps;
 
 pub mod restic;
 pub use cloudsync_base::snapshot_policy;

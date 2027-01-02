@@ -147,7 +147,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
             $hit = $site.Match($source)
             if ($hit.Success) { $code = $code.Remove($hit.Index,$hit.Length).Insert($hit.Index,[string]::new(' ',$hit.Length)) }
         }
-        if ($path -eq 'src/wps/remote_preview_pack.rs') {
+        if ($path -eq 'crates/wps/src/wps/remote_preview_pack.rs') {
             # Fixed scrypt derivations operate on passwords already in memory.
             $code = $code -creplace 'thread::scope(?=\(\|scope\|\s*\{\s*let h_rec = scope\.spawn\(\|\| RcloneCrypt::new)', '             '
         }

@@ -15,6 +15,7 @@ pub mod large_file_chunk_policy;
 #[cfg(windows)] pub mod large_file_streaming_chunk;
 #[cfg(windows)] #[doc(hidden)] pub mod managed_streaming_catalog_v4_model;
 #[doc(hidden)] pub mod pack_maintenance;
+#[doc(hidden)] pub mod packed_catalog_read;
 pub mod preview_pack;
 pub mod repository_key_codec;
 #[doc(hidden)] pub mod s3_data_pack_head;

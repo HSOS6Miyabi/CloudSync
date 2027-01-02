@@ -11,6 +11,7 @@ use tokio_stream::{wrappers::WatchStream,StreamExt};
 use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
 pub use cloudsync_engine::server::Upload;
 use cloudsync_engine::server::{expired_upload_description,server_upload_state,UPLOAD_DESCRIPTION_LIMIT};
+pub use crate::wps::sync::media_observation::WpsMediaHold;
 #[cfg(any(windows,target_os="linux",target_os="macos"))] use cloudsync_engine::server::server_single_stage;
 #[cfg(windows)] use cloudsync_engine::server::server_replacement_stage;
 // Restore stage reservation is based on the committed version size. Never
@@ -157,43 +158,6 @@ impl SharedIndexLease{
         #[cfg(not(windows))]
         ensure!(file_key(&self.path,&named)==self.id&&file_key(&self.path,&held)==self.id,"shared index physical identity changed");
         Ok(())
-    }
-}
-// Only coarse, non-secret outcomes cross the media process boundary.
-// Never use an error string or an untrusted path to authorize a retry.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-#[repr(u8)]
-pub enum WpsMediaHold {
-    Waiting=81,
-    Recovery=82,
-    Changed=83,
-    Identity=84,
-    Limit=85,
-    Unavailable=86,
-}
-impl std::fmt::Display for WpsMediaHold {
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
-        write!(f,"WPS media snapshot unavailable ({self:?})")
-    }
-}
-impl std::error::Error for WpsMediaHold {}
-impl WpsMediaHold {
-    fn classify(error:&anyhow::Error)->Self {
-        if let Some(kind)=error.downcast_ref::<Self>(){return *kind}
-        if error.is::<crate::index::SharedOwnerPending>(){return Self::Recovery}
-        if let Some(e)=error.downcast_ref::<rusqlite::Error>(){
-            if matches!(e.sqlite_error_code(),Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)){
-                return Self::Waiting
-            }
-        }
-        if let Some(e)=error.downcast_ref::<std::io::Error>(){
-            if matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::WouldBlock|std::io::ErrorKind::UnexpectedEof){
-                return Self::Waiting
-            }
-            #[cfg(windows)]
-            if matches!(e.raw_os_error(),Some(32|33)){return Self::Waiting}
-        }
-        Self::Unavailable
     }
 }
 
