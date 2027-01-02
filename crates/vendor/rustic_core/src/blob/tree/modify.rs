@@ -169,7 +169,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> TreeModifier<'a, BE, I> {
     }
 
     pub fn save_tree(&self, new_tree: &Tree) -> RusticResult<TreeId> {
-        let (chunk, new_id) = new_tree.serialize().map_err(|err| {
+        let (chunk, new_id) = new_tree.serialize_for(self.be.repository_hash_algorithm()).map_err(|err| {
             RusticError::with_source(ErrorKind::Internal, "Failed to serialize tree.", err)
                 .ask_report()
         })?;

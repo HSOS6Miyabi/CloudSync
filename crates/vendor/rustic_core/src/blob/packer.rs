@@ -19,7 +19,7 @@ use crate::{
         decrypt::{DecryptFullBackend, DecryptWriteBackend},
     },
     blob::{BlobId, BlobLocations, BlobType},
-    crypto::{CryptoKey, hasher::hash_reader},
+    crypto::CryptoKey,
     error::{ErrorKind, RusticError, RusticResult},
     index::{IndexEntry, indexer::SharedIndexer},
     repofile::{
@@ -824,13 +824,14 @@ impl Actor {
         let (tx, rx) = bounded(queue_len);
         let (finish_tx, finish_rx) = bounded::<RusticResult<()>>(0);
 
+        let algorithm=fwh.be.repository_hash_algorithm();
         let _join_handle = std::thread::spawn(move || {
             scope(|scope| {
                 let status = rx
                     .into_iter()
                     .readahead_scoped(scope)
                     .map(|(file, index): (BytesList, IndexPack)| {
-                        let id = hash_reader(file.clone().reader())
+                        let id = algorithm.hash_reader(file.clone().reader())
                             .expect("reading from memory cannot fail");
                         (file, PackId::from(id), index)
                     })

@@ -25,7 +25,6 @@ use crate::{
         node::{Metadata, Node, NodeType},
     },
     blob::{BlobType, tree::excludes::Excludes},
-    crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     impl_blobid,
     index::ReadGlobalIndex,
@@ -108,13 +107,16 @@ impl Tree {
     ///
     /// * If the tree could not be serialized. This should never happen.
     pub fn serialize(&self) -> TreeResult<(Vec<u8>, TreeId)> {
+        self.serialize_for(crate::RepositoryHashAlgorithm::Sha256)
+    }
+    pub(crate) fn serialize_for(&self,algorithm:crate::RepositoryHashAlgorithm)->TreeResult<(Vec<u8>,TreeId)>{
         let mut chunk = serde_json::to_vec(&self).map_err(TreeErrorKind::SerializingTreeFailed)?;
         // # COMPATIBILITY
         //
         // We add a newline to be compatible with `restic` here
         chunk.push(b'\n');
 
-        let id = hash(&chunk).into();
+        let id = algorithm.hash(&chunk).into();
 
         Ok((chunk, id))
     }

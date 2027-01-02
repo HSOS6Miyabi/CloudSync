@@ -53,6 +53,10 @@ pub(crate) fn copy<'a, R: IndexedFull, S: IndexedIds>(
     repo_dest: &Repository<S>,
     snapshots: impl IntoIterator<Item = &'a SnapshotFile>,
 ) -> RusticResult<()> {
+    if repo.config().repository_hash_algorithm()?!=repo_dest.config().repository_hash_algorithm()?{
+        return Err(crate::RusticError::new(crate::ErrorKind::Unsupported,
+            "Cross-format repository copy requires logical re-archiving; raw ID copy refused"));
+    }
     let be_dest = repo_dest.dbe();
 
     let (snap_trees, snaps): (Vec<_>, Vec<_>) = snapshots

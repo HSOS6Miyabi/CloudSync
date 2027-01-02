@@ -801,6 +801,7 @@ impl RestorePlan {
         self.names.push(name);
         let mut file_pos = 0;
         let mut has_unmatched = false;
+        let algorithm=repo.config().repository_hash_algorithm()?;
         for id in file.content.iter().flatten() {
             let ie = repo.get_index_entry(id)?;
             let bl = ie.location;
@@ -808,7 +809,7 @@ impl RestorePlan {
 
             let matches = open_file
                 .as_mut()
-                .is_some_and(|file| id.blob_matches_reader(length, file));
+                .is_some_and(|file| id.blob_matches_reader_for(length,file,algorithm));
 
             let blob_location = self.r.entry((ie.pack, bl)).or_default();
             blob_location.push(FileLocation {

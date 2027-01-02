@@ -114,7 +114,7 @@ pub(crate) fn merge_trees<S: IndexedTree>(
     )?;
 
     let save = |tree: Tree| -> RusticResult<_> {
-        let (chunk, new_id) = tree.serialize().map_err(|err| {
+        let (chunk, new_id) = tree.serialize_for(repo.config().repository_hash_algorithm()?).map_err(|err| {
             RusticError::with_source(ErrorKind::Internal, "Failed to serialize tree.", err)
         })?;
 

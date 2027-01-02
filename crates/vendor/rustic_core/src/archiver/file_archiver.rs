@@ -16,7 +16,6 @@ use crate::{
         packer::{PackSizer, Packer, PackerStats},
     },
     chunker::ChunkIter,
-    crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     index::{ReadGlobalIndex, indexer::SharedIndexer},
     progress::Progress,
@@ -35,6 +34,7 @@ pub(crate) struct FileArchiver<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> 
     index: &'a I,
     data_packer: Packer<BE>,
     config: ConfigFile,
+    hash_algorithm:crate::RepositoryHashAlgorithm,
 }
 
 impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
@@ -64,12 +64,15 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
     ) -> RusticResult<Self> {
         let pack_sizer =
             PackSizer::from_config(config, BlobType::Data, index.total_size(BlobType::Data));
+        let hash_algorithm=config.repository_hash_algorithm()?;
+        if hash_algorithm!=be.repository_hash_algorithm(){return Err(RusticError::new(ErrorKind::Configuration,"Archive digest scope changed"));}
         let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer)?;
 
         Ok(Self {
             index,
             data_packer,
             config: config.clone(),
+            hash_algorithm,
         })
     }
 
@@ -141,6 +144,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
         node: Node,
         p: &Progress,
     ) -> RusticResult<(Node, u64)> {
+        let algorithm=self.hash_algorithm;
         let chunks: Vec<_> = ChunkIter::from_config(
             &self.config,
             r,
@@ -148,7 +152,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
         )?
         .map(|chunk| {
             let chunk = chunk?;
-            let id = hash(&chunk);
+            let id = algorithm.hash(&chunk);
             let size = chunk.len() as u64;
 
             if !self.index.has_data(&DataId::from(id)) {

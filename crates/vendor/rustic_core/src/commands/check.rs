@@ -23,7 +23,6 @@ use crate::{
     DataId, ErrorKind, RusticError, TreeId,
     backend::{FileType, ReadBackend, cache::Cache, decrypt::DecryptReadBackend, node::NodeType},
     blob::{BlobId, BlobLocations, BlobType, tree::TreeStreamerOnce},
-    crypto::hasher::{Hasher, hash},
     error::RusticResult,
     id::Id,
     index::{
@@ -720,7 +719,8 @@ fn check_pack(
     let mut blobs = index_pack.blobs;
     blobs.sort_unstable();
 
-    let mut hasher = Hasher::new();
+    let algorithm=be.repository_hash_algorithm();
+    let mut hasher = algorithm.streaming();
 
     // check blobs by reading chunks of blobs at one time
     let blob_chunks: Vec<_> = blobs
@@ -750,7 +750,7 @@ fn check_pack(
                 }
             }
 
-            let comp_id = BlobId::from(hash(&blob_data));
+            let comp_id = BlobId::from(algorithm.hash(&blob_data));
             if blob_id != comp_id {
                 collector.add_error(CheckError::PackBlobHashMismatch {
                     id,

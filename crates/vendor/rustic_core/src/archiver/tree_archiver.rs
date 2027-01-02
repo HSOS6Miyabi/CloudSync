@@ -35,6 +35,7 @@ pub(crate) struct TreeArchiver<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> 
     index: &'a I,
     /// The packer to write to.
     tree_packer: Packer<BE>,
+    hash_algorithm:crate::RepositoryHashAlgorithm,
     /// The summary of the snapshot.
     summary: SnapshotSummary,
 }
@@ -68,6 +69,8 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
     ) -> RusticResult<Self> {
         let pack_sizer =
             PackSizer::from_config(config, BlobType::Tree, index.total_size(BlobType::Tree));
+        let hash_algorithm=config.repository_hash_algorithm()?;
+        if hash_algorithm!=be.repository_hash_algorithm(){return Err(RusticError::new(ErrorKind::Configuration,"Tree digest scope changed"));}
         let tree_packer = Packer::new(be, BlobType::Tree, indexer, pack_sizer)?;
 
         Ok(Self {
@@ -75,6 +78,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
             stack: Vec::new(),
             index,
             tree_packer,
+            hash_algorithm,
             summary,
         })
     }
@@ -161,7 +165,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
     ///
     /// The id of the tree.
     fn backup_tree(&mut self, path: &Path, parent: &ParentResult<TreeId>) -> RusticResult<TreeId> {
-        let (chunk, id) = self.tree.serialize().map_err(|err| {
+        let (chunk, id) = self.tree.serialize_for(self.hash_algorithm).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::Internal,
                 "Failed to serialize tree at `{path}`",

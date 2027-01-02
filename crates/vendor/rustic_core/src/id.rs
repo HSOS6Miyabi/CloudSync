@@ -198,9 +198,12 @@ impl Id {
     ///
     /// `true` if the SHA256 matches, `false` otherwise
     pub fn blob_matches_reader(&self, length: u64, r: &mut impl Read) -> bool {
-        // check if SHA256 matches
+        // legacy standard Restic API
         let r = r.take(length);
         hash_reader(r).is_ok_and(|id| self == &id)
+    }
+    pub(crate) fn blob_matches_reader_for(&self,length:u64,r:&mut impl Read,algorithm:crate::RepositoryHashAlgorithm)->bool{
+        algorithm.hash_reader(r.take(length)).is_ok_and(|id|self==&id)
     }
 
     /// returns the first 4 bytes as u32 (interpreted as little endian)
