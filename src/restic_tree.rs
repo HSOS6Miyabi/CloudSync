@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn tree_packs_are_readable_by_the_repository_engine() {
         let temp=tempfile::tempdir().unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         restic::init(&config,"tree-pack-test").unwrap();
         let session=restic::Session::open(&config,"tree-pack-test",None).unwrap();
         let store=config.open().unwrap();

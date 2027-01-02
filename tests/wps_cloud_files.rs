@@ -604,7 +604,7 @@ fn config(mock: &MockWps, cloud_files: bool) -> Config {
     options.insert("drive_base".into(), mock.url());
     options.insert("account_base".into(), mock.url());
     options.insert("plus_base".into(), mock.url());
-    Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options, credentials: BTreeMap::new() }
+    Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() }
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,7 +1477,7 @@ fn live_wps_signed_range_read_matches_overlapping_ranges() {
     let mut options = BTreeMap::new();
     options.insert("cookie".into(), cookie);
     options.insert("scope".into(), "drive".into());
-    let config = Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
+    let config = Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
     let client = WpsClient::from_config(&config, None).unwrap();
     let spaces = client.list_spaces().expect("list live WPS spaces");
     let mut target = None;

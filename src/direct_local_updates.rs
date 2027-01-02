@@ -261,7 +261,7 @@ mod tests {
             fs::write(root.join("a"), b"base")?;
             let cfg = Config {
                 processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-                restic_native_compression:None,restic_repository_format:None,
+                restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
                 backend: "local".into(),
                 options: std::collections::BTreeMap::from([(
                     "root".into(),

@@ -44,7 +44,7 @@ fn s3_test_config(endpoint: &str, bucket: &str, root: &str, extra_opts: &[(&str,
     ]);
     Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "s3".into(),
         options,
         credentials,
@@ -1297,7 +1297,7 @@ fn w29_s3_public_wire_plan_offline_diagnostic() -> Result<()> {
     const MIB:u64=1024*1024;
     let mut cfg=Config{
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend:"s3".into(),
         options:BTreeMap::from([
             ("endpoint".into(),"http://127.0.0.1:1".into()),

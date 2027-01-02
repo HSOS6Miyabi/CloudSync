@@ -990,7 +990,7 @@ mod tests{
         cloud::expose_placeholders().unwrap();
         let mut t=cloud::sync_root_tempdir("restic-cf-").unwrap();
         let source=t.path().join("source");let root=t.path().join("workspace");fs::create_dir(&source).unwrap();fs::create_dir(&root).unwrap();
-        let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="test-repository-password";
         restic::init(&cfg,password).unwrap();
         fs::create_dir(source.join("settled")).unwrap();

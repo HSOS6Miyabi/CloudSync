@@ -183,7 +183,7 @@ mod tests {
         fs::create_dir_all(root.join("dir")).unwrap();fs::create_dir(root.join("quiet")).unwrap();
         fs::write(root.join("dir/edited"),b"old").unwrap();fs::write(root.join("dir/deleted"),b"delete").unwrap();
         fs::write(root.join("quiet/kept"),b"remote unchanged").unwrap();fs::write(root.join("dir/excluded"),b"protected").unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="incremental-test";init(&config,password).unwrap();
         let first=backup(&root,&state,&config,password,"incremental").unwrap().unwrap();
         let session=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
@@ -222,7 +222,7 @@ mod tests {
         fs::create_dir(&root)?;
         fs::write(root.join("a-held"),b"old a")?;
         fs::write(root.join("z-healthy"),b"old z")?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().context("fixture repo")?.into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().context("fixture repo")?.into())]),credentials:Default::default()};
         let password="owned-source-deferral-fixture";init(&config,password)?;
         let first=backup(&root,&state,&config,password,"held-delta")?.context("initial snapshot absent")?;
         let session=Arc::new(Mutex::new(Session::open(&config,password,None)?));
@@ -248,7 +248,7 @@ mod tests {
     fn incremental_archive_preserves_version_one_repository_format(){
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");let state=temp.path().join("state");
         fs::create_dir(&root).unwrap();fs::write(root.join("a"),b"before").unwrap();
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="version-one-test";
         let initialized=std::process::Command::new("restic").args(["-r",config.options["root"].as_str(),"init","--repository-version","1"]).env("RESTIC_PASSWORD",password).output().unwrap();
         assert!(initialized.status.success(),"{}",String::from_utf8_lossy(&initialized.stderr));

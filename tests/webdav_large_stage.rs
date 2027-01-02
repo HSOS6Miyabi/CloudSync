@@ -115,7 +115,7 @@ fn large_webdav_stage_single_put_and_fault_retains_old_target() {
     let addr = rx.recv().unwrap();
     let config = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("http://{addr}/dav")),

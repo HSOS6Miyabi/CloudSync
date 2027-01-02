@@ -23,6 +23,8 @@ pub struct Config{
     pub restic_native_compression:Option<i32>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub restic_repository_format:Option<ResticRepositoryFormat>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub cloudsync_checksum_compatibility_seed:Option<crate::large_file_chunk::ExternalHashCompatibility>,
     pub options:BTreeMap<String,String>,
     pub credentials:BTreeMap<String,String>,
 }
@@ -35,6 +37,8 @@ struct ConfigWire{
     restic_native_compression:Option<i32>,
     #[serde(default,deserialize_with="deserialize_repository_format")]
     restic_repository_format:Option<ResticRepositoryFormat>,
+    #[serde(default,deserialize_with="deserialize_checksum_seed")]
+    cloudsync_checksum_compatibility_seed:Option<crate::large_file_chunk::ExternalHashCompatibility>,
     #[serde(default)] options:BTreeMap<String,String>,
     #[serde(default)] credentials:BTreeMap<String,String>,
 }
@@ -42,10 +46,13 @@ impl<'de> Deserialize<'de> for Config{
     fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
         let wire=ConfigWire::deserialize(d)?;
         let cfg=Self{backend:wire.backend,processor_family:wire.processor_family,
-            restic_native_compression:wire.restic_native_compression,restic_repository_format:wire.restic_repository_format,options:wire.options,credentials:wire.credentials};
+            restic_native_compression:wire.restic_native_compression,restic_repository_format:wire.restic_repository_format,cloudsync_checksum_compatibility_seed:wire.cloudsync_checksum_compatibility_seed,options:wire.options,credentials:wire.credentials};
         cfg.validate_processor_family().map_err(serde::de::Error::custom)?;
         Ok(cfg)
     }
+}
+fn deserialize_checksum_seed<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<crate::large_file_chunk::ExternalHashCompatibility>,D::Error>{
+    crate::large_file_chunk::ExternalHashCompatibility::deserialize(d).map(Some)
 }
 fn deserialize_repository_format<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<ResticRepositoryFormat>,D::Error>{
     ResticRepositoryFormat::deserialize(d).map(Some)
@@ -98,6 +105,7 @@ impl Config{
         use crate::processor_family::ProcessorFamily;
         ensure!(self.backend!="restic","Restic is a processor family, not a storage driver");
         if self.processor_family==ProcessorFamily::Restic{
+            ensure!(self.cloudsync_checksum_compatibility_seed.is_none(),"Restic family cannot contain CloudSync checksum creation seed");
             ensure!(self.restic_repository_format.is_some(),"explicit Restic repository format required; existing evidence retained");
             if let Some(level)=self.restic_native_compression{
                 ensure!(zstd::compression_level_range().contains(&level),"unsupported native Restic compression level");
@@ -115,6 +123,7 @@ impl Config{
         ensure!(self.processor_family==expected,"processor family differs from immutable workspace owner");
         Ok(())
     }
+    /// Fresh registration input only; never a runtime checksum authority.
     pub fn require_restic_repository_format(&self)->Result<ResticRepositoryFormat>{
         self.require_processor_family(crate::processor_family::ProcessorFamily::Restic)?;
         self.restic_repository_format.context("explicit Restic repository format required")
@@ -168,6 +177,7 @@ impl Config{
                 if family==crate::processor_family::ProcessorFamily::Restic
                     ||original.contains_key("restic_native_compression")
                     ||original.contains_key("restic_repository_format")
+                    ||original.contains_key("cloudsync_checksum_compatibility_seed")
                     ||original.get("backend").and_then(serde_json::Value::as_str)==Some("restic"){return Err(orig_err)}
                 if let Some(dir)=state_dir{
                     let _=crate::db_recovery::quarantine_file(dir,p,false);
@@ -200,7 +210,7 @@ impl Config{
                             Some(_)=>false,
                         };
                         if creds_ok{
-                            let mut cfg=Config{backend:backend.to_owned(),processor_family:family,restic_native_compression:None,restic_repository_format:None,options,credentials};
+                            let mut cfg=Config{backend:backend.to_owned(),processor_family:family,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,options,credentials};
                             let within_limit=serde_json::to_vec(&cfg).is_ok_and(|b|b.len()<=1024*1024);
                             if within_limit&&cfg.validate_processor_family().is_ok(){
                                 let _=crate::sync_autorepair::auto_repair_storage_config(p,state_dir,&mut cfg);
@@ -230,6 +240,7 @@ impl Config{
         // Repository creation policy does not change the transport identity.
         identity.restic_native_compression=None;
         identity.restic_repository_format=None;
+        identity.cloudsync_checksum_compatibility_seed=None;
         identity.options.retain(|k,_|!k.starts_with("transform_"));
         identity.credentials.retain(|k,_|!k.starts_with("transform_"));
         for key in ["multipart_part_mib","multipart_concurrency"]{

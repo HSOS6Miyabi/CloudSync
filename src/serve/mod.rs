@@ -205,7 +205,7 @@ pub fn run(a: Args) -> Result<()> {
         source_kind = "root".into();
         Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options: [(
                 "root".into(),

@@ -783,7 +783,7 @@ fn saved_seed_only_scope_refuses_unknown_or_wrong_identity_without_mutation(){
 fn saved_seed_only_admission_requires_single_raw_nonroot_ordinary_target(){
     let config=|scope:&str,folders:&str,local:&str,remote:&str,cloud:&str|Config{
         processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend:"wps".into(),credentials:BTreeMap::new(),
         options:BTreeMap::from([("scope".into(),scope.into()),("folders".into(),folders.into()),
             ("delete_local".into(),local.into()),("delete_remote".into(),remote.into()),("cloud_files".into(),cloud.into())]),
@@ -2001,7 +2001,7 @@ pub fn inspect_fresh_wps_path_policy(storage:&Path,state:&Path,inspect:bool)->Re
 #[cfg(test)]
 #[test]
 fn fresh_wps_codec_opt_in_is_distinct_and_old_route_holds()->Result<()>{
-    let mut config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options:BTreeMap::new(),credentials:BTreeMap::new()};
+    let mut config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::new(),credentials:BTreeMap::new()};
     assert!(FreshCodecRequest::from_config(&config).is_err());
     #[cfg(windows)]
     assert!(inspect_fresh_wps_path_policy(Path::new("not-opened"),Path::new("not-created"),false).is_err());
@@ -3134,7 +3134,7 @@ impl WpsSync {
         let root=temp.path().join("workspace");
         fs::create_dir_all(&root)?;
         let state=root.join(model::WORK).join(model::INTERNAL_INDEX);
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options:BTreeMap::from([
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"drive".into()),("cloud_files".into(),"true".into())]),credentials:BTreeMap::new()};
         let client=WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?;
         Self::open_staged_inner_with_storage(&root,&state,&config,None,false,crate::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,&root,&state,&config)?))
@@ -3145,7 +3145,7 @@ impl WpsSync {
     pub fn open_owned_selected_folder_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,group:i64,folder:i64)->Result<Self>{
         ensure!(group>0&&folder>0,"invalid selected folder fixture");
         let (root,state)=Self::owned_sync_paths(temp,true)?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options:BTreeMap::from([
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),format!("{group}:{folder}")),
             ("cloud_files".into(),"true".into()),("delete_remote".into(),"false".into()),
             ("delete_local".into(),"false".into())]),credentials:BTreeMap::new()};
@@ -3169,7 +3169,7 @@ impl WpsSync {
     fn open_owned_drive_inner(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,cloud:bool,policy:&str,visual:bool)->Result<Self>{
         ensure!(matches!(policy,"copy"|"local"|"remote"|"latest"),"unknown fixture conflict policy");
         let (root,state)=Self::owned_sync_paths(temp,cloud)?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options:BTreeMap::from([
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"drive".into()),("cloud_files".into(),cloud.to_string()),("conflict_policy".into(),policy.into()),
             ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
         let client=if visual{WpsClient::from_owned_visual_transfer_fixture(listener)?}
@@ -3181,7 +3181,7 @@ impl WpsSync {
     #[doc(hidden)]
     pub fn open_owned_sync_fixture(temp:&tempfile::TempDir,family:&OwnedWpsFixtureFamily,listener:&std::net::TcpListener,mode:OwnedSyncFixture<'_>)->Result<Self>{
         let (root,state)=Self::owned_sync_paths(temp,false)?;
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options:BTreeMap::from([
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),"100:200".into()),
             ("delete_remote".into(),"true".into()),("delete_local".into(),"true".into())]),credentials:BTreeMap::new()};
         let reporting=matches!(mode,OwnedSyncFixture::Reported|OwnedSyncFixture::ReportedSecond);
@@ -3241,7 +3241,7 @@ impl WpsSync {
             value.get("groupid").and_then(number)==Some(100)&&value.get("parentid").and_then(number)==Some(200)&&
             value.get("fname").and_then(serde_json::Value::as_str)==Some(name)&&value.get("ftype").and_then(serde_json::Value::as_str)==Some("folder")&&
             value.get("deleted").and_then(serde_json::Value::as_bool)==Some(false),"WPS fixture dedicated folder readback mismatch");
-        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options:BTreeMap::from([
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::from([
             ("scope".into(),"folders".into()),("folders".into(),format!("100:{folder}")),
             ("delete_remote".into(),"false".into()),("delete_local".into(),"false".into()),("cloud_files".into(),"false".into())]),credentials:BTreeMap::new()};
         Self::open_staged_inner_with_storage(&root,&state,&config,None,false,crate::pause_hydration::Policy::Allow,None,Some(client),false,Some(family.admission(temp,&root,&state,&config)?))
@@ -10392,7 +10392,7 @@ mod tests {
                 ("transform_compress".into(), "gzip".into()),
             ]);
             if let Some(rule) = rule { options.insert("transform_rules".into(), rule.into()); }
-            Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend:"wps".into(), options, credentials:BTreeMap::new() }
+            Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend:"wps".into(), options, credentials:BTreeMap::new() }
         };
         let legacy = serde_json::to_value(Options::from_config(&make(None)).unwrap()).unwrap();
         for empty in ["", "   ", "[]"] {
@@ -10564,14 +10564,14 @@ mod tests {
         let mut options = BTreeMap::new();
         options.insert("scope".into(), "folders".into());
         options.insert("folders".into(), "".into());
-        let config = Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options: options.clone(), credentials: BTreeMap::new() };
+        let config = Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options: options.clone(), credentials: BTreeMap::new() };
         assert!(Options::from_config(&config).is_err());
         options.insert("folders".into(), "2438391622:401509158112".into());
-        let parsed = Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options: options.clone(), credentials: BTreeMap::new() }).unwrap();
+        let parsed = Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options: options.clone(), credentials: BTreeMap::new() }).unwrap();
         assert_eq!(parsed.check_seconds, 60);
         assert!(parsed.delete_remote && parsed.delete_local);
         options.insert("check_seconds".into(), "2".into());
-        assert!(Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options, credentials: BTreeMap::new() }).is_err());
+        assert!(Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() }).is_err());
     }
 
     #[test]
@@ -10581,7 +10581,7 @@ mod tests {
             for (key,value) in [("delete_remote",remote),("delete_local",local),("cloud_files",cloud)] {
                 if let Some(value)=value{options.insert(key.to_owned(),value.to_owned());}
             }
-            Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend:"wps".into(),options,credentials:BTreeMap::new() }
+            Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend:"wps".into(),options,credentials:BTreeMap::new() }
         };
         for (remote,local,cloud,expected) in [
             (None,None,None,(true,true,false)),
@@ -10619,7 +10619,7 @@ mod tests {
                         options.insert("delete_remote".into(), value.into());
                         options.insert("delete_local".into(), value.into());
                     }
-                    let config = Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
+                    let config = Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
                     let err = Options::from_config(&config).err().expect("incomplete, ambiguous or unqualified mode must be rejected");
                     assert!(err.to_string().contains("WPS deletion policy is unsupported by this version"));
                 }
@@ -10629,10 +10629,10 @@ mod tests {
             let mut options = BTreeMap::new();
             options.insert("delete_remote".into(), remote.into());
             options.insert("delete_local".into(), local.into());
-            let parsed = Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options, credentials: BTreeMap::new() }).unwrap();
+            let parsed = Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() }).unwrap();
             assert_eq!((parsed.delete_remote, parsed.delete_local), (expected_remote, expected_local));
         }
-        let parsed = Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options: BTreeMap::new(), credentials: BTreeMap::new() }).unwrap();
+        let parsed = Options::from_config(&Config { processor_family:crate::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options: BTreeMap::new(), credentials: BTreeMap::new() }).unwrap();
         assert!(parsed.delete_remote && parsed.delete_local);
     }
 
@@ -10964,14 +10964,14 @@ mod wps_recycle_capability_v1_tests{
         assert_eq!(actual,serde_json::json!({"schema":1,"provider":"wps","explicit_off":true,
             "local_recycle_exact":false,"remote_recycle_exact":false,"recycle_restore_exact":false,
             "remote_permanent_exact":false,"restore_status":"unsupported"}));
-        let old=Options::from_config(&Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options:BTreeMap::new(),credentials:BTreeMap::new()}).unwrap();
+        let old=Options::from_config(&Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options:BTreeMap::new(),credentials:BTreeMap::new()}).unwrap();
         assert!(old.delete_local&&old.delete_remote);
         let serialized=serde_json::to_value(old).unwrap();
         assert!(serialized.get("recycle_restore_exact").is_none());
     }
     #[test]
     fn exact_off_changes_only_its_direction_and_padded_off_is_rejected(){
-        let make=|options:BTreeMap<String,String>|Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options,credentials:BTreeMap::new()};
+        let make=|options:BTreeMap<String,String>|Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options,credentials:BTreeMap::new()};
         let mut local_off=BTreeMap::new();
         local_off.insert("delete_local_mode".into(),"off".into());
         local_off.insert("delete_remote".into(),"false".into());
@@ -10998,7 +10998,7 @@ mod explicit_wps_deletion_modes_regression{
     use super::*;
     #[test]
     fn explicit_off_preserves_legacy_shape_and_active_modes_remain_unqualified(){
-        let make=|options:BTreeMap<String,String>|Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"wps".into(),options,credentials:BTreeMap::new()};
+        let make=|options:BTreeMap<String,String>|Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"wps".into(),options,credentials:BTreeMap::new()};
         let old=Options::from_config(&make(BTreeMap::new())).unwrap();
         assert!(old.delete_remote&&old.delete_local);
         let old_json=serde_json::to_value(&old).unwrap();

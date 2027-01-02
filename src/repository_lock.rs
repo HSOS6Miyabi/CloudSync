@@ -76,7 +76,7 @@ mod tests {
         let listener=runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
         let endpoint=format!("http://{}",listener.local_addr()?);
         runtime.spawn(async move{axum::serve(listener,router).await.unwrap()});
-        Ok((runtime,Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),backend:"webdav".into(),options:[("endpoint".into(),endpoint)].into(),credentials:Default::default()}))
+        Ok((runtime,Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(crate::storage_config::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:[("endpoint".into(),endpoint)].into(),credentials:Default::default()}))
     }
 
     #[test]

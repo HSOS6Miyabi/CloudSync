@@ -1705,7 +1705,7 @@ fn storage_quota_handles_unlimited_workspace_and_shared_drives_honestly() -> Res
     std::env::set_var(env_key, "dummy-token-value");
     let cfg = Config {
         processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "google-drive".into(),
         options: [
             ("root_id".into(), "folder123".into()),

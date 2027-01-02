@@ -3211,7 +3211,7 @@ mod tests {
         options.insert("root".into(), peer.to_string_lossy().into_owned());
         Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "local".into(),
             options,
             credentials: BTreeMap::new(),
@@ -3345,7 +3345,7 @@ mod tests {
             !required("CLOUDSYNC_DEFENSIVE_PREVIEW_S3_SECRET")?.is_empty(),"synthetic credentials required");
         let cfg=Config{
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend:"s3".into(),
             options:BTreeMap::from([
                 ("endpoint".into(),endpoint),("bucket".into(),format!("dot-preview-{nonce}")),
@@ -4103,7 +4103,7 @@ mod tests {
         for legacy in ["ftp", "ftps"] {
             let cfg = Config {
                 processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-                restic_native_compression:None,restic_repository_format:None,
+                restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
                 backend: legacy.into(),
                 options: BTreeMap::from([("endpoint".into(), "127.0.0.1:21".into())]),
                 credentials: BTreeMap::new(),

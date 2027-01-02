@@ -48,7 +48,7 @@ fn internal_index_remains_local_across_scans_and_real_direct_file_operations(){
     }
     let config=Config{
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend:"local".into(),
         options:BTreeMap::from([("root".into(),remote.to_string_lossy().into_owned())]),
         credentials:BTreeMap::new(),
@@ -209,7 +209,7 @@ fn restic_backup_excludes_internal_index_from_local_repository(){
     let root=t.path().join("root");
     fs::create_dir(&root).unwrap();
     let state=root.join(WORK).join(INTERNAL_INDEX);
-    let config=Config{processor_family:cloudsync::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync::remote_store::ResticRepositoryFormat::ResticSha256),backend:"local".into(),
+    let config=Config{processor_family:cloudsync::processor_family::ProcessorFamily::Restic,restic_native_compression:None,restic_repository_format:Some(cloudsync::remote_store::ResticRepositoryFormat::ResticSha256),cloudsync_checksum_compatibility_seed:None,backend:"local".into(),
         options:BTreeMap::from([("root".into(),t.path().join("repository").to_string_lossy().into_owned())]),
         credentials:BTreeMap::new()};
     let password="internal-index-test-only-password";

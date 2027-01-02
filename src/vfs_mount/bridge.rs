@@ -1182,7 +1182,7 @@ mod tests {
         crate::managed_local_security::create_private(&root)?;
         crate::managed_local_security::create_private(&root.join("files"))?;
         let state=base.join("owned-state");let config_path=base.join("config.json");
-        let config=Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,
+        let config=Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into()),("transform_encrypt".into(),"true".into()),("transform_crypt_password".into(),"owned-loopback-fixture-password".into())]),credentials:Default::default()};
         std::fs::write(&config_path,serde_json::to_vec(&config)?)?;
         let bridge=start_owned_local(&config_path,"",false,&state,true)?;

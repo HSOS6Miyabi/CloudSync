@@ -62,7 +62,7 @@ fn capture(path:&Path,delete:bool)->Result<(File,FileSeal,zeroize::Zeroizing<Vec
     Ok((f,seal,bytes))
 }
 fn same(a:&Config,b:&Config)->bool{
-    a.backend==b.backend&&a.processor_family==b.processor_family&&a.restic_native_compression==b.restic_native_compression&&a.restic_repository_format==b.restic_repository_format
+    a.backend==b.backend&&a.processor_family==b.processor_family&&a.restic_native_compression==b.restic_native_compression&&a.restic_repository_format==b.restic_repository_format&&a.cloudsync_checksum_compatibility_seed==b.cloudsync_checksum_compatibility_seed
         &&a.options==b.options&&a.credentials==b.credentials
 }
 fn parse(raw:&[u8])->Result<Config>{Ok(serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))?)}
@@ -153,7 +153,7 @@ pub(crate) fn publish_owned(path:&Path,w:&model::Workspace,verified:&VerifiedPro
     before:&Config,after:&Config,authenticated_scope:&str)->Result<()>{
     verified.verify_workspace(w,before)?;verified.require_config(after)?;
     ensure!(before.processor_family==after.processor_family&&before.backend==after.backend
-        &&before.credentials==after.credentials&&before.restic_native_compression==after.restic_native_compression&&before.restic_repository_format==after.restic_repository_format,
+        &&before.credentials==after.credentials&&before.restic_native_compression==after.restic_native_compression&&before.restic_repository_format==after.restic_repository_format&&before.cloudsync_checksum_compatibility_seed==after.cloudsync_checksum_compatibility_seed,
         "external repair cannot change immutable processor or credentials");
     ensure!(authenticated_scope.len()==64&&authenticated_scope.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x)),
         "actual authenticated configuration scope unavailable");

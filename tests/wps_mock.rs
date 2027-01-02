@@ -2375,7 +2375,7 @@ impl Harness {
         options.insert("delete_remote".into(), "true".into());
         options.insert("delete_local".into(), "true".into());
         options.insert("cookie".into(), INITIAL_COOKIE.into());
-        let config = Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
+        let config = Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
         let family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).expect("explicit isolated WPS fixture registry");
         Self { family, server, temp, root, state, config }
     }

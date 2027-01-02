@@ -2914,7 +2914,7 @@ mod multipart_tests{
     }
     #[test]
     fn tuning_preserves_storage_identity(){
-        let mut config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"s3".into(),options:BTreeMap::from([("bucket".into(),"test".into())]),credentials:BTreeMap::new()};
+        let mut config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:BTreeMap::from([("bucket".into(),"test".into())]),credentials:BTreeMap::new()};
         let identity=config.fingerprint().unwrap();
         config.options.insert("multipart_part_mib".into(),"32".into());
         config.options.insert("multipart_concurrency".into(),"4".into());
@@ -3623,7 +3623,7 @@ impl Store{
 #[test]
 fn direct_capability_table(){
     use crate::transfer::Method::{self,*};
-    let config=|backend:&str,options:&[(&str,&str)]|Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:backend.into(),
+    let config=|backend:&str,options:&[(&str,&str)]|Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:backend.into(),
         options:options.iter().map(|(k,v)|((*k).into(),(*v).into())).collect(),credentials:BTreeMap::new()};
     let s3=|concurrency|config("s3",&[("endpoint","http://127.0.0.1:1"),("bucket","b"),("region","us-east-1"),
         ("access_key_id","a"),("secret_access_key","s"),("disable_config_load","true"),("disable_ec2_metadata","true"),
@@ -3998,7 +3998,7 @@ mod direct_inventory_observation_tests {
             }else{(axum::http::StatusCode::NOT_FOUND,"")}
         });
         rt.spawn(async move{axum::serve(listener,router).await.unwrap()});
-        let store=super::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint)]),
+        let store=super::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint)]),
             credentials:Default::default()}.open()?;
         assert!(store.direct_list_children("files")?.is_empty());
         assert_eq!(store.direct_list_existing_children("files")?,None);
@@ -4605,7 +4605,7 @@ mod od_gd_destination_tests {
     fn google_drive_destination_fingerprint_requires_explicit_folder_and_refuses_direct() {
         let mut cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "google-drive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([("access_token".into(), "GD_OLD".into())]),
@@ -4637,7 +4637,7 @@ mod od_gd_destination_tests {
     fn onedrive_destination_fingerprint_requires_drive_id_and_refuses_direct() {
         let mut cfg = Config {
             processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([("access_token".into(), "OD_OLD".into())]),
@@ -4689,7 +4689,7 @@ fn s3_parent_listing_error_is_not_absence()->Result<()>{
   }});
   let _=axum::serve(listener,app).await;
  });
- let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,backend:"s3".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
+ let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,backend:"s3".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
  let store=cfg.open()?;
  let result=store.stat_dir_or_file("parent/absent");
  assert!(result.is_err(),"unknown parent directory listing became false absence: {result:?}");

@@ -354,7 +354,7 @@ fn csae_decision_and_capability_frames_roundtrip_without_unsafe_options() -> Res
 fn production_library_blocks_loopback_overrides_for_both_drivers() {
     let od = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("drive_id".into(), "d1".into()),
@@ -370,7 +370,7 @@ fn production_library_blocks_loopback_overrides_for_both_drivers() {
 
     let gd = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "google-drive".into(),
         options: BTreeMap::from([
             ("root_id".into(), "folder1".into()),

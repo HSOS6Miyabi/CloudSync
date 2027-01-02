@@ -19,14 +19,7 @@
  #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
  #[serde(rename_all="snake_case")]
  pub enum SplitFormatV2{RcloneSimpleJson,OpenListFolder}
- /// Optional external checksum interoperability, never the authoritative BLAKE3.
- #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
- pub enum ExternalHashCompatibility{
-   #[default] #[serde(rename="off")] Off,
-   #[serde(rename="rclone_md5_open_list_sha256")] RcloneMd5OpenListSha256,
-   #[serde(rename="rclone_sha1_open_list_sha256")] RcloneSha1OpenListSha256,
- }
- impl ExternalHashCompatibility{fn is_off(&self)->bool{*self==Self::Off}}
+ pub use cloudsync_base::large_file_chunk::ExternalHashCompatibility;
 
 
  #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]

@@ -1474,3 +1474,12 @@ mod tests {
         .is_err());
     }
 }
+
+/// Optional external checksum interoperability, never the authoritative BLAKE3.
+ #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
+ pub enum ExternalHashCompatibility{
+   #[default] #[serde(rename="off")] Off,
+   #[serde(rename="rclone_md5_open_list_sha256")] RcloneMd5OpenListSha256,
+   #[serde(rename="rclone_sha1_open_list_sha256")] RcloneSha1OpenListSha256,
+ }
+ impl ExternalHashCompatibility{pub fn is_off(&self)->bool{*self==Self::Off}}

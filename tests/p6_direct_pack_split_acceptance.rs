@@ -70,7 +70,7 @@ fn make_s3_config(
 ) -> Config {
     Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "s3".into(),
         options: BTreeMap::from([
             ("endpoint".into(), endpoint.to_owned()),
@@ -120,7 +120,7 @@ impl LiveWebdavGuard {
         let base_url = rx.recv()?;
         let root_store = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{base_url}/dav")),
@@ -134,7 +134,7 @@ impl LiveWebdavGuard {
 
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{base_url}/dav/{collection}")),
@@ -268,7 +268,7 @@ impl LiveOpenSshGuard {
         );
         let cfg = Config {
             processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,restic_repository_format:None,
+            restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
             backend: "sftp".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("sftp://127.0.0.1:{port}")),
@@ -321,7 +321,7 @@ fn p6_direct_webdav_local_and_ftp_matrix_and_zero_raw_fallback() -> Result<()> {
     fs::create_dir_all(&local_peer)?;
     let local_store = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), local_peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -592,7 +592,7 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
     fs::create_dir_all(&local_peer)?;
     let local_store = Config {
         processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
-        restic_native_compression:None,restic_repository_format:None,
+        restic_native_compression:None,restic_repository_format:None,cloudsync_checksum_compatibility_seed:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), local_peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
