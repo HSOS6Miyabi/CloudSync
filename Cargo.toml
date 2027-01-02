@@ -60,6 +60,8 @@ md-5 = { path = "sdk/vendor/md-5" }
 rustic_core = { path = "crates/vendor/rustic_core" }
 
 [features]
+# Test-only address-hash counters, not distributable binaries.
+owned-restic-hash-fixture = ["rustic_core/cs-hash-audit"]
 webdav-http3 = ["reqwest013/http3"]
 resident-preview-worker = ["cloudsync-base/resident-preview-worker"]
 owned-wps-recycle-fixture = ["cloudsync-base/owned-wps-recycle-fixture"]

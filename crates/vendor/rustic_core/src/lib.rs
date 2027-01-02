@@ -109,6 +109,8 @@ This crate exposes a few features for controlling dependency usage.
 #![allow(clippy::literal_string_with_formatting_args)]
 
 pub use crypto::hasher::{RepositoryHashAlgorithm,RepositoryHasher};
+#[cfg(feature="cs-hash-audit")]
+pub use crypto::hasher::{repository_hash_audit,reset_repository_hash_audit,RepositoryHashAudit};
 
 pub(crate) mod archiver;
 pub(crate) mod backend;
