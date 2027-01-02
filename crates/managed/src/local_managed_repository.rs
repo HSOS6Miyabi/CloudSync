@@ -12,6 +12,30 @@ pub(crate) use cloudsync_engine::explorer_processor_policy_vector::{ProcessorCon
 pub use cloudsync_engine::thumbnail_source::ManagedThumbnailLogout;
 pub(crate) use cloudsync_engine::thumbnail_source::{ManagedPreviewScope,ManagedThumbnailHttpRead,ManagedThumbnailHttpSource,ManagedThumbnailOwnerLifetime,NativePreviewClient};
 use cloudsync_engine::thumbnail_source::{opaque,RevocableManagedThumbnailSource};
+
+/// Origin of a failed current-content transfer, independent of the later
+/// publication/ACL/stage-readback checks. Keep the original error chain.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum CurrentReadFailure { RepositoryContent, DestinationIo, ScopeChanged }
+impl std::fmt::Display for CurrentReadFailure{
+ fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+  f.write_str(match self{Self::RepositoryContent=>"repository current content unavailable",Self::DestinationIo=>"local materialization output failed",Self::ScopeChanged=>"current repository authority or catalog changed; retry after reconciliation"})
+ }
+}
+/// The decoder is allowed to propagate the same io::Error from either its
+/// input or output. Observe the actual output boundary instead of guessing
+/// its origin from a string/error-kind or repeating the source read.
+struct ObservedDestinationWrite<'a>{inner:&'a mut dyn Write,failed:bool}
+impl Write for ObservedDestinationWrite<'_>{
+ fn write(&mut self,buf:&[u8])->std::io::Result<usize>{
+  let result=self.inner.write(buf);
+  match &result{Ok(0)if !buf.is_empty()=>self.failed=true,Err(e)if e.kind()!=std::io::ErrorKind::Interrupted=>self.failed=true,_=>{}}
+  result
+ }
+ fn flush(&mut self)->std::io::Result<()>{
+  let result=self.inner.flush();if result.as_ref().is_err_and(|e|e.kind()!=std::io::ErrorKind::Interrupted){self.failed=true}result
+ }
+}
  #[cfg(windows)]
  #[path="large_file_chunk_local_admission_v2.rs"] mod local_chunk_admission_v2;
  #[cfg(windows)]
@@ -597,7 +621,7 @@ impl<A:Authority> StreamingObjectStore for LocalLogical<'_,'_,A>{
   self.check()?;Ok(file)
  }
  fn decode_record_direct_to(&self,r:&cloudsync_base::logical_object::Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<bool>{
-  ensure!(self.permits(&r.binding,&r.logical_path),"direct wire verification scope revoked");
+  if !self.permits(&r.binding,&r.logical_path){return Err(anyhow::anyhow!("direct wire verification scope revoked").context(CurrentReadFailure::ScopeChanged))}
   let p=self.ref_path(&r.data)?;let original=id(&p)?;
   #[cfg(windows)] let file={
    use std::os::windows::fs::OpenOptionsExt;
@@ -628,7 +652,7 @@ impl<A:Authority> StreamingObjectStore for LocalLogical<'_,'_,A>{
    },
   }
   ensure!(id(&p)?==original,"direct immutable readback replaced");
-  #[cfg(windows)] {cloudsync_base::managed_local_security::locked_path_matches(&file,&p)?;ensure!(cloudsync_base::managed_local_security::full_file_identity_handle(&file)?==full_id,"direct data full identity changed");}self.check()?;
+  #[cfg(windows)] {cloudsync_base::managed_local_security::locked_path_matches(&file,&p)?;ensure!(cloudsync_base::managed_local_security::full_file_identity_handle(&file)?==full_id,"direct data full identity changed");}self.check().context(CurrentReadFailure::ScopeChanged)?;
   TELEMETRY_ORIGINAL_BYTES.fetch_add(bytes,std::sync::atomic::Ordering::SeqCst);Ok(true)
  }
  fn read_generation(&self,n:u64,limit:usize)->Result<Vec<u8>>{self.check()?;ensure!(n>0,"invalid generation");read_bytes(&gen(&self.di[2],n),limit.min(MANIFEST_MAX))}
@@ -913,18 +937,37 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
    /// decoded file is created. Caller checks that stage independently before
    /// publishing it; this method preserves the exact catalog/manifest fences.
    pub(crate) fn read_current_into(&self,id:&str,path:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
-    let g=self.catalog_latest(key)?;let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no current file")?;ensure!(live.path==path,"current path mismatch");
-    let verified=self.read_live_into(live,false,content_key,mk,key,limits,out)?;
-    ensure!(self.catalog_latest(key)?==g&&self.path_granted(id,path),"catalog changed during direct read");Ok(verified)
+    let changed=CurrentReadFailure::ScopeChanged;
+    let g=self.catalog_latest(key).context(changed)?;let c=self.read_catalog(g,key).context(changed)?;let live=c.files.get(id).context("no current file").context(changed)?;
+    if live.path!=path||!self.path_granted(id,path){return Err(anyhow::anyhow!("current path mismatch or grant revoked").context(changed))}
+    let mut observed=ObservedDestinationWrite{inner:out,failed:false};
+    let verified=match self.read_live_into(live,false,content_key,mk,key,limits,&mut observed){
+     Ok(value)=>value,
+     Err(error)=>{
+      // Only metadata/authority requalification here. Never read the logical
+      // object's bytes a second time merely to determine the failure origin.
+      if observed.failed{return Err(error.context(CurrentReadFailure::DestinationIo))}
+      if error.downcast_ref::<CurrentReadFailure>().is_some(){return Err(error)}
+      if cloudsync_base::upload_source::is_deferred(error.as_ref())||self.catalog_guard(key).is_err()||!self.path_granted(id,path){return Err(error.context(changed))}
+      return Err(error.context(CurrentReadFailure::RepositoryContent));
+     }
+    };
+    if self.catalog_latest(key).context(changed)?!=g||!self.path_granted(id,path){return Err(anyhow::anyhow!("catalog changed during direct read").context(changed))}Ok(verified)
+   }
+   /// The caller's planning snapshot may differ from the current verified
+   /// version. Do not label this a damaged file or publish the new bytes.
+   pub(crate) fn read_current_expected_into(&self,id:&str,path:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,expected_len:u64,expected_digest:&str,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
+    let v=self.read_current_into(id,path,content_key,mk,key,limits,out)?;
+    if v.len!=expected_len||blake3::Hash::from_bytes(v.blake3).to_hex().as_str()!=expected_digest{return Err(anyhow::anyhow!("planned catalog content changed").context(CurrentReadFailure::ScopeChanged))}Ok(v)
    }
    fn read_live_into(&self,live:&Live,historical:bool,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
-    ensure!(mk.authenticated(),"direct read requires authenticated manifest codec");
-    self.catalog_guard(key)?;let a=&live.anchor;ensure!(live_valid(&a.logical_id,live),"invalid live anchor");
+    if !mk.authenticated(){return Err(anyhow::anyhow!("direct read requires authenticated manifest codec").context(CurrentReadFailure::ScopeChanged))}
+    self.catalog_guard(key).context(CurrentReadFailure::ScopeChanged)?;let a=&live.anchor;ensure!(live_valid(&a.logical_id,live),"invalid live anchor");
     let object=self.logical_access(&a.logical_id,&a.storage_id,&a.origin_path,&live.path,false,limits.max_stored,historical)?;
     let m=mk.open(&object.read_generation(1,MANIFEST_MAX)?,1)?;ensure!(m.generation==1&&m.record.logical_path==a.origin_path&&m.record.binding==self.marker.binding&&m.record.logical_size==a.logical_size&&m.record.logical_digest==a.logical_digest&&digest_manifest(&m)?==a.manifest_digest,"catalog anchor integrity");
     let verified=cloudsync_formats::streaming_object::decode_record_to_owned_output(&object,&m.record,content_key,limits,out)?;
     ensure!(verified.len==a.logical_size&&blake3::Hash::from_bytes(verified.blake3).to_hex().as_str()==a.logical_digest,"catalog logical integrity");
-    object.check()?;self.catalog_guard(key)?;Ok(verified)
+    object.check().context(CurrentReadFailure::ScopeChanged)?;self.catalog_guard(key).context(CurrentReadFailure::ScopeChanged)?;Ok(verified)
    }
    pub(crate) fn read_history_into(&self,g:u64,id:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
     let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no historical file")?;self.read_live_into(live,true,content_key,mk,key,limits,out)

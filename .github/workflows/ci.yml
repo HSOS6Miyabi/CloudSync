@@ -110,10 +110,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./tests/prune-old-builds-receipt-policy.ps1
-      - name: Check how the core test count is taken
+      - name: Check fixture selection and core test counts
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: ./tests/core-test-count-test.ps1
+        run: |
+          ./tests/core-test-count-test.ps1
+          ./tests/gated-fixtures-test.ps1
       - name: Check how the Explorer tests select and observe files
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -1184,6 +1186,8 @@ jobs:
           Copy-Item windows/build/Release/* windows/build/wps-desktop -Exclude CloudSyncDesktop.exe -Recurse
           $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/wps-desktop/CloudSyncDesktop.exe).Path
           $env:CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE = $env:CLOUDSYNC_DESKTOP_TEST_EXE
+          # Explorer accepts no sync folder below AppData, where TEMP is.
+          ./tests/hosted-core-temp.ps1
           ./tests/gated-fixtures.ps1 -Suite desktop-wps
       - name: Upload rendered Windows screenshots
         if: ${{ !cancelled() && steps.screenshots.outcome != 'skipped' }}

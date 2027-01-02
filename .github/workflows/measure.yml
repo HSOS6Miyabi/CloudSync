@@ -90,6 +90,7 @@ jobs:
           Copy-Item target/debug/cloudsync.exe, windows/build/developer-wps/Release/CloudSyncDesktop.exe windows/build/wps-desktop
           $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/wps-desktop/CloudSyncDesktop.exe).Path
           $env:CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE = $env:CLOUDSYNC_DESKTOP_TEST_EXE
+          ./tests/hosted-core-temp.ps1
           cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock -- --ignored --nocapture --test-threads=1 desktop_
           exit $LASTEXITCODE
       - name: Barrier tests of cloudsync-wps

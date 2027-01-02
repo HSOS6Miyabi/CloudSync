@@ -232,8 +232,18 @@ function Invoke-FilteredTests([hashtable]$Entry) {
 
 # --skip takes any part of a name, so a name must not cover a second test.
 function Invoke-OtherTests([hashtable]$Entry) {
+    # Validate against the full table before using only this platform's entries.
+    # A valid Windows-only exclusion is empty on Linux, but a typo must still fail.
+    foreach ($suiteName in $Entry.Except) {
+        $excluded = @($table | Where-Object { $_.Name -ceq $suiteName })
+        if (!$excluded) { return "unknown excluded fixture suite $suiteName" }
+        foreach ($suiteEntry in $excluded) {
+            if (!$suiteEntry.Tests -or @($suiteEntry.Tests | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count) {
+                return "the suite $suiteName lists no exact tests"
+            }
+        }
+    }
     $names = @($active | Where-Object { $_.Name -cin $Entry.Except } | ForEach-Object { $_.Tests })
-    if (!$names) { return "the suite $($Entry.Except) lists no test" }
     $output = @(Invoke-CargoTest ($options + $Entry.Select + '--' + '--list') 2>&1 | ForEach-Object { $_.ToString() })
     if ($LASTEXITCODE -ne 0) { $output | Out-Host; return 'the tests cannot be listed' }
     $all = @($output | ForEach-Object { if ($_ -cmatch '^(\S+): test$') { $Matches[1] } })

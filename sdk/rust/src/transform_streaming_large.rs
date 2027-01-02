@@ -332,7 +332,11 @@ fn encode_large_inner<R: Read + Seek>(
             if let Some(old_stage) = stage.take() {
                 let prior = old_stage.path().to_owned();
                 old_stage.close().context("discard compressed attempt before raw fallback")?;
-                ensure!(std::fs::symlink_metadata(&prior).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+                #[cfg(test)]
+                let cleanup = qualified_single_stage_tests::fixture_post_close_metadata(&prior);
+                #[cfg(not(test))]
+                let cleanup = std::fs::symlink_metadata(&prior);
+                ensure!(cleanup.is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
                     "compressed attempt cleanup not confirmed; raw fallback held");
             }
             source.seek(SeekFrom::Start(0))?;
@@ -950,6 +954,99 @@ mod qualified_single_stage_tests{
         drop(pair);assert_eq!(fs::read_dir(&stage)?.count(),0);
         eprintln!("sequential actual fallback logical={n} census_samples={samples} peak_payload_files=1 final=BLAKE3-verified");Ok(())
     }
+    // Exact one-shot test hook: after the real close, but before the real
+    // cleanup confirmation. The normal SDK has no hook or extra IO branch.
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    enum CleanupFault{PostCloseExisting,PostCloseOtherError}
+    struct CleanupFixture{dir:std::path::PathBuf,mode:CleanupFault,observed:std::rc::Rc<std::cell::RefCell<Option<std::path::PathBuf>>>}
+    thread_local!{static CLEANUP_FIXTURE:std::cell::RefCell<Option<CleanupFixture>>=const{std::cell::RefCell::new(None)};}
+    const FOREIGN_FIXTURE:&[u8]=b"owned test-only foreign replacement retained";
+    pub(super) fn fixture_post_close_metadata(prior:&Path)->io::Result<fs::Metadata>{
+        if let Some(f)=CLEANUP_FIXTURE.with(|s|s.borrow_mut().take()){
+            if prior.parent()!=Some(f.dir.as_path())||prior.file_name().is_none(){return Err(io::Error::other("cleanup fixture escaped exact stage directory"))}
+            if !fs::symlink_metadata(prior).is_err_and(|e|e.kind()==io::ErrorKind::NotFound){return Err(io::Error::other("fixture did not reach real removed compressed attempt"))}
+            *f.observed.borrow_mut()=Some(prior.to_owned());
+            match f.mode{
+                CleanupFault::PostCloseExisting=>{
+                    // Real filesystem replacement in this owned TempDir only.
+                    // It must not be overwritten or removed by fallback.
+                    let mut foreign=File::options().write(true).create_new(true).open(prior)?;
+                    foreign.write_all(FOREIGN_FIXTURE)?;foreign.sync_all()?;drop(foreign);
+                },
+                CleanupFault::PostCloseOtherError=>{
+                    // Explicitly synthetic metadata error, at the actual
+                    // post-close decision; no ACL mutations or external paths.
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied,"synthetic post-close metadata failure"));
+                }
+            }
+        }
+        fs::symlink_metadata(prior)
+    }
+    struct CleanupProbe<'a>{
+        source:File,dir:&'a Path,block_close:bool,held:&'a mut Option<File>,
+        seen:&'a mut BTreeSet<std::path::PathBuf>,rewinds:&'a mut usize,bytes:&'a mut u64,
+    }
+    impl Read for CleanupProbe<'_>{
+        fn read(&mut self,buf:&mut[u8])->io::Result<usize>{
+            let leaves=fs::read_dir(self.dir)?.map(|e|e.map(|x|x.path())).collect::<io::Result<Vec<_>>>()?;
+            if leaves.len()!=1{return Err(io::Error::other("cleanup probe saw multiple or missing payload names"))}
+            if self.seen.insert(leaves[0].clone())&&self.block_close&&self.held.is_none(){
+                #[cfg(windows)]{
+                    use std::os::windows::fs::OpenOptionsExt;
+                    // Real Windows sharing denial of Delete while preserving
+                    // ordinary read/write access to the owned temporary file.
+                    *self.held=Some(File::options().read(true).share_mode(0x1|0x2).open(&leaves[0])?);
+                }
+                #[cfg(not(windows))]return Err(io::Error::other("cleanup close sharing fixture is Windows-only"));
+            }
+            let n=self.source.read(buf)?;*self.bytes+=n as u64;Ok(n)
+        }
+    }
+    impl Seek for CleanupProbe<'_>{
+        fn seek(&mut self,p:SeekFrom)->io::Result<u64>{if matches!(p,SeekFrom::Start(0)){*self.rewinds+=1;}self.source.seek(p)}
+    }
+    fn actual_cleanup_negative(block_close:bool,mode:Option<CleanupFault>)->Result<()>{
+        let base=tempfile::tempdir()?;let source=base.path().join("source.bin");let stage=base.path().join("stage");fs::create_dir(&stage)?;
+        let n=8*1024*1024;let mut data=vec![0u8;n];let mut random=blake3::Hasher::new();random.update(b"owned incompressible fallback cleanup failure fixture");random.finalize_xof().fill(&mut data);
+        let expected=ExpectedLogical{len:n as u64,blake3:*blake3::hash(&data).as_bytes()};
+        let mut file=File::options().write(true).create_new(true).open(&source)?;file.write_all(&data)?;file.sync_all()?;drop(file);drop(data);
+        let observed=std::rc::Rc::new(std::cell::RefCell::new(None));
+        if let Some(mode)=mode{CLEANUP_FIXTURE.with(|slot|{assert!(slot.borrow().is_none());slot.replace(Some(CleanupFixture{dir:stage.clone(),mode,observed:observed.clone()}));});}
+        let limits=DecodeStageLimits{max_plain:n as u64,max_stored:(n+32*1024*1024)as u64,max_metadata:8*1024*1024};
+        let mut seen=BTreeSet::new();let mut rewinds=0;let mut bytes=0;let mut held=None;
+        let probe=CleanupProbe{source:File::open(&source)?,dir:&stage,block_close,held:&mut held,seen:&mut seen,rewinds:&mut rewinds,bytes:&mut bytes};
+        let result=encode_rclone_pair_large_to_private_stage("owned.bin",probe,expected,CompressModeV2::Zstd,6,limits,&stage);
+        let remaining=CLEANUP_FIXTURE.with(|slot|slot.borrow_mut().take());assert!(remaining.is_none(),"fixture failed to reach actual post-close decision");
+        let error=result.err().context("cleanup failure unexpectedly authorized a raw stage")?;let reason=format!("{error:#}");
+        assert_eq!(rewinds,1,"one initial seek only; no raw fallback rewind");assert_eq!(bytes,n as u64,"one complete compression input pass only");assert_eq!(seen.len(),1,"never open or read with a second payload stage");
+        let prior=seen.iter().next().context("actual compressed attempt path")?;
+        if block_close{
+            assert!(reason.contains("discard compressed attempt before raw fallback"),"must reach actual OS close error: {reason}");
+            assert!(held.is_some()&&prior.is_file(),"held compressed attempt must not be silently unlinked");assert_eq!(fs::read_dir(&stage)?.count(),1);
+            let meta=fs::metadata(prior)?;assert!(meta.len()>0,"actual owned compressed residual");
+        }else{
+            assert!(reason.contains("compressed attempt cleanup not confirmed; raw fallback held"),"must reach metadata decision: {reason}");
+            assert_eq!(observed.borrow().as_ref(),Some(prior),"exact closed attempt path, not a substitute");
+            match mode.context("post-close mode")?{
+                CleanupFault::PostCloseExisting=>{assert_eq!(fs::read_dir(&stage)?.count(),1);assert_eq!(fs::read(prior)?,FOREIGN_FIXTURE)},
+                CleanupFault::PostCloseOtherError=>{assert_eq!(fs::read_dir(&stage)?.count(),0);assert!(fs::symlink_metadata(prior).is_err_and(|e|e.kind()==io::ErrorKind::NotFound));},
+            }
+        }
+        // After failure inspect the original fixture source independently; any
+        // retained attempt/foreign sentinel stays until the exact owned test
+        // directory is dropped. The SDK did not perform another allocation.
+        assert_eq!(*blake3::hash(&fs::read(&source)?).as_bytes(),expected.blake3);
+        drop(held);
+        eprintln!("fallback cleanup blocked close={block_close} post={mode:?} logical={n} initial_rewind={rewinds} source_bytes={bytes} payload_names={} reason={reason}",seen.len());
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn large_legacy_fallback_close_sharing_failure_holds_raw_stage()->Result<()>{actual_cleanup_negative(true,None)}
+    #[test]
+    fn large_legacy_fallback_post_close_existing_path_holds_raw_stage()->Result<()>{actual_cleanup_negative(false,Some(CleanupFault::PostCloseExisting))}
+    #[test]
+    fn large_legacy_fallback_post_close_other_metadata_error_holds_raw_stage()->Result<()>{actual_cleanup_negative(false,Some(CleanupFault::PostCloseOtherError))}
     #[test]
     fn large_legacy_fallback_sequential_owned_payload_census()->Result<()>{actual_fallback_census(8*1024*1024)}
     #[test]
