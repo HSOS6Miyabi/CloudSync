@@ -586,9 +586,24 @@ pub fn inspect_qualified_authority_scoped<T>(dir:&Path,scope:Option<&LocalExclud
         &&checkpointed_main(&path,scope)?==before,"state authority changed during read");
     Ok((seal,result))
 }
-/// Noncreating checkpoint or live-state observation. Existing live WAL
-/// requires *both* ordinary sidecars with short name leases on Windows;
-/// no stale checkpoint, orphan sidecar, or unknown restart is accepted.
+/// Identity of a database file that may be in use. Unix drops every lock this
+/// process holds on a file as soon as any descriptor of it is closed, and
+/// SQLite relies on those locks. Read the name there instead of opening it.
+fn live_identity(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
+    #[cfg(not(unix))]{Ok(checked_open_scoped(path,false,scope)?.1)}
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        ordinary(path,false,scope)?;
+        let m=fs::symlink_metadata(path)?;
+        ensure!(m.is_file()&&m.nlink()==1,"nonordinary state identity");
+        Ok(format!("unix:{}:{}",m.dev(),m.ino()))
+    }
+}
+/// Noncreating checkpoint or live-state observation. Existing live WAL, in use
+/// or left by a process that was killed, requires *both* ordinary sidecars.
+/// Windows holds their names with short leases, Unix compares the identities
+/// before and after; no stale checkpoint, orphan sidecar, or unknown restart
+/// is accepted.
 pub fn inspect_live_or_checkpointed_authority_scoped<T>(dir:&Path,scope:Option<&LocalExcludedScope<'_>>,
     qualify:impl FnOnce(&Transaction<'_>,&AuthoritySeal)->Result<T>)->Result<(AuthoritySeal,T)>{
     let main=dir.join(DATABASE_FILE);let wal=dir.join("state.db-wal");let shm=dir.join("state.db-shm");
@@ -596,53 +611,57 @@ pub fn inspect_live_or_checkpointed_authority_scoped<T>(dir:&Path,scope:Option<&
     let (have_wal,have_shm)=(present(&wal)?,present(&shm)?);
     if !have_wal&&!have_shm{return inspect_qualified_authority_scoped(dir,scope,qualify)}
     ensure!(have_wal&&have_shm,"incomplete active WAL pair; HOLD");
-    #[cfg(not(windows))]{let _=(main,qualify,scope);bail!("noncreating live WAL name qualification unavailable")}
-    #[cfg(windows)]{
+    if let Some(sc)=scope{ensure!(sc.state_dir==dir,"scope root mismatch");}
+    // These are CS's own state artifacts, not upload sources. Only pin
+    // their names during the brief query; read/write sharing remains open.
+    #[cfg(windows)]
+    fn lease(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<(fs::File,String)>{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE};
-        if let Some(sc)=scope{ensure!(sc.state_dir==dir,"scope root mismatch");}
-        // These are CS's own state artifacts, not upload sources. Only pin
-        // their names during the brief query; read/write sharing remains open.
-        fn lease(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<(fs::File,String)>{
-            ordinary(path,false,scope)?;
-            let f=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
-            let id=win_id(&f,path,false,scope)?;
-            ensure!(checked_open_scoped(path,false,scope)?.1==id,"live state artifact replaced");Ok((f,id))
-        }
-        let directory_id=directory_identity_scoped(dir,scope)?;
-        ensure!(authority_witness_present_scoped(dir,scope)?,"state authority witness absent");
-        let (_witness,witness_id)=lease(&dir.join(AUTHORITY_WITNESS),scope)?;
-        let (_main,main_id)=lease(&main,scope)?;let (_wal,wal_id)=lease(&wal,scope)?;let (_shm,shm_id)=lease(&shm,scope)?;
-        ensure!(checked_main_header(&main,scope)?==main_id,"live main replaced");
-        // No immutable=1 here: committed WAL frames are authority. READ_ONLY
-        // and query_only forbid content writes by this observer. SQLite still
-        // uses the existing SHM reader marks/locks to obtain one SQL snapshot.
-        let mut db=Connection::open_with_flags(sqlite_path(&main)?,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-        db.busy_timeout(Duration::from_millis(500))?;
-        db.pragma_update(None,"query_only",true)?;db.pragma_update(None,"trusted_schema",false)?;
-        let tx=db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        check_identity(&tx)?;
-        let mode:String=tx.pragma_query_value(None,"journal_mode",|r|r.get(0))?;
-        ensure!(mode.eq_ignore_ascii_case("wal"),"live state not WAL mode");
-        let mut schema_modules=std::collections::BTreeMap::new();
-        {let mut q=tx.prepare("SELECT module,version FROM schema_versions ORDER BY module")?;
-         let mut rows=q.query([])?;while let Some(row)=rows.next()?{
-          let module:String=row.get(0)?;let version:i64=row.get(1)?;
-          ensure!(!module.is_empty()&&module.len()<=64&&module.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')
-              &&version>0&&schema_modules.insert(module,version).is_none(),"invalid state component registry");
-         }}
-        let seal=AuthoritySeal{directory_id,main_id,witness_id,schema_modules};
-        let result=qualify(&tx,&seal)?;tx.commit()?;drop(db);
-        // Concurrent normal commits can change lengths/timestamps. Identity
-        // and the SQL snapshot suffice; unrelated file changes are not read.
-        ensure!(directory_identity_scoped(dir,scope)?==seal.directory_id&&authority_witness_present_scoped(dir,scope)?
-            &&checked_open_scoped(&dir.join(AUTHORITY_WITNESS),false,scope)?.1==seal.witness_id
-            &&checked_main_header(&main,scope)?==seal.main_id
-            &&checked_open_scoped(&wal,false,scope)?.1==wal_id&&checked_open_scoped(&shm,false,scope)?.1==shm_id
-            &&!present(&dir.join("state.db-journal"))?,"live state scope changed during snapshot");
-        Ok((seal,result))
+        ordinary(path,false,scope)?;
+        let f=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
+        let id=win_id(&f,path,false,scope)?;
+        ensure!(live_identity(path,scope)?==id,"live state artifact replaced");Ok((f,id))
     }
+    #[cfg(not(windows))]
+    fn lease(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<((),String)>{Ok(((),live_identity(path,scope)?))}
+    // The header of a live main is not read on Unix, see live_identity;
+    // check_identity below refuses a foreign database there.
+    #[cfg(windows)] let main_identity=||checked_main_header(&main,scope);
+    #[cfg(not(windows))] let main_identity=||live_identity(&main,scope);
+    let directory_id=directory_identity_scoped(dir,scope)?;
+    ensure!(authority_witness_present_scoped(dir,scope)?,"state authority witness absent");
+    let (_witness,witness_id)=lease(&dir.join(AUTHORITY_WITNESS),scope)?;
+    let (_main,main_id)=lease(&main,scope)?;let (_wal,wal_id)=lease(&wal,scope)?;let (_shm,shm_id)=lease(&shm,scope)?;
+    ensure!(main_identity()?==main_id,"live main replaced");
+    // No immutable=1 here: committed WAL frames are authority. READ_ONLY
+    // and query_only forbid content writes by this observer. SQLite still
+    // uses the existing SHM reader marks/locks to obtain one SQL snapshot.
+    let mut db=Connection::open_with_flags(sqlite_path(&main)?,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    db.busy_timeout(Duration::from_millis(500))?;
+    db.pragma_update(None,"query_only",true)?;db.pragma_update(None,"trusted_schema",false)?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    check_identity(&tx)?;
+    let mode:String=tx.pragma_query_value(None,"journal_mode",|r|r.get(0))?;
+    ensure!(mode.eq_ignore_ascii_case("wal"),"live state not WAL mode");
+    let mut schema_modules=std::collections::BTreeMap::new();
+    {let mut q=tx.prepare("SELECT module,version FROM schema_versions ORDER BY module")?;
+     let mut rows=q.query([])?;while let Some(row)=rows.next()?{
+      let module:String=row.get(0)?;let version:i64=row.get(1)?;
+      ensure!(!module.is_empty()&&module.len()<=64&&module.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')
+          &&version>0&&schema_modules.insert(module,version).is_none(),"invalid state component registry");
+     }}
+    let seal=AuthoritySeal{directory_id,main_id,witness_id,schema_modules};
+    let result=qualify(&tx,&seal)?;tx.commit()?;drop(db);
+    // Concurrent normal commits can change lengths/timestamps. Identity
+    // and the SQL snapshot suffice; unrelated file changes are not read.
+    ensure!(directory_identity_scoped(dir,scope)?==seal.directory_id&&authority_witness_present_scoped(dir,scope)?
+        &&live_identity(&dir.join(AUTHORITY_WITNESS),scope)?==seal.witness_id
+        &&main_identity()?==seal.main_id
+        &&live_identity(&wal,scope)?==wal_id&&live_identity(&shm,scope)?==shm_id
+        &&!present(&dir.join("state.db-journal"))?,"live state scope changed during snapshot");
+    Ok((seal,result))
 }
 /// Initialize a named component schema exactly once in a short IMMEDIATE
 /// transaction. No component owns global user_version. Version mismatch or a
@@ -919,8 +938,33 @@ mod candidate_cleanup_tests{
         assert_eq!(fs::read(&occupied)?,b"untouched foreign destination");Ok(())
     }
 }
-#[cfg(all(test,windows))]mod live_wal_observation_tests{
+#[cfg(test)]mod live_wal_observation_tests{
  use super::*;
+ #[test]fn killed_owner_worker()->Result<()>{
+  let Some(dir)=std::env::var_os("CS_TEST_KILLED_OWNER") else{return Ok(())};
+  let dir=PathBuf::from(dir);let mut owner=open(&dir.join("state"))?;
+  ensure_schema(&mut owner,"fixture",1,|tx|{tx.execute_batch("CREATE TABLE fixture(v INTEGER); INSERT INTO fixture VALUES(7);")?;Ok(())})?;
+  fs::write(dir.join("owner-ready"),b"committed")?;
+  loop{std::thread::sleep(Duration::from_secs(1));}
+ }
+ #[test]fn state_of_a_killed_owner_is_read_unchanged_and_opens_again()->Result<()>{
+  let d=tempfile::tempdir()?;let state=d.path().join("state");fs::create_dir(&state)?;
+  let mut owner=std::process::Command::new(std::env::current_exe()?).args(["--exact","live_wal_observation_tests::killed_owner_worker","--nocapture"])
+      .env("CS_TEST_KILLED_OWNER",d.path()).spawn()?;
+  let start=std::time::Instant::now();
+  while !d.path().join("owner-ready").exists()&&start.elapsed()<Duration::from_secs(10)&&owner.try_wait()?.is_none(){std::thread::sleep(Duration::from_millis(10));}
+  owner.kill()?;owner.wait()?;ensure!(d.path().join("owner-ready").exists(),"owner did not commit");
+  let main=state.join(DATABASE_FILE);let wal=state.join("state.db-wal");
+  assert!(present(&wal)?&&present(&state.join("state.db-shm"))?);
+  let before=(fs::read(&main)?,fs::read(&wal)?);
+  for _ in 0..2{
+   let (_,v)=inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|Ok(tx.query_row("SELECT v FROM fixture",[],|r|r.get::<_,i64>(0))?))?;
+   assert_eq!(v,7);assert_eq!((fs::read(&main)?,fs::read(&wal)?),before);
+  }
+  let again=open_existing(&state)?;again.execute("UPDATE fixture SET v=8",[])?;drop(again);
+  let (_,v)=inspect_live_or_checkpointed_authority_scoped(&state,None,|tx,_|Ok(tx.query_row("SELECT v FROM fixture",[],|r|r.get::<_,i64>(0))?))?;
+  assert_eq!(v,8);Ok(())
+ }
  #[test]fn actual_live_wal_read_snapshot_without_new_artifacts()->Result<()>{
   let d=tempfile::tempdir()?;let mut writer=open(d.path())?;
   ensure_schema(&mut writer,"fixture",1,|tx|{tx.execute_batch("CREATE TABLE fixture(v INTEGER); INSERT INTO fixture VALUES(1);")?;Ok(())})?;
