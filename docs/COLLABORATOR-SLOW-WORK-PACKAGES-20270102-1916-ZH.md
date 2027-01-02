@@ -62,6 +62,15 @@
 
 **验收：** 每种适用 provider 至少 owned loopback qualifies 或明确 HOLD；实际 512 MiB 已知长度及未知长度、加密/压缩/分块/组合、没有额外完整临时文件/双逻辑副本，故障注入阶段证据真实且不盲重发；封装格式三方兼容测试，条件冲突不覆盖。分别记本地/真实供应商资格。对外提交每个 provider 实际独立小片，不必等全矩阵。
 
+### B/Q 补充：真实按目录强制分块生产公共化（OUT-22，PARTIAL）
+
+预计 ASTRA/Neon 60–120 分钟开发 + 实际资格时间。基准 691624f9/abd3ca83，Base 2、Formats 1、Direct 1 不同合成普通 selector 已实际4/4；不必重复纯 planner 或旧512验收。当前生产驱动报告 LONG_MAX，只表示尚无已报告的有限目录单对象上限，并非供应商实际无限能力证明。未指定或资格化真实有限 cap 的供应商，故真实有限 provider／生产 Serve／完整物理 payload 仍 HOLD。完整只读设计原稿另有 SHA23A9E1106F50A74377B3D9DF4790E5262F7434802149D4951A39F6106297D6F1 /6272B；本小节即后续工作的正常功能及验收摘要。
+
+- 公共层将已核实目录能力、实际 post-transform wire size、分块方案与既有 owner、版本确认及恢复机制一致管理；驱动仅报告目录能力、提供合格的存储操作，Restic 原生分块独立。保持用户已保存的分块设置不被临时能力覆盖，默认 LONG_MAX 行为不变。不得把逻辑 size 或普通规划结果误认作实际远端尺寸。
+- 复用 `PreparedRemoteSplitV4`、`RemoteSplitReplay` 和现有已封闭 Zstd stage，而非先复制源、完整 wire 再另建所有分片。现 Direct publisher 是其 catalog/session 特定执行端，正式 Serve ingress 还未完整消费统一 effective recipe；legacy cfg(test) writer 不是生产证据。按正规架构接公共准备及合格发行，不修改原安全资格或未知结果保护，不引入驱动各自 journal，不使用临时复制兜底。
+- Packing 保持实验性及其历史、回收站、GC、压缩/加密现有约束；在真正发布前校验每个最终物理对象完整 sealed size（包括包 header/index/footer、part、marker、manifest、metadata），不可只核单个逻辑成员。有限 cap 下无合格 Pack 策略则明确 HOLD，不静默丢配置、不额外复制完整包。
+- **实际 DoD：** 仅在授权 owned Local/loopback 的真实有限额 fixture，走正式产品入口，覆盖两个不同目录有限/无限与 below/at/above cap；实际分块、目录 scope、每个最终物理对象长度证据与普通无限路由回归。覆盖 raw、crypt、压缩后 wire 阈值、已有唯一 Zstd stage、组合与 Pack 整包，确认 listing/stat/readback 与独立 BLAKE3、一致的正常恢复和未知结果保全。至少新512MiB覆盖真正尚未验有限路径，实际 native identity/extent/生命周期证据表明唯一最终阶段及无完整 source/wire/part 冗余磁盘副本，无不必要重复 hash/re-encode；不能以最终目录观察、纯合成或 legacy writer 替代。无真实条件明确 HOLD；真实供应商仅在另有授权后验收，不擅自探测。同行按实际子范围直接正常主线 `[skip ci]` 交付和记账，不新增25项分母。
+
 ## C. OUT-01A、OUT-01B、OUT-12、OUT-18、OUT-20 Unix — 原生事务及真正 Unix 平台验证（P0）
 
 现有多项 Windows 实际证据、Unix 源码和 cfg gate 已在主线。新 peer 6be2c005 提供 POSIX fcntl/SQLite 重开锁保护及跨进程 fixture 源码；0652ecb5 提供已存在 Restic 仓库 linked folder 处理及只读测试。**这些不等于实际 Linux/macOS 测试。** WVM 当前不是合适 Unix 运行主机，不私自改变其系统配置。请在已有授权的独立 Linux/macOS 主机/虚拟机/CI sandbox 做以下：
