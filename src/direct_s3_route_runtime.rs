@@ -2659,12 +2659,16 @@ impl DirectS3RouteAttachment {
         state_dir: &Path,
         master_key_override: Option<String>,
     ) -> Result<Option<Self>> {
+        Self::load_default_if_enabled_checked(store,state_dir,master_key_override,|_|Ok(()))
+    }
+    pub(crate) fn load_default_if_enabled_checked(store:&Store,state_dir:&Path,master_key_override:Option<String>,verify:impl FnOnce(&DirectS3RouteConfig)->Result<()>)->Result<Option<Self>> {
         let Some(config) = DirectS3RouteConfig::load_if_present(state_dir)? else {
             return Ok(None);
         };
         if !config.enabled {
             return Ok(None);
         }
+        verify(&config)?;
         let resolved_key = resolve_master_key(&config, master_key_override);
         let adapter = Arc::new(P6SessionCatalogAdapter::new(
             store.clone(),
