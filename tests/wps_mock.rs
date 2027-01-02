@@ -2634,7 +2634,10 @@ fn desktop_first_use_wps_loopback_uploads_real_bytes() {
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() { break status; }
         if Instant::now() >= deadline {
-            eprintln!("isolated desktop profile timed out; retaining fixture at {}", h.temp.path().display());
+            // A program left running would keep the output of this test open.
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("isolated desktop profile timed out; retaining fixture at {}\n{}", h.temp.path().display(), fs::read_to_string(&trace).unwrap_or_default());
             std::mem::forget(h);
             panic!("desktop test failed to stop itself");
         }
@@ -3037,7 +3040,7 @@ fn desktop_wps_diagnostic_preserves_invalid_pending_scope_and_local_bytes(){
         let deadline=Instant::now()+Duration::from_secs(120);
         let status=loop{
             if let Some(status)=child.try_wait().unwrap(){break status;}
-            if Instant::now()>=deadline{std::mem::forget(h);panic!("diagnostic desktop did not stop itself; keeping isolated fixture");}
+            if Instant::now()>=deadline{let _=child.kill();let _=child.wait();std::mem::forget(h);panic!("diagnostic desktop did not stop itself; keeping isolated fixture\n{}",fs::read_to_string(&trace).unwrap_or_default());}
             thread::sleep(Duration::from_millis(100));
         };
         let report=fs::read_to_string(&result).unwrap_or_else(|_|"no GUI result".into());

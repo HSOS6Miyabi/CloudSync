@@ -274,6 +274,12 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && needs.tracked-sources.outputs.large_file == 'true' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file-library
+      - name: Publish and remove many preview packs
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'managed' && needs.tracked-sources.outputs.full == 'true' }}
+        shell: pwsh
+        run: |
+          ./tests/hosted-core-temp.ps1
+          ./tests/gated-fixtures.ps1 -Suite managed-preview
       - name: Verify exact owned storage quota restore fixture
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}
         shell: pwsh
@@ -930,6 +936,7 @@ jobs:
           ./tests/gated-fixtures.ps1 -Suite explorer-icons
       - name: Set up WPS synchronization in the desktop program
         if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.arch == 'arm64' }}
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $env:CLOUDSYNC_DESKTOP_TEST_EXE = (Resolve-Path windows/build/Release/CloudSyncDesktop.exe).Path
