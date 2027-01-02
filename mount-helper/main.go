@@ -75,6 +75,7 @@ type readyMessage struct {
 	MountPoint   string `json:"mount_point,omitempty"`
 	MountedAt    int64  `json:"mounted_at,omitempty"`
 	Error        string `json:"error,omitempty"`
+	OwnedWriteVersion int `json:"owned_write_version,omitempty"`
 }
 
 // Main is the helper entry point. It reads its configuration from stdin and
@@ -86,6 +87,9 @@ func Main() {
 		switch arg {
 		case "--version", "-version":
 			fmt.Println(helperVersion)
+			return
+		case "--owned-write-version":
+			fmt.Println("cloudsync-owned-write-v1")
 			return
 		case "--help", "-h":
 			fmt.Println("usage: cloudsync-mount-helper < config.json")
@@ -279,9 +283,12 @@ func run(cfg *helperConfig) error {
 		}
 	}()
 	port := listener.Addr().(*net.TCPAddr).Port
+	ownedWriteVersion := 0
+	if vfs.ownedBridge != nil && vfs.ownedBridge.ownedPart > 0 { ownedWriteVersion = 1 }
 	if err := writeReady(cfg.ReadyFile, readyMessage{
 		Version: 1, OK: true, PID: os.Getpid(), ControlPort: port,
 		ControlToken: controlToken, MountPoint: cfg.MountPoint, MountedAt: time.Now().Unix(),
+		OwnedWriteVersion: ownedWriteVersion,
 	}); err != nil {
 		_ = server.Close()
 		_ = cleanup(true)

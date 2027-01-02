@@ -883,6 +883,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     }
     // Preconditions that can be checked before spawning anything.
     let helper_path = helper::find_helper()?;
+    if args.owned_processor_state.is_some(){helper::require_owned_write_helper(&helper_path)?;}
     fs::create_dir_all(state_dir).with_context(|| format!("create mount state directory {}", state_dir.display()))?;
     if effective.cache_mode != "off" && !effective.cache_dir.is_empty() {
         fs::create_dir_all(&effective.cache_dir).with_context(|| format!("create VFS cache directory {}", effective.cache_dir))?;
@@ -1000,6 +1001,16 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     let pid = ready.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
     let control_port = ready.get("control_port").and_then(Value::as_u64).map(|p| p as u16);
     let control_token = ready.get("control_token").and_then(Value::as_str).map(str::to_string);
+    if args.owned_processor_state.is_some()&&ready.get("owned_write_version").and_then(Value::as_u64)!=Some(1){
+        // This was the helper spawned by this invocation. Only request its
+        // normal graceful unmount; never force-kill a possible dirty source.
+        let stopped=if let(Some(port),Some(token))=(control_port,control_token.as_deref()){
+            helper::control_post(port,token,"/unmount",Duration::from_secs(10)).ok().is_some_and(|v|v.get("ok").and_then(Value::as_bool)==Some(true))
+        }else{false};
+        if let Some(b)=bridge_handle.take(){b.shutdown();}
+        if stopped{let _=fs::remove_file(&helper_ready);bail!("owned write helper did not confirm actual authenticated session capability; graceful unmount requested");}
+        bail!("owned write helper did not confirm actual authenticated session capability; graceful unmount unconfirmed, no writable success reported");
+    }
     let started_at = status::now_unix();
     let record = MountRecord {
         mountpoint: mountpoint.clone(),

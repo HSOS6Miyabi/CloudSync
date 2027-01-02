@@ -38,6 +38,20 @@ pub fn find_helper() -> Result<PathBuf> {
     );
 }
 
+/// Only the explicit owned-write route probes the bundled helper before
+/// enrollment or launch. An older helper must never accept the mount then
+/// silently use its legacy local spool.
+pub fn require_owned_write_helper(path:&Path)->Result<()>{
+    let mut cmd=Command::new(path);cmd.arg("--owned-write-version").stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]{
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output=cmd.output().context("probe bundled owned-write helper")?;
+    anyhow::ensure!(output.status.success()&&(output.stdout.as_slice()==b"cloudsync-owned-write-v1\n"||output.stdout.as_slice()==b"cloudsync-owned-write-v1\r\n"),"mount helper does not affirm owned-write protocol v1; use the matching bundled build");
+    Ok(())
+}
+
 fn helper_candidates(exe: Option<&Path>, paths: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = exe.and_then(Path::parent) {
