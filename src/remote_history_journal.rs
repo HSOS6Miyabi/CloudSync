@@ -712,6 +712,9 @@ impl ActiveManagementPolicyStamp{
 enum BoundRootDisposition{
  #[default] Active,
  RetainedHistory{disabled_from:ActiveManagementPolicyStamp,disabled_at:ActiveManagementPolicyStamp,confirmation:[u8;32]},
+ /// Previously measured managed trash remains its own origin, not current
+ /// send authority. Old active canonical rows are untouched.
+ RetainedTrash{retained_from:ActiveManagementPolicyStamp,retained_at:ActiveManagementPolicyStamp,transition_receipt:[u8;32]},
 }
 impl BoundRootDisposition{
  fn is_active(&self)->bool{matches!(self,Self::Active)}
@@ -723,6 +726,16 @@ impl BoundRootDisposition{
     &&disabled_from.readiness==disabled_at.readiness&&disabled_from.policy_digest!=disabled_at.policy_digest&&disabled_from.actual_config_owner_seal!=disabled_at.actual_config_owner_seal
     &&current.control_generation>=disabled_at.control_generation&&(current.control_generation!=disabled_at.control_generation||current==disabled_at),
     "retained history root disable provenance invalid");
+  }
+  if let Self::RetainedTrash{retained_from,retained_at,transition_receipt}=self{
+   retained_from.validate()?;retained_at.validate()?;
+   ensure!(matches!(root,EnrolledManagementRoot::Trash(_))&&*transition_receipt!=[0;32]
+    &&retained_from.control_generation.checked_add(1)==Some(retained_at.control_generation)
+    &&retained_from.policy_revision==retained_at.policy_revision&&retained_from.split_revision==retained_at.split_revision
+    &&retained_from.readiness==retained_at.readiness&&retained_from.policy_digest!=retained_at.policy_digest
+    &&retained_from.actual_config_owner_seal!=retained_at.actual_config_owner_seal
+    &&current.control_generation>=retained_at.control_generation&&(current.control_generation!=retained_at.control_generation||current==retained_at),
+    "retained trash switch provenance invalid");
   }
   Ok(())
  }
@@ -788,12 +801,21 @@ fn bound_root_records(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&Active
   ensure!(proof==active.root_enrollment_proof,"active root enrollment proof differs");
   require_root_readback_in_state(conn,scope,owner,&root)?;
   active.disposition.validate(&root,&active.stamp)?;
+  if let BoundRootDisposition::RetainedTrash{retained_from,retained_at,transition_receipt}=&active.disposition{
+   let receipt=recycle_switch::load_exact_receipt(conn,scope,owner,retained_at.control_generation,*transition_receipt)?;
+   ensure!(receipt.old()==retained_from&&receipt.new()==retained_at
+    &&receipt.old_selected()==cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash
+    &&receipt.target()!=cloudsync_base::remote_recycle_transition::RecycleRouteTarget::Managed,"retained trash durable transition origin differs");
+  }
   result.push((active,root));
  }
  Ok(result)
 }
 fn active_root_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<(ActiveRootBinding,EnrolledManagementRoot)>>{
- let mut active=bound_root_records(conn,scope,owner,stamp)?;active.retain(|(b,_)|b.disposition.is_active());
+ let mut active=bound_root_records(conn,scope,owner,stamp)?;
+ ensure!(!active.iter().any(|(b,_)|matches!(b.disposition,BoundRootDisposition::RetainedTrash{..})),
+  "retained trash requires independent future ordinary lifecycle; active admission HOLD");
+ active.retain(|(b,_)|b.disposition.is_active());
  ensure!(!active.is_empty(),"no actual active owned management root (retained history is not active)");Ok(active)
 }
 /// State-bound retained proof only. The Local adapter must independently
@@ -814,6 +836,7 @@ pub(crate) fn require_retained_history_binding(conn:&Connection,scope:[u8;32],ow
  crate::workspace_policy_state::require_retained_history_policy(conn,stamp)?;
  let mut found=None;
  for(binding,root)in bound_root_records(conn,scope,owner,stamp)?{
+  if matches!(binding.disposition,BoundRootDisposition::RetainedTrash{..}){continue}
   if !binding.disposition.is_active(){
    let EnrolledManagementRoot::History(root)=root else{anyhow::bail!("non-history root marked retained")};
    ensure!(found.is_none(),"multiple retained history roots");
@@ -823,6 +846,30 @@ pub(crate) fn require_retained_history_binding(conn:&Connection,scope:[u8;32],ow
   }
  }
  Ok(found)
+}
+/// State-bound retained trash proof only. Its actual adapter must reobserve
+/// original root and original measured capability, and expose only
+/// independent browse/restore/permanent-delete/empty for this origin.
+pub(crate) struct RetainedTrashBinding{scope:[u8;32],owner:[u8;32],root:TrashRootProof,probe:[u8;32],stamp:ActiveManagementPolicyStamp,transition:[u8;32]}
+impl RetainedTrashBinding{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn root(&self)->&TrashRootProof{&self.root}
+ pub(crate) fn probe(&self)->[u8;32]{self.probe}
+ pub(crate) fn stamp(&self)->&ActiveManagementPolicyStamp{&self.stamp}
+ pub(crate) fn transition(&self)->[u8;32]{self.transition}
+}
+pub(crate) fn require_retained_trash_binding(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Option<RetainedTrashBinding>>{
+ let policy=crate::workspace_policy_state::require_recycle_switch_policy_stamp(conn,stamp)?;
+ let mut result=None;
+ for(binding,root)in bound_root_records(conn,scope,owner,stamp)?{
+  if let BoundRootDisposition::RetainedTrash{transition_receipt,..}=binding.disposition{
+   let EnrolledManagementRoot::Trash(root)=root else{anyhow::bail!("retained trash root kind differs")};
+   ensure!(result.is_none()&&!(policy.policy.recycle_enabled()==Some(true)&&policy.policy.recycle_strategy()==cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash),"retained trash still selected for active send");
+   result=Some(RetainedTrashBinding{scope,owner,root,probe:binding.probe,stamp:binding.stamp,transition:transition_receipt});
+  }
+ }
+ Ok(result)
 }
 pub(crate) fn require_active_management_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<([u8;32],EnrolledManagementRoot,bool)>>{
  Ok(active_root_bindings(conn,scope,owner,stamp)?.into_iter().map(|(b,r)|(b.probe,r,b.native_warning_confirmed)).collect())

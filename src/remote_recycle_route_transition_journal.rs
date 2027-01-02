@@ -23,6 +23,7 @@ impl RecycleSwitchReceipt{
  pub(crate) fn scope(&self)->[u8;32]{self.plan.scope()}
  pub(crate) fn owner(&self)->[u8;32]{self.plan.owner()}
  pub(crate) fn target(&self)->RecycleRouteTarget{self.plan.target()}
+ pub(crate) fn old_selected(&self)->cloudsync_base::remote_recycle::RecycleStrategy{self.plan.old_selected()}
  pub(crate) fn old(&self)->&ActiveManagementPolicyStamp{&self.old}
  pub(crate) fn new(&self)->&ActiveManagementPolicyStamp{&self.new}
  pub(crate) fn proof(&self)->Result<[u8;32]>{Ok(*blake3::hash(&serde_json::to_vec(&("CS/recycle-route-switch-receipt/v1",self))?).as_bytes())}
@@ -93,7 +94,7 @@ impl PreparedSwitchReceipt<'_,'_>{
  /// Called only from future qualified policy/root CAS wrapper. Receipt
  /// existence alone is not a capability; actual current root dispositions
  /// and route adapter must also independently qualify before dispatch.
- pub(crate) fn record_after_policy_cas(self)->Result<RecycleSwitchReceipt>{
+ fn record_after_policy_cas(self)->Result<RecycleSwitchReceipt>{
   let Self{tx,receipt}=self;
   let policy=crate::workspace_policy_state::require_recycle_switch_policy_stamp(tx,receipt.new())?;
   let(strategy,enabled)=receipt.target().setting();
