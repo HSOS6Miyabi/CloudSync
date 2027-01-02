@@ -50,6 +50,9 @@ impl_repofile!(ConfigId, FileType::Config, ConfigFile);
 ///
 /// It is usually saved in the repository as `config`
 pub struct ConfigFile {
+    /// CS private repository format marker, absent in standard Restic.
+    pub cloudsync_hash_algorithm: Option<crate::RepositoryHashAlgorithm>,
+
     /// Repository version. Currently 1 and 2 are supported
     pub version: u32,
 
@@ -139,6 +142,9 @@ pub struct ConfigFile {
     pub extra_verify: Option<bool>,
 }
 
+// CS private format marker deliberately outside official repository versions
+// 1 and 2. Never use ordinary version2 config to label a BLAKE3 repository.
+pub const CLOUDSYNC_BLAKE3_REPOSITORY_VERSION:u32=0x43534233;
 impl ConfigFile {
     #[must_use]
     /// Creates a new `ConfigFile`.
@@ -157,6 +163,32 @@ impl ConfigFile {
         }
     }
 
+    /// The authenticated config contains the actual immutable digest scheme.
+    /// Unknown/private mismatch never falls back to standard SHA256.
+    pub fn repository_hash_algorithm(&self)->RusticResult<crate::RepositoryHashAlgorithm>{
+        use crate::RepositoryHashAlgorithm::{Sha256,Blake3};
+        match(self.version,self.cloudsync_hash_algorithm){
+            (1|2,None)=>Ok(Sha256),
+            (CLOUDSYNC_BLAKE3_REPOSITORY_VERSION,Some(Blake3))=>Ok(Blake3),
+            _=>Err(RusticError::new(ErrorKind::Unsupported,
+                "Unknown or contradictory repository version/hash algorithm; no fallback")),
+        }
+    }
+    /// Internal fresh initialization only, after applying ordinary v2 options.
+    /// Never expose this method as a config migration of an existing object.
+    pub(crate) fn select_fresh_hash_algorithm(&mut self,algorithm:crate::RepositoryHashAlgorithm)->RusticResult<()>{
+        if self.repository_hash_algorithm()?!=crate::RepositoryHashAlgorithm::Sha256{
+            return Err(RusticError::new(ErrorKind::Unsupported,"Repository format is immutable"));
+        }
+        if algorithm==crate::RepositoryHashAlgorithm::Blake3{
+            if self.version!=2{
+                return Err(RusticError::new(ErrorKind::Unsupported,"Private BLAKE3 requires v2 layout"));
+            }
+            self.version=CLOUDSYNC_BLAKE3_REPOSITORY_VERSION;
+            self.cloudsync_hash_algorithm=Some(algorithm);
+        }
+        Ok(())
+    }
     /// Get the chunker polynomial
     ///
     /// # Errors
@@ -180,10 +212,11 @@ impl ConfigFile {
     ///
     /// * If the version is not supported
     pub fn zstd(&self) -> RusticResult<Option<i32>> {
+        self.repository_hash_algorithm()?;
         match (self.version, self.compression) {
-            (1, _) | (2, Some(0)) => Ok(None),
-            (2, None) => Ok(Some(0)), // use default (=0) zstd compression
-            (2, Some(c)) => Ok(Some(c)),
+            (1, _) | (2|CLOUDSYNC_BLAKE3_REPOSITORY_VERSION, Some(0)) => Ok(None),
+            (2|CLOUDSYNC_BLAKE3_REPOSITORY_VERSION, None) => Ok(Some(0)), // use default (=0) zstd compression
+            (2|CLOUDSYNC_BLAKE3_REPOSITORY_VERSION, Some(c)) => Ok(Some(c)),
             _ => Err(RusticError::new(
                 ErrorKind::Unsupported,
                 "Config version `{version}` not supported. Please make sure, that you use the correct version.",
@@ -307,4 +340,25 @@ impl FromStr for Chunker {
             )),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn private_repository_hash_marker_is_distinct_and_immutable(){
+    let mut c=ConfigFile::new(2,RepositoryId::default(),1);
+    use crate::RepositoryHashAlgorithm::{Blake3,Sha256};
+    assert_eq!(c.repository_hash_algorithm().unwrap(),Sha256);
+    let standard=serde_json::to_value(&c).unwrap();
+    assert!(standard.get("cloudsync_hash_algorithm").is_none());
+    c.select_fresh_hash_algorithm(Blake3).unwrap();
+    assert_eq!(c.repository_hash_algorithm().unwrap(),Blake3);
+    let private=serde_json::to_value(&c).unwrap();
+    assert_eq!(private["version"],CLOUDSYNC_BLAKE3_REPOSITORY_VERSION);
+    assert_eq!(private["cloudsync_hash_algorithm"],"blake3");
+    assert!(c.select_fresh_hash_algorithm(Sha256).is_err());
+    assert!(c.zstd().is_ok());
+    let mut foreign=c.clone();foreign.cloudsync_hash_algorithm=None;
+    assert!(foreign.repository_hash_algorithm().is_err());
+    let mut foreign=c.clone();foreign.version=2;
+    assert!(foreign.repository_hash_algorithm().is_err());
 }

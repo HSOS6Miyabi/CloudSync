@@ -229,6 +229,13 @@ impl ConfigOptions {
     /// * If the max packsize tolerate percent is wrong
     #[allow(clippy::too_many_lines)]
     pub fn apply(&self, config: &mut ConfigFile) -> RusticResult<()> {
+        if config.cloudsync_hash_algorithm.is_some()
+            || config.version==crate::repofile::configfile::CLOUDSYNC_BLAKE3_REPOSITORY_VERSION{
+            config.repository_hash_algorithm()?;
+            if self.set_version.is_some(){
+                return Err(RusticError::new(ErrorKind::Unsupported,"Private repository format is immutable"));
+            }
+        }
         if let Some(version) = self.set_version {
             // only allow versions 1 and 2
             let range = 1..=2;

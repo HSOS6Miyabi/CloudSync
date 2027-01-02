@@ -503,6 +503,10 @@ impl<S> Repository<S> {
         key_opts: &KeyOptions,
         config: ConfigFile,
     ) -> RusticResult<Repository<OpenStatus>> {
+        if config.repository_hash_algorithm()?!=crate::RepositoryHashAlgorithm::Sha256{
+            return Err(RusticError::new(ErrorKind::Unsupported,
+                "Private repository digest engine unavailable; no standard fallback"));
+        }
         let (key, key_id) =
             commands::init::init_with_config(&self, credentials, key_opts, &config)?;
         info!("repository {} successfully created.", config.id);
@@ -530,6 +534,10 @@ impl<S> Repository<S> {
         key_id: Option<KeyId>,
         config: ConfigFile,
     ) -> RusticResult<Repository<OpenStatus>> {
+        if config.repository_hash_algorithm()?!=crate::RepositoryHashAlgorithm::Sha256{
+            return Err(RusticError::new(ErrorKind::Unsupported,
+                "Private repository digest engine unavailable; no standard fallback"));
+        }
         match (config.is_hot == Some(true), self.be_hot.is_some()) {
             (true, false) => {
                 return Err(RusticError::new(
