@@ -1168,6 +1168,65 @@ mod tests {
         for (j,b) in block.iter_mut().enumerate(){*b=(j%31) as u8;}
         block[..8].copy_from_slice(&i.to_le_bytes());block
     }
+    /// Runs the actual Go VFS writeSession through the actual authenticated
+    /// Rust bridge on the fixture's owned standalone native scope. The Go
+    /// test executable must be built from the same selected checkout. This
+    /// is not an installed WinFsp mount and never accesses a user mount.
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires same-source Go test executable; explicit integration acceptance"]
+    fn real_owned_go_vfs_random_transform_512m_no_helper_spool()->Result<()>{
+        let go=std::env::var_os("CLOUDSYNC_OWNED_VFS_GO_TEST_EXE").context("pin the exact Go test executable")?;
+        let go=std::path::PathBuf::from(go).canonicalize()?;
+        let dir=tempfile::tempdir()?;let base=dir.path().canonicalize()?;let root=base.join("storage");
+        crate::managed_local_security::create_private(&root)?;
+        crate::managed_local_security::create_private(&root.join("files"))?;
+        let state=base.join("owned-state");let config_path=base.join("config.json");
+        let config=Config{backend:"local".into(),processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,
+            options:std::collections::BTreeMap::from([("root".into(),root.to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into()),("transform_encrypt".into(),"true".into()),("transform_crypt_password".into(),"owned-loopback-fixture-password".into())]),credentials:Default::default()};
+        std::fs::write(&config_path,serde_json::to_vec(&config)?)?;
+        let bridge=start_owned_local(&config_path,"",false,&state,true)?;
+        let child=std::process::Command::new(&go)
+            .args(["-test.run","^TestOwnedMountBridgeReal$","-test.v","-test.timeout","20m"])
+            .env("CLOUDSYNC_OWNED_VFS_FIXTURE","owned-local-loopback-v1")
+            .env("CLOUDSYNC_OWNED_VFS_ENDPOINT",&bridge.endpoint)
+            .env("CLOUDSYNC_OWNED_VFS_TOKEN",&bridge.token).status()?;
+        bridge.shutdown();
+        ensure!(child.success(),"actual Go owned VFS fixture failed: {child}");
+        let n=512*1024*1024u64;
+        let mut expected=blake3::Hasher::new();
+        for i in 0..512u64{
+            let mut block=http_fixture_block(i);
+            if i==0{block[19..26].copy_from_slice(b"overlap");}
+            expected.update(&block);
+        }
+        let expected=expected.finalize().to_hex().to_string();
+        let db=cloudsync_workspace_state::open_existing(&state)?;
+        let rows:(String,String,String,u64,String,i64,String,String,u64,String,i64)=db.query_row(
+          "SELECT a.target,a.stage,a.native,a.len,a.b3,a.phase,b.stage,b.native,b.len,b.b3,b.phase
+            FROM local_ingress_intent a JOIN local_ingress_intent b ON a.successor=b.op
+            WHERE a.retained_mount_source=1 AND a.mount_logical='payload.bin' AND b.target=a.target",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?)))?;
+        assert_eq!(db.query_row("SELECT count(*) FROM local_ingress_intent",[],|r|r.get::<_,u64>(0))?,2);
+        assert_eq!((rows.3,rows.4.as_str(),rows.5,rows.10),(n,expected.as_str(),5,4));
+        assert_ne!(rows.2,rows.7);assert!(!root.join(&rows.1).exists()&&!root.join(&rows.6).exists());
+        assert_eq!(std::fs::read_dir(root.join("files"))?.count(),1);
+        let file=std::fs::File::open(crate::remote_store::local_path(&root,&rows.0)?)?;
+        assert_eq!(crate::remote_store::direct_local_file_id(&file)?,rows.7);
+        assert_eq!(file.metadata()?.len(),rows.8);assert!(rows.8<n);
+        assert_eq!(crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),rows.8)?.digest,rows.9);
+        struct Digest(blake3::Hasher);
+        impl std::io::Write for Digest{
+            fn write(&mut self,b:&[u8])->std::io::Result<usize>{self.0.update(b);Ok(b.len())}
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        let (transforms,_)=load_bridge_policy(&config_path,&config)?;
+        let mut decoded=Digest(blake3::Hasher::new());
+        let (len,codec)=crate::storage_transforms::decode_any_reader_with_logical_limit(transforms.as_deref(),"payload.bin",None,
+            cloudsync_transfer_io::file::input(&file)?,rows.8,&mut decoded,Some(n))?;
+        assert_eq!(codec,"zstd+crypt");assert_eq!(len,n);assert_eq!(decoded.0.finalize().to_hex().as_str(),expected);
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn real_vfs_transformed_create_512m_two_owned_inodes_no_wire_spill()->Result<()>{
