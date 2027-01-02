@@ -27,7 +27,8 @@ impl RecycleSwitchReceipt{
  pub(crate) fn new(&self)->&ActiveManagementPolicyStamp{&self.new}
  pub(crate) fn proof(&self)->Result<[u8;32]>{Ok(*blake3::hash(&serde_json::to_vec(&("CS/recycle-route-switch-receipt/v1",self))?).as_bytes())}
  fn validate(&self)->Result<()>{
-  ensure!(self.confirmation!=[0;32]&&self.preview_binding==preview_binding(&self.plan,&self.old,&self.new)?,"recycle switch receipt confirmation differs");Ok(())
+  ensure!(self.confirmation!=[0;32]&&self.preview_binding==preview_binding(&self.plan,&self.old,&self.new)?
+   &&self.native_warning_confirmed==self.plan.native_warning_required(),"recycle switch receipt confirmation differs");Ok(())
  }
 }
 pub(crate) fn preview_binding(plan:&RecycleRouteTransitionPlan,old:&ActiveManagementPolicyStamp,new:&ActiveManagementPolicyStamp)->Result<[u8;32]>{
@@ -71,7 +72,7 @@ fn verify_approval(conn:&Connection,preview:&RecycleRouteTransitionPlan,fresh:&R
  preview.require_confirmed(fresh,approval.nonce())?;
  let binding=inspect_switch_preview(conn,fresh,old,new)?;
  ensure!(approval.change()==(crate::owner_control_ipc::ManagementPolicyChange::SwitchRecycleRoute{target:fresh.target()})
-  &&approval.probe_proof().is_none()&&approval.binding()==binding,"recycle actual owner preview confirmation differs");
+  &&approval.probe_proof().is_none()&&approval.binding()==binding&&approval.native_warning_confirmed()==fresh.native_warning_required(),"recycle actual owner preview confirmation differs");
  let receipt=RecycleSwitchReceipt{plan:fresh.clone(),old:old.clone(),new:new.clone(),confirmation:approval.nonce(),preview_binding:binding,native_warning_confirmed:approval.native_warning_confirmed()};
  receipt.validate()?;Ok(receipt)
 }

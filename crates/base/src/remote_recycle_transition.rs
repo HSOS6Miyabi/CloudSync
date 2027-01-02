@@ -81,6 +81,10 @@ impl RecycleRouteTransitionPlan{
  pub fn native(&self)->&RecycleTransitionOriginEvidence{&self.native}
  pub fn managed(&self)->&RecycleTransitionOriginEvidence{&self.managed}
  pub fn explicit_permanent_scope(&self)->bool{self.explicit_permanent_scope}
+ /// Separate prospective native warning when choosing CS-managed send
+ /// despite present/unknown vendor recycle behavior. This warning never
+ /// grants the independent permanent group route.
+ pub fn native_warning_required(&self)->bool{self.target==RecycleRouteTarget::Managed&&self.prospective_native_presence!=NativeRecyclePresence::Absent}
  pub fn digest(&self)->Result<[u8;32]>{Ok(*blake3::hash(&serde_json::to_vec(&("CS/recycle-route-transition-preview/v1",self))?).as_bytes())}
  pub fn require_confirmed(&self,fresh:&Self,confirmation:[u8;32])->Result<()>{
   ensure!(confirmation!=[0;32]&&self==fresh,"recycle route preview differs or explicit confirmation absent");Ok(())
