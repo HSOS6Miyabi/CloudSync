@@ -509,7 +509,7 @@ impl Sync {
     /// Owner application controls policy; this driver only supplies actual held scope.
     #[doc(hidden)]
     pub fn authenticated_owner_observation(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<(&cloudsync_base::model::Workspace,String)>{
-        verified.require_cloudsync()?;verified.verify_workspace(&self.state.workspace,config)?;
+        verified.require_cloudsync()?;verified.verify_workspace_readonly(&self.state.workspace,config)?;
         self.drive.verify_family_destination(config)?;
         Ok((&self.state.workspace,self.state.authenticated_config_scope(&self.drive)?))
     }
@@ -520,7 +520,7 @@ impl Sync {
         object_id:&str,object_version:&str,parent_id:&str)->Result<cloudsync_base::remote_recycle::UnqualifiedNativeTrashMember>{
         self.authenticated_owner_observation(verified,config)?;
         let observed=self.drive.observe_native_deleted_member(object_id,object_version,parent_id)?;
-        verified.verify_workspace(&self.state.workspace,config)?;
+        verified.verify_workspace_readonly(&self.state.workspace,config)?;
         Ok(observed)
     }
     pub fn run(&mut self, once: bool, interval: u64) -> Result<()> {

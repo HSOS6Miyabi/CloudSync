@@ -140,6 +140,8 @@ impl crate::processor_family::VerifiedWorkspaceFamily for VerifiedProcessorFamil
     #[inline]
     fn verify_workspace(&self,workspace:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<()>{Self::verify_workspace(self,workspace,config)}
     #[inline]
+    fn verify_workspace_readonly(&self,workspace:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<()>{Self::verify_workspace_readonly(self,workspace,config)}
+    #[inline]
     fn was_fresh_enrollment(&self)->bool{self.created}
 }
 impl std::fmt::Debug for VerifiedProcessorFamily{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("VerifiedProcessorFamily").field("family",&self.family).field("created",&self.created).finish_non_exhaustive()}}

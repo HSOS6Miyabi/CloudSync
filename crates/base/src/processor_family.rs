@@ -31,6 +31,7 @@ impl ProcessorFamily{
 pub trait VerifiedWorkspaceFamily: sealed::VerifiedWorkspaceFamilySealed{
     fn require_cloudsync(&self)->anyhow::Result<()>;
     fn verify_workspace(&self,workspace:&crate::model::Workspace,config:&crate::storage_config::Config)->anyhow::Result<()>;
+    fn verify_workspace_readonly(&self,workspace:&crate::model::Workspace,config:&crate::storage_config::Config)->anyhow::Result<()>;
     fn was_fresh_enrollment(&self)->bool;
 }
 #[cfg(test)]

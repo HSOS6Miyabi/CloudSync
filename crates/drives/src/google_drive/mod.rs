@@ -86,15 +86,14 @@ impl OwnerObservation<'_>{
         object_id:&str,object_version:&str,parent_id:&str)->Result<cloudsync_base::remote_recycle::UnqualifiedNativeTrashMember>{
         self.authenticated_owner_observation(verified,config)?;
         let observed=self.client.observe_native_trash_member(self.scope,self.account,object_id,object_version,parent_id)?;
-        verified.verify_workspace(self.workspace,config)?;
+        verified.verify_workspace_readonly(self.workspace,config)?;
         Ok(observed)
     }
     #[doc(hidden)]
     pub fn authenticated_owner_observation(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<(&Workspace,String)>{
-        verified.require_cloudsync()?;verified.verify_workspace(self.workspace,config)?;
+        verified.require_cloudsync()?;verified.verify_workspace_readonly(self.workspace,config)?;
         ensure!(config.backend=="google-drive"&&config.options.get("root_id")==Some(&self.scope.root_id)&&config.options.get("drive_id")==self.scope.drive_id.as_ref(),"Google Drive authenticated scope differs");
-        let index=index::Index::open_owned(self.workspace,self.scope,self.account,false)?;
-        Ok((self.workspace,index.authenticated_config_scope()?))
+        Ok((self.workspace,index::Index::inspect_authenticated_config_scope(self.workspace,self.scope,self.account)?))
     }
 }
 fn valid_id(id: &str) -> bool {

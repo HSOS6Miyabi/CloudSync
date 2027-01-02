@@ -76,22 +76,7 @@ fn check_apply(a: &Apply) -> Result<()> {
 }
 
 impl Index {
-    pub(super) fn authenticated_config_scope(&self)->Result<String>{
-        let binding:String=self.0.query_row("SELECT identity FROM binding WHERE singleton=1",[],|r|r.get(0))?;
-        ensure!(model::valid_hash(&binding),"Google Drive authenticated index binding unavailable");
-        Ok(model::digest(&serde_json::to_vec(&("google-drive-authenticated-config-v1",binding))?))
-    }
-    pub(super) fn open(w: &Workspace, scope: &Scope, account: &str) -> Result<Self> {
-        Self::open_impl(w,scope,account,None)
-    }
-    pub(super) fn open_owned(w:&Workspace,scope:&Scope,account:&str,fresh:bool)->Result<Self>{
-        w.require_exclusive_owner()?;
-        Self::open_impl(w,scope,account,Some(fresh))
-    }
-    pub(super) fn open_for_sync(w:&Workspace,scope:&Scope,account:&str,registered:bool)->Result<Self>{
-        if registered{Self::open_owned(w,scope,account,false)}else{Self::open(w,scope,account)}
-    }
-    fn open_impl(w:&Workspace,scope:&Scope,account:&str,owned:Option<bool>)->Result<Self> {
+    fn expected_binding(w:&Workspace,scope:&Scope,account:&str)->Result<String>{
         w.verify()?;
         ensure!(
             ordinary(&w.state, true)?
@@ -105,9 +90,43 @@ impl Index {
             !key.is_empty() && !account.is_empty() && valid_id(&scope.root_id),
             "missing Google Drive workspace identity"
         );
-        let binding = model::digest(&serde_json::to_vec(&(
+        Ok(model::digest(&serde_json::to_vec(&(
             "drive-v1", &w.root, key, scope, account,
-        ))?);
+        ))?))
+    }
+    /// Existing actual Google Drive account/root binding, without opening the
+    /// mutating sync index path or migrating a stale schema. Only queued
+    /// owner metadata observation enters this checkpointed read route.
+    pub(super) fn inspect_authenticated_config_scope(w:&Workspace,scope:&Scope,account:&str)->Result<String>{
+        let expected=Self::expected_binding(w,scope,account)?;
+        cloudsync_base::db_recovery::inspect_checkpointed_owned_index(w,DB,|conn|{
+            let mut stmt=conn.prepare("SELECT type,name FROM main.sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?;
+            let mut rows=stmt.query([])?;let mut tables=HashSet::new();
+            while let Some(row)=rows.next()?{
+                let kind:String=row.get(0)?;let name:String=row.get(1)?;
+                ensure!(kind=="table","unexpected Google Drive observed schema object");
+                tables.insert(name);
+            }
+            let current:HashSet<String>=["binding","baseline","creates","journal","change_state","remote_cache"].into_iter().map(str::to_owned).collect();
+            ensure!(tables==current,"Google Drive observed current schema unavailable; no migration");
+            ensure!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM journal) OR EXISTS(SELECT 1 FROM creates)",[],|r|r.get::<_,bool>(0))?,"Google Drive pending index apply/create; owner observation held");
+            let binding:String=conn.query_row("SELECT identity FROM binding WHERE singleton=1",[],|r|r.get(0))?;
+            ensure!(binding==expected&&model::valid_hash(&binding),"Google Drive authenticated index binding differs");
+            Ok(model::digest(&serde_json::to_vec(&("google-drive-authenticated-config-v1",binding))?))
+        })
+    }
+    pub(super) fn open(w: &Workspace, scope: &Scope, account: &str) -> Result<Self> {
+        Self::open_impl(w,scope,account,None)
+    }
+    pub(super) fn open_owned(w:&Workspace,scope:&Scope,account:&str,fresh:bool)->Result<Self>{
+        w.require_exclusive_owner()?;
+        Self::open_impl(w,scope,account,Some(fresh))
+    }
+    pub(super) fn open_for_sync(w:&Workspace,scope:&Scope,account:&str,registered:bool)->Result<Self>{
+        if registered{Self::open_owned(w,scope,account,false)}else{Self::open(w,scope,account)}
+    }
+    fn open_impl(w:&Workspace,scope:&Scope,account:&str,owned:Option<bool>)->Result<Self> {
+        let binding=Self::expected_binding(w,scope,account)?;
         for suffix in ["", "-journal", "-wal", "-shm"] {
             let exists=ordinary(&w.state.join(format!("{DB}{suffix}")), false)?;
             if owned==Some(true){ensure!(!exists,"fresh Google Drive index has prior authority or sidecar");}
