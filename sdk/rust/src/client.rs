@@ -8204,6 +8204,8 @@ mod tests {
                             },
                             Err(e)=>panic!("fixture accept failed: {e}"),
                         };
+                        // On Windows the accepted connection inherits the mode of the listener.
+                        socket.set_nonblocking(false).unwrap();
                         socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                         socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
                         let mut request=Vec::new();let mut one=[0u8;1];
@@ -10027,6 +10029,8 @@ mod tests {
                         Err(e)=>return Err(e.into()),
                     }
                 };
+                // On Windows the accepted connection inherits the mode of the listener.
+                stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(Duration::from_secs(2)))?;
                 let mut reader=BufReader::new(&stream);let mut line=String::new();reader.read_line(&mut line)?;
                 ensure!(line.starts_with("GET /api/v3/islogin "),"unexpected policy account method or target");

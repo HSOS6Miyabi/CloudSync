@@ -185,10 +185,6 @@ codegen-units = 16
 inherits = "release"
 lto = "off"
 codegen-units = 256
-opt-level = 1
-
-[profile.ci.package."*"]
-opt-level = 3
 
 # Fast local optimized profile for rapid iteration without touching [profile.release].
 # Usage: cargo build --profile release-fast --features webdav-http3
