@@ -13,8 +13,8 @@
 ## 1. 可独立领取并闭合的任务清单
 | ID | 优先级 | 完整交付目标 | 状态 | 完成提交 / 验收证据 |
 |---|---|---|---|---|
-| OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | OPEN | — |
-| OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | OPEN | — |
+| OUT-01A | P0 | Unix Native Server 新文件单阶段无复制发布、Linux/macOS 实测 | PARTIAL | `0f81c0d1`（Windows x64 源码集成 + `check`/`rustfmt`/`independent_history_tests`/I/O 策略检查通过；Linux/macOS 交叉编译因缺少 `x86_64-linux-gnu-gcc` 受阻，真实 Unix 运行与 512 MiB 实测待对应主机） |
+| OUT-01B | P0 | Unix Native Server 已有文件替换、删除、历史事务及恢复 | PARTIAL | `0f81c0d1`（`unix_native_retirement` 资格门控 + 持久化 `ReplacementJournal` + 512 MiB fixture；真实 Linux/macOS 实测与 Windows `server_single_stage` 测试待后续） |
 | OUT-02 | P0 | Windows installer repair 未知登记证据保全及隔离实测 | PARTIAL | `4fb88e7d`（源码 + `ISCC.exe` 隔离编译 + 隔离 NTFS/ACL/native file ID fixture 204/204；真实主机交互安装未执行） |
 | OUT-03 | P1 | 普通 WPS 数据 Packing 接入公共数据包，而非预览包 | OPEN | — |
 | OUT-04 | P1 | 公共物理 Pack GC 的真实有资格实现，逐驱动适配 | OPEN | — |
@@ -157,3 +157,39 @@ OD/GD 现有下载结果 B3 存 SQLite baseline（OD Record.Entry.hash、GD Entr
     - `WPS 365`：审计 PASS；完整 `src` 与真实账号 HOLD
     - `Direct/Serve/Restic`：基线普查 PASS；实时远端端点 HOLD
 - 尚未覆盖、失败的真实情况及后续变更：3 项既有 `onedrive` 单元测试失败（`upload` / `wire_tests`）待排查；真实云存储供应商账户（OneDrive / Google Drive / WPS 365）及 Direct/Serve/Restic 实时远端端点验收尚未执行，因此状态保持 `PARTIAL`。
+
+### OUT-01A 完成记录
+- ID / status / date / 开发者（可选）：`OUT-01A` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`0f81c0d1` — `feat(server): integrate Unix single-stage publish and in-place retirement qualification (OUT-01A/01B) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1；无 WSL、无 `x86_64-linux-gnu-gcc`、无 macOS 运行时）
+- 涉及文件（与 OUT-01B 同次提交，共 8 个文件）：
+  - `crates/base/src/rename.rs`：新增 `rename_no_replace_at` 原语
+  - `src/owned_removal.rs`：委托至公共无覆盖重命名原语
+  - `src/server_single_stage_intent.rs`：共享持久化 intent
+  - `src/server_single_stage_unix.rs`：Unix actor（持有父目录 dirfd + `O_NOFOLLOW` + 精确 `(dev, ino)` + `renameat2(RENAME_NOREPLACE)` / `renameatx_np(RENAME_EXCL)` + `sync_all` + 发布后读回租约）
+  - `src/server_single_stage.rs`、`src/index.rs`、`src/server.rs`：生产路径接入与 512 MiB 及故障/竞态 fixture
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
+  - `rustfmt --edition 2021 --emit stdout <file>`（全部 8 个文件）→ exit `0`（仅语法解析）
+  - `cargo test --locked --target-dir target/seat2-win -p cloudsync-base --lib -- independent_history_tests` → exit `0`（`5 passed; 0 failed`）
+  - `cargo check --locked --target-dir target/seat2-win --lib` → exit `0`
+  - `cargo check --target x86_64-unknown-linux-gnu ...` → exit `1`（`libsqlite3-sys v0.30.1` 报错 `failed to find tool "x86_64-linux-gnu-gcc"` — 主机工具链阻塞，非 Rust 代码错误）
+  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `src/remote_recycle_flow.rs` 编译恢复后补跑。
+
+### OUT-01B 完成记录
+- ID / status / date / 开发者（可选）：`OUT-01B` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`0f81c0d1` — `feat(server): integrate Unix single-stage publish and in-place retirement qualification (OUT-01A/01B) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1；无 WSL、无 `x86_64-linux-gnu-gcc`、无 macOS 运行时）
+- 涉及文件（与 OUT-01A 同次提交，共 8 个文件）：
+  - `crates/base/src/model.rs`：新增 `unix_native_retirement` 类型化资格门控，在 `OrdinarySharedUid` 与 `NoAtomicTargetIdentityCas` 条件下显式拒绝复制 fallback
+  - `src/server_single_stage.rs` / `src/server_single_stage_intent.rs` / `src/server_single_stage_unix.rs` / `src/index.rs` / `src/server.rs`：持久化 `ReplacementJournal` 分阶段原位覆盖/删除/历史状态机及 512 MiB fixture
+  - `crates/base/src/rename.rs` / `src/owned_removal.rs`：底层共享重命名与移除原语支撑
+- 运行过的确切命令、自然退出码、实际测试数量与通过数：
+  - `pwsh -NoProfile -ExecutionPolicy Bypass -File tests/transfer-io-policy.ps1` → exit `0`
+  - `rustfmt --edition 2021 --emit stdout <file>`（全部 8 个文件）→ exit `0`（仅语法解析）
+  - `cargo test --locked --target-dir target/seat2-win -p cloudsync-base --lib -- independent_history_tests` → exit `0`（`5 passed; 0 failed`）
+  - `cargo check --locked --target-dir target/seat2-win --lib` → exit `0`
+  - `cargo check --target x86_64-unknown-linux-gnu ...` → exit `1`（`failed to find tool "x86_64-linux-gnu-gcc"` in `libsqlite3-sys v0.30.1` — 主机工具链阻塞，非 Rust 代码错误）
+  - `cargo test --locked --target-dir target/seat2-win --lib -- server_single_stage` → exit `101`（临时受同级席位 `src/remote_recycle_flow.rs` 测试编译错误阻塞；本席位 8 个文件 0 错误；注：`src/direct_key_check.rs` 已在合并 `91321a75` 中解决）
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — 真实 Linux 与 macOS 编译和运行验收（含 512 MiB 不可压缩 fixture 与故障注入重启）须在对应 Linux/macOS 主机执行；Windows 下 `server_single_stage` 单元测试待 `src/remote_recycle_flow.rs` 编译恢复后补跑。
