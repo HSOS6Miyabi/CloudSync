@@ -169,16 +169,19 @@ mod tests{
             let client=WpsClient::from_owned_transformed_fixture(&listener,&config)?;
             let wire=stored.clone();
             let metadata=json!({"result":"ok","fileinfo":{"id":91,"fver":2,"groupid":7,"parentid":8,"fname":"a.txt","ftype":"file","fsize":wire.len(),"fsha":hex(&protocol_digest::Sha1::digest(&wire)),"deleted":false}}).to_string().into_bytes();
-            let ticket=json!({"result":"ok","url":format!("http://{addr}/storage/fixture-a")}).to_string().into_bytes();
+            let ticket=json!({"result":"ok","url":format!("http://{addr}/blob/fixture-a")}).to_string().into_bytes();
             let server=std::thread::spawn(move||->Result<()>{
-                for (route,body) in [("/api/v5/files/91/metadata?include=group",metadata.clone()),("/api/v5/groups/7/files/91/download?support_checksums=sha1",ticket),("/storage/fixture-a",wire),("/api/v5/files/91/metadata?include=group",metadata)]{
+                for (route,body) in [("/api/v5/files/91/metadata?include=group",metadata.clone()),("/api/v5/groups/7/files/91/download?support_checksums=sha1",ticket),("/blob/fixture-a",wire),("/api/v5/files/91/metadata?include=group",metadata)]{
                     let deadline=Instant::now()+Duration::from_secs(8);
                     let (mut stream,peer)=loop{match listener.accept(){
                         Ok(v)=>break v,
                         Err(e) if e.kind()==io::ErrorKind::WouldBlock&&Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(10)),
                         Err(e)=>return Err(e.into()),
                     }};
-                    ensure!(peer.ip().is_loopback(),"nonlocal fixture peer");stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    ensure!(peer.ip().is_loopback(),"nonlocal fixture peer");
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
                     let mut headers=Vec::new();
                     while !headers.ends_with(b"\r\n\r\n"){
                         ensure!(headers.len()<8192,"fixture request too large");let mut byte=[0u8;1];stream.read_exact(&mut byte)?;headers.push(byte[0]);
@@ -191,8 +194,11 @@ mod tests{
             });
             let (old,policy)=client.snapshot_transforms();
             let codec=select_path_transform(old.as_ref(),policy.as_ref(),Some("a.txt"))?;
-            let (window,observed,sha)=client.read_logical_observed(7,91,Some("a.txt"),0,0,None,Some(clear.len() as u64),codec,policy.as_ref(),legacy_sha)?;
-            server.join().unwrap()?;
+            let result=client.read_logical_observed(7,91,Some("a.txt"),0,0,None,Some(clear.len() as u64),codec,policy.as_ref(),legacy_sha);
+            if let Err(server_error)=server.join().expect("owned range fixture server panicked"){
+                anyhow::bail!("owned range fixture server: {server_error:#}; client result: {result:?}");
+            }
+            let (window,observed,sha)=result?;
             assert!(window.is_empty());
             assert_eq!(observed.hash,blake3::hash(&clear).to_hex().to_string());
             assert_eq!(observed.stored_sha1,hex(&protocol_digest::Sha1::digest(&stored)));

@@ -2946,6 +2946,7 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
     let data=b"owned fixture repeated source bytes, compressible\n".repeat(2048);
     let raw_sha1=hex(&protocol_digest::Sha1::digest(&data));
     for (compress,name,transformed,reuse) in [(false,"a.txt",false,false),(true,"a.txt",true,false),(true,"a.zip",false,false),(false,"a.txt",false,true)]{
+        eprintln!("WPS_OWNED_RAPID_CASE compress={compress} name={name} transformed={transformed} reuse={reuse}");
         let socket=TcpListener::bind(("127.0.0.1",0)).unwrap();socket.set_nonblocking(true).unwrap();
         let config=crate::config::Config::wps().with_option("transform_compress",if compress{"gzip"}else{"off"});
         let client=WpsClient::from_owned_transformed_fixture(&socket,&config).unwrap();
@@ -2970,7 +2971,12 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
                     }
                 };
                 ensure!(peer.ip().is_loopback(),"nonlocal fixture peer");
-                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                // The listener remains nonblocking for the acceptance
+                // deadline; its accepted Windows stream can inherit that
+                // mode. The fixture itself uses blocking exact read/write.
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
                 let mut headers=Vec::new();
                 while !headers.ends_with(b"\r\n\r\n"){
                     ensure!(headers.len()<8192,"fixture headers too large");let mut byte=[0u8;1];stream.read_exact(&mut byte)?;headers.push(byte[0]);
@@ -2978,7 +2984,7 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
                 let request=std::str::from_utf8(&headers)?;
                 let line=request.lines().next().context("fixture request missing")?;
                 let content_len=request.lines().find_map(|line|line.split_once(':').filter(|(key,_)|key.eq_ignore_ascii_case("Content-Length")).map(|(_,v)|v.trim().parse::<usize>())).transpose()?.unwrap_or(0);
-                ensure!(content_len<=8192,"fixture request body too large");
+                ensure!(content_len<=8192&&(phase==0||content_len>0),"fixture request body length invalid at phase {phase}");
                 let mut payload=vec![0u8;content_len];stream.read_exact(&mut payload)?;
                 let body=match phase{
                     0=>{
@@ -2989,18 +2995,18 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
                         json!({"result":"ok","store":"fixture","etag":"fixture-etag","key":"fixture-key"})
                     }
                     1=>{
-                        ensure!(line=="PUT /api/v5/files/upload/create_update HTTP/1.1","unexpected fixture ticket request");
+                        ensure!(line=="PUT /api/v5/files/upload/create_update HTTP/1.1","unexpected fixture ticket request: {line}");
                         let ticket:Value=serde_json::from_slice(&payload)?;
                         ensure!(ticket["sha1"].as_str()==Some(query["sha1"].as_str())
-                            &&ticket["size"].as_str()==Some(query["size"].as_str()),"fixture ticket stored identity differs");
+                            &&ticket["size"].as_str()==Some(query["size"].as_str()),"fixture ticket stored identity differs: actual size={} expected={}",ticket["size"],query["size"]);
                         json!({"result":"ok"})
                     }
                     _=>{
-                        ensure!(line=="POST /api/v5/files/file HTTP/1.1","unexpected fixture commit request");
+                        ensure!(line=="POST /api/v5/files/file HTTP/1.1","unexpected fixture commit request: {line}");
                         let commit:Value=serde_json::from_slice(&payload)?;
                         let size=query["size"].parse::<u64>()?;
                         ensure!(commit["sha1"].as_str()==Some(query["sha1"].as_str())
-                            &&commit["size"].as_u64()==Some(size),"fixture commit stored identity differs");
+                            &&commit["size"].as_u64()==Some(size),"fixture commit stored identity differs: actual size={} expected={}",commit["size"],size);
                         json!({"id":71,"fver":2,"groupid":1,"parentid":7,"fname":name,"fsize":size,"fsha":query["sha1"],"ftype":"file"})
                     }
                 }.to_string();
@@ -3012,15 +3018,19 @@ fn b3_live_upload_actual_preflight_selects_only_stored_protocol_sha1(){
         HELD_WIRE_PREHASHES.with(|n|n.set(0));
         let guard=||->Result<()>{Ok(())};
         let reopen=std::sync::Arc::new(move||Ok(File::open(&owner)?));
-        let (outcome,codec)=if reuse{
+        let result=if reuse{
             let observed=ObservedRawWireSha1::observe(&stable).unwrap();
             assert_eq!(observed.logical(),identity);
             assert_eq!(observed.sha1(),raw_sha1);
-            client.upload_ordinary_live_source_b3_with_raw_observation(1,7,name,name,&stable,&observed,None,None,false,&guard,reopen,false).unwrap()
+            client.upload_ordinary_live_source_b3_with_raw_observation(1,7,name,name,&stable,&observed,None,None,false,&guard,reopen,false)
         }else{
-            client.upload_ordinary_live_source_b3_observed_with_codec(1,7,name,name,&file,identity,None,None,false,&guard,reopen,false).unwrap()
+            client.upload_ordinary_live_source_b3_observed_with_codec(1,7,name,name,&file,identity,None,None,false,&guard,reopen,false)
         };
-        let query=server.join().unwrap().unwrap();
+        // Always report the real mock failure before panicking on the
+        // client's generic incomplete-response category. Never mask either.
+        let query=server.join().expect("owned rapid fixture server panicked").unwrap_or_else(|server_error|
+            panic!("owned rapid fixture server: {server_error:#}; client result: {result:?}"));
+        let (outcome,codec)=result.unwrap();
         let actual=outcome.commit_identity_hint.as_ref().unwrap();
         assert_eq!((actual.file_id,actual.version),(71,2));
         assert_eq!(outcome.stored_sha1,query["sha1"]);
