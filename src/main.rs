@@ -6,23 +6,7 @@ use anyhow::{ensure,Context,Result};
 use clap::{Parser,Subcommand};
 use cloudsync_transfer_io::connection_security::ConnectionSecurity;
 
-#[derive(clap::Args,Clone,Copy,Debug)]
-struct NativeConnectionSecurityArgs{
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().ignore_tls_certificate_errors)]
-    ignore_tls_certificate_errors:bool,
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().follow_redirects)]
-    follow_redirects:bool,
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().allow_cross_domain_redirects)]
-    allow_cross_domain_redirects:bool,
-    #[arg(long,action=clap::ArgAction::Set,default_value_t=ConnectionSecurity::default().allow_credential_forwarding)]
-    allow_credential_forwarding:bool,
-}
-impl From<NativeConnectionSecurityArgs> for ConnectionSecurity{
-    fn from(args:NativeConnectionSecurityArgs)->Self{
-        Self{ignore_tls_certificate_errors:args.ignore_tls_certificate_errors,follow_redirects:args.follow_redirects,
-            allow_cross_domain_redirects:args.allow_cross_domain_redirects,allow_credential_forwarding:args.allow_credential_forwarding}
-    }
-}
+use cloudsync::native_connection_security_cli::NativeConnectionSecurityArgs;
 #[cfg(test)]
 #[test]
 fn native_client_and_detach_connection_security_cli_choices(){
@@ -40,6 +24,10 @@ fn native_client_and_detach_connection_security_cli_choices(){
         "--ignore-tls-certificate-errors=true","--follow-redirects=false","--allow-cross-domain-redirects=true","--allow-credential-forwarding=true"]).unwrap();
     let Command::Detach{connection_security,..}=args.command else{panic!("detach expected")};
     assert_eq!(ConnectionSecurity::from(connection_security),explicit);
+    let args=Args::try_parse_from(["cloudsync","storage-usage","--server","https://fixture.invalid",
+        "--ignore-tls-certificate-errors=true","--follow-redirects=false","--allow-cross-domain-redirects=true","--allow-credential-forwarding=true"]).unwrap();
+    let Command::StorageUsage(usage)=args.command else{panic!("storage usage expected")};
+    assert_eq!(ConnectionSecurity::from(usage.connection_security),explicit);
  });
 }
 use cloudsync::{client::Client,server::Server,listener::{ListenOptions,parse_mode},processor_family::ProcessorFamily};
@@ -185,6 +173,8 @@ enum Command{
         /// Bind a new index to this local directory and OneDrive folder.
         #[arg(long)]initialize:bool,
         #[arg(long)]once:bool,
+        /// Keep the configured encryption key although stored files need another one. Lists those files; they are not repaired.
+        #[arg(long,requires="once")]accept_encryption_key:bool,
         #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(1..))]interval:u64,
         /// Archive unchanged local files removed from OneDrive.
         #[arg(long)]delete_local:bool,
@@ -279,6 +269,8 @@ enum Command{
         #[arg(long)]state:PathBuf,
         #[arg(long)]storage:PathBuf,
         #[arg(long)]once:bool,
+        /// Keep the configured encryption key although stored files need another one. Lists those files; they are not repaired.
+        #[arg(long,requires="once")]accept_encryption_key:bool,
         #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(1..=86400))]interval:u64,
         /// Propagate verified Drive deletions to unchanged local files.
         #[arg(long)]delete_local:bool,
@@ -1957,7 +1949,7 @@ fn run()->Result<()>{
             return Ok(());
         }
 
-        Command::OneDrive{root:_,state:_,storage,sign_in,initialize:_,once,interval,delete_local,delete_remote}=>{
+        Command::OneDrive{root:_,state:_,storage,sign_in,initialize:_,once,accept_encryption_key,interval,delete_local,delete_remote}=>{
             ensure!(std::env::var_os("CLOUDSYNC_DESKTOP_PROFILE").is_none()||!(sign_in||delete_local||delete_remote),
                 "Desktop OneDrive requires configured credentials and non-deleting sync");
             let (route,mut config)=od_gd_workspace_route.context("OneDrive family preflight missing")?;
@@ -2012,6 +2004,7 @@ fn run()->Result<()>{
             cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
             sync.set_deletions(delete_local,delete_remote);
             sync.load_transforms_from_storage(&storage,&config)?;
+            if accept_encryption_key{sync.accept_encryption_key();}
             #[cfg(windows)] return cloudsync::drive_owner_policy::run_onedrive(&mut sync,&verified,&storage,&config,once,interval);
             #[cfg(not(windows))] sync.run(once,interval)
         }
@@ -2236,7 +2229,7 @@ fn run()->Result<()>{
             }
         }
         Command::DirectS3Route(_)=>unreachable!("handled before ordinary workspace initialization"),
-        Command::GoogleDrive{root:_,state:_,storage,once,interval,delete_local,delete_remote}=>{
+        Command::GoogleDrive{root:_,state:_,storage,once,accept_encryption_key,interval,delete_local,delete_remote}=>{
             let (route,mut config)=od_gd_workspace_route.context("Google Drive family preflight missing")?;
             let prebound=if a.enroll_processor_family{
                 let drive=cloudsync::google_drive::Drive::open_with_storage(&config,Some(&storage))?;
@@ -2248,7 +2241,7 @@ fn run()->Result<()>{
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
             verified.verify_workspace(&workspace,&config)?;
             let config_cell=std::cell::RefCell::new(config);
-            let drive=if let Some(drive)=prebound{drive}else{
+            let mut drive=if let Some(drive)=prebound{drive}else{
                 cloudsync::sync_autorepair::open_with_repair_retry(
                     "google-drive",Some(&state),3,||false,
                     |_|{
@@ -2279,6 +2272,7 @@ fn run()->Result<()>{
             };
             let config=config_cell.into_inner();
             drive.verify_family_destination(&config)?;
+            if accept_encryption_key{drive.accept_encryption_key();}
             cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
             #[cfg(windows)] return cloudsync::drive_owner_policy::run_google_drive(drive,workspace,&verified,&storage,&config,once,interval,delete_local,delete_remote);
             #[cfg(not(windows))] drive.run_owned_with_storage(workspace,&verified,&config,Some(&storage),once,interval,delete_local,delete_remote)
@@ -2711,11 +2705,12 @@ fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profil
  let args=Args::try_parse_from(exact.clone()).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::FreshRawExport{
   path,expected:1,part_profile:ManagedFreshRawPartProfile::Legacy64KiB,max_operation_bytes:2097152,execute:true,..},..}if path=="fresh.bin"));
- exact[14]="standard-4-mib";
+ let profile=exact.iter().position(|arg|*arg=="--part-profile").unwrap()+1;
+ exact[profile]="standard-4-mib";
  let args=Args::try_parse_from(exact.clone()).unwrap();
  assert!(matches!(args.command,Command::ManagedLocal{command:ManagedLocalCommand::FreshRawExport{
   part_profile:ManagedFreshRawPartProfile::Standard4MiB,execute:true,..},..}));
- exact[14]="16-mib";
+ exact[profile]="16-mib";
  assert!(Args::try_parse_from(exact).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","fixture","sync-once","--execute"]).is_err());
  });

@@ -134,7 +134,7 @@ pub(crate) fn verify_v2_current_group_on_store(
             let scope=p.build_scope(Some(head.clone()))?;
             let (op,rt)=p.s3_parts()?;
             let manifest_key=scope.historical_key(&head.manifest)?;
-            let raw=s3_conditional_get_full_once(op,rt,&manifest_key,&head.manifest.etag,
+            let raw=s3_conditional_get_full_once(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,&manifest_key,&head.manifest.etag,
                 S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
                 .map_err(|e|anyhow::anyhow!("v2 cold Pack manifest conditional read: {e}"))?;
             let codec=DataPackKeySuite::new(master,chain.key_parameters(),chain.binding(),false)?;
@@ -170,7 +170,7 @@ pub(crate) fn verify_v2_current_group_on_store(
                 let etag=receipt.pack_etags.get(id).context("v2 cold Pack ETag absent")?;
                 let key=scope.pack_key(id)?;
                 // Verify the complete immutable Pack, including bytes not covered by record ranges.
-                let _=s3_conditional_get_full_once(op,rt,&key,etag,S3_PREVIEW_PACK_MAX,
+                let _=s3_conditional_get_full_once(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,&key,etag,S3_PREVIEW_PACK_MAX,
                     Some(pack.len),Some(id)).map_err(|e|anyhow::anyhow!("v2 cold Pack whole object read: {e}"))?;
                 keys.push(key);
             }
@@ -213,7 +213,7 @@ pub(crate) fn verify_v2_current_group_on_store(
             let (op,rt)=p.s3_parts()?;
             let seal=&wire.envelope_seal;
             let env_key=p.envelope_key(seal.generation,&seal.digest);
-            let raw=s3_conditional_get_full_once(op,rt,&env_key,&seal.etag,SPLIT_ENVELOPE_MAX_BYTES,
+            let raw=s3_conditional_get_full_once(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,&env_key,&seal.etag,SPLIT_ENVELOPE_MAX_BYTES,
                 Some(seal.bytes),Some(&seal.digest))
                 .map_err(|e|anyhow::anyhow!("v2 cold Split envelope conditional read: {e}"))?;
             let env:RemoteSplitGenerationEnvelope=serde_json::from_slice(&raw)?;
@@ -232,9 +232,9 @@ pub(crate) fn verify_v2_current_group_on_store(
             keys.push(p.head_key());
             keys.push(env_key);
             let readback=if group.crypt_split_recipe().is_some(){
-                verify_crypt_split_readonly_digest(op,rt,chain.binding(),&env,group,&held[0],&codec,&receipt,master,chain.key_parameters())?
-            }else if group.zstd_split_recipe().is_some(){verify_zstd_split_readonly_digest(op,rt,chain.binding(),&env,group,&held[0],&codec,&receipt)?}
-            else{verify_raw_split_readonly_digest(op,rt,chain.binding(),&env,group,&held[0],&codec,&receipt)?};
+                verify_crypt_split_readonly_digest(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,chain.binding(),&env,group,&held[0],&codec,&receipt,master,chain.key_parameters())?
+            }else if group.zstd_split_recipe().is_some(){verify_zstd_split_readonly_digest(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,chain.binding(),&env,group,&held[0],&codec,&receipt)?}
+            else{verify_raw_split_readonly_digest(op,store.remote_http_security().context("S3 connection policy unavailable")?,rt,chain.binding(),&env,group,&held[0],&codec,&receipt)?};
             ensure!(readback.data_parts==receipt.data_parts_count && readback.range_receipts>=readback.data_parts,
                 "v2 cold Split complete range proof mismatch");
             keys.extend(readback.member_keys);

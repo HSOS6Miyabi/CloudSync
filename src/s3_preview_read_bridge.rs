@@ -112,16 +112,19 @@ impl<T:HttpTransport> HttpTransport for Gate<T>{
  }
 }
 pub(crate) struct S3PreviewReadBridge<A:S3PreviewReadOwner>{
- op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,authority:ObservedPreviewAuthority,
+ op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,scope:S3PreviewNamespace,grant:S3PreviewReadGrant,authority:ObservedPreviewAuthority,security:crate::storage_config::ConnectionSecurity,
 }
 impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
  pub(crate) fn open(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>)->Result<Self>{
+  Self::open_with_security(op,runtime,owner,crate::storage_config::ConnectionSecurity::default())
+ }
+ pub(crate) fn open_with_security(op:Arc<Operator>,runtime:Arc<tokio::runtime::Runtime>,owner:Arc<A>,security:crate::storage_config::ConnectionSecurity)->Result<Self>{
   let info=op.info();let cap=info.capability();
   ensure!(info.scheme()=="s3"&&cap.read&&cap.read_with_if_match,"conditional S3 preview read unavailable");
   let scope=owner.current_namespace(&op)?.context("no authenticated preview S3 namespace")?;
   let grant=owner.current_read_grant(&op,&scope)?.context("no authenticated S3 read grant")?;
   ensure!(scope.valid()&&info.name()==scope.operator_name&&info.root()==scope.operator_root&&grant.valid(&scope),"S3 preview read scope invalid");
-  let this=Self{op,runtime,owner,scope,grant,authority:ObservedPreviewAuthority::default()};this.check()?;Ok(this)
+  let this=Self{op,runtime,owner,scope,grant,authority:ObservedPreviewAuthority::default(),security};this.check()?;Ok(this)
  }
  fn check(&self)->Result<()>{
   ensure!(self.authority.check(||self.owner.current_namespace(&self.op).is_ok_and(|v|v.as_ref()==Some(&self.scope))&&self.owner.current_read_grant(&self.op,&self.scope).is_ok_and(|v|v.as_ref()==Some(&self.grant))),"S3 preview read authority changed or retired");Ok(())
@@ -187,7 +190,7 @@ impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
   // Separate strict read client: no proxy, redirects, retry, decoding or
   // arbitrary endpoint selection. Existing operator signs; no credential
   // extraction or custom CA downgrade. Unsupported trust/endpoint stays HOLD.
-  let client=reqwest013::Client::builder().no_proxy().redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never())
+  let client=crate::remote_store::storage_http_builder(self.security).no_proxy()
    .no_gzip().no_brotli().no_deflate().no_zstd().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
    .build().map_err(|_|anyhow::anyhow!("S3 preview strict client unavailable"))?;
   self.read_through(v,object,ReqwestTransport::new(client))

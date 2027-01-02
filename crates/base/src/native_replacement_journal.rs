@@ -173,6 +173,17 @@ impl ReplacementJournal{
             params![self.scope,op,target,proof,ph,n,nh,c,ch])?==1,"unpublished candidate release CAS refused");
         tx.commit()?;Ok(())
     }
+    /// Releases a sealed replacement whose first rename never happened. The
+    /// caller has deleted its own candidate and proven that nothing was moved.
+    pub fn withdraw_unmoved<T:Serialize,A:Serialize>(&mut self,op:&str,intent:&T,discard:&A)->Result<()>{
+        let raw=canonical(intent)?;let b3=blake3::hash(&raw).to_hex().to_string();
+        let proof=canonical(discard)?;let ph=blake3::hash(&proof).to_hex().to_string();
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(tx.execute("UPDATE native_replacement_intent SET phase=-3,aborted=?4,aborted_b3=?5
+            WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?6 AND phase IN(0,1) AND receipt IS NULL AND aborted IS NULL",
+            params![self.scope,op,raw,proof,ph,b3])?==1,"sealed replacement withdrawal CAS refused");
+        tx.commit()?;Ok(())
+    }
     /// Only a successful exact DB absence may start a fresh reservation.
     /// An existing operation with different target is evidence, never absent.
     pub fn operation_present(&self,op:&str,target:&str)->Result<bool>{

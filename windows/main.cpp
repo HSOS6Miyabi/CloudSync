@@ -2554,6 +2554,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     fs::path activeState,activeRoot;
     std::wstring activeEndpoint;
+    ::connection_security_ui::Settings activeNativeConnectionSecurity{};
     AgentLineFramer pending;
     std::optional<std::chrono::steady_clock::time_point> exitObserved;
     agent_exit::Evidence agentExit;
@@ -5601,7 +5602,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(enrollProcessorFamily)cmd+=L" --enroll-processor-family";
         if(explicitTransition)cmd+=L" --transition-cloud-mode";
         if(selectedMode==0){cmd+=L" client"+locations+L" --server "+quote(endpoint)+L" --notify "+modes[mode]+L" --interval "+std::to_wstring(secs)+L" --parallelism "+std::to_wstring(validated.parallelism);
-            cmd+=::connection_security_ui::native_cli_arguments(nativeSecurity->value());if(cloud.IsOn())cmd+=L" --cloud-files";}
+            // Freeze the exact policy sent to the running Native child. A
+            // subsequent unsaved/applied draft is not its active authority.
+            activeNativeConnectionSecurity=nativeSecurity->value();
+            cmd+=::connection_security_ui::native_cli_arguments(activeNativeConnectionSecurity);if(cloud.IsOn())cmd+=L" --cloud-files";}
         else if(selectedMode==1){cmd+=L" direct"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);if(initializeDirect.IsOn())cmd+=L" --initialize";if(checkMtime.IsOn())cmd+=L" --check-remote-mtime";if(deleteRemote.IsOn())cmd+=L" --delete-remote";}
         else if(selectedMode==2){cmd+=L" restic --storage "+quote(config)+L" mount"+locations+L" --label "+quote(label)+L" --remote-check-seconds "+std::to_wstring(validated.remoteCheck);}
         else if(selectedMode==driveMode){cmd+=L" google-drive"+locations+L" --storage "+quote(config)+L" --interval "+std::to_wstring(secs);}
@@ -13321,16 +13325,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // actual account settings page and production history dialog.
             for(auto const& viewport:std::vector<std::pair<int,std::wstring>>{{940,L"regular"},{700,L"compact"}}){
                 show_settings(1);fit_settings(settings,viewport.first,viewport.first==940?740:540);
-                storageMode.SelectedIndex(0);cloud.IsOn(false);
+                // Restic is a processor family, not a storage driver. The legacy
+                // combo row remains hidden and disabled; exercise the real valid
+                // Restic + Direct combination rather than forcing driver index 2.
+                auto legacyRestic=storageMode.Items().GetAt(2).try_as<ComboBoxItem>();
+                if(!legacyRestic||legacyRestic.IsEnabled()||legacyRestic.Visibility()!=Visibility::Collapsed||
+                   processor_family_ui::permitted(processor_family_ui::Family::CloudSync,2))
+                    throw std::runtime_error("The legacy Restic storage-driver row must remain unavailable");
                 for(int selected:{1,2}){
-                    storageMode.SelectedIndex(selected);
+                    processorFamily=processor_family_ui::Family::CloudSync;
+                    storageMode.SelectedIndex(0);cloud.IsOn(false);
+                    processorFamily=selected==2?processor_family_ui::Family::Restic:processor_family_ui::Family::CloudSync;
+                    storageMode.SelectedIndex(setup_ui::settings_combo_index(1));
                     co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
-                    if(server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||cloud.IsEnabled()||cloud.IsOn()!=(selected==2)||
+                    if(driver_mode()!=1||mode()!=selected||
+                       server.Visibility()!=Visibility::Collapsed||token.Visibility()!=Visibility::Collapsed||
+                       !nativeSecurity||nativeSecurity->panel.Visibility()!=Visibility::Collapsed||cloud.IsEnabled()||cloud.IsOn()!=(selected==2)||
                         initializeDirect.Visibility()!=(selected==1?Visibility::Visible:Visibility::Collapsed)||
                         repositoryPassword.Visibility()!=(selected==2?Visibility::Visible:Visibility::Collapsed)||
                         advancedCard.Visibility()!=Visibility::Collapsed||onDemandCard.Visibility()!=(selected==1?Visibility::Collapsed:Visibility::Visible)||
                         detachCard.Visibility()!=((registered_root().empty()&&!activeCloud)?Visibility::Collapsed:Visibility::Visible))
-                        throw std::runtime_error("Storage mode controls have incorrect visibility or availability");
+                        throw std::runtime_error("Storage mode controls have incorrect visibility or availability (expected runtime "+std::to_string(selected)+", driver "+std::to_string(driver_mode())+", effective runtime "+std::to_string(mode())+")");
                     auto scroll=pageHost.Content().as<ScrollViewer>();auto page=pages[1].as<FrameworkElement>();
                     auto target=storageConfig.TransformToVisual(page).TransformPoint({0,0});
                     auto offset=std::min(std::max(0.0,static_cast<double>(target.Y)-65.0),scroll.ScrollableHeight());
@@ -13421,6 +13436,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     }
                 }
                 // WPS 365 is a dedicated guided setup, not the generic storage editor.
+                processorFamily=processor_family_ui::Family::CloudSync;
                 storageMode.SelectedIndex(3);
                 co_await winrt::resume_after(std::chrono::milliseconds(400));co_await ui;
                     if(storageMode.SelectedIndex()!=3||wpsCard.Visibility()!=Visibility::Visible||storageCard.Visibility()!=Visibility::Collapsed||
