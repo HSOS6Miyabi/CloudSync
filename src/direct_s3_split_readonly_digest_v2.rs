@@ -39,29 +39,29 @@ pub(super) struct RawSplitV2Readback{
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn verify_raw_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
+pub(super) fn verify_raw_split_readonly_digest(op:&Operator,security:ConnectionSecurity,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
     env:&RemoteSplitGenerationEnvelope,group:&LocalV2ColdGroup,source:&ColdV2HeldSource,codec:&LargeChunkManifestCodecV4,
     receipt:&CommittedSplitV4Receipt)->Result<RawSplitV2Readback>{
     ensure!(group.crypt_split_recipe().is_none()&&group.zstd_split_recipe().is_none(),"v2 cold raw Split recipe mismatch");
-    verify_split_readonly_digest(op,runtime,binding,env,group,source,codec,receipt,None)
+    verify_split_readonly_digest(op,security,runtime,binding,env,group,source,codec,receipt,None)
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn verify_crypt_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
+pub(super) fn verify_crypt_split_readonly_digest(op:&Operator,security:ConnectionSecurity,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
     env:&RemoteSplitGenerationEnvelope,group:&LocalV2ColdGroup,source:&ColdV2HeldSource,codec:&LargeChunkManifestCodecV4,
     receipt:&CommittedSplitV4Receipt,master:&str,params:&PublicParameters)->Result<RawSplitV2Readback>{
     let recipe=group.crypt_split_recipe().context("v2 cold explicit crypt recipe required")?;
     let key=CryptSplitContentKeyV2::derive(master,params,binding,recipe)?;
-    verify_split_readonly_digest(op,runtime,binding,env,group,source,codec,receipt,Some(&key))
+    verify_split_readonly_digest(op,security,runtime,binding,env,group,source,codec,receipt,Some(&key))
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn verify_zstd_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
+pub(super) fn verify_zstd_split_readonly_digest(op:&Operator,security:ConnectionSecurity,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
     env:&RemoteSplitGenerationEnvelope,group:&LocalV2ColdGroup,source:&ColdV2HeldSource,codec:&LargeChunkManifestCodecV4,
     receipt:&CommittedSplitV4Receipt)->Result<RawSplitV2Readback>{
     ensure!(group.zstd_split_recipe().is_some()&&group.crypt_split_recipe().is_none(),"v2 cold explicit Zstd recipe required");
-    verify_split_readonly_digest(op,runtime,binding,env,group,source,codec,receipt,None)
+    verify_split_readonly_digest(op,security,runtime,binding,env,group,source,codec,receipt,None)
 }
 #[allow(clippy::too_many_arguments)]
-fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
+fn verify_split_readonly_digest(op:&Operator,security:ConnectionSecurity,runtime:&Arc<tokio::runtime::Runtime>,binding:&Binding,
     env:&RemoteSplitGenerationEnvelope,group:&LocalV2ColdGroup,source:&ColdV2HeldSource,codec:&LargeChunkManifestCodecV4,
     receipt:&CommittedSplitV4Receipt,key:Option<&CryptSplitContentKeyV2>)->Result<RawSplitV2Readback>{
     source.verify()?;let binding_id=pack_binding(binding)?;
@@ -147,7 +147,7 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     }
     let marker=marker.context("v2 cold Split commit marker absent")?;let expected_marker=&shape.markers()[0];
     ensure!(marker.relative_path==expected_marker.path&&marker.bytes==expected_marker.bytes.len() as u64,"v2 cold Split marker plan mismatch");
-    let raw_marker=s3_conditional_get_full_once(op,runtime,&marker.s3_key,&marker.etag,MAX_MARKER_V2,Some(marker.bytes),Some(&marker.blake3))
+    let raw_marker=s3_conditional_get_full_once(op,security,runtime,&marker.s3_key,&marker.etag,MAX_MARKER_V2,Some(marker.bytes),Some(&marker.blake3))
         .map_err(|e|anyhow::anyhow!("v2 cold Split actual commit marker GET: {e}"))?;
     ensure!(raw_marker==expected_marker.bytes,"v2 cold Split actual marker bytes/hash mismatch");
     let decoded=chunks::read_rclone(&wire_name,part_bytes,&RcloneFormat::default(),&raw_marker,&members,cl)?;
@@ -155,7 +155,7 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
         "v2 cold actual rclone metadata/part census mismatch");
     let sidecar_bytes=if let Some(r)=zstd{
         let member=sidecar.context("v2 cold Zstd sidecar member absent")?;let descriptor=side.context("v2 cold Zstd sidecar descriptor absent")?;
-        let raw=s3_conditional_get_full_once(op,runtime,&member.s3_key,&member.etag,limits.max_sidecar_bytes as u64,Some(member.bytes),Some(&member.blake3))
+        let raw=s3_conditional_get_full_once(op,security,runtime,&member.s3_key,&member.etag,limits.max_sidecar_bytes as u64,Some(member.bytes),Some(&member.blake3))
             .map_err(|e|anyhow::anyhow!("v2 cold Zstd sidecar conditional GET: {e}"))?;
         ensure!(member.blake3==descriptor.wire_blake3,"v2 cold Zstd sidecar exact wire digest mismatch");
         let meta:wps365_sdk::transform::RcloneObjectMetadata=serde_json::from_slice(&raw)?;
@@ -165,7 +165,7 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     }else{ensure!(sidecar.is_none(),"v2 cold unexpected sidecar");None};
     source.verify()?;let local=source.digests()?;
     let range_receipts=Arc::new(Mutex::new(Vec::new()));
-    let mut remote=split_stream::Reader::new(op.clone(),runtime.clone(),parts.clone(),range_receipts.clone());
+    let mut remote=split_stream::Reader::new(op.clone(),security,runtime.clone(),parts.clone(),range_receipts.clone());
 
     // Raw data is already plaintext,
     // and the Zstd decoder verifies the expected logical BLAKE3 and metadata.

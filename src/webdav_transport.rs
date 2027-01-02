@@ -108,6 +108,13 @@ impl ProtocolPlan{
         let trust=TrustSnapshot::load(ca_file)?;
         Ok(Self{prefs,security,endpoint,extra_ca:Arc::new(transport_certificates(&trust)?),trust_marker:trust.identity_for_connection_security(security),explicit_ca:trust.has_explicit_roots()||security.ignore_tls_certificate_errors,choice:Arc::new(OnceCell::new()),last:Arc::new(AtomicU8::new(0)),ordinary:Arc::new(OnceCell::new()),isolated:Arc::new(OnceCell::new()),preview:Arc::new(OnceCell::new()),staged_put:Arc::new(OnceCell::new())})
     }
+    /// A service-issued temporary HTTPS URL is an independent anonymous
+    /// handoff, never permission to attach original DAV credentials. Its
+    /// actual HTTP redirect must still consult the shared redirect policy.
+    pub(super) fn permits_redirect_handoff(&self)->bool{self.security.follow_redirects}
+    pub(super) fn anonymous_redirect_target(&self,response:&reqwest013::Response)->Option<reqwest013::Url>{
+        redirect_hop(self.security,response.url(),&http::HeaderMap::new(),response.headers(),&[],0).map(|hop|hop.url)
+    }
     pub(super) fn trust_binding(&self)->(&str,bool){(&self.trust_marker,self.explicit_ca)}
     pub(super) fn https_trust_binding(&self)->Option<(String,bool)>{
         (self.endpoint.scheme()=="https").then(||(self.trust_marker.clone(),self.explicit_ca))
