@@ -1193,6 +1193,20 @@ pub enum RepairDecision {
     Escalate { kind: ErrorKind },
 }
 
+/// Permission to run a fast retry, separate from the diagnostic error kind.
+/// A durable transition may have submitted a write even if its error looks
+/// transient. Its owner must retain and reconcile the existing evidence on the
+/// ordinary recovery schedule; a generic retry must never dispatch it twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryOperationClass {
+    /// The actual operation is a remote read/observation, not a publication,
+    /// lock acquisition, restore, delete, or change to a remote reference.
+    ReadOnlyObservation,
+    /// Potentially mutating work, including recovery of a durable publication
+    /// and protected local projection. No automatic fast replay is authorized.
+    DurableMutationOrRecovery,
+}
+
 /// Classify an error from any storage driver without leaking provider secrets.
 pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
     // Hard security/integrity holds ALWAYS escalate immediately.
@@ -1617,7 +1631,51 @@ impl AutoRepair {
     /// orphaned staging cleanup), emit a redacted `AUTO REPAIR` event when an
     /// automatic strategy runs, and return the bounded [`RepairDecision`].
     pub fn plan(&mut self, error: &anyhow::Error) -> RepairDecision {
-        let kind = classify_error(error);
+        self.plan_classified(classify_error(error))
+    }
+
+    /// Run one correctly scoped operation. Only an explicitly read-only
+    /// observation may consume the existing quick-retry budget, and evidence
+    /// of a pending upload still stops that generic loop. The caller controls
+    /// cancellation and waiting; successful passes retain their existing
+    /// whole-pass `record_ok` boundary. Durable work returns its original
+    /// outcome after exactly one attempt, without pressure or retry events.
+    pub fn run_qualified_operation<T>(
+        &mut self,
+        class: RetryOperationClass,
+        mut run: impl FnMut() -> Result<T>,
+        mut should_stop: impl FnMut() -> bool,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<T> {
+        let mut outcome = run();
+        if class != RetryOperationClass::ReadOnlyObservation {
+            return outcome;
+        }
+        let mut retries = 0;
+        while let Err(ref error) = outcome {
+            if retries >= 3 || should_stop() {
+                break;
+            }
+            let kind = classify_error(error);
+            if kind == ErrorKind::UploadCommitPending {
+                break;
+            }
+            match self.plan_classified(kind) {
+                RepairDecision::RetryAfter { delay, .. } => {
+                    retries += 1;
+                    wait(delay);
+                    if should_stop() {
+                        break;
+                    }
+                    outcome = run();
+                }
+                RepairDecision::BackoffWithPressure { .. } | RepairDecision::Escalate { .. } => break,
+            }
+        }
+        outcome
+    }
+
+    fn plan_classified(&mut self, kind: ErrorKind) -> RepairDecision {
         match kind {
             ErrorKind::TransientLocalLockOrRace => {
                 if let Some(attempt) = self.take_budget(kind, 3, Duration::from_secs(60)) {
@@ -1913,6 +1971,86 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn qualified_operation_durable_error_does_not_replay_or_consume_retry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repair = AutoRepair::new("restic", dir.path().to_path_buf());
+        let mut attempts = 0;
+        let mut stops = 0;
+        let mut delays = Vec::new();
+        let error = repair.run_qualified_operation(
+            RetryOperationClass::DurableMutationOrRecovery,
+            || { attempts += 1; Err::<(), _>(anyhow::anyhow!("HTTP 503 service unavailable")) },
+            || { stops += 1; false },
+            |delay| delays.push(delay),
+        ).unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(stops, 0);
+        assert!(delays.is_empty());
+        assert_eq!(classify_error(&error), ErrorKind::RateLimitOrService);
+        assert!(is_offline_sync_error(&error));
+        // A later qualified observation still has its original retry budget.
+        let mut reads = 0;
+        let value = repair.run_qualified_operation(
+            RetryOperationClass::ReadOnlyObservation,
+            || { reads += 1; if reads <= 3 { Err(anyhow::anyhow!("HTTP 503 service unavailable")) } else { Ok(7) } },
+            || false,
+            |delay| delays.push(delay),
+        ).unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(reads, 4);
+        assert_eq!(delays, [1500, 3000, 6000].map(Duration::from_millis));
+    }
+
+    #[test]
+    fn qualified_operation_read_only_pending_evidence_never_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repair = AutoRepair::new("restic", dir.path().to_path_buf());
+        let mut reads = 0;
+        let mut delays = Vec::new();
+        let error = repair.run_qualified_operation(
+            RetryOperationClass::ReadOnlyObservation,
+            || { reads += 1; Err::<(), _>(anyhow::anyhow!("reconciliation-required")) },
+            || false,
+            |delay| delays.push(delay),
+        ).unwrap_err();
+        assert_eq!(reads, 1);
+        assert!(delays.is_empty());
+        assert_eq!(classify_error(&error), ErrorKind::UploadCommitPending);
+        assert!(!is_offline_sync_error(&error));
+    }
+
+    #[test]
+    fn qualified_operation_read_only_404_budget_and_stop_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repair = AutoRepair::new("restic", dir.path().to_path_buf());
+        let mut reads = 0;
+        let mut delays = Vec::new();
+        let error = repair.run_qualified_operation(
+            RetryOperationClass::ReadOnlyObservation,
+            || { reads += 1; Err::<(), _>(anyhow::anyhow!("HTTP 404 not found")) },
+            || false,
+            |delay| delays.push(delay),
+        ).unwrap_err();
+        assert_eq!(reads, 4);
+        assert_eq!(delays, [1000, 2000, 4000].map(Duration::from_millis));
+        assert_eq!(classify_error(&error), ErrorKind::TransientRemoteNotFound);
+        assert!(is_offline_sync_error(&error));
+        repair.record_ok();
+        let stopped = std::cell::Cell::new(false);
+        let mut reads = 0;
+        let mut delays = Vec::new();
+        let error = repair.run_qualified_operation(
+            RetryOperationClass::ReadOnlyObservation,
+            || { reads += 1; Err::<(), _>(anyhow::anyhow!("HTTP 404 not found")) },
+            || stopped.get(),
+            |delay| { delays.push(delay); stopped.set(true); },
+        ).unwrap_err();
+        assert_eq!(reads, 1);
+        assert_eq!(delays, [Duration::from_millis(1000)]);
+        assert_eq!(classify_error(&error), ErrorKind::TransientRemoteNotFound);
+    }
 
     #[test]
     fn onedrive_marker_handles_non_ascii_overlap_and_split_marker() {

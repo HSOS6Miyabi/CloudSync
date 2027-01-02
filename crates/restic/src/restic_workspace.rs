@@ -16,6 +16,9 @@ pub struct Mounted{
 }
 #[derive(serde::Serialize,serde::Deserialize)]
 struct Head{snapshot:String,root:String,#[serde(default)]paths:Option<Vec<String>>}
+// A qualified remote observation contains no authority to replay publication.
+// Applying either variant can write a protection reference and local state.
+enum ObservedRefresh{Pending(Head),New(Head)}
 /// Pure persistent binding gate, deliberately separate from provider registration.
 fn check_bound_trust(existing:bool,previous:Option<&str>,current:Option<(&str,bool)>)->Result<()>{
     if let Some((marker,_))=current{
@@ -601,22 +604,29 @@ impl Mounted{
         self.db.db.execute("INSERT INTO meta VALUES('restic_refresh_pending',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[serde_json::to_string(head)?])?;
         Ok(())
     }
-    fn refresh(&self)->Result<bool>{
-        self.resume_published()?;
-        self.refresh_session()?;
+    // Only observe existing local receipts/immutable remote snapshots here.
+    // Session reopening and stage/protect/apply are deliberately outside this
+    // retryable phase: both may issue remote writes, even during refresh.
+    fn observe_refresh_head(&self)->Result<Option<ObservedRefresh>>{
         if let Some(raw)=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_refresh_pending'",[],|r|r.get::<_,String>(0)).optional()?{
-            let head:Head=serde_json::from_str(&raw)?;self.stage(&head)?;self.apply(&head,false)?;return Ok(true)
+            return Ok(Some(ObservedRefresh::Pending(serde_json::from_str(&raw)?)))
         }
         let latest=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.latest(&self.label)?;
-        let Some(snapshot)=latest else{return Ok(false)};
-        if self.head()?.is_some_and(|h|h.snapshot==snapshot){return Ok(false)}
+        let Some(snapshot)=latest else{return Ok(None)};
+        if self.head()?.is_some_and(|h|h.snapshot==snapshot){return Ok(None)}
         let previous=self.head()?;
         let paths=if let Some(previous)=previous.as_ref().filter(|head|head.root=="workspace"){
             self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?.changed_paths(&previous.snapshot,&snapshot,"workspace")?
         }else{None};
-        let head=Head{snapshot,root:"workspace".into(),paths};
-        self.stage_refresh(&head)?;self.apply(&head,false)?;
-        Ok(true)
+        Ok(Some(ObservedRefresh::New(Head{snapshot,root:"workspace".into(),paths})))
+    }
+    fn apply_observed_refresh(&self,observed:Option<&ObservedRefresh>)->Result<()>{
+        match observed{
+            Some(ObservedRefresh::Pending(head))=>{self.stage(head)?;self.apply(head,false)?;}
+            Some(ObservedRefresh::New(head))=>{self.stage_refresh(head)?;self.apply(head,false)?;}
+            None=>{}
+        }
+        Ok(())
     }
     // Restore missing remote entries when a path is re-included. A local
     // file created or edited while excluded remains a local pending change.
@@ -939,23 +949,25 @@ impl Mounted{
             if late_observation.paused!=paused{cloudsync_base::sync_protocol::emit_sync_paused(late_observation.paused);paused=late_observation.paused;}
             if !late_observation.paused&&!restic_availability_deferred(&self.db.db)?{
                 let refresh_with_retry=|this:&mut Self,auto_repair:&mut cloudsync_base::sync_autorepair::AutoRepair|->Result<()>{
-                    let mut outcome=this.refresh().map(|_|());
-                    let mut auto_retries=0u32;
-                    while let Err(ref e)=outcome{
-                        if auto_retries>=3||controls.stop_pending().unwrap_or(true){break;}
-                        match auto_repair.plan(e){
-                            cloudsync_base::sync_autorepair::RepairDecision::RetryAfter{delay,..}=>{
-                                auto_retries+=1;
-                                cloudsync_transfer_io::sleep(delay);
-                                if controls.stop_pending().unwrap_or(true){break;}
-                                outcome=this.refresh().map(|_|());
-                            }
-                            cloudsync_base::sync_autorepair::RepairDecision::BackoffWithPressure{..}
-                            |cloudsync_base::sync_autorepair::RepairDecision::Escalate{..}=>break,
-                        }
-                    }
-                    if outcome.is_ok(){auto_repair.record_ok();}
-                    outcome
+                    use cloudsync_base::sync_autorepair::RetryOperationClass;
+                    // Snapshot recovery can send a durable candidate; reopening
+                    // a repository also creates/removes lock objects. Neither is
+                    // a read-only observation and neither may be replayed by the
+                    // fast loop. Their normal recovery guards remain authoritative.
+                    auto_repair.run_qualified_operation(RetryOperationClass::DurableMutationOrRecovery,
+                        ||{this.resume_published()?;this.refresh_session()},
+                        ||controls.stop_pending().unwrap_or(true),cloudsync_transfer_io::sleep)?;
+                    let observed=auto_repair.run_qualified_operation(RetryOperationClass::ReadOnlyObservation,
+                        ||this.observe_refresh_head(),
+                        ||controls.stop_pending().unwrap_or(true),cloudsync_transfer_io::sleep)?;
+                    // stage() also publishes the snapshot protection reference.
+                    // Even a transient-looking error must retain its normal
+                    // pending/recovery behavior rather than re-entering stage.
+                    auto_repair.run_qualified_operation(RetryOperationClass::DurableMutationOrRecovery,
+                        ||this.apply_observed_refresh(observed.as_ref()),
+                        ||controls.stop_pending().unwrap_or(true),cloudsync_transfer_io::sleep)?;
+                    auto_repair.record_ok();
+                    Ok(())
                 };
                 let emit_restic_error=|e:&anyhow::Error|{
                     if cloudsync_base::sync_autorepair::is_offline_sync_error(e){
