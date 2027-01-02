@@ -74,6 +74,17 @@ pub(super) fn transfer(src: impl Read, mut dst: impl Write, size: u64) -> Result
     Ok(sums.finish(size))
 }
 
+/// A partial stored range cannot be compared to a whole-object Drive checksum.
+/// The caller still checks the exact selected generation before/after transfer.
+pub(super) fn transfer_partial(src:impl Read,mut dst:impl Write,size:u64)->Result<String>{
+    let mut hash=blake3::Hasher::new();
+    transfer_chunks(src,size,|bytes|{
+        dst.write_all(bytes)?;
+        hash.update(bytes);
+        Ok(())
+    })?;
+    Ok(hash.finalize().to_hex().to_string())
+}
 fn transfer_chunks(src:impl Read,size:u64,consume:impl FnMut(&[u8])->Result<()>)->Result<()>{
     use cloudsync_base::transfer::{exact_body_chunks,ExactBodyMessages};
     exact_body_chunks::<false,true>(src,size,ExactBodyMessages{
@@ -453,6 +464,15 @@ pub(super) fn download(client:&Client,w:&Workspace,item:&Item,path:&str,previous
 mod tests {
     use super::*;
 
+    #[test]
+    fn partial_range_has_only_required_blake3_and_exact_extent(){
+        let bytes=b"actual partial range";
+        let mut output=Vec::new();
+        assert_eq!(transfer_partial(&bytes[..],&mut output,bytes.len() as u64).unwrap(),blake3::hash(bytes).to_hex().to_string());
+        assert_eq!(output,bytes);
+        assert!(transfer_partial(&bytes[..],io::sink(),bytes.len() as u64-1).is_err());
+        assert!(transfer_partial(&bytes[..],io::sink(),bytes.len() as u64+1).is_err());
+    }
     #[test]
     fn verifies_exact_length_and_every_supplied_checksum() {
         let mut item: Item = serde_json::from_value(serde_json::json!({
