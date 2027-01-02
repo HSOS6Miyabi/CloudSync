@@ -40,3 +40,18 @@ inline bool parse_processor_policy_capability(std::string const& raw){
         return obj.Size()==1&&obj.HasKey(L"processor_policy_rules_v1")&&obj.GetNamedBoolean(L"processor_policy_rules_v1");
     }catch(...){return false;}
 }
+// Independent capability protocol, never broaden the older transport receipt.
+struct ResticFormatCapabilities {
+    bool confirmed=false,nativeBlake3=false,standardSha256=false;
+    bool permits(bool standard,bool unchanged)const noexcept{
+        return confirmed&&unchanged&&(standard?standardSha256:nativeBlake3);
+    }
+};
+inline ResticFormatCapabilities parse_restic_format_capabilities(std::string const& raw){
+    if(raw.empty()||raw.size()>4096)return {};
+    try{
+        auto obj=winrt::Windows::Data::Json::JsonObject::Parse(winrt::to_hstring(raw));
+        if(obj.Size()!=2||!obj.HasKey(L"restic_native_blake3_repository_v1")||!obj.HasKey(L"restic_standard_sha256_repository_v1"))return {};
+        return {true,obj.GetNamedBoolean(L"restic_native_blake3_repository_v1"),obj.GetNamedBoolean(L"restic_standard_sha256_repository_v1")};
+    }catch(...){return {};}
+}

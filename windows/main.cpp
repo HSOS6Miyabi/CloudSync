@@ -1112,7 +1112,7 @@ HWND hwnd(Window const& w){HWND h{};check_hresult(w.as<::IWindowNative>()->get_W
 #include "provider_recycle_capability_row_r2.h"
 // Query only the companion executable at the normal installation location.
 // No profile, storage config, credentials or user environment are passed.
-std::string probe_transport_capabilities(bool selection=false,bool pauseHydration=false,bool processorPolicy=false){
+std::string probe_transport_capabilities(bool selection=false,bool pauseHydration=false,bool processorPolicy=false,bool resticFormat=false){
     try{
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))return {};
         wchar_t windows[32768]{};auto n=GetSystemWindowsDirectoryW(windows,32768);if(!n||n>=32768)return {};
@@ -1122,11 +1122,56 @@ std::string probe_transport_capabilities(bool selection=false,bool pauseHydratio
         }env.push_back(0);
         auto opts=companion_command_options(exe,4096);
         opts.timeout=std::chrono::milliseconds{2500};
-        auto args=processorPolicy?L"processor-policy-capabilities":pauseHydration?L"pause-hydration-capabilities":
+        auto args=resticFormat?L"restic-format-capabilities":processorPolicy?L"processor-policy-capabilities":pauseHydration?L"pause-hydration-capabilities":
                   selection?L"selection-capabilities":L"transport-capabilities";
         auto result=process_runner::run_process(exe,args,env,opts);
         if(!result.ok()||result.win32_error)return {};
         return std::move(result.stdout_bytes);
+    }catch(...){return {};}
+}
+// The capability response is bound to the actual paired image, not to a
+// mutable workspace/config or inferred package compatibility. Hold only the
+// executable during the probe/explicit creation, never a user payload.
+struct ResticCompanionImage {
+    FILE_ID_INFO id{};FILE_BASIC_INFO basic{};FILE_STANDARD_INFO extent{};
+    bool valid=false;
+    static ResticCompanionImage read(HANDLE h){
+        ResticCompanionImage result;FILE_ATTRIBUTE_TAG_INFO tag{};
+        if(h==INVALID_HANDLE_VALUE||!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof tag)||
+            (tag.FileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))||tag.ReparseTag||
+            !GetFileInformationByHandleEx(h,FileIdInfo,&result.id,sizeof result.id)||
+            !GetFileInformationByHandleEx(h,FileBasicInfo,&result.basic,sizeof result.basic)||
+            !GetFileInformationByHandleEx(h,FileStandardInfo,&result.extent,sizeof result.extent)||
+            result.extent.EndOfFile.QuadPart<=0||result.extent.NumberOfLinks!=1)return {};
+        result.valid=true;return result;
+    }
+    bool same(ResticCompanionImage const& other)const noexcept{
+        return valid&&other.valid&&id.VolumeSerialNumber==other.id.VolumeSerialNumber&&
+            std::memcmp(id.FileId.Identifier,other.id.FileId.Identifier,sizeof id.FileId.Identifier)==0&&
+            basic.CreationTime.QuadPart==other.basic.CreationTime.QuadPart&&basic.LastWriteTime.QuadPart==other.basic.LastWriteTime.QuadPart&&
+            basic.ChangeTime.QuadPart==other.basic.ChangeTime.QuadPart&&extent.EndOfFile.QuadPart==other.extent.EndOfFile.QuadPart;
+    }
+};
+struct ResticCompanionHandle {
+    HANDLE value=INVALID_HANDLE_VALUE;
+    explicit ResticCompanionHandle(fs::path const& path):value(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)){}
+    ResticCompanionHandle(ResticCompanionHandle const&)=delete;ResticCompanionHandle& operator=(ResticCompanionHandle const&)=delete;
+    ~ResticCompanionHandle(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+};
+struct ResticWizardCapability {
+    ResticFormatCapabilities facts{};ResticCompanionImage image{};std::wstring profile;
+    bool permits(bool standard,std::wstring const& currentProfile)const noexcept{
+        return facts.permits(standard,image.valid&&profile==currentProfile);
+    }
+};
+ResticWizardCapability probe_restic_wizard_capability(std::wstring const& currentProfile){
+    try{
+        auto exe=executable_dir()/L"cloudsync.exe";ResticCompanionHandle held(exe);
+        auto before=ResticCompanionImage::read(held.value);if(!before.valid)return {};
+        auto facts=parse_restic_format_capabilities(probe_transport_capabilities(false,false,false,true));
+        ResticCompanionHandle again(exe);auto after=ResticCompanionImage::read(again.value);
+        if(!facts.confirmed||!before.same(after))return {};
+        return {facts,before,currentProfile};
     }catch(...){return {};}
 }
 // Fixed capability and actual runtime policy are deliberately independent of the saved preference.
@@ -2168,6 +2213,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::shared_ptr<wps_ui::WpsSetup> wpsSetup;
     std::shared_ptr<setup_ui::WizardUi> setupWizard;
     setup_ui::Initial wizardOriginal;
+    ResticWizardCapability wizardResticCapability;
     HANDLE directPendingFirstChild=nullptr;
     HANDLE firstWizardRetryHoldChild=nullptr;
     bool directPendingFullPass=false;
@@ -10602,6 +10648,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #endif
         try{
             wizardOriginal=wizard_snapshot();
+            // One bounded credential-free local probe for a fresh wizard;
+            // never re-launch the companion when rendering the form.
+            wizardResticCapability={};
+            if(!wizardOriginal.configured&&!wizardOriginal.connected&&!preselectExplicitFreshWps)
+                wizardResticCapability=probe_restic_wizard_capability(profileId);
             wizardReturnWorkspace=returnToWorkspaceOnCancel?profileId:std::wstring{};
             wizardActive=true;refresh_quit_instance();
             show_settings(0);
@@ -10616,7 +10667,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             setupWizard->open(initial);
             trace("wizard: opened");
-        }catch(...){wizardActive=false;refresh_quit_instance();wizardReturnWorkspace.clear();throw;}
+        }catch(...){wizardResticCapability={};wizardActive=false;refresh_quit_instance();wizardReturnWorkspace.clear();throw;}
     }
     void wizard_open_wps(){
         if(!setupWizard||!setupWizard->active()||child||wpsSetup||storageEditorOpen)return;
@@ -10726,6 +10777,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             require_known_profile_mode();
             const bool validWizardMode=processor_family_ui::permitted(final.processor_family,final.mode_index)&&final.runtime_mode_index==processor_family_ui::runtime_mode(final.processor_family,final.mode_index);
             if(!validWizardMode||setup_ui::settings_mode_index(final.mode)!=final.mode_index)throw hresult_error(E_FAIL,hstring(unsupported_profile_mode_message()));
+            // Optional held companion identity across the actual format
+            // initialization. A stale/superseded image never authorizes save.
+            std::optional<ResticCompanionHandle> resticCompanion;
+            if(final.processor_family==processor_family_ui::Family::Restic&&final.restic_initialize){
+                if(!final.restic_compatible||!wizardResticCapability.permits(*final.restic_compatible,profileId))
+                    throw std::runtime_error("Restic repository format capability is unavailable; no fallback");
+                resticCompanion.emplace(executable_dir()/L"cloudsync.exe");
+                if(!wizardResticCapability.image.same(ResticCompanionImage::read(resticCompanion->value))){
+                    wizardResticCapability={};throw std::runtime_error("CloudSync companion changed; reopen setup wizard");
+                }
+            }
             trace("wizard_connect: begin");
             const bool enrollProcessorFamily=!wizardOriginal.configured&&!wizardOriginal.connected&&load_setting(L"Mode").empty()&&registered_root().empty();
             auto persisted=processor_family_ui::parse(load_setting(L"ProcessorFamily"));
@@ -10738,8 +10800,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(final.restic_compatible||final.split_checksum_compatibility){
                     if(!final.fresh_compatibility_config||!enrollProcessorFamily||!wizard_fresh_compatibility_config(final.storage_config,final.processor_family))
                         throw std::runtime_error("Compatibility seed requires the freshly created workspace configuration");
-                    if(final.restic_compatible&&!*final.restic_compatible)
-                        throw std::runtime_error("CloudSync private Restic BLAKE3 repository creation is not qualified; no SHA256 fallback");
+                    if(final.restic_compatible&&!wizardResticCapability.permits(*final.restic_compatible,profileId))
+                        throw std::runtime_error("Selected Restic repository format is not qualified; no fallback");
                     auto field=final.restic_compatible?L"restic_repository_format":L"cloudsync_checksum_compatibility_seed";
                     std::wstring value=final.restic_compatible?(*final.restic_compatible?L"restic_sha256":L"native_blake3"):*final.split_checksum_compatibility;
                     if(final.restic_compatible&&final.split_checksum_compatibility)throw std::runtime_error("Conflicting processor compatibility choices");
@@ -10914,6 +10976,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(mount_after&&(!directPendingFirstChild||recorded))wizard_mount();
     }
     void wizard_closed(bool skipped,bool connected){
+        wizardResticCapability={};
         std::wstring returnWorkspace;returnWorkspace.swap(wizardReturnWorkspace);
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
         wizardActive=false;refresh_quit_instance();
@@ -10972,11 +11035,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         host.split_checksum_seed_ready=[this](std::wstring const& path){
             return wizard_fresh_compatibility_config(path,processor_family_ui::Family::CloudSync);
         };
-        // Current companion require_restic_family admits standard SHA256 only.
-        // Native remains fail-closed until its actual repository engine is
-        // qualified; never silently switch to the standard constructor.
+        // Use the one capability observation; no per-render process or
+        // provider query. Confirmation rechecks the exact companion image.
         host.restic_format_writer_ready=[this](std::wstring const& path,bool standard){
-            return standard&&wizard_fresh_compatibility_config(path,processor_family_ui::Family::Restic);
+            return wizardResticCapability.permits(standard,profileId)&&wizard_fresh_compatibility_config(path,processor_family_ui::Family::Restic);
         };
         host.connect=[this](setup_ui::Final const& final,std::wstring& error){return wizard_connect(final,error);};
         host.stop_connecting=[this]{stop_agent(false);};

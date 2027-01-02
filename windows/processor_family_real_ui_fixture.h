@@ -63,13 +63,13 @@ winrt::fire_and_forget smoke_family_wizard_only(){
         };
         auto checked=[](RadioButton const& b){return b&&b.IsChecked()&&b.IsChecked().Value();};
         auto lookup=[&](wchar_t const* id){wizard->root().as<FrameworkElement>().UpdateLayout();return find(wizard->root(),id);};
-        unsigned detachedCalls=0;bool syntheticChecksumReady=false,syntheticStandardReady=false;
+        unsigned detachedCalls=0;bool syntheticChecksumReady=false,syntheticStandardReady=false,syntheticNativeReady=false;
         auto open=[&](bool existing,std::optional<F> family,std::wstring config){
             if(wizard)wizard->abandon();parent.Children().Clear();
             setup_ui::Host host;host.theme=[this]{return settings_theme();};
             host.connect=[&](auto const&,auto&)->setup_ui::ConnectResult{++detachedCalls;return setup_ui::ConnectResult::Failed;};
             host.split_checksum_seed_ready=[&](auto const&){return syntheticChecksumReady;};
-            host.restic_format_writer_ready=[&](auto const&,bool standard){return standard&&syntheticStandardReady;};
+            host.restic_format_writer_ready=[&](auto const&,bool standard){return standard?syntheticStandardReady:syntheticNativeReady;};
             host.mount=[&]{++detachedCalls;};host.connected=[&](bool){++detachedCalls;};
             wizard=std::make_shared<setup_ui::WizardUi>(std::move(host));wizard->build(parent);
             setup_ui::Initial initial;initial.mode_index=1;initial.configured=existing;initial.processor_family=family;
@@ -135,7 +135,23 @@ winrt::fire_and_forget smoke_family_wizard_only(){
                 syntheticStandardReady=true;wizard->next();require(wizard->step()==S::Encryption);
                 compatible=lookup(L"WizardResticCompatibility").try_as<CheckBox>();
                 require(compatible&&compatible.IsEnabled()&&!compatible.IsChecked().Value());
-                compatible.IsChecked(true);wizard->next();require(wizard->step()==S::Folder);syntheticStandardReady=false;++cases;
+                compatible.IsChecked(true);wizard->next();require(wizard->step()==S::Folder);syntheticStandardReady=false;
+                // Native readiness is independent of standard. In a new
+                // isolated instance, the default unchecked format proceeds
+                // only after the mandatory password confirmation.
+                syntheticNativeReady=true;open(false,F::CloudSync,L"");
+                resticRadio=lookup(L"WizardFamilyRestic").try_as<RadioButton>();require(bool(resticRadio));resticRadio.IsChecked(true);
+                for(int i=0;i<50&&wizard->family()!=F::Restic;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(wizard->family()==F::Restic);enterEncryption(resticPath,true);
+                init=lookup(L"WizardResticInitialize").try_as<ToggleSwitch>();require(bool(init));init.IsOn(true);
+                for(int i=0;i<50&&!lookup(L"WizardResticCompatibility");++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                compatible=lookup(L"WizardResticCompatibility").try_as<CheckBox>();
+                require(compatible&&!compatible.IsChecked().Value()&&!compatible.IsEnabled());
+                wizard->next();require(wizard->step()==S::Encryption);
+                setPassword(L"WizardResticPassword",L"synthetic-native-pass");setPassword(L"WizardResticPasswordConfirm",L"synthetic-native-pass");
+                syntheticNativeReady=false;wizard->next();require(wizard->step()==S::Encryption);
+                syntheticNativeReady=true;wizard->next();require(wizard->step()==S::Folder);
+                syntheticNativeReady=false;++cases;
                 step=5;predicate=0;open(true,F::Restic,existingResticPath);
                 require(!lookup(L"WizardFamilyCloudSync").as<RadioButton>().IsEnabled()&&checked(lookup(L"WizardFamilyRestic").as<RadioButton>()));
                 enterEncryption(existingResticPath,false);init=lookup(L"WizardResticInitialize").try_as<ToggleSwitch>();
