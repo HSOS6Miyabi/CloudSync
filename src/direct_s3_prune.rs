@@ -73,6 +73,10 @@ pub(crate) struct PruneScope<'a> {
 impl DirectS3DataPackSession {
     pub(crate) fn current_packs(&self, codec: &impl RecordCodec) -> Result<CurrentPacks> {
         let (head, wire) = self.observe_remote_head_readonly()?.context("remote Data pack head absent")?;
+        ensure!(
+            wire.reference_schema.is_none(),
+            "this destination keeps history or a recycle bin inside its packs; which old packs they need is not analysed here"
+        );
         let manifest = self.observe_manifest_readonly(&head.manifest, codec)?;
         Ok(CurrentPacks { head, manifest, pack_etags: wire.pack_etags })
     }
