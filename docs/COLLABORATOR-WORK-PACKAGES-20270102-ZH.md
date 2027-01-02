@@ -799,3 +799,9 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - Seat I 原验证（`5773cc49`）：`native_replacement` **11/11**、`local_ingress` **18/18**、`cloudsync-serve --lib` **131/131**、Go `mount-helper` PASS、真实 512+512 MiB Rust+Go `TestOwnedMountBridgeRawReplaceReal` PASS（`19.19s`，1,898 RO opens / 0 failures，`max_stage_inodes=1`，0 helper spool）、v1 512 MiB transformed 回归 PASS（`42.26s`）。
   - 合并 `b3075dcc` 后复验：`cloudsync-base --lib -- native_replacement` → exit `0`（**11 passed; 0 failed; 1 ignored**，`2.79s`）；`cloudsync-engine --lib -- local_ingress` → exit `0`（**18 passed; 0 failed**，`5.96s`）；`cloudsync-serve --lib -- vfs_mount` → exit `0`（**65 passed; 0 failed; 4 ignored**，`6.43s`）；`mount-helper` `go test -v ./...` → exit `0`（PASS）；`scripts/check_crate_layers.py` → exit `0`（16 manifests / 502 sources / 0 errors）。
 - `HOLD`：非 `O_TRUNC` 局部编辑/append、压缩/加密已有文件替换、`PromoteOriginal` raw 降级替换、未登记 legacy 覆盖、跨卷/非 Windows 平台仍保持 `HOLD`。
+
+### Seat T `RESTORE-P0` 交叉索引（关联 `OUT-12`/`OUT-20`/`OUT-24`，不计入 25 项分母，2027-01-02，PARTIAL）
+- **状态**：**PARTIAL（Windows owned NTFS + 真实 USN 已完成 `DONE`；非 USN 卷与 Unix/macOS 保持 `HOLD`）**；详细回执见 [慢任务分发包 RESTORE-P0 节](COLLABORATOR-SLOW-WORK-PACKAGES-20270102-1916-ZH.md#新增独立-restore-p0-工作包native-server-历史恢复覆盖当前文件的无副本事务)。
+- **提交 SHA**：主线合并 **`94adf183`**（源 Seat T 提交 `32cecde2`，零冲突合入 `121a7fa1`）；`check_crate_layers.py` 16 manifests / 504 sources / 0 errors。
+- **合并后核心实测**：`server_replacement_stage` **3/3**（`1.33s`）、`server_restore_no_copy` **5/5**（`4.26s`）、真实 512 MiB NTFS `server_restore_no_copy_512mib_real_ntfs_census` **1/1**（`85.90s`，`O->archived` 同 inode `b21f4200...`、`N` 同 stage inode `3f962c00...`、`census_512mib_count=3, staging=0`、幂等回放）、`ordinary_server_tagged_restore` (`USN=off`) **2/2**（`0.52s`）、`ordinary_server_fresh_restore`（真实 USN **1/1** `0.60s` + `USN=off` **1/1** `0.19s`）。
+- **`HOLD`**：非 USN 卷（无复制回退，显式 HOLD）及 Unix/macOS 原生实测保持 `HOLD`。

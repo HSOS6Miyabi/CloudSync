@@ -165,7 +165,28 @@ Seat A 已实测 5/5 multipart authority、Serve 12/12、512 MiB 与官方 rclon
 
 ## 新增独立 RESTORE-P0 工作包：Native Server 历史恢复覆盖当前文件的无副本事务
 
-**当前状态：静态确认存在独立整文件重复复制，尚无该具体旧/新路径的合成512实证。** 这是原 A–H/H 的跨驱动无复制任务发现的新增子范围，关联 OUT-12/20/24（及历史/回收站相关的 OUT-15），不改变权威账本25项分母。建议另一同行直接在最新主线独立实施/分阶段实际验收并更新对应权威账本；不等 Dot 二次验收，也不重造已完成的 ordinary replacement 子包。预计 ASTRA/Neon 60–120分钟＋真实平台合成资格；单一合作者若超过20分钟可按下列 API/恢复/验收阶段拆分，不引入领取锁。每一个可编译的小进展正常 main `[skip ci]`，保护同行修改和运行中的 CI。
+**当前状态：PARTIAL（Windows owned NTFS + 真实 USN 已完成 `DONE`；非 USN 卷与 Unix/macOS 保持 `HOLD`）。** 这是原 A–H/H 的跨驱动无复制任务发现的新增子范围，关联 OUT-12/20/24（及历史/回收站相关的 OUT-15），不改变权威账本25项分母。
+
+### Seat T 交付与合并后真实 512 MiB NTFS 验收回执（2027-01-02）
+- **提交 SHA**：主线合并 **`94adf183a01e4268c12bc27c6c63874d11ee0229`**（`94adf183`，零冲突合入 `121a7fa1`），源 Seat T 提交 **`32cecde21c2465a2a7abb5a5ef819ca509837459`**（`32cecde2`）。
+- **改动范围**：`crates/engine/src/server_replacement_stage.rs`、`crates/engine/src/index.rs`、`crates/server/src/server.rs`、`crates/server/src/lib.rs`、`crates/server/src/server_restore_no_copy_tests.rs`。复用共享 `ReplacementJournal` 与单 stage 原生替换路径，覆盖当前旧文件 `O` 时直接将 `O` 同 inode 归档为新历史，禁止 `independent_history_copy_inner` 复制回退；无真实 USN / 非资格卷显式 `HOLD`。
+- **静态与分层检查（`merge-restore-p0`）**：
+  - 冲突标记扫描（`crates/ src/ sdk/ tests/ scripts/ docs/ windows/`，排除 `InnoSetup-LICENSE.txt`）：**0**。
+  - `C:\miniconda3\python.exe scripts/check_crate_layers.py` → exit `0`（**16 manifests and 504 sources checked, 0 errors**）。
+- **合并后实测命令、自然退出码与耗时（Windows x64 NTFS，`--target-dir D:\Users\azusa\Documents\CloudSync\target\slow-t-restore-p0 -j 48`）**：
+  - `cargo test -p cloudsync-engine --lib server_replacement_stage` → exit `0`（**3 passed; 0 failed; 0 ignored**，`1.33s`）
+  - `cargo test -p cloudsync-server --lib server_restore_no_copy -- --nocapture` → exit `0`（**5 passed; 0 failed; 1 ignored**，`4.26s` — 覆盖 `usn_off_holds_without_copy_fallback`、`live_o_modified_or_foreign_inode_holds`、`quota_refusal_leaves_zero_stage`、`prune_history_and_corrupt_h_abandon`、`crash_recovery_all_phases`）
+  - `cargo test -p cloudsync-server --lib server_restore_no_copy -- --ignored --nocapture` → exit `0`（**1 passed; 0 failed; 0 ignored**，`85.90s`）
+  - `CLOUDSYNC_USN_ACCESS=off` + `cargo test -p cloudsync-server --lib ordinary_server_tagged_restore` → exit `0`（**2 passed; 0 failed**，`0.52s`）
+  - 真实 USN + `cargo test -p cloudsync-server --lib ordinary_server_fresh_restore` → exit `0`（**1 passed; 0 failed**，`0.60s`）
+  - `CLOUDSYNC_USN_ACCESS=off` + `cargo test -p cloudsync-server --lib ordinary_server_fresh_restore` → exit `0`（**1 passed; 0 failed**，`0.19s`）
+- **真实 512 MiB NTFS 普查证据（`server_restore_no_copy_512mib_real_ntfs_census`，`total=85.6028665s`，`restore=11.6575144s`）**：
+  - 卷标识：`f850a56450a529f8`（NTFS，真实 `USN JOURNAL enabled`）
+  - 原历史源 `H`：`id=f850a56450a529f8:f3220d0000000e000000000000000000`，`acl=abef463c7bde295c5b217b32becc408673ccd68f854ffa261377d20b21854e71`，`len=536870912`，`b3=0c128554ec20a85f2e3f9cf86c9ef994a8cb6ebbd4e9f3ce0a8aabaaa99628eb`（恢复前后不变）
+  - 被覆盖当前文件 `O -> archived`：`orig_id == archived_id = f850a56450a529f8:b21f4200000016000000000000000000`（同 inode 归档，零额外历史副本），`priv_acl=abef463c7bde295c5b217b32becc408673ccd68f854ffa261377d20b21854e71`，`len=536870912`，`b3=3263d5fd8c91d3bc79a1c289840438da7831d8a66b238aa7436d55e99d5d4165`
+  - 恢复成品 `N`：`stage_id == final_id = f850a56450a529f8:3f962c0000000f000000000000000000`（唯一 stage 直转可见目标），`acl=32195a657be6e29ea74e88ed38b3a58ce8933b7cf1cc6eea92ad42cd88d57576`（与 `orig_O_acl` 一致），`len=536870912`，`b3=0c128554ec20a85f2e3f9cf86c9ef994a8cb6ebbd4e9f3ce0a8aabaaa99628eb`（与 `H` 一致）
+  - 全量普查与配额：`census_512mib_count=3`，`staging=0`，`usage=Usage { live_bytes: 536870947, history_bytes: 1073741824, staging_bytes: 0, unmanaged_bytes: 0 }`；重复恢复请求命中已提交正回执幂等返回（零二次发布）。
+- **显式 `HOLD` 边界**：非 USN 卷（显式拒绝且不退回复制）与 Unix/macOS 原生恢复替换（需对应平台真实原生 CAS 与实机 512 MiB 验收）继续保持 `HOLD`。
 
 **区分必要写入与实际冗余（源审计基线 76e6ea9a，行号随主线迁移）：**
 
