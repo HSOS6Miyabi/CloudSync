@@ -64,6 +64,17 @@ cargo fast --target-dir target/candidate-02
 
 `cargo fast` 使用 `--locked --profile release-fast --features webdav-http3 --bins`。可执行文件分别放在各输出目录的 `release-fast` 下。它和 `cargo cached-build`、`cargo cached-test` 都把中间产物留在本工作区的 `target`，由 Cargo 根据源码、工具链、目标、特性和编译选项判断能否复用。保留该目录，清理候选包时只清理对应的输出目录。相同配置的并发构建可能等待同一把 Cargo 锁。要求完全隔离的任务继续用原生 `cargo build` 或 `cargo test` 和独立目录。
 
+并发席位若持续等待同一个 Cargo 中间目录锁，仅换 `--target-dir` 不够。可以明确使用各席自己长期保留的中间目录（`--build-dir` 必须为本工作区 `target` 下独立、绝对、非链接的直接子目录）。首次需独立冷预热；后续同工具链、目标、配置、特性的串行构建可复用该席缓存。不同席不要指向同一可写目录，不复制/硬链接正在写入的其他 Cargo 缓存，也不要绕过 Cargo 锁。
+
+```powershell
+$buildDir = Join-Path (Get-Location).Path 'target\seat-cache-qa01'
+$buildConfig = 'build.build-dir=' + (ConvertTo-Json ($buildDir.Replace('\','/')) -Compress)
+node scripts/prewarm-deps.mjs --build-dir $buildDir --tests --features= -j 48
+cargo test --locked --lib --config $buildConfig --target-dir target/qa01-output -j 48 --no-run
+```
+
+上述为独立 `test` 配置示例；如果预热启用了 HTTP/3、显式 target 或非默认 linker，实际构建须使用相同设置。已有默认 `cargo fast` / `cached-build` / `cached-test` 用法不变，仍复用共享可写中间目录。
+
 其他配置按需选择一对命令。显式使用 `--target` 时两条命令都要带上相同的目标。预热支持 `--offline`、`-j` 和 `--json`，`--check` 为 `cargo check` 准备依赖，不带 HTTP/3 时传 `--features=`。
 
 ```powershell

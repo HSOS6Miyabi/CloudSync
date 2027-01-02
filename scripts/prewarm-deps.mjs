@@ -1,15 +1,16 @@
 // Prebuild the real third-party feature graph without compiling project sources.
 // Run Cargo from the checkout so .cargo/config.toml and target flags still apply.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const cache = join(root, 'target');
+const defaultCache = join(root, 'target');
 const { values } = parseArgs({ options: {
   profile: { type: 'string' },
+  'build-dir': { type: 'string' },
   features: { type: 'string', default: 'webdav-http3' },
   target: { type: 'string' },
   jobs: { type: 'string', short: 'j' },
@@ -20,6 +21,32 @@ const { values } = parseArgs({ options: {
   graph: { type: 'boolean' },
   vendored: { type: 'boolean' },
 } });
+
+// This explicit option is for a caller-owned persistent seat build directory,
+// not a new output directory or an alias of another mutable Cargo cache.
+// A direct child keeps it outside the default Cargo profile directories and
+// avoids following nested links. The existing default behavior is unchanged.
+function explicitBuildDirectory(value) {
+  if (!isAbsolute(value)) throw new Error('--build-dir must be absolute');
+  const candidate = resolve(value);
+  const name = relative(defaultCache, candidate);
+  if (!name || isAbsolute(name) || name.startsWith('..') || dirname(name) !== '.' ||
+      /^(debug|release|release-fast|tmp|prewarm-.*|deps-test-.*)$/i.test(name)) {
+    throw new Error('--build-dir must be a dedicated direct child of this workspace target directory');
+  }
+  const verifyOrdinary = (path, expected) => {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink() || relative(expected, realpathSync(path)) !== '')) {
+      throw new Error('--build-dir must not use a symlink, junction or aliased target directory');
+    }
+  };
+  const actualRoot = realpathSync(root);
+  const actualTarget = join(actualRoot, 'target');
+  verifyOrdinary(defaultCache, actualTarget);
+  verifyOrdinary(candidate, join(actualTarget, basename(candidate)));
+  return candidate;
+}
+const cache = values['build-dir'] === undefined ? defaultCache : explicitBuildDirectory(values['build-dir']);
 
 // Third-party sources in this repository are what the workspace excludes.
 const vendored = (readFileSync(join(root, 'Cargo.toml'), 'utf8').match(/^exclude\s*=\s*\[([^\]]*)\]/m)?.[1] ?? '')

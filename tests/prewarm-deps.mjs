@@ -2,7 +2,7 @@
 // used here already belong to the real CloudSync graph.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -70,6 +70,23 @@ cc={path="crates/vendor/cc"}
     for (const name of ['sample', 'cc']) assert(actual.some(x => x.target.name === name && x.fresh), name);
     assert(actual.some(x => x.target.name === 'wps365_sdk' && !x.fresh));
   }
+  // Explicit dedicated build directory: the same isolated fixture graph
+  // warms independently; a spaced path is passed as one Cargo config argument.
+  const isolated = join(cwd, 'target', 'seat-cache owned space');
+  put('outside/retained.txt', 'foreign fixture bytes');
+  const alias = join(cwd, 'target', 'seat-cache linked');
+  symlinkSync(join(cwd, 'outside'), alias, 'junction');
+  for (const bad of ['target/relative', join(cwd, 'outside'), join(cwd, 'target'), join(cwd, 'target', 'debug'), alias]) {
+    const rejected = spawnSync(process.execPath, ['scripts/prewarm-deps.mjs', '--graph', '--build-dir', bad], { cwd, encoding: 'utf8' });
+    assert.notEqual(rejected.status, 0, 'invalid explicit build directory: ' + bad);
+  }
+  assert.equal(readFileSync(join(cwd, 'outside', 'retained.txt'), 'utf8'), 'foreign fixture bytes');
+  const isolatedWarm = run(process.execPath, 'scripts/prewarm-deps.mjs', '--offline', '--json', '--build-dir', isolated);
+  assert(isolatedWarm.some(x => x.target.name === 'itoa' && !x.fresh));
+  const isolatedBuild = run('cargo', 'build', '--locked', '--offline', '--profile', 'release-fast', '--features', 'webdav-http3', '--bins',
+    '--config', 'build.build-dir=' + JSON.stringify(isolated), '--target-dir', 'isolated-out', '--message-format=json');
+  assert(isolatedBuild.some(x => x.target.name === 'itoa' && x.fresh));
+  assert(isolatedBuild.filter(x => x.package_id.startsWith('registry+')).every(x => x.fresh));
   run(process.execPath, 'scripts/prewarm-deps.mjs', '--offline', '--json', '--tests', '--features=');
   const tests = run('cargo', 'cached-test', '--no-run', '--offline', '--target-dir', 'tests-out', '--message-format=json');
   assert(tests.some(x => x.target.name === 'itoa' && x.fresh));
