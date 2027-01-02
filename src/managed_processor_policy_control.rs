@@ -549,8 +549,15 @@ fn build_snapshot_json(
         serde_json::json!({
             "experimental": wps_pack_caps.experimental,
             "domain": "data",
-            "read_qualified": wps_pack_caps.read_qualified,
-            "hydrate_qualified": wps_pack_caps.hydrate_qualified,
+            // The adapter implements bounded authenticated member I/O. It is
+            // not yet wired to the registered sync/hydrate owner's exact
+            // logical path/catalog selection. Do not advertise activation
+            // from backend implementation flags alone.
+            "adapter_read_implemented": wps_pack_caps.read_qualified,
+            "adapter_hydrate_implemented": wps_pack_caps.hydrate_qualified,
+            "read_qualified": false,
+            "hydrate_qualified": false,
+            "read_hold_reason": "registered_owner_catalog_path_read_route_unqualified",
             "strict_206_range_read": wps_pack_caps.strict_206_range_read,
             "max_member_range_bytes": wps_pack_caps.max_member_range_bytes,
             "writer_qualified": wps_pack_caps.writer_qualified,
@@ -4283,8 +4290,14 @@ mod tests {
         assert_eq!(snap["pack_experimental"], true);
         assert_eq!(snap["ordinary_data_pack"]["experimental"], true);
         assert_eq!(snap["ordinary_data_pack"]["domain"], "data");
-        assert_eq!(snap["ordinary_data_pack"]["read_qualified"], true);
-        assert_eq!(snap["ordinary_data_pack"]["hydrate_qualified"], true);
+        // The fixture has an ordinary WPS root only, not a registered,
+        // catalog-selected packed member route. The adapter's implementation
+        // must not make this product snapshot report usable pack hydration.
+        assert_eq!(snap["ordinary_data_pack"]["adapter_read_implemented"], true);
+        assert_eq!(snap["ordinary_data_pack"]["adapter_hydrate_implemented"], true);
+        assert_eq!(snap["ordinary_data_pack"]["read_qualified"], false);
+        assert_eq!(snap["ordinary_data_pack"]["hydrate_qualified"], false);
+        assert_eq!(snap["ordinary_data_pack"]["read_hold_reason"], "registered_owner_catalog_path_read_route_unqualified");
         assert_eq!(snap["ordinary_data_pack"]["strict_206_range_read"], true);
         assert_eq!(
             snap["ordinary_data_pack"]["max_member_range_bytes"],
@@ -4322,7 +4335,8 @@ mod tests {
         );
         assert_eq!(fs::read(&storage)?.as_slice(), original);
 
-        // Original recovery tracking disables ordinary data pack read/hydrate too.
+        // Original recovery tracking also retains the product route HOLD;
+        // adapter implementation is not a policy/owner qualification.
         let tracking_storage = temp.path().join("wps-tracking.json");
         fs::write(
             &tracking_storage,
@@ -4334,6 +4348,8 @@ mod tests {
             Some(&tracking_storage),
             Some("Team"),
         )?;
+        assert_eq!(tracking_snap["ordinary_data_pack"]["adapter_read_implemented"], true);
+        assert_eq!(tracking_snap["ordinary_data_pack"]["adapter_hydrate_implemented"], true);
         assert_eq!(tracking_snap["ordinary_data_pack"]["read_qualified"], false);
         assert_eq!(tracking_snap["ordinary_data_pack"]["hydrate_qualified"], false);
         assert_eq!(tracking_snap["ordinary_data_pack"]["writer_qualified"], false);
