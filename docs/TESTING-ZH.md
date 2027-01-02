@@ -33,6 +33,8 @@
 | wps365-sdk | `client::owned_final_download_stage_tests::sdk_owned_final_download_512mib_adaptive_legacy_and_strict_owner` |
 | wps365-sdk | `client::transformed_history_single_stage_tests::actual_512mib_transformed_history_one_final_stage` |
 | cloudsync-direct | `direct::direct_bidirectional::tests::direct_transformed_pull_512mib_uses_only_final_private_inode` |
+| cloudsync-server（Windows only） | `client::client_transfers::out20_single_inode_tests::out20_ordinary_update_512mib_single_inode_zero_copy_and_full_census` |
+| cloudsync-server（Windows only） | `client::client_transfers::out20_single_inode_tests::out20_batch_transfer_window_512mib_single_inode_zero_copy_census` |
 
 例（根据上表替换包名和完整用例名）：
 
@@ -49,12 +51,26 @@ PASS。64 MiB 对应入口也要执行以确认两档共用逻辑没有回归，
 同一 fixture 的两档不冒充两个独立产品功能。合成回环通过也不
 替代真实供应商资格或 Release GUI 整体验收。
 
-2027-01-02 WVM 独立验收已实际运行上述 8 个 512 MiB 精确入口，每项
+2027-01-02 WVM 独立验收已实际运行本表原有的 8 个 512 MiB 精确入口（不含后来新增的 cloudsync-server 两项），每项
 均自然退出 0、实际 1 passed；对应 8 个 64 MiB 普通入口也实际通过。
 记录在 `ab75f94b`（base 1）、`b255c9d5`（store 1）、
 `0b19f474`（GD 2）、`91e57ac9`（SDK 3）及 `a845d0b4`（Direct 1）
 的分项验收中。各测试对应当时独立源码与冻结测试二进制，不代表最新
 合并树整体验收，不等于真实供应商资格或产品进程 RAM 上限测试。
+
+555dfb5b 将 OUT20 Windows ordinary/batch 两个 512 MiB 测试从常规档移至显式
+手动档，以同一 helper 和断言分别运行默认 64 MiB、显式 ignored 512 MiB。
+新增两项与上表原八项属于不同的测试历史：旧 OUT20 双512 MiB真实结果
+已有[同级权威账本](COLLABORATOR-WORK-PACKAGES-20270102-ZH.md)（OUT-20
+记录），仍是对应旧源码与固定二进制的实证；555dfb5b 改动后的两项
+512 MiB 尚未独立重跑，不将 64 MiB 或旧证据当作最新验收。两项均仅在
+Windows test cfg 下编译，Linux/macOS 不会列出；在 Windows 分别运行：
+
+```powershell
+cargo test --locked --offline -j128 -p cloudsync-server --lib --no-run
+cargo test --locked --offline -j128 -p cloudsync-server --lib client::client_transfers::out20_single_inode_tests::out20_ordinary_update_512mib_single_inode_zero_copy_and_full_census -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked --offline -j128 -p cloudsync-server --lib client::client_transfers::out20_single_inode_tests::out20_batch_transfer_window_512mib_single_inode_zero_copy_census -- --ignored --exact --nocapture --test-threads=1
+```
 
 ## 分层
 
