@@ -144,7 +144,12 @@ fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<Operati
     Ok(Some(OperationLock::Local(Some(file))))
 }
 pub(crate) fn require_restic_family(config:&Config)->Result<()>{
-    config.require_processor_family(crate::processor_family::ProcessorFamily::Restic)
+    config.require_processor_family(crate::processor_family::ProcessorFamily::Restic)?;
+    // Native BLAKE3 must not fall through the standard rustic SHA256 engine
+    // while its repository-native algorithm propagation is unqualified.
+    ensure!(config.require_restic_repository_format()?==crate::remote_store::ResticRepositoryFormat::ResticSha256,
+        "CloudSync private Restic-family BLAKE3 repository engine is not qualified; no SHA256 fallback");
+    Ok(())
 }
 pub(crate) fn require_restic_password(config:&Config,password:&str)->Result<()>{
     require_restic_family(config)?;

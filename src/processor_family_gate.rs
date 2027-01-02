@@ -20,7 +20,16 @@ const VERSION:i64=2;
 /// and rotating auth credentials are not server identity.
 struct ProcessorRouteSpec{family:ProcessorFamily,scope:String}
 impl ProcessorRouteSpec{
- fn config(config:&crate::remote_store::Config)->Result<Self>{Ok(Self{family:config.processor_family,scope:config.destination_fingerprint()?})}
+ fn config(config:&crate::remote_store::Config)->Result<Self>{
+  let destination=config.destination_fingerprint()?;
+  let scope=if config.processor_family==ProcessorFamily::Restic{
+   // Repository format is immutable processor authority, not a different
+   // storage transport. Preserve the exact CloudSync destination fingerprint.
+   let format=config.require_restic_repository_format()?;
+   blake3::hash(&serde_json::to_vec(&("CS/restic-family-repository-format/v1",destination,format))?).to_hex().to_string()
+  }else{destination};
+  Ok(Self{family:config.processor_family,scope})
+ }
  fn native_client(endpoint:&str)->Result<Self>{
   let url=reqwest::Url::parse(endpoint)?;
   ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid native client endpoint");
@@ -497,7 +506,7 @@ impl RegisteredWorkspaceRoute{
  pub(crate) fn verify_existing(self,workspace:crate::model::Workspace,config:&crate::remote_store::Config)->Result<(crate::model::Workspace,VerifiedProcessorFamily)>{
   ensure!(matches!(self.intent,WorkspaceRouteIntent::Owner|WorkspaceRouteIntent::Maintenance),"special opener cannot use auxiliary or transition intent");
   config.require_processor_family(self.family)?;
-  ensure!(config.destination_fingerprint()?==self.destination_scope,"workspace transport binding changed after family preflight");
+  ensure!(ProcessorRouteSpec::config(config)?.scope==self.destination_scope,"workspace transport/processor format binding changed after family preflight");
   let WorkspaceRoutePlan::Existing(preflight)=self.plan else{anyhow::bail!("special existing opener cannot consume fresh enrollment")};
   let verified={let owner=self.registry.registered_family_owner(&self.profile,&workspace,self.family)?;
     owner.verify_runtime_mode(&self.mode,self.cloud)?;
