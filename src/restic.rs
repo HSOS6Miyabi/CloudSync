@@ -1729,4 +1729,112 @@ mod owned_repository_hash_fixture {
         }
         Ok(())
     }
+    /// External official tool is optional and executed only by an explicitly
+    /// selected owned QA fixture. Its published archive signature is checked
+    /// during tool provisioning; re-pin extracted executable bytes here.
+    #[test]
+    #[ignore="requires the independently signed official Restic v0.20.0 executable"]
+    fn official_standard_interop_and_private_format_rejection()->Result<()>{
+        use protocol_digest::{Digest,Sha256};
+        use std::process::{Command,Stdio,Output};
+        let exe=PathBuf::from(std::env::var_os("CLOUDSYNC_OWNED_RESTIC_ORACLE").context("explicit official oracle path required")?).canonicalize()?;
+        #[cfg(windows)]
+        let mut input={
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ).open(&exe)?
+        };
+        #[cfg(not(windows))]
+        let mut input=File::open(&exe)?;
+        let mut sha=Sha256::new();let mut buffer=vec![0u8;1024*1024];
+        loop{let n=input.read(&mut buffer)?;if n==0{break}sha.update(&buffer[..n]);}
+        ensure!(input.metadata()?.len()==40_002_560&&hex::encode(sha.finalize())=="2683eb2b061f11568b9132ac0242f183ba4b3a0ed7630f1186a57e889c82a0e2","official Restic executable differs from verified pinned release");
+        // Retain the verified executable handle through every launch.
+        let _verified_exe=input;
+        let d=tempfile::tempdir()?;
+        let pw="owned-synthetic-official-cross-check";
+        let pwfile=d.path().join("password.txt");fs::write(&pwfile,pw)?;
+        let run=|repo:&Path,args:&[&str],stdin:Option<&[u8]>|->Result<Output>{
+            let mut cmd=Command::new(&exe);
+            cmd.current_dir(d.path()).env_clear()
+                .env("TEMP",d.path()).env("TMP",d.path()).env("TMPDIR",d.path())
+                .env("USERPROFILE",d.path()).env("HOME",d.path())
+                .arg("--repo").arg(repo).arg("--password-file").arg(&pwfile)
+                .arg("--no-cache").arg("--no-lock").args(args)
+                .stdin(if stdin.is_some(){Stdio::piped()}else{Stdio::null()})
+                .stdout(Stdio::piped()).stderr(Stdio::piped());
+            // Windows loader/system support only; no inherited RESTIC or
+            // cloud-provider variables, tokens, configuration or user paths.
+            for key in ["SystemRoot","WINDIR","SystemDrive"]{
+                if let Some(value)=std::env::var_os(key){cmd.env(key,value);}
+            }
+            let mut child=cmd.spawn()?;
+            if let Some(bytes)=stdin{
+                child.stdin.take().context("official oracle stdin unavailable")?.write_all(bytes)?;
+            }
+            Ok(child.wait_with_output()?)
+        };
+        let successful=|out:Output,action:&str|->Result<Output>{
+            ensure!(out.status.success(),"official {action} failed: {}",String::from_utf8_lossy(&out.stderr));
+            println!("RESTIC-OFFICIAL {action} exit={}",out.status.code().unwrap_or(-1));
+            Ok(out)
+        };
+        let root=d.path().join("source");let state=d.path().join("state");
+        fs::create_dir(&root)?;
+        let bytes:Vec<u8>=(0..1024*1024u64).map(|n|((n*71+n/256)%251)as u8).collect();
+        fs::write(root.join("file.bin"),&bytes)?;
+        let std_repo=d.path().join("cs-standard");
+        let std_cfg=config(&std_repo,ResticRepositoryFormat::ResticSha256)?;
+        init(&std_cfg,pw)?;
+        let snapshot=backup(&root,&state,&std_cfg,pw,"official-interop")?.context("missing CS standard snapshot")?;
+        let list=successful(run(&std_repo,&["snapshots","--json"],None)?,"CS standard snapshots")?;
+        let snapshots:Vec<serde_json::Value>=serde_json::from_slice(&list.stdout)?;
+        assert!(snapshots.iter().any(|s|s["id"]==snapshot.id));
+        successful(run(&std_repo,&["check","--read-data"],None)?,"CS standard check")?;
+        let target=d.path().join("official-restore");
+        successful(run(&std_repo,&["restore",&snapshot.id,"--target",target.to_str().context("fixture target")?],None)?,"CS standard restore")?;
+        assert_eq!(digest(&target.join("workspace/file.bin"))?,(bytes.len()as u64,blake3::hash(&bytes).to_hex().to_string()));
+
+        let official_repo=d.path().join("official-standard");
+        successful(run(&official_repo,&["init","--repository-version","2"],None)?,"official standard init")?;
+        successful(run(&official_repo,&["backup","--stdin","--stdin-filename","official.bin"],Some(&bytes))?,"official standard backup")?;
+        let list=successful(run(&official_repo,&["snapshots","--json"],None)?,"official standard snapshots")?;
+        let snapshots:Vec<serde_json::Value>=serde_json::from_slice(&list.stdout)?;
+        assert_eq!(snapshots.len(),1);
+        let id=snapshots[0]["id"].as_str().context("official snapshot ID")?;
+        let cfg=config(&official_repo,ResticRepositoryFormat::ResticSha256)?;
+        let s=Session::open(&cfg,pw,None)?;
+        assert_eq!(s.native_repository_info().repository_format,ResticRepositoryFormat::ResticSha256);
+        assert_eq!(s.read_range(id,"official.bin",0,bytes.len())?,bytes);
+        let restored=d.path().join("cs-restore.bin");
+        s.export(id,"official.bin",&restored)?;
+        assert_eq!(digest(&restored)?,(bytes.len() as u64,blake3::hash(&bytes).to_hex().to_string()));
+        drop(s);
+        check(&cfg,pw,true)?;
+
+        fn census(root:&Path)->Result<std::collections::BTreeMap<PathBuf,Option<(u64,String)>>>{
+            fn visit(base:&Path,path:&Path,out:&mut std::collections::BTreeMap<PathBuf,Option<(u64,String)>>)->Result<()>{
+                for entry in fs::read_dir(path)?{
+                    let entry=entry?;let p=entry.path();let kind=entry.file_type()?;
+                    if kind.is_dir(){out.insert(p.strip_prefix(base)?.to_owned(),None);visit(base,&p,out)?;}else{
+                        ensure!(kind.is_file(),"unexpected nonordinary fixture entry");
+                        out.insert(p.strip_prefix(base)?.to_owned(),Some(digest(&p)?));
+                    }
+                }
+                Ok(())
+            }
+            let mut result=std::collections::BTreeMap::new();
+            visit(root,root,&mut result)?;Ok(result)
+        }
+        let native_repo=d.path().join("cs-native");
+        let ncfg=config(&native_repo,ResticRepositoryFormat::NativeBlake3)?;
+        init(&ncfg,pw)?;
+        let n=backup(&root,&d.path().join("native-state"),&ncfg,pw,"native-reject")?.context("missing native snapshot")?;
+        assert_eq!(Session::open(&ncfg,pw,None)?.read_range(&n.id,"workspace/file.bin",0,bytes.len())?,bytes);
+        let before=census(&native_repo)?;
+        let denial=run(&native_repo,&["snapshots","--json"],None)?;
+        ensure!(!denial.status.success(),"official standard Restic admitted private native BLAKE3 repository");
+        assert_eq!(census(&native_repo)?,before,"official negative mutated repository objects");
+        println!("RESTIC-OFFICIAL native denied exit={} unchanged_objects={} {}",denial.status.code().unwrap_or(-1),before.len(),String::from_utf8_lossy(&denial.stderr));
+        Ok(())
+    }
 }
