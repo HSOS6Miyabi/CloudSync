@@ -14,6 +14,7 @@ use crate::remote_history_transport::HistoryTransport;
 use cloudsync_base::remote_history::{CurrentFileVersion,HistoryInventory,HistoryStatus,HistoryDeleteGroup,HistoryGroupAction,HistoryGroupLocation,GroupDeleteKind,GroupRestoreChoice,QualifiedHistoryGroup,QualifiedHistoryReactivation,QualifiedPermanentDelete,PurgePreview,RecentDeleteDecision,RecentDeletedGroup,ReactivateHistoryPlan,recent_window_ms};
 use cloudsync_base::remote_recycle::{RecycleStatus,RecycleRoute,RecycleStrategy,RecycledGroupOrigin,RecycleGroupInventory,RecyclePurgeSelection,RecyclePurgePreview,RecycleOpEvidence,RecentReactivationStatus,SettledGroupActionReceipt,recent_reactivation_status};
 use super::flow::{ReplacementSourcePlan,VerifiedReplacement};
+#[path="remote_recycle_positive_recovery.rs"] pub(super) mod positive_recovery;
 const RECYCLE_FENCE_MODULE:&str="remote_recycle_mutation_fence";
 const RECYCLE_FENCE_SQL:&str="CREATE TABLE remote_recycle_mutation_fence(
  scope TEXT NOT NULL,owner TEXT NOT NULL,fence_id TEXT NOT NULL,group_op TEXT NOT NULL,
@@ -87,6 +88,11 @@ struct StoredFenceIntent{
  preflight_digest:[u8;32],
  issued_ms:u64,
  expires_ms:u64,
+ // Legacy fences did not retain descendant/extent precondition data.
+ // Preserve their exact canonical bytes when absent; new rows bind every
+ // precondition needed to independently verify the original fence digest.
+ #[serde(default,skip_serializing_if="Option::is_none")]
+ precondition:Option<ConditionalObjectPrecondition>,
 }
 
 fn fence_action_key(action:HistoryGroupAction)->Result<&'static str>{
@@ -226,7 +232,7 @@ fn arm_unknown_commit_fence(
   origin:owner_ctx.origin(),account_id:owner_ctx.account_id().into(),root_id:owner_ctx.selected_root_id().into(),
   object_id:precondition.object_id.clone(),expected_version:precondition.expected_version_etag.clone(),
   expected_parent_id:precondition.expected_parent_id.clone(),locator:locator.into(),
-  preflight_digest,issued_ms,expires_ms,
+  preflight_digest,issued_ms,expires_ms,precondition:Some(precondition.clone()),
  };
  let(raw,b3)=canonical(&intent)?;
  let tx=journal.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1689,6 +1695,154 @@ mod remote_recycle_combination_tests{
   assert!(require_no_unresolved_recycle_fences(&restarted).is_err());
   // Original history root proof still valid and untouched.
   let _=h_proof;
+  Ok(())
+ }
+
+
+ #[test]
+ fn remote_recycle_positive_receipt_local_restart_settlement_and_negative_evidence()->Result<()>{
+  // The documented OUT-15B witness used a real SQLite TEMP trigger after
+  // the provider returned success and before fence settlement. Reproduce
+  // that exact cut. Legacy=true reconstructs the *original* persisted v1
+  // fence shape (full precondition was not saved by 84723072).
+  #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+  enum Cut{LegacyPositive,NewPositive,RestorePositive,AfterFence,MissingReceipt,BadB3,WrongVersion,WrongAction,WrongOrdinal,WrongOwner,ExplicitHeld,LegacyUnprovedParent,Ambiguous}
+  for cut in [Cut::LegacyPositive,Cut::NewPositive,Cut::RestorePositive,Cut::AfterFence,Cut::MissingReceipt,Cut::BadB3,Cut::WrongVersion,Cut::WrongAction,Cut::WrongOrdinal,Cut::WrongOwner,Cut::ExplicitHeld,Cut::LegacyUnprovedParent,Cut::Ambiguous]{
+   let dir=tempfile::tempdir()?;
+   let q_ops=RecycleOperations::all(RecycleOpEvidence::Qualified);
+   let owned_cap=ScopedOwnedRecycleCapabilities{scope:SCOPE,operations:q_ops};
+   let native_cap=ScopedRecycleCapabilities{scope:SCOPE,native_presence:NativeRecyclePresence::Present,operations:q_ops,native_permanent_bypass:RecycleOpEvidence::Qualified};
+   let native_ad=RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,operations:q_ops};
+   let h_off=history_status(HistoryFamily::CloudSync,ProviderHistory::Unsupported,NativeMoveAvailability::Advertised,SCOPE,Some(&qualified_move(SCOPE)),false,Some(2),false);
+   let rs_nat=cloudsync_base::remote_recycle::recycle_status_for_strategy(false,SCOPE,native_ad,Some(native_cap),Some(owned_cap),RecycleStrategy::NativeProvider,Some(true),RecycleViewOrigin::NativeScopedInventory);
+   let g_cap=qualified_group(SCOPE);
+   let nat_ctx=native_owner_ctx()?;
+   let op=op_hex(0x41);
+   let (nt,logical_id,fence_id,pre_state)={
+    let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(dir.path())?,SCOPE,OWNER)?;
+    let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(dir.path())?,SCOPE,OWNER)?;
+    let(h_proof,_)=enroll_roots(&mut journal,&owned_cap)?;
+    let g_auth=journal.bind_group_owned_history(&h_proof)?;
+    let mut id_conn=cloudsync_workspace_state::open(dir.path())?;
+    ids::ensure_schema(&mut id_conn)?;
+    let nt=MockTransport::new(RecycledGroupOrigin::Native,h_proof.clone(),native_ad);
+    let cur=enroll_live_file(&mut id_conn,"uncertain.txt","nat-u1","v1",33,[0x88;32])?;
+    let logical_id=cur.logical_id;
+    nt.put("uncertain.txt","nat-u1","v1",33);
+    let intent=PendingDeleteIntent{logical_id:cur.logical_id,relative:cur.relative.clone(),expected_remote_id:cur.object_id.clone(),expected_remote_version:cur.object_version.clone(),baseline_proof:[0x88;32]};
+    delay.observe_missing(&intent,10_000,4,[0x91;32])?;
+    let armed=delay.arm_due(&intent,15_000,4,[0x92;32],[0x93;32])?;
+    let h_inv=super::flow::observe_history_inventory(&journal,&nt)?;
+    recycle_current_group(&mut journal,&nt,&g_auth,&h_inv,&h_off,&rs_nat,None,None,&g_cap,armed,&op,cur,||Ok(16_000),3600)?;
+
+    let leaves=nt.verified_native_leaves(&journal,&nat_ctx)?;
+    let obs=observe_recycle_inventory(&journal,&nt)?;
+    let preview=obs.inventory().purge_preview(&RecyclePurgeSelection::All)?;
+    let pre_ok=build_preconditions_for_records(obs.inventory().records(),ROOT_ID);
+    nt.reset_dispatches();
+    ensure_fence_schema(&mut journal.conn)?;
+    if cut==Cut::AfterFence{
+     journal.conn.execute_batch("CREATE TEMP TRIGGER fixture_abort_group_finish BEFORE UPDATE OF phase ON remote_history_recycle_group WHEN OLD.phase=5 AND NEW.phase=2 BEGIN SELECT RAISE(ABORT, 'fixture cut after fence settled'); END;")?;
+    }else{
+     journal.conn.execute_batch("CREATE TEMP TRIGGER fixture_abort_settle BEFORE UPDATE OF state ON remote_recycle_mutation_fence WHEN NEW.state=2 BEGIN SELECT RAISE(ABORT, 'fixture cut after positive receipt'); END;")?;
+    }
+    let error=if cut==Cut::RestorePositive{
+     let rec=obs.inventory().select_group(&op)?.clone();
+     let plan=rec.plan.restore_plan(GroupRestoreChoice::Original)?;
+     let preflight=nt.restore_preflight(&journal,&rec,&plan)?;
+     restore_group_with_permit(&mut journal,obs,&nat_ctx,&op,&preview.digest,preflight,GroupRestoreChoice::Original,&pre_ok,Some(&leaves),||Ok(20_000),30_000,3600)
+      .err().context("fault must abort restore settlement")?
+    }else{
+     let approval=IrreversiblePurgeApproval::from_verified_preview(&nat_ctx,RecyclePurgeSelection::All,preview,[0xca;32])?;
+     purge_recycled_groups_with_permit(&mut journal,obs,&nat_ctx,approval,&pre_ok,Some(&leaves),||Ok(20_000),30_000,3600)
+      .err().context("fault must abort purge settlement")?
+    };
+    assert!(format!("{error:#}").contains(if cut==Cut::AfterFence{"fixture cut after fence settled"}else{"fixture cut after positive receipt"}),"{cut:?} {error:#}");
+    assert!(!nt.native_trash.borrow().contains_key("nat-u1"),"positive provider action must actually remove object from native trash");
+    assert_eq!(nt.dispatches(),1);
+    if cut==Cut::RestorePositive{assert!(nt.objects.borrow().contains_key("uncertain.txt"))}
+    let fences=inspect_all_recycle_fences(&journal)?;
+    assert_eq!(fences.len(),1);
+    let fence=fences[0].clone();
+    let expected_state=if cut==Cut::AfterFence{RecycleFenceState::ConfirmedSettled}else{RecycleFenceState::ArmedUnknown};
+    assert_eq!(fence.state,expected_state);
+    let (state,raw,b3):(i64,Vec<u8>,String)=if cut==Cut::RestorePositive{
+     journal.conn.query_row("SELECT restore_state,restored,restored_b3 FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=0",params![hex(SCOPE),&op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
+    }else{
+     journal.conn.query_row("SELECT purge_state,purged,purged_b3 FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=0",params![hex(SCOPE),&op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
+    };
+    assert_eq!(state,2);assert_eq!(blake3::hash(&raw).to_hex().to_string(),b3);
+    let mut receipt:HistoryGroupReceipt=decode(&raw,&b3)?;
+    assert_eq!(receipt.source_id,fence.object_id);assert_eq!(receipt.source_version,fence.expected_version);
+    let(fid,fraw,fb3):(String,Vec<u8>,String)=journal.conn.query_row("SELECT fence_id,raw,b3 FROM remote_recycle_mutation_fence WHERE scope=?1 AND owner=?2 AND group_op=?3",params![hex(SCOPE),hex(OWNER),&op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let mut saved:StoredFenceIntent=decode(&fraw,&fb3)?;
+    match cut{
+     Cut::LegacyPositive|Cut::LegacyUnprovedParent|Cut::Ambiguous=>{
+      // Remove only the new optional field; original v1 rows have exactly
+      // these fields/digests. Preserve the original opaque fence ID.
+      saved.precondition=None;
+      if cut==Cut::LegacyUnprovedParent{saved.expected_parent_id="unproved-parent".into();}
+      let(r,b)=canonical(&saved)?;
+      journal.conn.execute("UPDATE remote_recycle_mutation_fence SET raw=?4,b3=?5,expected_parent_id=?6 WHERE scope=?1 AND owner=?2 AND fence_id=?3",
+       params![hex(SCOPE),hex(OWNER),fid,r,b,saved.expected_parent_id])?;
+      if cut==Cut::Ambiguous{
+       saved.fence_id=[0x91;32];let(r,b)=canonical(&saved)?;
+       journal.conn.execute("INSERT INTO remote_recycle_mutation_fence(scope,owner,fence_id,group_op,ordinal,action,origin,account_id,root_id,object_id,expected_version,expected_parent_id,locator,state,issued_ms,expires_ms,raw,b3,outcome_note)
+        SELECT scope,owner,?4,group_op,ordinal,action,origin,account_id,root_id,object_id,expected_version,expected_parent_id,locator,3,issued_ms,expires_ms,?5,?6,'ambiguous held' FROM remote_recycle_mutation_fence WHERE scope=?1 AND owner=?2 AND fence_id=?3",
+        params![hex(SCOPE),hex(OWNER),fid,hex(saved.fence_id),r,b])?;
+      }
+     }
+     Cut::MissingReceipt=>{journal.conn.execute("UPDATE remote_history_group_member SET purge_state=1,purged=NULL,purged_b3=NULL WHERE scope=?1 AND op=?2 AND ordinal=0",params![hex(SCOPE),&op])?;}
+     Cut::BadB3=>{journal.conn.execute("UPDATE remote_history_group_member SET purged_b3=?3 WHERE scope=?1 AND op=?2 AND ordinal=0",params![hex(SCOPE),&op,"00".repeat(32)])?;}
+     Cut::WrongVersion|Cut::WrongAction=>{
+      if cut==Cut::WrongVersion{receipt.source_version="wrong-version".into();}else{receipt.action=HistoryGroupAction::Restore;}
+      let(r,b)=canonical(&receipt)?;
+      journal.conn.execute("UPDATE remote_history_group_member SET purged=?3,purged_b3=?4 WHERE scope=?1 AND op=?2 AND ordinal=0",params![hex(SCOPE),&op,r,b])?;
+     }
+     Cut::WrongOrdinal=>{journal.conn.execute("UPDATE remote_recycle_mutation_fence SET ordinal=1 WHERE scope=?1 AND owner=?2 AND fence_id=?3",params![hex(SCOPE),hex(OWNER),fid])?;}
+     Cut::WrongOwner=>{journal.conn.execute("UPDATE remote_recycle_mutation_fence SET owner=?4 WHERE scope=?1 AND owner=?2 AND fence_id=?3",params![hex(SCOPE),hex(OWNER),fid,hex([0x89;32])])?;}
+     Cut::ExplicitHeld=>{mark_unknown_commit_fence_reconciled_held(&mut journal,fence.fence_id,"explicit operator hold")?;}
+     _=>{}
+    }
+    (nt,logical_id,fence.fence_id,expected_state)
+   }; // Close actual state.db connection and TEMP fault trigger.
+   nt.reset_dispatches();
+   let result=HistoryJournal::open(cloudsync_workspace_state::open(dir.path())?,SCOPE,OWNER);
+   let success=matches!(cut,Cut::LegacyPositive|Cut::NewPositive|Cut::RestorePositive|Cut::AfterFence);
+   if success{
+    let journal=result?;
+    assert!(inspect_unknown_commit_fences(&journal)?.is_empty(),"positive {cut:?} was not recovered");
+    require_no_unresolved_recycle_fences(&journal)?;
+    let fences=inspect_all_recycle_fences(&journal)?;
+    assert_eq!(fences.len(),1);assert_eq!(fences[0].fence_id,fence_id);
+    assert_eq!(fences[0].state,RecycleFenceState::ConfirmedSettled);
+    assert!(fences[0].settled_proof.is_some());
+    let action=if cut==Cut::RestorePositive{HistoryGroupAction::Restore}else{HistoryGroupAction::PurgeRecycle};
+    let receipt=journal.settled_group_action_receipt(&op,action)?;
+    assert_eq!(receipt.member_count,1);assert_eq!(receipt.action,action);
+    let state:i64=journal.conn.query_row("SELECT state FROM remote_history_logical_identity WHERE scope=?1 AND owner=?2 AND logical_id=?3",params![hex(SCOPE),hex(OWNER),hex(logical_id)],|r|r.get(0))?;
+    assert_eq!(state,if cut==Cut::RestorePositive{0}else{2});
+    let proof=fences[0].settled_proof;
+    drop(journal);
+    let journal=HistoryJournal::open(cloudsync_workspace_state::open(dir.path())?,SCOPE,OWNER)?;
+    assert_eq!(journal.settled_group_action_receipt(&op,action)?,receipt);
+    assert_eq!(inspect_all_recycle_fences(&journal)?[0].settled_proof,proof);
+    assert!(inspect_unknown_commit_fences(&journal)?.is_empty());
+    println!("OUT15B-RECOVER-POSITIVE {cut:?} original={pre_state:?} terminal={:?} member_count={} replay={}",RecycleFenceState::ConfirmedSettled,receipt.member_count,nt.dispatches());
+   }else{
+    if let Ok(journal)=result{assert!(require_no_unresolved_recycle_fences(&journal).is_err(),"negative {cut:?} became dispatchable");drop(journal);}
+    // Independent actual SQLite reread: invalid evidence was not settled.
+    let raw=cloudsync_workspace_state::open(dir.path())?;
+    let state:i64=raw.query_row("SELECT state FROM remote_recycle_mutation_fence WHERE scope=?1 AND fence_id=?2",params![hex(SCOPE),hex(fence_id)],|r|r.get(0))?;
+    assert_ne!(state,2,"negative {cut:?} was settled");
+    let phase:i64=raw.query_row("SELECT phase FROM remote_history_recycle_group WHERE scope=?1 AND op=?2",params![hex(SCOPE),&op],|r|r.get(0))?;
+    assert_eq!(phase,5,"negative {cut:?} group was settled");
+    let logical:i64=raw.query_row("SELECT state FROM remote_history_logical_identity WHERE scope=?1 AND owner=?2 AND logical_id=?3",params![hex(SCOPE),hex(OWNER),hex(logical_id)],|r|r.get(0))?;
+    assert_eq!(logical,1,"negative {cut:?} logical state was changed");
+    println!("OUT15B-RECOVER-HOLD {cut:?} fence_state={state} group_phase={phase} replay={}",nt.dispatches());
+   }
+   assert_eq!(nt.dispatches(),0,"restart must dispatch zero provider mutations");
+  }
   Ok(())
  }
 

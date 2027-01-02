@@ -373,7 +373,11 @@ impl HistoryJournal{
   trash::ensure_trash_schema(&mut conn)?;
   flow::ensure_workflow_schema(&mut conn)?;
   cloudsync_workspace_state::ensure_schema(&mut conn,"remote_history_logical_index",1,|tx|{tx.execute_batch("CREATE INDEX remote_history_logical_order ON remote_history_archive(scope,logical_guard,unix_ms);")?;Ok(())})?;
-  Ok(Self{conn,scope,owner})
+  let mut journal=Self{conn,scope,owner};
+  // Recovery is local metadata settlement of verified, previously positive
+  // provider receipts only. No remote request or new operation authority.
+  recycle_flow::positive_recovery::recover_after_open(&mut journal)?;
+  Ok(journal)
  }
  pub(crate) fn reserve_root(&mut self,root_id:&str,marker_nonce:&str)->Result<()>{
   ensure!(identity(root_id)&&op_id(marker_nonce),"history fresh root reservation invalid");

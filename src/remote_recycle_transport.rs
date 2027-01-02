@@ -142,7 +142,7 @@ pub(crate) enum OwnedRecycleLeafPlan {
  Move { source:String,target:String,action:HistoryGroupAction },
  Purge { source:String },
 }
-fn own_member_path(op:&str,member:&HistoryGroupMember)->Result<String>{
+pub(crate) fn own_member_path(op:&str,member:&HistoryGroupMember)->Result<String>{
  let kind=match member{HistoryGroupMember::Current(_)=>RecycleMemberKind::Current,HistoryGroupMember::Archived(_)=>RecycleMemberKind::History};
  recycle_group_member_path(op,kind,member.relative())
 }
