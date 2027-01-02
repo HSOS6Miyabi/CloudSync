@@ -72,13 +72,16 @@ pub(crate) struct HeldZstdSplitStageV2<'s>{
     source:&'s HeldProcessorSource,root:PathBuf,lease:RootLease,path:PathBuf,file:File,id:String,full_id:String,
     recipe:ZstdSplitWireRecipeV2,metadata:Vec<u8>,
 }
-fn checked_stage_hash(file:&File,path:&Path,id:&str,full_id:&str,bytes:u64)->Result<String>{
+fn checked_stage_identity(file:&File,path:&Path,id:&str,full_id:&str,bytes:u64)->Result<()>{
     let named=security::ordinary(path,false)?;let held=file.metadata()?;
     resident(&named)?;resident(&held)?;
     security::private_file_locked(file)?;security::locked_path_matches(file,path)?;
     ensure!(bytes>0&&bytes<=MAX_STORED&&named.len()==bytes&&held.len()==bytes
         &&security::identity(path,false)?==id&&security::locked_id(file)?==id&&security::full_file_identity_handle(file)?==full_id,
-        "v2 Zstd staged primary identity or extent changed");
+        "v2 Zstd staged primary identity or extent changed");Ok(())
+}
+fn checked_stage_hash(file:&File,path:&Path,id:&str,full_id:&str,bytes:u64)->Result<String>{
+    checked_stage_identity(file,path,id,full_id,bytes)?;
     let mut reader=file.try_clone()?;reader.seek(SeekFrom::Start(0))?;
     let mut hash=blake3::Hasher::new();let mut left=bytes;let mut buf=[0u8;64*1024];
     while left>0{let want=left.min(buf.len() as u64) as usize;reader.read_exact(&mut buf[..want])?;
@@ -182,20 +185,35 @@ impl<'s> HeldZstdSplitStageV2<'s>{
     pub(in crate::direct) fn verify_held_source(&self,source:&HeldProcessorSource)->Result<()>{
         ensure!(std::ptr::eq(self.source,source),"v2 Zstd staged held source differs");self.verify()
     }
-    pub(crate) fn verify_source(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>{
+    fn require_source_basis(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>{
         ensure!(self.source.full==path&&self.source.physical_id()==id&&self.source.size()==bytes
-            &&self.source.hash()==hash,"v2 Zstd staged source identity/content differs");
-        self.verify()
+            &&self.source.hash()==hash,"v2 Zstd staged source identity/content differs");Ok(())
+    }
+    pub(crate) fn verify_source(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>{
+        self.require_source_basis(path,id,bytes,hash)?;self.verify()
+    }
+    /// Original source readback before remote dispatch/visibility, without
+    /// duplicating a full-stage hash which remote measurement and every
+    /// actual remote member independently perform.
+    pub(crate) fn verify_source_for_remote(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>{
+        self.require_source_basis(path,id,bytes,hash)?;self.source.verify()?;self.verify_generation()
     }
     pub(crate) fn recipe(&self)->&ZstdSplitWireRecipeV2{&self.recipe}
     pub(crate) fn metadata(&self)->&[u8]{&self.metadata}
     pub(crate) fn reader(&self)->Result<File>{
         self.verify()?;let mut f=self.file.try_clone()?;f.seek(SeekFrom::Start(0))?;Ok(f)
     }
-    pub(crate) fn verify(&self)->Result<()>{
-        self.source.verify()?;self.lease.verify()?;
+    pub(crate) fn verify_generation(&self)->Result<()>{
+        self.source.check_identity()?;self.lease.verify()?;
         let mut it=fs::read_dir(&self.root)?;let sole=it.next().context("v2 Zstd retained output missing")??;
         ensure!(sole.path()==self.path&&it.next().is_none(),"v2 Zstd retained stage census differs");
+        checked_stage_identity(&self.file,&self.path,&self.id,&self.full_id,self.recipe.wire_bytes)
+    }
+    fn reader_for_remote(&self)->Result<File>{
+        self.verify_generation()?;let mut file=self.file.try_clone()?;file.seek(SeekFrom::Start(0))?;Ok(file)
+    }
+    pub(crate) fn verify(&self)->Result<()>{
+        self.source.verify()?;self.verify_generation()?;
         ensure!(checked_stage_hash(&self.file,&self.path,&self.id,&self.full_id,self.recipe.wire_bytes)?==self.recipe.wire_blake3
             &&self.metadata.len() as u64==self.recipe.sidecar_bytes
             &&blake3::hash(&self.metadata).to_hex().as_str()==self.recipe.sidecar_blake3,
@@ -211,6 +229,8 @@ impl cloudsync_formats::large_file_streaming_chunk::StagedZstdPair for HeldZstdS
     fn verify(&self)->Result<()>{self.verify()}
     fn verify_source(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>{self.verify_source(path,id,bytes,hash)}
     fn reader(&self)->Result<File>{self.reader()}
+    fn verify_generation(&self)->Result<()>{self.verify_generation()}
+    fn reader_for_remote(&self)->Result<File>{self.reader_for_remote()}
     fn metadata(&self)->&[u8]{self.metadata()}
     fn primary(&self)->cloudsync_formats::large_file_streaming_chunk::StagedWire<'_>{
         cloudsync_formats::large_file_streaming_chunk::StagedWire{name:&self.recipe.wire_name,bytes:self.recipe.wire_bytes,blake3:&self.recipe.wire_blake3}
@@ -310,7 +330,26 @@ fn zstd_v2_single_512_mib_owned_primary_identity_and_shared_source()->Result<()>
     let verified=transform::decode_native_blake3_pair_streaming(stage.recipe.wire_name(),stage.reader()?,stage.recipe.wire_bytes(),
         stage.metadata(),ExpectedLogical{len:N,blake3:expected},DecodeStageLimits{max_plain:N,max_stored:MAX_STORED,max_metadata:MAX_METADATA},std::io::sink())?;
     assert_eq!(verified,(N,expected));
-    eprintln!("owned 512 MiB logical={N} stored={} source_full_id={} receiving_and_final_full_id={} peak_owned_stage_bytes={peak} census_samples={samples} peak_stage_files={max_files}",stage.recipe.wire_bytes(),original,stage.full_id);
+    // The actual remote-only shared planner and member reader consume the
+    // same physical primary. No local part files or re-encoding authority.
+    let binding=cloudsync_base::allow_roots::Binding::new("direct","owned-zstd","fixture-root").map_err(|e|anyhow::anyhow!("fixture binding: {e:?}"))?;
+    let repo="a".repeat(64);let params=cloudsync_formats::repository_key_codec::PublicParameters::generate(1)?;
+    let codec=LargeChunkManifestCodecV4::new("owned-zstd-fixture-password",&params,&binding,&repo)?;
+    let mode=LargeSplitMode::Explicit(stage.recipe.validate_for(owned_zstd_setting(),N,"owned.bin")?);
+    let limits=LargeScaleLimits::standard_large();let prepared=cloudsync_formats::large_file_streaming_chunk::prepare_remote_staged_zstd_split_v4(
+        &path,source.physical_id(),"owned.bin",ExpectedLogical{len:N,blake3:expected},&mode,limits,&binding,&repo,&codec,&stage)?;
+    let manifest=prepared.manifest();let side=manifest.sidecar_group.as_ref().context("staged remote sidecar")?;
+    let mut replay=prepared.start(&stage)?;let mut members=0usize;let mut wire_count=0u64;
+    for member in manifest.data_group.members.iter().chain(side.members.iter()){
+        ensure!(member.win32_file_id.is_empty(),"remote member must not fabricate a local staged inode");
+        stage.verify_generation()?;let body=replay.read_member(member,64*M)?;assert_eq!(body.len()as u64,member.bytes);
+        wire_count+=member.bytes;members+=1;
+        assert_eq!(fs::read_dir(&stage_root)?.count(),1);assert_eq!(fs::read_dir(&root)?.count(),1);
+    }
+    replay.finish()?;drop(replay);
+    assert_eq!(security::full_file_identity_handle(&stage.file)?,stage.full_id);
+    assert!(members>stage.recipe.primary_parts() as usize&&wire_count>stage.recipe.wire_bytes());
+    eprintln!("owned 512 MiB logical={N} stored={} source_full_id={} receiving_and_final_full_id={} peak_owned_stage_bytes={peak} census_samples={samples} peak_stage_files={max_files} real_remote_replay_members={members} replay_local_part_files=0",stage.recipe.wire_bytes(),original,stage.full_id);
     // Source is never deny-write/delete locked by the qualification stage.
     // Same-length external edit succeeds and invalidates the exact receipt.
     let mut writer=OpenOptions::new().write(true).share_mode(0).open(&path)?;writer.write_all(b"external edit")?;writer.sync_all()?;drop(writer);

@@ -45,7 +45,7 @@ def load_exact(name, filename, expected):
     return module
 
 fresh = load_exact("_owned_v2_fresh", "direct_s3_processor_v2_fresh_moto_acceptance.py",
-                   "97F7CDA94C78786E00903023DE3015337D864AA5EB707B917587D41106AB9E6E")
+                   "606EF7A4AB8B6852DD908B54F31881834931DA3A9ABBFE26200A9F9AF7EEEBCC")
 cold = load_exact("_owned_v2_cold_obs", "direct_s3_processor_v2_cold_observation.py",
                   "65630FD3F6BC0782A4E2B4FE9721A02C372A6455C5AF21E54FF90D6C1241F331")
 Quiet = fresh.Quiet

@@ -1599,8 +1599,8 @@ impl PreparedRemoteSplitV4{
     #[doc(hidden)] pub fn manifest(&self)->&LargeChunkManifestV4{&self.manifest}
     #[doc(hidden)] pub fn sealed(&self)->&[u8]{&self.sealed}
     #[doc(hidden)] pub fn start(&self)->Result<RemoteSplitReplay<'_>>{
-        Ok(RemoteSplitReplay{plan:self,data:self.pair.start()?,
-            sidecar:std::io::Cursor::new(self.pair.metadata()),next:0,data_pos:0,sidecar_pos:0})
+        Ok(RemoteSplitReplay{manifest:&self.manifest,data_role:&self.data,sidecar_role:self.sidecar.as_ref(),
+            data:self.pair.start()?,sidecar:std::io::Cursor::new(self.pair.metadata()),next:0,data_pos:0,sidecar_pos:0})
     }
 }
 fn remote_measure_role(name:String,len:u64,digest:blake3::Hash,role:&str,
@@ -1668,8 +1668,67 @@ fn remote_group(role:&StagedRoleJournal,is_sidecar:bool)->WireGroupDescriptorV4{
     ensure!(reopened==manifest,"remote Split sealed manifest readback differs");
     Ok(PreparedRemoteSplitV4{manifest,sealed,data,sidecar,pair})
 }
+/// Remote-only receipt for an already encoded, held Zstd primary. No second
+/// compressed representation, no local role/part files, no codec replay.
+#[doc(hidden)] pub struct PreparedRemoteStagedZstdSplitV4{
+    manifest:LargeChunkManifestV4,sealed:Vec<u8>,data:StagedRoleJournal,sidecar:StagedRoleJournal,
+}
+impl PreparedRemoteStagedZstdSplitV4{
+    #[doc(hidden)] pub fn manifest(&self)->&LargeChunkManifestV4{&self.manifest}
+    #[doc(hidden)] pub fn sealed(&self)->&[u8]{&self.sealed}
+    #[doc(hidden)] pub fn start<'a>(&'a self,stage:&'a dyn StagedZstdPair)->Result<RemoteSplitReplay<'a>>{
+        stage.verify_generation()?;
+        let primary=stage.primary();let side=stage.sidecar();
+        ensure!(primary.name==self.data.wire_name&&primary.bytes==self.data.wire_bytes&&primary.blake3==self.data.wire_blake3
+            &&side.name==self.sidecar.wire_name&&side.bytes==self.sidecar.wire_bytes&&side.blake3==self.sidecar.wire_blake3
+            &&stage.metadata().len() as u64==side.bytes&&blake3::hash(stage.metadata()).to_hex().as_str()==side.blake3,
+            "staged remote Zstd exact measured roles changed");
+        Ok(RemoteSplitReplay{manifest:&self.manifest,data_role:&self.data,sidecar_role:Some(&self.sidecar),
+            data:Box::new(stage.reader_for_remote()?),sidecar:std::io::Cursor::new(stage.metadata()),next:0,data_pos:0,sidecar_pos:0})
+    }
+}
+/// Measure the same existing native primary in place and authenticate remote
+/// member ranges/geometry. The actual provider still owns conditional PUT,
+/// independent readback and visibility CAS; no local file IDs are invented.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn prepare_remote_staged_zstd_split_v4(source_path:&Path,source_id:&str,logical_name:&str,expected:ExpectedLogical,
+    split_mode:&LargeSplitMode,limits:LargeScaleLimits,binding:&Binding,repo_id:&str,codec:&LargeChunkManifestCodecV4,
+    stage:&dyn StagedZstdPair)->Result<PreparedRemoteStagedZstdSplitV4>{
+    limits.validate()?;ensure!(valid_path(logical_name)&&!logical_name.contains('/')&&expected.len>0&&expected.len<=limits.max_logical_bytes,
+        "invalid staged remote Zstd logical source");
+    let LargeSplitMode::Explicit(cfg)=split_mode else{bail!("staged remote Zstd explicit Split required")};cfg.validate(limits)?;
+    ensure!(matches!(&cfg.format,ExternalChunkFormat::RcloneChunker{..}),"staged remote Zstd requires native rclone geometry");
+    let logical_b3=blake3::Hash::from_bytes(expected.blake3).to_hex().to_string();
+    stage.verify_source(source_path,source_id,expected.len,&logical_b3)?;
+    let (primary,side)=(stage.primary(),stage.sidecar());
+    ensure!(primary.name==transform::rclone_compress_data_name(logical_name,expected.len,RCLONE_COMPRESS_MODE_ZSTD)?
+        &&side.name==format!("{logical_name}.json")&&primary.bytes>cfg.threshold_bytes&&primary.bytes>cfg.part_bytes
+        &&(expected.len as f64)/(primary.bytes as f64)>transform::RCLONE_COMPRESS_MIN_RATIO
+        &&side.bytes>0&&side.bytes<=cfg.part_bytes&&side.bytes<=cfg.threshold_bytes&&side.bytes<=limits.max_sidecar_bytes as u64
+        &&side.bytes==stage.metadata().len() as u64,"staged remote Zstd exact names or geometry differ");
+    let meta:RcloneObjectMetadata=serde_json::from_slice(stage.metadata())?;
+    ensure!(meta.mode==RCLONE_COMPRESS_MODE_ZSTD&&u64::try_from(meta.size)?==expected.len&&meta.blake3.as_deref()==Some(logical_b3.as_str())
+        &&meta.md5.is_none()&&serde_json::to_vec(&meta)?==stage.metadata(),"staged remote Zstd canonical sidecar differs");
+    let data=remote_measure_role(primary.name.to_owned(),primary.bytes,blake3::Hash::from_hex(primary.blake3)?,"data",
+        stage.reader_for_remote()?,split_mode,limits)?;
+    let sidecar=remote_measure_role(side.name.to_owned(),side.bytes,blake3::Hash::from_hex(side.blake3)?,"sidecar",
+        stage.metadata(),split_mode,limits)?;
+    ensure!(matches!(data.outcome,WireSplitOutcome::Split{data_parts} if data_parts==stage.primary_parts())
+        &&data.parts.len()==stage.primary_parts() as usize&&data.markers.len()==1
+        &&sidecar.outcome==WireSplitOutcome::PassThrough&&sidecar.parts.len()==1&&sidecar.markers.is_empty(),
+        "staged remote Zstd measured role/marker outcome differs");
+    stage.verify_generation()?;
+    let manifest=LargeChunkManifestV4{version:MANIFEST_V4_VERSION,seal_key_version:codec.key_version,
+        binding:binding.clone(),repo_id:repo_id.to_owned(),proposal_id:PreparedStreamingProposal::reserve()?.0,
+        logical_name:logical_name.to_owned(),logical_bytes:expected.len,logical_blake3:logical_b3,
+        transform:CombinedTransformSpec::combined(CompressModeV2::Zstd,6,false,None),actual_compress_mode:Some(RCLONE_COMPRESS_MODE_ZSTD),
+        split_mode:split_mode.clone(),data_group:remote_group(&data,false),sidecar_group:Some(remote_group(&sidecar,true))};
+    let sealed=codec.seal(&manifest,limits)?;
+    ensure!(codec.open(&sealed,limits)?==manifest,"staged remote Zstd sealed manifest readback differs");
+    Ok(PreparedRemoteStagedZstdSplitV4{manifest,sealed,data,sidecar})
+}
 #[doc(hidden)] pub struct RemoteSplitReplay<'a>{
-    plan:&'a PreparedRemoteSplitV4,data:Box<dyn Read+Send>,
+    manifest:&'a LargeChunkManifestV4,data_role:&'a StagedRoleJournal,sidecar_role:Option<&'a StagedRoleJournal>,data:Box<dyn Read+Send>,
     sidecar:std::io::Cursor<&'a [u8]>,next:usize,data_pos:u64,sidecar_pos:u64,
 }
 impl RemoteSplitReplay<'_>{
@@ -1677,15 +1736,15 @@ impl RemoteSplitReplay<'_>{
     /// spool. The final payload member must observe exact EOF *before* its
     /// remote conditional PUT (the producer withholds its final bytes).
     #[doc(hidden)] pub fn read_member(&mut self,expected:&PhysicalMemberRecord,max_member:u64)->Result<opendal::Buffer>{
-        let groups=&self.plan.manifest;
+        let groups=self.manifest;
         let data_n=groups.data_group.members.len();
         let (member,role,reader,pos,side)=if self.next<data_n{
             (groups.data_group.members.get(self.next).context("data member missing")?,
-                &self.plan.data,&mut *self.data as &mut dyn Read,&mut self.data_pos,false)
+                self.data_role,&mut *self.data as &mut dyn Read,&mut self.data_pos,false)
         }else{
             (groups.sidecar_group.as_ref().context("unexpected sidecar member")?.members
                 .get(self.next-data_n).context("sidecar member absent")?,
-                self.plan.sidecar.as_ref().context("sidecar role absent")?,
+                self.sidecar_role.context("sidecar role absent")?,
                 &mut self.sidecar as &mut dyn Read,&mut self.sidecar_pos,true)
         };
         ensure!(member==expected&&member.bytes>0&&member.bytes<=max_member,"remote Split member plan changed/bound");
@@ -1707,7 +1766,7 @@ impl RemoteSplitReplay<'_>{
         self.next+=1;Ok(opendal::Buffer::from(body))
     }
     #[doc(hidden)] pub fn finish(&mut self)->Result<()>{
-        let manifest=&self.plan.manifest;
+        let manifest=self.manifest;
         let side=manifest.sidecar_group.as_ref();
         ensure!(self.next==manifest.data_group.members.len()+side.map_or(0,|g|g.members.len())
             &&self.data_pos==manifest.data_group.wire_bytes
@@ -1768,6 +1827,11 @@ pub trait StagedZstdPair{
     fn verify(&self)->Result<()>;
     fn verify_source(&self,path:&Path,id:&str,bytes:u64,hash:&str)->Result<()>;
     fn reader(&self)->Result<File>;
+    // Existing implementations safely retain their full verification; actual
+    // owned strong native leases can avoid rehashing before the independent
+    // measurement and member readbacks by revalidating their generation.
+    fn verify_generation(&self)->Result<()>{self.verify()}
+    fn reader_for_remote(&self)->Result<File>{self.reader()}
     fn metadata(&self)->&[u8];
     fn primary(&self)->StagedWire<'_>;
     fn sidecar(&self)->StagedWire<'_>;
