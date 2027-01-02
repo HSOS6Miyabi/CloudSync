@@ -328,7 +328,7 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 |---|---|---|---|---|---|
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | PARTIAL | `b7c4000f`（Windows x64 2 文件合入；full ancestor fence + 真实生产读/水合调用方 + `scrypt-datapack-v2` KDF + 共享 `state.db` 锚点 + 独立回读通过；544 MiB 2-client loopback fixture 7/7 + 2/2 + 1/1；真实 WPS 账号、writer 与 GC 仍 `HOLD`） |
 | OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已合并并推送主线（2027-01-02 16:44 核实）；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
-| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | PARTIAL | `5d699d62` 已在主线，独立真实 WinUI fixture History 48/48、Recycle 44/44（取消、代次、翻页与刷新）；真实生产 owner observe/IPC 端点、完整 6000 项交互性能证据仍待，未闭合。 |
+| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | PARTIAL | `9eb03f83`（Windows x64 8 文件合入：`BD199` retained-extent/epoch fence + `BrowseObserveCoordinator`/异步 named pipe + UI `refresh`/单调代次防护；`src/desktop_ipc.rs` 转发与实机 WinUI 截图验收待 `windows/main.cpp`/`OUT-09` 稳定后跟进） |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`）；两项提交均已包含于主线（2027-01-02 16:44 核实） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
@@ -571,3 +571,26 @@ Dot 对 `3365d4fc` + 254 test-only fixture 修订（SHA256 `1D708EBFFFB4E875565F
   - `p5_01` + `p5_03`（实机官方 `rclone v1.76.1` 双向 >1 GiB）→ exit `0`（`2 passed`，`470.83s`）
   - `p6_direct_pack_split_acceptance` → exit `0`（`2 passed; 0 failed; 1 ignored`，`3.02s`）
 - 尚未覆盖、失败的真实情况及后续变更：本轮未运行 `p5_02`、`p5_04`、`p5_06`（外部 Go OpenList bridge）与 `p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix`（Moto 5.2.2），因此状态保持 `PARTIAL`。
+
+### OUT-16 完成记录
+- ID / status / date / 开发者（可选）：`OUT-16` / `PARTIAL` / `2027-01-02` / Antigravity Gemini（Helium 提交与账本席）
+- main 提交 SHA（多段可列）：`9eb03f83`（`9eb03f83fc8d2a1fe4debd082f9dce255939444c`）— `feat(history): apply BD199 retained-extent/epoch fence and wire async browse observe pipe (OUT-16) [skip ci]`
+- 实际工作环境 / 平台 / 供应商资格（fixture 或隔离真实账号）：`Windows x64`（Windows PowerShell 5.1）；`target/seat22-out16`，`-j 128`
+- 涉及文件（精确 8 个文件）：
+  - `crates/base/src/snapshot_policy.rs`
+  - `crates/base/src/remote_history.rs`
+  - `crates/base/src/remote_recycle.rs`
+  - `src/owner_control_ipc.rs`
+  - `windows/ordinary_history_page_ui.h`
+  - `windows/ordinary_history_page_controls.h`
+  - `windows/processor_history_panel.h`
+  - `windows/recycle_settings_page.h`
+  - 主要改动：`BD199` 补丁干净应用 + `BrowseObserveCoordinator` / 纯异步 `BrowseObserveFuture` / `OwnerBrowseObserveServer` named pipe（含 flush+EOF drain）+ UI `refresh` / 单调 epoch fencing；修复 `max_blocking_threads(1)` 死锁及 `DisconnectNamedPipe` 未读缓冲截断问题。
+- 运行过的确切命令、自然退出码、实际测试数量与通过数（`target/seat22-out16`，`-j 128`）：
+  - `git apply .../OUT06-snapshot-retained-extent-and-epoch-fence-r1.patch` → exit `0`
+  - `cargo test -j 128 --locked --target-dir target/seat22-out16 -p cloudsync-base -- snapshot_policy remote_history remote_recycle` → exit `0`（`25 passed; 0 failed`）
+  - `cargo check -j 128 --locked --lib --features webdav-http3 --target-dir target/seat22-out16` → exit `0`
+  - `cargo test -j 128 --locked --lib --features webdav-http3 --target-dir target/seat22-out16 -- owner_control_ipc --nocapture` → exit `0`（`9 passed; 0 failed`，`1.79s`）
+  - `tests/transfer-io-policy.ps1`、`tests/no-classic-messageboxes.ps1`、`tests/no-classic-notifications.ps1` → 全部 exit `0`
+  - MSVC C++20 `/std:c++20 /EHsc /utf-8 /W4 /WX /Zs` 独立检查 `ordinary_history_page_ui.h` + `ordinary_history_page_controls.h` → exit `0`（0 errors, 0 warnings）；完整 `main.cpp` 包含上下文 → 全部 4 个头文件 0 errors
+- 尚未覆盖、失败的真实情况及后续变更：`HOLD` — `src/desktop_ipc.rs` 转发与实机 WinUI `CloudSyncDesktop.exe` 截图验收待 `windows/main.cpp` / `OUT-09` 稳定后跟进。
