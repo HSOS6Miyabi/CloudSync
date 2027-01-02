@@ -810,7 +810,8 @@ inline bool storage_usage_v2_json(
     std::wstring transientSecret,
     std::string& outJson,
     std::wstring& errorOut,
-    DWORD timeoutMs=20000){
+    DWORD timeoutMs=20000,
+    uint8_t nativeSecurityMask=0xff){
     struct WStringWipe{
         std::wstring& s;
         ~WStringWipe(){detail::wipe_wstring(s);}
@@ -844,6 +845,15 @@ inline bool storage_usage_v2_json(
         return false;
     }
     detail::wipe_string(secretUtf8);
+    if(nativeSecurityMask!=0xff){
+        if(nativeSecurityMask>0x0f||
+            (kind!=StorageUsageKind::ServerApi&&!(kind==StorageUsageKind::Auto&&!serverUrl.empty()))||
+            payload.size()>=MAX_REQUEST_PAYLOAD){
+            errorOut=L"invalid storage_usage_v2 Native connection security";
+            return false;
+        }
+        payload.push_back(nativeSecurityMask);
+    }
 
     std::vector<uint8_t> response;
     bool ok=detail::call_concurrent(OP_STORAGE_USAGE_V2,payload,response,errorOut,timeoutMs);

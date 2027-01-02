@@ -1506,7 +1506,7 @@ fn inspect_storage_binding(
         "s3" => {
             if state_exists {
                 if let Some(route) =
-                    crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(
+                    crate::direct_s3_processor_route::DirectS3RouteConfig::load_enabled(
                         state_canon,
                     )?
                 {
@@ -1779,21 +1779,11 @@ fn load_workspace_explorer_state_with_storage(
     let storage_binding = inspect_storage_binding(&state_canon, state_exists, storage)?;
 
     if let StorageBinding::DirectS3Route { ref route, .. } = storage_binding {
-        // A packed route has its own selection/catalog epoch Binding. The
-        // checksum mode's sole authority is the ordinary physical workspace
-        // policy bundle, not that route's JSON or a route-epoch-bound copy.
-        let ctrl_gen = if state_exists {
-            #[cfg(windows)] {
-                let w=crate::model::Workspace::open_shared(&root_canon,&state_canon)?;
-                let (_,authority)=qualified_workspace_policy_binding(&w.root,&w.state)?;
-                let (cfg,stored_split)=crate::workspace_policy_state::inspect_owned_pair_readonly(&w,&authority)?;
-                let cfg=cfg.context("Direct route has no actual workspace processor policy; migration required")?;
-                let stored_split=stored_split.context("Direct route has no actual workspace split policy; migration required")?;
-                ensure!(cfg.policy.same_projected_policy(&route.policy)&&stored_split.same_projected_policy(&route.split),"Direct route complete policy projection differs from durable policy; HOLD");
-                w.verify()?;cfg.control_generation
-            }
-            #[cfg(not(windows))] {anyhow::bail!("Direct route processor policy observation is unavailable")}
-        } else {anyhow::bail!("Direct route has no actual workspace state authority")};
+        // The stored policy of the workspace is the authority. A sync may be
+        // running, so this only reads; opening the workspace settles the rest.
+        let owner = Binding::new("cloudsync-workspace", &state_id, &root_id)
+            .map_err(|_| anyhow::anyhow!("invalid workspace policy binding"))?;
+        let ctrl_gen = crate::workspace_policy_state::read_route_policy_generation(&state_canon, &owner, route)?;
         let binding = route.binding.clone();
         let policy = route.policy.clone();
         let split = route.split.clone();
@@ -2261,8 +2251,10 @@ fn save_workspace_explorer_state(
             route.expected_policy_revision = saved_v1.revision();
             route.split = next_v2.clone();
             route.expected_split_revision = next_v2.revision();
+            let (_,owner)=qualified_workspace_policy_binding(root_canon,state_canon)?;
+            let (policy,split)=route.stored_policy(&owner);
+            crate::workspace_policy_state::save_pair(state_canon,policy,next_ctrl_gen,key_ready,Some(&split))?;
             route.save_atomic(state_canon)?;
-            crate::workspace_policy_state::save_pair(state_canon,saved_v1.clone(),next_ctrl_gen,key_ready,Some(&next_v2))?;
             ("direct_s3_pack_split_route", key_ready)
         }
         StorageBinding::None | StorageBinding::Other => {

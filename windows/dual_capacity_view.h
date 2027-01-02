@@ -308,6 +308,9 @@ dual_capacity::DualCapacityScope capture_dual_capacity_scope() const {
             ? activeEndpoint
             : (server ? trim_copy(std::wstring(server.Text())) : std::wstring{});
         scope.remote_backend = L"server";
+        if(hasChild)scope.server_security=activeNativeConnectionSecurity;
+        else if(nativeSecurity)scope.server_security=nativeSecurity->value();
+        else scope.server_url.clear(); // No query from an uninitialized Native draft.
     } else {
         if (!activeConfig.empty()) {
             scope.storage_config = activeConfig;
@@ -1093,7 +1096,9 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
                     ipcKind == desktop_ipc::StorageUsageKind::ServerApi ? tokenSecret : std::wstring{};
                 const bool ipcOk = desktop_ipc::storage_usage_v2_json(
                     ipcKind, {}, ipcStorage, ipcState, ipcServer, {}, std::move(ipcSecret),
-                    json, ipcError, 45000);
+                    json, ipcError, 45000,
+                    ipcKind==desktop_ipc::StorageUsageKind::ServerApi
+                        ?dual_capacity::native_security_mask(scope.server_security):static_cast<uint8_t>(0xff));
                 if (!ipcSecret.empty()) SecureZeroMemory(ipcSecret.data(), ipcSecret.size() * sizeof(wchar_t));
                 if (ipcOk) {
                     parsed = parse_capacity(json);
@@ -1146,6 +1151,17 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
     auto self = weak.get();
     if (!self || self->quitting || !self->dualCapacityFence.remote.accepts(ticket)) co_return;
     self->dualRemoteBusy = false;
+    if(scope.mode==0){
+        auto current=self->capture_dual_capacity_scope();
+        if(current.mode!=0||current.server_url!=scope.server_url||current.server_security!=scope.server_security){
+            self->dualCapacityFence.invalidate_remote();
+            self->dualCapacityScope=std::move(current);
+            self->dualRemoteReport=dual_capacity::SlotReport{};
+            self->nextDualRemotePoll=0;
+            self->apply_dual_capacity();
+            co_return;
+        }
+    }
 
     if (!disconnectedProbe && (!self->child || !self->capacityConnectionConfirmed)) {
         self->dualRemoteReport = dual_capacity::SlotReport{};
@@ -1276,9 +1292,19 @@ winrt::fire_and_forget refresh_dual_local_async(bool announce = false) {
     }
 }
 
+void refresh_dual_capacity_scope_security(){
+    auto next=capture_dual_capacity_scope();
+    if(next.mode==0&&dualCapacityScope.mode==0&&next.server_security!=dualCapacityScope.server_security){
+        dualCapacityFence.invalidate_remote();
+        dualRemoteBusy=false;nextDualRemotePoll=0;
+        dualRemoteReport=dual_capacity::SlotReport{};
+    }
+    dualCapacityScope=std::move(next);
+}
+
 void refresh_dual_capacity(bool announce = false, bool refreshRemote = true, bool refreshLocal = true) {
     if (quitting) return;
-    dualCapacityScope = capture_dual_capacity_scope();
+    refresh_dual_capacity_scope_security();
     if (refreshRemote) refresh_dual_remote_async(announce, announce);
     if (refreshLocal) refresh_dual_local_async(announce);
 }
@@ -1286,7 +1312,7 @@ void refresh_dual_capacity(bool announce = false, bool refreshRemote = true, boo
 void poll_dual_capacity(bool visible) {
     if (quitting) return;
     const auto now = unix_time();
-    dualCapacityScope = capture_dual_capacity_scope();
+    refresh_dual_capacity_scope_security();
 
     const bool hasLocalRoot = dual_capacity::valid_cli_arg_chars(dualCapacityScope.workspace_root);
     if (visible && hasLocalRoot && !dualLocalBusy && now >= nextDualLocalPoll) {

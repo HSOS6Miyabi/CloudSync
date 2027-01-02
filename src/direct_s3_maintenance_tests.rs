@@ -904,7 +904,7 @@ fn a_request_without_a_connection_was_not_sent() -> Result<()> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?);
     let Store::Remote { op, runtime, .. } = storage(&format!("http://127.0.0.1:{port}"), runtime)? else { bail!("not remote") };
-    let error = s3_conditional_put_once(&op, &runtime, "data-pack/x", b"x", &Condition::IfNoneMatchStar).unwrap_err();
+    let error = s3_conditional_put_once(&op, crate::storage_config::ConnectionSecurity::default(), &runtime, "data-pack/x", b"x", &Condition::IfNoneMatchStar).unwrap_err();
     assert!(error.is::<PutNotApplied>() && format!("{error:#}").contains("no connection to the storage"), "{error:#}");
 
     // A server that closes the connection may have read the request first.
@@ -915,7 +915,7 @@ fn a_request_without_a_connection_was_not_sent() -> Result<()> {
         std::io::Read::read(&mut stream, &mut [0; 4096]).unwrap();
     });
     let Store::Remote { op, runtime, .. } = storage(&format!("http://127.0.0.1:{port}"), runtime)? else { bail!("not remote") };
-    let error = s3_conditional_put_once(&op, &runtime, "data-pack/x", b"x", &Condition::IfNoneMatchStar).unwrap_err();
+    let error = s3_conditional_put_once(&op, crate::storage_config::ConnectionSecurity::default(), &runtime, "data-pack/x", b"x", &Condition::IfNoneMatchStar).unwrap_err();
     assert!(!error.is::<PutNotApplied>(), "{error:#}");
     server.join().unwrap();
     Ok(())

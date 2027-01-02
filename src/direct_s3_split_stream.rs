@@ -23,6 +23,7 @@ struct Pending {
 
 fn read_member(
     op: Operator,
+    security:ConnectionSecurity,
     runtime: Arc<tokio::runtime::Runtime>,
     part: RemoteSplitMemberObject,
     tx: mpsc::Sender<Slice>,
@@ -41,6 +42,7 @@ fn read_member(
         |offset, n| {
             let (bytes, receipt) = s3_conditional_get_range_206_once(
                 &op,
+                security,
                 &runtime,
                 &part.s3_key,
                 &part.etag,
@@ -72,6 +74,7 @@ fn read_member(
 
 pub(super) struct Reader {
     op: Operator,
+    security:ConnectionSecurity,
     runtime: Arc<tokio::runtime::Runtime>,
     parts: std::vec::IntoIter<RemoteSplitMemberObject>,
     active: VecDeque<Pending>,
@@ -87,12 +90,14 @@ impl Reader {
 
     pub(super) fn new(
         op: Operator,
+        security:ConnectionSecurity,
         runtime: Arc<tokio::runtime::Runtime>,
         parts: Vec<RemoteSplitMemberObject>,
         receipts: Arc<Mutex<Vec<VerifiedRangeWireReceipt>>>,
     ) -> Self {
         Self {
             op,
+            security,
             runtime,
             parts: parts.into_iter(),
             active: VecDeque::new(),
@@ -106,7 +111,8 @@ impl Reader {
             let (tx, rx) = mpsc::channel(1);
             let op = self.op.clone();
             let rt = self.runtime.clone();
-            let worker = task(move || read_member(op, rt, part, tx));
+            let security=self.security;
+            let worker = task(move || read_member(op,security,rt,part,tx));
             self.active.push_back(Pending { rx, worker: Some(worker), outcome: None });
         }
         Ok(())

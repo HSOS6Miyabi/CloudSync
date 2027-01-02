@@ -122,9 +122,12 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
     cloud::shell_sync_status(&progress, cloud::ShellSyncState::Conflict);
     cloud::shell_transfer_progress(&progress, 1_048_576, 1_048_576, false).unwrap();
     assert_eq!(cloud::shell_read_transfer_progress(&progress).unwrap(), None);
+    // Windows adds and drops the queued bits (needs upload/download, fetching
+    // metadata, incomplete) itself; CloudSync ends them with a diagnostic.
+    let queued = 0x01 | 0x02 | 0x20 | 0x200;
     assert_eq!(
-        cloud::shell_read_sync_flags(&progress).unwrap(),
-        Some((base_progress | 0x80) & !0x04)
+        cloud::shell_read_sync_flags(&progress).unwrap().unwrap() & !queued,
+        (base_progress | 0x80) & !0x04 & !queued
     );
 
     drop(provider);

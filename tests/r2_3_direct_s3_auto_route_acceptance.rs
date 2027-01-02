@@ -7,7 +7,7 @@
 //! - Real live HTTP WebDAV server (`LiveWebdavGuard`)
 //! - Real compiled `cloudsync.exe` CLI binary (`env!("CARGO_BIN_EXE_cloudsync")`)
 
-#![cfg(windows)]
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use cloudsync::remote_store::OpenStore;
 use anyhow::{ensure, Context, Result};
@@ -1032,6 +1032,8 @@ fn r2_3_unopted_legacy_direct_s3_unchanged() -> Result<()> {
 //         Singleton Hold -> Awakening, Cold Readback, JSON Evidence)
 // ============================================================================
 
+/// Splits large files, which needs Windows.
+#[cfg(windows)]
 #[test]
 fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result<()> {
     ensure_shared_s3_credentials();
@@ -1819,6 +1821,8 @@ impl DirectS3DurableCatalogAdapter for RecordingDurableCatalogAdapter {
     }
 }
 
+/// Splits large files, which needs Windows.
+#[cfg(windows)]
 #[test]
 fn r2_3_revision_drift_missing_key_and_custom_durable_adapter_seam() -> Result<()> {
     ensure_shared_s3_credentials();
@@ -2155,6 +2159,22 @@ fn parse_json_from_stdout(stdout: &str) -> Result<Value> {
     anyhow::bail!("failed to parse JSON from CLI stdout:\n{trimmed}")
 }
 
+/// The program with a workspace registry of its own.
+fn registered_cli(bin: &str, app: &Path, args: &[&str]) -> Command {
+    fs::create_dir_all(app).unwrap();
+    let mut command = Command::new(bin);
+    command
+        .args(["--desktop-profile", "r23-cli", "--processor-family", "cloudsync"])
+        .args(args)
+        .env("LOCALAPPDATA", app)
+        .env("APPDATA", app)
+        .env("XDG_STATE_HOME", app)
+        .env("HOME", app);
+    command
+}
+
+/// Splits large files, which needs Windows.
+#[cfg(windows)]
 #[test]
 fn r2_3_real_cli_binary_enable_sync_status_and_cold_read() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -2205,8 +2225,7 @@ fn r2_3_real_cli_binary_enable_sync_status_and_cold_read() -> Result<()> {
     let _solo_b3 = write_file_checked(&root, "solo/only_one.txt", &solo_bytes)?;
 
     let run_cli = |args: &[&str]| -> Result<std::process::Output> {
-        let out = Command::new(bin)
-            .args(args)
+        let out = registered_cli(bin, &tmp.path().join("app"), args)
             .env(CLI_AK_ENV, "r23-cli-ak")
             .env(CLI_SK_ENV, "r23-cli-sk")
             .env(CLI_MK_ENV, "r23-cli-master-key-v1")
@@ -2250,6 +2269,7 @@ fn r2_3_real_cli_binary_enable_sync_status_and_cold_read() -> Result<()> {
         &cfg_ok_s,
         "enable",
         "--initialize",
+        "--enroll-processor-family",
         "--expected-selection-revision",
         "0",
         "--master-key-env",
@@ -2409,5 +2429,204 @@ fn r2_3_real_cli_binary_enable_sync_status_and_cold_read() -> Result<()> {
         "CLI qualify --require-supported must exit non-zero against unsupported S3"
     );
 
+    Ok(())
+}
+
+/// A registered workspace with two packed files.
+struct PackedWorkspace {
+    tmp: tempfile::TempDir,
+    server: LocalHttpS3Server,
+}
+
+impl PackedWorkspace {
+    fn new() -> Result<Self> {
+        let tmp = tempfile::tempdir()?;
+        let server = LocalHttpS3Server::start(&tmp.path().join("s3"), "packed", "/packed/", S3ServerMode::Supported)?;
+        fs::write(tmp.path().join("storage.json"), serde_json::to_vec(&server.config("R23_PACKED_AK", "R23_PACKED_SK"))?)?;
+        write_file_checked(&tmp.path().join("root"), "docs/a.txt", b"first")?;
+        write_file_checked(&tmp.path().join("root"), "docs/b.txt", b"second")?;
+        let new = Self { tmp, server };
+        new.enable(&["--initialize", "--enroll-processor-family", "--default-pack"])?;
+        new.sync()?;
+        new.restore()?;
+        Ok(new)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    /// stdout, or the error the program reported.
+    fn run(&self, command: &str, args: &[&str]) -> Result<String> {
+        let (root, state, storage) = (self.path("root"), self.path("state"), self.path("storage.json"));
+        let mut all = vec![command, "--root", root.to_str().unwrap(), "--state", state.to_str().unwrap(), "--storage", storage.to_str().unwrap()];
+        all.extend(args);
+        let out = registered_cli(env!("CARGO_BIN_EXE_cloudsync"), &self.path("app"), &all)
+            .envs([("R23_PACKED_AK", "ak"), ("R23_PACKED_SK", "sk"), ("R23_PACKED_KEY", "packed master key")])
+            .output()?;
+        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn enable(&self, args: &[&str]) -> Result<()> {
+        self.run("direct-s3-route", &[&["enable", "--master-key-env", "R23_PACKED_KEY"], args].concat()).map(drop)
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.run("direct", &["--once"]).map(drop)
+    }
+
+    fn restore(&self) -> Result<()> {
+        let output = self.path("restored");
+        let _ = fs::remove_file(&output);
+        self.run("direct-s3-route", &["cold-read", "--path", "docs/a.txt", "--output", output.to_str().unwrap()])?;
+        ensure!(fs::read(output)? == fs::read(self.path("root/docs/a.txt"))?, "restored content differs");
+        Ok(())
+    }
+
+    fn route_file(&self) -> PathBuf {
+        DirectS3RouteConfig::config_path(&self.path("state"))
+    }
+
+    fn database(&self) -> Result<rusqlite::Connection> {
+        Ok(rusqlite::Connection::open(self.path("state/state.db"))?)
+    }
+
+    fn stored(&self) -> Result<(Value, Value)> {
+        let (p, s): (Vec<u8>, Vec<u8>) =
+            self.database()?.query_row("SELECT policy, split FROM processor_policy_bundle", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok((serde_json::from_slice(&p)?, serde_json::from_slice(&s)?))
+    }
+
+    /// The stored policy as it was written under the given identity.
+    fn store_under(&self, binding: &Value) -> Result<()> {
+        let (mut policy, mut split) = self.stored()?;
+        policy["policy"]["binding"] = binding.clone();
+        split["binding"] = binding.clone();
+        let parsed: ProcessorPolicy = serde_json::from_value(policy["policy"].clone())?;
+        policy["policy_digest"] = json!(cloudsync::processor_policy::ManagedWriteRecipe::policy_digest(&parsed)?);
+        self.database()?.execute(
+            "UPDATE processor_policy_bundle SET policy=?1, split=?2",
+            (serde_json::to_vec(&policy)?, serde_json::to_vec(&split)?),
+        )?;
+        Ok(())
+    }
+
+    /// Workspaces of versions whose `enable` stored the route file alone.
+    fn forget_policy(&self) -> Result<()> {
+        Ok(self.database()?.execute_batch(
+            "DROP TABLE processor_policy_bundle; DROP TABLE processor_legacy_import;
+             DELETE FROM schema_versions WHERE module='processor_policy';",
+        )?)
+    }
+
+    fn packs(&self) -> BTreeSet<String> {
+        self.server.list_relative_keys().into_iter().filter(|k| k.contains("data-pack")).collect()
+    }
+
+    fn refuses(&self, step: Result<()>, reason: &str) {
+        let (route, packs) = (fs::read(self.route_file()).ok(), self.packs());
+        let error = format!("{:#}", step.expect_err("accepted"));
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(fs::read(self.route_file()).ok(), route);
+        assert_eq!(self.packs(), packs);
+    }
+}
+
+#[test]
+fn r2_3_a_route_without_a_stored_policy_opens_and_keeps_its_packs() -> Result<()> {
+    let w = PackedWorkspace::new()?;
+    let (route, packs) = (fs::read(w.route_file())?, w.packs());
+    assert!(!packs.is_empty());
+    let recorded = w.stored()?;
+
+    w.forget_policy()?;
+    w.restore()?;
+    assert_eq!(w.stored()?, recorded);
+    // Interrupted after the table was created, before anything was stored.
+    w.database()?.execute("UPDATE processor_policy_bundle SET policy=NULL, split=NULL", [])?;
+    w.sync()?;
+    assert_eq!(w.stored()?, recorded);
+    // Nothing was uploaded again, and the old version still finds its route.
+    assert_eq!(fs::read(w.route_file())?, route);
+    assert_eq!(w.packs(), packs);
+
+    // A single changed file of a folder would wait for a second one.
+    fs::write(w.path("root/docs/a.txt"), b"first, changed")?;
+    fs::write(w.path("root/docs/b.txt"), b"second, changed")?;
+    w.sync()?;
+    w.restore()
+}
+
+#[test]
+fn r2_3_a_policy_stored_under_the_route_moves_to_its_workspace_only() -> Result<()> {
+    let w = PackedWorkspace::new()?;
+    let recorded = w.stored()?;
+    let route: Value = serde_json::from_slice(&fs::read(w.route_file())?)?;
+
+    let mut foreign = route["binding"].clone();
+    foreign["instance"] = json!("another-instance");
+    w.store_under(&foreign)?;
+    let seen = w.stored()?;
+    w.refuses(w.sync(), "belongs to another workspace");
+    assert_eq!(w.stored()?, seen);
+
+    w.store_under(&route["binding"])?;
+    w.sync()?;
+    let moved = w.stored()?;
+    assert_eq!(moved.0["policy"], recorded.0["policy"]);
+    assert_eq!(moved.1, recorded.1);
+    assert_eq!(moved.0["control_generation"].as_u64(), recorded.0["control_generation"].as_u64().map(|g| g + 1));
+    w.restore()
+}
+
+#[test]
+fn r2_3_a_route_that_contradicts_the_stored_policy_is_refused() -> Result<()> {
+    let w = PackedWorkspace::new()?;
+    let recorded = w.stored()?;
+    let original = fs::read(w.route_file())?;
+    let mut route: Value = serde_json::from_slice(&original)?;
+    route["policy"]["default"]["pack"] = json!(false);
+    fs::write(w.route_file(), serde_json::to_vec(&route)?)?;
+    for step in [w.sync(), w.restore()] {
+        let error = format!("{:#}", step.as_ref().expect_err("accepted"));
+        assert!(error.contains("pack: false") && error.contains("pack: true"), "{error}");
+        w.refuses(step, "differ; nothing was changed");
+    }
+    assert_eq!(w.stored()?, recorded);
+    fs::write(w.route_file(), original)?;
+    w.restore()
+}
+
+#[test]
+fn r2_3_enabling_again_continues_the_same_packs() -> Result<()> {
+    let w = PackedWorkspace::new()?;
+    let (route, packs) = (fs::read(w.route_file())?, w.packs());
+    w.refuses(w.enable(&[]), "already enabled here with other rules");
+
+    w.run("direct-s3-route", &["disable"])?;
+    assert!(w.restore().is_err());
+    w.enable(&["--default-pack"])?;
+    assert_eq!(fs::read(w.route_file())?, route);
+    w.restore()?;
+    w.sync()?;
+    assert_eq!(w.packs(), packs);
+
+    // Other rules are a new revision of the route and of the stored policy.
+    w.run("direct-s3-route", &["disable"])?;
+    let disabled = fs::read(w.route_file())?;
+    w.enable(&["--default-pack", "--default-compress", "zstd"])?;
+    // Interrupted after the policy was stored and before the route was written.
+    fs::write(w.route_file(), disabled)?;
+    w.enable(&["--default-pack", "--default-compress", "zstd"])?;
+    w.restore()?;
+    w.sync()?;
+    w.restore()?;
+    let changed: Value = serde_json::from_slice(&fs::read(w.route_file())?)?;
+    assert_eq!(changed["expected_policy_revision"], w.stored()?.0["policy"]["revision"]);
+
+    // Older versions removed the identity of the packs when disabling.
+    fs::remove_file(w.route_file())?;
+    w.refuses(w.enable(&["--default-pack"]), "its identity is no longer stored");
     Ok(())
 }
