@@ -327,8 +327,8 @@ tests mounted_source_v2_keyed_recipe_binds_actual_path_codec_and_key、local_ing
 | ID | 优先级 | 指派 | 完整交付范围 | 状态 | 预计工作量 |
 |---|---|---|---|---|---|
 | OUT-14 | P0 | Neon | OUT-03 后续：WPS DataPack 真生产读/水合权限与共享密钥资格 | PARTIAL | `b7c4000f`（Windows x64 2 文件合入；full ancestor fence + 真实生产读/水合调用方 + `scrypt-datapack-v2` KDF + 共享 `state.db` 锚点 + 独立回读通过；544 MiB 2-client loopback fixture 7/7 + 2/2 + 1/1；真实 WPS 账号、writer 与 GC 仍 `HOLD`） |
-| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072`（`OUT-15A`）+ `e770a934`（`OUT-15B`）（均已合并并推送主线（2027-01-02 16:44 核实）；真实隔离 Google Drive 账号资格验收仍 `HOLD`） |
-| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | PARTIAL | `9eb03f83`（Windows x64 8 文件合入：`BD199` retained-extent/epoch fence + `BrowseObserveCoordinator`/异步 named pipe + UI `refresh`/单调代次防护；`src/desktop_ipc.rs` 转发与实机 WinUI 截图验收待 `windows/main.cpp`/`OUT-09` 稳定后跟进） |
+| OUT-15 | P0 | Neon | OUT-05 后续：原生供应商回收站真实 mutation 授权及 durable receipts | PARTIAL | `84723072` + `e770a934` 已合入；`dfbdb7f0` 新增已知正收据重启本地结算，真实 9/9 测试含13组SQLite切点：4可信正结算、9缺失或无效证据HOLD、重复派发0。真实隔离供应商资格仍HOLD。 |
+| OUT-16 | P1 | Neon | OUT-06 后续：真实有界快照缓存、owner worker、UI 取消和性能验收 | PARTIAL | `9eb03f83` base25/25、owner pipe9/9；`31319a70` 显式 IPC 转发（新契约真通过，旧 parity 同早期二进制失败待修）；`fc9b7a2a` GUI capability/epoch 真实历史48/48，`a7e257c5` 回收站夹具44/44；生产实际 owner 准入、异步历史及6000项完整交互性能仍待。 |
 | OUT-17 | P1 | Neon | WPS 公共 OP11 真实 owner 执行链及外部 checksumless/Preview 协议验收 | PARTIAL | `60263932`（`OUT-17A`：Windows x64 live-worker OP11 named-pipe fixture + checksumless `create_update` 审计，4/4 通过）+ `70cf0e24`（`OUT-17B`：Windows x64 远端预览发布 loopback fixture + 移除重复 staging 摘要，9/9 通过）；真实隔离 WPS V5 账户资格仍 `HOLD`（`atomic_provider_cas: false`）；两项提交均已包含于主线（2027-01-02 16:44 核实） |
 | OUT-18 | P0 | Neon | Unix 在线 SQLite 只读 authority：WAL sidecar 消失竞态及真实重启 | PARTIAL | `3b76815a`（Windows x64 源码与 38/38 测试通过；Linux/macOS 实测 HOLD） |
 | OUT-19 | P1 | Neon | 92 逻辑核下跨席原生构建缓存真实资格和并行效率测量 | DONE | `ce5d7021`（Windows x64 真实双输出隔离资格 & `-j 128`/`-j 160` 基准通过；warm 0 `.o` `-16.8%` wall） |
