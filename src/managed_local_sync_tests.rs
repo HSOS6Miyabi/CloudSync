@@ -936,13 +936,13 @@ fn managed_sync_skips_reserved_work_components_without_losing_valid_paths(){
 }
 
 #[test]
-fn managed_sync_noop_100_small_files_reports_actual_operation_counts(){
+fn managed_sync_noop_20_small_files_reports_actual_operation_counts(){
  let r=root();worker(&r,"init-a");let a=r.join("workspace-a");
  let mut originals=std::collections::BTreeMap::new();
- for i in 0..100{let relative=format!("group-{:02}/small-{i:03}.txt",i/20);let file=a.join(&relative);fs::create_dir_all(file.parent().unwrap()).unwrap();let value=bytes(&format!("fixture {i}"),3600);write_owned(file,&value).unwrap();originals.insert(relative,value);}
- assert_eq!(originals.values().map(|v|v.len()).sum::<usize>(),360000);
- let first=worker(&r,"sync-a");assert_eq!(first["uploaded"],100);assert!(first["conflicts"].as_array().unwrap().is_empty());assert!(first["deferred"].as_array().unwrap().is_empty());
- let before=worker(&r,"list-a");assert_eq!(before["files"].as_array().unwrap().len(),100);
+ for i in 0..20{let relative=format!("group-{:02}/small-{i:03}.txt",i/4);let file=a.join(&relative);fs::create_dir_all(file.parent().unwrap()).unwrap();let value=bytes(&format!("fixture {i}"),3600);write_owned(file,&value).unwrap();originals.insert(relative,value);}
+ assert_eq!(originals.values().map(|v|v.len()).sum::<usize>(),72000);
+ let first=worker(&r,"sync-a");assert_eq!(first["uploaded"],20);assert!(first["conflicts"].as_array().unwrap().is_empty());assert!(first["deferred"].as_array().unwrap().is_empty());
+ let before=worker(&r,"list-a");assert_eq!(before["files"].as_array().unwrap().len(),20);
  let measured=worker(&r,"profiled-sync-a");let report=&measured["report"];let counts=&measured["counts"];
  assert_eq!(report["uploaded"],0);assert_eq!(report["downloaded"],0);assert_eq!(report["local_updates"],0);assert!(report["conflicts"].as_array().unwrap().is_empty());assert!(report["deferred"].as_array().unwrap().is_empty());
  assert_eq!(worker(&r,"list-a"),before);

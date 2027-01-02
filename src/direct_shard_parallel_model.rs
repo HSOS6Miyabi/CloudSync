@@ -203,9 +203,9 @@ fn bounded_parallel_private_shard_model_matches_serial_retains_dirty_on_failure(
     println!("DIRECT_SHARD_BUILD_MODEL_PASS shards=8 workers=2 semantic_match=8 failure_retained_dirty=8 prior_published_retained=8");
     t.disable_cleanup(false);Ok(())
 }
-const LARGE_ROWS:i64=1000;
+const LARGE_ROWS:i64=160;
 const LARGE_BYTES:i64=1024*1024;
-const LARGE_SHARDS:usize=251;
+const LARGE_SHARDS:usize=119;
 type Measured=(i64,Semantic,BuildTiming);
 
 fn source_no_sidecars(path:&Path)->Result<()>{
@@ -232,7 +232,7 @@ fn create_large_source(path:&Path)->Result<Vec<i64>>{
         tx.execute("INSERT INTO direct_files VALUES(?1,?2,?3,?4)",params![name,shard,serde_json::to_string(&e)?,serde_json::to_string(&stamp)?])?;
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)",[shard])?;
     }
-    ensure!(concat.finalize().to_hex().as_str()=="2025d136f2599c219264f948eefb9bd1547e1a5eb034c658be232a4ce25782b9","synthetic workload bytes differ");
+    ensure!(concat.finalize().to_hex().as_str()=="63e49479ef5201a8398a1404af40a72652ef7d98ef8fd5f03e124eb811bfd876","synthetic workload bytes differ");
     ensure!(keys.len()==LARGE_SHARDS,"synthetic workload shard count differs");
     tx.commit()?;drop(db);source_no_sidecars(path)?;
     Ok(keys.into_iter().collect())
@@ -281,11 +281,11 @@ fn timings(rows:&[Measured])->BuildTiming{
     total
 }
 #[test]
-fn bounded_parallel_private_shard_model_251_synthetic_workload()->Result<()>{
-    // Same deterministic names and concatenated payload as the prior equal-
-    // byte benchmark; synthetic Stat/owner, not that product DB's raw rows.
+fn bounded_parallel_private_shard_model_119_synthetic_workload()->Result<()>{
+    // Deterministic names and payload like the prior equal-byte benchmark,
+    // but fewer rows: every shard costs several forced writes; synthetic Stat/owner, not that product DB's raw rows.
     let mut t=tempfile::tempdir()?;t.disable_cleanup(true);
-    let source=t.path().join("synthetic-1000.sqlite");
+    let source=t.path().join("synthetic-160.sqlite");
     let serial=t.path().join("serial");let concurrent=t.path().join("parallel");let failure=t.path().join("failed");
     let published=t.path().join("dummy-published");
     for folder in [&serial,&concurrent,&failure,&published]{fs::create_dir(folder)?;}
@@ -312,10 +312,10 @@ fn bounded_parallel_private_shard_model_251_synthetic_workload()->Result<()>{
     for (path,bytes) in previous{ensure!(fs::read(path)?==bytes,"large model changed prior published bytes");}
     for folder in [&serial,&concurrent,&failure]{ensure!(fs::read_dir(folder)?.next().is_none(),"large model owned artifact remained");}
     let a=timings(&serial_results);let b=timings(&parallel_results);
-    println!("DIRECT_SHARD_BUILD_251_MODEL_PASS rows=1000 shards=251 workers=2 semantic_match=251 failure_retained_dirty=251 prior_published_retained=251");
+    println!("DIRECT_SHARD_BUILD_119_MODEL_PASS rows=160 shards=119 workers=2 semantic_match=119 failure_retained_dirty=119 prior_published_retained=119");
     // Fixed synthetic only. Serial then parallel, not a controlled speed
     // comparison. Cumulative worker timings do not add to parallel wall time.
-    println!("DIRECT_SHARD_BUILD_251_MODEL_TIMING serial_wall_us={serial_wall} parallel_wall_us={parallel_wall} serial_lookup_us={} serial_build_us={} serial_readback_us={} parallel_lookup_us={} parallel_build_us={} parallel_readback_us={}",a.lookup_us,a.build_us,a.readback_us,b.lookup_us,b.build_us,b.readback_us);
+    println!("DIRECT_SHARD_BUILD_119_MODEL_TIMING serial_wall_us={serial_wall} parallel_wall_us={parallel_wall} serial_lookup_us={} serial_build_us={} serial_readback_us={} parallel_lookup_us={} parallel_build_us={} parallel_readback_us={}",a.lookup_us,a.build_us,a.readback_us,b.lookup_us,b.build_us,b.readback_us);
     t.disable_cleanup(false);Ok(())
 }
 // A separate model for the ordering boundary, not a new Direct implementation.

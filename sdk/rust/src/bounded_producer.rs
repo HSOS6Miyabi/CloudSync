@@ -79,12 +79,12 @@ pub fn start(expected:u64,digest:blake3::Hash,produce:impl FnOnce(&mut dyn Write
   assert_eq!(ended.load(Ordering::SeqCst),0);drop(body);assert_eq!((count.load(Ordering::SeqCst),ended.load(Ordering::SeqCst)),(3,1));Ok(())
  }
  #[test]fn large_real_non_sparse_file_no_intermediate()->anyhow::Result<()>{
-  let dir=tempfile::tempdir()?;let p=dir.path().join("source.bin");let mut input=std::fs::File::create(&p)?;let block=bytes(CHUNK);let mut h=blake3::Hasher::new();let repeat=512*1024*1024/CHUNK;
+  let dir=tempfile::tempdir()?;let p=dir.path().join("source.bin");let mut input=std::fs::File::create(&p)?;let block=bytes(CHUNK);let mut h=blake3::Hasher::new();let repeat=64*1024*1024/CHUNK;
   for _ in 0..repeat{input.write_all(&block)?;h.update(&block);}input.sync_all()?;drop(input);let digest=h.finalize();let n=std::fs::metadata(&p)?.len();let source=p.clone();
   let mut body=start(n,digest,move|w|{let mut file=std::fs::File::open(source)?;assert_eq!(io::copy(&mut file,w)?,n);Ok(())})?;let mut h=blake3::Hasher::new();let mut consumed=0;let mut b=vec![0;CHUNK];loop{let z=body.read(&mut b)?;if z==0{break}h.update(&b[..z]);consumed+=z as u64;}
   assert_eq!(consumed,n);assert_eq!(h.finalize(),digest);assert_eq!(dir.path().read_dir()?.count(),1);println!("real_bytes={n} no_extra_files=1 max_buffer={} digest={digest}",2*CHUNK);Ok(())
  }
- #[test]fn measured_gzip_push_replay_512m_and_late_mutation()->anyhow::Result<()>{
+ #[test]fn measured_gzip_push_replay_64m_and_late_mutation()->anyhow::Result<()>{
   struct CountHash{len:u64,h:blake3::Hasher}
   impl Write for CountHash{fn write(&mut self,b:&[u8])->io::Result<usize>{self.len+=b.len()as u64;self.h.update(b);Ok(b.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
   fn encode(path:&std::path::Path,w:&mut dyn Write,expected:blake3::Hash,n:u64)->anyhow::Result<()>{
@@ -92,7 +92,7 @@ pub fn start(expected:u64,digest:blake3::Hash,produce:impl FnOnce(&mut dyn Write
    let mut h=blake3::Hasher::new();let mut b=vec![0;CHUNK];let mut seen=0u64;loop{let k=f.read(&mut b)?;if k==0{break}encoder.write_all(&b[..k])?;h.update(&b[..k]);seen+=k as u64;}
    encoder.finish()?;anyhow::ensure!(seen==n&&h.finalize()==expected,"actual logical replay differs");Ok(())
   }
-  let dir=tempfile::tempdir()?;let p=dir.path().join("source.bin");let mut f=std::fs::File::create(&p)?;let mut logical=blake3::Hasher::new();let mut block=bytes(CHUNK);let n=512*1024*1024u64;
+  let dir=tempfile::tempdir()?;let p=dir.path().join("source.bin");let mut f=std::fs::File::create(&p)?;let mut logical=blake3::Hasher::new();let mut block=bytes(CHUNK);let n=64*1024*1024u64;
   // Non-sparse and compressible but block-specific content.
   for i in 0..n/CHUNK as u64{block[..8].copy_from_slice(&i.to_le_bytes());f.write_all(&block)?;logical.update(&block);}f.sync_all()?;drop(f);let expected=logical.finalize();
   let mut plan=CountHash{len:0,h:blake3::Hasher::new()};encode(&p,&mut plan,expected,n)?;let wire_len=plan.len;let wire_hash=plan.h.finalize();assert!(wire_len<n/10);assert_eq!(dir.path().read_dir()?.count(),1);

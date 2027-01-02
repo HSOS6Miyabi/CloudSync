@@ -327,14 +327,14 @@ fn share_packs(encrypt: bool) -> Result<()> {
     }
     oracle.lock().unwrap().long_tags = true;
     // The head lists about 110 packs here, and every directory needs its own.
-    fill(&mut d, 0..150)?;
+    fill(&mut d, 0..120)?;
     let report = d.pass()?;
-    assert_eq!((report.packed_files, report.held_other, report.held_singletons), (302, 0, 0));
+    assert_eq!((report.packed_files, report.held_other, report.held_singletons), (242, 0, 0));
     let shared = |d: &Device| -> Result<(usize, usize)> {
         let session = d.adapter.open_pack_session()?;
         let (head, wire) = session.observe_remote_head_readonly()?.unwrap();
         let manifest = session.observe_manifest_readonly(&head.manifest, d.adapter.pack_codec()?)?;
-        assert_eq!(manifest.entries.len(), 302);
+        assert_eq!(manifest.entries.len(), 242);
         assert!(manifest.entries.values().all(|e| e.identity.encrypted == encrypt));
         Ok((wire.pack_etags.len(), manifest.packs.values().filter(|p| p.class.directory_id.is_none()).count()))
     };
@@ -343,7 +343,7 @@ fn share_packs(encrypt: bool) -> Result<()> {
     d.assert_readable()?;
     d.assert_readable_remote()?;
     // Records in a shared pack can change, and shared packs merge again.
-    for round in 0..3 {
+    for round in 0..2 {
         for i in 0..60 {
             d.write(&format!("d{i:03}/a"), &format!("a{i}-{round}"))?;
             d.write(&format!("d{i:03}/b"), &format!("b{i}-{round}"))?;

@@ -1184,7 +1184,7 @@ pub struct P6SessionCatalogAdapter {
     qualified: AtomicBool,
     catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
     recovered: Mutex<Option<Box<CurrentPacks>>>,
-    pack_keys: std::sync::OnceLock<DataPackKeySuite>,
+    pack_keys: std::sync::OnceLock<Arc<DataPackKeySuite>>,
 }
 
 impl P6SessionCatalogAdapter {
@@ -1403,7 +1403,7 @@ impl P6SessionCatalogAdapter {
         let (master, params) = self.require_key_material()?;
         // Derive with encrypted=true so a single DataPackKeySuite can authenticate
         // manifests/footers and handle both encrypted and clear records in the repo.
-        let codec = DataPackKeySuite::new(master, params, &self.config.binding, true)?;
+        let codec = Arc::new(DataPackKeySuite::new(master, params, &self.config.binding, true)?);
         Ok(self.pack_keys.get_or_init(|| codec))
     }
 

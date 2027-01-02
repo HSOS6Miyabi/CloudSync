@@ -4026,13 +4026,13 @@ fn server_v2_absent_create_commit_and_fault_recovery_never_copy_or_adopt()->Resu
 
 #[cfg(all(windows,test))]
 #[test]
-fn server_v2_fresh_create_512mib_exact_quota_same_inode()->Result<()>{
+fn server_v2_fresh_create_64mib_exact_quota_same_inode()->Result<()>{
     let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
     fs::create_dir(&root)?;
     let client_source=t.path().join("synthetic-client.bin");
     let mut file=File::create(&client_source)?;
     let mut block=vec![0u8;1024*1024];let mut seed=0x8c44d961u32;
-    for _ in 0..512{
+    for _ in 0..64{
         for chunk in block.chunks_exact_mut(4){
             seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;chunk.copy_from_slice(&seed.to_le_bytes());
         }
@@ -4040,7 +4040,7 @@ fn server_v2_fresh_create_512mib_exact_quota_same_inode()->Result<()>{
     }
     file.sync_all()?;drop(file);
     let manifest=manifest(cloudsync_transfer_io::file::input(&File::open(&client_source)?)?)?;
-    assert_eq!(manifest.size,512*1024*1024);
+    assert_eq!(manifest.size,64*1024*1024);
     let server=Server::open_with_policy(&root,&state,"v2-real-size-fixture".into(),
         crate::storage::Policy{staging_bytes:manifest.size,..Default::default()})?;
     let (old,epoch)={let db=server.db.lock().unwrap();(db.entry("new.bin")?,db.epoch()?)};

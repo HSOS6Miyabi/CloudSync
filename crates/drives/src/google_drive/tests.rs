@@ -1026,7 +1026,7 @@ fn transformed_drive_resumable_replays_partial_ack_and_decodes_exact_bytes() -> 
 
 #[cfg(windows)]
 #[test]
-fn transformed_drive_download_512mib_uses_one_final_stage_and_same_inode()->Result<()>{
+fn transformed_drive_download_64mib_uses_one_final_stage_and_same_inode()->Result<()>{
     use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
     use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
     let f=Fixture::new();
@@ -1037,7 +1037,7 @@ fn transformed_drive_download_512mib_uses_one_final_stage_and_same_inode()->Resu
         ("transform_crypt_password".into(),"gd-512-synthetic-password".into()),
     ]);
     let tx=cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&options,&Default::default())?.unwrap();
-    let mut plain=vec![0u8;512*1024*1024];
+    let mut plain=vec![0u8;64*1024*1024];
     let mut random=0xd1b54a32d192ed03u64;
     for (i,chunk) in plain.chunks_mut(1024*1024).enumerate(){
         if i%2!=0{for cell in chunk.chunks_exact_mut(8){
@@ -1048,7 +1048,7 @@ fn transformed_drive_download_512mib_uses_one_final_stage_and_same_inode()->Resu
     let digest=blake3::hash(&plain).to_hex().to_string();
     let wire=TransformV2::new(TransformConfigV2{encrypt:true,compress:CompressModeV2::Zstd,
         crypt_password:"gd-512-synthetic-password".into(),..Default::default()})?.encode_bytes(&plain)?;
-    assert!(wire.len()>64*1024*1024&&wire.len()<plain.len(),"fixture requires large stored and logical bodies");
+    assert!(wire.len()>25*1024*1024&&wire.len()<plain.len(),"fixture requires large stored and logical bodies");
     drop(plain);
     f.drive().insert("large-transform",ROOT,path,Some(&wire));drop(wire);
     let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
@@ -1077,7 +1077,7 @@ fn transformed_drive_download_512mib_uses_one_final_stage_and_same_inode()->Resu
     stop.store(true,Ordering::Release);monitor.join().unwrap();result?;
     assert_eq!(peak.load(Ordering::Acquire),1,"observe exactly one large unpublished stage");
     let final_entry=w.inspect(path,None,true)?;
-    assert_eq!(final_entry.size,512*1024*1024);
+    assert_eq!(final_entry.size,64*1024*1024);
     assert_eq!(final_entry.hash,digest);
     assert!(!final_entry.file_key.is_empty()&&keys.lock().unwrap().contains(&final_entry.file_key),
         "published final name must be the exact observed native stage inode");
@@ -1087,7 +1087,7 @@ fn transformed_drive_download_512mib_uses_one_final_stage_and_same_inode()->Resu
 
 #[cfg(windows)]
 #[test]
-fn native_existing_transformed_download_512mib_retains_old_inode_and_projects()->Result<()>{
+fn native_existing_transformed_download_64mib_retains_old_inode_and_projects()->Result<()>{
     use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
     use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
     use cloudsync_base::{managed_local_security as sec,owned_workspace_state::open_owned_workspace_state};
@@ -1100,7 +1100,7 @@ fn native_existing_transformed_download_512mib_retains_old_inode_and_projects()-
     let tx=cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&options,&Default::default())?.unwrap();
     let transform=TransformV2::new(TransformConfigV2{encrypt:true,compress:CompressModeV2::Zstd,
         crypt_password:password.into(),..Default::default()})?;
-    let old=vec![0x11u8;512*1024*1024];let old_b3=blake3::hash(&old).to_hex().to_string();
+    let old=vec![0x11u8;64*1024*1024];let old_b3=blake3::hash(&old).to_hex().to_string();
     let old_wire=transform.encode_bytes(&old)?;drop(old);
     f.drive().insert("large-replacement",ROOT,path,Some(&old_wire));drop(old_wire);
     let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
@@ -1109,17 +1109,17 @@ fn native_existing_transformed_download_512mib_retains_old_inode_and_projects()-
         &mut cloudsync_base::sync_decision::Review::default());
     pass()?;
     let old_entry=w.inspect(path,None,true)?;
-    assert_eq!(old_entry.size,512*1024*1024);assert_eq!(old_entry.hash,old_b3);
+    assert_eq!(old_entry.size,64*1024*1024);assert_eq!(old_entry.hash,old_b3);
     let old_file=cloudsync_base::model::open_history_read(&w.path(path)?)?;
     let old_id=sec::full_file_identity_handle(&old_file)?;let old_acl=sec::acl_fingerprint_handle(&old_file)?;
     drop(old_file);
-    let mut plain=vec![0u8;512*1024*1024];
+    let mut plain=vec![0u8;64*1024*1024];
     let mut random=0xd1b54a32d192ed03u64;
     for(i,chunk)in plain.chunks_mut(1024*1024).enumerate(){if i%2!=0{
         for cell in chunk.chunks_exact_mut(8){random^=random<<13;random^=random>>7;random^=random<<17;cell.copy_from_slice(&random.to_le_bytes());}
     }}
     let digest=blake3::hash(&plain).to_hex().to_string();
-    let wire=transform.encode_bytes(&plain)?;assert!(wire.len()>64*1024*1024&&wire.len()<plain.len());drop(plain);
+    let wire=transform.encode_bytes(&plain)?;assert!(wire.len()>25*1024*1024&&wire.len()<plain.len());drop(plain);
     let wire_len=wire.len() as u64;
     f.drive().edit("large-replacement",&wire);drop(wire);
     let stop=Arc::new(AtomicBool::new(false));let peak=Arc::new(AtomicUsize::new(0));
@@ -1137,7 +1137,7 @@ fn native_existing_transformed_download_512mib_retains_old_inode_and_projects()-
     let result=pass();stop.store(true,Ordering::Release);watch.join().unwrap();result?;
     assert_eq!(peak.load(Ordering::Acquire),1,"observe sole new candidate; no additional wire/final stage");
     let dest=w.path(path)?;let final_entry=w.inspect(path,None,true)?;
-    assert_eq!(final_entry.size,512*1024*1024);assert_eq!(final_entry.hash,digest);
+    assert_eq!(final_entry.size,64*1024*1024);assert_eq!(final_entry.hash,digest);
     let final_file=cloudsync_base::model::open_history_read(&dest)?;
     let final_id=sec::full_file_identity_handle(&final_file)?;
     assert_ne!(old_id,final_id);assert_eq!(sec::acl_fingerprint_handle(&final_file)?,old_acl);

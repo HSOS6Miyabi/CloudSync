@@ -141,10 +141,11 @@ pub struct HeldOpen(std::process::Child);
 
 #[cfg(windows)]
 pub fn hold_open(path: &Path) -> io::Result<HeldOpen> {
-    use std::{io::BufRead, process::{Command, Stdio}};
-    let script = "$f = [IO.File]::Open($env:CLOUDSYNC_HELD_FILE, 'Open', 'Read', 'ReadWrite'); 'held'; [void][Console]::In.Read()";
-    let mut held = HeldOpen(Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    use std::{io::BufRead, os::windows::process::CommandExt, process::{Command, Stdio}};
+    // cmd opens the file for reading and shares reading and writing, not deletion.
+    // It starts in a few milliseconds, PowerShell needs seconds on a busy machine.
+    let mut held = HeldOpen(Command::new("cmd.exe")
+        .raw_arg(r#"/d /c "(echo held&set /p x=)3<"%CLOUDSYNC_HELD_FILE%"""#)
         .env("CLOUDSYNC_HELD_FILE", path)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
     let mut line = String::new();

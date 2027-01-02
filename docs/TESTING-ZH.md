@@ -55,6 +55,7 @@
 ## 新测试放在哪里
 
 - **Rust 单个模块**：写在该模块的 `mod tests`，由 `core`（Windows 上是 `library`）运行，无需登记。
+- **耗时超过 5 秒的单元测试**：先缩短。数据量取刚好超过所测限制的大小；要证明“没有第二份完整副本”时取 64 MiB，远大于最大的 8 MiB 缓冲区。多次打开同一个 Restic 仓库的用例用 `init_with_cheap_key` 建仓库，除非测的就是密钥推导。确实需要真实规模或真实系统的，用 `$slow` 或单独的套件分出去。
 - **Rust 跨模块或启动进程**：新建 `tests/<名称>.rs`，由 `core` 自动运行。
 - **Rust 用例需要特定环境变量、独立进程或专用磁盘**：在 `tests/gated-fixtures.psd1` 登记完整名称，并确认有任务运行该套件。`-Core` 会自动跳过它。同一组用例只共用环境变量时加 `Batch = $true`，整组只启动一次进程，仍逐项核对结果。
 - **其他工作区 crate**：放在该 crate 内即可，CI 用 `--workspace` 运行所有成员，无需登记。很慢的模块由 `tests/gated-fixtures.ps1` 的 `$slow` 分给 `managed`、`sync` 和 `extra`。模块改名或移走后，`library-build` 会因用例太少而失败，此时同步更新 `$slow`。根目录的 `cargo test` 不带 `--workspace` 时只运行 `default-members`。

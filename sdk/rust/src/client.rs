@@ -10755,10 +10755,10 @@ mod clear_history_stream_budget_tests{
 mod complete_download_no_spool_tests {
     use super::*;
     #[test]
-    fn actual_512mib_wire_to_single_final_logical_file()->Result<()>{
+    fn actual_64mib_wire_to_single_final_logical_file()->Result<()>{
         let dir=tempfile::tempdir()?;let source=dir.path().join("source.bin");
         let out=dir.path().join("final");fs::create_dir(&out)?;
-        let n=512*1024*1024u64;let mut building=File::create(&source)?;
+        let n=64*1024*1024u64;let mut building=File::create(&source)?;
         let mut h=blake3::Hasher::new();let mut block=vec![0u8;1024*1024];
         for i in 0..n/block.len() as u64{block[..8].copy_from_slice(&i.to_le_bytes());building.write_all(&block)?;h.update(&block);}
         building.sync_all()?;drop(building);let expected=h.finalize();
@@ -10828,12 +10828,12 @@ mod transformed_history_single_stage_tests{
         }
     }
     #[test]
-    fn actual_512mib_transformed_history_one_final_stage()->Result<()>{
+    fn actual_64mib_transformed_history_one_final_stage()->Result<()>{
         let dir=tempfile::tempdir()?;let source=dir.path().join("source.bin");
-        let n=512*1024*1024u64;let mut f=File::create(&source)?;
+        let n=64*1024*1024u64;let mut f=File::create(&source)?;
         let mut h=blake3::Hasher::new();let mut block=vec![0;1024*1024];let mut rng=0x92de8472f19b792du64;
-        // 256 MiB high-entropy material + 256 MiB compressible blocks, so wire
-        // is also hundreds of MiB (not merely a tiny repetitive fixture).
+        // 32 MiB high-entropy material + 32 MiB compressible blocks, so wire
+        // is also tens of MiB (not merely a tiny repetitive fixture).
         for i in 0..n/block.len() as u64{
             if i%2==0{for chunk in block.chunks_exact_mut(8){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;chunk.copy_from_slice(&rng.to_le_bytes());}}
             else{block.fill(0);block[..8].copy_from_slice(&i.to_le_bytes());}
@@ -10845,7 +10845,7 @@ mod transformed_history_single_stage_tests{
         let open=held.clone();
         let plan=tx.plan_streaming_upload(Some("source.bin"),n,expected.to_hex().as_str(),move||Ok(open.open_reader()?))?.context("history fixture plan")?;
         let prepared=plan.prepare_replay(true,false)?;let wire=prepared.wire_len();let sha=prepared.wire_sha1().to_owned();
-        ensure!(wire>200*1024*1024&&wire<n,"history fixture wire magnitude");
+        ensure!(wire>25*1024*1024&&wire<n,"history fixture wire magnitude");
         let owner=Owner::new(dir.path(),"final.bin",false)?;
         let budget=HistoryDownloadBudget{max_stored_bytes:wire,max_logical_bytes:n,max_intermediate_bytes:wire,
             max_peak_bytes:wire+n,max_zstd_window_log:27};
@@ -10902,12 +10902,12 @@ mod owned_final_download_stage_tests{
         fn discard(self)->std::io::Result<()>{self.verify_identity()?;drop(self);Ok(())}
     }
     #[test]
-    fn sdk_owned_final_download_512mib_adaptive_legacy_and_strict_owner()->Result<()>{
+    fn sdk_owned_final_download_64mib_adaptive_legacy_and_strict_owner()->Result<()>{
         use crate::transform::{TransformConfigV2,CompressModeV2};
         let dir=tempfile::tempdir()?;let src=dir.path().join("source.txt");
         let mut file=File::create(&src)?;let mut hash=blake3::Hasher::new();let mut random=0xd1b54a32d192ed03u64;
         let mut block=vec![0u8;1024*1024];let zero=vec![0u8;block.len()];
-        for i in 0..512{
+        for i in 0..64{
             let bytes=if i%2==0{&zero}else{
                 for cell in block.chunks_exact_mut(8){random^=random<<13;random^=random>>7;random^=random<<17;cell.copy_from_slice(&random.to_le_bytes());}&block
             };
@@ -10919,29 +10919,29 @@ mod owned_final_download_stage_tests{
             crypt_password:"synthetic final stage".into(),crypt_password2:None,gzip_level:1})?;
         eprintln!("PHASE adaptive_start");
         let (wire,stored_size,codec)=transform.encode_to_temp_adaptive(Some("source.txt"),&src,dir.path())?.context("compression expected")?;
-        assert_eq!(codec,"gzip+crypt");assert!(stored_size>=250*1024*1024&&stored_size<300*1024*1024);
+        assert_eq!(codec,"gzip+crypt");assert!(stored_size>=31*1024*1024&&stored_size<38*1024*1024);
         assert_eq!(fs::read_dir(dir.path())?.count(),2);
         let (_,wire_b3,wire_sha)=hash_file_blake3(wire.as_file())?;
         let wire_path=wire.path().to_owned();
         eprintln!("PHASE decode_owned_start wire={stored_size}");
         let path=dir.path().join("final-owned");
-        let stage=Stage::create(&path,512*1024*1024)?;
+        let stage=Stage::create(&path,64*1024*1024)?;
         let id=stage.id.clone();
         let owned=consume_complete_download_b3_to_owner(payload::Reader::new(wire.as_file(),0)?,Some(stored_size),None,Some(&wire_sha),None,stage,
             |r,w|decode_complete_download(r,Some(stored_size),w,Some("source.txt"),None,Some(&transform),None))
             .map_err(|e|match e{CompleteDownloadAttemptError::Terminal(e)|CompleteDownloadAttemptError::Retry(e)=>e})?;
         assert_eq!((&owned.receipt.hash,&owned.receipt.stored_blake3),(&expected,&wire_b3));
-        assert_eq!(owned.receipt.size,512*1024*1024);assert_eq!(owned.stage()?.id,id);
+        assert_eq!(owned.receipt.size,64*1024*1024);assert_eq!(owned.stage()?.id,id);
         assert_eq!(fs::read_dir(dir.path())?.count(),3);
         let final_stage=owned.into_stage()?;assert_eq!(final_stage.id,id);final_stage.discard()?;
         assert_eq!(fs::read_dir(dir.path())?.count(),2);
         eprintln!("PHASE explicit_decode_start");
         let output=dir.path().join("final-explicit");
-        assert_eq!(transform.decode_file(&wire_path,&output)?,512*1024*1024);
+        assert_eq!(transform.decode_file(&wire_path,&output)?,64*1024*1024);
         let file=File::open(&output)?;assert_eq!(hash_file_blake3(&file)?.1,expected);drop(file);fs::remove_file(&output)?;
         eprintln!("PHASE auto_decode_start");
         let key=crate::transform::RcloneCrypt::new("synthetic final stage",None)?;
-        assert_eq!(crate::transform::decode_self_describing_file(&wire_path,&output,Some(&key),None)?,(512*1024*1024,"gzip+crypt"));
+        assert_eq!(crate::transform::decode_self_describing_file(&wire_path,&output,Some(&key),None)?,(64*1024*1024,"gzip+crypt"));
         let file=File::open(&output)?;assert_eq!(hash_file_blake3(&file)?.1,expected);drop(file);
         assert_eq!(fs::read_dir(dir.path())?.count(),3);eprintln!("PHASE done");
         Ok(())

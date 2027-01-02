@@ -856,14 +856,15 @@ mod owned_version_presentation_tests {
 mod history_page_scale_fixture{
  use super::*;
  use std::{collections::BTreeSet,time::Instant};
- fn records()->Result<Vec<ArchivedVersion>>{
-  let mut out=Vec::with_capacity(6000);
+ fn records()->Result<Vec<ArchivedVersion>>{records_of(500)}
+ fn records_of(versions:u64)->Result<Vec<ArchivedVersion>>{
+  let mut out=Vec::with_capacity(12*versions as usize);
   // 6000 archived versions within ONE wall-clock second, 12 distinct
   // logical files x 500 unique millisecond versions (per-file identity
   // collision remains invalid). Synthetic metadata only, no provider I/O.
   for i in 1..=12u8{
    let path=format!("file-{i:02}.bin");
-   for ms in 0..500u64{
+   for ms in 0..versions{
     let unix_ms=1_700_000_000_000+ms;
     out.push(ArchivedVersion{logical_id:[i;32],original_relative:path.clone(),archive_relative:archive_path(&path,unix_ms)?,unix_ms,
      object_id:format!("fixture-object-{i:02}-{ms:03}"),object_version:format!("fixture-generation-{ms:03}"),stored_bytes:Some(ms+1)});
@@ -959,26 +960,28 @@ mod history_page_scale_fixture{
   Ok(())
  }
  #[test]
- fn history_6000_same_second_pagination_exactness_and_work_profile()->Result<()>{
-  let raw=records()?;let inventory=HistoryInventory::from_complete_observation([41;32],[42;32],6001,raw.clone(),true)?;
+ fn history_1500_same_second_pagination_exactness_and_work_profile()->Result<()>{
+  // Every page digests the whole list, which is still several times larger than
+  // the 64 KiB buffer.
+  let raw=records_of(125)?;let inventory=HistoryInventory::from_complete_observation([41;32],[42;32],6001,raw.clone(),true)?;
   use super::history_page_meter as meter;
   let exact:BTreeSet<_>=raw.iter().map(|v|(blake3::Hash::from_bytes(v.logical_id).to_hex().to_string(),v.unix_ms)).collect();
   let now=Instant::now();let mut cursor=None;let mut seen=BTreeSet::new();let mut page_count=0usize;
   let mut late_cursor=None;let mut first_stats=None;let mut late_stats=None;let mut largest_reply=0usize;
   loop{
-   if page_count==187{late_cursor=cursor.clone()}
+   if page_count==46{late_cursor=cursor.clone()}
    meter::reset();let page=inventory.list_versions(None,cursor.as_deref(),32)?;let stats=meter::read();
-   if page_count==0{first_stats=Some(stats)}if page_count==187{late_stats=Some(stats)}
+   if page_count==0{first_stats=Some(stats)}if page_count==46{late_stats=Some(stats)}
    largest_reply=largest_reply.max(serde_json::to_vec(&page)?.len());assert!(page.complete_owned_inventory);
    for row in page.rows{assert!(seen.insert((row.logical_id,row.unix_ms)),"duplicate page member")}
    page_count+=1;cursor=page.next_cursor;if cursor.is_none(){break}
   }
-  assert_eq!(seen,exact);assert_eq!(page_count,188);assert!(largest_reply<1024*1024);
+  assert_eq!(seen,exact);assert_eq!(page_count,47);assert!(largest_reply<1024*1024);
   let first=first_stats.context("first page stats")?;let late=late_stats.context("late page stats")?;
   assert_eq!(first.digests,1);assert_eq!(late.digests,1);
   assert_eq!(first.full_vec_bytes,0);assert_eq!(late.full_vec_bytes,0);
   assert!(first.bounded_buffer_bytes<=64*1024&&late.bounded_buffer_bytes<=64*1024);
-  assert!(first.serialized_bytes>6000);assert_eq!(first.serialized_bytes,late.serialized_bytes);
+  assert!(first.serialized_bytes>4*64*1024);assert_eq!(first.serialized_bytes,late.serialized_bytes);
   assert!(first.visited<=33&&late.visited<=33);
   let elapsed=now.elapsed();
   let mut cursor=None;let mut selected=BTreeSet::new();let mut selected_first=None;let mut selected_late=None;
@@ -988,7 +991,7 @@ mod history_page_scale_fixture{
    for row in page.rows{assert_eq!(row.logical_id,blake3::Hash::from_bytes([12;32]).to_hex().to_string());assert!(selected.insert(row.unix_ms))}
    cursor=page.next_cursor;if cursor.is_none(){break}
   }
-  assert_eq!(selected,(1_700_000_000_000..1_700_000_000_500).collect::<BTreeSet<_>>());
+  assert_eq!(selected,(1_700_000_000_000..1_700_000_000_125).collect::<BTreeSet<_>>());
   assert!(selected_first.context("filtered first stats")?.visited<=64);
   assert!(selected_late.context("filtered late stats")?.visited<=64);
   // Exact byte domain and old cursor tokens must remain unchanged.
@@ -997,7 +1000,7 @@ mod history_page_scale_fixture{
   assert_eq!(inventory.canonical_inventory_digest()?,old_digest);
   assert_eq!(inventory.purge_preview()?.digest,old_digest);
   assert_eq!(first.serialized_bytes,canonical.len());
-  assert_eq!(inventory.page_cursor(&old_digest,None,187*32)?,late_cursor.as_ref().unwrap().as_str());
+  assert_eq!(inventory.page_cursor(&old_digest,None,46*32)?,late_cursor.as_ref().unwrap().as_str());
 
   let late_cursor=late_cursor.context("late cursor")?;
   let mut changed=raw.clone();changed[0].object_version="same sequence but changed object generation".into();
@@ -1006,7 +1009,7 @@ mod history_page_scale_fixture{
   assert!(inventory.list_versions(Some([12;32]),Some(&late_cursor),32).is_err());
   let other=HistoryInventory::from_complete_observation([41;32],[43;32],6001,raw,true)?;
   assert!(other.list_versions(None,Some(&late_cursor),32).is_err());
-  eprintln!("history-page streamed count=6000 pages={page_count} elapsed_ms={} largest_reply={largest_reply} first={first:?} late={late:?} logical_first={selected_first:?} logical_late={selected_late:?} provider_requests=0 (pure metadata fixture)",elapsed.as_millis());
+  eprintln!("history-page streamed count=1500 pages={page_count} elapsed_ms={} largest_reply={largest_reply} first={first:?} late={late:?} logical_first={selected_first:?} logical_late={selected_late:?} provider_requests=0 (pure metadata fixture)",elapsed.as_millis());
   Ok(())
  }
  #[test]

@@ -251,7 +251,7 @@ mod tests{
         Ok(())
     }
     #[test]
-    fn v2_move_real_512mib_same_inode_no_second_stage()->Result<()>{
+    fn v2_move_real_64mib_same_inode_no_second_stage()->Result<()>{
         use std::io::Write;
         let (_temporary,root,db)=fixture()?;
         let id="c".repeat(64);let stage=format!("upload-{id}");
@@ -262,7 +262,7 @@ mod tests{
         let mut block=vec![0u8;1024*1024];
         let mut seed=0x7f43012bu32;
         let mut hash=blake3::Hasher::new();
-        for _ in 0..512{
+        for _ in 0..64{
             for chunk in block.chunks_exact_mut(4){
                 seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;
                 chunk.copy_from_slice(&seed.to_le_bytes());
@@ -273,10 +273,10 @@ mod tests{
         let physical=security::identity(&path,false)?;
         let expected=hash.finalize().to_hex().to_string();
         let old=make(&root,"target",b"last good synthetic predecessor")?;
-        prepare(&db,&root,&id,"target",512*1024*1024,&expected)?;
+        prepare(&db,&root,&id,"target",64*1024*1024,&expected)?;
         assert_eq!(recover(&db,&root,&id,None)?,Settlement::Committed);
         let new=observe(&target)?.context("v2 published data missing")?;
-        assert_eq!(new.physical,physical);assert_eq!(new.digest,expected);assert_eq!(new.size,512*1024*1024);
+        assert_eq!(new.physical,physical);assert_eq!(new.digest,expected);assert_eq!(new.size,64*1024*1024);
         assert_eq!(observe(&history)?,Some(old));assert!(!path.exists());
         assert_eq!(fs::read_dir(&root)?.count(),2);
         Ok(())

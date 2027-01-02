@@ -803,9 +803,15 @@ fn actual_p6_checksum_only_reprojection_keeps_committed_pack_and_rejects_pending
     assert_eq!(oracle.lock().unwrap().pack_puts,before);Ok(())
 }
 
+/// What a restarted process opens. It gets the keys that were derived before from the
+/// same master key and parameters, because deriving them takes most of a small pass.
 fn reopen(adapter: &P6SessionCatalogAdapter) -> Result<P6SessionCatalogAdapter> {
-    P6SessionCatalogAdapter::new_with_qualified(adapter.store.clone(), adapter.config.clone(),
-        adapter.state_root.parent().unwrap(), adapter.master_key.clone(), true)
+    let new = P6SessionCatalogAdapter::new_with_qualified(adapter.store.clone(), adapter.config.clone(),
+        adapter.state_root.parent().unwrap(), adapter.master_key.clone(), true)?;
+    if let Some(keys) = adapter.pack_keys.get() {
+        let _ = new.pack_keys.set(keys.clone());
+    }
+    Ok(new)
 }
 
 fn write_pair(root: &Path, folder: &str) -> Result<Vec<String>> {
@@ -1085,7 +1091,7 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
     let parent=hash_b3(b"large metadata parent");
     let directory=hash_b3(b"large metadata directory");
     let pack_id=hash_b3(b"synthetic pack descriptor only, no payload present");
-    let total_history=6000usize;
+    let total_history=1500usize;
     let total_groups=128usize;
     let refs_count=total_history+2*total_groups;
     let pack=PackInfo{domain:Domain::Data,class:PackClass{domain:Domain::Data,binding_id:binding.clone(),parent_id:parent.clone(),
@@ -1103,7 +1109,7 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
             format:Format::Raw,encrypted:false,key_version:None,plain_len:4,plain_digest:digest.clone()},
             placement:Placement{parent_id:parent.clone(),temperature:1},pack_id:pack_id.clone(),offset,stored_len:4,stored_digest:digest}});
     };
-    for i in 0..60{
+    for i in 0..15{
         let id=hash_b3(format!("history-{i:03}").as_bytes());
         for rev in 1..=100{add(id.clone(),rev,format!("history/file-{i:03}.bin"),ReferenceClass::History);}
     }
@@ -1119,6 +1125,8 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
     let refs=PackReferenceCatalog::from_complete_observation(binding.clone(),generation,generation,refs,claimed,&manifest.packs,true)?;
     let combined=ReferenceManifest::new(manifest,refs)?;
     let sealed=codec.seal_reference_manifest(&combined)?;
+    // Every page reads and checks the whole list, so its time grows with the square.
+    ensure!(sealed.len()>1024*1024,"fixture must exceed one range of a cold read");
     ensure!(sealed.len()<=16*1024*1024,"large fixture within existing metadata limit");
     let seal=HistoricalSeal{generation,digest:hash_b3(&sealed),bytes:sealed.len() as u64,etag:"\"large-manifest-v2\"".into()};
     let pack_etags=BTreeMap::from([(pack_id,"\"synthetic-descriptor-only\"".into())]);
@@ -1198,7 +1206,7 @@ fn reference_readonly_large_authenticated_metadata_pages_owned_loopback()->Resul
         observed+=next.rows.len();previous=next.rows.last().cloned();first=next;
     }
     assert_eq!(observed,total_history);
-    let id=hash_b3(b"history-017");
+    let id=hash_b3(b"history-007");
     let q=Q::HistoryVersions{logical_id:Some(id.clone())};
     let page=observe(&q,None,32,"logical-filter")?;
     assert_eq!(page.rows.len(),32);

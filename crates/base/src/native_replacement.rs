@@ -1106,7 +1106,7 @@ mod same_parent_replacement_tests{
     }
 
     #[test]
-    fn native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode()->Result<()>{
+    fn native_target_parent_reserve_bind_seal_64mib_same_stage_and_old_inode()->Result<()>{
         let t=tempfile::tempdir()?;let root=t.path().join("workspace");let state=t.path().join("state");
         fs::create_dir(&root)?;fs::create_dir(&state)?;
         let w=model::Workspace::open(&root,&state)?;
@@ -1125,14 +1125,14 @@ mod same_parent_replacement_tests{
         assert_eq!(stage_path.parent(),target.parent());
         let actual_id=security::full_file_identity_handle(&file)?;
         let mut h=blake3::Hasher::new();let block=vec![0x7bu8;1024*1024];
-        for _ in 0..512{file.writer_at(file.metadata()?.len()).write_all(&block)?;h.update(&block);}
+        for _ in 0..64{file.writer_at(file.metadata()?.len()).write_all(&block)?;h.update(&block);}
         file.sync_all()?;let b3=h.finalize().to_hex().to_string();
-        let intent=reservation.seal_download_candidate(&mut journal,&bound,&file,&b3,512*1024*1024,512*1024*1024,"plain",&owner)?;
+        let intent=reservation.seal_download_candidate(&mut journal,&bound,&file,&b3,64*1024*1024,64*1024*1024,"plain",&owner)?;
         assert_eq!(security::full_file_identity_handle(&file)?,actual_id);
         assert_eq!(security::acl_fingerprint_handle(&file)?,old_acl);drop(file);
         let receipt=intent.recover(&mut journal,&owner,&mut |_|Ok(()))?;
         let entry=intent.verify_visible_entry(&receipt,&w,&owner)?;
-        assert_eq!(entry.size,512*1024*1024);assert_eq!(entry.hash,b3);
+        assert_eq!(entry.size,64*1024*1024);assert_eq!(entry.hash,b3);
         let current=File::open(&target)?;
         assert_eq!(security::full_file_identity_handle(&current)?,actual_id);
         assert_eq!(security::acl_fingerprint_handle(&current)?,old_acl);drop(current);
@@ -1148,8 +1148,8 @@ mod same_parent_replacement_tests{
         assert_eq!(projection_hold.previous().hash,old.hash);
         assert_eq!(projection_hold.current().hash,b3);
         let (projection,logical_size,logical_b3)=record.intent.download_projection_for_remote(reservation.remote_basis())?;
-        assert_eq!(projection.codec(),"plain");assert_eq!(projection.stored_bytes(),512*1024*1024);
-        assert_eq!(logical_size,512*1024*1024);assert_eq!(logical_b3,b3.as_str());
+        assert_eq!(projection.codec(),"plain");assert_eq!(projection.stored_bytes(),64*1024*1024);
+        assert_eq!(logical_size,64*1024*1024);assert_eq!(logical_b3,b3.as_str());
         assert!(record.intent.download_projection_for_remote(&serde_json::json!({"synthetic_remote_revision":8})).is_err());
         journal.projected(&op,&receipt,&"d".repeat(64))?;Ok(())
     }

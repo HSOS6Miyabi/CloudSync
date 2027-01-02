@@ -263,18 +263,18 @@ mod tests{
     // Real SSD-sized ordinary source, generated incrementally. The original
     // handle stays the source; a single destination inode is the only output.
     #[test]
-    fn local_direct_held_source_512mib_no_input_spool()->Result<()>{
+    fn local_direct_held_source_64mib_no_input_spool()->Result<()>{
         let workspace=tempfile::tempdir()?;
         let root=workspace.path().join("source");
         let destination=workspace.path().join("destination");
         fs::create_dir(&root)?;fs::create_dir(&destination)?;
         let path=root.join("file.bin");
-        let size=512u64*1024*1024;
+        let size=64u64*1024*1024;
         let mut output=File::create(&path)?;
         let mut block=vec![0u8;1024*1024];
         let mut hash=blake3::Hasher::new();
         let mut rng=0x12345678u32;
-        for _ in 0..512{
+        for _ in 0..64{
             for chunk in block.chunks_exact_mut(4){
                 rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;
                 chunk.copy_from_slice(&rng.to_le_bytes());

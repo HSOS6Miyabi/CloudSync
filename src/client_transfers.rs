@@ -576,10 +576,10 @@ impl Client {
 fn actual_same_native_stamp_mmap_no_body_commit_never_dispatches()->Result<()>{
  use std::{io::Write,net::{TcpListener,TcpStream},os::windows::{fs::OpenOptionsExt,io::AsRawHandle}};
  use windows_sys::Win32::{Foundation::CloseHandle,System::Memory::{CreateFileMappingW,MapViewOfFile,FlushViewOfFile,UnmapViewOfFile,PAGE_READWRITE,FILE_MAP_WRITE}};
- const M:usize=1024*1024;const LEN:usize=512*M;
+ const M:usize=1024*1024;const LEN:usize=64*M;
  let d=tempfile::tempdir()?;let path=d.path().join("source.bin");
  let mut writer=fs::OpenOptions::new().create_new(true).read(true).write(true).share_mode(7).open(&path)?;
- let mut b=vec![b'A';M];for _ in 0..512{writer.write_all(&b)?;}writer.sync_all()?;
+ let mut b=vec![b'A';M];for _ in 0..64{writer.write_all(&b)?;}writer.sync_all()?;
  let mapping=unsafe{CreateFileMappingW(writer.as_raw_handle() as _,std::ptr::null(),PAGE_READWRITE,0,0,std::ptr::null())};
  ensure!(!mapping.is_null(),"fixture map failed");let view=unsafe{MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,LEN)};
  ensure!(!view.Value.is_null(),"fixture view failed");
@@ -587,7 +587,7 @@ fn actual_same_native_stamp_mmap_no_body_commit_never_dispatches()->Result<()>{
  impl Drop for MapGuard{fn drop(&mut self){unsafe{UnmapViewOfFile(self.1);CloseHandle(self.0);}}}
  let _map=MapGuard(mapping,view);
  unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'B',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture initial flush");}
- b.fill(b'B');let mut h=blake3::Hasher::new();for _ in 0..512{h.update(&b);}
+ b.fill(b'B');let mut h=blake3::Hasher::new();for _ in 0..64{h.update(&b);}
  let expected=Entry{kind:"file".into(),size:LEN as u64,hash:h.finalize().to_hex().to_string(),..Default::default()};
  let source=crate::upload_source::StableUploadSource::open_workspace(&path,d.path(),crate::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?;
  let before=fs::metadata(&path)?.modified()?;
@@ -604,6 +604,6 @@ fn actual_same_native_stamp_mmap_no_body_commit_never_dispatches()->Result<()>{
  assert!(cloudsync_transfer_io::source::is_deferred(error.as_ref()));assert_eq!(sent,1);
  assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
  assert_eq!(d.path().read_dir()?.count(),1);
- println!("CS no-body 512MiB exact same metadata/native guard passes, current independent B3 rejects changed source; actual loopback commit never dispatched");
+ println!("CS no-body 64MiB exact same metadata/native guard passes, current independent B3 rejects changed source; actual loopback commit never dispatched");
  Ok(())
 }
