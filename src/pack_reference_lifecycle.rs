@@ -383,7 +383,20 @@ pub fn plan_whole_pack_gc(catalog:&PackReferenceCatalog,current:&Manifest,
     for r in catalog.references(){add_span(&mut spans,&r.member)?}
     verify_spans(&spans)?;
     let referenced:BTreeSet<_>=catalog.references().iter().map(|r|r.member.pack_id.as_str()).collect();
-    Ok(old.whole_dead.into_iter().filter(|id|!referenced.contains(id.as_str())&&!unknown.contains(id)).collect())
+    // Retained sealed generations may be combined ReferenceManifest V2.
+    // Their Manifest.packs closure also contains historical/trash-only
+    // descriptors which have no live entries. Legacy global_prune_plan
+    // only accounts live entries, so conservatively pin every descriptor
+    // listed by every retained generation (including V1 with old descriptors).
+    // Any conflicting exact descriptor is unknown, never a dead candidate.
+    let mut retained_descriptors=BTreeSet::new();
+    for m in pinned{
+        for(id,descriptor)in &m.packs{
+            ensure!(all.get(id)==Some(descriptor),"retained pack descriptor differs from exact inventory");
+            retained_descriptors.insert(id.as_str());
+        }
+    }
+    Ok(old.whole_dead.into_iter().filter(|id|!referenced.contains(id.as_str())&&!retained_descriptors.contains(id.as_str())&&!unknown.contains(id)).collect())
 }
 #[cfg(test)]
 mod tests{
@@ -406,6 +419,32 @@ mod tests{
     Manifest{generation:gen,binding_id:ident("root"),
        entries:e.into_iter().map(|e|(record_key(&e.identity.logical_id,Domain::Data),e.clone())).collect(),
        packs:p.into_iter().map(|p|(p.id.clone(),p.clone())).collect(),tombstones:BTreeMap::new()}
+ }
+ #[test]
+ fn gc_keeps_reference_only_retained_generation_descriptor()->Result<()>{
+    let old=pack("old history-only retained descriptor");
+    let other=pack("unreferenced inventory");
+    let old_history=member(&old,"old history",1,0,ReferenceClass::History);
+    let old_head=head(1,Some(&old),None);
+    let old_catalog=PackReferenceCatalog::from_complete_observation(ident("root"),1,1,vec![old_history],
+        BTreeSet::from([ident("logical")]),&old_head.packs,true)?;
+    let retained=ReferenceManifest::new(old_head,old_catalog)?;
+    // Current generation removed logical reference, but retained immutable
+    // generation still authenticates it. No live entry in either generation.
+    let current=head(2,None,None);
+    let catalog=PackReferenceCatalog::from_complete_observation(ident("root"),2,2,vec![],
+        BTreeSet::from([ident("logical")]),&current.packs,true)?;
+    let all=BTreeMap::from([(old.id.clone(),old.clone()),(other.id.clone(),other.clone())]);
+    let pinned=[retained.manifest().clone(),current.clone()];
+    assert_eq!(plan_whole_pack_gc(&catalog,&current,&all,&pinned,true,Some(&BTreeSet::new()))?,BTreeSet::from([other.id.clone()]));
+    assert!(plan_whole_pack_gc(&catalog,&current,&all,&pinned,true,None)?.is_empty());
+    let mut changed=all.clone();changed.get_mut(&old.id).unwrap().len+=1;
+    assert!(plan_whole_pack_gc(&catalog,&current,&changed,&pinned,true,Some(&BTreeSet::new())).is_err());
+    // Even after explicit complete pin removal this is only a planning
+    // candidate, not permission to remove bytes.
+    assert!(plan_whole_pack_gc(&catalog,&current,&all,std::slice::from_ref(&current),true,Some(&BTreeSet::new()))?.contains(&old.id));
+    assert!(crate::immutable_pack::require_pack_gc_authority(None).is_err());
+    Ok(())
  }
  #[test]
  fn lifecycle_group_changes_only_metadata_and_gc_respects_all_pins()->Result<()>{
