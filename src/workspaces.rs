@@ -365,9 +365,13 @@ fn unix_registry_base(xdg:Option<std::ffi::OsString>,home:Option<std::ffi::OsStr
     // XDG relative or empty values are invalid and ignored. macOS uses its
     // normal Application Support scope. Never fall back to a shared temp path.
     let absolute=|v:std::ffi::OsString|{let p=PathBuf::from(v);p.is_absolute().then_some(p)};
-    if !macos{if let Some(base)=xdg.and_then(absolute){return Ok(base)}}
+    // The user's own folder may be reached through a link, such as a home on
+    // another disk. Resolve it once, so that every spelling means the same
+    // registry; from here on no link is followed.
+    let resolved=|p:PathBuf|crate::model::proposed_path(&p).with_context(||format!("resolve the user folder {}",p.display()));
+    if !macos{if let Some(base)=xdg.and_then(absolute){return resolved(base)}}
     let home=home.and_then(absolute).context("absolute user HOME unavailable")?;
-    Ok(home.join(if macos{"Library/Application Support"}else{".local/state"}))
+    resolved(home.join(if macos{"Library/Application Support"}else{".local/state"}))
 }
 #[cfg(unix)]
 fn qualify_unix_registry(base:&Path,directory:&Path,create:bool)->Result<bool>{
@@ -409,6 +413,33 @@ fn qualify_unix_registry(base:&Path,directory:&Path,create:bool)->Result<bool>{
         }
     }
     Ok(true)
+}
+#[cfg(unix)]
+#[test]
+fn unix_registry_follows_a_linked_home_but_no_link_below_it()->Result<()>{
+    use std::os::unix::fs::{PermissionsExt,symlink};
+    let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;
+    let real=root.join("disk/user");fs::create_dir_all(&real)?;
+    symlink(root.join("disk"),root.join("home"))?;
+    let home=root.join("home/user").into_os_string();
+    let base=unix_registry_base(None,Some(home.clone()),false)?;
+    assert_eq!(base,real.join(".local/state"));
+    assert_eq!(base,unix_registry_base(None,Some(real.clone().into_os_string()),false)?);
+    assert_eq!(unix_registry_base(Some(home.clone()),None,false)?,real);
+    assert_eq!(unix_registry_base(None,Some(home),true)?,real.join("Library/Application Support"));
+    let directory=base.join("CloudSync/Workspaces");
+    assert!(!qualify_unix_registry(&base,&directory,false)?&&fs::read_dir(&real)?.next().is_none());
+    assert!(qualify_unix_registry(&base,&directory,true)?&&directory.is_dir());
+    // A link that appears below the resolved folder is still refused.
+    fs::rename(base.join("CloudSync"),root.join("elsewhere"))?;
+    symlink(root.join("elsewhere"),base.join("CloudSync"))?;
+    assert!(qualify_unix_registry(&base,&directory,false).is_err());
+    // The folder a link leads to has to be the user's own as well.
+    let open=root.join("open");fs::create_dir(&open)?;fs::set_permissions(&open,fs::Permissions::from_mode(0o777))?;
+    symlink(&open,root.join("to-open"))?;
+    let base=unix_registry_base(Some(root.join("to-open").into_os_string()),None,false)?;
+    assert!(qualify_unix_registry(&base,&base.join("CloudSync/Workspaces"),true).is_err());
+    assert!(fs::read_dir(&open)?.next().is_none());Ok(())
 }
 #[cfg(unix)]
 #[test]
