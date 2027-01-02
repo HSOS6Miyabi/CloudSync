@@ -56,6 +56,7 @@ impl SftpReconnectState{
 
 #[path="direct_history.rs"] mod direct_history;
 #[cfg(windows)] #[path="direct_management_dispatch.rs"] mod direct_management_dispatch;
+#[cfg(windows)] #[path="direct_initial_route_activation.rs"] mod direct_initial_route_activation;
 #[path="direct_transfer_window.rs"] mod direct_transfer_window;
 #[path="direct_additions.rs"] mod direct_additions;
 #[cfg(windows)] #[path="direct_local_updates.rs"] mod direct_local_updates;
@@ -345,7 +346,7 @@ impl std::fmt::Display for DirectFamilyRouteHold{
 impl std::error::Error for DirectFamilyRouteHold{}
 #[cfg(windows)]
 type DirectOwnerReadBrowse=crate::owner_control_ipc::OwnerReadBrowse<crate::remote_history_transport::local::DetachedLocalHistoryRead>;
-pub struct Direct{#[cfg(windows)] browse_invalidation:Option<crate::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<crate::direct_initial_layout::PendingPristine>,#[cfg(windows)] promoted_catalog:Option<(String,String)>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{#[cfg(windows)] browse_invalidation:Option<crate::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<crate::direct_initial_layout::PendingPristine>,#[cfg(windows)] promoted_catalog:Option<(String,String)>,#[cfg(windows)] initial_promotion_hold:bool,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 /// Opaque borrowed actual Direct owner observation, constructed only after
 /// the registered runtime/config and existing remote owner marker are
 /// verified in the current request. Config scope is not an owned history
@@ -611,7 +612,7 @@ impl Direct{
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-            let d=Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,#[cfg(windows)] initial_promotion_hold:false,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -679,7 +680,7 @@ impl Direct{
             crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
         let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-        Ok(Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{#[cfg(windows)] browse_invalidation:None,key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,#[cfg(windows)] initial_layout,#[cfg(windows)] promoted_catalog,#[cfg(windows)] initial_promotion_hold:false,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     #[cfg(windows)]
@@ -1533,6 +1534,7 @@ impl Direct{
         result
     }
     fn sync_with_journal_boundary(&mut self,force:bool,verify_boundary:bool)->Result<()>{
+        #[cfg(windows)] ensure!(!self.initial_promotion_hold,"initial layout promotion outcome unknown; ordinary dispatch held; reopen and inspect");
         self.check_encryption_key()?;
         self.mutated_in_pass.store(false,Ordering::Relaxed);
         // Take the prior cache now: any early error invalidates it.
@@ -2316,6 +2318,10 @@ impl Direct{
             let may_change=command.edit.may_change_durable_management_state();
             if may_change{if let Some(browse)=browse_status.as_ref(){browse.invalidate();}}
             let result=(||{
+            if self.initial_promotion_hold{return PolicyResult::HeldBeforeAttempt}
+            if matches!(&command.edit,PolicyEditWire::InitialRoutePromotion{..}){
+                return self.service_initial_route_promotion(slot,&command)
+            }
             if matches!(&command.edit,PolicyEditWire::ObserveChecksumCompatibility|PolicyEditWire::SetChecksumCompatibility{..}){
                 if self.s3_processor_route.is_some(){return self.service_active_checksum_projection(&command)}
                 if self.mode!=DirectMode::OneWay{return PolicyResult::HeldBeforeAttempt}

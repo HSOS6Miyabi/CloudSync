@@ -28,6 +28,7 @@ pub(crate) struct Oracle {
     ignores_if_match: bool,
     last_modified: Option<String>,
     keeps_destination_lock: bool,
+    hierarchical_list: bool,
     /// Answers one PUT whose key contains the text with this status.
     fail_put: Option<FailedPut>,
     /// Key, version ID and If-Match of every delete request.
@@ -73,11 +74,25 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
 
     if let Some(prefix) = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("prefix=")) {
         let prefix = format!("/fixture/{}", prefix.replace("%2F", "/"));
-        let found: String = s.objects.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, (data, tag))| format!(
+        // The registered Direct owner opens with nonrecursive S3 list and
+        // expects true immediate child prefixes. Opt in only for its fixture;
+        // the existing pack-read oracles retain their legacy test contract.
+        let hierarchical=s.hierarchical_list&&parts.uri.query().unwrap_or("").split('&').any(|p|p=="delimiter=%2F"||p=="delimiter=%2f"||p=="delimiter=/");
+        let mut prefixes=std::collections::BTreeSet::new();
+        let found: String = s.objects.iter().filter(|(k, _)| {
+            if !k.starts_with(&prefix){return false}
+            if hierarchical {
+                if let Some((child,_))=k[prefix.len()..].split_once('/') {
+                    prefixes.insert(format!("{}{child}/",&prefix["/fixture/".len()..]));return false
+                }
+            }
+            true
+        }).map(|(k, (data, tag))| format!(
             "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{tag}</ETag><Size>{}</Size></Contents>",
             &k["/fixture/".len()..], data.len())).collect();
+        let common:String=prefixes.iter().map(|p|format!("<CommonPrefixes><Prefix>{p}</Prefix></CommonPrefixes>")).collect();
         return res.header("content-type", "application/xml").body(Body::from(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{found}</ListBucketResult>"))).unwrap();
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{found}{common}</ListBucketResult>"))).unwrap();
     }
     if parts.method == Method::PUT {
         s.puts += 1;
@@ -190,6 +205,23 @@ pub(crate) fn fixture(dir: &Path) -> Result<(P6SessionCatalogAdapter, Arc<Mutex<
     }.build_config(&binding, "fixture")?;
     let adapter = P6SessionCatalogAdapter::new_with_qualified(store, cfg, dir, Some("test".into()), true)?;
     Ok((adapter, oracle))
+}
+
+/// Real HTTP S3 counterpart for an actual registered ordinary Direct owner,
+/// not a fabricated already-qualified Pack adapter, test-only.
+#[cfg(windows)]
+pub(crate) fn initial_registered_route_fixture()->Result<(crate::remote_store::Config,Arc<Mutex<Oracle>>,Arc<tokio::runtime::Runtime>)>{
+    crate::remote_store::initialize_tls();
+    let mut state=Oracle::default();state.hierarchical_list=true;state.set_lock_behavior(false);
+    let oracle=Arc::new(Mutex::new(state));
+    let runtime=Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?);
+    let listener=runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let endpoint=format!("http://{}",listener.local_addr()?);let shared=oracle.clone();
+    runtime.spawn(async move{let app=Router::new().fallback(move|req|serve(shared.clone(),req));axum::serve(listener,app).await.unwrap();});
+    let config=serde_json::from_value(serde_json::json!({"backend":"s3","processor_family":"cloudsync","options":{
+        "endpoint":endpoint,"bucket":"fixture","root":"/route/","region":"us-east-1","access_key_id":"local","secret_access_key":"fixture",
+        "disable_config_load":"true","disable_ec2_metadata":"true","enable_virtual_host_style":"false"}}))?;
+    Ok((config,oracle,runtime))
 }
 
 fn storage(endpoint: &str, runtime: Arc<tokio::runtime::Runtime>) -> Result<Store> {

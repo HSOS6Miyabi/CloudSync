@@ -909,6 +909,9 @@ struct ProcessorPolicyRequest {
     expected_split_revision: Option<u64>,
     #[serde(default)] expected_control_generation:Option<u64>,
     #[cfg(windows)] #[serde(default)] split_checksum_compatibility:Option<crate::large_file_chunk_policy::ExternalHashCompatibility>,
+    #[cfg(windows)] #[serde(default)] initial_route_selection:Option<crate::owner_control_ipc::InitialRouteSelection>,
+    #[cfg(windows)] #[serde(default)] initial_route_preview_token:Option<String>,
+    #[cfg(windows)] #[serde(default)] confirm_initial_route_activation:bool,
     #[cfg(windows)] #[serde(default)] qualification_purpose:Option<crate::owner_control_ipc::QualificationPurpose>,
     #[cfg(windows)] #[serde(default)] qualification_preview_token:Option<String>,
     #[cfg(windows)] #[serde(default)] confirm_synthetic_probe:bool,
@@ -952,7 +955,7 @@ fn open_owner_management_observation(req:&ProcessorPolicyRequest)->Result<crate:
 
 #[cfg(windows)]
 fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)->Result<crate::owner_control_ipc::PolicyClientOutcome>{
-    use crate::owner_control_ipc::{self as ipc,PolicyEditCommand,PolicyEditWire,HistoryEditWire,RecycleEditWire,QualificationEditWire,ManagementPolicyEditWire};
+    use crate::owner_control_ipc::{self as ipc,PolicyEditCommand,PolicyEditWire,HistoryEditWire,RecycleEditWire,QualificationEditWire,ManagementPolicyEditWire,InitialRoutePromotionEditWire};
     let observation=open_owner_management_observation(req)?;
     let origin=||req.recycle_origin.context("explicit recycle origin required");
     let group=||req.recycle_group_token.clone().context("exact recycle group token required");
@@ -976,6 +979,9 @@ fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)
         "initialize-owner-policy"=>PolicyEditWire::InitializeOwnerPolicy,
         "checksum-compatibility-observe"=>{ensure!(req.split_checksum_compatibility.is_none(),"observation cannot edit checksum preference");PolicyEditWire::ObserveChecksumCompatibility},
         "checksum-compatibility-set"=>PolicyEditWire::SetChecksumCompatibility{requested:req.split_checksum_compatibility.context("explicit checksum preference required")?},
+        "initial-route-observe"=>{ensure!(req.initial_route_selection.is_none()&&req.initial_route_preview_token.is_none()&&!req.confirm_initial_route_activation,"initial route observation cannot authorize mutation");PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Observe}},
+        "initial-route-preview"=>{ensure!(req.initial_route_preview_token.is_none()&&!req.confirm_initial_route_activation,"initial route preview cannot confirm mutation");PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Preview{selection:req.initial_route_selection.context("explicit initial route selection required")?}}},
+        "initial-route-confirm"=>PolicyEditWire::InitialRoutePromotion{request:InitialRoutePromotionEditWire::Confirm{selection:req.initial_route_selection.context("explicit initial route selection required")?,preview_token:req.initial_route_preview_token.clone().context("initial route preview token required")?,confirm_layout_activation:req.confirm_initial_route_activation}},
         "qualification-preview"=>{
             ensure!(req.qualification_preview_token.is_none()&&!req.confirm_synthetic_probe,"preview cannot confirm a probe");
             PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose:req.qualification_purpose.context("qualification purpose required")?}}
@@ -1161,7 +1167,7 @@ fn dispatch_processor_policy_request(req:ProcessorPolicyRequest)->Response{
         if matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
             return error(STATUS_ERROR, "processor policy edit held: verified workspace writer required");
         }
-        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"checksum-compatibility-observe"|"checksum-compatibility-set"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"|"recycle-list"|"recycle-list-members"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-restore"|"recycle-preview-permanent-delete"|"recycle-permanent-delete"|"recycle-preview-empty"|"recycle-empty"|"history-preview-purge"|"history-purge"|"history-list-versions"|"history-preview-version"){
+        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"checksum-compatibility-observe"|"checksum-compatibility-set"|"initial-route-observe"|"initial-route-preview"|"initial-route-confirm"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"|"recycle-list"|"recycle-list-members"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-restore"|"recycle-preview-permanent-delete"|"recycle-permanent-delete"|"recycle-preview-empty"|"recycle-empty"|"history-preview-purge"|"history-purge"|"history-list-versions"|"history-preview-version"){
             use crate::owner_control_ipc::{PolicyClientOutcome,PolicyResult};
             return match forward_owner_management_observation(&req,&action){
                 Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryObserved{snapshot})) if matches!(action.as_str(),"history-observe"|"history-preview-purge"|"history-list-versions"|"history-preview-version")=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
@@ -1176,6 +1182,9 @@ fn dispatch_processor_policy_request(req:ProcessorPolicyRequest)->Response{
                 Ok(PolicyClientOutcome::Reply(PolicyResult::QualificationCompleted{snapshot})) if action=="qualification-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"qualification outcome unknown; inspect actual owner")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::ManagementPolicyPreviewed{snapshot})) if action=="management-policy-preview"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"management policy preview unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::ManagementPolicyApplied{snapshot})) if action=="management-policy-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"management policy outcome unknown; inspect actual owner")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::InitialRouteObserved{snapshot})) if action=="initial-route-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"initial route observation unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::InitialRoutePreviewed{snapshot})) if action=="initial-route-preview"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"initial route preview unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::InitialRouteApplied{snapshot})) if action=="initial-route-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"initial route settlement outcome unknown; inspect actual owner, do not retry")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::ChecksumCompatibilityObserved{snapshot})) if action=="checksum-compatibility-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"checksum preference observation unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::Applied{snapshot})) if action=="checksum-compatibility-set"||action=="initialize-owner-policy"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner seed receipt unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::UnknownAfterAttempt)|PolicyClientOutcome::UnknownAfterDispatch)=>error(STATUS_ERROR,"owner outcome unknown; reopen and inspect, do not retry automatically"),
