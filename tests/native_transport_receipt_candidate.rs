@@ -3,6 +3,7 @@
 use axum::{extract::Request, http::StatusCode, middleware::{self, Next}, Router};
 use cloudsync::{cloud::file_id, index::Mutation, model::{digest, manifest, new_id, Entry},
     server::{Missing, Server, Upload}, storage::Version};
+use cloudsync_base::managed_local_security as security;
 use std::{fs, net::Shutdown, os::windows::fs::MetadataExt, path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::{Duration, SystemTime}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::oneshot, task::JoinHandle,
@@ -67,6 +68,9 @@ struct Fixture {
     sequence: u64,
     old: Entry,
     old_id: String,
+    old_full_id: String,
+    old_acl: String,
+    history_acl: Option<security::HistoryAclTransition>,
     adjacent: Entry,
     adjacent_mtime: SystemTime,
 }
@@ -80,6 +84,10 @@ impl Fixture {
         fs::write(root.join(NAME), OLD).unwrap();
         fs::write(root.join(NEIGHBOR), ADJACENT).unwrap();
         let old_id = identity(&root.join(NAME));
+        let original = fs::File::open(root.join(NAME)).unwrap();
+        let old_full_id = security::full_file_identity_handle(&original).unwrap();
+        let old_acl = security::acl_fingerprint_handle(&original).unwrap();
+        drop(original);
         let adjacent_mtime = fs::metadata(root.join(NEIGHBOR)).unwrap().modified().unwrap();
         let auth = format!("local-disposable-{}", new_id());
         let server = Server::open(&root, &state, auth.clone()).unwrap();
@@ -91,7 +99,7 @@ impl Fixture {
         let mutation = Mutation { id: digest(format!("native-loopback-{}", new_id()).as_bytes()), path: NAME.into(), epoch,
             basis: old.revision, entry: manifest.entry() };
         (Self { _scratch: scratch, root, state, auth, upload: Upload { mutation, manifest },
-            sequence, old, old_id, adjacent, adjacent_mtime }, server)
+            sequence, old, old_id, old_full_id, old_acl, history_acl: None, adjacent, adjacent_mtime }, server)
     }
 
     // The durable replacement test requires a genuinely product-created old
@@ -132,6 +140,12 @@ impl Fixture {
             .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
         drop(c);peer.finish().await;
         let old_id=identity(&root.join(NAME));
+        let original=fs::File::open(root.join(NAME)).unwrap();
+        let old_full_id=security::full_file_identity_handle(&original).unwrap();
+        let old_acl=security::acl_fingerprint_handle(&original).unwrap();
+        let history_acl=security::history_acl_plan(&original).unwrap();
+        assert_eq!(history_acl.original_acl,old_acl);
+        drop(original);
         let (sequence,old)={
             let db=server.db.lock().unwrap();let old=db.entry(NAME).unwrap();
             assert_eq!(db.seq().unwrap(),before+1);assert_eq!(db.epoch().unwrap(),epoch);
@@ -150,7 +164,7 @@ impl Fixture {
         let mutation=Mutation{id:digest(format!("native-loopback-{}",new_id()).as_bytes()),path:NAME.into(),epoch,
             basis:old.revision,entry:manifest.entry()};
         assert_ne!(mutation.id,seed.id);
-        (Self{_scratch:scratch,root,state,auth,upload:Upload{mutation,manifest},sequence,old,old_id,adjacent,adjacent_mtime},server)
+        (Self{_scratch:scratch,root,state,auth,upload:Upload{mutation,manifest},sequence,old,old_id,old_full_id,old_acl,history_acl:Some(history_acl),adjacent,adjacent_mtime},server)
     }
 
     fn open(&self) -> Server { Server::open(&self.root, &self.state, self.auth.clone()).unwrap() }
@@ -177,10 +191,14 @@ impl Fixture {
         }
         assert_eq!(fs::read(self.root.join(NAME)).unwrap(), OLD);
         assert_eq!(identity(&self.root.join(NAME)), self.old_id);
+        let original=fs::File::open(self.root.join(NAME)).unwrap();
+        assert_eq!(security::full_file_identity_handle(&original).unwrap(), self.old_full_id);
+        assert_eq!(security::acl_fingerprint_handle(&original).unwrap(), self.old_acl);
+        drop(original);
         self.adjacent_unchanged(server);
     }
 
-    fn publication(&self, server: &Server) -> (Entry, Version) {
+    fn publication(&self, server: &Server) -> (Entry, Version, String) {
         let (entry, historical) = {
             let db = server.db.lock().unwrap();
             assert_eq!(db.seq().unwrap(), self.sequence + 1);
@@ -189,7 +207,9 @@ impl Fixture {
                 [&self.upload.mutation.id], |row| row.get(0)).unwrap();
             assert_eq!(receipt_count, 1);
             let entry = db.receipt(&self.upload.mutation).unwrap().expect("persistent receipt");
-            assert_eq!(db.entry(NAME).unwrap().wire(), entry);
+            let live=db.entry(NAME).unwrap();
+            assert_eq!(live.wire(), entry);
+            assert_eq!(live.file_key, identity(&self.root.join(NAME)));
             assert_eq!(entry.hash, digest(NEW));
             let mut versions = cloudsync::storage::list(&db, Some(NAME), None, 100).unwrap();
             assert_eq!(versions.len(), 1);
@@ -197,13 +217,34 @@ impl Fixture {
             assert!(historical.entry.same(&self.old));
             (entry, historical)
         };
-        assert_eq!(fs::read(self.root.join(NAME)).unwrap(), NEW);
+        let visible_path=self.root.join(NAME);
+        let visible=fs::File::open(&visible_path).unwrap();
+        let visible_full_id=security::full_file_identity_handle(&visible).unwrap();
+        assert_eq!(security::acl_fingerprint_handle(&visible).unwrap(),self.old_acl);
+        let visible_bytes=fs::read(&visible_path).unwrap();
+        assert_eq!(visible_bytes, NEW);
+        assert_eq!(digest(&visible_bytes),entry.hash);
         let archived = server.w.work.join(format!("retired-{}", historical.id));
         let archived_id = identity(&archived);
-        assert_ne!(archived_id, self.old_id);
-        assert_ne!(archived_id, identity(&self.root.join(NAME)));
+        let archived_file=fs::File::open(&archived).unwrap();
+        let archive_full_id=security::full_file_identity_handle(&archived_file).unwrap();
+        // Native replacement retires the original inode, not a copied archive.
+        assert_eq!(archived_id, self.old_id);
+        assert_eq!(archive_full_id,self.old_full_id);
+        assert_ne!(archived_id, identity(&visible_path));
+        assert_ne!(archive_full_id,visible_full_id);
+        let archive_bytes=fs::read(&archived).unwrap();
+        assert_eq!(archive_bytes, OLD);
+        assert_eq!(digest(&archive_bytes),historical.entry.hash);
+        let acl=self.history_acl.as_ref().expect("product-created original archive ACL plan");
+        security::history_acl_verify(&archived_file,acl).unwrap();
+        assert_eq!(security::acl_fingerprint_handle(&archived_file).unwrap(),acl.archive_acl);
+        drop(visible);
+        drop(archived_file);
+        assert_eq!(cloudsync::storage::staging(&server.w).unwrap(),0);
         self.adjacent_unchanged(server);
-        (entry, historical)
+        eprintln!("NATIVE_RETIREMENT fixture old={} archive={} visible={} history={} prior_b3={} visible_b3={} receipt_count=1 staging=0",self.old_full_id,archive_full_id,visible_full_id,historical.id,historical.entry.hash,entry.hash);
+        (entry, historical, visible_full_id)
     }
 
     async fn prepare(&self, peer: &Local, client: &reqwest::Client) -> Missing {
@@ -338,7 +379,7 @@ async fn durable_commit_with_unreceived_loopback_reply_retries_without_second_pu
     let mut socket = send_raw(&peer, "/v1/commit", &f.auth, &payload).await;
     assert_eq!(timeout(WAIT, ready_rx).await.unwrap().unwrap(), StatusCode::OK);
     // The product handler is done, but no HTTP response was released yet.
-    let (expected_receipt, expected_historical) = f.publication(&server);
+    let (expected_receipt, expected_historical, expected_visible_id) = f.publication(&server);
     let mut premature = [0_u8; 1];
     assert!(timeout(Duration::from_millis(150), socket.read(&mut premature)).await.is_err(),
         "socket produced a byte, EOF, or transport error before the held reply was released");
@@ -349,9 +390,10 @@ async fn durable_commit_with_unreceived_loopback_reply_retries_without_second_pu
     drop(server);
 
     let reopened = f.open();
-    let (receipt, history) = f.publication(&reopened);
+    let (receipt, history, reopened_visible_id) = f.publication(&reopened);
     assert_eq!(receipt, expected_receipt);
     assert_eq!(history.id, expected_historical.id);
+    assert_eq!(reopened_visible_id,expected_visible_id);
     let peer = Local::start(reopened.router()).await;
     let retry = client();
     let recovered = f.prepare(&peer, &retry).await;
@@ -363,9 +405,10 @@ async fn durable_commit_with_unreceived_loopback_reply_retries_without_second_pu
     let version = retry.get(peer.url(&format!("/v1/history/file?id={}", history.id)))
         .bearer_auth(&f.auth).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
     assert_eq!(version.as_ref(), OLD);
-    let (actual, actual_history) = f.publication(&reopened);
+    let (actual, actual_history, retry_visible_id) = f.publication(&reopened);
     assert_eq!(actual, expected_receipt);
     assert_eq!(actual_history.id, expected_historical.id);
+    assert_eq!(retry_visible_id,expected_visible_id);
     drop(retry);
     peer.finish().await;
 }
