@@ -96,6 +96,7 @@ PASS。64 MiB 对应入口也要执行以确认两档共用逻辑没有回归，
 | `nightly` | `small-files`，优化版本（`ci` profile）的 `retirement-volume`、`unstarted-retirement`，以及内置 `rustic_core` 自带的用例 |
 
 - `windows-client` 平台的用例需要 Windows 11。Windows Server 不注册同步根的资源管理器状态，所以只有 ARM64 镜像能运行。
+- **没有自动测试覆盖从桌面程序发起的首次上传。**程序只向真实 WPS 地址上传，不会上传到测试用的回环地址，这条安全规则不为测试放宽。`desktop-wps` 因此用首次下载检查真实桌面、代理、传输进度和任务栏。上传本身由 `wps_mock` 在进程内覆盖。
 
 ## 新测试放在哪里
 
