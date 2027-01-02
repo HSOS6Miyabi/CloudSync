@@ -82,7 +82,7 @@
 - **`CloudSyncShell.dll::GetState`**：直读 `HKCU\Software\CloudSync\Desktop` 与本地状态文件（~0.2 ms，零 Desktop/Agent 往返）；本地路径使用零 I/O 规范化。
 - **`CloudSyncShell.dll::Invoke`**：仅在用户点击菜单时通过 `CloudSyncDesktop.exe --shell-*` 唤醒现有实例（`WM_COPYDATA`）并中转。
 - **`CloudSyncThumbnail.dll`（`native/shell_thumbnail.cpp`）**：
-  - 优先连接命名管道 `\\.\pipe\cloudsync-media-<32hex>`（`src/listener.rs` / `src/server.rs` `--pipe` 与 `--listen` 可同时运行）：同用户 + `SYSTEM` 受保护 DACL、低完整性标签 `S:(ML;;NW;;;LW)`（允许低权限 COM Surrogate 连接）、`reject_remote_clients(true)`、客户端验证 `GetNamedPipeServerProcessId == endpoint.pid` + DPAPI `CloudMediaToken` Bearer 头。
+  - 优先连接命名管道 `\\.\pipe\cloudsync-media-<32hex>`（`crates/engine/src/listener.rs` / `src/server.rs` `--pipe` 与 `--listen` 可同时运行）：同用户 + `SYSTEM` 受保护 DACL、低完整性标签 `S:(ML;;NW;;;LW)`（允许低权限 COM Surrogate 连接）、`reject_remote_clients(true)`、客户端验证 `GetNamedPipeServerProcessId == endpoint.pid` + DPAPI `CloudMediaToken` Bearer 头。
   - **Fail-Closed**：只要 `cloud-media.endpoint.json` 含 `"pipe"` 字段，管道连接或 PID 校验失败必须直接报错，严禁静默回退到 WinHTTP `127.0.0.1`（TCP 仅在旧版桌面端完全不含 `"pipe"` 字段时兼容使用）。
   - 回环 TCP `127.0.0.1` **仅**留给需要 HTTP URL 与 `Range` 的 WebView2 / 媒体预览面板。
   - 纯云端占位符在远端缩略图失败时**严禁**打开本地文件解码（会意外触发 CFAPI 水化下载）。

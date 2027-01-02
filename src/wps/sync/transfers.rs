@@ -2,6 +2,7 @@
 //! revision, then confirms the result and publishes it on the same thread.
 use super::*;
 
+use crate::transfer::range_part;
 pub(super) struct Upload {
     path: String,
     le: Entry,
@@ -138,17 +139,6 @@ impl Upload {
         };
         result.with_context(||format!("upload {path} to WPS"))
     }
-}
-
-pub(crate) async fn range_part(
-    session: &wps365_sdk::client::RangeSession, at: u64, len: usize,
-    observe: impl FnMut(usize),
-) -> Result<Vec<u8>> {
-    session.read_observed(at,len,observe).await.map_err(|e| {
-        if e.is::<wps365_sdk::client::RangePressure>() {
-            crate::transfer::backoff::NetworkPressure.into()
-        } else { e }
-    })
 }
 
 fn fetch_verified_ranges(

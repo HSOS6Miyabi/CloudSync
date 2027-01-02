@@ -248,7 +248,8 @@ impl RegisteredWorkspaceRoute{
     /// repository has to prove it here, even if the configuration names it.
     fn record_proven_format(registry:&crate::workspaces::Registry,profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<()>{
         if !crate::processor_family_gate::restic_scope_lacks_format(registry,profile,root,state,config)?{return Ok(())}
-        crate::processor_family_gate::add_proven_format_to_restic_scope(registry,profile,root,state,config,password)
+        crate::processor_family_gate::add_proven_format_to_restic_scope(registry,profile,root,state,config,|workspace|
+            prove_standard_format(config,password)?.require_original_repository(workspace,config))
             .context("legacy Restic registration migration requires the actual original repository ID and authenticated standard format; no scope changed on failed proof")
     }
     pub(super) fn open(self,config:&Config,password:&str)->Result<Workspace>{
@@ -633,6 +634,12 @@ impl Session{
         model::sync_dir(parent)?;
         Ok(())
     }
+}
+#[cfg(windows)]
+impl crate::cloud::RepositoryReader for Session{
+    fn read_reference(&self,r:&Reference,offset:u64,len:usize)->Result<Vec<u8>>{self.read_reference(r,offset,len)}
+    fn verification(&self,r:&Reference)->Result<Box<dyn Fn(&Path)->Result<bool>>>{let plan=self.verification_plan(r)?;Ok(Box::new(move|p|plan.verify(p)))}
+    fn available(&self,r:&Reference)->Result<()>{self.snapshot_available(r)?;self.reference_node(r).map(|_|())}
 }
 pub struct VerificationPlan{size:u64,chunks:Vec<(String,u32)>,algorithm:rc::RepositoryHashAlgorithm}
 impl VerificationPlan{
@@ -1268,7 +1275,7 @@ pub fn backup(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->R
 // read. Both watch and mounted workspace call this again before remote work,
 // keeping their previous late guard while leaving local observation intact.
 pub(crate) fn observe_pause_state(request:&Path,previous:&mut bool)->Result<bool>{
-    let active=crate::client::pause_active(request)?;
+    let active=crate::pause_hydration::pause_active(request)?;
     if active!=*previous{
         crate::sync_protocol::emit_sync_paused(active);
         *previous=active;

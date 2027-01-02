@@ -570,7 +570,7 @@ impl Mounted{
     pub fn attach(&self,selected:Option<&str>,source:&str)->Result<()>{
         // A first attach can be interrupted after staging and before its
         // first head. Treat durable receipts as recovery, too.
-        if crate::client::pause_active(&self.w.state.join("pause.request"))? &&
+        if crate::pause_hydration::pause_active(&self.w.state.join("pause.request"))? &&
            (self.head()?.is_some()||pending_attach_receipt(&self.db.db)?||restic::publication_pending(&self.w)?) {
             ensure!(selected.is_none(),"workspace already attached or awaiting recovery");
             self.startup_attach_deferred.store(true,std::sync::atomic::Ordering::Relaxed);
@@ -761,7 +761,7 @@ impl Mounted{
     fn detach_with_pause_hydration(&mut self,reject:bool)->Result<()>{
         ensure!(!self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed),
             "Repository startup recovery is pending; resume syncing before detaching");
-        if crate::client::pause_active(&self.w.state.join("pause.request"))? {
+        if crate::pause_hydration::pause_active(&self.w.state.join("pause.request"))? {
             ensure!(!pending_attach_receipt(&self.db.db)?&&!restic::publication_pending(&self.w)?,
                 "Pending repository recovery is paused; resume syncing before detaching");
         }

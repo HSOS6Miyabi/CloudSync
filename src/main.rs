@@ -7,6 +7,7 @@ use clap::{Parser,Subcommand};
 use cloudsync_transfer_io::connection_security::ConnectionSecurity;
 
 use cloudsync::native_connection_security_cli::NativeConnectionSecurityArgs;
+#[cfg(windows)] use cloudsync::workspaces::RegistryRetirement;
 #[cfg(test)]
 #[test]
 fn native_client_and_detach_connection_security_cli_choices(){

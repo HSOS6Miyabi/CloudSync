@@ -8,7 +8,7 @@ const ERROR: u32 = 0x10;
 const EXCLUDED: u32 = 0x100;
 
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
-struct Claim {
+#[doc(hidden)] pub struct Claim {
     file: String,
     owned: u32,
     shown: u32,

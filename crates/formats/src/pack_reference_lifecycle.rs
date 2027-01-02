@@ -548,7 +548,7 @@ pub(crate) struct ObservedPhysicalPackTarget{
     pub(crate) observation_digest:[u8;32],
 }
 impl ObservedPhysicalPackTarget{
-    pub(crate) fn validate(&self)->Result<()>{
+    #[doc(hidden)] pub fn validate(&self)->Result<()>{
         ensure!(opaque_exact(&self.pack_id),"invalid observed pack_id");
         ensure!(!self.native_id.is_empty()&&self.native_id.len()<=512&&!self.native_id.chars().any(char::is_control),"invalid observed native_id");
         ensure!(!self.native_version.is_empty()&&self.native_version.len()<=512&&!self.native_version.chars().any(char::is_control),"invalid observed native_version");

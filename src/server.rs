@@ -9,6 +9,10 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{watch,Mutex as AsyncMutex};
 use tokio_stream::{wrappers::WatchStream,StreamExt};
 use dav_server::{DavHandler,davpath::DavPath,ls::DavLockSystem,memls::MemLs};
+pub use cloudsync_engine::server::Upload;
+use cloudsync_engine::server::{expired_upload_description,server_upload_state,UPLOAD_DESCRIPTION_LIMIT};
+#[cfg(any(windows,target_os="linux",target_os="macos"))] use cloudsync_engine::server::server_single_stage;
+#[cfg(windows)] use cloudsync_engine::server::server_replacement_stage;
 // Restore stage reservation is based on the committed version size. Never
 // permit a replaced or growing source to write more than this reservation.
 fn copy_restore_stage(source:&mut impl std::io::Read,dest:&mut impl std::io::Write,e:&Entry)->Result<()>{
@@ -412,8 +416,6 @@ struct BucketQuery{epoch:String,seq:u64,bucket:u8}
 struct FileQuery{path:String,hash:String,object_id:Option<String>}
 #[derive(Deserialize)]
 struct ChunkQuery{path:String,hash:String,offset:u64,len:u32,chunk_hash:String,object_id:Option<String>}
-#[derive(Serialize,Deserialize,Clone)]
-pub struct Upload{pub mutation:Mutation,pub manifest:Manifest}
 #[derive(Serialize,Deserialize)]
 pub struct Missing{pub missing:Vec<usize>,pub committed:Option<Entry>}
 #[derive(Deserialize)]
@@ -446,16 +448,6 @@ fn committed_stage_presence(w:&Workspace,p:&Path)->std::io::Result<bool>{
     Ok(state)
 }
 
-// Unknown or oversized historical descriptions are retained. Bound matches
-// the normal upload request body limit, not a new API restriction.
-const UPLOAD_DESCRIPTION_LIMIT:u64=64*1024*1024;
-fn expired_upload_description(raw:&[u8],id:&str)->Result<()>{
-    ensure!((raw.len() as u64)<=UPLOAD_DESCRIPTION_LIMIT,"upload description exceeds bound");
-    let u:Upload=serde_json::from_slice(raw)?;
-    ensure!(valid_hash(id)&&u.mutation.id==id&&valid_path(&u.mutation.path)&&u.mutation.entry.valid()
-        &&u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"upload description identity differs");
-    Ok(())
-}
 #[cfg(test)]
 fn qualify_expired_upload_description(w:&Workspace,path:&Path,id:&str,seconds:u64)->Result<()>{
     use std::io::Read;
@@ -4068,21 +4060,6 @@ fn server_v2_fresh_create_64mib_exact_quota_same_inode()->Result<()>{
     Ok(())
 }
 
-#[cfg(any(windows,target_os="linux",target_os="macos"))]
-#[path="server_single_stage_intent.rs"]
-mod server_single_stage_intent;
-#[cfg(windows)]
-#[path="server_single_stage.rs"]
-pub(crate) mod server_single_stage;
-#[cfg(any(target_os="linux",target_os="macos"))]
-#[path="server_single_stage_unix.rs"]
-pub(crate) mod server_single_stage;
-#[cfg(windows)]
-#[path="server_replacement_stage.rs"]
-pub(crate) mod server_replacement_stage;
-
-#[path="server_upload_state.rs"]
-mod server_upload_state;
 #[cfg(all(test,windows))]
 #[test]
 fn server_upload_state_db_reservation_and_foreign_generation_hold()->Result<()>{

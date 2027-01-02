@@ -10,6 +10,8 @@ mod exact_body;
 mod raw_headers;
 #[doc(hidden)] pub use raw_headers::{raw_content_range_matches,raw_identity_encoding,single_header_text};
 mod ranges;
+mod received;
+#[doc(hidden)] pub use received::{bounded_chunk,native_http_read,native_terminal_response,range_part};
 #[doc(hidden)] pub use ranges::{ordered_async_ranges,try_http_ranges};
 #[cfg(windows)]
 #[doc(hidden)] pub use ranges::ordered_parts;

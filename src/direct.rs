@@ -5,6 +5,7 @@ use anyhow::{ensure,Context,Result};
 use rusqlite::{params,Connection,OptionalExtension};
 use std::{fs::{self,File},io::{Read,Write},path::Path,sync::atomic::{AtomicBool,Ordering},time::{Duration,SystemTime,UNIX_EPOCH}};
 
+#[cfg(windows)] use crate::remote_history_transport::DirectRemoteManagementOwner;
 fn now_unix_secs()->u64{
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -347,39 +348,8 @@ impl std::error::Error for DirectFamilyRouteHold{}
 #[cfg(windows)]
 type DirectOwnerReadBrowse=crate::owner_control_ipc::OwnerReadBrowse<crate::remote_history_transport::local::DetachedLocalHistoryRead>;
 pub struct Direct{#[cfg(windows)] browse_invalidation:Option<crate::owner_control_ipc::OwnerBrowseInvalidation>,key_gate:cloudsync_base::content_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,#[cfg(windows)] initial_layout:Option<crate::direct_initial_layout::PendingPristine>,#[cfg(windows)] promoted_catalog:Option<(String,String)>,#[cfg(windows)] initial_promotion_hold:bool,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,registered_route_activation_hold:AtomicBool,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
-/// Opaque borrowed actual Direct owner observation, constructed only after
-/// the registered runtime/config and existing remote owner marker are
-/// verified in the current request. Config scope is not an owned history
-/// root or capability token. Actual mutation still requires native fences.
-#[cfg(windows)]
-pub(crate) struct DirectRemoteManagementOwner<'a>{
- workspace:&'a Workspace,verified:&'a crate::processor_family_gate::VerifiedProcessorFamily,
- config:&'a Config,store:&'a Store,storage:&'a Path,owner_marker:&'a [u8],
- epoch:String,destination:String,config_scope:String,
- index:&'a Connection,mode:DirectMode,
-}
-#[cfg(windows)]
-impl DirectRemoteManagementOwner<'_>{
- pub(crate) fn workspace(&self)->&Workspace{self.workspace}
- pub(crate) fn verified(&self)->&crate::processor_family_gate::VerifiedProcessorFamily{self.verified}
- pub(crate) fn config(&self)->&Config{self.config}
- pub(crate) fn store(&self)->&Store{self.store}
- pub(crate) fn storage(&self)->&Path{self.storage}
- pub(crate) fn owner_marker(&self)->&[u8]{self.owner_marker}
- pub(crate) fn epoch(&self)->&str{&self.epoch}
- pub(crate) fn destination(&self)->&str{&self.destination}
- pub(crate) fn config_scope(&self)->&str{&self.config_scope}
- /// Committed plain baseline only, never a native movement authorization.
- pub(crate) fn ordinary_plain_baseline(&self,logical:&str)->Result<crate::remote_history_transport::OrdinaryStoredBaseline>{
-   ensure!(self.mode==DirectMode::OneWay&&matches!(self.store,Store::Local(_)),"Direct ordinary plain baseline mode is not qualified");
-   let (entry,stamp,physical):(String,String,String)=self.index.query_row(
-     "SELECT f.entry,f.stamp,i.physical FROM direct_files f JOIN direct_delete_identity i ON i.path=f.path WHERE f.path=?1 AND NOT EXISTS(SELECT 1 FROM direct_oneway_transform_v1 t WHERE t.path=f.path)",
-     [logical],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context("committed plain Direct baseline absent")?;
-   let entry:Entry=serde_json::from_str(&entry)?;let stamp:Stat=serde_json::from_str(&stamp)?;
-   ensure!(entry.kind=="file"&&entry.valid()&&stamp.file&&stamp.size==entry.size&&!physical.is_empty(),"Direct ordinary baseline identity is incomplete");
-   crate::remote_history_transport::OrdinaryStoredBaseline::from_direct_plain_index(logical.to_owned(),physical,entry.size,entry.hash,stamp)
- }
-
+impl crate::workspaces::DirectOwnerPaths for Direct{
+    fn registration_paths(&self)->Result<(&Path,&Path)>{self.registration_paths()}
 }
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
@@ -1071,7 +1041,8 @@ impl Direct{
                 // must never let this still-live object run its old Raw path.
                 self.begin_registered_route_activation()?;
                 crate::external_config_edit_native::publish_owned_fresh_route(&self.w,owner.verified(),owner.storage(),owner.config(),
-                    owner.config_scope(),&cfg,&actual.0,&actual.1,&next,&split,check)?;
+                    owner.config_scope(),&cfg,&actual.0,&actual.1,&next,&split,check,
+                    crate::direct_s3_processor_route::P6SessionCatalogAdapter::initial_empty_catalog_bytes)?;
                 writer.release()?;
                 let adapter=std::sync::Arc::new(P6SessionCatalogAdapter::reopen_registered_catalog_root(self.store.clone(),cfg.clone(),&self.w.state,resolved_key.clone(),true)?);
                 let committed=adapter.list_committed()?;
@@ -2152,7 +2123,7 @@ impl Direct{
         // qualification. Reuse current remote owner readback.
         let config_scope=crate::direct_initial_layout::authenticated_owner_scope(&epoch,&destination,&self.owner)?;
         Ok(DirectRemoteManagementOwner{workspace:&self.w,verified,config,store:&self.store,storage,
-           owner_marker:&self.owner,epoch,destination,index:&self.db.db,mode:self.mode,config_scope})
+           owner_marker:&self.owner,epoch,destination,index:&self.db.db,one_way:self.mode==DirectMode::OneWay,config_scope})
     }
     /// Only at an actual safe watcher boundary, and only on a queued request.
     /// The actual Store owner marker/revision is independently checked before
@@ -2980,7 +2951,8 @@ mod tests{
             Ok(actual)
         };
         let failed=crate::external_config_edit_native::publish_owned_fresh_route(&d.w,owner.verified(),owner.storage(),owner.config(),
-            owner.config_scope(),&after,&old.0,&old.1,&next,&split,check);
+            owner.config_scope(),&after,&old.0,&old.1,&next,&split,check,
+                    crate::direct_s3_processor_route::P6SessionCatalogAdapter::initial_empty_catalog_bytes);
         assert!(failed.is_err());
         assert_eq!(fs::read(&target)?,b"foreign route retained");
         writer.release()?;drop(owner);

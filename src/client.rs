@@ -6,18 +6,9 @@ use cloudsync_transfer_io::http::{Response, RequestIo};
 use cloudsync_transfer_io::http_security::{reqwest12_builder,send_read12};
 use crate::storage_config::ConnectionSecurity;
 
-// The native wire's generic reads may follow explicitly qualified redirects;
-// mutations must be sent once, and a 3xx/upgrade is never an acknowledgement.
-fn native_terminal_response(response:Response)->Result<Response>{
-    let status=response.status();
-    ensure!(status.is_success()||status.is_client_error()||status.is_server_error(),
-        "Native server response did not reach a terminal request status");
-    Ok(response)
-}
-pub(crate) fn native_http_read(http:&Http,request:reqwest::RequestBuilder,security:ConnectionSecurity)->Result<Response>{
-    let response=cloudsync_transfer_io::wait(send_read12(http,request.build()?,security,&[]))?;
-    native_terminal_response(response.into())
-}
+pub use crate::pause_hydration::pause_active;
+use crate::{pause_hydration::unix_seconds,transfer::{bounded_chunk,native_http_read,native_terminal_response}};
+#[cfg(test)] use crate::pause_hydration::pause_value_active_at;
 fn native_http_once(request:reqwest::RequestBuilder)->Result<Response>{
     native_terminal_response(request.send_io()?)
 }
@@ -2066,23 +2057,9 @@ impl Client{
         }
     }
 }
-pub(crate) fn bounded_chunk(r:Response,c:&Chunk)->Result<Vec<u8>>{
-    use std::io::Read;
-    let compressed=r.headers().get("x-cloudsync-encoding").is_some_and(|v|v=="zstd");
-    let mut b=Vec::new();r.take(c.len as u64+1).read_to_end(&mut b)?;
-    ensure!(b.len()<=c.len as usize,"chunk response too large");
-    if compressed{b=zstd::bulk::decompress(&b,c.len as usize)?;}
-    ensure!(b.len()==c.len as usize&&digest(&b)==c.hash,"chunk verification failed");Ok(b)
-}
 trait OptionalValue<T>{fn optional_value(self)->rusqlite::Result<Option<T>>;}
 impl<T> OptionalValue<T> for rusqlite::Result<T>{fn optional_value(self)->rusqlite::Result<Option<T>>{use rusqlite::OptionalExtension;self.optional()}}
 
-fn unix_seconds()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}
-fn pause_value_active_at(value:&str,now:u64)->bool{
-    // Empty or invalid contents are a pause request, making a concurrent write safe.
-    let until=value.trim().parse::<u64>().unwrap_or(0);
-    until==0||until>now
-}
 // A refresh is durable across pause and disconnect. Only take it at the
 // start of an admitted pass. Never clear a second request at pass completion.
 pub(crate) fn take_sync_request(path:&Path,paused:bool)->Result<bool>{
@@ -2142,12 +2119,6 @@ fn native_watch_pause_marker_error_interrupts_admitted_pass()->Result<()>{
     Ok(())
 }
 
-pub fn pause_active(path:&Path)->Result<bool>{
-    let value=match fs::read_to_string(path){Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e.into())};
-    // Observing expiration is read-only. Unlinking by name could erase a new
-    // pause request written after this read. Explicit Resume owns removal.
-    Ok(pause_value_active_at(&value,unix_seconds()))
-}
 
 #[cfg(all(windows,test))]
 mod desktop_advisory_pipe_tests{

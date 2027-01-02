@@ -22,11 +22,12 @@ LAYERS = {
     "cloudsync-drives": SDK | {"cloudsync-base"},
     "cloudsync-formats": SDK | {"cloudsync-base"},
     "cloudsync-store": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats"},
-    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store"},
+    "cloudsync-engine": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store"},
+    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives", "cloudsync-formats", "cloudsync-store", "cloudsync-engine"},
 }
 SEAL = "VerifiedWorkspaceFamilySealed"
 SEAL_TRAIT = "crates/base/src/processor_family.rs"
-SEAL_PROOF = "src/processor_family_gate.rs"
+SEAL_PROOF = "crates/engine/src/processor_family_gate.rs"
 
 
 def dependencies(manifest):

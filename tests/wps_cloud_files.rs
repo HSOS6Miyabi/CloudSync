@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)] use cloudsync::workspaces::RegistryRetirement;
 const GROUP: i64 = 7001;
 const SEED_COOKIE: &str = "wps_sid=seed; wps_aux=seed";
 

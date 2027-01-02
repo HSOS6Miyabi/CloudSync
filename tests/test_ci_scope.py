@@ -95,8 +95,8 @@ class Scope(unittest.TestCase):
         self.assertNotIn("windows-11-arm", pick("docs/a.md", "src/a.rs", diff="+let a = 1;")["core"])
 
     def test_macos_by_changed_lines(self):
-        self.assertIn("macos-latest", pick("src/moves.rs", diff=' #[cfg(target_os = "macos")]')["core"])
-        self.assertNotIn("macos-latest", pick("src/moves.rs")["core"])
+        self.assertIn("macos-latest", pick("crates/engine/src/moves.rs", diff=' #[cfg(target_os = "macos")]')["core"])
+        self.assertNotIn("macos-latest", pick("crates/engine/src/moves.rs")["core"])
 
     def test_macos_file_backend_without_a_platform_line(self):
         for name in ("sdk/transfer-io/src/macos_file.rs", "crates/io/src/macos_file.rs", "sdk/transfer-io/src/file.rs"):

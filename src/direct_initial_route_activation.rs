@@ -120,7 +120,8 @@ impl Direct{
                         let current_selection=self.initial_route_selection_policy()?;
                         ensure!(current_selection.revision()==observed.selection_revision&&*blake3::hash(&serde_json::to_vec(&current_selection)?).as_bytes()==observed.selection_digest,"selection changed during promotion");Ok(())};
                     let(qualification,receipt)=crate::external_config_edit_native::publish_owned_initial_route(actual.workspace(),actual.verified(),actual.storage(),actual.config(),
-                        &observed.scope,&observed.original,&mut route,check,||Ok(self.qualify_s3_pack_split_backend("confirmed-live-initial-route")))?;
+                        &observed.scope,&observed.original,&mut route,check,||Ok(self.qualify_s3_pack_split_backend("confirmed-live-initial-route")),
+                        P6SessionCatalogAdapter::initial_catalog_bytes)?;
                     let key=crate::direct_s3_processor_route::resolve_master_key(&route,None).context("actual route key unavailable")?;
                     let catalog=crate::external_config_edit_native::verify_initial_route_receipt(&self.w,&observed.scope,&route,&receipt)?;
                     let adapter=std::sync::Arc::new(P6SessionCatalogAdapter::open_receipted_route(self.store.clone(),route.clone(),&self.w.state,Some(key.clone()),true,&catalog.0,&catalog.1)?);

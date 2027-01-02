@@ -1,72 +1,70 @@
 pub use cloudsync_base::model;
 #[cfg(test)]
 mod boundary_tests;
-pub mod index;
+pub use cloudsync_engine::index;
+pub(crate) use cloudsync_engine::desktop_ipc_frame;
+pub(crate) use cloudsync_engine::direct_s3_route_config;
+pub(crate) use cloudsync_engine::workspace_policy_binding;
+pub(crate) use cloudsync_engine::wps_index_path;
 pub mod server;
 pub mod client;
 pub mod native_connection_security_cli;
-pub mod pause_hydration;
-pub mod cloud;
+pub use cloudsync_engine::pause_hydration;
+#[path="cloud_policy_tests.rs"] pub mod cloud;
 pub(crate) use cloudsync_base::cloud_native;
 pub(crate) use cloudsync_base::platform;
 pub(crate) use cloudsync_base::repository_reference;
-pub mod listener;
+pub use cloudsync_engine::listener;
 pub use cloudsync_base::observer;
 pub use cloudsync_base::transfer;
 pub use cloudsync_base::upload_source;
 pub(crate) use cloudsync_base::deferred_scan_paths;
-pub mod davfs;
+pub use cloudsync_engine::davfs;
 pub use cloudsync_base::reconcile;
-pub mod catalog;
-pub mod sketch;
-pub mod journal;
-pub mod moves;
+pub use cloudsync_engine::catalog;
+pub use cloudsync_engine::sketch;
+pub use cloudsync_engine::journal;
+pub use cloudsync_engine::moves;
 pub(crate) use cloudsync_base::history_id;
-mod remote_history_journal;
-mod remote_history_logical_identity;
-mod remote_delete_delay;
-pub(crate) mod remote_history_transport;
-pub(crate) mod remote_recycle_transport;
+pub(crate) use cloudsync_engine::remote_history_journal;
+pub(crate) use cloudsync_engine::remote_history_logical_identity;
+pub(crate) use cloudsync_engine::remote_delete_delay;
+pub(crate) use cloudsync_engine::remote_history_transport;
+pub(crate) use cloudsync_engine::remote_recycle_transport;
 pub(crate) use cloudsync_store::storage_management_advertisement;
 pub(crate) use cloudsync_base::rename;
-pub mod storage;
+#[path="storage_server_tests.rs"] pub mod storage;
 pub mod update;
-pub mod clientdb;
+pub use cloudsync_engine::clientdb;
 pub use cloudsync_base::exclusions;
 pub use cloudsync_base::allow_roots;
-pub mod selection_tree;
-#[cfg(windows)]
-pub mod direct_selection;
-#[cfg(windows)]
-pub(crate) mod direct_initial_layout;
+pub use cloudsync_engine::selection_tree;
+#[cfg(windows)] pub use cloudsync_engine::direct_selection;
+#[cfg(windows)] pub(crate) use cloudsync_engine::direct_initial_layout;
 pub mod direct_remote_selection;
 pub use cloudsync_base::processor_policy;
 pub use cloudsync_base::processor_family;
-pub mod processor_family_gate;
+#[path="processor_family_gate_tests.rs"] pub mod processor_family_gate;
 #[cfg(windows)] #[doc(hidden)] pub mod drive_owner_policy;
 #[cfg(all(feature="owned-workspace-family-fixture",not(debug_assertions)))]
 compile_error!("owned-workspace-family-fixture is debug-test-only");
-pub(crate) mod workspace_policy_state;
-pub(crate) mod external_config_edit;
-#[cfg(windows)] pub(crate) mod external_config_edit_native;
+pub(crate) use cloudsync_engine::workspace_policy_state;
+pub(crate) use cloudsync_engine::external_config_edit;
+#[cfg(windows)] #[path="external_config_edit_native_tests.rs"] pub(crate) mod external_config_edit_native;
 pub use cloudsync_base::extension_rules;
 pub use cloudsync_base::links;
 pub(crate) use cloudsync_base::storage_transforms;
-#[cfg(windows)]
-pub(crate) mod local_ingress;
-#[cfg(windows)]
-pub(crate) mod local_ingress_journal;
+#[cfg(windows)] pub(crate) use cloudsync_engine::local_ingress;
+#[cfg(windows)] pub(crate) use cloudsync_engine::local_ingress_journal;
 pub(crate) use cloudsync_base::store_stream_decode;
-pub(crate) mod explorer_processor_policy_vector;
-pub(crate) mod explorer_joint_policy_owner;
+pub(crate) use cloudsync_engine::explorer_processor_policy_vector;
+pub(crate) use cloudsync_engine::explorer_joint_policy_owner;
 #[cfg(test)]
 mod explorer_joint_v3_model;
 #[cfg(test)]
 mod explorer_joint_registration_version_model;
 #[cfg(test)]
 mod explorer_processor_menu_route_model;
-#[cfg(test)]
-mod explorer_native_selection_admission_model;
 pub use cloudsync_base::logical_object;
 pub use cloudsync_formats::streaming_object;
 pub use cloudsync_base::large_file_chunk;
@@ -91,15 +89,14 @@ pub(crate) use cloudsync_base::native_replacement_journal;
 #[cfg(windows)]
 pub(crate) use cloudsync_base::owned_native_final_stage;
 #[cfg(windows)] pub use managed_local_security::own_created_objects;
-#[cfg(windows)] mod managed_scope_gate;
+#[cfg(windows)] pub(crate) use cloudsync_engine::managed_scope_gate;
 #[cfg(all(feature="owned-wps-recycle-fixture",not(all(windows,debug_assertions))))]
 compile_error!("owned WPS recycle fixture requires an explicit Windows debug test build");
 #[cfg(all(windows,debug_assertions,test,feature="owned-wps-recycle-fixture"))]
 mod wps_shell_recycle_leaf_fixture;
 #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))]
 mod wps_local_recycle_host_adapter;
-#[cfg(windows)]
-pub(crate) mod os_recycle_lookup;
+#[cfg(windows)] pub(crate) use cloudsync_engine::os_recycle_lookup;
 pub(crate) use cloudsync_base::local_apply_contract;
 #[cfg(windows)]
 pub mod managed_local_profile;
@@ -112,14 +109,13 @@ pub(crate) use cloudsync_formats::s3_data_pack_head;
 #[path="immutable_pack_store_tests.rs"] pub mod immutable_pack;
 pub use cloudsync_formats::repository_key_codec;
 pub use cloudsync_base::sync_coordinator;
-pub mod workspaces;
+#[path="workspaces_retirement.rs"] pub mod workspaces;
 pub mod desktop_ipc;
-#[cfg(windows)]
-pub mod owner_control_ipc;
+#[cfg(windows)] pub use cloudsync_engine::owner_control_ipc;
 #[cfg(any(windows, test))]
 mod key_backup;
 
-pub mod range_tree;
+pub use cloudsync_engine::range_tree;
 
 #[path="remote_store_direct.rs"] pub mod remote_store;
 pub(crate) use cloudsync_base::storage_config;
@@ -136,7 +132,7 @@ pub use cloudsync_base::snapshot_policy;
 #[cfg(windows)]
 pub mod restic_workspace;
 
-pub mod backup_changes;
+pub use cloudsync_engine::backup_changes;
 pub mod document_indexer;
 pub use cloudsync_formats::desktop_preview;
 #[path="preview_pack_repository_tests.rs"] pub mod preview_pack;
@@ -145,8 +141,7 @@ pub mod vfs_mount;
 pub(crate) use cloudsync_base::windows_pipe;
 mod indexer_pipe;
 mod indexer_shared_memory;
-#[cfg(unix)]
-mod owned_removal;
+#[cfg(unix)] pub(crate) use cloudsync_engine::owned_removal;
 pub use cloudsync_base::ordinary_file;
 pub use cloudsync_base::ordinary_reconcile;
 #[cfg(test)] mod managed_packed_sync_admission;
@@ -157,7 +152,6 @@ pub(crate) mod managed_store;
 pub(crate) mod managed_tree_plan;
 pub(crate) mod managed_tree_executor;
 #[cfg(test)] mod managed_authority_http;
-#[cfg(test)] mod history_metadata_codec;
 
 #[cfg(windows)] pub(crate) use cloudsync_store::sftp_native;
 pub(crate) use cloudsync_base::trust_binding;

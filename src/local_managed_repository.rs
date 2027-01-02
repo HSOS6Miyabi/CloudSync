@@ -6,6 +6,7 @@ use anyhow::{ensure,Context,Result};
 use std::{fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf}};
 use serde::{Serialize,Deserialize};
 use crate::{allow_roots::Binding,immutable_pack::{PackStore,PackInfo,PackClass},logical_object::ObjectRef,streaming_object::StreamingObjectStore,model::valid_path};
+pub(crate) use crate::explorer_processor_policy_vector::{ProcessorConfigWitness,ProcessorCurrentOutcome,ProcessorCompressionObserved};
  #[cfg(windows)]
  #[path="large_file_chunk_local_admission_v2.rs"] mod local_chunk_admission_v2;
  #[cfg(windows)]
@@ -2711,21 +2712,6 @@ pub(crate) fn fixture_preview_access_counts()->(usize,usize){
  (FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.get()),FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.get()))
 }
 
-// Detached current-item processor observation. Metadata only; no hydration,
-// original content read or glyph dispatch. Requires a separately authenticated
-// durable per-path activation pointer, never synthesized from global settings.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ProcessorCompressionObserved{Raw,Gzip,Zstd}
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct ProcessorCurrentOutcome{
- pub catalog_generation:u64,pub catalog_digest:String,pub logical_id:String,
- pub path:String,pub proposal_id:String,pub manifest_digest:String,
- pub source_digest:String,pub source_size:u64,pub record_policy_revision:u64,
- pub content_encrypted:bool,pub compression:ProcessorCompressionObserved,
- // The stream manifest does not prove the separate preview worker state.
- // Name/pack are not inferred from wire extensions or desired configuration.
- pub name_encryption:Option<bool>,pub packed:Option<bool>,pub preview_ready:Option<bool>
-}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProcessorActivationPointer{
@@ -2763,13 +2749,6 @@ pub(crate) fn read_control_generation(dir:&Path,n:u64)->Result<Vec<u8>>{
 }
 pub(crate) fn publish_control_generation(dir:&Path,expected:u64,sealed:&[u8],guard:impl Fn()->Result<()>)->Result<()>{
  publish(dir,expected,sealed,CATALOG_MAX+65536,guard)
-}
-#[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct ProcessorConfigWitness{
- pub current:ProcessorCurrentOutcome,pub config:crate::processor_policy::Effective,
- pub policy_revision:u64,pub policy_digest:String,pub control_generation:u64,
- pub owner_scope:String,pub owner_epoch:String,
- pub record_matches_active_revision:bool
 }
 // An actual owner must retrieve the latest authenticated durable activation
 // pointer and its policy body from a qualified fresh owner control store. This

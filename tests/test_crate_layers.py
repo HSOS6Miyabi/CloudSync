@@ -59,11 +59,11 @@ class FamilyProof(unittest.TestCase):
         seal = "impl sealed::VerifiedWorkspaceFamilySealed for "
         allowed = {
             "crates/base/src/processor_family.rs": "pub trait VerifiedWorkspaceFamilySealed {}",
-            "src/processor_family_gate.rs": seal + "VerifiedProcessorFamily{}",
+            "crates/engine/src/processor_family_gate.rs": seal + "VerifiedProcessorFamily{}",
             "crates/drives/src/google_drive/mod.rs": "fn f(v:&impl VerifiedWorkspaceFamily){}",
         }
         self.assertEqual(list(forged_proofs(allowed)), [])
-        for path in ("src/processor_family_gate.rs", "src/wps.rs", "tests/x.rs"):
+        for path in ("crates/engine/src/processor_family_gate.rs", "src/wps.rs", "tests/x.rs"):
             forged = {**allowed, path: allowed.get(path, "") + seal + "Forged{}"}
             self.assertEqual(list(forged_proofs(forged)), [path])
         tested = "#[cfg(test)]\nmod tests {\n    " + seal + "Refusing{}\n}\n"

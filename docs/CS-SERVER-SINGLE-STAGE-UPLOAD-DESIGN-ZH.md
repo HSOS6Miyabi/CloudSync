@@ -1,6 +1,6 @@
 # CS Server 单数据阶段无全文中间复制：P0待验证方案
 
-状态：实际Windows私有同ACL目录单inode primitive已落 `src/server_single_stage.rs`，SQLite FULL durable intent/receipt与native无覆盖move；并已源码接入Windows native fresh absent-create的typed Index pending/receipt。一般replacement及WebDAV仍未闭合，最新集成实际编译/测试待独立验收，**不宣称P0闭合**。
+状态：实际Windows私有同ACL目录单inode primitive已落 `crates/engine/src/server_single_stage.rs`，SQLite FULL durable intent/receipt与native无覆盖move；并已源码接入Windows native fresh absent-create的typed Index pending/receipt。一般replacement及WebDAV仍未闭合，最新集成实际编译/测试待独立验收，**不宣称P0闭合**。
 上传阶段不得再创建全文副本。保留旧版本、准确识别提交结果，不能因优化而丢弃恢复语义。
 
 ## 当前阻断

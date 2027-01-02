@@ -168,7 +168,7 @@ pub(crate) fn transient(error: &anyhow::Error) -> bool {
     })
 }
 
-pub(crate) fn observe(error: &anyhow::Error, axis: Axis) {
+#[doc(hidden)] pub fn observe(error: &anyhow::Error, axis: Axis) {
     if transient(error) {
         pressure(axis, 1);
     }

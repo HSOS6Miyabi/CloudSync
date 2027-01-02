@@ -5,7 +5,7 @@
 P0 可用性缺口，**不是恢复验收 PASS**。实际 Windows 隔离 witness 1/1 通过，证明当前 OUT-15A 的重复派发保护有效，但在正向回执提交与 fence 结算之间存在重启后的持久 false-HOLD。仅使用真实 SQLite 临时数据库和内存 MockTransport；未访问实际提供商、用户数据或远端账户。此文档不是生产修复。
 
 - 精确源码：`cb3efb5159588e0d3f71ae819c580f4bcdbd0b49`，包含 OUT-15A `847230722317890826f8eb985d42276b5fba9550`。
-- `src/remote_recycle_flow.rs::dispatch_recycle_mutation_with_permit` 对成功提供商回执先 `journal.record_group_member(...)`，后另行 `settle_unknown_commit_fence(...)`。前者在 `src/remote_history_group_journal.rs` 更新成员状态及规范化回执/BLAKE3；后者是另一次 SQLite UPDATE/CAS，不共用事务。
+- `crates/engine/src/remote_recycle_flow.rs::dispatch_recycle_mutation_with_permit` 对成功提供商回执先 `journal.record_group_member(...)`，后另行 `settle_unknown_commit_fence(...)`。前者在 `crates/engine/src/remote_history_group_journal.rs` 更新成员状态及规范化回执/BLAKE3；后者是另一次 SQLite UPDATE/CAS，不共用事务。
 - 既有 `remote_recycle_unknown_commit_persists_in_state_db_and_holds_across_restart` 只覆盖提供商请求发出后 502／未知结果，未覆盖**已获正向结果并已持久化成员回执**的窗口。此 witness 在实际成员回执落盘后用连接级 SQLite TEMP 触发器使 fence state=2 的 UPDATE 失败，关闭连接并重新打开实际 `state.db`。
 - 观察到成员 `purge_state=2`、正确的回执 BLAKE3、正确 scope-owner-op-ordinal/action/object/version、MockTransport 已实际移除 mock trash 对象；fence 却仍为 `ArmedUnknown` 且没有 transport error note。重启尝试恢复派发计数为 0；现有显式 `ReconciledHeld` 仍然阻塞。现有公开恢复入口没有根据这一已验证正向回执本地结算的能力。
 
@@ -28,7 +28,7 @@ P0 可用性缺口，**不是恢复验收 PASS**。实际 Windows 隔离 witness
 
 ## 实际 fixture-only 最小新增内容
 
-在上述精确 `cb3efb51` 的 `src/remote_recycle_flow.rs` 模块 `remote_recycle_combination_tests` 内，插在现有 `remote_recycle_unknown_commit_persists_in_state_db_and_holds_across_restart` 测试之后、`remote_recycle_policy_switch_retains_prior_origin_and_cs_own_group_vs_native_packing` 之前。以下为实际执行过的完整新增函数（不替换原测试；旧 witness 的断言故意证明历史缺口，修复后的正向恢复测试另写，不应把此结果误报成修复通过）。
+在上述精确 `cb3efb51` 的 `crates/engine/src/remote_recycle_flow.rs` 模块 `remote_recycle_combination_tests` 内，插在现有 `remote_recycle_unknown_commit_persists_in_state_db_and_holds_across_restart` 测试之后、`remote_recycle_policy_switch_retains_prior_origin_and_cs_own_group_vs_native_packing` 之前。以下为实际执行过的完整新增函数（不替换原测试；旧 witness 的断言故意证明历史缺口，修复后的正向恢复测试另写，不应把此结果误报成修复通过）。
 
 ```rust
  #[test]

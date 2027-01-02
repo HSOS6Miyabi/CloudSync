@@ -56,6 +56,7 @@ use crate::large_file_streaming_chunk::{
     PhysicalMemberRecord, PhysicalMemberRole, WireSplitOutcome,
 };
 
+pub use crate::direct_s3_route_config::{DirectBackendMatrixRow, DirectPackSplitSupport, PackCapacityHold, S3ConditionalProbeEvidence};
 #[path="direct_s3_member_upload.rs"]
 mod member_upload;
 #[path="direct_s3_prune.rs"]
@@ -1104,54 +1105,9 @@ pub fn execute_authorized_data_pack_range<O: DataPackScopeOwner + Send + Sync + 
     Ok((bytes, receipt))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct S3ConditionalProbeEvidence {
-    pub probe_key: String,
-    pub create_status: u16,
-    pub occupied_create_rejected_status: u16,
-    pub update_if_match_status: u16,
-    pub stale_if_match_rejected_status: u16,
-    pub range_206_status: u16,
-    pub range_content_range: String,
-    pub wrong_etag_range_rejected_412: bool,
-    pub strong_etag_gen1: String,
-    pub strong_etag_gen2: String,
-    pub probe_cleaned_up: bool,
-}
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum DirectPackSplitSupport {
-    SupportedRemoteConditional {
-        evidence: S3ConditionalProbeEvidence,
-    },
-    SupportedLocalAtomicBaseline {
-        note: String,
-    },
-    ExplicitlyUnsupported {
-        reason: String,
-    },
-    UntestedExplicitlyDisabled {
-        reason: String,
-    },
-}
 
-impl DirectPackSplitSupport {
-    pub fn remote_pack_split_enabled(&self) -> bool {
-        matches!(self, Self::SupportedRemoteConditional { .. })
-    }
-}
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectBackendMatrixRow {
-    pub backend_label: String,
-    pub backend_scheme: String,
-    pub remote_pack_enabled: bool,
-    pub remote_split_enabled: bool,
-    pub ordinary_sync_preserved: bool,
-    pub implicit_raw_fallback: bool,
-    pub support: DirectPackSplitSupport,
-}
 
 pub fn qualify_direct_pack_split_store(
     store: &Store,
@@ -1464,30 +1420,9 @@ pub struct RemoteDataPackHeadWire {
     pub reference_schema:Option<u32>,
 }
 
-#[derive(Debug)]
-pub struct PackCapacityHold {
-    object: &'static str,
-    bytes: u64,
-    limit: u64,
-}
 
-impl std::fmt::Display for PackCapacityHold {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Direct S3 {} capacity HOLD: {} bytes exceeds {} byte limit",
-            self.object, self.bytes, self.limit)
-    }
-}
 
-impl std::error::Error for PackCapacityHold {}
 
-impl PackCapacityHold {
-    pub(crate) fn check(object: &'static str, bytes: u64, limit: u64) -> Result<()> {
-        if bytes > limit {
-            return Err(Self { object, bytes, limit }.into());
-        }
-        Ok(())
-    }
-}
 
 // Strong ETags allow printable ASCII including backslashes. Both the quotes
 // and every backslash cost two bytes in JSON, in either serialization mode.

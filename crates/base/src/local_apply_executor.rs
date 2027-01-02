@@ -35,7 +35,7 @@ pub(crate) mod bootstrap_diag {
     pub(crate) fn stage(v:Stage){
         CURRENT.with(|s|if s.get().is_some(){s.set(Some(v));eprintln!("LOCALAPPLY_BOOTSTRAP stage={v:?}");});
     }
-    pub(crate) fn owner(matches:bool){
+    pub fn owner(matches:bool){
         CURRENT.with(|s|if let Some(v)=s.get(){eprintln!("LOCALAPPLY_BOOTSTRAP stage={v:?} owner_matches_user={}",u8::from(matches));});
     }
 }

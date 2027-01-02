@@ -87,7 +87,7 @@ The Windows notification [selection input](https://learn.microsoft.com/en-us/win
 | `src/desktop_ipc.rs` | Protocol, binary codecs, request dispatch, named-pipe server, Rust unit/parity tests |
 | `src/main.rs` | New `ipc-server --pipe <\\.\pipe\...> [--once]` subcommand |
 | `src/lib.rs` | Exposes `desktop_ipc` |
-| `src/workspaces.rs` | Read-only `Registration::root_id()` / `state_id()` accessors for the binary selection payload |
+| `crates/engine/src/workspaces.rs` | Read-only `Registration::root_id()` / `state_id()` accessors for the binary selection payload |
 | `windows/desktop_ipc.h` | C++ client: random pipe name, lazy server start, persistent connection, binary encode/decode, error reporting, Job-object lifecycle |
 | `windows/main.cpp` | Desktop request routing, watcher events and shutdown hooks |
 | `windows/ipc_smoke.cpp` | End-to-end C++ smoke: binary decoding, CLI parity, crash recovery, shutdown, latency benchmark |
