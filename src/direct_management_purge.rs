@@ -12,7 +12,7 @@ impl Direct{
    _=>return PolicyResult::HeldBeforeAttempt,
   };
   if origin!=RecycledGroupOrigin::Managed{return PolicyResult::HeldBeforeAttempt}
-  if preview{return self.with_recycle_read_inventory(command,|envelope|
+  if preview{return self.with_recycle_read_inventory(command,|envelope,_,_|
    Ok(PolicyResult::RecycleObserved{snapshot:serde_json::to_value(envelope.preview_purge(command)?)?}))
    .unwrap_or(PolicyResult::HeldBeforeAttempt)}
   let Ok(writer)=self.store.lock(".cloudsync-direct/write.lock")else{return PolicyResult::HeldBeforeAttempt};

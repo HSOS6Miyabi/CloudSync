@@ -14,13 +14,7 @@
   /// and cannot supply remote authority.
   pub(super) fn prepare_direct_local_restore(&self,direct:&Direct,writer:&crate::remote_store::StorageLock,
    record:&cloudsync_base::remote_recycle::RecycledGroupRecord,target:&cloudsync_base::remote_history::HistoryGroupRestorePlan)->Result<LocalRestorePlan>{
-   writer.verify()?;direct.w.require_exclusive_owner()?;direct.w.verify()?;
-   ensure!(direct.mode==DirectMode::OneWay&&direct.s3_processor_route.is_none()&&direct.store.direct_owner_marker_matches(OWNER,&direct.owner)?,"local restore actual Direct owner differs");
-   let relative=target.target_relatives.last().context("restore current logical destination absent")?;
-   ensure!(!direct.read_rules()?.excludes(relative)&&!direct.protected_missing(relative)?&&direct.management_baseline(relative)?.is_none()&&direct.load_oneway_transform(relative)?.is_none()&&direct.transforms.as_ref().map(|t|t.codec_tag_for_path(relative)).transpose()?.is_none_or(|v|v=="plain"),"local restore destination already indexed or transformed");
-   let prior=self.journal.restore_prior_member(record)?;
-   ensure!(record.plan.restore_plan(target.choice.clone())?==*target,"local restore target plan differs");
-   prepare_local_restore_plan(&direct.w,&prior,&record.group_op,relative)
+   writer.verify()?;direct.prepare_direct_local_restore_readonly(&self.journal.read_view(),record,target)
   }
   /// After true remote group settlement (or crash), use the one common local
   /// final stage and existing index writer. No normal upload replay.
@@ -82,10 +76,20 @@
   }
  }
 impl Direct{
+ fn prepare_direct_local_restore_readonly(&self,view:&crate::remote_history_journal::HistoryReadView<'_>,
+   record:&cloudsync_base::remote_recycle::RecycledGroupRecord,target:&cloudsync_base::remote_history::HistoryGroupRestorePlan)->Result<LocalRestorePlan>{
+   self.w.require_exclusive_owner()?;self.w.verify()?;
+   ensure!(self.mode==DirectMode::OneWay&&self.s3_processor_route.is_none()&&self.store.direct_owner_marker_matches(OWNER,&self.owner)?,"local restore actual Direct owner differs");
+   let relative=target.target_relatives.last().context("restore current logical destination absent")?;
+   ensure!(!self.read_rules()?.excludes(relative)&&!self.protected_missing(relative)?&&self.management_baseline(relative)?.is_none()&&self.load_oneway_transform(relative)?.is_none()&&self.transforms.as_ref().map(|t|t.codec_tag_for_path(relative)).transpose()?.is_none_or(|v|v=="plain"),"local restore destination already indexed or transformed");
+   let prior=view.restore_prior_member(record)?;
+   ensure!(record.plan.restore_plan(target.choice.clone())?==*target,"local restore target plan differs");
+   prepare_local_restore_plan(&self.w,&prior,&record.group_op,relative)
+  }
  // Common existing scoped inventory for readonly List/Group/Purge preview.
  // No mutation-capable callback or borrowed snapshot survives this request.
  pub(super) fn with_recycle_read_inventory<T>(&self,command:&crate::owner_control_ipc::PolicyEditCommand,
-  callback:impl FnOnce(&crate::owner_control_ipc::RecycleOwnerInventory<'_>)->Result<T>)->Result<T>{
+  callback:impl FnOnce(&crate::owner_control_ipc::RecycleOwnerInventory<'_>,&LocalOwnedRecycleAdapter,&crate::remote_history_journal::HistoryReadView<'_>)->Result<T>)->Result<T>{
   use crate::owner_control_ipc::{RecycleOwnerInventory,RecyclePolicyInput};
   use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycleViewOrigin};
   self.with_management_read_snapshot(command,|ctx,view|{
@@ -98,7 +102,7 @@ impl Direct{
     recycle_retention:ctx.policy.recycle_retention(),recycle_delete_delay_seconds:ctx.policy.recycle_delete_delay_seconds()};
    let envelope=RecycleOwnerInventory::from_actual_owner(ctx.active.scope(),ctx.active.owner(),ctx.revisions,RecycledGroupOrigin::Managed,current,
     self.store.recycle_advertisement(),None,Some(owned_cap),RecycleViewOrigin::ManagedScopedInventory,&inventory)?;
-   callback(&envelope)
+   callback(&envelope,&adapter,view)
   })
  }
  pub(crate) fn service_direct_restore_owner(&self,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
@@ -106,13 +110,16 @@ impl Direct{
   use crate::remote_history_journal::recycle_flow::{observe_recycle_inventory,restore_group_from_observed_with_local_projection};
   use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycleViewOrigin};
   if command.validate_wire().is_err(){return PolicyResult::HeldBeforeAttempt}
-  if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::List{origin:RecycledGroupOrigin::Managed,..}|RecycleEditWire::PreviewGroup{origin:RecycledGroupOrigin::Managed,..}}){
-   return self.with_recycle_read_inventory(command,|envelope|
-    envelope.observe_command(command,|_,_|anyhow::bail!("readonly restore target preflight not qualified")))
+  if matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::List{origin:RecycledGroupOrigin::Managed,..}|RecycleEditWire::PreviewGroup{origin:RecycledGroupOrigin::Managed,..}|RecycleEditWire::PreviewRestore{origin:RecycledGroupOrigin::Managed,..}}){
+   return self.with_recycle_read_inventory(command,|envelope,adapter,view|
+    envelope.observe_command(command,|record,plan|{
+     let local=self.prepare_direct_local_restore_readonly(view,record,plan)?;
+     let remote=adapter.restore_preparation_readonly(view,record,plan)?.preview;
+     crate::remote_history_journal::recycle_flow::local_and_remote_restore_preflight(remote,Some(&local))
+    }))
     .unwrap_or(PolicyResult::HeldBeforeAttempt)
   }
-  // Until the exact local/remote restore target preflight can borrow this
-  // same readonly snapshot, PreviewRestore remains HOLD before any writer.
+  // All other unsupported observations HOLD before any writer.
   if !matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Restore{..}}){
    return PolicyResult::HeldBeforeAttempt
   }

@@ -392,13 +392,16 @@ use cloudsync_base::remote_history::{HistoryGroupAction,HistoryGroupLocation,His
  GroupDeleteKind,QualifiedHistoryGroup,QualifiedHistoryReactivation};
 impl LocalOwnedTrashTransport{
  fn parent_for(&self,journal:&HistoryJournal,history:Option<&LocalHistoryTransport>,relative:&str)->Result<String>{
+  self.parent_for_readonly(&journal.read_view(),history,relative)
+ }
+ fn parent_for_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,history:Option<&LocalHistoryTransport>,relative:&str)->Result<String>{
   let expected=if let Some(tail)=relative.strip_prefix(".cloudsync-trash/"){
    let(parent,_)=tail.rsplit_once('/').context("trash member missing parent")?;
-   self.verify_directory(journal,parent)?
+   self.verify_directory_readonly(journal,parent)?
   }else if relative.starts_with(".cloudsync-history/"){
    let history=history.context("history parent has no actual owner")?;
    let _=history.archive_path(relative)?;
-   history.verify_archive_parent(journal,relative)?
+   history.verify_archive_parent_readonly(journal,relative)?
   }else{
    let _=archive_path(relative,0)?;
    let(_,parents)=direct_local_path_lease(&self.root,relative)?.context("ordinary group parent missing")?;
@@ -594,6 +597,9 @@ impl LocalOwnedRecycleAdapter{
   Ok(inventory)
  }
  fn plan_archive_parents(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<Option<crate::remote_recycle_transport::RestoreArchiveParents>>{
+  self.plan_archive_parents_readonly(&journal.read_view(),record,plan)
+ }
+ fn plan_archive_parents_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<Option<crate::remote_recycle_transport::RestoreArchiveParents>>{
   if plan.target_relatives.len()==1{return Ok(None)}
   let history=self.history.as_ref().context("restore archive actual root absent")?;
   let _lease=history.lease()?;
@@ -607,12 +613,12 @@ impl LocalOwnedRecycleAdapter{
   for segment in parent.split('/'){
    if !prefix.is_empty(){prefix.push('/')}prefix.push_str(segment);
    if !missing.is_empty(){missing.push(prefix.clone());continue}
-   if let Some(id)=history.observe_fresh_directory(journal,&prefix)?{
+   if let Some(id)=history.observe_fresh_directory_readonly(journal,&prefix)?{
     first_parent=Some(id);missing.push(prefix.clone());
    }else{
     // Existing object is not automatically an owned directory. Require
     // actual exact native ID and previous durable directory creation proof.
-    history.verify_directory(journal,&prefix)?;
+    history.verify_directory_readonly(journal,&prefix)?;
    }
   }
   let Some(first_parent_id)=first_parent else{return Ok(None)};
@@ -622,16 +628,23 @@ impl LocalOwnedRecycleAdapter{
   Ok(Some(parents))
  }
  fn recheck_planned_archive_absence(&self,journal:&HistoryJournal,planned:&crate::remote_recycle_transport::RestoreArchiveParents)->Result<()>{
+  self.recheck_planned_archive_absence_readonly(&journal.read_view(),planned)
+ }
+ fn recheck_planned_archive_absence_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,planned:&crate::remote_recycle_transport::RestoreArchiveParents)->Result<()>{
   let history=self.history.as_ref().context("planned restore history absent")?;
   let first=planned.missing.first().context("planned first archive directory absent")?;
-  ensure!(history.observe_fresh_directory(journal,first)?.as_ref()==Some(&planned.first_parent_id),"planned actual archive first absence/parent changed");Ok(())
+  ensure!(history.observe_fresh_directory_readonly(journal,first)?.as_ref()==Some(&planned.first_parent_id),"planned actual archive first absence/parent changed");Ok(())
  }
  fn observe_target_pairs(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,targets:&[String],encoded_current:Option<&str>,
+  planned:Option<&crate::remote_recycle_transport::RestoreArchiveParents>)->Result<Vec<(HistoryObjectReceipt,String,String,Option<String>)>>{
+  self.observe_target_pairs_readonly(&journal.read_view(),record,targets,encoded_current,planned)
+ }
+ fn observe_target_pairs_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,record:&RecycledGroupRecord,targets:&[String],encoded_current:Option<&str>,
   planned:Option<&crate::remote_recycle_transport::RestoreArchiveParents>)->Result<Vec<(HistoryObjectReceipt,String,String,Option<String>)>>{
   ensure!(record.plan.members.len()==record.receipts.len()&&targets.len()==record.receipts.len(),"restore member/target count differs");
   let _trash=self.trash.lease()?;let _history=self.history.as_ref().map(|h|h.lease()).transpose()?;
   let mut observed=Vec::new();
-  if let Some(planned)=planned{self.recheck_planned_archive_absence(journal,planned)?;}
+  if let Some(planned)=planned{self.recheck_planned_archive_absence_readonly(journal,planned)?;}
   for((member,old),target)in record.plan.members.iter().zip(&record.receipts).zip(targets){
    let HistoryGroupLocation::Recycled{locator,object_id,object_version}=&old.location else{bail!("restore locator absent")};
    let kind=match member{HistoryGroupMember::Current(_)=>cloudsync_base::remote_recycle::RecycleMemberKind::Current,
@@ -639,7 +652,7 @@ impl LocalOwnedRecycleAdapter{
    ensure!(*locator==cloudsync_base::remote_recycle::recycle_group_member_path(&record.group_op,kind,member.relative())?,
     "restore source is not the exact owned group locator");
 
-   let sp=self.trash.parent_for(journal,self.history.as_ref(),locator)?;
+   let sp=self.trash.parent_for_readonly(journal,self.history.as_ref(),locator)?;
    let physical_target=if matches!(member,HistoryGroupMember::Current(_)){encoded_current.unwrap_or(target.as_str())}else{target.as_str()};
    let(source,sp_handles)=direct_local_path_lease(&self.trash.root,locator)?.context("restore source parent absent")?;
    ensure!(crate::model::ordinary_directory_full_identity_handle(sp_handles.last().context("restore source parent")?)?==sp,"restore source parent changed");
@@ -650,7 +663,7 @@ impl LocalOwnedRecycleAdapter{
     ensure!(planned.missing.last().is_some_and(|p|dir==p),"planned archive target parent differs");
     (None,None)
    }else{
-    let tp=self.trash.parent_for(journal,self.history.as_ref(),physical_target)?;
+    let tp=self.trash.parent_for_readonly(journal,self.history.as_ref(),physical_target)?;
     let(destination,tp_handles)=direct_local_path_lease(&self.trash.root,physical_target)?.context("restore target parent absent")?;
     ensure!(crate::model::ordinary_directory_full_identity_handle(tp_handles.last().context("restore target parent")?)?==tp&&absent(&destination)?,"restore target occupied or parent changed");
     (Some((destination,tp_handles)),Some(tp))
@@ -661,7 +674,7 @@ impl LocalOwnedRecycleAdapter{
    if let Some((destination,_pins))=&target_lease{ensure!(absent(destination)?,"restore target occupied during observation");}
    observed.push((fresh,physical_target.into(),sp,tp));
   }
-  if let Some(planned)=planned{self.recheck_planned_archive_absence(journal,planned)?;}
+  if let Some(planned)=planned{self.recheck_planned_archive_absence_readonly(journal,planned)?;}
   let _=self.trash.lease()?;if let Some(h)=&self.history{let _=h.lease()?;}
   Ok(observed)
  }
@@ -697,29 +710,7 @@ impl RecycleTransport for LocalOwnedRecycleAdapter{
   Ok((actual.preview,actual.layout))
  }
  fn restore_preparation(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<crate::remote_recycle_transport::RestorePreparation>{
-  ensure!(self.current.is_none()&&self.destination.is_none(),"single bound current or recent destination restore not qualified");
-  ensure!(record.origin==RecycledGroupOrigin::Managed&&record.plan.restore_plan(plan.choice.clone())?==*plan,"restore plan differs");
-  ensure!(record.plan.scope==self.scope()&&record.plan.owner==self.owner(),"restore group owner changed");
-  let prior=journal.restore_prior_member(record)?;
-  use crate::remote_history_logical_identity::StoredMember;
-  let StoredMember::Ordinary{stored_relative,..}=&prior.member.stored else{bail!("packed restore requires catalog")};
-  let current=plan.target_relatives.last().context("restore current target absent")?;
-  let encoded=if stored_relative==&prior.member.logical_relative{None}else{
-   ensure!(crate::extension_rules::ordinary_files_namespace_path(&prior.member.logical_relative)?==*stored_relative,"stored prior layout unknown");
-   Some(crate::extension_rules::ordinary_files_namespace_path(current)?)
-  };
-  let parents=self.plan_archive_parents(journal,record,plan)?;
-  let observed=self.observe_target_pairs(journal,record,&plan.target_relatives,encoded.as_deref(),parents.as_ref())?;
-  let current_parent=observed.last().and_then(|(_,_,_,p)|p.clone()).context("actual live restore parent absent")?;
-  let layout=if let Some(stored)=encoded{
-   let(_,path,_,parent_id)=observed.last().context("encoded restore physical current proof absent")?;
-   ensure!(path==&stored,"encoded restore target proof differs");
-   Some(crate::remote_recycle_transport::RestoreStoredLayout{scope:self.scope(),owner:self.owner(),root_id:self.root_id().into(),group_op:record.group_op.clone(),logical:current.clone(),stored,parent_id:parent_id.clone().context("encoded restore parent native ID absent")?,content_b3:prior.member.logical_b3})
-  }else{None};
-  // Deterministic metadata proof, includes logical and actual physical target
-  // and exact native parent. Preview and apply observe it once each.
-  let preview=observation_digest(("owned-restore-targets-v3",self.scope(),self.owner(),&self.trash.proof,&record.group_op,plan,observed,&layout,&parents))?;
-  Ok(crate::remote_recycle_transport::RestorePreparation{preview,layout,parents,current_parent:Some(current_parent)})
+  self.restore_preparation_readonly(&journal.read_view(),record,plan)
  }
  fn observe_restore_archive_parent(&self,journal:&HistoryJournal,relative:&str)->Result<Option<String>>{
   self.history.as_ref().context("actual restore archive owner absent")?.observe_fresh_directory(journal,relative)
@@ -1122,10 +1113,13 @@ impl LocalHistoryTransport{
  }
  /// Positive absence under a held, exactly bound parent before journaling.
  pub(crate) fn observe_fresh_directory(&self,journal:&HistoryJournal,relative:&str)->Result<Option<String>>{
+  self.observe_fresh_directory_readonly(&journal.read_view(),relative)
+ }
+ pub(crate) fn observe_fresh_directory_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,relative:&str)->Result<Option<String>>{
   ensure!(crate::model::valid_path(relative)&&!crate::model::has_reserved_dot_segment(relative),"invalid history directory");
   let _owner=self.lease()?;let full=format!("{HISTORY_ROOT}/{relative}");
   let(path,parents)=direct_local_path_lease(&self.root,&full)?.context("history directory parent missing")?;
-  let parent=self.verify_directory(journal,relative.rsplit_once('/').map_or("",|(p,_)|p))?;
+  let parent=self.verify_directory_readonly(journal,relative.rsplit_once('/').map_or("",|(p,_)|p))?;
   ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("held history parent")?)?==parent,"history directory parent identity changed");
   Ok(absent(&path)?.then_some(parent))
  }
@@ -2002,4 +1996,32 @@ fn alternate_restore_archive_parent_preview_then_owned_nested_create()->Result<(
  let created=transport.verify_directory(&journal,"New/Sub")?;
  assert_eq!(created,crate::model::ordinary_directory_full_identity(&root.join(HISTORY_ROOT).join("New/Sub"))?);
  Ok(())
+}
+
+impl LocalOwnedRecycleAdapter{
+ pub(crate) fn restore_preparation_readonly(&self,journal:&crate::remote_history_journal::HistoryReadView<'_>,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<crate::remote_recycle_transport::RestorePreparation>{
+  ensure!(self.current.is_none()&&self.destination.is_none(),"single bound current or recent destination restore not qualified");
+  ensure!(record.origin==RecycledGroupOrigin::Managed&&record.plan.restore_plan(plan.choice.clone())?==*plan,"restore plan differs");
+  ensure!(record.plan.scope==self.scope()&&record.plan.owner==self.owner(),"restore group owner changed");
+  let prior=journal.restore_prior_member(record)?;
+  use crate::remote_history_logical_identity::StoredMember;
+  let StoredMember::Ordinary{stored_relative,..}=&prior.member.stored else{bail!("packed restore requires catalog")};
+  let current=plan.target_relatives.last().context("restore current target absent")?;
+  let encoded=if stored_relative==&prior.member.logical_relative{None}else{
+   ensure!(crate::extension_rules::ordinary_files_namespace_path(&prior.member.logical_relative)?==*stored_relative,"stored prior layout unknown");
+   Some(crate::extension_rules::ordinary_files_namespace_path(current)?)
+  };
+  let parents=self.plan_archive_parents_readonly(journal,record,plan)?;
+  let observed=self.observe_target_pairs_readonly(journal,record,&plan.target_relatives,encoded.as_deref(),parents.as_ref())?;
+  let current_parent=observed.last().and_then(|(_,_,_,p)|p.clone()).context("actual live restore parent absent")?;
+  let layout=if let Some(stored)=encoded{
+   let(_,path,_,parent_id)=observed.last().context("encoded restore physical current proof absent")?;
+   ensure!(path==&stored,"encoded restore target proof differs");
+   Some(crate::remote_recycle_transport::RestoreStoredLayout{scope:self.scope(),owner:self.owner(),root_id:self.root_id().into(),group_op:record.group_op.clone(),logical:current.clone(),stored,parent_id:parent_id.clone().context("encoded restore parent native ID absent")?,content_b3:prior.member.logical_b3})
+  }else{None};
+  // Deterministic metadata proof, includes logical and actual physical target
+  // and exact native parent. Preview and apply observe it once each.
+  let preview=observation_digest(("owned-restore-targets-v3",self.scope(),self.owner(),&self.trash.proof,&record.group_op,plan,observed,&layout,&parents))?;
+  Ok(crate::remote_recycle_transport::RestorePreparation{preview,layout,parents,current_parent:Some(current_parent)})
+ }
 }

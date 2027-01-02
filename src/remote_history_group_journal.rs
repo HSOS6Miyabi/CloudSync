@@ -219,8 +219,7 @@ impl HistoryJournal{
  fn group_restore_plan(&self,op:&str,plan:&HistoryDeleteGroup)->Result<HistoryGroupRestorePlan>{Ok(self.group_restore_binding(op,plan)?.0)}
  /// Read-only exact recycled predecessor for an actual platform adapter.
  pub(crate) fn restore_prior_member(&self,record:&cloudsync_base::remote_recycle::RecycledGroupRecord)->Result<crate::remote_history_logical_identity::LogicalIdentity>{
-  ensure!(record.plan.scope==self.scope&&record.plan.owner==self.owner&&record.origin==cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed&&self.group_owned_trash(&record.group_op)?.is_some(),"restore actual owned group differs");
-  logical_group_version(&self.conn,self.scope,self.owner,&record.plan,crate::remote_history_logical_identity::IdentityState::Recycled)
+  self.read_view().restore_prior_member(record)
  }
  pub(crate) fn arm_group_member(&mut self,authority:&GroupHistoryAuthority,cap:&QualifiedHistoryGroup,op:&str,plan:&HistoryDeleteGroup,ordinal:usize)->Result<ArmedHistoryGroupMember>{
   cap.require(self.scope,plan.kind)?;let phase=self.group(authority,op,plan)?;let action=phase.active_action(plan.kind)?;
@@ -803,5 +802,12 @@ impl HistoryReadView<'_>{
    records
   };
   Ok((seq,records))
+ }
+}
+
+impl HistoryReadView<'_>{
+ pub(crate) fn restore_prior_member(&self,record:&cloudsync_base::remote_recycle::RecycledGroupRecord)->Result<crate::remote_history_logical_identity::LogicalIdentity>{
+  ensure!(record.plan.scope==self.scope&&record.plan.owner==self.owner&&record.origin==cloudsync_base::remote_recycle::RecycledGroupOrigin::Managed&&self.group_owned_trash(&record.group_op)?.is_some(),"restore actual owned group differs");
+  logical_group_version(&self.conn,self.scope,self.owner,&record.plan,crate::remote_history_logical_identity::IdentityState::Recycled)
  }
 }
