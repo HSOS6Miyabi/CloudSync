@@ -12,6 +12,16 @@ use crate::{model,model::Workspace,index::Index,remote_store::Config,processor_f
 
 const MODULE:&str="direct_initial_layout";
 const VERSION:i64=1;
+/// Same authenticated owner correlation used by live Direct management. Call
+/// only after the exact remote owner marker was authenticated under the writer.
+/// This digest is not a substitute for that remote authentication or a permit.
+pub(crate) fn authenticated_owner_scope(epoch:&str,destination:&str,owner:&[u8])->Result<String>{
+    let mut digest=blake3::Hasher::new();digest.update(b"CS/direct-authenticated-config-owner/v1");
+    for v in [epoch.as_bytes(),destination.as_bytes(),owner]{
+        digest.update(&u64::try_from(v.len())?.to_le_bytes());digest.update(v);
+    }
+    Ok(digest.finalize().to_hex().to_string())
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeIndexProof{

@@ -2154,7 +2154,7 @@ fn run()->Result<()>{
                                 Direct::preflight_family_route(profile,&root,&state,&config,initialize,false)?
                             }
                         };
-                        Direct::open_registered(route,&config,initialize,check_remote_mtime,delete_remote,preflight,mode())
+                        Direct::open_registered_ordinary(route,&config,initialize,check_remote_mtime,delete_remote,preflight,mode())
                     },
                     |kind,_,_|!a.enroll_processor_family&&matches!(kind,
                         cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
