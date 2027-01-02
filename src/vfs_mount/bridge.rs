@@ -247,7 +247,7 @@ impl BridgeCore {
             wps365_sdk::transform::SelfDescribingKind::Plain
         };
         if matches!(header_kind, wps365_sdk::transform::SelfDescribingKind::RcloneCrypt)
-            && self.transforms.as_ref().is_none_or(|tx| tx.crypt_key_fingerprint().is_none())
+            && self.transforms.as_ref().is_none_or(|tx| !tx.policy().has_crypt_key())
         {
             crate::storage_transforms::report_decrypt_error(
                 None,
@@ -262,7 +262,7 @@ impl BridgeCore {
         let self_describing = !matches!(header_kind, wps365_sdk::transform::SelfDescribingKind::Plain);
         let need_check = self_describing
             || match self.transforms.as_ref() {
-                Some(tx) => tx.active_for_path(rel).map_err(ApiError::internal)? || tx.crypt_key_fingerprint().is_some(),
+                Some(tx) => tx.active_for_path(rel).map_err(ApiError::internal)? || tx.policy().has_crypt_key(),
                 None => false,
             };
         if !need_check {
