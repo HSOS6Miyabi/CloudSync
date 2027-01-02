@@ -803,6 +803,30 @@ fn actual_p6_checksum_only_reprojection_keeps_committed_pack_and_rejects_pending
     assert_eq!(oracle.lock().unwrap().pack_puts,before);Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn receipted_catalog_actual_missing_or_replaced_root_is_never_recreated()->Result<()>{
+    use crate::managed_local_security as security;
+    let t=tempfile::tempdir()?;let state=t.path().canonicalize()?.join("state");fs::create_dir(&state)?;
+    let(adapter,oracle)=fixture(&state)?;
+    let parent=security::wps_replace_directory_lease(&adapter.state_root)?;
+    let root_id=crate::model::ordinary_directory_full_identity_handle(&parent)?;let root_acl=security::wps_replace_directory_acl(&parent)?;
+    let reopen=||P6SessionCatalogAdapter::open_receipted_route(adapter.store.clone(),adapter.config.clone(),&state,adapter.master_key.clone(),true,&root_id,&root_acl);
+    let catalog=adapter.catalog_path();let before=oracle.lock().unwrap().mutation_request_counts();
+    assert!(!catalog.exists());assert!(reopen().is_err());assert!(!catalog.exists());
+    // Actual canonical metadata create-new, not a missing-catalog default.
+    let exact=P6SessionCatalogAdapter::initial_catalog_bytes(&adapter.config)?;
+    let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&catalog)?;file.write_all(&exact)?;file.sync_all()?;drop(file);
+    let attached=reopen()?;assert!(attached.list_committed()?.is_empty());
+    let retained=adapter.state_root.join("retained-catalog.json");fs::rename(&catalog,&retained)?;
+    assert!(attached.list_committed().is_err());assert!(attached.reserve_catalog_update(0).is_err());assert!(reopen().is_err());assert!(!catalog.exists());assert_eq!(fs::read(&retained)?,exact);
+    fs::rename(&retained,&catalog)?;drop(parent);drop(attached);
+    // Even a new same-name directory carrying byte-identical valid metadata is
+    // not the former receipted native catalog root.
+    let retained_root=state.join("retained-native-directory");fs::rename(&adapter.state_root,&retained_root)?;fs::create_dir(&adapter.state_root)?;fs::write(&catalog,&exact)?;
+    assert!(reopen().is_err());assert_eq!(fs::read(retained_root.join("committed-catalog.json"))?,exact);assert_eq!(oracle.lock().unwrap().mutation_request_counts(),before);Ok(())
+}
+
 /// What a restarted process opens. It gets the keys that were derived before from the
 /// same master key and parameters, because deriving them takes most of a small pass.
 fn reopen(adapter: &P6SessionCatalogAdapter) -> Result<P6SessionCatalogAdapter> {

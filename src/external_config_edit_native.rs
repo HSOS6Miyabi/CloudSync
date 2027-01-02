@@ -195,6 +195,111 @@ pub(crate) fn publish_owned(path:&Path,w:&model::Workspace,verified:&VerifiedPro
     Ok(())
 }
 
+/// Bounded metadata only; never an ordinary upload source. A successful
+/// CREATE_NEW has one native inode and independently verified bytes/ACL.
+fn create_initial_metadata(path:&Path,bytes:&[u8])->Result<FileSeal>{
+    ensure!(!bytes.is_empty()&&bytes.len()as u64<=CONFIG_CAP,"initial metadata exceeds bound");
+    let mut file=OpenOptions::new().read(true).write(true).access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|READ_CONTROL)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).create_new(true).open(path)?;
+    ensure!(file.metadata()?.len()==0&&file.metadata()?.file_attributes()&(0x400|0x40|0x1000|0x40000|0x100000|0x400000)==0,"initial metadata stage not ordinary");
+    let native=physical(&file,false)?;let security=acl(&file)?;crate::managed_local_security::locked_path_matches(&file,path)?;
+    file.write_all(bytes)?;file.flush()?;file.sync_all()?;
+    let(_,actual,raw)=capture(path,false)?;
+    ensure!(actual.native_id==native&&actual.acl==security&&raw.as_slice()==bytes,"initial metadata stage changed");Ok(actual)
+}
+
+/// Exact no-clobber native initial route creation. Only the actual confirmed
+/// Direct writer owner can call this: `current` repeatedly authenticates its
+/// native original index, remote OWNER, and empty remote layout without
+/// consulting generic policy readers (which correctly HOLD once reserved).
+/// The qualification callback executes only AFTER a durable reservation, not
+/// during preview; unknown probe/creation outcomes never allow Raw fallback.
+pub(crate) fn publish_owned_initial_route(w:&model::Workspace,verified:&VerifiedProcessorFamily,
+    storage_path:&Path,config:&Config,authenticated_scope:&str,original_digest:&str,
+    route:&mut crate::direct_s3_processor_route::DirectS3RouteConfig,
+    current:impl Fn()->Result<()>,qualify:impl FnOnce()->Result<crate::remote_store::direct_s3_pack_split::DirectBackendMatrixRow>)
+    ->Result<(crate::remote_store::direct_s3_pack_split::DirectBackendMatrixRow,journal::InitialRoutePrepared)>{
+    use crate::direct_s3_processor_route::{DirectS3RouteConfig,P6SessionCatalogAdapter,DIRECT_S3_ROUTE_STATE_DIR};
+    w.require_exclusive_owner()?;verified.verify_workspace(w,config)?;
+    ensure!(config.backend=="s3"&&model::valid_hash(authenticated_scope)&&model::valid_hash(original_digest)&&route.enabled,"initial route requires actual S3 owner and exact original marker");
+    current()?;
+    // Exact current common policy, with the explicitly selected route draft.
+    // No policy mutation or creation yet, and no storage config rewrite.
+    let owner=crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_binding(&w.root,&w.state)?;
+    let(transition,next)=crate::workspace_policy_state::prepare_initial_route_promotion_policy(w,&owner,route,original_digest)?;
+    route.validate()?;
+    let storage=canonical_target(storage_path)?;ensure!(!storage.starts_with(&w.root),"storage config aliases user payload");
+    let storage_folder=storage.parent().context("storage config parent unavailable")?;
+    let storage_parent=parent(storage_folder)?;let storage_parent_id=physical(&storage_parent,true)?;let storage_parent_acl=parent_acl(&storage_parent)?;
+    let(storage_held,storage_seal,storage_raw)=capture(&storage,false)?;
+    ensure!(same(&parse(&storage_raw)?,config),"actual storage config changed");
+    let check=||->Result<()>{
+        w.require_exclusive_owner()?;w.verify()?;current()?;
+        let fresh_parent=parent(storage_folder)?;let(_,seen,raw)=capture(&storage,false)?;
+        ensure!(seen==storage_seal&&physical(&storage_held,false)?==seen.native_id&&same(&parse(&raw)?,config)
+            &&physical(&fresh_parent,true)?==storage_parent_id&&physical(&storage_parent,true)?==storage_parent_id
+            &&parent_acl(&fresh_parent)?==storage_parent_acl&&parent_acl(&storage_parent)?==storage_parent_acl,"actual storage config/parent changed");Ok(())
+    };
+    let target=DirectS3RouteConfig::config_path(&w.state);let catalog_root=w.state.join(DIRECT_S3_ROUTE_STATE_DIR);
+    let catalog_path=catalog_root.join("committed-catalog.json");
+    ensure!(target.parent()==Some(w.state.as_path())&&target!=storage&&catalog_root.parent()==Some(w.state.as_path())
+        &&!present(&target)?&&!present(&catalog_root)?,"initial route/catalog generation already exists or is unknown; HOLD");
+    let lease=parent(&w.state)?;let parent_native=physical(&lease,true)?;let parent_acl_digest=parent_acl(&lease)?;
+    let route_raw=zeroize::Zeroizing::new(serde_json::to_vec_pretty(route)?);
+    let catalog_raw=P6SessionCatalogAdapter::initial_catalog_bytes(route)?;
+    let r=journal::InitialRouteReservation{operation:model::new_id(),owner_digest:b3(&serde_json::to_vec(&("CS/P6/initial-route-publication/v1",
+        model::ordinary_directory_full_identity(&w.root)?,model::ordinary_directory_full_identity(&w.state)?,authenticated_scope,original_digest,
+        route.binding.clone(),route.repo_id.as_str(),route.owner_incarnation.as_str(),route.remote_epoch.as_str()))?),
+        path_digest:b3(target.as_os_str().as_encoded_bytes()),catalog_path_digest:b3(catalog_path.as_os_str().as_encoded_bytes()),
+        parent_native,parent_acl:parent_acl_digest,new_len:route_raw.len()as u64,new_b3:b3(&route_raw),
+        catalog_len:catalog_raw.len()as u64,catalog_b3:b3(&catalog_raw),policy:transition};
+    let exact_state=||->Result<()>{
+        crate::managed_local_security::locked_path_matches(&lease,&w.state)?;let now=parent(&w.state)?;
+        ensure!(physical(&lease,true)?==r.parent_native&&physical(&now,true)?==r.parent_native&&parent_acl(&lease)?==r.parent_acl&&parent_acl(&now)?==r.parent_acl,"initial route state parent changed");Ok(())
+    };
+    let pending=w.state.join(format!(".cs-config-edit-{}.pending",r.operation));
+    let retired=w.state.join(format!(".cs-config-edit-{}.retired",r.operation));
+    ensure!(!present(&pending)?&&!present(&retired)?,"initial route stage generation already exists");
+    let mut c=crate::workspace_policy_state::open_initial_pair_for_owned_seed(w)?;
+    check()?;exact_state()?;ensure!(!present(&target)?&&!present(&catalog_root)?,"initial route/catalog appeared before reserve");
+    journal::reserve_initial_route(&mut c,&r)?;
+    // This is the first potentially mutating qualification attempt. Failure or
+    // crash leaves common pending authority, phase 0 cannot dispatch or promote.
+    let qualification=qualify()?;
+    ensure!(qualification.backend_scheme=="s3"&&qualification.support.remote_pack_split_enabled(),"actual S3 Pack/Split qualification refused; initial receipt retained");
+    check()?;exact_state()?;ensure!(!present(&target)?&&!present(&catalog_root)?&&!present(&pending)?&&!present(&retired)?,"initial route/catalog appeared after qualification");
+    // Real CREATE_NEW only. Never create or recover an expected existing catalog.
+    crate::managed_local_security::create_private(&catalog_root)?;
+    let catalog_parent=parent(&catalog_root)?;let catalog_parent_native=physical(&catalog_parent,true)?;let catalog_parent_acl=parent_acl(&catalog_parent)?;
+    let exact_catalog_parent=||->Result<()>{
+        crate::managed_local_security::locked_path_matches(&catalog_parent,&catalog_root)?;let now=parent(&catalog_root)?;
+        ensure!(physical(&catalog_parent,true)?==catalog_parent_native&&physical(&now,true)?==catalog_parent_native
+            &&parent_acl(&catalog_parent)?==catalog_parent_acl&&parent_acl(&now)?==catalog_parent_acl&&catalog_root.canonicalize()?==catalog_root,"initial catalog directory replaced");Ok(())
+    };
+    exact_catalog_parent()?;ensure!(!present(&catalog_path)?,"initial catalog unexpectedly occupied");
+    let catalog=create_initial_metadata(&catalog_path,&catalog_raw)?;model::sync_dir(&catalog_root)?;model::sync_dir(&w.state)?;
+    check()?;exact_state()?;exact_catalog_parent()?;ensure!(!present(&target)?&&!present(&pending)?,"initial route target/stage occupied");
+    let staged=create_initial_metadata(&pending,&route_raw)?;model::sync_dir(&w.state)?;
+    let prepared=journal::InitialRoutePrepared{expected:r.clone(),next:staged,catalog_parent_native:catalog_parent_native.clone(),catalog_parent_acl:catalog_parent_acl.clone(),catalog};
+    check()?;exact_state()?;exact_catalog_parent()?;journal::prepare_initial_route(&mut c,&prepared)?;
+    // Handle-relative no-clobber rename: there is no old file to retire.
+    check()?;exact_state()?;exact_catalog_parent()?;ensure!(!present(&target)?&&!present(&retired)?,"initial route target unexpectedly occupied");
+    let(file,seal,_)=capture(&pending,true)?;ensure!(seal==prepared.next,"initial route stage identity changed");
+    let id=crate::managed_local_security::locked_id(&file)?;let parent_id=model::ordinary_handle_identity(&lease,true)?;
+    crate::managed_local_security::rename_into_verified_directory(&file,&lease,target.file_name().context("initial route target name")?,&id,&seal.acl,&parent_id,Some(&r.parent_acl))?;
+    model::sync_dir(&w.state)?;
+    let (_,actual_new,raw)=capture(&target,false)?;let(_,actual_catalog,raw_catalog)=capture(&catalog_path,false)?;
+    ensure!(!present(&pending)?&&!present(&retired)?&&physical(&file,false)?==actual_new.native_id&&serde_json::from_slice::<DirectS3RouteConfig>(&raw)?==*route
+        &&raw_catalog.as_slice()==catalog_raw.as_slice(),"initial route/catalog final readback differs");
+    check()?;exact_state()?;exact_catalog_parent()?;
+    journal::settle_initial_route(&mut c,&prepared,&actual_new,(&catalog_parent_native,&catalog_parent_acl),&actual_catalog,&next)?;drop(c);
+    check()?;exact_state()?;exact_catalog_parent()?;verified.verify_workspace_readonly(w,config)?;
+    let(p,s)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&owner)?;
+    let p=p.context("settled initial route policy absent")?;let s=s.context("settled initial split absent")?;
+    ensure!(route.matches_stored(&p.policy,Some(&s)),"settled initial route policy readback differs");
+    Ok((qualification,prepared))
+}
+
 /// Actual active route checksum-only projection publication. The caller must
 /// retain the already existing actual Direct workspace/remote writer owner
 /// and revalidate its P6 catalog readiness throughout; no generic raw editor.
@@ -261,6 +366,21 @@ pub(crate) fn publish_owned_route_checksum(w:&model::Workspace,verified:&Verifie
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn initial_metadata_create_new_real_native_seal_no_overwrite()->Result<()>{
+        let t=tempfile::tempdir()?;let parent_path=t.path().canonicalize()?.join("private");
+        crate::managed_local_security::create_private(&parent_path)?;
+        let path=parent_path.join("catalog.json");let bytes=b"owned metadata only";
+        let seal=create_initial_metadata(&path,bytes)?;let(_,actual,raw)=capture(&path,false)?;
+        assert_eq!(actual,seal);assert_eq!(raw.as_slice(),bytes);
+        assert!(create_initial_metadata(&path,b"unexpected replacement").is_err());
+        let(_,after,raw)=capture(&path,false)?;assert_eq!(after,seal);assert_eq!(raw.as_slice(),bytes);
+        // A same-byte foreign inode never equals the original native proof.
+        let foreign=parent_path.join("foreign.json");let different=create_initial_metadata(&foreign,bytes)?;
+        assert_eq!(different.b3,seal.b3);assert_ne!(different.native_id,seal.native_id);
+        assert!(create_initial_metadata(&parent_path.join("empty.json"),b"").is_err());
+        assert!(!present(&parent_path.join("empty.json"))?);Ok(())
+    }
     use crate::{processor_family::ProcessorFamily,processor_family_gate::RegisteredWorkspaceRoute,workspaces::Registry};
     #[test]
     fn actual_pending_external_config_fences_family_and_generic_policy_readers()->Result<()>{

@@ -1182,6 +1182,8 @@ pub struct P6SessionCatalogAdapter {
     state_root: PathBuf,
     master_key: Option<String>,
     qualified: AtomicBool,
+    // A receipt-backed initial route must never recreate an expected catalog.
+    require_existing_catalog: bool,
     catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
     recovered: Mutex<Option<Box<CurrentPacks>>>,
     pack_keys: std::sync::OnceLock<Arc<DataPackKeySuite>>,
@@ -1213,7 +1215,8 @@ impl P6SessionCatalogAdapter {
     pub(crate) fn reopen_checksum_projection(store:Store,config:DirectS3RouteConfig,workspace_state_dir:&Path,
        master_key:Option<String>,prequalified:bool,readiness:[u8;32])->Result<Self>{
         config.validate()?;let state_root=workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
-        let adapter=Self::from_validated_root(store,config,state_root,master_key,prequalified);
+        let mut adapter=Self::from_validated_root(store,config,state_root,master_key,prequalified);
+        adapter.require_existing_catalog=true;
         // No mkdir/recovery or replacing catalog. Existing actual native
         // directory and bounded catalog proof must still match postcommit.
         ensure!(adapter.checksum_projection_readiness(&adapter.config)?==readiness,"settled P6 actual catalog proof changed");
@@ -1226,12 +1229,54 @@ impl P6SessionCatalogAdapter {
             state_root,
             master_key,
             qualified: AtomicBool::new(prequalified),
+            require_existing_catalog:false,
             catalog_cache: Mutex::new(None),
             recovered: Mutex::new(None),
             pack_keys: std::sync::OnceLock::new(),
         }
     }
 
+    /// Canonical first catalog bytes, only for actual qualified CREATE_NEW
+    /// route authority. Calling this never creates a directory or claims that
+    /// an existing missing catalog is empty.
+    #[cfg(windows)]
+    pub(crate) fn initial_catalog_bytes(config:&DirectS3RouteConfig)->Result<Vec<u8>>{
+        config.validate()?;
+        let empty=PersistedAdapterCatalog{schema:ROUTE_CATALOG_SCHEMA,binding_digest:pack_binding(&config.binding)?,
+            repo_id:config.repo_id.clone(),records:BTreeMap::new(),pack_revisions:BTreeMap::new(),
+            reference_projection_receipt:None,reference_restore_pending:None};
+        let raw=serde_json::to_vec_pretty(&empty)?;
+        ensure!(!raw.is_empty()&&raw.len()as u64<=crate::external_config_edit::CONFIG_CAP,"initial P6 catalog exceeds metadata bound");
+        Ok(raw)
+    }
+    /// No mkdir, no inferred catalog. The caller must have positively settled
+    /// the live initial-route receipt and independently held/currently observed
+    /// the actual catalog root. Existing known journals stay with the normal
+    /// runtime recovery path, rather than being silently wiped or reconstructed.
+    #[cfg(windows)]
+    pub(crate) fn open_receipted_route(store:Store,config:DirectS3RouteConfig,workspace_state_dir:&Path,
+        master_key:Option<String>,prequalified:bool,expected_parent_native:&str,expected_parent_acl:&str)->Result<Self>{
+        use crate::managed_local_security as security;
+        use std::os::windows::fs::MetadataExt;
+        config.validate()?;ensure!(store.is_s3()&&config.enabled,"receipted route requires actual S3 owner");
+        let state_root=workspace_state_dir.join(DIRECT_S3_ROUTE_STATE_DIR);
+        ensure!(state_root.canonicalize()?==state_root,"receipted catalog root missing or replaced");
+        let root=security::wps_replace_directory_lease(&state_root)?;
+        ensure!(root.metadata()?.file_attributes()&0x400==0&&security::ordinary(&state_root,true)?.file_attributes()&0x400==0,"receipted catalog root not ordinary");
+        ensure!(crate::model::ordinary_directory_full_identity_handle(&root)?==expected_parent_native&&security::wps_replace_directory_acl(&root)?==expected_parent_acl,"receipted catalog root identity or ACL changed");
+        security::locked_path_matches(&root,&state_root)?;
+        let mut adapter=Self::from_validated_root(store,config,state_root,master_key,prequalified);
+        adapter.require_existing_catalog=true;
+        adapter.with_catalog_locked(|_|())?;
+        security::locked_path_matches(&root,&adapter.state_root)?;
+        ensure!(crate::model::ordinary_directory_full_identity_handle(&root)?==expected_parent_native&&security::wps_replace_directory_acl(&root)?==expected_parent_acl,"receipted catalog root changed during open");
+        Ok(adapter)
+    }
+    #[inline]
+    fn ordinary_catalog_metadata(m:&fs::Metadata)->bool{
+        #[cfg(windows)] {use std::os::windows::fs::MetadataExt;if m.file_attributes()&(0x400|0x40|0x1000|0x40000|0x100000|0x400000)!=0{return false}}
+        m.is_file()&&!m.file_type().is_symlink()
+    }
     fn catalog_path(&self) -> PathBuf {
         self.state_root.join("committed-catalog.json")
     }
@@ -1261,7 +1306,14 @@ impl P6SessionCatalogAdapter {
     ) -> Result<T> {
         let mut cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
-        if !p.exists() {
+        let exists=if self.require_existing_catalog{
+            match fs::symlink_metadata(&p){
+                Ok(m) if Self::ordinary_catalog_metadata(&m)=>true,
+                _=>bail!("receipted Direct S3 catalog missing or not ordinary; HOLD"),
+            }
+        }else{p.exists()};
+        if !exists {
+            ensure!(!self.require_existing_catalog,"receipted Direct S3 catalog missing; HOLD");
             let bind_digest = pack_binding(&self.config.binding)?;
             let empty = PersistedAdapterCatalog {
                 schema: ROUTE_CATALOG_SCHEMA,
@@ -1305,11 +1357,12 @@ impl P6SessionCatalogAdapter {
         let p = self.catalog_path();
         let bind_digest = pack_binding(&self.config.binding)?;
         let existed=match fs::symlink_metadata(&p){
-            Ok(m) if m.is_file()&&!m.file_type().is_symlink()=>true,
+            Ok(m) if m.is_file()&&!m.file_type().is_symlink()&&(!self.require_existing_catalog||Self::ordinary_catalog_metadata(&m))=>true,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
             _=>bail!("Direct S3 catalog existence unknown; HOLD"),
         };
         let cat = if !existed {
+            ensure!(!self.require_existing_catalog,"receipted Direct S3 catalog missing; HOLD");
             PersistedAdapterCatalog {
                 schema: ROUTE_CATALOG_SCHEMA,
                 binding_digest: bind_digest,
