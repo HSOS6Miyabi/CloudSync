@@ -275,11 +275,11 @@
                 'wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib'
             )
         }
-        # Exists only on x64. The feature is the one that its job builds everything with.
+        # Exists only on x64. Compiles the native sources several times.
         @{
             Name = 'native-archives'
             Platform = 'windows'
-            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'native_archive_cache')
+            Select = @('--test', 'native_archive_cache')
             Tests = @('real_two_output_qualification::native_cache_real_isolated_two_output_qualification')
         }
         # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
