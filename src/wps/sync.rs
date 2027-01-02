@@ -9437,7 +9437,7 @@ impl WpsPathHistory {
         ensure!(!output.exists(), "Choose a new filename to preserve existing data.");
         let output_parent=output.parent().context("Choose an existing folder outside synchronized workspaces")?;verify_history_local_path(output_parent,false)?;let parent=output_parent.canonicalize()?;
         let name=output.file_name().and_then(|p|p.to_str()).context("Choose a new filename to preserve existing data.")?;ensure!(model::valid_path(name),"Choose a new filename to preserve existing data.");let candidate=parent.join(name);
-        for registration in crate::workspaces::Registry::user()?.list()? {
+        for [root,state] in crate::workspaces::Registry::user()?.claimed_folders()? {
             // The download is a distinct local copy, not an implicit new upload
             // or a change to any current synced file or index.
             let folded = |p: &Path| -> PathBuf {
@@ -9446,8 +9446,8 @@ impl WpsPathHistory {
                 #[cfg(not(windows))]
                 { p.to_path_buf() }
             };
-            ensure!(!folded(&candidate).starts_with(folded(&registration.root))
-                && !folded(&candidate).starts_with(folded(&registration.state)),
+            ensure!(!folded(&candidate).starts_with(folded(&root))
+                && !folded(&candidate).starts_with(folded(&state)),
                 "Choose an existing folder outside synchronized workspaces");
         }
         HistoryCopyTarget::prepare(&candidate,reserve)?.download_for_path(

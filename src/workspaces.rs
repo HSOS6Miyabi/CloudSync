@@ -13,6 +13,62 @@ pub struct Registration{
     #[serde(default,skip_serializing_if="is_false")]
     cleanup_pending:bool,
 }
+/// Folders and identities, the part of a record every version has written.
+#[derive(Deserialize)]
+struct Folders{root:PathBuf,state:PathBuf,root_id:String,state_id:String}
+impl Folders{
+    fn read(record:&[u8])->Option<Self>{
+        serde_json::from_slice::<Self>(record).ok().filter(|f|f.root.is_absolute()&&f.state.is_absolute()
+            &&!f.root_id.is_empty()&&!f.state_id.is_empty())
+    }
+}
+/// A record this version cannot use, for example one written before the
+/// processor family was stored. Its workspace stays refused, its folders stay
+/// protected. Without readable folders nothing can be checked against it.
+struct HeldRegistration{profile:String,record:PathBuf,folders:Option<Folders>,reason:String}
+impl HeldRegistration{
+    fn error(&self)->anyhow::Error{
+        let record=self.record.display();
+        let kept=match &self.folders{
+            Some(f)=>format!("kept unchanged: record {record}, workspace {}, index {}",f.root.display(),f.state.display()),
+            None=>format!("kept unchanged: record {record}; its folders are unknown, so no new folder can be checked against them"),
+        };
+        anyhow::anyhow!("{}",self.reason).context(kept)
+            .context(format!("workspace registration {} is unreadable or invalid; retained",self.profile))
+    }
+}
+/// Folders that belong to one record, usable or held.
+struct Claim<'a>{profile:&'a str,root:&'a Path,state:&'a Path,root_id:&'a str,state_id:&'a str,held:Option<&'a HeldRegistration>}
+impl<'a> From<&'a Registration> for Claim<'a>{
+    fn from(r:&'a Registration)->Self{
+        Self{profile:&r.profile,root:&r.root,state:&r.state,root_id:&r.root_id,state_id:&r.state_id,held:None}
+    }
+}
+/// Everything the registry directory names. A held record never counts as an
+/// absent one.
+#[derive(Default)]
+struct Records{usable:Vec<Registration>,held:Vec<HeldRegistration>}
+impl Records{
+    fn find(&self,profile:&str)->Result<Option<&Registration>>{
+        if let Some(held)=self.held.iter().find(|h|h.profile==profile){return Err(held.error())}
+        Ok(self.usable.iter().find(|r|r.profile==profile))
+    }
+    fn take(self,profile:&str)->Result<Option<Registration>>{
+        self.find(profile)?;
+        Ok(self.usable.into_iter().find(|r|r.profile==profile))
+    }
+    fn all_usable(self)->Result<Vec<Registration>>{
+        match self.held.first(){Some(held)=>Err(held.error()),None=>Ok(self.usable)}
+    }
+    fn claims(&self)->Vec<Claim<'_>>{
+        self.usable.iter().map(Claim::from).chain(self.held.iter().filter_map(|h|h.folders.as_ref().map(|f|
+            Claim{profile:&h.profile,root:&f.root,state:&f.state,root_id:&f.root_id,state_id:&f.state_id,held:Some(h)}))).collect()
+    }
+    /// Required before any folder is given to a workspace for the first time.
+    fn require_known_folders(&self)->Result<()>{
+        match self.held.iter().find(|h|h.folders.is_none()){Some(held)=>Err(held.error()),None=>Ok(())}
+    }
+}
 fn request_exclusion_refresh(state:&Path)->Result<()>{
     let signal=state.join("sync.request");
     fn ordinary_marker(path:&Path)->Result<bool>{
@@ -184,7 +240,7 @@ impl PendingRuntimeModeTransition<'_,'_>{
             };
             prove()?;
             let _lock=self.owner.registry.lock()?;
-            let mut actual=self.owner.registry.list_unlocked()?.into_iter().find(|r|r.profile==record.profile).context("runtime transition owner missing")?;
+            let mut actual=self.owner.registry.list_unlocked()?.take(&record.profile)?.context("runtime transition owner missing")?;
             ensure!(serde_json::to_vec(&actual)?==serde_json::to_vec(record)?
                 &&identity(&actual.root)?==actual.root_id&&identity(&actual.state)?==actual.state_id,
                 "runtime transition owner changed; registration retained");
@@ -198,7 +254,7 @@ impl PendingRuntimeModeTransition<'_,'_>{
 fn verify_current_family_record(registry:&Registry,record:&Registration,workspace:&crate::model::Workspace)->Result<()>{
     workspace.verify()?;
     let records=registry.read_registry_snapshot()?;
-    let actual=records.iter().find(|r|r.profile==record.profile).context("registered family owner unavailable")?;
+    let actual=records.find(&record.profile)?.context("registered family owner unavailable")?;
     ensure!(serde_json::to_vec(actual)?==serde_json::to_vec(record)?
         &&!actual.retired&&workspace.root==actual.root&&workspace.state==actual.state
         &&identity(&actual.root)?==actual.root_id&&identity(&actual.state)?==actual.state_id,
@@ -275,13 +331,16 @@ fn valid_mode(mode:&str,cloud:bool)->bool{
 // A rename changes the canonical path but preserves the directory identity.
 // Check ancestors too, so a new profile cannot adopt a subtree of a moved
 // workspace or index. A proposed index can have a not-yet-created suffix.
-fn check_unclaimed(records:&[Registration],except:Option<&str>,path:&Path)->Result<()>{
-    let other=||records.iter().filter(|r|Some(r.profile.as_str())!=except);
+fn check_unclaimed(claims:&[Claim<'_>],except:Option<&str>,path:&Path)->Result<()>{
+    let other=||claims.iter().filter(|c|Some(c.profile)!=except);
     if other().next().is_none(){return Ok(())}
+    let refuse=|old:&Claim<'_>|->Result<()>{
+        let text=format!("workspace or index overlaps desktop profile {}",old.profile);
+        Err(match old.held{Some(held)=>held.error().context(text),None=>anyhow::Error::msg(text)})
+    };
     let path=crate::model::proposed_path(path)?;
     for old in other(){
-        ensure!(!overlap(&path,&old.root)&&!overlap(&path,&old.state),
-            "workspace or index overlaps desktop profile {}",old.profile);
+        if overlap(&path,old.root)||overlap(&path,old.state){return refuse(old)}
     }
     let mut existing=false;
     for ancestor in path.ancestors(){
@@ -289,8 +348,7 @@ fn check_unclaimed(records:&[Registration],except:Option<&str>,path:&Path)->Resu
         existing=true;
         let id=identity(ancestor)?;
         for old in other(){
-            ensure!(id!=old.root_id&&id!=old.state_id,
-                "workspace or index overlaps desktop profile {}",old.profile);
+            if id==old.root_id||id==old.state_id{return refuse(old)}
         }
     }
     ensure!(existing,"workspace parent unavailable");
@@ -488,41 +546,58 @@ impl Registry{
         Self::wait_registry_lock(&f,false)?;
         Ok(f)
     }
+    fn record_bytes(path:&Path)->Result<Vec<u8>>{
+        let ordinary=|m:&fs::Metadata|->Result<()>{
+            let text="record is not an ordinary file of this user";
+            ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=65536,"{text}");
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"{text}");}
+            #[cfg(unix)] {use std::os::unix::fs::MetadataExt;ensure!(m.uid()==unsafe{libc::geteuid()}&&m.nlink()==1&&m.mode()&0o022==0,"{text}");}
+            Ok(())
+        };
+        ordinary(&fs::symlink_metadata(path)?)?;
+        let mut options=OpenOptions::new();options.read(true);
+        #[cfg(windows)]{
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+            options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
+        let file=options.open(path)?;
+        ordinary(&file.metadata()?)?;
+        let mut bytes=Vec::new();
+        file.take(65537).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=65536,"record is too large");
+        Ok(bytes)
+    }
     // Registry queries also run under a shared lock. Never restore a backup
     // here, and never turn an unreadable canonical registration into absence.
-    fn list_unlocked(&self)->Result<Vec<Registration>>{
-        let mut out=Vec::new();
+    fn list_unlocked(&self)->Result<Records>{
+        let mut out=Records::default();
         for entry in fs::read_dir(&self.directory)?{
             let path=entry?.path();
             if path.extension().and_then(|v|v.to_str())!=Some("json"){continue}
             let Some(profile)=path.file_stem().and_then(|s|s.to_str()).filter(|s|valid_profile(s)) else{continue;};
-            let hold=||format!("workspace registration {profile} is unreadable or invalid; retained");
-            let ordinary=|m:&fs::Metadata|->Result<()>{
-                ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=65536,"{}",hold());
-                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"{}",hold());}
-                #[cfg(unix)] {use std::os::unix::fs::MetadataExt;ensure!(m.uid()==unsafe{libc::geteuid()}&&m.nlink()==1&&m.mode()&0o022==0,"{}",hold());}
-                Ok(())
+            let (folders,reason)=match Self::record_bytes(&path){
+                Ok(bytes)=>match serde_json::from_slice::<Registration>(&bytes){
+                    Ok(v) if v.profile==profile&&valid_mode_family(&v.mode,v.cloud,v.processor_family)=>{out.usable.push(v);continue}
+                    Ok(_)=>(Folders::read(&bytes),"profile, mode or processor family is invalid".to_owned()),
+                    Err(e)=>(Folders::read(&bytes),e.to_string()),
+                },
+                Err(e)=>(None,format!("{e:#}")),
             };
-            ordinary(&fs::symlink_metadata(&path).with_context(&hold)?)?;
-            let mut options=OpenOptions::new();options.read(true);
-            #[cfg(windows)]{
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
-                options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            }
-            #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
-            let file=options.open(&path).with_context(&hold)?;
-            ordinary(&file.metadata().with_context(&hold)?)?;
-            let mut bytes=Vec::new();
-            file.take(65537).read_to_end(&mut bytes).with_context(&hold)?;
-            ensure!(bytes.len()<=65536,"{}",hold());
-            let v:Registration=serde_json::from_slice(&bytes).with_context(&hold)?;
-            ensure!(v.profile==profile&&valid_mode_family(&v.mode,v.cloud,v.processor_family),"{}",hold());
-            out.push(v);
+            out.held.push(HeldRegistration{profile:profile.to_owned(),record:path,folders,reason});
         }
         Ok(out)
     }
-    pub fn list(&self)->Result<Vec<Registration>>{let _lock=self.lock()?;self.list_unlocked()}
+    /// The complete registry, or the first record that cannot be used.
+    pub fn list(&self)->Result<Vec<Registration>>{let _lock=self.lock()?;self.list_unlocked()?.all_usable()}
+    /// Workspace and index of every record, including the ones that cannot be used.
+    pub(crate) fn claimed_folders(&self)->Result<Vec<[PathBuf;2]>>{
+        let _lock=self.lock()?;
+        let records=self.list_unlocked()?;
+        records.require_known_folders()?;
+        Ok(records.claims().iter().map(|c|[c.root.to_owned(),c.state.to_owned()]).collect())
+    }
 
     // Keep this lease for the entire desktop agent/editor lifetime, and use
     // the same lease for retirement. No wait while holding the registry lock.
@@ -678,10 +753,10 @@ impl Registry{
         }
         Ok(retained)
     }
-    fn read_registry_snapshot(&self)->Result<Vec<Registration>>{
-        if !self.qualify_user_directory(false)?{return Ok(Vec::new())}
+    fn read_registry_snapshot(&self)->Result<Records>{
+        if !self.qualify_user_directory(false)?{return Ok(Records::default())}
         match fs::symlink_metadata(&self.directory){
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Vec::new()),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Records::default()),
             Err(e)=>return Err(e.into()),
             Ok(m)=>{
                 ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
@@ -692,7 +767,7 @@ impl Registry{
         match fs::symlink_metadata(&path){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{
                 ensure!(fs::read_dir(&self.directory)?.next().transpose()?.is_none(),"unqualified registry; retained");
-                return Ok(Vec::new())
+                return Ok(Records::default())
             }
             Err(e)=>return Err(e.into()),
             Ok(m)=>{
@@ -722,15 +797,17 @@ impl Registry{
         Self::check_pair(&records,profile,&root,state)
     }
     fn check_pair(
-        records: &[Registration],
+        records: &Records,
         profile: &str,
         root: &Path,
         state: &Path
     ) -> Result<()> {
-        check_unclaimed(records, Some(profile), root)?;
-        check_unclaimed(records, Some(profile), state)?;
-        let Some(old) = records.iter().find(|r| r.profile == profile) else {
-            return Ok(())
+        let old = records.find(profile)?;
+        let claims = records.claims();
+        check_unclaimed(&claims, Some(profile), root)?;
+        check_unclaimed(&claims, Some(profile), state)?;
+        let Some(old) = old else {
+            return records.require_known_folders()
         };
         ensure!(
             !old.retired,
@@ -753,16 +830,17 @@ impl Registry{
         );
         // Both new identities must also be disjoint from the old pair, which
         // was excluded from the overlap checks at the start of this function.
-        let prior = std::slice::from_ref(old);
-        check_unclaimed(prior, None, root)?;
-        check_unclaimed(prior, None, state)
+        records.require_known_folders()?;
+        let prior = [Claim::from(old)];
+        check_unclaimed(&prior, None, root)?;
+        check_unclaimed(&prior, None, state)
     }
     /// Existing profile comparison is a read-only preflight, never creation
     /// authority. False means unregistered, not that an old index is fresh.
     pub fn check_processor_family(&self,profile:&str,family:crate::processor_family::ProcessorFamily)->Result<bool>{
         ensure!(valid_profile(profile),"invalid desktop profile");
         let records=self.read_registry_snapshot()?;
-        let Some(record)=records.iter().find(|r|r.profile==profile)else{return Ok(false)};
+        let Some(record)=records.find(profile)?else{return Ok(false)};
         ensure!(!record.retired&&record.processor_family==family,"processor family is immutable or workspace retired");
         Ok(true)
     }
@@ -773,7 +851,7 @@ impl Registry{
     #[cfg(windows)]
     pub(crate) fn locate_ordinary_policy_profile(&self,root:&Path,state:&Path)->Result<(String,String)>{
         let root=root.canonicalize()?;let state=state.canonicalize()?;
-        let rows=self.read_registry_snapshot()?;
+        let rows=self.read_registry_snapshot()?.usable;
         let mut matching=rows.iter().filter(|r|!r.retired&&r.root==root&&r.state==state);
         let r=matching.next().context("registered policy workspace authority unavailable")?;
         ensure!(matching.next().is_none(),"registered policy workspace ambiguous");
@@ -783,8 +861,7 @@ impl Registry{
     }
     pub fn inspect_registered_family<'a>(&'a self,profile:&str,root:&Path,state:&Path,family:crate::processor_family::ProcessorFamily)->Result<RegisteredFamilyInspection<'a>>{
         ensure!(valid_profile(profile),"invalid desktop profile");
-        let records=self.read_registry_snapshot()?;
-        let record=records.into_iter().find(|r|r.profile==profile).context("registered family unavailable")?;
+        let record=self.read_registry_snapshot()?.take(profile)?.context("registered family unavailable")?;
         ensure!(record.processor_family==family&&!record.retired,"processor family differs from immutable workspace");
         let root=root.canonicalize()?;let state=state.canonicalize()?;
         ensure!(root==record.root&&state==record.state&&identity(&root)?==record.root_id&&identity(&state)?==record.state_id,"registered family physical owner mismatch");
@@ -796,8 +873,7 @@ impl Registry{
     pub fn registered_family_owner<'a>(&'a self,profile:&str,w:&'a crate::model::Workspace,family:crate::processor_family::ProcessorFamily)->Result<RegisteredFamilyOwner<'a>>{
         ensure!(valid_profile(profile),"invalid desktop profile");
         w.require_exclusive_owner()?;
-        let records=self.read_registry_snapshot()?;
-        let record=records.into_iter().find(|r|r.profile==profile).context("registered family owner unavailable")?;
+        let record=self.read_registry_snapshot()?.take(profile)?.context("registered family owner unavailable")?;
         ensure!(record.processor_family==family&&!record.retired,"processor family differs from immutable workspace");
         let owner=RegisteredFamilyOwner{registry:self,record,workspace:w};
         owner.verify_current()?;
@@ -820,7 +896,7 @@ impl Registry{
     }
     pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
         ensure!(valid_profile(profile),"invalid desktop profile");
-        Ok(match self.read_registry_snapshot()?.into_iter().find(|r|r.profile==profile){
+        Ok(match self.read_registry_snapshot()?.find(profile)?{
             Some(r) if r.retired&&r.cleanup_pending=>"retired_pending",
             Some(r) if r.retired=>"retired",Some(_)=>"active",None=>"unregistered",
         })
@@ -832,7 +908,7 @@ impl Registry{
         let _lease=self.profile_lock(profile,false,true)?;
         let _auxiliary=self.profile_lock(profile,true,true)?;
         let _lock=self.retirement_registry_lock()?;
-        let mut record=self.list_unlocked()?.into_iter().find(|r|r.profile==profile).context("workspace registration not found")?;
+        let mut record=self.list_unlocked()?.take(profile)?.context("workspace registration not found")?;
         ensure!(!record.retired,"workspace is already retired; query status");
         ensure!(!record.cloud||allow_cloud_pending,"keep local files and detach the Files On-Demand workspace first");
         ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
@@ -872,7 +948,7 @@ impl Registry{
         let _primary=self.profile_lock(profile,false,true)?;
         let _aux=self.profile_lock(profile,true,true)?;
         let _lock=self.retirement_registry_lock()?;
-        let mut record=self.list_unlocked()?.into_iter().find(|r|r.profile==profile)
+        let mut record=self.list_unlocked()?.take(profile)?
             .context("workspace registration not found")?;
         ensure!(!record.retired,"workspace already retired");
         // Only change the local registry tombstone. Never open a sync client,
@@ -941,7 +1017,7 @@ impl Registry{
     pub fn prepare_wps_recovery_target(&self,profile:&str,root:&Path,state:&Path,parent:&Path)->Result<RecoveryTarget>{
         let _lock=self.retirement_registry_lock()?;
         let records=self.list_unlocked()?;
-        let record=records.iter().find(|r|r.profile==profile).context("workspace registration unavailable")?;
+        let record=records.find(profile)?.context("workspace registration unavailable")?;
         ensure!(!record.retired&&record.mode=="wps","only active WPS currently supports recovery");
         ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
             &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,"workspace binding changed");
@@ -954,7 +1030,8 @@ impl Registry{
         let mut random=[0u8;16];getrandom::fill(&mut random)?;
         let leaf=format!("CloudSync-Recovery-{}",random.iter().map(|c|format!("{c:02x}")).collect::<String>());
         let target=parent.join(leaf);
-        check_unclaimed(&records,None,&target).context("choose recovery folder outside every workspace and index")?;
+        records.require_known_folders()?;
+        check_unclaimed(&records.claims(),None,&target).context("choose recovery folder outside every workspace and index")?;
         ensure!(!target.try_exists()?,"recovery scope collision");
         Ok(RecoveryTarget{path:target,parent_id})
     }
@@ -965,7 +1042,7 @@ impl Registry{
         let _auxiliary=self.profile_lock(profile,true,true)?;
         let _registry=self.retirement_registry_lock()?;
         let records=self.list_unlocked()?;
-        let record=records.iter().find(|r|r.profile==profile).context("retired workspace registration unavailable")?;
+        let record=records.find(profile)?.context("retired workspace registration unavailable")?;
         ensure!(record.retired&&record.mode=="wps"&&record.cloud==record.cleanup_pending,"workspace is not retired WPS");
         ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
             &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,"retired workspace or index changed");
@@ -984,7 +1061,8 @@ impl Registry{
         crate::managed_local_security::local_ntfs(&parent)?;
         let root_id=identity(&record.root)?;let parent_id=identity(&parent)?;
         ensure!(parent_id==recovery_target.parent_id()&&root_id.split_once(':').is_some_and(|(v,_)|!v.is_empty()&&parent_id.split_once(':').is_some_and(|(p,_)|p==v)),"recovery parent physical identity or volume changed");
-        check_unclaimed(&records,None,&target).context("choose recovery folder outside every workspace and index")?;
+        records.require_known_folders()?;
+        check_unclaimed(&records.claims(),None,&target).context("choose recovery folder outside every workspace and index")?;
         ensure!(!target.try_exists()?,"recovery scope collision");
         match action(record,recovery_target){
             Ok(report)=>Ok(report),
@@ -999,7 +1077,7 @@ impl Registry{
         let _primary=self.profile_lock(profile,false,true)?;
         let _auxiliary=self.profile_lock(profile,true,true)?;
         let _registry=self.retirement_registry_lock()?;
-        let mut record=self.list_unlocked()?.into_iter().find(|r|r.profile==profile).context("pending retired workspace unavailable")?;
+        let mut record=self.list_unlocked()?.take(profile)?.context("pending retired workspace unavailable")?;
         ensure!(record.retired&&record.cleanup_pending&&record.cloud&&record.mode=="wps","workspace is not retired pending WPS");
         ensure!(root.canonicalize()?==record.root&&state.canonicalize()?==record.state
             &&identity(&record.root)?==record.root_id&&identity(&record.state)?==record.state_id,"retired workspace/index changed");
@@ -1019,7 +1097,7 @@ impl Registry{
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(std::path::absolute(state)?,None),
             Err(e)=>return Err(e.into()),
         };
-        for old in self.list_unlocked()?{
+        for old in self.list_unlocked()?.usable{
             if old.mode=="direct"&&(old.root_id==root_id||state_id.as_ref().is_some_and(|id|id==&old.state_id)
                 ||(old.profile==profile&&(old.root==root||old.state==state_path))){
                 anyhow::bail!("previous Direct workspace registration has no index; state retained; reconnect or recover the original index");
@@ -1054,15 +1132,18 @@ impl Registry{
         fs2::FileExt::try_lock_exclusive(&lock).context("workspace registry is busy")?;
         self.reject_missing_direct_binding_unlocked(profile,root,state)?;
         let records=self.list_unlocked()?;
-        ensure!(!records.iter().any(|r|r.profile==profile&&r.retired),"workspace is retired");
-        check_unclaimed(&records,Some(profile),root)?;
-        check_unclaimed(&records,Some(profile),state)
+        ensure!(records.find(profile)?.is_none_or(|r|!r.retired),"workspace is retired");
+        records.require_known_folders()?;
+        let claims=records.claims();
+        check_unclaimed(&claims,Some(profile),root)?;
+        check_unclaimed(&claims,Some(profile),state)
     }
     /// Hold the existing registry serialization and check all bindings before
     /// a genuine Direct connection. Do not publish a registration on failure.
     /// Called only by an explicit new workspace setup route, never reconnect.
-    /// An unavailable/corrupt prior registration or any pre-existing work
-    /// metadata fails closed; ordinary user data in root is not touched.
+    /// A prior registration that cannot be used keeps its folders, or refuses
+    /// every setup if they are unknown. Any pre-existing work metadata fails
+    /// closed; ordinary user data in root is not touched.
     pub fn begin_fresh_family_registration(self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool,family:crate::processor_family::ProcessorFamily)->Result<PendingFamilyRegistration>{
         ensure!(valid_profile(profile)&&valid_mode_family(mode,cloud,family),"invalid fresh processor family registration");
         // Unsupported setup must not create a registry or acquire its writer lock.
@@ -1070,10 +1151,12 @@ impl Registry{
         ensure!(mode!="managed-local","Managed Local requires Windows");
         let lock=self.lock()?;
         let existing=self.list_unlocked()?;
-        ensure!(!existing.iter().any(|r|r.profile==profile),"fresh setup cannot reuse existing profile");
+        ensure!(existing.find(profile)?.is_none(),"fresh setup cannot reuse existing profile");
+        existing.require_known_folders()?;
         let root=root.canonicalize()?;
-        check_unclaimed(&existing,None,&root)?;
-        check_unclaimed(&existing,None,state)?;
+        let claims=existing.claims();
+        check_unclaimed(&claims,None,&root)?;
+        check_unclaimed(&claims,None,state)?;
         let work=root.join(crate::model::WORK);
         match fs::symlink_metadata(&work){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
@@ -1119,7 +1202,7 @@ impl Registry{
         self.require_legacy_fixture_projection()?;
         ensure!(valid_profile(profile),"invalid OneDrive profile");
         let _lock=self.lock()?;
-        let previous=self.list_unlocked()?.into_iter().find(|r|r.profile==profile);
+        let previous=self.list_unlocked()?.take(profile)?;
         let record=self.prepare_registration(profile,root,state,"onedrive",false,crate::processor_family::ProcessorFamily::CloudSync)?;
         // Either existing authority (including a damaged/dangling object) is
         // not a new workspace. The OD owner validates it under the lease.
@@ -1152,7 +1235,7 @@ impl Registry{
         let root=root.canonicalize()?;
         if mode=="direct"&&!state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
         let records=self.list_unlocked()?;
-        let prior=records.iter().find(|old|old.profile==profile);
+        let prior=records.find(profile)?;
         if let Some(old)=prior{
             ensure!(!old.retired,"workspace is retired; original binding and index are retained");
             ensure!(old.processor_family==family,"processor family cannot be changed after creation");
@@ -1181,7 +1264,7 @@ impl Registry{
         tmp.persist_noclobber(self.directory.join(format!("{}.json",r.profile)))
             .map_err(|e|e.error).context("fresh registry name occupied; durable workspace authority retained")?;
         crate::model::sync_dir(&self.directory)?;
-        let actual=self.list_unlocked()?.into_iter().find(|v|v.profile==r.profile).context("fresh registration readback unavailable")?;
+        let actual=self.list_unlocked()?.take(&r.profile)?.context("fresh registration readback unavailable")?;
         ensure!(serde_json::to_vec(&actual)?==serde_json::to_vec(r)?,"fresh registration readback differs");
         Ok(())
     }
@@ -1201,10 +1284,13 @@ impl Registry{
         let state=state.map(Path::canonicalize).transpose().context("open desktop detach index")?;
         let _lock=self.retirement_registry_lock()?;
         let records=self.list_unlocked()?;
+        let record=records.find(profile)?;
+        if record.is_none(){records.require_known_folders()?;}
+        let claims=records.claims();
         for path in std::iter::once(&root).chain(state.iter()){
-            check_unclaimed(&records,Some(profile),path).context("detach target overlaps another desktop workspace")?;
+            check_unclaimed(&claims,Some(profile),path).context("detach target overlaps another desktop workspace")?;
         }
-        for record in records.iter().filter(|r|r.profile==profile){
+        if let Some(record)=record{
             ensure!(!record.retired&&record.mode==mode&&record.root==root
                 &&state.as_ref().is_none_or(|p|p==&record.state)
                 &&identity(&root)?==record.root_id&&identity(&record.state)?==record.state_id,
@@ -1219,7 +1305,7 @@ impl Registry{
     pub fn detached(&self,profile:&str)->Result<()>{
         self.require_legacy_fixture_projection()?;
         let _lock=self.lock()?;
-        if let Some(mut r)=self.list_unlocked()?.into_iter().find(|r|r.profile==profile){ensure!(!r.retired,"workspace is retired");
+        if let Some(mut r)=self.list_unlocked()?.take(profile)?{ensure!(!r.retired,"workspace is retired");
             if r.cloud{
                 ensure!(identity(&r.root)?==r.root_id&&identity(&r.state)?==r.state_id,"workspace or index changed during detach");
                 #[cfg(windows)]
@@ -1232,7 +1318,10 @@ impl Registry{
     pub fn select(&self,path:&Path)->Result<Selection>{
         let path=path.canonicalize()?;
         let _lock=self.lock()?;
-        for r in self.list_unlocked()?{
+        let records=self.list_unlocked()?;
+        if let Some(held)=records.held.iter().find(|h|h.folders.as_ref().is_some_and(|f|path.starts_with(&f.root))){return Err(held.error())}
+        let unknown=records.require_known_folders();
+        for r in records.usable{
             if r.retired{continue}
             let Ok(rel)=path.strip_prefix(&r.root)else{continue};
             if rel.as_os_str().is_empty(){continue}
@@ -1251,6 +1340,7 @@ impl Registry{
             let repository_path=if prefix.is_empty(){relative.clone()}else{format!("{prefix}/{relative}")};
             return Ok(Selection{workspace:r,relative,excluded,repository_path})
         }
+        unknown?;
         anyhow::bail!("Select a file or directory inside a configured CloudSync workspace")
     }
     pub fn exclude(&self,path:&Path,exclude:bool)->Result<Selection>{
@@ -1286,7 +1376,7 @@ impl Registry{
     #[cfg(windows)]
     pub fn prepare_uninstall(&self)->Result<()>{
         let _lock=self.retirement_registry_lock()?;
-        let mut records=self.list_unlocked()?;
+        let mut records=self.list_unlocked()?.all_usable()?;
         let mut leases=Vec::new();
         let mut plain_only=std::collections::HashSet::new();
         let mut unstarted=std::collections::HashSet::new();
@@ -1435,7 +1525,7 @@ mod tests{
         let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root)?;
         reg.register("existing",&root,&state,"wps",false)?;
-        assert_eq!(reg.read_registry_snapshot()?.len(),1);
+        assert_eq!(reg.read_registry_snapshot()?.usable.len(),1);
         reg.check_reconnect("existing",&root,&state)?;
         let path=reg.directory.join("existing.json");
         let backup=path.with_extension("json.bak");
@@ -1443,7 +1533,7 @@ mod tests{
         fs::write(&backup,&saved)?;
         fs::write(&path,b"{")?;
         let names=registry_entry_names(&reg)?;
-        let err=reg.read_registry_snapshot().err().context("expected unreadable registration HOLD")?;
+        let err=reg.retirement_status("existing").err().context("expected unreadable registration HOLD")?;
         assert_eq!(err.to_string(),"workspace registration existing is unreadable or invalid; retained");
         assert_eq!(fs::read(&path)?,b"{");
         assert_eq!(fs::read(&backup)?,saved);
@@ -1477,6 +1567,73 @@ mod tests{
         assert!(!reg.directory.join("other.json").exists());
         assert!(!other_state.exists());
         assert_eq!(registry_entry_names(&reg)?,names);
+        Ok(())
+    }
+
+    #[test]
+    fn old_registration_keeps_only_its_own_workspace_refused()->Result<()>{
+        use crate::processor_family::ProcessorFamily as F;
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
+        let folder=|name:&str|->Result<PathBuf>{let p=t.path().join(name);fs::create_dir(&p)?;Ok(p)};
+        let around=folder("around")?;let root=folder("around/old")?;let state=t.path().join("old-index");
+        let other=folder("other")?;let other_state=t.path().join("other-index");
+        reg.register("old",&root,&state,"wps",false)?;
+        reg.register("other",&other,&other_state,"wps",false)?;
+        // The format before processor families, still named by its own file.
+        let path=reg.directory.join("old.json");
+        let mut old:serde_json::Value=serde_json::from_slice(&fs::read(&path)?)?;
+        old.as_object_mut().unwrap().remove("processor_family");
+        let old=serde_json::to_vec(&old)?;fs::write(&path,&old)?;
+
+        let fresh=folder("fresh")?;
+        let pending=reg.clone().begin_fresh_family_registration("fresh",&fresh,&t.path().join("fresh-index"),"wps",false,F::CloudSync)?;
+        reg.save_new(&pending.record)?;drop(pending);
+        assert_eq!(reg.retirement_status("fresh")?,"active");
+        fs::write(other.join("a.txt"),b"other")?;
+        assert_eq!(reg.select(&other.join("a.txt"))?.workspace.profile,"other");
+        reg.check_reconnect("other",&other,&other_state)?;
+
+        // The old workspace is refused by name, never taken for unregistered.
+        for error in [reg.retirement_status("old").err(),reg.check_processor_family("old",F::CloudSync).err(),
+            reg.check_reconnect("old",&root,&state).err(),reg.check_desktop_detach("old",&root,Some(&state),"wps").err(),
+            reg.admit_desktop_profile("old").err(),reg.list().err()]{
+            let text=format!("{:#}",error.context("old registration was accepted")?);
+            assert!(text.contains("workspace registration old is unreadable or invalid; retained")&&text.contains("old.json")
+                &&text.contains(&root.canonicalize()?.display().to_string()),"{text}");
+        }
+        fs::write(root.join("a.txt"),b"old")?;
+        assert!(reg.select(&root.join("a.txt")).is_err());
+
+        // Its folders stay protected: same, inside, around, and after a move.
+        fs::create_dir(root.join("inside"))?;
+        let refused=|root:&Path,state:&Path|->Result<()>{
+            let error=reg.clone().begin_fresh_family_registration("again",root,state,"wps",false,F::CloudSync).err().context("overlap was accepted")?;
+            assert!(format!("{error:#}").contains("overlaps desktop profile old"),"{error:#}");
+            assert!(reg.check_direct_fresh("again",root,state).is_err());Ok(())
+        };
+        let unused=t.path().join("unused");let free=folder("free")?;
+        refused(&root,&unused)?;
+        refused(&root.join("inside"),&unused)?;
+        refused(&around,&unused)?;
+        refused(&free,&state)?;
+        refused(&free,&root.join("inside/index"))?;
+        let moved=t.path().join("moved");fs::rename(&root,&moved)?;
+        refused(&moved,&unused)?;
+        refused(&moved.join("inside"),&unused)?;
+        assert!(!unused.exists());
+        assert_eq!(fs::read(&path)?,old);
+
+        // Nothing can be compared with unknown folders. Nobody gets a new
+        // folder then, while a workspace that already has its own goes on.
+        fs::write(&path,b"{")?;
+        assert!(reg.clone().begin_fresh_family_registration("again",&free,&unused,"wps",false,F::CloudSync).is_err());
+        assert!(reg.check_direct_fresh("again",&free,&unused).is_err());
+        assert!(!unused.exists());
+        reg.check_reconnect("other",&other,&other_state)?;
+        assert!(reg.check_reconnect("other",&free,&unused).is_err());
+        assert_eq!(reg.select(&other.join("a.txt"))?.workspace.profile,"other");
+        assert_eq!(fs::read(&path)?,b"{");
         Ok(())
     }
 
