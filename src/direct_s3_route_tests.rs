@@ -12,6 +12,7 @@ pub(crate) struct Oracle {
     pack_puts: usize,
     pack_ranges: usize,
     pack_get_keys: Vec<String>,
+    pack_get_ranges:Vec<(String,Option<String>)>,
     manifest_gets: usize,
     reference_page_head_stats:usize,
     reference_page_head_gets:usize,
@@ -66,7 +67,7 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
         if parts.method==Method::HEAD{s.reference_page_head_stats+=1;}
         if parts.method==Method::GET{s.reference_page_head_gets+=1;}
     }
-    if parts.method==Method::GET&&key.contains("/data-pack/")&&key.contains("/packs/"){s.reference_page_pack_gets+=1;s.pack_get_keys.push(key.to_owned());}
+    if parts.method==Method::GET&&key.contains("/data-pack/")&&key.contains("/packs/"){s.reference_page_pack_gets+=1;s.pack_get_keys.push(key.to_owned());s.pack_get_ranges.push((key.to_owned(),header("range").map(str::to_owned)));}
 
     if let Some(prefix) = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("prefix=")) {
         let prefix = format!("/fixture/{}", prefix.replace("%2F", "/"));
@@ -307,13 +308,23 @@ fn packed_native_unlist_owned_loopback_preserves_crypt_zstd_history_and_peer()->
 
 #[test]
 fn reference_singleton_replacement_actual_loopback_p6_no_old_payload_rewrite()->Result<()>{
+    reference_singleton_replacement_and_restore(false)
+}
+#[cfg(windows)]
+#[test]
+fn reference_group_restore_actual_bounded_hydration_terminal_no_replay()->Result<()>{
+    reference_singleton_replacement_and_restore(true)
+}
+fn reference_singleton_replacement_and_restore(hydrate:bool)->Result<()>{
+    #[cfg(not(windows))] let _=hydrate;
     use crate::immutable_pack::{self,Manifest,Placement,GroupMode};
     use crate::immutable_pack::reference_lifecycle::{MemberReference,ReferenceClass,ReferenceManifest,PackReferenceCatalog};
     use crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery;
     use cloudsync_base::remote_history::{HistoryStatus,HistoryAvailability,HistoryStrategy,MoveEvidence,ProviderHistory};
     use cloudsync_base::remote_recycle::{RecycleAdvertisement,RecycleOperations,RecycleOpEvidence,NativeRecyclePresence,RecycleStrategy,RecycleViewOrigin,recycle_status_for_strategy};
     for capture in [false,true]{
-        let dir=tempfile::tempdir()?;let(adapter,oracle)=fixture(dir.path())?;
+        let dir=tempfile::tempdir()?;let state=dir.path().join("state");fs::create_dir(&state)?;
+        let(adapter,oracle)=fixture(&state)?;
         let session=adapter.open_pack_session()?;let codec=adapter.pack_codec()?;
         let id=random_hex64()?;let sibling=random_hex64()?;
         let binding=session.binding_id().to_owned();let directory=hash_b3(b"reference-dir");let parent=hash_b3(b"reference-parent");
@@ -404,6 +415,129 @@ fn reference_singleton_replacement_actual_loopback_p6_no_old_payload_rewrite()->
         drop(o);
         let group=confirmed_group.context("owned group receipt absent")?;
         use cloudsync_base::remote_history::GroupRestoreChoice;
+        #[cfg(windows)]
+        if hydrate{
+            use crate::managed_local_security as security;
+            // Existing test seam supplies synthetic qualification/epoch
+            // evidence only. Every root/state identity, S3 publication/range,
+            // ingress receipt and local catalog projection below is actual.
+            let state=state.canonicalize()?;
+            let root=dir.path().join("hydration-workspace");fs::create_dir(&root)?;
+            fs::create_dir(root.join("docs"))?;
+            let root=root.canonicalize()?;
+            let target="docs/restored-a";let final_path=root.join(target);
+            let owner=RouteOwnerSnapshot{
+                binding:adapter.config.binding.clone(),binding_digest:pack_binding(&adapter.config.binding)?,
+                destination_digest:adapter.config.destination_digest.clone(),
+                root_identity_digest:hash_b3(security::identity(&root,true)?.as_bytes()),
+                state_identity_digest:hash_b3(security::identity(&state,true)?.as_bytes()),
+                owner_record_digest:hash_b3(b"owned loopback route fixture"),index_epoch_digest:hash_b3(b"owned loopback epoch fixture"),
+                repo_id:adapter.config.repo_id.clone(),owner_incarnation:adapter.config.owner_incarnation.clone(),remote_epoch:adapter.config.remote_epoch.clone(),
+                qualification_digest:hash_b3(b"owned loopback conditional transport fixture"),operator_root:store_operator_root(&adapter.store),
+                selection_revision:adapter.config.expected_selection_revision,policy_revision:adapter.config.expected_policy_revision,split_revision:adapter.config.expected_split_revision,
+            };
+            // A real locally visible peer with an actual current remote
+            // reference is pre-seeded in the test seam. Its independent
+            // projection must survive pending restore and terminal hydration.
+            let peer_relative="docs/b";let peer_path=root.join(peer_relative);fs::write(&peer_path,sibling_bytes)?;
+            let peer_source=cloudsync_transfer_io::source::StableSource::open(&peer_path)?;
+            let (vol,file)=peer_source.legacy_file_key().split_once(':').context("fixture peer native ID")?;
+            let phys=format!("{:08x}:{:016x}",u32::from_str_radix(vol,16)?,u64::from_str_radix(file,16)?);
+            let peer_b3=hash_b3(sibling_bytes);
+            let(group_head,group_manifest)=reopened.observe_reference_head_readonly(codec)?;
+            let(group_head_again,group_wire)=reopened.observe_remote_head_readonly()?.context("fixture group head unavailable")?;
+            assert_eq!(group_head,group_head_again);
+            let (peer_ref,_)=group_manifest.catalog().select(&sibling,1,&group_manifest.manifest().packs)?;
+            assert_eq!(peer_ref.class,ReferenceClass::Live);let peer_entry=&peer_ref.member;
+            let peer_row=CommittedRouteRecord{
+                relative_path:peer_relative.into(),canonical_path:peer_relative.into(),directory_id:derive_directory_id(&owner.binding_digest,"docs"),
+                logical_id:sibling.clone(),source_identity_digest:hash_b3(format!("{phys}\0{peer_relative}\0{}\0{peer_b3}",sibling_bytes.len()).as_bytes()),
+                logical_bytes:sibling_bytes.len() as u64,logical_blake3:peer_b3,wire_bytes:peer_entry.stored_len,
+                selection_revision:owner.selection_revision,policy_revision:owner.policy_revision,split_revision:owner.split_revision,
+                layout:CommittedLayoutPointer::DataPack{logical_id:sibling.clone(),logical_revision:1,generation:group_head.manifest.generation,
+                    pack_id:peer_entry.pack_id.clone(),offset:peer_entry.offset,stored_len:peer_entry.stored_len,head_etag:group_head.etag.clone(),
+                    manifest_seal:group_head.manifest.clone(),pack_etags:group_wire.pack_etags.clone(),format:peer_entry.identity.format,
+                    encrypted:peer_entry.identity.encrypted,key_version:peer_entry.identity.key_version},
+            };
+            drop(peer_source);
+            adapter.reserve_catalog_update(8192)?.commit(|cat|{assert!(cat.records.is_empty());cat.records.insert(peer_relative.into(),peer_row.clone());cat.pack_revisions.insert(sibling.clone(),1);Ok(())})?;
+            let owner_fence=||->Result<()>{
+                ensure!(hash_b3(security::identity(&root,true)?.as_bytes())==owner.root_identity_digest
+                    &&hash_b3(security::identity(&state,true)?.as_bytes())==owner.state_identity_digest,"fixture owner changed");
+                Ok(())
+            };
+            let ordinary_remote_absent=|p:&str|->Result<()>{
+                ensure!(adapter.store.stat(p)?.is_none(),"ordinary target occupied");Ok(())
+            };
+            let absence=|p:&str|->Result<String>{
+                owner_fence()?;ordinary_remote_absent(p)?;
+                ensure!(root.join(p).symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"local restore target occupied");
+                Ok(hash_b3(&serde_json::to_vec(&("actual fixture absence",p,&owner.root_identity_digest,&owner.state_identity_digest))?))
+            };
+            let before_restore={let o=oracle.lock().unwrap();(o.puts,o.pack_get_ranges.len())};
+            let terminal=adapter.restore_reference_group(&owner,&recycle_on,&id,2,"docs/a",&new_b3,&group,
+                GroupRestoreChoice::Alternate{relative:target.into(),explicit_user_choice:true},&absence)?;
+            let pending=adapter.with_catalog_locked(|cat|cat.reference_restore_pending.clone())?.context("real pending restore absent")?;
+            assert_eq!(pending.terminal,terminal);assert_eq!(pending.target,target);assert!(!final_path.exists());
+            adapter.with_catalog_locked(|cat|{assert_eq!(cat.records.len(),1);assert_eq!(cat.records.get(peer_relative),Some(&peer_row));})?;
+            let (_,restored_manifest)=reopened.observe_reference_head_readonly(codec)?;
+            let (live,_)=restored_manifest.catalog().select(&id,2,&restored_manifest.manifest().packs)?;
+            assert_eq!(live.class,ReferenceClass::Live);assert_eq!(live.relative,target);
+            assert_eq!(restored_manifest.catalog().select(&sibling,1,&restored_manifest.manifest().packs)?.0,combined.catalog().select(&sibling,1,&combined.manifest().packs)?.0);
+            let member=live.member.clone();let range=format!("bytes={}-{}",member.offset,member.offset+member.stored_len-1);
+            let selected_key=format!("{namespace}/packs/{}",member.pack_id);
+            let (after_restore,reads_before)={let o=oracle.lock().unwrap();(o.puts,o.pack_get_ranges.len())};
+            assert_eq!(after_restore,before_restore.0+2);assert_eq!(reads_before,before_restore.1);
+            // A real same-byte stranger is refused before even one member
+            // range. Remove only this test-created fixture file afterward.
+            fs::write(&final_path,new_bytes)?;
+            let stranger=crate::remote_store::direct_local_file_id(&File::open(&final_path)?)?;
+            assert!(adapter.hydrate_reference_group_restore(&owner,&root,&owner_fence,&ordinary_remote_absent).is_err());
+            assert_eq!(crate::remote_store::direct_local_file_id(&File::open(&final_path)?)?,stranger);
+            assert_eq!(fs::read(&final_path)?,new_bytes);
+            assert_eq!(oracle.lock().unwrap().pack_get_ranges.len(),reads_before);
+            fs::remove_file(&final_path)?;
+            // Stop only after native single-inode publication, immediately
+            // before local catalog settlement. This is not an artificial
+            // receipt: the production RawJournal committed it itself.
+            let stop_after_publish=||->Result<()>{owner_fence()?;ensure!(!final_path.exists(),"fixture stop before catalog projection");Ok(())};
+            let failure=adapter.hydrate_reference_group_restore(&owner,&root,&stop_after_publish,&ordinary_remote_absent).unwrap_err();
+            assert!(format!("{failure:#}").contains("fixture stop before catalog projection"));
+            let native=crate::remote_store::direct_local_file_id(&File::open(&final_path)?)?;
+            assert_eq!(fs::read(&final_path)?,new_bytes);assert_eq!(fs::read_dir(root.join("docs"))?.count(),2,"only final inode");
+            assert_eq!(adapter.with_catalog_locked(|cat|cat.reference_restore_pending.clone())?,Some(pending.clone()));
+            let scope=hash_b3(&serde_json::to_vec(&("reference-restore-local-v1",&owner.root_identity_digest,&owner.state_identity_digest,
+                &owner.owner_record_digest,&owner.index_epoch_digest,&owner.binding_digest,&pending.projection_receipt))?);
+            let db=rusqlite::Connection::open_with_flags(state.join(cloudsync_workspace_state::DATABASE_FILE),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let receipt:(i64,String,String,u64,String)=db.query_row("SELECT phase,native,target,len,b3 FROM local_ingress_intent WHERE scope=?1",[&scope],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+            assert_eq!(receipt,(4,native.clone(),target.into(),new_bytes.len() as u64,new_b3.clone()));
+            let count:i64=db.query_row("SELECT count(*) FROM local_ingress_intent WHERE scope=?1",[&scope],|r|r.get(0))?;
+            assert_eq!(count,1);drop(db);
+            {
+                let o=oracle.lock().unwrap();assert_eq!(o.puts,after_restore);
+                assert_eq!(&o.pack_get_ranges[reads_before..],&[(selected_key.clone(),Some(range))]);
+                assert_eq!(o.objects.get(&old_key).unwrap().0,old_payload);assert!(o.deletes.is_empty());
+            }
+            // Reopen the actual shared state.db ingress proof through a fresh
+            // adapter. Do not re-range or republish an already committed inode.
+            let adapter=P6SessionCatalogAdapter::new_with_qualified(adapter.store.clone(),adapter.config.clone(),&state,Some("test".into()),true)?;
+            let final_row=adapter.hydrate_reference_group_restore(&owner,&root,&owner_fence,&ordinary_remote_absent)?;
+            assert_eq!(final_row.logical_id,id);assert_eq!(final_row.relative_path,target);assert_eq!(final_row.logical_blake3,new_b3);
+            assert_eq!(final_row.logical_bytes,new_bytes.len() as u64);
+            assert_eq!(crate::remote_store::direct_local_file_id(&File::open(&final_path)?)?,native);
+            assert_eq!(fs::read_dir(root.join("docs"))?.count(),2);
+            adapter.with_catalog_locked(|cat|{
+                assert!(cat.reference_restore_pending.is_none());assert_eq!(cat.records.get(target),Some(&final_row));assert_eq!(cat.records.get(peer_relative),Some(&peer_row));assert_eq!(cat.pack_revisions.get(&sibling),Some(&1));
+                assert_eq!(cat.pack_revisions.get(&id),Some(&2));assert_eq!(cat.reference_projection_receipt.as_deref(),Some(pending.projection_receipt.as_str()));
+            })?;
+            assert!(adapter.hydrate_reference_group_restore(&owner,&root,&owner_fence,&ordinary_remote_absent).is_err());
+            let o=oracle.lock().unwrap();assert_eq!(o.puts,after_restore);assert_eq!(o.pack_get_ranges.len(),reads_before+1);
+            assert_eq!(o.objects.get(&old_key).unwrap().0,old_payload);assert_eq!(o.objects.keys().filter(|k|k.contains("/packs/")).count(),before_pack_objects);
+            assert!(o.deletes.is_empty());
+            continue;
+        }
+
         let before_puts=oracle.lock().unwrap().puts;
         // Explicit alternate target is actual logical metadata only; this
         // test owns the empty target and exercises the actual native CAS.
