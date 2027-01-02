@@ -1410,6 +1410,24 @@ fn local_ordinary_common_delayed_recycle_and_restore_same_inode()->Result<()>{
   observation_digest(("fixture-remote-live",&fresh))
  };
  let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ // Actual reappearance before the first due instant cancels the
+ // synthetic waiting row without touching remote content.
+ assert_eq!(delay.observe_missing(&pending,100,4,local_absence()?)?,DelayObservation::Waiting{due_ms:4100});
+ let local_path=local.join("original.bin");
+ fs::write(&local_path,b"synthetic changed replacement")?;
+ let mut present=open_observe(&local_path)?;
+ let present_id=receipt(&present,"original.bin")?;
+ let mut bytes=Vec::new();present.read_to_end(&mut bytes)?;
+ assert_eq!(bytes,b"synthetic changed replacement");
+ ensure!(receipt(&present,"original.bin")?==present_id,"fixture reappearance changed");
+ let present_proof=observation_digest(("fixture-actual-reappearance",&present_id,blake3::hash(&bytes).to_hex().to_string()))?;
+ drop(present);
+ assert_eq!(delay.observe_reappeared(&pending,present_proof)?,crate::remote_delete_delay::Reappeared::CancelledBeforeDispatchReplaceSameLogical);
+ assert!(delay.next_due()?.is_none());
+ assert_eq!(receipt(&open_observe(&root.join("original.bin"))?,"original.bin")?,old);
+ assert_eq!(journal.observe_committed_identity(&logical.member)?.context("predecessor identity disappeared")?.logical_id,logical.logical_id);
+ fs::remove_file(&local_path)?;
+ // A second absence starts a fresh four-second delay.
  assert_eq!(delay.observe_missing(&pending,1000,4,local_absence()?)?,DelayObservation::Waiting{due_ms:5000});
  assert!(delay.arm_due(&pending,4999,4,local_absence()?,live_predecessor()?).is_err());
  assert!(root.join("original.bin").exists());
