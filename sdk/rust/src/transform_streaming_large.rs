@@ -743,7 +743,9 @@ fn decode_rclone_pair_streaming_inner<R:Read,W:Write>(
         remaining: stored_len,
         ended: false,
     };
-    let mut sink = StageDigest::new(out, expected_len, meta.md5.as_deref().unwrap_or_default());
+    // `require_native_blake3` left a sidecar with MD5 only for an authenticated BLAKE3.
+    let md5 = if blake3_only { "" } else { meta.md5.as_deref().unwrap_or_default() };
+    let mut sink = StageDigest::new(out, expected_len, md5);
     match meta.mode {
         RCLONE_COMPRESS_MODE_UNCOMPRESSED => {
             ensure!(
@@ -846,7 +848,7 @@ mod observed_pair_tests{
 
 #[cfg(test)]
 #[test]
-fn native_pair_default_refuses_md5_before_payload_io_and_explicit_legacy_still_works()->Result<()>{
+fn md5_sidecar_of_old_builds_needs_the_authenticated_blake3()->Result<()>{
     use protocol_digest::Digest;
     struct NoRead;
     impl Read for NoRead{
@@ -860,12 +862,22 @@ fn native_pair_default_refuses_md5_before_payload_io_and_explicit_legacy_still_w
     let mut meta=pair.metadata_struct.clone();meta.blake3=None;
     meta.md5=Some(::hex::encode(protocol_digest::Md5::digest(&plain)));
     let legacy=serde_json::to_vec(&meta)?;
-    assert!(decode_native_blake3_pair_streaming(&pair.data_name,NoRead,stored,&legacy,expected,limits,std::io::sink()).is_err());
+    // Without an authenticated digest nothing but the MD5 could prove the content.
     assert!(decode_native_blake3_pair_observed(&pair.data_name,NoRead,stored,&legacy,expected.len,limits,std::io::sink()).is_err());
     assert_eq!(decode_rclone_pair_streaming_with_receipt(&pair.data_name,&pair.data[..],stored,&legacy,expected,limits,std::io::sink())?,(expected.len,expected.blake3));
     assert_eq!(decode_native_blake3_pair_streaming(&pair.data_name,&pair.data[..],stored,&pair.metadata,expected,limits,std::io::sink())?,(expected.len,expected.blake3));
     let stage=tempfile::tempdir()?;
-    assert!(decode_native_blake3_pair_to_private_stage(&pair.data_name,std::io::Cursor::new(&pair.data),&legacy,expected,limits,stage.path()).is_err());
+    // 0.1.4 wrote this, for gzip also with an empty MD5. The BLAKE3 of the record decides.
+    meta.md5=Some(String::new());let empty=serde_json::to_vec(&meta)?;
+    meta.md5=Some("0".repeat(32));let wrong_md5=serde_json::to_vec(&meta)?;
+    for old in [&legacy,&empty,&wrong_md5]{
+        assert_eq!(decode_native_blake3_pair_streaming(&pair.data_name,&pair.data[..],stored,old,expected,limits,std::io::sink())?,(expected.len,expected.blake3));
+        let read=decode_native_blake3_pair_to_private_stage(&pair.data_name,std::io::Cursor::new(&pair.data),old,expected,limits,stage.path())?;
+        assert_eq!(std::fs::read(read.path())?,plain);
+    }
+    let other=ExpectedLogical{blake3:[7;32],..expected};
+    assert!(decode_native_blake3_pair_streaming(&pair.data_name,&pair.data[..],stored,&legacy,other,limits,std::io::sink()).is_err());
+    assert!(decode_native_blake3_pair_to_private_stage(&pair.data_name,std::io::Cursor::new(&pair.data),&legacy,other,limits,stage.path()).is_err());
     assert_eq!(std::fs::read_dir(stage.path())?.count(),0);
     Ok(())
 }

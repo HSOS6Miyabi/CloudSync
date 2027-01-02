@@ -3397,7 +3397,10 @@ fn import_large_streaming_impl(
 
             let parsed: RcloneObjectMetadata =
                 serde_json::from_slice(&plain_sidecar).context("parse rclone compress sidecar")?;
-            if !explicit_foreign_compat{parsed.require_native_blake3(None)?;}
+            if !explicit_foreign_compat{
+                let signed=opened_manifest.as_ref().map(|m|blake3::Hash::from_hex(&m.logical_blake3)).transpose()?;
+                parsed.require_native_blake3(signed.as_ref().map(|digest|digest.as_bytes()))?;
+            }
             let side_logical_len =
                 u64::try_from(parsed.size).context("negative sidecar logical size")?;
             ensure!(
