@@ -44,3 +44,20 @@
 - **提交前不可见**：所有未完成分片先写入私有 `journal_root/<session_id>/stage/` 并逐片刷盘记录 `intent.json` 回执；中断时目标目录 **`0` 个半成品成员**，外部 `rclone`/`OpenList` 在最终标记发布前完全不可见。
 - **断点续传与残损修复**：`resume_large_streaming_recoverable` 先核对源文件大小与 `BLAKE3`（若源已漂移则返回 `ExportOutcome::SourceDriftedHold`，不污染目标），再逐片复核暂存区内已有分片的字节数、`BLAKE3`。完好分片直接零重传复用，残损/截断分片自动删除并从对应偏移重传。
 - **目标占用与并发双写保护**：发布阶段使用会话级文件锁与 `move_no_replace` 不覆盖移动；若目标逻辑名或任一分片路径已存在（或双进程/双线程并发争抢同一逻辑目标），败方立即回滚已移动分片并返回 `ExportOutcome::TargetOccupiedCollisionHold`，绝不覆盖或混合两代分片。
+
+## 5. 按目录单文件上限与强制分块契约（Mandatory Per-Directory Forced Chunking）
+
+- **公共接口位置**：
+  - `crates/base/src/storage_capability.rs`：`UNLIMITED_SINGLE_FILE_UPLOAD_BYTES`（`i64::MAX as u64` / `LONG_MAX`）、`FORCED_CHUNK_SAFETY_MARGIN_BYTES`（`4 KiB`）、`MIN_FORCED_CHUNK_PART_BYTES`（`1024 B`）、`parent_dir_of_rel_path`、`DirectoryUploadLimit`、`ForcedChunkPlan`、`ForcedSplitRouteUnqualified`、`resolve_forced_chunk_plan`。
+  - `crates/formats/src/large_file_chunk_policy.rs`：`SplitSettingV2::resolve_with_directory_limit(file_bytes, driver_max_bytes)` 与 `LargeFileSplitPolicyV2::resolve_for_upload(binding, path, file_bytes, limit_provider)`。
+- **按目录查询（禁止全局查询）**：上传前必须以 `parent_dir_of_rel_path(path)` 向驱动查询目标父目录的 `max_single_file_upload_bytes(rel_dir)`，因为虚拟目录/聚合挂载下的不同子目录可能对应不同底层限制。
+- **精确触发边界与保守分块大小**：
+  - `driver_max_bytes >= UNLIMITED_SINGLE_FILE_UPLOAD_BYTES`（`LONG_MAX`）：无限制，原样透传用户分块配置，`forced = false`。**当前所有生产存储驱动均返回 `LONG_MAX`**。
+  - `driver_max_bytes < UNLIMITED_SINGLE_FILE_UPLOAD_BYTES` 且 `file_bytes >= driver_max_bytes`（含精确等于边界）：强制激活分块（`forced = true`），即使当前用户策略为 `SplitSettingV2::Off` 亦自动隐式启用 `SplitFormatV2::RcloneSimpleJson` 分块前处理器；若用户已开启分块，则保留用户格式。
+  - 保守分块大小：`part_bytes = min(user_part_bytes, driver_max_bytes - 4 KiB)`，`threshold_bytes = min(user_threshold_bytes, driver_max_bytes - 1).max(part_bytes)`；从而保证每片 `<= driver_max_bytes - 4 KiB` 且 `file_bytes >= driver_max_bytes > threshold_bytes`。
+  - `file_bytes < driver_max_bytes`：`forced = false`；若用户开启了分块且配置的分片大小超过 `driver_max_bytes - 4 KiB`，仍将其夹紧至保守上限。
+- **极小上限与不合格路径 fail-closed**：
+  - 若 `driver_max_bytes < 4 KiB + 1024 B`（即减去 `4 KiB` 安全余量后不足 `MIN_FORCED_CHUNK_PART_BYTES = 1024 B`），`resolve_forced_chunk_plan` 必须直接返回 `Err` 拒绝上传。
+  - 在没有合格分块写入器的普通直传路由中遇到 `forced == true` 时，返回类型化错误 `ForcedSplitRouteUnqualified`，禁止静默以单对象上传或绕过限制。
+  - 在已启用的 CloudSync 处理器路由中，当 `forced == true` 时，强制分块优先于 Pack，并允许 `driver_max_bytes - 4 KiB` 产生的非 `4 MiB` 对齐分片大小（不放宽未强制时的原有上下限）。
+  - Restic 仓库家族原生分块，不接入本强制分块中间件。

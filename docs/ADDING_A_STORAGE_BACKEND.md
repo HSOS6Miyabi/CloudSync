@@ -14,6 +14,14 @@
 
 ## 需求范围与共享实现
 
+- **按目录单文件上传大小上限与强制分块（`DirectoryUploadLimit`）**：
+  - 所有适用存储驱动（`Store`、WPS、OneDrive、Google Drive、自建 Server 客户端及新增驱动）须实现公共 trait `cloudsync_base::storage_capability::DirectoryUploadLimit` 的 `max_single_file_upload_bytes(&self, rel_dir: &str) -> u64`。
+  - 默认实现返回 `UNLIMITED_SINGLE_FILE_UPLOAD_BYTES`（`i64::MAX as u64` / `LONG_MAX`）；**当前所有生产存储驱动均返回 `LONG_MAX`**，不在驱动内硬编码任何有限生产上限。
+  - **禁止全局询问**：必须在每次上传前按**目标父目录（`parent_dir_of_rel_path(rel_path)`）**单独查询，因为虚拟目录或聚合目录树下的不同子目录可能映射到不同底层存储与不同上限。
+  - 当某目录上报有限上限（`< LONG_MAX`）且待上传文件大小 `file_bytes >= driver_max` 时，共享中间件（`resolve_forced_chunk_plan` / `LargeFileSplitPolicyV2::resolve_for_upload`）会自动隐式执行分块前处理器（无论用户是否开启分块），分块大小取保守值 `min(用户配置的分块大小, driver_max - 4 KiB)`；若上报上限过小（`<= 4 KiB + 1023 B`）或当前上传路径无合格分块写入器，则 fail-closed 拒绝（`ForcedSplitRouteUnqualified`），绝不静默截断或绕过。
+  - **保持驱动层精简**：驱动只负责如实上报按目录单文件上限，严禁在驱动内重复实现切块、拼装或分片策略逻辑。
+  - **Restic 家族除外**：Restic 仓库原生自带分块，不接入 CloudSync 强制分块中间件。
+
 - **默认覆盖全驱动**：用户描述修复、新功能、需求变更时，若只拿 WPS、OneDrive、Google Drive、S3、WebDAV、SFTP 等某个存储驱动作为示例，视为同一类问题或需求的举例，不得自行收窄为该驱动专属任务。除非用户明确要求只处理某驱动，或者功能确实依赖该供应商协议独有语义，否则本轮工作需覆盖所有适用存储驱动。
 - **先共用后接入**：先核查所有当前驱动及其调用链、公共接口、能力矩阵、现有行为与测试，再确定共享 Rust 核心、同步状态/决策/调度/进度、桌面/服务端 IPC 与交互等实现位置。可抽象的共同功能由共享层统一实现，禁止将其硬编码于单一驱动，或在多个驱动里复制同一套逻辑；各适配器仅负责协议差异、原生特性和必要的能力映射。
 - **保留真实边界**：供应商不支持某能力时，通过统一能力接口明确表达限制与合理降级，不伪造能力，不把某品牌作为通用逻辑的特判。用户确实限定范围或协议固有限制时，应在变更说明中写出例外及适用范围。
@@ -165,6 +173,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 ### 安全与构建门禁
 - [ ] 未修改哈希钉死的 `Validate-ShellGeneration.ps1`、`register-shell-machine.ps1`、`Initialize-MachineRegistration.ps1`，未在未更新哈希校验前改动 `CloudSyncMachine.iss` 的 `[Files]`。
 - [ ] 未提交任何个人凭据、Cookie、Token、私钥或测试账号信息。
+- [ ] 已实现 `cloudsync_base::storage_capability::DirectoryUploadLimit`（按目标父目录查询，禁止全局查询；默认返回 `UNLIMITED_SINGLE_FILE_UPLOAD_BYTES` / `LONG_MAX`，不在驱动内重复实现分块逻辑；Restic 家族除外）。
 - [ ] 若支持大文件分块，已验证自定义分片大小（`4 MiB` 正整数倍）与触发阈值校验在 Rust / IPC / Desktop UI 一致。
 - [ ] 若接入 `cloudsync serve`，已验证透明前处理器（压缩/加密/分块/打包）与分享/流式 ZIP 端到端正常且无敏感信息泄露。
 - [ ] 从仓库根目录执行 `cargo build --release --features webdav-http3` 与 `cargo test`（含 `CLOUDSYNC_USN_ACCESS=off` 隔离用例），保留[目标编译参数](CPU-ACCELERATION-ZH.md)。

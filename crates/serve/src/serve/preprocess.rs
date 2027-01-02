@@ -765,6 +765,9 @@ impl Preprocessor {
         let rel=self.rel_path(full_path);
         if rel.is_empty()||self.effective_for_rel(rel).active(){return Ok(false)}
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        if Self::directory_has_finite_upload_limit(store, &parent) {
+            return Ok(false);
+        }
         let mapped=self.0.ext_rules.stored(&leaf,cloudsync_base::processor_policy::NameMode::Plain)?;
         if join_child(&parent,&mapped)!=full_path{return Ok(false)}
         match self.resolve_physical_entry(store,full_path)?{
@@ -812,6 +815,9 @@ impl Preprocessor {
         ensure!(self.stored_destination(store,full_path,true)?.is_empty(),
             "fresh compression ingress destination occupied; existing objects preserved");
         let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        if Self::directory_has_finite_upload_limit(store, &parent) {
+            return Ok(None);
+        }
         let mapped=self.0.ext_rules.stored(&leaf,cloudsync_base::processor_policy::NameMode::Plain)?;
         if join_child(&parent,&mapped)!=full_path{return Ok(None)}
         self.reject_fresh_pair_aliases(store,&parent,&leaf,None)?;
@@ -1870,7 +1876,7 @@ impl Preprocessor {
             !(repair && numbered && !whole.is_empty()),
             "this file exists both whole and as numbered parts (.001, .002, ...); remove or rename one of them in the storage first"
         );
-        if !repair && self.0.split_mode == SplitMode::Rclone {
+        if !repair && (self.0.split_mode == SplitMode::Rclone || Self::directory_has_finite_upload_limit(store, &phys_parent)) {
             if let [PhysicalMatch::Single { phys_path, stat, .. }] = &whole[..] {
                 ensure!(!found.is_empty() || !is_chunk_marker(store, phys_path, stat)?, "parts of this file are missing");
             }
@@ -2285,6 +2291,55 @@ impl Preprocessor {
         }
     }
 
+    fn directory_has_finite_upload_limit(store: &Store, phys_parent: &str) -> bool {
+        use cloudsync_base::storage_capability::{
+            DirectoryUploadLimit, UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+        };
+        store.max_single_file_upload_bytes(phys_parent) < UNLIMITED_SINGLE_FILE_UPLOAD_BYTES
+    }
+
+    /// Resolve whether uploading `plain_len` bytes into `phys_parent` should
+    /// execute the split preprocessor — either because user split is enabled
+    /// or because the driver reports a finite per-directory single-file limit
+    /// `<= plain_len` (mandatory per-directory forced chunking).
+    #[allow(dead_code)]
+    fn resolve_upload_split(
+        &self,
+        store: &Store,
+        phys_parent: &str,
+        plain_len: u64,
+    ) -> Result<Option<(SplitMode, u64)>> {
+        use cloudsync_base::storage_capability::{resolve_forced_chunk_plan, DirectoryUploadLimit};
+        let driver_max = store.max_single_file_upload_bytes(phys_parent);
+        let (user_part, user_threshold) = if self.0.split_mode != SplitMode::Off {
+            (
+                Some(self.0.split_part_bytes),
+                Some(self.0.split_threshold_bytes),
+            )
+        } else {
+            (None, None)
+        };
+        let plan = resolve_forced_chunk_plan(plain_len, driver_max, user_part, user_threshold)?;
+        if plan.forced {
+            let mode = match self.0.split_mode {
+                SplitMode::Off => SplitMode::Rclone,
+                other => other,
+            };
+            let part = plan
+                .part_bytes
+                .context("forced chunk plan missing part_bytes")?;
+            return Ok(Some((mode, part)));
+        }
+        if self.0.split_mode != SplitMode::Off {
+            if let (Some(part), Some(threshold)) = (plan.part_bytes, plan.threshold_bytes) {
+                if plain_len > threshold {
+                    return Ok(Some((self.0.split_mode, part)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     // Legacy fixture writer for decoder/projection scenarios only. Never a production ingress fallback.
     #[cfg(test)]
     pub fn write_logical_file(&self, store: &Store, full_path: &str, src: &Path) -> Result<()> {
@@ -2312,9 +2367,19 @@ impl Preprocessor {
             transform::should_attempt_compression_for_file(Some(&logical_leaf), &src_handle, plain_len)?
         };
 
-        // Route 1: Split mode active and source exceeds split threshold.
-        if self.0.split_mode != SplitMode::Off && plain_len > self.0.split_threshold_bytes {
-            let published = self.write_split_file(store, &phys_parent, &logical_leaf, src, plain_len)?;
+        // Route 1: Split mode active (explicit user split or mandatory per-directory forced chunking).
+        if let Some((effective_split_mode, effective_part_bytes)) =
+            self.resolve_upload_split(store, &phys_parent, plain_len)?
+        {
+            let published = self.write_split_file_with(
+                store,
+                &phys_parent,
+                &logical_leaf,
+                src,
+                plain_len,
+                effective_split_mode,
+                effective_part_bytes,
+            )?;
             return self.remove_stored(store, &previous, &published);
         }
 
@@ -2417,12 +2482,21 @@ impl Preprocessor {
             }
         }
 
-        if self.0.split_mode == SplitMode::Rclone
+        if (self.0.split_mode == SplitMode::Rclone
+            || Self::directory_has_finite_upload_limit(store, &phys_parent))
             && plain_len <= 1023
             && cloudsync_base::large_file_chunk::rclone_small_needs_wrapper(&std::fs::read(src)?)
         {
             // Stored as it is, this file would be taken for a split marker.
-            let published = self.write_split_file(store, &phys_parent, &logical_leaf, src, plain_len)?;
+            let published = self.write_split_file_with(
+                store,
+                &phys_parent,
+                &logical_leaf,
+                src,
+                plain_len,
+                SplitMode::Rclone,
+                self.0.split_part_bytes,
+            )?;
             return self.remove_stored(store, &previous, &published);
         }
         store.publish(&target_full, src)?;
@@ -2435,20 +2509,21 @@ impl Preprocessor {
     /// from the reusable source without creating per-part `NamedTempFile` copies
     /// on disk; part 1 is re-read from offset 0 at the end (OUT-22).
     #[cfg(test)]
-    fn write_split_file(
+    fn write_split_file_with(
         &self,
         store: &Store,
         phys_parent: &str,
         logical_leaf: &str,
         src: &Path,
         plain_len: u64,
+        split_mode: SplitMode,
+        part_size: u64,
     ) -> Result<Vec<String>> {
         const BOUNDED_MEM_PART_MAX: u64 = 16 * 1024 * 1024;
-        let part_size = self.0.split_part_bytes;
         let use_bounded_mem = part_size <= BOUNDED_MEM_PART_MAX;
         let mut published = Vec::new();
         let mut first_deferred: Option<(String, u64, Option<tempfile::NamedTempFile>)> = None;
-        match self.0.split_mode {
+        match split_mode {
             SplitMode::Off => unreachable!(),
             SplitMode::Rclone => {
                 let old_first = join_child(phys_parent, &format!("{logical_leaf}{RCLONE_CHUNK_INFIX}001"));
@@ -4383,5 +4458,79 @@ mod tests {
         drop(held);
         f.put(&pp, "a.txt", &new).unwrap();
         assert_eq!(f.get(&pp, "a.txt").unwrap(), Some(new));
+    }
+
+    #[test]
+    fn mandatory_per_directory_forced_chunking_serve_roundtrip() -> Result<()> {
+        use cloudsync_base::storage_capability::UNLIMITED_SINGLE_FILE_UPLOAD_BYTES;
+        use cloudsync_store::remote_store::ScopedLocalDirectoryUploadLimits;
+
+        let f = Fixture::new();
+        // User split is OFF; forced chunking must still activate implicitly for `limited/`.
+        let pp = f.pp(&[]);
+        assert_eq!(pp.0.split_mode, SplitMode::Off);
+
+        let mut limits = BTreeMap::new();
+        limits.insert("limited".to_owned(), 32 * 1024);
+        limits.insert("unlimited".to_owned(), UNLIMITED_SINGLE_FILE_UPLOAD_BYTES);
+        let _guard = ScopedLocalDirectoryUploadLimits::install(f.dir.path(), limits)?;
+
+        let payload_32k = content(32 * 1024, 0x5A);
+        let expected_hash = blake3::hash(&payload_32k);
+
+        // 1. Upload 32 KiB into `limited/big.bin` -> implicitly chunked into <= 28 KiB parts (28 KiB + 4 KiB).
+        f.put(&pp, "limited/big.bin", &payload_32k)?;
+        let tree = f.tree();
+        let p1 = tree
+            .get("limited/big.bin.rclone_chunk.001")
+            .expect("part 1 must exist");
+        let p2 = tree
+            .get("limited/big.bin.rclone_chunk.002")
+            .expect("part 2 must exist");
+        assert_eq!(p1.len(), 28 * 1024);
+        assert_eq!(p2.len(), 4 * 1024);
+        assert!(p1.len() <= 28 * 1024 && p2.len() <= 28 * 1024);
+        assert!(tree.contains_key("limited/big.bin"), "rclone metadata marker must exist");
+        assert!(
+            !tree.contains_key("limited/big.bin.rclone_chunk.003"),
+            "no unexpected third part"
+        );
+
+        // Logical stat, listing, and readback transparently reassemble with exact BLAKE3 match.
+        let st = pp.stat_logical(&f.store, "limited/big.bin")?.expect("logical stat");
+        assert!(st.file);
+        assert_eq!(st.size, 32 * 1024);
+        let listed = pp.list_logical(&f.store, "limited")?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "limited/big.bin");
+        assert_eq!(listed[0].1.size, 32 * 1024);
+        let read_back = f.get(&pp, "limited/big.bin")?.expect("read back limited/big.bin");
+        assert_eq!(blake3::hash(&read_back), expected_hash);
+
+        // 2. Upload 32 KiB - 1 into `limited/below.bin` -> below limit, stored as single unsplit object.
+        let payload_below = content(32 * 1024 - 1, 0x33);
+        f.put(&pp, "limited/below.bin", &payload_below)?;
+        let tree_after_below = f.tree();
+        assert_eq!(
+            tree_after_below.get("limited/below.bin").map(Vec::len),
+            Some(32 * 1024 - 1)
+        );
+        assert!(!tree_after_below.contains_key("limited/below.bin.rclone_chunk.001"));
+        assert_eq!(
+            blake3::hash(&f.get(&pp, "limited/below.bin")?.unwrap()),
+            blake3::hash(&payload_below)
+        );
+
+        // 3. Upload 32 KiB into `unlimited/big.bin` -> stored as single unsplit object!
+        f.put(&pp, "unlimited/big.bin", &payload_32k)?;
+        let tree_final = f.tree();
+        assert_eq!(
+            tree_final.get("unlimited/big.bin").map(Vec::len),
+            Some(32 * 1024)
+        );
+        assert!(!tree_final.contains_key("unlimited/big.bin.rclone_chunk.001"));
+        let read_unlim = f.get(&pp, "unlimited/big.bin")?.expect("read back unlimited/big.bin");
+        assert_eq!(blake3::hash(&read_unlim), expected_hash);
+        Ok(())
     }
 }

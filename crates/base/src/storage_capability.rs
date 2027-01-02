@@ -301,3 +301,348 @@ pub const fn openlist_rclone_split_capabilities()->ProviderUploadCapabilities{
   assert!(webdav_like.require_conditional_replace().is_err());
  }
 }
+
+/// Default per-directory single-file upload size limit (`LONG_MAX`): unlimited.
+/// All current production storage drivers return this value.
+pub const UNLIMITED_SINGLE_FILE_UPLOAD_BYTES: u64 = i64::MAX as u64;
+
+/// Conservative safety margin subtracted from a finite driver single-file limit
+/// when computing forced chunk part sizes (`4 KiB`).
+pub const FORCED_CHUNK_SAFETY_MARGIN_BYTES: u64 = 4 * 1024;
+
+/// Minimum allowed part size for mandatory forced chunking (`1 KiB`).
+pub const MIN_FORCED_CHUNK_PART_BYTES: u64 = 1024;
+
+/// Extract the normalized parent directory of a relative logical path without
+/// leading or trailing slashes (`""` for root-level files).
+pub fn parent_dir_of_rel_path(rel_path: &str) -> &str {
+    let trimmed = rel_path.trim_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) => parent.trim_matches('/'),
+        None => "",
+    }
+}
+
+/// Typed fail-closed error returned when a storage directory reports a finite
+/// single-file upload limit `<= file_bytes`, requiring mandatory forced chunking,
+/// but the active upload route has no qualified split writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForcedSplitRouteUnqualified {
+    pub path: String,
+    pub file_bytes: u64,
+    pub driver_max_bytes: u64,
+}
+
+impl std::fmt::Display for ForcedSplitRouteUnqualified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "mandatory per-directory forced chunking required for '{}' ({} bytes >= driver limit {} bytes), but this upload route has no qualified split writer",
+            self.path, self.file_bytes, self.driver_max_bytes
+        )
+    }
+}
+
+impl std::error::Error for ForcedSplitRouteUnqualified {}
+
+/// Per-directory single-file upload limit capability reported by storage drivers.
+///
+/// MUST be queried per target parent directory before upload — NEVER globally —
+/// because virtual/aggregated directories may map to heterogeneous underlying
+/// storage backends with different limits.
+pub trait DirectoryUploadLimit {
+    /// Query the maximum single-file upload size (in bytes) for `rel_dir`.
+    /// Default implementation returns `UNLIMITED_SINGLE_FILE_UPLOAD_BYTES` (`LONG_MAX`).
+    fn max_single_file_upload_bytes(&self, _rel_dir: &str) -> u64 {
+        UNLIMITED_SINGLE_FILE_UPLOAD_BYTES
+    }
+}
+
+/// Helper provider that always reports `UNLIMITED_SINGLE_FILE_UPLOAD_BYTES`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnlimitedDirectoryUploadLimit;
+
+impl DirectoryUploadLimit for UnlimitedDirectoryUploadLimit {}
+
+/// Pure planning result for per-directory mandatory forced chunking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForcedChunkPlan {
+    pub forced: bool,
+    pub part_bytes: Option<u64>,
+    pub threshold_bytes: Option<u64>,
+    pub driver_max_bytes: u64,
+}
+
+/// Resolve whether an upload of `file_bytes` into a directory with single-file
+/// limit `driver_max_bytes` requires mandatory forced chunking, and compute the
+/// effective `(part_bytes, threshold_bytes)`.
+///
+/// Exact semantics:
+/// - `driver_max_bytes >= UNLIMITED_SINGLE_FILE_UPLOAD_BYTES`: unlimited; pass
+///   through `(user_part_bytes, user_threshold_bytes)` unchanged (`forced = false`).
+/// - `driver_max_bytes < UNLIMITED_SINGLE_FILE_UPLOAD_BYTES`:
+///   - `conservative_cap = driver_max_bytes - 4 KiB`.
+///   - If `file_bytes >= driver_max_bytes`: `forced = true` (even when user split
+///     is Off), failing closed if `conservative_cap < MIN_FORCED_CHUNK_PART_BYTES`.
+///     `part_bytes = min(user_part_bytes, conservative_cap)`,
+///     `threshold_bytes = min(user_threshold_bytes, driver_max_bytes - 1).max(part_bytes)`.
+///   - If `file_bytes < driver_max_bytes`: `forced = false`. If user split is On,
+///     clamp `part_bytes` to `conservative_cap` when valid (or fail closed if the
+///     user chunk size itself reaches/exceeds `driver_max_bytes`).
+pub fn resolve_forced_chunk_plan(
+    file_bytes: u64,
+    driver_max_bytes: u64,
+    user_part_bytes: Option<u64>,
+    user_threshold_bytes: Option<u64>,
+) -> anyhow::Result<ForcedChunkPlan> {
+    if driver_max_bytes >= UNLIMITED_SINGLE_FILE_UPLOAD_BYTES {
+        return Ok(ForcedChunkPlan {
+            forced: false,
+            part_bytes: user_part_bytes,
+            threshold_bytes: user_threshold_bytes,
+            driver_max_bytes,
+        });
+    }
+
+    let conservative_cap = driver_max_bytes.checked_sub(FORCED_CHUNK_SAFETY_MARGIN_BYTES);
+
+    if file_bytes >= driver_max_bytes {
+        let Some(cap) = conservative_cap.filter(|&c| c >= MIN_FORCED_CHUNK_PART_BYTES) else {
+            anyhow::bail!(
+                "driver single-file upload limit ({driver_max_bytes} bytes) is too small for mandatory forced chunking (minimum {} bytes)",
+                FORCED_CHUNK_SAFETY_MARGIN_BYTES + MIN_FORCED_CHUNK_PART_BYTES
+            );
+        };
+        let part = user_part_bytes.map_or(cap, |u| u.min(cap));
+        anyhow::ensure!(
+            part >= MIN_FORCED_CHUNK_PART_BYTES,
+            "forced chunk part size ({part} bytes) is below minimum ({MIN_FORCED_CHUNK_PART_BYTES} bytes)"
+        );
+        let max_threshold = driver_max_bytes - 1;
+        let threshold = user_threshold_bytes
+            .map_or(max_threshold, |t| t.min(max_threshold))
+            .max(part);
+        return Ok(ForcedChunkPlan {
+            forced: true,
+            part_bytes: Some(part),
+            threshold_bytes: Some(threshold),
+            driver_max_bytes,
+        });
+    }
+
+    if let Some(u) = user_part_bytes {
+        if let Some(cap) = conservative_cap.filter(|&c| c >= MIN_FORCED_CHUNK_PART_BYTES) {
+            let part = u.min(cap);
+            anyhow::ensure!(
+                part >= MIN_FORCED_CHUNK_PART_BYTES,
+                "chunk part size ({part} bytes) is below minimum ({MIN_FORCED_CHUNK_PART_BYTES} bytes)"
+            );
+            let threshold = user_threshold_bytes.map(|t| t.max(part));
+            Ok(ForcedChunkPlan {
+                forced: false,
+                part_bytes: Some(part),
+                threshold_bytes: threshold,
+                driver_max_bytes,
+            })
+        } else {
+            anyhow::ensure!(
+                u < driver_max_bytes,
+                "configured chunk part size ({u} bytes) exceeds tiny driver single-file upload limit ({driver_max_bytes} bytes)"
+            );
+            Ok(ForcedChunkPlan {
+                forced: false,
+                part_bytes: Some(u),
+                threshold_bytes: user_threshold_bytes,
+                driver_max_bytes,
+            })
+        }
+    } else {
+        Ok(ForcedChunkPlan {
+            forced: false,
+            part_bytes: None,
+            threshold_bytes: None,
+            driver_max_bytes,
+        })
+    }
+}
+
+/// Preflight check for an unsplit upload route. Queries `limit_provider` for
+/// the parent directory of `rel_path` and fails closed with
+/// `ForcedSplitRouteUnqualified` if mandatory forced chunking is required.
+pub fn preflight_unsplit_upload_limit(
+    rel_path: &str,
+    file_bytes: u64,
+    limit_provider: &dyn DirectoryUploadLimit,
+) -> anyhow::Result<ForcedChunkPlan> {
+    preflight_unsplit_upload_limit_for_dir(
+        parent_dir_of_rel_path(rel_path),
+        rel_path,
+        file_bytes,
+        limit_provider,
+    )
+}
+
+/// Preflight check for an unsplit upload route given an explicit parent
+/// directory identifier `rel_dir` and display `path`.
+pub fn preflight_unsplit_upload_limit_for_dir(
+    rel_dir: &str,
+    path: &str,
+    file_bytes: u64,
+    limit_provider: &dyn DirectoryUploadLimit,
+) -> anyhow::Result<ForcedChunkPlan> {
+    let driver_max = limit_provider.max_single_file_upload_bytes(rel_dir);
+    let plan = resolve_forced_chunk_plan(file_bytes, driver_max, None, None)?;
+    if plan.forced {
+        return Err(ForcedSplitRouteUnqualified {
+            path: path.to_owned(),
+            file_bytes,
+            driver_max_bytes: driver_max,
+        }
+        .into());
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod forced_chunk_tests {
+    use super::*;
+
+    struct DefaultDriver;
+    impl DirectoryUploadLimit for DefaultDriver {}
+
+    struct HeterogeneousDriver;
+    impl DirectoryUploadLimit for HeterogeneousDriver {
+        fn max_single_file_upload_bytes(&self, rel_dir: &str) -> u64 {
+            match rel_dir.trim_matches('/') {
+                "dir_a" => 1024 * 1024,
+                "dir_b" => UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+                _ => UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+            }
+        }
+    }
+
+    #[test]
+    fn default_driver_returns_long_max_and_passes_through() -> anyhow::Result<()> {
+        let driver = DefaultDriver;
+        assert_eq!(
+            driver.max_single_file_upload_bytes("any/sub/dir"),
+            UNLIMITED_SINGLE_FILE_UPLOAD_BYTES
+        );
+        assert_eq!(UNLIMITED_SINGLE_FILE_UPLOAD_BYTES, i64::MAX as u64);
+
+        let plan = resolve_forced_chunk_plan(
+            10 * 1024 * 1024,
+            driver.max_single_file_upload_bytes("any"),
+            None,
+            None,
+        )?;
+        assert_eq!(
+            plan,
+            ForcedChunkPlan {
+                forced: false,
+                part_bytes: None,
+                threshold_bytes: None,
+                driver_max_bytes: UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+            }
+        );
+
+        let plan_user = resolve_forced_chunk_plan(
+            10 * 1024 * 1024,
+            UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+            Some(4 * 1024 * 1024),
+            Some(8 * 1024 * 1024),
+        )?;
+        assert_eq!(
+            plan_user,
+            ForcedChunkPlan {
+                forced: false,
+                part_bytes: Some(4 * 1024 * 1024),
+                threshold_bytes: Some(8 * 1024 * 1024),
+                driver_max_bytes: UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn heterogeneous_per_directory_and_exact_boundary() -> anyhow::Result<()> {
+        assert_eq!(parent_dir_of_rel_path("root.bin"), "");
+        assert_eq!(parent_dir_of_rel_path("/root.bin"), "");
+        assert_eq!(parent_dir_of_rel_path("dir_a/file.bin"), "dir_a");
+        assert_eq!(parent_dir_of_rel_path("/dir_a/sub/file.bin"), "dir_a/sub");
+
+        let driver = HeterogeneousDriver;
+        let limit_a = driver.max_single_file_upload_bytes(parent_dir_of_rel_path("dir_a/f.bin"));
+        let limit_b = driver.max_single_file_upload_bytes(parent_dir_of_rel_path("dir_b/f.bin"));
+        assert_eq!(limit_a, 1024 * 1024);
+        assert_eq!(limit_b, UNLIMITED_SINGLE_FILE_UPLOAD_BYTES);
+
+        // Exact boundary: driver_max - 1 is NOT forced.
+        let below = resolve_forced_chunk_plan(limit_a - 1, limit_a, None, None)?;
+        assert!(!below.forced);
+        assert_eq!(below.part_bytes, None);
+        assert_eq!(below.threshold_bytes, None);
+
+        // Exact boundary: driver_max IS forced with part = driver_max - 4096.
+        let at_limit = resolve_forced_chunk_plan(limit_a, limit_a, None, None)?;
+        assert!(at_limit.forced);
+        assert_eq!(at_limit.part_bytes, Some(limit_a - FORCED_CHUNK_SAFETY_MARGIN_BYTES));
+        assert_eq!(at_limit.threshold_bytes, Some(limit_a - 1));
+        assert!(at_limit.threshold_bytes.unwrap() >= at_limit.part_bytes.unwrap());
+        assert!(limit_a > at_limit.threshold_bytes.unwrap());
+
+        // dir_b is unlimited for the same size.
+        let unlimited = resolve_forced_chunk_plan(limit_a, limit_b, None, None)?;
+        assert!(!unlimited.forced);
+        assert_eq!(unlimited.part_bytes, None);
+
+        // Unsplit preflight fails closed with ForcedSplitRouteUnqualified on dir_a, passes on dir_b.
+        let err = preflight_unsplit_upload_limit("dir_a/f.bin", limit_a, &driver).unwrap_err();
+        let typed = err.downcast_ref::<ForcedSplitRouteUnqualified>().expect("typed error");
+        assert_eq!(typed.path, "dir_a/f.bin");
+        assert_eq!(typed.file_bytes, limit_a);
+        assert_eq!(typed.driver_max_bytes, limit_a);
+        assert!(preflight_unsplit_upload_limit("dir_b/f.bin", limit_a, &driver).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn user_chunk_size_clamped_to_min_with_driver_minus_4kib() -> anyhow::Result<()> {
+        let driver_max = 1024 * 1024;
+        let cap = driver_max - FORCED_CHUNK_SAFETY_MARGIN_BYTES;
+
+        // user_small < driver_max - 4 KiB -> keep user_small
+        let small = resolve_forced_chunk_plan(driver_max, driver_max, Some(256 * 1024), Some(512 * 1024))?;
+        assert!(small.forced);
+        assert_eq!(small.part_bytes, Some(256 * 1024));
+        assert_eq!(small.threshold_bytes, Some(512 * 1024));
+
+        // user_large > driver_max - 4 KiB -> clamp to driver_max - 4 KiB
+        let large = resolve_forced_chunk_plan(driver_max, driver_max, Some(2 * 1024 * 1024), Some(4 * 1024 * 1024))?;
+        assert!(large.forced);
+        assert_eq!(large.part_bytes, Some(cap));
+        assert_eq!(large.threshold_bytes, Some(driver_max - 1));
+
+        // Below limit with user split ON also clamps oversized user part to conservative cap
+        let below_clamped = resolve_forced_chunk_plan(driver_max - 1, driver_max, Some(2 * 1024 * 1024), Some(4 * 1024 * 1024))?;
+        assert!(!below_clamped.forced);
+        assert_eq!(below_clamped.part_bytes, Some(cap));
+        assert_eq!(below_clamped.threshold_bytes, Some(4 * 1024 * 1024));
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_limit_fails_closed() {
+        let too_small = FORCED_CHUNK_SAFETY_MARGIN_BYTES + MIN_FORCED_CHUNK_PART_BYTES - 1;
+        assert!(resolve_forced_chunk_plan(too_small, too_small, None, None).is_err());
+        assert!(resolve_forced_chunk_plan(4096, 4096, None, None).is_err());
+        assert!(resolve_forced_chunk_plan(100, 0, None, None).is_err());
+
+        // Exact minimum valid limit succeeds.
+        let min_valid = FORCED_CHUNK_SAFETY_MARGIN_BYTES + MIN_FORCED_CHUNK_PART_BYTES;
+        let ok = resolve_forced_chunk_plan(min_valid, min_valid, None, None).unwrap();
+        assert!(ok.forced);
+        assert_eq!(ok.part_bytes, Some(MIN_FORCED_CHUNK_PART_BYTES));
+        assert_eq!(ok.threshold_bytes, Some(min_valid - 1));
+    }
+}

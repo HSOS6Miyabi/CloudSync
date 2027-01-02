@@ -31,9 +31,13 @@ impl ZstdSplitWireRecipeV2{
     pub(crate) fn sidecar_bytes(&self)->u64{self.sidecar_bytes}
     pub(crate) fn sidecar_blake3(&self)->&str{&self.sidecar_blake3}
     pub(crate) fn validate_for(&self,setting:SplitSettingV2,source_bytes:u64,logical_leaf:&str)->Result<LargeSplitConfig>{
+        self.validate_for_with_forced(setting,source_bytes,logical_leaf,false)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn validate_for_with_forced(&self,setting:SplitSettingV2,source_bytes:u64,logical_leaf:&str,forced:bool)->Result<LargeSplitConfig>{
         let SplitSettingV2::Configured{format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes}=setting
             else{anyhow::bail!("v2 Zstd Split requires explicit rclone setting")};
-        let limits=LargeScaleLimits::standard_large();
+        let limits=split_scale_limits_for(part_bytes,forced);
         ensure!(source_bytes>0&&source_bytes<=MAX_SOURCE&&self.scheme==SCHEME&&self.level==LEVEL
             &&self.actual_mode==RCLONE_COMPRESS_MODE_ZSTD
             &&self.wire_bytes>threshold_bytes&&self.wire_bytes>part_bytes&&self.wire_bytes<=MAX_STORED

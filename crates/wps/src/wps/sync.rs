@@ -1604,6 +1604,8 @@ pub struct WpsSync {
     namespace_fixture_fault:Option<NamespaceFixtureFault>,
 }
 
+impl cloudsync_base::storage_capability::DirectoryUploadLimit for WpsSync {}
+
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum NamespaceFixtureFault{Arm,Settle,RemoteLocalSettle,RemoteDeleteArm,RemoteDeleteSettle}

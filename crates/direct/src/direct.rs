@@ -4629,6 +4629,7 @@ impl Direct{
  fn publish_owned_file(&self,target:&str,source:&mut DirectUploadInput,old:&Entry,new:&Entry,logical:&Entry,dispatch:&crate::remote_store::DirectDispatch,
     progress:Option<&mut cloudsync_base::transfer::FileProgress>)->Result<Option<crate::remote_store::DirectPublishedLease>>{
    let entry=new;
+   cloudsync_base::storage_capability::preflight_unsplit_upload_limit(target,entry.size,&self.store)?;
    let new=cloudsync_base::ordinary_file::Identity{size:new.size,digest:new.hash.clone()};
    if !self.store.is_sftp(){
       if let Some(wire)=source.wire.as_mut(){

@@ -75,6 +75,21 @@ fn opaque_directory_id(s: &str) -> bool { s.len() == 64 && s.bytes().all(|c| c.i
 /// route that turns a configured processor into the ordinary Raw publisher.
 /// LegacyNotEnrolled is inert even if hypothetical policy values are present.
 pub fn plan(ctx: &RouteContext<'_>, files: &[FileInput<'_>]) -> Vec<Route> {
+    plan_with_directory_limit(
+        ctx,
+        files,
+        &cloudsync_base::storage_capability::UnlimitedDirectoryUploadLimit,
+    )
+}
+
+/// Plan with per-directory single-file upload limits. When a directory reports
+/// a finite limit `<= wire_bytes`, mandatory forced chunking activates
+/// implicitly and takes precedence over Pack for that oversized file.
+pub fn plan_with_directory_limit(
+    ctx: &RouteContext<'_>,
+    files: &[FileInput<'_>],
+    limit_provider: &dyn cloudsync_base::storage_capability::DirectoryUploadLimit,
+) -> Vec<Route> {
     if ctx.admission == Admission::LegacyNotEnrolled { return vec![Route::LegacyUnchanged; files.len()]; }
     if ctx.backend != BackendEvidence::QualifiedS3Conditional { return vec![Route::Hold(Hold::UnsupportedBackend); files.len()]; }
     if ctx.policy.binding() != ctx.binding || ctx.split.binding() != ctx.binding ||
@@ -102,7 +117,7 @@ pub fn plan(ctx: &RouteContext<'_>, files: &[FileInput<'_>]) -> Vec<Route> {
             (wire.encrypted && (!ctx.key_ready || wire.key_version.unwrap_or(0) == 0)) || (!wire.encrypted && wire.key_version.is_some()) {
             out[i] = Route::Hold(Hold::WireMismatch); continue;
         }
-        let setting = match ctx.split.resolve(ctx.binding, file.path) { Ok(v) => v, Err(_) => { out[i] = Route::Hold(Hold::Policy); continue; } };
+        let (setting, _forced) = match ctx.split.resolve_for_upload(ctx.binding, file.path, wire.wire_bytes, limit_provider) { Ok(v) => v, Err(_) => { out[i] = Route::Hold(Hold::Policy); continue; } };
         let decision = match setting.decide(wire.wire_bytes, wire.exact_small_wire, ctx.limits) { Ok(v) => v, Err(_) => { out[i] = Route::Hold(Hold::Codec); continue; } };
         match decision {
             SplitDecisionV2::ProposedSplit { .. } | SplitDecisionV2::OnePartWrapper { .. } => { out[i] = Route::SplitCandidate(decision); continue; }

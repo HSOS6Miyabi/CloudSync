@@ -16,7 +16,7 @@
 
 use cloudsync_base::allow_roots::{Binding, LocalPolicyStore, Scope};
 use crate::direct_s3_processor_route::{
-    plan, Admission, BackendEvidence, FileInput, Hold, Route, RouteContext, WireObservation,
+    plan_with_directory_limit, Admission, BackendEvidence, FileInput, Hold, Route, RouteContext, WireObservation,
 };
 use cloudsync_base::exclusions::Rules;
 use cloudsync_formats::immutable_pack::{Domain, Entry, Format, PackBuilder, MAX_RECORD};
@@ -2997,7 +2997,11 @@ pub fn execute_opted_in_direct_s3_pass(
             .policy
             .resolve(&cfg.binding, &held.relative_path, true, key_ready)
             .ok();
-        let split_setting = cfg.split.resolve(&cfg.binding, &held.relative_path).ok();
+        let split_setting = cfg
+            .split
+            .resolve_for_upload(&cfg.binding, &held.relative_path, held.logical_bytes, inputs.store)
+            .ok()
+            .map(|(setting, _forced)| setting);
 
         let observation = match (effective, split_setting) {
             (Some(eff), Some(setting)) if eff.name == NameMode::Plain => {
@@ -3127,7 +3131,7 @@ pub fn execute_opted_in_direct_s3_pass(
             })
             .collect();
 
-        let planned = plan(&route_ctx, &inputs_view);
+        let planned = plan_with_directory_limit(&route_ctx, &inputs_view, inputs.store);
         let mut emitted_pack_groups: BTreeSet<Vec<usize>> = BTreeSet::new();
         let mut pack_groups = Vec::new();
 

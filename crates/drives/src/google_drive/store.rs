@@ -20,6 +20,8 @@ pub struct Drive {
     pub(super) key_gate: cloudsync_base::content_key_check::KeyGate,
 }
 
+impl cloudsync_base::storage_capability::DirectoryUploadLimit for Drive {}
+
 pub(super) fn file_size(item: &Item) -> Result<u64> {
     ensure!(
         !item.folder() && !item.unsupported(),

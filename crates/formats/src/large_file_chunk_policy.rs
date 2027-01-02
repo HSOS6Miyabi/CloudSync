@@ -101,6 +101,38 @@
          _=>Preview::UnavailableMissingKey,
       })
    }
+   /// Apply a per-directory single-file upload limit to this split setting.
+   /// Returns `(effective_setting, forced)`. When `forced == true` and the
+   /// user setting was `Off`, implicitly activates `SplitFormatV2::RcloneSimpleJson`
+   /// with conservative part size `driver_max_bytes - 4 KiB`.
+   pub fn resolve_with_directory_limit(self,file_bytes:u64,driver_max_bytes:u64)->Result<(SplitSettingV2,bool)>{
+      self.checked()?;
+      let (user_part,user_threshold)=match self{
+         Self::Off=>(None,None),
+         Self::Configured{threshold_bytes,part_bytes,..}=>(Some(part_bytes),Some(threshold_bytes)),
+      };
+      let plan=cloudsync_base::storage_capability::resolve_forced_chunk_plan(
+         file_bytes,
+         driver_max_bytes,
+         user_part,
+         user_threshold,
+      )?;
+      let effective=match (self,plan.part_bytes,plan.threshold_bytes){
+         (Self::Off,Some(part_bytes),Some(threshold_bytes))=>Self::Configured{
+            format:SplitFormatV2::RcloneSimpleJson,
+            threshold_bytes,
+            part_bytes,
+         },
+         (Self::Off,_,_)=>Self::Off,
+         (Self::Configured{format,..},Some(part_bytes),Some(threshold_bytes))=>Self::Configured{
+            format,
+            threshold_bytes,
+            part_bytes,
+         },
+         (setting,_,_)=>setting,
+      };
+      Ok((effective.checked()?,plan.forced))
+   }
  }
  #[derive(Clone,Copy,Debug,Serialize,PartialEq,Eq)]
  #[serde(tag="decision",rename_all="snake_case")]
@@ -221,6 +253,20 @@
       }
       Ok(result)
    }
+   /// Resolve the effective split setting for an upload of `file_bytes` to `path`,
+   /// querying `limit_provider` strictly for the target parent directory (never globally).
+   pub fn resolve_for_upload(
+      &self,
+      binding:&Binding,
+      path:&str,
+      file_bytes:u64,
+      limit_provider:&dyn cloudsync_base::storage_capability::DirectoryUploadLimit,
+   )->Result<(SplitSettingV2,bool)>{
+      let setting=self.resolve(binding,path)?;
+      let rel_dir=cloudsync_base::storage_capability::parent_dir_of_rel_path(path);
+      let driver_max=limit_provider.max_single_file_upload_bytes(rel_dir);
+      setting.resolve_with_directory_limit(file_bytes,driver_max)
+   }
  }
 
  #[cfg(test)]
@@ -306,5 +352,60 @@
       assert!(rules.iter().map(|r|r.path.len()).sum::<usize>()<RULE_BYTES_MAX);
       assert!(rules.iter().map(|r|r.path.to_lowercase().len()).sum::<usize>()>RULE_BYTES_MAX);
       assert!(LargeFileSplitPolicyV2::new(binding(),0,SplitSettingV2::Off,rules).is_err());
+   }
+   #[test]
+   fn resolve_with_directory_limit_and_for_upload_force_split_even_when_off()->Result<()>{
+      use cloudsync_base::storage_capability::{
+         DirectoryUploadLimit,FORCED_CHUNK_SAFETY_MARGIN_BYTES,UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+      };
+      struct PerDirLimits;
+      impl DirectoryUploadLimit for PerDirLimits{
+         fn max_single_file_upload_bytes(&self,rel_dir:&str)->u64{
+            match rel_dir{
+               "limited"=>8*1024,
+               _=>UNLIMITED_SINGLE_FILE_UPLOAD_BYTES,
+            }
+         }
+      }
+      let b=binding();
+      let off_policy=LargeFileSplitPolicyV2::off(b.clone());
+      let lim=Limits{max_object_bytes:64*1024,max_part_bytes:16*1024,max_parts:32,max_name_bytes:255};
+
+      // Below limit under limited/ stays Off.
+      let (s_below,forced_below)=off_policy.resolve_for_upload(&b,"limited/small.bin",8*1024-1,&PerDirLimits)?;
+      assert!(!forced_below);
+      assert_eq!(s_below,SplitSettingV2::Off);
+      assert_eq!(s_below.decide(8*1024-1,None,lim)?,SplitDecisionV2::PassThrough);
+
+      // At limit under limited/ implicitly activates RcloneSimpleJson with part = 8 KiB - 4 KiB = 4 KiB.
+      let (s_forced,forced)=off_policy.resolve_for_upload(&b,"limited/big.bin",8*1024,&PerDirLimits)?;
+      assert!(forced);
+      assert_eq!(s_forced,SplitSettingV2::Configured{
+         format:SplitFormatV2::RcloneSimpleJson,
+         threshold_bytes:8*1024-1,
+         part_bytes:8*1024-FORCED_CHUNK_SAFETY_MARGIN_BYTES,
+      });
+      assert_eq!(s_forced.decide(8*1024,None,lim)?,SplitDecisionV2::ProposedSplit{
+         format:SplitFormatV2::RcloneSimpleJson,
+         wire_bytes:8*1024,
+         part_bytes:4*1024,
+         data_parts:2,
+      });
+
+      // Same size under unlimited/ stays Off.
+      let (s_unlim,forced_unlim)=off_policy.resolve_for_upload(&b,"unlimited/big.bin",8*1024,&PerDirLimits)?;
+      assert!(!forced_unlim);
+      assert_eq!(s_unlim,SplitSettingV2::Off);
+
+      // Existing user Configured format is preserved and part_bytes clamped to min(user, max - 4 KiB).
+      let user_cfg=SplitSettingV2::Configured{format:SplitFormatV2::OpenListFolder,threshold_bytes:16*1024,part_bytes:16*1024};
+      let (clamped,forced_cfg)=user_cfg.resolve_with_directory_limit(8*1024,8*1024)?;
+      assert!(forced_cfg);
+      assert_eq!(clamped,SplitSettingV2::Configured{
+         format:SplitFormatV2::OpenListFolder,
+         threshold_bytes:8*1024-1,
+         part_bytes:4*1024,
+      });
+      Ok(())
    }
  }

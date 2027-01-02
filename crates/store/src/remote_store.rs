@@ -646,6 +646,84 @@ pub enum Store{
     OneDrive(Arc<cloudsync_drives::onedrive::Drive>),
     Ftp(Arc<Ftp>),
 }
+
+static LOCAL_DIR_UPLOAD_LIMITS_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static LOCAL_DIR_UPLOAD_LIMITS: std::sync::OnceLock<Mutex<HashMap<PathBuf, BTreeMap<String, u64>>>> =
+    std::sync::OnceLock::new();
+
+/// Test-only RAII guard attaching synthetic per-directory single-file upload
+/// limits to a `Store::Local(root)` without altering production `Store` layout
+/// or adding overhead when unused (single relaxed atomic check in production).
+#[doc(hidden)]
+pub struct ScopedLocalDirectoryUploadLimits {
+    root: PathBuf,
+}
+
+impl ScopedLocalDirectoryUploadLimits {
+    #[doc(hidden)]
+    pub fn install(root: &Path, limits: BTreeMap<String, u64>) -> Result<Self> {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let normalized = limits
+            .into_iter()
+            .map(|(k, v)| (k.trim_matches('/').to_owned(), v))
+            .collect();
+        let map = LOCAL_DIR_UPLOAD_LIMITS.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.insert(canonical.clone(), normalized).is_none() {
+                LOCAL_DIR_UPLOAD_LIMITS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(Self { root: canonical })
+    }
+}
+
+impl Drop for ScopedLocalDirectoryUploadLimits {
+    fn drop(&mut self) {
+        if let Some(map) = LOCAL_DIR_UPLOAD_LIMITS.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.remove(&self.root).is_some() {
+                LOCAL_DIR_UPLOAD_LIMITS_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
+impl cloudsync_base::storage_capability::DirectoryUploadLimit for Store {
+    fn max_single_file_upload_bytes(&self, rel_dir: &str) -> u64 {
+        match self {
+            Store::Local(root) => {
+                if LOCAL_DIR_UPLOAD_LIMITS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    return cloudsync_base::storage_capability::UNLIMITED_SINGLE_FILE_UPLOAD_BYTES;
+                }
+                let Some(map) = LOCAL_DIR_UPLOAD_LIMITS.get() else {
+                    return cloudsync_base::storage_capability::UNLIMITED_SINGLE_FILE_UPLOAD_BYTES;
+                };
+                let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(rules) = guard.get(root) else {
+                    return cloudsync_base::storage_capability::UNLIMITED_SINGLE_FILE_UPLOAD_BYTES;
+                };
+                let mut cur = rel_dir.trim_matches('/');
+                loop {
+                    if let Some(&limit) = rules.get(cur) {
+                        return limit;
+                    }
+                    if cur.is_empty() {
+                        break;
+                    }
+                    cur = cur.rsplit_once('/').map_or("", |(p, _)| p);
+                }
+                cloudsync_base::storage_capability::UNLIMITED_SINGLE_FILE_UPLOAD_BYTES
+            }
+            Store::OneDrive(drive) => drive.max_single_file_upload_bytes(rel_dir),
+            Store::GoogleDrive(drive) => drive.max_single_file_upload_bytes(rel_dir),
+            Store::Remote { .. } | Store::Sftp(_) | Store::Ftp(_) => {
+                cloudsync_base::storage_capability::UNLIMITED_SINGLE_FILE_UPLOAD_BYTES
+            }
+        }
+    }
+}
 // A prepared local Direct removal owns the exact open regular file and
 // non-delete/non-write-shared ordinary ancestor handles until disposition.
 // Empty/unsupported backends never receive a pathname-only unlink fallback.

@@ -750,6 +750,7 @@ impl cloudsync_engine::thumbnail_source::NativePreviewClient for Client{
     fn workspace(&self)->&Workspace{&self.w}
     fn native_preview_indexed_observation(&self,path:&str)->Result<NativeIndexedPreview>{self.native_preview_indexed_observation(path)}
 }
+impl cloudsync_base::storage_capability::DirectoryUploadLimit for Client{}
 impl Client{
     pub fn open(root:&Path,state:&Path,endpoint:String,token:String,cloud:bool)->Result<Self>{
         Self::open_with_pause_hydration(root,state,endpoint,token,cloud,cloudsync_engine::pause_hydration::Policy::Allow)

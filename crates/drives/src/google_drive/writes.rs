@@ -562,6 +562,8 @@ enum ProbeResult {
     Retryable(Option<std::time::Duration>),
 }
 
+impl cloudsync_base::storage_capability::DirectoryUploadLimit for Client {}
+
 impl Client {
     pub(super) fn generate_id(&self) -> Result<String> {
         #[derive(Deserialize)]
@@ -929,6 +931,12 @@ impl Client {
         progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
         check_target(id, parent, name)?;
+        cloudsync_base::storage_capability::preflight_unsplit_upload_limit_for_dir(
+            parent,
+            name,
+            size,
+            self,
+        )?;
         if let Some(mt) = modified_time {
             ensure!(
                 parse_rfc3339(mt).is_some(),

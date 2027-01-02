@@ -52,6 +52,8 @@ pub struct Drive {
     root_id: String,
 }
 
+impl cloudsync_base::storage_capability::DirectoryUploadLimit for Drive {}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Item {
     id: String,

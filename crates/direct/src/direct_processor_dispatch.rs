@@ -37,11 +37,31 @@ pub(crate) fn require_fixed_native_v2_checksum_off(split:&LargeFileSplitPolicyV2
     Ok(())
 }
 
+/// Build `LargeScaleLimits` for split validation. When `forced == true`
+/// (mandatory per-directory forced chunking), allow non-4MiB-aligned
+/// `driver_max - 4 KiB` part sizes down to `MIN_FORCED_CHUNK_PART_BYTES`
+/// without weakening existing unforced minimum/maximum bounds.
+pub(super) fn split_scale_limits_for(part_bytes: u64, forced: bool) -> LargeScaleLimits {
+    let mut limits = LargeScaleLimits::standard_large();
+    if forced
+        && part_bytes >= cloudsync_base::storage_capability::MIN_FORCED_CHUNK_PART_BYTES
+        && part_bytes < limits.min_part_bytes
+    {
+        limits.min_part_bytes = part_bytes;
+    }
+    limits
+}
+
 // One predicate for selected ordinary raw route before qualification, before
 // durable arm, and at transport. General V2 settings remain broader.
 pub(super) fn supported_raw_split_config(setting:SplitSettingV2,size:u64,leaf:&str)->Result<Option<LargeSplitConfig>> {
+    supported_raw_split_config_with_forced(setting,size,leaf,false)
+}
+
+#[allow(dead_code)]
+pub(super) fn supported_raw_split_config_with_forced(setting:SplitSettingV2,size:u64,leaf:&str,forced:bool)->Result<Option<LargeSplitConfig>> {
     let SplitSettingV2::Configured {format:SplitFormatV2::RcloneSimpleJson,threshold_bytes,part_bytes}=setting else{return Ok(None)};
-    let limits=LargeScaleLimits::standard_large();
+    let limits=split_scale_limits_for(part_bytes,forced);
     if size<=threshold_bytes||size<=part_bytes||size>MAX_SOURCE||part_bytes<limits.min_part_bytes||part_bytes>64*1024*1024||threshold_bytes<part_bytes{return Ok(None)}
     let config=LargeSplitConfig{format:ExternalChunkFormat::rclone_default(None),threshold_bytes,part_bytes};
     config.validate(limits)?;
