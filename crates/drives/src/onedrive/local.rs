@@ -216,8 +216,9 @@ fn verify_stage(stage: &tempfile::NamedTempFile) -> Result<()> {
 }
 
 /// Single-pass streaming stage writer: writes downloaded bytes via IOCP
-/// `Writer` while computing the exact logical BLAKE3 digest and byte count
-/// in-stream, avoiding a redundant pre-publish full-file stage readback.
+/// `Writer` while computing the exact logical BLAKE3 digest and byte count.
+/// This stream receipt must match the independent pre-publish physical read;
+/// no corrupted stage may replace the old visible file.
 pub(super) struct StageWriter {
     inner: Writer,
     hasher: blake3::Hasher,
@@ -634,28 +635,11 @@ impl Local {
         Ok(super::upload::UploadSource::from_stable(held, expected.hash.clone()))
     }
 
-    fn stage_entry(file: &File, hash: String, size: u64) -> Result<Entry> {
-        let meta = file.metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() == size,
-            "OneDrive download stage length changed before publish"
-        );
-        #[cfg(windows)]
-        let local_id = cloudsync_base::model::ordinary_handle_identity(file, false)?;
-        #[cfg(not(windows))]
-        let local_id = {
-            let key = file_key(Path::new(""), &meta);
-            ensure!(!key.is_empty(), "cannot verify file identity");
-            key
-        };
-        Ok(Entry {
-            local_id,
-            folder: false,
-            hash,
-            size,
-            stored_codec: None,
-            stored_size: None,
-        })
+    fn stage_entry(file: &mut File, hash: String, size: u64) -> Result<Entry> {
+        let entry = Entry::read(file, &mut io::sink())?;
+        ensure!(entry.hash == hash && entry.size == size,
+            "OneDrive download stage bytes differ from actual delivered stream before publish");
+        Ok(entry)
     }
 
     pub(super) fn receive(
@@ -670,7 +654,7 @@ impl Local {
             "cannot replace directory with file"
         );
         self.target(path)?;
-        let stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
+        let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
         let (hash, size) = {
             let mut writer = StageWriter::new(stage.as_file())?;
             download(&mut writer)?;
@@ -683,11 +667,10 @@ impl Local {
                 .set_modified(mtime)
                 .context("restore OneDrive local modification time")?;
         }
-        // Build the stage Entry from the single-pass download stream digest and
-        // handle identity without a redundant pre-publish full-file disk read.
-        // The independent post-publish reopen+readback below verifies the actual
-        // on-disk published bytes, length, BLAKE3 and native handle identity.
-        let entry = Self::stage_entry(stage.as_file(), hash, size)?;
+        // Compare the independent actual staged bytes with the stream receipt
+        // BEFORE retiring the prior visible file. The later visible readback
+        // remains mandatory across publication.
+        let entry = Self::stage_entry(stage.as_file_mut(), hash, size)?;
         // Recheck all local preconditions after network I/O.
         let dest = self.target(path)?;
         verify_stage(&stage)?;
@@ -725,7 +708,7 @@ impl Local {
         ensure!(!expected.folder, "cannot replace directory with file");
         self.target(path)?;
         self.target(conflict_path)?;
-        let stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
+        let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
         let (hash, size) = {
             let mut writer = StageWriter::new(stage.as_file())?;
             download(&mut writer)?;
@@ -738,7 +721,7 @@ impl Local {
                 .set_modified(mtime)
                 .context("restore OneDrive local modification time")?;
         }
-        let entry = Self::stage_entry(stage.as_file(), hash, size)?;
+        let entry = Self::stage_entry(stage.as_file_mut(), hash, size)?;
         if entry.hash == expected.hash && entry.size == expected.size {
             return Ok(expected.clone());
         }
@@ -1075,28 +1058,41 @@ mod tests {
     }
 
     #[test]
-    fn receive_stream_digest_detects_in_place_stage_tampering_on_post_publish_readback() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let local = Local::open(dir.path())?;
-        let work_dir = dir.path().join(WORK);
-        // Tamper the unpublished stage file in place (same byte length, mutated
-        // byte) during download. Because StageWriter hashes the actual stream
-        // bytes instead of trusting a pre-publish stage reread, the independent
-        // post-publish readback must reject the corrupted published file.
-        let err = local.receive("tampered.bin", None, None, |writer| {
-            writer.write_all(b"authentic-payload-1234")?;
-            writer.flush()?;
-            let stage_path = fs::read_dir(&work_dir)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .find(|p| p.is_file())
-                .context("expected active stage file in work dir")?;
-            let mut f = fs::OpenOptions::new().write(true).open(&stage_path)?;
-            f.write_all(b"CORRUPTED-payload-1234")?;
-            f.sync_all()?;
-            Ok(())
-        });
-        assert!(err.is_err(), "in-place same-size stage mutation must be rejected on publish readback");
+    fn receive_stream_digest_rejects_actual_same_size_stage_tampering_before_publication() -> Result<()> {
+        use std::cell::Cell;
+        for mode in ["fresh","replace","conflict"] {
+            let dir = tempfile::tempdir()?;
+            let local = Local::open(dir.path())?;
+            let work_dir = dir.path().join(WORK);
+            let old=if mode!="fresh" {Some(local.receive("tampered.bin",None,None,|w|Ok(w.write_all(b"original")?))?)}else{None};
+            let foreign=work_dir.join("foreign-unowned-sentinel");fs::write(&foreign,b"foreign retained")?;
+            let foreign_before=Entry::read(&mut read_file(&foreign)?,&mut io::sink())?;
+            let changed=Cell::new(false);
+            let download=|writer:&mut StageWriter|->Result<()> {
+                let original=b"authentic-payload-1234";let corrupt=b"CORRUPTED-payload-1234";
+                assert_eq!(original.len(),corrupt.len());
+                writer.write_all(original)?;writer.flush()?;
+                let stages:Vec<_>=fs::read_dir(&work_dir)?.filter_map(|e|e.ok()).map(|e|e.path())
+                    .filter(|p|p.metadata().is_ok_and(|m|m.is_file()&&m.len()==original.len() as u64)).collect();
+                ensure!(stages.len()==1,"exact active fixture stage absent or ambiguous");
+                let mut f=fs::OpenOptions::new().write(true).open(&stages[0])?;
+                f.write_all(corrupt)?;f.sync_all()?;changed.set(true);Ok(())
+            };
+            let err=if mode=="conflict"{local.receive_conflict("tampered.bin",old.as_ref().unwrap(),"conflict.bin",None,download)}
+                else{local.receive("tampered.bin",old.as_ref(),None,download)};
+            assert!(changed.get(),"fixture must really mutate the actual same-size stage, not merely fail to open it");
+            let error=err.err().context("mutated stage accepted")?;
+            assert!(format!("{error:#}").contains("download stage bytes differ"));
+            let target=dir.path().join("tampered.bin");
+            if let Some(old)=old {
+                assert_eq!(fs::read(&target)?,b"original");
+                assert_eq!(Entry::read(&mut read_file(&target)?,&mut io::sink())?,old);
+            }else{assert!(!target.exists(),"mutated unpublished stage must not become visible");}
+            assert!(!dir.path().join("conflict.bin").exists(),"old visible bytes must not move into conflict storage");
+            assert_eq!(Entry::read(&mut read_file(&foreign)?,&mut io::sink())?,foreign_before,"unowned evidence must be retained");
+            assert!(!fs::read_dir(&work_dir)?.filter_map(|e|e.ok()).any(|e|e.file_name().to_string_lossy().starts_with("onedrive-previous-")),
+                "no prior content may be retired after a failed physical stage proof");
+        }
         Ok(())
     }
 
