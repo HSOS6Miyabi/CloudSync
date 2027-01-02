@@ -63,6 +63,7 @@ impl SftpReconnectState{
 #[path="direct_missing_review.rs"] mod direct_missing_review;
 pub use direct_bidirectional::BidirectionalOptions;
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
+#[path="direct_key_check.rs"] mod direct_key_check;
 #[path="direct_webdav_move.rs"] mod direct_webdav_move;
 #[path="direct_s3_publication.rs"] mod direct_s3_publication;
 #[cfg(windows)] #[path="direct_processor_catalog.rs"] pub(crate) mod direct_processor_catalog;
@@ -141,6 +142,7 @@ pub enum StartupIssue{
     RootUnavailable,IndexRequired,IndexUnverified,ConfigUnreadable,DestinationOverlap,
     DestinationUninitialized,DestinationNotEmpty,DestinationOwnedElsewhere,
     DestinationUnverified,SftpHostIdentityRejected,WebdavMoveUnresolved,RegistrationRejected,
+    EncryptionKeyMismatch,
 }
 impl StartupIssue{
     pub fn event(self)->(&'static str,&'static str){match self{
@@ -155,6 +157,7 @@ impl StartupIssue{
         Self::DestinationUnverified=>("destination","DESTINATION_UNVERIFIED"), Self::SftpHostIdentityRejected=>("destination","SFTP_HOST_IDENTITY_REJECTED"),
         Self::WebdavMoveUnresolved=>("index","WEBDAV_MOVE_UNRESOLVED"),
         Self::RegistrationRejected=>("registration","REGISTRATION_REJECTED"),
+        Self::EncryptionKeyMismatch=>("configuration","ENCRYPTION_KEY_MISMATCH"),
     }}
     pub fn report<T>(result:Result<T>,fallback:Self,desktop:bool)->Result<T>{
         if desktop{
@@ -179,6 +182,7 @@ impl std::fmt::Display for StartupIssue{
         Self::DestinationUnverified=>"Direct destination could not be opened", Self::SftpHostIdentityRejected=>"SFTP host identity rejected",
         Self::WebdavMoveUnresolved=>"Direct WebDAV MOVE outcome unresolved; preserve both versions",
         Self::RegistrationRejected=>"Direct workspace registration did not complete",
+        Self::EncryptionKeyMismatch=>"the encryption key does not match the files stored by this workspace",
     })}
 }
 impl std::error::Error for StartupIssue{}
@@ -339,7 +343,7 @@ impl std::fmt::Display for DirectFamilyRouteHold{
     }
 }
 impl std::error::Error for DirectFamilyRouteHold{}
-pub struct Direct{#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{key_gate:direct_key_check::KeyGate,#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 /// Opaque borrowed actual Direct owner observation, constructed only after
 /// the registered runtime/config and existing remote owner marker are
 /// verified in the current request. Config scope is not an owned history
@@ -569,7 +573,7 @@ impl Direct{
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-            let d=Self{#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -602,7 +606,7 @@ impl Direct{
             crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
         let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-        Ok(Self{#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{key_gate:Default::default(),#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn set_storage_config_path(&mut self, path: std::path::PathBuf) {
@@ -642,6 +646,12 @@ impl Direct{
             &config.options,
             &config.credentials,
         )?;
+        if self.key_gate==direct_key_check::KeyGate::Checked{self.key_gate=Default::default();}
+        if let Err(error)=self.check_encryption_key(){
+            if direct_key_check::is_mismatch(&error){return Err(error);}
+            // The first pass checks again and, like every pass, is retried.
+            eprintln!("Direct encryption key not checked yet; nothing is transferred before that: {error:#}");
+        }
         #[cfg(windows)]
         if self.registered_family.is_some(){self.admitted_config=Some(config.clone());self.refresh_management_request()?;}
         self.badges.clear();
@@ -745,29 +755,7 @@ impl Direct{
             &cfg.options,
             &cfg.credentials,
         )?;
-        let old_fp = self.transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
-        let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
-        let has_encrypted: bool = self
-            .db
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM direct_oneway_transform_v1 WHERE codec LIKE '%crypt%')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false)
-            || self
-                .db
-                .db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM direct_bidirectional_transform_v1 WHERE codec LIKE '%crypt%')",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-        if has_encrypted && old_fp.is_some() && new_fp != old_fp {
-            anyhow::bail!("cannot change encryption key while encrypted files exist in this Direct workspace");
-        }
+        self.admit_encryption_key(next.as_ref(), false)?;
         self.transforms = next;
         self.badges.clear();
         self.badges_dirty = true;
@@ -1438,6 +1426,7 @@ impl Direct{
         result
     }
     fn sync_with_journal_boundary(&mut self,force:bool,verify_boundary:bool)->Result<()>{
+        self.check_encryption_key()?;
         self.mutated_in_pass.store(false,Ordering::Relaxed);
         // Take the prior cache now: any early error invalidates it.
         let prior_summary=self.summary_cache.take();
@@ -2053,6 +2042,7 @@ impl Direct{
     #[cfg(windows)]
     fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
+        if !self.encryption_key_admitted(){return false}
         let mut refresh=false;
         queue.service_policy(|command|{
             let may_change=command.edit.may_change_durable_management_state();
@@ -2266,6 +2256,7 @@ impl Direct{
                     }else{self.sync_with_journal_boundary(force,verify_boundary)};
                     result=self.classify_publication_result(result);
                     if let Err(e)=&result{
+                        if direct_key_check::is_mismatch(e){return result}
                         if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
                             sync_protocol::emit_sync_status_error("permanent-error",Some("WEBDAV_MOVE_UNRESOLVED"),&format!("{e:#}"));
                             webdav_move_hold=true;hold_triggered=true;break;

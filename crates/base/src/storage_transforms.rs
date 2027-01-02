@@ -105,7 +105,7 @@ impl WorkspaceTransforms {
         if !has_any_setting {
             return Ok(None);
         }
-        let policy = TransformPolicyV2::from_sources_with_resolver(
+        let policy = TransformPolicyV2::from_sources_with_resolver_internal(
             |k| options.get(k).cloned(),
             |k| credentials.get(k).cloned(),
             |cred_key, env_name| resolve_storage_secret(storage_path, backend, credentials, cred_key, env_name),
@@ -127,6 +127,25 @@ impl WorkspaceTransforms {
 
     pub fn crypt_key_fingerprint(&self) -> Option<String> {
         self.policy.crypt_key_fingerprint()
+    }
+
+    /// Keyed identity of the derived content key, for durable records. Unlike
+    /// `crypt_key_fingerprint`, testing a guessed password against it costs the
+    /// full key derivation, as it does against a stored file.
+    pub fn crypt_key_identity(&self) -> Result<Option<blake3::Hash>> {
+        self.policy.crypt_key_identity_v2()
+    }
+
+    /// Whether the key authenticates the first cipher block in `wire`, which
+    /// holds the header and that whole block. `None` when the bytes fit every
+    /// key: not encrypted, or an empty file.
+    pub fn opens_crypt_prefix(&self, wire: &[u8]) -> Result<Option<bool>> {
+        if !is_rclone_crypt_magic(wire) || wire.len() == wps365_sdk::transform::CRYPT_HEADER_SIZE {
+            return Ok(None);
+        }
+        let codec = TransformEffectiveV2 { encrypt: true, compress: CompressModeV2::Off }.codec_tag();
+        let crypt = self.policy.transform_for_codec(codec)?.context("encryption decoder missing")?;
+        Ok(Some(crypt.decode_reader(wire, std::io::sink()).is_ok()))
     }
 
     pub fn codec_tag_for_path(&self, relative_path: &str) -> Result<&'static str> {
