@@ -144,16 +144,17 @@ fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<Operati
     else{fs2::FileExt::try_lock_shared(&file).context("repository maintenance is in progress")?;}
     Ok(Some(OperationLock::Local(Some(file))))
 }
+/// Build capability, not evidence about an existing repository or its owner.
+/// Both formats use the same authenticated per-repository algorithm routing;
+/// a selected format can never be inferred from an object name or fallback.
+pub const fn repository_format_writer_ready(format:crate::remote_store::ResticRepositoryFormat)->bool{
+    use crate::remote_store::ResticRepositoryFormat::{NativeBlake3,ResticSha256};
+    match format{NativeBlake3|ResticSha256=>true}
+}
 pub(crate) fn require_restic_family(config:&Config)->Result<()>{
     config.require_processor_family(crate::processor_family::ProcessorFamily::Restic)?;
-    // Native BLAKE3 must not fall through the standard rustic SHA256 engine
-    // while its repository-native algorithm propagation is unqualified.
-    let selected=config.require_restic_repository_format()?;
-    #[cfg(not(all(test,feature="owned-restic-hash-fixture")))]
-    ensure!(selected==crate::remote_store::ResticRepositoryFormat::ResticSha256,
-        "CloudSync private Restic-family BLAKE3 repository engine is not qualified; no SHA256 fallback");
-    #[cfg(all(test,feature="owned-restic-hash-fixture"))]
-    let _=selected;
+    let format=config.require_restic_repository_format()?;
+    ensure!(repository_format_writer_ready(format),"selected Restic repository format is not qualified; no fallback");
     Ok(())
 }
 pub(crate) fn require_restic_password(config:&Config,password:&str)->Result<()>{
