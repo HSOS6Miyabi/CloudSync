@@ -4488,6 +4488,25 @@ fn reset_requests(harness: &Harness) {
     state_lock(&harness.server.state).requests.clear();
 }
 
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn exclusions_written_before_the_first_start_are_used() {
+    let h = Harness::empty();
+    h.write_local("Root/keep.txt", b"synchronized");
+    h.write_local("Root/private.txt", b"stays here");
+    fs::write(h.state.join("exclusions.txt"), "path:Root/private.txt\n").unwrap();
+    sync_ok(&h, &mut h.open_upload());
+    assert!(h.server.child(ROOT_ID, "keep.txt").is_some() && h.server.child(ROOT_ID, "private.txt").is_none());
+    // Anything else still shows that this is not a new index folder.
+    for name in ["wps-sync.db", "exclusions.txt.bak"] {
+        let h = Harness::empty();
+        fs::write(h.state.join("exclusions.txt"), "path:Root/private.txt\n").unwrap();
+        fs::write(h.state.join(name), b"from somewhere else").unwrap();
+        assert!(format!("{:#}", h.try_open(&h.config).err().unwrap()).contains("index directory is not fresh"));
+        assert_eq!(fs::read(h.state.join(name)).unwrap(), b"from somewhere else");
+    }
+}
+
 /// Seed a deeper tree so lazy listing can be checked against eager traversal:
 /// Mock Team / Root / docs / deep / deeper, plus Root's own direct folders.
 fn seeded_lazy_tree() -> Harness {

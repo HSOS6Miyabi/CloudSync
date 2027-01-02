@@ -1112,7 +1112,8 @@ impl Registry{
         match fs::symlink_metadata(state){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
             Ok(m)=>{
-                ensure!(m.is_dir()&&!m.file_type().is_symlink()&&fs::read_dir(state)?.next().transpose()?.is_none(),"index directory is not fresh; retained");
+                ensure!(m.is_dir()&&!m.file_type().is_symlink(),"index directory is not fresh; retained");
+                for entry in fs::read_dir(state)?{ensure!(cloudsync_base::model::prepared_exclusions(&entry?)?,"index directory is not fresh; retained");}
                 #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"fresh index reparse rejected");}
             }
             Err(e)=>return Err(e.into()),

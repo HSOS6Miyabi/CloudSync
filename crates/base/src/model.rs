@@ -313,10 +313,21 @@ fn internal_marker(state:&Path,allow_create:bool)->Result<()>{
         held.push(file);
     }
     for entry in fs::read_dir(state)?{
-        ensure!(internal&&entry?.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER),
+        let entry=entry?;
+        ensure!((internal&&entry.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER))||prepared_exclusions(&entry)?,
             "index metadata exists without instance locks");
     }
     Ok(held)
+}
+
+/// The user may write the exclusions before the first start. Nothing else may
+/// already be in a new index folder.
+#[doc(hidden)] pub fn prepared_exclusions(entry:&fs::DirEntry)->Result<bool>{
+    if entry.file_name()!="exclusions.txt"{return Ok(false)}
+    let m=fs::symlink_metadata(entry.path())?;
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(&m)&0x400!=0{return Ok(false)}
+    Ok(m.is_file()&&!m.file_type().is_symlink())
 }
 
 /// The only supported overlapping index path is the already-reserved
@@ -430,7 +441,7 @@ impl Workspace {
                 Err(e) if !internal&&e.kind()==std::io::ErrorKind::NotFound=>{},
                 Err(e)=>return Err(e.into()),
             }
-            for e in fs::read_dir(&state)?{ensure!(internal&&e?.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER),"foreign unstarted index metadata");}
+            for e in fs::read_dir(&state)?{let e=e?;ensure!((internal&&e.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER))||prepared_exclusions(&e)?,"foreign unstarted index metadata");}
         }
         let w=Self::open_mode_impl(&root,&state,false,true)?;
         ensure!(file_key(&w.root,&ordinary_directory(&w.root)?)==root_id
@@ -535,7 +546,7 @@ impl Workspace {
                 let e=e?;ensure!(e.file_name()==std::ffi::OsStr::new("instance.lock")||(internal&&e.path()==state),"foreign metadata appeared during family creation");
             }
             for e in fs::read_dir(&state)?{
-                let e=e?;ensure!(e.file_name()==std::ffi::OsStr::new("instance.lock")||(internal&&e.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER)),"foreign index metadata appeared during family creation");
+                let e=e?;ensure!(e.file_name()==std::ffi::OsStr::new("instance.lock")||(internal&&e.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER))||prepared_exclusions(&e)?,"foreign index metadata appeared during family creation");
             }
         }
         // Somebody may share an existing folder on purpose, so it stays as it is.
