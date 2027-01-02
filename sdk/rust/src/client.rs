@@ -4139,6 +4139,25 @@ impl WpsClient {
         Ok(())
     }
 
+    /// Explicit host policy observation only, never a refresh or saved-session
+    /// cache write. Reuse the already admitted live sync account witness and
+    /// the exact current cookie under the existing renewal serialization.
+    /// Returned numeric IDs do not authorize a storage or policy mutation.
+    #[doc(hidden)]
+    pub fn observe_bound_sync_account_ids(&self)->Result<(i64,i64)>{
+        let _renewal=cloudsync_transfer_io::wait(self.refresh_lock.lock());
+        self.check_bound_sync_session()?;
+        let expected=(*self.sync_account.lock().map_err(|_|anyhow!("WPS sync account guard unavailable"))?)
+            .context("WPS live bound account witness unavailable")?;
+        let actual=self.observe_sync_account(&self.cookie_header())?;
+        if actual!=expected{
+            self.sync_account_unverified.store(true,Ordering::Release);
+            bail!("WPS live bound account identity differs");
+        }
+        self.check_bound_sync_session()?;
+        Ok((actual.userid,actual.companyid))
+    }
+
     pub(crate) fn ensure_fresh(&self) -> Result<()> {
         self.check_bound_sync_session()?;
         if self.is_owned_loopback_fixture(){
@@ -9955,6 +9974,56 @@ mod tests {
         ticket.request.form_data.remove("FiLe");ticket.request.form_data.insert("Policy".into(),"duplicate".into());
         assert!(check_seed_only_upload_ticket(&ticket,"POST").is_err());
     }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[test]
+    fn bound_policy_account_read_uses_only_current_cookie_get_and_refuses_foreign()->Result<()>{
+        use std::io::{BufRead,BufReader,Write};
+        let listener=std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let client=WpsClient::from_owned_loopback_fixture(&listener)?;
+        // No admitted witness: refuse before any network traffic.
+        assert!(client.observe_bound_sync_account_ids().is_err());
+        let owned=listener.try_clone()?;
+        let worker=std::thread::spawn(move||->Result<()>{
+            let deadline=std::time::Instant::now()+Duration::from_secs(8);
+            for user in [5,5,6]{
+                let (mut stream,_)=loop{
+                    match owned.accept(){
+                        Ok(pair)=>break pair,
+                        Err(e)if e.kind()==std::io::ErrorKind::WouldBlock&&std::time::Instant::now()<deadline=>
+                            std::thread::sleep(Duration::from_millis(5)),
+                        Err(e)=>return Err(e.into()),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut reader=BufReader::new(&stream);let mut line=String::new();reader.read_line(&mut line)?;
+                ensure!(line.starts_with("GET /api/v3/islogin "),"unexpected policy account method or target");
+                let mut has_cookie=false;
+                loop{line.clear();reader.read_line(&mut line)?;if line=="\r\n"||line.is_empty(){break}
+                    if line.to_ascii_lowercase().starts_with("cookie:"){has_cookie=line.contains("kso_sid=fixture-fixed");}
+                }
+                ensure!(has_cookie,"actual fixture account cookie absent");drop(reader);
+                let body=serde_json::json!({"result":"ok","userid":user,"companyid":7,"is_company_account":true}).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body)?;
+                stream.flush()?;
+            }
+            Ok(())
+        });
+        // Fixture startup bypasses bound production authentication; use the
+        // identical strict actual account observation to establish its witness.
+        let admitted=client.observe_sync_account(&client.cookie_header())?;
+        *client.sync_account.lock().unwrap()=Some(admitted);
+        let before=client.cookie_header();
+        assert_eq!(client.observe_bound_sync_account_ids()?,(5,7));
+        assert!(client.observe_bound_sync_account_ids().is_err());
+        assert!(client.check_bound_sync_session().is_err());
+        assert!(client.observe_bound_sync_account_ids().is_err());
+        assert_eq!(client.cookie_header(),before);
+        worker.join().expect("owned policy account fixture")?;
+        assert!(matches!(listener.accept(),Err(e)if e.kind()==std::io::ErrorKind::WouldBlock));
+        Ok(())
+    }
+
     #[test]
     fn sync_account_witness_rejects_default_duplicate_or_wrong_identity() {
         let good=qualified_sync_account(br#"{"result":"ok","userid":5,"companyid":7,"is_company_account":true}"#).unwrap();
