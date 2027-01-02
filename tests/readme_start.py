@@ -31,8 +31,10 @@ def documented(start):
 
 
 def environment(home):
+    if sys.platform == "darwin":
+        (home / "Library" / "Application Support").mkdir(parents=True, exist_ok=True)
     env = {name: value for name, value in os.environ.items() if not name.startswith("CLOUDSYNC_")}
-    return dict(env, HOME=str(home), XDG_STATE_HOME=str(home), CLOUDSYNC_TOKEN=TOKEN, RESTIC_PASSWORD="readme-password")
+    return dict(env, HOME=str(home), XDG_STATE_HOME=str(home), LOCALAPPDATA=str(home), APPDATA=str(home), CLOUDSYNC_TOKEN=TOKEN, RESTIC_PASSWORD="readme-password")
 
 
 def run(directory, args):

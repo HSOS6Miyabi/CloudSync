@@ -8,10 +8,14 @@
 //! are weakened, no real Google API requests are made, and every subprocess
 //! runs with isolated temp `LOCALAPPDATA` / `APPDATA` directories.
 
+#[path = "support/typed_owner_fixture.rs"]
+mod typed_owner_fixture;
+
 use cloudsync::remote_store::OpenStore;
 use anyhow::Result;
 use cloudsync::{
     google_drive::{test_connection, Drive},
+    processor_family::ProcessorFamily,
     remote_store::Config,
     vfs_mount::capacity::UsageReport,
     workspaces::{check_google_drive_storage, Registry},
@@ -19,7 +23,6 @@ use cloudsync::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs,
     path::Path,
     process::{Command, Output},
@@ -33,12 +36,10 @@ fn cloudsync_bin() -> &'static str {
 }
 
 fn base_cmd(cwd: &Path, app_dir: &Path) -> Command {
+    let _ = typed_owner_fixture::prepare_isolated_registry_root(app_dir);
     let mut cmd = Command::new(cloudsync_bin());
-    cmd.current_dir(cwd)
-        .env("LOCALAPPDATA", app_dir)
-        .env("APPDATA", app_dir)
-        .env_remove("CLOUDSYNC_TOKEN")
-        .env_remove("CLOUDSYNC_DESKTOP_PROFILE");
+    cmd.current_dir(cwd).env_remove("CLOUDSYNC_TOKEN");
+    typed_owner_fixture::apply_isolated_registry_env(&mut cmd, app_dir);
     cmd
 }
 
@@ -95,28 +96,6 @@ fn assert_output_contains_no_secrets(output: &Output, secrets: &[&str]) {
             !stderr.contains(secret),
             "stderr leaked secret `{secret}`: {stderr}"
         );
-    }
-}
-
-struct ScopedLocalAppData {
-    previous: Option<OsString>,
-}
-
-impl ScopedLocalAppData {
-    fn set(path: &Path) -> Self {
-        let previous = std::env::var_os("LOCALAPPDATA");
-        std::env::set_var("LOCALAPPDATA", path);
-        Self { previous }
-    }
-}
-
-impl Drop for ScopedLocalAppData {
-    fn drop(&mut self) {
-        if let Some(prev) = self.previous.take() {
-            std::env::set_var("LOCALAPPDATA", prev);
-        } else {
-            std::env::remove_var("LOCALAPPDATA");
-        }
     }
 }
 
@@ -216,7 +195,14 @@ fn google_drive_cli_interval_bounds_enforced_fail_closed() -> Result<()> {
     // Both inclusive boundary values (1 and 86400) must pass CLI parsing and
     // proceed to credential resolution rather than failing interval validation.
     for valid_boundary in ["1", "86400"] {
-        let out = base_cmd(tmp.path(), &app)
+        let mut cmd = base_cmd(tmp.path(), &app);
+        typed_owner_fixture::apply_typed_profile_args(
+            &mut cmd,
+            "gdrive-interval-boundary",
+            "cloudsync",
+            true,
+        );
+        let out = cmd
             .env_remove(missing_env)
             .args(["google-drive", "--root"])
             .arg(&root)
@@ -407,7 +393,7 @@ fn google_drive_cli_rejects_non_google_drive_backends_fail_closed() -> Result<()
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("google-drive requires a Google Drive storage configuration"),
+            stderr.contains("configured backend differs from cloud drive command"),
             "unexpected stderr for `{name}`:\n{stderr}"
         );
         assert!(
@@ -603,9 +589,31 @@ fn direct_mode_rejects_google_drive_config_fail_closed() -> Result<()> {
         &gdrive_access_config_json("folder_explicit_123", token_env),
     )?;
 
-    // 1. Plain CLI Direct mode (--initialize --once)
+    // 0. Omitting --desktop-profile must fail closed at the Direct profile gate.
+    let state0 = tmp.path().join("state0");
+    let out0 = base_cmd(tmp.path(), &app)
+        .env(token_env, canary_secret)
+        .args(["direct", "--root"])
+        .arg(&root)
+        .arg("--state")
+        .arg(&state0)
+        .arg("--storage")
+        .arg(&storage)
+        .args(["--initialize", "--once"])
+        .output()?;
+    assert!(!out0.status.success());
+    let stderr0 = String::from_utf8_lossy(&out0.stderr);
+    assert!(
+        stderr0.contains("registered profile required for Direct workspace"),
+        "expected missing Direct profile rejection, got:\n{stderr0}"
+    );
+    assert_output_contains_no_secrets(&out0, &[canary_secret]);
+
+    // 1. Typed Direct mode (--initialize --once)
     let state1 = tmp.path().join("state1");
-    let out1 = base_cmd(tmp.path(), &app)
+    let mut cmd1 = base_cmd(tmp.path(), &app);
+    typed_owner_fixture::apply_typed_profile_args(&mut cmd1, "gdrive-direct-reject-1", "cloudsync", true);
+    let out1 = cmd1
         .env(token_env, canary_secret)
         .args(["direct", "--root"])
         .arg(&root)
@@ -625,14 +633,11 @@ fn direct_mode_rejects_google_drive_config_fail_closed() -> Result<()> {
 
     // 2. Desktop-profile Direct mode must not publish a workspace registration.
     let state2 = tmp.path().join("state2");
-    let out2 = base_cmd(tmp.path(), &app)
+    let mut cmd2 = base_cmd(tmp.path(), &app);
+    typed_owner_fixture::apply_typed_profile_args(&mut cmd2, "gdrive-direct-reject", "cloudsync", true);
+    let out2 = cmd2
         .env(token_env, canary_secret)
-        .args([
-            "direct",
-            "--desktop-profile",
-            "gdrive-direct-reject",
-            "--root",
-        ])
+        .args(["direct", "--root"])
         .arg(&root)
         .arg("--state")
         .arg(&state2)
@@ -647,17 +652,16 @@ fn direct_mode_rejects_google_drive_config_fail_closed() -> Result<()> {
         "expected native google-drive Direct rejection with desktop profile, got:\n{stderr2}"
     );
     assert!(
-        !app.join("CloudSync")
-            .join("Workspaces")
-            .join("gdrive-direct-reject.json")
-            .exists(),
+        !typed_owner_fixture::workspace_registration_path(&app, "gdrive-direct-reject").exists(),
         "rejected Direct google-drive launch must not commit desktop profile registration"
     );
     assert_output_contains_no_secrets(&out2, &[canary_secret]);
 
     // 3. Direct bidirectional mode must also reject google-drive fail-closed.
     let state3 = tmp.path().join("state3");
-    let out3 = base_cmd(tmp.path(), &app)
+    let mut cmd3 = base_cmd(tmp.path(), &app);
+    typed_owner_fixture::apply_typed_profile_args(&mut cmd3, "gdrive-direct-reject-3", "cloudsync", true);
+    let out3 = cmd3
         .env(token_env, canary_secret)
         .args(["direct", "--root"])
         .arg(&root)
@@ -764,14 +768,11 @@ fn google_drive_missing_and_invalid_credentials_fail_closed_without_leaking_secr
         &gdrive_access_config_json("folder1", missing_access_env),
     )?;
 
-    let out_sync = base_cmd(tmp.path(), &app)
+    let mut sync_cmd = base_cmd(tmp.path(), &app);
+    typed_owner_fixture::apply_typed_profile_args(&mut sync_cmd, "gdrive-missing-cred", "cloudsync", true);
+    let out_sync = sync_cmd
         .env_remove(missing_access_env)
-        .args([
-            "google-drive",
-            "--desktop-profile",
-            "gdrive-missing-cred",
-            "--root",
-        ])
+        .args(["google-drive", "--root"])
         .arg(&root)
         .arg("--state")
         .arg(&state)
@@ -787,10 +788,7 @@ fn google_drive_missing_and_invalid_credentials_fail_closed_without_leaking_secr
     );
     assert!(!state.exists());
     assert!(
-        !app.join("CloudSync")
-            .join("Workspaces")
-            .join("gdrive-missing-cred.json")
-            .exists()
+        !typed_owner_fixture::workspace_registration_path(&app, "gdrive-missing-cred").exists()
     );
 
     // 2. Partial offline OAuth credentials: client_id + client_secret populated
@@ -1011,25 +1009,131 @@ fn google_drive_workspace_registry_ordinary_non_cloud_and_overlap_guards() -> Re
     let inside_file = nested.join("doc.txt");
     fs::write(&inside_file, b"hello drive")?;
 
-    let _scoped_app = ScopedLocalAppData::set(&app);
+    let _scoped_app = typed_owner_fixture::ScopedRegistryEnv::set(&app)?;
     let reg = Registry::user()?;
 
+    let gdrive_cfg = Config {
+        processor_family: ProcessorFamily::CloudSync,
+        restic_native_compression: None,
+        restic_repository_format: None,
+        cloudsync_checksum_compatibility_seed: None,
+        backend: "google-drive".to_string(),
+        options: BTreeMap::from([("root_id".to_string(), "folder_work_1".to_string())]),
+        credentials: BTreeMap::from([(
+            "access_token".to_string(),
+            "CLOUDSYNC_TEST_GDRIVE_REG_TOKEN".to_string(),
+        )]),
+    };
+    let gdrive_cfg_second = Config {
+        processor_family: ProcessorFamily::CloudSync,
+        restic_native_compression: None,
+        restic_repository_format: None,
+        cloudsync_checksum_compatibility_seed: None,
+        backend: "google-drive".to_string(),
+        options: BTreeMap::from([("root_id".to_string(), "folder_work_2".to_string())]),
+        credentials: BTreeMap::from([(
+            "access_token".to_string(),
+            "CLOUDSYNC_TEST_GDRIVE_REG_TOKEN".to_string(),
+        )]),
+    };
+    let local_remote = tmp.path().join("local-remote");
+    fs::create_dir(&local_remote)?;
+    let direct_cfg = Config {
+        processor_family: ProcessorFamily::CloudSync,
+        restic_native_compression: None,
+        restic_repository_format: None,
+        cloudsync_checksum_compatibility_seed: None,
+        backend: "local".to_string(),
+        options: BTreeMap::from([("root".to_string(), local_remote.to_string_lossy().into_owned())]),
+        credentials: BTreeMap::new(),
+    };
+    let wps_cfg = Config {
+        processor_family: ProcessorFamily::CloudSync,
+        restic_native_compression: None,
+        restic_repository_format: None,
+        cloudsync_checksum_compatibility_seed: None,
+        backend: "wps".to_string(),
+        options: BTreeMap::from([("space_id".to_string(), "1".to_string())]),
+        credentials: BTreeMap::new(),
+    };
+
     // 1. google-drive with cloud = true must be rejected fail-closed.
-    let cloud_err = reg
-        .register("gdrive-cloud", &root, &state, "google-drive", true)
-        .unwrap_err()
-        .to_string();
+    let cloud_err = typed_owner_fixture::enroll_typed_config_workspace(
+        "gdrive-cloud",
+        &root,
+        &state,
+        "google-drive",
+        true,
+        ProcessorFamily::CloudSync,
+        &gdrive_cfg,
+    )
+    .err()
+    .expect("google-drive cloud=true must fail")
+    .to_string();
     assert!(
-        cloud_err.contains("invalid desktop profile"),
-        "expected invalid desktop profile for google-drive cloud=true, got: {cloud_err}"
+        cloud_err.contains("invalid fresh processor family registration")
+            || cloud_err.contains("invalid desktop profile"),
+        "expected invalid registration error for google-drive cloud=true, got: {cloud_err}"
     );
     assert!(
         reg.list()?.is_empty(),
         "rejected cloud=true registration must leave registry empty"
     );
 
-    // 2. Registering google-drive as an ordinary non-cloud workspace succeeds.
-    reg.register("gdrive-work", &root, &state, "google-drive", false)?;
+    // 2. Registering google-drive as an ordinary non-cloud workspace succeeds
+    //    through the real typed owner enrollment entrypoint, and reopens cleanly.
+    {
+        let (_ws, verified) = typed_owner_fixture::enroll_typed_config_workspace(
+            "gdrive-work",
+            &root,
+            &state,
+            "google-drive",
+            false,
+            ProcessorFamily::CloudSync,
+            &gdrive_cfg,
+        )?;
+        assert!(verified.was_fresh_enrollment());
+    }
+    {
+        let (_ws, reopened) = typed_owner_fixture::reopen_typed_config_workspace(
+            "gdrive-work",
+            &root,
+            &state,
+            "google-drive",
+            false,
+            ProcessorFamily::CloudSync,
+            &gdrive_cfg,
+        )?;
+        assert!(!reopened.was_fresh_enrollment());
+    }
+    // Foreign profile or mismatched destination config must be rejected against existing owner.
+    assert!(
+        typed_owner_fixture::reopen_typed_config_workspace(
+            "gdrive-foreign",
+            &root,
+            &state,
+            "google-drive",
+            false,
+            ProcessorFamily::CloudSync,
+            &gdrive_cfg,
+        )
+        .is_err(),
+        "foreign profile must be rejected"
+    );
+    assert!(
+        typed_owner_fixture::reopen_typed_config_workspace(
+            "gdrive-work",
+            &root,
+            &state,
+            "google-drive",
+            false,
+            ProcessorFamily::CloudSync,
+            &gdrive_cfg_second,
+        )
+        .is_err(),
+        "mismatched destination config must be rejected"
+    );
+
     let records = reg.list()?;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].profile, "gdrive-work");
@@ -1060,43 +1164,65 @@ fn google_drive_workspace_registry_ordinary_non_cloud_and_overlap_guards() -> Re
 
     // 4. Overlapping workspace registrations must be rejected across modes and nesting.
     let overlap_cases = [
-        ("other-same-root-wps", root.as_path(), tmp.path().join("s1"), "wps"),
+        ("other-same-root-wps", root.as_path(), tmp.path().join("s1"), "wps", Some(&wps_cfg)),
         (
             "other-same-root-direct",
             root.as_path(),
             tmp.path().join("s2"),
             "direct",
+            Some(&direct_cfg),
         ),
         (
             "other-same-root-gdrive",
             root.as_path(),
             tmp.path().join("s3"),
             "google-drive",
+            Some(&gdrive_cfg_second),
         ),
         (
             "other-child-root",
             nested.as_path(),
             tmp.path().join("s4"),
             "native",
+            None,
         ),
         (
             "other-parent-root",
             outer.as_path(),
             tmp.path().join("s5"),
             "google-drive",
+            Some(&gdrive_cfg_second),
         ),
         (
             "other-same-state",
             second_root.as_path(),
             state.clone(),
             "google-drive",
+            Some(&gdrive_cfg_second),
         ),
     ];
-    for (profile, cand_root, cand_state, mode) in overlap_cases {
-        let err = reg
-            .register(profile, cand_root, &cand_state, mode, false)
-            .unwrap_err()
-            .to_string();
+    for (profile, cand_root, cand_state, mode, cfg_opt) in overlap_cases {
+        let err = match cfg_opt {
+            Some(cfg) => typed_owner_fixture::enroll_typed_config_workspace(
+                profile,
+                cand_root,
+                &cand_state,
+                mode,
+                false,
+                ProcessorFamily::CloudSync,
+                cfg,
+            ),
+            None => typed_owner_fixture::enroll_typed_native_client_workspace(
+                profile,
+                cand_root,
+                &cand_state,
+                "https://sync.example.com",
+                false,
+            ),
+        }
+        .err()
+        .expect("overlapping enrollment must fail")
+        .to_string();
         assert!(
             err.contains("overlaps desktop profile gdrive-work"),
             "overlap case `{profile}` expected overlap error, got: {err}"
@@ -1104,21 +1230,23 @@ fn google_drive_workspace_registry_ordinary_non_cloud_and_overlap_guards() -> Re
     }
 
     // 5. A truly disjoint second google-drive workspace succeeds.
-    reg.register(
-        "gdrive-second",
-        &second_root,
-        &second_state,
-        "google-drive",
-        false,
-    )?;
+    {
+        let (_ws, verified) = typed_owner_fixture::enroll_typed_config_workspace(
+            "gdrive-second",
+            &second_root,
+            &second_state,
+            "google-drive",
+            false,
+            ProcessorFamily::CloudSync,
+            &gdrive_cfg_second,
+        )?;
+        assert!(verified.was_fresh_enrollment());
+    }
     assert_eq!(reg.list()?.len(), 2);
 
     // 6. A tampered on-disk record claiming google-drive with cloud = true must
     // be rejected fail-closed by both Registry::list() and `cloudsync shell-lookup`.
-    let record_path = app
-        .join("CloudSync")
-        .join("Workspaces")
-        .join("gdrive-work.json");
+    let record_path = typed_owner_fixture::workspace_registration_path(&app, "gdrive-work");
     let mut tampered: Value = serde_json::from_slice(&fs::read(&record_path)?)?;
     tampered["cloud"] = json!(true);
     write_json(&record_path, &tampered)?;

@@ -1,4 +1,7 @@
 
+#[path = "support/typed_owner_fixture.rs"]
+mod typed_owner_fixture;
+
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -61,9 +64,11 @@ fn direct_local_cli_reports_real_pause_and_resume() {
     let root = t.path().join("workspace");
     let state = t.path().join("state");
     let remote = t.path().join("remote");
+    let app = t.path().join("app");
     for dir in [&root, &state, &remote] {
         fs::create_dir(dir).unwrap();
     }
+    typed_owner_fixture::prepare_isolated_registry_root(&app).unwrap();
     let config = t.path().join("storage.json");
     fs::write(
         &config,
@@ -77,6 +82,13 @@ fn direct_local_cli_reports_real_pause_and_resume() {
     fs::write(root.join("initial.txt"), b"first").unwrap();
     let launch = |initialize: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        typed_owner_fixture::apply_isolated_registry_env(&mut command, &app);
+        typed_owner_fixture::apply_typed_profile_args(
+            &mut command,
+            "direct-pause-status",
+            "cloudsync",
+            initialize,
+        );
         command
             .arg("direct")
             .arg("--root").arg(&root)
@@ -153,9 +165,10 @@ fn direct_local_cli_reports_real_pause_and_resume() {
 fn desktop_profile_registers_a_new_direct_workspace_and_reopens_it() {
     let t = tempfile::tempdir().unwrap();
     let [root, remote, app] = ["workspace", "remote", "app"].map(|name| t.path().join(name));
-    for dir in [&root, &remote, &app] {
+    for dir in [&root, &remote] {
         fs::create_dir(dir).unwrap();
     }
+    typed_owner_fixture::prepare_isolated_registry_root(&app).unwrap();
     let config = t.path().join("storage.json");
     fs::write(
         &config,
@@ -163,18 +176,65 @@ fn desktop_profile_registers_a_new_direct_workspace_and_reopens_it() {
             "backend": "local", "processor_family":"cloudsync", "options": {"root": remote}, "credentials": {}
         })).unwrap(),
     ).unwrap();
+    let state = t.path().join("state");
+
+    // Negative: fresh index without explicit enrollment must fail closed.
+    let mut missing_enroll = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    typed_owner_fixture::apply_isolated_registry_env(&mut missing_enroll, &app);
+    typed_owner_fixture::apply_typed_profile_args(
+        &mut missing_enroll,
+        "direct-first-start",
+        "cloudsync",
+        false,
+    );
+    let missing_out = missing_enroll
+        .args(["direct", "--once", "--initialize", "--root"]).arg(&root)
+        .arg("--state").arg(&state)
+        .arg("--storage").arg(&config)
+        .output().unwrap();
+    assert!(!missing_out.status.success(), "fresh Direct index without enrollment must fail");
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains("Direct fresh index requires explicit new workspace enrollment"),
+        "unexpected stderr: {missing_stderr}"
+    );
+    assert!(!typed_owner_fixture::workspace_registration_path(&app, "direct-first-start").exists());
+
     for (name, initialize) in [("first.txt", true), ("second.txt", false)] {
         fs::write(root.join(name), name).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        typed_owner_fixture::apply_isolated_registry_env(&mut command, &app);
+        typed_owner_fixture::apply_typed_profile_args(
+            &mut command,
+            "direct-first-start",
+            "cloudsync",
+            initialize,
+        );
         command
-            .env("LOCALAPPDATA", &app)
-            .args(["direct", "--desktop-profile", "direct-first-start", "--once", "--root"]).arg(&root)
-            .arg("--state").arg(t.path().join("state"))
+            .args(["direct", "--once", "--root"]).arg(&root)
+            .arg("--state").arg(&state)
             .arg("--storage").arg(&config);
         if initialize { command.arg("--initialize"); }
         let output = command.output().unwrap();
         assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(fs::read(remote.join("files").join(name)).unwrap(), name.as_bytes());
-        assert!(app.join("CloudSync/Workspaces/direct-first-start.json").is_file());
+        assert!(typed_owner_fixture::workspace_registration_path(&app, "direct-first-start").is_file());
     }
+
+    // Negative: foreign profile must be refused against the existing owned workspace.
+    let mut foreign = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    typed_owner_fixture::apply_isolated_registry_env(&mut foreign, &app);
+    typed_owner_fixture::apply_typed_profile_args(
+        &mut foreign,
+        "direct-foreign-owner",
+        "cloudsync",
+        false,
+    );
+    let foreign_out = foreign
+        .args(["direct", "--once", "--root"]).arg(&root)
+        .arg("--state").arg(&state)
+        .arg("--storage").arg(&config)
+        .output().unwrap();
+    assert!(!foreign_out.status.success(), "foreign profile must be rejected");
+    assert!(!typed_owner_fixture::workspace_registration_path(&app, "direct-foreign-owner").exists());
 }

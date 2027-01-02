@@ -216,6 +216,8 @@ impl Config{
     pub fn require_ordinary_direct_admission(&self)->Result<()>{
         self.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         ensure!(self.backend!="sftp","{DIRECT_SFTP_CONFINEMENT_HOLD}");
+        ensure!(self.backend!="onedrive","use the native onedrive command for OneDrive synchronization");
+        ensure!(self.backend!="google-drive","use the native google-drive command for Google Drive synchronization");
         Ok(())
     }
     fn parse<T:serde::de::DeserializeOwned>(p:&Path)->Result<T>{

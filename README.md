@@ -30,8 +30,8 @@ Install a current stable Rust toolchain. On Windows install the Visual Studio C+
 
 Set CLOUDSYNC_TOKEN to a strong random secret, then run:
 
-    cloudsync server --root /srv/projects --state /var/lib/cloudsync/projects
-    cloudsync client --root /home/user/projects --state /home/user/.local/state/cloudsync/projects --server https://sync.example.com
+    cloudsync server --desktop-profile projects-server --processor-family cloudsync --enroll-processor-family --root /srv/projects --state /var/lib/cloudsync/projects
+    cloudsync client --desktop-profile projects-client --processor-family cloudsync --enroll-processor-family --root /home/user/projects --state /home/user/.local/state/cloudsync/projects --server https://sync.example.com
 
 Use --cloud-files on a supported Windows NTFS volume to enable on-demand placeholders. Use --notify sse, --notify websocket, or --notify poll; --once performs one pass.
 
@@ -248,7 +248,7 @@ Use [OneDrive Personal or Business](docs/onedrive.md) with Microsoft Graph for o
 
 Initialize and start mirroring:
 
-    cloudsync direct --root ./documents --state ./state --storage storage.json --initialize
+    cloudsync direct --desktop-profile documents-direct --processor-family cloudsync --enroll-processor-family --root ./documents --state ./state --storage storage.json --initialize
 
 For a Windows CLI workspace that only receives new files and folders in either direction, start with a separate local folder, a fresh index and an empty Local, S3 or WebDAV destination. Run the following once, then repeat without `--initialize` for each pass.
 
@@ -296,8 +296,8 @@ A configuration written before this field existed keeps working if the repositor
 
 Set `RESTIC_PASSWORD` in the agent environment, then initialize and back up:
 
-    cloudsync restic --storage storage.json init
-    cloudsync restic --storage storage.json backup --root ./documents --state ./state --label documents
+    cloudsync restic --storage storage.json init --processor-family restic
+    cloudsync restic --storage storage.json backup --desktop-profile documents-restic --processor-family restic --enroll-processor-family --root ./documents --state ./state --label documents
 
 Use `snapshots`, `tree`, `history`, `export` and `check --read-data` to inspect, restore and verify repository contents. On Windows, `mount --root D:\Documents --state D:\Index --label documents` projects a snapshot as directories and online-only file placeholders. Choose a specific snapshot with `--snapshot` and a directory in it with `--snapshot-path`. The default snapshot path is `workspace`.
 

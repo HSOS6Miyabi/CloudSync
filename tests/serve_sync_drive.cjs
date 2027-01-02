@@ -7,7 +7,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-const HTML_PATH = path.resolve(__dirname, '..', 'src', 'serve', 'index.html')
+const HTML_PATH = path.resolve(__dirname, '..', 'crates', 'serve', 'src', 'serve', 'index.html')
 const html = fs.readFileSync(HTML_PATH, 'utf8')
 
 // ---------------------------------------------------------------------------

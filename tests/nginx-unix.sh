@@ -10,9 +10,10 @@ cleanup() {
 }
 trap cleanup EXIT
 export CLOUDSYNC_TOKEN=nginx-integration-token
-mkdir "$tmp/server" "$tmp/client"
+export HOME="$tmp/home" XDG_STATE_HOME="$tmp/home"
+mkdir -p "$tmp/server" "$tmp/client" "$tmp/home"
 printf 'initial\n' > "$tmp/server/hello.txt"
-target/release/cloudsync server --root "$tmp/server" --state "$tmp/server-index" --unix-socket "$tmp/cloudsync.sock" --socket-mode 0600 >"$tmp/server.log" 2>&1 &
+target/release/cloudsync server --desktop-profile nginx-server --processor-family cloudsync --enroll-processor-family --root "$tmp/server" --state "$tmp/server-index" --unix-socket "$tmp/cloudsync.sock" --socket-mode 0600 >"$tmp/server.log" 2>&1 &
 server_pid=$!
 for i in {1..100}; do [[ -S "$tmp/cloudsync.sock" ]] && break; sleep .1; done
 [[ -S "$tmp/cloudsync.sock" ]] || { cat "$tmp/server.log"; exit 1; }
@@ -52,10 +53,10 @@ proxy_pid=$!
 url="http://127.0.0.1:$port"
 for i in {1..100}; do curl -fsS -H "Authorization: Bearer $CLOUDSYNC_TOKEN" "$url/v1/snapshot" > /dev/null 2>&1 && break; sleep .1; done
 curl -fsS -H "Authorization: Bearer $CLOUDSYNC_TOKEN" "$url/v1/snapshot"
-target/release/cloudsync client --root "$tmp/client" --state "$tmp/client-index" --server "$url" --once
+target/release/cloudsync client --desktop-profile nginx-client --processor-family cloudsync --enroll-processor-family --root "$tmp/client" --state "$tmp/client-index" --server "$url" --once
 cmp "$tmp/client/hello.txt" "$tmp/server/hello.txt"
 printf 'from client\n' > "$tmp/client/upload.txt"
-target/release/cloudsync client --root "$tmp/client" --state "$tmp/client-index" --server "$url" --once
+target/release/cloudsync client --desktop-profile nginx-client --processor-family cloudsync --root "$tmp/client" --state "$tmp/client-index" --server "$url" --once
 cmp "$tmp/client/upload.txt" "$tmp/server/upload.txt"
 curl -fsS -u "cloudsync:$CLOUDSYNC_TOKEN" -X MKCOL "$url/dav/test/"
 curl -fsS -u "cloudsync:$CLOUDSYNC_TOKEN" -T "$tmp/client/upload.txt" "$url/dav/test/dav.txt"
